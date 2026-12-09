@@ -34,6 +34,12 @@ fn preset_scc(bit: u32) -> u32 {
 
 /// Runs `words` (then `s_endpgm`) and returns (s6, SCC).
 fn run(parts: &[Vec<u32>]) -> (u32, u32) {
+    let (lo, _, scc) = run_all(parts);
+    (lo, scc)
+}
+
+/// As [`run`], with the pair's high dword (s7) too.
+fn run_all(parts: &[Vec<u32>]) -> (u32, u32, u32) {
     let mut code: Vec<u32> = parts.iter().flatten().copied().collect();
     code.push(0xBF81_0000);
     let program = NativeProgram {
@@ -58,7 +64,7 @@ fn run(parts: &[Vec<u32>]) -> (u32, u32) {
             other => panic!("{reg:?} holds {other:?}"),
         }
     };
-    (read(Reg::S(SDST as u8)), read(Reg::Scc) & 1)
+    (read(Reg::S(SDST as u8)), read(Reg::S(SDST as u8 + 1)), read(Reg::Scc) & 1)
 }
 
 fn oracle(op: Op, srcs: &[u32]) -> (u32, u32) {
@@ -116,19 +122,13 @@ fn differential_scalar_scc_sop2() {
 #[test]
 fn differential_scalar_scc_sop1() {
     let mut bad = Vec::new();
-    // The oracle has no s_abs / s_bcnt: their results by the ISA text,
-    // SCC = result != 0 for all four.
-    let not = |a: u32| !a;
-    let abs = |a: u32| (a as i32).unsigned_abs();
-    let bcnt1 = |a: u32| a.count_ones();
-    for &(name, opcode, f) in &[
-        ("s_not_b32", 0x07u32, &not as &dyn Fn(u32) -> u32),
-        ("s_abs_i32", 0x34, &abs),
-        ("s_bcnt1_i32_b32", 0x0f, &bcnt1),
+    for &(name, opcode, op) in &[
+        ("s_not_b32", 0x07u32, Op::SNotB32),
+        ("s_abs_i32", 0x34, Op::SAbsI32),
+        ("s_bcnt1_i32_b32", 0x0f, Op::SBcnt1I32B32),
     ] {
         for &a in &EDGES {
-            let want = f(a);
-            let want_scc = u32::from(want != 0);
+            let (want, want_scc) = oracle(op, &[a]);
             let (got, got_scc) =
                 run(&[smov(S0, a), vec![preset_scc(1 - want_scc)], vec![sop1(opcode, SDST, S0)]]);
             if (got, got_scc) != (want, want_scc) {
@@ -149,9 +149,11 @@ fn s_addk_i32_writes_scc_overflow() {
     let sopk = |imm: u32| 0xB000_0000 | 0x0f << 23 | SDST << 16 | imm;
     for &a in &EDGES {
         for &imm in &[0u32, 1, 0x7fff, 0x8000, 0xffff, 0x1234] {
-            let k = i32::from(imm as u16 as i16);
-            let (sum, overflow) = (a as i32).overflowing_add(k);
-            let want = u32::from(overflow);
+            let res = victory_isa_ref::run_one(
+                Op::SAddkI32,
+                &Operands::with(&[Source::of(a)]).literal(imm),
+            );
+            let (sum, want) = (res.scalar as i32, u32::from(res.scc));
             let (got, scc) = run(&[
                 smov(SDST, a),
                 vec![preset_scc(1 - want)],
@@ -160,4 +162,102 @@ fn s_addk_i32_writes_scc_overflow() {
             assert_eq!((got, scc), (sum as u32, want), "s_addk_i32({a:#x}, {imm:#x})");
         }
     }
+}
+
+/// Shared by the older scalar fuzzers, which compared only the result: runs
+/// the SOP2 `word` on `srcs` with SCC preset to the wrong answer and returns
+/// a message when the result or SCC differs from the oracle's (`oracle_srcs`
+/// are the operands as the ISA reads them, e.g. a shift count masked to 5 bits).
+pub(super) fn scc_mismatch(
+    name: &str,
+    op: Op,
+    word: u32,
+    srcs: [u32; 2],
+    oracle_srcs: [u32; 2],
+) -> Option<String> {
+    let (want, want_scc) = oracle(op, &oracle_srcs);
+    let (got, got_scc) = run(&[
+        smov(S0, srcs[0]),
+        smov(S1, srcs[1]),
+        vec![preset_scc(1 - want_scc)],
+        vec![word],
+    ]);
+    ((got, got_scc) != (want, want_scc)).then(|| {
+        format!(
+            "{name}({:#x}, {:#x}): got {got:#x} scc {got_scc}, want {want:#x} scc {want_scc}",
+            srcs[0], srcs[1]
+        )
+    })
+}
+
+pub(super) fn sop2_word(op: u32) -> u32 {
+    sop2(op, SDST, S0, S1)
+}
+
+fn pair_mov(lo_reg: u32, value: u64) -> Vec<Vec<u32>> {
+    vec![smov(lo_reg, value as u32), smov(lo_reg + 1, (value >> 32) as u32)]
+}
+
+/// The 64-bit scalar bitwise ops and shifts: result (both dwords) and SCC
+/// (`D != 0` over all 64 bits) against the oracle, SCC preset to the wrong
+/// answer.
+#[test]
+fn differential_scalar_b64_scc_and_high_dword() {
+    use victory_isa_ref::run_one as run_ref;
+    let values: [u64; 6] = [
+        0,
+        1,
+        0x8000_0000_0000_0000,
+        0x0000_0001_0000_0000,
+        0xdead_beef_1234_5678,
+        0xffff_ffff_ffff_ffff,
+    ];
+    let mut bad = Vec::new();
+    for &(name, opcode, op) in &[
+        ("s_and_b64", 0x0fu32, Op::SAndB64),
+        ("s_or_b64", 0x11, Op::SOrB64),
+        ("s_xor_b64", 0x13, Op::SXorB64),
+        ("s_andn2_b64", 0x15, Op::SAndn2B64),
+        ("s_orn2_b64", 0x17, Op::SOrn2B64),
+        ("s_nand_b64", 0x19, Op::SNandB64),
+        ("s_nor_b64", 0x1b, Op::SNorB64),
+        ("s_xnor_b64", 0x1d, Op::SXnorB64),
+        ("s_lshl_b64", 0x1f, Op::SLshlB64),
+        ("s_lshr_b64", 0x21, Op::SLshrB64),
+        ("s_ashr_i64", 0x23, Op::SAshrI64),
+    ] {
+        let shift = name.contains("sh");
+        'cases: for &a in &values {
+            for &c in &values {
+                let c = if shift { c & 0x7f } else { c };
+                let res = run_ref(op, &Operands::with(&[Source::pair(a), Source::pair(c)]));
+                let (want_lo, want_hi, want_scc) =
+                    (res.pair as u32, (res.pair >> 32) as u32, u32::from(res.scc));
+                let mut parts = pair_mov(0, a);
+                parts.extend(if shift { vec![smov(2, c as u32)] } else { pair_mov(2, c) });
+                parts.push(vec![preset_scc(1 - want_scc)]);
+                parts.push(vec![sop2(opcode, SDST, S0, 2)]);
+                let got = run_all(&parts);
+                if got != (want_lo, want_hi, want_scc) {
+                    bad.push(format!(
+                        "{name}({a:#x}, {c:#x}): got {got:x?}, want {:x?}",
+                        (want_lo, want_hi, want_scc)
+                    ));
+                    break 'cases;
+                }
+            }
+        }
+    }
+    for &a in &values {
+        let res = run_ref(Op::SNotB64, &Operands::with(&[Source::pair(a)]));
+        let want = (res.pair as u32, (res.pair >> 32) as u32, u32::from(res.scc));
+        let mut parts = pair_mov(0, a);
+        parts.push(vec![preset_scc(1 - want.2)]);
+        parts.push(vec![sop1(0x08, SDST, S0)]);
+        let got = run_all(&parts);
+        if got != want {
+            bad.push(format!("s_not_b64({a:#x}): got {got:x?}, want {want:x?}"));
+        }
+    }
+    assert!(bad.is_empty(), "b64 mismatches:\n{}", bad.join("\n"));
 }

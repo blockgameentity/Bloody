@@ -79,6 +79,8 @@ mod tests_corpus;
 #[cfg(test)]
 mod tests_edges;
 #[cfg(test)]
+mod tests_scc_rules;
+#[cfg(test)]
 mod tests_float;
 #[cfg(test)]
 mod tests_half;

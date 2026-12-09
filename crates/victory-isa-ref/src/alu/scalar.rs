@@ -22,6 +22,15 @@ fn pair_value(op: Op, operands: &Operands) -> Option<u64> {
         SBitset0B64 => a & !(1u64 << (b & 63)),
         SBitset1B64 => a | (1u64 << (b & 63)),
         SLshlB64 => shl64(a, b),
+        SAndB64 => a & operands.qword(1),
+        SOrB64 => a | operands.qword(1),
+        SXorB64 => a ^ operands.qword(1),
+        SAndn2B64 => a & !operands.qword(1),
+        SOrn2B64 => a | !operands.qword(1),
+        SNandB64 => !(a & operands.qword(1)),
+        SNorB64 => !(a | operands.qword(1)),
+        SXnorB64 => !(a ^ operands.qword(1)),
+        SNotB64 => !a,
         SLshrB64 => lshr64(a, b),
         SAshrI64 => ashr64(a as i64, b) as u64,
         _ => return None,
@@ -34,6 +43,11 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
     if let Some(value) = pair_value(op, operands) {
         out.scalar = value as u32;
         out.pair = value;
+        // SCC = (D != 0) over the whole 64-bit result, for every pair op that
+        // writes it (the shifts, the bitwise forms; `s_mov`/`s_bitset` do not).
+        if op.info().writes_scc {
+            out.scc = value != 0;
+        }
         return;
     }
     let (a, b) = (operands.word(0), operands.word(1));
@@ -134,10 +148,25 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         SPackLlB32B16 => ((b & 0xffff) << 16 | (a & 0xffff), None),
 
         SMulI32 => (sa.wrapping_mul(sb) as u32, None),
-        SLshl1AddU32 => (shl32(a, 1).wrapping_add(b), None),
-        SLshl2AddU32 => (shl32(a, 2).wrapping_add(b), None),
-        SLshl3AddU32 => (shl32(a, 3).wrapping_add(b), None),
-        SLshl4AddU32 => (shl32(a, 4).wrapping_add(b), None),
+        // `tmp = (S0 << n) + S1; SCC = tmp >= 2^32` (RDNA2 ISA), on 64 bits.
+        SLshl1AddU32 | SLshl2AddU32 | SLshl3AddU32 | SLshl4AddU32 => {
+            let n = match op {
+                SLshl1AddU32 => 1,
+                SLshl2AddU32 => 2,
+                SLshl3AddU32 => 3,
+                _ => 4,
+            };
+            let tmp = (u64::from(a) << n) + u64::from(b);
+            (tmp as u32, Some(tmp >> 32 != 0))
+        }
+        // SOPK: `D += sext(imm16)`; SCC = signed overflow.
+        SAddkI32 => {
+            let (sum, over) = sa.overflowing_add(i32::from(operands.literal as u16 as i16));
+            (sum as u32, Some(over))
+        }
+        SAbsI32 => (sa.unsigned_abs(), None),
+        SBcnt0I32B32 => (a.count_zeros(), None),
+        SBcnt1I32B32 => (a.count_ones(), None),
 
         SCmpEqI32 => (0, Some(sa == sb)),
         SCmpLgI32 => (0, Some(sa != sb)),
@@ -189,6 +218,9 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
                 | SBfeU32
                 | SBfeI32
                 | SAbsdiffI32
+                | SAbsI32
+                | SBcnt0I32B32
+                | SBcnt1I32B32
         )
         .then_some(value != 0)
     });

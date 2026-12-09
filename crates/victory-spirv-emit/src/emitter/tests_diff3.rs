@@ -349,6 +349,12 @@ fn differential_bitsearch_scalar_and_packed_cvt() {
                     mismatches.push(format!("{name}({a:#x}, {b:#x}): got {got:#x} want {want:#x}"));
                     break;
                 }
+                if name.starts_with("s_m") && !name.contains("mul_hi") {
+                    if let Some(m) = super::tests_diff_scc::scc_mismatch(name, op, super::tests_diff_scc::sop2_word(opcode), [a, b], [a, b]) {
+                        mismatches.push(m);
+                        break;
+                    }
+                }
             }
         }
     }

@@ -53,7 +53,7 @@ fn encode(enc: Encoding, op: u32, name: &str) -> Option<Vec<u32>> {
     })
 }
 
-fn program(words: &[u32]) -> NativeProgram {
+pub(super) fn program(words: &[u32]) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -93,7 +93,7 @@ fn set(reg: Reg, value: u32, v: &mut Vec<Vec<u32>>, s: &mut Vec<Vec<u32>>, x: &m
 }
 
 /// Registers the IR says `words` writes, or `None` if the IR drops/refuses it.
-fn ir_writes(words: &[u32]) -> Option<(&'static str, Vec<Reg>)> {
+pub(super) fn ir_writes(words: &[u32]) -> Option<(&'static str, Vec<Reg>)> {
     let mut code = words.to_vec();
     code.push(0xBF81_0000);
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
