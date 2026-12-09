@@ -82,7 +82,7 @@ impl<R: Read + Seek> Opened<R> {
         let mut reader = container::Reader::new(input)?;
         let meta: Meta = serde_json::from_slice(&reader.section(META)?)
             .map_err(|e| Error::Malformed(format!("meta.json: {e}")))?;
-        if meta.format_version != container::VERSION {
+        if !(container::MIN_VERSION..=container::VERSION).contains(&meta.format_version) {
             return Err(Error::Version { found: meta.format_version, supported: container::VERSION });
         }
         let submissions = serde_json::from_slice(&reader.section(COMMANDS)?)

@@ -4,8 +4,30 @@
 //! viewport value as `null`, and the capture would not open again
 //! (`target/loop/win-cap`: "invalid type: null, expected f32"). Bits keep
 //! NaN payloads, infinities and `-0.0` exactly.
+//!
+//! Reading also accepts format 1, which wrote plain JSON numbers (always with
+//! a point or exponent, so never an integer) and `null` for a non-finite value
+//! (read back as NaN).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Lenient {
+    Bits(u32),
+    Float(f32),
+    Null(()),
+}
+
+impl From<Lenient> for f32 {
+    fn from(v: Lenient) -> f32 {
+        match v {
+            Lenient::Bits(b) => f32::from_bits(b),
+            Lenient::Float(f) => f,
+            Lenient::Null(()) => f32::NAN,
+        }
+    }
+}
 
 fn to_bits<const N: usize>(v: &[f32; N]) -> [u32; N] {
     v.map(f32::to_bits)
@@ -19,7 +41,7 @@ pub(crate) mod arr4 {
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; 4], D::Error> {
-        Ok(<[u32; 4]>::deserialize(d)?.map(f32::from_bits))
+        Ok(<[Lenient; 4]>::deserialize(d)?.map(f32::from))
     }
 }
 
@@ -31,7 +53,7 @@ pub(crate) mod opt {
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
-        Ok(Option::<u32>::deserialize(d)?.map(f32::from_bits))
+        Ok(Option::<Lenient>::deserialize(d)?.map(f32::from))
     }
 }
 
@@ -43,7 +65,7 @@ pub(crate) mod viewports {
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[f32; 6]>, D::Error> {
-        Ok(Vec::<[u32; 6]>::deserialize(d)?.into_iter().map(|a| a.map(f32::from_bits)).collect())
+        Ok(Vec::<[Lenient; 6]>::deserialize(d)?.into_iter().map(|a| a.map(f32::from)).collect())
     }
 }
 
@@ -68,5 +90,31 @@ mod tests {
         for (a, b) in cmds[0].iter().zip(&back[0]) {
             assert_eq!(bits(a), bits(b));
         }
+    }
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::super::cmd::{CmdRec, DynRec};
+
+    #[test]
+    fn format_one_floats_and_nulls_read_as_numbers_and_nan() {
+        let v1 = br#"[[{"Dynamic":{"BlendConstants":[0.5,1.0,null,-0.0]}},{"SetViewport":[[0.0,1.5,2.0,3.0,0.0,1.0e20]]}]]"#;
+        let back: Vec<Vec<CmdRec>> = serde_json::from_slice(v1).expect("v1 commands open");
+        match &back[0][0] {
+            CmdRec::Dynamic(DynRec::BlendConstants(v)) => {
+                assert_eq!((v[0], v[1]), (0.5, 1.0));
+                assert!(v[2].is_nan());
+                assert!(v[3] == 0.0 && v[3].is_sign_negative());
+            }
+            other => panic!("{other:?}"),
+        }
+        match &back[0][1] {
+            CmdRec::SetViewport(v) => assert_eq!((v[0][1], v[0][5]), (1.5, 1.0e20)),
+            other => panic!("{other:?}"),
+        }
+        let v2 = format!(r#"[[{{"Dynamic":{{"BlendConstants":[{},0,0,0]}}}}]]"#, 0.25f32.to_bits());
+        let back: Vec<Vec<CmdRec>> = serde_json::from_slice(v2.as_bytes()).unwrap();
+        assert!(matches!(&back[0][0], CmdRec::Dynamic(DynRec::BlendConstants(v)) if v[0] == 0.25));
     }
 }
