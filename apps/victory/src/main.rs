@@ -19,6 +19,8 @@ mod hud;
 mod inspect;
 mod keybinds_ui;
 mod replay;
+mod replay_ab;
+mod replay_diff;
 mod run;
 mod shader;
 mod shader_find;

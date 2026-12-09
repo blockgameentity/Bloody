@@ -32,6 +32,22 @@ pub struct Args {
     /// Do not move device addresses found in captured memory to the replay's imports.
     #[arg(long)]
     pub no_relocate: bool,
+    /// A/B: the frame under each side in a fresh process, then the pass targets compared.
+    /// A side is `VAR=value` entries joined with `;`; sides are comma-separated
+    /// (`--ab VICTORY_X=1,VICTORY_X=2`; a lone side runs against the plain replay).
+    /// `--override` entries apply to every side; `--out` is where the sides land.
+    #[arg(long, value_name = "SIDE,SIDE")]
+    pub ab: Vec<String>,
+    /// Seconds one side may take before it is killed (`--ab`).
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
+    /// Translate captured stages again from this `shaders.rpf`, under the replay's
+    /// environment, so emitter probes (`VICTORY_FRAGMENT_TEST=...`) take effect.
+    #[arg(long, value_name = "shaders.rpf")]
+    pub retranslate: Option<PathBuf>,
+    /// Which stages `--retranslate` covers (vertex stages lose the run's integer-attribute retyping).
+    #[arg(long, default_value = "pixel,compute")]
+    pub retranslate_stages: String,
 }
 
 /// `VAR=value` split, refusing anything that is not a `VICTORY_*`/`VK_*` or
@@ -46,6 +62,9 @@ pub fn parse_override(text: &str) -> anyhow::Result<(&str, &str)> {
 }
 
 pub fn run(args: &Args) -> anyhow::Result<()> {
+    if !args.ab.is_empty() {
+        return super::replay_ab::run(args);
+    }
     if args.inspect {
         let text = victory_gpu::framereplay::inspect(&args.capture).map_err(anyhow::Error::msg)?;
         print!("{text}");
@@ -63,6 +82,8 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     options.frames = args.frames;
     options.allow_incomplete = args.allow_incomplete;
     options.relocate = !args.no_relocate;
+    options.retranslate.clone_from(&args.retranslate);
+    options.retranslate_stages = args.retranslate_stages.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
     let text = victory_gpu::framereplay::run(&options).map_err(anyhow::Error::msg)?;
     print!("{text}");
     Ok(())

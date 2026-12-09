@@ -8,6 +8,7 @@
 //! first, in the report, not buried).
 
 mod reloc;
+mod retranslate;
 mod memory;
 mod run;
 #[cfg(test)]
@@ -33,11 +34,15 @@ pub struct Options {
     pub allow_incomplete: bool,
     /// Move device addresses found in memory to the replay's imports.
     pub relocate: bool,
+    /// `shaders.rpf` to translate captured stages from again, under the replay's environment.
+    pub retranslate: Option<PathBuf>,
+    /// Which stages (`StageRec::stage`) `retranslate` covers.
+    pub retranslate_stages: Vec<String>,
 }
 
 impl Options {
     pub fn new(capture: impl Into<PathBuf>) -> Options {
-        Options { capture: capture.into(), out: None, frames: 1, allow_incomplete: false, relocate: true }
+        Options { capture: capture.into(), out: None, frames: 1, allow_incomplete: false, relocate: true, retranslate: None, retranslate_stages: vec!["pixel".into(), "compute".into()] }
     }
 }
 

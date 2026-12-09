@@ -10,7 +10,7 @@ use victory_vulkan::capture::{CmdRec, model::*, validate};
 use victory_vulkan::image::{Image, ImageView};
 use victory_vulkan::pipeline::Pipeline;
 
-use super::{Options, describe, memory, reloc};
+use super::{Options, describe, memory, reloc, retranslate};
 
 #[derive(Default)]
 struct Maps {
@@ -165,6 +165,8 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let mut subs = open.submissions.clone();
     let wanted = variants(&mut subs);
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let stage_keys: Vec<(String, String)> = meta.pipelines.iter().flat_map(|p| p.stages.iter().map(|s| (s.stage.clone(), s.hash.clone()))).collect();
+    let mut swap = retranslate::Swap::new(opts.retranslate.as_deref(), &opts.retranslate_stages, &stage_keys)?;
     let (mut built, mut refused) = (0usize, 0usize);
     let began = Instant::now();
     let mut jobs: Vec<(u64, u64, Vec<i32>, Option<i32>)> = wanted;
@@ -179,7 +181,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
             if !blobs.contains_key(&s.spirv) {
                 blobs.insert(s.spirv.clone(), open.blob(&s.spirv).map_err(|e| e.to_string())?);
             }
-            spirv.push(blobs[&s.spirv].clone());
+            spirv.push(swap.apply(&s.stage, &s.hash, &blobs[&s.spirv]));
         }
         match build::pipeline(device, layout, rec, &spirv, &color, depth) {
             Ok(p) => {
@@ -194,6 +196,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
             }
         }
     }
+    let _ = writeln!(text, "{}", swap.summary());
     let _ = writeln!(text, "pipelines: {built} built, {refused} refused, {:.1} s", began.elapsed().as_secs_f64());
 
     // Execute.
