@@ -172,6 +172,7 @@ fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
+    let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
         // Empty or non-record slot: settled for its current words; `heap_roots`
         // re-queues it automatically whenever the guest writes new words.
@@ -180,7 +181,10 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     if expected.is_some_and(|exp| exp != words) {
         return Stamp::Nothing;
     }
-    let Some(view) = crate::descriptor::view_of_record(words) else {
+    let decode = crate::counters::time(crate::counters::Stage::ViewDecode);
+    let decoded = crate::descriptor::view_of_record(words);
+    decode.done();
+    let Some(view) = decoded else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     let (target_host, byte_size, buf_stride) = match view {

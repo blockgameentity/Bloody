@@ -213,6 +213,7 @@ pub(crate) fn bind_placed_texture(
     plane: Plane,
     view_dxgi: u32,
 ) -> u32 {
+    let _t = crate::counters::time(crate::counters::Stage::BindPlaced);
     placed_texture_cached(addr, desc, first, plane, view_dxgi)
         .unwrap_or_else(|| make_placed_texture(addr, desc, first, plane, view_dxgi))
 }
