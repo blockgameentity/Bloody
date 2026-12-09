@@ -30,6 +30,7 @@ pub mod report;
 pub mod sanitize;
 pub mod symbol;
 pub mod validate;
+pub mod validate_ffi;
 
 pub mod shader;
 

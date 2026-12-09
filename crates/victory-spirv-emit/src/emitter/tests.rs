@@ -2,8 +2,7 @@
 //! valid SPIR-V file, it has one instruction per machine instruction, and a
 //! program it cannot express says which instruction stopped it.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use victory_spirv::ops::Op;
 use victory_spirv::parse::parse;
@@ -12,35 +11,16 @@ use victory_spirv::parse::parse;
 /// tests that call it skip silently otherwise, so the suite runs on a
 /// machine without the SPIR-V tools.
 pub(super) fn validate(module: &[u8]) -> Option<String> {
-    let version = module
-        .get(4..8)
-        .map(|b| u32::from_le_bytes(b.try_into().expect("four version bytes")))
-        .unwrap_or(victory_spirv::VERSION);
-    let target = match version {
-        0x0001_0400..=0x0001_0500 => "vulkan1.2",
-        0x0001_0600 => "vulkan1.3",
-        _ => "vulkan1.1",
-    };
-    let mut child = Command::new("spirv-val")
-        .args(["--target-env", target])
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("a piped stdin")
-        .write_all(module)
-        .expect("the validator reads its input");
-    let out = child.wait_with_output().expect("the validator finishes");
-    if out.status.success() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&out.stderr).into_owned())
+    use crate::validate::{Validity, validate_subprocess};
+    // Every module the suite builds also goes through the in-process
+    // validator, and the two must agree on valid / invalid: the equivalence
+    // proof for replacing the subprocess on the translation path.
+    let subprocess = validate_subprocess(module);
+    if subprocess == Validity::Unavailable {
+        return None;
     }
+    crate::validate::assert_paths_agree(module, &subprocess);
+    subprocess.reason().map(str::to_owned)
 }
 
 /// The Vulkan validator this module must satisfy: a file `spirv-val` accepts
