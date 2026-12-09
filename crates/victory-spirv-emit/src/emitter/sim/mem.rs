@@ -24,7 +24,7 @@ pub trait Hooks {
     }
     /// Instructions a run may take before it is called endless.
     fn step_limit(&self) -> u64 {
-        5_000_000
+        50_000_000
     }
 }
 

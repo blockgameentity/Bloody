@@ -149,7 +149,15 @@ impl<'a> Emitter<'a> {
                         let taken = b.iadd(self.types.i32_, taken, one);
                         b.store(steps, taken);
                         let bound = b.constant_i32(super::machine::machine_budget());
-                        let over = b.ugt(self.types.bool_, taken, bound);
+                        let mut over = b.ugt(self.types.bool_, taken, bound);
+                        if let Some(total) = self.loop_total {
+                            let all = b.load(self.types.i32_, total);
+                            let all = b.iadd(self.types.i32_, all, one);
+                            b.store(total, all);
+                            let cap = b.constant_i32(super::machine::loop_total_budget());
+                            let past = b.ugt(self.types.bool_, all, cap);
+                            over = b.logical_or(self.types.bool_, over, past);
+                        }
                         let merge_b = b.at(self.target_label(lp.eff_merge));
                         b.branch_conditional(over, merge_b, header_b);
                     } else {

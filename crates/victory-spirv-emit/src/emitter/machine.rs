@@ -67,6 +67,18 @@ pub(crate) fn machine_budget() -> i32 {
     })
 }
 
+/// How many back edges one lane may take in all of a structured shader's loops
+/// together: [`TOTAL_LOOP_FACTOR`] times the per-loop bound (`0` = unbounded,
+/// as the per-loop bound is). Each loop's own counter restarts whenever the
+/// loop is entered, so without this a nest of depth k that never converges
+/// (a pointer chase through memory a dropped compute should have written)
+/// ran 65,535^k iterations -- minutes on the card, `Xid 109`.
+pub(crate) const TOTAL_LOOP_FACTOR: i32 = 4;
+
+pub(crate) fn loop_total_budget() -> i32 {
+    machine_budget().saturating_mul(TOTAL_LOOP_FACTOR)
+}
+
 /// Dispatch budget for a state-machine shader with `blocks` IR blocks.
 ///
 /// Caps giant shaders (`>= 64` blocks) to `4096` dispatches by default while
@@ -258,6 +270,12 @@ impl<'a> Emitter<'a> {
         for header in headers {
             let steps = self.new_variable(b, self.types.i32_);
             self.loop_steps.insert(header, steps);
+        }
+        if !self.loop_steps.is_empty() {
+            let total = self.new_variable(b, self.types.i32_);
+            let zero = b.constant_i32(0);
+            b.store(total, zero);
+            self.loop_total = Some(total);
         }
     }
 

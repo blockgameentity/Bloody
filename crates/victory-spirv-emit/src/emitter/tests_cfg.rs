@@ -14,7 +14,9 @@ use victory_shader::native::{ComputeIo, HwStage, MeshIo, NativeProgram, StageIo}
 use victory_spirv::ops::Op;
 use victory_spirv::parse::parse;
 
-use super::machine::{GIANT_MACHINE_BUDGET, GIANT_SHADER_BLOCKS, machine_budget_for_blocks};
+use super::machine::{
+    GIANT_MACHINE_BUDGET, GIANT_SHADER_BLOCKS, loop_total_budget, machine_budget_for_blocks,
+};
 use super::sim::{self, Val};
 
 fn validate_vk13(spirv: &[u8]) {
@@ -476,4 +478,38 @@ fn loop_exit_tests_the_scc_of_s_and_b32() {
     ];
     let (_, s0) = run_structured_s(&code, 0);
     assert_eq!(s0, 7);
+}
+
+#[test]
+fn a_nest_of_endless_loops_is_bounded_in_total_not_per_loop() {
+    // Both loops branch back on an SCC that is always set, so neither ever
+    // leaves by itself. Each loop's own counter restarts when the loop is
+    // entered, which alone allowed 65,535 x 65,535 trips of the inner body
+    // (minutes on the card: `Xid 109`); the per-lane total across all loops
+    // (`loop_total_budget`) caps it at `TOTAL_LOOP_FACTOR` x the loop bound.
+    // s4 counts inner-body trips.
+    if std::env::var_os("VICTORY_MACHINE_BUDGET").is_some()
+        || std::env::var_os("VICTORY_LOOP_LIMIT").is_some()
+    {
+        return;
+    }
+    let code = [
+        s_mov_imm(2, 0),
+        s_mov_imm(4, 0),
+        s_add_imm(0, 0, 1),    // O: outer header
+        s_mov_imm(1, 0),
+        s_add_imm(4, 4, 1),    // I: inner header
+        s_cmp_lt_imm(2, 1),    // SCC = 1 (s2 == 0)
+        cbranch_scc1(-3),      // -> I
+        s_cmp_lt_imm(2, 1),
+        cbranch_scc1(-7),      // -> O
+        S_ENDPGM,
+    ];
+    let (_, trips) = run_structured_s(&code, 4);
+    let cap = loop_total_budget() as u32;
+    assert!(trips > 0, "the inner loop ran");
+    assert!(
+        trips <= cap + 8,
+        "inner body ran {trips} times, over the total cap {cap}"
+    );
 }

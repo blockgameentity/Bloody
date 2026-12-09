@@ -143,6 +143,8 @@ fn v_readlane_of_lane_63_refused_on_wave32_host() {
 /// rendezvous too: lane 31 of the *upper* half is console lane 31 of the lower one.
 #[test]
 fn v_readlane_of_lane_31_is_a_rendezvous_on_wave32_host() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "rendezvous") };
     victory_shader::emit::set_host_max_wave(32);
     let mut words = Vec::new();
     // `v_readlane_b32 s3, v8, 31` (inline 31 = 128 + 31).

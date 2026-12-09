@@ -108,13 +108,13 @@ fn readlane_63_in_a_loop_is_a_bounded_rendezvous() {
     rendezvous_shape(&module);
 }
 
-/// The same read in straight line, in the default mode (`VICTORY_LANE_XCHG`
-/// unset): the rendezvous too, since only `=1` asks for barriers.
+/// The same read in straight line, in the rendezvous mode (`VICTORY_LANE_XCHG=rendezvous`;
+/// the rendezvous too, since only `=1` asks for barriers).
 #[test]
 fn the_default_mode_uses_the_rendezvous_not_barriers() {
     let _guard = WAVE.lock();
     // SAFETY: the lock is held; nextest runs each test in its own process.
-    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "rendezvous") };
     victory_shader::emit::set_host_max_wave(32);
     let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
     words.push(0xBF81_0000);
@@ -233,4 +233,46 @@ fn a_guarded_readlane_still_exchanges() {
     let module = translate32(&words);
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
     assert_eq!(count(&module, Op::AtomicIAdd), 2);
+}
+
+/// The polls of all of an invocation's rendezvous waits share one budget
+/// (`TOTAL_SPIN_LIMIT`): both bounds are in the module and the shared counter
+/// is stored to inside the poll loop. `CS_DefragHeap_ComputeRelocations`
+/// reads lane 63 in a look-back loop of up to 65,535 trips; with a partner
+/// that never arrives each trip's two waits ran their whole bound.
+#[test]
+fn the_rendezvous_polls_share_a_total_budget() {
+    use super::lane_rendezvous::{SPIN_LIMIT, TOTAL_SPIN_LIMIT};
+    assert!(SPIN_LIMIT.saturating_mul(2) < TOTAL_SPIN_LIMIT);
+    let module = at_wave32(|| {
+        let mut words = smov(0, 0);
+        words.extend(vop3(0x360, 3, [V0 + 8, 128 + 63, 0]));
+        words.push(0x8000_8100); // s_add_u32 s0, s0, 1
+        words.push(0xBF07_8400); // s_cmp_lg_u32 s0, 4
+        words.push(0xBF85_FFFB); // s_cbranch_scc1 -> the read
+        words.push(0xBF81_0000);
+        compute_module(&words, 16)
+    });
+    let ins = parse(&module).expect("parses");
+    let has = |v: u32| {
+        ins.iter().any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&v))
+    };
+    assert!(has(SPIN_LIMIT) && has(TOTAL_SPIN_LIMIT));
+}
+
+/// With `VICTORY_LANE_XCHG` unset the rendezvous is off: a read of lane 63 on a
+/// 32-lane host is refused by name, as before it existed. World loads with it on
+/// still ended in Xid 109 (`CS_GenerateShaderBinOffsets`); a refusal drops the
+/// pipeline's work instead of risking the card.
+#[test]
+fn the_default_is_the_refusal_not_the_rendezvous() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
+    words.push(0xBF81_0000);
+    let err = try_compute(&words, 16).expect_err("refused");
+    victory_shader::emit::set_host_max_wave(0);
+    assert!(err.to_string().contains("of lane 63 on a host of 32-lane waves"));
 }

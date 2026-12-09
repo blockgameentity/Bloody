@@ -24,8 +24,8 @@
 //! look-back loop, lane 63): each console wave may iterate a different number
 //! of times, so no workgroup barrier is uniform there. Those, and every other
 //! constant lane past the host wave, go through `lane_rendezvous.rs`: a
-//! bounded two-party rendezvous of the console wave's own halves, on by
-//! default (`VICTORY_LANE_XCHG=0` restores the refusal, `=1` adds the barrier
+//! bounded two-party rendezvous of the console wave's own halves, opt-in
+//! (`VICTORY_LANE_XCHG=rendezvous`; unset or `0` is the refusal, `=1` adds the barrier
 //! exchange at uniform points).
 
 use victory_shader::gfx10::{Fields, Operand};
@@ -68,6 +68,8 @@ pub(crate) struct LaneXchg {
     pub(crate) aux: Option<Id>,
     /// This invocation's count of exchanges made.
     pub(crate) phase: Option<Id>,
+    /// Polls this invocation has spent in all its rendezvous waits.
+    pub(crate) spent: Option<Id>,
     /// Set while a collective instruction runs unguarded ([`super::lane_rendezvous`]).
     pub(crate) collective: bool,
     /// That instruction's own lane-active bit, when the lane analysis gave it a guard.
@@ -82,15 +84,20 @@ impl LaneXchg {
         st: &Structured,
         host_lanes: u32,
     ) -> Self {
-        // `VICTORY_LANE_XCHG`: `1` adds workgroup barriers at uniform points
-        // (opt-in: a barrier a lane misses is an Xid 109), `0` turns it all off
-        // (the lane is refused), unset is the bounded rendezvous only, which
-        // cannot lock up.
+        // `VICTORY_LANE_XCHG`: unset or `0` is off (a lane past the host wave is
+        // refused by name, the behaviour before the rendezvous); `rendezvous` (or
+        // `2`) is the bounded rendezvous of the console wave's halves; `1` adds
+        // workgroup barriers at uniform points (a barrier a lane misses is an
+        // Xid 109). Off by default since 2026-12-09: with the rendezvous on, world
+        // loads still ended in Xid 109 (h109-2, a submission holding
+        // `CS_GenerateShaderBinOffsets`), and its poll bound is per invocation, so
+        // a dispatch of many workgroups whose partner half is absent pays it per
+        // workgroup.
         let mode = std::env::var("VICTORY_LANE_XCHG").unwrap_or_default();
         if program.stage != HwStage::Cs
             || !ir.wave64
             || host_lanes >= wave::CONSOLE_WAVE
-            || mode == "0"
+            || !matches!(mode.as_str(), "1" | "2" | "rendezvous")
         {
             return Self::default();
         }
@@ -144,6 +151,7 @@ impl LaneXchg {
             counters: None,
             aux: None,
             phase: None,
+            spent: None,
             collective: false,
             active: None,
         }
