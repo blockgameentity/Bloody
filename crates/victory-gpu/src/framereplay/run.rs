@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use victory_vulkan::capture::build::{self, raw_of};
 use victory_vulkan::capture::decode::{RawMap, stream_of};
+use victory_vulkan::capture::rebase::{Rebase, key_of};
 use victory_vulkan::capture::{CmdRec, model::*, validate};
 use victory_vulkan::image::{Image, ImageView};
 use victory_vulkan::pipeline::Pipeline;
@@ -140,7 +141,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
     }
     // Memory and the parameter ring.
     let (loaded, mapped) = memory::load(&meta, |name| open.blob(name).map_err(|e| e.to_string()))?;
-    maps.buffers = loaded.buffers.clone();
+    let rebase = Rebase::new(loaded.placed.iter().copied());
+    for raw in rebase.replay_buffers() {
+        maps.buffers.insert(key_of(raw), raw);
+    }
     let mut relocated = 0;
     let moves = if opts.relocate { loaded.moves.clone() } else { Vec::new() };
     if !moves.is_empty() {
@@ -158,8 +162,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
     }
     let _ = writeln!(
         text,
-        "memory: {} ranges, {} MiB mapped at their own addresses; {} of them moved device address, {} words relocated{}",
+        "memory: {} windows in {} regions, {} MiB mapped and imported; {} device ranges moved, {} words relocated{}",
         loaded.ranges,
+        loaded.regions,
         loaded.bytes >> 20,
         loaded.moved_ranges,
         relocated,
@@ -168,6 +173,15 @@ pub fn run(opts: &Options) -> Result<String, String> {
 
     // Pipelines, one per (handle, pass formats).
     let mut subs = open.submissions.clone();
+    let applied = rebase.apply(&mut subs);
+    let _ = writeln!(text, "buffers: {} command offsets moved into their windows, {} in no window", applied.rewritten, applied.miss_count);
+    if applied.miss_count > 0 {
+        let first: Vec<String> = applied.misses.iter().map(|(b, o)| format!("{b:#x}+{o:#x}")).collect();
+        if !opts.allow_incomplete {
+            return Err(format!("{text}{} command offsets name no captured window (first {}); --allow-incomplete runs it anyway", applied.miss_count, first.join(", ")));
+        }
+        let _ = writeln!(text, "WARNING: offsets in no window (first {}); those commands will not resolve", first.join(", "));
+    }
     let wanted = variants(&mut subs);
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
     let stage_keys: Vec<(String, String)> = meta.pipelines.iter().flat_map(|p| p.stages.iter().map(|s| (s.stage.clone(), s.hash.clone()))).collect();

@@ -107,16 +107,12 @@ pub fn validate(meta: &Meta, submissions: &[Vec<CmdRec>], has_blob: &dyn Fn(&str
         }
     }
     for b in meta.buffers.iter().filter(|b| b.kind == "import") {
-        let ranges: Vec<_> = meta.memory.iter().filter(|m| m.buffer == b.handle).collect();
-        if ranges.len() != 1 || ranges[0].buffer_offset != 0 {
-            problem(
-                &mut report,
-                format!(
-                    "import buffer {:#x} is {} captured range(s); a replay needs exactly one starting at its byte 0",
-                    b.handle,
-                    ranges.len()
-                ),
-            );
+        // A chunk buffer is a set of windows at offsets; the replay imports
+        // each one and rewrites the commands' offsets (`rebase`); windows that
+        // overlap (aliased views of one backing) are taken once (`windows`).
+        // What it needs is at least one window.
+        if !meta.memory.iter().any(|m| m.buffer == b.handle) {
+            problem(&mut report, format!("import buffer {:#x} has no captured range", b.handle));
         }
     }
     for p in &meta.pipelines {

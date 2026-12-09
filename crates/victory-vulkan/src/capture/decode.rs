@@ -359,6 +359,36 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
             to_offset: (to_offset[0], to_offset[1]),
             extent: (extent[0], extent[1]),
         }),
+        CmdRec::CopyImageToBuffer { image, format, sub, offset, extent, buffer, buffer_offset, row_length } => {
+            Command::CopyImageToBuffer(crate::copy_memory::ImageToBuffer {
+                image: c.image(*image)?,
+                format: vk::Format::from_raw(*format),
+                sub: (sub[0], sub[1]),
+                offset: (offset[0], offset[1]),
+                extent: (extent[0], extent[1]),
+                buffer: c.buffer(*buffer)?,
+                buffer_offset: *buffer_offset,
+                row_length: *row_length,
+            })
+        }
+        CmdRec::CopyDepthFromImage {
+            src_image, src_view, src_format, dst_image, dst_view, dst_format, src_offset, dst_offset, extent, mode,
+        } => Command::CopyDepthFromImage(crate::depth_copy::DepthCopy {
+            src_image: c.image(*src_image)?,
+            src_view: c.view(*src_view)?,
+            src_format: vk::Format::from_raw(*src_format),
+            dst_image: c.image(*dst_image)?,
+            dst_view: c.view(*dst_view)?,
+            dst_format: vk::Format::from_raw(*dst_format),
+            src_offset: (src_offset[0], src_offset[1]),
+            dst_offset: (dst_offset[0], dst_offset[1]),
+            extent: (extent[0], extent[1]),
+            mode: if *mode == 1 {
+                crate::depth_copy::DepthCopyMode::Steps16
+            } else {
+                crate::depth_copy::DepthCopyMode::Float
+            },
+        }),
         CmdRec::ClearColorImage { image, layout, color } => Command::ClearColorImage {
             image: c.image(*image)?,
             layout: vk::ImageLayout::from_raw(*layout),

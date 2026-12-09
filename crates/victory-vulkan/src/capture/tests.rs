@@ -190,3 +190,72 @@ fn a_bind_takes_the_formats_of_the_pass_that_follows_or_holds_it() {
     assert_eq!(f[2], Some((vec![37], Some(126))));
     assert_eq!((f[4].clone(), f[5].clone(), f[6].clone()), (None, None, None));
 }
+
+#[test]
+fn the_two_copies_that_had_no_record_form_round_trip() {
+    use crate::copy_memory::ImageToBuffer;
+    use crate::depth_copy::{DepthCopy, DepthCopyMode};
+    let read_back = Command::CopyImageToBuffer(ImageToBuffer {
+        image: vk::Image::from_raw(0x10),
+        format: vk::Format::BC7_UNORM_BLOCK,
+        sub: (2, 1),
+        offset: (4, 8),
+        extent: (16, 16),
+        buffer: vk::Buffer::from_raw(0x40),
+        buffer_offset: 512,
+        row_length: 64,
+    });
+    let depth = |mode| {
+        Command::CopyDepthFromImage(DepthCopy {
+            src_image: vk::Image::from_raw(0x10),
+            src_view: vk::ImageView::from_raw(0x11),
+            src_format: vk::Format::D32_SFLOAT_S8_UINT,
+            dst_image: vk::Image::from_raw(0x12),
+            dst_view: vk::ImageView::from_raw(0x13),
+            dst_format: vk::Format::D32_SFLOAT,
+            src_offset: (1, 2),
+            dst_offset: (3, 4),
+            extent: (640, 360),
+            mode,
+        })
+    };
+    for c in [read_back, depth(DepthCopyMode::Float), depth(DepthCopyMode::Steps16)] {
+        let rec = encode::encode(&c).unwrap();
+        let back = decode::decode(&rec, &decode::Identity).unwrap();
+        assert_eq!(crate::stream::name_of(&back), crate::stream::name_of(&c));
+        assert_eq!(encode::encode(&back).unwrap(), rec);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert_eq!(serde_json::from_str::<CmdRec>(&json).unwrap(), rec);
+    }
+}
+
+#[test]
+fn a_chunk_buffer_with_many_windows_validates_and_an_empty_one_does_not() {
+    use model::*;
+    let mut meta = table();
+    meta.buffers.push(BufferRec { handle: 0x50, size: 0x10_0000, kind: "import".into(), ..Default::default() });
+    let win = |offset: u64, len: u64| MemRec {
+        base: 0x7000_0000 + offset,
+        len,
+        section: format!("mem/{offset:x}"),
+        device_address: Some(0x9000_0000 + offset),
+        buffer: 0x50,
+        buffer_offset: offset,
+    };
+    meta.memory = vec![win(0x1000, 0x2000), win(0x8000, 0x1000), win(0x20000, 0x4000)];
+    let has = |_: &str| true;
+    let report = validate::validate(&meta, &[], &has);
+    assert!(report.ok(), "{:?}", report.problems);
+    meta.memory.push(win(0x2000, 0x1000)); // an aliased view of the same pages: fine
+    assert!(validate::validate(&meta, &[], &has).ok());
+    meta.memory.clear();
+    let text = validate::validate(&meta, &[], &has).problems.join("\n");
+    assert!(text.contains("no captured range"), "{text}");
+}
+
+#[test]
+fn an_older_image_record_without_kind_or_depth_is_a_2d_image() {
+    let json = r#"{"handle":5,"format":37,"width":4,"height":4,"mips":1,"layers":1,"usage":0,"layout":0,"phase":"","label":"","content":null}"#;
+    let rec: model::ImageRec = serde_json::from_str(json).unwrap();
+    assert_eq!((rec.kind.as_str(), rec.depth), ("", 0));
+}

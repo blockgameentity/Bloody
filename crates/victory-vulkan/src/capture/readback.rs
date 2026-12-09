@@ -1,4 +1,4 @@
-//! Every mip and layer of colour images, as the raw bytes of their format, for
+//! Every mip, layer and aspect of an image, as the raw bytes of its format, for
 //! a frame capture, split so the title is held only while copies are
 //! *enqueued*:
 //!
@@ -21,41 +21,26 @@ use crate::sync::Fence;
 
 /// Raw bytes per batch (one staging buffer, one submission).
 const BATCH: u64 = 256 << 20;
-const ALIGN: u64 = 64;
+use super::levels::{ALIGN, Level, levels_of};
 /// How long [`Pending::finish`] polls one fence before giving up on it.
 const CEILING: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Why an image's contents cannot be kept.
 pub fn unsupported(image: &Image) -> Option<String> {
     let d = image.description();
-    if d.image_type != vk::ImageType::TYPE_2D {
-        return Some(format!("{:?} image", d.image_type));
-    }
-    if image.aspects() != vk::ImageAspectFlags::COLOR {
-        return Some(format!("{:?} contents ({:?} aspects)", d.format, image.aspects()));
-    }
     if !d.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
         return Some(format!("{:?} image without TRANSFER_SRC", d.format));
     }
-    if (0..d.mips).any(|m| crate::upload::level_bytes(d.format, d.width, d.height, m).is_none()) {
+    if levels_of(&d).is_none() {
         return Some(format!("{:?} has no known level size", d.format));
     }
     None
 }
 
-/// `(mip, layer, offset, bytes)` of each level in a read of `image`,
-/// mip-major, and the total (each level starts at a multiple of 64).
-pub fn layout_of(image: &Image) -> (Vec<(u32, u32, u64, u64)>, u64) {
-    let d = image.description();
-    let (mut at, mut out) = (0u64, Vec::new());
-    for mip in 0..d.mips {
-        let n = crate::upload::level_bytes(d.format, d.width, d.height, mip).unwrap_or(0);
-        for layer in 0..d.layers {
-            out.push((mip, layer, at, n));
-            at += n.div_ceil(ALIGN) * ALIGN;
-        }
-    }
-    (out, at)
+/// The levels of a read of `image` (mip-major, then layer, then aspect) and
+/// the staging bytes they take (each level starts at a multiple of 64).
+pub fn layout_of(image: &Image) -> (Vec<Level>, u64) {
+    levels_of(&image.description()).unwrap_or_default()
 }
 
 /// The layout the title's tracker has for `image`, as a raw number.
@@ -72,7 +57,7 @@ pub struct Pending {
     heap: Heap,
     buffer: Buffer,
     /// `(caller index, level layout, offset of the image in the buffer)`.
-    items: Vec<(usize, Vec<(u32, u32, u64, u64)>, u64)>,
+    items: Vec<(usize, Vec<Level>, u64)>,
 }
 
 // SAFETY: a `Pending` is moved to the capture thread and used by it alone; its
@@ -214,13 +199,17 @@ fn submit_batch(
         let (levels, span) = layout_of(image);
         let regions: Vec<vk::BufferImageCopy> = levels
             .iter()
-            .map(|&(mip, layer, off, _)| {
+            .map(|l| {
                 vk::BufferImageCopy::default()
-                    .buffer_offset(base + off)
+                    .buffer_offset(base + l.offset)
                     .image_subresource(
-                        vk::ImageSubresourceLayers::default().aspect_mask(aspect).mip_level(mip).base_array_layer(layer).layer_count(1),
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(l.aspect)
+                            .mip_level(l.mip)
+                            .base_array_layer(l.layer)
+                            .layer_count(1),
                     )
-                    .image_extent(vk::Extent3D { width: (d.width >> mip).max(1), height: (d.height >> mip).max(1), depth: 1 })
+                    .image_extent(vk::Extent3D { width: l.extent.0, height: l.extent.1, depth: l.extent.2 })
             })
             .collect();
         // SAFETY: the image is in the transfer-source layout just entered and has
@@ -276,9 +265,9 @@ impl Pending {
                 .iter()
                 .map(|(i, levels, base)| {
                     let mut packed = Vec::new();
-                    for &(_, _, off, n) in levels {
-                        let s = (base + off) as usize;
-                        packed.extend_from_slice(&bytes[s..s + n as usize]);
+                    for l in levels {
+                        let s = (base + l.offset) as usize;
+                        packed.extend_from_slice(&bytes[s..s + l.bytes as usize]);
                     }
                     (*i, Ok(packed))
                 })
@@ -298,7 +287,7 @@ impl Pending {
 
     fn buffer_len(&self) -> usize {
         self.items.last().map_or(0, |(_, levels, base)| {
-            let span = levels.last().map_or(0, |&(_, _, off, n)| off + n.div_ceil(ALIGN) * ALIGN);
+            let span = levels.last().map_or(0, |l| l.offset + l.bytes.div_ceil(ALIGN) * ALIGN);
             (base + span) as usize
         })
     }

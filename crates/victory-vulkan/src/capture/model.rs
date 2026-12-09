@@ -66,6 +66,12 @@ pub struct ImageRec {
     pub format: i32,
     pub width: u32,
     pub height: u32,
+    /// "" or "2d" (the default), "1d" or "3d".
+    #[serde(default)]
+    pub kind: String,
+    /// Depth slices of a 3D image (0 = 1).
+    #[serde(default)]
+    pub depth: u32,
     pub mips: u32,
     pub layers: u32,
     /// `VkImageUsageFlags`.

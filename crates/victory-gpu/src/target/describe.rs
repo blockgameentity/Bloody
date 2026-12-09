@@ -39,6 +39,8 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
             format: t.image.format_bits(),
             width: d.width,
             height: d.height,
+            kind: victory_vulkan::capture::build::kind_of(&d).into(),
+            depth: d.depth,
             mips: d.mips,
             layers: d.layers,
             usage: d.usage.as_raw(),
