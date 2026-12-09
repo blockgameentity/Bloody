@@ -91,6 +91,8 @@ mod tests_alu;
 #[cfg(test)]
 mod tests_cfg;
 #[cfg(test)]
+mod tests_loopexit;
+#[cfg(test)]
 pub(crate) mod tests_guard;
 #[cfg(test)]
 mod tests_half;
@@ -357,7 +359,7 @@ pub(crate) struct Emitter<'a> {
     pub(crate) use_machine: bool,
     /// Nested emission over the extended loop normalization
     /// ([`super::emitter::cfg_norm::NormCfg::build_with`]): the driver's retry.
-    pub(crate) extended_norm: bool,
+    pub(crate) norm_level: u8,
     /// The instruction being emitted, as the tracer named it: a memory
     /// access's address is looked up by this.
     pub(crate) site: victory_shader::resource::Site,
@@ -514,7 +516,7 @@ impl<'a> Emitter<'a> {
             edge_shim_labels: Vec::new(),
             machine: None,
             use_machine: false,
-            extended_norm: false,
+            norm_level: 0,
             site: (0, 0),
             parameters: None,
             shared: None,
@@ -984,7 +986,7 @@ impl<'a> Emitter<'a> {
             if self.stage() == Stage::Mesh {
                 self.plan_mesh_alloc(b);
             }
-            self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.extended_norm);
+            self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level);
             self.emit_structured(b);
         }
         // The last block's terminator is already written; a return after it

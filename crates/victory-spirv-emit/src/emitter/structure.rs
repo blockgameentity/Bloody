@@ -32,6 +32,9 @@ use super::cfg_graph::{
 };
 use super::cfg_norm::{NormCfg, NormKind};
 
+mod order;
+use order::compute_emit_order;
+
 /// A node / branch target in the finalized structured CFG plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -117,12 +120,12 @@ pub struct Structured {
 impl Structured {
     /// Computes the structured CFG plan from the IR blocks and lane exits.
     pub fn of(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
-        Self::of_with(blocks, exits, false)
+        Self::of_with(blocks, exits, 0)
     }
 
     /// [`Self::of`] over [`NormCfg::build_with`]`(.., extended)`.
-    pub fn of_with(blocks: &[victory_shader::ir::Block], exits: &[LaneExit], extended: bool) -> Self {
-        let norm = NormCfg::build_with(blocks, exits, extended);
+    pub fn of_with(blocks: &[victory_shader::ir::Block], exits: &[LaneExit], level: u8) -> Self {
+        let norm = NormCfg::build_with(blocks, exits, level);
         let n = norm.nodes.len();
         if n == 0 {
             return Self::default();
@@ -235,6 +238,21 @@ impl Structured {
                             || loop_logical.get(&lh).copied().flatten() == Some(m)
                     }
                 };
+                // Retry only: the loop's own exit is no join inside it. Every
+                // way out of the selection is a break to the loop's merge or a
+                // continue, both legal from any depth, whereas a merge at the
+                // exit put the break behind the trampoline of each selection it
+                // sat in (spirv-val: "exits the selection ... not via a
+                // structured exit").
+                if level >= 2
+                    && enc.is_some_and(|lh| {
+                        !loop_bodies[&lh].contains(&m)
+                            && loop_logical.get(&lh).copied().flatten() == Some(m)
+                    })
+                {
+                    sel_logical.insert(i, None);
+                    continue;
+                }
                 if valid_in_loop {
                     sel_logical.insert(i, Some(m));
                     continue;
@@ -512,80 +530,3 @@ impl Structured {
     }
 }
 
-fn compute_emit_order(
-    succs: &[Vec<usize>],
-    loops: &HashMap<usize, LoopPlan>,
-    trampolines: &[TrampolinePlan],
-    edge_shims: &[EdgeShimPlan],
-    edge_targets: &HashMap<(usize, usize), Target>,
-    synthetic_merges: &[bool],
-) -> Vec<Target> {
-    let out_edges = |node: Target| -> Vec<Target> {
-        match node {
-            Target::Block(u) => succs[u]
-                .iter()
-                .map(|&t| edge_targets.get(&(u, t)).copied().unwrap_or(Target::Block(t)))
-                .collect(),
-            Target::LoopContinue(h) => {
-                let mut v = Vec::with_capacity(2);
-                if let Some(lp) = loops.get(&h) {
-                    v.push(lp.eff_merge);
-                }
-                v.push(Target::Block(h));
-                v
-            }
-            Target::Trampoline(idx) => vec![trampolines[idx].target],
-            Target::EdgeShim(idx) => vec![edge_shims[idx].target],
-            Target::SyntheticMerge { .. } => Vec::new(),
-        }
-    };
-
-    let mut seen: HashSet<Target> = HashSet::new();
-    let mut post: Vec<Target> = Vec::new();
-    let mut stack: Vec<(Target, Vec<Target>, usize)> = Vec::new();
-    let start = Target::Block(0);
-    seen.insert(start);
-    stack.push((start, out_edges(start), 0));
-    while let Some((node, edges, idx)) = stack.last_mut() {
-        if *idx < edges.len() {
-            let next = edges[*idx];
-            *idx += 1;
-            if seen.insert(next) {
-                let next_edges = out_edges(next);
-                stack.push((next, next_edges, 0));
-            }
-        } else {
-            post.push(*node);
-            stack.pop();
-        }
-    }
-    post.reverse();
-
-    let mut loop_keys: Vec<usize> = loops.keys().copied().collect();
-    loop_keys.sort_unstable();
-    for h in loop_keys {
-        let node = Target::LoopContinue(h);
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    for idx in 0..trampolines.len() {
-        let node = Target::Trampoline(idx);
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    for idx in 0..edge_shims.len() {
-        let node = Target::EdgeShim(idx);
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    for (idx, &returns) in synthetic_merges.iter().enumerate() {
-        let node = Target::SyntheticMerge { idx, returns };
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    post
-}

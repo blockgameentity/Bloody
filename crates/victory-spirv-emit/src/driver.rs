@@ -180,17 +180,26 @@ pub fn emit_with(
         // The default nesting, then the extended loop normalization (every
         // multi-exit loop of a large program, `cfg_norm::build_with`): a
         // retry only, since as the first attempt it refused ~370 more programs.
-        match nested(program, p, st, io, res, false) {
+        match nested(program, p, st, io, res, 0) {
             Ok(done) => return Ok(done),
             Err(Err(e)) => return Err(e),
-            Err(Ok(first)) => match nested(program, p, st, io, res, true) {
-                Ok(done) => {
-                    tracing::debug!(stage = ?program.stage, blocks = p.blocks.len(), "nested only with extended loop normalization");
-                    return Ok(done);
+            Err(Ok(first)) => {
+                // Retries over the extended normalization, then over the one
+                // that also routes every loop exit once and ends a selection
+                // headed inside a loop at the loop (`cfg_norm`, `structure`).
+                let mut last = first;
+                for level in 1..=2 {
+                    match nested(program, p, st, io, res, level) {
+                        Ok(done) => {
+                            tracing::debug!(stage = ?program.stage, blocks = p.blocks.len(), level, "nested only with a retry normalization");
+                            return Ok(done);
+                        }
+                        Err(Err(e)) => return Err(e),
+                        Err(Ok(why)) => last = why,
+                    }
                 }
-                Err(Err(e)) => return Err(e),
-                Err(Ok(_)) => first,
-            },
+                last
+            }
         }
     };
     // The console's CFG is often not something SPIR-V can nest, and no
@@ -202,7 +211,7 @@ pub fn emit_with(
     // draw (`ps_light_proxy_conservative`, `target/loop/world-rel-161-skiptl`),
     // so which programs fall back, and why, is worth a line.
     tracing::info!(stage = ?program.stage, blocks = p.blocks.len(), why = %why, "structured emission refused: the program runs as a state machine");
-    let (spirv, emitter) = assemble(program, p, st, io, res, true, false);
+    let (spirv, emitter) = assemble(program, p, st, io, res, true, 0);
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
     }
@@ -228,9 +237,9 @@ fn nested(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-    extended: bool,
+    level: u8,
 ) -> Result<Translation, Result<String, Error>> {
-    let (spirv, emitter) = assemble(program, p, st, io, res, false, extended);
+    let (spirv, emitter) = assemble(program, p, st, io, res, false, level);
     match emitter.gap.as_ref().map(gap_error) {
         Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => Err(Err(e)),
         Some(Error::Unsupported { what, .. }) => Err(Ok(what.to_owned())),
@@ -243,7 +252,10 @@ fn nested(
                 if let Some(dir) = std::env::var_os("VICTORY_STRUCTURED_DUMP") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let tag = if extended { "-extended" } else { "" };
+                    let tag = match level {
+                        0 => String::new(),
+                        n => format!("-level{n}"),
+                    };
                     let name = format!("{:?}-{}-blocks{tag}.spv", program.stage, p.blocks.len());
                     let _ = std::fs::write(dir.join(name), &spirv);
                 }
@@ -298,7 +310,7 @@ fn assemble<'a>(
     io: &'a io::Io,
     res: &'a resource::Resources,
     use_machine: bool,
-    extended: bool,
+    level: u8,
 ) -> (Vec<u8>, crate::emitter::Emitter<'a>) {
     let stage = match program.stage {
         HwStage::Ps => Stage::Pixel,
@@ -324,7 +336,7 @@ fn assemble<'a>(
     }
     let mut emitter = crate::emitter::Emitter::new(program, p, st, io, res);
     emitter.use_machine = use_machine;
-    emitter.extended_norm = extended;
+    emitter.norm_level = level;
     // The emitter declares into this module and then writes its function
     // into the same one: two id spaces shared nothing but their numbers.
     emitter.declare(&mut module);
@@ -359,7 +371,7 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
         Err(why) => format!("machine: {why}"),
     };
     let size = |machine: bool| {
-        let (spirv, emitter) = assemble(program, &p, &st, &io, &res, machine, false);
+        let (spirv, emitter) = assemble(program, &p, &st, &io, &res, machine, 0);
         (emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none())
             .then_some(spirv.len() / 4)
     };
@@ -383,11 +395,14 @@ pub(crate) fn translate_with_registers(
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
     let st = st?;
-    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, false);
+    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, 0);
     // As `emit`: the extended nesting is the retry when the default one is
     // refused, so a test simulates the module a run would get.
-    if emitter.gap.is_some() || crate::validate::validate(&spirv).reason().is_some() {
-        let (retry, retried) = assemble(program, &p, &st, &io, &res, false, true);
+    for level in 1..=2 {
+        if emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none() {
+            break;
+        }
+        let (retry, retried) = assemble(program, &p, &st, &io, &res, false, level);
         if retried.gap.is_none() && crate::validate::validate(&retry).reason().is_none() {
             (spirv, emitter) = (retry, retried);
         }
