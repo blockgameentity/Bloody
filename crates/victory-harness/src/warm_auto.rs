@@ -68,7 +68,7 @@ impl Summary {
 
 pub fn line_or_none(s: Option<&Summary>) -> String {
     s.map_or_else(
-        || "warm          not run (--no-warm, not a game load, or an explicit --warm-from)".to_owned(),
+        || "warm          not run (no --warm-auto, not a game load, or an explicit --warm-from)".to_owned(),
         Summary::line,
     )
 }
@@ -277,7 +277,7 @@ pub fn parse_build_line(line: &str) -> Option<(usize, usize, usize, usize)> {
 
 /// The whole step: seed, merge, skip what is built, build the rest.
 pub fn auto(options: &Options) -> Result<Option<Summary>> {
-    if options.no_warm || options.warm_from.is_some() || options.warm_all_used || !loads_game(&options.command) {
+    if !options.warm_auto || options.warm_from.is_some() || options.warm_all_used || !loads_game(&options.command) {
         return Ok(None);
     }
     let (shared, active) = cache_dirs();
