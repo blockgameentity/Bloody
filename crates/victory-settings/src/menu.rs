@@ -208,17 +208,17 @@ impl MenuController {
             self.toast = Some(reason.clone());
             return MenuAction::Redraw;
         }
-        if meta.values.is_empty() {
+        let choices = crate::dynamic::candidates(meta);
+        if choices.is_empty() {
             return MenuAction::None;
         }
-        let cur_idx = meta
-            .values
+        let cur_idx = choices
             .iter()
-            .position(|c| c.value == row.value)
+            .position(|(v, _)| *v == row.value)
             .unwrap_or(0);
-        let len = meta.values.len() as isize;
+        let len = choices.len() as isize;
         let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
-        let next_val = meta.values[next_idx].value.to_owned();
+        let next_val = choices[next_idx].0.clone();
         if next_val == row.value {
             return MenuAction::None;
         }
@@ -226,7 +226,7 @@ impl MenuController {
         let stage_pending = meta.apply == Apply::Restart;
         match store.set_value(meta.key, &next_val, stage_pending) {
             Ok(Apply::Live) => {
-                self.toast = Some(format!("{}: {}", meta.label, meta.values[next_idx].label));
+                self.toast = Some(format!("{}: {}", meta.label, choices[next_idx].1));
                 MenuAction::AppliedLive {
                     key: meta.key,
                     value: next_val,

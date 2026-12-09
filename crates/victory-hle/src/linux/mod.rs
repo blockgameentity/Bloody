@@ -19,6 +19,8 @@
 //! (`victory_loader::linux::teb`), and the title's own path model
 //! ([`crate::volumes`]) for anything that names a file.
 
+pub mod audio_config;
+mod audio_ctl;
 mod audio_device;
 pub mod audio_mix;
 pub mod audio_out;

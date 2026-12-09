@@ -14,8 +14,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use ringbuf::traits::Consumer;
 
+use super::audio_config;
 use super::audio_mix::{Layout, WavWriter};
-use super::audio_out::{CallbackState, hardware_silenced};
+use super::audio_ctl::hardware_silenced;
+use super::audio_out::CallbackState;
 
 const STREAM_FAULT_THRESHOLD: u32 = 3;
 
@@ -86,12 +88,9 @@ impl DeviceHost {
                             }
                             drop(active.take());
                             last_requested = requested.clone();
-                            match open_cpal_stream(
-                                requested.as_deref(),
-                                Arc::clone(&cb),
-                                fault_tx.clone(),
-                                gen_id,
-                            ) {
+                            match audio_config::open_with_fallback(requested.as_deref(), |req| {
+                                open_cpal_stream(req, Arc::clone(&cb), fault_tx.clone(), gen_id)
+                            }) {
                                 Ok((stream, name, rate, layout)) => {
                                     active = Some(stream);
                                     let _ = reply.send(Ok((name, rate, layout)));
@@ -116,12 +115,9 @@ impl DeviceHost {
                             gen_id = gen_id.wrapping_add(1);
                             // Drop the faulted ALSA/PipeWire stream immediately so POLLERR stops spinning.
                             drop(active.take());
-                            match open_cpal_stream(
-                                last_requested.as_deref(),
-                                Arc::clone(&cb),
-                                fault_tx.clone(),
-                                gen_id,
-                            ) {
+                            match audio_config::open_with_fallback(last_requested.as_deref(), |req| {
+                                open_cpal_stream(req, Arc::clone(&cb), fault_tx.clone(), gen_id)
+                            }) {
                                 Ok((stream, name, rate, _layout)) => {
                                     active = Some(stream);
                                     tracing::info!(device = %name, rate, "reopened audio output after stream fault");
@@ -224,11 +220,13 @@ fn open_cpal_stream(
 ) -> Result<(cpal::Stream, String, u32, Layout), String> {
     let host = cpal::default_host();
     let device = match requested {
-        Some(name) => host
-            .output_devices()
-            .map_err(|e| format!("{e}"))?
-            .find(|d| d.name().ok().as_deref() == Some(name))
-            .ok_or_else(|| format!("audio output device '{name}' not found"))?,
+        Some(name) => {
+            let devs: Vec<cpal::Device> = host.output_devices().map_err(|e| format!("{e}"))?.collect();
+            let names: Vec<String> = devs.iter().map(|d| d.name().unwrap_or_default()).collect();
+            let idx = audio_config::pick_device(Some(name), &names)
+                .ok_or_else(|| format!("audio output device '{name}' not found"))?;
+            devs.into_iter().nth(idx).ok_or_else(|| "device list changed".to_owned())?
+        }
         None => host
             .default_output_device()
             .ok_or_else(|| "the host has no default output device".to_owned())?,
@@ -252,8 +250,9 @@ fn open_cpal_stream(
     {
         config.sample_rate = want_rate;
     }
-    // Prefer 10 ms (480 frames @ 48 kHz) matching WASAPI/Spatial period if supported.
-    let want_frames = (config.sample_rate.0 / 100).max(128);
+    // Device buffer from the latency setting (default 10 ms = 480 frames @ 48 kHz), if supported.
+    let latency_ms = super::audio_ctl::LATENCY_MS.load(Ordering::Acquire).clamp(2, 500);
+    let want_frames = (config.sample_rate.0 / 1000 * latency_ms).max(64);
     if matches!(
         buffer_range,
         cpal::SupportedBufferSize::Range { min, max } if min <= want_frames && want_frames <= max
@@ -360,6 +359,7 @@ fn write_cpal_block<T: Copy>(
 ) {
     let frames = out.len() / out_ch.max(1);
     if hardware_silenced() {
+        audio_config::SILENCED_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
         if let Some(mut state) = cb.try_lock() {
             let _ = state.mix_into(frames);
         }

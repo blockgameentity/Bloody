@@ -144,6 +144,7 @@ impl Sink for WindowSink {
             }
             None => (0, 0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), None),
         };
+        crate::audio_ux::note_window_focus(title::shared().focused());
         crate::ux_runtime::note_connected_pad(pad_name.as_deref());
         crate::ux_runtime::on_frame(
             presenter,

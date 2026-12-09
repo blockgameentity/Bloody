@@ -1,4 +1,5 @@
 use super::*;
+use crate::linux::audio_config::{AudioConfig, SourceStats};
 
 fn test_cb() -> CallbackState {
     CallbackState {
@@ -31,6 +32,7 @@ fn test_producer(
         dropped: Arc::new(AtomicBool::new(false)),
         last_frame: [0.0; 8],
         in_underrun: false,
+        stats: Arc::new(SourceStats::default()),
     }
 }
 
@@ -148,4 +150,63 @@ fn underrun_fades_out_smoothly_without_step_discontinuity() {
     assert!(step < 0.08, "hard click at underrun boundary: step={step}");
     // Fade completes to 0 by frame 48.
     assert!(out[50 * 2].abs() < 1e-6);
+}
+
+#[test]
+fn mute_and_volume_apply_through_apply_config() {
+    let cfg = AudioConfig {
+        volume_pct: 25,
+        mute: true,
+        mute_unfocused: true,
+        ..AudioConfig::default()
+    };
+    assert!(apply_config(&cfg).is_none(), "no mixer yet: nothing reopened");
+    assert!((master_gain() - 0.25).abs() < 1e-6);
+    assert!(is_muted());
+    set_window_focused(false);
+    assert!(hardware_silenced());
+    apply_config(&AudioConfig::default());
+    assert!((master_gain() - 1.0).abs() < 1e-6);
+    assert!(!is_muted());
+    // Unfocused with mute-when-unfocused off still plays.
+    set_window_focused(false);
+    assert!(!hardware_silenced());
+    set_window_focused(true);
+}
+
+#[test]
+fn headphones_layout_crossfeeds_the_mix() {
+    let mut cb = test_cb();
+    let (mut p, c) = ringbuf::HeapRb::<f32>::new(64).split();
+    cb.producers.push(test_producer(
+        c,
+        64,
+        8,
+        16,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    p.push_slice(&[0.5, 0.0, 0.5, 0.0]);
+    apply_config(&AudioConfig {
+        layout: LayoutPref::Headphones,
+        ..AudioConfig::default()
+    });
+    let out = cb.mix_into(2).to_vec();
+    apply_config(&AudioConfig::default());
+    assert!(out[1] > 0.05, "right ear gets bleed: {out:?}");
+    assert!(out[0] < 0.5);
+}
+
+#[test]
+fn drops_and_pushes_are_counted() {
+    let mut h = open_producer("count-test", 48_000, 480, 4800);
+    let stats = audio_config::source_stats("count-test");
+    let n = h.push_interleaved(48_000, 2, &[0.1; 2 * 480]);
+    assert!(n > 0);
+    assert_eq!(stats.pushed.load(Ordering::Relaxed), n as u64);
+    // Overfill the ring: the excess is counted as dropped.
+    for _ in 0..40 {
+        h.push_interleaved(48_000, 2, &[0.1; 2 * 480]);
+    }
+    assert!(stats.dropped.load(Ordering::Relaxed) > 0);
 }

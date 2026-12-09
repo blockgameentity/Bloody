@@ -431,12 +431,12 @@ extern "win64" fn end_update(this: *mut Stream) -> HRESULT {
         objs.retain(|w| w.strong_count() > 0);
         objs.iter().filter_map(Weak::upgrade).collect()
     };
-    let layout = super::audio_out::host_layout();
+    let layout = super::audio_out::mix_layout();
     let mut state = shared.state.lock();
     state.updating = false;
     let mut mix = std::mem::take(&mut state.mix_scratch);
     mix_spatial_period(&live, layout, &mut mix);
-    state.producer.push_host_frames(&mix);
+    state.producer.push_mix_frames(&mix);
     state.mix_scratch = mix;
     S_OK
 }
