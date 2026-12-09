@@ -1555,6 +1555,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // path checks it in `draw.rs`; without this the switch did nothing
         // on a Vulkan target, and a bisect with it measured nothing.
         let skipped = crate::pipeline::is_skipped(pipeline);
+        crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
         if crate::pipeline::compute::is_compute(&shaders) {
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
@@ -2032,6 +2033,7 @@ mod record_call {
 
     /// `Draw(vertices, instances, first, first_instance)`.
     pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        crate::screen::note_draw();
         // The area a draw lands in, once: a draw into a zero-area pass covers
         // nothing and looks exactly like a draw whose shader writes nothing.
         {
@@ -2069,6 +2071,7 @@ mod record_call {
         base: i32,
         first_instance: u32,
     ) {
+        crate::screen::note_draw();
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
         record(

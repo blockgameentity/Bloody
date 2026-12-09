@@ -12,6 +12,8 @@ pub mod sprites;
 pub use sprites::{Sprite, SpriteImage, SpriteSheet, install_sprites, installed_sheet, sprite};
 pub mod font_ttf;
 pub mod glyphs;
+pub mod menu_button;
+pub use menu_button::{ButtonSlot, ButtonState};
 pub mod swf_font;
 pub mod swf_raster;
 pub mod title_font;
@@ -361,61 +363,6 @@ impl OverlayDrawList {
             self.push_rect(atlas, margin, ty, tw.min(panel_w), 36.0 * scale, Color::TOAST_BG);
             self.push_text(atlas, margin + 14.0 * scale, ty + 6.0 * scale, scale * 0.85, Color::ACCENT, toast);
         }
-    }
-
-    /// Draws a subtle, native-style bottom prompt bar entry (e.g. `[O] PC Settings`
-    /// or `(LB+RB) PC Settings`) for the title screen or in-game pause menu,
-    /// returning its clickable screen-space hit rectangle.
-    pub fn push_native_settings_prompt(
-        &mut self,
-        atlas: &GlyphAtlas,
-        viewport: (u32, u32),
-        glyph: ButtonGlyph,
-        label: &str,
-        hovered: bool,
-    ) -> PromptHitRect {
-        if viewport.0 == 0 || viewport.1 == 0 {
-            return PromptHitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
-        }
-        let scale = ui_scale(viewport);
-        let pad_x = 14.0 * scale;
-        let pad_y = 8.0 * scale;
-        let glyph_scale = scale * 0.85;
-        let text_scale = scale * 0.88;
-        let glyph_w = atlas.measure_width(glyph.label(), glyph_scale * 0.85) + 14.0 * glyph_scale;
-        let gap = 10.0 * scale;
-        let text_w = atlas.measure_width(label, text_scale);
-        let w = (pad_x * 2.0 + glyph_w + gap + text_w).round();
-        let h = (atlas.line_height * text_scale + pad_y * 2.0).round();
-        let margin_x = 32.0 * scale;
-        let margin_y = 26.0 * scale;
-        let x = margin_x;
-        let y = (viewport.1 as f32 - h - margin_y).max(margin_y);
-
-        let bg = if hovered {
-            Color::rgba(0.16, 0.17, 0.22, 0.94)
-        } else {
-            Color::TOAST_BG
-        };
-        self.push_rect(atlas, x, y, w, h, bg);
-        let accent = if hovered {
-            Color::ACCENT
-        } else {
-            Color::rgba(0.95, 0.96, 0.98, 0.28)
-        };
-        self.push_rect(atlas, x, y, 3.0 * scale, h, accent);
-        let bx = x + pad_x;
-        let by = y + pad_y - 1.0 * scale;
-        let drawn_bw = self.push_button(atlas, bx, by, glyph_scale, glyph);
-        self.push_text(
-            atlas,
-            bx + drawn_bw + gap,
-            y + pad_y + 1.0 * scale,
-            text_scale,
-            Color::TEXT,
-            label,
-        );
-        PromptHitRect { x, y, w, h }
     }
 
     /// Built-in spike overlay for `VICTORY_OVERLAY_TEST=1` (Step 1 verification).

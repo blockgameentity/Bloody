@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn idle_in_game_overlay_returns_empty_draw_list_and_title_pause_show_prompt() {
+fn hidden_overlay_is_empty_and_title_pause_show_video_settings_button() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("victory.toml");
     let store = Arc::new(
@@ -13,7 +13,8 @@ fn idle_in_game_overlay_returns_empty_draw_list_and_title_pause_show_prompt() {
         watcher: FileWatcher::new(&store, Duration::from_millis(500)),
         store,
         menu: MenuController::new(None),
-        ui_context: GameUiContext::InGame,
+        ui_context: GameUiContext::Hidden,
+        esc_pause: false,
         prompt_rect: None,
         cursor_pos: None,
         toasts: ToastQueue::default(),
@@ -32,16 +33,16 @@ fn idle_in_game_overlay_returns_empty_draw_list_and_title_pause_show_prompt() {
         prev_pad_count: 0,
     }));
     let atlas = GlyphAtlas::build_default();
-    // Rule 2: InGame (pause menu closed) emits ZERO quads and clears prompt hit rect.
+    // Hidden (legal / loading / gameplay) emits ZERO quads and clears the hit rect.
     let list = render_overlay(&state, &atlas, (1920, 1080));
-    assert!(list.is_empty(), "InGame overlay must emit zero quads (Rule 2)");
+    assert!(list.is_empty(), "hidden overlay must emit zero quads (Rule 2)");
     assert!(state.lock().prompt_rect.is_none());
 
-    // TitleScreen and InGamePauseMenu render the native PC Settings prompt with a clickable hit rect.
+    // The start screen and the escape menu render the Video Settings button with a clickable hit rect.
     for ctx in [GameUiContext::TitleScreen, GameUiContext::InGamePauseMenu] {
         state.lock().ui_context = ctx;
         let list = render_overlay(&state, &atlas, (1920, 1080));
-        assert!(!list.is_empty(), "{ctx:?} should render the native PC Settings prompt");
+        assert!(!list.is_empty(), "{ctx:?} should render the Video Settings button");
         let rect = state.lock().prompt_rect.expect("clickable prompt rect");
         assert!(rect.w > 40.0 && rect.h > 20.0);
         assert!(rect.contains(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));

@@ -18,15 +18,15 @@ use victory_settings::{
     Capabilities, Category, FileWatcher, MenuAction, MenuController, MenuKey, SettingsStore,
     open_folder,
 };
-use victory_vulkan::overlay::{GlyphAtlas, OverlayDrawList, PromptHitRect, install_provider};
+use victory_vulkan::overlay::{ButtonSlot, ButtonState, GlyphAtlas, OverlayDrawList, PromptHitRect, install_provider};
 use victory_vulkan::presenter::Presenter;
 
 use crate::audio_ux::{apply_audio_snapshot, refresh_audio_devices};
 use crate::keybinds_ui::KeybindsUi;
 use crate::settings_screen::{self, FrameInput, SettingsScreen};
-use crate::ux_context::{GameUiContext, pc_settings_prompt_glyph};
+use crate::ux_context::{GameUiContext, video_settings_hint};
 use crate::ux_polish::{
-    SettingMeasure, Sparkline, ToastQueue, active_input_device, note_gamepad_activity,
+    ActiveInputDevice, SettingMeasure, Sparkline, ToastQueue, active_input_device, note_gamepad_activity,
     note_keyboard_activity, screenshot_output_path,
 };
 
@@ -47,6 +47,9 @@ struct State {
     watcher: FileWatcher,
     menu: MenuController,
     ui_context: GameUiContext,
+    /// Esc / Menu pressed in the 3D world: the stand-in for the title's escape menu until its own
+    /// draws are identified (`victory_gpu::screen::PAUSE_PIXEL` is empty).
+    esc_pause: bool,
     prompt_rect: Option<PromptHitRect>,
     cursor_pos: Option<(f32, f32)>,
     toasts: ToastQueue,
@@ -96,7 +99,8 @@ pub fn init() {
         store,
         watcher,
         menu,
-        ui_context: GameUiContext::TitleScreen,
+        ui_context: GameUiContext::Hidden,
+        esc_pause: false,
         prompt_rect: None,
         cursor_pos: None,
         toasts,
@@ -159,8 +163,6 @@ pub fn on_frame(
     let now = Instant::now();
     let mut s = rt.lock();
     s.cursor_pos = cursor_pos;
-    s.ui_context.update_world_state(victory_gpu::world_frames_active());
-
     if !s.first_frame_cleared {
         s.first_frame_cleared = true;
         if let Err(err) = s.store.clear_pending() {
@@ -220,6 +222,17 @@ pub fn on_frame(
     }
 
     let pad_new = pad_buttons & !s.prev_pad_buttons;
+    let world = victory_gpu::world_frames_active();
+    if !world {
+        s.esc_pause = false;
+    } else if !s.menu.is_open() && (newly_pressed(VK_ESCAPE) || pad_new & PAD_MENU != 0) {
+        s.esc_pause = !s.esc_pause;
+    }
+    s.ui_context = match GameUiContext::from_screen(victory_gpu::current_screen()) {
+        GameUiContext::Hidden if world && s.esc_pause => GameUiContext::InGamePauseMenu,
+        ctx => ctx,
+    };
+
 
     // View + Menu 1s gamepad chord toggles the settings menu.
     if s.menu.update_gamepad_chord(
@@ -257,18 +270,20 @@ pub fn on_frame(
         victory_gpu::SETTINGS_MENU_OPEN.store(true, Relaxed);
     }
 
+    let mut open_on_video = false;
     if !s.menu.is_open() {
-        if newly_pressed(VK_ESCAPE) || pad_new & PAD_MENU != 0 {
-            s.ui_context.toggle_pause();
-        }
-        if settings_screen::toggle_requested(&frame_input)
-            || s.ui_context.should_open_pc_settings(
-                s.prompt_rect,
-                left_click,
-                newly_pressed(VK_O),
-                pad_lb_rb_edge,
-            )
-        {
+        let visible = s.ui_context.shows_video_settings_button();
+        // F1 is gated like the button: the settings open from the title's
+        // start screen and escape menu only.
+        if visible && settings_screen::toggle_requested(&frame_input) {
+            logical_keys.push(MenuKey::ToggleF1);
+        } else if s.ui_context.should_open_video_settings(
+            s.prompt_rect,
+            left_click,
+            newly_pressed(VK_O),
+            pad_lb_rb_edge,
+        ) {
+            open_on_video = true;
             logical_keys.push(MenuKey::ToggleF1);
         }
     } else {
@@ -291,7 +306,7 @@ pub fn on_frame(
     for key in logical_keys {
         let action = s.menu.handle_key(key, &store);
         if action == MenuAction::Opened {
-            open_screen(&mut s, None);
+            open_screen(&mut s, open_on_video.then_some((Category::Display, false)));
         }
         victory_gpu::SETTINGS_MENU_OPEN.store(s.menu.is_open(), Relaxed);
         apply_menu_action(&mut s, presenter, action, now);
@@ -462,13 +477,27 @@ fn render_overlay(
     // Bottom-right shader precompilation / warm-up status badge (hidden when idle/complete).
     crate::hud::render_status_badge(atlas, viewport, &mut list);
 
-    if s.ui_context.shows_pc_settings_prompt() {
-        let glyph = pc_settings_prompt_glyph(active_input_device());
+    if s.ui_context.shows_video_settings_button() {
         let hovered = s
             .prompt_rect
             .zip(s.cursor_pos)
             .is_some_and(|(r, (px, py))| r.contains(px, py));
-        let rect = list.push_native_settings_prompt(atlas, viewport, glyph, "PC Settings", hovered);
+        let state = match (hovered, active_input_device()) {
+            (true, _) => ButtonState::Hovered,
+            (false, ActiveInputDevice::Gamepad) => ButtonState::Focused,
+            _ => ButtonState::Normal,
+        };
+        // A menu entry's slot on the left edge: the start screen's list sits
+        // lower than the escape menu's.
+        let top = if s.ui_context == GameUiContext::TitleScreen { 0.62 } else { 0.56 };
+        let rect = list.push_menu_button(
+            atlas,
+            viewport,
+            ButtonSlot { top },
+            "Video Settings",
+            video_settings_hint(active_input_device()),
+            state,
+        );
         s.prompt_rect = Some(rect);
     } else {
         s.prompt_rect = None;
