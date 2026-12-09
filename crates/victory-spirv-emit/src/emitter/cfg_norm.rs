@@ -23,7 +23,7 @@ use victory_shader::structure::LaneExit;
 mod sink;
 
 use super::cfg_graph::{
-    bit_is_set, dominators, immediate_postdom, is_reducible, natural_loops, post_dominators,
+    bit_is_set, dom_children, dominated_by, dominators, dominators_with_idom, immediate_postdom, is_reducible, natural_loops, post_dominators,
     reachable_from_entry, reachable_preds,
 };
 
@@ -309,7 +309,8 @@ impl NormCfg {
             let succs = self.succs_vec();
             let reach = reachable_from_entry(&succs);
             let preds = reachable_preds(&succs, &reach);
-            let dom = dominators(&reach, &preds);
+            let (dom, idom) = dominators_with_idom(&reach, &preds);
+            let children = dom_children(&idom);
             if !is_reducible(&succs, &reach, &dom) {
                 return;
             }
@@ -350,10 +351,8 @@ impl NormCfg {
                 }
                 let m_h = sel_merge[h];
                 let enc = inner_loop[h];
-                for u in 0..n {
-                    if !reach[u]
-                        || !bit_is_set(&dom[u], h)
-                        || m_h.is_some_and(|m| bit_is_set(&dom[u], m))
+                for u in dominated_by(&children, h) {
+                    if m_h.is_some_and(|m| bit_is_set(&dom[u], m))
                         || enc.is_some_and(|lh| !loops[&lh].contains(&u))
                     {
                         continue;

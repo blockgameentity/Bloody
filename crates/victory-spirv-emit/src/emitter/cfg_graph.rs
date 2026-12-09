@@ -63,7 +63,7 @@ pub(crate) fn reachable_preds(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
     preds
 }
 
-pub(crate) use super::cfg_dom::dominators;
+pub(crate) use super::cfg_dom::{dom_children, dominated_by, dominators, dominators_with_idom};
 
 /// Greatest-fixpoint dominator bitsets over reachable blocks: the definition
 /// [`dominators`] is checked against.
