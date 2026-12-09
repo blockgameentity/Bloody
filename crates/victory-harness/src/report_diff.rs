@@ -144,6 +144,11 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
         out.push(moved.line());
     }
     let changed = moves.iter().filter(|m| m.changed()).count();
+    let dir = before.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(now) = &report.milestones {
+        let prev = crate::milestones::Milestones::previous(&text, dir);
+        out.extend(now.delta_lines(prev.as_ref(), "diff          milestone "));
+    }
     out.push(format!(
         "diff          {changed} of {} numbers moved",
         moves.len()

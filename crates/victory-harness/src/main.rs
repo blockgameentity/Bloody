@@ -22,6 +22,8 @@ mod gpu_guard;
 mod gpu_lines;
 mod gpu_strikes;
 mod hot_shaders;
+mod milestones;
+mod milestones_report;
 mod kernel_fault;
 mod picture;
 mod picture_diff;

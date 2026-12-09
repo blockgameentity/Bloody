@@ -213,6 +213,10 @@ fn score_lines(
     if let Some(world_line) = world_delta_line(prev_dir, prev_json, cur_dir, report) {
         out.push(world_line);
     }
+    if let Some(now) = &report.milestones {
+        let prev = crate::milestones::Milestones::previous(prev_json, prev_dir);
+        out.extend(now.delta_lines(prev.as_ref(), "delta mile   : "));
+    }
     out
 }
 
