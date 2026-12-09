@@ -277,23 +277,20 @@ pub(crate) fn graphics_next_tier(
 /// Serializes giant compute shader compiles (> 1 MiB SPIR-V) and background
 /// LTO relinks so `libnvidia-glcore` does not hold multiple 200-400 MiB IR
 /// graphs in `other.anon` simultaneously.
-pub(crate) fn big_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
-    static BIG_COMPILE: Mutex<()> = Mutex::new(());
-    BIG_COMPILE.lock()
+pub(crate) fn big_compile_lock() -> super::big_gate::Guard {
+    super::big_gate::COMPUTE.enter()
 }
 
 /// Serializes foreground giant non-lighting graphics/mesh shader compiles
 /// separately from [`big_compile_lock`] and [`big_lighting_compile_lock`].
-pub(crate) fn big_graphics_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
-    static BIG_GRAPHICS_COMPILE: Mutex<()> = Mutex::new(());
-    BIG_GRAPHICS_COMPILE.lock()
+pub(crate) fn big_graphics_compile_lock() -> super::big_gate::Guard {
+    super::big_gate::GRAPHICS.enter()
 }
 
 /// Serializes >1 MiB `GraphicsClass::Lighting` compiles only against each other,
 /// never behind [`big_graphics_compile_lock`].
-pub(crate) fn big_lighting_compile_lock() -> parking_lot::MutexGuard<'static, ()> {
-    static BIG_LIGHTING_COMPILE: Mutex<()> = Mutex::new(());
-    BIG_LIGHTING_COMPILE.lock()
+pub(crate) fn big_lighting_compile_lock() -> super::big_gate::Guard {
+    super::big_gate::LIGHTING.enter()
 }
 
 /// Acquires the large-shader compile lock for a graphics stage when required.
@@ -301,7 +298,7 @@ pub(crate) fn big_lighting_compile_lock() -> parking_lot::MutexGuard<'static, ()
 pub(crate) fn graphics_compile_lock(
     class: GraphicsClass,
     spirv_bytes: usize,
-) -> Option<parking_lot::MutexGuard<'static, ()>> {
+) -> Option<super::big_gate::Guard> {
     match class {
         GraphicsClass::Lighting(_) => {
             (spirv_bytes > BIG_LIGHTING_LOCK_SPIRV).then(big_lighting_compile_lock)

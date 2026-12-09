@@ -205,6 +205,10 @@ fn stage_static(name: &str) -> Option<&'static str> {
 /// the normal path still serialise the multi-hundred-MiB ones.
 pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: usize) -> Report {
     let began = Instant::now();
+    // Offline: let the big-compile gates and the giant permit run as wide as
+    // the warm (both still wait under memory pressure).
+    super::big_gate::set_max(threads);
+    super::giant_permit::set_max_parallel(threads);
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 3];
     let shader_of = |stage: &str, hash: &str| {

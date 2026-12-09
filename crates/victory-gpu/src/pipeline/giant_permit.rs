@@ -124,7 +124,7 @@ pub(crate) fn pressure_some_avg10(text: &str) -> Option<f64> {
 
 /// Whether the host is short of memory in a way `MemAvailable` hides: this
 /// process has been swapped out, or tasks are stalling on memory.
-fn under_pressure() -> bool {
+pub(crate) fn under_pressure() -> bool {
     let swapped = own_rss_and_swap_mib().is_some_and(|(_, swap)| swap > MAX_OWN_SWAP_MIB);
     let stalled = std::fs::read_to_string("/proc/pressure/memory")
         .ok()
