@@ -55,6 +55,7 @@ mod image_load;
 mod image_sample;
 mod image_store;
 mod interp;
+mod lane_xchg;
 mod legacy;
 mod lanes;
 mod lds;
@@ -111,6 +112,8 @@ mod tests_image_sample;
 mod tests_image_dims;
 #[cfg(test)]
 mod tests_lane;
+#[cfg(test)]
+mod tests_lane_xchg;
 #[cfg(test)]
 mod tests_mesh_alloc;
 #[cfg(test)]
@@ -413,6 +416,8 @@ pub(crate) struct Emitter<'a> {
     /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
     pub(crate) hi_lane_keys: victory_spirv::det::HashSet<(u8, u32)>,
     pub(crate) hi_lane_spills: HashMap<(u8, u32), Id>,
+    /// `v_readlane_b32` across the two host subgroups ([`lane_xchg`]).
+    pub(crate) lane_xchg: lane_xchg::LaneXchg,
 }
 
 impl<'a> Emitter<'a> {
@@ -539,6 +544,7 @@ impl<'a> Emitter<'a> {
             facts: finite::Facts::analyze(ir),
             hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
+            lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
         }
     }
 
@@ -956,6 +962,7 @@ impl<'a> Emitter<'a> {
             let arr = module.builder().array(u32_ty, 2);
             self.compute_sync = Some(module.global(arr, StorageClass::Workgroup).id);
         }
+        self.lane_xchg.declare(module);
         if std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1") {
             let b = module.builder();
             b.require_version(0x0001_0600);

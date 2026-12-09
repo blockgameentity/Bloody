@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 40] = [
+const KEYED: [&str; 41] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -123,6 +123,8 @@ const KEYED: [&str; 40] = [
     "VICTORY_LIFT_LEGACY_MUL",
     // AMD's unsigned divide lifted to `OpUDiv`/`OpUMod` or left expanded.
     "VICTORY_LIFT_UDIV",
+    // `1` exchanges cross-half `v_readlane` through shared memory (opt-in).
+    "VICTORY_LANE_XCHG",
 ];
 
 /// What identifies a translation beside its container: the translator

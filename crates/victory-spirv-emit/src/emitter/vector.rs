@@ -488,10 +488,16 @@ impl<'a> Emitter<'a> {
             // is masked to the wave's own width, which is what makes it a
             // lane of this wave rather than of a 32-lane host subgroup.
             "v_readlane_b32" => {
-                if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {
-                    return Err(past);
+                // A uniform point on a split wave exchanged it through
+                // workgroup memory already (`lane_xchg.rs`).
+                if let Some(word) = self.take_lane_xchg() {
+                    word
+                } else {
+                    if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {
+                        return Err(past);
+                    }
+                    self.read_lane(b, inst, &v)?
                 }
-                self.read_lane(b, inst, &v)?
             }
             // A compare writes a lane mask. Its value as a dword is the
             // per-lane condition, which is what a lane reading its own bit
