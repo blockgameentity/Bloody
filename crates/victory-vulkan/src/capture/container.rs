@@ -104,24 +104,42 @@ impl<W: Write + Seek> Writer<W> {
 
     /// Adds a section; a name used twice is an error, not an overwrite.
     pub fn section(&mut self, name: &str, data: &[u8]) -> Result<(), Error> {
+        self.check(name, data.len() as u64)?;
+        let stored = compress(data)?;
+        self.put(name, &stored, data.len() as u64)
+    }
+
+    /// Adds several sections, compressing them in parallel on `pool` (the caller's
+    /// own, sized to its CPU budget) and writing them in order.
+    pub fn sections_parallel(&mut self, items: &[(String, Vec<u8>)], pool: &rayon::ThreadPool) -> Result<(), Error> {
+        use rayon::prelude::*;
+        for (name, data) in items {
+            self.check(name, data.len() as u64)?;
+        }
+        let stored: Vec<std::io::Result<Vec<u8>>> = pool.install(|| items.par_iter().map(|(_, d)| compress(d)).collect());
+        for ((name, data), s) in items.iter().zip(stored) {
+            self.put(name, &s?, data.len() as u64)?;
+        }
+        Ok(())
+    }
+
+    fn check(&self, name: &str, len: u64) -> Result<(), Error> {
         if self.index.contains_key(name) {
             return Err(Error::Malformed(format!("section {name:?} written twice")));
         }
-        let wanted = self.raw_total.saturating_add(data.len() as u64);
+        let wanted = self.raw_total.saturating_add(len);
         if wanted > self.limit {
             return Err(Error::TooLarge { wanted, limit: self.limit });
         }
+        Ok(())
+    }
+
+    fn put(&mut self, name: &str, stored: &[u8], raw: u64) -> Result<(), Error> {
+        self.check(name, raw)?;
         let offset = self.out.stream_position()?;
-        let mut enc = zstd::Encoder::new(&mut self.out, 3)?;
-        enc.include_checksum(true)?;
-        enc.write_all(data)?;
-        enc.finish()?;
-        let end = self.out.stream_position()?;
-        self.index.insert(
-            name.to_owned(),
-            Entry { offset, stored: end - offset, raw: data.len() as u64 },
-        );
-        self.raw_total = wanted;
+        self.out.write_all(stored)?;
+        self.index.insert(name.to_owned(), Entry { offset, stored: stored.len() as u64, raw });
+        self.raw_total += raw;
         Ok(())
     }
 
@@ -271,6 +289,18 @@ mod tests {
     }
 
     #[test]
+    fn parallel_sections_read_back_like_serial_ones() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let items: Vec<(String, Vec<u8>)> = (0..8u8).map(|i| (format!("s{i}"), vec![i; 50_000 + usize::from(i)])).collect();
+        let mut w = Writer::new(Cursor::new(Vec::new()), 1 << 22).unwrap();
+        w.sections_parallel(&items, &pool).unwrap();
+        let mut r = Reader::new(Cursor::new(w.finish().unwrap().1.into_inner())).unwrap();
+        for (n, d) in &items {
+            assert_eq!(&r.section(n).unwrap(), d);
+        }
+    }
+
+    #[test]
     fn the_size_bound_holds() {
         let mut w = Writer::new(Cursor::new(Vec::new()), 100).unwrap();
         w.section("a", &[1u8; 60]).unwrap();
@@ -279,4 +309,14 @@ mod tests {
         assert!(w.section("b", &[1u8; 40]).is_ok());
         assert!(w.section("b", &[]).is_err(), "duplicate names are refused");
     }
+}
+
+/// One section's zstd frame, with a checksum.
+fn compress(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() / 3 + 64);
+    let mut enc = zstd::Encoder::new(&mut out, 3)?;
+    enc.include_checksum(true)?;
+    enc.write_all(data)?;
+    enc.finish()?;
+    Ok(out)
 }

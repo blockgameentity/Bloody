@@ -106,3 +106,13 @@ pub const DEFAULT_LIMIT: u64 = 4 << 30;
 
 #[cfg(test)]
 mod tests;
+
+/// The `commands.json` section for `submissions`.
+pub fn commands_json(submissions: &[Vec<CmdRec>]) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(submissions).map_err(|e| Error::Malformed(e.to_string()))
+}
+
+/// The `meta.json` section.
+pub fn meta_json(meta: &Meta) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(meta).map_err(|e| Error::Malformed(e.to_string()))
+}

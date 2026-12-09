@@ -81,7 +81,7 @@ pub(crate) struct Frame {
 struct State {
     frame: Frame,
     collecting: Option<String>,
-    initial: Option<snap::Contents>,
+    initial: Option<snap::Reading>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -191,10 +191,9 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
         };
         let min = n.saturating_sub(snap::recent_frames());
         state.frame = Frame::default();
-        let budget = collect::limit() / 2;
-        state.initial = Some(snap::read(min, budget, |c| c.writable && c.recent));
+        state.initial = Some(snap::begin("initial render targets", min, |c| c.writable && c.recent));
         state.collecting = Some(format!("{why}; captured frame is the next one ({})", n + 1));
-        tracing::info!(frame = n + 1, "VICTORY_CAPTURE: initial image state read; collecting the next frame");
+        tracing::info!(frame = n + 1, "VICTORY_CAPTURE: initial image copies enqueued; collecting the next frame");
         return;
     };
     let State { frame, initial, .. } = std::mem::take(&mut *state);
@@ -202,8 +201,13 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
     DONE.store(true, Ordering::Relaxed);
     let Some(dir) = dir() else { return };
     let presented = shown.and_then(crate::target::image_of_key);
-    match collect::write(dir, n, &why, frame, initial.unwrap_or_default(), presented) {
+    let job = collect::prepare(dir, n, &why, frame, initial.unwrap_or_default(), presented);
+    // The rest is the capture thread's: the title carries on.
+    let spawned = std::thread::Builder::new().name("capture".into()).spawn(move || match job.run() {
         Ok(report) => tracing::info!(%report, "frame capture written"),
-        Err(e) => tracing::error!(%e, "frame capture failed: no file was written"),
+        Err(e) => tracing::error!(%e, "frame capture failed: no .vcap was left behind"),
+    });
+    if let Err(e) = spawned {
+        tracing::error!(%e, "frame capture: the capture thread would not start");
     }
 }
