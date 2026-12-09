@@ -185,6 +185,9 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
+    /// The container's `PSV0` part when the translation came from a container
+    /// of the same stage: the types and interpolation of the signature rows.
+    pub psv: Option<std::sync::Arc<crate::psv::Psv>>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for

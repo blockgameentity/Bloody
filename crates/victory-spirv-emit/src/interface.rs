@@ -248,6 +248,7 @@ impl Interface {
             seen.push(key);
             let location = attribute_location(key.0);
             let variable = module.input_at(location, v4);
+            crate::psv_rows::flat_input(module, io, variable.id, key.0);
             // `interp.rs` collapses `v_interp_p1`/`v_interp_p2` to a plain load
             // of this `vec4` input so Vulkan's rasteriser interpolates UVs and
             // colours across the primitive. Only integer inputs require `Flat`
@@ -415,11 +416,18 @@ impl Interface {
                     l
                 }
             };
-            let variable = if stage == Stage::Mesh {
-                module.mesh_output_at(location, max_v, v4)
-            } else {
-                module.output_at(location, v4)
+            let ty = match key {
+                Key::Color(n) => crate::psv_rows::color_type(module, io, n, v4),
+                _ => v4,
             };
+            let variable = if stage == Stage::Mesh {
+                module.mesh_output_at(location, max_v, ty)
+            } else {
+                module.output_at(location, ty)
+            };
+            if let (Key::Param { row }, Target::Param { .. }) = (key, export.target) {
+                crate::psv_rows::flat_output(module, io, variable.id, row);
+            }
             // Smooth interpolation by default: matches `declare_fragment_inputs`
             // and `rect_gs`'s `vec4` outputs without `Flat`.
             self.outputs.insert(
