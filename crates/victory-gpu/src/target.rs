@@ -237,6 +237,7 @@ fn image_or_reuse(
             touch(key);
             return Some((true, false, None));
         }
+        crate::hazard::retiring(key, crate::hazard::Reason::DescChanged);
         made::retire(key);
     }
     if UNSUPPORTED
@@ -385,6 +386,9 @@ pub(crate) fn sampled_view(
     let key = resource as usize;
     if key == 0 {
         return None;
+    }
+    if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
+        crate::hazard::note_bind(crate::hazard::Side::Sampled, key, ptr as u64, &desc, "srv_committed");
     }
     if let Some(targets) = TARGETS.lock().as_mut()
         && let Some(target) = targets.get_mut(&key)

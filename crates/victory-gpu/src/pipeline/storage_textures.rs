@@ -87,11 +87,12 @@ pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32, shape: ViewS
         let mut guard = STORAGE_SLOTS.lock();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&resource)) {
             let desc_matches = entries.iter().all(|(_, _, then)| *then == now);
-            if !desc_matches || crate::target::stale(resource) {
+            if !desc_matches || crate::hazard::stale(resource) {
                 if let Some(m) = guard.as_mut() {
                     m.remove(&resource);
                 }
                 drop(guard);
+                crate::hazard::retiring(resource, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
                 crate::target::retire(resource);
             } else if let Some(&(_, slot, _)) = entries.iter().find(|&&(f, _, _)| f == view_key) {
                 drop(guard);
@@ -158,11 +159,12 @@ pub(crate) fn bind_storage_placed(
         let mut guard = STORAGE_PLACED_SLOTS.lock();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&addr)) {
             let desc_matches = entries.iter().all(|(_, _, _, then)| then == desc);
-            if !desc_matches || crate::target::stale(addr as usize) {
+            if !desc_matches || crate::hazard::stale(addr as usize) {
                 if let Some(m) = guard.as_mut() {
                     m.remove(&addr);
                 }
                 drop(guard);
+                crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
                 crate::target::retire(addr as usize);
             } else if let Some(&(_, _, slot, _)) =
                 entries.iter().find(|&&(f, v, _, _)| f == first && v == view_key)

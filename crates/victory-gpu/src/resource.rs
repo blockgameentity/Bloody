@@ -99,6 +99,11 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    /// `(dimension, format, width, height, mips, flags)`, for logs.
+    pub(crate) fn shape_summary(&self) -> (u32, u32, u64, u32, u16, u32) {
+        (self.dimension, self.format, self.width, self.height, self.mip_levels, self.flags)
+    }
+
     /// A 2D, single-mip texture description, for tests that only need the
     /// fields an upload reads.
     #[cfg(test)]

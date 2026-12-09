@@ -29,6 +29,7 @@ pub mod procfs;
 pub mod repeat;
 pub mod report;
 pub mod report_counters;
+pub mod report_hazards;
 pub mod report_diff;
 pub mod report_extra;
 pub mod report_gpu;

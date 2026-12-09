@@ -79,6 +79,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+mod hazard;
 pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;

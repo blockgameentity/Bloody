@@ -33,6 +33,7 @@ mod procfs;
 mod repeat;
 mod report;
 mod report_counters;
+mod report_hazards;
 mod report_diff;
 mod report_extra;
 mod report_gpu;

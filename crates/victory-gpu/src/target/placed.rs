@@ -124,6 +124,7 @@ pub(crate) fn sampled_placed_view(
     if addr < 0x10000 {
         return None;
     }
+    crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
     let frame = crate::frame::current();
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
@@ -143,6 +144,7 @@ pub(crate) fn sampled_placed_view(
             }
             // Made from a later level than this view reads: make it again.
             drop(targets);
+            crate::hazard::retiring(key, crate::hazard::Reason::MipBase);
             super::made::retire(key);
         }
     }

@@ -606,6 +606,7 @@ pub fn soak_with_env(
         pipelines.as_ref(),
         triage.as_ref(),
     );
+    let hazards = crate::report_hazards::Hazards::load(counters.as_ref(), std::path::Path::new(&log_file));
     let vuids = crate::report_progress::VuidSummary::load(std::path::Path::new(&log_file));
     if let Err(why) = crate::hot_shaders::extract_from_log(
         std::path::Path::new(&log_file),
@@ -724,6 +725,7 @@ pub fn soak_with_env(
         device_fault,
         triage,
         zero_pass,
+        hazards,
         milestones: crate::milestones::Milestones::from_log(std::path::Path::new(&log_file)),
         vuids,
         vs_lines: Vec::new(),

@@ -316,6 +316,7 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
         writable_remapped.sort_unstable();
         writable_remapped.dedup();
         for key in writable_remapped {
+            crate::hazard::retiring(key, crate::hazard::Reason::Remap);
             retire(key);
         }
     }
@@ -449,6 +450,7 @@ impl Drop for RetiredTarget {
 /// memory as it is now. The old image may still be named by a list in flight,
 /// so it is handed to `crate::remap` and freed once the GPU is past it.
 pub(crate) fn retire(key: usize) {
+    crate::hazard::forget(key);
     super::depth_twin::unregister_depth_uav_twin(key);
     UPLOADED.lock().as_mut().map(|set| set.remove(&key));
     if let Some(pk) = made_from().write().remove(key) {
@@ -525,6 +527,24 @@ pub(crate) fn retire_resource(key: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image a storage bind made GPU-written is not stale because title
+    /// memory changed (its content is the GPU's); a plain one still is.
+    #[test]
+    fn a_gpu_written_image_is_not_stale_because_memory_changed() {
+        use crate::hazard::{Side, note_bind, stale as hazard_stale};
+        let desc = ResourceDesc::sampled(41, 64, 64);
+        let (written, plain) = (0x7101usize, 0x7102usize);
+        uploaded(written, 0x70_0000, 0x4000, &desc);
+        uploaded(plain, 0x71_0000, 0x4000, &desc);
+        note_bind(Side::Storage, written, 0x70_0000, &desc, "test");
+        note_bind(Side::Sampled, written, 0x70_0000, &desc, "test");
+        assert_eq!(memory_changed(0x70_0000, 0x70_0100), 1);
+        assert_eq!(memory_changed(0x71_0000, 0x71_0100), 1);
+        assert!(!hazard_stale(written), "the GPU wrote it: keep the image");
+        assert!(hazard_stale(plain), "a CPU-made image is remade");
+        crate::hazard::forget(written);
+    }
 
     /// A change to memory an image was made from marks it once; a change
     /// beside it does not; a retired key is forgotten.

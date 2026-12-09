@@ -162,6 +162,8 @@ pub struct Report {
     pub triage: Option<crate::report_triage::PipelineTriage>,
     /// Why each `0.00%` render pass drew nothing (`passes.md` + `frame-dump.txt` + log).
     pub zero_pass: Option<crate::zero_pass_triage::ZeroPassTriage>,
+    /// Resource hazard detector findings (`hazard.*` counters and `run-*.log` examples).
+    pub hazards: Option<crate::report_hazards::Hazards>,
     /// Load milestones read from the run's whole log.
     pub milestones: Option<crate::milestones::Milestones>,
     /// Deduplicated Vulkan validation error VUIDs from `run-*.log`.
@@ -220,6 +222,7 @@ impl Report {
             device_fault: Vec::new(),
             triage: None,
             zero_pass: None,
+            hazards: None,
             milestones: None,
             vuids: crate::report_progress::VuidSummary::default(),
             vs_lines: Vec::new(),
@@ -381,6 +384,11 @@ impl Report {
         }
         if let Some(zero_pass) = &self.zero_pass {
             lines.extend(zero_pass.lines());
+        }
+        // Always present: "hazards: none" is an answer.
+        match &self.hazards {
+            Some(h) => lines.extend(h.lines()),
+            None => lines.push("hazards: none recorded (no counters file, no log)".to_owned()),
         }
         lines.extend(self.vuids.lines());
         if !self.frame_dump.is_empty() {
@@ -616,7 +624,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -672,6 +680,9 @@ impl Report {
             self.milestones
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::milestones::Milestones::json),
+            self.hazards
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::report_hazards::Hazards::json),
         )
     }
 

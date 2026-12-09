@@ -95,11 +95,12 @@ pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32
         let mut guard = SLOTS.lock();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&resource)) {
             let mem_matches = entries.iter().all(|(_, _, _, then)| *then == now);
-            if !mem_matches || crate::target::stale(resource) {
+            if !mem_matches || crate::hazard::stale(resource) {
                 if let Some(m) = guard.as_mut() {
                     m.remove(&resource);
                 }
                 drop(guard);
+                crate::hazard::retiring(resource, if mem_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
                 crate::target::retire(resource);
             } else if let Some(&(_, _, slot, _)) =
                 entries.iter().find(|&&(p, f, _, _)| p == plane && f == view_key)
@@ -192,11 +193,12 @@ pub(crate) fn placed_texture_cached(
     let mut map = PLACED_SLOTS.lock();
     let entries = map.as_ref()?.get(&addr)?;
     let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
-    if !desc_matches || crate::target::stale(addr as usize) {
+    if !desc_matches || crate::hazard::stale(addr as usize) {
         if let Some(m) = map.as_mut() {
             m.remove(&addr);
         }
         drop(map);
+        crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
         crate::target::retire(addr as usize);
         return None;
     }

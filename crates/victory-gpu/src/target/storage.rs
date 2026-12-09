@@ -89,6 +89,9 @@ pub(crate) fn storage_view(
         }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
+    if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
+        crate::hazard::note_bind(crate::hazard::Side::Storage, key, ptr as u64, &desc, "uav_committed");
+    }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
         tracing::warn!(
             resource = format_args!("{key:#x}"),
@@ -141,6 +144,7 @@ pub(crate) fn storage_placed_view(
         }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
+    crate::hazard::note_bind(crate::hazard::Side::Storage, key, addr, desc, "uav_placed");
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
         tracing::warn!(
             addr = format_args!("{addr:#x}"),

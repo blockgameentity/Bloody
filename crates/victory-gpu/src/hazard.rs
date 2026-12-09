@@ -1,0 +1,311 @@
+//! Resource hazard detector, always on and cheap: only image bind events
+//! (never draws) touch it.
+//!
+//! Hazard 1: a GPU-written texture read through a different Vulkan image. The
+//! title's texture memory is the common identity, but images are keyed by
+//! resource pointer (committed) or by address (placed), so a UAV and an SRV of
+//! one texture can land on two images; the reader then sees what the CPU copy
+//! held, not what the GPU wrote. This tracks every title-texture image that
+//! was bound (key, memory range, shape, whether a storage bind made it
+//! GPU-written, frame of the last storage bind) in an interval map by
+//! address, and counts:
+//!
+//! - `hazard.stale_image_read`: an SRV (or a later UAV) bind for memory that
+//!   overlaps an image of a different key that was written through storage
+//!   (or is being sampled, for the UAV-after-SRV order);
+//! - `hazard.gpu_written_retired`: a GPU-written image retired and so made
+//!   again from title memory, with the reason (`stale`, `desc`, `mip_base`).
+//!
+//! The first few of each are logged with `hazard:` so the soak report lists
+//! them; the counters go to the counters file through a provider.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::Mutex;
+
+use crate::resource::ResourceDesc;
+
+/// Examples logged per class.
+const LOG_FIRST: u64 = 24;
+
+type Shape = (u32, u32, u64, u32, u16, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Sampled = 0,
+    Storage = 1,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    key: usize,
+    end: u64,
+    shape: Shape,
+    written: bool,
+    last_storage_frame: u64,
+}
+
+/// One overlap finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub(crate) other_key: usize,
+    pub(crate) other_start: u64,
+    pub(crate) other_end: u64,
+    pub(crate) other_written: bool,
+    pub(crate) other_storage_frame: u64,
+}
+
+/// The interval map. `by_start` holds every tracked image by start address;
+/// `starts` finds a key's entry again.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    by_start: BTreeMap<u64, Vec<Entry>>,
+    starts: HashMap<usize, u64>,
+}
+
+impl Tracker {
+    /// Records a bind; returns images of other keys that overlap the range and
+    /// make this bind a hazard (`Sampled`: they were GPU-written; `Storage`:
+    /// they exist at all, so something may read them while this one writes).
+    pub(crate) fn bind(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> Vec<Found> {
+        let end = start.saturating_add(size.max(1));
+        let mut found = Vec::new();
+        'scan: for (&s, list) in self.by_start.range(..end) {
+            for e in list {
+                if e.key != key && e.end > start && (side == Side::Storage || e.written) {
+                    found.push(Found {
+                        other_key: e.key,
+                        other_start: s,
+                        other_end: e.end,
+                        other_written: e.written,
+                        other_storage_frame: e.last_storage_frame,
+                    });
+                    if found.len() >= 4 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        let mut written = false;
+        let mut last = 0;
+        if let Some(old) = self.starts.get(&key).copied()
+            && let Some(list) = self.by_start.get_mut(&old)
+            && let Some(i) = list.iter().position(|e| e.key == key)
+        {
+            let e = list.swap_remove(i);
+            if old == start {
+                written = e.written;
+                last = e.last_storage_frame;
+            }
+            if list.is_empty() {
+                self.by_start.remove(&old);
+            }
+        }
+        if side == Side::Storage {
+            written = true;
+            last = frame;
+        }
+        self.by_start.entry(start).or_default().push(Entry { key, end, shape, written, last_storage_frame: last });
+        self.starts.insert(key, start);
+        found
+    }
+
+    /// Forgets `key`; returns whether it was GPU-written, with its range.
+    pub(crate) fn forget(&mut self, key: usize) -> Option<(bool, u64, u64)> {
+        let start = self.starts.remove(&key)?;
+        let list = self.by_start.get_mut(&start)?;
+        let i = list.iter().position(|e| e.key == key)?;
+        let e = list.swap_remove(i);
+        if list.is_empty() {
+            self.by_start.remove(&start);
+        }
+        Some((e.written, start, e.end))
+    }
+
+    fn entry(&self, key: usize) -> Option<&Entry> {
+        self.by_start.get(self.starts.get(&key)?)?.iter().find(|e| e.key == key)
+    }
+
+    pub(crate) fn is_written(&self, key: usize) -> bool {
+        self.entry(key).is_some_and(|e| e.written)
+    }
+}
+
+static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+static STALE_READ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Why a GPU-written image was retired.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Reason {
+    Stale = 0,
+    DescChanged = 1,
+    MipBase = 2,
+    Remap = 3,
+}
+
+const REASONS: [Reason; 4] = [Reason::Stale, Reason::DescChanged, Reason::MipBase, Reason::Remap];
+
+impl Reason {
+    fn name(self) -> &'static str {
+        match self {
+            Reason::Stale => "stale",
+            Reason::DescChanged => "desc_changed",
+            Reason::MipBase => "mip_base",
+            Reason::Remap => "remap",
+        }
+    }
+}
+
+fn span(desc: &ResourceDesc) -> u64 {
+    crate::resource::texture_layout(desc).map_or(1, |t| t.size.max(1))
+}
+
+/// A title-texture image was bound as `side` (a Set 1 sampled view or a Set 2
+/// storage view). `key` is the target key, `addr` the title memory it shows.
+pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, via: &str) {
+    if addr < 0x10000 {
+        return;
+    }
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    BINDS[side as usize].fetch_add(1, Relaxed);
+    let size = span(desc);
+    let frame = crate::frame::current();
+    let shape = desc.shape_summary();
+    let found = {
+        let mut g = TRACKER.lock();
+        g.get_or_insert_with(Tracker::default).bind(side, key, addr, size, shape, frame)
+    };
+    for f in found {
+        let n = STALE_READ[side as usize].fetch_add(1, Relaxed);
+        if n < LOG_FIRST {
+            let (dim, fmt, w, h, mips, flags) = shape;
+            let order = if side == Side::Sampled { "srv_after_uav" } else { "uav_after_srv" };
+            tracing::warn!(
+                "hazard: stale_image_read order={order} via={via} frame={frame} this_key={key:#x} this=[{addr:#x},{:#x}) \
+                 other_key={:#x} other=[{:#x},{:#x}) other_gpu_written={} other_last_storage_frame={} \
+                 dim={dim} fmt={fmt} {w}x{h} mips={mips} flags={flags:#x}",
+                addr + size,
+                f.other_key,
+                f.other_start,
+                f.other_end,
+                f.other_written,
+                f.other_storage_frame,
+            );
+        }
+    }
+}
+
+/// `key` is about to be retired (and made again from title memory); counts it
+/// when the image was GPU-written. The caller still retires.
+pub(crate) fn retiring(key: usize, reason: Reason) {
+    let (written, shape) = {
+        let g = TRACKER.lock();
+        g.as_ref().and_then(|t| t.entry(key)).map_or((false, None), |e| (e.written, Some(e.shape)))
+    };
+    if !written {
+        return;
+    }
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    let n = RETIRED[reason as usize].fetch_add(1, Relaxed);
+    if n < LOG_FIRST {
+        tracing::warn!(
+            "hazard: gpu_written_retired reason={} key={key:#x} frame={} shape={shape:?}",
+            reason.name(),
+            crate::frame::current(),
+        );
+    }
+}
+
+/// `key` has no image any more.
+pub(crate) fn forget(key: usize) {
+    if let Some(t) = TRACKER.lock().as_mut() {
+        t.forget(key);
+    }
+}
+
+/// `target::stale(key)`, except that an image the GPU wrote is not stale because
+/// title memory changed: its content is the GPU's, and making it again from
+/// memory would hand every reader zeros (counted as `hazard.gpu_written_stale_kept`).
+pub(crate) fn stale(key: usize) -> bool {
+    let stale = crate::target::stale(key);
+    if stale && gpu_written(key) {
+        KEPT.fetch_add(1, Relaxed);
+        return false;
+    }
+    stale
+}
+
+/// Whether `key`'s image was written through a storage bind.
+pub(crate) fn gpu_written(key: usize) -> bool {
+    TRACKER.lock().as_ref().is_some_and(|t| t.is_written(key))
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    let (a, b) = (STALE_READ[0].load(Relaxed), STALE_READ[1].load(Relaxed));
+    out.push(("hazard.stale_image_read".into(), a + b));
+    out.push(("hazard.stale_image_read.srv_after_uav".into(), a));
+    out.push(("hazard.stale_image_read.uav_after_srv".into(), b));
+    out.push(("hazard.gpu_written_retired".into(), RETIRED.iter().map(|c| c.load(Relaxed)).sum()));
+    for r in REASONS {
+        out.push((format!("hazard.gpu_written_retired.{}", r.name()), RETIRED[r as usize].load(Relaxed)));
+    }
+    out.push(("hazard.gpu_written_stale_kept".into(), KEPT.load(Relaxed)));
+    out.push(("hazard.binds.sampled".into(), BINDS[0].load(Relaxed)));
+    out.push(("hazard.binds.storage".into(), BINDS[1].load(Relaxed)));
+    let (images, written) = TRACKER.lock().as_ref().map_or((0, 0), |t| {
+        let all: Vec<&Entry> = t.by_start.values().flatten().collect();
+        (all.len() as u64, all.iter().filter(|e| e.written).count() as u64)
+    });
+    out.push(("hazard.images".into(), images));
+    out.push(("hazard.images_gpu_written".into(), written));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SH: Shape = (3, 42, 64, 64, 1, 0x4);
+
+    #[test]
+    fn an_srv_over_a_uav_written_range_of_another_key_is_found() {
+        let mut t = Tracker::default();
+        assert!(t.bind(Side::Storage, 1, 0x10000, 0x4000, SH, 5).is_empty());
+        let found = t.bind(Side::Sampled, 2, 0x10000, 0x4000, SH, 6);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].other_key, 1);
+        assert!(found[0].other_written);
+        assert_eq!(found[0].other_storage_frame, 5);
+    }
+
+    #[test]
+    fn the_same_key_or_a_disjoint_range_is_not_a_hazard() {
+        let mut t = Tracker::default();
+        t.bind(Side::Storage, 1, 0x10000, 0x4000, SH, 5);
+        assert!(t.bind(Side::Sampled, 1, 0x10000, 0x4000, SH, 6).is_empty());
+        assert!(t.bind(Side::Sampled, 2, 0x14000, 0x4000, SH, 6).is_empty());
+        assert!(t.is_written(1), "a sampled bind keeps the written flag");
+    }
+
+    #[test]
+    fn a_sampled_image_nobody_wrote_is_no_hazard_for_an_srv() {
+        let mut t = Tracker::default();
+        t.bind(Side::Sampled, 1, 0x10000, 0x4000, SH, 5);
+        assert!(t.bind(Side::Sampled, 2, 0x10000, 0x4000, SH, 6).is_empty());
+        let found = t.bind(Side::Storage, 3, 0x12000, 0x1000, SH, 7);
+        assert_eq!(found.len(), 2, "a uav over two sampled images");
+    }
+
+    #[test]
+    fn forget_returns_the_written_flag_and_removes_the_range() {
+        let mut t = Tracker::default();
+        t.bind(Side::Storage, 1, 0x10000, 0x4000, SH, 5);
+        assert_eq!(t.forget(1), Some((true, 0x10000, 0x14000)));
+        assert!(t.bind(Side::Sampled, 2, 0x10000, 0x4000, SH, 6).is_empty());
+        assert_eq!(t.forget(1), None);
+    }
+}
