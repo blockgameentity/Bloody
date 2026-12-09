@@ -350,7 +350,8 @@ fn make(
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(format!("compute-{hash}.spv")), &translation.spirv);
     }
-    let module = match device.shader_module(&translation.spirv) {
+    let spirv = super::spirv_override::apply("compute", &hash.to_string(), &translation.spirv);
+    let module = match device.shader_module(&spirv) {
         Ok(module) => module,
         Err(e) => {
             super::vulkan::compute_refused(shaders, &format!("compute {hash} is not a module: {e}"));

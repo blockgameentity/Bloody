@@ -88,6 +88,16 @@ pub fn soak_with_env(
         p
     });
 
+    let frame_capture_dir = options.frame_capture.is_some().then(|| options.out.join("capture"));
+    let frame_capture_env: Vec<(&str, String)> = match (&options.frame_capture, &frame_capture_dir) {
+        (Some(pick), Some(dir)) => {
+            let _ = std::fs::create_dir_all(dir);
+            let mut env = crate::frame_capture::Pick::parse(pick).map(|p| p.env(dir)).unwrap_or_default();
+            env.push(("VICTORY_CAPTURE_MAX_MIB", std::env::var("VICTORY_CAPTURE_MAX_MIB").unwrap_or_else(|_| crate::frame_capture::Pick::MAX_MIB.to_string())));
+            env
+        }
+        _ => Vec::new(),
+    };
     let paths = crate::soak_paths::RunPaths::new(options, attempt_id, seq);
     let pipeline_stats = &paths.pipeline_stats;
     let gpu_stats_path = &paths.gpu_stats;
@@ -128,6 +138,7 @@ pub fn soak_with_env(
         .env("MIMALLOC_ARENA_EAGER_COMMIT", "0")
         .envs(seeded_data.as_ref().map(|p| ("VICTORY_DATA_DIR", p)))
         .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
+        .envs(frame_capture_env.iter().map(|(k, v)| (*k, v)))
         .envs(options.pass_dump.map(|f| ("VICTORY_PASS_DUMP", f.to_string())))
         .envs((options.validate || options.gpu_av).then_some((
             "VK_INSTANCE_LAYERS",
@@ -274,7 +285,7 @@ pub fn soak_with_env(
     let image_base = Arc::new(AtomicU64::new(0));
     let active_readers = Arc::new(AtomicUsize::new(0));
     let stop_matched = Arc::new(AtomicBool::new(false));
-    let stop_on: Arc<Option<String>> = Arc::new(options.stop_on.clone());
+    let stop_on: Arc<Option<String>> = Arc::new(options.stop_on.clone().or_else(|| options.frame_capture.is_some().then(|| crate::frame_capture::WRITTEN_LINE.to_owned())));
     let until_frame = options.until_frame;
     let wait_shot = options.screenshot.is_some();
 
@@ -355,7 +366,7 @@ pub fn soak_with_env(
             }
             if let Some(reached_at) = world_reached_at {
                 // Allow a short capture grace window so final frame-dump & screenshot land.
-                let grace = if options.frame_dump || options.screenshot.is_some() {
+                let grace = if options.frame_dump || options.screenshot.is_some() || options.frame_capture.is_some() {
                     options.stop_after.max(Duration::from_secs(2))
                 } else {
                     options.stop_after
@@ -727,6 +738,11 @@ pub fn soak_with_env(
         milestones: crate::milestones::Milestones::from_log(std::path::Path::new(&log_file)),
         vuids,
         vs_lines: Vec::new(),
+        frame_capture: options
+            .frame_capture
+            .as_deref()
+            .zip(frame_capture_dir.as_deref())
+            .map(|(asked, dir)| crate::frame_capture::FrameCapture::collect(asked, dir)),
         golden,
         revision: crate::revision::current(),
     };

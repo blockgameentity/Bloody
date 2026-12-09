@@ -14,6 +14,7 @@
 //! - `VICTORY_CAPTURE_KEEP=<needle>`: the first frame whose summary (one line
 //!   per pass and per `draw|dispatch <shaders>`) holds the needle, like
 //!   `VICTORY_FRAME_DUMP_KEEP`.
+//! - `VICTORY_CAPTURE_AUTO=1`: the first lit-world frame (see [`Latch::Lit`]).
 //! - neither: the first frame with 200 or more draws and dispatches.
 //! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 4096).
 //!
@@ -98,7 +99,7 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
     let state = guard.get_or_insert_with(State::default);
     let encode = state.collecting.is_some();
     let frame = &mut state.frame;
-    let want_lines = matches!(latch(), Latch::Needle(_));
+    let want_lines = matches!(latch(), Latch::Needle(_) | Latch::Lit);
     let mut pipe = 0u64;
     for stream in streams {
         let mut recs = Vec::with_capacity(if encode { stream.len() } else { 0 });
@@ -149,11 +150,20 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
     }
 }
 
+/// `--capture auto`: the draws that make a frame the lit world (harness `milestones.rs`: `LIT_DRAWN`,
+/// and the mesh and deferred pipelines it waits for).
+pub(crate) const LIT_WORK: u64 = 200;
+pub(crate) const LIT_MESH: &str = "MS_VS_Transform";
+pub(crate) const LIT_DEFERRED: &str = "PS_DeferredTextured";
+
 /// What picks the frame.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Latch {
     Frame(u64),
     Needle(String),
+    /// The soak's `--capture auto`: the world is lit (the harness's `lit` milestone): mesh and
+    /// deferred pipelines both drew and the frame has [`LIT_WORK`] or more draws and dispatches.
+    Lit,
     Busy,
 }
 
@@ -162,6 +172,8 @@ impl Latch {
         let get = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
         if let Some(n) = get("VICTORY_CAPTURE_KEEP") {
             Latch::Needle(n)
+        } else if get("VICTORY_CAPTURE_AUTO").is_some_and(|v| v != "0") {
+            Latch::Lit
         } else if let Some(n) = get("VICTORY_CAPTURE_FRAME").and_then(|s| s.parse().ok()) {
             Latch::Frame(n)
         } else {
@@ -189,6 +201,12 @@ impl Latch {
                 .into_iter()
                 .find(|l| l.contains(needle.as_str()))
                 .map(|l| format!("needle {needle:?} in {l:?}")),
+            Latch::Lit => {
+                let lines = Self::lines(frame, label);
+                let has = |s: &str| lines.iter().any(|l| l.contains(s));
+                (frame.work >= LIT_WORK && has(LIT_MESH) && has(LIT_DEFERRED))
+                    .then(|| format!("lit world: {} draws+dispatches with {LIT_MESH} and {LIT_DEFERRED}", frame.work))
+            }
             Latch::Busy => (frame.work >= 200).then(|| format!("first frame with {} draws+dispatches", frame.work)),
         }
     }

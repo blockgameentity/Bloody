@@ -81,6 +81,9 @@ pub fn collect_from(
     if let Some(speed) = options.speed_setting() {
         out.push(format!("--speed={speed}"));
     }
+    if let Some(pick) = &options.frame_capture {
+        out.push(format!("--capture={pick}"));
+    }
     if let Some(ms) = options.frame_step {
         out.push(format!("--frame-step={ms}"));
     }

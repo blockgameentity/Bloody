@@ -170,6 +170,8 @@ pub struct Report {
     pub vs_lines: Vec<String>,
     /// Comparison of the captured `shown.png` against `--golden <ref.png>`.
     pub golden: Option<crate::picture_diff::GoldenDiff>,
+    /// The frame capture `--capture` asked for: where it is and whether it replays.
+    pub frame_capture: Option<crate::frame_capture::FrameCapture>,
     pub revision: crate::revision::Revision,
 }
 
@@ -224,6 +226,7 @@ impl Report {
             vuids: crate::report_progress::VuidSummary::default(),
             vs_lines: Vec::new(),
             golden: None,
+            frame_capture: None,
             revision: crate::revision::Revision::default(),
         }
     }
@@ -348,6 +351,9 @@ impl Report {
         }
         if let Some(golden) = &self.golden {
             lines.push(golden.line());
+        }
+        if let Some(c) = &self.frame_capture {
+            lines.push(c.line());
         }
         if let Some(note) =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2)
@@ -616,7 +622,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -632,6 +638,9 @@ impl Report {
             self.golden
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::picture_diff::GoldenDiff::json),
+            self.frame_capture
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), crate::frame_capture::FrameCapture::json),
             self.capture
                 .0
                 .as_deref()

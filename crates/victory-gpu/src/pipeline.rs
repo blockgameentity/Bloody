@@ -1338,6 +1338,7 @@ mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 #[cfg(not(windows))]
 pub(crate) mod compute;
+pub(crate) mod spirv_override;
 pub mod pc_graphics;
 pub use pc_graphics::{
     raytracing_enabled, set_raytracing_enabled, set_vignette_enabled, vignette_enabled,
