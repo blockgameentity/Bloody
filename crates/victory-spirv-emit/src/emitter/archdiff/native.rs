@@ -1,0 +1,535 @@
+//! The reference side: native GFX10 run on `victory-isa-ref`.
+//!
+//! Decoding is `victory_shader::gfx10`'s (the encoding is a fact, shared);
+//! what an instruction *does* is `victory_isa_ref::run_one`, or, for control
+//! flow, EXEC handling and memory, the few rules written out here from the
+//! manual. One lane executes (EXEC is that lane's bit alone, the shape the
+//! one-invocation simulator has); an instruction neither knows is a counted
+//! skip, never a guess.
+
+use std::collections::{BTreeMap, HashMap};
+
+use victory_isa_ref::{Op, Operands, Source, Wave, run_one};
+use victory_isa_ref::{Dest, WAVE_LANES};
+use victory_shader::gfx10::{Fields, Instruction, NULL, Operand, Valu};
+
+use super::fake::Mem;
+
+/// Which register a write lands in, for triage.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Key {
+    S(u8),
+    V(u8),
+    Scc,
+}
+
+/// What a finished native run leaves.
+pub struct Done {
+    pub wave: Wave,
+    /// The mnemonic that last wrote each register.
+    pub writer: BTreeMap<Key, &'static str>,
+    pub steps: usize,
+    pub taint: std::collections::BTreeSet<Key>,
+}
+
+pub struct Native<'a> {
+    pub wave: Wave,
+    pub wave64: bool,
+    pub lane: usize,
+    pub mem: &'a mut Mem,
+    pub writer: BTreeMap<Key, &'static str>,
+    pub(super) now: &'static str,
+    pub(super) lds: Vec<u8>,
+    /// Registers holding descriptor words (or values computed from them): the
+    /// stamped form the translator holds differs by design, so they are not compared.
+    pub taint: std::collections::BTreeSet<Key>,
+    /// Whether the register writes of the instruction now running are tainted.
+    pub(super) tainting: bool,
+}
+
+const IGNORED: &[&str] = &[
+    "s_nop", "s_waitcnt", "s_waitcnt_vmcnt", "s_waitcnt_vscnt", "s_waitcnt_lgkmcnt",
+    "s_waitcnt_expcnt", "s_inst_prefetch", "v_nop", "s_setprio", "s_clause", "s_barrier",
+    "s_setreg_imm32_b32", "s_denorm_mode", "s_round_mode", "s_code_end", "s_icache_inv",
+    "s_dcache_inv", "s_gl1_inv", "buffer_gl0_inv", "buffer_gl1_inv", "s_waitcnt_depctr",
+    "s_delay_alu", "s_ttracedata", "s_sleep",
+];
+
+pub fn run(
+    list: &[Instruction],
+    wave64: bool,
+    wave: Wave,
+    lane: usize,
+    mem: &mut Mem,
+    max_steps: usize,
+    taint: std::collections::BTreeSet<Key>,
+) -> Result<Done, String> {
+    let at: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
+    let mut n = Native { wave, wave64, lane, mem, writer: BTreeMap::new(), now: "", lds: vec![0; 0x10000], taint, tainting: false };
+    let mut pc = 0usize;
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > max_steps {
+            return Err("bound: the native program does not stop".into());
+        }
+        let inst = list.get(pc).ok_or("ref: ran off the code")?;
+        let name = inst.name().ok_or("ref: unknown opcode")?;
+        n.now = name;
+        n.tainting = false;
+        let fields = inst.fields(wave64);
+        let next = inst.offset + 4 * inst.words.len();
+        let mut target = None;
+        if name == "s_endpgm" {
+            return Ok(Done { wave: n.wave, writer: n.writer, steps, taint: n.taint });
+        } else if IGNORED.contains(&name) {
+        } else if name == "s_branch" || name.starts_with("s_cbranch_") {
+            let Fields::Sopp { imm } = fields else { return Err("ref: branch fields".into()) };
+            let taken = match name {
+                "s_branch" => true,
+                "s_cbranch_scc0" => !n.wave.scc,
+                "s_cbranch_scc1" => n.wave.scc,
+                "s_cbranch_vccz" => n.wave.vcc == 0,
+                "s_cbranch_vccnz" => n.wave.vcc != 0,
+                "s_cbranch_execz" => n.wave.exec == 0,
+                "s_cbranch_execnz" => n.wave.exec != 0,
+                other => return Err(format!("ref: {other}")),
+            };
+            if taken {
+                target = Some((next as i64 + 4 * i64::from(imm as i16)) as usize);
+            }
+        } else if !n.special(name, &fields)? && !n.memory(name, &fields)? && !n.lds(name, &fields)? {
+            n.alu(name, &fields)?;
+        }
+        pc = match target {
+            Some(t) => *at.get(&t).ok_or("ref: branch into an instruction")?,
+            None => pc + 1,
+        };
+    }
+}
+
+fn pairs(wave64: bool) -> u32 {
+    if wave64 { 2 } else { 1 }
+}
+
+impl Native<'_> {
+    pub(super) fn mask_all(&self) -> u64 {
+        if self.wave64 { u64::MAX } else { u64::from(u32::MAX) }
+    }
+
+    fn taint_key(&mut self, key: Key) {
+        if self.tainting {
+            self.taint.insert(key);
+        } else {
+            self.taint.remove(&key);
+        }
+    }
+
+    /// Whether an operand reads a tainted register.
+    pub(super) fn tainted(&self, op: &Operand) -> bool {
+        match *op {
+            // A lane mask (VCC, EXEC) is the wave's, not a register of this lane: the
+            // translator keeps it as control flow and ballots.
+            Operand::Scalar { code: 106 | 107 | 126 | 127, .. } => true,
+            Operand::Scalar { code, dwords } if code <= 105 => {
+                (0..dwords.max(1)).any(|k| self.taint.contains(&Key::S(code + k)))
+            }
+            Operand::Vector { reg, dwords } => (0..dwords.max(1)).any(|k| self.taint.contains(&Key::V(reg + k))),
+            _ => false,
+        }
+    }
+
+    fn set_writer(&mut self, key: Key) {
+        let now = self.now;
+        self.writer.insert(key, now);
+    }
+
+    /// One 32-bit read of an operand at the executing lane.
+    pub(super) fn read(&self, op: &Operand) -> Result<u32, String> {
+        Ok(match *op {
+            Operand::Scalar { code, .. } => match code {
+                0..=105 => self.wave.sgpr[code as usize],
+                106 => self.wave.vcc as u32,
+                107 => (self.wave.vcc >> 32) as u32,
+                124 => self.wave.sgpr[124],
+                NULL => 0,
+                126 => self.wave.exec as u32,
+                127 => (self.wave.exec >> 32) as u32,
+                other => return Err(format!("ref: scalar operand {other}")),
+            },
+            Operand::Vector { reg, .. } => self.wave.vgpr[reg as usize][self.lane],
+            Operand::Literal(v) => v,
+            Operand::Const(c) => match c {
+                128 => 0,
+                129..=192 => u32::from(c) - 128,
+                193..=208 => (-(i32::from(c) - 192)) as u32,
+                240 => 0.5f32.to_bits(),
+                241 => (-0.5f32).to_bits(),
+                242 => 1.0f32.to_bits(),
+                243 => (-1.0f32).to_bits(),
+                244 => 2.0f32.to_bits(),
+                245 => (-2.0f32).to_bits(),
+                246 => 4.0f32.to_bits(),
+                247 => (-4.0f32).to_bits(),
+                248 => 0.159_154_94f32.to_bits(),
+                251 => u32::from(self.wave.vcc == 0),
+                252 => u32::from(self.wave.exec == 0),
+                253 => u32::from(self.wave.scc),
+                other => return Err(format!("ref: constant operand {other}")),
+            },
+            Operand::Attr { .. } => return Err("ref: interpolation operand".into()),
+        })
+    }
+
+    /// A 64-bit read: a pair of registers, or a constant extended as the
+    /// manual says (inline integers sign-extend, a literal zero-extends).
+    pub(super) fn read64(&self, op: &Operand) -> Result<u64, String> {
+        Ok(match *op {
+            Operand::Scalar { code: 106, .. } => self.wave.vcc,
+            Operand::Scalar { code: 126, .. } => self.wave.exec,
+            Operand::Scalar { code, dwords: 2 } if code <= 104 => {
+                u64::from(self.wave.sgpr[code as usize])
+                    | u64::from(self.wave.sgpr[code as usize + 1]) << 32
+            }
+            Operand::Vector { reg, dwords: 2 } => {
+                u64::from(self.wave.vgpr[reg as usize][self.lane])
+                    | u64::from(self.wave.vgpr[reg as usize + 1][self.lane]) << 32
+            }
+            Operand::Const(c @ (128..=208)) => i64::from(self.read(&Operand::Const(c))? as i32) as u64,
+            Operand::Literal(v) => u64::from(v),
+            _ => u64::from(self.read(op)?),
+        })
+    }
+
+    pub(super) fn write32(&mut self, op: &Operand, v: u32) -> Result<(), String> {
+        match *op {
+            Operand::Scalar { code, .. } => match code {
+                0..=105 => {
+                    self.wave.sgpr[code as usize] = v;
+                    self.set_writer(Key::S(code));
+                    self.taint_key(Key::S(code));
+                }
+                106 => self.wave.vcc = (self.wave.vcc & !0xffff_ffff) | u64::from(v),
+                107 => self.wave.vcc = (self.wave.vcc & 0xffff_ffff) | u64::from(v) << 32,
+                124 => self.wave.sgpr[124] = v,
+                NULL => {}
+                126 => self.wave.exec = (self.wave.exec & !0xffff_ffff) | u64::from(v),
+                127 => self.wave.exec = (self.wave.exec & 0xffff_ffff) | u64::from(v) << 32,
+                other => return Err(format!("ref: write scalar {other}")),
+            },
+            Operand::Vector { reg, .. } => {
+                self.wave.vgpr[reg as usize][self.lane] = v;
+                self.set_writer(Key::V(reg));
+                self.taint_key(Key::V(reg));
+            }
+            _ => return Err("ref: write to a non-register".into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn write64(&mut self, op: &Operand, v: u64) -> Result<(), String> {
+        match *op {
+            Operand::Scalar { code: 106, .. } => self.wave.vcc = v & self.mask_all(),
+            Operand::Scalar { code: 126, .. } => self.wave.exec = v & self.mask_all(),
+            Operand::Scalar { code, .. } if code <= 104 => {
+                self.write32(&Operand::Scalar { code, dwords: 1 }, v as u32)?;
+                self.write32(&Operand::Scalar { code: code + 1, dwords: 1 }, (v >> 32) as u32)?;
+            }
+            Operand::Vector { reg, .. } => {
+                self.write32(&Operand::Vector { reg, dwords: 1 }, v as u32)?;
+                self.write32(&Operand::Vector { reg: reg + 1, dwords: 1 }, (v >> 32) as u32)?;
+            }
+            _ => return Err("ref: 64-bit write to a non-register".into()),
+        }
+        Ok(())
+    }
+
+    /// A lane-mask destination: one dword in wave32, a pair in wave64.
+    fn write_mask(&mut self, op: &Operand, m: u64) -> Result<(), String> {
+        self.tainting = true;
+        let m = m & self.mask_all();
+        if self.wave64 {
+            self.write64(op, m)
+        } else {
+            self.write32(op, m as u32)
+        }
+    }
+
+    fn read_mask(&self, op: &Operand) -> Result<u64, String> {
+        if self.wave64 { self.read64(op) } else { Ok(u64::from(self.read(op)?)) }
+    }
+
+    /// Rules `run_one` has no op for: SOPK moves and the `saveexec` family.
+    fn special(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
+        let Fields::Sop { dst, src, imm } = f else { return Ok(false) };
+        if name == "s_movk_i32" {
+            let (Some(d), Some(i)) = (dst, imm) else { return Ok(false) };
+            self.write32(d, i32::from(*i as i16) as u32)?;
+            return Ok(true);
+        }
+        let Some(base) = name.strip_suffix("_saveexec_b64").or(name.strip_suffix("_saveexec_b32"))
+        else {
+            return Ok(false);
+        };
+        let (Some(d), [s]) = (dst, src.as_slice()) else { return Ok(false) };
+        let wide = name.ends_with("b64");
+        self.tainting = true;
+        let a = if wide { self.read64(s)? } else { u64::from(self.read(s)?) };
+        let e = self.wave.exec;
+        let r = match base {
+            "s_and" => a & e,
+            "s_or" => a | e,
+            "s_xor" => a ^ e,
+            "s_andn2" => a & !e,
+            "s_orn2" => a | !e,
+            "s_nand" => !(a & e),
+            "s_nor" => !(a | e),
+            "s_xnor" => !(a ^ e),
+            other => return Err(format!("ref: {other}_saveexec")),
+        };
+        let r = if wide { r } else { r & 0xffff_ffff };
+        if wide { self.write64(d, e)? } else { self.write32(d, e as u32)? }
+        self.wave.exec = r & self.mask_all();
+        self.wave.scc = self.wave.exec != 0;
+        self.set_writer(Key::Scc);
+        Ok(true)
+    }
+
+    fn alu(&mut self, name: &'static str, f: &Fields) -> Result<(), String> {
+        let alias = match name {
+            "v_fmac_f32" | "v_fmaak_f32" | "v_fmamk_f32" => Some(Op::VFmaF32),
+            "v_add_co_ci_u32" => Some(Op::VAddcU32),
+            "v_sub_co_ci_u32" => Some(Op::VSubbU32),
+            _ => None,
+        };
+        let op = if alias.is_some() { alias } else { Op::from_name(name) }
+            .ok_or_else(|| format!("ref: no semantics for {name}"))?;
+        let info = op.info();
+        let (dst, srcs, valu, imm): (Option<Operand>, Vec<Operand>, Option<&Valu>, u32) = match f {
+            Fields::Sop { dst, src, imm } => {
+                let mut s = src.clone();
+                if imm.is_some() && s.is_empty() {
+                    s.extend(*dst);
+                }
+                (*dst, s, None, imm.map_or(0, |i| u32::from(i)))
+            }
+            Fields::Valu(v) => {
+                if v.dpp.is_some() || (v.opsel != 0 && name.contains("16")) {
+                    return Err(format!("ref: modifier (dpp/opsel) on {name}"));
+                }
+                if v.sdwa.is_some() && matches!(info.dest, Dest::Vcc | Dest::Exec) {
+                    return Err(format!("ref: sdwa compare {name}"));
+                }
+                if name.contains("readlane") && name != "v_readfirstlane_b32" {
+                    return Err("ref: single-lane model has no readlane".into());
+                }
+                (v.dst, v.src.clone(), Some(v), 0)
+            }
+            _ => return Err(format!("ref: encoding of {name}")),
+        };
+        // `v_fmac_f32` accumulates into its destination: the fma's third source.
+        let mut srcs = srcs;
+        match name {
+            "v_fmac_f32" => {
+                srcs.truncate(2);
+                srcs.extend(dst);
+            }
+            // `D = S0 * S1 + K` and `D = S0 * K + S1`; the decoder keeps the literal
+            // in operand order.
+            "v_fmaak_f32" | "v_fmamk_f32" if srcs.len() == 3 => {}
+            _ => {}
+        }
+        // A read-modify-write scalar (`s_bitset*`) names its destination first.
+        if srcs.len() + 1 == info.sources as usize && dst.is_some() && matches!(f, Fields::Sop { .. }) {
+            srcs.insert(0, dst.expect("checked"));
+        }
+        let mut used = (info.sources as usize).min(3);
+        if name == "v_readfirstlane_b32" {
+            used = 1;
+        }
+        if srcs.len() < used {
+            return Err(format!("ref: {name} operand shape"));
+        }
+        let mut sources = Vec::new();
+        for (k, s) in srcs.iter().take(used).enumerate() {
+            let mut one = self.source(s, is_wide(s, name, k))?;
+            if let Some(sd) = valu.and_then(|v| v.sdwa).filter(|_| k < 2) {
+                let (sel, sext) = (sd.src_sel[k], sd.sext >> k & 1 != 0);
+                one.scalar = sdwa_pick(one.scalar, sel, sext);
+                one.lanes = one.lanes.map(|w| sdwa_pick(w, sel, sext));
+            }
+            if let Some(v) = valu {
+                one = self.modify(one, v, k, name)?;
+            }
+            sources.push(one);
+        }
+        let mask_in = match (valu, srcs.get(used)) {
+            (Some(_), Some(m)) => self.read_mask(m)?,
+            _ => self.wave.vcc,
+        };
+        let mut operands = Operands::with(&sources)
+            .exec(self.wave.exec)
+            .vcc(mask_in)
+            .scc(self.wave.scc)
+            .literal(imm)
+            .lane(self.lane);
+        if let Some(v) = valu {
+            operands = operands.with_clamp(v.clamp);
+        }
+        let out = run_one(op, &operands);
+        self.tainting = srcs.iter().any(|s| self.tainted(s));
+        if self.tainting && (info.writes_scc || info.dest == Dest::Scc) {
+            self.taint.insert(Key::Scc);
+        } else if info.writes_scc || info.dest == Dest::Scc {
+            self.taint.remove(&Key::Scc);
+        }
+        match info.dest {
+            Dest::Sgpr => {
+                let d = dst.ok_or("ref: no destination")?;
+                if info.pair {
+                    self.write64(&d, out.scalar as u64 | (out.pair & 0xffff_ffff) << 32)?;
+                } else {
+                    self.write32(&d, out.scalar)?;
+                }
+                if info.writes_scc {
+                    self.wave.scc = out.scc;
+                    self.set_writer(Key::Scc);
+                }
+            }
+            Dest::Scc => {
+                self.wave.scc = out.scc;
+                self.set_writer(Key::Scc);
+            }
+            Dest::Vgpr => {
+                if self.wave.exec >> self.lane & 1 != 0 {
+                    let d = dst.ok_or("ref: no destination")?;
+                    if info.pair {
+                        return Err(format!("ref: 64-bit vector result of {name}"));
+                    }
+                    let mut r = out.vector[self.lane];
+                    if let Some(v) = valu {
+                        r = omod(name, v.omod, r);
+                        if let Some(sd) = v.sdwa {
+                            r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
+                        }
+                    }
+                    self.write32(&d, r)?;
+                }
+                if info.writes_vcc {
+                    let c = valu.and_then(|v| v.carry).unwrap_or(Operand::Scalar { code: 106, dwords: 2 });
+                    self.write_mask(&c, out.vcc)?;
+                }
+            }
+            Dest::Vcc => {
+                let d = dst.ok_or("ref: no destination")?;
+                self.write_mask(&d, out.vcc & self.wave.exec)?;
+            }
+            Dest::Exec => {
+                self.wave.exec = out.exec & self.mask_all();
+            }
+        }
+        let _ = (pairs(self.wave64), WAVE_LANES);
+        Ok(())
+    }
+
+    /// One source operand as the oracle's [`Source`].
+    fn source(&self, op: &Operand, wide: bool) -> Result<Source, String> {
+        if wide {
+            if let Operand::Vector { reg, dwords: 2 } = *op {
+                let (mut lo, mut hi) = ([0; WAVE_LANES], [0; WAVE_LANES]);
+                lo[self.lane] = self.wave.vgpr[reg as usize][self.lane];
+                hi[self.lane] = self.wave.vgpr[reg as usize + 1][self.lane];
+                return Ok(Source::pair_of(&lo, &hi));
+            }
+            return Ok(Source::pair(self.read64(op)?));
+        }
+        if let Operand::Vector { .. } = op {
+            let mut s = Source::of(0);
+            s.lanes[self.lane] = self.read(op)?;
+            s.scalar = s.lanes[self.lane];
+            return Ok(s);
+        }
+        Ok(Source::of(self.read(op)?))
+    }
+
+    /// VOP3 `neg`/`abs` on a 32-bit float source; anything else is refused.
+    fn modify(&self, mut s: Source, v: &Valu, k: usize, name: &str) -> Result<Source, String> {
+        let (neg, abs) = (v.neg >> k & 1 != 0, v.abs >> k & 1 != 0);
+        if !neg && !abs {
+            return Ok(s);
+        }
+        if !name.ends_with("_f32") && !name.contains("_f32_") {
+            return Err(format!("ref: neg/abs on {name}"));
+        }
+        let f = |w: u32| {
+            let w = if abs { w & 0x7fff_ffff } else { w };
+            if neg { w ^ 0x8000_0000 } else { w }
+        };
+        s.scalar = f(s.scalar);
+        s.lanes = s.lanes.map(f);
+        Ok(s)
+    }
+}
+
+/// Whether source `k` of `name` is read as 64 bits: a register pair, or a
+/// constant feeding the 64-bit operand of a `_b64`/`_i64`/`_u64` op (a shift
+/// count or bit-field operand stays 32-bit).
+fn is_wide(op: &Operand, name: &str, k: usize) -> bool {
+    match op {
+        Operand::Scalar { dwords: 2, .. } | Operand::Vector { dwords: 2, .. } => true,
+        Operand::Const(_) | Operand::Literal(_) => {
+            let sixty_four = name.ends_with("_b64") || name.ends_with("_i64") || name.ends_with("_u64");
+            let count = k == 1 && (name.contains("lsh") || name.contains("ash") || name.contains("bfe"));
+            sixty_four && !count
+        }
+        _ => false,
+    }
+}
+
+/// An SDWA source select: byte 0-3, word 4-5 (low, high) or the dword, with
+/// the selected field zero- or sign-extended.
+fn sdwa_pick(w: u32, sel: u8, sext: bool) -> u32 {
+    let (shift, bits) = match sel {
+        0..=3 => (8 * u32::from(sel), 8),
+        4 => (0, 16),
+        5 => (16, 16),
+        _ => return w,
+    };
+    let field = (w >> shift) & ((1u32 << bits) - 1);
+    if sext { (((field << (32 - bits)) as i32) >> (32 - bits)) as u32 } else { field }
+}
+
+/// An SDWA destination: the result lands in the selected field; the rest
+/// pads with zeros (0), the sign (1) or keeps `old` (2).
+fn sdwa_put(r: u32, old: u32, sel: u8, unused: u8) -> u32 {
+    let (shift, bits) = match sel {
+        0..=3 => (8 * u32::from(sel), 8),
+        4 => (0, 16),
+        5 => (16, 16),
+        _ => return r,
+    };
+    let mask = ((1u32 << bits) - 1) << shift;
+    let field = (r << shift) & mask;
+    match unused {
+        1 => {
+            let signed = ((((r << (32 - bits)) as i32) >> (32 - bits)) as u32) & !mask;
+            signed | field
+        }
+        2 => (old & !mask) | field,
+        _ => field,
+    }
+}
+
+/// The VOP3 output modifier on a 32-bit float result: x2, x4 or /2.
+fn omod(name: &str, mode: u8, bits: u32) -> u32 {
+    if mode == 0 || !name.contains("f32") {
+        return bits;
+    }
+    let f = f32::from_bits(bits);
+    (match mode {
+        1 => f * 2.0,
+        2 => f * 4.0,
+        _ => f * 0.5,
+    })
+    .to_bits()
+}

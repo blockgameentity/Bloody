@@ -1,0 +1,296 @@
+//! One comparison: the same program, seed and lane on both sides.
+
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use victory_isa_ref::Wave;
+use victory_shader::io::{self, Input};
+use victory_shader::ir::{self, Reg};
+use victory_shader::native::{HwStage, NativeProgram, RootType, StageIo};
+
+use super::fake::{Mem, Side, WINDOW, mix};
+use super::native::{self, Key};
+use crate::emitter::sim::{self, Val, mem::Hooks};
+
+/// The outcome of one (program, seed, lane) case.
+#[derive(Debug)]
+pub enum Verdict {
+    Match { registers: usize, stores: usize, unmaterialised: usize },
+    /// Distinct classes, each `kind:opcode`, and one line of detail each.
+    Mismatch(Vec<(String, String)>),
+    /// Not compared, and why (`ref:`, `translate:`, `sim:`, `input:`, `bound:`).
+    Skip(String),
+}
+
+/// Where the harness puts the pointer-check header.
+const GUARD_HEADER: u64 = 0x7000_0000;
+
+/// What the translated module's fake memory answers.
+struct SimHooks {
+    mem: Mem,
+    block: Vec<u64>,
+    lane: u32,
+}
+
+impl Hooks for SimHooks {
+    fn storage(&mut self, _set: u32, _binding: u32) -> Option<Vec<u64>> {
+        Some(self.block.clone())
+    }
+    fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        self.mem.read(address, bytes)
+    }
+    fn store(&mut self, address: u64, bytes: u32, value: u64) {
+        self.mem.write(address, bytes, value);
+    }
+    fn step_limit(&self) -> u64 {
+        300_000
+    }
+    fn lane(&self) -> u32 {
+        self.lane
+    }
+}
+
+fn silence_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+}
+
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    let text = p
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "panic".into());
+    text.lines().next().unwrap_or("").chars().take(90).collect()
+}
+
+/// Seeds, root values and where the descriptor windows are.
+struct Setup {
+    wave: Wave,
+    block: Vec<u64>,
+    windows: Vec<(u64, u64, u64)>,
+    lane: usize,
+    group: [u32; 3],
+    local: [u32; 3],
+    /// Registers that hold root pointers: the translator keeps them as parameters, not registers.
+    pointers: std::collections::BTreeSet<Key>,
+}
+
+fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane: usize) -> Result<Setup, String> {
+    let StageIo::Cs(cs) = &program.io else { return Err("input: not a compute program".into()) };
+    let mut wave = Wave::new();
+    let mut block = vec![0u64; 128];
+    let mut windows = Vec::new();
+    let mut constants = 64u64;
+    let mut pointers = std::collections::BTreeSet::new();
+    let mut seen = std::collections::HashSet::new();
+    // Samplers share a root slot with the table ranges beside them; the table wins.
+    let mut order: Vec<usize> = (0..program.layout.len()).collect();
+    order.sort_by_key(|&i| matches!(program.layout[i].root, RootType::SamplerHeap | RootType::ImmediateSampler));
+    for n in order {
+        let param = &program.layout[n];
+        // Ranges of one table share its root slot and its SGPRs.
+        if !seen.insert((param.slot, param.user_data, param.root == RootType::Constants)) {
+            continue;
+        }
+        let first = program.stage.user_sgpr(param.user_data) as usize;
+        let rnd = |k: u64| mix(seed ^ (n as u64) << 20 ^ k);
+        match param.root {
+            RootType::Constants => {
+                block[param.slot as usize] = constants;
+                for k in 0..u64::from(param.sgprs.min(64)) {
+                    let word = (rnd(k) % 61) as u32;
+                    wave.sgpr[first + k as usize] = word;
+                    let at = (constants + k / 2) as usize;
+                    block[at] |= u64::from(word) << (32 * (k % 2));
+                }
+                constants += u64::from(param.sgprs).div_ceil(2);
+            }
+            RootType::Descriptor => {
+                pointers.extend([Key::S(first as u8), Key::S(first as u8 + 1)]);
+                let address = (0x20u64 << 32) + ((n as u64) << 28);
+                block[param.slot as usize] = address;
+                wave.sgpr[first] = address as u32;
+                wave.sgpr[first + 1] = (address >> 32) as u32;
+            }
+            RootType::Table => {
+                pointers.extend([Key::S(first as u8), Key::S(first as u8 + 1)]);
+                let address = 0x1000_0000 + (n as u64) * 2 * WINDOW;
+                block[param.slot as usize] = address;
+                windows.push((address, WINDOW, n as u64));
+                wave.sgpr[first] = address as u32;
+            }
+            RootType::ResourceHeap => {
+                pointers.extend([Key::S(first as u8), Key::S(first as u8 + 1)]);
+                // SM 6.6 dynamic resources: the heap is one big descriptor window,
+                // its base published at the emitter's fixed slot.
+                let address = 0x3000_0000;
+                block[victory_shader::emit::RESOURCE_HEAP_SLOT as usize] = address;
+                windows.push((address, 16 * WINDOW, 40 + n as u64));
+                wave.sgpr[first] = address as u32;
+            }
+            RootType::SamplerHeap => {
+                let address = 0x4000_0000;
+                wave.sgpr[first] = address as u32;
+            }
+            RootType::ImmediateSampler => {}
+            other => return Err(format!("input: root parameter {other:?}")),
+        }
+    }
+    let group = [(seed % 5) as u32, (seed / 5 % 3) as u32, (seed / 15 % 2) as u32];
+    let t = cs.threads;
+    let l = lane as u32;
+    let local = [l % t[0].max(1), l / t[0].max(1) % t[1].max(1), l / (t[0].max(1) * t[1].max(1))];
+    for (reg, value) in &p.inputs {
+        let Some((_, input)) = io.inputs.iter().find(|(v, _)| v == value) else { continue };
+        let word = match input {
+            Input::ThreadIdInGroup(c) => local[*c as usize % 3],
+            Input::GroupId(c) => group[*c as usize % 3],
+            other => return Err(format!("input: {other:?}")),
+        };
+        match reg {
+            Reg::S(s) => wave.sgpr[*s as usize] = word,
+            Reg::V(v) => wave.vgpr[*v as usize][lane] = word,
+            Reg::Scc => {}
+        }
+    }
+    wave.exec = 1u64 << lane;
+    Ok(Setup { wave, block, windows, lane, group, local, pointers })
+}
+
+/// Runs both sides and compares them.
+pub fn compare(program: &NativeProgram, seed: u64, lane: usize) -> Verdict {
+    silence_panics();
+    match compare_inner(program, seed, lane) {
+        Ok(v) => v,
+        Err(reason) => Verdict::Skip(reason),
+    }
+}
+
+fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verdict, String> {
+    if program.stage != HwStage::Cs {
+        return Err("input: not a compute program".into());
+    }
+    let cap = std::env::var("ARCHDIFF_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(8000usize);
+    if program.code.len() > cap {
+        return Err(format!("bound: program over {cap} bytes"));
+    }
+    let list = victory_shader::gfx10::decode(&program.code).map_err(|e| format!("ref: decode {e}"))?;
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)
+        .map_err(|e| format!("translate: ir {e}"))?;
+    let io = io::raise(&p, program).map_err(|e| format!("translate: io {e}"))?;
+    let s = setup(program, &p, &io, seed, lane)?;
+
+    let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
+    let done = native::run(&list, program.wave64, s.wave.clone(), s.lane, &mut native_mem, 20_000, s.pointers.clone())?;
+
+    let (module, registers) = catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
+        .map_err(|p| format!("translate: panic {}", panic_text(p)))?
+        .map_err(|e| format!("translate: {}", short(&e.to_string())))?;
+    let wave_size = if program.wave64 { 64 } else { 32 };
+    let vec3 = |a: [u32; 3]| Val::Comp(a.iter().map(|x| Val::Int(*x)).collect());
+    let builtins = [
+        (41, Val::Int(lane as u32 % wave_size)),
+        (29, Val::Int(lane as u32)),
+        (26, vec3(s.group)),
+        (27, vec3(s.local)),
+    ];
+    let mut hooks = SimHooks {
+        // Slot 62 is the guard table.
+        mem: Mem::new(seed, Side::Stamped, s.windows.clone()),
+        block: s.block.clone(),
+        lane: lane as u32 % wave_size,
+    };
+    hooks.block[62] = GUARD_HEADER;
+    hooks.mem.install_guard(GUARD_HEADER);
+    let outcome = catch_unwind(AssertUnwindSafe(|| sim::run_hooked(&module, &builtins, &mut hooks)))
+        .map_err(|p| format!("sim: {}", panic_text(p)))?;
+
+    let mut classes: Vec<(String, String)> = Vec::new();
+    let (mut compared, mut missing) = (0, 0);
+    let by_reg: BTreeMap<Reg, u32> = registers.iter().map(|(r, id)| (*r, *id)).collect();
+    for (key, writer) in done.writer.iter().filter(|(k, _)| !done.taint.contains(k)) {
+        let (reg, native_value) = match key {
+            Key::S(n) => (Reg::S(*n), done.wave.sgpr[*n as usize]),
+            Key::V(n) => (Reg::V(*n), done.wave.vgpr[*n as usize][lane]),
+            Key::Scc => (Reg::Scc, u32::from(done.wave.scc)),
+        };
+        let threshold = if p.inputs.iter().any(|(r, _)| *r == reg) { 2 } else { 1 };
+        let Some(id) = by_reg.get(&reg).filter(|id| outcome.stores.get(id).copied().unwrap_or(0) >= threshold) else {
+            missing += 1;
+            continue;
+        };
+        let got = match outcome.vars.get(id) {
+            Some(Val::Int(v)) => *v,
+            Some(Val::Bool(b)) => u32::from(*b),
+            Some(Val::Float(f)) => f.to_bits(),
+            None => {
+                missing += 1;
+                continue;
+            }
+            other => return Err(format!("sim: register {reg:?} holds {other:?}")),
+        };
+        compared += 1;
+        if !same(native_value, got) {
+            classes.push((
+                format!("reg:{writer}"),
+                format!("{reg:?} native {native_value:#x} translated {got:#x}"),
+            ));
+        }
+    }
+    let (a, b) = (&native_mem.stored(), &hooks.mem.stored());
+    for addr in a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>() {
+        let (x, y) = (a.get(addr), b.get(addr));
+        if x != y {
+            let tag = native_mem.log.iter().rev().find(|l| (l.0..l.0 + u64::from(l.1)).contains(addr)).map_or("", |l| l.3);
+            let kind = match (x, y) {
+                (Some(_), None) => "store missing",
+                (None, Some(_)) => "store extra",
+                _ => "store value",
+            };
+            classes.push((format!("mem:{kind}:{tag}"), format!("{addr:#x} native {x:?} translated {y:?}; native stores {:x?} translated stores {:x?}", &native_mem.log.iter().take(2).collect::<Vec<_>>(), &hooks.mem.log.iter().take(2).collect::<Vec<_>>())));
+            break;
+        }
+    }
+    classes.sort();
+    classes.dedup_by(|a, b| a.0 == b.0);
+    if classes.is_empty() {
+        Ok(Verdict::Match { registers: compared, stores: native_mem.log.len(), unmaterialised: missing })
+    } else {
+        Ok(Verdict::Mismatch(classes))
+    }
+}
+
+/// NaNs of any payload are one value; everything else is bit-exact.
+fn same(a: u32, b: u32) -> bool {
+    let nan = |x: u32| x & 0x7f80_0000 == 0x7f80_0000 && x & 0x007f_ffff != 0;
+    a == b || (nan(a) && nan(b))
+}
+
+fn short(s: &str) -> String {
+    s.chars().take(80).collect()
+}
+
+/// Which instruction first makes the two sides differ: the straight-line
+/// prefix (up to the first branch) is cut after each instruction in turn,
+/// closed with `s_endpgm`, and compared; the first cut that mismatches names
+/// its last instruction. `None` when every prefix agrees (the difference lies
+/// behind a branch) or cannot be compared.
+pub fn first_difference(program: &NativeProgram, seed: u64, lane: usize) -> Option<String> {
+    let list = victory_shader::gfx10::decode(&program.code).ok()?;
+    for inst in &list {
+        let name = inst.name()?;
+        let end = inst.offset + 4 * inst.words.len();
+        if name == "s_endpgm" || name.starts_with("s_cbranch") || name == "s_branch" || name == "s_setpc_b64" {
+            return None;
+        }
+        let mut cut = program.clone();
+        cut.code = program.code[..end].to_vec();
+        cut.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+        if let Verdict::Mismatch(classes) = compare(&cut, seed, lane) {
+            let kinds: Vec<_> = classes.iter().map(|c| c.0.split(':').next().unwrap_or("")).collect();
+            return Some(format!("{name} ({})", kinds.join("+")));
+        }
+    }
+    None
+}
