@@ -4,10 +4,15 @@
 //! the recorder says so once per bind ("a null host pipeline was bound"). That
 //! line names neither the pipeline nor the reason; this does, once per distinct
 //! pipeline and reason, with a running total per reason.
+//!
+//! The soak's blocker report reads the `unbound-top|` batches: every 10 s (and
+//! at each power-of-two total) the most frequent distinct binds are logged with
+//! a reason class, the age of their last null bind and their count.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -17,9 +22,35 @@ use super::draw_state::State;
 /// Totals per distinct `(site, reason, shaders)`, and per `(site, reason)`.
 #[derive(Default)]
 struct Seen {
-    distinct: HashMap<String, u64>,
+    distinct: HashMap<String, Entry>,
     by_reason: HashMap<(&'static str, &'static str), u64>,
+    last_batch: Option<Instant>,
 }
+
+/// One distinct bind of no pipeline: how often, why, and when it last happened.
+struct Entry {
+    count: u64,
+    code: &'static str,
+    stages: String,
+    last: Instant,
+}
+
+/// `pending` (a worker has it or will), `refused`, or `other`: what a reader
+/// of the batch needs to tell "wait" from "fix the translator".
+fn code_of(why: &str) -> &'static str {
+    if why.contains("still being made") || why.contains("compile not started") || why.contains("made now") {
+        "pending"
+    } else if why.contains("refused") {
+        "refused"
+    } else {
+        "other"
+    }
+}
+
+/// How often the top of the table is logged besides at powers of two.
+const BATCH_EVERY: Duration = Duration::from_secs(10);
+/// Entries per batch.
+const BATCH_TOP: usize = 80;
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -44,14 +75,39 @@ pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], sk
     let mut guard = SEEN.lock();
     let seen = guard.get_or_insert_with(Default::default);
     *seen.by_reason.entry((site, why)).or_default() += 1;
-    let count = seen.distinct.entry(format!("{site} {why} {shaders:?}")).or_default();
-    *count += 1;
-    let first = *count == 1;
+    let key = format!("{site} {why} {shaders:?}");
+    let entry = seen.distinct.entry(key).or_insert_with(|| Entry {
+        count: 0,
+        code: code_of(why),
+        stages: shaders
+            .iter()
+            .map(|s| format!("{}:{}", s.stage, s.hash()))
+            .collect::<Vec<_>>()
+            .join(","),
+        last: Instant::now(),
+    });
+    entry.count += 1;
+    entry.last = Instant::now();
+    let first = entry.count == 1;
     let distinct = seen.distinct.len();
     if first && distinct <= 200 {
         tracing::info!(site, why, stages = ?shaders, distinct, "a title pipeline binds as no pipeline");
     }
-    if total.is_power_of_two() {
+    let due = seen.last_batch.is_none_or(|at| at.elapsed() >= BATCH_EVERY);
+    if total.is_power_of_two() || due {
         tracing::info!(total, distinct, by_reason = ?seen.by_reason, "binds of no pipeline so far");
+        seen.last_batch = Some(Instant::now());
+        batch(seen, total);
+    }
+}
+
+/// The most frequent distinct binds, one `unbound-top|` token per line
+/// (`code|ms since its last null bind|count|stage:hash,...`).
+fn batch(seen: &Seen, total: u64) {
+    let mut top: Vec<&Entry> = seen.distinct.values().collect();
+    top.sort_by_key(|e| std::cmp::Reverse(e.count));
+    tracing::info!("unbound-top-batch|total={total}|distinct={}", seen.distinct.len());
+    for e in top.into_iter().take(BATCH_TOP) {
+        tracing::info!("unbound-top|{}|{}|{}|{}", e.code, e.last.elapsed().as_millis(), e.count, e.stages);
     }
 }

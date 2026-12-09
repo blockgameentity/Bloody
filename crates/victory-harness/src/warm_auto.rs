@@ -1,0 +1,398 @@
+//! The automatic pipeline warm of a game-loading run, and the shared-cache seed.
+//!
+//! Before the child starts the soak builds, offline, every pipeline previous
+//! runs asked for (`victory translate --warm ... --warm-pipelines`), so the
+//! run's async compiles hit the driver cache instead of costing 0.5-17 s each
+//! on the title's threads. The list is the merge of the `hot-pipelines.txt` of
+//! sibling `--out` dirs and the persistent book `<cache>/hot-pipelines.txt`
+//! (updated after every run).
+//!
+//! Not rebuilt every run: `<pipeline cache dir>/warm-built.idx` remembers the
+//! entries already attempted, keyed by pipeline token and by the identity of
+//! the cache files (header bytes + "has not shrunk"). A cache that was
+//! replaced or purged invalidates the index; a grown one keeps it.
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+
+use crate::cli::Options;
+
+const INDEX: &str = "warm-built.idx";
+/// Sibling dirs scanned for `hot-pipelines.txt`, newest first.
+const MAX_SIBLINGS: usize = 40;
+/// The cache files whose identity the index is keyed to.
+const CACHE_FILES: [&str; 2] = ["pipeline.cache", "compute/pipeline.cache"];
+/// Files of the shared cache copied into a private cache dir.
+const SEED_FILES: [&str; 3] = ["pipeline.cache", "compute/pipeline.cache", "compute/too-big.txt"];
+
+/// What the warm did, for `report.txt` / `report.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub built: usize,
+    pub cached: usize,
+    pub refused: usize,
+    pub missing: usize,
+    pub seconds: f64,
+    pub note: Option<String>,
+}
+
+impl Summary {
+    pub fn line(&self) -> String {
+        let miss = if self.missing > 0 { format!(", {} missing a shader", self.missing) } else { String::new() };
+        let note = self.note.as_ref().map_or(String::new(), |n| format!(" ({n})"));
+        format!(
+            "warm          {} built, {} already cached, {} refused{miss}, {:.0} s{note}",
+            self.built, self.cached, self.refused, self.seconds
+        )
+    }
+
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"built\":{},\"cached\":{},\"refused\":{},\"missing\":{},\"seconds\":{:.1},\"note\":{}}}",
+            self.built,
+            self.cached,
+            self.refused,
+            self.missing,
+            self.seconds,
+            self.note.as_deref().map_or_else(|| "null".to_owned(), |n| format!("\"{}\"", crate::blocker_parse::esc(n)))
+        )
+    }
+}
+
+pub fn line_or_none(s: Option<&Summary>) -> String {
+    s.map_or_else(
+        || "warm          not run (--no-warm, not a game load, or an explicit --warm-from)".to_owned(),
+        Summary::line,
+    )
+}
+
+static LAST: OnceLock<Mutex<Option<Summary>>> = OnceLock::new();
+
+/// The summary the warm left, for the run's report.
+pub fn last() -> Option<Summary> {
+    LAST.get().and_then(|m| m.lock().clone())
+}
+
+fn remember(s: &Summary) {
+    *LAST.get_or_init(Default::default).lock() = Some(s.clone());
+}
+
+/// Does this command load the game (`... run <exe> --execute`)?
+pub fn loads_game(command: &[std::ffi::OsString]) -> bool {
+    let has = |w: &str| command.iter().skip(1).any(|a| a == w);
+    has("run") && has("--execute")
+}
+
+/// The shared pipeline cache dir and the one the run will use.
+pub fn cache_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
+    let shared = victory_core::Config::load().ok().map(|c| c.cache_dir.join("vulkan-pipelines"));
+    let active = std::env::var_os("VICTORY_PIPELINE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| shared.clone());
+    (shared, active)
+}
+
+/// Copies the shared cache into an empty private `VICTORY_PIPELINE_CACHE_DIR`.
+/// `Ok(None)` = nothing to do.
+pub fn seed_cache(shared: &Path, private: &Path) -> Result<Option<String>> {
+    if shared == private || private.join(CACHE_FILES[0]).exists() || private.join(CACHE_FILES[1]).exists() {
+        return Ok(None);
+    }
+    let began = Instant::now();
+    let (mut files, mut bytes) = (0, 0u64);
+    for rel in SEED_FILES.iter().chain([&INDEX]) {
+        let from = shared.join(rel);
+        if !from.is_file() {
+            continue;
+        }
+        let to = private.join(rel);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        bytes += std::fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
+        files += 1;
+    }
+    Ok((files > 0).then(|| {
+        format!(
+            "cache seeded  {files} files, {} MiB from {} -> {} in {:.1} s",
+            bytes >> 20,
+            shared.display(),
+            private.display(),
+            began.elapsed().as_secs_f64()
+        )
+    }))
+}
+
+/// `header hex : length` of each cache file, `-` when absent.
+pub fn identity(dir: &Path) -> String {
+    CACHE_FILES
+        .iter()
+        .map(|rel| {
+            let p = dir.join(rel);
+            let (Ok(mut f), Ok(meta)) = (std::fs::File::open(&p), std::fs::metadata(&p)) else {
+                return "-".to_owned();
+            };
+            let mut head = [0u8; 32];
+            let _ = std::io::Read::read(&mut f, &mut head);
+            format!("{}:{}", head.iter().map(|b| format!("{b:02x}")).collect::<String>(), meta.len())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same files, same headers, and no file shorter than when the index was written.
+pub fn identity_holds(recorded: &str, now: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (recorded.split(' ').collect(), now.split(' ').collect());
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(r, n)| {
+            let part = |s: &str| s.split_once(':').map(|(h, l)| (h.to_owned(), l.parse::<u64>().unwrap_or(0)));
+            match (part(r), part(n)) {
+                (Some((rh, rl)), Some((nh, nl))) => rh == nh && nl >= rl,
+                (None, None) => r == n,
+                _ => false,
+            }
+        })
+}
+
+/// The tokens an index remembers, when its identity still holds for `dir`.
+pub fn load_index(dir: &Path) -> HashSet<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join(INDEX)) else { return HashSet::new() };
+    let mut lines = text.lines();
+    match lines.next().and_then(|l| l.strip_prefix("identity ")) {
+        Some(id) if identity_holds(id, &identity(dir)) => lines.map(str::to_owned).collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// Writes the index for `dir` with `done` and the cache's identity now.
+pub fn save_index(dir: &Path, done: &HashSet<String>) -> Result<()> {
+    let mut tokens: Vec<&String> = done.iter().collect();
+    tokens.sort();
+    let mut text = format!("identity {}\n", identity(dir));
+    for t in tokens {
+        text.push_str(t);
+        text.push('\n');
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{INDEX}.{}.new", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join(INDEX))?;
+    Ok(())
+}
+
+fn tokens_of(text: &str) -> Vec<String> {
+    crate::hot_pipelines::extract_from_reader(std::io::Cursor::new(text.as_bytes()))
+}
+
+/// Previous runs' pipelines: newest sibling dirs first, then the book; first
+/// seen wins, duplicates dropped.
+pub fn merged_tokens(out: &Path, book: Option<&Path>) -> Vec<String> {
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = out
+        .parent()
+        .and_then(|p| std::fs::read_dir(if p.as_os_str().is_empty() { Path::new(".") } else { p }).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name() != out.file_name())
+        .filter_map(|p| {
+            let f = p.join(crate::hot_pipelines::FILE);
+            Some((std::fs::metadata(&f).ok().filter(|m| m.len() > 0)?.modified().ok()?, f))
+        })
+        .collect();
+    dirs.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    let mut files: Vec<PathBuf> = dirs.into_iter().take(MAX_SIBLINGS).map(|(_, f)| f).collect();
+    files.extend(book.map(Path::to_path_buf));
+    let mut seen = HashSet::new();
+    let mut out_tokens = Vec::new();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        for t in tokens_of(&text) {
+            if seen.insert(t.clone()) {
+                out_tokens.push(t);
+            }
+        }
+    }
+    out_tokens
+}
+
+/// Merges a finished run's `hot-pipelines.txt` into the persistent book.
+pub fn update_book(run_file: &Path, book: &Path) -> Result<usize> {
+    let new = tokens_of(&std::fs::read_to_string(run_file)?);
+    let old = std::fs::read_to_string(book).map(|t| tokens_of(&t)).unwrap_or_default();
+    let have: HashSet<&String> = old.iter().collect();
+    let add: Vec<&String> = new.iter().filter(|t| !have.contains(t)).collect();
+    if add.is_empty() {
+        return Ok(0);
+    }
+    if let Some(dir) = book.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut text: String = old.iter().map(|t| format!("{t}\n")).collect();
+    for t in &add {
+        text.push_str(t);
+        text.push('\n');
+    }
+    let tmp = book.with_extension(format!("{}.new", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, book)?;
+    Ok(add.len())
+}
+
+/// [`update_book`] with the run's `hot-pipelines.txt` and the shared book.
+pub fn update_book_from_run(out: &Path) -> Result<usize> {
+    let run = out.join(crate::hot_pipelines::FILE);
+    let book = cache_dirs().0.and_then(|s| s.parent().map(|c| c.join(crate::hot_pipelines::FILE)));
+    match (run.is_file(), book) {
+        (true, Some(book)) => update_book(&run, &book),
+        _ => Ok(0),
+    }
+}
+
+/// The 16-hex shader ids a token needs.
+pub fn hashes_of_token(t: &str) -> Vec<String> {
+    t.split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|w| w.len() == 16)
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Counts out of translate's `pipelines     N asked, M built ..., K refused, L missing a shader; T s`.
+pub fn parse_build_line(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.split_once("pipelines ")?.1.trim();
+    let n = |key: &str| -> Option<usize> {
+        let at = rest.find(key)?;
+        rest[..at].rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    };
+    Some((n(" asked")?, n(" built")?, n(" refused")?, n(" missing")?))
+}
+
+/// The whole step: seed, merge, skip what is built, build the rest.
+pub fn auto(options: &Options) -> Result<Option<Summary>> {
+    if options.no_warm || options.warm_from.is_some() || options.warm_all_used || !loads_game(&options.command) {
+        return Ok(None);
+    }
+    let (shared, active) = cache_dirs();
+    if let (Some(shared), Some(active)) = (&shared, &active) {
+        if !options.cold_cache && std::env::var_os("VICTORY_PIPELINE_CACHE_DIR").is_some() {
+            match seed_cache(shared, active) {
+                Ok(Some(line)) => println!("{line}"),
+                Ok(None) => {}
+                Err(why) => println!("cache seed    failed: {why:#}"),
+            }
+        }
+    }
+    let began = Instant::now();
+    let book = shared.as_ref().and_then(|s| s.parent()).map(|c| c.join(crate::hot_pipelines::FILE));
+    let all = merged_tokens(&options.out, book.as_deref());
+    let mut s = Summary::default();
+    let Some(active) = active else {
+        s.note = Some("no cache dir".into());
+        return Ok(finish(s, began));
+    };
+    if all.is_empty() {
+        s.note = Some("no previous hot-pipelines.txt: the first run writes one".into());
+        return Ok(finish(s, began));
+    }
+    let done = load_index(&active);
+    let todo: Vec<&String> = all.iter().filter(|t| !done.contains(*t)).collect();
+    s.cached = all.len() - todo.len();
+    if todo.is_empty() {
+        s.note = Some(format!("{} entries, all in the built index", all.len()));
+        return Ok(finish(s, began));
+    }
+    std::fs::create_dir_all(&options.out)?;
+    let (pipes, shaders) = (options.out.join("warm-pipelines.txt"), options.out.join("warm-shaders.txt"));
+    std::fs::write(&pipes, todo.iter().map(|t| format!("{t}\n")).collect::<String>())?;
+    let hashes: std::collections::BTreeSet<String> = todo.iter().flat_map(|t| hashes_of_token(t)).collect();
+    std::fs::write(&shaders, hashes.iter().map(|h| format!("{h}\n")).collect::<String>())?;
+    println!("warm          {} pipelines to build ({} already in the index {})", todo.len(), s.cached, active.join(INDEX).display());
+    match run_translate(options, &shaders, &pipes) {
+        Ok(Some((_, built, refused, missing))) => {
+            (s.built, s.refused, s.missing) = (built, refused, missing);
+            let mut now = done;
+            now.extend(todo.iter().map(|t| (*t).clone()));
+            if let Err(why) = save_index(&active, &now) {
+                println!("warm          index not saved: {why:#}");
+            }
+        }
+        Ok(None) => s.note = Some("translate printed no pipeline summary; index not updated".into()),
+        Err(why) => s.note = Some(format!("failed: {why:#}")),
+    }
+    Ok(finish(s, began))
+}
+
+fn finish(mut s: Summary, began: Instant) -> Option<Summary> {
+    s.seconds = began.elapsed().as_secs_f64();
+    println!("{}", s.line());
+    remember(&s);
+    Some(s)
+}
+
+/// Runs `victory translate --warm` at nice 19 on every core, echoing its output.
+fn run_translate(options: &Options, shaders: &Path, pipes: &Path) -> Result<Option<(usize, usize, usize, usize)>> {
+    let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
+    let jobs = std::thread::available_parallelism().map_or(8, |n| n.get()).to_string();
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19"]).arg(&bin).arg("translate").arg("--warm").arg(shaders).arg("--jobs").arg(&jobs);
+    cmd.arg("--warm-pipelines").arg(pipes);
+    if let Some(rpf) = crate::hot_shaders::find_shaders_rpf(&options.command) {
+        cmd.arg(rpf);
+    }
+    for (k, v) in [("VICTORY_HOST_MAX_WAVE", "32"), ("VICTORY_HOST_WAVE", "32")] {
+        if std::env::var_os(k).is_none() {
+            cmd.env(k, v);
+        }
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl on the child between fork and exec. It must not outlive a
+        // soak killed during the warm: it inherits scripts/gpu's flock (fd 9).
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    println!("warm          translate --warm on {jobs} threads at nice 19 via {}", bin.display());
+    let mut child = cmd.spawn().with_context(|| format!("running {} translate --warm", bin.display()))?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut found = None;
+        for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+            println!("{line}");
+            if let Some(c) = parse_build_line(&line) {
+                found = Some(c);
+            }
+        }
+        found
+    });
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let found = reader.join().ok().flatten();
+            anyhow::ensure!(status.success(), "translate --warm exited {status}");
+            return Ok(found);
+        }
+        if crate::interrupt::requested().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("interrupted during the warm");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+#[path = "warm_auto_tests.rs"]
+mod tests;

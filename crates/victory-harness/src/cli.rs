@@ -189,6 +189,14 @@ pub struct Options {
     pub warm_from: Option<PathBuf>,
     /// Also warm every shader the pipeline book references (`--warm-all-used`).
     pub warm_all_used: bool,
+    /// Skip the automatic pipeline warm before a game-loading run (`--no-warm`).
+    pub no_warm: bool,
+    /// Do not seed an empty `VICTORY_PIPELINE_CACHE_DIR` from the shared cache (`--cold-cache`).
+    pub cold_cache: bool,
+    /// Wall-clock cap counted from child start (`--max-wall SECONDS`), 0 = none.
+    pub max_wall: Duration,
+    /// Print the blocker analysis of a previous `--out` and exit (`--blocker-of DIR`).
+    pub blocker_of: Option<PathBuf>,
     /// Copy `<dir>` into a fresh temp `VICTORY_DATA_DIR` outside the repo (`--seed-data <dir>`).
     pub seed_data: Option<PathBuf>,
     /// Diff the run's captured `shown.png` against `<ref.png>` (`--golden <ref.png>`).
@@ -274,6 +282,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         dump_passes: false,
         warm_from: None,
         warm_all_used: false,
+        no_warm: false,
+        cold_cache: false,
+        max_wall: Duration::ZERO,
+        blocker_of: None,
         seed_data: None,
         golden: None,
         vs: None,
@@ -418,6 +430,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--dump-passes" => options.dump_passes = true,
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--warm-all-used" => options.warm_all_used = true,
+            "--no-warm" => options.no_warm = true,
+            "--cold-cache" => options.cold_cache = true,
+            "--max-wall" => options.max_wall = seconds("--max-wall")?,
+            "--blocker-of" => options.blocker_of = Some(PathBuf::from(value("--blocker-of")?)),
             "--seed-data" => options.seed_data = Some(PathBuf::from(value("--seed-data")?)),
             "--golden" => options.golden = Some(PathBuf::from(value("--golden")?)),
             "--vs" => options.vs = Some(PathBuf::from(value("--vs")?)),
@@ -461,7 +477,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
-                     [--warm-from PATH|latest] [--warm-all-used] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
+                     [--warm-from PATH|latest] [--warm-all-used] [--no-warm] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;... | --bisect-world] \
                      -- COMMAND [ARGS...]"
                 );

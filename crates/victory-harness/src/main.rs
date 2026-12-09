@@ -59,6 +59,11 @@ mod vram;
 mod vram_proc;
 mod warm;
 mod zero_pass_triage;
+mod blocker;
+mod blocker_parse;
+mod warm_auto;
+mod interrupt;
+mod gpu_lock;
 
 use run::{EXIT_ERROR, EXIT_OK, Watchdog};
 
@@ -137,9 +142,22 @@ fn run() -> Result<()> {
     }
     std::fs::create_dir_all(&options.out)
         .with_context(|| format!("creating {}", options.out.display()))?;
+    interrupt::install();
+    if let Some(dir) = &options.blocker_of {
+        let log = newest_log(dir);
+        for line in blocker::Blocker::load(dir, log.as_deref()).lines() {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    println!("{}", gpu_lock::line_or_unknown(gpu_lock::GpuLock::from_env().as_ref()));
+    // Before the watchdog arms: the warm is not part of the run's clock.
+    if let Err(why) = warm_auto::auto(&options) {
+        println!("warm          skipped: {why:#}");
+    }
 
     {
-        let per_trial = options.for_duration + options.stall;
+        let per_trial = (options.for_duration + options.stall).max(options.max_wall);
         let trials = options
             .trials
             .unwrap_or(options.repeat.unwrap_or(1))
@@ -317,4 +335,18 @@ fn run() -> Result<()> {
         std::process::exit(EXIT_ERROR);
     }
     Ok(())
+}
+
+/// The newest `run-*.log` in a previous `--out`, for `--blocker-of`.
+fn newest_log(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("run-") && n.ends_with(".log"))
+        })
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }

@@ -128,7 +128,7 @@ pub fn resolve_warm_file(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn resolve_victory_bin(command: &[std::ffi::OsString]) -> PathBuf {
+pub fn resolve_victory_bin(command: &[std::ffi::OsString]) -> PathBuf {
     if let Some(first) = command.first() {
         let p = Path::new(first);
         if p.file_name()
@@ -147,7 +147,7 @@ fn resolve_victory_bin(command: &[std::ffi::OsString]) -> PathBuf {
     PathBuf::from("victory")
 }
 
-fn find_shaders_rpf(command: &[std::ffi::OsString]) -> Option<PathBuf> {
+pub fn find_shaders_rpf(command: &[std::ffi::OsString]) -> Option<PathBuf> {
     for arg in command.iter().skip(1) {
         let p = Path::new(arg);
         if p.extension()
