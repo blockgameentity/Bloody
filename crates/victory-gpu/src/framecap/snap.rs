@@ -25,7 +25,16 @@ pub(crate) struct Contents {
 pub(crate) struct Reading {
     raws: Vec<u64>,
     layouts: Vec<i32>,
-    enq: Enqueued,
+    /// `(first image index, copies)` per chunk, each enqueued under its own short lock hold.
+    chunks: Vec<(usize, Enqueued)>,
+}
+
+/// Microseconds the title's submit path was held off by capture work (all phases).
+pub(crate) static TITLE_STALL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Images per lock hold (`VICTORY_CAPTURE_CHUNK`, default 48): the title runs between chunks.
+fn chunk_images() -> usize {
+    std::env::var("VICTORY_CAPTURE_CHUNK").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(48)
 }
 
 /// How many frames back "recently used" reaches (`VICTORY_CAPTURE_RECENT_FRAMES`, default 2).
@@ -38,35 +47,57 @@ pub(crate) fn staging_budget() -> u64 {
     std::env::var("VICTORY_CAPTURE_STAGING_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048) << 20
 }
 
-/// Enqueues copies of the candidates `pick` selects. The title's submissions
-/// are held off only while this records and submits; the time is logged.
+/// Enqueues copies of the candidates `pick` selects, in chunks of [`chunk_images`] images. The
+/// title's submissions are held off only while one chunk records and submits (the locks are
+/// dropped and the thread yields between chunks, so the title's own submits interleave); the
+/// summed hold is logged and added to [`TITLE_STALL_US`]. Images of different chunks are read at
+/// slightly different moments: a title that rewrote an image between chunks shows the later bytes.
 pub(crate) fn begin(phase: &str, min_frame: u64, pick: impl Fn(&crate::target::Candidate) -> bool) -> Reading {
     let Some(shared) = crate::record::shared_if_open() else { return Reading::default() };
     let mut chosen: Vec<crate::target::Candidate> =
         crate::target::candidates(min_frame).into_iter().filter(|c| pick(c)).collect();
     chosen.sort_by_key(|c| c.raw);
-    let waited = Instant::now();
-    let _g = crate::record::SUBMITTING.lock();
-    let _c = crate::record::COMPUTE_SUBMITTING.lock();
-    let held = Instant::now();
-    let compute_wait = shared
-        .lock_compute()
-        .and_then(|c| shared.wait_sem(crate::record::QueueLane::Compute, c.last_issued()));
-    let layouts: Vec<i32> = chosen.iter().map(|c| readback::tracked_layout(&c.image)).collect();
-    let pairs: Vec<(&victory_vulkan::image::Image, i32)> = chosen.iter().zip(&layouts).map(|(c, l)| (&*c.image, *l)).collect();
-    let waits: Vec<_> = compute_wait.into_iter().collect();
-    let enq = readback::enqueue(shared.device(), &pairs, staging_budget(), &waits);
-    let held_ms = held.elapsed().as_secs_f64() * 1e3;
+    let (mut held_total, mut wait_total, mut max_hold) = (0.0f64, 0.0f64, 0.0f64);
+    let mut used = 0u64;
+    let mut chunks = Vec::new();
+    let mut layouts: Vec<i32> = Vec::with_capacity(chosen.len());
+    let step = chunk_images();
+    for (ci, group) in chosen.chunks(step).enumerate() {
+        if ci > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let waited = Instant::now();
+        let _g = crate::record::SUBMITTING.lock();
+        let _c = crate::record::COMPUTE_SUBMITTING.lock();
+        let held = Instant::now();
+        let compute_wait = shared
+            .lock_compute()
+            .and_then(|c| shared.wait_sem(crate::record::QueueLane::Compute, c.last_issued()));
+        let ls: Vec<i32> = group.iter().map(|c| readback::tracked_layout(&c.image)).collect();
+        let pairs: Vec<(&victory_vulkan::image::Image, i32)> = group.iter().zip(&ls).map(|(c, l)| (&*c.image, *l)).collect();
+        let waits: Vec<_> = compute_wait.into_iter().collect();
+        let enq = readback::enqueue(shared.device(), &pairs, staging_budget().saturating_sub(used), &waits);
+        used += enq.staging;
+        let ms = held.elapsed().as_secs_f64() * 1e3;
+        held_total += ms;
+        max_hold = max_hold.max(ms);
+        wait_total += (held - waited).as_secs_f64() * 1e3;
+        layouts.extend(ls);
+        chunks.push((ci * step, enq));
+    }
+    TITLE_STALL_US.fetch_add((held_total * 1e3) as u64, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
         phase,
         images = chosen.len(),
-        batches = enq.pending.len(),
-        staging_mib = enq.staging >> 20,
-        lock_wait_ms = (held - waited).as_secs_f64() * 1e3,
-        lock_held_ms = held_ms,
-        "VICTORY_CAPTURE: title-visible stall (submit locks held)"
+        chunks = chunks.len(),
+        batches = chunks.iter().map(|c| c.1.pending.len()).sum::<usize>(),
+        staging_mib = used >> 20,
+        lock_wait_ms = wait_total,
+        lock_held_ms = held_total,
+        longest_hold_ms = max_hold,
+        "VICTORY_CAPTURE: title-visible stall (submit locks held, summed over chunks)"
     );
-    Reading { raws: chosen.iter().map(|c| c.raw).collect(), layouts, enq }
+    Reading { raws: chosen.iter().map(|c| c.raw).collect(), layouts, chunks }
 }
 
 impl Reading {
@@ -77,11 +108,14 @@ impl Reading {
 
     /// Waits for the copies and reads them (the capture thread's work).
     pub(crate) fn finish(self) -> Contents {
-        let Reading { raws, layouts, enq } = self;
+        let Reading { raws, layouts, chunks } = self;
         let mut out = Contents::default();
-        let mut answers = enq.immediate;
-        for p in enq.pending {
-            answers.extend(p.finish());
+        let mut answers = Vec::new();
+        for (base, enq) in chunks {
+            answers.extend(enq.immediate.into_iter().map(|(i, r)| (base + i, r)));
+            for p in enq.pending {
+                answers.extend(p.finish().into_iter().map(|(i, r)| (base + i, r)));
+            }
         }
         for (i, res) in answers {
             match res {
@@ -93,5 +127,15 @@ impl Reading {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chunks_cover_every_image_once() {
+        let chosen: Vec<u64> = (0..130).collect();
+        let seen: Vec<u64> = chosen.chunks(48).enumerate().flat_map(|(ci, g)| g.iter().enumerate().map(move |(i, v)| { assert_eq!(*v, (ci * 48 + i) as u64); *v })).collect();
+        assert_eq!(seen, chosen);
     }
 }

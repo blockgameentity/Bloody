@@ -194,7 +194,9 @@ pub(crate) fn prepare(
     let mut wanted_views = refs.views.borrow().clone();
     wanted_views.extend(sampled.iter().map(|s| s.1));
     wanted_views.extend(storage.iter().map(|s| s.1));
+    let describe_began = Instant::now();
     let (images, views) = crate::target::describe(&refs.images.borrow(), &wanted_views);
+    let describe_ms = describe_began.elapsed().as_secs_f64() * 1e3;
     let known_images: BTreeSet<u64> = images.iter().map(|i| i.handle).collect();
     let known_views: BTreeSet<u64> = views.iter().map(|v| v.handle).collect();
     let lost: Vec<u64> = refs.images.borrow().iter().filter(|i| !known_images.contains(i)).copied().collect();
@@ -279,11 +281,15 @@ pub(crate) fn prepare(
         }
         r
     };
+    let ranges_began = Instant::now();
     let mut ranges = crate::resource::import_ranges();
+    let ranges_ms = ranges_began.elapsed().as_secs_f64() * 1e3;
     let referenced_buffers = refs.buffers.borrow().clone();
     ranges.sort_by_key(|r| (!referenced_buffers.contains(&r.buffer), r.base));
     tracing::info!(
         total_ms = began.elapsed().as_secs_f64() * 1e3,
+        describe_ms, ranges_ms,
+        title_stall_ms = super::snap::TITLE_STALL_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3,
         ring_read_ms = ring_began.elapsed().as_secs_f64() * 1e3,
         commands = subs.iter().map(Vec::len).sum::<usize>(),
         "VICTORY_CAPTURE: title thread prepared the capture (no locks held outside the logged enqueue)"
