@@ -150,6 +150,27 @@ pub fn hashes(entries: &[Entry]) -> BTreeSet<String> {
     entries.iter().flat_map(|e| e.hashes()).map(str::to_owned).collect()
 }
 
+/// One line per entry with a shader that has no container in `containers`.
+pub fn missing_lines(entries: &[Entry], containers: &HashMap<String, Vec<u8>>) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let absent: Vec<String> = match e {
+                Entry::Compute { hash } => (!containers.contains_key(hash))
+                    .then(|| format!("compute:{hash}"))
+                    .into_iter()
+                    .collect(),
+                Entry::Graphics { shaders, .. } => shaders
+                    .iter()
+                    .filter(|(_, h)| !containers.contains_key(h))
+                    .map(|(s, h)| format!("{s}:{h}"))
+                    .collect(),
+            };
+            (!absent.is_empty()).then(|| format!("absent [{}] in {}", absent.join(","), e.format()))
+        })
+        .collect()
+}
+
 /// Logs a graphics compile being started (the first bind of a pipeline key).
 pub(crate) fn note_graphics(
     shaders: &[Arc<Shader>],
@@ -306,6 +327,21 @@ mod tests {
         ] {
             assert_eq!(parse_line(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn missing_lines_name_each_absent_stage_and_hash() {
+        let a = Entry::Compute { hash: "aaaaaaaaaaaaaaaa".into() };
+        let have: HashMap<String, Vec<u8>> =
+            [("5fdfc8d9993a7b3b".to_owned(), vec![1u8])].into_iter().collect();
+        let lines = missing_lines(&[a, gfx()], &have);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("absent [compute:aaaaaaaaaaaaaaaa]"));
+        assert!(lines[1].starts_with("absent [pixel:a65d3d1c7388e353]"));
+        assert!(missing_lines(&[gfx()], &HashMap::from([
+            ("5fdfc8d9993a7b3b".to_owned(), vec![]),
+            ("a65d3d1c7388e353".to_owned(), vec![]),
+        ])).is_empty());
     }
 
     #[test]
