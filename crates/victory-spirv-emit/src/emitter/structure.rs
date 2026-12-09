@@ -127,6 +127,16 @@ impl Structured {
     /// [`Self::of`] over [`NormCfg::build_with`]`(.., extended)`.
     pub fn of_with(blocks: &[victory_shader::ir::Block], exits: &[LaneExit], level: u8) -> Self {
         let norm = NormCfg::build_with(blocks, exits, level);
+        // `VICTORY_NORM_DUMP=<file>`: the normalized graph (one `id kind: succs` line a node).
+        if let Some(path) = std::env::var_os("VICTORY_NORM_DUMP") {
+            let text: String = norm
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, nd)| format!("{i} {:?}: {:?}\n", nd.kind, nd.succs))
+                .collect();
+            let _ = std::fs::write(path, text);
+        }
         let n = norm.nodes.len();
         if n == 0 {
             return Self::default();

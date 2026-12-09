@@ -190,6 +190,15 @@ pub fn emit_with(
     res: &resource::Resources,
     force_machine: bool,
 ) -> Result<Translation, Error> {
+    // `VICTORY_NESTED_ONLY=<level>`: a debugging loop, one structured attempt at that
+    // level and no fallback (the refusal is returned), for iterating on the structurer.
+    if let Some(level) = std::env::var("VICTORY_NESTED_ONLY").ok().and_then(|v| v.parse::<u8>().ok()) {
+        return match nested(program, p, st, io, res, level) {
+            Ok(done) => Ok(done),
+            Err(Err(e)) => Err(e),
+            Err(Ok(why)) => Err(Error::Invalid(format!("nested level {level} refused: {why}"))),
+        };
+    }
     let why = if force_machine || requires_machine_sync(program, p, st) {
         "Stage::Mesh requires mesh_sync".to_owned()
     } else {
