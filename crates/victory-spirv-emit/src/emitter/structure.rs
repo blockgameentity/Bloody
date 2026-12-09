@@ -365,7 +365,18 @@ impl Structured {
                     best_parent = Some(cand);
                 }
             }
-            trampolines[idx].target = best_parent.map_or(Target::Block(m), |p| eff_merge[&p]);
+            // A construct whose logical merge is the header of a loop it sits
+            // in leaves through that loop's back edge: going straight to the
+            // header would be a second back edge beside the continue latch
+            // (spirv-val: "Loop header ... targeted by 2 back-edge blocks"),
+            // so it continues through the latch instead.
+            let h = owner.header();
+            let fallback = if m != h && loop_bodies.get(&m).is_some_and(|body| body.contains(&h)) {
+                Target::LoopContinue(m)
+            } else {
+                Target::Block(m)
+            };
+            trampolines[idx].target = best_parent.map_or(fallback, |p| eff_merge[&p]);
         }
 
         let loops: HashMap<usize, LoopPlan> = loop_logical
