@@ -134,6 +134,7 @@ pub(crate) fn register_pipeline(
         .collect::<Vec<_>>()
         .join("+");
     label_pipeline(pipeline_raw, label.clone());
+    crate::framecap::pipes::note_graphics(pipeline_raw, topology, &state, &stages, &label);
     if dump_path().is_none() {
         return;
     }
@@ -214,7 +215,6 @@ enum Slot4Value {
 }
 
 const MAX_SLOT4_ENTRIES: usize = 65_536;
-
 struct FrameState {
     passes: Vec<PassRecord>,
     dispatches: usize,

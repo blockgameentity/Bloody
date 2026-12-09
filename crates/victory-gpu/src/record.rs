@@ -184,6 +184,7 @@ impl Recorder {
     pub fn new(device: Device, slots: u32) -> Result<Recorder, String> {
         // The indirect clamp names the compute pipelines that wrote garbage counts.
         victory_vulkan::indirect_clamp::gpu::set_namer(crate::frame_dump::pipeline_label);
+        crate::framecap::init();
         crate::pipeline::vk_cache::prefetch();
         let clamps = victory_vulkan::robust::Clamps::of(&device);
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
@@ -272,6 +273,11 @@ impl Recorder {
     }
 
     /// How many lists one submission may hold.
+    /// The last timeline value this queue issued: what a capture waits for.
+    pub fn last_issued(&self) -> u64 {
+        self.next
+    }
+
     pub fn slots(&self) -> usize {
         self.slots
     }

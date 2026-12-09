@@ -507,6 +507,14 @@ pub(crate) fn sets_command_for(offset: u32, point: Point) -> Option<Command> {
     }
 }
 
+/// The layout and descriptor sets of every pipeline, made on first use: what a
+/// frame replay builds its pipelines and binds against.
+pub(crate) fn world(device: &Device) -> Option<(&'static Layout, Arc<Bound>)> {
+    let layout = layout_with_sets(device, &[])?;
+    let bound = bound(device, layout)?;
+    Some((layout, bound))
+}
+
 /// The one layout every pipeline here is made against, with its descriptor
 /// sets made: a bind without them is a draw or dispatch the validator refuses.
 pub(super) fn layout_with_sets(device: &Device, shaders: &[Arc<Shader>]) -> Option<&'static Layout> {
@@ -682,9 +690,7 @@ fn make(
         };
         // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
         // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
-        let spirv: std::borrow::Cow<'_, [u8]> = std::env::var_os("VICTORY_SPIRV_OVERRIDE")
-            .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join(format!("{}-{hash}.spv", shader.stage))).ok())
-            .map_or(spirv, std::borrow::Cow::Owned);
+        let spirv = super::spirv_override::apply(shader.stage, &hash.to_string(), &spirv);
         max_spirv_bytes = max_spirv_bytes.max(spirv.len());
         let module = match device.shader_module(&spirv) {
             Ok(module) => module,
@@ -725,7 +731,10 @@ fn make(
             victory_vulkan::warm::stage_of(4).map(|flags| (flags, module))
         });
         match made {
-            Ok(stage) => modules.push(stage),
+            Ok(stage) => {
+                dump_stages.push(("rect".to_owned(), String::new(), super::linked::parts::kept_bytes(&spirv)));
+                modules.push(stage);
+            }
             Err(e) => {
                 refused(shaders, &format!("the rectangle stage is not a module: {e}"));
                 return None;

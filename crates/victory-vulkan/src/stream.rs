@@ -1979,7 +1979,7 @@ impl Command {
 }
 
 /// The variant name of `command`.
-fn name_of(command: &Command) -> &'static str {
+pub(crate) fn name_of(command: &Command) -> &'static str {
     match command {
         Command::Barrier(_) => "barrier",
         Command::BeginRendering { .. } => "begin_rendering",

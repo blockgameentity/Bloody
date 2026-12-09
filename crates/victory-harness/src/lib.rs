@@ -9,6 +9,7 @@ pub mod bisect_hidden;
 pub mod bisect_world;
 pub mod budget;
 pub mod cli;
+pub mod frame_capture;
 pub mod collector;
 pub mod contact_sheet;
 pub mod data_dir;

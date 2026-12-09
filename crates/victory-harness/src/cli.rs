@@ -149,6 +149,9 @@ pub struct Options {
     /// Dump one presented frame's render passes, draws, and presented shaders
     /// (`--frame-dump`, child `VICTORY_FRAME_DUMP=<out>/frame-dump.txt`).
     pub frame_dump: bool,
+    /// Write one frame as a replayable capture (`--capture <frame|needle|auto>`, child
+    /// `VICTORY_CAPTURE=<out>/capture`): see `frame_capture`.
+    pub frame_capture: Option<String>,
     /// R3: Dump per-pass target images and HTML index for a specific frame
     /// (`--pass-dump <frame>`, child `VICTORY_PASS_DUMP=<frame>`).
     pub pass_dump: Option<u64>,
@@ -256,6 +259,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         diff: None,
         stacks_at: Vec::new(),
         frame_dump: false,
+        frame_capture: None,
         pass_dump: None,
         bisect_blank: false,
         trace_dt: false,
@@ -360,6 +364,11 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             }
             "--diff" => options.diff = Some(value("--diff")?),
             "--frame-dump" => options.frame_dump = true,
+            "--capture" => {
+                let v = value("--capture")?;
+                crate::frame_capture::Pick::parse(&v)?;
+                options.frame_capture = Some(v);
+            }
             "--pass-dump" => {
                 let n = value("--pass-dump")?;
                 options.pass_dump = Some(n.trim().parse().map_err(|_| {

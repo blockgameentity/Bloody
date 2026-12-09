@@ -13,6 +13,7 @@ mod bisect_hidden;
 mod bisect_world;
 mod budget;
 mod cli;
+mod frame_capture;
 mod collector;
 mod contact_sheet;
 mod data_dir;

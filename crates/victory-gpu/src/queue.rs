@@ -1026,6 +1026,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     );
     let has_value_wait = crate::list::take_value_waits_any(lists);
     let is_compute = lane == crate::record::QueueLane::Compute;
+    crate::framecap::on_submission(queue_kind, is_compute, &streams);
     // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
     // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
     let _submitting = if is_compute {
@@ -1629,6 +1630,7 @@ extern "win64" fn present(
     }
     crate::isolator::on_present();
     crate::frame_dump::on_present(frame, shown_resource);
+    crate::framecap::on_present(frame, shown_resource);
     crate::screenshot::capture_frame(frame, shown_resource);
     // The window, when this run has one: the frame is blitted into its
     // swapchain here, on the title's thread, so a vsynced present paces it.

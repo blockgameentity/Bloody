@@ -21,6 +21,7 @@ pub mod bisect;
 pub mod blocks;
 pub mod budget;
 pub mod buffer;
+pub mod capture;
 pub mod cache;
 pub mod checkpoints;
 pub mod command;

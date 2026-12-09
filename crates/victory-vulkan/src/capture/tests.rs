@@ -1,0 +1,192 @@
+use std::io::Cursor;
+
+use ash::vk::{self, Handle};
+
+use super::*;
+use crate::command::Barrier;
+use crate::stream::{ClearValue, Command};
+
+fn commands() -> Vec<Command> {
+    let img = vk::Image::from_raw(0x10);
+    vec![
+        Command::Barrier(vec![
+            Barrier::Image {
+                image: img,
+                aspect: vk::ImageAspectFlags::COLOR,
+                from: vk::ImageLayout::UNDEFINED,
+                to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                src: vk::PipelineStageFlags2::ALL_COMMANDS,
+                dst: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                src_access: vk::AccessFlags2::NONE,
+                dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            },
+            Barrier::Memory { src_access: vk::AccessFlags2::MEMORY_WRITE, dst_access: vk::AccessFlags2::MEMORY_READ },
+        ]),
+        Command::BeginTarget {
+            color: vec![(img, vk::ImageView::from_raw(0x11), vk::Format::R8G8B8A8_UNORM)],
+            depth: None,
+            extent: vk::Extent2D { width: 64, height: 32 },
+            clear: [0.1, 0.2, 0.3, 1.0],
+        },
+        Command::BindPipeline {
+            point: vk::PipelineBindPoint::GRAPHICS,
+            pipeline: vk::Pipeline::from_raw(0x20),
+            layout: vk::PipelineLayout::from_raw(0x30),
+        },
+        Command::Dynamic(crate::dynamic::DynamicState::StencilOp {
+            faces: vk::StencilFaceFlags::FRONT_AND_BACK,
+            fail: vk::StencilOp::KEEP,
+            pass: vk::StencilOp::REPLACE,
+            depth_fail: vk::StencilOp::ZERO,
+            compare: vk::CompareOp::LESS,
+        }),
+        Command::Dynamic(crate::dynamic::DynamicState::VertexInput {
+            bindings: vec![crate::dynamic::VertexBinding { binding: 0, stride: 20, per_instance: false, divisor: 1 }],
+            attributes: vec![crate::dynamic::VertexAttribute {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 4,
+            }],
+        }),
+        Command::SetViewport(vec![vk::Viewport { x: 0.0, y: 32.0, width: 64.0, height: -32.0, min_depth: 0.0, max_depth: 1.0 }]),
+        Command::SetScissor(vec![vk::Rect2D {
+            offset: vk::Offset2D { x: 1, y: 2 },
+            extent: vk::Extent2D { width: 3, height: 4 },
+        }]),
+        Command::BindVertexBuffers {
+            first: 0,
+            buffers: vec![(vk::Buffer::from_raw(0x40), 16u64)].into(),
+        },
+        Command::DrawIndexed { index_count: 6, instance_count: 1, first_index: 0, vertex_offset: -2, first_instance: 0 },
+        Command::DrawIndirectCount {
+            buffer: vk::Buffer::from_raw(0x40),
+            offset: 8,
+            count_buffer: vk::Buffer::from_raw(0x40),
+            count_offset: 0,
+            max_count: 3,
+        },
+        Command::ClearTarget {
+            image: img,
+            format: vk::Format::D32_SFLOAT,
+            value: ClearValue::DepthStencil { depth: Some(1.0), stencil: None },
+        },
+        Command::EndRendering,
+        Command::Dispatch { x: 4, y: 1, z: 1 },
+    ]
+}
+
+fn table() -> Meta {
+    use model::*;
+    Meta {
+        complete: true,
+        images: vec![ImageRec { handle: 0x10, width: 64, height: 32, mips: 1, layers: 1, ..Default::default() }],
+        views: vec![ViewRec { handle: 0x11, image: 0x10, mips: 1, layers: 1, ..Default::default() }],
+        buffers: vec![BufferRec { handle: 0x40, size: 4096, kind: "ring".into(), ..Default::default() }],
+        pipelines: vec![PipelineRec {
+            handle: 0x20,
+            label: "vertex:a+pixel:b".into(),
+            stages: vec![StageRec { stage: "vertex".into(), hash: "ab".into(), spirv: spirv_section("ab") }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn every_command_round_trips_through_its_record() {
+    for c in commands() {
+        let rec = encode::encode(&c).unwrap();
+        let back = decode::decode(&rec, &decode::Identity).unwrap();
+        assert_eq!(encode::encode(&back).unwrap(), rec, "{}", rec.name());
+        let json = serde_json::to_string(&rec).unwrap();
+        assert_eq!(serde_json::from_str::<CmdRec>(&json).unwrap(), rec);
+    }
+}
+
+#[test]
+fn a_command_with_no_record_form_is_named() {
+    let c = Command::EndRendering;
+    assert!(encode::encode(&c).is_ok());
+    let q = Command::BeginQuery { pool: vk::QueryPool::null(), index: 0, precise: false };
+    assert_eq!(encode::encode(&q), Err(encode::Unsupported("begin_query")));
+}
+
+#[test]
+fn a_decoded_stream_counts_like_the_original() {
+    let original = crate::stream::Stream::from_commands(commands());
+    let recs: Vec<_> = original.commands().iter().map(|c| encode::encode(c).unwrap()).collect();
+    let back: Vec<_> = recs.iter().map(|r| decode::decode(r, &decode::Identity).unwrap()).collect();
+    assert_eq!(crate::stream::Stream::from_commands(back).counts(), original.counts());
+}
+
+fn written(meta: Meta) -> Vec<u8> {
+    let recs: Vec<_> = commands().iter().map(|c| encode::encode(c).unwrap()).collect();
+    let mut cap = Capture { meta, submissions: vec![recs], blobs: Default::default() };
+    cap.blobs.insert(model::spirv_section("ab"), vec![3, 2, 35, 7]);
+    let mut out = Cursor::new(Vec::new());
+    cap.write(&mut out, DEFAULT_LIMIT).unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn a_capture_writes_and_reads_back() {
+    let bytes = written(table());
+    let mut open = Opened::open(Cursor::new(bytes)).unwrap();
+    assert_eq!(open.meta.format_version, container::VERSION);
+    assert_eq!(open.meta.images.len(), 1);
+    assert_eq!(open.submissions.len(), 1);
+    assert_eq!(open.submissions[0].len(), commands().len());
+    assert_eq!(open.blob(&model::spirv_section("ab")).unwrap(), vec![3, 2, 35, 7]);
+    assert!(open.meta.raw_bytes > 0);
+}
+
+#[test]
+fn a_capture_over_its_bound_is_refused() {
+    let mut cap = Capture { meta: table(), ..Default::default() };
+    cap.blobs.insert("mem/x".into(), vec![0; 10_000]);
+    let r = cap.write(Cursor::new(Vec::new()), 1_000);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+}
+
+#[test]
+fn validation_accepts_a_whole_capture_and_names_each_gap() {
+    let bytes = written(table());
+    let open = Opened::open(Cursor::new(bytes)).unwrap();
+    let has = |n: &str| open.has_blob(n);
+    let report = validate::validate(&open.meta, &open.submissions, &has);
+    assert!(report.ok(), "{:?}", report.problems);
+    assert_eq!(report.counts["draw_indexed"], 1);
+
+    let mut broken = open.meta.clone();
+    broken.images.clear();
+    broken.complete = false;
+    broken.not_captured.push("host-written data".into());
+    broken.unsupported_commands.insert("copy_memory".into(), 3);
+    let report = validate::validate(&broken, &open.submissions, &has);
+    let text = report.problems.join("\n");
+    assert!(text.contains("incomplete") && text.contains("host-written data"), "{text}");
+    assert!(text.contains("3 x copy_memory"), "{text}");
+    assert!(text.contains("no image for captured handle 0x10"), "{text}");
+    assert!(text.contains("not in the file"), "{text}");
+}
+
+#[test]
+fn a_bind_takes_the_formats_of_the_pass_that_follows_or_holds_it() {
+    use cmd::CmdRec as C;
+    let begin = |fmt| C::BeginTarget { color: vec![(1, 2, fmt)], depth: Some((3, 4, 126)), extent: [8, 8], clear: [0.0; 4] };
+    let bind = |p| C::BindPipeline { compute: false, pipeline: p, layout: 9 };
+    let sub = vec![
+        bind(10),                                   // before its pass: the next one
+        begin(37),
+        bind(11),                                   // inside
+        C::EndRendering,
+        bind(12),                                   // after the last pass: none
+        C::BindPipeline { compute: true, pipeline: 13, layout: 9 },
+        C::BindPipeline { compute: false, pipeline: 0, layout: 0 },
+    ];
+    let f = build::bind_formats(&sub);
+    assert_eq!(f[0], Some((vec![37], Some(126))));
+    assert_eq!(f[2], Some((vec![37], Some(126))));
+    assert_eq!((f[4].clone(), f[5].clone(), f[6].clone()), (None, None, None));
+}

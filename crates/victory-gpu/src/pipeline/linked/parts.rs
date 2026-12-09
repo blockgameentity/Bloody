@@ -4,6 +4,7 @@
 //! (`super::precompile`): a part precompile made is a pipeline-cache hit for a
 //! run only when both create it identically, so there is one way to create it.
 
+use super::super::spirv_override;
 use victory_shaders::fast_cache::CachedSpirv;
 use victory_vulkan::device::Device;
 use victory_vulkan::pipeline::{Layout, Pipeline, Stage};
@@ -62,6 +63,7 @@ fn keep_spirv_bytes() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         std::env::var_os("VICTORY_FRAME_DUMP").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("VICTORY_CAPTURE").is_some_and(|v| !v.is_empty() && v != "0")
             || std::env::var_os("VICTORY_DROP_SHADER_BYTES").is_some_and(|v| v == "0")
     })
 }
@@ -92,14 +94,11 @@ pub(crate) fn pre_raster(
     translation: &CachedSpirv,
     rects: bool,
 ) -> Result<Part, String> {
-    let spirv_bytes = translation.spirv.len();
-    let module = device.shader_module(&translation.spirv)?;
+    let vertex = spirv_override::apply("vertex", hash, &translation.spirv);
+    let spirv_bytes = vertex.len();
+    let module = device.shader_module(&vertex)?;
     let flags = victory_vulkan::warm::stage_of(0)?;
-    let mut stages = vec![(
-        "vertex".to_owned(),
-        hash.to_owned(),
-        kept_bytes(&translation.spirv),
-    )];
+    let mut stages = vec![("vertex".to_owned(), hash.to_owned(), kept_bytes(&vertex))];
     let rect = if rects {
         let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&translation.vertex_outputs);
         let made = device.shader_module(&spirv)?;
@@ -150,8 +149,9 @@ pub(crate) fn pre_raster_mesh(
     hash: &str,
     translation: &CachedSpirv,
 ) -> Result<Part, String> {
-    let spirv_bytes = translation.spirv.len();
-    let module = device.shader_module(&translation.spirv)?;
+    let mesh = spirv_override::apply("mesh", hash, &translation.spirv);
+    let spirv_bytes = mesh.len();
+    let module = device.shader_module(&mesh)?;
     let stage = Stage {
         stage: victory_vulkan::warm::stage_of(6)?,
         module: &module,
@@ -177,7 +177,7 @@ pub(crate) fn pre_raster_mesh(
         stages: vec![(
             "mesh".to_owned(),
             hash.to_owned(),
-            kept_bytes(&translation.spirv),
+            kept_bytes(&mesh),
         )],
         inputs: Vec::new(),
         description,
@@ -192,8 +192,9 @@ pub(crate) fn fragment(
     hash: &str,
     translation: &CachedSpirv,
 ) -> Result<Part, String> {
-    let spirv_bytes = translation.spirv.len();
-    let module = device.shader_module(&translation.spirv)?;
+    let pixel = spirv_override::apply("pixel", hash, &translation.spirv);
+    let spirv_bytes = pixel.len();
+    let module = device.shader_module(&pixel)?;
     let stage = Stage {
         stage: victory_vulkan::warm::stage_of(1)?,
         module: &module,
@@ -219,7 +220,7 @@ pub(crate) fn fragment(
         stages: vec![(
             "pixel".to_owned(),
             hash.to_owned(),
-            kept_bytes(&translation.spirv),
+            kept_bytes(&pixel),
         )],
         inputs: Vec::new(),
         description,

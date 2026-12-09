@@ -350,7 +350,8 @@ fn make(
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(format!("compute-{hash}.spv")), &translation.spirv);
     }
-    let module = match device.shader_module(&translation.spirv) {
+    let spirv = super::spirv_override::apply("compute", &hash.to_string(), &translation.spirv);
+    let module = match device.shader_module(&spirv) {
         Ok(module) => module,
         Err(e) => {
             super::vulkan::compute_refused(shaders, &format!("compute {hash} is not a module: {e}"));
@@ -385,6 +386,13 @@ fn make(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
                 format!("compute:{}", victory_shaders::names::label(&hash.to_string())),
             );
+            if crate::framecap::armed() {
+                crate::framecap::pipes::note_compute(
+                    victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+                    &hash.to_string(),
+                    &translation.spirv,
+                );
+            }
             tracing::info!(
                 hash = %hash,
                 ms = began.elapsed().as_secs_f64() * 1e3,
