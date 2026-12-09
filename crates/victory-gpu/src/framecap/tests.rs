@@ -1,19 +1,23 @@
 use super::*;
 
-fn frame(lines: &[&str], work: u64) -> Frame {
-    Frame { lines: lines.iter().map(|s| (*s).to_owned()).collect(), work, ..Default::default() }
+fn frame(pipes: &[(u64, bool)], work: u64) -> Frame {
+    Frame { pipes: pipes.iter().copied().collect(), passes: [(64, 64, 1)].into(), work, ..Default::default() }
+}
+
+fn label(p: u64) -> String {
+    format!("vertex:V+pixel:{}", if p == 1 { "PS_Sky" } else { "PS_Other" })
 }
 
 #[test]
 fn the_latches_pick_frames() {
-    let busy = frame(&["draw vertex:V+pixel:PS_Sky", "pass 64x64 colour=1"], 250);
+    let busy = frame(&[(1, false)], 250);
     assert!(Latch::Busy.matches(1, &busy).is_some());
     assert!(Latch::Busy.matches(1, &frame(&[], 199)).is_none());
     assert!(Latch::Frame(10).matches(8, &busy).is_none());
     assert!(Latch::Frame(10).matches(9, &busy).is_some());
     assert!(Latch::Frame(10).matches(9, &frame(&[], 0)).is_none(), "an empty frame is never taken");
-    assert!(Latch::Needle("PS_Sky".into()).matches(1, &busy).unwrap().contains("PS_Sky"));
-    assert!(Latch::Needle("PS_Water".into()).matches(1, &busy).is_none());
+    assert!(Latch::Needle("PS_Sky".into()).matches_with(1, &busy, &label).unwrap().contains("PS_Sky"));
+    assert!(Latch::Needle("PS_Water".into()).matches_with(1, &busy, &label).is_none());
 }
 
 /// With no `VICTORY_CAPTURE` every hook is one load of a cached flag: no state

@@ -71,7 +71,10 @@ pub(crate) fn armed() -> bool {
 pub(crate) struct Frame {
     pub subs: Vec<(u32, bool, Vec<CmdRec>)>,
     pub unsupported: BTreeMap<String, u64>,
-    pub lines: BTreeSet<String>,
+    /// `(pipeline handle, is a dispatch)` that did work, and `(w, h, colour count)` of passes:
+    /// kept only for a needle latch, which is the one that reads text.
+    pub pipes: std::collections::HashSet<(u64, bool)>,
+    pub passes: std::collections::HashSet<(u32, u32, usize)>,
     pub work: u64,
 }
 
@@ -95,7 +98,8 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
     let state = guard.get_or_insert_with(State::default);
     let encode = state.collecting.is_some();
     let frame = &mut state.frame;
-    let mut label = String::from("-");
+    let want_lines = matches!(latch(), Latch::Needle(_));
+    let mut pipe = 0u64;
     for stream in streams {
         let mut recs = Vec::with_capacity(if encode { stream.len() } else { 0 });
         for c in stream.commands() {
@@ -107,15 +111,18 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
             }
             match c {
                 Command::BindPipeline { pipeline, .. } => {
-                    label = crate::frame_dump::pipeline_label(victory_vulkan::stream::handles::pipeline_raw(*pipeline))
-                        .unwrap_or_else(|| "?".into());
+                    pipe = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
                 }
                 Command::BeginTarget { color, extent, .. } => {
-                    frame.lines.insert(format!("pass {}x{} colour={}", extent.width, extent.height, color.len()));
+                    if want_lines {
+                        frame.passes.insert((extent.width, extent.height, color.len()));
+                    }
                 }
                 Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
                     frame.work += 1;
-                    frame.lines.insert(format!("dispatch {label}"));
+                    if want_lines {
+                        frame.pipes.insert((pipe, true));
+                    }
                 }
                 Command::Draw { .. }
                 | Command::DrawIndexed { .. }
@@ -129,7 +136,9 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
                 | Command::DrawMeshTasksIndirect { .. }
                 | Command::DrawMeshTasksIndirectCount { .. } => {
                     frame.work += 1;
-                    frame.lines.insert(format!("draw {label}"));
+                    if want_lines {
+                        frame.pipes.insert((pipe, false));
+                    }
                 }
                 _ => {}
             }
@@ -160,13 +169,24 @@ impl Latch {
         }
     }
 
+    /// The summary lines of a frame (what a needle is looked for in), with
+    /// `label` naming a pipeline handle; built once per frame, only for a needle.
+    fn lines(frame: &Frame, label: &dyn Fn(u64) -> String) -> BTreeSet<String> {
+        let passes = frame.passes.iter().map(|(w, h, c)| format!("pass {w}x{h} colour={c}"));
+        let work = frame.pipes.iter().map(|(p, dispatch)| format!("{} {}", if *dispatch { "dispatch" } else { "draw" }, label(*p)));
+        passes.chain(work).collect()
+    }
+
     /// Why `frame` (number `n`) is taken, or `None`.
     pub(crate) fn matches(&self, n: u64, frame: &Frame) -> Option<String> {
+        self.matches_with(n, frame, &|p| crate::frame_dump::pipeline_label(p).unwrap_or_else(|| "?".into()))
+    }
+
+    pub(crate) fn matches_with(&self, n: u64, frame: &Frame, label: &dyn Fn(u64) -> String) -> Option<String> {
         match self {
             Latch::Frame(want) => (n + 1 >= *want && frame.work > 0).then(|| format!("frame {} (>= {want})", n + 1)),
-            Latch::Needle(needle) => frame
-                .lines
-                .iter()
+            Latch::Needle(needle) => Self::lines(frame, label)
+                .into_iter()
                 .find(|l| l.contains(needle.as_str()))
                 .map(|l| format!("needle {needle:?} in {l:?}")),
             Latch::Busy => (frame.work >= 200).then(|| format!("first frame with {} draws+dispatches", frame.work)),
@@ -185,7 +205,7 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
     let Some(why) = state.collecting.clone() else {
-        let Some(why) = Latch::from_env().matches(n, &state.frame) else {
+        let Some(why) = latch().matches(n, &state.frame) else {
             state.frame = Frame::default();
             return;
         };
@@ -210,4 +230,10 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
     if let Err(e) = spawned {
         tracing::error!(%e, "frame capture: the capture thread would not start");
     }
+}
+
+/// The latch, read from the environment once.
+fn latch() -> &'static Latch {
+    static LATCH: std::sync::OnceLock<Latch> = std::sync::OnceLock::new();
+    LATCH.get_or_init(Latch::from_env)
 }
