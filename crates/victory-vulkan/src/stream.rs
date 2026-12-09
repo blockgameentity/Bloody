@@ -787,6 +787,10 @@ impl Stream {
         let mut last_sets: Option<&Command> = None;
         let mut last_viewport: Option<&Command> = None;
         let mut last_scissor: Option<&Command> = None;
+        let clamp_plan = crate::indirect_clamp::plan(&self.commands);
+        let mut clamp = crate::indirect_clamp::gpu::Replay::new(&clamp_plan);
+        let mut last_cbind: Option<&Command> = None;
+        let mut last_cpush: Vec<&Command> = Vec::new();
         let draw_limit: Option<usize> = {
             static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
             *LIMIT.get_or_init(|| {
@@ -947,6 +951,27 @@ impl Stream {
                 pending.push(commands, narrowed, coalesce);
                 continue;
             }
+            // GPU-side clamp of indirect group counts (`indirect_clamp`): the
+            // batch runs outside a pass, so one that is open is closed first
+            // (the layout trace closes it at the same command).
+            if clamp.starts_batch(command_index) {
+                if commands.pass_is_open() && last_begin.is_some() {
+                    commands.end_rendering();
+                    pending.push(commands, open.close_barriers(), coalesce);
+                    reopen_pending = last_begin;
+                }
+                flush_copies(commands, &mut run, &mut pending, &mut dirty);
+                pending.flush(commands);
+                if clamp.run(commands, command_index) {
+                    // The batch bound its own compute pipeline and push
+                    // constants: put the title's back.
+                    for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {
+                        again.record_with_desc_state(commands, &mut desc_state)?;
+                    }
+                    dirty = dirty.union(crate::stream_opt::WorkStages::COMPUTE);
+                }
+            }
+            let redirected = clamp.rewrite(command_index, command);
             let is_outside_work = matches!(
                 command,
                 Command::Dispatch { .. }
@@ -963,7 +988,10 @@ impl Stream {
                     flush_copies(commands, &mut run, &mut pending, &mut dirty);
                 }
                 pending.flush(commands);
-                command.record_with_desc_state(commands, &mut desc_state)?;
+                redirected
+                    .as_ref()
+                    .unwrap_or(command)
+                    .record_with_desc_state(commands, &mut desc_state)?;
                 if matches!(command, Command::CopyDepthFromImage(_)) {
                     desc_state.invalidate_all();
                 }
@@ -1109,9 +1137,30 @@ impl Stream {
                 Command::SetViewport(_) => last_viewport = Some(command),
                 Command::SetScissor(_) => last_scissor = Some(command),
                 Command::SetStencilReference(reference) => stencil_reference = *reference,
+                Command::BindPipeline {
+                    point: vk::PipelineBindPoint::COMPUTE,
+                    pipeline,
+                    ..
+                } => {
+                    last_cbind = (*pipeline != vk::Pipeline::null()).then_some(command);
+                    clamp.note_compute_bind(*pipeline);
+                }
+                Command::PushConstants {
+                    stages,
+                    offset: at,
+                    ..
+                } if stages.contains(vk::ShaderStageFlags::COMPUTE) => {
+                    last_cpush.retain(|c| {
+                        !matches!(c, Command::PushConstants { offset, .. } if offset == at)
+                    });
+                    last_cpush.push(command);
+                }
                 _ => {}
             }
-            command.record_with_desc_state(commands, &mut desc_state)?;
+            redirected
+                .as_ref()
+                .unwrap_or(command)
+                .record_with_desc_state(commands, &mut desc_state)?;
             if is_draw_cmd {
                 crate::target_layout::note_graphics_draw();
             } else if matches!(
@@ -1190,6 +1239,7 @@ impl Stream {
         let mut reopen_pending: Option<&Command> = None;
         let mut skipped_clears: Vec<usize> = Vec::new();
         let mut skip_cursor: usize = 0;
+        let clamp_plan = crate::indirect_clamp::plan(&self.commands);
         let reopen_dispatch = dispatch_reopen_enabled();
 
         let close_pass =
@@ -1318,6 +1368,11 @@ impl Stream {
                     reopen_pending = last_begin;
                 }
                 continue;
+            }
+            if clamp_plan.batch_at(command_index).is_some() && pass_open && last_begin.is_some() {
+                pass_open = false;
+                close_pass(&mut open, &mut seed, snapshot);
+                reopen_pending = last_begin;
             }
             let is_outside_work = matches!(
                 command,
