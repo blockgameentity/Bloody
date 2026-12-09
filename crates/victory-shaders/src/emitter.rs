@@ -79,6 +79,7 @@ const KEYED: &[&str] = &[
     "VICTORY_DEFRAG",
     "VICTORY_EARLY_DEPTH",
     "VICTORY_LIFT_LEGACY_MUL",
+    "VICTORY_LIFT_UDIV",
 ];
 
 /// The console's shaders, translated to SPIR-V.

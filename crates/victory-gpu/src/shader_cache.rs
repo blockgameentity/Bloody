@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 39] = [
+const KEYED: [&str; 40] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -121,6 +121,8 @@ const KEYED: [&str; 39] = [
     // `0` keeps the exact DX9 expansion of `v_mul_legacy_f32`/`v_mad_legacy_f32`
     // where the operands are proven finite/non-zero (`victory-spirv-emit`, `finite`).
     "VICTORY_LIFT_LEGACY_MUL",
+    // AMD's unsigned divide lifted to `OpUDiv`/`OpUMod` or left expanded.
+    "VICTORY_LIFT_UDIV",
 ];
 
 /// What identifies a translation beside its container: the translator

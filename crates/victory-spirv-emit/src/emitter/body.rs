@@ -65,6 +65,9 @@ impl<'a> Emitter<'a> {
             // A memory access's address is found by the site the tracer
             // recorded, which is this instruction's place in the program.
             self.site = (i, at);
+            if self.udiv.skips((i, at)) {
+                continue;
+            }
             self.guarded(b, i, at, inst);
             self.capture_atoms(b, &inst.writes);
             self.capture_addr_terms(b, &inst.writes);
@@ -102,6 +105,9 @@ impl<'a> Emitter<'a> {
     /// shader's translation reports it with its offset, so a missing arm is
     /// an error and never a silently dropped operation.
     pub(super) fn instruction(&mut self, b: &mut Builder, inst: &Inst) {
+        if self.udiv_instruction(b) {
+            return;
+        }
         let result = match &inst.fields {
             // The transcendental and three-input families have no core
             // opcode, so they are dispatched before the arithmetic arms.
