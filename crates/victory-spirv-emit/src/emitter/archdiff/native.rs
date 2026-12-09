@@ -452,13 +452,14 @@ impl Native<'_> {
         Ok(Source::of(self.read(op)?))
     }
 
-    /// VOP3 `neg`/`abs` on a 32-bit float source; anything else is refused.
+    /// VOP3 `neg`/`abs` on a 32-bit float source (and on `v_cndmask_b32`, whose
+    /// sources the modifiers flip as floats too); anything else is refused.
     fn modify(&self, mut s: Source, v: &Valu, k: usize, name: &str) -> Result<Source, String> {
         let (neg, abs) = (v.neg >> k & 1 != 0, v.abs >> k & 1 != 0);
         if !neg && !abs {
             return Ok(s);
         }
-        if !name.ends_with("_f32") && !name.contains("_f32_") {
+        if !name.ends_with("_f32") && !name.contains("_f32_") && name != "v_cndmask_b32" {
             return Err(format!("ref: neg/abs on {name}"));
         }
         let f = |w: u32| {

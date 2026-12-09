@@ -138,6 +138,33 @@ fn glsl(which: u32, a: &[Val]) -> Val {
     }
 }
 
+/// The word an atomic leaves in memory: `old` combined with `value` by `op`
+/// (`cmp_new` and `cmp` are the exchange value and comparator of op 230).
+pub(super) fn atomic_new(op: u32, old: u32, value: u32, cmp_new: Option<u32>, cmp: Option<u32>) -> u32 {
+    let (o_u, o_s, s5) = (old, old as i32, value as i32);
+    match op {
+        229 => value,
+        230 => {
+            if Some(o_u) == cmp {
+                cmp_new.unwrap_or(o_u)
+            } else {
+                o_u
+            }
+        }
+        232 => o_u.wrapping_add(1),
+        233 => o_u.wrapping_sub(1),
+        234 => o_u.wrapping_add(value),
+        235 => o_u.wrapping_sub(value),
+        236 => o_s.min(s5) as u32,
+        237 => o_u.min(value),
+        238 => o_s.max(s5) as u32,
+        239 => o_u.max(value),
+        240 => o_u & value,
+        241 => o_u | value,
+        _ => o_u ^ value,
+    }
+}
+
 pub(super) fn exec(
     types: &HashMap<u32, Ty>,
     vals: &HashMap<u32, Val>,
@@ -379,28 +406,7 @@ pub(super) fn exec(
         229..=242 => {
             let pointer = v(2);
             let old = read(vars, &pointer);
-            let (o_u, o_s) = (old.u(), old.u() as i32);
-            let new = match op {
-                229 => v(5).u(),
-                230 => {
-                    if o_u == v(7).u() {
-                        v(6).u()
-                    } else {
-                        o_u
-                    }
-                }
-                232 => o_u.wrapping_add(1),
-                233 => o_u.wrapping_sub(1),
-                234 => o_u.wrapping_add(v(5).u()),
-                235 => o_u.wrapping_sub(v(5).u()),
-                236 => o_s.min(signed(5)) as u32,
-                237 => o_u.min(v(5).u()),
-                238 => o_s.max(signed(5)) as u32,
-                239 => o_u.max(v(5).u()),
-                240 => o_u & v(5).u(),
-                241 => o_u | v(5).u(),
-                _ => o_u ^ v(5).u(),
-            };
+            let new = atomic_new(op, old.u(), v(5).u(), o.get(6).map(|_| v(6).u()), o.get(7).map(|_| v(7).u()));
             write(vars, &pointer, int(new));
             out(old)
         }

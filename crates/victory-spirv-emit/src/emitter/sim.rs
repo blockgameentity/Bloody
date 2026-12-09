@@ -337,6 +337,15 @@ pub fn run_hooked(
                 let value = load_phys(&types, hooks, o[0], address);
                 vals.insert(o[1], value);
             }
+            // Atomics through a physical address: a plain read-modify-write.
+            229..=242 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
+                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
+                let old = load_phys(&types, hooks, o[0], address);
+                let word = |k: usize| o.get(k).map(|id| get(&vals, *id).u());
+                let new = ops::atomic_new(i.op, old.u(), word(5).unwrap_or(0), word(6), word(7));
+                store_phys(hooks, address, &Val::Int(new));
+                vals.insert(o[1], old);
+            }
             62 if matches!(get(&vals, o[0]), Val::Phys(_)) => {
                 let Val::Phys(address) = get(&vals, o[0]) else { unreachable!() };
                 let value = get(&vals, o[1]);
