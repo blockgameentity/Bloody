@@ -162,6 +162,8 @@ Only static `victory inspect|config|census|descriptions` are fine without it.
 
 ## NEVER run `victory` directly — always through `victory-soak`
 
+**Game runs are windowed on the real desktop (user, 2026-12-09):** always `--window`, never headless, never on a private sway / `WAYLAND_DISPLAY=wayland-2`, so the user can watch progress and how it looks. Replays that can show a window do too.
+
 No exceptions for `victory run`: not a quick probe, not "checking if it's
 flaky", not under `timeout`, backgrounded or `env VAR=...`. A bare run gives an
 exit code and can hang *you* (no stall timer, RSS/VRAM guard or report); the
