@@ -279,6 +279,7 @@ pub fn soak_with_env(
         .spawn()
         .with_context(|| format!("spawning {}", options.command[0].to_string_lossy()))?;
 
+    let child_began = Instant::now();
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let last = Arc::new(Mutex::new(Instant::now()));
     let peak = Arc::new(AtomicU64::new(0));
@@ -462,6 +463,20 @@ pub fn soak_with_env(
         {
             snapshots.push(crate::stacks_at::take(child.id(), began.elapsed(), &tail));
         }
+        if let Some(sig) = crate::interrupt::requested() {
+            println!(
+                "interrupted   {} to the soak: stopping the run, writing the report from what it has",
+                crate::interrupt::name(sig)
+            );
+            end_gracefully(&mut child);
+            stopped = Some("interrupted by a signal");
+            break crate::run::reap(&mut child);
+        }
+        if !options.max_wall.is_zero() && child_began.elapsed() > options.max_wall {
+            end_gracefully(&mut child);
+            stopped = Some("ran past --max-wall");
+            break crate::run::reap(&mut child);
+        }
         if began.elapsed() > options.for_duration {
             end_gracefully(&mut child);
             stopped = Some("ran past --for");
@@ -630,6 +645,8 @@ pub fn soak_with_env(
         &options.out.join(crate::hot_pipelines::FILE),
     ) {
         tracing::debug!(%why, "could not write hot-pipelines.txt");
+    } else if let Err(why) = crate::warm_auto::update_book_from_run(&options.out) {
+        tracing::debug!(%why, "could not update the hot-pipelines book");
     }
     let shown_path = picture
         .as_ref()
@@ -746,6 +763,10 @@ pub fn soak_with_env(
             .zip(frame_capture_dir.as_deref())
             .map(|(asked, dir)| crate::frame_capture::FrameCapture::collect(asked, dir)),
         golden,
+        blocker: (options.frame_dump || passes_md_path.exists())
+            .then(|| crate::blocker::Blocker::load(&options.out, Some(std::path::Path::new(&log_file)))),
+        gpu_lock: crate::gpu_lock::GpuLock::from_env(),
+        warm: crate::warm_auto::last(),
         revision: crate::revision::current(),
     };
     report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);

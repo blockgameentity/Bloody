@@ -1,0 +1,114 @@
+use super::*;
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("victory-warm-auto-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+const C1: &str = "hot-pipeline|c|40e9956a6e4ab26a";
+const C2: &str = "hot-pipeline|c|5c2aea34de44d827";
+const G1: &str = "hot-pipeline|g|97|-|3|-|vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353";
+
+fn os(a: &[&str]) -> Vec<std::ffi::OsString> {
+    a.iter().map(Into::into).collect()
+}
+
+#[test]
+fn only_game_loading_commands_warm() {
+    assert!(loads_game(&os(&["./victory", "run", "game.exe", "--execute"])));
+    assert!(!loads_game(&os(&["./victory", "frames", "--for-seconds", "5"])));
+    assert!(!loads_game(&os(&["./victory", "run", "game.exe"])));
+}
+
+#[test]
+fn merge_is_newest_sibling_first_then_the_book_without_duplicates() {
+    let base = tmp("merge");
+    let (older, newer, out) = (base.join("a-old"), base.join("b-new"), base.join("c-out"));
+    for d in [&older, &newer, &out] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(older.join("hot-pipelines.txt"), format!("{C1}\n{G1}\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(newer.join("hot-pipelines.txt"), format!("{C2}\n{C1}\n")).unwrap();
+    std::fs::write(out.join("hot-pipelines.txt"), "hot-pipeline|c|ffffffffffffffff\n").unwrap();
+    let book = base.join("book.txt");
+    std::fs::write(&book, format!("{G1}\nhot-pipeline|c|0123456789abcdef\n")).unwrap();
+    let got = merged_tokens(&out, Some(&book));
+    assert_eq!(got, vec![C2, C1, G1, "hot-pipeline|c|0123456789abcdef"], "own out dir is not a source");
+    // update_book appends only what the book lacks.
+    let run = base.join("run.txt");
+    std::fs::write(&run, format!("{G1}\n{C2}\n")).unwrap();
+    assert_eq!(update_book(&run, &book).unwrap(), 1);
+    assert_eq!(update_book(&run, &book).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn index_survives_growth_and_dies_on_replacement() {
+    let dir = tmp("index");
+    std::fs::create_dir_all(dir.join("compute")).unwrap();
+    let mut gfx = vec![1u8; 64];
+    gfx[..4].copy_from_slice(&[0x20, 0, 0, 0]);
+    std::fs::write(dir.join("pipeline.cache"), &gfx).unwrap();
+    std::fs::write(dir.join("compute/pipeline.cache"), vec![2u8; 64]).unwrap();
+    let done: HashSet<String> = [C1.to_owned(), G1.to_owned()].into();
+    save_index(&dir, &done).unwrap();
+    assert_eq!(load_index(&dir), done);
+    // The driver cache grew (a run wrote more): still valid.
+    gfx.extend_from_slice(&[9u8; 100]);
+    std::fs::write(dir.join("pipeline.cache"), &gfx).unwrap();
+    assert_eq!(load_index(&dir), done);
+    // Shrunk (purged and rebuilt small): the pipelines are not in it any more.
+    std::fs::write(dir.join("pipeline.cache"), &gfx[..40]).unwrap();
+    assert!(load_index(&dir).is_empty());
+    // A different driver's header: invalid too.
+    std::fs::write(dir.join("pipeline.cache"), vec![7u8; 500]).unwrap();
+    assert!(load_index(&dir).is_empty());
+    // No cache file at all where there was one.
+    std::fs::remove_file(dir.join("compute/pipeline.cache")).unwrap();
+    assert!(load_index(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_empty_private_cache_is_seeded_from_the_shared_one_once() {
+    let base = tmp("seed");
+    let (shared, private) = (base.join("shared"), base.join("private"));
+    std::fs::create_dir_all(shared.join("compute")).unwrap();
+    std::fs::write(shared.join("pipeline.cache"), vec![3u8; 4096]).unwrap();
+    std::fs::write(shared.join("compute/pipeline.cache"), vec![4u8; 2048]).unwrap();
+    std::fs::write(shared.join("compute/too-big.txt"), "deadbeefdeadbeef\n").unwrap();
+    let said = seed_cache(&shared, &private).unwrap().unwrap();
+    assert!(said.contains("3 files"), "{said}");
+    assert_eq!(std::fs::read(private.join("compute/too-big.txt")).unwrap(), b"deadbeefdeadbeef\n");
+    assert_eq!(std::fs::metadata(private.join("pipeline.cache")).unwrap().len(), 4096);
+    // Already holding a cache: left alone. Same dir: nothing to do.
+    assert_eq!(seed_cache(&shared, &private).unwrap(), None);
+    assert_eq!(seed_cache(&shared, &shared).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn translates_summary_line_parses_and_the_report_line_reads() {
+    let line = "pipelines     812 asked, 790 built into the driver cache, 9 refused, 13 missing a shader; 241 s";
+    assert_eq!(parse_build_line(line), Some((812, 790, 9, 13)));
+    assert_eq!(parse_build_line("pipelines     3000 recorded in hot-pipelines.txt"), None);
+    let s = Summary { built: 790, cached: 2200, refused: 9, missing: 0, seconds: 241.4, note: None };
+    assert_eq!(s.line(), "warm          790 built, 2200 already cached, 9 refused, 241 s");
+    assert!(s.json().contains("\"cached\":2200"));
+    assert_eq!(hashes_of_token(G1), vec!["5fdfc8d9993a7b3b", "a65d3d1c7388e353"]);
+    assert_eq!(hashes_of_token(C1), vec!["40e9956a6e4ab26a"]);
+}
+
+#[test]
+fn warm_threads_and_ceiling_follow_max_rss() {
+    assert_eq!(super::warm_jobs(24, 16384), 10);
+    assert_eq!(super::warm_jobs(8, 16384), 8);
+    assert_eq!(super::warm_jobs(24, 100), 1);
+    assert_eq!(super::warm_jobs(24, 0), 24);
+    assert!(super::over_ceiling(17 << 30, 16384));
+    assert!(!super::over_ceiling(16 << 30, 16384));
+    assert!(!super::over_ceiling(99 << 30, 0));
+}

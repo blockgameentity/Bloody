@@ -78,6 +78,9 @@ pub fn collect_from(
     if let Some(entry) = probe_entry(probe.as_deref()) {
         out.push(entry);
     }
+    if let Some((asked, got)) = options.rss_clamped {
+        out.push(format!("--max-rss={asked}->clamped {got} (MemTotal-8GiB)"));
+    }
     if let Some(speed) = options.speed_setting() {
         out.push(format!("--speed={speed}"));
     }

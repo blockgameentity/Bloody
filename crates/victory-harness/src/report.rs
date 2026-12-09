@@ -174,6 +174,12 @@ pub struct Report {
     pub golden: Option<crate::picture_diff::GoldenDiff>,
     /// The frame capture `--capture` asked for: where it is and whether it replays.
     pub frame_capture: Option<crate::frame_capture::FrameCapture>,
+    /// Why the world frame is black: the chain of frame-sized targets, the first empty one and why.
+    pub blocker: Option<crate::blocker::Blocker>,
+    /// How long `scripts/gpu` made this run wait for the GPU lock.
+    pub gpu_lock: Option<crate::gpu_lock::GpuLock>,
+    /// The automatic pipeline warm that ran before the child.
+    pub warm: Option<crate::warm_auto::Summary>,
     pub revision: crate::revision::Revision,
 }
 
@@ -230,6 +236,9 @@ impl Report {
             vs_lines: Vec::new(),
             golden: None,
             frame_capture: None,
+            blocker: None,
+            gpu_lock: None,
+            warm: None,
             revision: crate::revision::Revision::default(),
         }
     }
@@ -281,6 +290,8 @@ impl Report {
                 self.revision.commit.as_deref().unwrap_or("unknown"),
                 if self.revision.dirty { " (dirty)" } else { "" },
             ),
+            crate::gpu_lock::line_or_unknown(self.gpu_lock.as_ref()),
+            crate::warm_auto::line_or_none(self.warm.as_ref()),
             format!(
                 "kernel Xid    {}",
                 self.kernel_xid()
@@ -390,6 +401,9 @@ impl Report {
         }
         if let Some(zero_pass) = &self.zero_pass {
             lines.extend(zero_pass.lines());
+        }
+        if let Some(blocker) = &self.blocker {
+            lines.extend(blocker.lines());
         }
         // Always present: "hazards: none" is an answer.
         match &self.hazards {
@@ -630,7 +644,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -692,6 +706,9 @@ impl Report {
             self.hazards
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_hazards::Hazards::json),
+            self.blocker.as_ref().map_or_else(|| "null".to_owned(), crate::blocker::Blocker::json),
+            self.gpu_lock.as_ref().map_or_else(|| "null".to_owned(), crate::gpu_lock::GpuLock::json),
+            self.warm.as_ref().map_or_else(|| "null".to_owned(), crate::warm_auto::Summary::json),
         )
     }
 
