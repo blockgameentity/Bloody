@@ -55,6 +55,15 @@ mod tests {
     }
 
     #[test]
+    fn without_an_archive_or_override_the_capture_is_kept() {
+        let mut swap = Swap::new(None, &["pixel".into()], &[]).unwrap();
+        assert_eq!(swap.apply("pixel", "", &[1, 2]), [1, 2]);
+        assert_eq!(swap.apply("pixel", "00112233445566778899", &[3; 8]), [3; 8]);
+        assert_eq!((swap.retranslated, swap.overridden), (0, 0));
+        assert!(swap.summary().contains("0 retranslated"));
+    }
+
+    #[test]
     fn a_missing_archive_is_a_named_error() {
         let e = containers(Path::new("/nonexistent/shaders.rpf"), &HashSet::new()).unwrap_err();
         assert!(e.contains("--retranslate") && e.contains("shaders.rpf"));

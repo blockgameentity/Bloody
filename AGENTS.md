@@ -190,6 +190,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `--bisect-hidden default\|VAR=v;VAR=v` | the ladder for content that is drawn but missing: baseline, a second baseline (the run's own noise), one run per switch (default `DEPTH_TEST=off`, `SCISSOR_TEST=full`, `BARRIER_TEST=skip`, `HEAP_SYNC=0`), `--parallel` at a time; each diffed against the baseline; verdict in `bisect-hidden.txt`. `INCONCLUSIVE` = two plain runs already differ: measure the flake with `--repeat` first |
 | `--max-pss MiB` | alias for `--max-rss MiB`: enforces the child memory ceiling in MiB |
 | `--seed-data <dir>` | copies a saved data/profile directory into a fresh temp `VICTORY_DATA_DIR` outside the repo (keeps the seed clean and bypasses first-run setup) |
+| `--capture <frame\|needle\|auto>` | **capture once, replay A/Bs** (below): the child writes one frame as `<out>/capture/frame-<n>.vcap` (`VICTORY_CAPTURE`, `_FRAME`, `_KEEP`, `_AUTO`, `_MAX_MIB` 4096); `auto` = first lit-world frame (>= 200 draws+dispatches with `MS_VS_Transform*` and `PS_DeferredTextured*`, needs the shader-names table); ends the run on `frame capture written` unless `--stop-on` is set; `report.txt`/`report.json` (`frame_capture`) give path, size, `replayable: yes/no` |
 | `--warm-from <path\|latest>` | pre-warms the shader cache across all CPU cores (`victory translate --warm`) from a `hot-shaders.txt` file, `run-*.log`, previous `--out` directory, or `latest` (newest sibling dir under `--out`'s parent with shader hashes); every soak writes `<out>/hot-shaders.txt` |
 | `--validate` | enables `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` + `--fail-on-vuid`, and writes a deduplicated `vuids` table/summary (`[ VUID-... ]` names + counts) in `report.txt`/`report.json` |
 | `--vs <dir\|latest>` | prints a compact 3-line `delta vs <prev>` progress scoreboard (verdict, VUIDs, PSS peak, VRAM peak, Top-1 slowest shader `ms/dispatch`) at the top of `report.txt` against `<dir>/report.json` or the newest previous sibling dir (`latest`) |
@@ -223,6 +224,21 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 - `--parallel N` reserves `--vram`/`--ram` budget per run in flight and warns
   up front if they can't fit — check that warning before chasing a parallel-only
   freeze.
+
+### Capture once, replay A/Bs (`victory replay`)
+
+A hypothesis about one frame should not cost a game load. Capture the frame once, then replay it in seconds.
+
+```sh
+scripts/gpu ./target/debug/victory-soak --capture auto --for 60 --max-rss 16384 --out target/loop/cap1 -- ./target/debug/victory run <title.exe> --execute
+./target/debug/victory replay target/loop/cap1/capture/frame-<n>.vcap --inspect          # no device; "replayable: yes"
+scripts/gpu ./target/debug/victory replay <vcap> --out target/loop/rp1                    # one replay, pass targets as PNG
+scripts/gpu ./target/debug/victory replay <vcap> --ab VICTORY_SPIRV_OVERRIDE=<dir> --out target/loop/ab1
+```
+
+- `--ab SIDE,SIDE`: each side runs in a fresh process, one after another, then per pass target the non-zero %, changed pixels, `picture-diff.png` (magenta = moved) and `ab.txt` land in `--out`. A side is `VAR=value` entries joined with `;`; sides split on a comma followed by `NAME=` (so `VICTORY_FRAGMENT_TEST=1,0,0,1` is one value); one side = against the plain replay; `--override` applies to every side. A side that fails stops the A/B (no rerun of a faulted run).
+- Shader switches: `VICTORY_SPIRV_OVERRIDE=<dir>` (`<stage>-<hash>.spv`, from `VICTORY_SPIRV_DUMP`) now applies to whole pipelines, GPL parts and compute alike, and to replays; the replay prints `shaders: N overridden` and warns when the variable is set and matched nothing. Emitter probes (`VICTORY_FRAGMENT_TEST`, `VICTORY_VERTEX_TEST`) act at translation time, which a capture has already passed: add `--retranslate <shaders.rpf>` (stages `--retranslate-stages`, default `pixel,compute`). Stream-level switches (`VICTORY_CLEAR_TEST`, ...) just work.
+- Replay refuses loudly: an incomplete capture (`--allow-incomplete` to force), an import that does not start its buffer or cuts a range short, overlapping captured device ranges, an image layout with no handoff rule, unmapped descriptor slots (warning). Unverified on a device until the first run: layout handoff after upload, relocation on real memory.
 
 ### Pictures: a report counts frames, it can't show one
 

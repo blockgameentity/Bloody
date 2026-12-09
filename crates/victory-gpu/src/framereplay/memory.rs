@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use victory_vulkan::capture::model::{MemRec, Meta};
 
+use super::handoff;
 use super::reloc::{self, Moves};
 
 pub(super) struct Loaded {
@@ -68,12 +69,7 @@ pub(super) fn load(
         crate::resource::import_at(rec.base).ok_or_else(|| format!("import of {:#x} was refused", rec.base))?;
         let (buffer, offset) = crate::resource::device_place(rec.base)
             .ok_or_else(|| format!("{:#x} is not imported after import_at", rec.base))?;
-        if offset != 0 {
-            return Err(format!(
-                "the replay's import of {:#x} starts {offset:#x} bytes into its buffer; captured offsets would be wrong",
-                rec.base
-            ));
-        }
+        handoff::check_import(rec, offset, crate::resource::import_covers(rec.base, rec.len))?;
         let new = crate::resource::device_address_of(rec.base);
         if let Some(old) = rec.device_address {
             all.push((old, rec.len, new));
@@ -83,6 +79,7 @@ pub(super) fn load(
         out.bytes += rec.len;
     }
     out.moves = reloc::moved(all);
+    handoff::check_disjoint(&out.moves)?;
     out.moved_ranges = out.moves.len();
     Ok((out, mapped))
 }

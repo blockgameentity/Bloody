@@ -103,6 +103,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
     maps.images = images.iter().map(|(k, v)| (*k, raw_of(v.handle()))).collect();
     maps.views = views.iter().map(|(k, v)| (*k, v.raw())).collect();
 
+    super::handoff::check_images(&meta.images)?;
     // Slot tables: a sampled image is made readable (empty: contents are not captured).
     let image_of: HashMap<u64, u64> = meta.views.iter().map(|v| (v.handle, v.image)).collect();
     let mut filled: BTreeSet<u64> = BTreeSet::new();
@@ -110,7 +111,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for rec in meta.images.iter().filter(|r| r.content.is_some()) {
         let bytes = open.blob(rec.content.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
         // Read-only layout stays read-only; anything else (attachments, UAVs, `GENERAL`) goes in `GENERAL`, which a pass loads from.
-        let general = rec.layout != 5;
+        let general = super::handoff::handoff(rec)? == super::handoff::Handoff::General;
         build::upload_contents(device, &images[&rec.handle], &bytes, general)
             .map_err(|e| format!("image {:#x} contents: {e}", rec.handle))?;
         filled.insert(rec.handle);
@@ -118,21 +119,25 @@ pub fn run(opts: &Options) -> Result<String, String> {
         uploaded.1 += bytes.len() as u64;
     }
     let _ = writeln!(text, "image contents: {} images, {} MiB restored", uploaded.0, uploaded.1 >> 20);
+    let mut skipped_slots = 0usize;
     for &(slot, view, layout_raw) in &meta.sampled_slots {
-        let (Some(&image), Some(v)) = (image_of.get(&view), views.get(&view)) else { continue };
+        let (Some(&image), Some(v)) = (image_of.get(&view), views.get(&view)) else { skipped_slots += 1; continue };
         if filled.insert(image) {
             build::zero_fill(device, &images[&image], layout_raw == 1)?;
         }
         bound.update_sampled_raw(slot, v.raw(), layout_raw != 1);
     }
     for &(slot, view) in &meta.storage_slots {
-        let (Some(&image), Some(v)) = (image_of.get(&view), views.get(&view)) else { continue };
+        let (Some(&image), Some(v)) = (image_of.get(&view), views.get(&view)) else { skipped_slots += 1; continue };
         if filled.insert(image) {
             build::zero_fill(device, &images[&image], true)?;
         }
         bound.update_storage_raw(slot, v.raw());
     }
 
+    if skipped_slots > 0 {
+        let _ = writeln!(text, "WARNING: {skipped_slots} descriptor slot(s) name a view or image the capture does not hold and were left unset");
+    }
     // Memory and the parameter ring.
     let (loaded, mapped) = memory::load(&meta, |name| open.blob(name).map_err(|e| e.to_string()))?;
     maps.buffers = loaded.buffers.clone();

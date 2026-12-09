@@ -25,7 +25,7 @@ pub fn parse_sides(text: &str) -> anyhow::Result<Vec<Vec<String>>> {
             !n.is_empty() && n.starts_with(|c: char| c.is_ascii_uppercase()) && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         });
         match pieces.last_mut() {
-            Some(last) if !starts_assignment => {
+            Some(last) if !starts_assignment && part.trim() != "none" => {
                 last.push(',');
                 last.push_str(part);
             }
