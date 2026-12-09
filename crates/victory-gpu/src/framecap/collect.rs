@@ -224,7 +224,15 @@ pub(crate) fn prepare(
         });
     }
     let ring_began = Instant::now();
-    let ring = if ring_handles.is_empty() {
+    // The descriptor-buffer path (the Linux default) reads root parameters through
+    // `SetDescriptorOffsets` / dynamic offsets, never a `PushDescriptorBuffer`: without this the
+    // ring was left out of every world capture (geo-cap2, tl-cap1: `meta.ring` empty).
+    let offsets_into_ring = subs.iter().flatten().any(|r| match r {
+        CmdRec::SetDescriptorOffsets { .. } => true,
+        CmdRec::BindDescriptorSets { dynamic_offsets, .. } => !dynamic_offsets.is_empty(),
+        _ => false,
+    });
+    let ring = if ring_handles.is_empty() && !offsets_into_ring {
         None
     } else {
         let r = victory_vulkan::pipeline::read_parameters(0, victory_vulkan::pipeline::PARAMETERS_BYTES);

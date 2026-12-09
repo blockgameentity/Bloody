@@ -1,0 +1,207 @@
+//! A captured frame's real inputs for one mesh draw, run through the translated
+//! module the capture holds (the module the title's run emitted):
+//! `ARCHDIFF_CAPTURE=<frame.vcap> ARCHDIFF_MESH=<mesh hash> [ARCHDIFF_DRAW=<n>] cargo nextest
+//! run -p victory-spirv-emit capture_mesh --run-ignored all --no-capture`.
+//! Memory is read from the capture's ranges by device address (the stamped
+//! descriptors name those); an address in none reads zero and is counted.
+
+use std::collections::HashMap;
+use std::fs::File;
+
+use victory_vulkan::capture::model::memory_section;
+use victory_vulkan::capture::{CmdRec, Opened};
+
+use crate::emitter::sim::{self, Val, mem::Hooks};
+
+struct Captured {
+    open: Opened<File>,
+    /// `(device address, len, section)` sorted by address.
+    ranges: Vec<(u64, u64, String)>,
+    cache: HashMap<String, Vec<u8>>,
+    block: Vec<u64>,
+    lane: u32,
+    misses: u64,
+    reads: u64,
+    first_miss: Option<u64>,
+}
+
+impl Captured {
+    fn bytes_at(&mut self, address: u64, n: usize) -> Option<Vec<u8>> {
+        let i = self.ranges.partition_point(|r| r.0 <= address).checked_sub(1)?;
+        let (base, len, section) = self.ranges[i].clone();
+        if address + n as u64 > base + len {
+            return None;
+        }
+        if !self.cache.contains_key(&section) {
+            let b = self.open.blob(&section).ok()?;
+            self.cache.insert(section.clone(), b);
+        }
+        let blob = &self.cache[&section];
+        let at = (address - base) as usize;
+        blob.get(at..at + n).map(<[u8]>::to_vec)
+    }
+}
+
+impl Hooks for Captured {
+    fn storage(&mut self, _set: u32, _binding: u32) -> Option<Vec<u64>> {
+        Some(self.block.clone())
+    }
+    fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        self.reads += 1;
+        match self.bytes_at(address, bytes as usize) {
+            Some(b) => b.iter().enumerate().fold(0, |v, (k, x)| v | u64::from(*x) << (8 * k)),
+            None => {
+                self.misses += 1;
+                self.first_miss.get_or_insert(address);
+                0
+            }
+        }
+    }
+    fn store(&mut self, _address: u64, _bytes: u32, _value: u64) {}
+    fn step_limit(&self) -> u64 {
+        2_000_000
+    }
+    fn lane(&self) -> u32 {
+        self.lane
+    }
+}
+
+fn vec3(a: [u32; 3]) -> Val {
+    Val::Comp(a.iter().map(|x| Val::Int(*x)).collect())
+}
+
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap> and ARCHDIFF_MESH=<hash>"]
+fn capture_mesh() {
+    let (Ok(path), Ok(mesh)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_MESH")) else { return };
+    let want: usize = std::env::var("ARCHDIFF_DRAW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = open.meta.clone();
+    let mut ranges: Vec<(u64, u64, String)> = meta
+        .memory
+        .iter()
+        .filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base))))
+        .collect();
+    ranges.sort();
+    println!("{} memory ranges with a device address of {}", ranges.len(), meta.memory.len());
+    // Find the want-th draw_mesh_tasks bound to the pipeline whose mesh stage is `mesh`.
+    let (mut bound, mut ring, mut seen) = (None::<u64>, None::<u64>, 0usize);
+    let (mut last_dyn, mut last_off) = (None::<(Vec<u64>, Vec<u32>)>, None::<(Vec<u32>, Vec<u64>)>);
+    let mut chosen = None;
+    'subs: for sub in &open.submissions {
+        for c in sub {
+            match c {
+                CmdRec::BindPipeline { compute: false, pipeline, .. } => bound = Some(*pipeline),
+                CmdRec::PushDescriptorBuffer { buffer, offset, .. }
+                    if meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") =>
+                {
+                    ring = Some(*offset)
+                }
+                CmdRec::BindDescriptorSets { dynamic_offsets, sets, .. } if !dynamic_offsets.is_empty() => {
+                    last_dyn = Some((sets.clone(), dynamic_offsets.clone()));
+                }
+                CmdRec::SetDescriptorOffsets { slots, offsets, .. } => last_off = Some((slots.clone(), offsets.clone())),
+                CmdRec::DrawMeshTasks { x, y, z } => {
+                    let p = meta.pipelines.iter().find(|p| Some(p.handle) == bound);
+                    if p.is_some_and(|p| p.stages.iter().any(|s| s.hash == mesh)) {
+                        if seen == want {
+                            println!("bind dyn {last_dyn:x?} offsets {last_off:x?} ring push {ring:x?}");
+                            ring = ring.or(last_off.as_ref().and_then(|o| o.1.first().copied())).or(last_dyn.as_ref().and_then(|d| d.1.first().map(|v| u64::from(*v))));
+                            chosen = Some((p.unwrap().clone(), ring, [*x, *y, *z]));
+                            break 'subs;
+                        }
+                        seen += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some((pipeline, ring, groups)) = chosen else { panic!("no such draw (found {seen})") };
+    let ring = ring.expect("a ring push before the draw");
+    println!("draw {want}: pipeline {:#x} {} groups {groups:?} ring offset {ring:#x}", pipeline.handle, pipeline.label);
+    // One whole-ring blob (`meta.ring[0]`, `ring.bin`); the draw reads the slice at `ring`.
+    let Some(whole) = meta.ring.first().map(|r| open.blob(&r.section).expect("ring blob")) else {
+        panic!("this capture holds no parameter ring (meta.ring empty): taken before the descriptor-offsets fix in framecap/collect.rs, capture again")
+    };
+    let bytes = whole[ring as usize..(ring as usize + 4096).min(whole.len())].to_vec();
+    let block: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    println!("ring slice {} bytes; slots 0..16: {:x?}", bytes.len(), &block[..block.len().min(16)]);
+    let stage = pipeline.stages.iter().find(|s| s.hash == mesh).expect("mesh stage");
+    let module = open.blob(&stage.spirv).expect("module");
+    let mut cap = Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None };
+    for group in 0..groups[0].min(4) {
+        let g = [group, 0, 0];
+        for lane in [0u32, 1, 2, 31, 32, 63, 64, 127] {
+            cap.lane = lane % 32;
+            let builtins = [(41, Val::Int(lane % 32)), (29, Val::Int(lane)), (26, vec3(g)), (27, vec3([lane, 0, 0]))];
+            let (m0, r0) = (cap.misses, cap.reads);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim::run_hooked(&module, &builtins, &mut cap)));
+            match out {
+                Ok(o) => {
+                    let mut vecs = Vec::new();
+                    for v in o.vars.values() {
+                        collect(v, &mut vecs);
+                    }
+                    vecs.truncate(8);
+                    println!("group {group} lane {lane}: reads {} misses {} first miss {:#x?}; vec4s {vecs:?}", cap.reads - r0, cap.misses - m0, cap.first_miss);
+                }
+                Err(_) => println!("group {group} lane {lane}: sim panicked"),
+            }
+        }
+    }
+}
+
+fn collect(v: &Val, out: &mut Vec<[f32; 4]>) {
+    let Val::Comp(items) = v else { return };
+    let f: Vec<Option<f32>> = items.iter().map(|x| if let Val::Float(f) = x { Some(*f) } else { None }).collect();
+    if let [Some(a), Some(b), Some(c), Some(d)] = f[..] {
+        if a != 0.0 || b != 0.0 || c != 0.0 {
+            out.push([a, b, c, d]);
+        }
+        return;
+    }
+    items.iter().for_each(|x| collect(x, out));
+}
+
+/// Which draws use which mesh pipelines in a capture: `ARCHDIFF_CAPTURE=<vcap>`.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap>"]
+fn capture_mesh_draws() {
+    let Ok(path) = std::env::var("ARCHDIFF_CAPTURE") else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let mut bound = None::<u64>;
+    let mut count: std::collections::BTreeMap<(String, &'static str), u32> = Default::default();
+    for sub in &open.submissions {
+        for c in sub {
+            match c {
+                CmdRec::BindPipeline { compute: false, pipeline, .. } => bound = Some(*pipeline),
+                CmdRec::DrawMeshTasks { .. } | CmdRec::DrawMeshTasksIndirect { .. } | CmdRec::DrawMeshTasksIndirectCount { .. } => {
+                    let p = open.meta.pipelines.iter().find(|p| Some(p.handle) == bound);
+                    let name = p.map_or("?".into(), |p| p.stages.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect::<Vec<_>>().join("+"));
+                    *count.entry((name, c.name())).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    for ((n, k), v) in count.iter().take(60) {
+        println!("{v:5} {k} {n}");
+    }
+}
+
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap>"]
+fn capture_buffers() {
+    let Ok(path) = std::env::var("ARCHDIFF_CAPTURE") else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let mut kinds: std::collections::BTreeMap<&str, u32> = Default::default();
+    for b in &open.meta.buffers {
+        *kinds.entry(&b.kind).or_default() += 1;
+    }
+    println!("kinds {kinds:?}");
+    for b in open.meta.buffers.iter().filter(|b| b.kind != "import") {
+        println!("buffer {:#x} {} size {:#x} content {:?}", b.handle, b.kind, b.size, b.content);
+    }
+    println!("ring recs {} sets {:?}", open.meta.ring.len(), open.meta.sets.iter().take(6).collect::<Vec<_>>());
+}

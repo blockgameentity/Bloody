@@ -15,4 +15,5 @@ mod native_mem;
 mod native_typed;
 mod report;
 mod run;
+mod capture;
 mod tests;
