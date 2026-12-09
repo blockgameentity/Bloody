@@ -256,7 +256,7 @@ fn scan() {
     }
 }
 
-fn push_bytes(
+pub(super) fn push_bytes(
     src: u64,
     dst: u64,
     count_src: u64,
@@ -456,4 +456,13 @@ fn record(
         batch.groups.iter().map(|g| u64::from(g.records)).sum::<u64>(),
         Relaxed,
     );
+}
+
+#[cfg(test)]
+impl Replay<'_> {
+    /// Pretends batch `b` was recorded at ring offset `base` of `ring`.
+    pub(super) fn assume(&mut self, b: usize, base: u64, ring: vk::Buffer) {
+        self.bases[b] = Some(base);
+        self.ring = ring;
+    }
 }
