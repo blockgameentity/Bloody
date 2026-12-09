@@ -258,6 +258,12 @@ pub fn warm(
     if std::env::var_os("VICTORY_WARM_DRY").is_some() {
         return Ok(());
     }
+    // Names in the log's stats labels (`stage:hash(name)`), as a run prints them.
+    if !entries.is_empty()
+        && let Some(archive) = victory_shaders::names::archive_under(&paths)
+    {
+        victory_shaders::names::install(victory_shaders::names::index_path(&cfg).ok(), &archive);
+    }
     crate::warm_pipelines::build(&entries, kept.into_inner(), threads)?;
     Ok(())
 }

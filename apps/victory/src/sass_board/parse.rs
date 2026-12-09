@@ -144,8 +144,30 @@ pub fn parse_compile(line: &str) -> Option<(String, u64)> {
     Some((hash.into(), bytes))
 }
 
+/// A log line without ANSI colour codes (`translate` logs to a terminal-style stream).
+fn plain(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains('\u{1b}') {
+        return line.into();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
 pub fn parse_text(text: &str, run: &mut Run) {
     for line in text.lines() {
+        let line = &*plain(line);
         if let Some(s) = parse_stat(line) {
             run.stats.push(s);
         } else if let Some((h, b)) = parse_compile(line) {
