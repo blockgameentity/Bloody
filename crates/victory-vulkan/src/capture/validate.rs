@@ -77,6 +77,7 @@ pub fn validate(meta: &Meta, submissions: &[Vec<CmdRec>], has_blob: &dyn Fn(&str
     for (name, n) in &meta.unsupported_commands {
         problem(&mut report, format!("{n} x {name} commands have no record form and are missing"));
     }
+    root_parameter_problems(meta, submissions).into_iter().for_each(|t| problem(&mut report, t));
     let table = Table {
         images: meta.images.iter().map(|i| i.handle).collect(),
         views: meta.views.iter().map(|v| v.handle).collect(),
@@ -132,4 +133,69 @@ pub fn validate(meta: &Meta, submissions: &[Vec<CmdRec>], has_blob: &dyn Fn(&str
         }
     }
     report
+}
+
+/// What a replay needs to give the draws their root parameters, and what a capture taken on the
+/// descriptor-buffer path (`SetDescriptorOffsets` / dynamic offsets, no `PushDescriptorBuffer`)
+/// can silently lack: the ring itself (geo-cap2 and tl-cap1 had none, so every replayed draw read
+/// zeroed parameters), the descriptor sets the commands bind,.
+pub fn root_parameter_problems(meta: &Meta, submissions: &[Vec<CmdRec>]) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut offsets, mut dynamic, mut pushes) = (0u64, 0u64, 0u64);
+    let mut unknown_sets = std::collections::BTreeSet::new();
+    let known: std::collections::BTreeSet<u64> = meta.sets.iter().map(|s| s.0).collect();
+    for c in submissions.iter().flatten() {
+        match c {
+            CmdRec::SetDescriptorOffsets { .. } => offsets += 1,
+            CmdRec::PushDescriptorBuffer { .. } => pushes += 1,
+            CmdRec::BindDescriptorSets { sets, dynamic_offsets, .. } => {
+                dynamic += u64::from(!dynamic_offsets.is_empty());
+                unknown_sets.extend(sets.iter().filter(|s| !known.contains(s)));
+            }
+            _ => {}
+        }
+    }
+    if (offsets > 0 || dynamic > 0 || pushes > 0) && meta.ring.is_empty() {
+        out.push(format!(
+            "no parameter ring was captured, but {offsets} descriptor-offset, {dynamic} dynamic-offset and {pushes} push commands read root parameters from it: every replayed draw would read zeroed parameters"
+        ));
+    }
+    if !unknown_sets.is_empty() {
+        out.push(format!(
+            "{} descriptor set(s) the commands bind have no role in the capture (meta.sets has {}; first {:#x}): the replay cannot map them",
+            unknown_sets.len(),
+            meta.sets.len(),
+            unknown_sets.iter().next().copied().unwrap_or(0)
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    use crate::capture::model::RingRec;
+
+    fn offsets() -> CmdRec {
+        CmdRec::SetDescriptorOffsets { compute: false, layout: 1, first_set: 0, slots: vec![0], offsets: vec![4096] }
+    }
+
+    #[test]
+    fn offsets_without_a_ring_are_a_problem() {
+        let mut meta = Meta::default();
+        let subs = vec![vec![offsets()]];
+        let p = root_parameter_problems(&meta, &subs);
+        assert!(p.iter().any(|t| t.contains("no parameter ring")), "{p:?}");
+        meta.ring.push(RingRec { offset: 0, len: 8, section: "ring.bin".into() });
+        assert!(root_parameter_problems(&meta, &subs).is_empty());
+    }
+
+    #[test]
+    fn unmapped_sets_and_a_missing_layout_are_named() {
+        let meta = Meta::default();
+        let bind = CmdRec::BindDescriptorSets { compute: false, layout: 1, first_set: 0, sets: vec![9], dynamic_offsets: vec![] };
+        let p = root_parameter_problems(&meta, &[vec![bind]]);
+        assert!(p.iter().any(|t| t.contains("no role")), "{p:?}");
+        assert!(root_parameter_problems(&meta, &[vec![]]).is_empty());
+    }
 }
