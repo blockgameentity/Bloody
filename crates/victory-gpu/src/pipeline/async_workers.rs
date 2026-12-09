@@ -1,6 +1,7 @@
 //! `VICTORY_LANE_WORKERS=<lane>=<n>,...`: worker count per compile lane.
 //!
-//! Defaults are unchanged (20 foreground + warm workers, all pinned to the
+//! Defaults: 20 foreground + warm workers, on the E-cores while the title is busy
+//! and on every core while it is quiet (`victory_core::compile_boost`; before that, all pinned to the
 //! E-cores by `pin_background_worker`: 12 of them on an i7-14700K, so a busy
 //! world load oversubscribes them ~1.7x while the P-cores run the title).
 //! This only makes the counts measurable; a change of default needs a soak

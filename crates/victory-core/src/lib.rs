@@ -30,6 +30,7 @@ pub mod publish;
 /// replays.
 pub mod scenario;
 /// O3: Hybrid P-core / E-core topology detection and background worker pinning.
+pub mod compile_boost;
 pub mod topology;
 pub mod tune;
 

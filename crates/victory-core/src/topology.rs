@@ -132,20 +132,23 @@ pub fn pin_background_worker() {
     }
 }
 
-/// Where pipeline-compile workers may run: `VICTORY_COMPILE_CORES=e` (default,
-/// E-cores only, as [`pin_background_worker`]) or `shared` (any core, at nice
+/// Where pipeline-compile workers may run: `VICTORY_COMPILE_CORES=auto` (default,
+/// `compile_boost`: E-cores while the title is busy, every core while it is
+/// quiet), `e` (E-cores only, as [`pin_background_worker`]) or `shared` (any core, at nice
 /// +10: the title's P-core threads keep what they use, compiles fill the idle
-/// P-core time as well). Unknown values mean `e`.
+/// P-core time as well). Unknown values mean `auto`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompileCores {
     ECores,
     Shared,
+    Auto,
 }
 
 pub fn parse_compile_cores(v: Option<&str>) -> CompileCores {
     match v.map(str::trim) {
         Some(s) if s.eq_ignore_ascii_case("shared") || s.eq_ignore_ascii_case("all") => CompileCores::Shared,
-        _ => CompileCores::ECores,
+        Some(s) if s.eq_ignore_ascii_case("e") => CompileCores::ECores,
+        _ => CompileCores::Auto,
     }
 }
 
@@ -155,6 +158,7 @@ pub fn pin_compile_worker() {
     let mode = *MODE.get_or_init(|| parse_compile_cores(std::env::var("VICTORY_COMPILE_CORES").ok().as_deref()));
     match mode {
         CompileCores::ECores => pin_background_worker(),
+        CompileCores::Auto => crate::compile_boost::register(),
         CompileCores::Shared => {
             #[cfg(target_os = "linux")]
             // SAFETY: `PRIO_PROCESS` with who = 0 is the calling thread on Linux.
@@ -171,9 +175,9 @@ mod tests {
 
     #[test]
     fn compile_cores_parse() {
-        assert_eq!(parse_compile_cores(None), CompileCores::ECores);
+        assert_eq!(parse_compile_cores(None), CompileCores::Auto);
         assert_eq!(parse_compile_cores(Some("e")), CompileCores::ECores);
-        assert_eq!(parse_compile_cores(Some("junk")), CompileCores::ECores);
+        assert_eq!(parse_compile_cores(Some("junk")), CompileCores::Auto);
         assert_eq!(parse_compile_cores(Some(" Shared ")), CompileCores::Shared);
         assert_eq!(parse_compile_cores(Some("all")), CompileCores::Shared);
     }
