@@ -345,6 +345,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) cfg: structure::Structured,
     /// Per-lane trip counter variable (`i32`) for each structured loop header.
     pub(crate) loop_steps: HashMap<usize, Id>,
+    /// Per-lane count of every structured back edge taken, across all loops: the
+    /// bound a nest of loops answers to (each loop's own counter restarts on
+    /// every entry, so a nest of depth k otherwise runs limit^k).
+    pub(crate) loop_total: Option<Id>,
     /// Multi-exit loop dispatch variables (`i32`), one per normalized multi-exit loop.
     pub(crate) exit_vars: Vec<Id>,
     /// Currently emitting normalized CFG node index (used by `flow::exit`).
@@ -519,6 +523,7 @@ impl<'a> Emitter<'a> {
             decls_at: None,
             cfg: structure::Structured::default(),
             loop_steps: HashMap::default(),
+            loop_total: None,
             exit_vars: Vec::new(),
             current_node: 0,
             node_labels: Vec::new(),

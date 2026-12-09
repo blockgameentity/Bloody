@@ -296,7 +296,13 @@ fn loop_bounded(m: &Module, f: &Func, h: usize) -> bool {
         if !is(term, Op::BranchConditional) || f.blocks[x].succ.iter().all(|&s| in_loop[s]) {
             continue;
         }
-        let Some(cmp) = def(m, term.operands()[0]) else { continue };
+        let Some(mut cmp) = def(m, term.operands()[0]) else { continue };
+        // `per-loop bound || total bound` (`emitter::flow`): the per-loop test is
+        // the first operand, the one that loads and stores this loop's counter.
+        if cmp.op == Op::LogicalOr as u32 {
+            let Some(first) = def(m, cmp.operands()[2]) else { continue };
+            cmp = first;
+        }
         let c = cmp.operands();
         if cmp.op != Op::UGreaterThan as u32 || !const_of(m, c[3]).is_some_and(|k| (1..=MAX_BOUND).contains(&k)) {
             continue;
