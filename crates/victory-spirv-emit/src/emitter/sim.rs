@@ -219,7 +219,8 @@ pub fn run_hooked(
                     Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect()),
                 );
             }
-            46 => {
+            // A module-scope `OpUndef` (an export's disabled channel): zero.
+            1 | 46 => {
                 let zero = zero_of(&types, o[0]);
                 vals.insert(o[1], zero);
             }
@@ -242,6 +243,15 @@ pub fn run_hooked(
                         None => init,
                     },
                     None => init,
+                };
+                let init = match (&init, o[2]) {
+                    (Val::Comp(w), 4) if w.len() == 5 && w.iter().all(|x| matches!(x, Val::Int(_))) => {
+                        match hooks.mesh_sync() {
+                            Some(words) => Val::Comp(words.into_iter().map(Val::Int).collect()),
+                            None => init,
+                        }
+                    }
+                    _ => init,
                 };
                 vars.insert(o[1], init);
                 vals.insert(o[1], Val::Ptr(o[1], vec![]));

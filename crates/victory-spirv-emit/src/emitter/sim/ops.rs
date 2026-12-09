@@ -215,7 +215,7 @@ pub(super) fn exec(
                 .collect();
             out(Val::Comp(elems))
         }
-        80 => out(Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect())),
+        80 => out(Val::Comp(o[2..].iter().map(|p| vals.get(p).unwrap_or_else(|| panic!("composite construct of undefined id {p}")).clone()).collect())),
         81 => {
             let mut at = v(2);
             for k in &o[3..] {
