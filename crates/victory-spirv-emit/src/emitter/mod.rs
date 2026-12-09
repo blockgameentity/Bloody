@@ -26,6 +26,7 @@ mod buffer_atomic;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
+mod cfg_dom;
 mod cfg_graph;
 pub mod barrier_flow;
 mod cfg_norm;
