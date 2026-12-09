@@ -36,6 +36,10 @@ struct Slot {
     started: AtomicBool,
     /// How many times a draw/dispatch asked for this pipeline while uncompiled.
     binds: Arc<AtomicU64>,
+    /// Whether it makes indirect arguments (a dropped dispatch of it taints
+    /// the buffers a later indirect call reads, `crate::taint`), so each
+    /// blocked bind weighs like a presented one.
+    producer: OnceLock<bool>,
 }
 
 /// Whether `shaders` is a compute pipeline.
@@ -65,7 +69,8 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         // for graphics, the first bind starts the compile on a worker and every
         // bind until it is done is a bind of no pipeline: its dispatches wait.
         if slot.cell.get().is_none() {
-            super::async_queue::note_blocked(&slot.binds, false);
+            let producer = *slot.producer.get_or_init(|| args_producer(shader_name(shader).as_deref()));
+            super::async_queue::note_blocked(&slot.binds, producer);
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
                 let container_bytes = shader.container().len();
@@ -286,6 +291,14 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
     }
 }
 
+/// Whether a compute shader named `name` writes indirect arguments or counts:
+/// the culling kernels that feed `ExecuteIndirect`.
+fn args_producer(name: Option<&str>) -> bool {
+    let Some(name) = name else { return false };
+    let n = name.to_ascii_lowercase();
+    n.contains("meshlet_culling") || n.contains("instanceculling") || n.contains("indirectargs")
+}
+
 fn queue_priority(shader: &Shader, bytes: usize) -> usize {
     rt_adjusted(shader_name(shader).as_deref(), bytes)
 }
@@ -480,5 +493,18 @@ mod tests {
     fn only_multi_mib_compiles_hold_the_serializing_lock() {
         assert!(SERIALIZED_SPIRV > 512 * 1024);
         assert!(SERIALIZED_SPIRV > GIANT_SPIRV);
+    }
+}
+
+#[cfg(test)]
+mod producer_tests {
+    use super::args_producer;
+
+    #[test]
+    fn culling_kernels_are_args_producers() {
+        assert!(args_producer(Some("meshlet_culling:CS_BatchCullInitArgs")));
+        assert!(args_producer(Some("InstanceCulling:CS_Tree_BatchCull")));
+        assert!(!args_producer(Some("sky_scattering:CS_Foo")));
+        assert!(!args_producer(None));
     }
 }

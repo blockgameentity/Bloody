@@ -82,6 +82,7 @@ pub mod frame;
 pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
+mod taint;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
