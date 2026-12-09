@@ -56,7 +56,7 @@ impl Pick {
     }
 
     /// The raw size bound, stated rather than inherited.
-    pub const MAX_MIB: u64 = 4096;
+    pub const MAX_MIB: u64 = 12288;
 }
 
 /// The log line that says the capture thread finished (`--stop-on` default).
