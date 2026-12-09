@@ -41,7 +41,7 @@ fn innermost(loops: &HashMap<usize, BTreeSet<usize>>, x: usize) -> Option<usize>
 }
 
 impl NormCfg {
-    /// Sinks cross-arm joins behind a flag, one per pass (see the module docs).
+    /// Sinks cross-arm joins behind a flag (see the module docs). A pass analyses the graph once and applies every sink whose region no earlier one of the pass touched, so the passes needed follow the nesting depth, not the number of joins (a 14k-block compute shader has hundreds).
     pub(super) fn sink_shared_tails(&mut self) {
         for _ in 0..self.passes {
             if !self.sink_one() {
@@ -50,7 +50,7 @@ impl NormCfg {
         }
     }
 
-    /// One sink; `false` when there was nothing (left) to sink.
+    /// One batched pass; `false` when there was nothing (left) to sink.
     fn sink_one(&mut self) -> bool {
         let succs = self.succs_vec();
         let n = succs.len();
@@ -67,6 +67,8 @@ impl NormCfg {
             .filter(|&h| reach[h] && succs[h].len() >= 2)
             .filter_map(|h| immediate_postdom(&post, h, None).filter(|&m| strictly_dom(&dom, h, m)))
             .collect();
+        let mut touched = vec![false; n];
+        let mut changed = false;
         for t in 0..n {
             if !reach[t]
                 || preds[t].len() < 2
@@ -80,7 +82,21 @@ impl NormCfg {
             let Some(p) = immediate_postdom(&post, d, None) else {
                 continue;
             };
-            if p == t || !bit_is_set(&post[t], p) || !strictly_dom(&dom, d, p) {
+            if p == t || !bit_is_set(&post[t], p) {
+                continue;
+            }
+            let region: Vec<usize> = (0..n).filter(|&u| reach[u] && (u == d || strictly_dom(&dom, d, u))).collect();
+            if touched[p] || region.iter().any(|&u| touched[u]) {
+                continue;
+            }
+            if !strictly_dom(&dom, d, p) {
+                // `p` also has predecessors outside `d`'s region: give the region
+                // a join of its own to merge at (next pass sinks behind it).
+                if self.join_before(d, p, &region, &loops) {
+                    touched[p] = true;
+                    region.iter().for_each(|&u| touched[u] = true);
+                    changed = true;
+                }
                 continue;
             }
             let lp = innermost(&loops, d);
@@ -112,9 +128,44 @@ impl NormCfg {
                 continue;
             }
             self.sink(t, d, p, &dom, &reach);
-            return true;
+            touched[p] = true;
+            region.iter().for_each(|&u| touched[u] = true);
+            changed = true;
         }
-        false
+        changed
+    }
+
+    /// `p` is the merge of `d`'s region but has predecessors outside it, so
+    /// `d` does not dominate it (a SPIR-V header must dominate its merge).
+    /// Routes every edge of `region` (`d` and what it dominates) into `p`
+    /// through a fresh node that `d` does dominate; `false` when that changes
+    /// nothing or is not allowed.
+    fn join_before(
+        &mut self,
+        d: usize,
+        p: usize,
+        region: &[usize],
+        loops: &HashMap<usize, BTreeSet<usize>>,
+    ) -> bool {
+        if loops.contains_key(&p) || innermost(loops, d) != innermost(loops, p) || self.nodes.len() + 1 > self.cap {
+            return false;
+        }
+        if !region.iter().any(|&u| self.nodes[u].succs.contains(&p)) {
+            return false;
+        }
+        let join = self.nodes.len();
+        // A jump is a store to a variable nobody reads.
+        let var_idx = self.num_exit_vars;
+        self.num_exit_vars += 1;
+        self.nodes.push(NormNode { kind: NormKind::SetExitVar { var_idx, val: 0 }, succs: vec![p], inst_cost: 1, has_barrier: false });
+        for &u in region {
+            for s in self.nodes[u].succs.iter_mut() {
+                if *s == p {
+                    *s = join;
+                }
+            }
+        }
+        true
     }
 
     /// Rewrites the graph for one cross-arm join `t` with region head `d` and
