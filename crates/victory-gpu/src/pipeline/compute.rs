@@ -348,6 +348,7 @@ fn make(
     // A compile that never logs its end below is one the driver is still in
     // (or hung in): this line names it.
     let spirv_bytes = translation.spirv.len();
+    crate::shader_traits::note(&hash.to_string(), &translation.spirv);
     tracing::info!(hash = %hash, spirv_bytes, "a title compute pipeline is being compiled");
     // Serialize giant compute compiles (>512 KiB SPIR-V) so
     // `libnvidia-glcore` never holds multiple multi-hundred-MiB compiler IR graphs

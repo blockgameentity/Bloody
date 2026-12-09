@@ -35,6 +35,7 @@ pub mod report_gpu;
 pub mod report_pipelines;
 pub mod report_progress;
 pub mod report_range_probe;
+pub mod report_stuck;
 pub mod report_trace_dt;
 pub mod report_triage;
 pub mod report_window;

@@ -39,6 +39,7 @@ mod report_gpu;
 mod report_pipelines;
 mod report_progress;
 mod report_range_probe;
+mod report_stuck;
 mod report_trace_dt;
 mod report_triage;
 mod report_window;

@@ -32,7 +32,9 @@ use victory_vulkan::device::{self, Device};
 use victory_vulkan::stream::{Command, Stream};
 use victory_vulkan::sync::Timeline;
 
+mod hang;
 mod shared;
+use hang::describe;
 pub mod submit2;
 pub use shared::{
     COMPUTE_SUBMITTING, SUBMITTING, Shared, SlotWait, contention, contention_line,
@@ -592,104 +594,6 @@ fn should_parallel_record(streams: &[victory_vulkan::stream::Stream]) -> bool {
     should_parallel_record_refs(&refs)
 }
 
-/// The words for the last commands of a list, a draw's size and a dispatch's
-/// group counts included, written onto `out`: a hung GPU is inside one
-/// command, and "draw" alone does not say whether that is three vertices or
-/// three million.
-fn write_word(out: &mut String, command: &victory_vulkan::stream::Command) {
-    use std::fmt::Write;
-    use victory_vulkan::stream::Command;
-    let _ = match command {
-        Command::Draw {
-            vertex_count,
-            instance_count,
-            first_vertex,
-            ..
-        } => write!(out, "draw({vertex_count}x{instance_count}@{first_vertex})"),
-        Command::DrawIndexed {
-            index_count,
-            instance_count,
-            ..
-        } => write!(out, "draw_indexed({index_count}x{instance_count})"),
-        Command::Dispatch { x, y, z } => write!(out, "dispatch({x}x{y}x{z})"),
-        other => {
-            out.push_str(other.name());
-            Ok(())
-        }
-    };
-}
-
-/// What one submission was made of, in the words the stream dump uses: the
-/// commands by kind, then the last few of each list in order.
-///
-/// The tail is the part that names a hung command: the GPU stops inside one
-/// of them, and every command before it already finished.
-///
-/// Built on every submission (a hang is only ever explained from the last
-/// one), so it is written into one string and looks only at what it prints:
-/// the counts by kind, the last four commands, the distinct pipelines bound.
-fn describe(streams: &[victory_vulkan::stream::Stream]) -> String {
-    use std::fmt::Write;
-    use victory_vulkan::stream::Command;
-    let mut kinds: smallvec::SmallVec<[(&'static str, usize); 32]> = smallvec::SmallVec::new();
-    let mut lists = String::with_capacity(256 * streams.len());
-    let mut bound: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
-    for (at, stream) in streams.iter().enumerate() {
-        let commands = stream.commands();
-        bound.clear();
-        // Single pass over `commands`: count kinds and collect distinct
-        // pipelines in order (avoids walking 8k+ commands twice per submit).
-        for command in commands {
-            let kind = command.name();
-            match kinds.iter_mut().find(|(k, _)| std::ptr::eq(*k, kind) || *k == kind) {
-                Some((_, n)) => *n += 1,
-                None => kinds.push((kind, 1)),
-            }
-            if let Command::BindPipeline { pipeline, .. } = command {
-                let raw = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
-                if !bound.contains(&raw) {
-                    bound.push(raw);
-                }
-            }
-        }
-        // A submission's lists run one after another, and the GPU is inside
-        // exactly one of them: a single tail over all of them names the end of
-        // the last list, which is the wrong list whenever the hung draw is in
-        // the first.
-        if at > 0 {
-            lists.push(' ');
-        }
-        let _ = write!(lists, "list{at}=[");
-        for (i, command) in commands[commands.len().saturating_sub(4)..].iter().enumerate() {
-            if i > 0 {
-                lists.push(' ');
-            }
-            write_word(&mut lists, command);
-        }
-        // The pipelines the list binds, in order: the hung draw's shaders are
-        // among them, and the last four commands rarely include its bind.
-        let _ = write!(lists, "] pipelines{at}=[");
-        for (i, &raw) in bound.iter().enumerate() {
-            if i > 0 {
-                lists.push(' ');
-            }
-            crate::frame_dump::write_label(&mut lists, raw);
-        }
-        lists.push(']');
-    }
-    kinds.sort_unstable_by_key(|(kind, _)| *kind);
-    let mut out = String::with_capacity(lists.len() + 16 * kinds.len() + 1);
-    for (i, (kind, n)) in kinds.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "{kind}={n}");
-    }
-    out.push(' ');
-    out.push_str(&lists);
-    out
-}
-
 /// A queue handed a recorded stream by another thread.
 ///
 /// A title records lists on its own threads and submits from one; the
@@ -951,24 +855,5 @@ mod tests {
         }
         assert!(!should_parallel_record(&[small.clone(), small.clone()]));
         assert!(should_parallel_record(&[big.clone(), big]));
-    }
-
-    #[test]
-    fn describe_single_pass_counts_tail_and_dedups_pipelines() {
-        use victory_vulkan::stream::{Command, Stream, handles};
-        let mut s = Stream::new();
-        s.push(Command::unbind(handles::graphics()));
-        s.push(Command::Draw {
-            vertex_count: 3,
-            instance_count: 1,
-            first_vertex: 0,
-            first_instance: 0,
-        });
-        s.push(Command::unbind(handles::graphics()));
-        s.push(Command::Dispatch { x: 2, y: 1, z: 1 });
-        let out = describe(&[s]);
-        assert!(out.starts_with("bind_pipeline=2,dispatch=1,draw=1 "), "got: {out}");
-        assert!(out.contains("list0=[bind_pipeline draw(3x1@0) bind_pipeline dispatch(2x1x1)]"), "got: {out}");
-        assert!(out.ends_with("pipelines0=[0x0]"), "got: {out}");
     }
 }

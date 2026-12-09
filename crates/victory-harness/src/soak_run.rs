@@ -646,9 +646,10 @@ pub fn soak_with_env(
             }
         }
     });
-    let presented_log = std::fs::read_to_string(&log_file)
-        .map(|text| crate::report::presented_in(text.lines()))
-        .unwrap_or(0);
+    let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+    let presented_log = crate::report::presented_in(log_text.lines());
+    let stuck_log = crate::report_stuck::first_in(log_text.lines());
+    drop(log_text);
     let window = crate::report_window::WindowStats::load(&window_stats_path);
     let device_fault: Vec<String> = std::fs::read_to_string(&fault_path)
         .map(|t| t.lines().map(str::to_owned).collect())
@@ -712,6 +713,7 @@ pub fn soak_with_env(
         gpu_stats,
         counters,
         presented_log,
+        stuck_log,
         window,
         range_probe: range_probe_path
             .as_deref()

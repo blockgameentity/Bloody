@@ -636,6 +636,7 @@ fn make(
                     return None;
                 }
             };
+        crate::shader_traits::note(hash, &translation.spirv);
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);

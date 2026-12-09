@@ -142,6 +142,9 @@ pub struct Report {
     /// log (`VICTORY_LOG_FILE`): the tail alone misses them once a run stops
     /// presenting long before it ends.
     pub presented_log: u64,
+    /// The first non-empty submission a timeline wait named in the whole log:
+    /// the 2000-line tail has lost it by the time a long run ends.
+    pub stuck_log: Option<String>,
     /// The always-on counters (`VICTORY_COUNTERS`): per-texture stage times, memory by cache class.
     pub counters: Option<crate::report_counters::Counters>,
     /// The window's present statistics (`VICTORY_WINDOW_STATS`), for a `--window` run.
@@ -210,6 +213,7 @@ impl Report {
             gpu_stats: None,
             counters: None,
             presented_log: 0,
+            stuck_log: None,
             window: None,
             range_probe: None,
             trace_dt: None,
@@ -480,6 +484,9 @@ impl Report {
         // section (5,552 of 6,471 lines one of two shapes), and the line that
         // said what the run was doing was not in it. The whole log is beside
         // the report (`run-*.log`).
+        if let Some(submission) = self.stuck_submission() {
+            lines.extend(crate::report_stuck::section(&submission));
+        }
         if !self.tail.is_empty() {
             let clean: Vec<String> = self
                 .tail
@@ -670,15 +677,8 @@ impl Report {
 
     /// The first non-empty submission named by a timeline wait.
     pub fn stuck_submission(&self) -> Option<String> {
-        self.tail.iter().find_map(|raw| {
-            let line = strip_ansi(raw);
-            if !line.contains("still waiting for a timeline value") {
-                return None;
-            }
-            let (_, submission) = line.split_once("submission=")?;
-            let submission = submission.trim().trim_matches('"');
-            (!submission.is_empty()).then(|| submission.to_owned())
-        })
+        crate::report_stuck::first_in(self.tail.iter().map(String::as_str))
+            .or_else(|| self.stuck_log.clone())
     }
 
     /// The gates `--assert-picture`, `--fail-on-vuid` and `--min-frames` put

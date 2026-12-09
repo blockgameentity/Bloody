@@ -104,6 +104,7 @@ fn translation(
 ) -> Option<victory_shaders::fast_cache::CachedSpirv> {
     let (mut translation, _) =
         victory_shaders::fast_cache::translate_or_cached(shader.hash(), shader.container()).ok()?;
+    crate::shader_traits::note(shader.hash(), &translation.spirv);
     if shader.stage == "vertex" {
         shader.set_inputs(&translation.vertex_inputs);
         if let Some((_, spirv)) =
