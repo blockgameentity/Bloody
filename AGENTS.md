@@ -42,7 +42,8 @@ a shader gate and compile A/Bs from other agents OOM-killed the session. Rules:
   jobs and not the desktop or the agents. `scripts/gpu` already goes through it. `HEAVY_JOB_MAX=12G`
   caps a single job further.
 - `--max-rss` / `--max-pss` never above 16384 for a game load, and never above physical RAM.
-- At most one game load and one archive-wide job (gate/warm/precompile) at a time across all agents;
+- At most one game load and one archive-wide job at a time across all agents: run gates, warms,
+  precompiles and compile A/Bs as `HEAVY_EXCLUSIVE=1 scripts/heavy ...` (one shared lock);
   `CARGO_BUILD_JOBS=8`, `--jobs 8` for gates, `nice -n 19` for CPU jobs.
 - Check `free -g` before starting a heavy job; wait while `available` is under 12 GB.
 
