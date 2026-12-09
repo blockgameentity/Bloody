@@ -367,6 +367,9 @@ impl PushParams {
 }
 
 #[cfg(test)]
+mod bench_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use victory_formats::block_view::BlockView;
