@@ -7,66 +7,29 @@
 //! live device switching, event-driven period pacing, and `VICTORY_AUDIO_DUMP`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
+use super::audio_config::{self, LayoutPref, SourceStats};
 use super::audio_device::{self, DeviceHost};
 use super::audio_mix::{self, Layout};
 
-const DEFAULT_RATE: u32 = 48_000;
+use super::audio_ctl::{DEFAULT_RATE, HOST_CHANNELS, HOST_RATE, REQUESTED_DEVICE, layout_pref};
+pub use super::audio_ctl::{
+    apply_config, host_layout, host_rate, is_muted, master_gain, mix_layout, set_master_gain,
+    set_mute_when_unfocused, set_muted, set_window_focused,
+};
+pub(super) use super::audio_ctl::hardware_silenced;
 /// Two 10 ms passes at 48 kHz for paced blocking `Sink::write` callers (`XAudio2`).
 const QUEUED_FRAMES: usize = 960;
 /// 100 ms ring per producer so large PipeWire/ALSA host buffers never starve or drop.
 const RING_FRAMES: usize = 4800;
 /// Samples to ramp down/up on ring underrun/recovery (~0.67 ms at 48 kHz) to prevent clicks.
 const UNDERRUN_FADE_FRAMES: usize = 32;
-
-static MASTER_GAIN_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-static MUTED: AtomicBool = AtomicBool::new(false);
-static MUTE_UNFOCUSED: AtomicBool = AtomicBool::new(false);
-static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
-static HOST_RATE: AtomicU32 = AtomicU32::new(DEFAULT_RATE);
-static HOST_CHANNELS: AtomicUsize = AtomicUsize::new(2);
-
-pub fn set_master_gain(gain: f32) {
-    MASTER_GAIN_BITS.store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Release);
-}
-
-pub fn master_gain() -> f32 {
-    f32::from_bits(MASTER_GAIN_BITS.load(Ordering::Acquire))
-}
-
-pub fn set_muted(muted: bool) {
-    MUTED.store(muted, Ordering::Release);
-}
-
-pub fn is_muted() -> bool {
-    MUTED.load(Ordering::Acquire) || audio_device::env_muted()
-}
-
-pub fn set_mute_when_unfocused(enabled: bool) {
-    MUTE_UNFOCUSED.store(enabled, Ordering::Release);
-}
-
-pub fn set_window_focused(focused: bool) {
-    WINDOW_FOCUSED.store(focused, Ordering::Release);
-}
-
-pub(super) fn hardware_silenced() -> bool {
-    is_muted() || (MUTE_UNFOCUSED.load(Ordering::Acquire) && !WINDOW_FOCUSED.load(Ordering::Acquire))
-}
-
-pub fn host_layout() -> Layout {
-    Layout::from_channels(HOST_CHANNELS.load(Ordering::Acquire))
-}
-
-pub fn host_rate() -> u32 {
-    HOST_RATE.load(Ordering::Acquire).max(1)
-}
 
 pub fn list_output_devices() -> Vec<String> {
     audio_device::list_output_devices()
@@ -131,6 +94,7 @@ struct ActiveProducer {
     dropped: Arc<AtomicBool>,
     last_frame: [f32; 8],
     in_underrun: bool,
+    stats: Arc<SourceStats>,
 }
 
 pub(super) struct CallbackState {
@@ -156,6 +120,7 @@ impl CallbackState {
         if self.temp_buf.len() < need {
             self.temp_buf.resize(need, 0.0);
         }
+        audio_config::DEVICE_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
         self.mix_buf[..need].fill(0.0);
         self.producers
             .retain(|p| !p.dropped.load(Ordering::Acquire));
@@ -198,6 +163,10 @@ impl CallbackState {
                     p.last_frame[c] = audio_mix::sanitize_sample(self.temp_buf[last_base + c]);
                 }
                 p.in_underrun = read_frames < frames;
+                if p.running.load(Ordering::Relaxed) {
+                    let missed = (frames - read_frames) as u64;
+                    p.stats.underrun.fetch_add(missed, Ordering::Relaxed);
+                }
             } else {
                 p.in_underrun = true;
             }
@@ -232,6 +201,9 @@ impl CallbackState {
         for s in &mut self.mix_buf[..need] {
             *s = audio_mix::sanitize_sample(*s) * gain;
         }
+        if ch == 2 && layout_pref() == LayoutPref::Headphones {
+            audio_config::crossfeed(&mut self.mix_buf[..need]);
+        }
         self.limiter
             .process(&mut self.mix_buf[..need], ch, self.sample_rate);
         if let Some(dump) = &mut self.dump {
@@ -254,6 +226,7 @@ pub struct ProducerHandle {
     dropped: Arc<AtomicBool>,
     scratch_map: Vec<f32>,
     scratch_rate: Vec<f32>,
+    stats: Arc<SourceStats>,
 }
 
 impl ProducerHandle {
@@ -285,35 +258,71 @@ impl ProducerHandle {
             .saturating_sub(self.prod.occupied_len())
     }
 
-    /// Converts interleaved `frames` (`src_rate`, `src_channels`) into the host
-    /// layout/rate and pushes non-blockingly. Returns source frames pushed.
-    pub fn push_interleaved(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) -> usize {
-        let layout = host_layout();
+    /// Converts interleaved `frames` (`src_rate`, `src_channels`) into the mix
+    /// layout, the host rate and the device's channel count, leaving the result
+    /// in `scratch_map`.
+    fn convert(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) {
+        let mix = mix_layout();
         let rate = host_rate();
-        audio_mix::map_interleaved(frames, src_channels, layout, &mut self.scratch_map);
-        let samples = if src_rate != rate {
+        audio_mix::map_interleaved(frames, src_channels, mix, &mut self.scratch_map);
+        if src_rate != rate {
             audio_mix::resample_linear(
                 &self.scratch_map,
                 src_rate,
                 rate,
-                layout.channels(),
+                mix.channels(),
                 &mut self.scratch_rate,
             );
-            &self.scratch_rate[..]
-        } else {
-            &self.scratch_map[..]
-        };
-        let pushed = self.prod.push_slice(samples);
-        self.maybe_signal_next();
-        pushed / layout.channels()
+            std::mem::swap(&mut self.scratch_map, &mut self.scratch_rate);
+        }
+        let dev_ch = host_layout().channels();
+        if dev_ch != mix.channels() {
+            audio_config::pad_channels(&self.scratch_map, mix.channels(), dev_ch, &mut self.scratch_rate);
+            std::mem::swap(&mut self.scratch_map, &mut self.scratch_rate);
+        }
     }
 
-    /// Pushes interleaved host-layout frames directly (already in `host_layout()`).
-    pub fn push_host_frames(&mut self, host_frames: &[f32]) -> usize {
+    fn count(&self, data: &[f32], pushed_samples: usize, total_samples: usize) {
         let ch = host_layout().channels();
-        let pushed = self.prod.push_slice(host_frames);
+        self.stats.pushed.fetch_add((pushed_samples / ch) as u64, Ordering::Relaxed);
+        let pushed_part = &data[..pushed_samples.min(data.len())];
+        if !pushed_part.iter().any(|s| s.abs() > 1e-4) {
+            self.stats.silent.fetch_add((pushed_samples / ch) as u64, Ordering::Relaxed);
+        }
+        let lost = total_samples.saturating_sub(pushed_samples);
+        if lost > 0 {
+            self.stats.dropped.fetch_add((lost / ch) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Converts interleaved `frames` (`src_rate`, `src_channels`) into the host
+    /// layout/rate and pushes non-blockingly. Returns host frames pushed.
+    pub fn push_interleaved(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) -> usize {
+        self.convert(src_rate, src_channels, frames);
+        let total = self.scratch_map.len();
+        let pushed = self.prod.push_slice(&self.scratch_map);
+        self.count(&self.scratch_map, pushed, total);
         self.maybe_signal_next();
-        pushed / ch
+        pushed / host_layout().channels()
+    }
+
+    /// Pushes interleaved frames already in [`mix_layout()`] (padded to the
+    /// device's channel count here). Returns host frames pushed.
+    pub fn push_mix_frames(&mut self, mix_frames: &[f32]) -> usize {
+        let mix_ch = mix_layout().channels();
+        let dev_ch = host_layout().channels();
+        let total;
+        let pushed = if mix_ch == dev_ch {
+            total = mix_frames.len();
+            self.prod.push_slice(mix_frames)
+        } else {
+            audio_config::pad_channels(mix_frames, mix_ch, dev_ch, &mut self.scratch_map);
+            total = self.scratch_map.len();
+            self.prod.push_slice(&self.scratch_map)
+        };
+        self.count(if mix_ch == dev_ch { mix_frames } else { &self.scratch_map }, pushed, total);
+        self.maybe_signal_next();
+        pushed / dev_ch
     }
 
     /// If the host device callback drained multiple periods in one pass, re-signal
@@ -334,32 +343,20 @@ impl ProducerHandle {
     }
 
     fn write_paced(&mut self, src_rate: u32, src_channels: usize, frames: &[f32]) {
-        let layout = host_layout();
-        let rate = host_rate();
-        let ch = layout.channels();
-        audio_mix::map_interleaved(frames, src_channels, layout, &mut self.scratch_map);
-        let samples = if src_rate != rate {
-            audio_mix::resample_linear(
-                &self.scratch_map,
-                src_rate,
-                rate,
-                ch,
-                &mut self.scratch_rate,
-            );
-            &self.scratch_rate[..]
-        } else {
-            &self.scratch_map[..]
-        };
+        self.convert(src_rate, src_channels, frames);
+        let ch = host_layout().channels();
+        let total = self.scratch_map.len();
         let limit = QUEUED_FRAMES * ch;
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut offset = 0usize;
-        while offset < samples.len() && Instant::now() < deadline {
-            offset += self.prod.push_slice(&samples[offset..]);
-            if offset >= samples.len() {
+        while offset < total && Instant::now() < deadline {
+            offset += self.prod.push_slice(&self.scratch_map[offset..]);
+            if offset >= total {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        self.count(&self.scratch_map, offset, total);
         while self.prod.occupied_len() > limit && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -373,17 +370,21 @@ impl Drop for ProducerHandle {
     }
 }
 
-struct Mixer {
+pub(super) struct Mixer {
     cb: Arc<Mutex<CallbackState>>,
     host: DeviceHost,
     discard_quit: Option<Arc<AtomicBool>>,
     device_name: Option<String>,
 }
 
-static MIXER: OnceLock<Mutex<Mixer>> = OnceLock::new();
+pub(super) static MIXER: OnceLock<Mutex<Mixer>> = OnceLock::new();
 
-fn ensure_mixer() -> &'static Mutex<Mixer> {
-    MIXER.get_or_init(|| Mutex::new(Mixer::open(None)))
+pub(super) fn ensure_mixer() -> &'static Mutex<Mixer> {
+    MIXER.get_or_init(|| {
+        let wanted = REQUESTED_DEVICE.lock().clone();
+        spawn_stats_logger();
+        Mutex::new(Mixer::open(wanted.as_deref()))
+    })
 }
 
 impl Mixer {
@@ -423,6 +424,7 @@ impl Mixer {
         let running = Arc::new(AtomicBool::new(false));
         let clear = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
+        let stats = audio_config::source_stats(name);
         self.cb.lock().producers.push(ActiveProducer {
             cons,
             capacity_samples: cap_samples,
@@ -434,6 +436,7 @@ impl Mixer {
             dropped: Arc::clone(&dropped),
             last_frame: [0.0; 8],
             in_underrun: false,
+            stats: Arc::clone(&stats),
         });
         tracing::debug!(name, capacity_frames, channels = ch, "audio producer attached");
         ProducerHandle {
@@ -447,6 +450,7 @@ impl Mixer {
             dropped,
             scratch_map: Vec::new(),
             scratch_rate: Vec::new(),
+            stats,
         }
     }
 
@@ -466,7 +470,7 @@ impl Mixer {
         }
     }
 
-    fn reopen(&mut self, requested: Option<&str>) -> Result<String, String> {
+    pub(super) fn reopen(&mut self, requested: Option<&str>) -> Result<String, String> {
         if let Some(q) = self.discard_quit.take() {
             q.store(true, Ordering::Release);
         }
@@ -478,6 +482,7 @@ impl Mixer {
             Ok((name, rate, layout)) => {
                 HOST_RATE.store(rate, Ordering::Release);
                 HOST_CHANNELS.store(layout.channels(), Ordering::Release);
+                self.clear_rings();
                 self.init_dump_if_needed(rate, layout);
                 self.device_name = Some(name.clone());
                 tracing::info!(device = %name, rate, channels = layout.channels(), "shared audio mixer open");
@@ -490,14 +495,40 @@ impl Mixer {
         }
     }
 
+    /// Drops queued audio after a device switch (the frame width may have changed).
+    fn clear_rings(&self) {
+        for p in &self.cb.lock().producers {
+            p.clear.store(true, Ordering::Release);
+        }
+    }
+
     fn start_discard(&mut self, rate: u32, layout: Layout, label: &str) -> String {
         HOST_RATE.store(rate, Ordering::Release);
         HOST_CHANNELS.store(layout.channels(), Ordering::Release);
+        self.clear_rings();
         self.init_dump_if_needed(rate, layout);
         self.discard_quit = Some(audio_device::spawn_discard_clock(Arc::clone(&self.cb), rate));
         self.device_name = Some(label.to_owned());
         label.to_owned()
     }
+}
+
+/// Logs the delivery counters every 10 s while they change (`audio stats:`
+/// lines in the run log: frames pushed, dropped and underrun per source).
+fn spawn_stats_logger() {
+    let _ = std::thread::Builder::new()
+        .name("audio-stats".into())
+        .spawn(|| {
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(Duration::from_secs(10));
+                let line = audio_config::stats_line();
+                if line != last {
+                    tracing::info!("audio stats: {line}");
+                    last = line;
+                }
+            }
+        });
 }
 
 pub(crate) fn module() -> crate::HleModule {

@@ -251,6 +251,84 @@ pub static REGISTRY: &[SettingMeta] = &[
         apply: Apply::Restart,
     },
     SettingMeta {
+        key: "VICTORY_AUDIO_VOLUME",
+        label: "Master Volume",
+        help: "Overall game loudness, 0-100 %.",
+        values: &[
+            Choice { value: "0", label: "0 %" },
+            Choice { value: "10", label: "10 %" },
+            Choice { value: "20", label: "20 %" },
+            Choice { value: "30", label: "30 %" },
+            Choice { value: "40", label: "40 %" },
+            Choice { value: "50", label: "50 %" },
+            Choice { value: "60", label: "60 %" },
+            Choice { value: "70", label: "70 %" },
+            Choice { value: "80", label: "80 %" },
+            Choice { value: "90", label: "90 %" },
+            Choice { value: "100", label: "100 %" },
+        ],
+        default: "100",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_AUDIO_MUTE",
+        label: "Mute",
+        help: "Silence all game audio while it keeps running.",
+        values: &[
+            Choice { value: "off", label: "Off" },
+            Choice { value: "on", label: "Muted" },
+        ],
+        default: "off",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_AUDIO_MUTE_UNFOCUSED",
+        label: "Mute When Unfocused",
+        help: "Silence the game while its window is not in the foreground.",
+        values: &[
+            Choice { value: "off", label: "Off" },
+            Choice { value: "on", label: "On" },
+        ],
+        default: "off",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_AUDIO_DEVICE",
+        label: "Output Device",
+        help: "Sound device for game audio; switching reopens the stream live.",
+        values: &[Choice { value: "default", label: "System Default" }],
+        default: "default",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_AUDIO_LAYOUT",
+        label: "Speaker Layout",
+        help: "How the 7.1.4 mix is folded down; never more channels than the device has.",
+        values: &[
+            Choice { value: "auto", label: "Match Device" },
+            Choice { value: "stereo", label: "Stereo" },
+            Choice { value: "headphones", label: "Headphones" },
+            Choice { value: "5.1", label: "5.1 Surround" },
+            Choice { value: "7.1", label: "7.1 Surround" },
+        ],
+        default: "auto",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_AUDIO_LATENCY",
+        label: "Audio Latency",
+        help: "Device buffer length: lower reacts faster, higher survives stutter.",
+        values: &[
+            Choice { value: "5", label: "5 ms" },
+            Choice { value: "10", label: "10 ms" },
+            Choice { value: "20", label: "20 ms" },
+            Choice { value: "40", label: "40 ms" },
+            Choice { value: "80", label: "80 ms" },
+        ],
+        default: "10",
+        apply: Apply::Live,
+    },
+    SettingMeta {
         key: "VICTORY_BOOT_WARM",
         label: "Boot Shader Warm-Up",
         help: "Translate known hot shaders on CPU during loading screens.",
@@ -372,7 +450,10 @@ pub(crate) fn resolve_all(
             let env_override = env(meta.key).filter(|v| !v.trim().is_empty());
             let file_value = file_values
                 .get(meta.key)
-                .filter(|v| meta.values.iter().any(|c| c.value == v.as_str()))
+                .filter(|v| {
+                    crate::dynamic::is_open(meta.key) && !v.is_empty()
+                        || meta.values.iter().any(|c| c.value == v.as_str())
+                })
                 .cloned();
             let value = env_override
                 .clone()

@@ -12,6 +12,7 @@ static GLOBAL: victory_gpu::alloc_probe::Counting<mimalloc::MiMalloc> =
     victory_gpu::alloc_probe::Counting(mimalloc::MiMalloc);
 
 mod args;
+mod audio_ux;
 mod census;
 mod descriptions;
 mod frames;

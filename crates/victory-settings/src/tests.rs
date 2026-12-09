@@ -347,3 +347,53 @@ fn dlss_mfg_and_ray_reconstruction_registry_and_rt_gating() {
         None
     );
 }
+
+#[test]
+fn audio_rows_are_registered_live_with_todays_defaults() {
+    let want = [
+        ("VICTORY_AUDIO_VOLUME", "100"),
+        ("VICTORY_AUDIO_MUTE", "off"),
+        ("VICTORY_AUDIO_MUTE_UNFOCUSED", "off"),
+        ("VICTORY_AUDIO_DEVICE", "default"),
+        ("VICTORY_AUDIO_LAYOUT", "auto"),
+        ("VICTORY_AUDIO_LATENCY", "10"),
+    ];
+    for (key, default) in want {
+        let meta = crate::REGISTRY.iter().find(|m| m.key == key).unwrap_or_else(|| panic!("{key}"));
+        assert_eq!(meta.default, default, "{key}");
+        assert_eq!(meta.apply, Apply::Live, "{key}");
+        assert!(!meta.help.is_empty() && !meta.label.is_empty());
+        assert!(meta.values.iter().any(|c| c.value == default), "{key} default is a choice");
+        assert_eq!(crate::category(key), "audio");
+    }
+    assert_eq!(crate::category("VICTORY_AUDIO_ENDPOINT"), "audio");
+    assert_eq!(crate::category("VICTORY_VSYNC"), "general");
+}
+
+#[test]
+fn output_device_row_cycles_through_run_time_devices_and_persists() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("victory.toml");
+    let store = SettingsStore::open_with_env(path.clone(), Capabilities::default(), env_from(&[])).unwrap();
+    crate::set_dynamic_choices("VICTORY_AUDIO_DEVICE", vec!["USB DAC".to_owned(), "HDMI".to_owned()]);
+    let row = crate::REGISTRY.iter().position(|m| m.key == "VICTORY_AUDIO_DEVICE").unwrap();
+    let mut menu = MenuController::new(None);
+    menu.handle_key(MenuKey::ToggleF1, &store);
+    for _ in 0..row {
+        menu.handle_key(MenuKey::Down, &store);
+    }
+    let act = menu.handle_key(MenuKey::Right, &store);
+    assert_eq!(
+        act,
+        MenuAction::AppliedLive { key: "VICTORY_AUDIO_DEVICE", value: "USB DAC".to_owned() }
+    );
+    assert_eq!(store.snapshot().value("VICTORY_AUDIO_DEVICE"), Some("USB DAC"));
+    // Survives a reload from disk, and a vanished device just shows its raw name.
+    let reopened = SettingsStore::open_with_env(path, Capabilities::default(), env_from(&[])).unwrap();
+    assert_eq!(reopened.snapshot().value("VICTORY_AUDIO_DEVICE"), Some("USB DAC"));
+    let act = menu.handle_key(MenuKey::Left, &store);
+    assert_eq!(
+        act,
+        MenuAction::AppliedLive { key: "VICTORY_AUDIO_DEVICE", value: "default".to_owned() }
+    );
+}

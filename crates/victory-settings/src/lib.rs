@@ -4,6 +4,7 @@
 
 pub mod constants;
 mod download;
+mod dynamic;
 mod menu;
 mod persistence;
 mod registry;
@@ -11,6 +12,7 @@ mod sha256;
 mod store;
 mod watch;
 
+pub use dynamic::{candidates, category, set_dynamic_choices};
 pub use download::{
     ALL_DLSS_MANIFESTS, ComponentDownloader, ComponentManifest, DLSS_FG_SDK, DLSS_RR_SDK,
     DLSS_SDK, DownloadState, DownloadStatus, RetryPolicy, component_final_path,

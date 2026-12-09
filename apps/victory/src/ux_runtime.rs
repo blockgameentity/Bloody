@@ -20,6 +20,7 @@ use victory_vulkan::overlay::{
 };
 use victory_vulkan::presenter::Presenter;
 
+use crate::audio_ux::{apply_audio_snapshot, refresh_audio_devices};
 use crate::keybinds_ui::KeybindsUi;
 use crate::ux_context::{GameUiContext, pc_settings_prompt_glyph};
 use crate::ux_polish::{
@@ -306,6 +307,12 @@ fn apply_menu_action(
                     Err(err) => s.toasts.push(format!("V-Sync failed: {err}"), now),
                 }
             }
+            "VICTORY_AUDIO_VOLUME" | "VICTORY_AUDIO_MUTE" | "VICTORY_AUDIO_MUTE_UNFOCUSED"
+            | "VICTORY_AUDIO_DEVICE" | "VICTORY_AUDIO_LAYOUT" | "VICTORY_AUDIO_LATENCY" => {
+                if let Some(msg) = apply_audio_snapshot(&s.store.snapshot()) {
+                    s.toasts.push(msg, now);
+                }
+            }
             "VICTORY_AUDIO_ENDPOINT" => {
                 apply_audio_endpoint(&value, &mut s.toasts, now);
             }
@@ -368,11 +375,14 @@ fn apply_menu_action(
         MenuAction::RestartNow => {
             s.toasts.push("Restart requested — close & relaunch to apply", now);
         }
-        MenuAction::Opened | MenuAction::Closed | MenuAction::Redraw | MenuAction::None => {}
+        MenuAction::Opened => refresh_audio_devices(),
+        MenuAction::Closed | MenuAction::Redraw | MenuAction::None => {}
     }
 }
 
 fn apply_snapshot_live_settings(snap: &victory_settings::Settings) {
+    apply_audio_snapshot(snap);
+    refresh_audio_devices();
     victory_gpu::pipeline::set_vignette_enabled(snap.value("VICTORY_VIGNETTE") != Some("off"));
     victory_gpu::ngx::set_ray_tracing_enabled(snap.value("VICTORY_RAYTRACING") != Some("off"));
     victory_gpu::ngx::set_dlss_enabled(snap.is_on("VICTORY_DLSS"));
