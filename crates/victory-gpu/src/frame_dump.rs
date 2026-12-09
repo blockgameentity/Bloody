@@ -215,7 +215,6 @@ enum Slot4Value {
 }
 
 const MAX_SLOT4_ENTRIES: usize = 65_536;
-
 struct FrameState {
     passes: Vec<PassRecord>,
     dispatches: usize,
