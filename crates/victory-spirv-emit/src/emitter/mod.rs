@@ -49,6 +49,8 @@ mod heap_chain;
 mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
+mod image_dim;
+mod image_ext;
 mod image_load;
 mod image_sample;
 mod image_store;
@@ -105,6 +107,8 @@ mod tests_half;
 mod tests_heap;
 #[cfg(test)]
 mod tests_image_sample;
+#[cfg(test)]
+mod tests_image_dims;
 #[cfg(test)]
 mod tests_lane;
 #[cfg(test)]
@@ -185,47 +189,13 @@ pub(crate) const SAMPLED_COUNT: u32 = 262_144;
 /// Flag bit stamped into `s[rsrc + 6]` for `*_UINT` image views.
 /// Must match `victory_vulkan::pipeline::UINT_IMAGE_BIT`.
 pub(crate) const UINT_IMAGE_BIT: u32 = 1 << 31;
-/// Two-bit image-dimension tag stamped into bits `29..=30` of `s[rsrc + 6]`.
-/// Must match `victory_vulkan::pipeline::IMAGE_DIM_*`.
-pub(crate) const IMAGE_DIM_SHIFT: u32 = 29;
-pub(crate) const IMAGE_DIM_MASK: u32 = 3 << IMAGE_DIM_SHIFT;
-pub(crate) const IMAGE_DIM_2D: u32 = 0 << IMAGE_DIM_SHIFT;
-pub(crate) const IMAGE_DIM_1D: u32 = 1 << IMAGE_DIM_SHIFT;
-pub(crate) const IMAGE_DIM_3D: u32 = 2 << IMAGE_DIM_SHIFT;
+pub(crate) use image_dim::{IMAGE_DIM_MASK, ImageDim, ImageOp};
 use victory_spirv::module::Id;
 
 use crate::Error;
 use crate::interface::Interface;
 use crate::module::{Module, Stage};
 
-/// SPIR-V image dimension supported by aliased Set 1 / Set 2 descriptor arrays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageDim {
-    OneD,
-    TwoD,
-    ThreeD,
-}
-
-impl ImageDim {
-    /// Maps a GFX10 MIMG `dim` field (`dim & 7`) to its SPIR-V descriptor dimension.
-    /// `0 = SQ_RSRC_IMG_1D`, `2 = SQ_RSRC_IMG_3D`, everything else falls back to `2D`.
-    pub(crate) fn from_gfx10(dim: u8) -> Self {
-        match dim & 7 {
-            0 => Self::OneD,
-            2 => Self::ThreeD,
-            _ => Self::TwoD,
-        }
-    }
-
-    /// Matching 2-bit dimension tag in `s[rsrc + 6]` (`IMAGE_DIM_*`).
-    pub(crate) fn encoded_bits(self) -> u32 {
-        match self {
-            Self::OneD => IMAGE_DIM_1D,
-            Self::TwoD => IMAGE_DIM_2D,
-            Self::ThreeD => IMAGE_DIM_3D,
-        }
-    }
-}
 
 /// Set 1 combined-image-sampler array types/variable for one `(dim, scalar)` alias.
 #[derive(Clone, Copy, Debug)]
@@ -289,6 +259,9 @@ pub(crate) struct Types {
     pub storage_3d_uint: StorageBinding,
     pub storage_1d: StorageBinding,
     pub storage_1d_uint: StorageBinding,
+    /// Arrayed / multisampled aliases, `[ext_index * 2 + uint]` (`ImageDim::ext_slot`).
+    pub ext_sampled: [SampledBinding; 8],
+    pub ext_storage: [StorageBinding; 8],
 }
 
 impl Types {
@@ -300,6 +273,7 @@ impl Types {
             (ImageDim::TwoD, true) => self.sampled_2d_uint,
             (ImageDim::ThreeD, false) => self.sampled_3d,
             (ImageDim::ThreeD, true) => self.sampled_3d_uint,
+            _ => self.ext_sampled[dim.ext_slot(uint)],
         }
     }
 
@@ -311,6 +285,7 @@ impl Types {
             (ImageDim::TwoD, true) => self.storage_2d_uint,
             (ImageDim::ThreeD, false) => self.storage_3d,
             (ImageDim::ThreeD, true) => self.storage_3d_uint,
+            _ => self.ext_storage[dim.ext_slot(uint)],
         }
     }
 }
@@ -505,6 +480,8 @@ impl<'a> Emitter<'a> {
                 storage_3d_uint: StorageBinding::NONE,
                 storage_1d: StorageBinding::NONE,
                 storage_1d_uint: StorageBinding::NONE,
+                ext_sampled: [SampledBinding::NONE; 8],
+                ext_storage: [StorageBinding::NONE; 8],
             },
             vars: HashMap::new(),
             regs,
@@ -684,6 +661,8 @@ impl<'a> Emitter<'a> {
         // arrays are declared lazily only when the shader actually uses them.
         let (mut load_2d, mut store_2d) = (false, false);
         let (mut samp_3d, mut load_3d, mut store_3d) = (false, false, false);
+        let mut ext_want_sampled = [[false; 2]; 4];
+        let mut ext_want_storage = [[false; 2]; 4];
         let (mut samp_1d, mut load_1d, mut store_1d) = (false, false, false);
         for blk in &self.ir.blocks {
             for i in &blk.insts {
@@ -694,12 +673,32 @@ impl<'a> Emitter<'a> {
                 if bvh::is_node_test(name) {
                     continue;
                 }
-                let img_dim = ImageDim::from_gfx10(dim);
+                let img_dim = ImageDim::from_gfx10(dim).legacy();
+                let op = if name.starts_with("image_store") {
+                    ImageOp::Store
+                } else if name.starts_with("image_load") {
+                    ImageOp::Load
+                } else if name == "image_get_resinfo" {
+                    ImageOp::Query
+                } else {
+                    ImageOp::Sample
+                };
+                // The arrayed / multisampled alias, when this access has one;
+                // the plain alias below stays declared as the fallback for a
+                // descriptor still tagged 2D.
+                if let Some(k) = ImageDim::for_op(dim, op).ext_index() {
+                    match op {
+                        ImageOp::Store => ext_want_storage[k] = [true; 2],
+                        ImageOp::Load => ext_want_sampled[k] = [true; 2],
+                        _ => ext_want_sampled[k][0] = true,
+                    }
+                }
                 if name.starts_with("image_store") {
                     match img_dim {
                         ImageDim::OneD => store_1d = true,
                         ImageDim::TwoD => store_2d = true,
                         ImageDim::ThreeD => store_3d = true,
+                        _ => {}
                     }
                 } else if name.starts_with("image_load") {
                     match img_dim {
@@ -712,12 +711,14 @@ impl<'a> Emitter<'a> {
                             samp_3d = true;
                             load_3d = true;
                         }
+                        _ => {}
                     }
                 } else {
                     match img_dim {
                         ImageDim::OneD => samp_1d = true,
                         ImageDim::TwoD => {}
                         ImageDim::ThreeD => samp_3d = true,
+                        _ => {}
                     }
                 }
             }
@@ -840,6 +841,48 @@ impl<'a> Emitter<'a> {
         } else {
             (StorageBinding::NONE, StorageBinding::NONE)
         };
+        let mut ext_sampled = [SampledBinding::NONE; 8];
+        let mut ext_storage = [StorageBinding::NONE; 8];
+        for dim in ImageDim::EXTENDED {
+            let k = dim.ext_index().unwrap_or(0);
+            let shape = dim.shape();
+            for uint in [false, true] {
+                let slot = dim.ext_slot(uint);
+                if ext_want_sampled[k][usize::from(uint)] {
+                    let b = module.image_alias(shape, uint, false, SAMPLED_COUNT).id;
+                    let scalar = if uint { module.u32_ty } else { module.f32_ty };
+                    let image = module.builder().image(victory_spirv::builder::ImageType {
+                        sampled: scalar,
+                        dim: shape.dim,
+                        depth: 0,
+                        arrayed: shape.arrayed,
+                        multisampled: shape.multisampled,
+                        sampled_kind: 1,
+                        format: 0,
+                    });
+                    let sampled = module.builder().sampled_image_type(image);
+                    ext_sampled[slot] = SampledBinding {
+                        image,
+                        sampled,
+                        block: b,
+                    };
+                }
+                if can_store && ext_want_storage[k][usize::from(uint)] {
+                    let b = module.image_alias(shape, uint, true, SAMPLED_COUNT).id;
+                    let scalar = if uint { module.u32_ty } else { module.f32_ty };
+                    let image = module.builder().image(victory_spirv::builder::ImageType {
+                        sampled: scalar,
+                        dim: shape.dim,
+                        depth: 0,
+                        arrayed: shape.arrayed,
+                        multisampled: shape.multisampled,
+                        sampled_kind: 2,
+                        format: 0,
+                    });
+                    ext_storage[slot] = StorageBinding { image, block: b };
+                }
+            }
+        }
         if stage == crate::module::Stage::Compute {
             module.builder().require_version(0x0001_0500);
         }
@@ -871,6 +914,8 @@ impl<'a> Emitter<'a> {
             storage_3d_uint,
             storage_1d,
             storage_1d_uint,
+            ext_sampled,
+            ext_storage,
         };
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
         // One block dword per root parameter: the value *is* the address of

@@ -11,7 +11,7 @@ use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 
-use super::{Emitter, ImageDim, unsupported};
+use super::{Emitter, ImageDim, ImageOp, unsupported};
 use crate::Error;
 
 impl<'a> Emitter<'a> {
@@ -19,12 +19,27 @@ impl<'a> Emitter<'a> {
         if !matches!(self.stage(), super::Stage::Compute | super::Stage::Pixel) {
             return Err(unsupported(inst));
         }
+        let Fields::Image { dim, rsrc, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        let (dim, rsrc) = (*dim, *rsrc);
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Store), |s, b, d| {
+            s.image_store_as(b, inst, d)
+        })
+    }
+
+    fn image_store_as(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        img_dim: ImageDim,
+    ) -> Result<(), Error> {
         let Fields::Image {
             data,
             addr,
             rsrc,
             dmask,
-            dim,
+            dim: _,
             a16,
             d16,
             ..
@@ -42,7 +57,6 @@ impl<'a> Emitter<'a> {
         if *dmask == 0 || data_words == 0 || addr.is_empty() {
             return Err(unsupported(inst));
         }
-        let img_dim = ImageDim::from_gfx10(*dim);
         let (index, is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
         let zero = b.constant_i32(0);
         let nonzero = b.inotequal(self.types.bool_, index, zero);

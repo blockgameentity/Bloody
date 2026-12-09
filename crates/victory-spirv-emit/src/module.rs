@@ -11,6 +11,9 @@
 //! as a 2-, 3- and 4-component vector, a pointer into every storage class a
 //! register or interface variable lives in, and the interface itself.
 
+mod image_ext;
+pub use image_ext::Shape as ImageShape;
+
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::{BuiltIn, Decoration, Dim, StorageClass};
 use victory_spirv::module::Id;
@@ -111,6 +114,8 @@ pub struct Module {
     /// Whether `Sampled1D` / `Image1D` capabilities have been emitted.
     sampled_1d_cap: bool,
     image_1d_cap: bool,
+    /// Arrayed and multisampled aliases (see [`Module::image_alias`]).
+    ext_images: image_ext::ExtImages,
     /// The `VICTORY_PTR_CHECK` push constant, made once (see
     /// [`Module::pointer_check`]).
     pointer_check: Option<Variable>,
@@ -210,6 +215,7 @@ impl Module {
             storage_1d_uint: None,
             sampled_1d_cap: false,
             image_1d_cap: false,
+            ext_images: image_ext::ExtImages::default(),
             pointer_check: None,
             mesh_limits: (256, 256),
             interface: Vec::new(),

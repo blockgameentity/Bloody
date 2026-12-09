@@ -12,7 +12,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 
 /// Encodes a contiguous-address GFX10 MIMG `image_sample*` instruction for `dim`
 /// (`0 = 1D`, `1 = 2D`, `2 = 3D`). `srsrc = s[8:15]`, `ssamp = s[16:19]`.
-fn mimg_dim(dim: u8, op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u32; 2] {
+pub(super) fn mimg_dim(dim: u8, op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u32; 2] {
     let w0 = 0xF000_0000
         | (u32::from(op & 0x7F) << 18)
         | (u32::from(dmask & 0xF) << 8)
@@ -49,7 +49,7 @@ fn preamble() -> Vec<u32> {
     ]
 }
 
-fn translate_stage(stage: HwStage, body: &[u32]) -> (Vec<u8>, Vec<(Reg, u32)>) {
+pub(super) fn translate_stage(stage: HwStage, body: &[u32]) -> (Vec<u8>, Vec<(Reg, u32)>) {
     let mut words = preamble();
     words.extend_from_slice(body);
     words.push(S_ENDPGM);

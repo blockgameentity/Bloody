@@ -25,7 +25,7 @@ use victory_spirv::enums::StorageClass;
 
 use super::body::unsupported;
 use super::trans::Glsl;
-use super::{Emitter, ImageDim};
+use super::{Emitter, ImageDim, ImageOp};
 use crate::Error;
 
 /// `(coords, grads)` per GFX10 `dim & 7`:
@@ -94,6 +94,22 @@ impl<'a> Emitter<'a> {
     /// (`s[code] == VIEW_TAG`), `s[code + 6]` holds the bound Set 1 texture
     /// slot (`1..SAMPLED_COUNT`, or `0` for the stand-in).
     pub(crate) fn image_sample(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Image { dim, rsrc, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        let (dim, rsrc) = (*dim, *rsrc);
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d| {
+            s.image_sample_as(b, inst, d)
+        })
+    }
+
+    /// [`Self::image_sample`] through the alias `img_dim`.
+    fn image_sample_as(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        img_dim: ImageDim,
+    ) -> Result<(), Error> {
         let Fields::Image {
             data,
             addr,
@@ -114,7 +130,6 @@ impl<'a> Emitter<'a> {
         };
         let mods = parse_sample_mods(inst.name());
         let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
-        let img_dim = ImageDim::from_gfx10(*dim);
         let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
 
         // Walk RDNA2 MIMG address dwords in hardware order:
@@ -163,6 +178,12 @@ impl<'a> Emitter<'a> {
         // 5. Coordinates matching `img_dim`: `u` (1D), `(u, v)` (2D), `(u, v, w)` (3D).
         let coord_base = cursor;
         let coordinate = self.image_addr_for_dim(b, inst, addr, coord_base, coords, img_dim, *a16);
+        let coordinate = if img_dim == ImageDim::TwoDArray && (*dim & 7) == super::image_ext::DIM_CUBE
+        {
+            self.cube_layer(b, coordinate)
+        } else {
+            coordinate
+        };
 
         // 6. Trailing `_l` (explicit LOD) or `_lz` (LOD 0.0).
         //    `_cl` (min_lod) is trailing after coords; `shaderResourceMinLod`
@@ -381,8 +402,18 @@ impl<'a> Emitter<'a> {
         packed_f16: bool,
     ) -> Id {
         match img_dim {
-            ImageDim::OneD => self.image_addr_float(b, inst, addr, base_dword, 0, packed_f16),
-            ImageDim::TwoD => self.image_addr_vec2(b, inst, addr, base_dword, count, packed_f16),
+            ImageDim::OneDArray if count >= 2 => {
+                self.image_addr_vec2(b, inst, addr, base_dword, 2, packed_f16)
+            }
+            ImageDim::OneDArray | ImageDim::OneD => {
+                self.image_addr_float(b, inst, addr, base_dword, 0, packed_f16)
+            }
+            ImageDim::TwoDArray if count >= 3 => {
+                self.image_addr_vec3(b, inst, addr, base_dword, packed_f16)
+            }
+            ImageDim::TwoD | ImageDim::TwoDArray | ImageDim::Ms | ImageDim::MsArray => {
+                self.image_addr_vec2(b, inst, addr, base_dword, count, packed_f16)
+            }
             ImageDim::ThreeD => self.image_addr_vec3(b, inst, addr, base_dword, packed_f16),
         }
     }
