@@ -285,22 +285,37 @@ fn apply_output(facts: u8, v: &Valu) -> u8 {
     }
 }
 
-/// Whether `a * c` is the legacy product: neither side can be a zero meeting
-/// a non-finite value.
-pub(crate) fn mul_is_plain(a: u8, c: u8) -> bool {
-    (a & NZN != 0 || c & FIN != 0) && (c & NZN != 0 || a & FIN != 0)
+/// How a legacy multiply (and the product of a legacy mad) is emitted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lift {
+    /// Neither operand can be zero (after the denormal flush): the IEEE
+    /// product is the legacy product, infinities and NaN included.
+    Plain,
+    /// Both finite: the IEEE product, plus `+0.0`, which turns a `-0.0`
+    /// product (a zero operand) into the `+0.0` the rule demands and changes
+    /// no other value. The one exception is a product of two nonzero factors
+    /// that underflows to `-0.0`, which becomes `+0.0` too.
+    AddZero,
+    /// Anything else: the exact expansion.
+    No,
 }
 
-/// Whether `fma(a, c, d)` is the legacy mad: neither factor can be zero.
-pub(crate) fn mad_is_plain(a: u8, c: u8) -> bool {
-    a & NZN != 0 && c & NZN != 0
+/// The legacy multiply's lift for operands with facts `a` and `c`.
+pub(crate) fn lift_of(a: u8, c: u8) -> Lift {
+    if a & NZN != 0 && c & NZN != 0 {
+        Lift::Plain
+    } else if a & FIN != 0 && c & FIN != 0 {
+        Lift::AddZero
+    } else {
+        Lift::No
+    }
 }
 
 thread_local! {
     static LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
-/// Bumps counter `which` (`0` mul, `1` plain mul, `2` mad, `3` plain mad),
+/// Bumps counter `which` (`0` mul, `1` lifted mul, `2` mad, `3` lifted mad),
 /// globally and for this thread (tests read the latter).
 pub(crate) fn count(which: usize) {
     COUNTS[which].fetch_add(1, Ordering::Relaxed);

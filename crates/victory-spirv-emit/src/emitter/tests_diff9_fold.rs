@@ -46,14 +46,6 @@ fn legacy_mul(a: f32, b: f32) -> f32 {
     if a == 0.0 || b == 0.0 { 0.0 } else { a * b }
 }
 
-/// A product the emitter now emits plain (a proven-finite or nonzero operand)
-/// is the IEEE product, which `victory-isa-ref` defines for zero times a finite
-/// value: a signed zero. The exact expansion gives `+0.0` there; the two agree
-/// except in the sign of a zero result, which is all this test cannot tell apart.
-fn same_up_to_zero_sign(a: u32, b: u32) -> bool {
-    float_bits_eq(a, b) || (a << 1 == 0 && b << 1 == 0)
-}
-
 #[test]
 fn legacy_multiply_with_constant_and_computed_operands() {
     let mut bad = Vec::new();
@@ -66,7 +58,7 @@ fn legacy_multiply_with_constant_and_computed_operands() {
                 prog.push(vop3(0x107, DST, [V4, V5, 0]));
                 let want = legacy_mul(fa, fb);
                 let got = run_emitted(&prog);
-                if !same_up_to_zero_sign(got, want.to_bits()) {
+                if !float_bits_eq(got, want.to_bits()) {
                     bad.push(format!("mul({a:#x},{b:#x}) computed=({ca},{cb}): got {got:#x} want {:#x}", want.to_bits()));
                 }
             }

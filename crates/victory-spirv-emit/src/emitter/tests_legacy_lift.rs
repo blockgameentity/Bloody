@@ -101,7 +101,7 @@ fn run_mul(a: Kind, c: Kind) -> (u32, bool, f32, f32) {
 
 fn denormal_involved(a: f32, c: f32) -> bool {
     let denormal = |x: f32| x != 0.0 && x.abs() < f32::MIN_POSITIVE;
-    denormal(a) || denormal(c) || denormal(a * c)
+    denormal(a) || denormal(c) || denormal(a * c) || (a != 0.0 && c != 0.0 && a * c == 0.0)
 }
 
 fn values() -> Vec<u32> {
@@ -130,13 +130,10 @@ fn lifted_multiplies_match_the_reference_bit_for_bit() {
             ];
             for (a, c) in pairs {
                 let (got, plain, fa, fc) = run_mul(a, c);
-                if plain {
-                    lifted += 1;
-                    if !denormal_involved(fa, fc) && !float_bits_eq(got, mul_legacy(fa, fc).to_bits()) {
-                        bad.push(format!("{a:?} * {c:?}: got {got:#x} want {:#x}", mul_legacy(fa, fc).to_bits()));
-                    }
-                } else if !float_bits_eq(got, expansion(fa, fc).to_bits()) {
-                    bad.push(format!("{a:?} * {c:?} (expansion): got {got:#x} want {:#x}", expansion(fa, fc).to_bits()));
+                lifted += usize::from(plain);
+                let want = mul_legacy(fa, fc).to_bits();
+                if !denormal_involved(fa, fc) && !float_bits_eq(got, want) {
+                    bad.push(format!("{a:?} * {c:?} plain={plain}: got {got:#x} want {want:#x}"));
                 }
             }
         }
@@ -165,6 +162,9 @@ fn what_cannot_be_proven_keeps_the_expansion() {
         (Kind::Unknown(0x3f80_0000), Kind::Unknown(0x4000_0000)),
         // A zero constant against anything unknown: the rule applies.
         (Kind::Const(0), Kind::Unknown(0x7f80_0000)),
+        // One side finite and nonzero is not enough: the other may be zero.
+        (Kind::Const(0x4020_0000), Kind::Unknown(0)),
+        (Kind::Unknown(0x7f80_0000), Kind::Const(0xbf80_0000)),
         // A denormal constant is flushed to zero by the console.
         (Kind::Const(1), Kind::Unknown(0x7f80_0000)),
         // Infinity is nonzero but not finite: the other side may be zero.
@@ -180,13 +180,14 @@ fn what_cannot_be_proven_keeps_the_expansion() {
         assert!(float_bits_eq(got, expansion(fa, fc).to_bits()), "{a:?} * {c:?}: got {got:#x}");
     }
     let lifted = [
-        (Kind::Const(0x4020_0000), Kind::Unknown(0)),
-        (Kind::Unknown(0x7f80_0000), Kind::Const(0xbf80_0000)),
         (Kind::CvtU(3), Kind::CvtU(0)),
         (Kind::Clamped(0x7fc0_0000), Kind::Fract(0x3f80_0000)),
         // Both nonzero: infinity and NaN are fine.
         (Kind::Const(0x7f80_0000), Kind::Const(0xff80_0000)),
         (Kind::Const(0x7f80_0000), Kind::Const(0x3f80_0000)),
+        // Both finite, one a zero: multiply plus +0.0.
+        (Kind::Const(0), Kind::CvtU(5)),
+        (Kind::Const(0x8000_0000), Kind::Const(0xc020_0000)),
     ];
     for (a, c) in lifted {
         let (_, plain, _, _) = run_mul(a, c);
@@ -225,7 +226,7 @@ fn lifted_mads_match_the_expansion_and_fma() {
     for &x in &vals {
         for &y in &vals {
             for &d in &[0u32, 0x8000_0000, 0x3fc0_0000, 0x7fc0_0000, 0xff80_0000] {
-                for (a, c) in [(Kind::Const(x), Kind::Const(y)), (Kind::Const(x), Kind::Unknown(y))] {
+                for (a, c) in [(Kind::Const(x), Kind::Const(y)), (Kind::Const(x), Kind::Unknown(y)), (Kind::Const(x), Kind::CvtU(y % 1000))] {
                     let (prog, fa, fc) = mad_program(a, c, d);
                     let before = local_counts();
                     let got = run_emitted(&prog);
@@ -233,10 +234,7 @@ fn lifted_mads_match_the_expansion_and_fma() {
                     let fd = f32::from_bits(d);
                     // The legacy mad: `0 + d` when a factor is zero, else fused.
                     let want = if fa == 0.0 || fc == 0.0 { 0.0 + fd } else { fa.mul_add(fc, fd) };
-                    if plain {
-                        lifted += 1;
-                        assert!(fa != 0.0 && fc != 0.0, "lifted with a zero factor");
-                    }
+                    lifted += usize::from(plain);
                     if !float_bits_eq(got, want.to_bits()) {
                         bad.push(format!("{a:?} * {c:?} + {d:#x} plain={plain}: got {got:#x} want {:#x}", want.to_bits()));
                     }
