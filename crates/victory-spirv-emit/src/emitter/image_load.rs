@@ -14,7 +14,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::memory_guard::VIEW_TAG;
-use super::{Emitter, IMAGE_DIM_MASK, ImageDim, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
+use super::{Emitter, IMAGE_DIM_MASK, ImageDim, ImageOp, SAMPLED_COUNT, UINT_IMAGE_BIT, unsupported};
 use crate::Error;
 
 /// Number of spatial/array coordinate components before an optional mip level,
@@ -83,12 +83,27 @@ impl<'a> Emitter<'a> {
     /// `image_get_resinfo`, returning `(width, height, depth, mip_count)`
     /// filtered by `dmask` for 1D, 2D, and 3D images.
     pub(crate) fn image_get_resinfo(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Image { dim, rsrc, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        let (dim, rsrc) = (*dim, *rsrc);
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Query), |s, b, d| {
+            s.image_get_resinfo_as(b, inst, d)
+        })
+    }
+
+    fn image_get_resinfo_as(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        img_dim: ImageDim,
+    ) -> Result<(), Error> {
         let Fields::Image {
             data,
             addr,
             rsrc,
             dmask,
-            dim,
+            dim: _,
             a16,
             ..
         } = &inst.fields
@@ -102,7 +117,6 @@ impl<'a> Emitter<'a> {
             self.image_query_cap = true;
             b.capability(victory_spirv::ops::Capability::ImageQuery);
         }
-        let img_dim = ImageDim::from_gfx10(*dim);
         let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
         let lod = self.image_addr_i32(b, inst, addr, 0, *a16);
         let u32_ = self.types.u32_;
@@ -148,9 +162,31 @@ impl<'a> Emitter<'a> {
             let image = self.sampled_image_at(b, raw_index, img_dim);
             let (width, height, depth) = match img_dim {
                 ImageDim::OneD => (b.image_query_size_lod(u32_, image, lod), one, one),
-                ImageDim::ThreeD => {
+                ImageDim::OneDArray => {
+                    let u32_2 = b.vector(u32_, 2);
+                    let size = b.image_query_size_lod(u32_2, image, lod);
+                    (
+                        b.composite_extract(u32_, size, 0),
+                        one,
+                        b.composite_extract(u32_, size, 1),
+                    )
+                }
+                ImageDim::Ms => {
+                    let u32_2 = b.vector(u32_, 2);
+                    let size = b.image_query_size(u32_2, image);
+                    (
+                        b.composite_extract(u32_, size, 0),
+                        b.composite_extract(u32_, size, 1),
+                        one,
+                    )
+                }
+                ImageDim::ThreeD | ImageDim::TwoDArray | ImageDim::MsArray => {
                     let u32_3 = b.vector(u32_, 3);
-                    let size = b.image_query_size_lod(u32_3, image, lod);
+                    let size = if img_dim == ImageDim::MsArray {
+                        b.image_query_size(u32_3, image)
+                    } else {
+                        b.image_query_size_lod(u32_3, image, lod)
+                    };
                     (
                         b.composite_extract(u32_, size, 0),
                         b.composite_extract(u32_, size, 1),
@@ -159,7 +195,8 @@ impl<'a> Emitter<'a> {
                 }
                 ImageDim::TwoD => unreachable!(),
             };
-            let levels = if (dmask & 0x8) != 0 {
+            // A multisampled image has one level and cannot be asked.
+            let levels = if (dmask & 0x8) != 0 && !img_dim.is_ms() {
                 b.image_query_levels(u32_, image)
             } else {
                 one
@@ -194,6 +231,21 @@ impl<'a> Emitter<'a> {
     /// Emits `OpImage` + `OpImageFetch` for `image_load`, `image_load_mip`,
     /// `image_load_pck*`, and `image_load_mip_pck*` (1D, 2D, and 3D).
     pub(crate) fn image_load(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        let Fields::Image { dim, rsrc, .. } = &inst.fields else {
+            return Err(unsupported(inst));
+        };
+        let (dim, rsrc) = (*dim, *rsrc);
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Load), |s, b, d| {
+            s.image_load_as(b, inst, d)
+        })
+    }
+
+    fn image_load_as(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        img_dim: ImageDim,
+    ) -> Result<(), Error> {
         let Fields::Image {
             data,
             addr,
@@ -212,7 +264,6 @@ impl<'a> Emitter<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err(unsupported(inst));
         };
-        let img_dim = ImageDim::from_gfx10(*dim);
         let (raw_index, raw_is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
 
         let zero = b.constant_i32(0);
@@ -222,6 +273,19 @@ impl<'a> Emitter<'a> {
             self.image_addr_i32(b, inst, addr, mip_index, *a16)
         } else {
             zero
+        };
+        // A multisampled fetch names its sample (the last address component)
+        // instead of a level.
+        let sample_ops = [if img_dim.is_ms() {
+            self.image_addr_i32(b, inst, addr, img_dim.int_coords(), *a16)
+        } else {
+            zero
+        }];
+        let lod_ops = [lod];
+        let fetch_ops = if img_dim.is_ms() {
+            ImageOperands::Some(0x40, &sample_ops)
+        } else {
+            ImageOperands::Some(0x2, &lod_ops)
         };
         let dmask = if *dmask == 0 { 0xF } else { *dmask };
         let active_count = (0..4u8).filter(|k| (dmask >> k) & 1 != 0).count() as u8;
@@ -275,7 +339,7 @@ impl<'a> Emitter<'a> {
             self.types.u32_4,
             image_u,
             coordinate,
-            ImageOperands::Some(0x2, &[lod]),
+            fetch_ops,
         );
         let mut u_channels = Vec::with_capacity(4);
         for k in 0..4u8 {
@@ -319,7 +383,7 @@ impl<'a> Emitter<'a> {
             self.types.f32_4,
             image_f,
             coordinate,
-            ImageOperands::Some(0x2, &[lod]),
+            fetch_ops,
         );
         let mut f_channels = Vec::with_capacity(4);
         for k in 0..4u8 {
@@ -384,6 +448,17 @@ impl<'a> Emitter<'a> {
                 let y = self.image_addr_i32(b, inst, addr, 1, a16);
                 let coord_ty = b.vector(self.types.i32_, 2);
                 b.composite_construct(coord_ty, &[x, y])
+            }
+            ImageDim::OneDArray | ImageDim::Ms => {
+                let y = self.image_addr_i32(b, inst, addr, 1, a16);
+                let coord_ty = b.vector(self.types.i32_, 2);
+                b.composite_construct(coord_ty, &[x, y])
+            }
+            ImageDim::TwoDArray | ImageDim::MsArray => {
+                let y = self.image_addr_i32(b, inst, addr, 1, a16);
+                let z = self.image_addr_i32(b, inst, addr, 2, a16);
+                let coord_ty = b.vector(self.types.i32_, 3);
+                b.composite_construct(coord_ty, &[x, y, z])
             }
             ImageDim::ThreeD => {
                 let y = self.image_addr_i32(b, inst, addr, 1, a16);
