@@ -555,7 +555,7 @@ fn start(lane: Lane) -> &'static Pool {
     let compute_lane = matches!(lane, Lane::Compute | Lane::BigCompute | Lane::GiantCompute);
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
-            victory_core::topology::pin_background_worker();
+            victory_core::topology::pin_compile_worker();
             if matches!(lane, Lane::Warm | Lane::Background) {
                 set_idle_priority();
             }

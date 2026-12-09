@@ -18,7 +18,7 @@ use crate::cli::{Options, WatchSpec};
 use crate::gpu_lines::GpuSummary;
 use crate::procfs::{self, MemReader};
 use crate::report::{Progress, Report, WatchReport};
-use crate::run::end;
+use crate::run::{end, end_gracefully};
 use crate::soak_paths::{resident, screenshot_dir, screenshot_file};
 use crate::{headless_setting, sample};
 
@@ -363,7 +363,7 @@ pub fn soak_with_env(
                 if reached_at.elapsed() >= grace {
                     passed_early = true;
                     stopped = Some("reached --stop-on-world");
-                    end(&mut child);
+                    end_gracefully(&mut child);
                     break crate::run::reap(&mut child);
                 }
             }
@@ -377,7 +377,7 @@ pub fn soak_with_env(
                 } else {
                     "reached --stop-on"
                 });
-                end(&mut child);
+                end_gracefully(&mut child);
                 break crate::run::reap(&mut child);
             }
         }
@@ -452,7 +452,7 @@ pub fn soak_with_env(
             snapshots.push(crate::stacks_at::take(child.id(), began.elapsed(), &tail));
         }
         if began.elapsed() > options.for_duration {
-            end(&mut child);
+            end_gracefully(&mut child);
             stopped = Some("ran past --for");
             break crate::run::reap(&mut child);
         }

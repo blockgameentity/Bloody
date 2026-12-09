@@ -40,6 +40,40 @@ pub fn end(child: &mut std::process::Child) {
     }
     let _ = child.kill();
 }
+/// Asks a run that is healthy to stop: `SIGTERM` to the group, so the title's
+/// process writes its pipeline caches (`vk_cache_term`), then [`end`] if it is
+/// still there after `grace` (`VICTORY_SOAK_TERM_GRACE_MS`, default 8000; 0 =
+/// plain [`end`]). Not for a stalled or frozen run: that one is killed at once.
+pub fn end_gracefully(child: &mut std::process::Child) {
+    let grace = term_grace();
+    let pid = child.id();
+    if grace.is_zero() || pid == 0 {
+        return end(child);
+    }
+    // SAFETY: `kill` has no memory-safety preconditions.
+    if unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } != 0 {
+        return end(child);
+    }
+    let until = Instant::now() + grace;
+    while Instant::now() < until {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tracing::warn!(?grace, "the run did not exit after SIGTERM; killing it");
+    end(child);
+}
+
+/// The grace [`end_gracefully`] gives a run to write its caches.
+pub fn term_grace() -> Duration {
+    parse_grace(std::env::var("VICTORY_SOAK_TERM_GRACE_MS").ok().as_deref())
+}
+
+fn parse_grace(v: Option<&str>) -> Duration {
+    Duration::from_millis(v.and_then(|s| s.trim().parse().ok()).unwrap_or(8000))
+}
+
 /// Reaps the child without ever blocking on it.
 ///
 /// `Child::wait` is a `waitpid` with no deadline: it returns when the child is
@@ -117,5 +151,44 @@ impl Watchdog {
                 .ok();
         }
         Watchdog { deadline }
+    }
+}
+
+#[cfg(test)]
+mod grace_tests {
+    use super::*;
+
+    #[test]
+    fn the_term_grace_defaults_to_eight_seconds_and_zero_turns_it_off() {
+        assert_eq!(parse_grace(None), Duration::from_secs(8));
+        assert_eq!(parse_grace(Some("junk")), Duration::from_secs(8));
+        assert_eq!(parse_grace(Some("250")), Duration::from_millis(250));
+        assert!(parse_grace(Some("0")).is_zero());
+    }
+
+    #[test]
+    fn a_child_that_handles_sigterm_is_waited_for_and_one_that_does_not_is_killed() {
+        use std::process::{Command, Stdio};
+        use std::os::unix::process::CommandExt;
+        // Default action: SIGTERM ends it at once.
+        let mut quick = Command::new("sleep").arg("30").process_group(0).stdout(Stdio::null()).spawn().unwrap();
+        let began = Instant::now();
+        end_gracefully(&mut quick);
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(quick.try_wait().unwrap().is_some());
+        // Ignores SIGTERM: killed after the grace (shortened through the parser's input).
+        let mut stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 30 & wait"])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: test-only env change before any other thread reads it here.
+        unsafe { std::env::set_var("VICTORY_SOAK_TERM_GRACE_MS", "300") };
+        let began = Instant::now();
+        end_gracefully(&mut stubborn);
+        assert!(began.elapsed() >= Duration::from_millis(300));
+        assert!(stubborn.wait().is_ok());
     }
 }

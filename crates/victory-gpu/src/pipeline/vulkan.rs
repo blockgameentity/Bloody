@@ -257,7 +257,9 @@ pub(crate) fn bind_for(
                 // Prioritize HDR scene lighting/sky (`R16G16B16A16_SFLOAT` = 97)
                 // ahead of weathering/decal passes on `FastGraphics`.
                 let lighting_or_sky = non_mesh && color.first() == Some(&97);
-                super::async_queue::note_blocked(&slot.blocked, post_or_present);
+                // HDR scene lighting reaches the presented frame through the
+                // composite, so its dropped draws weigh like a present pass.
+                super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
                 if !slot.started.swap(true, Ordering::AcqRel) {
                     super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements);
                     super::counters::miss(draw, shaders, color, depth, topology);

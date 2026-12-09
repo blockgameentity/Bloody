@@ -40,6 +40,7 @@ pub fn prefetch() {
         if !wanted() {
             return;
         }
+        super::vk_cache_term::install();
         let Some(dir) = directory() else {
             return;
         };
@@ -110,44 +111,73 @@ static LAST_COMPUTE_SAVE: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 /// multi-hundred-MiB cache buffers are never live in memory at once.
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
+/// A pipeline was made since the last write began (see [`schedule_save`]).
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static COMPUTE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// How long to sleep before the next write: the larger of `min_gap` and 20x
+/// the last write's cost, counted from when that write ended; one second when
+/// there was none or the gap is already over (so a burst coalesces).
+pub(crate) fn save_wait(last: Option<(Duration, Duration)>, min_gap: Duration) -> Duration {
+    last.and_then(|(since, cost)| min_gap.max(cost * 20).checked_sub(since))
+        .unwrap_or(Duration::from_secs(1))
+}
+
 fn schedule_save(
     cache: &'static Cache,
     scheduled: &'static AtomicBool,
+    dirty: &'static AtomicBool,
     last_save: &'static Mutex<Option<(Instant, Duration)>>,
     min_gap: Duration,
     thread_name: &'static str,
     count_saves: bool,
 ) {
+    dirty.store(true, Ordering::Release);
     if scheduled.swap(true, Ordering::AcqRel) {
         return;
     }
-    let wait = {
-        let last = last_save.lock();
-        let gap = |cost: Duration| min_gap.max(cost * 20);
-        last.and_then(|(at, cost)| gap(cost).checked_sub(at.elapsed()))
-            .unwrap_or(Duration::from_secs(1))
-    };
     let _ = std::thread::Builder::new()
         .name(thread_name.into())
         .spawn(move || {
-            if !wait.is_zero() {
+            loop {
+                let wait = save_wait(last_save.lock().map(|(at, cost)| (at.elapsed(), cost)), min_gap);
                 std::thread::sleep(wait);
-            }
-            let _save_guard = SAVE_LOCK.lock();
-            let began = Instant::now();
-            let result = cache.save();
-            drop(_save_guard);
-            victory_core::arena::trim();
-            if matches!(result, Ok(true)) {
-                *last_save.lock() = Some((Instant::now(), began.elapsed()));
-                if count_saves {
-                    SAVES.fetch_add(1, Ordering::Relaxed);
+                // Cleared *before* the data is read: a pipeline made while
+                // this write runs sets it again and earns another write. It
+                // used to be lost when it was the run's last (the run is
+                // ended with a signal, so nothing wrote it afterwards).
+                dirty.store(false, Ordering::Release);
+                let _save_guard = SAVE_LOCK.lock();
+                let began = Instant::now();
+                let result = cache.save();
+                drop(_save_guard);
+                victory_core::arena::trim();
+                if matches!(result, Ok(true)) {
+                    *last_save.lock() = Some((Instant::now(), began.elapsed()));
+                    if count_saves {
+                        SAVES.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Err(e) = result && count_saves {
+                    tracing::warn!(%e, "the pipeline cache was not written");
                 }
-            } else if let Err(e) = result && count_saves {
-                tracing::warn!(%e, "the pipeline cache was not written");
+                scheduled.store(false, Ordering::Release);
+                // A made-meanwhile pipeline: take the schedule back and go
+                // round, unless a bind already started a new writer.
+                if !dirty.load(Ordering::Acquire) || scheduled.swap(true, Ordering::AcqRel) {
+                    break;
+                }
             }
-            scheduled.store(false, Ordering::Release);
         });
+}
+
+/// Writes both caches now, on the calling thread (what a clean stop does).
+pub(crate) fn flush_all() {
+    for cache in [CACHE.get(), COMPUTE_CACHE.get()].into_iter().flatten().flatten() {
+        let _guard = SAVE_LOCK.lock();
+        if let Err(e) = cache.save() {
+            tracing::warn!(%e, "the pipeline cache was not written at exit");
+        }
+    }
 }
 
 /// Schedules a background write of the graphics pipeline cache so compiler
@@ -159,6 +189,7 @@ pub(crate) fn save_soon() {
     schedule_save(
         cache,
         &SCHEDULED,
+        &DIRTY,
         &LAST_SAVE,
         Duration::from_secs(10),
         "pipeline-cache-save",
@@ -208,6 +239,7 @@ pub(crate) fn save_compute_soon() {
     schedule_save(
         cache,
         &COMPUTE_SCHEDULED,
+        &COMPUTE_DIRTY,
         &LAST_COMPUTE_SAVE,
         Duration::from_secs(10),
         "compute-cache-save",
@@ -218,4 +250,49 @@ pub(crate) fn save_compute_soon() {
 /// How many times the file has been written.
 pub(crate) fn saves() -> u64 {
     SAVES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAP: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_first_write_and_an_overdue_one_wait_a_second() {
+        assert_eq!(save_wait(None, GAP), Duration::from_secs(1));
+        assert_eq!(save_wait(Some((Duration::from_secs(30), Duration::from_millis(50))), GAP), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn spacing_is_the_larger_of_the_gap_and_twenty_write_costs() {
+        // Cheap write 4 s ago: the 10 s floor leaves 6 s.
+        assert_eq!(save_wait(Some((Duration::from_secs(4), Duration::from_millis(100))), GAP), Duration::from_secs(6));
+        // A 2 s write: 40 s spacing, 4 s ago leaves 36 s.
+        assert_eq!(save_wait(Some((Duration::from_secs(4), Duration::from_secs(2))), GAP), Duration::from_secs(36));
+    }
+
+    /// A pipeline made while a write runs (or after the last write was
+    /// scheduled) is not lost: the writer goes round again.
+    #[test]
+    fn a_made_during_a_write_earns_another_write() {
+        use std::sync::atomic::AtomicUsize;
+        static DIRTY_T: AtomicBool = AtomicBool::new(false);
+        static SCHED_T: AtomicBool = AtomicBool::new(false);
+        static WRITES: AtomicUsize = AtomicUsize::new(0);
+        // The writer's loop tail, as in `schedule_save`, with the "write" in the middle.
+        let round = || {
+            DIRTY_T.store(false, Ordering::Release);
+            let n = WRITES.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                DIRTY_T.store(true, Ordering::Release); // made during the write
+            }
+            SCHED_T.store(false, Ordering::Release);
+            !(!DIRTY_T.load(Ordering::Acquire) || SCHED_T.swap(true, Ordering::AcqRel))
+        };
+        SCHED_T.store(true, Ordering::Release);
+        assert!(round(), "dirty after the write: go round");
+        assert!(!round(), "clean: stop");
+        assert_eq!(WRITES.load(Ordering::SeqCst), 2);
+    }
 }

@@ -1290,6 +1290,8 @@ pub(crate) mod dynamic;
 pub(crate) mod vertex_layout;
 #[cfg(not(windows))]
 pub mod vk_cache;
+#[cfg(not(windows))]
+mod vk_cache_term;
 /// The pipeline cache a run makes its pipelines against, kept on disk: what
 /// `victory precompile` fills for it.
 #[cfg(not(windows))]
