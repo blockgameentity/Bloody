@@ -135,6 +135,24 @@ pub fn run_detile(
     if dispatches.is_empty() {
         return Ok(());
     }
+    // Views are the driver-lock-heavy part: made before taking `RUNNER`, so
+    // other texture threads are not queued behind them.
+    let mut views = Vec::with_capacity(dispatches.len());
+    for d in dispatches {
+        let sub = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(d.mip)
+            .level_count(1)
+            .base_array_layer(d.layer)
+            .layer_count(1);
+        views.push(ImageView::with_range_and_usage(
+            device,
+            image,
+            sub,
+            view_format,
+            vk::ImageUsageFlags::STORAGE,
+        )?);
+    }
     let mut guard = RUNNER.lock();
     let runner = get_or_init(&mut guard, device, shaders)?;
     let pipe = match view_format {
@@ -194,8 +212,7 @@ pub fn run_detile(
             return Err(e);
         }
     };
-    let mut views = Vec::with_capacity(dispatches.len());
-    let mut sets = Vec::with_capacity(dispatches.len());
+    let mut sets: Vec<vk::DescriptorSet> = Vec::new();
 
     let record_res = (|| -> Result<(), String> {
         let begin = vk::CommandBufferBeginInfo::default()
@@ -223,42 +240,42 @@ pub fn run_detile(
                 .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
         }
 
-        let layouts = [runner.set_layout];
-        for d in dispatches {
-            let sub = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .base_mip_level(d.mip)
-                .level_count(1)
-                .base_array_layer(d.layer)
-                .layer_count(1);
-            let view = ImageView::with_range_and_usage(
-                device,
-                image,
-                sub,
-                view_format,
-                vk::ImageUsageFlags::STORAGE,
-            )?;
-            let alloc = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(runner.desc_pool)
-                .set_layouts(&layouts);
-            // SAFETY: `desc_pool` is locked by `RUNNER` and has headroom.
-            let set = unsafe { runner.device.allocate_descriptor_sets(&alloc) }
-                .map_err(|e| format!("vkAllocateDescriptorSets (detile): {e}"))?[0];
-            let img_info = [vk::DescriptorImageInfo::default()
-                .image_view(view.handle())
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&img_info)];
+        // One allocation and one update for every mip's set.
+        let layouts = vec![runner.set_layout; dispatches.len()];
+        let alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(runner.desc_pool)
+            .set_layouts(&layouts);
+        // SAFETY: `desc_pool` is locked by `RUNNER` and has headroom.
+        sets = unsafe { runner.device.allocate_descriptor_sets(&alloc) }
+            .map_err(|e| format!("vkAllocateDescriptorSets (detile): {e}"))?;
+        let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
+            .iter()
+            .map(|v| {
+                [vk::DescriptorImageInfo::default()
+                    .image_view(v.handle())
+                    .image_layout(vk::ImageLayout::GENERAL)]
+            })
+            .collect();
+        let writes: Vec<vk::WriteDescriptorSet> = sets
+            .iter()
+            .zip(&infos)
+            .map(|(set, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(info)
+            })
+            .collect();
+        // SAFETY: every set and view is live; `infos` outlives the call.
+        unsafe { runner.device.update_descriptor_sets(&writes, &[]) };
+        for (d, &set) in dispatches.iter().zip(&sets) {
             let mut push = d.push_bytes;
             if let Some((_, pt_bda)) = page_slot {
                 push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
             }
-            // SAFETY: `set` and `view` are live; `views` keeps `view` alive until GPU finishes.
+            // SAFETY: `set` is live; `views` keeps its view alive until GPU finishes.
             unsafe {
-                runner.device.update_descriptor_sets(&write, &[]);
                 runner.device.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
@@ -281,8 +298,6 @@ pub fn run_detile(
                     1,
                 );
             }
-            views.push(view);
-            sets.push(set);
         }
 
         let to_sampled = [vk::ImageMemoryBarrier2::default()
