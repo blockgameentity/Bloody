@@ -367,7 +367,7 @@ fn make(
             super::vk_cache::save_compute_soon();
             crate::frame_dump::label_pipeline(
                 victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
-                format!("compute:{hash}"),
+                format!("compute:{}", victory_shaders::names::label(&hash.to_string())),
             );
             tracing::info!(
                 hash = %hash,

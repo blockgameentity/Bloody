@@ -35,6 +35,7 @@ const MAX_LOGGED: u64 = 400;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     AfterReset,
+    AfterClassifier,
     BeforeDraw,
 }
 
@@ -74,12 +75,21 @@ pub(crate) fn inject(device: &Device, streams: Vec<Stream>) -> Vec<Stream> {
     } else {
         *LAST.lock() = found.ranges.clone();
     }
-    if found.ranges.is_empty() || (found.after_reset.is_none() && found.before_draw.is_none()) {
+    for &va in trace::watched() {
+        if let Some((buffer, offset, room)) = crate::resource::device_span(va) {
+            found.ranges.push((handles::buffer(buffer), offset, room.min(64)));
+        }
+    }
+    if found.ranges.is_empty() || (found.after_reset.is_none() && found.after_classifier.is_none() && found.before_draw.is_none()) {
         return streams;
     }
     let group = NEXT.fetch_add(1, Relaxed);
     let mut inserts: Vec<(plan::At, Vec<Command>)> = Vec::new();
-    for (point, at) in [(Point::AfterReset, found.after_reset), (Point::BeforeDraw, found.before_draw)] {
+    for (point, at) in [
+        (Point::AfterReset, found.after_reset),
+        (Point::AfterClassifier, found.after_classifier),
+        (Point::BeforeDraw, found.before_draw),
+    ] {
         let Some(at) = at else { continue };
         let bytes: u64 = found.ranges.iter().map(|r| r.2).sum();
         let Ok(staging) = crate::texcopy::take(device, bytes) else { continue };
@@ -188,6 +198,7 @@ pub(crate) fn format_job(
 ) -> String {
     let name = match point {
         Point::AfterReset => "after-reset",
+        Point::AfterClassifier => "after-classifier",
         Point::BeforeDraw => "before-draw",
     };
     let mut out = format!("args snapshot {name} frame={frame} group={group}:");

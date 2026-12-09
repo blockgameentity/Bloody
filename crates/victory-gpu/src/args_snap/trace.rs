@@ -46,9 +46,62 @@ pub(crate) fn format_slot(
     out
 }
 
+/// `VICTORY_ARGS_WATCH=0xVA,..`: title addresses to find writers of.
+pub(crate) fn watched() -> &'static [u64] {
+    static W: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    W.get_or_init(|| parse_watch(&std::env::var("VICTORY_ARGS_WATCH").unwrap_or_default()))
+}
+
+/// The addresses of `0xADDR,0xADDR` (hex, `0x` optional).
+pub(crate) fn parse_watch(raw: &str) -> Vec<u64> {
+    raw.split(',')
+        .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        .collect()
+}
+
+/// Whether a buffer view of `size` bytes at `base` holds `va`.
+pub(crate) fn covers(base: u64, size: u64, va: u64) -> bool {
+    va >= base && va - base < size.max(1)
+}
+
+/// Logs every table view of this dispatch that holds a watched address.
+fn watch(label: &str, params: &[(u32, u64)]) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if watched().is_empty() || N.load(Relaxed) >= 600 {
+        return;
+    }
+    for &(root, table) in params {
+        let Some(end) = crate::resource::readable_end(table) else { continue };
+        for slot in 0..(end.saturating_sub(table) / 32).min(16) {
+            let at = table + slot * 32;
+            let Some(view) = crate::descriptor::view(at) else { continue };
+            let (kind, r) = match view {
+                View::Unordered(r, _, _) => ("uav", r),
+                View::Shader(r, _) => ("srv", r),
+                _ => continue,
+            };
+            let Some((data, size)) = crate::resource::buffer_bytes(r as _) else { continue };
+            for &va in watched() {
+                if covers(data as u64, size, va) {
+                    N.fetch_add(1, Relaxed);
+                    tracing::info!(
+                        "args watch: {label} frame={} root {root} slot {slot} {kind} holds {va:#x} (view {:#x}+{size:#x})",
+                        crate::frame::current(),
+                        data as u64
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Logs the tables of this compute dispatch when its shader is traced.
 pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
-    if !super::enabled() || !TRACED.iter().any(|t| label.contains(t)) {
+    if !super::enabled() {
+        return;
+    }
+    watch(label, params);
+    if !TRACED.iter().any(|t| label.contains(t)) {
         return;
     }
     if TRACED_N.fetch_add(1, Relaxed) >= MAX_TRACED {
@@ -81,6 +134,14 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_addresses_parse_and_match_by_range() {
+        assert_eq!(parse_watch("0xf34dab40e0, f37768ffc0,zz"), vec![0xf3_4dab_40e0, 0xf3_7768_ffc0]);
+        assert!(covers(0x1000, 0x40, 0x103f));
+        assert!(!covers(0x1000, 0x40, 0x1040));
+        assert!(!covers(0x1000, 0x40, 0xfff));
+    }
 
     #[test]
     fn a_slot_line_names_the_descriptor_and_where_it_maps() {
