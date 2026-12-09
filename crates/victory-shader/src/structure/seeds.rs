@@ -31,7 +31,7 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
+            unresolved: HashSet::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -39,7 +39,7 @@ impl<'a> Lanes<'a> {
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
+            active: HashSet::default(),
         })
     }
 

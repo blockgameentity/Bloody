@@ -25,7 +25,7 @@
 //! over the loop-carried values) and the VOP3 modifiers; everything else is
 //! "nothing known". The switch is `VICTORY_LIFT_LEGACY_MUL` (default on).
 
-use std::collections::HashMap;
+use victory_spirv::det::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::gfx10::{Fields, Operand, Valu};
@@ -97,7 +97,7 @@ impl Facts {
         if !enabled() {
             return Facts::default();
         }
-        let mut facts = Facts { on: true, map: HashMap::new() };
+        let mut facts = Facts { on: true, map: HashMap::default() };
         for block in &ir.blocks {
             for phi in &block.phis {
                 facts.map.insert(phi.value, TOP);

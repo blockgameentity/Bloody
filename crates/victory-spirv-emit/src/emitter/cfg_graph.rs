@@ -2,7 +2,8 @@
 //! [`super::structure`]: reachability, greatest-fixpoint dominators,
 //! reducibility, natural loops, and post-dominators.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use victory_spirv::det::{HashMap};
 
 #[inline]
 pub(crate) fn bit_is_set(bits: &[u64], idx: usize) -> bool {
@@ -152,7 +153,7 @@ pub(crate) fn natural_loops(
     preds: &[Vec<usize>],
     dom: &[Vec<u64>],
 ) -> HashMap<usize, BTreeSet<usize>> {
-    let mut back: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut back: HashMap<usize, Vec<usize>> = HashMap::default();
     for (u, targets) in succs.iter().enumerate() {
         if !reachable[u] {
             continue;
@@ -163,7 +164,7 @@ pub(crate) fn natural_loops(
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (header, latches) in back {
         let mut body = BTreeSet::new();
         body.insert(header);

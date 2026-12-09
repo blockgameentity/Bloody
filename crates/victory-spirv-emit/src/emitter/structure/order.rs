@@ -1,6 +1,6 @@
 //! Emission order of the structured plan: reverse postorder over the final graph.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use super::{EdgeShimPlan, LoopPlan, Target, TrampolinePlan};
 
@@ -32,7 +32,7 @@ pub(super) fn compute_emit_order(
         }
     };
 
-    let mut seen: HashSet<Target> = HashSet::new();
+    let mut seen: HashSet<Target> = HashSet::default();
     let mut post: Vec<Target> = Vec::new();
     let mut stack: Vec<(Target, Vec<Target>, usize)> = Vec::new();
     let start = Target::Block(0);

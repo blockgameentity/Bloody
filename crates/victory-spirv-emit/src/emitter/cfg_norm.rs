@@ -15,7 +15,8 @@
 //!    sub-region cloning (never cloning `s_barrier` blocks) so every selection
 //!    header dominates its entire selection construct.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use victory_spirv::det::HashMap;
 
 use victory_shader::structure::LaneExit;
 
@@ -319,7 +320,7 @@ impl NormCfg {
             let mut loop_order: Vec<usize> = loops.keys().copied().collect();
             loop_order.sort_by_key(|&h| (loops[&h].len(), h));
             let mut inner_loop: Vec<Option<usize>> = vec![None; n];
-            let mut loop_exit: HashMap<usize, Option<usize>> = HashMap::new();
+            let mut loop_exit: HashMap<usize, Option<usize>> = HashMap::default();
             for &h in &loop_order {
                 let body = &loops[&h];
                 for &b in body {
@@ -390,7 +391,7 @@ impl NormCfg {
                 break;
             };
             let region_set: BTreeSet<usize> = region.iter().copied().collect();
-            let mut remap: HashMap<usize, usize> = HashMap::with_capacity(region.len());
+            let mut remap: HashMap<usize, usize> = HashMap::with_capacity_and_hasher(region.len(), Default::default());
             for &old in &region {
                 let new_id = self.nodes.len();
                 self.nodes.push(self.nodes[old].clone());

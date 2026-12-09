@@ -43,3 +43,11 @@ pub const MAGIC: u32 = 0x0723_0203;
 /// The version this writer emits: SPIR-V 1.3 (1.3.0), what Vulkan 1.1
 /// accepts.
 pub const VERSION: u32 = 0x0001_0300;
+
+/// Hash containers with a fixed seed. `std`'s `RandomState` reseeds every
+/// process, so any iteration over a `std::collections::HashMap` made the
+/// emitted bytes differ from run to run; these iterate the same way each time
+/// for the same insertions. Construct with `default()` / `with_capacity_and_hasher`.
+pub mod det {
+    pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+}

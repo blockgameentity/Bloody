@@ -11,7 +11,7 @@
 //! The pull model's barycentrics are not a vertex attribute: they are
 //! `gl_BaryCoord*`, which a shader reading them takes as a built-in.
 
-use std::collections::HashMap;
+use victory_spirv::det::HashMap;
 
 use victory_shader::io::{Interp, Io, Target};
 use victory_shader::native::HwStage;

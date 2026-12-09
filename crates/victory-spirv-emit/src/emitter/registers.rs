@@ -267,9 +267,9 @@ impl<'a> Emitter<'a> {
     /// tracked `Value` into its own variable preserves the un-clobbered value.
     pub(crate) fn collect_addr_terms(
         res: &victory_shader::resource::Resources,
-    ) -> std::collections::HashSet<Value> {
+    ) -> victory_spirv::det::HashSet<Value> {
         use victory_shader::resource::{Address, Source};
-        let mut out = std::collections::HashSet::new();
+        let mut out = victory_spirv::det::HashSet::default();
         let mut add = |addr: &Address| {
             if let Some(d) = addr.dynamic {
                 out.insert(d);
