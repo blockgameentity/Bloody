@@ -172,6 +172,40 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
             (finish(operands, med), None)
         }
 
+        // Conversions and one-input float ops. Integer-to-float rounds to
+        // nearest even; float-to-integer saturates and maps NaN to zero.
+        VSubrevF32 => (finish(operands, f32::from_bits(b) - f32::from_bits(a)), None),
+        // The 24-bit multiplies read the low 24 bits of each source (signed
+        // forms sign-extend bit 23); the product is 32 bits (`_hi` is separate).
+        VMulU32U24 => ((a & 0xff_ffff).wrapping_mul(b & 0xff_ffff), None),
+        VMadU32U24 => ((a & 0xff_ffff).wrapping_mul(b & 0xff_ffff).wrapping_add(c), None),
+        VMulI32I24 => (i24(a).wrapping_mul(i24(b)) as u32, None),
+        VMadI32I24 => (i24(a).wrapping_mul(i24(b)).wrapping_add(sc) as u32, None),
+        VCvtF32U32 => (finish(operands, a as f32), None),
+        VCvtF32I32 => (finish(operands, sa as f32), None),
+        VCvtU32F32 => (f32::from_bits(a) as u32, None),
+        VCvtI32F32 => (f32::from_bits(a) as i32 as u32, None),
+        VCvtF32Ubyte0 => (finish(operands, (a & 0xff) as f32), None),
+        VCvtF32Ubyte1 => (finish(operands, (a >> 8 & 0xff) as f32), None),
+        VCvtF32Ubyte2 => (finish(operands, (a >> 16 & 0xff) as f32), None),
+        VCvtF32Ubyte3 => (finish(operands, (a >> 24) as f32), None),
+        VTruncF32 => (finish(operands, f32::from_bits(a).trunc()), None),
+        VFloorF32 => (finish(operands, f32::from_bits(a).floor()), None),
+        VCeilF32 => (finish(operands, f32::from_bits(a).ceil()), None),
+        VRndneF32 => (finish(operands, f32::from_bits(a).round_ties_even()), None),
+        VFractF32 => {
+            let x = f32::from_bits(a);
+            (finish(operands, x - x.floor()), None)
+        }
+        VRcpF32 | VRcpIflagF32 => (finish(operands, (1.0 / f64::from(f32::from_bits(a))) as f32), None),
+        VRsqF32 => (finish(operands, (1.0 / f64::from(f32::from_bits(a)).sqrt()) as f32), None),
+        VSqrtF32 => (finish(operands, f64::from(f32::from_bits(a)).sqrt() as f32), None),
+        VExpF32 => (finish(operands, f64::from(f32::from_bits(a)).exp2() as f32), None),
+        VLogF32 => (finish(operands, f64::from(f32::from_bits(a)).log2() as f32), None),
+        // `v_sin_f32`/`v_cos_f32` take their input in revolutions.
+        VSinF32 => (finish(operands, (f64::from(f32::from_bits(a)) * std::f64::consts::TAU).sin() as f32), None),
+        VCosF32 => (finish(operands, (f64::from(f32::from_bits(a)) * std::f64::consts::TAU).cos() as f32), None),
+
         _ => unreachable!("{} is not a vector value instruction", op.name()),
     };
 
@@ -333,4 +367,9 @@ fn compare(op: Op, operands: &Operands, out: &mut Outputs) {
     if matches!(op.info().dest, Dest::Exec) {
         out.exec = operands.exec & mask;
     }
+}
+
+/// Bits 23:0 of a word, sign-extended from bit 23.
+fn i24(x: u32) -> i32 {
+    ((x << 8) as i32) >> 8
 }

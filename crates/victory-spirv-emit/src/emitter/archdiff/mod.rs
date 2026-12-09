@@ -1,0 +1,16 @@
+//! `archdiff`: run every shader of the title's archive twice, once as native
+//! GFX10 on the reference semantics (`victory-isa-ref`) and once as the
+//! translated SPIR-V on the CPU simulator, over the same seeded inputs and the
+//! same fake memory, and compare what each leaves behind.
+//!
+//! Test-only (the simulator is). `ARCHDIFF_FILTER=<name substring>` and
+//! `ARCHDIFF_LIMIT=<n>` select programs; see `tests.rs`.
+
+mod archive;
+mod fake;
+mod native;
+mod native_lds;
+mod native_mem;
+mod report;
+mod run;
+mod tests;

@@ -31,6 +31,15 @@ fn pair_value(op: Op, operands: &Operands) -> Option<u64> {
         SNorB64 => !(a | operands.qword(1)),
         SXnorB64 => !(a ^ operands.qword(1)),
         SNotB64 => !a,
+        SCselectB64 => {
+            if operands.scc {
+                a
+            } else {
+                operands.qword(1)
+            }
+        }
+        // `s_wqm`: every quad of four bits becomes all-ones if any bit of it is set.
+        SWqmB64 => wqm(a, 64),
         SLshrB64 => lshr64(a, b),
         SAshrI64 => ashr64(a as i64, b) as u64,
         _ => return None,
@@ -69,6 +78,14 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         SSextI32I16 => (sign_extend(a, 16), None),
         SBitset0B32 => (a & !(1 << (b & 31)), None),
         SBitset1B32 => (a | (1 << (b & 31)), None),
+        SWqmB32 => (wqm(u64::from(a), 32) as u32, Some(wqm(u64::from(a), 32) != 0)),
+        // `s_ff1_i32`: the index of the first set bit from the LSB, -1 if none.
+        SFf1I32B32 => (if a == 0 { u32::MAX } else { a.trailing_zeros() }, None),
+        SFf1I32B64 => {
+            let q = operands.qword(0);
+            (if q == 0 { u32::MAX } else { q.trailing_zeros() }, None)
+        }
+        SMulkI32 => (sa.wrapping_mul(i32::from(operands.literal as u16 as i16)) as u32, None),
         // `v_readlane_b32 sdst, vsrc0, ssrc1`: the word lane `ssrc1` holds.
         // The index is an SGPR, so it reaches a lane above 31 in a wave64
         // wave; masking it to the widest wave is the whole rule.
@@ -228,4 +245,10 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
     if let Some(scc) = scc {
         out.scc = scc;
     }
+}
+
+/// `s_wqm_*`: each aligned group of four bits of `x` (of `width` bits) becomes
+/// all ones when any bit of it is set.
+fn wqm(x: u64, width: u32) -> u64 {
+    (0..width / 4).fold(0, |r, q| if x >> (4 * q) & 0xf != 0 { r | 0xf << (4 * q) } else { r })
 }

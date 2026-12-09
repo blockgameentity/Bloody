@@ -1161,3 +1161,5 @@ impl<'a> Emitter<'a> {
         id
     }
 }
+#[cfg(test)]
+mod archdiff;

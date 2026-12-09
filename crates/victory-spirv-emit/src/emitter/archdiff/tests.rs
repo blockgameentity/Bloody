@@ -1,0 +1,117 @@
+use super::{archive, report, run};
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// The archive run: `ARCHDIFF_FILTER` (default `:`, the effect-named compute
+/// shaders), `ARCHDIFF_LIMIT`, `ARCHDIFF_SEED`, `ARCHDIFF_THREADS` (at most 8).
+/// Prints the histograms; asserts nothing about them.
+#[test]
+fn archive_report() {
+    let Some(data) = archive::open() else { return };
+    let filter = std::env::var("ARCHDIFF_FILTER").unwrap_or_else(|_| ":".into());
+    let limit = env_usize("ARCHDIFF_LIMIT", 40);
+    let entries = archive::compute(&data, &filter, limit);
+    let r = report::run(&entries, env_usize("ARCHDIFF_SEED", 7) as u64, env_usize("ARCHDIFF_THREADS", 4));
+    r.print();
+    assert!(r.programs == entries.len());
+}
+
+/// One program in detail: `ARCHDIFF_FILTER=<name>`, optional `ARCHDIFF_DUMP=<dir>`
+/// to leave its `.spv` there. Prints its assembly, root layout and verdicts.
+#[test]
+fn explain() {
+    let (Some(data), Ok(filter)) = (archive::open(), std::env::var("ARCHDIFF_EXPLAIN")) else { return };
+    for mut e in archive::compute(&data, &filter, 3) {
+        if let Some(n) = std::env::var("ARCHDIFF_PREFIX").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let list = victory_shader::gfx10::decode(&e.program.code).unwrap();
+            let end = list[n - 1].offset + 4 * list[n - 1].words.len();
+            e.program.code.truncate(end);
+            e.program.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+        }
+        println!("== {} wave64={} layout={:?}", e.name, e.program.wave64, e.program.layout);
+        for i in victory_shader::gfx10::decode(&e.program.code).unwrap() {
+            println!("{:5x}  {}", i.offset, i.text(e.program.wave64));
+        }
+        if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
+            if let Ok((m, _)) = crate::driver::translate_with_registers(&e.program) {
+                std::fs::write(format!("{dir}/{}.spv", e.name.replace([':', '/'], "_")), m).unwrap();
+            }
+        }
+        for lane in [0usize, 5] {
+            println!("lane {lane}: {:?}", run::compare(&e.program, env_usize("ARCHDIFF_SEED", 7) as u64, lane));
+        }
+    }
+}
+
+/// `ARCHDIFF_EXPLAIN=<name>`: the first straight-line prefix that mismatches,
+/// with its assembly and the verdict.
+#[test]
+fn explain_first() {
+    let (Some(data), Ok(filter)) = (archive::open(), std::env::var("ARCHDIFF_FIRST")) else { return };
+    for e in archive::compute(&data, &filter, 2) {
+        let list = victory_shader::gfx10::decode(&e.program.code).unwrap();
+        println!("== {}", e.name);
+        for (k, i) in list.iter().enumerate() {
+            let name = i.name().unwrap_or("");
+            if name.starts_with("s_cbranch") || name == "s_branch" || name == "s_endpgm" {
+                println!("no mismatch before the first branch");
+                break;
+            }
+            let mut cut = e.program.clone();
+            cut.code.truncate(i.offset + 4 * i.words.len());
+            cut.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+            let v = run::compare(&cut, 7, 0);
+            if let run::Verdict::Mismatch(m) = v {
+                for j in &list[..=k] {
+                    println!("{:5x}  {}", j.offset, j.text(e.program.wave64));
+                }
+                println!("{m:?}");
+                break;
+            }
+        }
+    }
+}
+
+/// Real programs that are known to agree end to end: the registers the
+/// translator materialises and every store match on two lanes. Skips when the
+/// archive is not on this machine.
+#[test]
+fn real_programs_agree() {
+    let Some(data) = archive::open() else { return };
+    for name in [
+        "billboard_nobump:CS_ClearAnalytics",
+        "ambient_map:CS_AmbientMapClassifyClear",
+        "avgLuminanceCompute:SetLuxCompressionInfo",
+        "deferred_tiled:CS_ResetShadowMaskScreenBounds",
+    ] {
+        let found = archive::compute(&data, name, 1);
+        let Some(e) = found.first() else { continue };
+        for lane in [0usize, 5] {
+            match run::compare(&e.program, 7, lane) {
+                run::Verdict::Match { stores, .. } => assert!(stores > 0, "{name} stored nothing"),
+                other => panic!("{name} lane {lane}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// The two views of a descriptor window agree on where the data is, which is
+/// the whole premise of comparing a native `s_load` with the stamped read.
+#[test]
+fn descriptor_views_name_one_base() {
+    use super::fake::{MAGIC, Mem, Side};
+    let w = vec![(0x1000_0000u64, 0x1000u64, 3u64)];
+    let (native, stamped) = (Mem::new(1, Side::Native, w.clone()), Mem::new(1, Side::Stamped, w));
+    for g in 0..16u64 {
+        let at = 0x1000_0000 + 16 * g;
+        let nat = native.read(at, 4) | native.read(at + 4, 4) << 32;
+        let base = nat & 0xffff_ffff | (nat >> 32 & 0xffff) << 32;
+        // The stamp at `at` has its magic at +0 and its address at +16.
+        assert_eq!(stamped.read(at, 4), u64::from(MAGIC));
+        let stamp = stamped.read(at + 16, 4) | stamped.read(at + 20, 4) << 32;
+        assert_eq!(stamp, base);
+        assert_eq!(base, Mem::data_base(3, g + 1));
+    }
+}

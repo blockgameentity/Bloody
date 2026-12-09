@@ -1,0 +1,167 @@
+//! Memory instructions of the reference: scalar loads, raw buffer and global
+//! dword accesses, from the manual's addressing rules. Typed (format) buffer
+//! accesses, sub-dword and atomic accesses, LDS and images are not here, and
+//! refuse by name so the histogram says what is missing.
+
+use victory_shader::gfx10::{Fields, NULL, Operand};
+
+use super::native::Native;
+
+/// Dwords a `..._dword[xN]` access moves; `None` for any other width.
+pub fn width(name: &str) -> Option<u32> {
+    if let Some(at) = name.find("format_") {
+        return match &name[at + 7..] {
+            "x" => Some(1),
+            "xy" => Some(2),
+            "xyz" => Some(3),
+            "xyzw" => Some(4),
+            _ => None,
+        };
+    }
+    let tail = &name[name.find("dword")? + 5..];
+    match tail {
+        "" => Some(1),
+        t => t.strip_prefix('x')?.parse().ok(),
+    }
+}
+
+impl Native<'_> {
+    fn lane_on(&self) -> bool {
+        self.wave.exec >> self.lane & 1 != 0
+    }
+
+    /// `Ok(true)` when `name` was a memory instruction and has run.
+    pub(super) fn memory(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
+        self.mem.tag = self.now;
+        match f {
+            Fields::Smem { data, base, offset, soffset, .. } => {
+                let (Some(Operand::Scalar { code: d, .. }), Operand::Scalar { code: b, .. }) =
+                    (data, base)
+                else {
+                    return Err(format!("ref: operands of {name}"));
+                };
+                let n = width(name).ok_or_else(|| format!("ref: {name}"))?;
+                let w = |k: u8| self.wave.sgpr[(*b + k) as usize];
+                let mut address = if name.starts_with("s_buffer_") {
+                    u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32
+                } else if name.starts_with("s_load_") {
+                    u64::from(w(0)) | u64::from(w(1)) << 32
+                } else {
+                    return Err(format!("ref: {name}"));
+                };
+                address = address.wrapping_add(i64::from(*offset) as u64);
+                if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                    address = address.wrapping_add(u64::from(self.read(soffset)?));
+                }
+                self.tainting = (0..n).any(|k| self.mem.in_window(address + 4 * u64::from(k)));
+                for k in 0..n {
+                    let v = self.mem.read(address + 4 * u64::from(k), 4) as u32;
+                    self.write32(&Operand::Scalar { code: *d + k as u8, dwords: 1 }, v)?;
+                }
+                Ok(true)
+            }
+            Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
+                if name.starts_with("buffer_load_dword") || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>
+            {
+                if format.is_some() || *lds || *tfe {
+                    return Err(format!("ref: typed or lds buffer access {name}"));
+                }
+                let (Some(Operand::Vector { reg: d, .. }), Operand::Scalar { code: r, .. }) =
+                    (data, rsrc)
+                else {
+                    return Err(format!("ref: operands of {name}"));
+                };
+                let n = width(name).ok_or_else(|| format!("ref: {name}"))?;
+                let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
+                let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;
+                let (stride, records) = (u64::from(w(1) >> 16 & 0x3fff), u64::from(w(2)));
+                let vaddr = match addr {
+                    Operand::Vector { reg, .. } => *reg,
+                    _ => 0,
+                };
+                let lane = self.lane;
+                let vg = |this: &Self, k: u8| u64::from(this.wave.vgpr[(vaddr + k) as usize][lane]);
+                let (index, voff) = match (*idxen, *offen) {
+                    (true, true) => (vg(self, 0), vg(self, 1)),
+                    (true, false) => (vg(self, 0), 0),
+                    (false, true) => (0, vg(self, 0)),
+                    (false, false) => (0, 0),
+                };
+                let soff = if matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128)) {
+                    0
+                } else {
+                    u64::from(self.read(soffset)?)
+                };
+                // A format access moves the descriptor's channels: with a 4-byte element
+                // (stride 4, `R32`) that is one, whatever the mnemonic names.
+                let n = if name.contains("format_") && stride != 0 { n.min((stride / 4).max(1) as u32) } else { n };
+                let size = 4 * u64::from(n);
+                let in_range = if stride == 0 {
+                    voff + u64::from(*offset) + size <= records
+                } else {
+                    index < records
+                };
+                let at = base + index * stride + voff + u64::from(*offset) + soff;
+                self.tainting = (0..n).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
+                if self.lane_on() {
+                    let storing = name.starts_with("buffer_store");
+                    for k in 0..n {
+                        let reg = Operand::Vector { reg: d + k as u8, dwords: 1 };
+                        if storing {
+                            if in_range {
+                                let v = u64::from(self.read(&reg)?);
+                                self.mem.write(at + 4 * u64::from(k), 4, v);
+                            }
+                        } else {
+                            let v = if in_range { self.mem.read(at + 4 * u64::from(k), 4) as u32 } else { 0 };
+                            self.write32(&reg, v)?;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Fields::Flat { dst, addr, data, saddr, offset, lds, .. }
+                if name.starts_with("global_load_dword") || name.starts_with("global_store_dword") =>
+            {
+                if *lds {
+                    return Err("ref: lds global access".into());
+                }
+                let n = width(name).ok_or_else(|| format!("ref: {name}"))?;
+                let Some(Operand::Vector { reg: va, .. }) = addr else {
+                    return Err(format!("ref: operands of {name}"));
+                };
+                let lane = self.lane;
+                let lo = u64::from(self.wave.vgpr[*va as usize][lane]);
+                let mut at = match saddr {
+                    Some(s @ Operand::Scalar { .. }) => self.read64(&Operand::Scalar {
+                        code: match s { Operand::Scalar { code, .. } => *code, _ => 0 },
+                        dwords: 2,
+                    })?
+                    .wrapping_add(lo),
+                    _ => lo | u64::from(self.wave.vgpr[*va as usize + 1][lane]) << 32,
+                };
+                at = at.wrapping_add(i64::from(*offset) as u64);
+                if self.lane_on() {
+                    let storing = name.starts_with("global_store");
+                    let reg0 = match (storing, data, dst) {
+                        (true, Some(Operand::Vector { reg, .. }), _)
+                        | (false, _, Some(Operand::Vector { reg, .. })) => *reg,
+                        _ => return Err(format!("ref: operands of {name}")),
+                    };
+                    for k in 0..n {
+                        let reg = Operand::Vector { reg: reg0 + k as u8, dwords: 1 };
+                        if storing {
+                            let v = u64::from(self.read(&reg)?);
+                            self.mem.write(at + 4 * u64::from(k), 4, v);
+                        } else {
+                            let v = self.mem.read(at + 4 * u64::from(k), 4) as u32;
+                            self.write32(&reg, v)?;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}

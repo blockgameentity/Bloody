@@ -1,0 +1,175 @@
+//! The fake memory both sides read and write, and the root-parameter layout
+//! that decides where its regions are.
+//!
+//! Every byte is a pure function of `(seed, address)` until written, so the
+//! two sides see the same data without sharing state. The one place the sides
+//! differ is a *descriptor table window*: the console keeps native buffer
+//! descriptors there (the reference reads them with `s_load_dwordx4`), while
+//! the translator's table path reads the host's stamped form (magic at +0,
+//! count at +12, address at +16, stride at +24; `ptr_check`/`resolve_table_*`
+//! in the emitter). Both views of descriptor `g` (16 bytes apart) name the
+//! same data base, `data_base(g + 1)`, whose low dword is the stamp magic, so
+//! the overlapping 32-byte stamps of neighbouring descriptors agree.
+
+use std::collections::BTreeMap;
+
+/// The stamp tag `"VIEW"` the emitter checks (`0x45495676`).
+pub const MAGIC: u32 = 0x4549_5676;
+
+/// Bytes of one descriptor table window.
+pub const WINDOW: u64 = 0x10_0000;
+
+/// Which view of a descriptor table a reader gets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// The console's own descriptors, for the native reference.
+    Native,
+    /// The host-stamped descriptors, for the translated module.
+    Stamped,
+}
+
+/// SplitMix64: a seeded, address-keyed hash.
+pub fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// One memory image.
+pub struct Mem {
+    pub seed: u64,
+    pub side: Side,
+    /// Table windows `(start, param index)`.
+    pub windows: Vec<(u64, u64, u64)>,
+    written: BTreeMap<u64, u8>,
+    /// Stores in program order: `(address, bytes, value)`.
+    pub log: Vec<(u64, u32, u64, &'static str)>,
+    /// The mnemonic of the instruction now storing, for triage.
+    pub tag: &'static str,
+}
+
+impl Mem {
+    pub fn new(seed: u64, side: Side, windows: Vec<(u64, u64, u64)>) -> Mem {
+        Mem { seed, side, windows, written: BTreeMap::new(), log: Vec::new(), tag: "" }
+    }
+
+    /// The data base descriptor `g` of table `p` names.
+    pub fn data_base(p: u64, g: u64) -> u64 {
+        (u64::from(0x40 + (p as u32) * 0x40 + (g as u32 & 0x3f)) << 32) | u64::from(MAGIC)
+    }
+
+    /// A pseudo-random word that is as likely an integer as a float, and
+    /// never a NaN, so both interpretations of a datum are well behaved.
+    fn datum(&self, word_addr: u64) -> u32 {
+        let h = mix(self.seed ^ word_addr.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        let lo = (h >> 8) as u32;
+        // Mostly small integers, which stay valid as indices, offsets and counts when
+        // a program feeds loaded words back into addresses; a minority are floats.
+        match h & 7 {
+            0..=4 => lo & 0x3f,
+            5 => (lo & 0xff) + 0x100,
+            _ => {
+                // A float in [-4, 4) with a 10-bit mantissa.
+                let sign = (lo >> 31) << 31;
+                let exp = 126 + (lo >> 20 & 3);
+                sign | (exp << 23) | ((lo & 0x3ff) << 13)
+            }
+        }
+    }
+
+    fn base_word(&self, word_addr: u64) -> u32 {
+        for &(start, size, p) in &self.windows {
+            if (start..start + size).contains(&word_addr) {
+                let rel = word_addr - start;
+                let (g, pos) = (rel / 16, (rel / 4) % 4);
+                // The native descriptor at granule `g` names `D(g + 1)`; the stamp
+                // at `g` reads its address from the next granule, so that
+                // granule holds `D(g)`.
+                let base = Mem::data_base(p, if self.side == Side::Native { g + 1 } else { g });
+                return match (self.side, pos) {
+                    (_, 0) => base as u32,
+                    (Side::Native, 1) => (base >> 32) as u32 | 4 << 16,
+                    (Side::Stamped, 1) => (base >> 32) as u32,
+                    (Side::Stamped, 2) => 4,
+                    (Side::Native, 2) => u32::MAX,
+                    (Side::Native, _) => 0x0002_4fac,
+                    (Side::Stamped, _) => 0,
+                };
+            }
+        }
+        self.datum(word_addr)
+    }
+
+    pub fn byte(&self, address: u64) -> u8 {
+        if let Some(b) = self.written.get(&address) {
+            return *b;
+        }
+        let word = self.base_word(address & !3);
+        (word >> (8 * (address & 3))) as u8
+    }
+
+    pub fn read(&self, address: u64, bytes: u32) -> u64 {
+        let v = (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.byte(address + k)) << (8 * k));
+        if std::env::var_os("ARCHDIFF_TRACE").is_some() {
+            eprintln!("{:?} read {address:#x} x{bytes} = {v:#x}", self.side);
+        }
+        v
+    }
+
+    pub fn write(&mut self, address: u64, bytes: u32, value: u64) {
+        for k in 0..u64::from(bytes) {
+            self.written.insert(address + k, (value >> (8 * k)) as u8);
+        }
+        let tag = self.tag;
+        self.log.push((address, bytes, value, tag));
+    }
+
+    /// The final value of every byte written, by address.
+    pub fn final_bytes(&self) -> &BTreeMap<u64, u8> {
+        &self.written
+    }
+}
+
+impl Mem {
+    /// Seeds memory the harness lays out itself; not a store of the program.
+    pub fn poke(&mut self, address: u64, bytes: u32, value: u64) {
+        for k in 0..u64::from(bytes) {
+            self.written.insert(address + k, (value >> (8 * k)) as u8);
+        }
+    }
+
+    /// The host's pointer-check table (`ptr_check.rs`): slot 62 names a header
+    /// whose first `u64` is a table; the table's two "hot" ranges (at +4104 and
+    /// +4120, `(base, end)`) admit every address from 64 KiB up, so the guard
+    /// is on but refuses nothing -- what is compared is the translation, not
+    /// the guard.
+    pub fn install_guard(&mut self, header: u64) {
+        let table = header + 0x1_0000;
+        self.poke(header, 8, table);
+        self.poke(table + 4096, 4, 0);
+        self.poke(table + 4104, 8, 0x1_0000);
+        self.poke(table + 4112, 8, u64::MAX);
+    }
+}
+
+impl Mem {
+    /// The final value of every byte the *program* stored, by address.
+    pub fn stored(&self) -> BTreeMap<u64, u8> {
+        let mut m = BTreeMap::new();
+        for &(address, bytes, value, _) in &self.log {
+            for k in 0..u64::from(bytes) {
+                m.insert(address + k, (value >> (8 * k)) as u8);
+            }
+        }
+        m
+    }
+}
+
+impl Mem {
+    /// Whether `address` lies in a descriptor window, whose words differ by
+    /// side by design.
+    pub fn in_window(&self, address: u64) -> bool {
+        self.windows.iter().any(|&(s, size, _)| (s..s + size).contains(&address))
+    }
+}

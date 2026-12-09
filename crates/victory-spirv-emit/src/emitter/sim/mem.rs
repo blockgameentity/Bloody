@@ -1,0 +1,99 @@
+//! Physical memory for the test interpreter: the loads and stores the emitter
+//! makes through `PhysicalStorageBuffer` pointers, answered by a fake memory
+//! the caller supplies (`archdiff`), so a module with memory ops can run.
+
+use std::collections::HashMap;
+
+use super::{Ty, Val};
+
+/// What the interpreter asks of its host.
+pub trait Hooks {
+    /// The `u64` words of the `StorageBuffer` bound at `(set, binding)`: the
+    /// root parameter block. `None` leaves the variable zeroed.
+    fn storage(&mut self, set: u32, binding: u32) -> Option<Vec<u64>>;
+    /// `bytes` (1, 2, 4 or 8) at `address`, little endian.
+    fn load(&mut self, address: u64, bytes: u32) -> u64;
+    /// A store of the low `bytes` of `value`.
+    fn store(&mut self, address: u64, bytes: u32, value: u64);
+    /// This invocation's lane in its wave (`SubgroupLocalInvocationId`).
+    fn lane(&self) -> u32;
+    /// Instructions a run may take before it is called endless.
+    fn step_limit(&self) -> u64 {
+        5_000_000
+    }
+}
+
+/// No memory at all: a module that touches any panics, as it always did.
+pub struct NoMemory;
+
+impl Hooks for NoMemory {
+    fn storage(&mut self, _: u32, _: u32) -> Option<Vec<u64>> {
+        None
+    }
+    fn load(&mut self, address: u64, _: u32) -> u64 {
+        panic!("a load from {address:#x} with no memory")
+    }
+    fn store(&mut self, address: u64, _: u32, _: u64) {
+        panic!("a store to {address:#x} with no memory")
+    }
+    fn lane(&self) -> u32 {
+        0
+    }
+}
+
+pub(super) fn size_of_ty(types: &HashMap<u32, Ty>, ty: u32) -> u32 {
+    match &types[&ty] {
+        Ty::Int(bits) => bits / 8,
+        Ty::Half => 2,
+        Ty::Float => 4,
+        Ty::Double => 8,
+        Ty::Vector(e, n) => n * size_of_ty(types, *e),
+        other => panic!("the size of {other:?}"),
+    }
+}
+
+pub(super) fn load_phys(
+    types: &HashMap<u32, Ty>,
+    hooks: &mut dyn Hooks,
+    ty: u32,
+    address: u64,
+) -> Val {
+    match &types[&ty] {
+        Ty::Int(64) => Val::Long(hooks.load(address, 8)),
+        Ty::Int(32) => Val::Int(hooks.load(address, 4) as u32),
+        Ty::Float => Val::Float(f32::from_bits(hooks.load(address, 4) as u32)),
+        Ty::Half => Val::Half(hooks.load(address, 2) as u16),
+        Ty::Double => Val::Double(f64::from_bits(hooks.load(address, 8))),
+        Ty::Vector(e, n) => {
+            let step = u64::from(size_of_ty(types, *e));
+            Val::Comp(
+                (0..u64::from(*n))
+                    .map(|k| load_phys(types, hooks, *e, address + k * step))
+                    .collect(),
+            )
+        }
+        other => panic!("a physical load of {other:?}"),
+    }
+}
+
+pub(super) fn store_phys(hooks: &mut dyn Hooks, address: u64, value: &Val) {
+    match value {
+        Val::Long(v) => hooks.store(address, 8, *v),
+        Val::Int(v) => hooks.store(address, 4, u64::from(*v)),
+        Val::Float(v) => hooks.store(address, 4, u64::from(v.to_bits())),
+        Val::Half(v) => hooks.store(address, 2, u64::from(*v)),
+        Val::Double(v) => hooks.store(address, 8, v.to_bits()),
+        Val::Comp(parts) => {
+            let mut at = address;
+            for part in parts {
+                store_phys(hooks, at, part);
+                at += match part {
+                    Val::Long(_) | Val::Double(_) => 8,
+                    Val::Half(_) => 2,
+                    _ => 4,
+                };
+            }
+        }
+        other => panic!("a physical store of {other:?}"),
+    }
+}

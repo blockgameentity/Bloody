@@ -23,6 +23,8 @@ pub enum Val {
     Comp(Vec<Val>),
     /// A variable and the indices into it.
     Ptr(u32, Vec<usize>),
+    /// A physical-storage-buffer address (`OpConvertUToPtr`).
+    Phys(u64),
 }
 
 impl Val {
@@ -76,6 +78,8 @@ pub struct Outcome {
     pub vars: HashMap<u32, Val>,
     /// Every variable as it stood at each `OpEmitVertex`, in order.
     pub emitted: Vec<HashMap<u32, Val>>,
+    /// How many stores each variable received.
+    pub stores: HashMap<u32, u32>,
 }
 
 pub fn f16_to_f32(h: u32) -> f32 {
@@ -116,6 +120,20 @@ pub fn run(module: &[u8]) -> Outcome {
 /// [`run`], with the `Input` built-ins named in `builtins` (by their
 /// `BuiltIn` number) holding the given values instead of zero.
 pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
+    run_hooked(module, builtins, &mut mem::NoMemory)
+}
+
+/// [`run_with`] over a fake memory: `hooks` answers physical loads and stores,
+/// the contents of descriptor-bound storage buffers and the invocation's lane.
+pub fn run_hooked(
+    module: &[u8],
+    builtins: &[(u32, Val)],
+    hooks: &mut dyn mem::Hooks,
+) -> Outcome {
+    let mut funcs: HashMap<u32, usize> = HashMap::new();
+    let mut slots: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut calls: Vec<(usize, u32, u32, u32)> = Vec::new();
+    let mut stores: HashMap<u32, u32> = HashMap::new();
     let insts = parse(module).expect("a module");
     let mut types: HashMap<u32, Ty> = HashMap::new();
     let mut vals: HashMap<u32, Val> = HashMap::new();
@@ -129,6 +147,8 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
         let o = &i.operands;
         match i.op {
             11 => glsl_sets.push(o[0]),
+            71 if o.get(1) == Some(&34) => slots.entry(o[0]).or_default().0 = o[2],
+            71 if o.get(1) == Some(&33) => slots.entry(o[0]).or_default().1 = o[2],
             // `OpDecorate %id BuiltIn n`: a built-in a test may preset.
             71 if o.get(1) == Some(&11) => {
                 if let Some((_, value)) = builtins.iter().find(|(n, _)| Some(n) == o.get(2)) {
@@ -213,11 +233,27 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
                     Some(c) => vals[c].clone(),
                     None => zero_of(&types, pointee),
                 };
+                // A `StorageBuffer` the fake memory serves (the root block).
+                let init = match slots.get(&o[1]).filter(|_| o[2] == 12) {
+                    Some(&(set, binding)) => match hooks.storage(set, binding) {
+                        Some(words) => {
+                            Val::Comp(vec![Val::Comp(words.into_iter().map(Val::Long).collect())])
+                        }
+                        None => init,
+                    },
+                    None => init,
+                };
                 vars.insert(o[1], init);
                 vals.insert(o[1], Val::Ptr(o[1], vec![]));
                 var_types.insert(o[1], pointee);
             }
-            54 if body.is_none() => body = Some(at + 1),
+            54 if body.is_none() => {
+                body = Some(at + 1);
+                funcs.insert(o[1], at + 1);
+            }
+            54 => {
+                funcs.insert(o[1], at + 1);
+            }
             _ => {}
         }
     }
@@ -239,7 +275,7 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
     let mut emitted: Vec<HashMap<u32, Val>> = Vec::new();
     loop {
         steps += 1;
-        assert!(steps < 5_000_000, "the module does not stop");
+        assert!(steps < hooks.step_limit(), "the module does not stop");
         let i = &insts[pc];
         let o = &i.operands;
         pc += 1;
@@ -261,6 +297,66 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
                 vars.insert(o[1], zero_of(&types, pointee));
                 vals.insert(o[1], Val::Ptr(o[1], vec![]));
                 var_types.insert(o[1], pointee);
+            }
+            // A call: the callee's parameters take the arguments; the frame
+            // saves where to come back to. Ids are unique, so no frame copies.
+            57 => {
+                let entry = funcs[&o[2]];
+                let mut k = entry;
+                for arg in &o[3..] {
+                    assert_eq!(insts[k].op, 55, "a parameter per argument");
+                    vals.insert(insts[k].operands[1], get(&vals, *arg));
+                    k += 1;
+                }
+                calls.push((pc, o[1], prev, current));
+                pc = k;
+            }
+            253 | 254 | 56 if !calls.is_empty() => {
+                let (back, result, p, c) = calls.pop().expect("a frame");
+                if i.op == 254 {
+                    let value = get(&vals, o[0]);
+                    vals.insert(result, value);
+                }
+                (pc, prev, current) = (back, p, c);
+            }
+            // Physical storage buffer addresses (`archdiff`'s fake memory).
+            120 => {
+                let address = match get(&vals, o[2]) {
+                    Val::Long(a) => a,
+                    Val::Int(a) => u64::from(a),
+                    other => panic!("OpConvertUToPtr of {other:?}"),
+                };
+                vals.insert(o[1], Val::Phys(address));
+            }
+            117 => {
+                let Val::Phys(a) = get(&vals, o[2]) else { panic!("PtrToU of a non-address") };
+                vals.insert(o[1], Val::Long(a));
+            }
+            61 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
+                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
+                let value = load_phys(&types, hooks, o[0], address);
+                vals.insert(o[1], value);
+            }
+            62 if matches!(get(&vals, o[0]), Val::Phys(_)) => {
+                let Val::Phys(address) = get(&vals, o[0]) else { unreachable!() };
+                let value = get(&vals, o[1]);
+                store_phys(hooks, address, &value);
+            }
+            65 | 66 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
+                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
+                let Ty::Pointer(pointee) = types[&o[0]].clone() else { panic!("a pointer type") };
+                assert_eq!(o.len(), 4, "a physical chain with one index");
+                let index = u64::from(get(&vals, o[3]).u());
+                let at = address.wrapping_add(index * u64::from(size_of_ty(&types, pointee)));
+                vals.insert(o[1], Val::Phys(at));
+            }
+            // `OpGroupNonUniformBallot`: this invocation is the one lane.
+            339 => {
+                let lane = hooks.lane();
+                let bit = get(&vals, o[3]).b();
+                let mut words = vec![Val::Int(0); 4];
+                words[(lane / 32) as usize] = Val::Int(u32::from(bit) << (lane % 32));
+                vals.insert(o[1], Val::Comp(words));
             }
             56 | 253 => break,
             249 => pc = labels[&o[0]],
@@ -309,6 +405,7 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
                     panic!("store through a non-pointer")
                 };
                 let value = get(&vals, o[1]);
+                *stores.entry(var).or_default() += 1;
                 store(vars.get_mut(&var).expect("a variable"), &path, value);
             }
             65 | 66 => {
@@ -329,7 +426,7 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
         }
         let _ = (&var_types, current);
     }
-    Outcome { vars, emitted }
+    Outcome { vars, emitted, stores }
 }
 
 fn zero_of(types: &HashMap<u32, Ty>, ty: u32) -> Val {
@@ -361,4 +458,6 @@ fn store(at: &mut Val, path: &[usize], value: Val) {
 }
 
 mod ops;
+pub mod mem;
+use mem::{load_phys, size_of_ty, store_phys};
 use ops::exec;
