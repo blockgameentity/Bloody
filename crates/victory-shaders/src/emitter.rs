@@ -284,7 +284,7 @@ impl Translator for Emitter {
             Ok(p) => p,
             Err(e) => return Some(Err(refused(format!("malformed container: {e}")))),
         };
-        let Some(part) = parsed.parts.iter().find(|p| p.fourcc == FourCC::DXIL) else {
+        let Some(part) = parsed.parts.iter().find(|p| p.fourcc == FourCC::DXIL || p.fourcc == FourCC::ACCC) else {
             return Some(Err(refused("a container with no DXIL part".to_owned())));
         };
         let programs = match native_programs(part.data) {
@@ -313,7 +313,7 @@ impl Translator for Emitter {
         let part = parsed
             .parts
             .iter()
-            .find(|part| part.fourcc == FourCC::DXIL)
+            .find(|part| part.fourcc == FourCC::DXIL || part.fourcc == FourCC::ACCC)
             .ok_or_else(|| "a container with no DXIL part".to_owned())?;
         let programs = native_programs(part.data).map_err(|e| format!("native programs: {e}"))?;
         if programs.is_empty() {

@@ -85,6 +85,8 @@ mod scalar_scc;
 mod sdwa;
 pub(crate) mod structure;
 mod trans;
+mod mad64;
+mod subdword;
 mod typed;
 pub mod udiv;
 mod valu_more;
@@ -151,6 +153,10 @@ mod tests_diff2;
 mod tests_diff3;
 #[cfg(test)]
 mod tests_diff4;
+#[cfg(test)]
+mod tests_mad64;
+#[cfg(test)]
+mod tests_global_atomic;
 #[cfg(test)]
 mod tests_diff5;
 #[cfg(test)]

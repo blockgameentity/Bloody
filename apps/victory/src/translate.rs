@@ -203,7 +203,7 @@ pub fn warm(
     {
         victory_shader::emit::set_host_max_wave(n);
     }
-    let paths = crate::warm_translate::with_binaries(
+    let paths = victory_shaders::sources::with_binaries(
         crate::default_paths(paths)?,
         cfg.game_dir.as_deref(),
     );

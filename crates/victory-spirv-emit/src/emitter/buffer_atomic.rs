@@ -6,6 +6,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
+use super::lds_rmw::Combine;
 use super::memory_guard::DWORD;
 use super::names::ReadValue;
 use super::{Emitter, unsupported};
@@ -31,9 +32,34 @@ pub(super) enum Rmw {
     And,
     Or,
     Xor,
+    /// The wrapping counters and the float forms: no SPIR-V atomic is exactly
+    /// their rule, so a compare-and-swap loop does them.
+    Inc,
+    Dec,
+    FMin,
+    FMax,
+    FCmpSwap,
 }
 
 impl Rmw {
+    /// The combine of the loop forms.
+    fn combine(self) -> Option<Combine> {
+        Some(match self {
+            Rmw::Inc => Combine::Inc,
+            Rmw::Dec => Combine::Dec,
+            Rmw::FMin => Combine::MinF,
+            Rmw::FMax => Combine::MaxF,
+            Rmw::FCmpSwap => Combine::FCmpSwap,
+            _ => return None,
+        })
+    }
+
+    /// A `global_atomic_*` / `flat_atomic_*` mnemonic.
+    pub(super) fn of_flat(name: &str) -> Option<Rmw> {
+        let op = name.strip_prefix("global_atomic_").or_else(|| name.strip_prefix("flat_atomic_"))?;
+        Rmw::of(&format!("buffer_atomic_{op}"))
+    }
+
     /// The 32-bit forms; the `_x2`, `inc`, `dec`, `csub` and float ones stay
     /// refused (no SPIR-V instruction is exactly their rule).
     pub(super) fn of(name: &str) -> Option<Rmw> {
@@ -49,6 +75,11 @@ impl Rmw {
             "and" => Rmw::And,
             "or" => Rmw::Or,
             "xor" => Rmw::Xor,
+            "inc" => Rmw::Inc,
+            "dec" => Rmw::Dec,
+            "fmin" => Rmw::FMin,
+            "fmax" => Rmw::FMax,
+            "fcmpswap" => Rmw::FCmpSwap,
             _ => return None,
         })
     }
@@ -56,7 +87,7 @@ impl Rmw {
 
 impl<'a> Emitter<'a> {
     /// The `n` dwords of `v[reg..]` the instruction reads, as `u32`.
-    fn dword_values(
+    pub(super) fn dword_values(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
@@ -76,7 +107,7 @@ impl<'a> Emitter<'a> {
 
     /// `buffer_atomic_*` on the dword at `at.0 + at.1` (base, byte offset).
     ///
-    /// `v[reg]` is the operand (for `cmpswap`, `v[reg]` is the new value and
+    /// `v[data_reg]` is the operand (for `cmpswap`, `v[reg]` is the new value and
     /// `v[reg+1]` the compare value). With `glc` the old memory value comes
     /// back in `v[reg]`; a null base discards the write and returns zero, the
     /// console's rule for an unbound buffer.
@@ -86,12 +117,24 @@ impl<'a> Emitter<'a> {
         inst: &Inst,
         rmw: Rmw,
         at: (Id, Id),
-        reg: u8,
-        glc: bool,
+        data_reg: u8,
+        dst: Option<u8>,
+    ) -> Result<(), Error> {
+        let count = if matches!(rmw, Rmw::CmpSwap | Rmw::FCmpSwap) { 2 } else { 1 };
+        let operands = self.dword_values(b, inst, data_reg, count)?;
+        self.atomic_values(b, rmw, at, &operands, dst)
+    }
+
+    /// [`Self::buffer_atomic`] with its operands (`u32` dwords) already in hand.
+    pub(super) fn atomic_values(
+        &mut self,
+        b: &mut Builder,
+        rmw: Rmw,
+        at: (Id, Id),
+        operands: &[Id],
+        dst: Option<u8>,
     ) -> Result<(), Error> {
         let (base_u64, offset) = at;
-        let count = if matches!(rmw, Rmw::CmpSwap) { 2 } else { 1 };
-        let operands = self.dword_values(b, inst, reg, count)?;
         let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
         let live = b.uge(self.types.bool_, base_u64, min_addr);
         // `VICTORY_PTR_CHECK`: an atomic outside every imported range must not
@@ -144,19 +187,23 @@ impl<'a> Emitter<'a> {
             Rmw::And => b.atomic_and(u32_, ptr, scope, relaxed, v),
             Rmw::Or => b.atomic_or(u32_, ptr, scope, relaxed, v),
             Rmw::Xor => b.atomic_xor(u32_, ptr, scope, relaxed, v),
+            other => {
+                let combine = other.combine().expect("a loop form");
+                self.cas_loop(b, combine, ptr, operands, DEVICE)
+            }
         };
-        if glc {
+        if let Some(dst) = dst {
             let bits = b.bitcast(self.types.i32_, old);
-            self.store_i32(b, Reg::V(reg), bits);
+            self.store_i32(b, Reg::V(dst), bits);
         }
         self.flush_and_clear_ssa(b);
         b.branch(merge_block);
 
         b.label(else_label);
         self.block = else_label;
-        if glc {
+        if let Some(dst) = dst {
             let zero = b.constant_i32(0);
-            self.store_i32(b, Reg::V(reg), zero);
+            self.store_i32(b, Reg::V(dst), zero);
         }
         // The refusal is counted like the load's: an atomic that never reached
         // memory is the same title word used as a pointer, and the count is

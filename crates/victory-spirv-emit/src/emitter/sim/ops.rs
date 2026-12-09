@@ -294,7 +294,16 @@ pub(super) fn exec(
             (a, b) => int(a.u().wrapping_add(b.u())),
         }),
         130 => out(int(v(2).u().wrapping_sub(v(3).u()))),
-        132 => out(int(v(2).u().wrapping_mul(v(3).u()))),
+        132 => out(match (v(2), v(3)) {
+            (Val::Long(a), Val::Long(b)) => Val::Long(a.wrapping_mul(b)),
+            (a, b) => int(a.u().wrapping_mul(b.u())),
+        }),
+        // OpSConvert: a signed widening (or a truncation).
+        114 => out(match v(2) {
+            Val::Int(b) => Val::Long(i64::from(b as i32) as u64),
+            Val::Long(l) => int(l as u32),
+            other => panic!("SConvert of {other:?}"),
+        }),
         134 => out(int(v(2).u() / v(3).u())),
         135 => out(int((signed(2).wrapping_div(signed(3))) as u32)),
         137 => out(int(v(2).u() % v(3).u())),
@@ -337,7 +346,10 @@ pub(super) fn exec(
         173 => bool_(signed(2) > signed(3)),
         174 => bool_(v(2).u() >= v(3).u()),
         175 => bool_(signed(2) >= signed(3)),
-        176 => bool_(v(2).u() < v(3).u()),
+        176 => match (v(2), v(3)) {
+            (Val::Long(a), Val::Long(b)) => bool_(a < b),
+            (a, b) => bool_(a.u() < b.u()),
+        },
         177 => bool_(signed(2) < signed(3)),
         178 => bool_(v(2).u() <= v(3).u()),
         179 => bool_(signed(2) <= signed(3)),
