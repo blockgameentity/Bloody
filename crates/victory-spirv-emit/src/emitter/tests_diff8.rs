@@ -389,3 +389,25 @@ fn fuzz_sdwa_selectors_and_modifiers() {
     );
     assert_eq!(vop3_neg_abs, 0.5f32.to_bits(), "VOP3 abs+neg must yield -|x|");
 }
+
+/// `v_cvt_f32_ubyte{0..3}` with an SDWA source (VOP1, `src0_sel`): the source
+/// is narrowed first, then the byte is converted. The title's vertex shaders
+/// use `v_cvt_f32_ubyte0 v, v src0_sel:BYTE_1`.
+#[test]
+fn sdwa_selects_the_source_of_cvt_ubyte() {
+    let mut rng = Rng(0x5eed_0bad_f00d);
+    for byte in 0..4u32 {
+        for sel in 0..=5u32 {
+            for sext in [false, true] {
+                let a = rng.next() | 0x0104_0200;
+                let want = ((sdwa_extract(a, sel, sext) >> (8 * byte)) & 0xff) as f32;
+                let vop1_sdwa = vec![
+                    (0x3F << 25) | (DST << 17) | ((0x11 + byte) << 9) | 0xF9,
+                    (V0 - 256) | (6 << 8) | (sel << 16) | (u32::from(sext) << 19) | (6 << 24),
+                ];
+                let got = run_reg(&[mov(0, a), vop1_sdwa], Reg::V(DST as u8));
+                assert_eq!(got, want.to_bits(), "v_cvt_f32_ubyte{byte} src0_sel={sel} sext={sext} of {a:#x}");
+            }
+        }
+    }
+}

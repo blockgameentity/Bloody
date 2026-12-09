@@ -1,9 +1,9 @@
 //! One comparison: the same program, seed and lane on both sides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use victory_isa_ref::Wave;
+use victory_isa_ref::{WAVE_LANES, Wave};
 use victory_shader::io::{self, Input};
 use victory_shader::ir::{self, Reg};
 use victory_shader::native::{HwStage, NativeProgram, RootType, StageIo};
@@ -21,6 +21,9 @@ pub enum Verdict {
     /// Not compared, and why (`ref:`, `translate:`, `sim:`, `input:`, `bound:`).
     Skip(String),
 }
+
+/// Position exports with a non-zero channel that were looked for in the translated outputs.
+pub static EXPORTS_CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Where the harness puts the pointer-check header.
 const GUARD_HEADER: u64 = 0x7000_0000;
@@ -77,7 +80,11 @@ struct Setup {
 }
 
 fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane: usize) -> Result<Setup, String> {
-    let StageIo::Cs(cs) = &program.io else { return Err("input: not a compute program".into()) };
+    let (threads, mesh) = match &program.io {
+        StageIo::Cs(cs) => (cs.threads, false),
+        StageIo::Ms(ms) => ([ms.threads, 1, 1], true),
+        _ => return Err("input: not a compute or mesh program".into()),
+    };
     let mut wave = Wave::new();
     let mut block = vec![0u64; 128];
     let mut windows = Vec::new();
@@ -138,7 +145,7 @@ fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane:
         }
     }
     let group = [(seed % 5) as u32, (seed / 5 % 3) as u32, (seed / 15 % 2) as u32];
-    let t = cs.threads;
+    let t = threads;
     let l = lane as u32;
     let local = [l % t[0].max(1), l / t[0].max(1) % t[1].max(1), l / (t[0].max(1) * t[1].max(1))];
     for (reg, value) in &p.inputs {
@@ -146,10 +153,15 @@ fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane:
         let word = match input {
             Input::ThreadIdInGroup(c) => local[*c as usize % 3],
             Input::GroupId(c) => group[*c as usize % 3],
+            // Mesh: v5 = WorkgroupId.x * threads; s3 = threads | wave index << 24.
+            Input::MeshGroup if mesh => group[0].wrapping_mul(t[0]),
+            Input::MergedWaveInfo if mesh => t[0].clamp(1, 255) | ((lane as u32 >> 6) & 0xf) << 24,
             other => return Err(format!("input: {other:?}")),
         };
         match reg {
             Reg::S(s) => wave.sgpr[*s as usize] = word,
+            // The mesh group input is uniform: `s_mov exec, -1` + `v_readfirstlane` reads lane 0.
+            Reg::V(v) if matches!(input, Input::MeshGroup) => wave.vgpr[*v as usize] = [word; WAVE_LANES],
             Reg::V(v) => wave.vgpr[*v as usize][lane] = word,
             Reg::Scc => {}
         }
@@ -160,16 +172,23 @@ fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane:
 
 /// Runs both sides and compares them.
 pub fn compare(program: &NativeProgram, seed: u64, lane: usize) -> Verdict {
+    compare_live(program, seed, lane, None)
+}
+
+/// [`compare`] looking only at the registers in `live` (those a longer program
+/// still reads after this cut): the translator drops stores nobody reads, so
+/// the final value of a dead register is not a difference.
+pub fn compare_live(program: &NativeProgram, seed: u64, lane: usize, live: Option<&BTreeSet<Reg>>) -> Verdict {
     silence_panics();
-    match compare_inner(program, seed, lane) {
+    match compare_inner(program, seed, lane, live) {
         Ok(v) => v,
         Err(reason) => Verdict::Skip(reason),
     }
 }
 
-fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verdict, String> {
-    if program.stage != HwStage::Cs {
-        return Err("input: not a compute program".into());
+fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&BTreeSet<Reg>>) -> Result<Verdict, String> {
+    if !matches!(program.stage, HwStage::Cs | HwStage::Ms) {
+        return Err("input: not a compute or mesh program".into());
     }
     let cap = std::env::var("ARCHDIFF_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(8000usize);
     if program.code.len() > cap {
@@ -182,6 +201,7 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verd
     let s = setup(program, &p, &io, seed, lane)?;
 
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
+    native_mem.shifted = program.stage == HwStage::Ms;
     let done = native::run(&list, program.wave64, s.wave.clone(), s.lane, &mut native_mem, 20_000, s.pointers.clone())?;
 
     let (module, registers) = catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
@@ -202,6 +222,7 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verd
         lane: lane as u32 % wave_size,
     };
     hooks.block[62] = GUARD_HEADER;
+    hooks.mem.shifted = program.stage == HwStage::Ms;
     hooks.mem.install_guard(GUARD_HEADER);
     let outcome = catch_unwind(AssertUnwindSafe(|| sim::run_hooked(&module, &builtins, &mut hooks)))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
@@ -215,6 +236,9 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verd
             Key::V(n) => (Reg::V(*n), done.wave.vgpr[*n as usize][lane]),
             Key::Scc => (Reg::Scc, u32::from(done.wave.scc)),
         };
+        if live.is_some_and(|l| !l.contains(&reg)) {
+            continue;
+        }
         let threshold = if p.inputs.iter().any(|(r, _)| *r == reg) { 2 } else { 1 };
         let Some(id) = by_reg.get(&reg).filter(|id| outcome.stores.get(id).copied().unwrap_or(0) >= threshold) else {
             missing += 1;
@@ -252,6 +276,28 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verd
             break;
         }
     }
+    // Position exports: the native channels must appear as one `vec4` in the translated outputs.
+    for (target, channels) in &done.exports {
+        if std::env::var_os("ARCHDIFF_EXPORTS").is_some() {
+            let f = |c: &Option<u32>| c.map(|w| f32::from_bits(w));
+            eprintln!("export pos{} seed {seed} lane {lane}: {:?}", target - 12, channels.iter().map(f).collect::<Vec<_>>());
+        }
+        if channels.iter().flatten().all(|&w| w == 0) {
+            continue;
+        }
+        EXPORTS_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !outcome.vars.values().any(|v| has_vec4(v, channels)) {
+            let mut nonzero = Vec::new();
+            for v in outcome.vars.values() {
+                collect_vec4(v, &mut nonzero);
+            }
+            nonzero.truncate(6);
+            classes.push((
+                format!("export:pos{}", target - 12),
+                format!("native {channels:x?} is not among the translated outputs (non-zero vec4s there: {nonzero:x?})"),
+            ));
+        }
+    }
     classes.sort();
     classes.dedup_by(|a, b| a.0 == b.0);
     if classes.is_empty() {
@@ -261,10 +307,57 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize) -> Result<Verd
     }
 }
 
+/// Whether `v` holds, anywhere inside, four scalars equal to the enabled `channels`.
+fn has_vec4(v: &Val, channels: &[Option<u32>; 4]) -> bool {
+    let Val::Comp(items) = v else { return false };
+    let bits = |x: &Val| match x {
+        Val::Float(f) => Some(f.to_bits()),
+        Val::Int(i) => Some(*i),
+        _ => None,
+    };
+    if items.len() == 4
+        && items.iter().zip(channels).all(|(x, c)| c.is_none_or(|c| bits(x).is_some_and(|b| near(b, c))))
+    {
+        return true;
+    }
+    items.iter().any(|x| has_vec4(x, channels))
+}
+
 /// NaNs of any payload are one value; everything else is bit-exact.
 fn same(a: u32, b: u32) -> bool {
     let nan = |x: u32| x & 0x7f80_0000 == 0x7f80_0000 && x & 0x007f_ffff != 0;
     a == b || (nan(a) && nan(b))
+}
+
+/// Every non-zero `vec4` of scalars inside `v`, as bits (diagnostics).
+fn collect_vec4(v: &Val, out: &mut Vec<[u32; 4]>) {
+    let Val::Comp(items) = v else { return };
+    let bits: Vec<Option<u32>> = items
+        .iter()
+        .map(|x| match x {
+            Val::Float(f) => Some(f.to_bits()),
+            Val::Int(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    if let [Some(a), Some(b), Some(c), Some(d)] = bits[..] {
+        if a | b | c | d != 0 {
+            out.push([a, b, c, d]);
+        }
+        return;
+    }
+    items.iter().for_each(|x| collect_vec4(x, out));
+}
+
+/// Equal as floats up to a relative 1e-5 plus an absolute 1e-30: the reference flushes
+/// denormal operands and the module does not, so random (integer-looking) data
+/// differs by denormals the title's real data never carries.
+fn near(a: u32, b: u32) -> bool {
+    if same(a, b) {
+        return true;
+    }
+    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+    x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-30 + 1e-5 * x.abs().max(y.abs())
 }
 
 fn short(s: &str) -> String {

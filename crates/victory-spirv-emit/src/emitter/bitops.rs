@@ -27,7 +27,9 @@ impl<'a> Emitter<'a> {
     /// which is what the one form that existed did for byte 0.
     pub(crate) fn cvt_ubyte(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, byte: u32) -> Id {
         let u32_ = self.types.u32_;
-        let value = self.unsigned_bits(b, inst, v.src[0]);
+        // SDWA narrows the source first (`src0_sel:BYTE_1` converts byte 1 as `ubyte0`).
+        let bits = self.src_bits(b, inst, v, 0);
+        let value = b.bitcast(u32_, bits);
         let mut out = value;
         if byte != 0 {
             let shift = b.constant_u32(byte * 8);

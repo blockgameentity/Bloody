@@ -30,6 +30,8 @@ pub struct Done {
     pub writer: BTreeMap<Key, &'static str>,
     pub steps: usize,
     pub taint: std::collections::BTreeSet<Key>,
+    /// Position exports (`exp pos0..3`) of the lane, in order: target and the enabled channels.
+    pub exports: Vec<(u8, [Option<u32>; 4])>,
 }
 
 pub struct Native<'a> {
@@ -45,6 +47,7 @@ pub struct Native<'a> {
     pub taint: std::collections::BTreeSet<Key>,
     /// Whether the register writes of the instruction now running are tainted.
     pub(super) tainting: bool,
+    pub(super) exports: Vec<(u8, [Option<u32>; 4])>,
 }
 
 const IGNORED: &[&str] = &[
@@ -53,6 +56,8 @@ const IGNORED: &[&str] = &[
     "s_setreg_imm32_b32", "s_denorm_mode", "s_round_mode", "s_code_end", "s_icache_inv",
     "s_dcache_inv", "s_gl1_inv", "buffer_gl0_inv", "buffer_gl1_inv", "s_waitcnt_depctr",
     "s_delay_alu", "s_ttracedata", "s_sleep",
+    // Mesh (NGG) exports and message: outputs are not simulated, registers before them are.
+    "exp", "s_sendmsg",
 ];
 
 pub fn run(
@@ -65,7 +70,7 @@ pub fn run(
     taint: std::collections::BTreeSet<Key>,
 ) -> Result<Done, String> {
     let at: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
-    let mut n = Native { wave, wave64, lane, mem, writer: BTreeMap::new(), now: "", lds: vec![0; 0x10000], taint, tainting: false };
+    let mut n = Native { wave, wave64, lane, mem, writer: BTreeMap::new(), now: "", lds: vec![0; 0x10000], taint, tainting: false, exports: Vec::new() };
     let mut pc = 0usize;
     let mut steps = 0;
     loop {
@@ -81,7 +86,9 @@ pub fn run(
         let next = inst.offset + 4 * inst.words.len();
         let mut target = None;
         if name == "s_endpgm" {
-            return Ok(Done { wave: n.wave, writer: n.writer, steps, taint: n.taint });
+            return Ok(Done { wave: n.wave, writer: n.writer, steps, taint: n.taint, exports: n.exports });
+        } else if name == "exp" {
+            n.record_export(&fields)?;
         } else if IGNORED.contains(&name) {
         } else if name == "s_branch" || name.starts_with("s_cbranch_") {
             let Fields::Sopp { imm } = fields else { return Err("ref: branch fields".into()) };
@@ -91,14 +98,15 @@ pub fn run(
                 "s_cbranch_scc1" => n.wave.scc,
                 "s_cbranch_vccz" => n.wave.vcc == 0,
                 "s_cbranch_vccnz" => n.wave.vcc != 0,
-                "s_cbranch_execz" => n.wave.exec == 0,
-                "s_cbranch_execnz" => n.wave.exec != 0,
+                // The branch follows this lane: the other lanes of the wave hold nothing seeded.
+                "s_cbranch_execz" => n.wave.exec >> n.lane & 1 == 0,
+                "s_cbranch_execnz" => n.wave.exec >> n.lane & 1 != 0,
                 other => return Err(format!("ref: {other}")),
             };
             if taken {
                 target = Some((next as i64 + 4 * i64::from(imm as i16)) as usize);
             }
-        } else if !n.special(name, &fields)? && !n.memory(name, &fields)? && !n.lds(name, &fields)? {
+        } else if !n.opaque(name, &fields)? && !n.special(name, &fields)? && !n.memory(name, &fields)? && !n.lds(name, &fields)? {
             n.alu(name, &fields)?;
         }
         pc = match target {
@@ -353,6 +361,10 @@ impl Native<'_> {
         let mut sources = Vec::new();
         for (k, s) in srcs.iter().take(used).enumerate() {
             let mut one = self.source(s, is_wide(s, name, k))?;
+            if name == "v_readfirstlane_b32" {
+                // One lane is modelled; the first active lane of a wave-uniform value holds the same.
+                one.lanes = [one.scalar; WAVE_LANES];
+            }
             if let Some(sd) = valu.and_then(|v| v.sdwa).filter(|_| k < 2) {
                 let (sel, sext) = (sd.src_sel[k], sd.sext >> k & 1 != 0);
                 one.scalar = sdwa_pick(one.scalar, sel, sext);

@@ -47,11 +47,13 @@ pub struct Mem {
     pub log: Vec<(u64, u32, u64, &'static str)>,
     /// The mnemonic of the instruction now storing, for triage.
     pub tag: &'static str,
+    /// Mesh programs: data is shifted 2 bytes so a stamp-magic base reads whole datums.
+    pub shifted: bool,
 }
 
 impl Mem {
     pub fn new(seed: u64, side: Side, windows: Vec<(u64, u64, u64)>) -> Mem {
-        Mem { seed, side, windows, written: BTreeMap::new(), log: Vec::new(), tag: "" }
+        Mem { seed, side, windows, written: BTreeMap::new(), log: Vec::new(), tag: "", shifted: false }
     }
 
     /// The data base descriptor `g` of table `p` names.
@@ -105,8 +107,14 @@ impl Mem {
         if let Some(b) = self.written.get(&address) {
             return *b;
         }
-        let word = self.base_word(address & !3);
-        (word >> (8 * (address & 3))) as u8
+        if !self.shifted || self.in_window(address) {
+            return (self.base_word(address & !3) >> (8 * (address & 3))) as u8;
+        }
+        // Data bases carry the stamp magic in their low dword, so they sit 2 bytes off a
+        // word boundary: shift the data so a base's dwords are whole datums (small
+        // integers stay small when read at `base + 4k`). Windows keep their layout.
+        let shifted = address.wrapping_add(2);
+        (self.datum(shifted & !3) >> (8 * (shifted & 3))) as u8
     }
 
     pub fn read(&self, address: u64, bytes: u32) -> u64 {

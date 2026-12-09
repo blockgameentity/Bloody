@@ -60,6 +60,8 @@ impl Native<'_> {
                 }
                 Ok(true)
             }
+            Fields::Image { .. } if name == "image_load" => self.image_zero(f).map(|()| true),
+            Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
                 if name.starts_with("buffer_load_dword") || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>
             {
