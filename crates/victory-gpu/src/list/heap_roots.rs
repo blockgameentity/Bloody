@@ -271,6 +271,7 @@ impl Heap {
     }
 
     fn gather_at(&mut self, now: std::time::Instant) -> (Vec<Job>, usize) {
+        let _gather = crate::counters::time(crate::counters::Stage::Gather);
         let count = self.count as usize;
         if count == 0 || self.start == 0 {
             return (Vec::new(), 0);

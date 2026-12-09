@@ -54,12 +54,20 @@ pub enum Stage {
     Texture,
     /// `heap_roots::word`: one publish of the resource heap.
     Publish,
+    /// `Heap::gather`: comparing descriptor words to find new or changed ones.
+    Gather,
+    /// `stamp_slot_with`: one descriptor slot, record decode to stamped words.
+    Stamp,
+    /// ... of which `descriptor::view_of_record`: the view decode.
+    ViewDecode,
+    /// `bind_placed_texture`: cache lookup plus a make when missing.
+    BindPlaced,
 }
 
-const STAGES: usize = 10;
+const STAGES: usize = 14;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
-    "publish",
+    "publish", "gather", "stamp", "view_decode", "bind_placed",
 ];
 /// Distinct thread names kept; the rest share the last row.
 const THREADS: usize = 12;
