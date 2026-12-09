@@ -1597,6 +1597,7 @@ extern "win64" fn present(
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::present_timeline::presented();
+    crate::screen::presented();
     victory_core::frame_clock::note_present();
     // The picture this present shows, when the run asked for one.
     //

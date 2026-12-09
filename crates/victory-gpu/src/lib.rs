@@ -200,6 +200,7 @@ pub mod remap;
 mod args_snap;
 mod texcopy;
 pub mod present_timeline;
+pub mod screen;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -275,3 +276,9 @@ pub use watch::{
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };
+
+/// Which screen the title's last presented frames showed (start screen, escape
+/// menu, or neither): see [`screen`].
+pub fn current_screen() -> screen::Screen {
+    screen::current()
+}
