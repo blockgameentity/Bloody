@@ -241,12 +241,12 @@ mod tests {
         buf[0][0] = 0x4549_5676;
         buf[0][1] = 0x0010_0000;
         buf[0][2] = 0x4001_0000;
-        buf[0][7] = super::super::SLOT_MARK;
+        buf[0][7] = super::super::seal_of(buf[0][1], buf[0][2]);
         buf[1][0] = 0xbf80_0000; // -1.0f
         buf[2][0] = 0x4549_5676;
         buf[2][1] = 0x0020_0000;
         buf[2][2] = 0x4001_0000;
-        buf[2][7] = super::super::SLOT_MARK;
+        buf[2][7] = super::super::seal_of(buf[2][1], buf[2][2]);
         let sentinel = buf[2][4];
         assert!(stamp_table_slots(buf.as_ptr() as u64));
         assert_eq!(buf[0][4], 0x0010_0000, "slot 0 stamped");

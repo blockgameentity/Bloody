@@ -118,7 +118,7 @@ fn table_stamp_cache_avoids_rescan_until_invalidated() {
     buf[0][0] = 0x4549_5676;
     buf[0][1] = 0x0010_0000;
     buf[0][2] = 0x4001_0000;
-    buf[0][7] = super::super::SLOT_MARK;
+    buf[0][7] = super::super::seal_of(buf[0][1], buf[0][2]);
     let addr = buf.as_ptr() as u64;
 
     // First bind stamps slot 0 and caches `addr` on `list`.

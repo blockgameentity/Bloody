@@ -23,7 +23,7 @@ pub(crate) mod heap_roots;
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 mod stamp;
-pub(crate) use stamp::SLOT_MARK;
+pub(crate) use stamp::{seal_of, SLOT_MARK};
 pub(crate) mod table_cache;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;

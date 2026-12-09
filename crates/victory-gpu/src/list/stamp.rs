@@ -23,10 +23,39 @@ use super::tex_lazy::{self, Want};
 /// pointer's high half, `0` or `0xf3`) clears it, so the slot is the title's.
 pub(crate) const SLOT_MARK: u32 = u32::from_le_bytes(*b"vSTM");
 
-/// Whether `slot` still carries [`SLOT_MARK`].
+/// The seal of a record: [`SLOT_MARK`] mixed with the record's own words `+4`
+/// (`i`) and `+8` (`generation`). A constant mark was not enough
+/// (`hang-fix3`, `+0x4e9b578`): the title's 24-byte list node can sit at
+/// `slot+8..slot+32`, leaving `+0..+8` (tag, `i`) and the pad at `+28`
+/// untouched while its `next` pointer lands over the generation. The stale
+/// record still decoded (a `next` whose top bits read as a CONSTANT or PLACED
+/// kind), the mark still matched, and the stamp wrote over the node's `owner`.
+/// With the generation in the seal, a node there breaks it.
+pub(crate) fn seal_of(i: u32, generation: u32) -> u32 {
+    SLOT_MARK
+        ^ i.wrapping_mul(0x9E37_79B1)
+        ^ generation.rotate_left(13).wrapping_mul(0x85EB_CA6B)
+}
+
+/// The seal the record now at `slot` should carry.
+pub(crate) fn seal_for(slot: u64) -> u32 {
+    // SAFETY: a 32-byte CBV/SRV/UAV descriptor slot in title memory.
+    let [i, generation] = unsafe { ((slot + 4) as *const [u32; 2]).read_unaligned() };
+    seal_of(i, generation)
+}
+
+/// Whether `slot` still carries the seal of its own record.
 pub(crate) fn owned(slot: u64) -> bool {
     // SAFETY: a 32-byte CBV/SRV/UAV descriptor slot in title memory.
-    unsafe { ((slot + 28) as *const u32).read_unaligned() == SLOT_MARK }
+    unsafe { ((slot + 28) as *const u32).read_unaligned() == seal_for(slot) }
+}
+
+/// Writes the seal of the record at `slot` (tests; `descriptor::record` seals
+/// as it writes the record).
+#[cfg(test)]
+pub(crate) fn seal(slot: u64) {
+    // SAFETY: as `owned`.
+    unsafe { ((slot + 28) as *mut u32).write_unaligned(seal_for(slot)) };
 }
 
 /// What [`stamp_slot`] left in a slot.

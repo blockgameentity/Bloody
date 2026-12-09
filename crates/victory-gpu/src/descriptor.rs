@@ -1837,7 +1837,7 @@ fn record(handle: u64, view: View) {
     if resource_slot {
         // SAFETY: a CBV/SRV/UAV slot is 32 bytes; the title just handed all of
         // it to this view, so the stamp words past `+12` are ours to claim.
-        unsafe { ((handle + 28) as *mut u32).write_unaligned(crate::list::SLOT_MARK) };
+        unsafe { ((handle + 28) as *mut u32).write_unaligned(crate::list::seal_of(i, generation)) };
     }
     crate::list::heap_roots::wrote(handle, 1);
     #[cfg(windows)]
