@@ -17,6 +17,11 @@ pub trait Hooks {
     fn store(&mut self, address: u64, bytes: u32, value: u64);
     /// This invocation's lane in its wave (`SubgroupLocalInvocationId`).
     fn lane(&self) -> u32;
+    /// Initial words of the 5-word workgroup array a mesh shader keeps its output counts in
+    /// (`mesh_sync`): a one-invocation run cannot execute the lane that makes the allocation.
+    fn mesh_sync(&mut self) -> Option<Vec<u32>> {
+        None
+    }
     /// Instructions a run may take before it is called endless.
     fn step_limit(&self) -> u64 {
         5_000_000

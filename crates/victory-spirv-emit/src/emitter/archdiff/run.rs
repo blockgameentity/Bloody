@@ -33,6 +33,7 @@ struct SimHooks {
     mem: Mem,
     block: Vec<u64>,
     lane: u32,
+    sync: Option<Vec<u32>>,
 }
 
 impl Hooks for SimHooks {
@@ -48,6 +49,9 @@ impl Hooks for SimHooks {
     fn step_limit(&self) -> u64 {
         300_000
     }
+    fn mesh_sync(&mut self) -> Option<Vec<u32>> {
+        self.sync.clone()
+    }
     fn lane(&self) -> u32 {
         self.lane
     }
@@ -55,7 +59,11 @@ impl Hooks for SimHooks {
 
 fn silence_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+    ONCE.call_once(|| {
+        if std::env::var_os("ARCHDIFF_TRACE").is_none() {
+            std::panic::set_hook(Box::new(|_| {}))
+        }
+    });
 }
 
 fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
@@ -207,6 +215,9 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
     let (module, registers) = catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
         .map_err(|e| format!("translate: {}", short(&e.to_string())))?;
+    if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
+        let _ = std::fs::write(format!("{dir}/{}.spv", program.code.len()), &module);
+    }
     let wave_size = if program.wave64 { 64 } else { 32 };
     let vec3 = |a: [u32; 3]| Val::Comp(a.iter().map(|x| Val::Int(*x)).collect());
     let builtins = [
@@ -220,10 +231,40 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
         mem: Mem::new(seed, Side::Stamped, s.windows.clone()),
         block: s.block.clone(),
         lane: lane as u32 % wave_size,
+        sync: None,
     };
     hooks.block[62] = GUARD_HEADER;
     hooks.mem.shifted = program.stage == HwStage::Ms;
     hooks.mem.install_guard(GUARD_HEADER);
+    if program.stage == HwStage::Ms && lane != 0 {
+        // The title's lane 0 makes the output allocation (`s_sendmsg GS_ALLOC_REQ` under
+        // `v_cmpx_eq v0, 0`); one invocation cannot run it, so lane 0 runs first and
+        // its counts are the workgroup's.
+        let mut zero = SimHooks {
+            mem: Mem::new(seed, Side::Stamped, s.windows.clone()),
+            block: hooks.block.clone(),
+            lane: 0,
+            sync: None,
+        };
+        zero.mem.shifted = true;
+        zero.mem.install_guard(GUARD_HEADER);
+        let lane0 = [(41, Val::Int(0)), (29, Val::Int(0)), (26, vec3(s.group)), (27, vec3([0, 0, 0]))];
+        let r = catch_unwind(AssertUnwindSafe(|| sim::run_hooked(&module, &lane0, &mut zero)));
+        let r = r.map_err(|p| { let t = panic_text(p); eprintln!("  lane-0 sim failed: {t}"); });
+        if let Ok(o) = r {
+            let counts = o.vars.values().find_map(|v| match v {
+                Val::Comp(i) if i.len() == 5 && i.iter().all(|x| matches!(x, Val::Int(_))) => {
+                    Some(i.iter().map(|x| if let Val::Int(n) = x { *n } else { 0 }).collect::<Vec<u32>>())
+                }
+                _ => None,
+            });
+            if std::env::var_os("ARCHDIFF_EXPORTS").is_some() { eprintln!("  lane-0 mesh_sync: {counts:?}"); }
+            hooks.sync = counts.filter(|c| c[2] != 0).map(|mut c| {
+                c[2] = 2;
+                c
+            });
+        }
+    }
     let outcome = catch_unwind(AssertUnwindSafe(|| sim::run_hooked(&module, &builtins, &mut hooks)))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
 
@@ -292,6 +333,25 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
                 collect_vec4(v, &mut nonzero);
             }
             nonzero.truncate(6);
+            let sync: Vec<Vec<Option<u32>>> = outcome
+                .vars
+                .values()
+                .filter_map(|v| match v {
+                    Val::Comp(i) if i.len() == 5 => {
+                        Some(i.iter().map(|x| if let Val::Int(n) = x { Some(*n) } else { None }).collect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if std::env::var_os("ARCHDIFF_EXPORTS").is_some() {
+                eprintln!("  mesh_sync {sync:x?}");
+                let s: Vec<String> = (0..36).map(|n| format!("s{n}={:x}", done.wave.sgpr[n])).collect();
+                eprintln!("  {}", s.join(" "));
+                for n in 0..8u8 {
+                    let t = by_reg.get(&Reg::V(n)).and_then(|id| outcome.vars.get(id)).map(|v| format!("{v:?}"));
+                    eprintln!("  v{n}: native {:#x} translated {t:?}", done.wave.vgpr[n as usize][lane]);
+                }
+            }
             classes.push((
                 format!("export:pos{}", target - 12),
                 format!("native {channels:x?} is not among the translated outputs (non-zero vec4s there: {nonzero:x?})"),

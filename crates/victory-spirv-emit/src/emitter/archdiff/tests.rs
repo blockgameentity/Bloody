@@ -88,7 +88,7 @@ fn explain_first() {
                     found = true;
                 }
                 run::Verdict::Mismatch(m) => {
-                    for j in &list[k.saturating_sub(12)..=k] {
+                    for j in &list[k.saturating_sub(std::env::var("ARCHDIFF_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(12))..=k] {
                         println!("{:5x}  {}", j.offset, j.text(e.program.wave64));
                     }
                     println!("first mismatch after instruction {k}: {m:?}");
