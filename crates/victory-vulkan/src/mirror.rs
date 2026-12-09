@@ -559,6 +559,15 @@ impl Held {
     }
 }
 
+impl Held {
+    /// Takes this memory's range out of the guard's table (marks it dirty)
+    /// without freeing anything: called at retire time, so the table that no
+    /// longer admits it is on the GPU long before [`Drop`] frees the memory.
+    pub fn unlist(&self) {
+        crate::sanitize::retired_at(self.base);
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         // The address is one a shader can no longer reach. A table that still

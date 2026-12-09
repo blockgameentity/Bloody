@@ -156,7 +156,8 @@ pub(crate) fn ensure_chunk(
         retired
     };
     for old in displaced {
-        crate::remap::retire(Box::new(old));
+        let bytes = old.len;
+        crate::remap::retire_unlisted(old, bytes);
     }
     guard.finish(Some(chunk.clone()));
     Some(chunk)
@@ -184,7 +185,8 @@ pub(crate) fn sweep_dead_chunks() {
             .collect()
     };
     for old in retired {
-        crate::remap::retire(Box::new(old));
+        let bytes = old.len;
+        crate::remap::retire_unlisted(old, bytes);
     }
 }
 

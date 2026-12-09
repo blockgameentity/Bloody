@@ -38,7 +38,7 @@ static COMPUTE_ISSUED: AtomicU64 = AtomicU64::new(0);
 
 /// Retired things, with the `(graphics, compute)` timeline values that must be
 /// reached before they go.
-static RETIRED: Mutex<Vec<(u64, u64, Box<dyn Send>)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
 /// Counts for the log: imports retired, images marked, things released,
 /// remaps reported, writes reported.
@@ -89,12 +89,78 @@ fn images(start: u64, len: u64, content_changed: bool) {
     }
 }
 
+/// One retired thing: the `(graphics, compute)` values it waits for, whether
+/// the guard table must have been republished without it first, the bytes it
+/// pins, and the thing itself.
+struct Entry {
+    due_gfx: u64,
+    due_compute: u64,
+    unlisted: bool,
+    bytes: u64,
+    thing: Box<dyn Send>,
+}
+
+/// Bytes held by retired imports, now and at the peak (`phys.deferred_*`).
+static DEFERRED_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_PEAK: AtomicU64 = AtomicU64::new(0);
+/// Retired things waiting beyond this are logged (never forced out: the GPU
+/// may still name them, and the title thread never blocks on it).
+const DEFERRED_WARN: usize = 8192;
+
+/// What a retired import does the moment it is retired, before its memory is
+/// freed: leave the guard's range table. The memory stays until the GPU is
+/// past every submission that could name it *and* the table without the range
+/// is published (`flush_if_dirty`, at each submission), so a garbage access can
+/// never land in freed memory that a stale table still admits.
+pub(crate) trait Unlist {
+    /// Removes the range from the guard table (marks it dirty); `false` when
+    /// the memory is still shared with a live owner, so nothing was removed.
+    fn unlist(&self) -> bool;
+}
+
+impl Unlist for std::sync::Arc<victory_vulkan::mirror::Held> {
+    fn unlist(&self) -> bool {
+        if std::sync::Arc::strong_count(self) != 1 {
+            return false;
+        }
+        victory_vulkan::mirror::Held::unlist(self);
+        true
+    }
+}
+
+/// `(bytes deferred now, peak, things waiting)`.
+pub fn deferred() -> (u64, u64, u64) {
+    (DEFERRED_BYTES.load(Relaxed), DEFERRED_PEAK.load(Relaxed), RETIRED.lock().len() as u64)
+}
+
+/// Retires an import: out of the guard table now, freed once the queues are
+/// past the submissions in flight and the table without it is published.
+pub(crate) fn retire_unlisted<T: Unlist + Send + 'static>(thing: T, bytes: u64) {
+    let unlisted = thing.unlist();
+    push(Box::new(thing), unlisted, if unlisted { bytes } else { 0 });
+}
+
 /// Keeps `thing` until the graphics queue is [`MARGIN`] submissions past now
-/// and all in-flight async compute submissions have completed.
+/// and all in-flight async compute submissions have completed. The margin
+/// covers lists recorded before a remap but not yet submitted, which name the
+/// buffer by handle.
 pub(crate) fn retire(thing: Box<dyn Send>) {
+    push(thing, false, 0);
+}
+
+fn push(thing: Box<dyn Send>, unlisted: bool, bytes: u64) {
     let due_gfx = ISSUED.load(Relaxed) + MARGIN;
     let due_compute = COMPUTE_ISSUED.load(Relaxed);
-    RETIRED.lock().push((due_gfx, due_compute, thing));
+    let mut retired = RETIRED.lock();
+    retired.push(Entry { due_gfx, due_compute, unlisted, bytes, thing });
+    if retired.len() == DEFERRED_WARN {
+        tracing::warn!(waiting = retired.len(), "retired imports are piling up: the GPU is not completing submissions");
+    }
+    drop(retired);
+    if bytes > 0 {
+        let now = DEFERRED_BYTES.fetch_add(bytes, Relaxed) + bytes;
+        DEFERRED_PEAK.fetch_max(now, Relaxed);
+    }
 }
 
 /// Records the value the primary graphics queue just issued.
@@ -107,6 +173,13 @@ pub(crate) fn note_compute_issued(value: u64) {
     COMPUTE_ISSUED.fetch_max(value, Relaxed);
 }
 
+/// Whether the guard table that omits every unlisted range is on the GPU (a
+/// dirty table is published at the next submission; no table, nothing to wait
+/// for).
+fn table_published() -> bool {
+    !(victory_vulkan::sanitize::table_open() && victory_vulkan::sanitize::is_dirty())
+}
+
 /// Frees what the GPU is past: everything due at or below `completed`
 /// (assuming compute has no pending work).
 #[cfg(test)]
@@ -115,22 +188,40 @@ pub(crate) fn release(completed: u64) {
 }
 
 /// Frees what both the graphics queue (`graphics_done`) and async compute
-/// queue (`compute_done`) are past.
+/// queue (`compute_done`) are past, and whose table removal is published.
+/// Never blocks: called from the submission path.
 pub(crate) fn release_with_compute(graphics_done: u64, compute_done: u64) {
-    let gone: Vec<Box<dyn Send>> = {
+    release_when(graphics_done, compute_done, table_published());
+}
+
+fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
+    let gone: Vec<Entry> = {
         let mut retired = RETIRED.lock();
         if retired.is_empty() {
             return;
         }
-        let (due, kept): (Vec<_>, Vec<_>) = retired
-            .drain(..)
-            .partition(|(at_gfx, at_comp, _)| *at_gfx <= graphics_done && *at_comp <= compute_done);
+        let (due, kept): (Vec<_>, Vec<_>) = retired.drain(..).partition(|e| {
+            e.due_gfx <= graphics_done && e.due_compute <= compute_done && (!e.unlisted || published)
+        });
         *retired = kept;
-        due.into_iter().map(|(_, _, thing)| thing).collect()
+        due
     };
-    if !gone.is_empty() {
-        COUNTS[2].fetch_add(gone.len() as u64, Relaxed);
+    finish(gone);
+}
+
+/// Frees every retired thing now: the device is idle or going away.
+pub fn release_all() {
+    let all: Vec<Entry> = std::mem::take(&mut *RETIRED.lock());
+    finish(all);
+}
+
+fn finish(gone: Vec<Entry>) {
+    if gone.is_empty() {
+        return;
     }
+    COUNTS[2].fetch_add(gone.len() as u64, Relaxed);
+    let bytes: u64 = gone.iter().map(|e| e.bytes).sum();
+    DEFERRED_BYTES.fetch_sub(bytes, Relaxed);
     drop(gone);
 }
 
@@ -138,6 +229,7 @@ pub(crate) fn release_with_compute(graphics_done: u64, compute_done: u64) {
 pub fn counts() -> (u64, u64, u64) {
     (COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed))
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -170,5 +262,81 @@ mod tests {
         assert!(!dropped_b.load(Relaxed), "b waits for its own margin");
         release(150 + MARGIN);
         assert!(dropped_b.load(Relaxed), "b released");
+    }
+
+    /// A test double for an import: logs `unlist` and `free` in order.
+    struct Import(Arc<Mutex<Vec<&'static str>>>, Arc<AtomicU64>);
+    impl Unlist for Import {
+        fn unlist(&self) -> bool {
+            self.0.lock().push("unlist");
+            true
+        }
+    }
+    impl Drop for Import {
+        fn drop(&mut self) {
+            self.0.lock().push("free");
+            self.1.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn import(log: &Arc<Mutex<Vec<&'static str>>>, frees: &Arc<AtomicU64>) -> Import {
+        Import(Arc::clone(log), Arc::clone(frees))
+    }
+
+    /// (a) The range leaves the table at retire, before any free.
+    #[test]
+    fn the_range_leaves_the_table_before_the_memory_is_freed() {
+        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        retire_unlisted(import(&log, &frees), 4096);
+        assert_eq!(*log.lock(), ["unlist"], "unlisted at retire, nothing freed");
+        assert_eq!(deferred().0, 4096);
+        release_when(u64::MAX, u64::MAX, true);
+        assert_eq!(*log.lock(), ["unlist", "free"]);
+        assert_eq!(deferred().0, 0);
+        assert_eq!(deferred().1, 4096, "peak kept");
+    }
+
+    /// (b) Nothing is freed until both lanes' recorded values complete and
+    /// the table without the range is published.
+    #[test]
+    fn a_free_waits_for_both_timelines_and_the_published_table() {
+        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        note_issued(10);
+        note_compute_issued(7);
+        retire_unlisted(import(&log, &frees), 1);
+        release_when(10 + MARGIN - 1, 7, true);
+        assert_eq!(frees.load(Relaxed), 0, "graphics lane not past it");
+        release_when(10 + MARGIN, 6, true);
+        assert_eq!(frees.load(Relaxed), 0, "compute lane not past it");
+        release_when(10 + MARGIN, 7, false);
+        assert_eq!(frees.load(Relaxed), 0, "table still admits the range");
+        release_when(10 + MARGIN, 7, true);
+        assert_eq!(frees.load(Relaxed), 1);
+    }
+
+    /// (c) Releasing again frees nothing twice; a shared owner is not unlisted.
+    #[test]
+    fn no_double_free() {
+        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        retire_unlisted(import(&log, &frees), 1);
+        release_when(u64::MAX, u64::MAX, true);
+        release_when(u64::MAX, u64::MAX, true);
+        release_all();
+        assert_eq!(frees.load(Relaxed), 1);
+    }
+
+    /// (d) Shutdown frees everything, due or not.
+    #[test]
+    fn shutdown_frees_everything() {
+        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        note_issued(1_000);
+        for _ in 0..3 {
+            retire_unlisted(import(&log, &frees), 8);
+        }
+        release_when(0, 0, false);
+        assert_eq!(frees.load(Relaxed), 0);
+        release_all();
+        assert_eq!(frees.load(Relaxed), 3);
+        assert_eq!(deferred(), (0, 24, 0));
     }
 }

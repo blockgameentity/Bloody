@@ -234,6 +234,16 @@ pub(crate) struct Chunk {
     memory: victory_vulkan::sparse_window::Memory,
 }
 
+impl crate::remap::Unlist for Arc<Chunk> {
+    fn unlist(&self) -> bool {
+        if Arc::strong_count(self) != 1 {
+            return false;
+        }
+        self._held.unlist();
+        true
+    }
+}
+
 impl Drop for Chunk {
     fn drop(&mut self) {
         PINNED.fetch_sub(self.len, Relaxed);
@@ -274,7 +284,14 @@ fn count(i: usize) {
 
 /// `(name, value)` for the counters dump.
 pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
-    NAMES.iter().enumerate().map(|(i, n)| (*n, if i == 11 { PINNED.load(Relaxed) } else { COUNTS[i].load(Relaxed) }))
+    NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (*n, if i == 11 { PINNED.load(Relaxed) } else { COUNTS[i].load(Relaxed) }))
+        .chain({
+            let (now, peak, waiting) = crate::remap::deferred();
+            [("deferred_bytes", now), ("deferred_peak_bytes", peak), ("deferred_waiting", waiting)]
+        })
 }
 
 fn default_cap_mib() -> u64 {

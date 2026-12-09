@@ -1497,7 +1497,7 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
         all.remove(r.clone());
         if let Some(h) = held.remove(&r.start) {
             crate::counters::import_gone(r.end - r.start);
-            crate::remap::retire(Box::new(h));
+            crate::remap::retire_unlisted(h, r.end - r.start);
             retired_held += 1;
         }
     }
@@ -1568,7 +1568,7 @@ fn register_import(
         }
     }
     for old in retired {
-        crate::remap::retire(Box::new(old));
+        crate::remap::retire_unlisted(old, 0);
     }
     if displaced {
         crate::list::heap_roots::on_import_retired(base, end);

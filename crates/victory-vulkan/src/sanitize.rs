@@ -377,6 +377,12 @@ pub fn retired_at(base: u64) {
     }
 }
 
+/// Whether the guard's table buffer exists (only then does a publish clear
+/// the dirty flag).
+pub fn table_open() -> bool {
+    TABLE_BUFFER.lock().is_some()
+}
+
 /// Whether the host's import list has un-uploaded changes.
 pub fn is_dirty() -> bool {
     DIRTY.load(std::sync::atomic::Ordering::Acquire)
