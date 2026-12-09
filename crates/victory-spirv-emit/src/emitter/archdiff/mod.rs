@@ -8,9 +8,11 @@
 
 mod archive;
 mod fake;
+mod mesh;
 mod native;
 mod native_lds;
 mod native_mem;
+mod native_typed;
 mod report;
 mod run;
 mod tests;

@@ -21,9 +21,20 @@ pub fn open() -> Option<Vec<u8>> {
     std::fs::read(Path::new(&path)).ok()
 }
 
-/// Every compute program whose record name contains `filter`, unpacked, in
-/// file order, at most `limit`.
+/// The stage `ARCHDIFF_STAGE` asks for (`cs` default, `ms`).
+pub fn wanted_stage() -> HwStage {
+    match std::env::var("ARCHDIFF_STAGE").as_deref() {
+        Ok("ms") => HwStage::Ms,
+        _ => HwStage::Cs,
+    }
+}
+
+/// Every program of the wanted stage (`ARCHDIFF_STAGE`) whose record name
+/// contains `filter`, unpacked, in file order, at most `limit`.
 pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
+    let stage = wanted_stage();
+    // `ARCHDIFF_SKIP=n`: leave out the first n matches (programs of one name differ by variant).
+    let mut skip: usize = std::env::var("ARCHDIFF_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut out = Vec::new();
     for record in sgd5::records(data) {
         let Some(name) = record.name else { continue };
@@ -34,7 +45,11 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
         let Ok(container) = Container::parse(&bytes) else { continue };
         let Some(dxil) = container.part(FourCC::DXIL) else { continue };
         let Ok(programs) = native_programs(dxil.data) else { continue };
-        if let Some(program) = programs.into_iter().find(|p| p.stage == HwStage::Cs) {
+        if let Some(program) = programs.into_iter().find(|p| p.stage == stage) {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(Entry { name: name.to_owned(), program });
             if out.len() >= limit {
                 break;
@@ -42,4 +57,32 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
         }
     }
     out
+}
+
+/// Registers some instruction at or after `offset` (file order, so a superset
+/// of what is live there) reads.
+pub fn read_after(program: &NativeProgram, offset: usize) -> std::collections::BTreeSet<victory_shader::ir::Reg> {
+    let mut live = std::collections::BTreeSet::new();
+    if let Ok(p) = victory_shader::ir::build(&program.patched_code(), program.wave64, program.vgprs) {
+        for inst in p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.machine.offset > offset) {
+            live.extend(inst.reads.iter().map(|r| r.0));
+        }
+    }
+    live
+}
+
+/// The program with every instruction after number `k` of `list` replaced by
+/// `s_endpgm` (a literal's extra words become `s_nop`): branches keep their
+/// targets, and a path that leaves the first `k + 1` instructions ends there.
+/// The prefix cut that works across branches.
+pub fn end_after(program: &NativeProgram, list: &[victory_shader::gfx10::Instruction], k: usize) -> NativeProgram {
+    let mut cut = program.clone();
+    for inst in &list[k + 1..] {
+        for w in 0..inst.words.len() {
+            let at = inst.offset + 4 * w;
+            let word: u32 = if w == 0 { 0xBF81_0000 } else { 0xBF80_0000 };
+            cut.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    cut
 }

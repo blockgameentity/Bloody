@@ -26,12 +26,14 @@ fn explain() {
     for mut e in archive::compute(&data, &filter, 3) {
         if let Some(n) = std::env::var("ARCHDIFF_PREFIX").ok().and_then(|v| v.parse::<usize>().ok()) {
             let list = victory_shader::gfx10::decode(&e.program.code).unwrap();
-            let end = list[n - 1].offset + 4 * list[n - 1].words.len();
-            e.program.code.truncate(end);
-            e.program.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+            // Instructions after number `n` become `s_endpgm`; branches keep their targets.
+            e.program = archive::end_after(&e.program, &list, n - 1);
         }
         println!("== {} wave64={} layout={:?}", e.name, e.program.wave64, e.program.layout);
         for i in victory_shader::gfx10::decode(&e.program.code).unwrap() {
+            if i.name() == Some("s_endpgm") && std::env::var_os("ARCHDIFF_PREFIX").is_some() {
+                continue;
+            }
             println!("{:5x}  {}", i.offset, i.text(e.program.wave64));
         }
         if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
@@ -53,24 +55,51 @@ fn explain_first() {
     for e in archive::compute(&data, &filter, 2) {
         let list = victory_shader::gfx10::decode(&e.program.code).unwrap();
         println!("== {}", e.name);
+        // `ARCHDIFF_DEEP=1`: cut across branches (`archive::end_after`), every instruction in turn.
+        let deep = std::env::var_os("ARCHDIFF_DEEP").is_some();
+        if deep && std::env::var_os("ARCHDIFF_LIFT_UDIV").is_none() {
+            // The lifted divide leaves its reciprocal temporaries unwritten (proved dead by the
+            // lift), which a prefix cut right after it would read as a difference.
+            super::super::udiv::test_force::set(Some(false));
+        }
+        let (seed, lane) = (env_usize("ARCHDIFF_SEED", 7) as u64, env_usize("ARCHDIFF_LANE", 0));
+        let mut skips = std::collections::BTreeMap::<String, usize>::new();
+        let mut agreed = 0;
+        let mut found = false;
         for (k, i) in list.iter().enumerate() {
             let name = i.name().unwrap_or("");
-            if name.starts_with("s_cbranch") || name == "s_branch" || name == "s_endpgm" {
-                println!("no mismatch before the first branch");
-                break;
-            }
-            let mut cut = e.program.clone();
-            cut.code.truncate(i.offset + 4 * i.words.len());
-            cut.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
-            let v = run::compare(&cut, 7, 0);
-            if let run::Verdict::Mismatch(m) = v {
-                for j in &list[..=k] {
-                    println!("{:5x}  {}", j.offset, j.text(e.program.wave64));
+            let cut = if deep {
+                archive::end_after(&e.program, &list, k)
+            } else {
+                if name.starts_with("s_cbranch") || name == "s_branch" || name == "s_endpgm" {
+                    println!("no mismatch before the first branch");
+                    break;
                 }
-                println!("{m:?}");
-                break;
+                let mut cut = e.program.clone();
+                cut.code.truncate(i.offset + 4 * i.words.len());
+                cut.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+                cut
+            };
+            let live = deep.then(|| archive::read_after(&e.program, i.offset));
+            match run::compare_live(&cut, seed, lane, live.as_ref()) {
+                // `ARCHDIFF_ALL=1`: list every differing cut, not only the first.
+                run::Verdict::Mismatch(m) if std::env::var_os("ARCHDIFF_ALL").is_some() => {
+                    println!("#{k} {:#x} {}: {m:?}", i.offset, i.text(e.program.wave64));
+                    found = true;
+                }
+                run::Verdict::Mismatch(m) => {
+                    for j in &list[k.saturating_sub(12)..=k] {
+                        println!("{:5x}  {}", j.offset, j.text(e.program.wave64));
+                    }
+                    println!("first mismatch after instruction {k}: {m:?}");
+                    found = true;
+                    break;
+                }
+                run::Verdict::Match { .. } => agreed += 1,
+                run::Verdict::Skip(why) => *skips.entry(why).or_default() += 1,
             }
         }
+        println!("prefixes matching {agreed}, skipped {skips:?}, mismatch found {found}");
     }
 }
 
