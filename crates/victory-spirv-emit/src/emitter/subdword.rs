@@ -63,9 +63,30 @@ impl Emitter<'_> {
         at: (Id, Id),
         dst: u8,
     ) -> Result<(), Error> {
-        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
         let (aligned, shift) = self.dword_field(b, at.1);
         self.guarded_load_u64(b, at.0, aligned, 1, |_| Reg::V(dst))?;
+        self.sub_extract(b, sub, shift, dst);
+        Ok(())
+    }
+
+    /// A sub-dword read from the program's own code (a constant table): the
+    /// holding dword comes from the code array.
+    pub(super) fn sub_code_load(
+        &mut self,
+        b: &mut Builder,
+        sub: Sub,
+        offset: Id,
+        dst: u8,
+    ) -> Result<(), Error> {
+        let (aligned, shift) = self.dword_field(b, offset);
+        self.code_read(b, aligned, 1, |_| Reg::V(dst))?;
+        self.sub_extract(b, sub, shift, dst);
+        Ok(())
+    }
+
+    /// Shifts the field out of the dword in `v[dst]` and extends it.
+    fn sub_extract(&mut self, b: &mut Builder, sub: Sub, shift: Id, dst: u8) {
+        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
         let raw = self.load_reg_i32(b, Reg::V(dst));
         let raw = b.bitcast(u32_, raw);
         let field = b.shift_right_logical(u32_, raw, shift);
@@ -79,7 +100,6 @@ impl Emitter<'_> {
             b.bitwise_and(u32_, field, mask)
         };
         self.store_i32(b, Reg::V(dst), value);
-        Ok(())
     }
 
     /// Stores the low (or, `hi`, the high) `bits` of `v[src]` at `at`.

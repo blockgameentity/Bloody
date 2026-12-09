@@ -68,6 +68,13 @@ impl<'a> Emitter<'a> {
             }
         }
         if let Some(sub) = super::subdword::sub_kind(name) {
+            if address.param == CODE && !storing && address.register.is_none() {
+                let Some(Operand::Vector { reg, .. }) = *dst else {
+                    return Err(unsupported(inst));
+                };
+                let offset = self.byte_offset(b, address)?;
+                return self.sub_code_load(b, sub, offset, reg);
+            }
             let at = self.flat_at(b, inst, address)?;
             let reg = match (storing, data, dst) {
                 (true, Some(Operand::Vector { reg, .. }), _) => *reg,
