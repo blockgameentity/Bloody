@@ -94,6 +94,18 @@ fn ring_buffers(subs: &[Vec<CmdRec>]) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Whether the frame's commands read the parameter ring: a `PushDescriptorBuffer` of it, or (the
+/// descriptor-buffer path, the Linux default) root parameters through `SetDescriptorOffsets` /
+/// dynamic offsets, which name no ring buffer at all. Missing the second kind left the ring out
+/// of every world capture (geo-cap2, tl-cap1: `meta.ring` empty).
+pub(crate) fn reads_ring(subs: &[Vec<CmdRec>]) -> bool {
+    subs.iter().flatten().any(|r| match r {
+        CmdRec::PushDescriptorBuffer { .. } | CmdRec::SetDescriptorOffsets { .. } => true,
+        CmdRec::BindDescriptorSets { dynamic_offsets, .. } => !dynamic_offsets.is_empty(),
+        _ => false,
+    })
+}
+
 /// Everything the capture thread needs, taken from the live process.
 pub(crate) struct Job {
     dir: PathBuf,
@@ -241,15 +253,7 @@ pub(crate) fn prepare(
         });
     }
     let ring_began = Instant::now();
-    // The descriptor-buffer path (the Linux default) reads root parameters through
-    // `SetDescriptorOffsets` / dynamic offsets, never a `PushDescriptorBuffer`: without this the
-    // ring was left out of every world capture (geo-cap2, tl-cap1: `meta.ring` empty).
-    let offsets_into_ring = subs.iter().flatten().any(|r| match r {
-        CmdRec::SetDescriptorOffsets { .. } => true,
-        CmdRec::BindDescriptorSets { dynamic_offsets, .. } => !dynamic_offsets.is_empty(),
-        _ => false,
-    });
-    let ring = if ring_handles.is_empty() && !offsets_into_ring {
+    let ring = if ring_handles.is_empty() && !reads_ring(&subs) {
         None
     } else {
         let r = victory_vulkan::pipeline::read_parameters(0, victory_vulkan::pipeline::PARAMETERS_BYTES);

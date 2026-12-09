@@ -37,3 +37,17 @@ fn the_hooks_do_nothing_when_off() {
     assert!(pipes::with(0, |_| ()).is_none(), "no pipeline was kept");
     assert!(STATE.lock().is_none(), "no capture state was created");
 }
+
+#[test]
+fn the_ring_is_kept_for_every_way_a_draw_reads_it() {
+    use super::collect::reads_ring;
+    use victory_vulkan::capture::CmdRec;
+    let offsets = CmdRec::SetDescriptorOffsets { compute: false, layout: 1, first_set: 0, slots: vec![0], offsets: vec![4096] };
+    let dynamic = CmdRec::BindDescriptorSets { compute: false, layout: 1, first_set: 0, sets: vec![2], dynamic_offsets: vec![64] };
+    let static_sets = CmdRec::BindDescriptorSets { compute: false, layout: 1, first_set: 0, sets: vec![2], dynamic_offsets: vec![] };
+    let draw = CmdRec::DrawMeshTasks { x: 1, y: 1, z: 1 };
+    assert!(reads_ring(&[vec![offsets, draw.clone()]]), "SetDescriptorOffsets alone must keep the ring");
+    assert!(reads_ring(&[vec![dynamic]]), "dynamic offsets alone must keep the ring");
+    assert!(!reads_ring(&[vec![static_sets, draw]]), "no push and no offsets: no ring");
+    assert!(!reads_ring(&[]));
+}
