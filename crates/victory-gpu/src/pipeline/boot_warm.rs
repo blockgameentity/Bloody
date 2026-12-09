@@ -23,7 +23,13 @@ use rustc_hash::FxHashSet;
 /// stopped_early=true` after 16-783 ms and nothing was ever pre-translated.
 /// The pass already yields while a foreground compile is queued or running
 /// (`async_make::foreground_busy`); a clock is all it needs besides.
-const DEFAULT_MAX_S: u64 = 90;
+///
+/// Off by default (0): with 90 s it made a cold game load ~27 s slower to every
+/// milestone -- lit world 90.8 s vs 63.2 s with `VICTORY_BOOT_WARM_MAX_S=0`
+/// (`target/loop/all-cold1` vs `all-cold2-nowarm`, same build, fresh caches),
+/// so its translations still compete with the urgent compiles despite the
+/// yield. Set `VICTORY_BOOT_WARM_MAX_S=<s>` to measure it again.
+const DEFAULT_MAX_S: u64 = 0;
 /// Cap retained entries in `<cache>/hot-shaders.txt`.
 const MAX_HOT_HASHES: usize = 16_384;
 /// How often bound shader hashes are flushed to disk while running.
