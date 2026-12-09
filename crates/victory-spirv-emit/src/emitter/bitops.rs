@@ -547,7 +547,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// An operand's 64-bit pair as `(low, high)` dwords.
-    fn pair(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> (Id, Id) {
+    pub(super) fn pair(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> (Id, Id) {
         let low = self.bits_of(b, inst, operand);
         let reg = super::operands::register_of(operand);
         let high = match inst.read(next_dword(reg)) {
@@ -559,7 +559,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `{high:low}` as one 64-bit integer value.
-    fn combine(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
+    pub(super) fn combine(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
         let u64_ = b.int(64, false);
         let u32_ = self.types.u32_;
         let low = b.bitcast(u32_, low);

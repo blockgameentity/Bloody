@@ -81,7 +81,8 @@ pub(crate) fn dwords(name: &str) -> Option<u8> {
         .or_else(|| name.strip_prefix("ds_write_"))?;
 
     Some(match rest {
-        "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" | "u8" | "i8" | "b32" => 1,
+        "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" | "byte" | "short" | "byte_d16_hi"
+        | "short_d16_hi" | "u8" | "i8" | "b32" => 1,
         "dwordx2" | "b64" => 2,
         "dwordx3" | "b96" => 3,
         "dwordx4" | "b128" => 4,

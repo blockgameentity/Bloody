@@ -159,7 +159,10 @@ impl<'a> Emitter<'a> {
         // dword ([`super::typed`]); one whose channels are whole dwords needs
         // no conversion and is the plain dword access; anything else is
         // refused naming the format, so the tally says what is left.
-        let packed = format.and_then(Packed::of).filter(|_| !storing);
+        // A `d16` form returns half pairs, which the conversion below does not make.
+        let packed = format
+            .and_then(Packed::of)
+            .filter(|_| !storing && !name.contains("_d16"));
         let n = match (packed, *format) {
             _ if rmw.is_some() => 1,
             _ if d16.is_some() => d16.unwrap_or(1),
@@ -302,26 +305,50 @@ impl<'a> Emitter<'a> {
             }
             return self.code_read(b, offset, n, |k| Reg::V(reg.wrapping_add(k)));
         }
+        if let Some(sub) = super::subdword::sub_kind(name) {
+            return if storing {
+                self.sub_store(b, inst, sub, (base_u64, offset), reg)
+            } else {
+                self.sub_load(b, sub, (base_u64, offset), reg)
+            };
+        }
         if let Some(channels) = d16 {
             return self.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing);
         }
         if let Some(rmw) = rmw {
-            return self.buffer_atomic(b, inst, rmw, (base_u64, offset), reg, cache.glc);
+            return self.buffer_atomic(b, inst, rmw, (base_u64, offset), reg, cache.glc.then_some(reg));
         }
         // A packed format: the dword is read once and each channel converted
         // out of it, which is the console's per-channel conversion.
         if let Some(packed) = packed {
+            // An element narrower than a dword sits at a byte address: read the
+            // dword that holds it and shift it down.
+            let (offset, shift) = if packed.narrow() {
+                let (aligned, shift) = self.dword_field(b, offset);
+                (aligned, Some(shift))
+            } else {
+                (offset, None)
+            };
             self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))?;
             let mut raw = Vec::with_capacity(usize::from(n));
             for k in 0..n {
                 let value = self.read_value(inst, Reg::V(reg.wrapping_add(k)));
                 let bits = self.load_i32(b, value).ok_or_else(|| unsupported(inst))?;
-                let bits = b.bitcast(self.types.u32_, bits);
+                let mut bits = b.bitcast(self.types.u32_, bits);
+                if let (0, Some(shift)) = (k, shift) {
+                    bits = b.shift_right_logical(self.types.u32_, bits, shift);
+                }
                 raw.push(bits);
             }
             for k in 0..packed.count() {
                 let channel = self.packed_channel(b, &raw, &packed, k);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k)), channel);
+            }
+            // The channels the instruction names and the format lacks.
+            let named = name.rsplit_once("format_").map_or(0, |(_, c)| c.len() as u8);
+            for k in packed.count()..named.min(4) {
+                let value = self.missing_channel(b, &packed, k);
+                self.store_i32(b, Reg::V(reg.wrapping_add(k)), value);
             }
             return Ok(());
         }

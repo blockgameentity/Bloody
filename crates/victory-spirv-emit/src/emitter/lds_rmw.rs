@@ -41,6 +41,8 @@ pub(crate) enum Combine {
     Xor,
     /// `(old & ~data0) | data1`.
     MskOr,
+    /// `old == data[1] ? data[0] : old` (float compare): `*_atomic_fcmpswap`.
+    FCmpSwap,
     /// The old value out, `data` in.
     Exchange,
 }
@@ -48,7 +50,7 @@ pub(crate) enum Combine {
 impl Combine {
     /// Whether the instruction takes a second data operand.
     pub(crate) fn two_operands(self) -> bool {
-        self == Combine::MskOr
+        self == Combine::MskOr || self == Combine::FCmpSwap
     }
 }
 
@@ -96,12 +98,18 @@ pub(crate) fn ds_rmw(name: &str) -> Option<(Combine, bool)> {
 impl Emitter<'_> {
     /// The new value a compare-and-swap loop stores: `old` combined with the
     /// lane's data (`data[1]` is the second operand, for `mskor`).
-    fn ds_arithmetic(&mut self, b: &mut Builder, operation: Combine, old: Id, data: &[Id]) -> Id {
+    pub(crate) fn ds_arithmetic(&mut self, b: &mut Builder, operation: Combine, old: Id, data: &[Id]) -> Id {
         let u32_ = self.types.u32_;
         let f32_ = self.types.f32_;
         let bool_ = self.types.bool_;
         let value = data[0];
         match operation {
+            Combine::FCmpSwap => {
+                let a = b.bitcast(f32_, old);
+                let c = b.bitcast(f32_, data[1]);
+                let same = b.ford_equal(bool_, a, c);
+                b.select(u32_, same, value, old)
+            }
             Combine::Rsub => b.isub(u32_, value, old),
             Combine::Inc => {
                 let zero = b.constant_u32(0);
@@ -162,16 +170,23 @@ impl Emitter<'_> {
             Combine::Or => b.atomic_or(u32_, pointer, scope, relaxed, value),
             Combine::Xor => b.atomic_xor(u32_, pointer, scope, relaxed, value),
             Combine::Exchange => b.atomic_exchange(u32_, pointer, scope, relaxed, value),
-            _ => self.ds_cas_loop(b, operation, pointer, data),
+            _ => self.cas_loop(b, operation, pointer, data, WORKGROUP),
         }
     }
 
     /// Read, compute, swap in if the dword is still what was read, else go
     /// again; the dword that was there when the swap landed comes back.
-    fn ds_cas_loop(&mut self, b: &mut Builder, operation: Combine, pointer: Id, data: &[Id]) -> Id {
+    pub(crate) fn cas_loop(
+        &mut self,
+        b: &mut Builder,
+        operation: Combine,
+        pointer: Id,
+        data: &[Id],
+        scope: u32,
+    ) -> Id {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
-        let scope = b.constant_u32(WORKGROUP).0;
+        let scope = b.constant_u32(scope).0;
         let relaxed = b.constant_u32(0).0;
         let before = self.new_variable(b, u32_);
         let header = b.reserve_label().label;

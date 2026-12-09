@@ -153,6 +153,9 @@ fn main() -> Result<()> {
             } else {
                 paths
             };
+            // The title's own exe and DLLs carry containers `shaders.rpf` does not (the
+            // ray-tracing builder's compute programs, a few pipelines of the title).
+            let roots = victory_shaders::sources::with_binaries(roots, cfg.game_dir.as_deref());
             anyhow::ensure!(
                 !roots.is_empty(),
                 "no paths to walk: pass some, or configure a game directory"

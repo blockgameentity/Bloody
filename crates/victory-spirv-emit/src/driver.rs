@@ -58,6 +58,7 @@ pub fn translate(container: &[u8]) -> Result<Translation, Error> {
     let c = victory_shader::Container::parse(container)?;
     let dxil = c
         .part(victory_shader::FourCC::DXIL)
+        .or_else(|| c.part(victory_shader::FourCC::ACCC))
         .ok_or(victory_shader::ShaderError::Malformed("no DXIL part"))?;
     let program: NativeProgram = native::native_programs(dxil.data)?
         .into_iter()
@@ -99,7 +100,7 @@ pub fn translate_full(
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
-    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let p = victory_shader::spill::build(program)?;
     // Structurisation first: tracing per-lane descriptors needs it.
     let st = structure::structure(&p);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
@@ -379,7 +380,7 @@ pub struct MeshCensus {
 /// Diagnostic for a mesh `program`: the data the structured/machine choice is
 /// made on (`victory-shaders/examples/mesh_census.rs`).
 pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
-    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let p = victory_shader::spill::build(program)?;
     let st = structure::structure(&p);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
@@ -409,7 +410,7 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
 pub(crate) fn translate_with_registers(
     program: &NativeProgram,
 ) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
-    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let p = victory_shader::spill::build(program)?;
     let st = structure::structure(&p);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
@@ -437,7 +438,7 @@ pub(crate) fn translate_with_registers(
 /// retry level that succeeded (0 = default nesting, 2 = loop-exit routing),
 /// `None` for the per-lane state machine. A census tool, not a hot path.
 pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
-    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let p = victory_shader::spill::build(program)?;
     let st = structure::structure(&p);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;

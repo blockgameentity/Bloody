@@ -153,7 +153,7 @@ fn by_design(name: &str, reg: Reg) -> bool {
     (reg == Reg::Scc && (name.contains("saveexec") || name.contains("wrexec") || name.contains("wqm")))
         // A lane mask is held as one per-lane 0/1 dword (masks.rs): a compare's
         // or carry-out's second dword, and EXEC_HI, carry no lane bit of their own.
-        || (hi_dword && (name.starts_with("v_cmp") || name.contains("_co_")))
+        || (hi_dword && (name.starts_with("v_cmp") || name.contains("_co_") || name.starts_with("v_mad_u64") || name.starts_with("v_mad_i64")))
         // The `_b32` mask forms are wave32 instructions: one dword in wave64.
         || (reg == Reg::S(127) && name.ends_with("exec_b32") || name.ends_with("wrexec_b32") && hi_dword)
         // M0-relative destinations name every register that might be it.

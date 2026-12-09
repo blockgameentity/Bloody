@@ -758,6 +758,23 @@ impl<'a> Tracer<'a> {
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
                 Some(input.ok_or("a root descriptor without its high half")?.1)
             }
+            // Root constants holding a 64-bit address (a pointer the host passes as two
+            // dwords): the address is computed, not named by a root parameter, so it
+            // is a register address like any other.
+            RootType::Constants
+                if crate::emit::register_address()
+                    && extra.dynamic.is_none()
+                    && let Some(register) = self.constants_sum_register(reg, lo, hi) =>
+            {
+                // `lo`/`hi` are the whole sum (root constant plus what the program
+                // added), so only the instruction offset is left to add.
+                return Ok(Address {
+                    param: REGISTER,
+                    offset: extra.offset,
+                    dynamic: None,
+                    register: Some(register),
+                });
+            }
             _ => return Err("an address from a root parameter that is no address"),
         };
         // shortcut: with a computed term, a high half that adds anything to the
@@ -826,11 +843,51 @@ impl<'a> Tracer<'a> {
                 .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
     }
 
+    /// Whether `v` is an entry register of a root-constants parameter.
+    fn constants_input(&self, v: Value) -> bool {
+        self.inputs[v.0 as usize]
+            .and_then(|reg| self.param_of(reg))
+            .is_some_and(|(p, _)| self.layout[p].root == RootType::Constants)
+    }
+
+    /// The address `lo`, `hi` hold when it is built on the root-constants
+    /// dword `reg` (the low half) and the next one (the high half): `hi` is
+    /// that dword or a carry out of an addition to it.
+    fn constants_sum_register(&self, reg: Reg, lo: Term, hi: Term) -> Option<Register> {
+        let (Reg::S(c), Term::Value(l), Term::Value(h)) = (reg, lo, hi) else {
+            return None;
+        };
+        let high = self.p.inputs.iter().find(|i| i.0 == Reg::S(c + 1))?.1;
+        (h == high || self.carried(hi, high)).then_some(Register { lo: l, hi: Some(h), high: 0 })
+    }
+
+    /// The 64-bit address two root-constant dwords hold: both halves must be
+    /// root constants (anything else is no more than a number added to an
+    /// address), so a program's use of a constant as an offset is not taken
+    /// for a pointer.
+    fn constants_register(&self, lo: Value, hi: Term) -> Option<Register> {
+        let Term::Value(h) = hi else { return None };
+        if !self.constants_input(lo) {
+            return None;
+        }
+        // The next dword of the same root constants: `hi` is it, or it plus a
+        // carry (the program added a small offset to the low half).
+        let Some(Reg::S(c)) = self.inputs[lo.0 as usize] else {
+            return None;
+        };
+        let high = self.p.inputs.iter().find(|i| i.0 == Reg::S(c + 1))?.1;
+        (high != lo && self.constants_input(high) && (h == high || self.carried(hi, high)))
+            .then_some(Register { lo, hi: Some(high), high: 0 })
+    }
+
     /// The registers a 64-bit address `lo` and `hi` hold, when `lo` is one the
     /// program computes in a VGPR rather than a root parameter, a phi, a load
     /// or the program counter. `None` keeps [`Self::why_no_base`]'s refusal.
     fn register_base(&self, lo: Option<Value>, hi: Term) -> Option<Register> {
         let lo = lo?;
+        if let Some(register) = self.constants_register(lo, hi) {
+            return Some(register);
+        }
         // A phi every edge of which is a dword the program computed: the
         // register file already holds what the edge that ran wrote, so the
         // place the emitter reads is the per-edge base. `VICTORY_ADDRESS_PHI`

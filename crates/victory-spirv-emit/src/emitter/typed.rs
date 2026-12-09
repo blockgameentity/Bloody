@@ -50,6 +50,8 @@ pub(crate) struct Packed {
     count: u8,
     /// The dwords the whole value occupies, which is what the access reads.
     words: u8,
+    /// Narrower than a dword: read the dword holding the element, shift it down.
+    narrow: bool,
 }
 
 /// A field at `bit` of the value, counted from channel 0's least significant
@@ -74,6 +76,17 @@ fn even(bits: u32, kind: Kind) -> Packed {
         ],
         count: 4,
         words: (bits * 4).div_ceil(32) as u8,
+        narrow: false,
+    }
+}
+
+/// One channel of `bits`, narrower than a dword.
+fn single(bits: u32, kind: Kind) -> Packed {
+    Packed {
+        fields: [field(0, bits, kind); 4],
+        count: 1,
+        words: 1,
+        narrow: true,
     }
 }
 
@@ -88,6 +101,7 @@ fn pair(bits: u32, kind: Kind) -> Packed {
         ],
         count: 2,
         words: 1,
+        narrow: bits < 16,
     }
 }
 
@@ -108,6 +122,7 @@ fn colour(alpha_low: bool, kind: Kind) -> Packed {
         ],
         count: 4,
         words: 1,
+        narrow: false,
     }
 }
 
@@ -121,6 +136,18 @@ impl Packed {
     /// format, so the tally keeps being a work list.
     pub(crate) fn of(format: u8) -> Option<Packed> {
         Some(match format {
+            1 => single(8, Kind::Unorm),   // 8_UNORM
+            2 => single(8, Kind::Snorm),   // 8_SNORM
+            5 => single(8, Kind::Uint),    // 8_UINT
+            6 => single(8, Kind::Sint),    // 8_SINT
+            7 => single(16, Kind::Unorm),  // 16_UNORM
+            8 => single(16, Kind::Snorm),  // 16_SNORM
+            11 => single(16, Kind::Uint),  // 16_UINT
+            12 => single(16, Kind::Sint),  // 16_SINT
+            14 => pair(8, Kind::Unorm),    // 8_8_UNORM
+            15 => pair(8, Kind::Snorm),    // 8_8_SNORM
+            18 => pair(8, Kind::Uint),     // 8_8_UINT
+            19 => pair(8, Kind::Sint),     // 8_8_SINT
             56 => even(8, Kind::Unorm),  // 8_8_8_8_UNORM
             57 => even(8, Kind::Snorm),  // 8_8_8_8_SNORM
             60 => even(8, Kind::Uint),   // 8_8_8_8_UINT
@@ -154,6 +181,10 @@ impl Packed {
     /// The dwords the value occupies, so the caller reads that many.
     pub(crate) fn words(&self) -> u8 {
         self.words
+    }
+
+    pub(crate) fn narrow(&self) -> bool {
+        self.narrow
     }
 }
 
@@ -189,17 +220,15 @@ impl Emitter<'_> {
         let mask = b.constant_u32(mask_bits);
         let value = b.bitwise_and(u32_, value, mask);
         match field.kind {
-            Kind::Uint => b.convert_u_to_f(f32_, value),
+            // Integer formats return the integer itself, not a float.
+            Kind::Uint => value,
             Kind::Unorm => {
                 let float = b.convert_u_to_f(f32_, value);
                 // Divide by the field's maximum: 255, 1023 or 3.
                 let divisor = b.constant_f32(mask_bits as f32);
                 b.fdiv(f32_, float, divisor)
             }
-            Kind::Sint => {
-                let signed = self.sign_extend(b, value, field.bits);
-                b.convert_s_to_f(f32_, signed)
-            }
+            Kind::Sint => self.sign_extend(b, value, field.bits),
             Kind::Snorm => {
                 let signed = self.sign_extend(b, value, field.bits);
                 let float = b.convert_s_to_f(f32_, signed);
@@ -212,6 +241,19 @@ impl Emitter<'_> {
                 let below = b.ford_less_than(self.types.bool_, scaled, minus_one);
                 b.select(f32_, below, minus_one, scaled)
             }
+        }
+    }
+
+    /// The value of a channel the instruction asks for and the format lacks:
+    /// zero, and one for the fourth (`1.0` for a float or normalised format, `1`
+    /// for an integer one).
+    pub(crate) fn missing_channel(&mut self, b: &mut Builder, packed: &Packed, k: u8) -> Id {
+        if k < 3 {
+            return b.constant_u32(0);
+        }
+        match packed.fields[0].kind {
+            Kind::Uint | Kind::Sint => b.constant_u32(1),
+            Kind::Unorm | Kind::Snorm => b.constant_f32(1.0),
         }
     }
 
