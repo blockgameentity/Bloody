@@ -141,3 +141,23 @@ fn differential_scalar_scc_sop1() {
     }
     assert!(bad.is_empty(), "SCC mismatches:\n{}", bad.join("\n"));
 }
+
+/// `s_addk_i32`: SCC = signed overflow of `D + sext(imm16)` (SOPK; the
+/// oracle has no SOPK, so the ISA text decides).
+#[test]
+fn s_addk_i32_writes_scc_overflow() {
+    let sopk = |imm: u32| 0xB000_0000 | 0x0f << 23 | SDST << 16 | imm;
+    for &a in &EDGES {
+        for &imm in &[0u32, 1, 0x7fff, 0x8000, 0xffff, 0x1234] {
+            let k = i32::from(imm as u16 as i16);
+            let (sum, overflow) = (a as i32).overflowing_add(k);
+            let want = u32::from(overflow);
+            let (got, scc) = run(&[
+                smov(SDST, a),
+                vec![preset_scc(1 - want)],
+                vec![sopk(imm)],
+            ]);
+            assert_eq!((got, scc), (sum as u32, want), "s_addk_i32({a:#x}, {imm:#x})");
+        }
+    }
+}
