@@ -203,7 +203,10 @@ pub fn warm(
     {
         victory_shader::emit::set_host_max_wave(n);
     }
-    let paths = crate::default_paths(paths)?;
+    let paths = crate::warm_translate::with_binaries(
+        crate::default_paths(paths)?,
+        cfg.game_dir.as_deref(),
+    );
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
     let outcome = crate::warm_translate::run(
@@ -219,6 +222,13 @@ pub fn warm(
     );
     let counts = outcome.counts.map(AtomicUsize::new);
     kept.lock().extend(outcome.kept);
+    if !all {
+        let mut absent: Vec<&String> = wanted.iter().filter(|h| !outcome.seen.contains(*h)).collect();
+        absent.sort();
+        for h in absent {
+            println!("warm-up      no container for {h}");
+        }
+    }
     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
     let asked = if all {
         "all".to_owned()
@@ -243,6 +253,10 @@ pub fn warm(
     );
     if dropped > 0 {
         println!("warm-up      {dropped} recorded pipelines left out: a shader they need is still translating");
+    }
+    crate::warm_pipelines::report_missing(&entries, &kept.lock());
+    if std::env::var_os("VICTORY_WARM_DRY").is_some() {
+        return Ok(());
     }
     crate::warm_pipelines::build(&entries, kept.into_inner(), threads)?;
     Ok(())

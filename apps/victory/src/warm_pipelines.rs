@@ -59,6 +59,16 @@ pub fn build(entries: &[Entry], containers: HashMap<String, Vec<u8>>, threads: u
     Ok(())
 }
 
+/// Prints each entry with a shader that has no container among `kept`.
+pub fn report_missing(entries: &[Entry], kept: &HashMap<String, Vec<u8>>) {
+    #[cfg(not(windows))]
+    for line in victory_gpu::pipeline::hot_pipelines::missing_lines(entries, kept) {
+        println!("pipelines     missing: {line}");
+    }
+    #[cfg(windows)]
+    let _ = (entries, kept);
+}
+
 /// The shader hashes one entry is built from.
 pub fn hashes_of(entry: &Entry) -> Vec<String> {
     #[cfg(not(windows))]
