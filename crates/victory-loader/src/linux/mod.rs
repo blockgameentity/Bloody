@@ -25,6 +25,7 @@ pub mod seh;
 pub mod signals;
 pub mod stacks;
 pub mod teb;
+pub mod tee;
 pub mod thread;
 pub mod tls;
 /// The x64 unwinder: the function-table registry and `RtlVirtualUnwind`,

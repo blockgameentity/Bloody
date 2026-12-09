@@ -162,6 +162,9 @@ pub fn install(base: usize, image_size: usize) {
 /// Handles a `SIGTRAP` (`trap == 3`, `int3`) if it belongs to a registered probe.
 /// Returns `true` if handled (signal handler should return directly to guest).
 pub(crate) fn on_int3(uc: &mut libc::ucontext_t) -> bool {
+    if super::tee::on_int3(uc) {
+        return true;
+    }
     let count = PROBE_COUNT.load(Ordering::Acquire);
     if count == 0 {
         return false;
@@ -193,6 +196,9 @@ pub(crate) fn on_int3(uc: &mut libc::ucontext_t) -> bool {
 
 /// Handles a `SIGTRAP` (`trap == 1`, single-step) to re-arm a probe after stepping over it.
 pub(crate) fn on_single_step(uc: &mut libc::ucontext_t) -> bool {
+    if super::tee::on_single_step(uc) {
+        return true;
+    }
     if PROBE_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }

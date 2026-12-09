@@ -12,6 +12,9 @@ pub mod sprites;
 pub use sprites::{Sprite, SpriteImage, SpriteSheet, install_sprites, installed_sheet, sprite};
 pub mod font_ttf;
 pub mod glyphs;
+pub mod swf_font;
+pub mod swf_raster;
+pub mod title_font;
 
 use std::sync::Arc;
 

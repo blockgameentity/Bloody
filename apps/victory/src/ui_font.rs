@@ -72,6 +72,15 @@ fn stamp(font: &Path) -> String {
 /// The overlay atlas: the chosen font, cached on disk, else the built-in face.
 pub fn load_overlay_atlas() -> GlyphAtlas {
     let dir = cache_base().map(|b| b.join("overlay"));
+    // The title's own face (`victory ui-font` after a `VICTORY_UI_FONT_CAPTURE=1`
+    // run) beats any TTF stand-in, unless `VICTORY_UI_FONT` names a file.
+    if std::env::var_os("VICTORY_UI_FONT").is_none()
+        && let Some(a) = victory_vulkan::overlay::title_font::default_dir()
+            .and_then(|d| victory_vulkan::overlay::title_font::load_atlas(&d, DEFAULT_PIXEL_HEIGHT))
+    {
+        tracing::info!("overlay font: the title's own UI font");
+        return a;
+    }
     if let Some(font) = find_font() {
         let cache = dir.as_ref().map(|d| d.join(format!("overlay-ttf-{}.bin", stamp(&font))));
         if let Some(c) = &cache
