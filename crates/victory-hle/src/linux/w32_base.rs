@@ -40,6 +40,8 @@ use victory_loader::linux::teb;
 
 use crate::{HleModule, hle_export};
 
+mod clock;
+
 /// Windows' epoch is 1601-01-01; Unix's is 1970-01-01. The gap, in seconds.
 const EPOCH: u64 = 11_644_473_600;
 /// The gap in 100-nanosecond units.
@@ -232,31 +234,8 @@ pub extern "win64" fn GetTickCount64() -> u64 {
 /// [`Sleep`], so scaling both scales the title's own sense of time without
 /// changing what it does. A value that is not a positive number is ignored.
 ///
-/// The scale is read once: a run does not change it, and a title calling this
-/// every frame should not pay for an environment lookup.
-fn clock_origin() -> &'static (std::time::Instant, f64) {
-    static ORIGIN: std::sync::OnceLock<(std::time::Instant, f64)> = std::sync::OnceLock::new();
-    ORIGIN.get_or_init(|| {
-        let asked = std::env::var("VICTORY_SPEED").ok();
-        let parsed = asked
-            .as_deref()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let speed = match parsed {
-            Some(v) => {
-                tracing::info!(speed = v, "the title's clock runs faster than the host's");
-                v
-            }
-            None => 1.0,
-        };
-        (std::time::Instant::now(), speed)
-    })
-}
-
-fn speed() -> f64 {
-    clock_origin().1
-}
-
+/// The scale is read once at the first use (see `clock`, which can also boost it
+/// until the first world draw).
 #[inline]
 fn monotonic() -> std::time::Duration {
     // `VICTORY_FRAME_STEP`: the clock moves one step per present (PLAN §24 R1)
@@ -264,15 +243,7 @@ fn monotonic() -> std::time::Duration {
     if let Some(ns) = victory_core::frame_clock::now() {
         return std::time::Duration::from_nanos(ns);
     }
-    let &(start, scale) = clock_origin();
-    let real = start.elapsed();
-    if scale == 1.0 {
-        return real;
-    }
-    // Nanoseconds through `f64` lose precision above ~104 days of virtual
-    // time, which is far past any soak; a saturated value is still monotonic.
-    let scaled = real.as_secs_f64() * scale;
-    std::time::Duration::from_secs_f64(scaled.min(1.0e9))
+    clock::now()
 }
 
 /// Whether the title's time is the locked clock (`VICTORY_FRAME_STEP`, PLAN
@@ -409,7 +380,7 @@ pub extern "win64" fn Sleep(milliseconds: u32) {
         std::thread::yield_now();
         return;
     }
-    let scale = speed();
+    let scale = clock::scale();
     if scale == 1.0 {
         std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));
         return;

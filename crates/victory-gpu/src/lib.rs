@@ -282,3 +282,11 @@ pub use watch::{
 pub fn current_screen() -> screen::Screen {
     screen::current()
 }
+
+static WORLD_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A mesh-shader pipeline (the world's indirect draws) has been bound: the
+/// first 3D-world frame is being recorded. Front-end screens never bind one.
+pub fn world_drawn() -> bool {
+    WORLD_DRAWN.load(std::sync::atomic::Ordering::Relaxed)
+}

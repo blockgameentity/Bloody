@@ -895,6 +895,11 @@ fn host() -> Box<dyn Source> {
         pad_script(std::env::var("VICTORY_PAD").ok().as_deref()).or(from_file.then(String::new))
     {
         let script = script::parse(&raw, victory_core::frame_clock::enabled());
+        // Screen-driven A on the start screen for the built-in scripts only (a
+        // custom script is a measurement and presses what it says);
+        // `VICTORY_PAD_AUTO=0` turns it off.
+        let auto_a = (raw == DEFAULT_PAD || raw == LEGAL_PAD)
+            && std::env::var("VICTORY_PAD_AUTO").map_or(true, |v| v != "0");
         if !script.is_empty() || from_file {
             tracing::info!(
                 count = script.presses.len(),
@@ -906,6 +911,8 @@ fn host() -> Box<dyn Source> {
             struct ScriptedPad {
                 start: Instant,
                 script: script::Script,
+                /// `Some` for the built-in scripts: A on the start screen as it appears.
+                auto: Option<script::AutoA>,
             }
             impl Source for ScriptedPad {
                 fn pad(&mut self, slot: usize) -> Option<PadState> {
@@ -915,6 +922,12 @@ fn host() -> Box<dyn Source> {
                     let now = self.start.elapsed();
                     let frame = victory_core::frame_clock::frame();
                     let mut buttons = self.script.buttons(now, frame);
+                    if let Some(auto) = self.auto.as_mut() {
+                        let title = victory_gpu::current_screen() == victory_gpu::screen::Screen::Title;
+                        if auto.held(now, title) {
+                            buttons |= A;
+                        }
+                    }
                     buttons |= pad_file::buttons();
                     let on = |n: u32| buttons & (STICK << n) != 0;
                     let axis = |plus: u32, minus: u32| {
@@ -938,6 +951,7 @@ fn host() -> Box<dyn Source> {
             return Box::new(ScriptedPad {
                 start: Instant::now(),
                 script,
+                auto: auto_a.then(script::AutoA::default),
             });
         }
     }
