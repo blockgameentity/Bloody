@@ -479,10 +479,13 @@ pub(crate) fn retire(key: usize) {
 }
 
 /// Updates `last_used_frame` on `key` when a cached descriptor or image is reused.
-pub(crate) fn touch(key: usize) {
+/// Returns whether `key` still has an image.
+pub(crate) fn touch(key: usize) -> bool {
     if let Some(target) = TARGETS.lock().as_ref().and_then(|t| t.get(&key)) {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
+        return true;
     }
+    false
 }
 
 /// Records that Set 1 `slot` now holds `view_raw` belonging to `key`.

@@ -124,9 +124,19 @@ pub(crate) fn sampled_placed_view(
     if addr < 0x10000 {
         return None;
     }
+    let frame = crate::frame::current();
+    // The texels here are a GPU-written image's (a committed UAV over this
+    // memory): show that image, never a copy made from memory nobody wrote.
+    if let Some(owner) = crate::hazard::written_alias(addr, desc) {
+        let mut targets = TARGETS.lock();
+        if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&owner)) {
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            let sro = !target.image.is_general();
+            return view_from(device, target, first, plane, view_dxgi, shape).map(|raw| (raw, sro));
+        }
+    }
     crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
-    let frame = crate::frame::current();
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
     let eff_first = first.max(mip_clamp_shift(desc, texture.is_some()));
     let base = match &texture {

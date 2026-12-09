@@ -206,7 +206,15 @@ pub(crate) fn placed_texture_cached(
         .iter()
         .find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key)?;
     drop(map);
-    crate::target::touch(addr as usize);
+    // A slot made through a GPU-written alias (`hazard::written_alias`) lives
+    // as long as that image; its retire forgets the alias's slots, not these.
+    let owner = crate::hazard::placed_owner(addr, desc);
+    if !crate::target::touch(owner) && owner != addr as usize {
+        if let Some(m) = PLACED_SLOTS.lock().as_mut() {
+            m.remove(&addr);
+        }
+        return None;
+    }
     victory_vulkan::stats::slot_named(slot);
     Some(slot)
 }
@@ -266,7 +274,7 @@ pub(crate) fn make_placed_texture(
     victory_vulkan::stats::slot_rebound(slot);
     record_slot_view(slot, view_raw);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
-    if !crate::target::note_bound_slot(addr as usize, slot, view_raw) {
+    if !crate::target::note_bound_slot(crate::hazard::placed_owner(addr, desc), slot, view_raw) {
         clear_sampled_slot_if(slot, view_raw);
         return 0;
     }

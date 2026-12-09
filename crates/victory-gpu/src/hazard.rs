@@ -130,12 +130,25 @@ impl Tracker {
     pub(crate) fn is_written(&self, key: usize) -> bool {
         self.entry(key).is_some_and(|e| e.written)
     }
+
+    /// The GPU-written image of another key that starts exactly at `addr` with
+    /// the same dimension and mip-0 size: the image a placed view of that
+    /// memory must show (the title's texels are the GPU's, not memory's).
+    pub(crate) fn written_alias(&self, addr: u64, shape: Shape) -> Option<usize> {
+        self.by_start
+            .get(&addr)?
+            .iter()
+            .find(|e| e.written && e.key != addr as usize && (e.shape.0, e.shape.2, e.shape.3) == (shape.0, shape.2, shape.3))
+            .map(|e| e.key)
+    }
 }
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
 static STALE_READ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static KEPT: AtomicU64 = AtomicU64::new(0);
+static ALIASED: AtomicU64 = AtomicU64::new(0);
+static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static ONCE: std::sync::Once = std::sync::Once::new();
 
@@ -180,6 +193,9 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
         let mut g = TRACKER.lock();
         g.get_or_insert_with(Tracker::default).bind(side, key, addr, size, shape, frame)
     };
+    if side == Side::Storage && key as u64 != addr {
+        supersede(&found);
+    }
     for f in found {
         let n = STALE_READ[side as usize].fetch_add(1, Relaxed);
         if n < LOG_FIRST {
@@ -196,6 +212,37 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
                 f.other_written,
                 f.other_storage_frame,
             );
+        }
+    }
+}
+
+/// The key of a GPU-written image (of another key) a placed SRV of `desc` at
+/// `addr` must show instead of an image made from title memory; counted once
+/// per placed view made through it (`hazard.placed_view_aliased`).
+pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
+    let key = TRACKER.lock().as_ref()?.written_alias(addr, desc.shape_summary())?;
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    ALIASED.fetch_add(1, Relaxed);
+    Some(key)
+}
+
+/// The key whose image backs a placed view at `addr` (an alias, or `addr`), without counting.
+pub(crate) fn placed_owner(addr: u64, desc: &ResourceDesc) -> usize {
+    TRACKER
+        .lock()
+        .as_ref()
+        .and_then(|t| t.written_alias(addr, desc.shape_summary()))
+        .unwrap_or(addr as usize)
+}
+
+/// Placed images (key = their address) a storage bind of another key now
+/// writes over: their content is memory's, the GPU's is in the writer's image,
+/// so they are retired and the next placed bind takes [`written_alias`].
+fn supersede(found: &[Found]) {
+    for f in found {
+        if f.other_key as u64 == f.other_start && !f.other_written {
+            SUPERSEDED.fetch_add(1, Relaxed);
+            crate::target::retire(f.other_key);
         }
     }
 }
@@ -255,6 +302,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         out.push((format!("hazard.gpu_written_retired.{}", r.name()), RETIRED[r as usize].load(Relaxed)));
     }
     out.push(("hazard.gpu_written_stale_kept".into(), KEPT.load(Relaxed)));
+    out.push(("hazard.placed_view_aliased".into(), ALIASED.load(Relaxed)));
+    out.push(("hazard.placed_image_superseded".into(), SUPERSEDED.load(Relaxed)));
     out.push(("hazard.binds.sampled".into(), BINDS[0].load(Relaxed)));
     out.push(("hazard.binds.storage".into(), BINDS[1].load(Relaxed)));
     let (images, written) = TRACKER.lock().as_ref().map_or((0, 0), |t| {
@@ -307,5 +356,22 @@ mod tests {
         assert_eq!(t.forget(1), Some((true, 0x10000, 0x14000)));
         assert!(t.bind(Side::Sampled, 2, 0x10000, 0x4000, SH, 6).is_empty());
         assert_eq!(t.forget(1), None);
+    }
+
+    #[test]
+    fn a_placed_view_of_uav_written_memory_aliases_the_writer() {
+        let mut t = Tracker::default();
+        // The tile classifier's committed UAV (key = resource pointer) at 0xf38a200000.
+        t.bind(Side::Storage, 0x2004_43fc_800, 0xf3_8a20_0000, 0xf0_0000, SH, 9);
+        // Same start, same 2D size, another format and mip count: the SRV's view.
+        assert_eq!(t.written_alias(0xf3_8a20_0000, (3, 41, 64, 64, 6, 0)), Some(0x2004_43fc_800));
+        // Another size, another start, or a writer that only sampled: no alias.
+        assert_eq!(t.written_alias(0xf3_8a20_0000, (3, 42, 128, 64, 1, 0)), None);
+        assert_eq!(t.written_alias(0xf3_8a21_0000, SH), None);
+        t.bind(Side::Sampled, 0x2000_0000_100, 0xf3_9000_0000, 0x4000, SH, 9);
+        assert_eq!(t.written_alias(0xf3_9000_0000, SH), None);
+        // A placed key never aliases itself.
+        t.bind(Side::Storage, 0xf3_a000_0000, 0xf3_a000_0000, 0x4000, SH, 9);
+        assert_eq!(t.written_alias(0xf3_a000_0000, SH), None);
     }
 }
