@@ -41,7 +41,7 @@ pub(super) fn collect_pass_metas(
             out.push(PassTargetMeta {
                 pass_idx,
                 target_key: k,
-                format_bits: p.formats.first().copied().or(p.depth_format).unwrap_or(0),
+                format_bits: p.formats.first().copied().or(p.depth_format.map(|d| d.0)).unwrap_or(0),
                 shaders: shaders_str,
             });
         } else {
@@ -121,7 +121,7 @@ fn pass_inputs(
             // `PassRecord::formats` is the *attachments*; the first is the one
             // a picture of the pass is a picture of.
             format: pass.formats.first().copied(),
-            depth_format: pass.depth_format,
+            depth_format: pass.depth_format.map(|d| d.0),
             width: pass.extent.0,
             height: pass.extent.1,
             written: !pass.draws.is_empty(),

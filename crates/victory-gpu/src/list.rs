@@ -1139,6 +1139,11 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
         }
         let before = (b.second >> 32) as u32;
         let after = b.last as u32;
+        if crate::target::has_depth_uav_twin(b.first) {
+            let ended = (before & UNORDERED_ACCESS) != 0 && (after & UNORDERED_ACCESS) == 0;
+            let words = [b.kind, b.flags, before, after, 0, 0];
+            crate::target::note_twin_barrier(b.first, "legacy", words, ended);
+        }
         if (before & UNORDERED_ACCESS) != 0
             && (after & UNORDERED_ACCESS) == 0
             && crate::target::has_depth_uav_twin(b.first)
@@ -2773,8 +2778,10 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
     const TEXTURE_SIZE: usize = 64;
     const ACC_UAV: u32 = 0x10;
     // D3D12_BARRIER_LAYOUT: UNORDERED_ACCESS = 3,
-    // DIRECT_QUEUE_UNORDERED_ACCESS = 22, COMPUTE_QUEUE_UNORDERED_ACCESS = 23.
-    let is_uav_layout = |layout: u32| matches!(layout, 3 | 22 | 23);
+    // DIRECT_QUEUE_UNORDERED_ACCESS = 20, COMPUTE_QUEUE_UNORDERED_ACCESS = 26 (22 and 23
+    // are DIRECT_QUEUE_COPY_SOURCE/COPY_DEST; the title logs 19 = DIRECT_QUEUE_GENERIC_READ
+    // with access DEPTH_STENCIL_READ|SHADER_RESOURCE, which fits this numbering).
+    let is_uav_layout = |layout: u32| matches!(layout, 3 | 20 | 26);
     if groups.is_null() || count == 0 {
         return;
     }
@@ -2796,11 +2803,12 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             let ended_uav = ((access_before & ACC_UAV) != 0 || is_uav_layout(layout_before))
                 && (access_after & ACC_UAV) == 0
                 && !is_uav_layout(layout_after);
-            if !ended_uav {
+            let resource = unsafe { base.add(24).cast::<This>().read_unaligned() };
+            if !crate::target::has_depth_uav_twin(resource) {
                 continue;
             }
-            let resource = unsafe { base.add(24).cast::<This>().read_unaligned() };
-            if crate::target::has_depth_uav_twin(resource) && !out.contains(&resource) {
+            crate::target::note_twin_barrier(resource, "enhanced", header, ended_uav);
+            if ended_uav && !out.contains(&resource) {
                 out.push(resource);
             }
         }

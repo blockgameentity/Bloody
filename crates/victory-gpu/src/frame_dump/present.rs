@@ -16,6 +16,9 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     if dump.is_none() && !pass_targets_enabled() && probe_path().is_none() {
         return;
     }
+    if KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut st = state().lock();
     let passes = std::mem::take(&mut st.passes);
     let dispatches = std::mem::take(&mut st.dispatches);
@@ -199,5 +202,27 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     } else {
         crate::buffer_dump::dump_on_present(frame, Path::new("."));
     }
-    let _ = std::fs::write(path, out);
+    let _ = std::fs::write(path, &out);
+    if let Some(line) = keep_match(&out) {
+        KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(frame, line, "frame dump kept: VICTORY_FRAME_DUMP_KEEP matched");
+    }
+}
+
+/// Set once a dump matched `VICTORY_FRAME_DUMP_KEEP`: later frames no longer
+/// overwrite it (or the pass list the pass-target captures follow).
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_FRAME_DUMP_KEEP=<needle>`: the first line of `out` holding the
+/// needle, skipping indirect-audit lines whose draws were all empty
+/// (`nonzero=0/`), so `/180 (` keeps the first frame whose 180 lighting
+/// draws had any work. Pair with `--stop-on "frame dump kept"`.
+fn keep_match(out: &str) -> Option<&str> {
+    static NEEDLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let needle = NEEDLE
+        .get_or_init(|| std::env::var("VICTORY_FRAME_DUMP_KEEP").ok().filter(|s| !s.is_empty()))
+        .as_deref()?;
+    out.lines()
+        .find(|l| l.contains(needle) && !l.contains("nonzero=0/"))
+        .map(str::trim)
 }

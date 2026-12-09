@@ -91,6 +91,7 @@ static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(No
 mod depth_twin;
 pub(crate) use depth_twin::{
     cross_format_depth_copy, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,
+    note_twin_barrier,
 };
 mod keep;
 #[cfg(not(windows))]

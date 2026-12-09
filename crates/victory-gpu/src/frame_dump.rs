@@ -179,7 +179,7 @@ struct PassRecord {
     color_keys: Vec<(usize, i32)>,
     extent: (u32, u32),
     formats: Vec<i32>,
-    depth_format: Option<i32>,
+    depth_format: Option<(i32, Option<usize>)>,
     clear: [f32; 4],
     depth_test: Option<bool>,
     depth_write: Option<bool>,
@@ -416,7 +416,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
                         .iter()
                         .map(|(_, _, fmt)| handles::format_bits(*fmt))
                         .collect();
-                    let depth_format = depth.map(|(_, _, fmt)| handles::format_bits(fmt));
+                    let depth_format = depth.map(|(img, _, fmt)| (handles::format_bits(fmt), crate::target::key_of_image(handles::image_raw(img))));
                     st.passes.push(PassRecord {
                         target_key,
                         target_image_raw: first_raw,

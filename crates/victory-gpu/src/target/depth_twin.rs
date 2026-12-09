@@ -254,3 +254,28 @@ pub(crate) fn cross_format_depth_copy(
         mode: DepthCopyMode::Float,
     })
 }
+
+/// Logs barriers that name a depth resource with a UAV twin (the first 256,
+/// then powers of two): whether the title ever moves it out of unordered
+/// access decides whether the twin is copied into the depth plane at all.
+/// `words` is the title's barrier header as read (enhanced: sync before/after,
+/// access before/after, layout before/after; legacy: kind, flags, state
+/// before, state after).
+pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32; 6], ended: bool) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 256 && !n.is_power_of_two() {
+        return;
+    }
+    let copy = depth_uav_twin_copy(resource);
+    tracing::info!(
+        n,
+        what,
+        resource = format_args!("{:#x}", resource as usize),
+        extent = ?copy.map(|c| c.extent),
+        dst_format = ?copy.map(|c| c.dst_format),
+        words = format_args!("{words:x?}"),
+        ended,
+        "a barrier names a depth resource with a UAV twin"
+    );
+}

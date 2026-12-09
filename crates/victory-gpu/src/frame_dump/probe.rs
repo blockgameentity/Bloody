@@ -39,7 +39,7 @@ pub(super) fn write_probe_list(path: &Path, passes: &[PassRecord]) {
             passes::pixel_shader(pass, &pipes).unwrap_or_else(|| format!("pass_{index}")),
             pass.extent.0,
             pass.extent.1,
-            pass.formats.first().copied().or(pass.depth_format).unwrap_or(0),
+            pass.formats.first().copied().or(pass.depth_format.map(|d| d.0)).unwrap_or(0),
         ));
     }
     if let Some(parent) = path.parent() {
