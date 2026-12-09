@@ -435,22 +435,7 @@ impl<'a> Emitter<'a> {
             }
             // `v_mad_legacy_f32`: DX9 legacy MAD where `0.0 * anything = +0.0`
             // (so `0.0 * Inf/NaN + d == 0.0 + d`), plus VOP3 output modifiers.
-            "v_mad_legacy_f32" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                let d = match v.src.get(2).copied() {
-                    Some(third) => self.float_of(b, inst, third, Some(&v), 2)?,
-                    None => b.constant_f32(0.0),
-                };
-                let zero = b.constant_f32(0.0);
-                let a_zero = b.ford_equal(bool_, a, zero);
-                let c_zero = b.ford_equal(bool_, c, zero);
-                let zero_prod = b.logical_or(bool_, a_zero, c_zero);
-                let mad = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
-                let zero_sum = b.fadd(f32_, zero, d);
-                let out = b.select(f32_, zero_prod, zero_sum, mad);
-                self.output_modifier(b, out, &v)?
-            }
+            "v_mad_legacy_f32" => self.legacy_mad(b, inst, &v)?,
             // The three-input bitwise form: `(a & b) | c`.
             "v_and_or_b32" => {
                 let a = self.src_bits(b, inst, &v, 0);
@@ -474,17 +459,7 @@ impl<'a> Emitter<'a> {
             }
             // `v_mul_legacy_f32`: DX9 legacy multiply where `0.0 * anything = +0.0`
             // (so `0.0 * Inf/NaN == +0.0`), plus VOP3 output modifiers and clamp.
-            "v_mul_legacy_f32" | "v_mul_f32_legacy" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
-                let zero = b.constant_f32(0.0);
-                let a_zero = b.ford_equal(bool_, a, zero);
-                let c_zero = b.ford_equal(bool_, c, zero);
-                let zero_prod = b.logical_or(bool_, a_zero, c_zero);
-                let product = b.fmul(f32_, a, c);
-                let out = b.select(f32_, zero_prod, zero, product);
-                self.output_modifier(b, out, &v)?
-            }
+            "v_mul_legacy_f32" | "v_mul_f32_legacy" => self.legacy_mul(b, inst, &v)?,
             // `f32(byte n)` of a dword: bits 7:0, 15:8, 23:16, 31:24.
             "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
