@@ -115,10 +115,12 @@ pub(super) fn try_compute(words: &[u32], vgprs: u16) -> Result<Vec<u8>, crate::E
 /// On a 32-lane host (NVIDIA RTX), `v_readlane_b32 s3, v8, 63` in a wave64
 /// compute shader (`CS_DefragHeap_ComputeRelocations`, `#ff50dc44dd404070`)
 /// would read past `SubgroupSize` and spin forever in a loop waiting for lane
-/// 63. `lane_past_host_wave` must refuse it by name.
+/// 63. With the exchange off (`VICTORY_LANE_XCHG=0`) `lane_past_host_wave` refuses it by name.
 #[test]
 fn v_readlane_of_lane_63_refused_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "0") };
     let mut words = Vec::new();
     // A scalar counting loop around the read: the block is in a cycle, so no
     // workgroup barrier is uniform there and the refusal stands.
@@ -152,9 +154,11 @@ fn v_readlane_of_lane_31_allowed_on_wave32_host() {
 }
 
 /// `v_writelane_b32` targeting lane >= 32 on a VGPR that is also read as a
-/// normal vector register is still refused on a 32-lane host.
+/// normal vector register is exact on a 32-lane host: the console lane is
+/// `LocalInvocationIndex & 63` (it was refused: the subgroup lane id cannot
+/// name a lane of the other half). No shuffle; the `63` mask is in the module.
 #[test]
-fn v_writelane_of_lane_32_refused_on_wave32_host() {
+fn v_writelane_of_lane_32_is_exact_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);
     let mut words = Vec::new();
     // `v_writelane_b32 v8, s3, 32` (VOP3 0x361, vdst=8, src0=s3, src1=inline 32).
@@ -162,12 +166,15 @@ fn v_writelane_of_lane_32_refused_on_wave32_host() {
     // `v_add_nc_u32 v9, v8, v0` (VOP2 0x25, vdst=9, src0=v8, vsrc1=v0) makes v8 a non-spill VGPR.
     words.push((0x25 << 25) | (9 << 17) | (0 << 9) | (V0 + 8));
     words.push(0xBF81_0000);
-    let err = try_compute(&words, 8).expect_err("non-spill lane 32 writelane must be refused");
+    let module = compute_module(&words, 8);
     victory_shader::emit::set_host_max_wave(0);
-    let msg = err.to_string();
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
+    let parsed = victory_spirv::parse::parse(&module).expect("valid SPIR-V");
     assert!(
-        msg.contains("v_writelane_b32 of lane 32 on a host of 32-lane waves"),
-        "unexpected error: {msg}"
+        parsed
+            .iter()
+            .any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&63)),
+        "the lane is LocalInvocationIndex & 63"
     );
 }
 
@@ -394,7 +401,7 @@ fn v_writelane_selects_only_target_lane() {
 
 /// On a 32-lane host, `v_readlane_b32 s3, v8, 32` (DXC's Wave64 upper-half
 /// reduction step in `InstanceCulling:*` / `depth_pyramid:*`) is lowered to
-/// constant `0` (no UB `OpGroupNonUniformShuffle`), while lane 63 stays refused.
+/// constant `0` (no UB `OpGroupNonUniformShuffle`), while lane 63 goes through the rendezvous (`lane_rendezvous.rs`).
 #[test]
 fn v_readlane_of_lane_32_returns_zero_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);
@@ -413,7 +420,7 @@ fn v_readlane_of_lane_32_returns_zero_on_wave32_host() {
 
 /// On a 32-lane host, `v_readlane_b32 s3, v8, 36` (the `(4, 4)` quadrant read
 /// in 8x8 tile reductions like `CS_MinMaxDilate3x3` and `CS_Texture2DMipmap4_RGBA`)
-/// is likewise lowered to constant `0` without UB, while lane 63 stays refused.
+/// is likewise lowered to constant `0` without UB, while lane 63 goes through the rendezvous (`lane_rendezvous.rs`).
 #[test]
 fn v_readlane_of_lane_36_returns_zero_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);

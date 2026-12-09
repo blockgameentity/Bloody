@@ -19,10 +19,14 @@
 //! is a whole number of console waves (so `(index & !63) + lane` exists) and at
 //! most 1024 invocations.
 //!
-//! Not coverable here: a `v_readlane_b32` inside a loop whose back edge depends
-//! on the value it reads (`CS_DefragHeap_ComputeRelocations`'s look-back loop,
-//! lane 63): each console wave may iterate a different number of times, so no
-//! workgroup barrier is uniform there and the refusal stays.
+//! Not coverable by a workgroup barrier: a `v_readlane_b32` inside a loop whose
+//! back edge depends on the value it reads (`CS_DefragHeap_ComputeRelocations`'s
+//! look-back loop, lane 63): each console wave may iterate a different number
+//! of times, so no workgroup barrier is uniform there. Those, and every other
+//! constant lane past the host wave, go through `lane_rendezvous.rs`: a
+//! bounded two-party rendezvous of the console wave's own halves, on by
+//! default (`VICTORY_LANE_XCHG=0` restores the refusal, `=1` adds the barrier
+//! exchange at uniform points).
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Program};
@@ -52,6 +56,15 @@ pub(crate) struct LaneXchg {
     pub(crate) var: Option<Id>,
     /// The word the next `v_readlane_b32` arm returns, made at its uniform point.
     pub(crate) pending: Option<Id>,
+    /// Barrier exchange at uniform points (`VICTORY_LANE_XCHG=1`).
+    pub(crate) barrier: bool,
+    /// The bounded rendezvous of the console wave's halves anywhere else
+    /// ([`super::lane_rendezvous`]); the default, `VICTORY_LANE_XCHG=0` is off.
+    pub(crate) spin: bool,
+    /// Per-wave arrival counters, indexed like `var`.
+    pub(crate) counters: Option<Id>,
+    /// This invocation's count of exchanges made.
+    pub(crate) phase: Option<Id>,
 }
 
 impl LaneXchg {
@@ -62,15 +75,19 @@ impl LaneXchg {
         st: &Structured,
         host_lanes: u32,
     ) -> Self {
+        // `VICTORY_LANE_XCHG`: `1` adds workgroup barriers at uniform points
+        // (opt-in: a barrier a lane misses is an Xid 109), `0` turns it all off
+        // (the lane is refused), unset is the bounded rendezvous only, which
+        // cannot lock up.
+        let mode = std::env::var("VICTORY_LANE_XCHG").unwrap_or_default();
         if program.stage != HwStage::Cs
             || !ir.wave64
             || host_lanes >= wave::CONSOLE_WAVE
-            // Opt-in (`VICTORY_LANE_XCHG=1`) until measured on the GPU: it adds
-            // workgroup barriers, and a barrier a lane misses is an Xid 109.
-            || !std::env::var_os("VICTORY_LANE_XCHG").is_some_and(|v| v == "1")
+            || mode == "0"
         {
             return Self::default();
         }
+        let barrier = mode == "1";
         let StageIo::Cs(cs) = &program.io else {
             return Self::default();
         };
@@ -78,7 +95,12 @@ impl LaneXchg {
         if size % wave::CONSOLE_WAVE != 0 || size > MAX_INVOCATIONS {
             return Self::default();
         }
-        if !ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| wants_exchange(i, host_lanes))) {
+        let wanted = ir.blocks.iter().any(|blk| {
+            blk.insts
+                .iter()
+                .any(|i| (barrier && wants_exchange(i, host_lanes)) || is_past_const(i, host_lanes))
+        });
+        if !wanted {
             return Self::default();
         }
         let n = ir.blocks.len();
@@ -94,12 +116,24 @@ impl LaneXchg {
         let reach = reachable_from_entry(n, &succ);
         let post = post_dominates_entry(n, &succ, &early);
         let cyc = blocks_in_cycles(n, &succ);
-        let uniform = (0..n).map(|b| reach[b] && post[b] && !cyc[b] && !early[b]).collect();
+        let uniform: Vec<bool> =
+            (0..n).map(|b| reach[b] && post[b] && !cyc[b] && !early[b]).collect();
+        // With barriers on, the rendezvous is only declared (and its entry
+        // barrier paid) when a covered read sits outside block 0 or a uniform
+        // block, where no barrier is placed.
+        let spin = !barrier
+            || ir.blocks.iter().enumerate().any(|(b, blk)| {
+                (b > 0 || !uniform[b]) && blk.insts.iter().any(|i| is_past_const(i, host_lanes))
+            });
         Self {
             size: Some(size),
             uniform,
             var: None,
             pending: None,
+            barrier,
+            spin,
+            counters: None,
+            phase: None,
         }
     }
 
@@ -109,6 +143,10 @@ impl LaneXchg {
             let u32_ty = module.u32_ty;
             let arr = module.builder().array(u32_ty, size);
             self.var = Some(module.global(arr, StorageClass::Workgroup).id);
+            if self.spin {
+                let arr = module.builder().array(u32_ty, size);
+                self.counters = Some(module.global(arr, StorageClass::Workgroup).id);
+            }
         }
     }
 }
@@ -124,6 +162,18 @@ fn wants_exchange(inst: &Inst, host_lanes: u32) -> bool {
         && wave::constant_lane(v.src[1]).is_none_or(|lane| lane >= host_lanes)
 }
 
+/// A `v_readlane_b32` of a vector register at a constant lane past the host
+/// wave: the refused case ([`super::lane_rendezvous::wants_rendezvous`] adds the
+/// emitter's spilled lanes and the lanes with a documented answer).
+fn is_past_const(inst: &Inst, host_lanes: u32) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    inst.name() == "v_readlane_b32"
+        && matches!(v.src[0], Operand::Vector { .. })
+        && wave::constant_lane(v.src[1]).is_some_and(|l| l > host_lanes && l != host_lanes + 4)
+}
+
 impl Emitter<'_> {
     /// At the uniform point before `inst` in block `block`: when it is a
     /// `v_readlane_b32` this plan covers, runs the exchange and keeps the word
@@ -133,7 +183,8 @@ impl Emitter<'_> {
         let Some(var) = self.lane_xchg.var else {
             return;
         };
-        if !self.lane_xchg.uniform.get(block).copied().unwrap_or(false)
+        if !self.lane_xchg.barrier
+            || !self.lane_xchg.uniform.get(block).copied().unwrap_or(false)
             || (self.machine.is_some() && block > 0)
             || !wants_exchange(inst, self.host_lanes)
         {
@@ -185,8 +236,13 @@ impl Emitter<'_> {
         self.lane_xchg.pending = Some(got);
     }
 
-    /// The word [`Emitter::lane_xchg_before_inst`] made for this instruction.
-    pub(crate) fn take_lane_xchg(&mut self) -> Option<Id> {
-        self.lane_xchg.pending.take()
+    /// The word of a `v_readlane_b32` the exchange covers: the barrier's, made
+    /// at the uniform point ([`Emitter::lane_xchg_before_inst`]), or the
+    /// rendezvous's ([`Emitter::lane_rendezvous`]).
+    pub(crate) fn take_lane_xchg(&mut self, b: &mut Builder, inst: &Inst) -> Option<Id> {
+        self.lane_xchg
+            .pending
+            .take()
+            .or_else(|| self.lane_rendezvous(b, inst))
     }
 }

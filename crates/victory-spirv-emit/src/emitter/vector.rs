@@ -490,7 +490,7 @@ impl<'a> Emitter<'a> {
             "v_readlane_b32" => {
                 // A uniform point on a split wave exchanged it through
                 // workgroup memory already (`lane_xchg.rs`).
-                if let Some(word) = self.take_lane_xchg() {
+                if let Some(word) = self.take_lane_xchg(b, inst) {
                     word
                 } else {
                     if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {

@@ -89,21 +89,83 @@ fn a_dynamic_lane_is_exchanged_at_a_uniform_point() {
     assert_eq!(count(&module, Op::ControlBarrier), 2);
 }
 
-/// Inside a loop no barrier is uniform (each console wave may iterate a
-/// different number of times, as in `CS_DefragHeap_ComputeRelocations`), so
-/// lane 63 is still refused by name.
+/// The loop shape of `CS_DefragHeap_ComputeRelocations`: inside a cycle no
+/// barrier is uniform (each console wave may iterate its own number of times),
+/// so the read is the bounded rendezvous: no shuffle, one entry barrier only
+/// (counters zeroed), an arrival (`AtomicIAdd`) and an acquire poll
+/// (`AtomicLoad`) per phase, a poll loop with an exit bound, and a valid module.
 #[test]
-fn readlane_63_in_a_loop_is_still_refused() {
-    let err = at_wave32(|| {
+fn readlane_63_in_a_loop_is_a_bounded_rendezvous() {
+    let module = at_wave32(|| {
         let mut words = smov(0, 0);
         words.extend(vop3(0x360, 3, [V0 + 8, 128 + 63, 0]));
         words.push(0x8000_8100); // s_add_u32 s0, s0, 1
         words.push(0xBF07_8400); // s_cmp_lg_u32 s0, 4
         words.push(0xBF85_FFFB); // s_cbranch_scc1 -> the read
         words.push(0xBF81_0000);
-        try_compute(&words, 16).expect_err("refused")
+        compute_module(&words, 16)
     });
+    rendezvous_shape(&module);
+}
+
+/// The same read in straight line, in the default mode (`VICTORY_LANE_XCHG`
+/// unset): the rendezvous too, since only `=1` asks for barriers.
+#[test]
+fn the_default_mode_uses_the_rendezvous_not_barriers() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 16);
+    victory_shader::emit::set_host_max_wave(0);
+    rendezvous_shape(&module);
+}
+
+fn rendezvous_shape(module: &[u8]) {
+    assert_eq!(count(module, Op::GroupNonUniformShuffle), 0);
+    assert_eq!(count(module, Op::ControlBarrier), 1, "only the entry barrier");
+    assert_eq!(count(module, Op::AtomicIAdd), 2, "an arrival per phase");
+    assert_eq!(count(module, Op::AtomicLoad), 2, "a poll per phase");
+    assert!(count(module, Op::LoopMerge) >= 2, "a bounded poll per phase");
+    let bound = super::lane_rendezvous::SPIN_LIMIT;
+    let has = |v: u32| {
+        parse(module)
+            .expect("parses")
+            .iter()
+            .any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&v))
+    };
+    assert!(has(bound), "the poll is bounded");
+    assert!(has(!63), "the slot read is in the invocation's own console wave");
+}
+
+/// `VICTORY_LANE_XCHG=0` restores the refusal by name.
+#[test]
+fn the_exchange_can_be_turned_off() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "0") };
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
+    words.push(0xBF81_0000);
+    let err = try_compute(&words, 16).expect_err("refused");
+    victory_shader::emit::set_host_max_wave(0);
     assert!(err.to_string().contains("of lane 63 on a host of 32-lane waves"));
+}
+
+/// The arrival counts the protocol waits for: a half arrives once per phase,
+/// two phases per exchange, so exchange `n` is published at `4n+2` and
+/// consumed at `4n+4`, and the next one starts above it.
+#[test]
+fn the_targets_climb_by_four_arrivals_an_exchange() {
+    use super::lane_rendezvous::targets;
+    for n in 0..1000 {
+        let (published, consumed) = targets(n);
+        assert_eq!(published, 2 * (2 * n + 1));
+        assert_eq!(consumed, 2 * (2 * n + 2));
+        assert_eq!(targets(n + 1).0, consumed + 2);
+    }
 }
 
 /// A wave64 host, and `VICTORY_LANE_XCHG=0`, keep the old translation: one

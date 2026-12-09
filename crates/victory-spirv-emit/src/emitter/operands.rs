@@ -130,6 +130,13 @@ impl<'a> Emitter<'a> {
         if lane < self.host_lanes {
             return None;
         }
+        // A writelane of a split compute wave is exact (`write_lane`).
+        if inst.name() == "v_writelane_b32"
+            && self.stage() == super::Stage::Compute
+            && self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).is_some()
+        {
+            return None;
+        }
         // `v_readlane_b32 ..., 32` on a 32-lane host is DXC's standard Wave64
         // cross-half reduction step (`WaveActiveSum` / `WaveActiveMax` /
         // `WaveActiveMin`, e.g. `InstanceCulling:CS_Prop_BatchCull`,
@@ -138,8 +145,9 @@ impl<'a> Emitter<'a> {
         // (`cascadeshadows_processing:CS_MinMaxDilate3x3`,
         // `im:CS_Texture2DMipmap4_RGBA`). `read_lane` returns 0 so each
         // 32-lane host wave completes cleanly without UB. Other lanes > 32
-        // (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) and
-        // `v_writelane_b32` with lane >= 32 remain refused.
+        // (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) are exchanged by
+        // `lane_rendezvous.rs` unless `VICTORY_LANE_XCHG=0`; a
+        // `v_writelane_b32` with lane >= 32 is exact in compute (`write_lane`).
         if let victory_shader::gfx10::Fields::Valu(v) = &inst.fields {
             if inst.name() == "v_writelane_b32"
                 && let Some(Operand::Vector { reg, .. }) = v.dst
@@ -169,6 +177,23 @@ impl<'a> Emitter<'a> {
             offset: inst.machine.offset,
             what: super::static_name(&what),
         })
+    }
+
+    /// The console lane of this invocation in a split wave64 compute program:
+    /// `LocalInvocationIndex & 63`, as an `i32`.
+    pub(crate) fn split_lane_index(&mut self, b: &mut Builder) -> Option<Id> {
+        if !self.split_wave() || self.stage() != super::Stage::Compute {
+            return None;
+        }
+        let row = self
+            .interface
+            .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
+            .copied()?;
+        let u32_ = self.types.u32_;
+        let idx = b.load(u32_, row.variable.id);
+        let mask = b.constant_u32(63);
+        let lane = b.bitwise_and(u32_, idx, mask);
+        Some(b.bitcast(self.types.i32_, lane))
     }
 
     /// Every lane's copy of the first active lane's value.
@@ -251,11 +276,21 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let i32_ = self.types.i32_;
         let u32_ = self.types.u32_;
-        let lane = self.lane_index(b)?;
+        // A split wave64 compute program: the console lane is
+        // `LocalInvocationIndex & 63` (as `mbcnt` takes it), so a lane in the
+        // other host subgroup is addressed exactly, with no exchange: each
+        // invocation owns its own register and writes it when it is the lane.
+        let console_lane = self.split_lane_index(b);
+        let lane = match console_lane {
+            Some(l) => l,
+            None => self.lane_index(b)?,
+        };
         let lane_u = b.bitcast(u32_, lane);
         let raw_target = self.bits_of(b, inst, v.src[1]);
         let target_u = b.bitcast(u32_, raw_target);
-        let width = if self.ir.wave64 {
+        let width = if console_lane.is_some() {
+            63
+        } else if self.ir.wave64 {
             self.host_lanes.saturating_sub(1).min(63)
         } else {
             31
