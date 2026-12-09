@@ -98,7 +98,7 @@ fn map_region(_: u64) -> Result<*mut u8, String> {
 /// Maps and imports every captured window.
 pub(super) fn load(
     meta: &Meta,
-    mut blob: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    mut blob_into: impl FnMut(&str, &mut [u8]) -> Result<(), String>,
 ) -> Result<(Loaded, Vec<(*mut u8, usize)>), String> {
     let mut out = Loaded { placed: Vec::new(), moves: Vec::new(), ranges: 0, regions: 0, bytes: 0, moved_ranges: 0 };
     let mut mapped = Vec::new();
@@ -109,13 +109,20 @@ pub(super) fn load(
         let mut at = 0u64;
         for &(i, skip, used) in &g.members {
             let rec = &meta.memory[i];
-            let bytes = blob(&rec.section)?;
-            if bytes.len() as u64 != rec.len {
-                return Err(format!("section {:?} holds {} bytes, the record says {}", rec.section, bytes.len(), rec.len));
+            debug_assert!(at + used <= g.len);
+            if skip == 0 && used == rec.len {
+                // Inflated straight into the mapping: no second copy of the range.
+                // SAFETY: `at + used <= g.len`, the mapping is at least that long and ours alone.
+                let dst = unsafe { std::slice::from_raw_parts_mut(p.add(at as usize), used as usize) };
+                blob_into(&rec.section, dst)?;
+            } else {
+                // A trimmed alias: only part of the range is wanted.
+                let mut bytes = vec![0u8; rec.len as usize];
+                blob_into(&rec.section, &mut bytes)?;
+                let part = &bytes[skip as usize..(skip + used) as usize];
+                // SAFETY: as above.
+                unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p.add(at as usize), part.len()) };
             }
-            let part = &bytes[skip as usize..(skip + used) as usize];
-            // SAFETY: `at + used <= g.len`, the mapping is at least that long and ours.
-            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p.add(at as usize), part.len()) };
             at += used;
             out.ranges += 1;
         }

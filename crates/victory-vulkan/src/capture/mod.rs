@@ -95,6 +95,11 @@ impl<R: Read + Seek> Opened<R> {
         self.reader.section(name)
     }
 
+    /// One blob inflated into `dst` (exactly its length).
+    pub fn blob_into(&mut self, name: &str, dst: &mut [u8]) -> Result<(), Error> {
+        self.reader.section_into(name, dst)
+    }
+
     /// Whether a blob exists.
     pub fn has_blob(&self, name: &str) -> bool {
         self.reader.has(name)
@@ -107,7 +112,7 @@ impl<R: Read + Seek> Opened<R> {
 }
 
 /// The switch `VICTORY_CAPTURE_MAX_MIB`'s default: raw bytes a capture may hold.
-pub const DEFAULT_LIMIT: u64 = 4 << 30;
+pub const DEFAULT_LIMIT: u64 = 12 << 30;
 
 #[cfg(test)]
 mod tests;

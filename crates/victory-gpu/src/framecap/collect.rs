@@ -38,7 +38,7 @@ use super::Frame;
 /// The raw bytes kept back from the memory budget for commands and tables.
 const SLACK: u64 = 256 << 20;
 /// Raw bytes compressed at once.
-const CHUNK: u64 = 384 << 20;
+const CHUNK: u64 = 128 << 20;
 
 pub(crate) fn limit() -> u64 {
     std::env::var("VICTORY_CAPTURE_MAX_MIB")
@@ -63,6 +63,23 @@ pub(crate) fn read_own(at: u64, len: u64) -> Option<Vec<u8>> {
     {
         let _ = (at, len);
         None
+    }
+}
+
+/// Fills `buf` from this process's memory at `at`, false if any of it is unreadable.
+fn read_into(at: u64, buf: &mut [u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: buf.len() };
+        // SAFETY: both iovecs describe `buf.len()` bytes; the kernel validates the remote one.
+        let got = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        got >= 0 && got as usize == buf.len()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (at, buf);
+        false
     }
 }
 
@@ -300,6 +317,14 @@ impl Out {
         Ok(())
     }
 
+    /// A range of this process's memory as one section, read and compressed piece by piece.
+    fn add_range(&mut self, name: String, base: u64, len: u64) -> Result<(), String> {
+        self.flush()?;
+        self.writer
+            .section_stream(&name, len, |at, buf| read_into(base + at, buf).then_some(()).ok_or_else(|| format!("unreadable at +{at:#x}")))
+            .map_err(|e| e.to_string())
+    }
+
     fn flush(&mut self) -> Result<(), String> {
         let items = std::mem::take(&mut self.batch.items);
         self.batch.bytes = 0;
@@ -359,14 +384,14 @@ impl Job {
         }
 
         // Image contents: initial state of what the frame writes, final state of what it samples.
-        let (initial, finals) = (initial.finish(), finals.finish());
+        let (mut initial, mut finals) = (initial.finish(), finals.finish());
         let mut refused: BTreeMap<u64, String> = initial.refused.iter().chain(&finals.refused).cloned().collect();
         let mut image_bytes = 0u64;
         for rec in &mut meta.images {
-            let (phase, found) = match (initial.images.get(&rec.handle), finals.images.get(&rec.handle)) {
-                (Some(i), _) => ("initial", Some(i)),
-                (None, Some(f)) => ("final", Some(f)),
-                _ => ("", None),
+            let (phase, found) = if initial.images.contains_key(&rec.handle) {
+                ("initial", initial.images.get_mut(&rec.handle))
+            } else {
+                ("final", finals.images.get_mut(&rec.handle))
             };
             let Some((layout, bytes)) = found else { continue };
             if cleared.contains(&rec.handle) {
@@ -381,7 +406,8 @@ impl Job {
             rec.phase = phase.to_owned();
             rec.content = Some(name.clone());
             image_bytes += bytes.len() as u64;
-            out.add(name, bytes.clone())?;
+            // Moved out, not cloned: a copy would live until the loop ends.
+            out.add(name, std::mem::take(bytes))?;
         }
         let mut unread: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         for (raw, why) in refused {
@@ -430,13 +456,13 @@ impl Job {
                 }
                 continue;
             }
-            let Some(bytes) = read_own(r.base, readable) else {
-                gaps.push(format!("import {:#x}+{:#x} could not be read", r.base, readable));
-                continue;
-            };
-            used += readable;
             let section = memory_section(r.base);
-            out.add(section.clone(), bytes)?;
+            // Compressed onto the file in pieces: never the whole range in memory.
+            if let Err(e) = out.add_range(section.clone(), r.base, readable) {
+                gaps.push(format!("import {:#x}+{:#x} could not be read: {e}", r.base, readable));
+                continue;
+            }
+            used += readable;
             meta.memory.push(MemRec {
                 base: r.base,
                 len: readable,
@@ -474,7 +500,10 @@ impl Job {
         let meta_json = victory_vulkan::capture::meta_json(&meta).map_err(|e| e.to_string())?;
         out.writer.section("meta.json", &meta_json).map_err(|e| e.to_string())?;
         let (size, w) = out.writer.finish().map_err(|e| e.to_string())?;
-        w.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+        let file = w.into_inner().map_err(|e| e.to_string())?;
+        // A streamed section that failed was rewound over: cut anything left past the trailer.
+        file.set_len(size).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
         Ok(format!(
             "{} MiB on disk, {} MiB raw, {} submissions, {} commands, {} pipelines, {} memory ranges ({} MiB), {} image contents ({} MiB), {} gaps, written in {:.1} s off the title thread",
             size >> 20,

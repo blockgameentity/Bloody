@@ -19,7 +19,7 @@
 //! - `VICTORY_CAPTURE_AT=<s>` (`--capture at:<s>`): the first frame with work `s` seconds after arming.
 //! - `VICTORY_CAPTURE_AUTO=1`: the first lit-world frame (see [`Latch::Lit`]).
 //! - neither: the first frame with 200 or more draws and dispatches.
-//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 4096).
+//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 12288; ranges stream to disk, ~200 MiB held).
 //!
 //! One capture per process. Submissions are encoded as they are made (after
 //! pipeline injection, where `frame_dump` also looks); the world is read at

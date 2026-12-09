@@ -140,7 +140,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
         let _ = writeln!(text, "WARNING: {skipped_slots} descriptor slot(s) name a view or image the capture does not hold and were left unset");
     }
     // Memory and the parameter ring.
-    let (loaded, mapped) = memory::load(&meta, |name| open.blob(name).map_err(|e| e.to_string()))?;
+    let (loaded, mapped) = memory::load(&meta, |name, dst| open.blob_into(name, dst).map_err(|e| e.to_string()))?;
     let rebase = Rebase::new(loaded.placed.iter().copied());
     for raw in rebase.replay_buffers() {
         maps.buffers.insert(key_of(raw), raw);
