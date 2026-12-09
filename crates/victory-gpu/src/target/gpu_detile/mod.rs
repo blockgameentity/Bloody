@@ -181,11 +181,7 @@ pub(crate) fn try_detile_gpu(
     } else {
         texture.size
     };
-    let _gpu = crate::counters::time(crate::counters::Stage::GpuDetile);
-    let sourcing = crate::counters::time(crate::counters::Stage::GpuSource);
-    let source = resolve_gpu_source(addr, reads, expected_elem);
-    sourcing.done();
-    let Some(source) = source else {
+    let Some(source) = resolve_gpu_source(addr, reads, expected_elem) else {
         FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
         return false;
     };
@@ -365,9 +361,6 @@ impl PushParams {
         }
     }
 }
-
-#[cfg(test)]
-mod bench_tests;
 
 #[cfg(test)]
 mod tests {

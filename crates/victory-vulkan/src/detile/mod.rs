@@ -8,7 +8,6 @@
 //! BDA source addresses (contiguous or scattered 64 KiB page tables) with zero
 //! CPU detiling and zero staging buffer copies.
 
-mod batch;
 mod buffers;
 
 use std::collections::HashMap;
@@ -56,15 +55,13 @@ struct InFlight {
     cb: vk::CommandBuffer,
     _views: Vec<ImageView>,
     sets: Vec<vk::DescriptorSet>,
-    _keep_alive: Vec<Box<dyn Send>>,
+    _keep_alive: Option<Box<dyn Send>>,
 }
 
 struct DetileRunner {
     device_raw: u64,
     device: ash::Device,
     set_layout: vk::DescriptorSetLayout,
-    /// Descriptors are pushed (`VK_KHR_push_descriptor`), not allocated.
-    push: bool,
     pipe_layout: vk::PipelineLayout,
     pipe_1b: vk::Pipeline,
     pipe_2b: vk::Pipeline,
@@ -120,13 +117,12 @@ pub fn upload_pattern_table(
     Ok(bda)
 }
 
-/// Detiles `dispatches` into `image` (`UNDEFINED -> GENERAL ->
-/// SHADER_READ_ONLY_OPTIMAL`), batched with whatever other threads queue at
-/// the same time: see [`batch`]. Returns once the work is submitted.
+/// Dispatches all `dispatches` for `image` in a single async command buffer,
+/// transitioning `image` `UNDEFINED -> GENERAL -> SHADER_READ_ONLY_OPTIMAL`.
 ///
-/// When `page_bdas` is non-empty, the 64 KiB page BDA table goes into the
-/// runner's timeline-synchronized BDA ring and its device address is stamped
-/// into `push_bytes[0..8]` (`PushParams::src_addr`) of each dispatch.
+/// When `page_bdas` is non-empty, uploads the 64 KiB page BDA table into the
+/// runner's timeline-synchronized BDA ring and stamps its device address into
+/// `push_bytes[0..8]` (`PushParams::src_addr`) of each dispatch.
 pub fn run_detile(
     device: &Device,
     image: &Image,
@@ -139,61 +135,234 @@ pub fn run_detile(
     if dispatches.is_empty() {
         return Ok(());
     }
-    if !matches!(
-        view_format,
-        vk::Format::R8_UINT
-            | vk::Format::R16_UINT
-            | vk::Format::R32_UINT
-            | vk::Format::R32G32_UINT
-            | vk::Format::R32G32B32A32_UINT
-    ) {
-        return Err(format!("unsupported P5(b) detile view format {view_format:?}"));
+    let mut guard = RUNNER.lock();
+    let runner = get_or_init(&mut guard, device, shaders)?;
+    let pipe = match view_format {
+        vk::Format::R8_UINT => runner.pipe_1b,
+        vk::Format::R16_UINT => runner.pipe_2b,
+        vk::Format::R32_UINT => runner.pipe_4b,
+        vk::Format::R32G32_UINT => runner.pipe_8b,
+        vk::Format::R32G32B32A32_UINT => runner.pipe_16b,
+        other => return Err(format!("unsupported P5(b) detile view format {other:?}")),
+    };
+    if !runner.in_flight.is_empty() {
+        runner.reclaim();
     }
-    // Views are the driver-lock-heavy part: made on the calling thread, not
-    // under `RUNNER`.
+    while runner.in_flight_sets + dispatches.len() > (MAX_DESC_SETS as usize - 64) {
+        let Some(oldest) = runner.in_flight.first().map(|f| f.value) else {
+            return Err("P5(b) detile batch exceeds descriptor pool".to_owned());
+        };
+        runner.timeline.wait(oldest)?;
+        runner.reclaim();
+    }
+
+    let page_slot = if page_bdas.is_empty() {
+        None
+    } else {
+        let bytes = std::mem::size_of_val(page_bdas) as u64;
+        if bytes > PAGE_RING_BYTES {
+            return Err("P5(b) scattered page table exceeds ring capacity".to_owned());
+        }
+        let slot = loop {
+            if let Some(s) = runner.page_ring.alloc(bytes, 8) {
+                break s;
+            }
+            let Some(oldest) = runner.page_ring.oldest_value() else {
+                return Err("P5(b) scattered page table ring exhausted".to_owned());
+            };
+            runner.timeline.wait(oldest)?;
+            runner.reclaim();
+        };
+        // SAFETY: `page.ptr` is persistently mapped for `PAGE_RING_BYTES` and
+        // `slot` owns `slot.offset .. slot.offset + bytes` exclusively.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                page_bdas.as_ptr().cast::<u8>(),
+                runner.page.ptr.add(slot.offset as usize),
+                bytes as usize,
+            );
+        }
+        Some((slot.id, runner.page.bda + slot.offset))
+    };
+
+    let cb = match runner.acquire_cb() {
+        Ok(cb) => cb,
+        Err(e) => {
+            if let Some((id, _)) = page_slot {
+                runner.page_ring.seal(id, 0);
+            }
+            return Err(e);
+        }
+    };
     let mut views = Vec::with_capacity(dispatches.len());
-    for d in dispatches {
-        let sub = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .base_mip_level(d.mip)
-            .level_count(1)
-            .base_array_layer(d.layer)
-            .layer_count(1);
-        views.push(ImageView::with_range_and_usage(
-            device,
-            image,
-            sub,
-            view_format,
-            vk::ImageUsageFlags::STORAGE,
-        )?);
+    let mut sets = Vec::with_capacity(dispatches.len());
+
+    let record_res = (|| -> Result<(), String> {
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cb` is freshly reset or allocated and exclusively owned here.
+        unsafe { runner.device.begin_command_buffer(cb, &begin) }
+            .map_err(|e| format!("vkBeginCommandBuffer (detile): {e}"))?;
+
+        let whole = image.whole();
+        let to_general = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::NONE)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(image.handle())
+            .subresource_range(whole)];
+        let dep_in = vk::DependencyInfo::default().image_memory_barriers(&to_general);
+        // SAFETY: `cb` is recording and `image` is live.
+        unsafe {
+            runner.device.cmd_pipeline_barrier2(cb, &dep_in);
+            runner
+                .device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        }
+
+        let layouts = [runner.set_layout];
+        for d in dispatches {
+            let sub = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(d.mip)
+                .level_count(1)
+                .base_array_layer(d.layer)
+                .layer_count(1);
+            let view = ImageView::with_range_and_usage(
+                device,
+                image,
+                sub,
+                view_format,
+                vk::ImageUsageFlags::STORAGE,
+            )?;
+            let alloc = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(runner.desc_pool)
+                .set_layouts(&layouts);
+            // SAFETY: `desc_pool` is locked by `RUNNER` and has headroom.
+            let set = unsafe { runner.device.allocate_descriptor_sets(&alloc) }
+                .map_err(|e| format!("vkAllocateDescriptorSets (detile): {e}"))?[0];
+            let img_info = [vk::DescriptorImageInfo::default()
+                .image_view(view.handle())
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&img_info)];
+            let mut push = d.push_bytes;
+            if let Some((_, pt_bda)) = page_slot {
+                push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
+            }
+            // SAFETY: `set` and `view` are live; `views` keeps `view` alive until GPU finishes.
+            unsafe {
+                runner.device.update_descriptor_sets(&write, &[]);
+                runner.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    runner.pipe_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                runner.device.cmd_push_constants(
+                    cb,
+                    runner.pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &push,
+                );
+                runner.device.cmd_dispatch(
+                    cb,
+                    d.width_blocks.div_ceil(8),
+                    d.height_blocks.div_ceil(8),
+                    1,
+                );
+            }
+            views.push(view);
+            sets.push(set);
+        }
+
+        let to_sampled = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(image.handle())
+            .subresource_range(whole)];
+        let dep_out = vk::DependencyInfo::default().image_memory_barriers(&to_sampled);
+        // SAFETY: `cb` is recording and `image` is live.
+        unsafe {
+            runner.device.cmd_pipeline_barrier2(cb, &dep_out);
+            runner
+                .device
+                .end_command_buffer(cb)
+                .map_err(|e| format!("vkEndCommandBuffer (detile): {e}"))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = record_res {
+        if !sets.is_empty() {
+            // SAFETY: never submitted, safe to free immediately.
+            let _ = unsafe { runner.device.free_descriptor_sets(runner.desc_pool, &sets) };
+        }
+        if let Some((id, _)) = page_slot {
+            runner.page_ring.seal(id, 0);
+        }
+        runner.free_cbs.push(cb);
+        return Err(e);
     }
-    batch::submit(
-        device,
-        shaders,
-        batch::Item {
-            image: image.handle(),
-            whole: image.whole(),
-            view_format,
-            dispatches: dispatches.to_vec(),
-            page_bdas: page_bdas.to_vec(),
-            views,
-            keep_alive,
-        },
-    )
+
+    let value = runner.next + 1;
+    let sent = {
+        let _queue = device.queue_access();
+        submit2::submit(
+            device,
+            &[cb],
+            &[],
+            &[Sem::timeline(runner.timeline.handle(), value)],
+            vk::Fence::null(),
+        )
+    };
+    match sent {
+        Ok(()) => {
+            crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            if let Some((id, _)) = page_slot {
+                runner.page_ring.seal(id, value);
+            }
+            runner.next = value;
+            runner.in_flight_sets += sets.len();
+            runner.in_flight.push(InFlight {
+                value,
+                cb,
+                _views: views,
+                sets,
+                _keep_alive: keep_alive,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            if !sets.is_empty() {
+                // SAFETY: submission failed, sets are not in use.
+                let _ = unsafe { runner.device.free_descriptor_sets(runner.desc_pool, &sets) };
+            }
+            if let Some((id, _)) = page_slot {
+                runner.page_ring.seal(id, 0);
+            }
+            runner.free_cbs.push(cb);
+            Err(e)
+        }
+    }
 }
 
 impl DetileRunner {
-    fn pipe_for(&self, view_format: vk::Format) -> Result<vk::Pipeline, String> {
-        Ok(match view_format {
-            vk::Format::R8_UINT => self.pipe_1b,
-            vk::Format::R16_UINT => self.pipe_2b,
-            vk::Format::R32_UINT => self.pipe_4b,
-            vk::Format::R32G32_UINT => self.pipe_8b,
-            vk::Format::R32G32B32A32_UINT => self.pipe_16b,
-            other => return Err(format!("unsupported P5(b) detile view format {other:?}")),
-        })
-    }
-
     fn reclaim(&mut self) {
         let done = self.timeline.value().unwrap_or(0);
         self.page_ring.retire(done);
@@ -258,15 +427,7 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
         .descriptor_count(1)
         .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-    let push = device.extensions.push_descriptor
-        && std::env::var_os("VICTORY_DETILE_PUSH").is_none_or(|v| v != "0");
-    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding).flags(
-        if push {
-            vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR
-        } else {
-            vk::DescriptorSetLayoutCreateFlags::empty()
-        },
-    );
+    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding);
     // SAFETY: valid create info on live device.
     let set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
         .map_err(|e| format!("vkCreateDescriptorSetLayout (detile): {e}"))?;
@@ -315,7 +476,6 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
         device_raw: dev.handle().as_raw(),
         device: dev,
         set_layout,
-        push,
         pipe_layout,
         pipe_1b,
         pipe_2b,
