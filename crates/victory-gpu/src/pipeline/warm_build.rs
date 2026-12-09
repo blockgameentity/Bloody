@@ -1,0 +1,216 @@
+//! Building the hot pipelines offline (`hot_pipelines::build`): translate every
+//! entry's shaders, drop the pipelines whose final SPIR-V and state were built
+//! before ([`super::warm_index`]), compile the rest, write both caches and the
+//! index (also every `VICTORY_WARM_CHECKPOINT_S`, default 900, so a killed
+//! multi-hour warm keeps what it made).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use super::hot_pipelines::Entry;
+use super::record::STAGES;
+use super::warm_index;
+
+/// What [`build`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub asked: usize,
+    pub made: usize,
+    /// Refused by the translator or the driver.
+    pub refused: usize,
+    /// A shader of the entry was not among the containers given.
+    pub missing: usize,
+    /// Not compiled: the same SPIR-V and state is in the built index.
+    pub unchanged: usize,
+    pub seconds: u64,
+    /// Wall seconds of the translate/key phase and of the compile phase.
+    pub translate_seconds: u64,
+    pub compile_seconds: u64,
+}
+
+impl Report {
+    /// The harness reads `N asked, M built ..., K refused, L missing` out of this.
+    pub fn line(&self) -> String {
+        format!(
+            "pipelines     {} asked, {} built into the driver cache, {} refused, {} missing a shader; {} s \
+             (translate {} s, compile {} s; {} unchanged: same SPIR-V as an earlier build)",
+            self.asked,
+            self.made,
+            self.refused,
+            self.missing,
+            self.seconds,
+            self.translate_seconds,
+            self.compile_seconds,
+            self.unchanged
+        )
+    }
+}
+
+fn stage_static(name: &str) -> Option<&'static str> {
+    STAGES.iter().copied().find(|s| *s == name)
+}
+
+fn interface_bytes(c: &victory_shaders::fast_cache::CachedSpirv) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (loc, kind) in &c.vertex_inputs {
+        out.extend_from_slice(&loc.to_le_bytes());
+        out.push(*kind);
+    }
+    out.push(0xff);
+    for o in &c.vertex_outputs {
+        out.extend_from_slice(&o.to_le_bytes());
+    }
+    out.push(0xff);
+    out.extend_from_slice(&c.root_cbvs);
+    out.push(0xff);
+    out.extend_from_slice(&c.root_srvs);
+    out
+}
+
+fn save_caches() {
+    if let Some(queue) = crate::record::shared() {
+        let device = queue.device();
+        for cache in [super::vk_cache::cache(device), super::vk_cache::compute_cache(device)].into_iter().flatten() {
+            if let Err(why) = cache.save() {
+                tracing::warn!(%why, "the warmed pipeline cache was not written");
+            }
+        }
+    }
+}
+
+/// Builds `entries` on `threads` threads against the run's device and caches,
+/// then writes both caches out. `containers` maps shader hash -> bytes.
+///
+/// Compile concurrency is the caller's `threads`: the giant-compile permit of
+/// the normal path still bounds the multi-MiB ones (`VICTORY_WARM_GIANT_PARALLEL`,
+/// default `threads`).
+pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: usize) -> Report {
+    let began = Instant::now();
+    super::big_gate::set_max(threads);
+    let giant = std::env::var("VICTORY_WARM_GIANT_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(threads);
+    super::giant_permit::set_max_parallel(giant.max(1));
+    let workers = threads.clamp(1, entries.len().max(1));
+
+    // Phase 1: the final SPIR-V of every entry (translations come from the
+    // translator build's cache; a new translator translates here) -> its key.
+    let translator = victory_shaders::fast_cache::TRANSLATOR_HASH;
+    let force = std::env::var_os("VICTORY_WARM_FORCE").is_some_and(|v| v != "0");
+    let dir = warm_index::dir();
+    let mut done = dir.as_deref().filter(|_| !force).map(warm_index::load).unwrap_or_default();
+    let keys: Vec<Mutex<Option<String>>> = entries.iter().map(|_| Mutex::new(None)).collect();
+    if dir.is_some() {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= entries.len() {
+                            break;
+                        }
+                        let key = warm_index::entry_key(&entries[i], containers, translator, |hash, c| {
+                            let (t, _) = victory_shaders::fast_cache::translate_or_cached(hash, c).ok()?;
+                            let iface = interface_bytes(&t);
+                            Some((t.spirv, iface))
+                        });
+                        *keys[i].lock() = match key {
+                            Some(Ok(k)) => Some(k),
+                            // A refusal is retried by every compile of a new translator.
+                            _ => None,
+                        };
+                    }
+                });
+            }
+        });
+    }
+    let keys: Vec<Option<String>> = keys.into_iter().map(Mutex::into_inner).collect();
+    let (todo, unchanged) = if force { ((0..entries.len()).collect(), 0) } else { warm_index::plan(&keys, &done) };
+    let translate_seconds = began.elapsed().as_secs();
+    tracing::info!(entries = entries.len(), unchanged, todo = todo.len(), translate_seconds, "warm: keys computed");
+
+    // Phase 2: compile what the index does not cover.
+    let compile_began = Instant::now();
+    let next = AtomicUsize::new(0);
+    let counts = [const { AtomicUsize::new(0) }; 3];
+    let completed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let finished = AtomicBool::new(false);
+    let checkpoint = Duration::from_secs(
+        std::env::var("VICTORY_WARM_CHECKPOINT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900),
+    );
+    let shader_of = |stage: &str, hash: &str| {
+        let bytes = containers.get(hash)?;
+        Some(super::shader(stage_static(stage)?, bytes))
+    };
+    std::thread::scope(|s| {
+        if let Some(dir) = dir.as_deref() {
+            let (completed, finished, done) = (&completed, &finished, &done);
+            s.spawn(move || {
+                let mut last = Instant::now();
+                while !finished.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if last.elapsed() < checkpoint {
+                        continue;
+                    }
+                    let snapshot = completed.lock().clone();
+                    save_caches();
+                    let mut now = done.clone();
+                    now.extend(snapshot);
+                    let _ = warm_index::save(dir, &now);
+                    last = Instant::now();
+                }
+            });
+        }
+        let compilers: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let entry = &entries[i];
+                        let outcome = match entry {
+                            Entry::Compute { hash } => match shader_of("compute", hash) {
+                                Some(sh) => usize::from(!super::compute::warm(vec![sh])),
+                                None => 2,
+                            },
+                            Entry::Graphics { color, depth, topology, elements, shaders } => {
+                                let all: Option<Vec<_>> = shaders.iter().map(|(st, h)| shader_of(st, h)).collect();
+                                match all {
+                                    Some(all) => usize::from(!super::vulkan::warm(&all, color, *depth, *topology, elements)),
+                                    None => 2,
+                                }
+                            }
+                        };
+                        // 0 made, 1 refused, 2 missing
+                        counts[outcome].fetch_add(1, Ordering::Relaxed);
+                        if let (0, Some(k)) = (outcome, keys[i].as_ref()) {
+                            completed.lock().push(k.clone());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for c in compilers {
+            let _ = c.join();
+        }
+        finished.store(true, Ordering::Relaxed);
+    });
+    save_caches();
+    if let Some(dir) = dir.as_deref() {
+        done.extend(completed.into_inner());
+        if let Err(why) = warm_index::save(dir, &done) {
+            tracing::warn!(%why, "the warm index was not written");
+        }
+    }
+    let [made, refused, missing] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
+    Report {
+        asked: entries.len(),
+        made,
+        refused,
+        missing,
+        unchanged,
+        seconds: began.elapsed().as_secs(),
+        translate_seconds,
+        compile_seconds: compile_began.elapsed().as_secs(),
+    }
+}

@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 
 use rkyv::{Archive, Deserialize, Serialize};
 
+/// The translator build (`build.rs`: a hash of the translator crates' sources).
+pub const TRANSLATOR_HASH: &str = env!("VICTORY_TRANSLATOR_HASH");
+
 /// Probe env vars that alter emitted SPIR-V; cache is bypassed when any is set.
 ///
 /// `VICTORY_PTR_CHECK` is one of them because it changes every guarded module
