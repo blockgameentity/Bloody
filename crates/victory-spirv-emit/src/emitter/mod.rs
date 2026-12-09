@@ -69,6 +69,7 @@ mod registers;
 mod relative;
 mod root_constants;
 mod scalar;
+mod scalar_scc;
 mod sdwa;
 pub(crate) mod structure;
 mod trans;
@@ -103,6 +104,8 @@ mod tests_lane;
 mod tests_mesh_alloc;
 #[cfg(test)]
 mod tests_mesh_prim;
+#[cfg(test)]
+mod tests_diff_scc;
 #[cfg(test)]
 mod tests_lds;
 #[cfg(test)]

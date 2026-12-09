@@ -212,6 +212,7 @@ impl<'a> Emitter<'a> {
                 if let Reg::S(code) = dst {
                     self.store_i32(b, Reg::S(code.wrapping_add(1)), out_hi);
                 }
+                self.store_scc_nonzero64(b, out_lo, out_hi);
                 return Ok(());
             }
             // `s_bfe_u32` / `s_bfe_i32`: `(value >> offset) & mask`, where the
@@ -232,6 +233,7 @@ impl<'a> Emitter<'a> {
                 if let Reg::S(code) = dst {
                     self.store_i32(b, Reg::S(code.wrapping_add(1)), out_hi);
                 }
+                self.store_scc_nonzero64(b, out_lo, out_hi);
                 return Ok(());
             }
             // `s_and_or_b32`: `(a & b) | c`, the three-input bitwise form.
@@ -684,16 +686,26 @@ impl<'a> Emitter<'a> {
             self.store_i32(b, Reg::Scc, result);
             return Ok(());
         }
+        // SCC's inputs are read before `dst` (which may be a source) changes.
+        let scc_in = super::scalar_scc::SccInputs {
+            a,
+            c: src.get(1).map(|&o| self.scalar_operand(b, inst, o)),
+        };
         let mask_update =
             self.prepare_wave_mask_from_scalar(b, name, dst, result, a_reg, src.get(1).copied());
         self.store_i32(b, dst, result);
         // 64-bit scalar moves, bitwise ops, and `s_cselect_b64` write both
         // `dst` and `dst + 1` (whether `dst` is `EXEC` or a regular SGPR pair).
         let second = src.get(1).copied().unwrap_or(a_reg);
-        if let Some(high) = self.pair_high_of(b, inst, name, dst, a_reg, second)
+        let high = self.pair_high_of(b, inst, name, dst, a_reg, second);
+        if let Some(high) = high
             && let Reg::S(code) = dst
         {
             self.store_i32(b, Reg::S(code.wrapping_add(1)), high);
+        }
+        let wide = high.filter(|_| !name.starts_with("s_bcnt"));
+        if let Some(scc) = super::scalar_scc::scc_of(self, b, name, scc_in, result, wide) {
+            self.store_bit(b, Reg::Scc, scc);
         }
         self.apply_wave_mask_update(b, mask_update);
         Ok(())

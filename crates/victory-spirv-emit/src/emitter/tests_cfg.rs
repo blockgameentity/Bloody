@@ -452,3 +452,28 @@ fn large_cross_arm_tail_sinks_behind_a_flag_without_switch() {
         assert_eq!(res, expected, "a={a}, b={b}, c={c}");
     }
 }
+
+#[test]
+fn loop_exit_tests_the_scc_of_s_and_b32() {
+    // A loop that branches on the SCC `s_and_b32` writes (no `s_cmp`): the
+    // emitter used to leave SCC to the earlier `s_add_u32`'s carry, so the
+    // odd/even arm never changed and the loop ran to `VICTORY_LOOP_LIMIT`
+    // (s0 = 65536) instead of exiting at 7.
+    // 0x00 B0: s0 = 0
+    // 0x04 H : s0 += 1; s1 = s0 & 1 (SCC); if SCC goto X
+    // 0x10 Y : goto H
+    // 0x14 X : if s0 < 6 goto H
+    // 0x1c   : endpgm            -> s0 = 7
+    let code = [
+        s_mov_imm(0, 0),
+        s_add_imm(0, 0, 1),
+        0x8701_8100, // s_and_b32 s1, s0, 1
+        0xBF85_0001, // s_cbranch_scc1 0x14
+        0xBF82_FFFC, // s_branch 0x04
+        s_cmp_lt_imm(0, 6),
+        0xBF85_FFFA, // s_cbranch_scc1 0x04
+        S_ENDPGM,
+    ];
+    let (_, s0) = run_structured_s(&code, 0);
+    assert_eq!(s0, 7);
+}

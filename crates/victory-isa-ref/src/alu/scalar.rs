@@ -48,10 +48,9 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         SBreveB32 => (reverse_bits32(a), None),
         // `s_cselect_b32` takes the first source when SCC is set (`SCC ? S0 : S1`).
         SCselectB32 => (if operands.scc { a } else { b }, None),
-        // `s_absdiff_i32` sets SCC when the second source is unsigned-greater
-        // than the first, and answers all-ones when the difference is
-        // `INT_MIN`'s magnitude.
-        SAbsdiffI32 => (absdiff_i32(sa, sb), Some(b > a)),
+        // `s_absdiff_i32` answers all-ones when the difference is `INT_MIN`'s
+        // magnitude; its SCC is the result's (`D != 0`, below).
+        SAbsdiffI32 => (absdiff_i32(sa, sb), None),
         SSextI32I8 => (sign_extend(a, 8), None),
         SSextI32I16 => (sign_extend(a, 16), None),
         SBitset0B32 => (a & !(1 << (b & 31)), None),
@@ -69,13 +68,23 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
 
         // Wrapping add/sub; carry out (unsigned) and overflow (signed) both
         // land in SCC on GFX10.
-        SAddU32 | SAddI32 => {
+        SAddU32 => {
             let (sum, carry) = a.overflowing_add(b);
             (sum, Some(carry))
         }
-        SSubU32 | SSubI32 => {
+        SSubU32 => {
             let (diff, borrow) = a.overflowing_sub(b);
             (diff, Some(borrow))
+        }
+        // The signed forms set SCC on signed overflow, not on the carry
+        // (RDNA2 ISA: `SCC = S0[31] == S1[31] && S0[31] != D[31]` for add).
+        SAddI32 => {
+            let (sum, over) = sa.overflowing_add(sb);
+            (sum as u32, Some(over))
+        }
+        SSubI32 => {
+            let (diff, over) = sa.overflowing_sub(sb);
+            (diff as u32, Some(over))
         }
         SAddcU32 => {
             let (partial, c1) = a.overflowing_add(b);
@@ -88,10 +97,11 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
             (diff, Some(c1 || c2))
         }
 
-        SMinI32 => (sa.min(sb) as u32, None),
-        SMinU32 => (a.min(b), None),
-        SMaxI32 => (sa.max(sb) as u32, None),
-        SMaxU32 => (a.max(b), None),
+        // SCC = whether S0 was the one chosen (`S0 < S1` for min).
+        SMinI32 => (sa.min(sb) as u32, Some(sa < sb)),
+        SMinU32 => (a.min(b), Some(a < b)),
+        SMaxI32 => (sa.max(sb) as u32, Some(sa > sb)),
+        SMaxU32 => (a.max(b), Some(a > b)),
 
         SAndB32 => (a & b, None),
         SOrB32 => (a | b, None),
@@ -159,6 +169,29 @@ pub(super) fn eval(op: Op, operands: &Operands, _field: Field, out: &mut Outputs
         _ => unreachable!("{} is not a scalar instruction", op.name()),
     };
 
+    // Bitwise, shift, bit-field and absolute-difference results set SCC when
+    // they are not zero (RDNA2 ISA: `SCC = (D != 0)`).
+    let scc = scc.or_else(|| {
+        matches!(
+            op,
+            SNotB32
+                | SAndB32
+                | SOrB32
+                | SXorB32
+                | SAndn2B32
+                | SOrn2B32
+                | SNandB32
+                | SNorB32
+                | SXnorB32
+                | SLshlB32
+                | SLshrB32
+                | SAshrI32
+                | SBfeU32
+                | SBfeI32
+                | SAbsdiffI32
+        )
+        .then_some(value != 0)
+    });
     out.scalar = value;
     if let Some(scc) = scc {
         out.scc = scc;

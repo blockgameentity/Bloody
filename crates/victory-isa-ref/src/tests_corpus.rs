@@ -227,14 +227,15 @@ fn scalar_moves_adds_and_field_shifts() {
         0,
         "the first source is the value"
     );
-    // s_add_i32 wraps, and SCC is the unsigned carry out of the sum.
+    // s_add_i32 wraps, and SCC is signed overflow (RDNA2 ISA:
+    // `SCC = S0[31] == S1[31] && S0[31] != D[31]`), not the carry.
     assert_eq!(one(Op::SAddI32, &[0x7fff_ffff, 1]), 0x8000_0000);
     assert!(
-        !scc(Op::SAddI32, 0x7fff_ffff, 1),
-        "SCC is the unsigned carry, and this one fits"
+        scc(Op::SAddI32, 0x7fff_ffff, 1),
+        "INT_MAX + 1 overflows as signed"
     );
     assert_eq!(one(Op::SAddI32, &[0xffff_ffff, 1]), 0);
-    assert!(scc(Op::SAddI32, 0xffff_ffff, 1));
+    assert!(!scc(Op::SAddI32, 0xffff_ffff, 1), "-1 + 1 carries but does not overflow");
     assert_eq!(one(Op::SAddI32, &[1, 2]), 3);
     assert!(!scc(Op::SAddI32, 1, 2));
     // s_max_i32 is signed: INT_MIN is below everything.

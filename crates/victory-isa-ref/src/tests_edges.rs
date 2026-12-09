@@ -57,12 +57,14 @@ fn scalar_forms_are_the_uniform_vector_ops() {
         &Operands::with(&[7.into(), 9.into()]).scc(false),
     );
     assert_eq!(out.scalar, 9);
-    // s_absdiff_i32 sets SCC when the second source is unsigned-greater.
+    // s_absdiff_i32 sets SCC when the result is not zero (RDNA2 ISA:
+    // `SCC = (D != 0)`).
     assert_eq!(one(Op::SAbsdiffI32, &[5, 2]), 3);
-    assert!(!scc(Op::SAbsdiffI32, 5, 2));
+    assert!(scc(Op::SAbsdiffI32, 5, 2));
     assert_eq!(one(Op::SAbsdiffI32, &[2, 5]), 3);
     assert!(scc(Op::SAbsdiffI32, 2, 5));
     assert_eq!(one(Op::SAbsdiffI32, &[7, 7]), 0);
+    assert!(!scc(Op::SAbsdiffI32, 7, 7));
     // The difference of the two extremes is one bit wider than either: it
     // saturates at all ones instead of wrapping to 1.
     assert_eq!(
@@ -70,12 +72,12 @@ fn scalar_forms_are_the_uniform_vector_ops() {
         0xffff_ffff
     );
     assert!(
-        !scc(Op::SAbsdiffI32, INT_MIN, INT_MAX as u32),
-        "0x7fff_ffff is not above 0x8000_0000"
+        scc(Op::SAbsdiffI32, INT_MIN, INT_MAX as u32),
+        "the saturated difference is not zero"
     );
     assert!(
         scc(Op::SAbsdiffI32, INT_MAX as u32, INT_MIN),
-        "and the other way round it is"
+        "in either order"
     );
     // s_pack_ll_b32_b16: the low half of each, the second above the first.
     assert_eq!(
