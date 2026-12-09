@@ -106,6 +106,23 @@ pub(crate) fn reads_ring(subs: &[Vec<CmdRec>]) -> bool {
     })
 }
 
+/// Byte ranges `(offset, span)` of the parameter ring the commands read: push descriptor ranges,
+/// descriptor offsets and dynamic offsets (one slice each).
+pub(crate) fn ring_reads(subs: &[Vec<CmdRec>]) -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    for r in subs.iter().flatten() {
+        match r {
+            CmdRec::PushDescriptorBuffer { offset, range, .. } => v.push((*offset, (*range).max(1))),
+            CmdRec::SetDescriptorOffsets { offsets, .. } => v.extend(offsets.iter().map(|o| (*o, 1))),
+            CmdRec::BindDescriptorSets { dynamic_offsets, .. } => v.extend(dynamic_offsets.iter().map(|o| (u64::from(*o), 1))),
+            _ => {}
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Everything the capture thread needs, taken from the live process.
 pub(crate) struct Job {
     dir: PathBuf,
@@ -256,7 +273,7 @@ pub(crate) fn prepare(
     let ring = if ring_handles.is_empty() && !reads_ring(&subs) {
         None
     } else {
-        let r = victory_vulkan::pipeline::read_parameters(0, victory_vulkan::pipeline::PARAMETERS_BYTES);
+        let r = victory_vulkan::pipeline::read_parameter_slices(ring_reads(&subs));
         if r.is_none() {
             gaps.push("the parameter ring could not be read".into());
         }
@@ -267,7 +284,7 @@ pub(crate) fn prepare(
     ranges.sort_by_key(|r| (!referenced_buffers.contains(&r.buffer), r.base));
     tracing::info!(
         total_ms = began.elapsed().as_secs_f64() * 1e3,
-        ring_copy_ms = ring_began.elapsed().as_secs_f64() * 1e3,
+        ring_read_ms = ring_began.elapsed().as_secs_f64() * 1e3,
         commands = subs.iter().map(Vec::len).sum::<usize>(),
         "VICTORY_CAPTURE: title thread prepared the capture (no locks held outside the logged enqueue)"
     );
