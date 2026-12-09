@@ -308,20 +308,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 /// One aligned 32-bit store: the GPU reads the stand-in or the slot. Not into
 /// a slot the title took back (no [`super::stamp::SLOT_MARK`]).
 pub(super) fn store_slot(slot: u64, value: u32) {
-    if !super::stamp::owned(slot) {
-        return;
-    }
-    let at = slot + 24;
-    // SAFETY: `slot` is a 32-byte descriptor slot in title memory (checked by
-    // `descriptor::view` before anything is owed); `at` is inside it.
-    unsafe {
-        if at.is_multiple_of(4) {
-            AtomicU32::from_ptr(at as *mut u32).store(value, Release);
-        } else {
-            (at as *mut u32).write_unaligned(value);
-        }
-    }
-    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 4);
+    super::stamp_cas::store_tex(slot, value, false);
 }
 
 /// The `+24..+32` of an owed slot: the stand-in `0` and the slot's seal.
@@ -333,20 +320,7 @@ fn owed_qword(slot: u64) -> u64 {
 /// own, so [`cas_slot_from_owed`] sees the title reusing the page: a list
 /// node's NULL `next` there is zero, which a plain zero could not tell apart.
 fn clear_slot_qword(slot: u64) {
-    if !super::stamp::owned(slot) {
-        return;
-    }
-    let at = slot + 24;
-    let owed = owed_qword(slot);
-    // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
-    unsafe {
-        if at.is_multiple_of(8) {
-            AtomicU64::from_ptr(at as *mut u64).store(owed, Release);
-        } else {
-            (at as *mut u64).write_unaligned(owed);
-        }
-    }
-    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 8);
+    super::stamp_cas::set_owed(slot);
 }
 
 /// Atomically stores `value` at `+24` ONLY if `+24..+32` still holds

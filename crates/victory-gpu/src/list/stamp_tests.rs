@@ -305,3 +305,60 @@ fn a_copied_record_keeps_its_seal() {
     b[at_b..at_b + 32].copy_from_slice(&a[at_a..at_a + 32]);
     assert!(owned(base_a) && owned(base_b));
 }
+
+/// The race behind `taint1`: a "title" thread rebuilds the slot as a 24-byte
+/// list node at `slot+8` (next, owner, count: the order of `0x4e9b4e2..`) while
+/// another thread stamps it. Once the node is complete, no byte of it may be
+/// ours.
+#[test]
+fn stamping_never_clobbers_a_list_node_the_title_is_building() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+    #[repr(align(32))]
+    struct Slot([AtomicU64; 4]);
+    static SLOT: Slot = Slot([const { AtomicU64::new(0) }; 4]);
+    const OWNER: u64 = 0x0000_00f3_beda_4780;
+    let base = SLOT.0.as_ptr() as u64;
+    let stop = AtomicBool::new(false);
+    let stamped = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut n = 0u32;
+            while !stop.load(Relaxed) {
+                n = n.wrapping_add(1);
+                let (i, generation) = (n.wrapping_mul(0x9E37_79B1) | 1, 0x4001_0000 | (n & 0xffff));
+                // A record we own: tag+i, generation+size, an old address, tex+seal.
+                SLOT.0[0].store(u64::from(i) << 32 | u64::from(VIEW_TAG_FOR_TEST), Relaxed);
+                SLOT.0[1].store(u64::from(generation), Relaxed);
+                SLOT.0[2].store(0x1111, Relaxed);
+                SLOT.0[3].store(u64::from(seal_of(i, generation)) << 32, Release);
+                for _ in 0..(n % 64) {
+                    std::hint::spin_loop();
+                }
+                // The title's node, in its order: next, owner, count (u32).
+                SLOT.0[1].store(0, Release);
+                SLOT.0[2].store(OWNER, Release);
+                let w = SLOT.0[3].load(Relaxed);
+                SLOT.0[3].store(w & !0xffff_ffff | 0x18, Release);
+                for _ in 0..(n % 16) {
+                    std::hint::spin_loop();
+                }
+                assert_eq!(SLOT.0[1].load(Acquire), 0, "next clobbered");
+                assert_eq!(SLOT.0[2].load(Acquire), OWNER, "owner clobbered");
+                assert_eq!(SLOT.0[3].load(Acquire) as u32, 0x18, "count clobbered");
+            }
+        });
+        s.spawn(|| {
+            for k in 0..3_000_000u64 {
+                let a = 0x5000_0000_0000 + k;
+                if stamp_cas::write_size_addr(base, a, 0x40) {
+                    stamped.fetch_add(1, Relaxed);
+                }
+                stamp_cas::store_tex(base, k as u32 | 1, false);
+            }
+            stop.store(true, Relaxed);
+        });
+    });
+    assert!(stamped.load(Relaxed) > 0, "the stamper never got in: the test proves nothing");
+}
+
+const VIEW_TAG_FOR_TEST: u32 = u32::from_le_bytes(*b"vVIE");
