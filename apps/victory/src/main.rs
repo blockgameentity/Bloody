@@ -21,6 +21,7 @@ mod keybinds_ui;
 mod run;
 mod shader;
 mod shader_find;
+mod sass_board;
 mod shader_names;
 mod translate;
 mod ux_context;
@@ -331,6 +332,8 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// SASS scoreboard from a stats run (`VICTORY_GPL=0 VICTORY_SHADER_STATS=1`).
+    SassBoard(sass_board::Args),
     /// The title's names for its shader containers, by the hash a run's log
     /// prints (`PLAN` §24 R2). Builds (or reuses) the table beside the shader
     /// cache, then answers for each hash given.
@@ -519,6 +522,7 @@ fn main() -> Result<()> {
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
         Command::ShaderNames { rpf, hashes } => shader_names::run(rpf, hashes),
+        Command::SassBoard(a) => std::process::exit(sass_board::run(a)?),
         Command::Translate {
             paths,
             validate,
