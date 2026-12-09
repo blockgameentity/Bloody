@@ -32,6 +32,9 @@ use super::cfg_graph::{
 };
 use super::cfg_norm::{NormCfg, NormKind};
 
+mod order;
+use order::compute_emit_order;
+
 /// A node / branch target in the finalized structured CFG plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -499,9 +502,6 @@ impl Structured {
             &synthetic_merges,
         );
 
-        if std::env::var_os("VICTORY_CFG_DUMP").is_some() {
-            dump_plan(&norm, &loops, &selections, &trampolines, &edge_shims, &edge_targets);
-        }
         Structured {
             norm,
             loops,
@@ -530,109 +530,3 @@ impl Structured {
     }
 }
 
-fn compute_emit_order(
-    succs: &[Vec<usize>],
-    loops: &HashMap<usize, LoopPlan>,
-    trampolines: &[TrampolinePlan],
-    edge_shims: &[EdgeShimPlan],
-    edge_targets: &HashMap<(usize, usize), Target>,
-    synthetic_merges: &[bool],
-) -> Vec<Target> {
-    let out_edges = |node: Target| -> Vec<Target> {
-        match node {
-            Target::Block(u) => succs[u]
-                .iter()
-                .map(|&t| edge_targets.get(&(u, t)).copied().unwrap_or(Target::Block(t)))
-                .collect(),
-            Target::LoopContinue(h) => {
-                let mut v = Vec::with_capacity(2);
-                if let Some(lp) = loops.get(&h) {
-                    v.push(lp.eff_merge);
-                }
-                v.push(Target::Block(h));
-                v
-            }
-            Target::Trampoline(idx) => vec![trampolines[idx].target],
-            Target::EdgeShim(idx) => vec![edge_shims[idx].target],
-            Target::SyntheticMerge { .. } => Vec::new(),
-        }
-    };
-
-    let mut seen: HashSet<Target> = HashSet::new();
-    let mut post: Vec<Target> = Vec::new();
-    let mut stack: Vec<(Target, Vec<Target>, usize)> = Vec::new();
-    let start = Target::Block(0);
-    seen.insert(start);
-    stack.push((start, out_edges(start), 0));
-    while let Some((node, edges, idx)) = stack.last_mut() {
-        if *idx < edges.len() {
-            let next = edges[*idx];
-            *idx += 1;
-            if seen.insert(next) {
-                let next_edges = out_edges(next);
-                stack.push((next, next_edges, 0));
-            }
-        } else {
-            post.push(*node);
-            stack.pop();
-        }
-    }
-    post.reverse();
-
-    let mut loop_keys: Vec<usize> = loops.keys().copied().collect();
-    loop_keys.sort_unstable();
-    for h in loop_keys {
-        let node = Target::LoopContinue(h);
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    for idx in 0..trampolines.len() {
-        let node = Target::Trampoline(idx);
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    for idx in 0..edge_shims.len() {
-        let node = Target::EdgeShim(idx);
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    for (idx, &returns) in synthetic_merges.iter().enumerate() {
-        let node = Target::SyntheticMerge { idx, returns };
-        if !seen.contains(&node) {
-            post.push(node);
-        }
-    }
-    post
-}
-
-fn dump_plan(
-    norm: &NormCfg,
-    loops: &HashMap<usize, LoopPlan>,
-    sels: &HashMap<usize, SelectionPlan>,
-    tr: &[TrampolinePlan],
-    shims: &[EdgeShimPlan],
-    et: &HashMap<(usize, usize), Target>,
-) {
-    eprintln!("CFGDUMP n={}", norm.nodes.len());
-    for (i, nd) in norm.nodes.iter().enumerate() {
-        eprintln!("N{i} {:?} -> {:?}", nd.kind, nd.succs);
-    }
-    for (h, l) in loops {
-        eprintln!("LOOP {h} body={:?} merge={:?}", l.body, l.eff_merge);
-    }
-    for (h, s) in sels {
-        eprintln!("SEL {h} logical={:?} eff={:?}", s.logical_merge, s.eff_merge);
-    }
-    for (i, t) in tr.iter().enumerate() {
-        eprintln!("TR {i} -> {:?}", t.target);
-    }
-    for (i, t) in shims.iter().enumerate() {
-        eprintln!("SHIM {i} -> {:?}", t.target);
-    }
-    for ((a, b), t) in et {
-        eprintln!("EDGE {a}->{b} = {t:?}");
-    }
-}
