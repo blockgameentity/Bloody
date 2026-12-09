@@ -18,7 +18,11 @@ use crate::device::Device;
 /// The create flag that asks the driver to keep statistics, or none.
 pub fn flags(device: &Device) -> vk::PipelineCreateFlags {
     if device.extensions.extras.shader_stats {
-        vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+        let mut f = vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+        if std::env::var_os("VICTORY_SASS_DUMP").is_some() {
+            f |= vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR;
+        }
+        f
     } else {
         vk::PipelineCreateFlags::empty()
     }
@@ -77,5 +81,50 @@ pub fn log(device: &Device, pipeline: vk::Pipeline, label: &str) {
             })
             .collect();
         tracing::info!(pipeline = label, executable = %name, stats = %list.join(", "), "shader stats");
+        dump_representations(&ext, pipeline, index as u32, &name, label);
+    }
+}
+
+/// `VICTORY_SASS_DUMP=<dir>`: writes each executable's internal representations
+/// (NVIDIA: the compiled binary, `nvdisasm`-able when it is a cubin, and text
+/// forms) as `<dir>/<label>.<executable>.<n>.<name>`; characters outside
+/// `[A-Za-z0-9-]` in names become `_`.
+fn dump_representations(
+    ext: &ash::khr::pipeline_executable_properties::Device,
+    pipeline: vk::Pipeline,
+    index: u32,
+    exe: &str,
+    label: &str,
+) {
+    let Some(dir) = std::env::var_os("VICTORY_SASS_DUMP") else {
+        return;
+    };
+    let at = vk::PipelineExecutableInfoKHR::default().pipeline(pipeline).executable_index(index);
+    // SAFETY: the two-call form; the first call fills names and sizes.
+    let Ok(n) = (unsafe { ext.get_pipeline_executable_internal_representations_len(&at) }) else {
+        return;
+    };
+    let mut reps = vec![vk::PipelineExecutableInternalRepresentationKHR::default(); n];
+    // SAFETY: `reps` holds `n` default entries; `p_data` is null so only sizes come back.
+    if unsafe { ext.get_pipeline_executable_internal_representations(&at, &mut reps) }.is_err() {
+        return;
+    }
+    let mut bufs: Vec<Vec<u8>> = reps.iter().map(|r| vec![0u8; r.data_size]).collect();
+    for (r, b) in reps.iter_mut().zip(bufs.iter_mut()) {
+        r.p_data = b.as_mut_ptr().cast();
+    }
+    // SAFETY: each `p_data` points at a buffer of its `data_size`.
+    if unsafe { ext.get_pipeline_executable_internal_representations(&at, &mut reps) }.is_err() {
+        return;
+    }
+    let clean = |s: &str| {
+        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>()
+    };
+    let label = clean(&label.chars().take(150).collect::<String>());
+    let _ = std::fs::create_dir_all(&dir);
+    for (i, (r, b)) in reps.iter().zip(&bufs).enumerate() {
+        let name = r.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let path = std::path::Path::new(&dir).join(format!("{label}.{exe}.{i}.{}", clean(&name)));
+        let _ = std::fs::write(path, &b[..r.data_size.min(b.len())]);
     }
 }
