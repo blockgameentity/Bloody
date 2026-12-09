@@ -716,6 +716,7 @@ pub fn soak_with_env(
         device_fault,
         triage,
         zero_pass,
+        milestones: crate::milestones::Milestones::from_log(std::path::Path::new(&log_file)),
         vuids,
         vs_lines: Vec::new(),
         golden,

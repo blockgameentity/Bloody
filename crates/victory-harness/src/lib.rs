@@ -18,6 +18,8 @@ pub mod gpu_guard;
 pub mod gpu_lines;
 pub mod gpu_strikes;
 pub mod hot_shaders;
+pub mod milestones;
+pub mod milestones_report;
 pub mod kernel_fault;
 pub mod picture;
 pub mod picture_diff;
@@ -63,3 +65,5 @@ pub fn headless_setting() -> Option<String> {
 pub fn headless() -> bool {
     std::env::var_os("VICTORY_HEADLESS").is_some_and(|v| v != "0")
 }
+#[cfg(test)]
+mod milestones_tests;

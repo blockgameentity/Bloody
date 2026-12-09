@@ -203,3 +203,26 @@ mod tests {
         assert!(!text.contains('['));
     }
 }
+
+/// One line per 10 s tick (called by `list::indirect_stats`): how many
+/// pipelines wait on the async compile lanes and how many binds are pending.
+/// The harness' milestone detector reads `compile queue depth` from the log.
+pub(crate) fn log_queue_depth() {
+    use super::async_make::{pending, Lane};
+    let lanes = [
+        Lane::FastGraphics,
+        Lane::Lighting,
+        Lane::Graphics,
+        Lane::GiantGraphics,
+        Lane::Compute,
+        Lane::BigCompute,
+        Lane::GiantCompute,
+    ];
+    let total: u64 = lanes.iter().map(|l| pending(*l)).sum();
+    tracing::info!(
+        frame = crate::frame::current(),
+        queued = total,
+        pending_binds = super::vulkan::pending(),
+        "compile queue depth"
+    );
+}

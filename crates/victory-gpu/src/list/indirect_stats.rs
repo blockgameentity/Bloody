@@ -146,6 +146,7 @@ fn maybe_log() {
         TOT_NONZERO[2].load(Relaxed),
         TOT_NONZERO[3].load(Relaxed),
     ];
+    crate::pipeline::log_queue_depth();
     tracing::info!(
         frame = crate::frame::current(),
         window_s = WINDOW_SECS,

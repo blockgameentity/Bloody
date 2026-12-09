@@ -1314,6 +1314,10 @@ pub(crate) mod draw_state;
 #[cfg(not(windows))]
 mod counters;
 #[cfg(not(windows))]
+pub(crate) use counters::log_queue_depth;
+#[cfg(windows)]
+pub(crate) fn log_queue_depth() {}
+#[cfg(not(windows))]
 pub(crate) mod inject;
 /// Why a bind became a bind of no pipeline.
 #[cfg(not(windows))]
