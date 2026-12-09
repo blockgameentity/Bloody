@@ -136,11 +136,31 @@ impl<'a> Emitter<'a> {
             .and_then(|g| g.get(at))
             .copied()
             .flatten();
+        // A collective instruction (a lane read, the first active lane, a
+        // mask's prefix count) needs *every* invocation of its console wave,
+        // masked off or not: the owner of a lane the program reads publishes
+        // its register whether or not EXEC has it, and a half with no active
+        // lane still takes part. It runs unguarded, and keeps its lane's old
+        // vector result where the guard says the lane is off
+        // (`lane_rendezvous.rs`).
+        if guard.is_some() && self.is_collective(inst) {
+            self.close_guard(b);
+            self.lds_barrier_before_inst(b, i, inst);
+            self.lane_xchg.active = guard.and_then(|g| self.lane_bit(b, g));
+            self.lane_xchg.collective = true;
+            self.instruction(b, inst);
+            self.lane_xchg.collective = false;
+            self.lane_xchg.active = None;
+            self.lds_barrier_after_inst(i, inst);
+            return;
+        }
         let Some(guard) = guard else {
             self.close_guard(b);
             self.lds_barrier_before_inst(b, i, inst);
             self.lane_xchg_before_inst(b, i, inst);
+            self.lane_xchg.collective = self.is_collective(inst);
             self.instruction(b, inst);
+            self.lane_xchg.collective = false;
             self.lds_barrier_after_inst(i, inst);
             return;
         };

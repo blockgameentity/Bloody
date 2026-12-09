@@ -541,9 +541,11 @@ impl<'a> Emitter<'a> {
         } else {
             result
         };
-        self.store_i32(b, dst, result);
+        let kept = self.collective_keep(b, name, dst, result);
+        self.store_i32(b, dst, kept);
         if is_compare(name) && !name.starts_with("v_cmpx_") {
             let pred = b.inotequal(self.types.bool_, result, zero);
+            let pred = self.collective_pred(b, pred);
             self.record_wave_mask_ballot(b, dst, pred);
         }
         Ok(())

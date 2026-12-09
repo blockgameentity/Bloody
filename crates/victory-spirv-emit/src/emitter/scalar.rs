@@ -527,6 +527,7 @@ impl<'a> Emitter<'a> {
                     let ballot = b.group_ballot(uvec4, group, pred);
                     // GroupOperation::Reduce = 0.
                     let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+                    let count = self.wave_count_total(b, count);
                     b.bitcast(i32_, count)
                 } else {
                     let c = self.high_dword(b, inst, a_reg);

@@ -7,7 +7,7 @@ use victory_spirv::parse::parse;
 
 use super::tests::{compute_module, count};
 use super::tests_lane::try_compute;
-use super::tests_valu::{V0, smov, vop3};
+use super::tests_valu::{V0, smov, vop1, vop3};
 
 /// Serializes tests that set the process-wide host wave.
 static WAVE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -179,4 +179,58 @@ fn a_wave64_host_needs_no_exchange() {
     let module = compute_module(&words, 16);
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
     assert_eq!(count(&module, Op::ControlBarrier), 0);
+}
+
+fn translate32(words: &[u32]) -> Vec<u8> {
+    let module = at_wave32(|| compute_module(words, 16));
+    module
+}
+
+/// `v_readfirstlane_b32` on a split wave: the first active lane of the *whole*
+/// console wave, so a rendezvous of the halves' summaries and no subgroup
+/// broadcast (which would give the upper half its own first lane).
+#[test]
+fn readfirstlane_on_a_split_wave_is_a_rendezvous() {
+    let mut words = vop1(0x002, 2, V0 + 8);
+    words.push(0xBF81_0000);
+    let module = translate32(&words);
+    assert_eq!(count(&module, Op::GroupNonUniformBroadcastFirst), 2, "only the two elections");
+    assert_eq!(count(&module, Op::AtomicIAdd), 2);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1, "the half's first lane");
+}
+
+/// The prefix count of a mask (`v_mbcnt_lo` of an SGPR mask) starts the upper
+/// half after the lower half's set bits; the lane-id idiom (`-1`) does not
+/// exchange anything.
+#[test]
+fn mbcnt_of_a_mask_counts_across_the_halves_and_the_idiom_does_not() {
+    let mut mask = smov(4, 1);
+    mask.extend(vop3(0x365, 0, [4, 128, 0])); // v_mbcnt_lo_u32_b32 v0, s4, 0
+    mask.push(0xBF81_0000);
+    assert_eq!(count(&translate32(&mask), Op::AtomicIAdd), 2);
+    let mut idiom = vop3(0x365, 0, [193, 128, 0]);
+    idiom.push(0xBF81_0000);
+    assert_eq!(count(&translate32(&idiom), Op::AtomicIAdd), 0);
+}
+
+/// `s_bcnt1_i32_b64 s2, exec` counts the console wave: its own half's ballot
+/// plus the other half's.
+#[test]
+fn bcnt1_of_exec_totals_both_halves() {
+    let module = translate32(&[0xBE82_107E, 0xBF81_0000]);
+    assert_eq!(count(&module, Op::AtomicIAdd), 2);
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
+}
+
+/// A lane read under a lane guard (a `v_cmpx` before it) still takes part with
+/// every invocation: the module is valid and has the exchange, with no
+/// shuffle.
+#[test]
+fn a_guarded_readlane_still_exchanges() {
+    let mut words = vec![0x7DA8_00C0]; // v_cmpx_gt_u32 exec, 64, v0
+    words.extend(vop3(0x360, 3, [V0 + 8, 128 + 5, 0]));
+    words.push(0xBF81_0000);
+    let module = translate32(&words);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
+    assert_eq!(count(&module, Op::AtomicIAdd), 2);
 }
