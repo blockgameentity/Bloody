@@ -68,6 +68,8 @@ pub(crate) struct LaneXchg {
     pub(crate) aux: Option<Id>,
     /// This invocation's count of exchanges made.
     pub(crate) phase: Option<Id>,
+    /// Polls this invocation has spent in all its rendezvous waits.
+    pub(crate) spent: Option<Id>,
     /// Set while a collective instruction runs unguarded ([`super::lane_rendezvous`]).
     pub(crate) collective: bool,
     /// That instruction's own lane-active bit, when the lane analysis gave it a guard.
@@ -144,6 +146,7 @@ impl LaneXchg {
             counters: None,
             aux: None,
             phase: None,
+            spent: None,
             collective: false,
             active: None,
         }

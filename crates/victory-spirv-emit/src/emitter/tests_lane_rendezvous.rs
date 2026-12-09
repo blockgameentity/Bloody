@@ -210,3 +210,31 @@ fn first_lane_prefix_and_count_match_the_console_over_64_lanes() {
         }
     }
 }
+
+/// The wait protocol with the partner absent, in the look-back loop's shape:
+/// 65,535 trips of two waits each. With only a per-wait bound every wait runs
+/// it out (the arrival counter is behind for good); with the invocation's
+/// total budget the polls stop at `TOTAL_SPIN_LIMIT` however many trips.
+#[test]
+fn an_absent_partner_costs_a_bounded_total_of_polls() {
+    use super::lane_rendezvous::TOTAL_SPIN_LIMIT;
+    let count = AtomicU32::new(0);
+    let mut spent = 0u64;
+    for n in 0..65_535u32 {
+        let (published, consumed) = targets(n);
+        count.fetch_add(1, Ordering::AcqRel);
+        for target in [published, consumed] {
+            let mut spins = 0u32;
+            while count.load(Ordering::Acquire) < target
+                && spins < SPIN_LIMIT
+                && spent < u64::from(TOTAL_SPIN_LIMIT)
+            {
+                spins += 1;
+                spent += 1;
+            }
+        }
+        count.fetch_add(1, Ordering::AcqRel);
+    }
+    assert!(spent <= u64::from(TOTAL_SPIN_LIMIT));
+    assert!(spent < 65_535 * 2 * u64::from(SPIN_LIMIT) / 100, "far below the per-wait product");
+}

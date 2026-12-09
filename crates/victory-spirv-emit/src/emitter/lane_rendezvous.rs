@@ -49,8 +49,14 @@ const WORKGROUP: u32 = 2;
 const ACQ_REL: u32 = 0x108;
 /// `Acquire | WorkgroupMemory`.
 const ACQUIRE: u32 = 0x102;
-/// Polls of the counter before a waiter gives up (about a millisecond).
-pub(crate) const SPIN_LIMIT: u32 = 1 << 20;
+/// Polls of the counter before one wait gives up.
+pub(crate) const SPIN_LIMIT: u32 = 1 << 12;
+/// Polls an invocation may spend in *all* its waits together. A wait whose
+/// partner never comes leaves the arrival counter behind for good, so every
+/// later wait times out too: inside a look-back loop of up to 65,535 trips a
+/// per-wait bound alone was 2 x 2^20 x 65,535 polls (hours; `Xid 109`). Once
+/// the budget is spent a wait does not wait and the stale word is read.
+pub(crate) const TOTAL_SPIN_LIMIT: u32 = 1 << 18;
 
 /// Arrivals that complete the publish and the read of exchange `n`.
 pub(crate) const fn targets(n: u32) -> (u32, u32) {
@@ -105,6 +111,9 @@ impl Emitter<'_> {
         let zero = b.constant_u32(0);
         b.store(phase, zero);
         self.lane_xchg.phase = Some(phase);
+        let spent = self.new_variable(b, u32_);
+        b.store(spent, zero);
+        self.lane_xchg.spent = Some(spent);
         let ptr = b.pointer(StorageClass::Workgroup, u32_);
         let index = b.load(u32_, index_var);
         let mine = b.access_chain(ptr, count, &[index]);
@@ -371,6 +380,15 @@ impl Emitter<'_> {
         let waited = b.load(u32_, spins);
         let limit = b.constant_u32(SPIN_LIMIT);
         let patient = b.ult(bool_, waited, limit);
+        let patient = match self.lane_xchg.spent {
+            Some(spent) => {
+                let all = b.load(u32_, spent);
+                let cap = b.constant_u32(TOTAL_SPIN_LIMIT);
+                let frugal = b.ult(bool_, all, cap);
+                b.logical_and(bool_, patient, frugal)
+            }
+            None => patient,
+        };
         let pending = b.logical_not(bool_, arrived);
         let go = b.logical_and(bool_, pending, patient);
         b.loop_merge(exit_block, cont_block, 0);
@@ -381,6 +399,11 @@ impl Emitter<'_> {
         let step = b.constant_u32(1);
         let again = b.iadd(u32_, again, step);
         b.store(spins, again);
+        if let Some(spent) = self.lane_xchg.spent {
+            let all = b.load(u32_, spent);
+            let all = b.iadd(u32_, all, step);
+            b.store(spent, all);
+        }
         b.branch(cont_block);
         b.label(cont);
         self.block = cont;

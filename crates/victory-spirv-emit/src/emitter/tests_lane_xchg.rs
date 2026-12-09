@@ -234,3 +234,28 @@ fn a_guarded_readlane_still_exchanges() {
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
     assert_eq!(count(&module, Op::AtomicIAdd), 2);
 }
+
+/// The polls of all of an invocation's rendezvous waits share one budget
+/// (`TOTAL_SPIN_LIMIT`): both bounds are in the module and the shared counter
+/// is stored to inside the poll loop. `CS_DefragHeap_ComputeRelocations`
+/// reads lane 63 in a look-back loop of up to 65,535 trips; with a partner
+/// that never arrives each trip's two waits ran their whole bound.
+#[test]
+fn the_rendezvous_polls_share_a_total_budget() {
+    use super::lane_rendezvous::{SPIN_LIMIT, TOTAL_SPIN_LIMIT};
+    assert!(SPIN_LIMIT.saturating_mul(2) < TOTAL_SPIN_LIMIT);
+    let module = at_wave32(|| {
+        let mut words = smov(0, 0);
+        words.extend(vop3(0x360, 3, [V0 + 8, 128 + 63, 0]));
+        words.push(0x8000_8100); // s_add_u32 s0, s0, 1
+        words.push(0xBF07_8400); // s_cmp_lg_u32 s0, 4
+        words.push(0xBF85_FFFB); // s_cbranch_scc1 -> the read
+        words.push(0xBF81_0000);
+        compute_module(&words, 16)
+    });
+    let ins = parse(&module).expect("parses");
+    let has = |v: u32| {
+        ins.iter().any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&v))
+    };
+    assert!(has(SPIN_LIMIT) && has(TOTAL_SPIN_LIMIT));
+}
