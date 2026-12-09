@@ -30,6 +30,22 @@ Notes for anyone — human or agent — working in this repository.
   `crates/victory-settings/src/constants.rs`. Never ship zero-placeholder
   SHA-256 digests or byte sizes.
 
+## RAM: 31 GB shared with the desktop, never OOM it
+
+A game load takes 9-16 GB, a 19f092b5-class compile up to 20 GB, and every worktree builds its own
+target dir. On 2026-12-09 20:57 a soak started with `--max-rss 32768` (more than the machine has) plus
+a shader gate and compile A/Bs from other agents OOM-killed the session. Rules:
+
+- **Every heavy job runs through `scripts/heavy <cmd>`** (game loads, `cargo xtask shaders`, warms,
+  `precompile`, compile A/Bs, giant single-shader compiles). It puts the job into the shared
+  `victory-heavy.slice`, capped at 22 GB in total across all worktrees, so the kernel kills one of the
+  jobs and not the desktop or the agents. `scripts/gpu` already goes through it. `HEAVY_JOB_MAX=12G`
+  caps a single job further.
+- `--max-rss` / `--max-pss` never above 16384 for a game load, and never above physical RAM.
+- At most one game load and one archive-wide job (gate/warm/precompile) at a time across all agents;
+  `CARGO_BUILD_JOBS=8`, `--jobs 8` for gates, `nice -n 19` for CPU jobs.
+- Check `free -g` before starting a heavy job; wait while `available` is under 12 GB.
+
 ## Project Goal
 
 Accelerate progression as fast as possible — optimizations and performance
