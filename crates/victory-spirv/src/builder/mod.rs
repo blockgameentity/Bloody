@@ -15,6 +15,7 @@ mod arith;
 mod atomics;
 mod constants;
 mod decorate;
+mod fold;
 mod function;
 pub mod images;
 mod memory;
@@ -103,6 +104,8 @@ pub struct Builder {
     /// insertion); an open-addressed table, so a lookup touches one cache line
     /// instead of walking a bucket pointer.
     pub(super) constant_cache: ConstantCache,
+    /// One-word scalar constants by id: `(type, word)`, for [`fold`].
+    pub(super) scalar32: rustc_hash::FxHashMap<u32, (u32, u32)>,
     /// Module-scope variables referenced by the entry point (SPIR-V 1.4+).
     interface: Vec<Id>,
     /// Input/output globals, the only interface allowed before SPIR-V 1.4.

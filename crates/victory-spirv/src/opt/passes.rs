@@ -10,6 +10,7 @@ use crate::ops::Op;
 
 use super::Meta;
 use super::info::{Inst, OpInfo, for_each_id_pos, rewrite_id_operands};
+use super::liveness::dead_stores;
 
 /// Resolves an ID through the alias table with path compression.
 #[inline]
@@ -142,6 +143,7 @@ pub(super) fn pass_forward_and_fold(
     let mut bb_val: FxHashMap<u32, u32> = FxHashMap::default();
     let mut bb_last_store: FxHashMap<u32, usize> = FxHashMap::default();
     let mut bb_bitcast: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    let mut bb_cse: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
     let mut fn_blocks = vec![0u32; meta.bound];
     let mut scan_fn = 0usize;
     for &inst in insts {
@@ -168,6 +170,7 @@ pub(super) fn pass_forward_and_fold(
             bb_val.clear();
             bb_last_store.clear();
             bb_bitcast.clear();
+            bb_cse.clear();
             continue;
         }
         if op == Op::FunctionEnd as u32 || op == Op::Label as u32 {
@@ -181,6 +184,7 @@ pub(super) fn pass_forward_and_fold(
             bb_val.clear();
             bb_last_store.clear();
             bb_bitcast.clear();
+            bb_cse.clear();
             continue;
         }
         let ops = inst.ops_mut(func_buf);
@@ -275,6 +279,32 @@ pub(super) fn pass_forward_and_fold(
                 }
             }
         }
+        if !dead[i] && cse_candidate(meta, inst, infos[i], func_buf) {
+            let ops = inst.ops_mut(func_buf);
+            let res = ops[1];
+            if !meta.decorated[res as usize] {
+                rewrite_id_operands(infos[i], ops, &meta.res_type, &meta.int_width, |cur| {
+                    if (cur as usize) < meta.bound && alias[cur as usize] != 0 {
+                        resolve(&mut alias, cur)
+                    } else {
+                        cur
+                    }
+                });
+                let mut key = Vec::with_capacity(ops.len());
+                key.push(op);
+                key.push(ops[0]);
+                key.extend_from_slice(&ops[2..]);
+                match bb_cse.get(&key) {
+                    Some(&existing) => {
+                        alias[res as usize] = existing;
+                        dead[i] = true;
+                    }
+                    None => {
+                        bb_cse.insert(key, res);
+                    }
+                }
+            }
+        }
     }
 
     // Rewrite every surviving instruction's ID operands (including OpPhi back-edges).
@@ -366,6 +396,50 @@ pub(super) fn pass_dce_and_prune(
         dead,
         &mut worklist,
     );
+
+    // Pass 2b: stores no later load can observe (liveness over the CFG),
+    // then the loads and values that only they kept alive.
+    for _ in 0..4 {
+        let stores = dead_stores(
+            meta,
+            insts,
+            infos,
+            simple_var,
+            &inst_in_ext_fn,
+            func_buf,
+            dead,
+        );
+        if stores.is_empty() {
+            break;
+        }
+        for i in stores {
+            dead[i] = true;
+            let ops = insts[i].ops(func_buf);
+            dec_operands(
+                meta,
+                insts,
+                infos,
+                func_buf,
+                &def_inst,
+                infos[i],
+                ops,
+                &mut use_count,
+                dead,
+                &mut worklist,
+            );
+        }
+        drain_dce(
+            meta,
+            insts,
+            infos,
+            func_buf,
+            &def_inst,
+            &mut use_count,
+            &mut load_count,
+            dead,
+            &mut worklist,
+        );
+    }
 
     // Pass 3a: In functions with external effects, drop dead stores to simple
     // Function variables that have 0 remaining loads, cascading into DCE.
@@ -490,4 +564,24 @@ fn drain_dce(
             meta, insts, infos, func_buf, def_inst, infos[i], ops, use_count, dead, worklist,
         );
     }
+}
+
+/// Whether `inst` is a pure value whose twin in the same block can stand in
+/// for it (`pass_forward_and_fold`'s intra-block CSE). Loads, pointers, phis,
+/// derivatives (which depend on the neighbouring invocations) and the
+/// instructions the pass already forwards by their own rules are left out.
+fn cse_candidate(meta: &Meta, inst: Inst, info: OpInfo, buf: &[u32]) -> bool {
+    let op = u32::from(inst.op);
+    info.has_res_ty_and_id
+        && inst.words >= 4
+        && op != Op::Load as u32
+        && op != Op::Variable as u32
+        && op != Op::Phi as u32
+        && op != Op::AccessChain as u32
+        && op != Op::InBoundsAccessChain as u32
+        && op != Op::UntypedAccessChainKHR as u32
+        && op != Op::Bitcast as u32
+        && op != Op::CopyObject as u32
+        && !(Op::DPdx as u32..=Op::FwidthCoarse as u32).contains(&op)
+        && meta.is_pure_inst(inst, info, buf)
 }

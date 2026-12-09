@@ -107,7 +107,7 @@ impl Builder {
 
     /// An `OpConstant` of `ty` whose literal words are `words`. Cached by
     /// `(type, words)`, so asking twice emits one constant.
-    fn constant_typed(&mut self, ty: Id, words: &[u32]) -> Id {
+    pub(super) fn constant_typed(&mut self, ty: Id, words: &[u32]) -> Id {
         let key = ConstantKey::new(ty, words);
         let hash = hash_of(&key);
         if let Some(existing) = self.constant_cache.get(&key, hash) {
@@ -116,6 +116,9 @@ impl Builder {
         let id = self.module.id();
         self.module.op(Op::Constant, Some(ty), Some(id), words);
         self.constant_cache.insert(key, hash, id);
+        if let [word] = words {
+            self.scalar32.insert(id.0, (ty.0, *word));
+        }
         id
     }
 }

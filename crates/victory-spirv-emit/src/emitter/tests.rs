@@ -563,9 +563,10 @@ fn buffer_format_d16_packs_and_unpacks_halves() {
         8,
         layout,
     );
-    // One pack per register of the load; the store unpacks one per register
-    // it reads, per channel.
-    assert_eq!(count(&module, Op::ExtInst), 2 + 4);
+    // One pack per register of the load; the store unpacks each register it
+    // reads once: the two channels of a register share the unpack (the
+    // optimizer merges the identical `UnpackHalf2x16`s of a block).
+    assert_eq!(count(&module, Op::ExtInst), 2 + 2);
 }
 
 /// A wave64 program on a host whose subgroup is 32 lanes: the emitter reads

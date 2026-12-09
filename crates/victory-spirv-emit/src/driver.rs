@@ -36,6 +36,8 @@ pub struct Translation {
     /// position: what a geometry stage between it and the pixel shader passes
     /// on (`crate::rect_gs`).
     pub vertex_outputs: Vec<u32>,
+    /// The module is the per-lane state machine, not structured control flow.
+    pub machine: bool,
 }
 
 impl Translation {
@@ -274,6 +276,7 @@ fn translation(
     emitter: crate::emitter::Emitter<'_>,
 ) -> Translation {
     Translation {
+        machine: emitter.use_machine,
         spirv,
         stage: program.stage,
         user_data: emitter.user_data,

@@ -70,7 +70,6 @@ binary! {
     sgt => SGreaterThan,
     uge => UGreaterThanEqual,
     sge => SGreaterThanEqual,
-    ford_equal => FOrdEqual,
     ford_not_equal => FOrdNotEqual,
     ford_less_than => FOrdLessThan,
     ford_less_than_equal => FOrdLessThanEqual,
@@ -84,8 +83,6 @@ binary! {
     funord_greater_than_equal => FUnordGreaterThanEqual,
     logical_equal => LogicalEqual,
     logical_not_equal => LogicalNotEqual,
-    logical_or => LogicalOr,
-    logical_and => LogicalAnd,
     vector_times_scalar => VectorTimesScalar,
     matrix_times_vector => MatrixTimesVector,
     matrix_times_scalar => MatrixTimesScalar,
@@ -98,7 +95,6 @@ unary! {
     fnegate => FNegate,
     snegate => SNegate,
     bitwise_not => Not,
-    logical_not => LogicalNot,
     any => Any,
     all => All,
     isnan => IsNan,
@@ -121,14 +117,6 @@ unary! {
 }
 
 impl Builder {
-    /// `OpSelect`: `condition` picks between `a` and `b`.
-    pub fn select(&mut self, ty: Id, condition: Id, a: Id, b: Id) -> Id {
-        let id = self.module.id();
-        self.module
-            .op(Op::Select, Some(ty), Some(id), &[condition.0, a.0, b.0]);
-        id
-    }
-
     /// `OpUMulExtended`: the 64-bit unsigned product as a struct of its two
     /// 32-bit halves.
     pub fn umul_extended(&mut self, ty: Id, a: Id, b: Id) -> Id {
@@ -274,13 +262,6 @@ impl Builder {
         let id = self.module.id();
         self.module
             .op(Op::ConvertPtrToU, Some(ty), Some(id), &[value.0]);
-        id
-    }
-
-    /// `OpBitcast`: the same bits under another type.
-    pub fn bitcast(&mut self, ty: Id, value: Id) -> Id {
-        let id = self.module.id();
-        self.module.op(Op::Bitcast, Some(ty), Some(id), &[value.0]);
         id
     }
 

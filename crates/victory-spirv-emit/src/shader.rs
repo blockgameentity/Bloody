@@ -70,6 +70,7 @@ impl HostShader {
             vertex_inputs: self.vertex_inputs,
             // Not kept by a host shader: a pipeline that needs them translates.
             vertex_outputs: Vec::new(),
+            machine: false,
         }
     }
 
