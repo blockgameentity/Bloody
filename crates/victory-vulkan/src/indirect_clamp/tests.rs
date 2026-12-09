@@ -394,3 +394,32 @@ fn the_switch_is_read_once_and_defaults_on() {
     let off = std::env::var_os("VICTORY_INDIRECT_CLAMP").is_some_and(|v| v == "0");
     assert_eq!(enabled(), !off);
 }
+
+#[test]
+fn records_between_two_draws_are_not_copied_or_judged() {
+    // Two draws 3 KiB apart: the 255 records between them are not read by
+    // any draw (other data of the buffer) and must not be copied, clamped
+    // or counted.
+    let cmds = vec![mesh(7, 0, 1), mesh(7, 12 * 256, 1)];
+    let p = plan(&cmds);
+    let groups = &p.batches[0].groups;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.iter().map(|g| u64::from(g.records)).sum::<u64>(), 2);
+}
+
+#[test]
+fn a_count_draw_never_widens_to_cover_other_draws() {
+    let cmds = vec![
+        mesh(7, 0, 1),
+        Command::DrawMeshTasksIndirectCount {
+            buffer: buf(7),
+            offset: 12,
+            count_buffer: buf(9),
+            count_offset: 0,
+            max_count: 4,
+        },
+    ];
+    let p = plan(&cmds);
+    let total: u64 = p.batches[0].groups.iter().map(|g| u64::from(g.records)).sum();
+    assert_eq!(total, 5);
+}

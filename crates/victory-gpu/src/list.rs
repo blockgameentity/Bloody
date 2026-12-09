@@ -2411,7 +2411,8 @@ extern "win64" fn execute_indirect(
         if crate::taint::skip_indirect(*kind, address, stride, max, counter) {
             return;
         }
-        ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
+        ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
+            && record_call::execute_indirect(this, *kind, stride, max, address, counter);
     }
     if ran {
         return;

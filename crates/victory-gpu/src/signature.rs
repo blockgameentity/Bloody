@@ -65,6 +65,35 @@ pub(crate) extern "win64" fn create(
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
 }
 
+/// Whether `ExecuteIndirect` with this signature layout can be recorded as a
+/// Vulkan indirect command, and which argument type it is. Only a signature
+/// of exactly one argument qualifies: a leading root-constant or vertex-buffer
+/// argument shifts where the dispatch words sit inside each record, which the
+/// stream commands (fixed 12/16/20-byte records read from offset 0 of each
+/// stride step) cannot express, so such signatures are dropped, never read at
+/// the record start. Mesh and draw records need `stride == size` (Vulkan
+/// strides are the structure size here) unless one record runs; a count buffer
+/// is honoured only by draw and mesh kinds.
+pub(crate) fn recordable_kind(
+    arguments: &[[u32; 4]],
+    stride: u32,
+    max: u32,
+    counted: bool,
+) -> Option<u32> {
+    let [[kind, ..]] = arguments else {
+        return None;
+    };
+    let kind = *kind;
+    let ok = match kind {
+        0 => max == 1 || stride == 16,
+        1 => max == 1 || stride == 20,
+        2 | 105 => !counted && (max == 1 || stride >= 12 && stride % 4 == 0),
+        10 => max == 1 || stride == 12,
+        _ => false,
+    };
+    ok.then_some(kind)
+}
+
 /// A signature's record stride and arguments (type, then up to three
 /// fields each).
 pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
@@ -292,5 +321,28 @@ mod tests {
             E_NOINTERFACE
         );
         assert!(signature.is_null());
+    }
+
+    #[test]
+    fn only_single_argument_signatures_are_recorded() {
+        let mesh = [[10u32, 0, 0, 0]];
+        let root_then_mesh = [[1u32, 0, 4, 2], [10, 0, 0, 0]]; // constants, then DispatchMesh
+        let vbv_then_draw = [[4u32, 0, 0, 0], [0, 0, 0, 0]];
+        assert_eq!(recordable_kind(&mesh, 12, 100, true), Some(10));
+        assert_eq!(recordable_kind(&mesh, 12, 100, false), Some(10));
+        // Root constants make the stride 28 and the dispatch words sit at +16:
+        // never read at the record start.
+        assert_eq!(recordable_kind(&root_then_mesh, 28, 100, true), None);
+        assert_eq!(recordable_kind(&vbv_then_draw, 36, 8, false), None);
+        // A padded stride is not the structure size: only one record is safe.
+        assert_eq!(recordable_kind(&mesh, 32, 100, true), None);
+        assert_eq!(recordable_kind(&mesh, 32, 1, true), Some(10));
+        assert_eq!(recordable_kind(&[[0, 0, 0, 0]], 16, 9, true), Some(0));
+        assert_eq!(recordable_kind(&[[1, 0, 0, 0]], 16, 9, true), None);
+        assert_eq!(recordable_kind(&[[1, 0, 0, 0]], 20, 9, false), Some(1));
+        // A counted dispatch cannot honour its count.
+        assert_eq!(recordable_kind(&[[2, 0, 0, 0]], 12, 9, true), None);
+        assert_eq!(recordable_kind(&[[105, 0, 0, 0]], 16, 9, false), Some(105));
+        assert_eq!(recordable_kind(&[], 12, 1, false), None);
     }
 }

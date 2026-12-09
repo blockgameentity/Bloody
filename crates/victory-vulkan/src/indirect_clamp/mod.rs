@@ -43,8 +43,11 @@ pub use gpu::fields;
 pub const RECORD: u64 = 12;
 /// The most records one item may name (a larger one is passed through).
 pub const MAX_RECORDS: u32 = 1 << 22;
-/// Two ranges of one buffer closer than this are one copy.
-const MERGE_GAP: u64 = RECORD * 256;
+/// Two ranges of one buffer further apart than this are separate copies. Zero:
+/// a gap between two draws holds records no draw reads (other data of the
+/// buffer); copying it made the clamp "zero" foreign words and inflate its
+/// counters (taint2a: 5-8% of records).
+const MERGE_GAP: u64 = 0;
 
 /// Whether the clamp is on (`VICTORY_INDIRECT_CLAMP=0` turns it off).
 pub fn enabled() -> bool {
