@@ -117,12 +117,12 @@ pub struct Structured {
 impl Structured {
     /// Computes the structured CFG plan from the IR blocks and lane exits.
     pub fn of(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
-        Self::of_with(blocks, exits, false)
+        Self::of_with(blocks, exits, 0)
     }
 
     /// [`Self::of`] over [`NormCfg::build_with`]`(.., extended)`.
-    pub fn of_with(blocks: &[victory_shader::ir::Block], exits: &[LaneExit], extended: bool) -> Self {
-        let norm = NormCfg::build_with(blocks, exits, extended);
+    pub fn of_with(blocks: &[victory_shader::ir::Block], exits: &[LaneExit], level: u8) -> Self {
+        let norm = NormCfg::build_with(blocks, exits, level);
         let n = norm.nodes.len();
         if n == 0 {
             return Self::default();
@@ -235,6 +235,21 @@ impl Structured {
                             || loop_logical.get(&lh).copied().flatten() == Some(m)
                     }
                 };
+                // Retry only: the loop's own exit is no join inside it. Every
+                // way out of the selection is a break to the loop's merge or a
+                // continue, both legal from any depth, whereas a merge at the
+                // exit put the break behind the trampoline of each selection it
+                // sat in (spirv-val: "exits the selection ... not via a
+                // structured exit").
+                if level >= 2
+                    && enc.is_some_and(|lh| {
+                        !loop_bodies[&lh].contains(&m)
+                            && loop_logical.get(&lh).copied().flatten() == Some(m)
+                    })
+                {
+                    sel_logical.insert(i, None);
+                    continue;
+                }
                 if valid_in_loop {
                     sel_logical.insert(i, Some(m));
                     continue;
@@ -484,6 +499,9 @@ impl Structured {
             &synthetic_merges,
         );
 
+        if std::env::var_os("VICTORY_CFG_DUMP").is_some() {
+            dump_plan(&norm, &loops, &selections, &trampolines, &edge_shims, &edge_targets);
+        }
         Structured {
             norm,
             loops,
@@ -588,4 +606,33 @@ fn compute_emit_order(
         }
     }
     post
+}
+
+fn dump_plan(
+    norm: &NormCfg,
+    loops: &HashMap<usize, LoopPlan>,
+    sels: &HashMap<usize, SelectionPlan>,
+    tr: &[TrampolinePlan],
+    shims: &[EdgeShimPlan],
+    et: &HashMap<(usize, usize), Target>,
+) {
+    eprintln!("CFGDUMP n={}", norm.nodes.len());
+    for (i, nd) in norm.nodes.iter().enumerate() {
+        eprintln!("N{i} {:?} -> {:?}", nd.kind, nd.succs);
+    }
+    for (h, l) in loops {
+        eprintln!("LOOP {h} body={:?} merge={:?}", l.body, l.eff_merge);
+    }
+    for (h, s) in sels {
+        eprintln!("SEL {h} logical={:?} eff={:?}", s.logical_merge, s.eff_merge);
+    }
+    for (i, t) in tr.iter().enumerate() {
+        eprintln!("TR {i} -> {:?}", t.target);
+    }
+    for (i, t) in shims.iter().enumerate() {
+        eprintln!("SHIM {i} -> {:?}", t.target);
+    }
+    for ((a, b), t) in et {
+        eprintln!("EDGE {a}->{b} = {t:?}");
+    }
 }

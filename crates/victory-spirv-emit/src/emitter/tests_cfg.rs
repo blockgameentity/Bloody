@@ -67,42 +67,42 @@ fn make_cs(words: &[u32]) -> NativeProgram {
 }
 
 /// Encodes `s_cbranch_scc1` (+offset in dwords relative to PC+4).
-fn cbranch_scc1(rel: i16) -> u32 {
+pub(super) fn cbranch_scc1(rel: i16) -> u32 {
     0xBF85_0000 | (rel as u16 as u32)
 }
 
 /// Encodes `s_branch` (+offset in dwords relative to PC+4).
-fn s_branch(rel: i16) -> u32 {
+pub(super) fn s_branch(rel: i16) -> u32 {
     0xBF82_0000 | (rel as u16 as u32)
 }
 
 /// Encodes `s_mov_b32 s<dst>, <small_imm 0..=64>`.
-fn s_mov_imm(dst: u32, imm: u32) -> u32 {
+pub(super) fn s_mov_imm(dst: u32, imm: u32) -> u32 {
     assert!(imm <= 64);
     0xBE80_0300 | (dst << 16) | (128 + imm)
 }
 
 /// Encodes `s_add_u32 s<dst>, s<src>, <small_imm 0..=64>`.
-fn s_add_imm(dst: u32, src: u32, imm: u32) -> u32 {
+pub(super) fn s_add_imm(dst: u32, src: u32, imm: u32) -> u32 {
     assert!(imm <= 64);
     0x8000_0000 | (dst << 16) | ((128 + imm) << 8) | src
 }
 
 /// Encodes `s_cmp_eq_u32 s<src>, <small_imm 0..=64>`.
-fn s_cmp_eq_imm(src: u32, imm: u32) -> u32 {
+pub(super) fn s_cmp_eq_imm(src: u32, imm: u32) -> u32 {
     assert!(imm <= 64);
     0xBF00_0000 | ((128 + imm) << 8) | src
 }
 
 /// Encodes `s_cmp_lt_u32 s<src>, <small_imm 0..=64>`.
-fn s_cmp_lt_imm(src: u32, imm: u32) -> u32 {
+pub(super) fn s_cmp_lt_imm(src: u32, imm: u32) -> u32 {
     assert!(imm <= 64);
     0xBF04_0000 | ((128 + imm) << 8) | src
 }
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
-fn run_structured_s(words: &[u32], reg: u8) -> (Vec<u8>, u32) {
+pub(super) fn run_structured_s(words: &[u32], reg: u8) -> (Vec<u8>, u32) {
     let prog = make_cs(words);
     let tr = crate::driver::translate_program(&prog).expect("translates");
     validate_vk13(&tr.spirv);
