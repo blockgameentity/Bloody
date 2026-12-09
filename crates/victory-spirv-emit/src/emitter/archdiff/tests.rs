@@ -144,3 +144,32 @@ fn descriptor_views_name_one_base() {
         assert_eq!(base, Mem::data_base(3, g + 1));
     }
 }
+
+/// The programs that read a lane of the other half (`v_readlane_b32 ..., 63`)
+/// translate on a host of 32-lane waves and validate: `ARCHDIFF_WAVE32_NAMES`
+/// (comma separated record names, default the programs the wave-32 gate refused:
+/// `CS_DefragHeap_ComputeRelocations`, `CS_GenerateShaderBinOffsets`).
+/// The one-invocation simulator is a wave64 host, so this is the translator and
+/// `spirv-val`, not a run: the run is `tests_lane_rendezvous.rs`'s model.
+#[test]
+fn wave32_readlane_programs_translate_and_validate() {
+    let Some(data) = archive::open() else { return };
+    let names = std::env::var("ARCHDIFF_WAVE32_NAMES").unwrap_or_else(|_| {
+        "CS_DefragHeap_ComputeRelocations,CS_GenerateShaderBinOffsets".into()
+    });
+    victory_shader::emit::set_host_max_wave(32);
+    let mut translated = 0;
+    for name in names.split(',') {
+        for e in archive::compute(&data, name, 8) {
+            let t = crate::driver::translate_program(&e.program);
+            let t = t.unwrap_or_else(|err| panic!("{}: {err}", e.name));
+            if let Some(bad) = super::super::tests::validate(&t.spirv) {
+                panic!("{}: not valid SPIR-V: {bad}", e.name);
+            }
+            translated += 1;
+            println!("{} ok, {} bytes", e.name, t.spirv.len());
+        }
+    }
+    victory_shader::emit::set_host_max_wave(0);
+    assert!(translated > 0, "no program named in {names}");
+}

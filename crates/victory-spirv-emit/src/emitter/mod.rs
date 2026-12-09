@@ -58,6 +58,7 @@ mod image_load;
 mod image_sample;
 mod image_store;
 mod interp;
+mod lane_rendezvous;
 mod lane_xchg;
 mod legacy;
 mod lanes;
@@ -115,6 +116,8 @@ mod tests_image_sample;
 mod tests_image_dims;
 #[cfg(test)]
 mod tests_lane;
+#[cfg(test)]
+mod tests_lane_rendezvous;
 #[cfg(test)]
 mod tests_lane_xchg;
 #[cfg(test)]
@@ -1000,6 +1003,7 @@ impl<'a> Emitter<'a> {
         self.init_addr_vars(b);
         self.init_hi_lane_spills(b);
         self.init_wave_mask_bcnt(b);
+        self.init_lane_rendezvous(b);
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own
         // VGPR. Loading them here -- in the entry block, before any body -- is
