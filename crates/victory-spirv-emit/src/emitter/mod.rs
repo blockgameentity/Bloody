@@ -130,6 +130,8 @@ mod tests_diff8;
 #[cfg(test)]
 mod tests_diff8_lane;
 #[cfg(test)]
+mod tests_diff9_fold;
+#[cfg(test)]
 mod tests_pixel;
 #[cfg(test)]
 mod tests_ref;

@@ -28,9 +28,12 @@
 //!      100% happy.
 
 mod info;
+mod liveness;
 mod passes;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_liveness;
 
 use crate::enums::{Decoration, StorageClass, memory_access};
 use crate::module::{Module, Section};

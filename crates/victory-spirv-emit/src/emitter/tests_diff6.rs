@@ -86,7 +86,7 @@ fn run_emitted_regs(parts: &[Vec<u32>], extra_vreg: Option<u8>) -> (u32, u32) {
     )
 }
 
-fn run_emitted(parts: &[Vec<u32>]) -> u32 {
+pub(super) fn run_emitted(parts: &[Vec<u32>]) -> u32 {
     run_emitted_regs(parts, None).0
 }
 
@@ -99,7 +99,7 @@ fn sext24(v: u32) -> i32 {
     ((v << 8) as i32) >> 8
 }
 
-fn float_bits_eq(a: u32, b: u32) -> bool {
+pub(super) fn float_bits_eq(a: u32, b: u32) -> bool {
     let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
     if fa.is_nan() && fb.is_nan() {
         return true;
