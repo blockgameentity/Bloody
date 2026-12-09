@@ -38,10 +38,13 @@ a shader gate and compile A/Bs from other agents OOM-killed the session. Rules:
 
 - **Every heavy job runs through `scripts/heavy <cmd>`** (game loads, `cargo xtask shaders`, warms,
   `precompile`, compile A/Bs, giant single-shader compiles). It puts the job into the shared
-  `victory-heavy.slice`, capped at 22 GB in total across all worktrees, so the kernel kills one of the
+  `victory-heavy.slice`, capped at 24 GB in total across all worktrees, so the kernel kills one of the
   jobs and not the desktop or the agents. `scripts/gpu` already goes through it. `HEAVY_JOB_MAX=12G`
   caps a single job further.
-- `--max-rss` / `--max-pss` never above 16384 for a game load, and never above physical RAM.
+- `--max-rss` / `--max-pss` at most 20480 for a game load (user decision 2026-12-09: the title's own streamed XMem
+  pages reach ~7.5 GiB by 90 s and a load passes 16 GiB PSS at ~90 s), never above physical RAM. The slice is
+  24 GB and `scripts/heavy` starts a job only while it has 6 GB left (`HEAVY_NEED`), so nothing heavy starts
+  beside a big load.
 - At most one game load and one archive-wide job at a time across all agents: run gates, warms,
   precompiles and compile A/Bs as `HEAVY_EXCLUSIVE=1 scripts/heavy ...` (one shared lock);
   `CARGO_BUILD_JOBS=8`, `--jobs 8` for gates, `nice -n 19` for CPU jobs.
