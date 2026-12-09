@@ -1,7 +1,7 @@
 //! What a replay checks before it touches the device, so that a capture it
 //! cannot honour is refused with a reason instead of replayed wrongly.
 
-use victory_vulkan::capture::model::{ImageRec, MemRec};
+use victory_vulkan::capture::model::ImageRec;
 
 use super::reloc::Moves;
 
@@ -53,25 +53,6 @@ pub(crate) fn check_disjoint(moves: &Moves) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether an import of `rec` is usable: it starts its buffer and `left` bytes
-/// of the buffer (from `address`) cover the range. `covers` is `import_covers`:
-/// `Some((into, left))` when the range reaches past the import.
-pub(crate) fn check_import(rec: &MemRec, offset: u64, short: Option<(u64, u64)>) -> Result<(), String> {
-    if offset != 0 {
-        return Err(format!(
-            "the replay's import of {:#x} starts {offset:#x} bytes into its buffer; captured offsets would be wrong",
-            rec.base
-        ));
-    }
-    if let Some((into, left)) = short {
-        return Err(format!(
-            "the replay's import of {:#x}+{:#x} is cut short: {left:#x} bytes remain {into:#x} into its import (the captured range straddles two imports)",
-            rec.base, rec.len
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,13 +78,5 @@ mod tests {
         assert!(check_disjoint(&vec![(0x1000, 0x100, 1), (0x1100, 0x10, 2)]).is_ok(), "touching is fine");
         let e = check_disjoint(&vec![(0x1000, 0x101, 1), (0x1100, 0x10, 2)]).unwrap_err();
         assert!(e.contains("overlap"), "{e}");
-    }
-
-    #[test]
-    fn an_import_must_start_its_buffer_and_cover_the_range() {
-        let rec = MemRec { base: 0x7000, len: 0x2000, ..Default::default() };
-        assert!(check_import(&rec, 0, None).is_ok());
-        assert!(check_import(&rec, 0x40, None).unwrap_err().contains("0x40"));
-        assert!(check_import(&rec, 0, Some((0, 0x1000))).unwrap_err().contains("cut short"));
     }
 }

@@ -105,6 +105,17 @@ pub enum CmdRec {
         from: u64, to: u64, from_format: i32, to_format: i32, from_sub: [u32; 2], to_sub: [u32; 2],
         from_offset: [u32; 2], to_offset: [u32; 2], extent: [u32; 2],
     },
+    /// `CopyTextureRegion` into title memory: a rectangle of one subresource
+    /// into a buffer (`copy_memory::ImageToBuffer`).
+    CopyImageToBuffer {
+        image: u64, format: i32, sub: [u32; 2], offset: [u32; 2], extent: [u32; 2],
+        buffer: u64, buffer_offset: u64, row_length: u32,
+    },
+    /// The fullscreen depth-copy pass (`depth_copy::DepthCopy`); `mode` 0 = float, 1 = 16-bit steps.
+    CopyDepthFromImage {
+        src_image: u64, src_view: u64, src_format: i32, dst_image: u64, dst_view: u64, dst_format: i32,
+        src_offset: [u32; 2], dst_offset: [u32; 2], extent: [u32; 2], mode: u32,
+    },
     ClearColorImage {
         image: u64,
         layout: i32,
@@ -149,6 +160,8 @@ impl CmdRec {
             CmdRec::CopyBufferToImage { .. } => "copy_buffer_to_image",
             CmdRec::CopyImage { .. } => "copy_image",
             CmdRec::CopyImageRegion { .. } => "copy_image_region",
+            CmdRec::CopyImageToBuffer { .. } => "copy_image_to_buffer",
+            CmdRec::CopyDepthFromImage { .. } => "copy_depth_from_image",
             CmdRec::ClearColorImage { .. } => "clear_color_image",
             CmdRec::BeginConditional { .. } => "begin_conditional",
             CmdRec::EndConditional => "end_conditional",

@@ -292,6 +292,31 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             to_offset: [r.to_offset.0, r.to_offset.1],
             extent: [r.extent.0, r.extent.1],
         },
+        Command::CopyImageToBuffer(r) => CmdRec::CopyImageToBuffer {
+            image: r.image.as_raw(),
+            format: r.format.as_raw(),
+            sub: [r.sub.0, r.sub.1],
+            offset: [r.offset.0, r.offset.1],
+            extent: [r.extent.0, r.extent.1],
+            buffer: r.buffer.as_raw(),
+            buffer_offset: r.buffer_offset,
+            row_length: r.row_length,
+        },
+        Command::CopyDepthFromImage(r) => CmdRec::CopyDepthFromImage {
+            src_image: r.src_image.as_raw(),
+            src_view: r.src_view.as_raw(),
+            src_format: r.src_format.as_raw(),
+            dst_image: r.dst_image.as_raw(),
+            dst_view: r.dst_view.as_raw(),
+            dst_format: r.dst_format.as_raw(),
+            src_offset: [r.src_offset.0, r.src_offset.1],
+            dst_offset: [r.dst_offset.0, r.dst_offset.1],
+            extent: [r.extent.0, r.extent.1],
+            mode: match r.mode {
+                crate::depth_copy::DepthCopyMode::Float => 0,
+                crate::depth_copy::DepthCopyMode::Steps16 => 1,
+            },
+        },
         Command::ClearColorImage { image, layout, color } => {
             CmdRec::ClearColorImage { image: image.as_raw(), layout: layout.as_raw(), color: *color }
         }

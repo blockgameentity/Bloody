@@ -16,12 +16,13 @@
 //!   `VICTORY_FRAME_DUMP_KEEP`.
 //! - `VICTORY_CAPTURE_AUTO=1`: the first lit-world frame (see [`Latch::Lit`]).
 //! - neither: the first frame with 200 or more draws and dispatches.
-//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 4096).
+//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 20480).
 //!
 //! One capture per process. Submissions are encoded as they are made (after
 //! pipeline injection, where `frame_dump` also looks); the world is read at
 //! the frame's present. See `collect` for what is and is not captured.
 
+mod cleared;
 mod collect;
 mod snap;
 pub(crate) mod pipes;

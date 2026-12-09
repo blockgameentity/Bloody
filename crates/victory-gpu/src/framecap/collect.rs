@@ -28,8 +28,10 @@ use std::time::Instant;
 use victory_vulkan::capture::container::Writer;
 use victory_vulkan::capture::decode::Refs;
 use victory_vulkan::capture::model::*;
+use victory_vulkan::capture::windows::{self, Win};
 use victory_vulkan::capture::CmdRec;
 
+use super::cleared::cleared_first;
 use super::snap::{self, Reading};
 use super::Frame;
 
@@ -397,6 +399,20 @@ impl Job {
         // Title memory, read now (moments after the present).
         let (mut used, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);
         let mut by_buffer: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        // Windows over the same pages of one chunk (aliased views) are kept once.
+        let wins: Vec<Win> = ranges
+            .iter()
+            .map(|r| Win { base: r.base, len: r.len, device: Some(r.device), buffer: r.buffer, offset: r.offset })
+            .collect();
+        let mut pieces = windows::disjoint(&wins);
+        pieces.sort_by_key(|p| (!referenced_buffers.contains(&p.win.buffer), p.win.base));
+        let ranges = pieces.into_iter().map(|p| crate::resource::ImportRange {
+            base: p.win.base,
+            len: p.win.len,
+            buffer: p.win.buffer,
+            device: p.win.device.unwrap_or(0),
+            offset: p.win.offset,
+        });
         for r in ranges {
             let readable = crate::maps::readable_end(r.base).map_or(0, |end| end.saturating_sub(r.base).min(r.len));
             if readable < r.len {
@@ -483,58 +499,9 @@ fn spirv_name(stage: &str, hash: &str, spv: &[u8]) -> String {
     format!("spirv/{stage}-{hash}-{:016x}.spv", xxhash_rust::xxh3::xxh3_64(spv))
 }
 
-/// Images whose first use in the frame is a clear: what they held before is
-/// never read, so it is not kept.
-fn cleared_first(subs: &[Vec<CmdRec>]) -> BTreeSet<u64> {
-    let (mut out, mut used, mut pass) = (BTreeSet::new(), BTreeSet::new(), Vec::<u64>::new());
-    for c in subs.iter().flatten() {
-        match c {
-            CmdRec::BeginTarget { color, depth, .. } => {
-                pass = color.iter().map(|a| a.0).chain(depth.iter().map(|a| a.0)).collect();
-            }
-            CmdRec::EndRendering => pass.clear(),
-            CmdRec::ClearTarget { image, .. } if !used.contains(image) => {
-                out.insert(*image);
-            }
-            CmdRec::ClearTarget { .. } => {}
-            CmdRec::Draw { .. }
-            | CmdRec::DrawIndexed { .. }
-            | CmdRec::DrawIndirect { .. }
-            | CmdRec::DrawIndirectCount { .. }
-            | CmdRec::MultiDraw { .. }
-            | CmdRec::MultiDrawIndexed { .. }
-            | CmdRec::DrawMeshTasks { .. }
-            | CmdRec::DrawMeshTasksIndirect { .. }
-            | CmdRec::DrawMeshTasksIndirectCount { .. }
-            | CmdRec::Dispatch { .. }
-            | CmdRec::DispatchIndirect { .. } => used.extend(pass.iter().copied()),
-            CmdRec::CopyImage { from, .. } => {
-                used.insert(*from);
-            }
-            CmdRec::CopyImageRegion { from, .. } => {
-                used.insert(*from);
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_target_cleared_before_its_first_draw_needs_no_history() {
-        let begin = |i| CmdRec::BeginTarget { color: vec![(i, i + 100, 37)], depth: None, extent: [4, 4], clear: [0.0; 4] };
-        let clear = |i| CmdRec::ClearTarget { image: i, format: 37, value: victory_vulkan::capture::cmd::ClearRec::Color([0.0; 4]) };
-        let draw = CmdRec::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 };
-        let subs = vec![vec![
-            begin(1), clear(1), draw.clone(), CmdRec::EndRendering, // cleared first
-            begin(2), draw.clone(), clear(2), CmdRec::EndRendering, // drawn first: loaded
-        ]];
-        assert_eq!(cleared_first(&subs), BTreeSet::from([1]));
-    }
 
     fn job(dir: &Path) -> Job {
         let cmd = CmdRec::Dispatch { x: 1, y: 1, z: 1 };

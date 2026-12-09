@@ -16,9 +16,13 @@ pub mod decode;
 pub mod encode;
 mod fbits;
 pub mod model;
+pub mod levels;
 pub mod readback;
+pub mod rebase;
+pub mod restore;
 pub mod shadow;
 pub mod validate;
+pub mod windows;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};

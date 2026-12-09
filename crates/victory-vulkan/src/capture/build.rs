@@ -9,16 +9,30 @@ use crate::device::Device;
 use crate::image::{Description, Image, ImageView};
 use crate::pipeline::{Graphics, Layout, Pipeline, Stage};
 
-/// The image a record describes (2D; the capture holds no 3D targets).
+/// The record's name for an image's dimensionality.
+pub fn kind_of(d: &Description) -> &'static str {
+    match d.image_type {
+        vk::ImageType::TYPE_1D => "1d",
+        vk::ImageType::TYPE_3D => "3d",
+        _ => "2d",
+    }
+}
+
+/// The image a record describes.
 pub fn image(device: &Device, rec: &ImageRec) -> Result<Image, String> {
+    let (image_type, depth) = match rec.kind.as_str() {
+        "1d" => (vk::ImageType::TYPE_1D, 1),
+        "3d" => (vk::ImageType::TYPE_3D, rec.depth.max(1)),
+        _ => (vk::ImageType::TYPE_2D, 1),
+    };
     Image::new(
         device,
         Description {
-            image_type: vk::ImageType::TYPE_2D,
+            image_type,
             format: vk::Format::from_raw(rec.format),
             width: rec.width,
-            height: rec.height,
-            depth: 1,
+            height: if image_type == vk::ImageType::TYPE_1D { 1 } else { rec.height },
+            depth,
             mips: rec.mips.max(1),
             layers: rec.layers.max(1),
             usage: vk::ImageUsageFlags::from_raw(rec.usage) | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
@@ -35,13 +49,37 @@ pub fn view(device: &Device, image: &Image, rec: &ViewRec) -> Result<ImageView, 
         "whole" => ImageView::new(device, image, image.aspects()),
         "depth" => ImageView::depth_only(device, image),
         "stencil" => ImageView::stencil_only(device, image),
-        other => Err(format!("view {:#x}: role {other:?} cannot be rebuilt", rec.handle)),
+        other => {
+            // "first:<mip>:<plane>": a streamed texture's view starting at its first resident mip.
+            let mut parts = other.strip_prefix("first:").map(|r| r.split(':'));
+            let mip = parts.as_mut().and_then(|p| p.next()).and_then(|m| m.parse::<u32>().ok());
+            let plane = parts.as_mut().and_then(|p| p.next()).unwrap_or("Default");
+            let (Some(mip), d) = (mip, image.description()) else {
+                return Err(format!("view {:#x}: role {other:?} cannot be rebuilt", rec.handle));
+            };
+            if mip >= d.mips {
+                return Err(format!("view {:#x}: first mip {mip} of an image with {} mips", rec.handle, d.mips));
+            }
+            if crate::format::has_depth_and_stencil(d.format) {
+                if plane == "Stencil" {
+                    ImageView::stencil_from_mip(device, image, mip)
+                } else {
+                    ImageView::depth_from_mip(device, image, mip)
+                }
+            } else {
+                let range = image.whole().base_mip_level(mip).level_count(d.mips - mip);
+                ImageView::with_range(device, image, range, d.format)
+            }
+        }
     }
 }
 
 /// Fills every level of `image` with zeros and leaves it in a layout a shader
 /// may read (`general`: `GENERAL`, else `SHADER_READ_ONLY_OPTIMAL`).
 pub fn zero_fill(device: &Device, image: &Image, general: bool) -> Result<(), String> {
+    if !super::restore::plain(image) {
+        return super::restore::upload(device, image, None);
+    }
     let d = image.description();
     let mut levels = Vec::new();
     for mip in 0..d.mips {
@@ -138,16 +176,19 @@ pub fn bind_formats(sub: &[super::cmd::CmdRec]) -> Vec<Option<(Vec<i32>, Option<
 /// answers) into `image`, which ends in `GENERAL` when `general`, else
 /// `SHADER_READ_ONLY_OPTIMAL`.
 pub fn upload_contents(device: &Device, image: &Image, bytes: &[u8], general: bool) -> Result<(), String> {
+    if !super::restore::plain(image) {
+        return super::restore::upload(device, image, Some(bytes));
+    }
     let (levels, _) = super::readback::layout_of(image);
-    let total: u64 = levels.iter().map(|l| l.3).sum();
+    let total = super::levels::packed_bytes(&levels);
     if total != bytes.len() as u64 {
         return Err(format!("{} bytes of contents for an image that holds {total}", bytes.len()));
     }
     let mut at = 0usize;
     let mut parts = Vec::new();
-    for (mip, layer, _, n) in levels {
-        parts.push(((mip, layer), &bytes[at..at + n as usize]));
-        at += n as usize;
+    for l in levels {
+        parts.push(((l.mip, l.layer), &bytes[at..at + l.bytes as usize]));
+        at += l.bytes as usize;
     }
     crate::upload::upload_levels_with_layout(device, image, &parts, general)
 }
