@@ -82,18 +82,32 @@ fn with_present(value: Option<&str>, f: impl FnOnce()) {
 }
 
 #[test]
-fn fifo_is_preferred_over_mailbox_by_default() {
+fn mailbox_is_preferred_over_fifo_by_default() {
+    // The default is uncapped since b2398c72 (IMMEDIATE, MAILBOX, FIFO);
+    // v-sync is `VICTORY_PRESENT=fifo` or `VICTORY_VSYNC=1`.
     with_present(None, || {
+        let available = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO];
+        assert_eq!(choose_present_mode(&available), vk::PresentModeKHR::MAILBOX);
+    });
+}
+
+#[test]
+fn fifo_when_asked() {
+    with_present(Some("fifo"), || {
         let available = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO];
         assert_eq!(choose_present_mode(&available), vk::PresentModeKHR::FIFO);
     });
 }
 
 #[test]
-fn mailbox_is_next_then_immediate() {
+fn immediate_is_first_then_mailbox() {
     with_present(None, || {
         assert_eq!(
             choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]),
             vk::PresentModeKHR::MAILBOX
         );
         assert_eq!(
