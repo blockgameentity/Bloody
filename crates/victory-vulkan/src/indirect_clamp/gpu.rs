@@ -256,7 +256,7 @@ fn scan() {
     }
 }
 
-pub(super) fn push_bytes(
+pub(crate) fn push_bytes(
     src: u64,
     dst: u64,
     count_src: u64,

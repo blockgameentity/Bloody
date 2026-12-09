@@ -12,16 +12,16 @@ use super::sim::{Memory, run};
 use super::*;
 use crate::stream::Command;
 
-const MESH: Limits = Limits {
+pub(crate) const MESH: Limits = Limits {
     axis: [65535, 65535, 65535],
     total: 4_194_304,
 };
-const DISPATCH: Limits = Limits {
+pub(crate) const DISPATCH: Limits = Limits {
     axis: [0x7fff_ffff, 65535, 65535],
     total: u64::MAX,
 };
 
-fn edge_records() -> Vec<[u32; 3]> {
+pub(crate) fn edge_records() -> Vec<[u32; 3]> {
     let l = MESH.axis[0];
     vec![
         [0, 0, 0],

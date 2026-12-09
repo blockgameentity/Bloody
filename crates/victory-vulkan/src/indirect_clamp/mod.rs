@@ -33,7 +33,7 @@ pub mod shader;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use gpu::fields;
 

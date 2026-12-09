@@ -24,6 +24,7 @@ mod g5_view;
 mod g6_import;
 mod g7_sparse;
 mod g7_window;
+mod g8_clamp;
 mod host;
 mod p4_bar1;
 mod p4_blocks;
