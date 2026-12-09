@@ -58,6 +58,7 @@ pub(crate) const VIEW_TAG: u32 = 0x4549_5676;
 pub(crate) struct HelperFns {
     pub admits: Option<Id>,
     pub refused: Option<Id>,
+    pub search: Option<Id>,
     pub resolve_table: Option<Id>,
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
@@ -459,6 +460,9 @@ impl<'a> Emitter<'a> {
         let helpers = self.helpers;
         if let Some(id) = helpers.admits {
             self.emit_ptr_check_admits_fn(b, id);
+        }
+        if let Some(id) = helpers.search {
+            self.emit_ptr_check_search_fn(b, id);
         }
         if let Some(id) = helpers.refused {
             self.emit_ptr_check_refused_fn(b, id);
