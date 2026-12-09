@@ -1,12 +1,12 @@
 use super::*;
 
 /// A 32-byte slot in a 48-byte buffer, 8-aligned, holding a record we made
-/// (`+28` carries `SLOT_MARK`) over `fill`.
+/// (`+28` carries its seal) over `fill`.
 fn owned_slot(mem: &mut [u8; 48], fill: u8) -> (u64, usize) {
     mem.fill(fill);
     let base = (mem.as_mut_ptr() as u64 + 7) & !7;
     let at = (base - mem.as_ptr() as u64) as usize;
-    mem[at + 28..at + 32].copy_from_slice(&SLOT_MARK.to_le_bytes());
+    seal(base);
     (base, at)
 }
 
@@ -19,7 +19,7 @@ fn the_stamp_writes_the_size_address_and_slot_and_nothing_else() {
     assert_eq!(&slot[12..16], &0x40u32.to_le_bytes());
     assert_eq!(&slot[16..24], &0x0123_4567_89ab_cdefu64.to_le_bytes());
     assert_eq!(&slot[24..28], &9u32.to_le_bytes());
-    assert_eq!(&slot[28..32], &SLOT_MARK.to_le_bytes(), "the mark stays");
+    assert_eq!(&slot[28..32], &seal_for(base).to_le_bytes(), "the seal stays");
     assert!(slot[..12].iter().all(|b| *b == 0xA5), "the record is the title's");
 }
 
@@ -267,4 +267,41 @@ fn encode_tex_slot_stamps_the_resolved_shape_and_resolved_shape_falls_back_witho
     // A plain 2D view is untouched.
     words[1] = 4;
     assert!(resolved_shape(false, Some(&words), Some(&cube_tex)).is_plain());
+}
+
+/// `hang-fix3`: a title list node at `slot+8..slot+32` leaves the tag, `i` and
+/// the pad at `+28` alone and puts its `next` over the generation. The old
+/// constant mark still matched and the stamp wrote over the node's `owner`.
+#[test]
+fn a_list_node_at_slot_plus_8_unseals_the_record() {
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0x5A);
+    assert!(owned(base));
+    mem[at + 8..at + 16].copy_from_slice(&0x0000_00f3_4000_1000u64.to_le_bytes()); // next
+    mem[at + 16..at + 24].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes()); // owner
+    mem[at + 24..at + 28].copy_from_slice(&0x18u32.to_le_bytes()); // size
+    assert_eq!(&mem[at + 28..at + 32], &seal_for_bytes(0x5A5A_5A5A, 0x5A5A_5A5A));
+    assert!(!owned(base), "the generation changed under the seal");
+    let before = mem;
+    write_words(base, 0x7000_0000_1000, 0x40, 4);
+    tex_lazy::store_slot(base, 4);
+    assert_eq!(mem, before, "the node is the title's");
+}
+
+fn seal_for_bytes(i: u32, generation: u32) -> [u8; 4] {
+    seal_of(i, generation).to_le_bytes()
+}
+
+#[test]
+fn a_copied_record_keeps_its_seal() {
+    // The seal depends on the record's words, not its address, so a
+    // `CopyDescriptors` of the whole 32 bytes stays owned.
+    let mut a = [0u8; 48];
+    let (base_a, at_a) = owned_slot(&mut a, 0x33);
+    let mut b = [0u8; 48];
+    b.fill(0);
+    let base_b = (b.as_mut_ptr() as u64 + 7) & !7;
+    let at_b = (base_b - b.as_ptr() as u64) as usize;
+    b[at_b..at_b + 32].copy_from_slice(&a[at_a..at_a + 32]);
+    assert!(owned(base_a) && owned(base_b));
 }

@@ -131,10 +131,9 @@ fn readable_host_address_with_zero_dev_addr_is_owed_not_refused() {
     let mut slot_mem = [0u8; 48];
     let base = (slot_mem.as_mut_ptr() as u64 + 7) & !7;
     let at = (base - slot_mem.as_ptr() as u64) as usize;
-    let mark = super::super::stamp::SLOT_MARK.to_le_bytes();
-    slot_mem[at + 28..at + 32].copy_from_slice(&mark);
     let record = [0x4549_5676u32, 0x1111_2222, 0x3333_4444];
     slot_mem[at..at + 12].copy_from_slice(bytemuck::cast_slice(&record));
+    super::super::stamp::seal(base);
 
     let mut w = want(host_addr);
     w.words = record;
@@ -155,8 +154,8 @@ fn storing_the_slot_touches_only_its_own_four_bytes() {
     let mut slot = [0xAAu8; 40];
     let base = (slot.as_mut_ptr() as u64 + 7) & !7;
     let start = (base - slot.as_ptr() as u64) as usize;
-    let mark = super::super::stamp::SLOT_MARK.to_le_bytes();
-    slot[start + 28..start + 32].copy_from_slice(&mark);
+    super::super::stamp::seal(base);
+    let mark = super::super::stamp::seal_for(base).to_le_bytes();
     store_slot(base, 0x1234_5678);
     let words: &[u8] = &slot[start..start + 32];
     assert_eq!(&words[24..28], &0x1234_5678u32.to_le_bytes());

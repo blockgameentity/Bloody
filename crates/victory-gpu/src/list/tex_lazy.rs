@@ -102,7 +102,7 @@ pub(super) enum Owe {
 /// Result of asking [`owe`] to queue a placed texture for a worker.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum OweOutcome {
-    /// Queued or already being made by a worker; slot carries `OWED_QWORD`.
+    /// Queued or already being made by a worker; slot carries `owed_qword`.
     Owed,
     /// Valid host address (`>= 0x10000`) not yet mapped/committed, or in retry
     /// cooldown after a failed build: caller should schedule a bounded retry.
@@ -324,10 +324,12 @@ pub(super) fn store_slot(slot: u64, value: u32) {
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 4);
 }
 
-/// The `+24..+32` of an owed slot: the stand-in `0` and [`super::stamp::SLOT_MARK`].
-const OWED_QWORD: u64 = (super::stamp::SLOT_MARK as u64) << 32;
+/// The `+24..+32` of an owed slot: the stand-in `0` and the slot's seal.
+fn owed_qword(slot: u64) -> u64 {
+    u64::from(super::stamp::seal_for(slot)) << 32
+}
 
-/// Writes [`OWED_QWORD`] when queueing a deferred `View::Placed` slot we still
+/// Writes [`owed_qword`] when queueing a deferred `View::Placed` slot we still
 /// own, so [`cas_slot_from_owed`] sees the title reusing the page: a list
 /// node's NULL `next` there is zero, which a plain zero could not tell apart.
 fn clear_slot_qword(slot: u64) {
@@ -335,34 +337,36 @@ fn clear_slot_qword(slot: u64) {
         return;
     }
     let at = slot + 24;
+    let owed = owed_qword(slot);
     // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
     unsafe {
         if at.is_multiple_of(8) {
-            AtomicU64::from_ptr(at as *mut u64).store(OWED_QWORD, Release);
+            AtomicU64::from_ptr(at as *mut u64).store(owed, Release);
         } else {
-            (at as *mut u64).write_unaligned(OWED_QWORD);
+            (at as *mut u64).write_unaligned(owed);
         }
     }
     crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 8);
 }
 
 /// Atomically stores `value` at `+24` ONLY if `+24..+32` still holds
-/// [`OWED_QWORD`]. Returns `false` if the guest overwrote it while the worker ran.
+/// [`owed_qword`]. Returns `false` if the guest overwrote it while the worker ran.
 fn cas_slot_from_owed(slot: u64, value: u32) -> bool {
     let at = slot + 24;
+    let owed = owed_qword(slot);
     // SAFETY: `slot` is a 32-byte CBV/SRV/UAV descriptor slot (`+24..+32` is inside it).
     let ok = unsafe {
         if at.is_multiple_of(8) {
             AtomicU64::from_ptr(at as *mut u64)
                 .compare_exchange(
-                    OWED_QWORD,
-                    OWED_QWORD | u64::from(value),
+                    owed,
+                    owed | u64::from(value),
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                 )
                 .is_ok()
-        } else if (at as *const u64).read_unaligned() == OWED_QWORD {
-            (at as *mut u64).write_unaligned(OWED_QWORD | u64::from(value));
+        } else if (at as *const u64).read_unaligned() == owed {
+            (at as *mut u64).write_unaligned(owed | u64::from(value));
             true
         } else {
             false
