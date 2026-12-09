@@ -40,6 +40,12 @@ pub(super) struct OverlayRenderer {
     atlas_staging_buf: vk::Buffer,
     atlas_staging_mem: vk::DeviceMemory,
     atlas_uploaded: bool,
+    sheet_image: vk::Image,
+    sheet_mem: vk::DeviceMemory,
+    sheet_view: vk::ImageView,
+    sheet_extent: vk::Extent2D,
+    sheet_staging_buf: vk::Buffer,
+    sheet_staging_mem: vk::DeviceMemory,
     vb_buf: vk::Buffer,
     vb_mem: vk::DeviceMemory,
     vb_ptr: *mut u8,
@@ -56,11 +62,13 @@ impl OverlayRenderer {
         atlas: &GlyphAtlas,
     ) -> Result<Self, String> {
         let dev = device.device();
-        let set_layout_binding = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let set_layout_binding = [0u32, 1].map(|b| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        });
         let set_layout = unsafe {
             dev.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&set_layout_binding),
@@ -99,7 +107,7 @@ impl OverlayRenderer {
         .map_err(|e| format!("overlay sampler: {e}"))?;
 
         let (atlas_image, atlas_mem, atlas_view) =
-            create_atlas_image(&device, atlas.width, atlas.height)?;
+            create_atlas_image(&device, atlas.width, atlas.height, vk::Format::R8_UNORM)?;
         let (atlas_staging_buf, atlas_staging_mem, staging_ptr) = create_host_buffer(
             &device,
             atlas.pixels.len() as u64,
@@ -110,9 +118,23 @@ impl OverlayRenderer {
             std::ptr::copy_nonoverlapping(atlas.pixels.as_ptr(), staging_ptr, atlas.pixels.len());
         }
 
+        // The sprite sheet (RGBA8): the installed one, else a transparent 8x8.
+        let sheet = crate::overlay::installed_sheet();
+        let blank = [0u8; 8 * 8 * 4];
+        let (sw, sh, spix): (u32, u32, &[u8]) = match &sheet {
+            Some(s) => (s.width, s.height, &s.rgba),
+            None => (8, 8, &blank),
+        };
+        let (sheet_image, sheet_mem, sheet_view) =
+            create_atlas_image(&device, sw, sh, vk::Format::R8G8B8A8_UNORM)?;
+        let (sheet_staging_buf, sheet_staging_mem, sptr) =
+            create_host_buffer(&device, spix.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        // SAFETY: `sptr` is mapped for `spix.len()` coherent bytes.
+        unsafe { std::ptr::copy_nonoverlapping(spix.as_ptr(), sptr, spix.len()) };
+
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)];
+            .descriptor_count(2)];
         let desc_pool = unsafe {
             dev.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -131,15 +153,19 @@ impl OverlayRenderer {
         }
         .map_err(|e| format!("overlay descriptor set: {e}"))?[0];
 
-        let img_info = [vk::DescriptorImageInfo::default()
-            .sampler(sampler)
-            .image_view(atlas_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(desc_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_info)];
+        let img_info = [atlas_view, sheet_view].map(|v| {
+            [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(v)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
+        });
+        let write = [0usize, 1].map(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info[i])
+        });
         // SAFETY: descriptor set and image view are alive.
         unsafe { dev.update_descriptor_sets(&write, &[]) };
 
@@ -169,6 +195,12 @@ impl OverlayRenderer {
             atlas_staging_buf,
             atlas_staging_mem,
             atlas_uploaded: false,
+            sheet_image,
+            sheet_mem,
+            sheet_view,
+            sheet_extent: vk::Extent2D { width: sw, height: sh },
+            sheet_staging_buf,
+            sheet_staging_mem,
             vb_buf,
             vb_mem,
             vb_ptr,
@@ -196,7 +228,8 @@ impl OverlayRenderer {
             self.format = format;
         }
         if !self.atlas_uploaded {
-            self.record_atlas_upload(buffer);
+            self.record_upload(buffer, self.atlas_image, self.atlas_staging_buf, self.atlas_extent);
+            self.record_upload(buffer, self.sheet_image, self.sheet_staging_buf, self.sheet_extent);
             self.atlas_uploaded = true;
         }
         let vert_count = list.quads.len() * 6;
@@ -284,7 +317,13 @@ impl OverlayRenderer {
         Ok(())
     }
 
-    fn record_atlas_upload(&self, buffer: vk::CommandBuffer) {
+    fn record_upload(
+        &self,
+        buffer: vk::CommandBuffer,
+        image: vk::Image,
+        staging: vk::Buffer,
+        extent: vk::Extent2D,
+    ) {
         let dev = self.device.device();
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -297,7 +336,7 @@ impl OverlayRenderer {
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.atlas_image)
+            .image(image)
             .subresource_range(range)];
         let region = [vk::BufferImageCopy::default()
             .image_subresource(
@@ -306,8 +345,8 @@ impl OverlayRenderer {
                     .layer_count(1),
             )
             .image_extent(vk::Extent3D {
-                width: self.atlas_extent.width,
-                height: self.atlas_extent.height,
+                width: extent.width,
+                height: extent.height,
                 depth: 1,
             })];
         let to_read = [vk::ImageMemoryBarrier::default()
@@ -317,7 +356,7 @@ impl OverlayRenderer {
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.atlas_image)
+            .image(image)
             .subresource_range(range)];
         // SAFETY: `buffer` is recording outside a render pass; atlas & staging buffer are alive.
         unsafe {
@@ -332,8 +371,8 @@ impl OverlayRenderer {
             );
             dev.cmd_copy_buffer_to_image(
                 buffer,
-                self.atlas_staging_buf,
-                self.atlas_image,
+                staging,
+                image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &region,
             );
@@ -359,6 +398,11 @@ impl Drop for OverlayRenderer {
             dev.free_memory(self.vb_mem, None);
             dev.destroy_buffer(self.atlas_staging_buf, None);
             dev.free_memory(self.atlas_staging_mem, None);
+            dev.destroy_buffer(self.sheet_staging_buf, None);
+            dev.free_memory(self.sheet_staging_mem, None);
+            dev.destroy_image_view(self.sheet_view, None);
+            dev.destroy_image(self.sheet_image, None);
+            dev.free_memory(self.sheet_mem, None);
             dev.destroy_image_view(self.atlas_view, None);
             dev.destroy_image(self.atlas_image, None);
             dev.free_memory(self.atlas_mem, None);
@@ -428,13 +472,14 @@ fn create_atlas_image(
     device: &Device,
     width: u32,
     height: u32,
+    format: vk::Format,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
     let dev = device.device();
     let image = unsafe {
         dev.create_image(
             &vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::R8_UNORM)
+                .format(format)
                 .extent(vk::Extent3D { width, height, depth: 1 })
                 .mip_levels(1)
                 .array_layers(1)
@@ -465,7 +510,7 @@ fn create_atlas_image(
             &vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk::Format::R8_UNORM)
+                .format(format)
                 .subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)

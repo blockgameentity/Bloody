@@ -2,6 +2,10 @@
 //! `MenuController`), `victory-vulkan::overlay` (`OverlayProvider`), A5 audio
 //! controls (`victory-hle::linux::audio_out`), `WarmStatus` / `note_frame_ms`,
 //! and Step 10 polish (`ux_polish`) into `apps/victory/src/windowed.rs`.
+//!
+//! The settings menu is the full-screen `settings_screen`; this file owns its
+//! open/close, the scripted open (`VICTORY_MENU_OPEN_AT=<secs>:<category>[:rows]`)
+//! and the live application of changed settings.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
@@ -11,30 +15,23 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use victory_input::bits as pad_bits;
 use victory_settings::{
-    Capabilities, FileWatcher, MenuAction, MenuController, MenuKey, RowKind, SettingsStore,
+    Capabilities, Category, FileWatcher, MenuAction, MenuController, MenuKey, SettingsStore,
     open_folder,
 };
-use victory_vulkan::overlay::{
-    GlyphAtlas, MenuPanel, MenuRowView as OverlayRow, OverlayDrawList, PromptHitRect,
-    install_provider,
-};
+use victory_vulkan::overlay::{GlyphAtlas, OverlayDrawList, PromptHitRect, install_provider};
 use victory_vulkan::presenter::Presenter;
 
 use crate::audio_ux::{apply_audio_snapshot, refresh_audio_devices};
 use crate::keybinds_ui::KeybindsUi;
+use crate::settings_screen::{self, FrameInput, SettingsScreen};
 use crate::ux_context::{GameUiContext, pc_settings_prompt_glyph};
 use crate::ux_polish::{
-    SettingMeasure, Sparkline, ToastQueue, active_input_device,
-    menu_footer_prompts, note_gamepad_activity, note_keyboard_activity, screenshot_output_path,
+    SettingMeasure, Sparkline, ToastQueue, active_input_device, note_gamepad_activity,
+    note_keyboard_activity, screenshot_output_path,
 };
 
 // Virtual-key codes emitted by `victory_window::title::Shared::held_keys`.
-const VK_RETURN: u8 = 0x0D;
 const VK_ESCAPE: u8 = 0x1B;
-const VK_LEFT: u8 = 0x25;
-const VK_UP: u8 = 0x26;
-const VK_RIGHT: u8 = 0x27;
-const VK_DOWN: u8 = 0x28;
 const VK_O: u8 = 0x4F;
 const VK_F2: u8 = 0x71;
 const VK_F12: u8 = 0x7B;
@@ -44,12 +41,6 @@ const PAD_MENU: u32 = pad_bits::START as u32;
 const PAD_VIEW: u32 = pad_bits::BACK as u32;
 const PAD_LB: u32 = pad_bits::LEFT_BUMPER as u32;
 const PAD_RB: u32 = pad_bits::RIGHT_BUMPER as u32;
-const PAD_A: u32 = pad_bits::A as u32;
-const PAD_B: u32 = pad_bits::B as u32;
-const PAD_DPAD_UP: u32 = pad_bits::DPAD_UP as u32;
-const PAD_DPAD_DOWN: u32 = pad_bits::DPAD_DOWN as u32;
-const PAD_DPAD_LEFT: u32 = pad_bits::DPAD_LEFT as u32;
-const PAD_DPAD_RIGHT: u32 = pad_bits::DPAD_RIGHT as u32;
 
 struct State {
     store: Arc<SettingsStore>,
@@ -62,6 +53,11 @@ struct State {
     sparkline: Sparkline,
     measure: SettingMeasure,
     keybinds: KeybindsUi,
+    screen: SettingsScreen,
+    /// `VICTORY_MENU_OPEN_AT`: open the screen on a category once this long has passed.
+    open_at: Option<(Duration, Category, bool)>,
+    started: Instant,
+    prev_cursor: Option<(f32, f32)>,
     pressed_mask: u32,
     first_frame_cleared: bool,
     last_watch_poll: Instant,
@@ -107,6 +103,10 @@ pub fn init() {
         sparkline: Sparkline::default(),
         measure: SettingMeasure::default(),
         keybinds,
+        screen: SettingsScreen::default(),
+        open_at: menu_open_at_env(),
+        started: now,
+        prev_cursor: None,
         pressed_mask: 0,
         first_frame_cleared: false,
         last_watch_poll: now,
@@ -123,9 +123,9 @@ pub fn init() {
 }
 
 /// Updates the detected Xbox / PlayStation controller style from the active gamepad name.
-pub fn note_connected_pad(name: Option<&str>) {
+pub fn note_connected_pad(pad: Option<(&str, Option<u16>)>) {
     if let Some(rt) = RUNTIME.get() {
-        rt.lock().keybinds.note_pad_name(name);
+        rt.lock().keybinds.note_pad(pad);
     }
 }
 
@@ -227,6 +227,9 @@ pub fn on_frame(
         pad_buttons & PAD_MENU != 0,
         now,
     ) {
+        if s.menu.is_open() {
+            open_screen(&mut s, None);
+        }
         victory_gpu::SETTINGS_MENU_OPEN.store(s.menu.is_open(), Relaxed);
     }
 
@@ -234,50 +237,62 @@ pub fn on_frame(
     let lb_rb_now = pad_buttons & (PAD_LB | PAD_RB) == (PAD_LB | PAD_RB);
     let lb_rb_prev = s.prev_pad_buttons & (PAD_LB | PAD_RB) == (PAD_LB | PAD_RB);
     let pad_lb_rb_edge = lb_rb_now && !lb_rb_prev;
+    let frame_input = FrameInput {
+        newly_vks: &newly_pressed_vks,
+        pad_new,
+        cursor: cursor_pos,
+        cursor_moved: cursor_pos != s.prev_cursor,
+        click: left_click,
+        scroll: victory_window::title::shared().take_scroll(),
+    };
+    s.prev_cursor = cursor_pos;
+
+    // `VICTORY_MENU_OPEN_AT`: scripted open for captures.
+    if !s.menu.is_open()
+        && let Some((after, cat, rows)) = s.open_at
+        && now.saturating_duration_since(s.started) >= after
+    {
+        s.open_at = None;
+        open_screen(&mut s, Some((cat, rows)));
+        victory_gpu::SETTINGS_MENU_OPEN.store(true, Relaxed);
+    }
 
     if !s.menu.is_open() {
         if newly_pressed(VK_ESCAPE) || pad_new & PAD_MENU != 0 {
             s.ui_context.toggle_pause();
         }
-        if s.ui_context.should_open_pc_settings(
-            s.prompt_rect,
-            left_click,
-            newly_pressed(VK_O),
-            pad_lb_rb_edge,
-        ) {
-            s.keybinds.open = false;
-            s.keybinds.listening = false;
+        if settings_screen::toggle_requested(&frame_input)
+            || s.ui_context.should_open_pc_settings(
+                s.prompt_rect,
+                left_click,
+                newly_pressed(VK_O),
+                pad_lb_rb_edge,
+            )
+        {
             logical_keys.push(MenuKey::ToggleF1);
         }
-    } else if s.keybinds.open {
-        let mut kb = std::mem::replace(&mut s.keybinds, KeybindsUi::open(store.folder()));
-        let mut toasts = std::mem::take(&mut s.toasts);
-        kb.handle_inputs(&newly_pressed_vks, pad_new, &mut toasts, now);
-        s.keybinds = kb;
-        s.toasts = toasts;
     } else {
-        if newly_pressed(VK_UP) || pad_new & PAD_DPAD_UP != 0 {
-            logical_keys.push(MenuKey::Up);
-        }
-        if newly_pressed(VK_DOWN) || pad_new & PAD_DPAD_DOWN != 0 {
-            logical_keys.push(MenuKey::Down);
-        }
-        if newly_pressed(VK_LEFT) || pad_new & PAD_DPAD_LEFT != 0 {
-            logical_keys.push(MenuKey::Left);
-        }
-        if newly_pressed(VK_RIGHT) || pad_new & PAD_DPAD_RIGHT != 0 {
-            logical_keys.push(MenuKey::Right);
-        }
-        if newly_pressed(VK_RETURN) || pad_new & PAD_A != 0 {
-            logical_keys.push(MenuKey::Confirm);
-        }
-        if newly_pressed(VK_ESCAPE) || newly_pressed(VK_O) || pad_new & (PAD_B | PAD_MENU) != 0 {
-            logical_keys.push(MenuKey::Cancel);
+        let st = &mut *s;
+        let actions = settings_screen::handle_open(
+            &mut st.screen,
+            &mut st.menu,
+            &store,
+            &mut st.keybinds,
+            &mut st.toasts,
+            &frame_input,
+            now,
+        );
+        victory_gpu::SETTINGS_MENU_OPEN.store(st.menu.is_open(), Relaxed);
+        for action in actions {
+            apply_menu_action(&mut s, presenter, action, now);
         }
     }
 
     for key in logical_keys {
         let action = s.menu.handle_key(key, &store);
+        if action == MenuAction::Opened {
+            open_screen(&mut s, None);
+        }
         victory_gpu::SETTINGS_MENU_OPEN.store(s.menu.is_open(), Relaxed);
         apply_menu_action(&mut s, presenter, action, now);
     }
@@ -365,6 +380,7 @@ fn apply_menu_action(
             }
         }
         MenuAction::OpenKeybinds => {
+            s.screen.show(Category::Controls);
             s.keybinds.open = true;
             s.keybinds.listening = false;
             s.keybinds.pending_conflict = None;
@@ -423,41 +439,30 @@ fn render_overlay(
     let now = Instant::now();
     let mut s = state.lock();
 
+    // The settings screen replaces the picture and carries its own prompts, so
+    // nothing else (status badge, toasts, sparkline) is drawn over it.
+    if s.menu.is_open() {
+        let st = &mut *s;
+        st.prompt_rect = None;
+        let rows = st.menu.rows(&st.store.snapshot());
+        let measure_toast = st.measure.status_line(now);
+        let toast = measure_toast.as_deref().or_else(|| st.menu.toast());
+        let frame = settings_screen::Frame {
+            rows: &rows,
+            toast,
+            keybinds: &st.keybinds,
+            pressed_mask: st.pressed_mask,
+            device: active_input_device(),
+        };
+        // `render` records the viewport it was given for hit-testing.
+        st.screen.render(atlas, viewport, &frame, &mut list);
+        return list;
+    }
+
     // Bottom-right shader precompilation / warm-up status badge (hidden when idle/complete).
     crate::hud::render_status_badge(atlas, viewport, &mut list);
 
-    if s.menu.is_open() {
-        s.prompt_rect = None;
-        if s.keybinds.open {
-            s.keybinds.render(atlas, viewport, s.pressed_mask, &mut list);
-        } else {
-            let snap = s.store.snapshot();
-            let rows = s.menu.rows(&snap);
-            let overlay_rows: Vec<OverlayRow<'_>> = rows
-                .iter()
-                .map(|r| OverlayRow {
-                    label: &r.label,
-                    value: &r.value,
-                    selected: r.selected,
-                    disabled_reason: r.note.as_deref(),
-                    pending_restart: matches!(r.kind, RowKind::Setting { .. }) && r.badge.is_some(),
-                })
-                .collect();
-            let footer = menu_footer_prompts(active_input_device());
-            let measure_toast = s.measure.status_line(now);
-            let panel_toast = measure_toast.as_deref().or_else(|| s.menu.toast());
-            list.push_menu_panel(
-                atlas,
-                viewport,
-                &MenuPanel {
-                    title: "PC SETTINGS",
-                    rows: &overlay_rows,
-                    footer: &footer,
-                    toast: panel_toast,
-                },
-            );
-        }
-    } else if s.ui_context.shows_pc_settings_prompt() {
+    if s.ui_context.shows_pc_settings_prompt() {
         let glyph = pc_settings_prompt_glyph(active_input_device());
         let hovered = s
             .prompt_rect
@@ -474,79 +479,41 @@ fn render_overlay(
     list
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn idle_in_game_overlay_returns_empty_draw_list_and_title_pause_show_prompt() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("victory.toml");
-        let store = Arc::new(
-            SettingsStore::open_with_env(path, Capabilities::default(), Box::new(|_| None))
-                .expect("store"),
-        );
-        let now = Instant::now();
-        let state = Arc::new(Mutex::new(State {
-            watcher: FileWatcher::new(&store, Duration::from_millis(500)),
-            store,
-            menu: MenuController::new(None),
-            ui_context: GameUiContext::InGame,
-            prompt_rect: None,
-            cursor_pos: None,
-            toasts: ToastQueue::default(),
-            sparkline: Sparkline::default(),
-            measure: SettingMeasure::default(),
-            keybinds: KeybindsUi::open(dir.path()),
-            pressed_mask: 0,
-            first_frame_cleared: true,
-            last_watch_poll: now,
-            prev_keys: HashSet::new(),
-            prev_pad_buttons: 0,
-            prev_pad_count: 0,
-        }));
-        let atlas = GlyphAtlas::build_default();
-        // Rule 2: InGame (pause menu closed) emits ZERO quads and clears prompt hit rect.
-        let list = render_overlay(&state, &atlas, (1920, 1080));
-        assert!(list.is_empty(), "InGame overlay must emit zero quads (Rule 2)");
-        assert!(state.lock().prompt_rect.is_none());
-
-        // TitleScreen and InGamePauseMenu render the native PC Settings prompt with a clickable hit rect.
-        for ctx in [GameUiContext::TitleScreen, GameUiContext::InGamePauseMenu] {
-            state.lock().ui_context = ctx;
-            let list = render_overlay(&state, &atlas, (1920, 1080));
-            assert!(!list.is_empty(), "{ctx:?} should render the native PC Settings prompt");
-            let rect = state.lock().prompt_rect.expect("clickable prompt rect");
-            assert!(rect.w > 40.0 && rect.h > 20.0);
-            assert!(rect.contains(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
-        }
-    }
-
-    #[test]
-    fn settings_menu_rows_expose_pc_graphics_without_console_profile() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("victory.toml");
-        let store = SettingsStore::open_with_env(path, Capabilities::default(), Box::new(|_| None))
-            .expect("store");
-        let menu = MenuController::new(None);
-        let rows = menu.rows(&store.snapshot());
-        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-        assert!(!labels.iter().any(|l| l.contains("Console")));
-        for wanted in [
-            "Ray Tracing",
-            "LOD Quality",
-            "Shadow Quality",
-            "Reflections",
-            "Volumetrics",
-            "Vignette",
-            "DLSS Super Resolution",
-            "DLSS Quality",
-            "DLSS Preset",
-            "Frame Generation",
-            "Dynamic FG Target",
-            "Ray Reconstruction",
-        ] {
-            assert!(labels.contains(&wanted), "missing row {wanted} in {labels:?}");
+/// Opens the full-screen settings on `at` (category, focus rows) or, with
+/// `None`, wherever it was left, cursor on the category column.
+fn open_screen(s: &mut State, at: Option<(Category, bool)>) {
+    s.menu.open();
+    s.keybinds.listening = false;
+    s.keybinds.pending_conflict = None;
+    s.keybinds.open = false;
+    s.screen.focus = crate::settings_screen::Focus::Tabs;
+    s.screen.hover = None;
+    if let Some((cat, rows)) = at {
+        s.screen.show(cat);
+        if rows {
+            s.screen.focus = crate::settings_screen::Focus::Rows;
+            s.keybinds.open = s.screen.is_remapper();
+            if !s.screen.is_remapper() {
+                let all = s.menu.rows(&s.store.snapshot());
+                if let Some(&g) = s.screen.rows_of(&all).first() {
+                    s.menu.select(g);
+                }
+            }
         }
     }
 }
+
+/// `VICTORY_MENU_OPEN_AT=<seconds>:<category>[:rows]`, e.g. `12:audio` or
+/// `12:controls:rows` (opens with focus inside the page): lets a soak
+/// screenshot every category.
+fn menu_open_at_env() -> Option<(Duration, Category, bool)> {
+    let raw = std::env::var("VICTORY_MENU_OPEN_AT").ok()?;
+    let mut parts = raw.split(':');
+    let secs: f64 = parts.next()?.trim().parse().ok()?;
+    let cat = Category::parse(parts.next().unwrap_or("display"))?;
+    let rows = parts.next().is_some_and(|p| p.trim() == "rows");
+    Some((Duration::from_secs_f64(secs.max(0.0)), cat, rows))
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,7 +6,7 @@ use std::time::Instant;
 use victory_remap::{Bindings, Button, Key, SwapOffer};
 use victory_vulkan::overlay::{
     ButtonGlyph, Color, ControlId, ControllerDiagramState, ControllerStyle, DiagramRect,
-    GlyphAtlas, OverlayDrawList, detect_controller_style, ui_scale,
+    GlyphAtlas, OverlayDrawList, detect_controller_style, pill_rect, ui_scale,
 };
 
 use crate::ux_polish::{ActiveInputDevice, ToastQueue, active_input_device};
@@ -156,7 +156,12 @@ impl KeybindsUi {
         let input_toml = folder.join("input.toml");
         Self {
             open: false,
-            style_mode: ControllerStyleMode::Auto,
+            // `VICTORY_UI_PAD_STYLE=ps|xbox` forces a layout (captures without the pad).
+            style_mode: match std::env::var("VICTORY_UI_PAD_STYLE").as_deref() {
+                Ok("ps") => ControllerStyleMode::PlayStation,
+                Ok("xbox") => ControllerStyleMode::Xbox,
+                _ => ControllerStyleMode::Auto,
+            },
             detected_style: ControllerStyle::Xbox,
             bindings: Bindings::load(&input_toml),
             input_toml,
@@ -168,6 +173,14 @@ impl KeybindsUi {
 
     pub fn note_pad_name(&mut self, name: Option<&str>) {
         self.detected_style = detect_controller_style(name.unwrap_or(""), None);
+    }
+
+    /// The connected pad's name and USB vendor id (045e Microsoft -> Xbox,
+    /// 054c Sony -> DualSense); no pad keeps the last style (Xbox at first).
+    pub fn note_pad(&mut self, pad: Option<(&str, Option<u16>)>) {
+        if let Some((name, vendor)) = pad {
+            self.detected_style = detect_controller_style(name, vendor);
+        }
     }
 
     pub fn effective_style(&self) -> ControllerStyle {
@@ -196,6 +209,7 @@ impl KeybindsUi {
             listening_for_rebind: self.listening,
             conflict: self.pending_conflict.map(|c| from_button(c.existing)),
             bindings,
+            bare: false,
         }
     }
 
@@ -304,19 +318,45 @@ impl KeybindsUi {
         let h = (viewport.1 as f32 - 110.0 * scale).min(720.0 * scale).max(240.0);
         let x = ((viewport.0 as f32 - w) * 0.5).max(16.0);
         let y = ((viewport.1 as f32 - h) * 0.5).max(16.0);
+        self.render_in(atlas, DiagramRect { x, y, w, h }, false, pressed_mask, device, list);
+    }
 
-        list.push_controller_diagram(atlas, DiagramRect { x, y, w, h }, &self.to_diagram_state(pressed_mask));
+    /// Draws the remapper into `rect`; `bare` leaves out the panel shell so a
+    /// page (the settings screen's Controls tab) can supply its own.
+    pub fn render_in(
+        &self,
+        atlas: &GlyphAtlas,
+        rect: DiagramRect,
+        bare: bool,
+        pressed_mask: u32,
+        device: ActiveInputDevice,
+        list: &mut OverlayDrawList,
+    ) {
+        let DiagramRect { x, y, w, h } = rect;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let scale = ui_scale(((w * 1.2) as u32, (h * 1.5) as u32));
+        let mut state = self.to_diagram_state(pressed_mask);
+        state.bare = bare;
+        list.push_controller_diagram(atlas, rect, &state);
 
         // Controller Style: Auto | Xbox | PlayStation selector pill (row 0)
         let style_txt = format!("Controller Style: {}", self.style_mode.label());
         let sw = atlas.measure_width(&style_txt, scale * 0.78) + 24.0 * scale;
         let sx = x + w - sw - 16.0 * scale;
         let sy = y + 10.0 * scale;
-        if self.selected_idx == 0 {
+        let selected = self.selected_idx == 0;
+        let (fill, ink) = match (bare, selected) {
+            (true, true) => (Color::rgba(1.0, 1.0, 1.0, 0.95), Color::rgba(0.11, 0.08, 0.13, 1.0)),
+            (true, false) => (Color::rgba(1.0, 1.0, 1.0, 0.10), Color::TEXT),
+            (false, _) => (Color::ROW_SELECTED, Color::TEXT),
+        };
+        if selected && !bare {
             list.push_rect(atlas, sx - 2.0, sy - 2.0, sw + 4.0, 28.0 * scale + 4.0, Color::ACCENT);
         }
-        list.push_rect(atlas, sx, sy, sw, 28.0 * scale, Color::ROW_SELECTED);
-        list.push_text(atlas, sx + 12.0 * scale, sy + 4.0 * scale, scale * 0.78, Color::TEXT, &style_txt);
+        list.push_rect(atlas, sx, sy, sw, 28.0 * scale, fill);
+        list.push_text(atlas, sx + 12.0 * scale, sy + 4.0 * scale, scale * 0.78, ink, &style_txt);
 
         if self.pending_conflict.is_some() {
             let glyph = swap_prompt_glyph(device, self.effective_style());
@@ -332,6 +372,34 @@ impl KeybindsUi {
                 "Swap",
             );
         }
+    }
+
+    /// A left click at `(px, py)` on the remapper drawn in `rect`: the style
+    /// pill steps the controller style, a control's callout selects it and (when
+    /// it was already selected) starts listening for its new key. Returns
+    /// whether the click landed on something.
+    pub fn click_in(&mut self, rect: DiagramRect, px: f32, py: f32) -> bool {
+        if self.listening {
+            self.listening = false;
+            return true;
+        }
+        let scale = ui_scale(((rect.w * 1.2) as u32, (rect.h * 1.5) as u32));
+        if py >= rect.y && py <= rect.y + 44.0 * scale && px >= rect.x + rect.w * 0.6 {
+            self.selected_idx = 0;
+            self.style_mode = self.style_mode.step(1);
+            return true;
+        }
+        for (i, id) in ControlId::ALL.iter().enumerate() {
+            let p = pill_rect(rect, *id);
+            if px >= p.x && px <= p.x + p.w && py >= p.y && py <= p.y + p.h {
+                let again = self.selected_idx == i + 1;
+                self.selected_idx = i + 1;
+                self.pending_conflict = None;
+                self.listening = again;
+                return true;
+            }
+        }
+        false
     }
 }
 

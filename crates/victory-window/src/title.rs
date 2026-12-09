@@ -12,14 +12,14 @@
 //! after the body has finished or the window was closed.
 
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
-    Ordering::{Acquire, Release},
+    AtomicBool, AtomicI32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Release},
 };
 
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
@@ -43,6 +43,8 @@ pub struct Shared {
     cursor: Mutex<Option<(f32, f32)>>,
     /// Most recent unconsumed left mouse click in physical pixels.
     pending_click: Mutex<Option<(f32, f32)>>,
+    /// Mouse wheel notches since the last [`Shared::take_scroll`] (up is positive).
+    scroll: AtomicI32,
     /// Whether the first key press was said in the log.
     heard: AtomicBool,
 }
@@ -108,6 +110,11 @@ impl Shared {
     /// Takes the most recent left-button click position in physical pixels, if any.
     pub fn take_left_click(&self) -> Option<(f32, f32)> {
         self.pending_click.lock().take()
+    }
+
+    /// Takes the mouse wheel notches turned since the last call (up is positive).
+    pub fn take_scroll(&self) -> i32 {
+        self.scroll.swap(0, AcqRel)
     }
 
     /// A key went down or up. A key that has no entry in [`crate::keys`] is
@@ -281,6 +288,13 @@ impl<R> ApplicationHandler<Done> for App<R> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 *shared.cursor.lock() = Some((position.x as f32, position.y as f32));
+            }
+            WindowEvent::MouseWheel { delta, .. } if shared.focused() => {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                shared.scroll.fetch_add(notches.round() as i32, AcqRel);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,

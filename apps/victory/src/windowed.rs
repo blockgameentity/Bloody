@@ -123,7 +123,7 @@ impl Sink for WindowSink {
         let (pad_count, pad_buttons, pad_left, pad_right, pad_triggers, pad_name) = match self.pads.as_ref() {
             Some(devices) => {
                 let pads = devices.pads();
-                let name = devices.gamepads().into_iter().next();
+                let name = devices.first_gamepad_identity();
                 let mut buttons = 0u32;
                 let (mut lx, mut ly, mut rx, mut ry) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                 let (mut lt, mut rt) = (0.0f32, 0.0f32);
@@ -145,7 +145,7 @@ impl Sink for WindowSink {
             None => (0, 0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), None),
         };
         crate::audio_ux::note_window_focus(title::shared().focused());
-        crate::ux_runtime::note_connected_pad(pad_name.as_deref());
+        crate::ux_runtime::note_connected_pad(pad_name.as_ref().map(|(n, v)| (n.as_str(), *v)));
         crate::ux_runtime::on_frame(
             presenter,
             dt_ms,
@@ -276,14 +276,11 @@ fn overlay_test_enabled() -> bool {
 }
 
 fn load_overlay_atlas() -> victory_vulkan::overlay::GlyphAtlas {
-    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-        .map(|base| base.join("victory").join("overlay"));
-    victory_vulkan::overlay::GlyphAtlas::load_or_build(
-        cache_dir.as_deref(),
-        victory_vulkan::overlay::DEFAULT_PIXEL_HEIGHT,
-    )
+    let local = crate::ui_sprites::install();
+    if local > 0 {
+        tracing::info!("overlay: {local} local ui-glyph overrides");
+    }
+    crate::ui_font::load_overlay_atlas()
 }
 
 /// `VICTORY_PRESENT_SWITCH`: `<seconds>:<fifo|mailbox|immediate|latest>,...`.
