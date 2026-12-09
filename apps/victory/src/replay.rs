@@ -26,6 +26,10 @@ pub struct Args {
     /// Read, check and describe the capture; no device.
     #[arg(long)]
     pub inspect: bool,
+    /// With `--inspect`: write the capture's pipelines here as `hot-pipelines.txt` lines
+    /// (`victory translate --warm-pipelines`), to warm a replay's compiles off the GPU lock.
+    #[arg(long, value_name = "FILE")]
+    pub hot_pipelines: Option<PathBuf>,
     /// Run a capture that says it is incomplete (the picture is not the title's).
     #[arg(long)]
     pub allow_incomplete: bool,
@@ -68,6 +72,10 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     if args.inspect {
         let text = victory_gpu::framereplay::inspect(&args.capture).map_err(anyhow::Error::msg)?;
         print!("{text}");
+        if let Some(out) = &args.hot_pipelines {
+            let lines = victory_gpu::framereplay::hot_pipelines(&args.capture).map_err(anyhow::Error::msg)?;
+            std::fs::write(out, lines).with_context(|| format!("writing {}", out.display()))?;
+        }
         return Ok(());
     }
     for text in &args.overrides {

@@ -58,6 +58,36 @@ pub fn inspect(path: &Path) -> Result<String, String> {
     Ok(describe(&open))
 }
 
+/// The capture's pipelines as `hot-pipelines.txt` lines (`pipeline::hot_pipelines`),
+/// for `victory translate --warm-pipelines`: a replay's compiles can then be warmed
+/// off the GPU lock. Vertex input is not captured, so a graphics line has none
+/// (mesh pipelines have none anyway).
+pub fn hot_pipelines(path: &Path) -> Result<String, String> {
+    Ok(hot_lines(&open(path)?.meta.pipelines))
+}
+
+pub(crate) fn hot_lines(pipelines: &[victory_vulkan::capture::model::PipelineRec]) -> String {
+    let mut lines = std::collections::BTreeSet::new();
+    for p in pipelines {
+        if p.compute {
+            for st in &p.stages {
+                lines.insert(format!("hot-pipeline|c|{}", st.hash));
+            }
+            continue;
+        }
+        let colors: Vec<String> = p.color_formats.iter().map(i32::to_string).collect();
+        let stages: Vec<String> = p.stages.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect();
+        lines.insert(format!(
+            "hot-pipeline|g|{}|{}|{}|-|{}",
+            colors.join(","),
+            p.depth_format.map_or("-".to_owned(), |d| d.to_string()),
+            p.topology,
+            stages.join(",")
+        ));
+    }
+    lines.into_iter().map(|l| l + "\n").collect()
+}
+
 pub(crate) fn describe<R: std::io::Read + std::io::Seek>(open: &Opened<R>) -> String {
     let m = &open.meta;
     let report = validate::validate(m, &open.submissions, &|n| open.has_blob(n));
