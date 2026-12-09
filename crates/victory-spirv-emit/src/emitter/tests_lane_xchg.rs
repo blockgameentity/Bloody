@@ -108,13 +108,13 @@ fn readlane_63_in_a_loop_is_a_bounded_rendezvous() {
     rendezvous_shape(&module);
 }
 
-/// The same read in straight line, in the default mode (`VICTORY_LANE_XCHG`
-/// unset): the rendezvous too, since only `=1` asks for barriers.
+/// The same read in straight line, in the rendezvous mode (`VICTORY_LANE_XCHG=rendezvous`;
+/// the rendezvous too, since only `=1` asks for barriers).
 #[test]
 fn the_default_mode_uses_the_rendezvous_not_barriers() {
     let _guard = WAVE.lock();
     // SAFETY: the lock is held; nextest runs each test in its own process.
-    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "rendezvous") };
     victory_shader::emit::set_host_max_wave(32);
     let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
     words.push(0xBF81_0000);
@@ -258,4 +258,21 @@ fn the_rendezvous_polls_share_a_total_budget() {
         ins.iter().any(|i| i.op == Op::Constant as u32 && i.operands.get(2) == Some(&v))
     };
     assert!(has(SPIN_LIMIT) && has(TOTAL_SPIN_LIMIT));
+}
+
+/// With `VICTORY_LANE_XCHG` unset the rendezvous is off: a read of lane 63 on a
+/// 32-lane host is refused by name, as before it existed. World loads with it on
+/// still ended in Xid 109 (`CS_GenerateShaderBinOffsets`); a refusal drops the
+/// pipeline's work instead of risking the card.
+#[test]
+fn the_default_is_the_refusal_not_the_rendezvous() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
+    words.push(0xBF81_0000);
+    let err = try_compute(&words, 16).expect_err("refused");
+    victory_shader::emit::set_host_max_wave(0);
+    assert!(err.to_string().contains("of lane 63 on a host of 32-lane waves"));
 }

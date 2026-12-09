@@ -157,6 +157,8 @@ fn wave32_readlane_programs_translate_and_validate() {
     let names = std::env::var("ARCHDIFF_WAVE32_NAMES").unwrap_or_else(|_| {
         "CS_DefragHeap_ComputeRelocations,CS_GenerateShaderBinOffsets".into()
     });
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LANE_XCHG", "rendezvous") };
     victory_shader::emit::set_host_max_wave(32);
     let mut translated = 0;
     for name in names.split(',') {

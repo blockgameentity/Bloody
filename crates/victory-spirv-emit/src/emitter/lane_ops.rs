@@ -44,7 +44,7 @@ impl<'a> Emitter<'a> {
         // `im:CS_Texture2DMipmap4_RGBA`). `read_lane` returns 0 so each
         // 32-lane host wave completes cleanly without UB. Other lanes > 32
         // (e.g. lane 63 in `CS_DefragHeap_ComputeRelocations`) are exchanged by
-        // `lane_rendezvous.rs` unless `VICTORY_LANE_XCHG=0`; a
+        // `lane_rendezvous.rs` only with `VICTORY_LANE_XCHG=rendezvous` (off by default); a
         // `v_writelane_b32` with lane >= 32 is exact in compute (`write_lane`).
         if let victory_shader::gfx10::Fields::Valu(v) = &inst.fields {
             if inst.name() == "v_writelane_b32"
