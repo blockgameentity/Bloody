@@ -126,6 +126,13 @@ pub fn soak_with_env(
         .env("RUST_BACKTRACE", "1")
         .env_remove("VICTORY_HEADLESS")
         .envs(headless.map(|v| ("VICTORY_HEADLESS", v)))
+        .envs(
+            // A windowed run with `VICTORY_PAD` unset reads the real devices (live input),
+            // so nothing presses A and the title sits on its start screen: a soak
+            // keeps the scripted pad unless the caller chose one.
+            (options.window && std::env::var_os("VICTORY_PAD").is_none())
+                .then_some(("VICTORY_PAD", "default")),
+        )
         .env("VICTORY_SEH_TRACE", seh_trace)
         .env("VICTORY_TRACE_FILE", &trace_file)
         .env("VICTORY_WINDOW_STATS", &window_stats_path)

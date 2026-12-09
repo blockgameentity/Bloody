@@ -871,6 +871,9 @@ pub(crate) fn pad_script(value: Option<&str>) -> Option<String> {
     match value.map(str::trim) {
         None => Some(DEFAULT_PAD.to_owned()),
         Some("legal") => Some(LEGAL_PAD.to_owned()),
+        // The soak's `--window` asks for this: a windowed run with VICTORY_PAD unset
+        // reads the real devices, and a soak has no hand to press anything.
+        Some("default") => Some(DEFAULT_PAD.to_owned()),
         Some("" | "0" | "off" | "none") => None,
         Some(script) => Some(script.to_owned()),
     }
