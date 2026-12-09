@@ -1,0 +1,104 @@
+//! Frame capture: one presented frame's recorded command streams and the
+//! world they ran in, in a versioned file (`VICTORY_CAPTURE`, docs on
+//! `victory replay`).
+//!
+//! - [`container`]: the file (named zstd sections, index, trailer).
+//! - [`cmd`], [`encode`], [`decode`]: a stream's commands as plain data.
+//! - [`model`]: images, views, buffers, pipelines and memory the commands name.
+//! - [`validate`]: whether a capture can be replayed, and what it is missing.
+//!
+//! Nothing here touches a device: capture and inspection are CPU-only.
+
+pub mod cmd;
+pub mod container;
+pub mod decode;
+pub mod encode;
+pub mod model;
+pub mod validate;
+
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, Write};
+
+pub use cmd::CmdRec;
+pub use container::Error;
+pub use model::Meta;
+
+const META: &str = "meta.json";
+const COMMANDS: &str = "commands.json";
+
+/// A capture held in memory: the parts a writer assembles.
+#[derive(Default)]
+pub struct Capture {
+    pub meta: Meta,
+    /// One list per submission, in submission order.
+    pub submissions: Vec<Vec<CmdRec>>,
+    /// Named byte sections (SPIR-V, memory, image contents).
+    pub blobs: BTreeMap<String, Vec<u8>>,
+}
+
+impl Capture {
+    /// Writes the file; `limit` bounds the raw bytes. Blobs go first so a
+    /// bound hit names the section that passed it, and `meta.raw_bytes` is
+    /// the total written.
+    pub fn write<W: Write + Seek>(&mut self, out: W, limit: u64) -> Result<u64, Error> {
+        self.meta.format_version = container::VERSION;
+        self.meta.submissions.truncate(0);
+        for s in &self.submissions {
+            self.meta.submissions.push(model::SubmissionMeta { commands: s.len() as u64, ..Default::default() });
+        }
+        let commands = serde_json::to_vec(&self.submissions).map_err(|e| Error::Malformed(e.to_string()))?;
+        let blob_bytes: u64 = self.blobs.values().map(|b| b.len() as u64).sum();
+        self.meta.raw_bytes = blob_bytes + commands.len() as u64;
+        let meta = serde_json::to_vec(&self.meta).map_err(|e| Error::Malformed(e.to_string()))?;
+        let mut w = container::Writer::new(out, limit)?;
+        w.section(COMMANDS, &commands)?;
+        for (name, data) in &self.blobs {
+            w.section(name, data)?;
+        }
+        w.section(META, &meta)?;
+        Ok(w.finish()?.0)
+    }
+}
+
+/// An open capture: meta and commands loaded, blobs read on demand.
+pub struct Opened<R: Read + Seek> {
+    pub meta: Meta,
+    pub submissions: Vec<Vec<CmdRec>>,
+    reader: container::Reader<R>,
+}
+
+impl<R: Read + Seek> Opened<R> {
+    /// Opens and checks a capture (magic, version, trailer, meta, commands).
+    pub fn open(input: R) -> Result<Self, Error> {
+        let mut reader = container::Reader::new(input)?;
+        let meta: Meta = serde_json::from_slice(&reader.section(META)?)
+            .map_err(|e| Error::Malformed(format!("meta.json: {e}")))?;
+        if meta.format_version != container::VERSION {
+            return Err(Error::Version { found: meta.format_version, supported: container::VERSION });
+        }
+        let submissions = serde_json::from_slice(&reader.section(COMMANDS)?)
+            .map_err(|e| Error::Malformed(format!("commands.json: {e}")))?;
+        Ok(Opened { meta, submissions, reader })
+    }
+
+    /// One blob's bytes.
+    pub fn blob(&mut self, name: &str) -> Result<Vec<u8>, Error> {
+        self.reader.section(name)
+    }
+
+    /// Whether a blob exists.
+    pub fn has_blob(&self, name: &str) -> bool {
+        self.reader.has(name)
+    }
+
+    /// The file's size on disk.
+    pub fn file_size(&self) -> u64 {
+        self.reader.size()
+    }
+}
+
+/// The switch `VICTORY_CAPTURE_MAX_MIB`'s default: raw bytes a capture may hold.
+pub const DEFAULT_LIMIT: u64 = 4 << 30;
+
+#[cfg(test)]
+mod tests;
