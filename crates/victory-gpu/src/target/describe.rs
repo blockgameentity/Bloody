@@ -43,6 +43,8 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
             layers: d.layers,
             usage: d.usage.as_raw(),
             label: format!("target key {key:#x} mip_shift {}", t.mip_shift),
+            layout: 0,
+            phase: String::new(),
             content: None,
         });
         for (handle, role, format) in mine {
@@ -70,4 +72,32 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
 /// The raw image of the target `key` stands for.
 pub(crate) fn image_of_key(key: usize) -> Option<u64> {
     TARGETS.lock().as_ref()?.get(&key).map(|t| t.image.raw())
+}
+
+/// An image a capture may read back.
+pub(crate) struct Candidate {
+    pub raw: u64,
+    pub image: std::sync::Arc<victory_vulkan::image::Image>,
+    /// Sampled, bound or created at `min_frame` or later.
+    pub recent: bool,
+    /// A render target, depth target or UAV: the GPU writes it, so what it
+    /// held before the frame matters (history buffers).
+    pub writable: bool,
+}
+
+/// Every target, with whether it was used since `min_frame`.
+pub(crate) fn candidates(min_frame: u64) -> Vec<Candidate> {
+    use std::sync::atomic::Ordering;
+    const WRITABLE: u32 = 0x8 | 0x10 | 0x20; // STORAGE | COLOR_ATTACHMENT | DEPTH_STENCIL_ATTACHMENT
+    let guard = TARGETS.lock();
+    let Some(targets) = guard.as_ref() else { return Vec::new() };
+    targets
+        .values()
+        .map(|t| Candidate {
+            raw: t.image.raw(),
+            image: std::sync::Arc::clone(&t.image),
+            recent: t.last_used_frame.load(Ordering::Relaxed) >= min_frame,
+            writable: t.image.description().usage.as_raw() & WRITABLE != 0,
+        })
+        .collect()
 }

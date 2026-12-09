@@ -498,7 +498,7 @@ fn half_to_float(half: u16) -> f32 {
 /// avoid. A unified-memory adapter that offers no cached host type fails
 /// that requirement, so [`Class::Upload`]'s host-visible type is the
 /// fallback rather than a texture that cannot be read on such a machine.
-fn staging(device: &Device, size: u64) -> Result<Heap, String> {
+pub(crate) fn staging(device: &Device, size: u64) -> Result<Heap, String> {
     // SAFETY: the heap is used by this function's caller only, on this
     // device, and is destroyed before anything could outlive it.
     unsafe { device.heap(Class::Readback, size) }.or_else(|cached| {

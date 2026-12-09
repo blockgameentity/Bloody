@@ -1289,7 +1289,7 @@ impl Bound {
         if slot >= SAMPLED_COUNT {
             return;
         }
-        {
+        if crate::capture::shadow::armed() {
             use ash::vk::Handle as _;
             let stand_in = image == self._stand_in.view();
             crate::capture::shadow::note_sampled(slot, if stand_in { 0 } else { image.as_raw() }, layout.as_raw());
@@ -1339,7 +1339,9 @@ impl Bound {
         if slot == 0 || slot >= SAMPLED_COUNT || view_raw == 0 {
             return;
         }
-        crate::capture::shadow::note_storage(slot, if view_raw == self._stand_in.storage_view().as_raw() { 0 } else { view_raw });
+        if crate::capture::shadow::armed() {
+            crate::capture::shadow::note_storage(slot, if view_raw == self._stand_in.storage_view().as_raw() { 0 } else { view_raw });
+        }
         if let Some(ref db) = self.desc_buffers {
             db.write_storage(slot, vk::ImageView::from_raw(view_raw));
             return;

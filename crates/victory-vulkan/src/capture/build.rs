@@ -61,7 +61,7 @@ fn stage_flags(name: &str) -> Result<vk::ShaderStageFlags, String> {
     Ok(match name {
         "vertex" => vk::ShaderStageFlags::VERTEX,
         "pixel" => vk::ShaderStageFlags::FRAGMENT,
-        "geometry" => vk::ShaderStageFlags::GEOMETRY,
+        "geometry" | "rect" => vk::ShaderStageFlags::GEOMETRY,
         "mesh" => vk::ShaderStageFlags::MESH_EXT,
         "compute" => vk::ShaderStageFlags::COMPUTE,
         other => return Err(format!("stage {other:?} is not one a replay can make")),
@@ -132,4 +132,27 @@ pub fn bind_formats(sub: &[super::cmd::CmdRec]) -> Vec<Option<(Vec<i32>, Option<
         }
     }
     out
+}
+
+/// Puts `bytes` (levels concatenated mip-major, as `readback::read_images`
+/// answers) into `image`, which ends in `GENERAL` when `general`, else
+/// `SHADER_READ_ONLY_OPTIMAL`.
+pub fn upload_contents(device: &Device, image: &Image, bytes: &[u8], general: bool) -> Result<(), String> {
+    let (levels, _) = super::readback::layout_of(image);
+    let total: u64 = levels.iter().map(|l| l.3).sum();
+    if total != bytes.len() as u64 {
+        return Err(format!("{} bytes of contents for an image that holds {total}", bytes.len()));
+    }
+    let mut at = 0usize;
+    let mut parts = Vec::new();
+    for (mip, layer, _, n) in levels {
+        parts.push(((mip, layer), &bytes[at..at + n as usize]));
+        at += n as usize;
+    }
+    crate::upload::upload_levels_with_layout(device, image, &parts, general)
+}
+
+/// Whether `layout` (raw) is `GENERAL`.
+pub fn is_general(layout: i32) -> bool {
+    vk::ImageLayout::from_raw(layout) == vk::ImageLayout::GENERAL
 }

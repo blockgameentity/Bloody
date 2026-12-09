@@ -81,3 +81,25 @@ mod tests {
         assert!(storage().contains(&(2, 0xcc)));
     }
 }
+
+#[cfg(test)]
+mod off_tests {
+    use super::*;
+
+    /// Not armed (the default): a write is one atomic load, keeps nothing and
+    /// allocates nothing; ten million of them cost well under a second even
+    /// in a debug build.
+    #[test]
+    fn unarmed_writes_do_no_work() {
+        assert!(!armed());
+        let t = std::time::Instant::now();
+        for i in 0..10_000_000u32 {
+            note_sampled(i & 0xffff, 0x10 + u64::from(i), 5);
+            note_storage(i & 0xffff, 0x20);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        let tables = TABLES.lock();
+        assert!(tables.sampled.is_empty() && tables.storage.is_empty(), "nothing is kept");
+        assert_eq!(tables.sampled.capacity() + tables.storage.capacity(), 0, "nothing was allocated");
+    }
+}

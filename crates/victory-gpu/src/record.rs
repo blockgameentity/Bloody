@@ -273,6 +273,11 @@ impl Recorder {
     }
 
     /// How many lists one submission may hold.
+    /// The last timeline value this queue issued: what a capture waits for.
+    pub fn last_issued(&self) -> u64 {
+        self.next
+    }
+
     pub fn slots(&self) -> usize {
         self.slots
     }

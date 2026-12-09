@@ -106,6 +106,18 @@ pub fn run(opts: &Options) -> Result<String, String> {
     // Slot tables: a sampled image is made readable (empty: contents are not captured).
     let image_of: HashMap<u64, u64> = meta.views.iter().map(|v| (v.handle, v.image)).collect();
     let mut filled: BTreeSet<u64> = BTreeSet::new();
+    let mut uploaded = (0usize, 0u64);
+    for rec in meta.images.iter().filter(|r| r.content.is_some()) {
+        let bytes = open.blob(rec.content.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
+        // Read-only layout stays read-only; anything else (attachments, UAVs, `GENERAL`) goes in `GENERAL`, which a pass loads from.
+        let general = rec.layout != 5;
+        build::upload_contents(device, &images[&rec.handle], &bytes, general)
+            .map_err(|e| format!("image {:#x} contents: {e}", rec.handle))?;
+        filled.insert(rec.handle);
+        uploaded.0 += 1;
+        uploaded.1 += bytes.len() as u64;
+    }
+    let _ = writeln!(text, "image contents: {} images, {} MiB restored", uploaded.0, uploaded.1 >> 20);
     for &(slot, view, layout_raw) in &meta.sampled_slots {
         let (Some(&image), Some(v)) = (image_of.get(&view), views.get(&view)) else { continue };
         if filled.insert(image) {

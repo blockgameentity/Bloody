@@ -79,6 +79,11 @@ pub(crate) fn describe<R: std::io::Read + std::io::Seek>(open: &Opened<R>) -> St
         m.sampled_slots.len(),
         m.storage_slots.len()
     );
+    let with_contents = m.images.iter().filter(|i| i.content.is_some()).count();
+    let _ = writeln!(s, "image contents: {with_contents} of {} images ({} initial, {} final)", m.images.len(), m.images.iter().filter(|i| i.phase == "initial").count(), m.images.iter().filter(|i| i.phase == "final").count());
+    for l in &m.accepted_limits {
+        let _ = writeln!(s, "accepted limit: {l}");
+    }
     let counts: Vec<String> = report.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let _ = writeln!(s, "commands: {}", counts.join(" "));
     if report.ok() {

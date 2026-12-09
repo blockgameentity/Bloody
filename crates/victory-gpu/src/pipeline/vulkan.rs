@@ -734,7 +734,7 @@ fn make(
         });
         match made {
             Ok(stage) => {
-                dump_stages.push(("geometry".to_owned(), "rectlist".to_owned(), super::linked::parts::kept_bytes(&spirv)));
+                dump_stages.push(("rect".to_owned(), String::new(), super::linked::parts::kept_bytes(&spirv)));
                 modules.push(stage);
             }
             Err(e) => {

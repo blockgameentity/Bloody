@@ -22,7 +22,7 @@ use super::Frame;
 /// The raw bytes kept back from the memory budget for commands and tables.
 const SLACK: u64 = 256 << 20;
 
-fn limit() -> u64 {
+pub(crate) fn limit() -> u64 {
     std::env::var("VICTORY_CAPTURE_MAX_MIB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -59,23 +59,24 @@ fn ring_buffers(subs: &[Vec<CmdRec>]) -> BTreeSet<u64> {
         .collect()
 }
 
-pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Option<u64>) -> Result<String, String> {
+pub(crate) fn write(
+    dir: &Path,
+    n: u64,
+    why: &str,
+    frame: Frame,
+    initial: super::snap::Contents,
+    presented: Option<u64>,
+) -> Result<String, String> {
     let limit = limit();
     let mut cap = Capture::default();
-    let mut gaps: Vec<String> = vec![
-        "image contents: textures and render targets are NOT read back, so a replay starts every image empty \
-         (sampled textures read black) and the picture is not the title's"
-            .into(),
-        "mid-frame host writes: memory and the parameter ring are read when the frame presents, not as the GPU \
-         consumed them; a buffer the title rewrote after the draw that read it holds the later bytes"
-            .into(),
-        "frame boundary: submissions are grouped by present, so lists of the next frame recorded before this \
-         present may be included"
-            .into(),
-    ];
+    let mut gaps: Vec<String> = Vec::new();
     let meta = &mut cap.meta;
     meta.frame = n;
     meta.trigger = why.to_owned();
+    meta.accepted_limits = vec![
+        "mid-frame host writes: memory and the parameter ring are read when the frame ends, not as the GPU consumed them; a buffer the title rewrote after the draw that read it holds the later bytes".into(),
+        "frame boundary: submissions are grouped by present, so lists of the next frame recorded before this present may be included and the first lists of this frame (recorded before the previous present) are missed".into(),
+    ];
     meta.created_unix =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     meta.env = std::env::vars().filter(|(k, _)| k.starts_with("VICTORY_")).collect();
@@ -127,6 +128,57 @@ pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Opti
     cap.meta.storage_slots = storage.into_iter().filter(|s| known_views.contains(&s.1)).collect();
     cap.meta.images = images;
     cap.meta.views = views;
+    let cleared = cleared_first(&cap.submissions);
+    let mut image_bytes = 0u64;
+    // Initial state of what the frame writes (read before it ran), final state
+    // of the textures it samples (read now): see `framecap`.
+    let recent = super::snap::recent_frames();
+    let in_initial: BTreeSet<u64> = initial.images.keys().copied().collect();
+    let referenced = refs.images.borrow().clone();
+    let slot_images: BTreeSet<u64> = cap
+        .meta
+        .sampled_slots
+        .iter()
+        .map(|s| s.1)
+        .chain(cap.meta.storage_slots.iter().map(|s| s.1))
+        .filter_map(|v| cap.meta.views.iter().find(|x| x.handle == v).map(|x| x.image))
+        .collect();
+    let budget_left = limit.saturating_sub(SLACK) / 2;
+    let finals = super::snap::read(n.saturating_sub(recent), budget_left, |c| {
+        known_images.contains(&c.raw)
+            && !in_initial.contains(&c.raw)
+            && !c.writable
+            && (referenced.contains(&c.raw) || (slot_images.contains(&c.raw) && c.recent))
+    });
+    let mut refused: BTreeMap<u64, String> = initial.refused.iter().chain(&finals.refused).cloned().collect();
+    for rec in &mut cap.meta.images {
+        let (phase, found) = match (initial.images.get(&rec.handle), finals.images.get(&rec.handle)) {
+            (Some(i), _) => ("initial", Some(i)),
+            (None, Some(f)) => ("final", Some(f)),
+            _ => ("", None),
+        };
+        let Some((layout, bytes)) = found else { continue };
+        if cleared.contains(&rec.handle) {
+            continue;
+        }
+        let name = format!("img/{:x}.bin", rec.handle);
+        rec.layout = *layout;
+        rec.phase = phase.to_owned();
+        rec.content = Some(name.clone());
+        image_bytes += bytes.len() as u64;
+        cap.blobs.insert(name, bytes.clone());
+    }
+    let mut unread: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    for (raw, why) in std::mem::take(&mut refused) {
+        if cleared.contains(&raw) || !known_images.contains(&raw) {
+            continue;
+        }
+        let e = unread.entry(why).or_insert((raw, 0));
+        e.1 += 1;
+    }
+    for (why, (first, count)) in unread {
+        gaps.push(format!("contents of {count} image(s) not captured: {why} (first {first:#x})"));
+    }
 
     // Pipelines.
     let mut spirv_bytes = 0u64;
@@ -138,10 +190,10 @@ pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Opti
             let stages = p
                 .stages
                 .iter()
-                .map(|(stage, hash, spv)| StageRec { stage: stage.clone(), hash: hash.clone(), spirv: spirv_section(hash) })
+                .map(|(stage, hash, spv)| StageRec { stage: stage.clone(), hash: hash.clone(), spirv: spirv_name(stage, hash, spv) })
                 .collect();
             let blobs: Vec<(String, Vec<u8>)> =
-                p.stages.iter().map(|(_, hash, spv)| (spirv_section(hash), spv.clone())).collect();
+                p.stages.iter().map(|(stage, hash, spv)| (spirv_name(stage, hash, spv), spv.clone())).collect();
             (
                 PipelineRec {
                     handle: raw,
@@ -190,7 +242,7 @@ pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Opti
     }
 
     // Title memory.
-    let budget = limit.saturating_sub(spirv_bytes + ring_bytes + SLACK);
+    let budget = limit.saturating_sub(spirv_bytes + ring_bytes + image_bytes + SLACK);
     let mut ranges = crate::resource::import_ranges();
     let referenced = refs.buffers.borrow().clone();
     ranges.sort_by_key(|r| (!referenced.contains(&r.buffer), r.base));
@@ -243,8 +295,8 @@ pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Opti
         gaps.push(format!("buffer {b:#x} is neither the ring nor an imported range"));
     }
 
-    // Always incomplete until image contents are read back: say so, never imply otherwise.
-    cap.meta.complete = false;
+    // Whole when nothing but the accepted limits is missing.
+    cap.meta.complete = gaps.is_empty() && cap.meta.unsupported_commands.is_empty();
     cap.meta.not_captured = gaps;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("frame-{n}.vcap"));
@@ -265,4 +317,70 @@ pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Opti
         used >> 20,
         cap.meta.not_captured.len()
     ))
+}
+
+/// A SPIR-V section's name: stage, shader hash and a digest of the bytes (a
+/// rectangle stage has no hash, and two of them differ only in their bytes).
+fn spirv_name(stage: &str, hash: &str, spv: &[u8]) -> String {
+    format!("spirv/{stage}-{hash}-{:016x}.spv", xxhash_rust::xxh3::xxh3_64(spv))
+}
+
+/// Images whose first use in the frame is a clear: what they held before is
+/// never read, so it is not kept.
+fn cleared_first(subs: &[Vec<CmdRec>]) -> BTreeSet<u64> {
+    let (mut out, mut used, mut pass) = (BTreeSet::new(), BTreeSet::new(), Vec::<u64>::new());
+    for c in subs.iter().flatten() {
+        match c {
+            CmdRec::BeginTarget { color, depth, .. } => {
+                pass = color.iter().map(|a| a.0).chain(depth.iter().map(|a| a.0)).collect();
+            }
+            CmdRec::EndRendering => pass.clear(),
+            CmdRec::ClearTarget { image, .. } if !used.contains(image) => {
+                out.insert(*image);
+            }
+            CmdRec::ClearTarget { .. } => {}
+            CmdRec::Draw { .. }
+            | CmdRec::DrawIndexed { .. }
+            | CmdRec::DrawIndirect { .. }
+            | CmdRec::DrawIndirectCount { .. }
+            | CmdRec::MultiDraw { .. }
+            | CmdRec::MultiDrawIndexed { .. }
+            | CmdRec::DrawMeshTasks { .. }
+            | CmdRec::DrawMeshTasksIndirect { .. }
+            | CmdRec::DrawMeshTasksIndirectCount { .. }
+            | CmdRec::Dispatch { .. }
+            | CmdRec::DispatchIndirect { .. } => used.extend(pass.iter().copied()),
+            CmdRec::CopyImage { from, .. } => {
+                used.insert(*from);
+            }
+            CmdRec::CopyImageRegion { from, .. } => {
+                used.insert(*from);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_cleared_before_its_first_draw_needs_no_history() {
+        let begin = |i| CmdRec::BeginTarget { color: vec![(i, i + 100, 37)], depth: None, extent: [4, 4], clear: [0.0; 4] };
+        let clear = |i| CmdRec::ClearTarget { image: i, format: 37, value: victory_vulkan::capture::cmd::ClearRec::Color([0.0; 4]) };
+        let draw = CmdRec::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 };
+        let subs = vec![vec![
+            begin(1), clear(1), draw.clone(), CmdRec::EndRendering, // cleared first
+            begin(2), draw.clone(), clear(2), CmdRec::EndRendering, // drawn first: loaded
+        ]];
+        assert_eq!(cleared_first(&subs), BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn spirv_names_tell_equal_hashes_with_different_bytes_apart() {
+        assert_ne!(spirv_name("rect", "", &[1]), spirv_name("rect", "", &[2]));
+        assert_eq!(spirv_name("vertex", "ab", &[1]), spirv_name("vertex", "ab", &[1]));
+    }
 }

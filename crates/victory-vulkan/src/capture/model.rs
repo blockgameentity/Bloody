@@ -24,6 +24,9 @@ pub struct Meta {
     pub complete: bool,
     /// Plain-language gaps, each one a reason a replay could be wrong.
     pub not_captured: Vec<String>,
+    /// Limits a capture always has and a replay accepts: stated, never a reason
+    /// to refuse.
+    pub accepted_limits: Vec<String>,
     /// Commands left out because they have no record form, by name.
     pub unsupported_commands: BTreeMap<String, u64>,
     pub submissions: Vec<SubmissionMeta>,
@@ -67,6 +70,10 @@ pub struct ImageRec {
     pub layers: u32,
     /// `VkImageUsageFlags`.
     pub usage: u32,
+    /// The `VkImageLayout` the title's tracker had it in when read.
+    pub layout: i32,
+    /// "initial" (read before the captured frame ran) or "final" (read after it).
+    pub phase: String,
     pub label: String,
     /// Blob holding the image's bytes, tightly packed mip by mip, when taken.
     pub content: Option<String>,

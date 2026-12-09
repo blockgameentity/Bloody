@@ -15,6 +15,7 @@ pub mod container;
 pub mod decode;
 pub mod encode;
 pub mod model;
+pub mod readback;
 pub mod shadow;
 pub mod validate;
 
