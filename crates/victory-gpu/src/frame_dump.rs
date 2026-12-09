@@ -92,8 +92,6 @@ static LABELS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
 
 /// Notes the shaders of a built pipeline under its handle.
 pub(crate) fn label_pipeline(pipeline_raw: u64, label: String) {
-    static NAMER: std::sync::Once = std::sync::Once::new();
-    NAMER.call_once(|| victory_vulkan::indirect_clamp::gpu::set_namer(pipeline_label));
     LABELS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

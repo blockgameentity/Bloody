@@ -182,6 +182,8 @@ impl Recorder {
     /// driver does not have). It is done here rather than at every
     /// translation because a device is created once.
     pub fn new(device: Device, slots: u32) -> Result<Recorder, String> {
+        // The indirect clamp names the compute pipelines that wrote garbage counts.
+        victory_vulkan::indirect_clamp::gpu::set_namer(crate::frame_dump::pipeline_label);
         crate::pipeline::vk_cache::prefetch();
         let clamps = victory_vulkan::robust::Clamps::of(&device);
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
