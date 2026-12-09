@@ -138,6 +138,18 @@ ops! {
     SNorB64      => "s_nor_b64", Sgpr, 2, scc: true, pair: true;
     SXnorB64     => "s_xnor_b64", Sgpr, 2, scc: true, pair: true;
     SNotB64      => "s_not_b64", Sgpr, 1, scc: true, pair: true;
+    // --- More scalar and 24-bit integer forms --------------------------------
+    SCselectB64   => "s_cselect_b64", Sgpr, 2, pair: true;
+    SWqmB32       => "s_wqm_b32", Sgpr, 1, scc: true;
+    SWqmB64       => "s_wqm_b64", Sgpr, 1, scc: true, pair: true;
+    SFf1I32B32    => "s_ff1_i32_b32", Sgpr, 1;
+    SFf1I32B64    => "s_ff1_i32_b64", Sgpr, 1;
+    SMulkI32      => "s_mulk_i32", Sgpr, 1;
+    VSubrevF32    => "v_subrev_f32", Vgpr, 2;
+    VMulU32U24    => "v_mul_u32_u24", Vgpr, 2;
+    VMulI32I24    => "v_mul_i32_i24", Vgpr, 2;
+    VMadU32U24    => "v_mad_u32_u24", Vgpr, 3;
+    VMadI32I24    => "v_mad_i32_i24", Vgpr, 3;
     SAddkI32     => "s_addk_i32", Sgpr, 1, scc: true;
     SAbsI32      => "s_abs_i32", Sgpr, 1, scc: true;
     SBcnt0I32B32 => "s_bcnt0_i32_b32", Sgpr, 1, scc: true;
@@ -289,6 +301,32 @@ ops! {
     // roundings. The accumulator is the third source in both.
     VFmaF32       => "v_fma_f32", Vgpr, 3;
     VMadF32       => "v_mad_f32", Vgpr, 3;
+
+    // --- Vector conversion and one-input float (VOP1) -----------------------
+    // The transcendentals are the manual's ideal functions rounded once: the
+    // hardware is within 1 ulp of them, so a comparison against them has to
+    // allow for that (`victory-spirv-emit`'s `archdiff` does).
+    VCvtF32U32    => "v_cvt_f32_u32", Vgpr, 1;
+    VCvtF32I32    => "v_cvt_f32_i32", Vgpr, 1;
+    VCvtU32F32    => "v_cvt_u32_f32", Vgpr, 1;
+    VCvtI32F32    => "v_cvt_i32_f32", Vgpr, 1;
+    VCvtF32Ubyte0 => "v_cvt_f32_ubyte0", Vgpr, 1;
+    VCvtF32Ubyte1 => "v_cvt_f32_ubyte1", Vgpr, 1;
+    VCvtF32Ubyte2 => "v_cvt_f32_ubyte2", Vgpr, 1;
+    VCvtF32Ubyte3 => "v_cvt_f32_ubyte3", Vgpr, 1;
+    VTruncF32     => "v_trunc_f32", Vgpr, 1;
+    VFloorF32     => "v_floor_f32", Vgpr, 1;
+    VCeilF32      => "v_ceil_f32", Vgpr, 1;
+    VRndneF32     => "v_rndne_f32", Vgpr, 1;
+    VFractF32     => "v_fract_f32", Vgpr, 1;
+    VRcpF32       => "v_rcp_f32", Vgpr, 1;
+    VRcpIflagF32  => "v_rcp_iflag_f32", Vgpr, 1;
+    VRsqF32       => "v_rsq_f32", Vgpr, 1;
+    VSqrtF32      => "v_sqrt_f32", Vgpr, 1;
+    VExpF32       => "v_exp_f32", Vgpr, 1;
+    VLogF32       => "v_log_f32", Vgpr, 1;
+    VSinF32       => "v_sin_f32", Vgpr, 1;
+    VCosF32       => "v_cos_f32", Vgpr, 1;
 
     // --- Vector compares (VOPC) --------------------------------------------
     // The manual's eight predicate rows: F, LT, EQ, LE, GT, NE (spelt LG),

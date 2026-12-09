@@ -88,6 +88,8 @@ mod tests_half;
 mod tests_lane;
 #[cfg(test)]
 mod tests_replay;
+#[cfg(test)]
+mod tests_unary;
 
 pub use op::{Dest, Op, OpInfo};
 pub use program::{Inst, Program, Reg};
