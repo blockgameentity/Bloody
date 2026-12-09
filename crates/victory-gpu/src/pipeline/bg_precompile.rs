@@ -1,9 +1,11 @@
 //! Non-blocking background shader precompilation worker for `victory run`.
 //!
 //! Runs on low-priority (`SCHED_IDLE` on Linux, pinned to background/E-cores)
-//! worker threads while the player is in menus or in-game, yielding immediately
-//! whenever [`super::async_make::foreground_busy`] or rolling frame p99 exceeds
-//! the frame budget so active gameplay and loading are never blocked.
+//! worker threads. `SCHED_IDLE` alone keeps them off any CPU another thread
+//! wants, so they no longer also wait for the foreground to go quiet: during a
+//! game load the pipeline queues are never empty and frame p99 is far over
+//! budget, and that wait held the precompiler at ~600 of 26,503 for a whole
+//! load (`VICTORY_BG_PRECOMPILE_YIELD=1` brings the wait back).
 //!
 //! Progress is published lock-free to [`super::precompile_status::global`] so
 //! the windowed overlay HUD (`apps/victory/src/hud.rs`) displays
@@ -103,8 +105,17 @@ fn wait_for_wave_width(status: &PrecompileStatus) -> bool {
     true
 }
 
+/// Whether workers wait for the foreground to go quiet (`VICTORY_BG_PRECOMPILE_YIELD=1`).
+fn yields() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BG_PRECOMPILE_YIELD").is_some_and(|v| v == "1"))
+}
+
+/// Progress line cadence, in containers translated or refused.
+const LOG_EVERY: usize = 500;
+
 fn yield_if_busy(status: &PrecompileStatus) -> bool {
-    while super::async_make::foreground_busy() || super::async_make::p99_exceeds_budget() {
+    while yields() && (super::async_make::foreground_busy() || super::async_make::p99_exceeds_budget()) {
         if status.stop_requested() {
             return false;
         }
@@ -140,6 +151,8 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
     let threads = worker_count(jobs.len());
     let began = Instant::now();
     let next = AtomicUsize::new(0);
+    // Containers translated or refused (cache hits and duplicates are not counted).
+    let done = AtomicUsize::new(0);
     let seen = Mutex::new(FxHashSet::default());
     // [translated, already_cached, refused, duplicate_or_corrupt]
     let counts = [const { AtomicUsize::new(0) }; 4];
@@ -205,6 +218,17 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
                             }
                         }
                         status.advance(1);
+                        let handled = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if handled.is_multiple_of(LOG_EVERY) {
+                            tracing::info!(
+                                handled,
+                                total,
+                                translated = counts[0].load(Ordering::Relaxed),
+                                refused = counts[2].load(Ordering::Relaxed),
+                                s = began.elapsed().as_secs(),
+                                "background shader precompilation progress"
+                            );
+                        }
                     }
                 });
         }
