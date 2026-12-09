@@ -27,6 +27,14 @@ pub struct Precompile {
     /// Only the pipelines earlier runs drew with (the D3D12 step).
     #[arg(long)]
     pub used: bool,
+    /// Where the compute step reads shader hashes besides the cache folder's
+    /// `hot-shaders.txt`/`hot-pipelines.txt`: a file (hot-shaders, hot-pipelines
+    /// or a run log) or a folder of them (a soak `--out`). Repeatable.
+    #[arg(long)]
+    pub compute_from: Vec<PathBuf>,
+    /// Only the compute step (skip the shader cache and the other pipelines).
+    #[arg(long)]
+    pub compute_only: bool,
     /// (What the D3D12 step's worker processes are given.)
     #[arg(long, hide = true)]
     pub these: Option<String>,

@@ -16,6 +16,9 @@ use parking_lot::{Condvar, Mutex};
 /// How long a waiter sleeps before it looks at `MemAvailable` again.
 const RECHECK: Duration = Duration::from_millis(250);
 
+/// Headroom reserved per compile already running (its IR is still growing).
+const RAMP_MIB: u64 = 400;
+
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static DONE: Condvar = Condvar::new();
 
@@ -34,7 +37,23 @@ fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
+/// A caller's own parallelism (`victory precompile --jobs`); 0 = use the env
+/// default. The RAM rule below still applies to every compile past the first.
+static OVERRIDE_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Lets up to `max` giant compiles run together (still gated on
+/// `MemAvailable`).
+pub(crate) fn set_max_parallel(max: usize) {
+    OVERRIDE_MAX.store(max, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn limits() -> (usize, u64) {
+    let over = OVERRIDE_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    let (max, free) = env_limits();
+    (if over > 0 { over } else { max }, free)
+}
+
+fn env_limits() -> (usize, u64) {
     static L: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
     *L.get_or_init(|| {
         (
@@ -63,7 +82,11 @@ fn host_available_mib() -> Option<u64> {
 
 /// Whether one more compile may start with `running` already going.
 pub(crate) fn may_start(running: usize, max: usize, available_mib: Option<u64>, min_free_mib: u64) -> bool {
-    running == 0 || (running < max && available_mib.is_none_or(|a| a >= min_free_mib))
+    // Compiles already running are still growing toward 200-400 MiB each, so
+    // every one of them raises the bar by `RAMP_MIB`.
+    running == 0
+        || (running < max
+            && available_mib.is_none_or(|a| a >= min_free_mib + RAMP_MIB * (running as u64 - 1)))
 }
 
 /// Waits until a giant compile may start and returns its permit.
@@ -90,6 +113,8 @@ mod tests {
         assert!(may_start(1, 3, Some(8000), 6144));
         assert!(!may_start(1, 3, Some(4000), 6144));
         assert!(!may_start(3, 3, Some(30_000), 6144));
+        assert!(!may_start(2, 8, Some(6400), 6144), "a second running compile raises the bar");
+        assert!(may_start(2, 8, Some(6600), 6144));
         assert!(may_start(2, 3, None, 6144));
     }
 
