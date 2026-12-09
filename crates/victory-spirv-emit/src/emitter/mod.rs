@@ -74,6 +74,7 @@ mod sdwa;
 pub(crate) mod structure;
 mod trans;
 mod typed;
+pub mod udiv;
 mod valu_more;
 mod vector;
 mod wave;
@@ -108,6 +109,8 @@ mod tests_mesh_prim;
 mod tests_diff_scc;
 #[cfg(test)]
 mod tests_tiled_vs;
+#[cfg(test)]
+mod tests_udiv;
 #[cfg(test)]
 mod tests_audit_writes;
 #[cfg(test)]
@@ -380,6 +383,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
     pub(crate) guards: guard::Guards,
+    /// Lifted unsigned divides ([`udiv`]).
+    pub(crate) udiv: udiv::Plan,
     /// Dedicated function variables snapshotting SSA `Value`s referenced as
     /// dynamic address offsets (`Address::dynamic`) or register-address dwords
     /// (`Address::register`), so an in-place clobber such as
@@ -525,6 +530,7 @@ impl<'a> Emitter<'a> {
             host_lanes,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
+            udiv: udiv::Plan::build(ir, st),
             addr_terms: Self::collect_addr_terms(res),
             addr_vars: HashMap::new(),
             ptr_check: None,

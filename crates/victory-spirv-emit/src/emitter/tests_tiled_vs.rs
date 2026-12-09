@@ -284,3 +284,34 @@ fn rect_stage_finds_the_right_angle_at_any_corner() {
         assert!((area(tris[0]).abs() + area(tris[1]).abs() - 4.0).abs() < 1e-5, "{tris:?}");
     }
 }
+
+/// The program's divide of the tile by the tiles per row is lifted to `OpUDiv`, the module
+/// shrinks, and every vertex lands where it does with the sequence expanded.
+#[test]
+fn tiled_lighting_divides_are_lifted_and_agree_with_the_expansion() {
+    use super::udiv::test_force;
+    let code = patched(4, 80, 1.0 / 80.0, 1.0 / 45.0);
+    let build = |lift: bool| {
+        test_force::set(Some(lift));
+        let run = Run::new(&code);
+        test_force::set(None);
+        run
+    };
+    let (off, on) = (build(false), build(true));
+    let count = |run: &Run, op: u32| {
+        victory_spirv::parse::parse(&run.spirv).unwrap().iter().filter(|i| i.op == op).count()
+    };
+    assert_eq!((count(&off, 134), count(&off, 137)), (0, 0));
+    let divs = count(&on, 134);
+    // The first divide (`vertex / s22`) also hands `r1`, the remainder after one
+    // correction, to the code after it, so it stays expanded; the second goes.
+    assert!(divs >= 1, "a divide lifted: {divs} OpUDiv");
+    assert!(on.spirv.len() < off.spirv.len(), "{} < {}", on.spirv.len(), off.spirv.len());
+    eprintln!("module bytes: expanded {} lifted {}", off.spirv.len(), on.spirv.len());
+    for vertex in (0..4 * 80 * 3 + 8).filter(|v| *v < 40 || v % 13 == 0) {
+        assert_eq!(on.position(vertex), off.position(vertex), "vertex {vertex}");
+        let want = model(vertex, 4, 80, 1.0 / 80.0, 1.0 / 45.0);
+        let got = on.position(vertex);
+        assert!(got[0] == want[0] && got[1] == want[1], "vertex {vertex}: {got:?} vs {want:?}");
+    }
+}

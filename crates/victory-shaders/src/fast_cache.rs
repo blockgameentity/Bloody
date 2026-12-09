@@ -33,6 +33,7 @@ const PROBE_VARS: &[&str] = &[
     // above is read by nothing, so a limit was served the cached 65,535 bound.
     "VICTORY_LOOP_LIMIT",
     "VICTORY_PTR_CHECK",
+    "VICTORY_LIFT_UDIV",
     "VICTORY_PTR_COUNT",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_DESC_HEAP",
