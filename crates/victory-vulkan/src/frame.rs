@@ -192,7 +192,12 @@ mod tests {
             first_vertex: 0,
             first_instance: 0,
         });
-        stream.push(Command::Barrier(Vec::new()));
+        // A real barrier: an empty barrier list is not a command and the
+        // stream drops it (`stream.rs`, "an empty barrier list is not a command").
+        stream.push(Command::Barrier(vec![crate::command::Barrier::Memory {
+            src_access: crate::command::ALL_WRITES,
+            dst_access: crate::command::ALL_READS,
+        }]));
         stream.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         let first = Recorded::of(&stream).kinds();
         let second = Recorded::of(&stream).kinds();
