@@ -23,11 +23,12 @@ mod replay;
 mod replay_ab;
 mod replay_diff;
 mod run;
+mod sass_board;
 mod shader;
 mod shader_find;
-mod sass_board;
 mod shader_names;
 mod translate;
+mod ui_font;
 mod ux_context;
 mod ux_polish;
 mod ux_runtime;
@@ -35,12 +36,12 @@ mod windowed;
 // The Vulkan half of precompile: every host but Windows, which builds D3D12.
 #[cfg(windows)]
 mod warm;
+#[cfg(not(windows))]
+mod warm_compute;
 mod warm_pipelines;
 mod warm_translate;
 #[cfg(not(windows))]
 mod warm_vulkan;
-#[cfg(not(windows))]
-mod warm_compute;
 
 use std::path::PathBuf;
 
@@ -345,6 +346,12 @@ enum Command {
     /// The title's names for its shader containers, by the hash a run's log
     /// prints (`PLAN` §24 R2). Builds (or reuses) the table beside the shader
     /// cache, then answers for each hash given.
+    /// Converts a `VICTORY_UI_FONT_CAPTURE=1` capture (`<cache>/ui-font/stream.tee`) to the
+    /// title's UI movies and lists their fonts; the overlay then draws with the chosen one.
+    UiFont {
+        /// The capture directory (default `<cache>/ui-font`).
+        dir: Option<PathBuf>,
+    },
     ShaderNames {
         /// The title's `shaders.rpf` (default: found under the configured game
         /// folder).
@@ -540,6 +547,7 @@ fn main() -> Result<()> {
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
         Command::ShaderNames { rpf, hashes } => shader_names::run(rpf, hashes),
+        Command::UiFont { dir } => ui_font::run(dir),
         Command::SassBoard(a) => std::process::exit(sass_board::run(a)?),
         Command::Translate {
             paths,

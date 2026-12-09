@@ -1000,6 +1000,21 @@ pub fn run(
         check_cpu_features()?;
     }
     let cfg = victory_core::Config::load()?;
+    // `VICTORY_UI_FONT_CAPTURE=1`: tee the plain bytes the title's Scaleform loader reads
+    // (`victory_loader::linux::tee`) into `<cache>/ui-font/stream.tee`; `victory ui-font`
+    // converts. The RVA is this build's `File::Read` thunk (override: `VICTORY_TEE_RVA`).
+    if std::env::var("VICTORY_UI_FONT_CAPTURE").as_deref() == Ok("1")
+        && let Ok(dir) = cfg.cache_subdir("ui-font")
+    {
+        // SAFETY: still single-threaded here, before the title or any worker exists.
+        unsafe {
+            if std::env::var_os("VICTORY_TEE_RVA").is_none() {
+                std::env::set_var("VICTORY_TEE_RVA", "6af050");
+            }
+            std::env::set_var("VICTORY_TEE_FILE", dir.join("stream.tee"));
+        }
+        let _ = std::fs::remove_file(dir.join("stream.tee"));
+    }
     let found = title_executable(exe)?;
     let exe = found.as_path();
     // The title's own shader archive, indexed by native program on a thread of
@@ -1062,6 +1077,7 @@ pub fn run(
         apply_frame_rate(image.base(), image.info().size_of_image as usize);
     }
     victory_loader::linux::probes::install(image.base(), image.info().size_of_image as usize);
+    victory_loader::linux::tee::install(image.base(), image.info().size_of_image as usize);
     victory_loader::linux::watchpoints::install(image.base(), image.info().size_of_image as usize);
     drop(mapped);
     victory_hle::runtime::set_main_image(image.base());

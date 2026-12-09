@@ -39,6 +39,8 @@ pub struct GlyphMetrics {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FontSource {
     BuiltInSans,
+    /// The title's own UI font (`title_font`), by its movie's font name.
+    TitleUi(String),
 }
 
 /// CPU-side R8 glyph atlas ready to upload once to Vulkan on first overlay draw.
@@ -63,6 +65,12 @@ impl GlyphAtlas {
     /// Loads the cached atlas from `cache_dir/overlay-atlas-v1.bin` if valid,
     /// otherwise builds it and writes the cache file best-effort.
     pub fn load_or_build(cache_dir: Option<&Path>, pixel_height: u32) -> Self {
+        // The title's own font, when `VICTORY_UI_FONT_CAPTURE` left one in the cache.
+        if let Some(atlas) = super::title_font::default_dir()
+            .and_then(|d| super::title_font::load_atlas(&d, pixel_height))
+        {
+            return atlas;
+        }
         if let Some(dir) = cache_dir {
             let path = cache_file(dir);
             if let Some(loaded) = Self::load_cache(&path, pixel_height) {
@@ -77,6 +85,17 @@ impl GlyphAtlas {
 
     /// Rasterizes all 95 printable ASCII glyphs into a `512x512` R8 atlas.
     pub fn build(pixel_height: u32) -> Self {
+        Self::build_from(pixel_height, FontSource::BuiltInSans, |ch| {
+            glyphs::rasterize_builtin(ch, pixel_height)
+        })
+    }
+
+    /// Packs the glyphs `raster` makes for printable ASCII into an atlas.
+    pub fn build_from(
+        pixel_height: u32,
+        source: FontSource,
+        raster: impl Fn(char) -> glyphs::RasterizedGlyph,
+    ) -> Self {
         let width = ATLAS_WIDTH;
         let height = ATLAS_HEIGHT;
         let mut pixels = vec![0u8; (width * height) as usize];
@@ -98,7 +117,7 @@ impl GlyphAtlas {
 
         for idx in 0..GLYPH_COUNT {
             let ch = (FIRST_CHAR + idx as u8) as char;
-            let g = glyphs::rasterize_builtin(ch, pixel_height);
+            let g = raster(ch);
             if g.width > 0 && g.height > 0 {
                 if cur_x + g.width + pad > width {
                     cur_x = 2;
@@ -141,7 +160,7 @@ impl GlyphAtlas {
             white_uv,
             glyphs,
             pixels,
-            source: FontSource::BuiltInSans,
+            source,
         }
     }
 

@@ -7,6 +7,9 @@
 pub mod atlas;
 pub mod controller_diagram;
 pub mod glyphs;
+pub mod swf_font;
+pub mod swf_raster;
+pub mod title_font;
 
 use std::sync::Arc;
 
