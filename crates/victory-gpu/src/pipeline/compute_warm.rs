@@ -21,6 +21,28 @@ use super::hot_pipelines::{Entry, parse_line};
 /// How often the cache file is written while compiles go on.
 pub const SAVE_EVERY: Duration = Duration::from_secs(60);
 
+/// How often the warm looks at its own memory.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
+
+/// The most resident + swapped memory the warm may hold:
+/// `VICTORY_PRECOMPILE_MAX_MIB`, else half of `MemTotal` (`None` when neither
+/// is known, i.e. off Linux).
+fn memory_cap_mib() -> Option<u64> {
+    if let Some(v) = std::env::var("VICTORY_PRECOMPILE_MAX_MIB").ok().and_then(|v| v.trim().parse().ok()) {
+        return Some(v);
+    }
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let total_kib: u64 = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(total_kib / 1024 / 2)
+}
+
 /// The log line a run writes when a compute compile starts.
 const COMPILING: &str = "a title compute pipeline is being compiled";
 
@@ -162,12 +184,30 @@ pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> R
             tracing::warn!(%why, "the warmed compute cache was not written");
         }
     };
+    let cap = memory_cap_mib();
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut done = stop.lock();
+            let mut saved = Instant::now();
             while !*done {
-                if wake.wait_for(&mut done, SAVE_EVERY).timed_out() {
+                if !wake.wait_for(&mut done, WATCH_EVERY).timed_out() {
+                    continue;
+                }
+                if let (Some(cap), Some((rss, swap))) = (cap, super::giant_permit::own_rss_and_swap_mib())
+                    && rss + swap > cap
+                {
+                    // Stop before the kernel's OOM killer does: it took the
+                    // whole agent session at 25 GB + 52 GB swapped.
                     save();
+                    eprintln!(
+                        "compute        stopped: this process holds {rss} MiB resident + {swap} MiB swapped, \
+                         over the {cap} MiB cap (VICTORY_PRECOMPILE_MAX_MIB); the cache is saved, rerun to resume"
+                    );
+                    std::process::exit(3);
+                }
+                if saved.elapsed() >= SAVE_EVERY {
+                    save();
+                    saved = Instant::now();
                 }
             }
         });

@@ -8,6 +8,14 @@
 //! beyond the first only starts while the host's `MemAvailable` stays above
 //! `VICTORY_GIANT_COMPUTE_MIN_FREE_MIB` (default 6144): with RAM short they
 //! queue one at a time as before.
+//!
+//! `MemAvailable` alone is no bound on a machine with swap: the kernel pushes
+//! anon pages out and `MemAvailable` stays above the bar while the process
+//! grows (2026-12-09 17:49: `victory precompile --jobs 10` was OOM-killed at
+//! 25 GB resident + 52 GB swapped, and took the agent session with it). So a
+//! compile past the first also needs this process to hold at most
+//! [`MAX_OWN_SWAP_MIB`] in swap and the host's memory PSI (`some avg10`) to
+//! stay under [`MAX_PRESSURE`].
 
 use std::time::Duration;
 
@@ -17,7 +25,16 @@ use parking_lot::{Condvar, Mutex};
 const RECHECK: Duration = Duration::from_millis(250);
 
 /// Headroom reserved per compile already running (its IR is still growing).
-const RAMP_MIB: u64 = 400;
+/// Measured: one cold 1.3 MiB-SPIR-V compile peaks ~1.2-1.5 GiB above the
+/// process's base.
+const RAMP_MIB: u64 = 1024;
+
+/// Swap this process may hold before extra compiles stop starting.
+const MAX_OWN_SWAP_MIB: u64 = 512;
+
+/// Memory PSI `some avg10` (percent of time tasks stalled on memory) above
+/// which extra compiles stop starting.
+const MAX_PRESSURE: f64 = 20.0;
 
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static DONE: Condvar = Condvar::new();
@@ -80,6 +97,42 @@ fn host_available_mib() -> Option<u64> {
     mem_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
+/// A `/proc/<pid>/status` field (`VmRSS`, `VmSwap`) in MiB.
+pub(crate) fn status_mib(status: &str, key: &str) -> Option<u64> {
+    let kib: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib / 1024)
+}
+
+/// This process's resident and swapped memory in MiB (`None` off Linux).
+pub(crate) fn own_rss_and_swap_mib() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    Some((status_mib(&status, "VmRSS")?, status_mib(&status, "VmSwap").unwrap_or(0)))
+}
+
+/// `some avg10` of `/proc/pressure/memory` text.
+pub(crate) fn pressure_some_avg10(text: &str) -> Option<f64> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    line.split_whitespace().find_map(|f| f.strip_prefix("avg10="))?.parse().ok()
+}
+
+/// Whether the host is short of memory in a way `MemAvailable` hides: this
+/// process has been swapped out, or tasks are stalling on memory.
+fn under_pressure() -> bool {
+    let swapped = own_rss_and_swap_mib().is_some_and(|(_, swap)| swap > MAX_OWN_SWAP_MIB);
+    let stalled = std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|t| pressure_some_avg10(&t))
+        .is_some_and(|p| p > MAX_PRESSURE);
+    swapped || stalled
+}
+
 /// Whether one more compile may start with `running` already going.
 pub(crate) fn may_start(running: usize, max: usize, available_mib: Option<u64>, min_free_mib: u64) -> bool {
     // Compiles already running are still growing toward 200-400 MiB each, so
@@ -94,7 +147,13 @@ pub(crate) fn acquire() -> Permit {
     let (max, min_free) = limits();
     let mut n = RUNNING.lock();
     loop {
-        let available = if *n == 0 { None } else { host_available_mib() };
+        let available = if *n == 0 {
+            None
+        } else if under_pressure() {
+            Some(0)
+        } else {
+            host_available_mib()
+        };
         if may_start(*n, max, available, min_free) {
             *n += 1;
             return Permit(());
@@ -113,8 +172,8 @@ mod tests {
         assert!(may_start(1, 3, Some(8000), 6144));
         assert!(!may_start(1, 3, Some(4000), 6144));
         assert!(!may_start(3, 3, Some(30_000), 6144));
-        assert!(!may_start(2, 8, Some(6400), 6144), "a second running compile raises the bar");
-        assert!(may_start(2, 8, Some(6600), 6144));
+        assert!(!may_start(2, 8, Some(7000), 6144), "a second running compile raises the bar");
+        assert!(may_start(2, 8, Some(7200), 6144));
         assert!(may_start(2, 3, None, 6144));
     }
 
@@ -123,6 +182,17 @@ mod tests {
         let text = "MemTotal:       32768000 kB\nMemFree:         1000 kB\nMemAvailable:   25165824 kB\n";
         assert_eq!(mem_available_mib(text), Some(24576));
         assert_eq!(mem_available_mib("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn swap_and_pressure_are_read() {
+        let status = "Name:\tvictory\nVmRSS:\t 2097152 kB\nVmSwap:\t  524288 kB\n";
+        assert_eq!(status_mib(status, "VmRSS"), Some(2048));
+        assert_eq!(status_mib(status, "VmSwap"), Some(512));
+        assert_eq!(status_mib("VmRSS:\t1 kB\n", "VmSwap"), None);
+        let psi = "some avg10=2.87 avg60=0.77 avg300=0.93 total=1\nfull avg10=1.00 avg60=0.00 avg300=0.00 total=1\n";
+        assert_eq!(pressure_some_avg10(psi), Some(2.87));
+        assert_eq!(pressure_some_avg10("full avg10=5.00\n"), None);
     }
 
     #[test]
