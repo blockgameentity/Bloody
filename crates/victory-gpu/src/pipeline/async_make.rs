@@ -16,74 +16,13 @@
 //! for over 10 s, and every world pass drew nothing: `draws=4864 drawn=0`,
 //! 95 % of null binds "still being made on a worker" (`target/loop/mips-4`).
 
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex};
 
-type Job = Box<dyn FnOnce() + Send>;
-
-struct QueuedJob {
-    priority: usize,
-    seq: u64,
-    binds: Option<Arc<AtomicU64>>,
-    job: Job,
-}
-
-impl QueuedJob {
-    fn effective_priority(&self) -> (usize, usize, u64) {
-        let tier = self.priority >> 24;
-        let size = self.priority & ((1 << 24) - 1);
-        let boost = self
-            .binds
-            .as_ref()
-            .map_or(0, |b| b.load(Ordering::Relaxed).min(64) as usize);
-        (tier, size / boost.max(1), self.seq)
-    }
-}
-
-#[derive(Default)]
-struct Queue {
-    front: VecDeque<Job>,
-    jobs: Vec<QueuedJob>,
-    next_seq: u64,
-}
-
-impl Queue {
-    fn len(&self) -> usize {
-        self.front.len() + self.jobs.len()
-    }
-
-    fn push_front(&mut self, job: Job) {
-        self.front.push_front(job);
-    }
-
-    fn push(&mut self, priority: usize, binds: Option<Arc<AtomicU64>>, job: Job) {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.jobs.push(QueuedJob {
-            priority,
-            seq,
-            binds,
-            job,
-        });
-    }
-
-    fn pop(&mut self) -> Option<Job> {
-        if let Some(job) = self.front.pop_front() {
-            return Some(job);
-        }
-        let best = self
-            .jobs
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| entry.effective_priority())
-            .map(|(idx, _)| idx)?;
-        Some(self.jobs.swap_remove(best).job)
-    }
-}
+use super::async_queue::{Job, Queue};
 
 struct Pool {
     queue: Mutex<Queue>,
@@ -150,7 +89,21 @@ impl Lane {
 
     /// Workers per lane (foreground total = 18 == `COMPILE_WORKER_CAP`).
     fn workers(self) -> usize {
-        let _ = std::thread::available_parallelism();
+        let key = match self {
+            Lane::FastGraphics => "fast",
+            Lane::Lighting => "lighting",
+            Lane::Graphics => "graphics",
+            Lane::GiantGraphics => "giant",
+            Lane::Compute => "compute",
+            Lane::BigCompute => "bigcompute",
+            Lane::GiantCompute => "giantcompute",
+            Lane::Background => "background",
+            Lane::Warm => "warm",
+        };
+        super::async_workers::configured(key).unwrap_or_else(|| self.default_workers())
+    }
+
+    fn default_workers(self) -> usize {
         match self {
             // Dedicated fast lane for small graphics passes (< 48 KiB SPIR-V).
             Lane::FastGraphics => 3,

@@ -613,6 +613,12 @@ pub fn soak_with_env(
     ) {
         tracing::debug!(%why, "could not write hot-shaders.txt");
     }
+    if let Err(why) = crate::hot_pipelines::extract_from_log(
+        std::path::Path::new(&log_file),
+        &options.out.join(crate::hot_pipelines::FILE),
+    ) {
+        tracing::debug!(%why, "could not write hot-pipelines.txt");
+    }
     let shown_path = picture
         .as_ref()
         .and_then(|p| match crate::picture_diff::write_shown(&p.path) {

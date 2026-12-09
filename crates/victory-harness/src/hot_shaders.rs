@@ -219,6 +219,16 @@ pub fn warm_from(options: &Options) -> Result<()> {
 /// Runs `victory translate --warm <hot_file>` across all CPU cores (also the
 /// back end of `--warm-all-used`, which merges the pipeline book into the file).
 pub fn run_translate_warm(options: &Options, hot_file: &Path) -> Result<()> {
+    run_translate_warm_with(options, hot_file, crate::hot_pipelines::beside(hot_file))
+}
+
+/// [`run_translate_warm`] with the pipeline list named: after the shaders it
+/// builds those pipelines into the Vulkan cache the run loads.
+pub fn run_translate_warm_with(
+    options: &Options,
+    hot_file: &Path,
+    pipelines: Option<PathBuf>,
+) -> Result<()> {
     let bin = resolve_victory_bin(&options.command);
     let jobs = std::thread::available_parallelism()
         .map_or(8, |n| n.get())
@@ -229,6 +239,9 @@ pub fn run_translate_warm(options: &Options, hot_file: &Path) -> Result<()> {
         .arg(&hot_file)
         .arg("--jobs")
         .arg(&jobs);
+    if let Some(p) = &pipelines {
+        cmd.arg("--warm-pipelines").arg(p);
+    }
     if let Some(rpf) = find_shaders_rpf(&options.command) {
         cmd.arg(rpf);
     }

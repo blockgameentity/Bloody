@@ -65,8 +65,9 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         // for graphics, the first bind starts the compile on a worker and every
         // bind until it is done is a bind of no pipeline: its dispatches wait.
         if slot.cell.get().is_none() {
-            slot.binds.fetch_add(1, Ordering::Relaxed);
+            super::async_queue::note_blocked(&slot.binds, false);
             if !slot.started.swap(true, Ordering::AcqRel) {
+                super::hot_pipelines::note_compute(shader);
                 let container_bytes = shader.container().len();
                 let priority = queue_priority(shader, container_bytes);
                 let shaders = shaders.to_vec();
@@ -105,6 +106,16 @@ pub(crate) fn prime(container: &[u8]) -> bool {
     // answers `None` until it is done; the slot is what a later bind reads.
     let _ = bind_command(&[shader]);
     true
+}
+
+/// Builds the compute pipeline of `shaders` now, on the calling thread, into
+/// the run's compute cache (`hot_pipelines::build`, the warm boot): the same
+/// `make` a bind's worker runs. `true` when the driver made it.
+pub(super) fn warm(shaders: Vec<Arc<Shader>>) -> bool {
+    let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
+        return false;
+    };
+    matches!(make(&shaders, shader, None), Built::Done(Some(_)))
 }
 
 /// `stage:hash(name)` for logs (`VICTORY_SHADER_STATS`).

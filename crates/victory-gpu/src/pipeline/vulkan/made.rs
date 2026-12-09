@@ -18,6 +18,9 @@ use super::{COUNTS, MADE_US, layout_with_sets};
 pub(super) struct Slot {
     pub(super) cell: OnceLock<Option<Arc<Pipeline>>>,
     pub(super) started: std::sync::atomic::AtomicBool,
+    /// Weighted count of binds that found this pipeline not made
+    /// (`async_queue::note_blocked`): what its compile job is scored by.
+    pub(super) blocked: Arc<std::sync::atomic::AtomicU64>,
     done: Mutex<bool>,
     finished: Condvar,
     /// A submission already waited [`wait_limit`] for this compile and it
