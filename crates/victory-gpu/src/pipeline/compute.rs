@@ -65,7 +65,7 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         // for graphics, the first bind starts the compile on a worker and every
         // bind until it is done is a bind of no pipeline: its dispatches wait.
         if slot.cell.get().is_none() {
-            slot.binds.fetch_add(1, Ordering::Relaxed);
+            super::async_queue::note_blocked(&slot.binds, false);
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
                 let container_bytes = shader.container().len();

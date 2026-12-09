@@ -1302,6 +1302,10 @@ pub use linked::precompile as library_precompile;
 #[cfg(not(windows))]
 pub mod async_make;
 #[cfg(not(windows))]
+pub(crate) mod async_queue;
+#[cfg(not(windows))]
+pub(crate) mod async_workers;
+#[cfg(not(windows))]
 pub mod bg_precompile;
 #[cfg(not(windows))]
 pub mod boot_warm;

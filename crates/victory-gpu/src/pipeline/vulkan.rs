@@ -257,6 +257,7 @@ pub(crate) fn bind_for(
                 // Prioritize HDR scene lighting/sky (`R16G16B16A16_SFLOAT` = 97)
                 // ahead of weathering/decal passes on `FastGraphics`.
                 let lighting_or_sky = non_mesh && color.first() == Some(&97);
+                super::async_queue::note_blocked(&slot.blocked, post_or_present);
                 if !slot.started.swap(true, Ordering::AcqRel) {
                     super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements);
                     super::counters::miss(draw, shaders, color, depth, topology);
@@ -268,18 +269,25 @@ pub(crate) fn bind_for(
                         super::async_make::Lane::Graphics
                     };
                     let critical = is_critical_graphics_shaders(&shaders);
+                    let class = graphics_class_for_shaders(&shaders);
+                    let shaders_bytes: usize = shaders.iter().map(|s| s.container().len()).sum();
                     let job = Box::new(move || {
                         let complete = slot_job.completion();
                         build_async(slot_job, shaders, color, depth, topology, elements, initial_lane, complete);
                     });
                     if post_or_present || lighting_or_sky || (non_mesh && critical) {
                         super::async_make::submit_front(job);
-                    } else if non_mesh {
-                        super::async_make::submit_to(super::async_make::Lane::FastGraphics, job);
-                    } else if critical {
-                        super::async_make::submit_prioritized(super::async_make::Lane::Graphics, 0, job);
                     } else {
-                        super::async_make::submit_to(super::async_make::Lane::Graphics, job);
+                        // Scored by class and size, and by how many draws the
+                        // frame has dropped for it meanwhile (`async_queue`).
+                        let bytes: usize = shaders_bytes;
+                        let lane = if non_mesh {
+                            super::async_make::Lane::FastGraphics
+                        } else {
+                            super::async_make::Lane::Graphics
+                        };
+                        let priority = super::async_make::graphics_priority(class, bytes);
+                        super::async_make::submit_with_binds(lane, priority, Arc::clone(&slot.blocked), job);
                     }
                 }
                 if post_or_present {
@@ -353,9 +361,11 @@ fn build_async(
     let class = graphics_class_for_shaders(&shaders);
     if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class) {
         let priority = super::async_make::graphics_priority(class, spirv_bytes);
-        super::async_make::submit_prioritized(
+        let blocked = Arc::clone(&slot.blocked);
+        super::async_make::submit_with_binds(
             next_lane,
             priority,
+            blocked,
             Box::new(move || {
                 build_async(slot, shaders, color, depth, topology, elements, next_lane, complete);
             }),
