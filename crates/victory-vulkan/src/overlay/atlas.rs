@@ -145,9 +145,11 @@ impl GlyphAtlas {
         }
     }
 
-    /// Looks up metrics for `ch`, falling back to `'?'` for non-ASCII characters.
+    /// Looks up metrics for `ch`: typographic characters the UI text uses
+    /// (`·`, `—`, `…`, curly quotes, arrows) are drawn as their ASCII
+    /// look-alikes ([`ascii_stand_in`]), anything else outside ASCII as `'?'`.
     pub fn glyph(&self, ch: char) -> GlyphMetrics {
-        let code = ch as u32;
+        let code = ascii_stand_in(ch) as u32;
         if (u32::from(FIRST_CHAR)..=u32::from(LAST_CHAR)).contains(&code) {
             self.glyphs[(code - u32::from(FIRST_CHAR)) as usize]
         } else {
@@ -249,6 +251,23 @@ fn cache_file(dir: &Path) -> PathBuf {
     dir.join("overlay-atlas-v1.bin")
 }
 
+/// The ASCII character drawn for `ch`. The atlas holds printable ASCII only,
+/// and UI strings use a few typographic characters ("Preparing shaders · 495
+/// of 2,324" drew every `·` as `?`).
+pub fn ascii_stand_in(ch: char) -> char {
+    match ch {
+        '·' | '•' | '‧' | '∙' | '–' | '—' | '‒' | '−' => '-',
+        '…' => '.',
+        '‘' | '’' | '‚' | '′' => '\'',
+        '“' | '”' | '„' | '″' => '"',
+        '→' | '›' | '»' => '>',
+        '←' | '‹' | '«' => '<',
+        '×' => 'x',
+        '\u{a0}' | '\u{2009}' | '\u{202f}' => ' ',
+        _ => ch,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +295,17 @@ mod tests {
         let cached = GlyphAtlas::load_or_build(Some(dir.path()), DEFAULT_PIXEL_HEIGHT);
         assert_eq!(loaded.glyphs, cached.glyphs);
         assert_eq!(loaded.pixels, cached.pixels);
+    }
+
+    #[test]
+    fn ui_punctuation_is_drawn_as_its_ascii_look_alike_not_a_question_mark() {
+        let atlas = GlyphAtlas::build_default();
+        let question = atlas.glyph('?');
+        for (ch, like) in [('·', '-'), ('—', '-'), ('…', '.'), ('’', '\''), ('→', '>')] {
+            assert_eq!(atlas.glyph(ch), atlas.glyph(like), "{ch:?}");
+            assert_ne!(atlas.glyph(ch), question, "{ch:?}");
+        }
+        assert_eq!(atlas.glyph('漢'), question, "unknown characters stay '?'");
     }
 
     #[test]

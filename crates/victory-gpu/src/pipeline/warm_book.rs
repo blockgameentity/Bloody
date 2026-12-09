@@ -289,8 +289,24 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
     let mut done = 0usize;
     let mut refused = 0usize;
     for rec in entries {
-        while async_make::foreground_busy() || async_make::p99_exceeds_budget() {
+        // `Lane::Warm` runs SCHED_IDLE, so it only takes CPU nobody else
+        // wants; it yields to graphics compiles only (what a draw waits on).
+        // Waiting on `foreground_busy` / the frame-time p99 too froze the
+        // badge at "495 of 2,324 · < 1 min" for minutes: a world load keeps
+        // ~200 giant compute compiles queued and presents ~1 frame/s.
+        let mut republished = Instant::now();
+        while async_make::graphics_busy() {
             std::thread::sleep(Duration::from_millis(25));
+            if republished.elapsed() >= Duration::from_secs(1) {
+                republished = Instant::now();
+                publish_status(WarmStatus {
+                    active: true,
+                    done,
+                    total,
+                    refused,
+                    eta_secs: compute_eta_secs(done, total, began.elapsed()),
+                });
+            }
         }
         if refused_set().lock().contains(&rec.key) {
             done += 1;

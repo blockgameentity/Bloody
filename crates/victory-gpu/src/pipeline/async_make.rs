@@ -511,11 +511,10 @@ fn maybe_pace_compile(lane: Lane) {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     } else if lane == Lane::Warm {
-        while foreground_busy()
-            || (low_latency
-                && (p99_exceeds_budget()
-                    || ACTIVE_COMPILERS.load(Ordering::Relaxed) >= COMPILE_WORKER_CAP))
-        {
+        // SCHED_IDLE already keeps it off busy cores; waiting on the compute
+        // queue or the frame-time p99 (both stay high for minutes in a world
+        // load) stalled the warm entirely. `warm_book_blocking` paces per item.
+        while graphics_busy() {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
