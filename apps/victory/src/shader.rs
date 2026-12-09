@@ -79,6 +79,16 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         std::fs::create_dir_all(dir)?;
                         std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
                     }
+                    // `VICTORY_SHADER_SPIRV=<folder>`: the SPIR-V a run would use for
+                    // it (same translation cache), as `<hash>.spv`, without a game load.
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SPIRV") {
+                        let dir = PathBuf::from(dir);
+                        std::fs::create_dir_all(&dir)?;
+                        match victory_shaders::fast_cache::translate_or_cached(&hash[..16], &bytes) {
+                            Ok((t, _)) => std::fs::write(dir.join(format!("{}.spv", &hash[..16])), &t.spirv)?,
+                            Err(e) => eprintln!("{} does not translate: {e}", &hash[..16]),
+                        }
+                    }
                 }
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
