@@ -83,12 +83,22 @@ impl<'a> Emitter<'a> {
                 Some(v) => b.bitcast(u32_, v),
                 None => b.constant_u32(0),
             };
-            let mask10 = b.constant_u32(0x3ff);
+            // GFX10/11 NGG primitive export: index i in bits [10i, 10i+9),
+            // its edge flag at bit 10i+9, the null-primitive flag at bit 31
+            // (`ac_nir_pack_ngg_prim_exp_arg`). An edge flag read as an index
+            // bit, or a culled (null) primitive drawn with whatever indices it
+            // carries, is a stray triangle; a null one becomes degenerate.
+            let mask10 = b.constant_u32(0x1ff);
             let sh10 = b.constant_u32(10);
             let sh20 = b.constant_u32(20);
+            let null_bit = b.constant_u32(0x8000_0000);
+            let null_and = b.bitwise_and(u32_, raw, null_bit);
+            let zero = b.constant_u32(0);
+            let is_null = b.inotequal(bool_, null_and, zero);
             let clamp_v = |b: &mut Builder, x: Id| {
                 let over = b.ugt(bool_, x, last_v);
-                b.select(u32_, over, last_v, x)
+                let x = b.select(u32_, over, last_v, x);
+                b.select(u32_, is_null, zero, x)
             };
             let i0 = b.bitwise_and(u32_, raw, mask10);
             let i0 = clamp_v(b, i0);

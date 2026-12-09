@@ -391,7 +391,8 @@ pub(super) fn exec(
         // Subgroup operations: this invocation is the whole subgroup.
         333 | 338 => out(v(3)),
         345 => out(v(3)),
-        224 | 225 => None,
+        // Barriers; `OpSetMeshOutputsEXT` only declares counts.
+        224 | 225 | 5295 => None,
         other => panic!("SPIR-V instruction {other} is not simulated"),
     }
 }
