@@ -1336,6 +1336,7 @@ pub(crate) mod unbound;
 mod integer_inputs;
 #[cfg(not(windows))]
 mod giant_permit;
+mod compute_poison;
 mod storage_textures;
 mod textures;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.

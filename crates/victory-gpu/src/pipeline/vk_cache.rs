@@ -60,7 +60,7 @@ static SAVES: AtomicU64 = AtomicU64::new(0);
 
 /// Where the file lives: `VICTORY_PIPELINE_CACHE_DIR`, else `<cache>/vulkan-pipelines`
 /// of the configuration (the folder the shader translations use too).
-fn directory() -> Option<PathBuf> {
+pub(super) fn directory() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("VICTORY_PIPELINE_CACHE_DIR") {
         return Some(PathBuf::from(custom));
     }

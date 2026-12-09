@@ -369,6 +369,15 @@ fn make(
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(format!("compute-{hash}.spv")), &translation.spirv);
     }
+    if super::compute_poison::poisoned(&hash.to_string()) {
+        // The driver needed tens of GB for it (`compute_poison`): its dispatches
+        // are dropped rather than the machine swapped out.
+        super::vulkan::compute_refused(
+            shaders,
+            &format!("compute {hash} is listed in compute/too-big.txt (the driver ran out of memory on it)"),
+        );
+        return Built::Done(None);
+    }
     let spirv = super::spirv_override::apply("compute", &hash.to_string(), &translation.spirv);
     let module = match device.shader_module(&spirv) {
         Ok(module) => module,
@@ -389,8 +398,10 @@ fn make(
     // Up to 3 at once while RAM allows (`giant_permit`); the old single lock
     // queued 200+ of these 20-70 s compiles behind each other.
     let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
+    let _flight = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::compute_poison::fly(&hash.to_string()));
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
+    drop(_flight);
     drop(_big_guard);
     if spirv_bytes > 64 * 1024 {
         victory_core::arena::trim();

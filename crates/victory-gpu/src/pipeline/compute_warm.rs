@@ -127,7 +127,11 @@ impl Job {
 /// Biggest first (the long compiles start while every core is free and the
 /// small ones fill the tail); ties by hash so the order is stable.
 pub fn order_biggest_first(jobs: &mut [Job]) {
-    jobs.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.hash.cmp(&b.hash)));
+    // Suspects of a memory blow-up (`compute_poison`) last, then biggest first.
+    jobs.sort_by(|a, b| {
+        let (sa, sb) = (super::compute_poison::suspect(&a.hash), super::compute_poison::suspect(&b.hash));
+        sa.cmp(&sb).then_with(|| b.size.cmp(&a.size)).then_with(|| a.hash.cmp(&b.hash))
+    });
 }
 
 /// Whether `container` is a compute program (and only that).
@@ -199,6 +203,7 @@ pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> R
                     // Stop before the kernel's OOM killer does: it took the
                     // whole agent session at 25 GB + 52 GB swapped.
                     save();
+                    super::compute_poison::blame_in_flight();
                     eprintln!(
                         "compute        stopped: this process holds {rss} MiB resident + {swap} MiB swapped, \
                          over the {cap} MiB cap (VICTORY_PRECOMPILE_MAX_MIB); the cache is saved, rerun to resume"
@@ -216,6 +221,11 @@ pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> R
                 workers.spawn(|| {
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let at = Instant::now();
+                        if super::compute_poison::suspect(&job.hash) {
+                            // Suspects come last (`order_biggest_first`) and one at a
+                            // time, so the next cap names the guilty one alone.
+                            super::giant_permit::set_max_parallel(1);
+                        }
                         let shader = super::shader("compute", &job.container);
                         let ok = super::compute::warm(vec![shader]);
                         made.fetch_add(usize::from(ok), Ordering::Relaxed);
