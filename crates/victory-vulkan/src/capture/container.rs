@@ -20,7 +20,8 @@ pub const MAGIC: &[u8; 8] = b"VICTCAP\0";
 pub const END_MAGIC: &[u8; 8] = b"VICTEND\0";
 /// The format this build writes. A reader refuses any other: bump it when a
 /// section's meaning changes, never reuse a number.
-pub const VERSION: u32 = 1;
+/// 2: `f32` fields as their bit patterns (`fbits`), so NaN and infinity survive.
+pub const VERSION: u32 = 2;
 /// The largest index a reader will parse.
 const MAX_INDEX: u64 = 64 << 20;
 /// The largest section a reader will inflate.

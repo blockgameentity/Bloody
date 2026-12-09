@@ -14,6 +14,7 @@ pub mod cmd;
 pub mod container;
 pub mod decode;
 pub mod encode;
+mod fbits;
 pub mod model;
 pub mod readback;
 pub mod shadow;

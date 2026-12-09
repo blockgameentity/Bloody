@@ -35,7 +35,7 @@ pub enum DynRec {
     StencilOp { faces: u32, fail: i32, pass: i32, depth_fail: i32, compare: i32 },
     StencilCompareMask(u32),
     StencilWriteMask(u32),
-    BlendConstants([f32; 4]),
+    BlendConstants(#[serde(with = "super::fbits::arr4")] [f32; 4]),
     BlendEnable { first: u32, enable: Vec<bool> },
     /// `[src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op]` each.
     BlendEquation { first: u32, equations: Vec<[i32; 6]> },
@@ -49,8 +49,12 @@ pub enum DynRec {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClearRec {
-    Color([f32; 4]),
-    DepthStencil { depth: Option<f32>, stencil: Option<u8> },
+    Color(#[serde(with = "super::fbits::arr4")] [f32; 4]),
+    DepthStencil {
+        #[serde(with = "super::fbits::opt")]
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
 }
 
 /// `(image, view, format)` of one attachment.
@@ -60,7 +64,13 @@ pub type Att = (u64, u64, i32);
 pub enum CmdRec {
     Barrier(Vec<BarrierRec>),
     EndRendering,
-    BeginTarget { color: Vec<Att>, depth: Option<Att>, extent: [u32; 2], clear: [f32; 4] },
+    BeginTarget {
+        color: Vec<Att>,
+        depth: Option<Att>,
+        extent: [u32; 2],
+        #[serde(with = "super::fbits::arr4")]
+        clear: [f32; 4],
+    },
     ClearTarget { image: u64, format: i32, value: ClearRec },
     BindPipeline { compute: bool, pipeline: u64, layout: u64 },
     PushConstants { layout: u64, stages: u32, offset: u32, constants: Vec<u32> },
@@ -70,7 +80,7 @@ pub enum CmdRec {
         compute: bool, layout: u64, set: u32, binding: u32, buffer: u64, offset: u64, range: u64,
         sampled_set: Option<u64>, storage_set: Option<u64>,
     },
-    SetViewport(Vec<[f32; 6]>),
+    SetViewport(#[serde(with = "super::fbits::viewports")] Vec<[f32; 6]>),
     /// `[x, y, width, height]`.
     SetScissor(Vec<[i64; 4]>),
     SetStencilReference(u32),
@@ -95,7 +105,12 @@ pub enum CmdRec {
         from: u64, to: u64, from_format: i32, to_format: i32, from_sub: [u32; 2], to_sub: [u32; 2],
         from_offset: [u32; 2], to_offset: [u32; 2], extent: [u32; 2],
     },
-    ClearColorImage { image: u64, layout: i32, color: [f32; 4] },
+    ClearColorImage {
+        image: u64,
+        layout: i32,
+        #[serde(with = "super::fbits::arr4")]
+        color: [f32; 4],
+    },
     BeginConditional { buffer: u64, offset: u64, inverted: bool },
     EndConditional,
 }
