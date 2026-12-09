@@ -32,6 +32,12 @@ pub struct Meta {
     pub buffers: Vec<BufferRec>,
     pub pipelines: Vec<PipelineRec>,
     pub memory: Vec<MemRec>,
+    /// Set 1 slots that held a view: `(slot, view, image layout)`.
+    pub sampled_slots: Vec<(u32, u64, i32)>,
+    /// Set 2 slots that held a view: `(slot, view)`.
+    pub storage_slots: Vec<(u32, u64)>,
+    /// Parameter-ring slices the frame's pushes read.
+    pub ring: Vec<RingRec>,
     /// The image the frame presented, when known.
     pub presented_image: Option<u64>,
     /// The sum of the raw bytes of every section.
@@ -65,6 +71,8 @@ pub struct ImageRec {
 pub struct ViewRec {
     pub handle: u64,
     pub image: u64,
+    /// How the view was made: "whole", "depth", "stencil", "first:<mip>:<plane>" or "other" (a view whose range is not known: the replay cannot make it).
+    pub role: String,
     pub format: i32,
     pub base_mip: u32,
     pub mips: u32,
@@ -118,6 +126,17 @@ pub struct MemRec {
     /// imports get their own, which is why memory holding device addresses is
     /// listed in `not_captured` rather than replayed.
     pub device_address: Option<u64>,
+    /// The buffer the capture imported this range as, and where in it the range starts.
+    pub buffer: u64,
+    pub buffer_offset: u64,
+}
+
+/// One slice of the parameter ring: `len` bytes at ring byte `offset`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RingRec {
+    pub offset: u64,
+    pub len: u64,
+    pub section: String,
 }
 
 /// The name of the blob section for a SPIR-V module.
@@ -128,4 +147,9 @@ pub fn spirv_section(hash: &str) -> String {
 /// The name of the blob section for a memory range.
 pub fn memory_section(base: u64) -> String {
     format!("mem/{base:016x}.bin")
+}
+
+/// The name of the blob section for a parameter-ring slice.
+pub fn ring_section(offset: u64) -> String {
+    format!("ring/{offset:08x}.bin")
 }

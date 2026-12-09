@@ -14,6 +14,7 @@ pub mod container;
 pub mod decode;
 pub mod encode;
 pub mod model;
+pub mod shadow;
 pub mod validate;
 
 use std::collections::BTreeMap;

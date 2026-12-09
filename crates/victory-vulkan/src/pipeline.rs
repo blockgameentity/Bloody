@@ -863,6 +863,21 @@ pub fn write_compute_parameters(words: &[(u32, u64)]) -> u32 {
     write_slice(words)
 }
 
+/// A copy of `len` bytes of the parameters ring at byte `offset`: what a frame
+/// capture keeps of the slices its draws read. `None` before the block exists
+/// or past its end.
+pub fn read_parameters(offset: u64, len: u64) -> Option<Vec<u8>> {
+    let base = (*PARAMETERS.lock())?;
+    if offset.checked_add(len)? > PARAMETERS_BYTES {
+        return None;
+    }
+    let mut out = vec![0u8; len as usize];
+    // SAFETY: the ring is mapped for the process's life with `PARAMETERS_BYTES`
+    // bytes and the range was just bounds-checked.
+    unsafe { std::ptr::copy_nonoverlapping((base + offset as usize) as *const u8, out.as_mut_ptr(), len as usize) };
+    Some(out)
+}
+
 /// Writes the root argument at each slot into a fresh 512-byte slice of the
 /// parameters ring buffer and returns its dynamic byte offset.
 pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
@@ -1261,6 +1276,11 @@ impl Bound {
         if slot >= SAMPLED_COUNT {
             return;
         }
+        {
+            use ash::vk::Handle as _;
+            let stand_in = image == self._stand_in.view();
+            crate::capture::shadow::note_sampled(slot, if stand_in { 0 } else { image.as_raw() }, layout.as_raw());
+        }
         if let Some(ref db) = self.desc_buffers {
             db.write_sampled(slot, image, self._stand_in.sampler(), layout);
             return;
@@ -1290,6 +1310,7 @@ impl Bound {
         if slot == 0 || slot >= SAMPLED_COUNT {
             return;
         }
+        crate::capture::shadow::note_sampled(slot, 0, 0);
         if let Some(ref db) = self.desc_buffers {
             db.clear_sampled(slot);
             return;
@@ -1305,6 +1326,7 @@ impl Bound {
         if slot == 0 || slot >= SAMPLED_COUNT || view_raw == 0 {
             return;
         }
+        crate::capture::shadow::note_storage(slot, if view_raw == self._stand_in.storage_view().as_raw() { 0 } else { view_raw });
         if let Some(ref db) = self.desc_buffers {
             db.write_storage(slot, vk::ImageView::from_raw(view_raw));
             return;
@@ -1333,6 +1355,7 @@ impl Bound {
         if slot == 0 || slot >= SAMPLED_COUNT {
             return;
         }
+        crate::capture::shadow::note_storage(slot, 0);
         if let Some(ref db) = self.desc_buffers {
             db.clear_storage(slot);
             return;

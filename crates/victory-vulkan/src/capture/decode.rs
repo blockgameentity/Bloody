@@ -370,3 +370,31 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
         CmdRec::EndConditional => Command::EndConditional,
     })
 }
+
+/// Every handle a set of commands names, found by decoding them.
+#[derive(Default)]
+pub struct Refs {
+    pub images: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+    pub views: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+    pub buffers: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+    pub pipelines: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+}
+
+impl Resolve for Refs {
+    fn image(&self, raw: u64) -> Option<vk::Image> { self.images.borrow_mut().insert(raw); Some(vk::Image::from_raw(raw)) }
+    fn view(&self, raw: u64) -> Option<vk::ImageView> { self.views.borrow_mut().insert(raw); Some(vk::ImageView::from_raw(raw)) }
+    fn buffer(&self, raw: u64) -> Option<vk::Buffer> { self.buffers.borrow_mut().insert(raw); Some(vk::Buffer::from_raw(raw)) }
+    fn pipeline(&self, raw: u64) -> Option<vk::Pipeline> { self.pipelines.borrow_mut().insert(raw); Some(vk::Pipeline::from_raw(raw)) }
+    fn layout(&self, raw: u64) -> Option<vk::PipelineLayout> { Some(vk::PipelineLayout::from_raw(raw)) }
+    fn set(&self, raw: u64) -> Option<vk::DescriptorSet> { Some(vk::DescriptorSet::from_raw(raw)) }
+}
+
+impl Refs {
+    /// Notes the handles of `recs`.
+    pub fn note<'a>(&self, recs: impl IntoIterator<Item = &'a CmdRec>) {
+        for rec in recs {
+            // Identity-like resolution never fails, so decode only walks the handles.
+            let _ = decode(rec, self);
+        }
+    }
+}

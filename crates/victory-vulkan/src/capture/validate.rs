@@ -94,10 +94,29 @@ pub fn validate(meta: &Meta, submissions: &[Vec<CmdRec>], has_blob: &dyn Fn(&str
         .filter_map(|i| i.content.as_deref())
         .chain(meta.buffers.iter().filter_map(|b| b.content.as_deref()))
         .chain(meta.memory.iter().map(|m| m.section.as_str()))
+        .chain(meta.ring.iter().map(|r| r.section.as_str()))
         .chain(meta.pipelines.iter().flat_map(|p| p.stages.iter().map(|s| s.spirv.as_str())));
     for blob in blobs {
         if !has_blob(blob) {
             problem(&mut report, format!("section {blob:?} is named but not in the file"));
+        }
+    }
+    for v in &meta.views {
+        if v.role == "other" {
+            problem(&mut report, format!("view {:#x} was made with a range the capture does not know", v.handle));
+        }
+    }
+    for b in meta.buffers.iter().filter(|b| b.kind == "import") {
+        let ranges: Vec<_> = meta.memory.iter().filter(|m| m.buffer == b.handle).collect();
+        if ranges.len() != 1 || ranges[0].buffer_offset != 0 {
+            problem(
+                &mut report,
+                format!(
+                    "import buffer {:#x} is {} captured range(s); a replay needs exactly one starting at its byte 0",
+                    b.handle,
+                    ranges.len()
+                ),
+            );
         }
     }
     for p in &meta.pipelines {
