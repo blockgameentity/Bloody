@@ -107,7 +107,7 @@ impl<R: Read + Seek> Opened<R> {
 }
 
 /// The switch `VICTORY_CAPTURE_MAX_MIB`'s default: raw bytes a capture may hold.
-pub const DEFAULT_LIMIT: u64 = 20 << 30;
+pub const DEFAULT_LIMIT: u64 = 4 << 30;
 
 #[cfg(test)]
 mod tests;
