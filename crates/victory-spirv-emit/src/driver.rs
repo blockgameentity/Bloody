@@ -71,7 +71,14 @@ pub fn translate(container: &[u8]) -> Result<Translation, Error> {
             offset: 0,
             what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
-    translate_program(&program)
+    // The signature rows' types and interpolation, when the part is the
+    // program's own (a merged stage keeps its description elsewhere).
+    let psv = c
+        .part(victory_shader::FourCC::PSV0)
+        .and_then(|p| victory_shader::psv::Psv::parse(p.data).ok())
+        .filter(|p| p.is_stage(program.stage))
+        .map(std::sync::Arc::new);
+    translate_full(&program, false, psv)
 }
 
 /// Translates one native program.
@@ -82,11 +89,22 @@ pub fn translate_program(program: &NativeProgram) -> Result<Translation, Error> 
 /// [`translate_program`], optionally forcing the per-lane state machine (the
 /// barrier census compares the two shapes of one program).
 pub fn translate_with(program: &NativeProgram, force_machine: bool) -> Result<Translation, Error> {
+    translate_full(program, force_machine, None)
+}
+
+/// [`translate_with`] with the container's `PSV0` part, which types the
+/// signature rows (flat integers, unsigned render targets).
+pub fn translate_full(
+    program: &NativeProgram,
+    force_machine: bool,
+    psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
+) -> Result<Translation, Error> {
     let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
     // Structurisation first: tracing per-lane descriptors needs it.
     let st = structure::structure(&p);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, program)?;
+    let mut io = io::raise(&p, program)?;
+    io.psv = psv;
     let st = st?;
     let out = emit_with(program, &p, &st, &io, &res, force_machine);
     // One line per program: a title that shows no image is usually a shader

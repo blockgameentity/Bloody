@@ -58,6 +58,11 @@ impl<'a> Emitter<'a> {
         if self.stage() == crate::module::Stage::Mesh {
             return self.export_mesh(b, &export, &row);
         }
+        if let victory_shader::io::Target::Color(c) = export.target
+            && let Some(kind) = crate::psv_rows::color_kind(self.io, c)
+        {
+            return self.export_int_color(b, &export, &row, kind);
+        }
         let n = u32::try_from(row.components).unwrap_or(1).clamp(1, 4);
         // What the export writes and where: the position's four components
         // are the whole of whether a vertex rasterises, and a wrong fourth

@@ -38,6 +38,7 @@ mod diag;
 mod double;
 mod dpp;
 mod export;
+mod export_int;
 pub mod finite;
 mod flat;
 mod flow;
@@ -154,6 +155,9 @@ mod tests_diff9_fold;
 mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_pixel;
+
+#[cfg(test)]
+mod tests_psv;
 #[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
