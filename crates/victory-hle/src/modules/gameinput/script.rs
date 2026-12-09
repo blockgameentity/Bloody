@@ -192,6 +192,35 @@ fn button(name: &str) -> Option<u32> {
     })
 }
 
+/// Presses A while the title's start screen is up: the clock script cannot know
+/// when it arrives (6-14 s in), so its A lands up to 0.7 s late. A press is held
+/// [`HOLD`] and repeated every [`AUTO_EVERY`] while the screen stays (a press
+/// that lands while the prompts still fade in is dropped by the title).
+#[derive(Default)]
+pub struct AutoA {
+    last: Option<Duration>,
+}
+
+/// Spacing of automatic presses.
+const AUTO_EVERY: Duration = Duration::from_millis(700);
+
+impl AutoA {
+    /// Whether A is down at `now` (since the pad started), `on_start_screen`
+    /// saying the title's start screen is shown.
+    pub fn held(&mut self, now: Duration, on_start_screen: bool) -> bool {
+        if let Some(at) = self.last {
+            if now < at + HOLD {
+                return true;
+            }
+        }
+        if on_start_screen && self.last.is_none_or(|at| now >= at + AUTO_EVERY) {
+            self.last = Some(now);
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +272,21 @@ mod tests {
         assert_eq!(at(&s, 0.0, Some(4)), 0);
         assert_eq!(at(&s, 0.0, Some(6)), A | B, "frame 5 is held for two");
         assert_eq!(at(&s, 0.0, Some(7)), 0);
+    }
+
+    #[test]
+    fn auto_a_presses_on_the_start_screen_and_repeats() {
+        let mut a = AutoA::default();
+        let ms = Duration::from_millis;
+        assert!(!a.held(ms(100), false), "no start screen, no press");
+        assert!(a.held(ms(200), true), "press at once");
+        assert!(a.held(ms(400), true), "held 0.25 s");
+        assert!(!a.held(ms(500), true), "released between presses");
+        assert!(!a.held(ms(850), true), "0.7 s not yet");
+        assert!(a.held(ms(900), true), "second press");
+        assert!(a.held(ms(1100), false), "a press in progress finishes");
+        assert!(!a.held(ms(1200), false), "screen gone: no new press");
+        assert!(!a.held(ms(3000), false));
     }
 
     #[test]
