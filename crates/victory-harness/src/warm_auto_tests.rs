@@ -101,3 +101,14 @@ fn translates_summary_line_parses_and_the_report_line_reads() {
     assert_eq!(hashes_of_token(G1), vec!["5fdfc8d9993a7b3b", "a65d3d1c7388e353"]);
     assert_eq!(hashes_of_token(C1), vec!["40e9956a6e4ab26a"]);
 }
+
+#[test]
+fn warm_threads_and_ceiling_follow_max_rss() {
+    assert_eq!(super::warm_jobs(24, 16384), 10);
+    assert_eq!(super::warm_jobs(8, 16384), 8);
+    assert_eq!(super::warm_jobs(24, 100), 1);
+    assert_eq!(super::warm_jobs(24, 0), 24);
+    assert!(super::over_ceiling(17 << 30, 16384));
+    assert!(!super::over_ceiling(16 << 30, 16384));
+    assert!(!super::over_ceiling(99 << 30, 0));
+}

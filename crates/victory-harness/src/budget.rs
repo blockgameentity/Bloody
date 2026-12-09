@@ -106,6 +106,26 @@ impl Budget {
     }
 }
 
+/// The host's total RAM, in MiB, or `None` where it cannot be read.
+pub fn total_ram() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib / 1024)
+}
+
+/// Clamps a child RSS ceiling (MiB) to `total - 8 GiB`; the flag says it moved.
+/// Zero (off) is left alone.
+pub fn clamp_rss(asked: u64, total_mib: u64) -> (u64, bool) {
+    let cap = total_mib.saturating_sub(8192).max(1024);
+    if asked > cap { (cap, true) } else { (asked, false) }
+}
+
 /// The host's available RAM, in MiB, or `None` where it cannot be read.
 ///
 /// `MemAvailable` and not `MemFree`: the page cache counts as free for this
@@ -302,6 +322,14 @@ pub fn lines(budget: &Budget) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rss_clamp_leaves_room_for_the_desktop() {
+        assert_eq!(super::clamp_rss(32768, 31 * 1024), (31 * 1024 - 8192, true));
+        assert_eq!(super::clamp_rss(16384, 31 * 1024), (16384, false));
+        assert_eq!(super::clamp_rss(0, 31 * 1024), (0, false));
+        assert_eq!(super::clamp_rss(99999, 4096), (1024, true));
+    }
+
     use super::*;
 
     /// The per-run figure includes the host's reserve: a run that used the

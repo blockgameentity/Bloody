@@ -337,10 +337,24 @@ fn finish(mut s: Summary, began: Instant) -> Option<Summary> {
     Some(s)
 }
 
+/// Warm threads: every core, but at most one per 1.5 GiB of the RSS ceiling
+/// (a 24-thread warm reached 21 GB anon).
+pub(crate) fn warm_jobs(cores: usize, max_rss_mib: u64) -> usize {
+    if max_rss_mib == 0 {
+        return cores.max(1);
+    }
+    cores.min((max_rss_mib / 1536).max(1) as usize).max(1)
+}
+
+/// True when `rss_bytes` is above a ceiling of `max_rss_mib` (0 = off).
+pub(crate) fn over_ceiling(rss_bytes: u64, max_rss_mib: u64) -> bool {
+    max_rss_mib > 0 && rss_bytes > max_rss_mib << 20
+}
+
 /// Runs `victory translate --warm` at nice 19 on every core, echoing its output.
 fn run_translate(options: &Options, shaders: &Path, pipes: &Path) -> Result<Option<(usize, usize, usize, usize)>> {
     let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
-    let jobs = std::thread::available_parallelism().map_or(8, |n| n.get()).to_string();
+    let jobs = warm_jobs(std::thread::available_parallelism().map_or(8, |n| n.get()), options.max_rss).to_string();
     let mut cmd = Command::new("nice");
     cmd.args(["-n", "19"]).arg(&bin).arg("translate").arg("--warm").arg(shaders).arg("--jobs").arg(&jobs);
     cmd.arg("--warm-pipelines").arg(pipes);
@@ -365,7 +379,7 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path) -> Result<Opti
             });
         }
     }
-    println!("warm          translate --warm on {jobs} threads at nice 19 via {}", bin.display());
+    println!("warm          translate --warm on {jobs} threads at nice 19, ceiling {} MiB, via {}", options.max_rss, bin.display());
     let mut child = cmd.spawn().with_context(|| format!("running {} translate --warm", bin.display()))?;
     let stdout = child.stdout.take().context("no stdout")?;
     let reader = std::thread::spawn(move || {
@@ -383,6 +397,13 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path) -> Result<Opti
             let found = reader.join().ok().flatten();
             anyhow::ensure!(status.success(), "translate --warm exited {status}");
             return Ok(found);
+        }
+        // The soak's RSS guard only watches the game child; the warm is a child
+        // too (one 21 GB anon run took the cgroup down), so it gets the ceiling.
+        if over_ceiling(crate::procfs::resident_of(child.id()), options.max_rss) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("translate --warm passed --max-rss {} MiB and was stopped", options.max_rss);
         }
         if crate::interrupt::requested().is_some() {
             let _ = child.kill();

@@ -68,6 +68,8 @@ pub struct Options {
     pub ram: u64,
     pub reserve_ram: u64,
     pub max_rss: u64,
+    /// `(asked, clamped)` MiB when `--max-rss` exceeded the safe ceiling.
+    pub rss_clamped: Option<(u64, u64)>,
     pub leak_mib: u64,
     pub shrink: u32,
     pub dedup: bool,
@@ -237,6 +239,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         ram: default_budget.ram,
         reserve_ram: default_budget.reserve_ram,
         max_rss: default_budget.max_rss,
+        rss_clamped: None,
         vram: Some(1024),
         timeline: None,
         period: Duration::from_millis(250),
@@ -510,6 +513,17 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
     }
     if options.command.is_empty() {
         anyhow::bail!("no command: pass `-- COMMAND [ARGS...]`");
+    }
+    if let Some(total) = crate::budget::total_ram() {
+        let (rss, moved) = crate::budget::clamp_rss(options.max_rss, total);
+        if moved {
+            eprintln!(
+                "WARNING: --max-rss {} MiB exceeds MemTotal - 8 GiB; clamped to {rss} MiB",
+                options.max_rss
+            );
+            options.rss_clamped = Some((options.max_rss, rss));
+            options.max_rss = rss;
+        }
     }
     Ok(options)
 }
