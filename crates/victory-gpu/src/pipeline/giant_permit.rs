@@ -26,8 +26,9 @@ const RECHECK: Duration = Duration::from_millis(250);
 
 /// Headroom reserved per compile already running (its IR is still growing).
 /// Measured: one cold 1.3 MiB-SPIR-V compile peaks ~1.2-1.5 GiB above the
-/// process's base.
-const RAMP_MIB: u64 = 1024;
+/// process's base, but the 1.5-3.8 MiB culling modules take 3-6 GiB each
+/// (`translate --warm`, 2 threads: 1.3 -> 11 GiB anon in 108 s, 2026-12-09).
+const RAMP_MIB: u64 = 3072;
 
 /// Swap this process may hold before extra compiles stop starting.
 const MAX_OWN_SWAP_MIB: u64 = 512;
@@ -93,8 +94,46 @@ pub(crate) fn mem_available_mib(meminfo: &str) -> Option<u64> {
     Some(kib / 1024)
 }
 
+/// `MemAvailable`, or the cgroup's headroom when that is smaller.
 fn host_available_mib() -> Option<u64> {
-    mem_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    let host = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| mem_available_mib(&t));
+    match (host, cgroup_headroom_mib()) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (h, c) => h.or(c),
+    }
+}
+
+/// Bytes left under the tightest `memory.max` of this process's cgroup and its
+/// ancestors, in MiB (`None` when no level is limited, or off Linux). The
+/// host's `MemAvailable` does not see a cgroup limit: a warm inside
+/// `scripts/heavy`'s 22 GiB `victory-heavy.slice` was OOM-killed at 21 GiB anon
+/// while the host still showed ~10 GiB available (2026-12-09 21:09).
+pub(crate) fn cgroup_headroom_mib() -> Option<u64> {
+    const ROOT: &str = "/sys/fs/cgroup";
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/').to_owned();
+    let mut dir = std::path::Path::new(ROOT).join(path);
+    let mut levels = Vec::new();
+    while dir != std::path::Path::new(ROOT) && dir.starts_with(ROOT) {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        let max = read("memory.max").and_then(|m| parse_limit(&m));
+        let current = read("memory.current").and_then(|c| c.trim().parse().ok());
+        levels.push((max, current));
+        if !dir.pop() {
+            break;
+        }
+    }
+    headroom_mib(&levels)
+}
+
+/// `memory.max` text: a byte count, or `None` for `max`.
+pub(crate) fn parse_limit(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
+}
+
+/// The smallest `max - current` over the levels that have a limit, in MiB.
+pub(crate) fn headroom_mib(levels: &[(Option<u64>, Option<u64>)]) -> Option<u64> {
+    levels.iter().filter_map(|&(max, current)| Some(max?.saturating_sub(current.unwrap_or(0)) >> 20)).min()
 }
 
 /// A `/proc/<pid>/status` field (`VmRSS`, `VmSwap`) in MiB.
@@ -130,7 +169,9 @@ pub(crate) fn under_pressure() -> bool {
         .ok()
         .and_then(|t| pressure_some_avg10(&t))
         .is_some_and(|p| p > MAX_PRESSURE);
-    swapped || stalled
+    // Near a cgroup limit the kernel kills instead of swapping.
+    let capped = cgroup_headroom_mib().is_some_and(|h| h < env_limits().1);
+    swapped || stalled || capped
 }
 
 /// Whether one more compile may start with `running` already going.
@@ -173,8 +214,25 @@ mod tests {
         assert!(!may_start(1, 3, Some(4000), 6144));
         assert!(!may_start(3, 3, Some(30_000), 6144));
         assert!(!may_start(2, 8, Some(7000), 6144), "a second running compile raises the bar");
-        assert!(may_start(2, 8, Some(7200), 6144));
+        assert!(may_start(2, 8, Some(9300), 6144));
+        assert!(!may_start(2, 8, Some(9000), 6144), "3 GiB per running compile");
         assert!(may_start(2, 3, None, 6144));
+    }
+
+    #[test]
+    fn cgroup_headroom_is_the_tightest_limited_level() {
+        assert_eq!(parse_limit("max\n"), None);
+        assert_eq!(parse_limit("23622320128\n"), Some(23_622_320_128));
+        let gib = 1u64 << 30;
+        // scope (no limit), slice (22 GiB, 15 used), parent (no limit).
+        let levels = [(None, Some(3 * gib)), (Some(22 * gib), Some(15 * gib)), (None, Some(20 * gib))];
+        assert_eq!(headroom_mib(&levels), Some(7 * 1024));
+        // A job cap tighter than the slice wins.
+        let levels = [(Some(12 * gib), Some(11 * gib)), (Some(22 * gib), Some(15 * gib))];
+        assert_eq!(headroom_mib(&levels), Some(1024));
+        assert_eq!(headroom_mib(&[(None, Some(gib))]), None);
+        // Over the limit (reclaim pending) is 0, not a wrap.
+        assert_eq!(headroom_mib(&[(Some(gib), Some(2 * gib))]), Some(0));
     }
 
     #[test]
