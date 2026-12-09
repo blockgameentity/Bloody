@@ -57,9 +57,25 @@ pub(crate) const fn targets(n: u32) -> (u32, u32) {
     (4 * n + 2, 4 * n + 4)
 }
 
-/// Whether `inst` is a `v_readlane_b32` of a constant lane past the host wave
-/// that the old translation refused (lanes `host` and `host + 4` have their own
-/// documented answers and stay as they are; a spilled lane is a variable).
+/// Whether `inst` is an instruction whose answer depends on the *other* half of
+/// the console wave: a lane read, the first active lane, a prefix count of a
+/// mask, a count of a ballot. Used by the plan to declare the exchange.
+pub(crate) fn is_collective_kind(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return matches!(inst.name(), "s_bcnt1_i32_b64");
+    };
+    let vector = matches!(v.src[0], Operand::Vector { .. });
+    match inst.name() {
+        "v_readlane_b32" | "v_readfirstlane_b32" => vector,
+        "v_mbcnt_lo_u32_b32" => {
+            !matches!(v.src[0], Operand::Const(193) | Operand::Literal(0xffff_ffff))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `inst` is a `v_readlane_b32` of a vector register, constant lane or
+/// not, that goes through the rendezvous (a spilled lane is a variable).
 pub(crate) fn wants_rendezvous(e: &Emitter<'_>, inst: &Inst) -> bool {
     let Fields::Valu(v) = &inst.fields else {
         return false;
@@ -67,13 +83,10 @@ pub(crate) fn wants_rendezvous(e: &Emitter<'_>, inst: &Inst) -> bool {
     if inst.name() != "v_readlane_b32" || !matches!(v.src[0], Operand::Vector { .. }) {
         return false;
     }
-    let Some(lane) = wave::constant_lane(v.src[1]) else {
-        return false;
+    let spilled = |lane| {
+        matches!(v.src[0], Operand::Vector { reg, .. } if e.hi_lane_keys.contains(&(reg, lane)))
     };
-    if lane < e.host_lanes || lane == e.host_lanes || lane == e.host_lanes + 4 {
-        return false;
-    }
-    !matches!(v.src[0], Operand::Vector { reg, .. } if e.hi_lane_keys.contains(&(reg, lane)))
+    !wave::constant_lane(v.src[1]).is_some_and(spilled)
 }
 
 impl Emitter<'_> {
@@ -105,36 +118,49 @@ impl Emitter<'_> {
             .copied()
             .map(|r| r.variable.id)
     }
+    /// Whether the exchange is declared and initialised for this program.
+    pub(crate) fn can_exchange(&self) -> bool {
+        self.lane_xchg.spin && self.lane_xchg.phase.is_some() && self.split_wave()
+    }
 
-    /// The word of lane `v.src[1]` of this invocation's console wave, through
-    /// the rendezvous; `None` when this instruction is not one it covers.
-    pub(crate) fn lane_rendezvous(&mut self, b: &mut Builder, inst: &Inst) -> Option<Id> {
-        let (Some(xchg), Some(count), Some(phase), true) = (
+    /// This invocation's `(index, first invocation of its console wave, half)`.
+    fn wave_slots(&mut self, b: &mut Builder) -> Option<(Id, Id, Id)> {
+        let u32_ = self.types.u32_;
+        let index = b.load(u32_, self.index_var()?);
+        let not63 = b.constant_u32(!63);
+        let base = b.bitwise_and(u32_, index, not63);
+        let five = b.constant_u32(5);
+        let shifted = b.shift_right_logical(u32_, index, five);
+        let one = b.constant_u32(1);
+        let half = b.bitwise_and(u32_, shifted, one);
+        Some((index, base, half))
+    }
+
+    /// Both words of invocation `from` of this console wave (an index in the
+    /// workgroup), after every invocation of the wave has published its own
+    /// `mine` (`[xchg, aux]`) and before any may publish again.
+    pub(crate) fn wave_exchange(
+        &mut self,
+        b: &mut Builder,
+        mine: [Id; 2],
+        from: Id,
+    ) -> Option<[Id; 2]> {
+        let (Some(xchg), Some(aux), Some(count), Some(phase)) = (
             self.lane_xchg.var,
+            self.lane_xchg.aux,
             self.lane_xchg.counters,
             self.lane_xchg.phase,
-            self.lane_xchg.spin,
         ) else {
             return None;
         };
-        if !wants_rendezvous(self, inst) {
-            return None;
-        }
-        let Fields::Valu(v) = &inst.fields else {
-            return None;
-        };
-        let lane = wave::constant_lane(v.src[1])? & 63;
-        let index_var = self.index_var()?;
-        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
+        let u32_ = self.types.u32_;
         let ptr = b.pointer(StorageClass::Workgroup, u32_);
-        let word = self.bits_of(b, inst, v.src[0]);
-        let word = b.bitcast(u32_, word);
-        let index = b.load(u32_, index_var);
-        let mine = b.access_chain(ptr, xchg, &[index]);
-        b.store(mine, word);
+        let (index, base, _) = self.wave_slots(b)?;
+        for (array, word) in [(xchg, mine[0]), (aux, mine[1])] {
+            let slot = b.access_chain(ptr, array, &[index]);
+            b.store(slot, word);
+        }
         // This wave's counter lives at its first invocation's slot.
-        let not63 = b.constant_u32(!63);
-        let base = b.bitwise_and(u32_, index, not63);
         let counter = b.access_chain(ptr, count, &[base]);
         let n = b.load(u32_, phase);
         let (c4, c2) = (b.constant_u32(4), b.constant_u32(2));
@@ -142,18 +168,166 @@ impl Emitter<'_> {
         let published = b.iadd(u32_, four_n, c2);
         let consumed = b.iadd(u32_, four_n, c4);
         self.rendezvous_wait(b, counter, published)?;
-        let lane_c = b.constant_u32(lane);
-        let from = b.iadd(u32_, base, lane_c);
-        let theirs = b.access_chain(ptr, xchg, &[from]);
-        let got = b.load(u32_, theirs);
-        let got = b.bitcast(i32_, got);
-        let hold = self.new_variable(b, i32_);
-        b.store(hold, got);
+        let holds = [self.new_variable(b, u32_), self.new_variable(b, u32_)];
+        for (array, hold) in [xchg, aux].into_iter().zip(holds) {
+            let theirs = b.access_chain(ptr, array, &[from]);
+            let got = b.load(u32_, theirs);
+            b.store(hold, got);
+        }
         self.rendezvous_wait(b, counter, consumed)?;
         let one = b.constant_u32(1);
         let next = b.iadd(u32_, n, one);
         b.store(phase, next);
-        Some(b.load(i32_, hold))
+        Some([b.load(u32_, holds[0]), b.load(u32_, holds[1])])
+    }
+
+    /// The word of lane `v.src[1]` of this invocation's console wave, through
+    /// the rendezvous; `None` when this instruction is not one it covers.
+    pub(crate) fn lane_rendezvous(&mut self, b: &mut Builder, inst: &Inst) -> Option<Id> {
+        if !self.can_exchange() || !wants_rendezvous(self, inst) {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
+        let word = self.bits_of(b, inst, v.src[0]);
+        let word = b.bitcast(u32_, word);
+        let (_, base, _) = self.wave_slots(b)?;
+        let lane = match wave::constant_lane(v.src[1]) {
+            Some(l) => b.constant_u32(l & 63),
+            None => {
+                let raw = self.bits_of(b, inst, v.src[1]);
+                let raw = b.bitcast(u32_, raw);
+                let c63 = b.constant_u32(63);
+                b.bitwise_and(u32_, raw, c63)
+            }
+        };
+        let from = b.iadd(u32_, base, lane);
+        let [got, _] = self.wave_exchange(b, [word, word], from)?;
+        Some(b.bitcast(i32_, got))
+    }
+
+    /// `own` (a subgroup's count) plus the other half's: the console wave's.
+    pub(crate) fn wave_count_total(&mut self, b: &mut Builder, own: Id) -> Id {
+        if !self.can_exchange() {
+            return own;
+        }
+        let u32_ = self.types.u32_;
+        let Some((index, _, _)) = self.wave_slots(b) else {
+            return own;
+        };
+        let c32 = b.constant_u32(32);
+        let partner = b.bitwise_xor(u32_, index, c32);
+        match self.wave_exchange(b, [own, own], partner) {
+            Some([other, _]) => b.iadd(u32_, own, other),
+            None => own,
+        }
+    }
+
+    /// The count of the lower half's set bits when this invocation is in the
+    /// upper half, else zero: what the upper half's prefix count starts from.
+    pub(crate) fn lower_half_count(&mut self, b: &mut Builder, own: Id) -> Id {
+        let u32_ = self.types.u32_;
+        let zero = b.constant_u32(0);
+        if !self.can_exchange() {
+            return zero;
+        }
+        let Some((_, base, half)) = self.wave_slots(b) else {
+            return zero;
+        };
+        let Some([lower, _]) = self.wave_exchange(b, [own, own], base) else {
+            return zero;
+        };
+        let one = b.constant_u32(1);
+        let upper = b.iequal(self.types.bool_, half, one);
+        b.select(u32_, upper, lower, zero)
+    }
+
+    /// `v_readfirstlane_b32` of a console wave: the word of the first *active*
+    /// lane, which is in the lower half when that half has any active lane and
+    /// in the upper half otherwise. Each half summarises itself (whether it has
+    /// an active lane, and the word of its first one) and the halves swap the
+    /// summaries through the rendezvous. Every invocation runs this, active or
+    /// not (`guard.rs` does not guard a collective instruction).
+    pub(crate) fn wave_first_lane(&mut self, b: &mut Builder, value: Id) -> Option<Id> {
+        if !self.can_exchange() {
+            return None;
+        }
+        let (u32_, i32_, bool_) = (self.types.u32_, self.types.i32_, self.types.bool_);
+        let active = match self.lane_xchg.active {
+            Some(a) => a,
+            None => b.constant_bool(true),
+        };
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        let uvec4 = b.vector(u32_, 4);
+        let ballot = b.group_ballot(uvec4, group, active);
+        let low = b.composite_extract(u32_, ballot, 0);
+        let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+        let zero = b.constant_u32(0);
+        let any = b.inotequal(bool_, count, zero);
+        let first = self.glsl(b, u32_, super::trans::Glsl::FindILsb, &[low]);
+        let first = b.select(u32_, any, first, zero);
+        let word = b.group_shuffle(i32_, group, value, first);
+        let word = b.bitcast(u32_, word);
+        let one = b.constant_u32(1);
+        let any_word = b.select(u32_, any, one, zero);
+        let (index, _, half) = self.wave_slots(b)?;
+        let c32 = b.constant_u32(32);
+        let partner = b.bitwise_xor(u32_, index, c32);
+        let [other_word, other_any] = self.wave_exchange(b, [word, any_word], partner)?;
+        let lower = b.iequal(bool_, half, zero);
+        let lower_any = b.select(u32_, lower, any_word, other_any);
+        let lower_word = b.select(u32_, lower, word, other_word);
+        let upper_word = b.select(u32_, lower, other_word, word);
+        let lower_has = b.inotequal(bool_, lower_any, zero);
+        let picked = b.select(u32_, lower_has, lower_word, upper_word);
+        Some(b.bitcast(i32_, picked))
+    }
+
+    /// Whether `inst` runs unguarded on every invocation of its console wave
+    /// because its answer needs the other half: a lane read, `v_readfirstlane`,
+    /// the prefix count `v_mbcnt_lo` of a mask, and a `v_cmp` into an SGPR pair
+    /// whose population count is tracked (`masks.rs`).
+    pub(crate) fn is_collective(&self, inst: &Inst) -> bool {
+        if !self.can_exchange() {
+            return false;
+        }
+        let Fields::Valu(v) = &inst.fields else {
+            return false;
+        };
+        if is_collective_kind(inst) {
+            return true;
+        }
+        inst.name().starts_with("v_cmp_")
+            && matches!(v.dst, Some(Operand::Scalar { code, .. }) if self.wave_mask_tracks(code))
+    }
+
+    /// A collective instruction's vector (or compare) result for the lanes
+    /// that are active, and the destination's old word for the others.
+    pub(crate) fn collective_keep(
+        &mut self,
+        b: &mut Builder,
+        name: &str,
+        dst: victory_shader::ir::Reg,
+        result: Id,
+    ) -> Id {
+        let Some(active) = self.lane_xchg.active.filter(|_| self.lane_xchg.collective) else {
+            return result;
+        };
+        if matches!(dst, victory_shader::ir::Reg::S(_)) && !name.starts_with("v_cmp_") {
+            return result;
+        }
+        let old = self.load_reg_i32(b, dst);
+        b.select(self.types.i32_, active, result, old)
+    }
+
+    /// `pred` for the active lanes only (a collective compare ran in all).
+    pub(crate) fn collective_pred(&mut self, b: &mut Builder, pred: Id) -> Id {
+        match self.lane_xchg.active.filter(|_| self.lane_xchg.collective) {
+            Some(active) => b.logical_and(self.types.bool_, pred, active),
+            None => pred,
+        }
     }
 
     /// This subgroup arrives once (its elected lane), then every active lane

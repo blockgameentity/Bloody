@@ -39,6 +39,7 @@ use victory_spirv::module::Id;
 use crate::module::Module;
 
 use super::lds_barrier::{blocks_in_cycles, post_dominates_entry, reachable_from_entry};
+use super::lane_rendezvous::is_collective_kind;
 use super::{Emitter, wave};
 
 /// Most invocations the exchange array covers (a Vulkan minimum for
@@ -63,8 +64,14 @@ pub(crate) struct LaneXchg {
     pub(crate) spin: bool,
     /// Per-wave arrival counters, indexed like `var`.
     pub(crate) counters: Option<Id>,
+    /// A second word per invocation (the other half of an exchange's pair).
+    pub(crate) aux: Option<Id>,
     /// This invocation's count of exchanges made.
     pub(crate) phase: Option<Id>,
+    /// Set while a collective instruction runs unguarded ([`super::lane_rendezvous`]).
+    pub(crate) collective: bool,
+    /// That instruction's own lane-active bit, when the lane analysis gave it a guard.
+    pub(crate) active: Option<Id>,
 }
 
 impl LaneXchg {
@@ -98,7 +105,7 @@ impl LaneXchg {
         let wanted = ir.blocks.iter().any(|blk| {
             blk.insts
                 .iter()
-                .any(|i| (barrier && wants_exchange(i, host_lanes)) || is_past_const(i, host_lanes))
+                .any(|i| (barrier && wants_exchange(i, host_lanes)) || is_collective_kind(i))
         });
         if !wanted {
             return Self::default();
@@ -123,7 +130,9 @@ impl LaneXchg {
         // block, where no barrier is placed.
         let spin = !barrier
             || ir.blocks.iter().enumerate().any(|(b, blk)| {
-                (b > 0 || !uniform[b]) && blk.insts.iter().any(|i| is_past_const(i, host_lanes))
+                blk.insts.iter().any(|i| {
+                    is_collective_kind(i) && (b > 0 || !uniform[b] || !wants_exchange(i, host_lanes))
+                })
             });
         Self {
             size: Some(size),
@@ -133,7 +142,10 @@ impl LaneXchg {
             barrier,
             spin,
             counters: None,
+            aux: None,
             phase: None,
+            collective: false,
+            active: None,
         }
     }
 
@@ -146,6 +158,8 @@ impl LaneXchg {
             if self.spin {
                 let arr = module.builder().array(u32_ty, size);
                 self.counters = Some(module.global(arr, StorageClass::Workgroup).id);
+                let arr = module.builder().array(u32_ty, size);
+                self.aux = Some(module.global(arr, StorageClass::Workgroup).id);
             }
         }
     }
@@ -162,17 +176,6 @@ fn wants_exchange(inst: &Inst, host_lanes: u32) -> bool {
         && wave::constant_lane(v.src[1]).is_none_or(|lane| lane >= host_lanes)
 }
 
-/// A `v_readlane_b32` of a vector register at a constant lane past the host
-/// wave: the refused case ([`super::lane_rendezvous::wants_rendezvous`] adds the
-/// emitter's spilled lanes and the lanes with a documented answer).
-fn is_past_const(inst: &Inst, host_lanes: u32) -> bool {
-    let Fields::Valu(v) = &inst.fields else {
-        return false;
-    };
-    inst.name() == "v_readlane_b32"
-        && matches!(v.src[0], Operand::Vector { .. })
-        && wave::constant_lane(v.src[1]).is_some_and(|l| l > host_lanes && l != host_lanes + 4)
-}
 
 impl Emitter<'_> {
     /// At the uniform point before `inst` in block `block`: when it is a

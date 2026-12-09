@@ -58,6 +58,7 @@ mod image_load;
 mod image_sample;
 mod image_store;
 mod interp;
+mod lane_ops;
 mod lane_rendezvous;
 mod lane_xchg;
 mod legacy;

@@ -98,3 +98,115 @@ fn a_slow_reader_never_sees_the_owner_run_ahead() {
 fn a_slow_owner_never_leaves_the_reader_with_an_older_word() {
     run(2000, 0, 5);
 }
+
+// ---- the collective instructions built on the exchange ----------------------
+//
+// Each half summarises itself, the halves swap the pair `(word, aux)` through
+// the same two-phase protocol (`wave_exchange`), and the same selects the
+// emitter writes combine them. The model checks the *results* against the
+// console's definition over all 64 lanes, with random active masks.
+
+struct Pair {
+    words: [AtomicU32; 2],
+    aux: [AtomicU32; 2],
+    count: AtomicU32,
+}
+
+/// One half's side of one `wave_exchange`: publish `mine`, rendezvous, read the
+/// partner's pair, rendezvous.
+fn swap(p: &Pair, half: usize, n: u32, mine: [u32; 2]) -> [u32; 2] {
+    p.words[half].store(mine[0], Ordering::Relaxed);
+    p.aux[half].store(mine[1], Ordering::Relaxed);
+    let (published, consumed) = targets(n);
+    p.count.fetch_add(1, Ordering::AcqRel);
+    while p.count.load(Ordering::Acquire) < published {
+        std::hint::spin_loop();
+    }
+    let got = [
+        p.words[1 - half].load(Ordering::Relaxed),
+        p.aux[1 - half].load(Ordering::Relaxed),
+    ];
+    p.count.fetch_add(1, Ordering::AcqRel);
+    while p.count.load(Ordering::Acquire) < consumed {
+        std::hint::spin_loop();
+    }
+    got
+}
+
+/// Deterministic pseudo-random `u32`.
+fn rnd(state: &mut u64) -> u32 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*state >> 32) as u32
+}
+
+/// `v_readfirstlane`: lower half's first active word if it has one, else the
+/// upper half's; `v_mbcnt_lo` prefix: the lower half's total plus the own
+/// half's exclusive prefix; `s_bcnt1` of a mask: own + other count.
+#[test]
+fn first_lane_prefix_and_count_match_the_console_over_64_lanes() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for round in 0..400u32 {
+        // Active masks per half (include all-off halves), one word per lane.
+        let mut masks = [rnd(&mut seed), rnd(&mut seed)];
+        if round % 5 == 0 {
+            masks[0] = 0;
+        }
+        if round % 7 == 0 {
+            masks[1] = 0;
+        }
+        let vals: Vec<u32> = (0..64).map(|_| rnd(&mut seed)).collect();
+        let pair = Pair {
+            words: [AtomicU32::new(0), AtomicU32::new(0)],
+            aux: [AtomicU32::new(0), AtomicU32::new(0)],
+            count: AtomicU32::new(0),
+        };
+        let results: Vec<(u32, u32, Vec<u32>)> = thread::scope(|s| {
+            let handles: Vec<_> = (0..2usize)
+                .map(|half| {
+                    let (pair, vals, masks) = (&pair, &vals, &masks);
+                    s.spawn(move || {
+                        let m = masks[half];
+                        // The half's summary: first active word, any active.
+                        let first = (m != 0).then(|| m.trailing_zeros() as usize);
+                        let word = first.map_or(0, |l| vals[half * 32 + l]);
+                        let any = u32::from(m != 0);
+                        let [ow, oa] = swap(pair, half, 0, [word, any]);
+                        let (lw, la, uw) = if half == 0 {
+                            (word, any, ow)
+                        } else {
+                            (ow, oa, word)
+                        };
+                        let first_lane = if la != 0 { lw } else { uw };
+                        // Total count of the mask, own plus other.
+                        let own = m.count_ones();
+                        let [other, _] = swap(pair, half, 1, [own, own]);
+                        // The prefix: lower half's total when in the upper half.
+                        let [lower, _] = swap(pair, half, 2, [own, own]);
+                        let below = if half == 1 { lower } else { 0 };
+                        let prefix: Vec<u32> = (0..32)
+                            .map(|l| below + (m & ((1u32 << l) - 1)).count_ones())
+                            .collect();
+                        (first_lane, own + other, prefix)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // The console's answers over 64 lanes.
+        let wave: u64 = u64::from(masks[0]) | u64::from(masks[1]) << 32;
+        let want_first = (wave != 0).then(|| vals[wave.trailing_zeros() as usize]);
+        for (half, (first, total, prefix)) in results.iter().enumerate() {
+            if let Some(want) = want_first {
+                assert_eq!(*first, want, "round {round} half {half}: first active lane");
+            }
+            assert_eq!(*total, wave.count_ones(), "round {round} half {half}: count");
+            for (l, got) in prefix.iter().enumerate() {
+                let lane = half * 32 + l;
+                let want = (wave & ((1u64 << lane) - 1)).count_ones();
+                assert_eq!(*got, want, "round {round} lane {lane}: mbcnt prefix");
+            }
+        }
+    }
+}

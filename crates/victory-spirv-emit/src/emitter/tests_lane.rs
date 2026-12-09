@@ -139,10 +139,10 @@ fn v_readlane_of_lane_63_refused_on_wave32_host() {
     );
 }
 
-/// Lanes 0..31 stay inside one host subgroup on a 32-lane GPU and still
-/// translate cleanly to `OpGroupNonUniformShuffle`.
+/// Lanes 0..31 are in the lower subgroup only for the lower half: the read is a
+/// rendezvous too: lane 31 of the *upper* half is console lane 31 of the lower one.
 #[test]
-fn v_readlane_of_lane_31_allowed_on_wave32_host() {
+fn v_readlane_of_lane_31_is_a_rendezvous_on_wave32_host() {
     victory_shader::emit::set_host_max_wave(32);
     let mut words = Vec::new();
     // `v_readlane_b32 s3, v8, 31` (inline 31 = 128 + 31).
@@ -150,7 +150,8 @@ fn v_readlane_of_lane_31_allowed_on_wave32_host() {
     words.push(0xBF81_0000);
     let module = compute_module(&words, 8);
     victory_shader::emit::set_host_max_wave(0);
-    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
+    assert_eq!(count(&module, Op::AtomicIAdd), 2);
 }
 
 /// `v_writelane_b32` targeting lane >= 32 on a VGPR that is also read as a

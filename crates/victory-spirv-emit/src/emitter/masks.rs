@@ -296,10 +296,17 @@ impl<'a> Emitter<'a> {
         let ballot = b.group_ballot(uvec4, group, pred_bool);
         // GroupOperation::Reduce = 0.
         let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+        let count = self.wave_count_total(b, count);
         let count_i32 = b.bitcast(i32_, count);
         b.store(popcnt_var, count_i32);
         let t = b.constant_bool(true);
         b.store(valid_var, t);
+    }
+
+    /// Whether SGPR pair `code` flows into an `s_bcnt1_i32_b64` and so keeps a
+    /// shadow population count.
+    pub(crate) fn wave_mask_tracks(&self, code: u8) -> bool {
+        self.wave_mask_bcnt.tracked.contains(&code)
     }
 
     /// Marks a tracked SGPR pair as no longer holding a wave mask (called on
@@ -330,7 +337,7 @@ impl<'a> Emitter<'a> {
     /// `dst`'s validity flag (so in-place ops like `s_not_b64 s[48:49], s[48:49]`
     /// still read `dst`'s prior wave-mask status).
     pub(crate) fn prepare_wave_mask_from_scalar(
-        &self,
+        &mut self,
         b: &mut Builder,
         name: &str,
         dst: Reg,
@@ -373,6 +380,7 @@ impl<'a> Emitter<'a> {
         let uvec4 = b.vector(u32_, 4);
         let ballot = b.group_ballot(uvec4, group, pred);
         let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
+        let count = self.wave_count_total(b, count);
         let count_i32 = b.bitcast(i32_, count);
         Some((code, count_i32, is_mask))
     }
