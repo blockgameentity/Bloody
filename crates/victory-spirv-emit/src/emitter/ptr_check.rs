@@ -70,7 +70,7 @@ const ENTRY_BYTES: u32 = 16;
 pub const MAX_RANGES: u32 = crate::sanitize::MAX_ENTRIES as u32;
 
 /// Where the table's entry count is, one `u32`.
-const COUNT_AT: u32 = MAX_RANGES * ENTRY_BYTES;
+pub(super) const COUNT_AT: u32 = MAX_RANGES * ENTRY_BYTES;
 
 /// Where the refused-access counter is, one `u32`, in the table slot's own
 /// layout (unused by the shader now: the live counter is in the header).
@@ -79,14 +79,14 @@ const COUNTER_AT: u32 = COUNT_AT + 4;
 /// The header `POINTER_CHECK_SLOT` names: its first `u64` is the address of the
 /// current table, and the refused-access counter sits at byte 8
 /// (`victory_vulkan::sanitize_publish`).
-const HEADER_TABLE_AT: u32 = 0;
+pub(super) const HEADER_TABLE_AT: u32 = 0;
 const HEADER_COUNTER_AT: u32 = 8;
 
 /// Where the two widest ranges' precomputed `(base, end)` `u64` pairs sit:
 /// immediately after [`COUNTER_AT`], 8-byte aligned and in the same 64-byte
 /// L1 cache line as [`COUNT_AT`] (`4096..4136`).
-const HOT0_AT: u32 = COUNTER_AT + 4;
-const HOT1_AT: u32 = HOT0_AT + ENTRY_BYTES;
+pub(super) const HOT0_AT: u32 = COUNTER_AT + 4;
+pub(super) const HOT1_AT: u32 = HOT0_AT + ENTRY_BYTES;
 
 /// `Scope::Device`: a buffer access is visible to every workgroup.
 const DEVICE: u32 = 1;
@@ -153,7 +153,7 @@ impl<'a> Emitter<'a> {
     /// `VICTORY_PTR_CHECK` is on, so an unguarded run's slot holds whatever the
     /// title left there — which is why the null test in `ptr_check_admits`
     /// matters: a zero table refuses every access instead of dereferencing.
-    fn table_address(&mut self, b: &mut Builder, check: PtrCheck) -> Id {
+    pub(super) fn table_address(&mut self, b: &mut Builder, check: PtrCheck) -> Id {
         let Some(block) = self.parameters else {
             // No parameter block in this program: nothing can have published a
             // table, so the guard's null test refuses everything.
@@ -173,7 +173,7 @@ impl<'a> Emitter<'a> {
     /// The 8-aligned `u64` at byte `offset` of the table, one `Aligned 8` load
     /// through a bitcast of the dword pointer (a `u64[]` would be a second
     /// stride decoration of the builder's cached `u64[]` type).
-    fn word_at(&self, b: &mut Builder, dwords: Id, offset: Id) -> Id {
+    pub(super) fn word_at(&self, b: &mut Builder, dwords: Id, offset: Id) -> Id {
         // One 8-byte load: every caller reads at a multiple of 8 from a table
         // the host places on a 256-byte slot (`sanitize_publish::SLOT_BYTES`;
         // `HEADER_TABLE_AT`, the hot entries and the 16-byte range entries are
@@ -197,6 +197,12 @@ impl<'a> Emitter<'a> {
         offset: Id,
         span: u64,
     ) -> Id {
+        if std::env::var("VICTORY_PTR_FORM").is_ok_and(|v| v == "stub") {
+            return b.constant_bool(true);
+        }
+        if let Some(regs) = self.guard_regs {
+            return self.ptr_check_admits_regs(b, regs, base, offset, span);
+        }
         let fn_id = *self.helpers.admits.get_or_insert_with(|| b.id());
         let span_id = b.constant_u64(span);
         b.call(self.types.bool_, fn_id, &[base, offset, span_id])
@@ -378,6 +384,7 @@ impl<'a> Emitter<'a> {
     /// Adds one to the table's refused-access counter via the per-module
     /// `ptr_check_refused` helper function, when [`count_enabled`].
     pub(crate) fn ptr_check_refused(&mut self, b: &mut Builder, _check: PtrCheck, live: Id) {
+        self.mark_refused(b, live);
         if !count_enabled() {
             return;
         }

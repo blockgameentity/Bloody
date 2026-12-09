@@ -76,6 +76,7 @@ mod names;
 mod operands;
 mod pixel_inputs;
 mod ptr_check;
+mod ptr_regs;
 mod register_address;
 mod registers;
 mod relative;
@@ -390,6 +391,7 @@ pub(crate) struct Emitter<'a> {
     /// The `VICTORY_PTR_CHECK` guard, when the switch is on ([`ptr_check`]).
     /// `None` everywhere else: an unset switch emits no instruction at all.
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
+    pub(crate) guard_regs: Option<ptr_regs::GuardRegs>,
     /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
     pub(crate) helpers: memory_guard::HelperFns,
     /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
@@ -536,6 +538,7 @@ impl<'a> Emitter<'a> {
             addr_terms: Self::collect_addr_terms(res),
             addr_vars: HashMap::default(),
             ptr_check: None,
+            guard_regs: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
             mesh_limits: (256, 256),
@@ -986,6 +989,7 @@ impl<'a> Emitter<'a> {
             self.desc_heap = Some(heap_chain::HeapChain::declare(b, heap));
         }
         self.declare_ptr_check(module);
+        self.declare_guard_regs(module);
     }
 
     /// Writes the whole shader into `function`.
@@ -1023,6 +1027,7 @@ impl<'a> Emitter<'a> {
             self.load_fragment_inputs(b);
         }
         self.load_root_constants(b);
+        self.init_guard_regs(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);

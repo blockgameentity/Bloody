@@ -178,3 +178,28 @@ fn the_guard_scans_the_table_the_header_names() {
     assert_eq!(scan_converts.len(), 2, "header, then the table it names");
     assert_ne!(scan_converts[0], scan_converts[1], "the second pointer is a loaded word");
 }
+
+/// The snapshot form (`ptr_regs`): the table is read once in `main`'s entry
+/// block (header, table, count and the two hot ranges: `Private` stores), the
+/// per-access check compares against the hot ranges inline and calls the scan
+/// only on a double miss, and the module still validates (`emit` runs
+/// `spirv-val`). A refusal still stores the zero result and raises the flag.
+#[test]
+fn the_snapshot_form_reads_the_table_once_and_still_scans() {
+    use super::ptr_regs::tests::forced;
+    use victory_spirv::enums::StorageClass;
+    use victory_spirv::ops::Op;
+    let old = with_ptr_check(true, guarded_load_program);
+    let new = forced(|| with_ptr_check(true, guarded_load_program));
+    assert_ne!(old, new);
+    let insts = victory_spirv::parse::parse(&new).expect("it parses");
+    let privates = insts
+        .iter()
+        .filter(|i| {
+            i.op == Op::Variable as u32 && i.operands.get(2) == Some(&(StorageClass::Private as u32))
+        })
+        .count();
+    assert_eq!(privates, 7, "seven snapshot variables");
+    let loops = insts.iter().filter(|i| i.op == Op::LoopMerge as u32).count();
+    assert_eq!(loops, 1, "the scan stays a loop, in its own function");
+}

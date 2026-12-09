@@ -39,6 +39,9 @@ pub const HEADER_BYTES: usize = 256;
 /// Where the header's refused-access counter is, one `u32`.
 pub const COUNTER_AT: usize = 8;
 
+/// Where the header's "a refusal happened" flag is, one `u32` (`ptr_regs::FLAG_AT`).
+pub const FLAG_AT: usize = 12;
+
 /// Bytes of one slot: [`TABLE_BYTES`] rounded to a cache-friendly multiple.
 pub const SLOT_BYTES: usize = TABLE_BYTES.next_multiple_of(256);
 
@@ -112,6 +115,14 @@ impl Publisher {
         unsafe { std::ptr::read_volatile((self.mapped + COUNTER_AT) as *const u32) }
     }
 
+    /// Whether any invocation refused an access: the header's flag word, a
+    /// plain store of 1 by the snapshot-form guard (`ptr_regs`), cheap enough
+    /// to leave on where the atomic tally (`VICTORY_PTR_COUNT`) is not.
+    pub fn refused_flag(&self) -> u32 {
+        // SAFETY: inside the header; one aligned word the shader stores 1 to.
+        unsafe { std::ptr::read_volatile((self.mapped + FLAG_AT) as *const u32) }
+    }
+
     /// The table address the header names now (0 before the first publish).
     pub fn current(&self) -> u64 {
         // SAFETY: the header's first word.
@@ -173,6 +184,19 @@ mod tests {
         p.publish(&table_of(2));
         assert_eq!(p.address(), 0x2000_0000);
         assert_eq!(p.refused(), 41, "a publish does not zero the tally");
+    }
+
+    #[test]
+    fn the_refusal_flag_survives_a_publish_and_reads_back() {
+        let (_keep, at) = heap();
+        // SAFETY: as above.
+        let mut p = unsafe { Publisher::new(at, 0x2000_0000) };
+        assert_eq!(p.refused_flag(), 0);
+        // SAFETY: inside the header, as the shader's plain store would.
+        unsafe { *((at + FLAG_AT) as *mut u32) = 1 };
+        p.publish(&table_of(1));
+        assert_eq!(p.refused_flag(), 1);
+        assert!(FLAG_AT + 4 <= HEADER_BYTES);
     }
 
     #[test]

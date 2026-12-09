@@ -273,6 +273,9 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("heap.count".into(), HEAP_COUNT.load(Relaxed)));
     out.push(("heap.written_high".into(), HEAP_WRITTEN.load(Relaxed)));
     out.push(("heap.nonzero_high".into(), HEAP_NONZERO.load(Relaxed)));
+    if let Some(n) = victory_vulkan::sanitize::refused_evidence() {
+        out.push(("ptr_guard.refused".into(), n));
+    }
     for (name, n) in crate::maps::counts() {
         out.push((format!("readable.{name}"), n));
     }

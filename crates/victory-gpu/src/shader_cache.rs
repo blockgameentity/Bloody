@@ -121,6 +121,7 @@ const KEYED: [&str; 41] = [
     // `0` keeps the exact DX9 expansion of `v_mul_legacy_f32`/`v_mad_legacy_f32`
     // where the operands are proven finite/non-zero (`victory-spirv-emit`, `finite`).
     "VICTORY_LIFT_LEGACY_MUL",
+    "VICTORY_PTR_FORM",
     // AMD's unsigned divide lifted to `OpUDiv`/`OpUMod` or left expanded.
     "VICTORY_LIFT_UDIV",
     // `1` exchanges cross-half `v_readlane` through shared memory (opt-in).

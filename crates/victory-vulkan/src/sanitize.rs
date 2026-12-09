@@ -482,6 +482,15 @@ pub fn refused() -> Option<u32> {
     Some(held.as_ref()?.refused())
 }
 
+/// The guard's refusal evidence for `counters-*.json` (`ptr_guard.refused`):
+/// the exact tally when `VICTORY_PTR_COUNT=1`, else the cheap flag (0 or 1:
+/// "some access was refused"). `None` without a table.
+pub fn refused_evidence() -> Option<u64> {
+    let held = TABLE_BUFFER.lock();
+    let p = held.as_ref()?;
+    Some(u64::from(p.refused()).max(u64::from(p.refused_flag())))
+}
+
 /// Logs once per higher watermark when `ImportTable::of` had to drop ranges
 /// beyond [`MAX_ENTRIES`].
 fn warn_if_dropped(built: &ImportTable) {
