@@ -316,6 +316,36 @@ enum Built {
     Requeue(super::async_make::Lane, usize),
 }
 
+/// What a compute pipeline's driver-cache key is made of: the layout every
+/// pipeline shares and the translated SPIR-V of its container. The run's
+/// binds ([`make`]) and the offline warm (`compute_warm`, `victory precompile`)
+/// both get them here and nowhere else, so a pipeline built ahead of a run is
+/// byte-identical to the one the run would build and its `Pipeline::compute`
+/// hits the cache. (The create flags live in `Pipeline::compute`, the cache in
+/// `vk_cache::compute_cache`; `make` is the only caller of either.)
+pub(super) struct Inputs {
+    pub layout: &'static victory_vulkan::pipeline::Layout,
+    pub translation: victory_shaders::fast_cache::CachedSpirv,
+}
+
+/// The layout and translation of `shader`, or `None` after logging why the
+/// pipeline is refused.
+pub(super) fn build_inputs(
+    device: &victory_vulkan::device::Device,
+    shaders: &[Arc<Shader>],
+    shader: &Shader,
+) -> Option<Inputs> {
+    let layout = super::vulkan::layout_with_sets(device, shaders)?;
+    let hash = shader.hash();
+    match victory_shaders::fast_cache::translate_or_cached(hash, shader.container()) {
+        Ok((translation, _cached)) => Some(Inputs { layout, translation }),
+        Err(e) => {
+            super::vulkan::compute_refused(shaders, &format!("compute {hash} does not translate: {e}"));
+            None
+        }
+    }
+}
+
 /// Makes the pipeline; when `lane` is `Some`, heavy SPIR-V translations are
 /// moved off fast lanes before calling `vkCreateComputePipelines`.
 fn make(
@@ -327,21 +357,10 @@ fn make(
         return Built::Done(None);
     };
     let device = queue.device();
-    let Some(layout) = super::vulkan::layout_with_sets(device, shaders) else {
+    let hash = shader.hash();
+    let Some(Inputs { layout, translation }) = build_inputs(device, shaders, shader) else {
         return Built::Done(None);
     };
-    let hash = shader.hash();
-    let (translation, _cached) =
-        match victory_shaders::fast_cache::translate_or_cached(hash, shader.container()) {
-            Ok(pair) => pair,
-            Err(e) => {
-                super::vulkan::compute_refused(
-                    shaders,
-                    &format!("compute {hash} does not translate: {e}"),
-                );
-                return Built::Done(None);
-            }
-        };
     if let Some(next) = lane.and_then(|cur| next_tier(cur, translation.spirv.len())) {
         return Built::Requeue(next, translation.spirv.len());
     }
@@ -516,5 +535,19 @@ mod producer_tests {
         assert!(args_producer(Some("InstanceCulling:CS_Tree_BatchCull")));
         assert!(!args_producer(Some("sky_scattering:CS_Foo")));
         assert!(!args_producer(None));
+    }
+}
+
+#[cfg(test)]
+mod single_source_tests {
+    /// The run and the offline warm must not grow a second way to translate
+    /// or to create a compute pipeline: each appears once in this file.
+    #[test]
+    fn translation_and_creation_have_one_call_site() {
+        let src = include_str!("compute.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("translate_or_cached(").count(), 1);
+        assert_eq!(code.matches("Pipeline::compute(").count(), 1);
+        assert_eq!(code.matches("build_inputs(").count(), 2, "definition and `make`");
     }
 }

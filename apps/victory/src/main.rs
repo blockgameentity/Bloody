@@ -38,6 +38,8 @@ mod warm_pipelines;
 mod warm_translate;
 #[cfg(not(windows))]
 mod warm_vulkan;
+#[cfg(not(windows))]
+mod warm_compute;
 
 use std::path::PathBuf;
 
@@ -645,7 +647,11 @@ fn precompile(options: args::Precompile) -> Result<()> {
     if let Some(n) = jobs {
         println!("Precompiling on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
     }
-    translate::precompile(options.paths, jobs)?;
+    #[cfg(not(windows))]
+    if options.compute_only {
+        return warm_compute::run(options.paths, &options.compute_from, jobs, options.limit);
+    }
+    translate::precompile(options.paths.clone(), jobs)?;
     #[cfg(windows)]
     {
         warm::run(jobs, options.limit, options.again, options.used, None)?;
@@ -658,7 +664,8 @@ fn precompile(options: args::Precompile) -> Result<()> {
     #[cfg(not(windows))]
     {
         let _ = (options.again, options.used, options.these);
-        warm_vulkan::precompile(options.limit, jobs)
+        warm_vulkan::precompile(options.limit, jobs)?;
+        warm_compute::run(options.paths, &options.compute_from, jobs, options.limit)
     }
 }
 
