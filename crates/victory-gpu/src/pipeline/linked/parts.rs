@@ -62,6 +62,7 @@ fn keep_spirv_bytes() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         std::env::var_os("VICTORY_FRAME_DUMP").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("VICTORY_CAPTURE").is_some_and(|v| !v.is_empty() && v != "0")
             || std::env::var_os("VICTORY_DROP_SHADER_BYTES").is_some_and(|v| v == "0")
     })
 }

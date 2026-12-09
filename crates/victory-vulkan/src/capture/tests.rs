@@ -170,3 +170,23 @@ fn validation_accepts_a_whole_capture_and_names_each_gap() {
     assert!(text.contains("no image for captured handle 0x10"), "{text}");
     assert!(text.contains("not in the file"), "{text}");
 }
+
+#[test]
+fn a_bind_takes_the_formats_of_the_pass_that_follows_or_holds_it() {
+    use cmd::CmdRec as C;
+    let begin = |fmt| C::BeginTarget { color: vec![(1, 2, fmt)], depth: Some((3, 4, 126)), extent: [8, 8], clear: [0.0; 4] };
+    let bind = |p| C::BindPipeline { compute: false, pipeline: p, layout: 9 };
+    let sub = vec![
+        bind(10),                                   // before its pass: the next one
+        begin(37),
+        bind(11),                                   // inside
+        C::EndRendering,
+        bind(12),                                   // after the last pass: none
+        C::BindPipeline { compute: true, pipeline: 13, layout: 9 },
+        C::BindPipeline { compute: false, pipeline: 0, layout: 0 },
+    ];
+    let f = build::bind_formats(&sub);
+    assert_eq!(f[0], Some((vec![37], Some(126))));
+    assert_eq!(f[2], Some((vec![37], Some(126))));
+    assert_eq!((f[4].clone(), f[5].clone(), f[6].clone()), (None, None, None));
+}

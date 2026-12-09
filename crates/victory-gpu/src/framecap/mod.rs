@@ -151,7 +151,7 @@ impl Latch {
 }
 
 /// The frame's present: take the capture if the latch says so.
-pub(crate) fn on_present(n: u64) {
+pub(crate) fn on_present(n: u64, shown: Option<usize>) {
     if !armed() || DONE.load(Ordering::Relaxed) {
         return;
     }
@@ -159,7 +159,7 @@ pub(crate) fn on_present(n: u64) {
     let Some(why) = Latch::from_env().matches(n, &frame) else { return };
     DONE.store(true, Ordering::Relaxed);
     let Some(dir) = dir() else { return };
-    match collect::write(dir, n, &why, frame) {
+    match collect::write(dir, n, &why, frame, shown.and_then(crate::target::image_of_key)) {
         Ok(report) => tracing::info!(%report, "frame capture written"),
         Err(e) => tracing::error!(%e, "frame capture failed: no file was written"),
     }

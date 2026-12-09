@@ -38,6 +38,11 @@ pub struct Meta {
     pub storage_slots: Vec<(u32, u64)>,
     /// Parameter-ring slices the frame's pushes read.
     pub ring: Vec<RingRec>,
+    /// The one pipeline layout every pipeline was made against, and the
+    /// descriptor sets it was bound with: `(handle, role)`, role `all:<i>`
+    /// (position in the bound set list), `sampled`, `storage` or `parameters`.
+    pub layout: u64,
+    pub sets: Vec<(u64, String)>,
     /// The image the frame presented, when known.
     pub presented_image: Option<u64>,
     /// The sum of the raw bytes of every section.

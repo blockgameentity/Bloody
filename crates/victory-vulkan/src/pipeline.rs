@@ -878,6 +878,19 @@ pub fn read_parameters(offset: u64, len: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Overwrites the start of the parameters ring with `bytes`: a frame replay
+/// restoring the slices a capture kept. `false` when the block does not exist
+/// or `bytes` is longer than it.
+pub fn restore_parameters(bytes: &[u8]) -> bool {
+    let Some(base) = *PARAMETERS.lock() else { return false };
+    if bytes.len() as u64 > PARAMETERS_BYTES {
+        return false;
+    }
+    // SAFETY: the ring is mapped for the process's life with `PARAMETERS_BYTES` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) };
+    true
+}
+
 /// Writes the root argument at each slot into a fresh 512-byte slice of the
 /// parameters ring buffer and returns its dynamic byte offset.
 pub fn write_parameters(words: &[(u32, u64)]) -> u32 {

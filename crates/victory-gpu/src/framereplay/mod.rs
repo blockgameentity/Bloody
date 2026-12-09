@@ -1,0 +1,93 @@
+//! `victory replay`: a captured frame (`framecap`) run again.
+//!
+//! [`inspect`] is CPU-only: it reads, checks and describes a capture. [`run`]
+//! opens a Vulkan device, rebuilds the capture's world and executes its command
+//! streams again, then writes the pass targets as PNG. A capture that
+//! [`validate`](victory_vulkan::capture::validate) refuses is refused here,
+//! unless the caller says `allow_incomplete` (and then the gaps are printed
+//! first, in the report, not buried).
+
+mod reloc;
+mod memory;
+mod run;
+#[cfg(test)]
+mod tests;
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use victory_vulkan::capture::{Opened, validate};
+
+pub use run::run;
+
+/// What a replay is asked to do.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub capture: PathBuf,
+    /// Where PNGs go; none = no read back.
+    pub out: Option<PathBuf>,
+    /// How many times to execute the frame (timing is per execution).
+    pub frames: u32,
+    /// Replay a capture that says it is incomplete.
+    pub allow_incomplete: bool,
+    /// Move device addresses found in memory to the replay's imports.
+    pub relocate: bool,
+}
+
+impl Options {
+    pub fn new(capture: impl Into<PathBuf>) -> Options {
+        Options { capture: capture.into(), out: None, frames: 1, allow_incomplete: false, relocate: true }
+    }
+}
+
+pub(crate) fn open(path: &Path) -> Result<Opened<std::io::BufReader<File>>, String> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Opened::open(std::io::BufReader::new(f)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Describes a capture and checks it, without a device.
+pub fn inspect(path: &Path) -> Result<String, String> {
+    let open = open(path)?;
+    Ok(describe(&open))
+}
+
+pub(crate) fn describe<R: std::io::Read + std::io::Seek>(open: &Opened<R>) -> String {
+    let m = &open.meta;
+    let report = validate::validate(m, &open.submissions, &|n| open.has_blob(n));
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "capture v{}: frame {} ({}), {} MiB on disk, {} MiB raw",
+        m.format_version,
+        m.frame,
+        m.trigger,
+        open.file_size() >> 20,
+        m.raw_bytes >> 20
+    );
+    let _ = writeln!(
+        s,
+        "{} submissions, {} commands; {} images, {} views, {} buffers, {} pipelines, {} memory ranges ({} MiB), {} + {} descriptor slots",
+        open.submissions.len(),
+        open.submissions.iter().map(Vec::len).sum::<usize>(),
+        m.images.len(),
+        m.views.len(),
+        m.buffers.len(),
+        m.pipelines.len(),
+        m.memory.len(),
+        m.memory.iter().map(|r| r.len).sum::<u64>() >> 20,
+        m.sampled_slots.len(),
+        m.storage_slots.len()
+    );
+    let counts: Vec<String> = report.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let _ = writeln!(s, "commands: {}", counts.join(" "));
+    if report.ok() {
+        let _ = writeln!(s, "replayable: yes");
+    } else {
+        let _ = writeln!(s, "replayable: NO ({} problems)", report.problems.len());
+        for p in &report.problems {
+            let _ = writeln!(s, "  - {p}");
+        }
+    }
+    s
+}

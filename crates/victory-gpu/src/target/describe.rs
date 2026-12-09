@@ -66,3 +66,8 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
     }
     (out_images, out_views)
 }
+
+/// The raw image of the target `key` stands for.
+pub(crate) fn image_of_key(key: usize) -> Option<u64> {
+    TARGETS.lock().as_ref()?.get(&key).map(|t| t.image.raw())
+}

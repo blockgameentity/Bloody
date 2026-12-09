@@ -59,7 +59,7 @@ fn ring_buffers(subs: &[Vec<CmdRec>]) -> BTreeSet<u64> {
         .collect()
 }
 
-pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame) -> Result<String, String> {
+pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame, presented: Option<u64>) -> Result<String, String> {
     let limit = limit();
     let mut cap = Capture::default();
     let mut gaps: Vec<String> = vec![
@@ -80,6 +80,21 @@ pub(crate) fn write(dir: &Path, n: u64, why: &str, frame: Frame) -> Result<Strin
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     meta.env = std::env::vars().filter(|(k, _)| k.starts_with("VICTORY_")).collect();
     meta.unsupported_commands = frame.unsupported;
+    meta.presented_image = presented;
+    if let Some(shared) = crate::record::shared_if_open()
+        && let Some((layout, bound)) = crate::pipeline::vulkan::world(shared.device())
+    {
+        use victory_vulkan::capture::build::raw_of as raw;
+        meta.layout = raw(layout.handle());
+        for (i, s) in bound.all().iter().enumerate() {
+            meta.sets.push((raw(*s), format!("all:{i}")));
+        }
+        for (role, s) in [("sampled", bound.sampled_set()), ("storage", bound.storage_set()), ("parameters", bound.parameters())] {
+            if let Some(s) = s {
+                meta.sets.push((raw(s), role.to_owned()));
+            }
+        }
+    }
     for (kind, compute, recs) in frame.subs {
         meta.submissions.push(SubmissionMeta {
             queue_kind: kind,

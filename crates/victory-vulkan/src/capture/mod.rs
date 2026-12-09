@@ -9,6 +9,7 @@
 //!
 //! Nothing here touches a device: capture and inspection are CPU-only.
 
+pub mod build;
 pub mod cmd;
 pub mod container;
 pub mod decode;

@@ -18,6 +18,7 @@ mod frames;
 mod hud;
 mod inspect;
 mod keybinds_ui;
+mod replay;
 mod run;
 mod shader;
 mod shader_find;
@@ -408,6 +409,10 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Run a frame captured with `VICTORY_CAPTURE=<dir>` again: rebuild its
+    /// pipelines and memory on a Vulkan device and execute its command streams.
+    /// `--inspect` needs no device. Through `scripts/gpu`, never bare.
+    Replay(replay::Args),
     /// Open a window and present frames into it for a while: the smallest
     /// path to a picture, and what a frame-time measurement needs. Refused
     /// by name under `VICTORY_HEADLESS`, which is how a soak stays headless.
@@ -574,6 +579,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         Command::Config => show_config(),
+        Command::Replay(args) => replay::run(&args),
         Command::Frames { for_seconds, clear } => {
             let parts: Vec<f32> = clear
                 .split(',')

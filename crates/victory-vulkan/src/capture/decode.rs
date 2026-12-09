@@ -398,3 +398,31 @@ impl Refs {
         }
     }
 }
+
+/// A handle map in raw numbers, for a caller that has no `ash`.
+pub trait RawMap {
+    fn image(&self, raw: u64) -> Option<u64>;
+    fn view(&self, raw: u64) -> Option<u64>;
+    fn buffer(&self, raw: u64) -> Option<u64>;
+    fn pipeline(&self, raw: u64) -> Option<u64>;
+    fn layout(&self, raw: u64) -> Option<u64>;
+    fn set(&self, raw: u64) -> Option<u64>;
+}
+
+struct Raw<'a>(&'a dyn RawMap);
+
+impl Resolve for Raw<'_> {
+    fn image(&self, raw: u64) -> Option<vk::Image> { self.0.image(raw).map(vk::Image::from_raw) }
+    fn view(&self, raw: u64) -> Option<vk::ImageView> { self.0.view(raw).map(vk::ImageView::from_raw) }
+    fn buffer(&self, raw: u64) -> Option<vk::Buffer> { self.0.buffer(raw).map(vk::Buffer::from_raw) }
+    fn pipeline(&self, raw: u64) -> Option<vk::Pipeline> { self.0.pipeline(raw).map(vk::Pipeline::from_raw) }
+    fn layout(&self, raw: u64) -> Option<vk::PipelineLayout> { self.0.layout(raw).map(vk::PipelineLayout::from_raw) }
+    fn set(&self, raw: u64) -> Option<vk::DescriptorSet> { self.0.set(raw).map(vk::DescriptorSet::from_raw) }
+}
+
+/// One submission's records as a stream, through `map`.
+pub fn stream_of(recs: &[CmdRec], map: &dyn RawMap) -> Result<crate::stream::Stream, Unresolved> {
+    let r = Raw(map);
+    let commands = recs.iter().map(|c| decode(c, &r)).collect::<Result<Vec<_>, _>>()?;
+    Ok(crate::stream::Stream::from_commands(commands))
+}
