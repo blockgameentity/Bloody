@@ -93,6 +93,9 @@ struct Note {
     kind: Kind,
     writers: Vec<u64>,
     seen: [u32; 4],
+    /// `device address + records` of the first copies' sources: the args
+    /// buffers the batch read, to match against the title's own buffers.
+    args: String,
 }
 
 struct Resources {
@@ -302,6 +305,7 @@ fn scan() {
                 absurd_high_bit = d[0],
                 count_clamped = d[2],
                 zeroed_records = %samples.join(" "),
+                args_read = %note.args,
                 compute_pipelines_before = %writers.join(", "),
                 "indirect clamp zeroed invalid GPU-written group counts"
             );
@@ -464,6 +468,13 @@ fn record(
         kind: batch.kind,
         writers: writers.to_vec(),
         seen,
+        args: batch
+            .groups
+            .iter()
+            .take(6)
+            .map(|g| format!("{:#x}x{}", address(device, g.src) + g.src_offset, g.records))
+            .collect::<Vec<_>>()
+            .join(","),
     });
     let ring_addr = res.ring.address().unwrap_or(0) + base;
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
