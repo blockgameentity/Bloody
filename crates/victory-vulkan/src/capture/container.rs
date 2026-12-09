@@ -22,6 +22,9 @@ pub const END_MAGIC: &[u8; 8] = b"VICTEND\0";
 /// section's meaning changes, never reuse a number.
 /// 2: `f32` fields as their bit patterns (`fbits`), so NaN and infinity survive.
 pub const VERSION: u32 = 2;
+/// The oldest format a reader still opens: 1 differs from 2 only in how `f32`
+/// fields are written, which `fbits` reads either way.
+pub const MIN_VERSION: u32 = 1;
 /// The largest index a reader will parse.
 const MAX_INDEX: u64 = 64 << 20;
 /// The largest section a reader will inflate.
@@ -179,7 +182,7 @@ impl<R: Read + Seek> Reader<R> {
             return Err(Error::Malformed("no VICTCAP header".into()));
         }
         let found = u32::from_le_bytes(head[8..].try_into().unwrap());
-        if found != VERSION {
+        if !(MIN_VERSION..=VERSION).contains(&found) {
             return Err(Error::Version { found, supported: VERSION });
         }
         input.seek(SeekFrom::Start(size - 24))?;
@@ -271,6 +274,13 @@ mod tests {
             Err(Error::Version { found: 99, supported: VERSION }) => {}
             other => panic!("{:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn the_previous_format_still_opens() {
+        let mut bytes = sample();
+        bytes[8..12].copy_from_slice(&MIN_VERSION.to_le_bytes());
+        assert!(Reader::new(Cursor::new(bytes)).is_ok());
     }
 
     #[test]

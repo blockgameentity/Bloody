@@ -398,6 +398,7 @@ impl Job {
 
         // Title memory, read now (moments after the present).
         let (mut used, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);
+        let mut skipped_referenced = 0u64;
         let mut by_buffer: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         // Windows over the same pages of one chunk (aliased views) are kept once.
         let wins: Vec<Win> = ranges
@@ -424,6 +425,9 @@ impl Job {
             if !out.fits(readable + SLACK.min(limit / 8)) {
                 skipped += 1;
                 skipped_bytes += readable;
+                if referenced_buffers.contains(&r.buffer) {
+                    skipped_referenced += readable;
+                }
                 continue;
             }
             let Some(bytes) = read_own(r.base, readable) else {
@@ -447,9 +451,11 @@ impl Job {
         }
         if skipped > 0 {
             gaps.push(format!(
-                "{skipped} import range(s), {} MiB, did not fit the {} MiB bound (VICTORY_CAPTURE_MAX_MIB)",
+                "{skipped} import range(s), {} MiB ({} MiB of them in buffers the frame's commands use), did not fit the {} MiB bound (VICTORY_CAPTURE_MAX_MIB); {} MiB were kept",
                 skipped_bytes >> 20,
-                limit >> 20
+                skipped_referenced >> 20,
+                limit >> 20,
+                used >> 20
             ));
         }
         for (handle, (base, size)) in by_buffer {

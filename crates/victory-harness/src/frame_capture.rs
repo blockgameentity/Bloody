@@ -6,28 +6,38 @@
 //! - `auto`: the first lit-world frame, the harness's `lit` milestone
 //!   (`VICTORY_CAPTURE_AUTO=1`: mesh and deferred pipelines drew and the frame has
 //!   200 or more draws and dispatches);
+//! - `world[:min]`: the first frame whose G-buffer pass (4+ colour attachments) holds `min`
+//!   (default 50) direct draws (`VICTORY_CAPTURE_WORLD`), far earlier than `auto`;
+//! - `at:<seconds>`: the first frame with work after that many seconds (`VICTORY_CAPTURE_AT`);
 //! - anything else: a needle looked for in each frame's pass and draw lines
 //!   (`VICTORY_CAPTURE_KEEP`, like `--frame-dump`'s).
 
 use std::path::{Path, PathBuf};
 
 /// What picks the frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
     Frame(u64),
     Needle(String),
     Auto,
+    /// `world[:min]`: the first frame whose G-buffer pass has `min` (default 50) direct draws.
+    World(Option<u64>),
+    /// `at:<seconds>`: the first frame with work that many seconds after arming.
+    At(f64),
 }
 
 impl Pick {
     pub fn parse(text: &str) -> anyhow::Result<Pick> {
         let t = text.trim();
         if t.is_empty() {
-            anyhow::bail!("--capture wants a frame number, a needle or `auto`");
+            anyhow::bail!("--capture wants a frame number, `world[:min]`, `at:<seconds>`, a needle or `auto`");
         }
         Ok(match t.parse::<u64>() {
             Ok(n) => Pick::Frame(n),
             Err(_) if t == "auto" => Pick::Auto,
+            Err(_) if t == "world" => Pick::World(None),
+            Err(_) if t.starts_with("world:") => Pick::World(Some(t[6..].parse().map_err(|_| anyhow::anyhow!("--capture world:<min> wants a draw count"))?)),
+            Err(_) if t.starts_with("at:") => Pick::At(t[3..].parse().map_err(|_| anyhow::anyhow!("--capture at:<seconds> wants a number"))?),
             Err(_) => Pick::Needle(t.to_owned()),
         })
     }
@@ -39,6 +49,8 @@ impl Pick {
             Pick::Frame(n) => env.push(("VICTORY_CAPTURE_FRAME", n.to_string())),
             Pick::Needle(n) => env.push(("VICTORY_CAPTURE_KEEP", n.clone())),
             Pick::Auto => env.push(("VICTORY_CAPTURE_AUTO", "1".to_owned())),
+            Pick::World(m) => env.push(("VICTORY_CAPTURE_WORLD", m.unwrap_or(50).to_string())),
+            Pick::At(s) => env.push(("VICTORY_CAPTURE_AT", s.to_string())),
         }
         env
     }
@@ -141,6 +153,10 @@ mod tests {
     fn a_pick_is_a_frame_a_needle_or_auto() {
         assert_eq!(Pick::parse("6000").unwrap(), Pick::Frame(6000));
         assert_eq!(Pick::parse("auto").unwrap(), Pick::Auto);
+        assert_eq!(Pick::parse("world").unwrap(), Pick::World(None));
+        assert_eq!(Pick::parse("world:80").unwrap(), Pick::World(Some(80)));
+        assert_eq!(Pick::parse("at:42.5").unwrap(), Pick::At(42.5));
+        assert!(Pick::parse("at:x").is_err());
         assert_eq!(Pick::parse("PS_Sky").unwrap(), Pick::Needle("PS_Sky".into()));
         assert!(Pick::parse(" ").is_err());
         let env = Pick::Auto.env(Path::new("/o/capture"));

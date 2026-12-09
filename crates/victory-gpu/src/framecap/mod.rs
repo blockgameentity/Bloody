@@ -14,9 +14,12 @@
 //! - `VICTORY_CAPTURE_KEEP=<needle>`: the first frame whose summary (one line
 //!   per pass and per `draw|dispatch <shaders>`) holds the needle, like
 //!   `VICTORY_FRAME_DUMP_KEEP`.
+//! - `VICTORY_CAPTURE_WORLD=<min>` (`--capture world[:min]`): the first frame whose G-buffer pass (4+ colour
+//!   attachments) holds `min` (default 50) direct draws; `VICTORY_CAPTURE_WORLD_INDIRECT=1` counts indirect ones.
+//! - `VICTORY_CAPTURE_AT=<s>` (`--capture at:<s>`): the first frame with work `s` seconds after arming.
 //! - `VICTORY_CAPTURE_AUTO=1`: the first lit-world frame (see [`Latch::Lit`]).
 //! - neither: the first frame with 200 or more draws and dispatches.
-//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 20480).
+//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 4096).
 //!
 //! One capture per process. Submissions are encoded as they are made (after
 //! pipeline injection, where `frame_dump` also looks); the world is read at
@@ -25,6 +28,7 @@
 mod cleared;
 mod collect;
 mod snap;
+mod world;
 pub(crate) mod pipes;
 #[cfg(test)]
 mod tests;
@@ -39,6 +43,12 @@ use victory_vulkan::stream::{Command, Stream};
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
+
+/// When the capture was armed.
+pub(crate) fn armed_at() -> std::time::Instant {
+    static AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(std::time::Instant::now)
+}
 
 /// Where captures go; `None` unless `VICTORY_CAPTURE` names a folder (and not
 /// on Windows, where that variable names the older PNG capture).
@@ -58,6 +68,7 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 pub(crate) fn init() {
     if dir().is_some() {
         victory_vulkan::capture::shadow::arm();
+        armed_at();
         ARMED.store(true, Ordering::Release);
         tracing::info!(dir = ?dir(), "VICTORY_CAPTURE: armed; one frame will be written");
     }
@@ -78,6 +89,8 @@ pub(crate) struct Frame {
     pub pipes: std::collections::HashSet<(u64, bool)>,
     pub passes: std::collections::HashSet<(u32, u32, usize)>,
     pub work: u64,
+    /// Draws into G-buffer passes (the `world` latch).
+    pub(crate) gbuffer: world::Gbuffer,
 }
 
 /// What the capture is doing: tallying frames to find its frame, or holding the
@@ -102,6 +115,7 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
     let frame = &mut state.frame;
     let want_lines = matches!(latch(), Latch::Needle(_) | Latch::Lit);
     let mut pipe = 0u64;
+    let mut gbuf = frame.gbuffer;
     for stream in streams {
         let mut recs = Vec::with_capacity(if encode { stream.len() } else { 0 });
         for c in stream.commands() {
@@ -111,11 +125,15 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
                     Err(e) => *frame.unsupported.entry(e.0.to_owned()).or_default() += 1,
                 }
             }
+            if let Some(ind) = world::draw_kind(c) {
+                gbuf.draw(ind);
+            }
             match c {
                 Command::BindPipeline { pipeline, .. } => {
                     pipe = victory_vulkan::stream::handles::pipeline_raw(*pipeline);
                 }
                 Command::BeginTarget { color, extent, .. } => {
+                    gbuf.pass(color.len());
                     if want_lines {
                         frame.passes.insert((extent.width, extent.height, color.len()));
                     }
@@ -145,6 +163,7 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
                 _ => {}
             }
         }
+        frame.gbuffer = gbuf;
         if encode {
             frame.subs.push((queue_kind, compute, recs));
         }
@@ -158,13 +177,17 @@ pub(crate) const LIT_MESH: &str = "MS_VS_Transform";
 pub(crate) const LIT_DEFERRED: &str = "PS_DeferredTextured";
 
 /// What picks the frame.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Latch {
     Frame(u64),
     Needle(String),
     /// The soak's `--capture auto`: the world is lit (the harness's `lit` milestone): mesh and
     /// deferred pipelines both drew and the frame has [`LIT_WORK`] or more draws and dispatches.
     Lit,
+    /// `--capture world[:N]`: the G-buffer pass holds N direct draws (see [`world`]).
+    World { min: u64, any: bool },
+    /// `--capture at:<s>`: the first frame with work after `s` seconds.
+    At(f64),
     Busy,
 }
 
@@ -173,6 +196,11 @@ impl Latch {
         let get = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
         if let Some(n) = get("VICTORY_CAPTURE_KEEP") {
             Latch::Needle(n)
+        } else if let Some(s) = get("VICTORY_CAPTURE_AT").and_then(|s| s.parse::<f64>().ok()) {
+            Latch::At(s)
+        } else if let Some(m) = get("VICTORY_CAPTURE_WORLD") {
+            let any = get("VICTORY_CAPTURE_WORLD_INDIRECT").is_some_and(|v| v != "0");
+            Latch::World { min: m.parse().unwrap_or(world::WORLD_MIN), any }
         } else if get("VICTORY_CAPTURE_AUTO").is_some_and(|v| v != "0") {
             Latch::Lit
         } else if let Some(n) = get("VICTORY_CAPTURE_FRAME").and_then(|s| s.parse().ok()) {
@@ -208,6 +236,8 @@ impl Latch {
                 (frame.work >= LIT_WORK && has(LIT_MESH) && has(LIT_DEFERRED))
                     .then(|| format!("lit world: {} draws+dispatches with {LIT_MESH} and {LIT_DEFERRED}", frame.work))
             }
+            Latch::World { min, any } => world::world_why(frame, *min, *any),
+            Latch::At(s) => world::at_why(frame, *s, world::elapsed()),
             Latch::Busy => (frame.work >= 200).then(|| format!("first frame with {} draws+dispatches", frame.work)),
         }
     }
