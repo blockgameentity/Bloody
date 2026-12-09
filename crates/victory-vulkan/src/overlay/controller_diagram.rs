@@ -162,6 +162,30 @@ pub struct ControllerDiagramState {
     pub listening_for_rebind: bool,
     pub conflict: Option<ControlId>,
     pub bindings: Vec<(ControlId, String)>,
+    /// Draw no panel shell or header: the page around it supplies them.
+    pub bare: bool,
+}
+
+/// Overlay scale the diagram uses for its own sizes inside `rect`.
+fn diagram_scale(rect: DiagramRect) -> f32 {
+    ui_scale((rect.w as u32 * 2, (rect.h * 1.6) as u32))
+}
+
+/// Callout pill of control `id` inside the diagram drawn in `rect` (hit-testing).
+pub fn pill_rect(rect: DiagramRect, id: ControlId) -> DiagramRect {
+    let scale = diagram_scale(rect);
+    let pill_w = rect.w * 0.22;
+    let pill_h = (rect.h * 0.075).max(24.0 * scale);
+    let row_step = (rect.h * 0.82) / 8.0;
+    let top_y = rect.y + rect.h * 0.13;
+    let on_left = id.is_left_callout();
+    let slot = ControlId::ALL
+        .iter()
+        .filter(|c| c.is_left_callout() == on_left)
+        .position(|c| *c == id)
+        .unwrap_or(0);
+    let x = if on_left { rect.x + 12.0 * scale } else { rect.x + rect.w - pill_w - 12.0 * scale };
+    DiagramRect { x, y: top_y + slot as f32 * row_step, w: pill_w, h: pill_h }
 }
 
 impl ControllerDiagramState {
@@ -175,26 +199,9 @@ impl ControllerDiagramState {
 
 /// Returns the center `(x, y)` of control `id` inside `body`.
 pub fn control_anchor(style: ControllerStyle, body: DiagramRect, id: ControlId) -> (f32, f32) {
-    let (nx, ny) = match (style, id) {
-        (_, ControlId::LeftTrigger) => (0.20, 0.06), (_, ControlId::RightTrigger) => (0.80, 0.06),
-        (_, ControlId::LeftBumper) => (0.20, 0.19),  (_, ControlId::RightBumper) => (0.80, 0.19),
-        (_, ControlId::Back) => (0.37, 0.34),        (_, ControlId::Start) => (0.63, 0.34),
-        (ControllerStyle::Xbox, ControlId::LeftStick) => (0.23, 0.42),
-        (ControllerStyle::Xbox, ControlId::DpadUp) => (0.35, 0.56),
-        (ControllerStyle::Xbox, ControlId::DpadDown) => (0.35, 0.72),
-        (ControllerStyle::Xbox, ControlId::DpadLeft) => (0.29, 0.64),
-        (ControllerStyle::Xbox, ControlId::DpadRight) => (0.41, 0.64),
-        (ControllerStyle::Xbox, ControlId::RightStick) => (0.63, 0.64),
-        (ControllerStyle::PlayStation, ControlId::DpadUp) => (0.22, 0.36),
-        (ControllerStyle::PlayStation, ControlId::DpadDown) => (0.22, 0.52),
-        (ControllerStyle::PlayStation, ControlId::DpadLeft) => (0.16, 0.44),
-        (ControllerStyle::PlayStation, ControlId::DpadRight) => (0.28, 0.44),
-        (ControllerStyle::PlayStation, ControlId::LeftStick) => (0.36, 0.68),
-        (ControllerStyle::PlayStation, ControlId::RightStick) => (0.64, 0.68),
-        (_, ControlId::Y) => (0.78, 0.34), (_, ControlId::X) => (0.71, 0.44),
-        (_, ControlId::B) => (0.85, 0.44), (_, ControlId::A) => (0.78, 0.54),
-    };
-    (body.x + body.w * nx, body.y + body.h * ny)
+    let art = super::controller_art::art_rect(body);
+    let (nx, ny) = super::controller_art::anchor_norm(style, id);
+    (art.x + art.w * nx, art.y + art.h * ny)
 }
 
 impl OverlayDrawList {
@@ -209,44 +216,28 @@ impl OverlayDrawList {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let scale = ui_scale((rect.w as u32 * 2, (rect.h * 1.6) as u32));
+        let scale = diagram_scale(rect);
         let amber = Color::rgba(0.98, 0.72, 0.18, 1.0);
-        let shell = Color::rgba(0.15, 0.17, 0.22, 0.96);
-        let rim = Color::rgba(0.32, 0.35, 0.44, 0.95);
         let pressed_glow = Color::rgba(0.28, 0.90, 0.96, 1.0);
 
         // Panel shell + header
-        self.push_rect(atlas, rect.x, rect.y, rect.w, rect.h, Color::PANEL_BG);
-        self.push_rect(atlas, rect.x, rect.y, rect.w, 3.0 * scale, Color::ACCENT);
-        let header = format!("CONTROLLER & KEYBINDS · {}", state.style.title());
-        self.push_text(atlas, rect.x + 18.0 * scale, rect.y + 12.0 * scale, scale * 0.95, Color::TEXT, &header);
-
-        let body = DiagramRect {
-            x: rect.x + rect.w * 0.27,
-            y: rect.y + rect.h * 0.16,
-            w: rect.w * 0.46,
-            h: rect.h * 0.72,
-        };
-        // Controller grips and main chassis
-        self.push_rect(atlas, body.x + body.w * 0.06, body.y + body.h * 0.34, body.w * 0.22, body.h * 0.56, rim);
-        self.push_rect(atlas, body.x + body.w * 0.72, body.y + body.h * 0.34, body.w * 0.22, body.h * 0.56, rim);
-        self.push_rect(atlas, body.x + body.w * 0.08, body.y + body.h * 0.22, body.w * 0.84, body.h * 0.54, shell);
-        if state.style == ControllerStyle::PlayStation {
-            self.push_rect(
-                atlas,
-                body.x + body.w * 0.41,
-                body.y + body.h * 0.25,
-                body.w * 0.18,
-                body.h * 0.22,
-                Color::rgba(0.22, 0.24, 0.30, 0.98),
-            );
+        if !state.bare {
+            self.push_rect(atlas, rect.x, rect.y, rect.w, rect.h, Color::PANEL_BG);
+            self.push_rect(atlas, rect.x, rect.y, rect.w, 3.0 * scale, Color::ACCENT);
+            let header = format!("CONTROLLER & KEYBINDS · {}", state.style.title());
+            self.push_text(atlas, rect.x + 18.0 * scale, rect.y + 12.0 * scale, scale * 0.95, Color::TEXT, &header);
         }
 
-        let (mut left_idx, mut right_idx) = (0usize, 0usize);
-        let pill_w = rect.w * 0.22;
-        let pill_h = (rect.h * 0.075).max(24.0 * scale);
-        let row_step = (rect.h * 0.82) / 8.0;
-        let top_y = rect.y + rect.h * 0.13;
+        let body = DiagramRect {
+            x: rect.x + rect.w * 0.25,
+            y: rect.y + rect.h * 0.12,
+            w: rect.w * 0.50,
+            h: rect.h * 0.82,
+        };
+        // The real controller's silhouette and controls (Xbox Series or DualSense).
+        let art = super::controller_art::art_rect(body);
+        super::controller_art::push_pad_body(self, atlas, art, state.style);
+
 
         for id in ControlId::ALL {
             let (ax, ay) = control_anchor(state.style, body, id);
@@ -254,41 +245,29 @@ impl OverlayDrawList {
             let is_selected = state.selected == Some(id);
             let is_conflict = state.conflict == Some(id);
 
-            let node_sz = if matches!(id, ControlId::LeftStick | ControlId::RightStick) {
-                22.0 * scale
-            } else {
-                16.0 * scale
+            let ring_r = match id {
+                ControlId::LeftStick | ControlId::RightStick => art.w * 0.075,
+                ControlId::LeftTrigger | ControlId::RightTrigger | ControlId::LeftBumper | ControlId::RightBumper => art.w * 0.06,
+                _ => art.w * 0.045,
             };
             let border = if is_pressed {
                 Some(pressed_glow)
             } else if is_conflict {
                 Some(amber)
             } else if is_selected {
-                Some(Color::ACCENT)
+                Some(if state.bare { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::ACCENT })
             } else {
                 None
             };
             if let Some(col) = border {
-                self.push_rect(atlas, ax - node_sz * 0.5 - 3.0, ay - node_sz * 0.5 - 3.0, node_sz + 6.0, node_sz + 6.0, col);
+                self.push_ring(atlas, ax, ay, ring_r, (art.w * 0.007).max(2.0), col);
             }
-            let fill = if is_pressed { pressed_glow } else { id.fill_color(state.style) };
-            self.push_rect(atlas, ax - node_sz * 0.5, ay - node_sz * 0.5, node_sz, node_sz, fill);
-            self.push_text(atlas, ax - node_sz * 0.35, ay - 6.0 * scale, scale * 0.55, Color::TEXT, id.short_glyph(state.style));
 
             let on_left = id.is_left_callout();
-            let slot = if on_left {
-                let s = left_idx;
-                left_idx += 1;
-                s
-            } else {
-                let s = right_idx;
-                right_idx += 1;
-                s
-            };
-            let px = if on_left { rect.x + 12.0 * scale } else { rect.x + rect.w - pill_w - 12.0 * scale };
-            let py = top_y + slot as f32 * row_step;
+            let pill = pill_rect(rect, id);
+            let (px, py, pill_w, pill_h) = (pill.x, pill.y, pill.w, pill.h);
             let edge_x = if on_left { px + pill_w } else { px };
-            let line_col = border.unwrap_or(Color::rgba(0.42, 0.46, 0.56, 0.72));
+            let line_col = border.unwrap_or(if state.bare { Color::rgba(1.0, 1.0, 1.0, 0.30) } else { Color::rgba(0.42, 0.46, 0.56, 0.72) });
             let line_x = edge_x.min(ax);
             self.push_rect(atlas, line_x, ay - 1.0, (ax - edge_x).abs(), 2.0, line_col);
             self.push_rect(atlas, edge_x - 1.0, ay.min(py + pill_h * 0.5), 2.0, (ay - (py + pill_h * 0.5)).abs(), line_col);
@@ -296,7 +275,13 @@ impl OverlayDrawList {
             if let Some(col) = border {
                 self.push_rect(atlas, px - 2.0, py - 2.0, pill_w + 4.0, pill_h + 4.0, col);
             }
-            self.push_rect(atlas, px, py, pill_w, pill_h, if is_selected { Color::ROW_SELECTED } else { Color::rgba(0.11, 0.13, 0.18, 0.95) });
+            let fill = match (state.bare, is_selected) {
+                (true, true) => Color::rgba(1.0, 1.0, 1.0, 0.95),
+                (true, false) => Color::rgba(1.0, 1.0, 1.0, 0.10),
+                (false, true) => Color::ROW_SELECTED,
+                (false, false) => Color::rgba(0.11, 0.13, 0.18, 0.95),
+            };
+            self.push_rect(atlas, px, py, pill_w, pill_h, fill);
 
             let text = if is_selected && state.listening_for_rebind {
                 format!("{}: Press a key...", id.label(state.style))
@@ -305,8 +290,11 @@ impl OverlayDrawList {
             } else {
                 format!("{}: [{}]", id.label(state.style), state.binding_for(id))
             };
-            let text_col = if is_conflict { amber } else if is_selected && state.listening_for_rebind { Color::ACCENT } else { Color::TEXT };
-            self.push_text(atlas, px + 8.0 * scale, py + 4.0 * scale, scale * 0.68, text_col, &text);
+            let ink = Color::rgba(0.11, 0.08, 0.13, 1.0);
+            let text_col = if is_conflict { amber } else if is_selected && state.listening_for_rebind { if state.bare { Color::rgba(0.70, 0.18, 0.50, 1.0) } else { Color::ACCENT } } else if is_selected && state.bare { ink } else { Color::TEXT };
+            let ts = if state.bare { scale * 0.82 } else { scale * 0.68 };
+            let ty = if state.bare { py + (pill_h - atlas.line_height * ts) * 0.5 } else { py + 4.0 * scale };
+            self.push_text(atlas, px + 8.0 * scale, ty, ts, text_col, &text);
         }
     }
 }
@@ -355,6 +343,7 @@ mod tests {
             listening_for_rebind: true,
             conflict: Some(ControlId::B),
             bindings: vec![(ControlId::A, "Space".into()), (ControlId::B, "LeftShift".into())],
+            bare: false,
         };
         list.push_controller_diagram(&atlas, rect, &state);
         assert!(list.quads.len() > 80);

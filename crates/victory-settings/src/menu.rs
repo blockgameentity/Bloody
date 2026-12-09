@@ -121,6 +121,16 @@ impl MenuController {
         self.open
     }
 
+    /// Opens the menu (no-op when already open); returns `true` on a change.
+    pub fn open(&mut self) -> bool {
+        !std::mem::replace(&mut self.open, true)
+    }
+
+    /// Focuses the row at global index `idx` (registry rows, then actions).
+    pub fn select(&mut self, idx: usize) {
+        self.selected = idx.min(self.row_count().saturating_sub(1));
+    }
+
     pub fn selected_index(&self) -> usize {
         self.selected
     }

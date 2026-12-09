@@ -161,6 +161,17 @@ impl Devices {
         self.inner.lock().registry.names()
     }
 
+    /// Name and USB vendor id (045e Microsoft, 054c Sony) of the first usable
+    /// gamepad, for choosing the Xbox or DualSense layout and prompts.
+    pub fn first_gamepad_identity(&self) -> Option<(String, Option<u16>)> {
+        let inner = self.inner.lock();
+        inner
+            .gamepads
+            .gamepads()
+            .find(|(_, pad)| usable(pad))
+            .map(|(_, pad)| (pad.name().to_owned(), pad.vendor_id()))
+    }
+
     /// How many gamepads are attached. Zero means the keyboard is driving.
     pub fn attached(&self) -> usize {
         self.inner.lock().registry.names().len()
