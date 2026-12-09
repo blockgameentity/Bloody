@@ -24,6 +24,7 @@ pub mod driver;
 pub mod emitter;
 pub mod integer_inputs;
 pub mod interface;
+pub mod mesh_verify;
 pub mod module;
 pub(crate) mod psv_rows;
 pub mod rect_gs;

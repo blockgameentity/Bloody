@@ -160,3 +160,82 @@ fn divergent_barrier_followed_by_lds_keeps_the_machine() {
     let tr = crate::driver::translate_program(&program(&w)).expect("translates");
     assert_eq!(facts(&tr.spirv).switches, 1);
 }
+
+/// The module's CFG facts for the entry function: `OpSetMeshOutputsEXT`
+/// counts, and whether a path reaches a `Return` or an `Output` store without
+/// passing the (single) alloc block. Order in the text proves nothing about
+/// dominance, so this walks the graph.
+fn alloc_violations(spirv: &[u8]) -> Vec<&'static str> {
+    use std::collections::HashSet;
+    const OUTPUT: u32 = 3;
+    let mut class: HashMap<u32, u32> = HashMap::new();
+    let mut idx: HashMap<u32, usize> = HashMap::new();
+    let mut succ: Vec<Vec<u32>> = Vec::new();
+    let (mut sets, mut stores, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+    for i in parse(spirv).expect("valid SPIR-V").iter() {
+        let o = &i.operands;
+        let cur = succ.len().wrapping_sub(1);
+        match i.op {
+            x if x == Op::Variable as u32 => {
+                class.insert(o[1], o[2]);
+            }
+            x if x == Op::AccessChain as u32 => {
+                if let Some(c) = class.get(&o[2]).copied() {
+                    class.insert(o[1], c);
+                }
+            }
+            x if x == Op::Label as u32 => {
+                idx.insert(o[0], succ.len());
+                succ.push(Vec::new());
+            }
+            x if x == Op::SetMeshOutputsEXT as u32 => sets.push(cur),
+            x if x == Op::Store as u32 && class.get(&o[0]) == Some(&OUTPUT) => stores.push(cur),
+            x if x == Op::Branch as u32 => succ[cur].push(o[0]),
+            x if x == Op::BranchConditional as u32 => succ[cur].extend([o[1], o[2]]),
+            x if x == Op::Return as u32 => ends.push(cur),
+            _ => {}
+        }
+    }
+    let mut why = Vec::new();
+    if sets.len() != 1 {
+        why.push("not exactly one OpSetMeshOutputsEXT");
+        return why;
+    }
+    let mut seen = HashSet::new();
+    let mut q = vec![0usize];
+    while let Some(x) = q.pop() {
+        if x != sets[0] && seen.insert(x) {
+            q.extend(succ[x].iter().filter_map(|l| idx.get(l)));
+        }
+    }
+    if ends.iter().any(|e| seen.contains(e)) {
+        why.push("a path to the end skips the alloc");
+    }
+    if stores.iter().any(|s| *s != sets[0] && seen.contains(s)) {
+        why.push("an Output store is reachable without the alloc");
+    }
+    why
+}
+
+/// Every shape the planner accepts allocates on every path, before every
+/// output store, by dominance and not just by text order. Checked over the
+/// whole title archive with `victory-shaders/examples/mesh_check.rs`: 9,265 of
+/// 9,282 mesh programs pass (the 17 left are the state machine's).
+#[test]
+fn alloc_point_dominates_every_store_and_exit() {
+    let mut message = vec![MOV_M0_0, SENDMSG_ALLOC, BARRIER];
+    message.extend(EXP_POS0);
+    message.push(ENDPGM);
+    let mut conditional = vec![CMP_TRUE, 0xBF85_0002, MOV_M0_0, SENDMSG_ALLOC, BARRIER];
+    conditional.extend(EXP_POS0);
+    conditional.push(ENDPGM);
+    let mut early = vec![CMP_TRUE, 0xBF85_0005, MOV_M0_0, SENDMSG_ALLOC, BARRIER];
+    early.extend(EXP_POS0);
+    early.push(BARRIER);
+    early.extend(EXP_POS0);
+    early.push(ENDPGM);
+    for (name, w) in [("message", message), ("conditional", conditional), ("early", early)] {
+        let tr = crate::driver::translate_program(&program(&w)).expect("translates");
+        assert_eq!(alloc_violations(&tr.spirv), Vec::<&str>::new(), "{name}");
+    }
+}

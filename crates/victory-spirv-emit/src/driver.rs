@@ -431,3 +431,25 @@ pub(crate) fn translate_with_registers(
     let registers = emitter.vars.iter().map(|(reg, id)| (*reg, id.0)).collect();
     Ok((spirv, registers))
 }
+
+/// Which shape `emit` gives a program: `Some(level)` for the structured
+/// retry level that succeeded (0 = default nesting, 2 = loop-exit routing),
+/// `None` for the per-lane state machine. A census tool, not a hot path.
+pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs)?;
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, program)?;
+    let st = st?;
+    if requires_machine_sync(program, &p, &st) {
+        return Ok(None);
+    }
+    for level in 0..=2 {
+        match nested(program, &p, &st, &io, &res, level) {
+            Ok(_) => return Ok(Some(level)),
+            Err(Err(e)) => return Err(e),
+            Err(Ok(_)) => {}
+        }
+    }
+    Ok(None)
+}
