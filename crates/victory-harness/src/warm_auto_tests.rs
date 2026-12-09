@@ -54,21 +54,24 @@ fn index_survives_growth_and_dies_on_replacement() {
     std::fs::write(dir.join("pipeline.cache"), &gfx).unwrap();
     std::fs::write(dir.join("compute/pipeline.cache"), vec![2u8; 64]).unwrap();
     let done: HashSet<String> = [C1.to_owned(), G1.to_owned()].into();
-    save_index(&dir, &done).unwrap();
-    assert_eq!(load_index(&dir), done);
+    save_index(&dir, &done, "t1").unwrap();
+    assert_eq!(load_index(&dir, Some("t1")), done);
+    // Another translator build (or one that could not be asked): nothing is trusted.
+    assert!(load_index(&dir, Some("t2")).is_empty());
+    assert!(load_index(&dir, None).is_empty());
     // The driver cache grew (a run wrote more): still valid.
     gfx.extend_from_slice(&[9u8; 100]);
     std::fs::write(dir.join("pipeline.cache"), &gfx).unwrap();
-    assert_eq!(load_index(&dir), done);
+    assert_eq!(load_index(&dir, Some("t1")), done);
     // Shrunk (purged and rebuilt small): the pipelines are not in it any more.
     std::fs::write(dir.join("pipeline.cache"), &gfx[..40]).unwrap();
-    assert!(load_index(&dir).is_empty());
+    assert!(load_index(&dir, Some("t1")).is_empty());
     // A different driver's header: invalid too.
     std::fs::write(dir.join("pipeline.cache"), vec![7u8; 500]).unwrap();
-    assert!(load_index(&dir).is_empty());
+    assert!(load_index(&dir, Some("t1")).is_empty());
     // No cache file at all where there was one.
     std::fs::remove_file(dir.join("compute/pipeline.cache")).unwrap();
-    assert!(load_index(&dir).is_empty());
+    assert!(load_index(&dir, Some("t1")).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

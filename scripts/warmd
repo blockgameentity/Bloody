@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# scripts/warmd [--loop] [--dry] [--bin PATH] [--jobs N] -- keep the hot pipeline set built for
+# the current binary, at nice 19, never more than ~10 GB. Started by hand (no unit, no cron).
+#
+# One pass:
+#   1. skip if a game load holds the GPU lock (flock -n ~/.cache/victory/gpu.lock) or the heavy slice
+#      has < WARMD_NEED (8G) headroom;
+#   2. merge every hot-pipelines.txt of recent target/loop runs (all worktrees) into the shared book
+#      <cache>/hot-pipelines.txt (first-seen order, append only);
+#   3. skip if neither the translator build nor the book changed since the last finished pass;
+#   4. HEAVY_EXCLUSIVE=1 HEAVY_JOB_MAX=10G scripts/heavy nice -n 19 victory translate --warm <hashes>
+#      --warm-pipelines <book>: translates the hot containers (cached per translator build) and compiles
+#      only pipelines whose final SPIR-V + state is not in <pipeline cache>/warm-spirv.idx, with
+#      giant compiles one at a time (VICTORY_WARM_GIANT_PARALLEL=1; the permit is cgroup-aware) and the
+#      caches + index checkpointed every 5 min. If a game load takes the GPU lock mid-pass the warm is
+#      terminated (it resumes from the last checkpoint next pass).
+# Env: WARMD_BIN, WARMD_JOBS (3), WARMD_NEED (8G), WARMD_MAX (10G), WARMD_RUNS (60 newest run dirs), WARMD_EVERY (minutes between --loop passes, 30),
+#      WARMD_RPF (shaders.rpf).
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+bin=${WARMD_BIN:-$here/target/release/victory}
+jobs=${WARMD_JOBS:-3}
+need=${WARMD_NEED:-8G}
+max=${WARMD_MAX:-10G}
+runs=${WARMD_RUNS:-60}
+loop=0; dry=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --loop) loop=1 ;;
+        --dry) dry=1 ;;
+        --bin) bin=$2; shift ;;
+        --jobs) jobs=$2; shift ;;
+        *) echo "usage: scripts/warmd [--loop] [--dry] [--bin PATH] [--jobs N]" >&2; exit 2 ;;
+    esac
+    shift
+done
+lockdir=${VICTORY_GPU_LOCK_DIR:-$HOME/.cache/victory}
+cfg=${VICTORY_CONFIG:-$(git -C "$here" worktree list --porcelain | awk '/^worktree /{print $2; exit}')/victory.toml}
+cache=$(VICTORY_CONFIG=$cfg "$bin" config 2>/dev/null | awk '/^cache_dir/{print $3}')
+[ -n "$cache" ] || { echo "warmd: no cache_dir from $bin config (VICTORY_CONFIG=$cfg)" >&2; exit 1; }
+book=$cache/hot-pipelines.txt
+state=$cache/warmd.state
+rpf=${WARMD_RPF:-$(VICTORY_CONFIG=$cfg "$bin" config 2>/dev/null | awk '/^game_dir/{print $3}')/shaders.rpf}
+log() { echo "warmd $(date +%H:%M:%S) $*"; }
+
+headroom_ok() {
+    local slice lim cur
+    slice=$(fd -t d -d 6 '^victory-heavy.slice$' /sys/fs/cgroup/user.slice 2>/dev/null | head -1)
+    [ -n "$slice" ] && [ -r "$slice/memory.current" ] || return 0
+    lim=$(cat "$slice/memory.max"); cur=$(cat "$slice/memory.current")
+    [ "$lim" = max ] && return 0
+    [ $((lim - cur)) -ge "$(numfmt --from=iec "$need")" ]
+}
+
+gpu_free() { ( exec 7>"$lockdir/gpu.lock"; flock -n 7 ); }
+
+merge_book() {
+    local roots files new
+    roots=$(git -C "$here" worktree list --porcelain | awk '/^worktree /{print $2"/target/loop"}')
+    # newest run dirs first, so the order a recent load needed them in comes first
+    files=$(for r in $roots; do fd -t f -d 2 '^hot-pipelines.txt$' "$r" 2>/dev/null; done |
+        xargs -r ls -t 2>/dev/null | head -n "$runs")
+    touch "$book"
+    new=$(mktemp)
+    { cat "$book"; for f in $files; do rg -N '^hot-pipeline\|' "$f"; done; } | awk '!s[$0]++' >"$new"
+    if ! cmp -s "$new" "$book"; then mv "$new" "$book"; else rm -f "$new"; fi
+    wc -l <"$book"
+}
+
+pass() {
+    gpu_free || { log "skip: a GPU run holds $lockdir/gpu.lock"; return 0; }
+    headroom_ok || { log "skip: heavy slice has less than $need free"; return 0; }
+    local n tid sig
+    n=$(merge_book)
+    tid=$(VICTORY_CONFIG=$cfg "$bin" translate --translator-id 2>/dev/null)
+    [ -n "$tid" ] || { log "no translator id from $bin"; return 1; }
+    sig="$tid $(md5sum <"$book" | cut -c1-16)"
+    if [ "$(cat "$state" 2>/dev/null)" = "$sig" ]; then log "up to date ($n pipelines, translator $tid)"; return 0; fi
+    rg -o '[0-9a-f]{16}' "$book" | sort -u >"$cache/warmd-hashes.txt"
+    log "warming $n pipelines, $(wc -l <"$cache/warmd-hashes.txt") shaders, translator $tid, jobs $jobs, cap $max"
+    [ "$dry" = 1 ] && { log "dry: would run translate --warm"; return 0; }
+    ( HEAVY_EXCLUSIVE=1 HEAVY_JOB_MAX=$max HEAVY_NEED=$need VICTORY_CONFIG=$cfg \
+        VICTORY_WARM_GIANT_PARALLEL=1 VICTORY_WARM_PIPELINE_JOBS=$jobs VICTORY_WARM_CHECKPOINT_S=300 \
+        VICTORY_HOST_MAX_WAVE=32 VICTORY_HOST_WAVE=32 \
+        "$here/scripts/heavy" nice -n 19 "$here/scripts/shell" "$bin" translate \
+        --warm "$cache/warmd-hashes.txt" --jobs "$jobs" --warm-pipelines "$book" \
+        $([ -f "$rpf" ] && echo "$rpf") ) &
+    local pid=$! rc
+    while kill -0 "$pid" 2>/dev/null; do
+        if ! gpu_free; then
+            log "a GPU run took the lock: stopping the warm (resumes from its last checkpoint)"
+            pkill -TERM -P "$pid"; kill -TERM "$pid" 2>/dev/null; wait "$pid"; return 0
+        fi
+        sleep 5
+    done
+    wait "$pid"; rc=$?
+    [ "$rc" = 0 ] && echo "$sig" >"$state" && log "pass done" || log "warm exited $rc (state not updated)"
+    return "$rc"
+}
+
+if [ "$loop" = 1 ]; then
+    while :; do pass; sleep $((${WARMD_EVERY:-30} * 60)); done
+else
+    pass
+fi

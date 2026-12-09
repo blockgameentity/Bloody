@@ -393,6 +393,10 @@ enum Command {
         /// device; run inside the dev shell.
         #[arg(long, requires = "warm")]
         warm_pipelines: Option<PathBuf>,
+        /// Print the translator build id (what a cached translation is keyed by)
+        /// and exit: static, no device, no archive.
+        #[arg(long)]
+        translator_id: bool,
     },
     /// Everything made ahead of a run, so that no run makes it mid-frame:
     /// every shader container in the title's folder translated into the
@@ -560,7 +564,12 @@ fn main() -> Result<()> {
             jobs,
             warm,
             warm_pipelines,
+            translator_id,
         } => {
+            if translator_id {
+                println!("{}", victory_shaders::fast_cache::TRANSLATOR_HASH);
+                return Ok(());
+            }
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT")
                 .ok()

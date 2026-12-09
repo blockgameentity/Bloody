@@ -1316,6 +1316,8 @@ pub mod precompile_status;
 pub mod warm_book;
 #[cfg(not(windows))]
 pub mod hot_pipelines;
+pub mod warm_index;
+mod warm_build;
 #[cfg(not(windows))]
 pub mod compute_warm;
 #[cfg(not(windows))]

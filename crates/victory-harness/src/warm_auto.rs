@@ -162,21 +162,37 @@ pub fn identity_holds(recorded: &str, now: &str) -> bool {
         })
 }
 
+/// The cache identity plus the translator build: a token built under another
+/// translator may have different SPIR-V, so the driver cache does not hold it
+/// (the SPIR-V-keyed index inside `translate --warm-pipelines` decides what a
+/// changed translator really needs).
+fn with_translator(identity: &str, translator: &str) -> String {
+    format!("{identity} translator={translator}")
+}
+
+/// The translator build id of `bin` (`translate --translator-id`, static).
+pub fn translator_id(bin: &Path) -> Option<String> {
+    let out = Command::new(bin).args(["translate", "--translator-id"]).output().ok()?;
+    let id = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
 /// The tokens an index remembers, when its identity still holds for `dir`.
-pub fn load_index(dir: &Path) -> HashSet<String> {
+pub fn load_index(dir: &Path, translator: Option<&str>) -> HashSet<String> {
+    let Some(translator) = translator else { return HashSet::new() };
     let Ok(text) = std::fs::read_to_string(dir.join(INDEX)) else { return HashSet::new() };
     let mut lines = text.lines();
     match lines.next().and_then(|l| l.strip_prefix("identity ")) {
-        Some(id) if identity_holds(id, &identity(dir)) => lines.map(str::to_owned).collect(),
+        Some(id) if identity_holds(id, &with_translator(&identity(dir), translator)) => lines.map(str::to_owned).collect(),
         _ => HashSet::new(),
     }
 }
 
 /// Writes the index for `dir` with `done` and the cache's identity now.
-pub fn save_index(dir: &Path, done: &HashSet<String>) -> Result<()> {
+pub fn save_index(dir: &Path, done: &HashSet<String>, translator: &str) -> Result<()> {
     let mut tokens: Vec<&String> = done.iter().collect();
     tokens.sort();
-    let mut text = format!("identity {}\n", identity(dir));
+    let mut text = format!("identity {}\n", with_translator(&identity(dir), translator));
     for t in tokens {
         text.push_str(t);
         text.push('\n');
@@ -302,7 +318,9 @@ pub fn auto(options: &Options) -> Result<Option<Summary>> {
         s.note = Some("no previous hot-pipelines.txt: the first run writes one".into());
         return Ok(finish(s, began));
     }
-    let done = load_index(&active);
+    let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
+    let translator = translator_id(&bin);
+    let done = load_index(&active, translator.as_deref());
     let todo: Vec<&String> = all.iter().filter(|t| !done.contains(*t)).collect();
     s.cached = all.len() - todo.len();
     if todo.is_empty() {
@@ -320,7 +338,7 @@ pub fn auto(options: &Options) -> Result<Option<Summary>> {
             (s.built, s.refused, s.missing) = (built, refused, missing);
             let mut now = done;
             now.extend(todo.iter().map(|t| (*t).clone()));
-            if let Err(why) = save_index(&active, &now) {
+            if let Some(Err(why)) = translator.as_deref().map(|t| save_index(&active, &now, t)) {
                 println!("warm          index not saved: {why:#}");
             }
         }
