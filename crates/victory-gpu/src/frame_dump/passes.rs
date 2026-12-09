@@ -188,7 +188,7 @@ mod tests {
             target_image_raw: Some(index),
             extent: (1280, 720),
             formats: vec![victory_vulkan::format::numbers::r16g16b16a16_sfloat()],
-            depth_format: Some(victory_vulkan::format::numbers::d32_sfloat()),
+            depth_format: Some((victory_vulkan::format::numbers::d32_sfloat(), None)),
             clear: [0.0; 4],
             depth_test: None,
             depth_write: None,
