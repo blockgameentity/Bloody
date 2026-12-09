@@ -293,7 +293,7 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
 
 /// Whether a compute shader named `name` writes indirect arguments or counts:
 /// the culling kernels that feed `ExecuteIndirect`.
-fn args_producer(name: Option<&str>) -> bool {
+pub(crate) fn args_producer(name: Option<&str>) -> bool {
     let Some(name) = name else { return false };
     let n = name.to_ascii_lowercase();
     n.contains("meshlet_culling") || n.contains("instanceculling") || n.contains("indirectargs")

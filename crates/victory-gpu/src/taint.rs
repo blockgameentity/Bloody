@@ -47,6 +47,11 @@ pub(crate) struct Book {
     ranges: Vec<Tainted>,
     /// Per list: `Some(label)` when its compute pipeline is not ready.
     pipelines: HashMap<usize, Option<String>>,
+    /// This frame: an args-producing kernel was dropped and its writes could not
+    /// be resolved, so every indirect mesh/dispatch is suspect.
+    wild: Option<String>,
+    /// Dropped dispatches per producer label.
+    drops: HashMap<String, u64>,
 }
 
 impl Book {
@@ -54,6 +59,7 @@ impl Book {
         if frame != self.frame {
             self.frame = frame;
             self.ranges.clear();
+            self.wild = None;
         }
     }
 
@@ -82,6 +88,32 @@ impl Book {
         }
     }
 
+    /// Marks every indirect mesh/dispatch of `frame` suspect.
+    pub(crate) fn add_wild(&mut self, frame: u64, producer: &str) {
+        self.roll(frame);
+        self.wild.get_or_insert_with(|| producer.to_owned());
+    }
+
+    /// The producer behind a frame-wide taint, for an indirect call of `kind`
+    /// (mesh 10, dispatch 2/105).
+    pub(crate) fn wild_hit(&mut self, frame: u64, kind: u32) -> Option<String> {
+        self.roll(frame);
+        if matches!(kind, 2 | 10 | 105) { self.wild.clone() } else { None }
+    }
+
+    /// Counts a dropped dispatch of `label`.
+    pub(crate) fn count_drop(&mut self, label: &str) {
+        *self.drops.entry(label.to_owned()).or_default() += 1;
+    }
+
+    /// The `n` most dropped producers.
+    pub(crate) fn top_drops(&self, n: usize) -> Vec<(String, u64)> {
+        let mut all: Vec<(String, u64)> = self.drops.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(n);
+        all
+    }
+
     /// The producer that tainted any of `spans` (`start`, `len`) in `frame`.
     pub(crate) fn hit(&mut self, frame: u64, spans: &[(u64, u64)]) -> Option<String> {
         self.roll(frame);
@@ -102,6 +134,10 @@ static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CASCADED: AtomicU64 = AtomicU64::new(0);
 static RANGES: AtomicU64 = AtomicU64::new(0);
+static RAW: AtomicU64 = AtomicU64::new(0);
+static WILD: AtomicU64 = AtomicU64::new(0);
+static WILD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TABLES: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
@@ -110,6 +146,10 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("taint.skipped_indirect", &SKIPPED),
         ("taint.cascaded_dispatches", &CASCADED),
         ("taint.ranges", &RANGES),
+        ("taint.resolved_raw", &RAW),
+        ("taint.resolved_frame_wide", &WILD),
+        ("taint.skipped_frame_wide", &WILD_SKIPPED),
+        ("taint.resolved_tables", &TABLES),
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
@@ -134,56 +174,120 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, ready: bool) {
     book().lock().set_pipeline(list, label);
 }
 
-/// The buffers the current compute roots' UAVs name, as (host address, bytes).
-fn uav_ranges() -> Vec<(u64, u64)> {
+/// What the current compute roots name, as (host address, bytes) ranges.
+#[derive(Default)]
+struct Roots {
+    /// UAV views in descriptor tables (exact).
+    uav: Vec<(u64, u64)>,
+    /// Root arguments that are no descriptor table but an address inside a
+    /// mirrored title buffer: a raw root view (its extent is capped at
+    /// [`RAW_SPAN`], the buffer's own size is not known here).
+    raw: Vec<(u64, u64)>,
+    /// Every buffer any table view names (SRV, UAV, CBV): the conservative set.
+    tables: Vec<(u64, u64)>,
+}
+
+/// Most bytes tainted behind a raw root address.
+const RAW_SPAN: u64 = 16 << 20;
+
+fn buffer_of(r: usize) -> Option<(u64, u64)> {
+    (r != 0).then(|| crate::resource::buffer_bytes(r as _)).flatten().map(|(d, s)| (d as u64, s))
+}
+
+fn roots() -> Roots {
     use crate::descriptor::View;
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for (_slot, table) in crate::list::roots::parameters(true) {
-        if table < 0x10000 {
+    let mut out = Roots::default();
+    for (_slot, addr) in crate::list::roots::parameters(true) {
+        if addr < 0x10000 {
             continue;
         }
-        let Some(end) = crate::resource::readable_end(table) else { continue };
-        for i in 0..(end.saturating_sub(table) / 32).min(16) {
-            let Some(View::Unordered(res, counter, _)) = crate::descriptor::view(table + i * 32)
-            else {
-                continue;
-            };
-            for r in [res, counter] {
-                if r != 0
-                    && let Some((data, size)) = crate::resource::buffer_bytes(r as _)
-                {
-                    out.push((data as u64, size));
+        let Some(end) = crate::resource::readable_end(addr) else { continue };
+        let mut any_view = false;
+        for i in 0..(end.saturating_sub(addr) / 32).min(16) {
+            let Some(view) = crate::descriptor::view(addr + i * 32) else { continue };
+            any_view = true;
+            match view {
+                View::Unordered(res, counter, _) => {
+                    for r in [res, counter] {
+                        if let Some(b) = buffer_of(r) {
+                            out.uav.push(b);
+                            out.tables.push(b);
+                        }
+                    }
                 }
+                View::Shader(res, _) => out.tables.extend(buffer_of(res)),
+                View::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
+                _ => {}
             }
+        }
+        if !any_view && let Some((_, _, room)) = crate::resource::device_span(addr) {
+            out.raw.push((addr, room.min(RAW_SPAN)));
         }
     }
     out
 }
 
 /// A dispatch of `list` was recorded: when its pipeline is not ready it is
-/// dropped, and what it writes is tainted.
+/// dropped, and what it writes is tainted. How, in order: its table UAVs
+/// (exact); raw root addresses; for an args-producing kernel (culling) with
+/// neither (heap-indexed UAVs, which the CPU cannot resolve) every indirect
+/// mesh/dispatch of the frame; every buffer in its tables; else counted as
+/// unresolved.
 pub(crate) fn on_dispatch(list: usize) {
     if !enabled() {
         return;
     }
     let Some(label) = book().lock().dropped(list).map(str::to_owned) else { return };
-    let ranges = uav_ranges();
+    let r = roots();
     let n = DROPPED.fetch_add(1, Relaxed) + 1;
-    if ranges.is_empty() {
+    let frame = crate::frame::current();
+    let (how, ranges): (&str, &[(u64, u64)]) = if !r.uav.is_empty() {
+        ("uav", &r.uav)
+    } else if !r.raw.is_empty() {
+        RAW.fetch_add(1, Relaxed);
+        ("raw", &r.raw)
+    } else if crate::pipeline::compute::args_producer(Some(&label)) {
+        WILD.fetch_add(1, Relaxed);
+        ("frame-wide", &[])
+    } else if !r.tables.is_empty() {
+        TABLES.fetch_add(1, Relaxed);
+        ("tables", &r.tables)
+    } else {
         UNRESOLVED.fetch_add(1, Relaxed);
-        return;
+        ("unresolved", &[])
+    };
+    let mut b = book().lock();
+    b.count_drop(&label);
+    if how == "frame-wide" {
+        b.add_wild(frame, &label);
+    } else {
+        b.add(frame, &label, ranges);
     }
     RANGES.fetch_add(ranges.len() as u64, Relaxed);
     if say(n) {
         tracing::warn!(
             producer = label,
+            how,
             ranges = ranges.len(),
-            first = format_args!("{:#x}+{:#x}", ranges[0].0, ranges[0].1),
             dropped = n,
-            "taint: a compute dispatch was dropped (pipeline not ready), its UAV buffers are tainted for the frame"
+            "taint: a compute dispatch was dropped (pipeline not ready), its writes are tainted for the frame"
         );
     }
-    book().lock().add(crate::frame::current(), &label, &ranges);
+    top_drops(&b);
+}
+
+/// Logs the most dropped producers every 30 s: what to compile first.
+fn top_drops(b: &Book) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let due = NEXT.load(Relaxed);
+    if now < due || NEXT.compare_exchange(due, now + 30, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let lines: Vec<String> = b.top_drops(20).iter().map(|(k, v)| format!("{v} {k}")).collect();
+    tracing::warn!(top = ?lines, "taint: the 20 most dropped compute pipelines (dispatches dropped, not yet compiled)");
 }
 
 /// An indirect call of `kind` (0 draw, 1 indexed, 2/105 dispatch, 10 mesh)
@@ -204,12 +308,25 @@ pub(crate) fn skip_indirect(
     if let Some(c) = counter {
         spans.push((c, 4));
     }
-    let Some(producer) = book().lock().hit(frame, &spans) else { return false };
+    let (producer, wild) = {
+        let mut b = book().lock();
+        match b.hit(frame, &spans) {
+            Some(p) => (p, false),
+            None => match b.wild_hit(frame, kind) {
+                Some(p) => (p, true),
+                None => return false,
+            },
+        }
+    };
     let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+    if wild {
+        WILD_SKIPPED.fetch_add(1, Relaxed);
+    }
     if say(n) {
         tracing::warn!(
             producer,
             kind,
+            wild,
             address = format_args!("{address:#x}"),
             max,
             skipped = n,
@@ -217,10 +334,12 @@ pub(crate) fn skip_indirect(
         );
     }
     if kind == 2 || kind == 105 {
-        let ranges = uav_ranges();
+        let ranges = roots().uav;
         if !ranges.is_empty() {
             CASCADED.fetch_add(1, Relaxed);
             book().lock().add(frame, &format!("{producer} (via skipped dispatch)"), &ranges);
+        } else {
+            book().lock().add_wild(frame, &format!("{producer} (via skipped dispatch)"));
         }
     }
     true
@@ -247,6 +366,25 @@ mod tests {
         b.add(10, "p", &[(0x1000, 0x100)]);
         assert!(b.hit(10, &[(0x1100, 12)]).is_none());
         assert!(b.hit(10, &[(0xff0, 0x10)]).is_none());
+    }
+
+    #[test]
+    fn a_frame_wide_taint_skips_mesh_and_dispatch_but_not_draws_and_ends_with_the_frame() {
+        let mut b = Book::default();
+        b.add_wild(10, "cs:Cull");
+        assert_eq!(b.wild_hit(10, 10).as_deref(), Some("cs:Cull"));
+        assert!(b.wild_hit(10, 105).is_some());
+        assert!(b.wild_hit(10, 0).is_none());
+        assert!(b.wild_hit(11, 10).is_none());
+    }
+
+    #[test]
+    fn the_most_dropped_producers_come_first() {
+        let mut b = Book::default();
+        for _ in 0..3 { b.count_drop("b"); }
+        for _ in 0..5 { b.count_drop("a"); }
+        b.count_drop("c");
+        assert_eq!(b.top_drops(2), vec![("a".to_owned(), 5), ("b".to_owned(), 3)]);
     }
 
     #[test]
