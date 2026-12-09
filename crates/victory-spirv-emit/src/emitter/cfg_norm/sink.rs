@@ -152,3 +152,36 @@ impl NormCfg {
         }
     }
 }
+
+impl NormCfg {
+    /// Gives every predecessor of an exit-variable setter a copy of its own.
+    ///
+    /// A setter is the first block of a break: the selection that breaks must
+    /// contain it, which a setter reached from two places (an arm and the clone
+    /// of that arm made by the join splitting) is not dominated by either.
+    pub(super) fn unshare_setters(&mut self) {
+        let succs = self.succs_vec();
+        let reach = reachable_from_entry(&succs);
+        let preds = reachable_preds(&succs, &reach);
+        for t in 0..succs.len() {
+            if !reach[t]
+                || preds[t].len() < 2
+                || !matches!(self.nodes[t].kind, NormKind::SetExitVar { .. })
+            {
+                continue;
+            }
+            for &p in preds[t].iter().skip(1) {
+                if self.nodes.len() >= self.cap {
+                    return;
+                }
+                let copy = self.nodes.len();
+                self.nodes.push(self.nodes[t].clone());
+                for slot in 0..self.nodes[p].succs.len() {
+                    if self.nodes[p].succs[slot] == t {
+                        self.nodes[p].succs[slot] = copy;
+                    }
+                }
+            }
+        }
+    }
+}

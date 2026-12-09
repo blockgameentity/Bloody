@@ -187,6 +187,7 @@ pub fn emit_with(
                 // Retries over the extended normalization, then over the one
                 // that also routes every loop exit once and ends a selection
                 // headed inside a loop at the loop (`cfg_norm`, `structure`).
+                let mut last = first;
                 for level in 1..=2 {
                     match nested(program, p, st, io, res, level) {
                         Ok(done) => {
@@ -194,10 +195,10 @@ pub fn emit_with(
                             return Ok(done);
                         }
                         Err(Err(e)) => return Err(e),
-                        Err(Ok(_)) => {}
+                        Err(Ok(why)) => last = why,
                     }
                 }
-                first
+                last
             }
         }
     };

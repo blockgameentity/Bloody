@@ -88,6 +88,8 @@ pub struct NormCfg {
     passes: usize,
     /// Each loop is dispatched once (see [`NormCfg::normalize_multi_exit_loops`]).
     once: bool,
+    /// Cross-arm join splitting may clone a region that holds whole loops.
+    clone_loops: bool,
 }
 
 impl NormCfg {
@@ -154,15 +156,22 @@ impl NormCfg {
             cap: if extended { node_cap(n) } else { MAX_NORM_NODES },
             passes: if extended { MAX_LOOP_PASSES } else { 16 },
             once: level >= 2,
+            clone_loops: level >= 2,
         };
         let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
         let mut cloned_insts = 0usize;
 
+        // A program with a barrier keeps what the earlier levels decided: cloning a
+        // loop would run its code under another path of the workgroup.
+        cfg.clone_loops &= !cfg.nodes.iter().any(|n| n.has_barrier);
         cfg.normalize_multi_exit_loops();
         cfg.clone_shared_terminators(&mut cloned_insts, clone_budget);
         cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
         if extended {
             cfg.sink_shared_tails();
+        }
+        if level >= 2 {
+            cfg.unshare_setters();
         }
         cfg
     }
@@ -358,7 +367,9 @@ impl NormCfg {
                             continue;
                         }
                         let Some((region, cost)) =
-                            collect_clone_region(&self.nodes, &reach, &dom, &loops, x, m_h, enc)
+                            collect_clone_region(
+                                &self.nodes, &reach, &dom, &loops, x, m_h, enc, self.clone_loops,
+                            )
                         else {
                             continue;
                         };
@@ -415,8 +426,9 @@ fn collect_clone_region(
     x: usize,
     stop_at: Option<usize>,
     enc_loop: Option<usize>,
+    clone_loops: bool,
 ) -> Option<(Vec<usize>, usize)> {
-    if loops.contains_key(&x) || nodes[x].has_barrier {
+    if (!clone_loops && loops.contains_key(&x)) || nodes[x].has_barrier {
         return None;
     }
     let mut region = Vec::new();
@@ -426,7 +438,7 @@ fn collect_clone_region(
     q.push_back(x);
     let mut cost = 0usize;
     while let Some(u) = q.pop_front() {
-        if loops.contains_key(&u) || nodes[u].has_barrier {
+        if (!clone_loops && loops.contains_key(&u)) || nodes[u].has_barrier {
             return None;
         }
         region.push(u);
