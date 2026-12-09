@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 
 use victory_vulkan::view_shape::{self, Fallback, ImageKind, ViewShape};
 
+use super::stamp_cas;
 use super::tex_lazy::{self, Want};
 
 /// Word `+28` of a CBV/SRV/UAV slot whose record we wrote (`descriptor::record`)
@@ -78,19 +79,7 @@ pub(crate) enum Stamp {
 /// Writes the buffer byte size at `+12` and device address at `+16` of the slot
 /// at `slot_addr`. Refuses to touch a slot that does not carry [`SLOT_MARK`].
 fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) -> bool {
-    // SAFETY: `slot_addr` is a valid 32-byte descriptor slot in title memory
-    // (verified by `descriptor::view_of_record` and `slot_readable`): bytes
-    // 12..16 hold the buffer byte length (0 for textures/unknown) and bytes
-    // 16..24 hold the resolved buffer device address.
-    if !owned(slot_addr) {
-        return false;
-    }
-    unsafe {
-        ((slot_addr + 12) as *mut u32).write_unaligned(byte_size);
-        ((slot_addr + 16) as *mut u64).write_unaligned(dev_addr);
-    }
-    crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot_addr + 12, 12);
-    true
+    stamp_cas::write_size_addr(slot_addr, dev_addr, byte_size)
 }
 
 /// Writes the buffer byte size at `+12`, buffer address at `+16`, and texture
