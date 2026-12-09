@@ -21,15 +21,24 @@ use crate::stream::Command;
 /// Scratch ring bytes: a batch is 12 bytes a record, so even a 479-draw run
 /// is a few KiB; the ring is only a landing area that is reused at once.
 const RING_BYTES: u64 = 8 << 20;
-/// Statistics slots (16 bytes each); a batch takes the next one, modulo.
+/// Statistics slots; a batch takes the next one, modulo.
 const SLOTS: usize = 1024;
+/// Bytes of one slot: four counter words (`clamped`/absurd, zeroed, count
+/// clamped, samples taken), then four sample records of `x, y, z, index`.
+pub(crate) const SLOT_BYTES: u64 = 80;
+/// Samples kept per slot.
+const SAMPLES: u32 = 4;
+/// Default `VICTORY_INDIRECT_MESH_MAX`: most mesh groups one record may name.
+/// The largest legitimate record measured in the title is 37x1x1.
+pub const DEFAULT_MESH_MAX: u64 = 65_536;
 /// The statistics are read from the host at most this often.
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 /// Batches whose findings are logged in full.
 const LOG_FIRST: u64 = 24;
 
-static CLAMPED_MESH: AtomicU64 = AtomicU64::new(0);
-static CLAMPED_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static ZEROED_MESH: AtomicU64 = AtomicU64::new(0);
+static ZEROED_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static ABSURD: AtomicU64 = AtomicU64::new(0);
 static ZEROED: AtomicU64 = AtomicU64::new(0);
 static COUNT_CLAMPED: AtomicU64 = AtomicU64::new(0);
 static BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -42,8 +51,9 @@ static LOGGED: AtomicU64 = AtomicU64::new(0);
 pub fn fields() -> Vec<(&'static str, u64)> {
     scan();
     vec![
-        ("indirect.clamped_mesh", CLAMPED_MESH.load(Relaxed)),
-        ("indirect.clamped_dispatch", CLAMPED_DISPATCH.load(Relaxed)),
+        ("indirect.zeroed_mesh", ZEROED_MESH.load(Relaxed)),
+        ("indirect.zeroed_dispatch", ZEROED_DISPATCH.load(Relaxed)),
+        ("indirect.absurd", ABSURD.load(Relaxed)),
         ("indirect.zeroed", ZEROED.load(Relaxed)),
         ("indirect.count_clamped", COUNT_CLAMPED.load(Relaxed)),
         ("indirect.clamp_batches", BATCHES.load(Relaxed)),
@@ -53,10 +63,36 @@ pub fn fields() -> Vec<(&'static str, u64)> {
     ]
 }
 
+/// Maps a Vulkan pipeline handle to its shader names (`stage:name+...`).
+pub type Namer = fn(u64) -> Option<String>;
+
+static NAMER: Mutex<Option<Namer>> = Mutex::new(None);
+
+/// Registers the name lookup used in the log (victory-gpu owns the labels).
+pub fn set_namer(namer: Namer) {
+    *NAMER.lock() = Some(namer);
+}
+
+fn name_of(raw: u64) -> String {
+    let namer = *NAMER.lock();
+    match namer.and_then(|n| n(raw)) {
+        Some(label) => format!("{label} ({raw:#x})"),
+        None => format!("{raw:#x}"),
+    }
+}
+
+/// The mesh sanity cap (`VICTORY_INDIRECT_MESH_MAX`, 0 = none).
+fn mesh_max() -> u64 {
+    std::env::var("VICTORY_INDIRECT_MESH_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_MESH_MAX)
+}
+
 struct Note {
     kind: Kind,
     writers: Vec<u64>,
-    seen: [u32; 3],
+    seen: [u32; 4],
 }
 
 struct Resources {
@@ -101,12 +137,14 @@ fn limits(device: &Device) -> (Limits, Limits) {
         // A mesh draw is held to the tighter of the task and mesh limits:
         // which stage the bound pipeline has is not known here.
         let min3 = |a: [u32; 3], b: [u32; 3]| [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+        let hw = u64::from(
+            m.max_mesh_work_group_total_count
+                .min(m.max_task_work_group_total_count),
+        );
+        let cap = mesh_max();
         Limits {
             axis: min3(m.max_mesh_work_group_count, m.max_task_work_group_count),
-            total: u64::from(
-                m.max_mesh_work_group_total_count
-                    .min(m.max_task_work_group_total_count),
-            ),
+            total: if cap == 0 { hw } else { hw.min(cap) },
         }
     } else {
         dispatch
@@ -145,12 +183,12 @@ fn build(device: &Device) -> Result<Resources, String> {
     .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
     // SAFETY: the heaps live in `Resources`, which is never dropped.
     let ring = unsafe { device.heap(Class::Device, RING_BYTES)? };
-    let stats = unsafe { device.heap(Class::Upload, (SLOTS * 16) as u64)? };
+    let stats = unsafe { device.heap(Class::Upload, SLOTS as u64 * SLOT_BYTES)? };
     let (Some(_), Some(_), Some(p)) = (ring.address(), stats.address(), stats.pointer()) else {
         return Err("the ring or the statistics have no address".to_owned());
     };
-    // SAFETY: the statistics heap is mapped and at least `SLOTS * 16` bytes.
-    unsafe { std::ptr::write_bytes(p.as_ptr(), 0, SLOTS * 16) };
+    // SAFETY: the statistics heap is mapped and at least `SLOTS * SLOT_BYTES` bytes.
+    unsafe { std::ptr::write_bytes(p.as_ptr(), 0, SLOTS * SLOT_BYTES as usize) };
     let (mesh, dispatch) = limits(device);
     tracing::info!(?mesh, ?dispatch, "indirect clamp ready");
     Ok(Resources {
@@ -219,13 +257,14 @@ fn scan() {
     let Some(base) = r.stats.pointer() else { return };
     let used = (r.slot.load(Relaxed) as usize).min(SLOTS);
     let mut notes = r.notes.lock();
+    let words = SLOT_BYTES as usize / 4;
     for (slot, note) in notes.iter_mut().enumerate().take(used) {
         let Some(note) = note else { continue };
-        let mut now = [0u32; 3];
+        let mut now = [0u32; 4 + 4 * SAMPLES as usize];
         for (k, w) in now.iter_mut().enumerate() {
             // SAFETY: inside the mapped statistics heap; the GPU may be
             // adding to it, which a volatile word read tolerates.
-            *w = unsafe { base.as_ptr().cast::<u32>().add(slot * 4 + k).read_volatile() };
+            *w = unsafe { base.as_ptr().cast::<u32>().add(slot * words + k).read_volatile() };
         }
         let d = [
             now[0].wrapping_sub(note.seen[0]),
@@ -235,22 +274,36 @@ fn scan() {
         if d == [0; 3] {
             continue;
         }
-        note.seen = now;
+        let first_sample = note.seen[3].min(SAMPLES) as usize;
+        let last_sample = now[3].min(SAMPLES) as usize;
+        note.seen = [now[0], now[1], now[2], now[3]];
         match note.kind {
-            Kind::Mesh => CLAMPED_MESH.fetch_add(u64::from(d[0]), Relaxed),
-            Kind::Dispatch => CLAMPED_DISPATCH.fetch_add(u64::from(d[0]), Relaxed),
+            Kind::Mesh => ZEROED_MESH.fetch_add(u64::from(d[1]), Relaxed),
+            Kind::Dispatch => ZEROED_DISPATCH.fetch_add(u64::from(d[1]), Relaxed),
         };
+        ABSURD.fetch_add(u64::from(d[0]), Relaxed);
         ZEROED.fetch_add(u64::from(d[1]), Relaxed);
         COUNT_CLAMPED.fetch_add(u64::from(d[2]), Relaxed);
         if LOGGED.fetch_add(1, Relaxed) < LOG_FIRST {
-            let writers: Vec<String> = note.writers.iter().map(|w| format!("{w:#x}")).collect();
+            let writers: Vec<String> = note.writers.iter().map(|w| name_of(*w)).collect();
+            // Raw words of the first records zeroed in this slot: all-ones
+            // or a small negative is an underflow, a high-bit pattern with
+            // no structure is uninitialised memory, a plausible big number
+            // is a stale buffer.
+            let samples: Vec<String> = (first_sample..last_sample)
+                .map(|k| {
+                    let r = &now[4 + 4 * k..8 + 4 * k];
+                    format!("[{:#x}, {:#x}, {:#x}]@{}", r[0], r[1], r[2], r[3])
+                })
+                .collect();
             tracing::warn!(
                 kind = ?note.kind,
-                clamped = d[0],
                 zeroed = d[1],
+                absurd_high_bit = d[0],
                 count_clamped = d[2],
-                compute_pipelines_before = %writers.join(","),
-                "indirect clamp changed GPU-written group counts"
+                zeroed_records = %samples.join(" "),
+                compute_pipelines_before = %writers.join(", "),
+                "indirect clamp zeroed invalid GPU-written group counts"
             );
         }
     }
@@ -398,11 +451,13 @@ fn record(
     };
     let slot = res.slot.fetch_add(1, Relaxed) as usize % SLOTS;
     // The slot may be reused: remember what it already holds.
-    let mut seen = [0u32; 3];
+    let mut seen = [0u32; 4];
     if let Some(p) = res.stats.pointer() {
         for (k, s) in seen.iter_mut().enumerate() {
             // SAFETY: inside the mapped statistics heap.
-            *s = unsafe { p.as_ptr().cast::<u32>().add(slot * 4 + k).read_volatile() };
+            *s = unsafe {
+                p.as_ptr().cast::<u32>().add(slot * (SLOT_BYTES as usize / 4) + k).read_volatile()
+            };
         }
     }
     res.notes.lock()[slot] = Some(Note {
@@ -411,7 +466,7 @@ fn record(
         seen,
     });
     let ring_addr = res.ring.address().unwrap_or(0) + base;
-    let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * 16;
+    let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
     // Everything before (the culling kernels that wrote the records, the
     // draws that read the ring's last contents) is ordered before the clamp.
     commands.barrier(&[Barrier::MemoryScoped {

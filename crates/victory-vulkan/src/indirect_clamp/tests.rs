@@ -16,6 +16,11 @@ pub(crate) const MESH: Limits = Limits {
     axis: [65535, 65535, 65535],
     total: 4_194_304,
 };
+/// The mesh limits under the default sanity cap.
+pub(crate) const CAPPED: Limits = Limits {
+    axis: [65535, 65535, 65535],
+    total: 65_536,
+};
 pub(crate) const DISPATCH: Limits = Limits {
     axis: [0x7fff_ffff, 65535, 65535],
     total: u64::MAX,
@@ -50,12 +55,23 @@ pub(crate) fn edge_records() -> Vec<[u32; 3]> {
 
 /// Runs the compiled shader over `records`.
 fn gpu(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec<[u32; 3]>, [u32; 4], u32) {
+    let (out, stats, cnt, _) = gpu_full(records, limits, count);
+    (out, stats, cnt)
+}
+
+/// The sample records the shader kept (`x, y, z, index`, up to four).
+fn samples(records: &[[u32; 3]], limits: &Limits) -> Vec<[u32; 4]> {
+    let (_, stats, _, words) = gpu_full(records, limits, None);
+    (0..stats[3].min(4) as usize).map(|k| [words[4 + 4 * k], words[5 + 4 * k], words[6 + 4 * k], words[7 + 4 * k]]).collect()
+}
+
+fn gpu_full(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec<[u32; 3]>, [u32; 4], u32, Vec<u32>) {
     let n = records.len() as u32;
     let flat: Vec<u32> = records.iter().flatten().copied().collect();
     let mut mem = Memory::default();
     mem.add(0x1000_0000, flat);
     mem.add(0x2000_0000, vec![0xAAAA_AAAA; records.len() * 3]);
-    mem.add(0x3000_0000, vec![0; 4]);
+    mem.add(0x3000_0000, vec![0; 20]);
     let (cs, cd) = match count {
         Some((live, _)) => {
             mem.add(0x4000_0000, vec![live]);
@@ -71,49 +87,62 @@ fn gpu(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec
     let out = mem.words(0x2000_0000).chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
     let s = mem.words(0x3000_0000);
     let cnt = if count.is_some() { mem.words(0x5000_0000)[0] } else { 0 };
-    (out, [s[0], s[1], s[2], s[3]], cnt)
+    (out, [s[0], s[1], s[2], s[3]], cnt, s.to_vec())
 }
 
 #[test]
 fn the_rule_on_edge_records() {
-    let cases: [([u32; 3], [u32; 3], Verdict); 8] = [
+    let cases: [([u32; 3], [u32; 3], Verdict); 9] = [
         ([0, 0, 0], [0, 0, 0], Verdict::Kept),
         ([3, 4, 5], [3, 4, 5], Verdict::Kept),
         ([65535, 1, 1], [65535, 1, 1], Verdict::Kept),
-        ([65536, 1, 1], [65535, 1, 1], Verdict::Clamped),
+        ([65536, 1, 1], [0, 0, 0], Verdict::Zeroed),
         ([u32::MAX, 1, 1], [0, 0, 0], Verdict::Zeroed),
         ([2048, 2048, 2], [0, 0, 0], Verdict::Zeroed),
         ([2048, 2048, 1], [2048, 2048, 1], Verdict::Kept),
         ([65535, 65535, 65535], [0, 0, 0], Verdict::Zeroed),
+        ([37, 1, 1], [37, 1, 1], Verdict::Kept),
     ];
     for (rec, want, verdict) in cases {
         assert_eq!(clamp_record(rec, &MESH), (want, verdict), "{rec:?}");
     }
-    // Product overflow: 2^31 * 65535 * 65535 does not fit 64 bits' worth of
-    // naive arithmetic, and a dispatch has no total limit.
+    // Under the sanity cap: 65536 groups pass, 65792 do not, whatever the axes.
+    assert_eq!(clamp_record([256, 256, 1], &CAPPED).1, Verdict::Kept);
+    assert_eq!(clamp_record([256, 257, 1], &CAPPED).1, Verdict::Zeroed);
+    assert_eq!(clamp_record([256, 256, 2], &CAPPED).1, Verdict::Zeroed);
+    // A dispatch has no total limit but an over-limit axis is zeroed too.
     assert_eq!(
         clamp_record([0x7fff_ffff, 65535, 65535], &DISPATCH),
         ([0x7fff_ffff, 65535, 65535], Verdict::Kept)
     );
-    assert_eq!(clamp_record([0x7fff_ffff, 65535, 0], &MESH).1, Verdict::Clamped);
+    assert_eq!(clamp_record([1, 65536, 1], &DISPATCH).1, Verdict::Zeroed);
+    // An empty axis still checks the others.
+    assert_eq!(clamp_record([0x7fff_ffff, 65535, 0], &MESH).1, Verdict::Zeroed);
+    assert_eq!(clamp_record([0x8000_0000, 0, 0], &DISPATCH).1, Verdict::Zeroed);
 }
 
 #[test]
 fn the_compiled_shader_matches_the_rule_on_every_edge_record() {
-    for limits in [MESH, DISPATCH] {
+    for limits in [MESH, DISPATCH, CAPPED] {
         let records = edge_records();
         let (out, stats, _) = gpu(&records, &limits, None);
-        let (mut clamped, mut zeroed) = (0, 0);
-        for (rec, got) in records.iter().zip(&out) {
+        let (mut absurd, mut zeroed) = (0, 0);
+        let mut first = Vec::new();
+        for (i, (rec, got)) in records.iter().zip(&out).enumerate() {
             let (want, verdict) = clamp_record(*rec, &limits);
             assert_eq!(*got, want, "record {rec:?} under {limits:?}");
-            match verdict {
-                Verdict::Clamped => clamped += 1,
-                Verdict::Zeroed => zeroed += 1,
-                Verdict::Kept => {}
+            if verdict == Verdict::Zeroed {
+                zeroed += 1;
+                absurd += u32::from(is_absurd(*rec));
+                if first.len() < 4 {
+                    first.push([rec[0], rec[1], rec[2], i as u32]);
+                }
             }
         }
-        assert_eq!([stats[0], stats[1]], [clamped, zeroed], "statistics under {limits:?}");
+        assert_eq!([stats[0], stats[1]], [absurd, zeroed], "statistics under {limits:?}");
+        // The first zeroed records' raw words are kept for the log.
+        assert_eq!(stats[3], zeroed);
+        assert_eq!(samples(&records, &limits), first, "samples under {limits:?}");
         // Every output obeys the contract the driver demands.
         for r in out {
             assert!(r.iter().zip(limits.axis).all(|(c, l)| *c <= l));

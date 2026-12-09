@@ -11,10 +11,12 @@
 //! The stream's replay therefore runs a tiny compute pass in front of each
 //! *run* of indirect mesh draws (all of them at once, merged by buffer range)
 //! and in front of each indirect dispatch: it copies the records into a
-//! device-local scratch ring, clamps every count to the limits, zeroes a
-//! record whose product exceeds the total limit or whose words have the high
-//! bit set, and the draw or dispatch is pointed at the copy. A `*Count`
-//! variant also gets its count word copied, clamped to `max_count`.
+//! device-local scratch ring and **zeroes** every record that is over a limit
+//! (an axis, the total, or the mesh sanity cap `VICTORY_INDIRECT_MESH_MAX`)
+//! or whose words have the high bit set; the draw or dispatch is pointed at
+//! the copy. Records are zeroed, not clamped: a limit-sized grid is millions
+//! of workgroups and would itself time the GPU out. A `*Count` variant also
+//! gets its count word copied, cut to `max_count`.
 //!
 //! * [`plan`] is pure: it reads a command list and says where batches go and
 //!   which commands are redirected. [`crate::Stream::record`] and its layout
@@ -73,33 +75,34 @@ pub struct Limits {
 pub enum Verdict {
     /// Passed through as it was.
     Kept,
-    /// At least one axis was cut to its limit.
-    Clamped,
     /// Replaced by `0, 0, 0`.
     Zeroed,
 }
 
-/// The rule the shader implements, one record at a time: each count is cut
-/// to its axis limit; the record is zeroed when the clamped product exceeds
-/// the total limit, or when any word has its high bit set (a negative or an
-/// uninitialised value, never a real count).
+/// The rule the shader implements, one record at a time. A record over the
+/// device limits is invalid, and cutting it to the limit would still launch
+/// a huge grid (the limit itself is millions of workgroups), so it is not
+/// clamped: it is **zeroed** (draw or dispatch nothing) when any axis is over
+/// its limit, the product is over the total limit, or any word has its high
+/// bit set (a negative or uninitialised value, never a real count).
 pub fn clamp_record(record: [u32; 3], limits: &Limits) -> ([u32; 3], Verdict) {
     let [x, y, z] = record;
-    let c = [
-        x.min(limits.axis[0]),
-        y.min(limits.axis[1]),
-        z.min(limits.axis[2]),
-    ];
-    let prod = u64::from(c[0]) * u64::from(c[1]);
-    let over = limits.total != u64::MAX && c[2] != 0 && prod > limits.total / u64::from(c[2]);
     let absurd = (x | y | z) & 0x8000_0000 != 0;
+    let mut over = x > limits.axis[0] || y > limits.axis[1] || z > limits.axis[2];
+    if !over && !absurd && limits.total != u64::MAX && z != 0 {
+        over = u64::from(x) * u64::from(y) > limits.total / u64::from(z);
+    }
     if over || absurd {
         ([0; 3], Verdict::Zeroed)
-    } else if c != record {
-        (c, Verdict::Clamped)
     } else {
-        (c, Verdict::Kept)
+        (record, Verdict::Kept)
     }
+}
+
+/// Whether a record's words have the high bit set (counted separately: the
+/// signature of an underflow or uninitialised memory).
+pub fn is_absurd(record: [u32; 3]) -> bool {
+    (record[0] | record[1] | record[2]) & 0x8000_0000 != 0
 }
 
 /// One copy: `records` records of `src` at `src_offset` (merged from several
