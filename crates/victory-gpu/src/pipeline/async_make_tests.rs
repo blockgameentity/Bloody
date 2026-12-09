@@ -421,3 +421,22 @@ fn tiled_lighting_bypasses_giant_graphics_and_big_graphics_compile_lock() {
         let _ = release_tx.send(());
     }
 }
+
+/// Compute workers pop nothing while a hold is up, graphics workers do, and
+/// the queued compute job runs once the hold is dropped.
+#[test]
+fn a_compute_hold_keeps_the_compute_lanes_from_popping() {
+    let hold = hold_compute();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx2 = tx.clone();
+    submit_to(Lane::Compute, Box::new(move || tx.send("compute").expect("receiver")));
+    submit(Box::new(move || tx2.send("graphics").expect("receiver")));
+    let wait = std::time::Duration::from_secs(10);
+    assert_eq!(rx.recv_timeout(wait).expect("graphics runs"), "graphics");
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "a held compute lane ran a job"
+    );
+    drop(hold);
+    assert_eq!(rx.recv_timeout(wait).expect("compute runs after"), "compute");
+}

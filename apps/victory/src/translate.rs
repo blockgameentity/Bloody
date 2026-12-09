@@ -206,81 +206,19 @@ pub fn warm(
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
-    let done = Mutex::new(HashSet::new());
-    let counts = [const { AtomicUsize::new(0) }; 5];
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else {
-                                continue;
-                            };
-                            let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
-                            if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
-                                counts[3].fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                            if (!all && !wanted.contains(&hash))
-                                || !done.lock().insert(hash.clone())
-                            {
-                                continue;
-                            }
-                            // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
-                            // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
-                            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
-                                && victory_core::ensure_outside_repo(Path::new(&dir)).is_ok()
-                            {
-                                let _ = std::fs::write(
-                                    Path::new(&dir).join(format!("{hash}.cdxil")),
-                                    &bytes,
-                                );
-                            }
-                            if needed.contains(&hash) {
-                                kept.lock().insert(hash.clone(), bytes.to_vec());
-                            }
-                            let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
-                                println!(
-                                    "warm-up      {n} shaders so far, {:.0} s",
-                                    began.elapsed().as_secs_f64()
-                                );
-                            }
-                            let warmed = {
-                                #[cfg(windows)]
-                                {
-                                    victory_hle::modules::d3d12x::warm_shader(&bytes)
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    victory_shaders::fast_cache::precompile_container(&bytes)
-                                        .map(|was_there| !was_there)
-                                }
-                            };
-                            let which = match warmed {
-                                Ok(true) => 0,
-                                Ok(false) => 1,
-                                Err(_) => 2,
-                            };
-                            counts[which].fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
-                }
-            });
-        }
-    }
+    let outcome = crate::warm_translate::run(
+        &paths,
+        crate::warm_translate::Settings {
+            all,
+            wanted: wanted.clone(),
+            needed: needed.clone(),
+            limit,
+            threads,
+            max_s: crate::warm_translate::max_seconds(),
+        },
+    );
+    let counts = outcome.counts.map(AtomicUsize::new);
+    kept.lock().extend(outcome.kept);
     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
     let asked = if all {
         "all".to_owned()
@@ -297,6 +235,15 @@ pub fn warm(
         translated + there + failed,
         began.elapsed().as_secs_f64()
     );
+    let skipped = outcome.skipped;
+    let (entries, dropped) = crate::warm_translate::without_skipped(
+        entries,
+        |e| crate::warm_pipelines::hashes_of(e),
+        &skipped,
+    );
+    if dropped > 0 {
+        println!("warm-up      {dropped} recorded pipelines left out: a shader they need is still translating");
+    }
     crate::warm_pipelines::build(&entries, kept.into_inner(), threads)?;
     Ok(())
 }

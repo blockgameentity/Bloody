@@ -15,8 +15,15 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 
-/// Stop background warming once the title reaches this frame (3D rendering ramp).
-const RAMP_FRAME_STOP: u64 = 30;
+/// Stop background warming this long after it started (`VICTORY_BOOT_WARM_MAX_S`).
+///
+/// It used to stop at presented frame 30 -- but the loading screens present
+/// thousands of frames in the first second (4,154 in the first 10 s of
+/// `target/loop/wb-warm2`), so every run logged `translated=0 cached=0
+/// stopped_early=true` after 16-783 ms and nothing was ever pre-translated.
+/// The pass already yields while a foreground compile is queued or running
+/// (`async_make::foreground_busy`); a clock is all it needs besides.
+const DEFAULT_MAX_S: u64 = 90;
 /// Cap retained entries in `<cache>/hot-shaders.txt`.
 const MAX_HOT_HASHES: usize = 16_384;
 /// How often bound shader hashes are flushed to disk while running.
@@ -30,8 +37,19 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_BOOT_WARM").is_some_and(|v| v == "0"))
 }
 
-fn should_stop_on_frame(frame: u64) -> bool {
-    frame >= RAMP_FRAME_STOP
+fn max_duration() -> Duration {
+    static MAX: OnceLock<Duration> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let s = std::env::var("VICTORY_BOOT_WARM_MAX_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MAX_S);
+        Duration::from_secs(s)
+    })
+}
+
+fn should_stop(elapsed: Duration, max: Duration) -> bool {
+    elapsed >= max
 }
 
 fn hot_shaders_path() -> Option<PathBuf> {
@@ -197,6 +215,8 @@ fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxH
     if !prime_compute() {
         return;
     }
+    // Complete the queues before any worker pops, so priority decides the order.
+    let _hold = super::async_make::hold_compute();
     let began = Instant::now();
     let mut seen = FxHashSet::default();
     let mut primed = 0usize;
@@ -217,7 +237,7 @@ fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxH
 fn wait_for_wave_width() -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while victory_shader::emit::host_max_wave() == 0 {
-        if should_stop_on_frame(crate::frame::current()) || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -226,6 +246,7 @@ fn wait_for_wave_width() -> bool {
 }
 
 fn run_warm(archive: PathBuf) {
+    let started = Instant::now();
     let Some(hot_path) = hot_shaders_path() else {
         return;
     };
@@ -268,13 +289,14 @@ fn run_warm(archive: PathBuf) {
                 .name(format!("boot-warm-{worker_idx}"))
                 .spawn_scoped(s, || {
                     victory_core::topology::pin_background_worker();
+                    super::async_make::set_idle_priority();
                     loop {
-                        if should_stop_on_frame(crate::frame::current()) {
+                        if should_stop(started.elapsed(), max_duration()) {
                             counts[2].fetch_add(1, Ordering::Relaxed);
                             break;
                         }
-                        while super::async_make::foreground_busy() {
-                            if should_stop_on_frame(crate::frame::current()) {
+                        while super::async_make::graphics_busy() {
+                            if should_stop(started.elapsed(), max_duration()) {
                                 counts[2].fetch_add(1, Ordering::Relaxed);
                                 return;
                             }
@@ -354,9 +376,10 @@ mod tests {
     }
 
     #[test]
-    fn stop_gate_respects_3d_ramp_frame_threshold() {
-        assert!(!should_stop_on_frame(0));
-        assert!(!should_stop_on_frame(RAMP_FRAME_STOP - 1));
-        assert!(should_stop_on_frame(RAMP_FRAME_STOP));
+    fn stop_gate_is_a_clock_not_a_frame_count() {
+        let max = Duration::from_secs(90);
+        assert!(!should_stop(Duration::ZERO, max));
+        assert!(!should_stop(Duration::from_secs(89), max));
+        assert!(should_stop(max, max));
     }
 }

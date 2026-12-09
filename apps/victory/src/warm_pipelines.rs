@@ -58,3 +58,11 @@ pub fn build(entries: &[Entry], containers: HashMap<String, Vec<u8>>, threads: u
     }
     Ok(())
 }
+
+/// The shader hashes one entry is built from.
+pub fn hashes_of(entry: &Entry) -> Vec<String> {
+    #[cfg(not(windows))]
+    return entry.hashes().into_iter().map(str::to_owned).collect();
+    #[cfg(windows)]
+    match *entry {}
+}

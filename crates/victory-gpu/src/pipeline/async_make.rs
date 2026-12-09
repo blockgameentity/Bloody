@@ -17,7 +17,7 @@
 //! 95 % of null binds "still being made on a worker" (`target/loop/mips-4`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Condvar, Mutex};
@@ -311,6 +311,33 @@ pub(crate) fn graphics_compile_lock(
     }
 }
 
+/// While non-zero the compute lanes take nothing from their queues.
+static COMPUTE_HOLD: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds the compute lanes' workers back until dropped. The boot warmer
+/// queues ~1000 compute pipelines in rpf order; a worker that popped the first
+/// one found an empty queue and started whatever came first (a ray-tracing
+/// resolve, 1 MiB of SPIR-V) ahead of everything queued a millisecond later,
+/// and the 2 giant workers were busy for the first minute. Held, the queue is
+/// complete before the first pop and the priority order applies from job one.
+pub(crate) struct ComputeHold;
+
+pub(crate) fn hold_compute() -> ComputeHold {
+    COMPUTE_HOLD.fetch_add(1, Ordering::AcqRel);
+    ComputeHold
+}
+
+impl Drop for ComputeHold {
+    fn drop(&mut self) {
+        COMPUTE_HOLD.fetch_sub(1, Ordering::AcqRel);
+        for lane in [Lane::Compute, Lane::BigCompute, Lane::GiantCompute] {
+            if let Some(pool) = POOLS[lane.index()].get() {
+                pool.ready.notify_all();
+            }
+        }
+    }
+}
+
 static POOLS: [OnceLock<&'static Pool>; 9] = [const { OnceLock::new() }; 9];
 
 /// Whether compiles run on workers: the default; `VICTORY_ASYNC_PIPELINES=0`
@@ -416,6 +443,15 @@ pub(crate) fn foreground_busy() -> bool {
         || pending(Lane::GiantCompute) > 0
 }
 
+/// Whether a graphics lane has queued or running work. The boot warmer yields to
+/// this and not to [`foreground_busy`]: the primed compute queue is hundreds
+/// deep for minutes, and a warmer that waited for it translated nothing.
+pub(crate) fn graphics_busy() -> bool {
+    [Lane::FastGraphics, Lane::Lighting, Lane::Graphics, Lane::GiantGraphics]
+        .into_iter()
+        .any(|l| pending(l) > 0)
+}
+
 /// Records the latest presented frame duration in milliseconds into the
 /// rolling 1-second `hdrhistogram` window used to pace [`Lane::Warm`].
 pub fn note_frame_ms(ms: f64) {
@@ -442,7 +478,7 @@ pub(crate) fn p99_exceeds_budget() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn set_idle_priority() {
+pub(crate) fn set_idle_priority() {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: `pid = 0` configures the calling thread only; failure under
     // restricted containers or cgroups is ignored cleanly.
@@ -452,7 +488,7 @@ fn set_idle_priority() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn set_idle_priority() {}
+pub(crate) fn set_idle_priority() {}
 
 fn low_latency_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -516,6 +552,7 @@ fn start(lane: Lane) -> &'static Pool {
         ready: Condvar::new(),
     }));
     let track_fg = is_foreground(lane);
+    let compute_lane = matches!(lane, Lane::Compute | Lane::BigCompute | Lane::GiantCompute);
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
             victory_core::topology::pin_background_worker();
@@ -526,6 +563,10 @@ fn start(lane: Lane) -> &'static Pool {
                 let job = {
                     let mut queue = pool.queue.lock();
                     loop {
+                        if compute_lane && COMPUTE_HOLD.load(Ordering::Acquire) > 0 {
+                            pool.ready.wait_for(&mut queue, std::time::Duration::from_millis(50));
+                            continue;
+                        }
                         if let Some(job) = queue.pop() {
                             break job;
                         }

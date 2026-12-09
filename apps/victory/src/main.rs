@@ -32,6 +32,7 @@ mod windowed;
 #[cfg(windows)]
 mod warm;
 mod warm_pipelines;
+mod warm_translate;
 #[cfg(not(windows))]
 mod warm_vulkan;
 

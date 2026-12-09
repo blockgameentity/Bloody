@@ -4,8 +4,12 @@
 //!
 //! 1. `front` jobs (post-process / present composites), last pushed first.
 //! 2. **Aged** jobs: one that was passed over [`AGING_POPS`] times by pops of
-//!    its lane is served before any scored job, oldest first. This bounds how
-//!    long a giant can wait behind a stream of small ones.
+//!    its lane is served before the scored jobs, oldest first, but only on
+//!    every [`AGED_EVERY`]th pop. This bounds how long a giant can wait behind a
+//!    stream of small ones without turning a deep queue into FIFO: with ~1000
+//!    compute pipelines primed at boot, every one aged after 64 pops and a
+//!    critical job requeued after its translation sat behind all of them
+//!    (`InstanceCulling:CS_Prop_BatchNoCull` started 121 s into the run).
 //! 3. Scored jobs by `(tier, size / (1 + urgency), arrival)`. The tier is the
 //!    caller's class (`priority >> 24`: lighting, G-buffer, secondary, ...),
 //!    the size its SPIR-V/container bytes, and the urgency is what the frame
@@ -23,6 +27,9 @@ pub(super) type Job = Box<dyn FnOnce() + Send>;
 
 /// Pops by which a queued job is "aged" and jumps the scored order.
 pub(crate) const AGING_POPS: u64 = 64;
+/// An aged job is served on pops numbered a multiple of this; the others take
+/// the best scored job.
+pub(crate) const AGED_EVERY: u64 = 4;
 /// Cap on the urgency divisor: 64 dropped draws is as urgent as 640.
 pub(crate) const MAX_URGENCY: u64 = 64;
 /// What one bind in a pass that reaches the presented frame adds.
@@ -42,17 +49,18 @@ struct QueuedJob {
 }
 
 impl QueuedJob {
-    fn score(&self, pops: u64) -> (u8, usize, usize, u64) {
-        if pops.saturating_sub(self.born) >= AGING_POPS {
-            return (0, 0, 0, self.seq);
-        }
+    fn aged(&self, pops: u64) -> bool {
+        pops.saturating_sub(self.born) >= AGING_POPS
+    }
+
+    fn score(&self, pops: u64) -> (usize, usize, u64) {
         let tier = self.priority >> 24;
         let size = self.priority & ((1 << 24) - 1);
         let urgency = self
             .urgency
             .as_ref()
             .map_or(0, |b| b.load(Ordering::Relaxed).min(MAX_URGENCY) as usize);
-        (1, tier, size / (1 + urgency), self.seq)
+        (tier, size / (1 + urgency), self.seq)
     }
 }
 
@@ -84,12 +92,25 @@ impl Queue {
             return Some(job);
         }
         let pops = self.pops;
-        let best = self
-            .jobs
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| entry.score(pops))
-            .map(|(idx, _)| idx)?;
+        let oldest_aged = (pops % AGED_EVERY == 0)
+            .then(|| {
+                self.jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.aged(pops))
+                    .min_by_key(|(_, e)| e.seq)
+                    .map(|(idx, _)| idx)
+            })
+            .flatten();
+        let best = match oldest_aged {
+            Some(idx) => idx,
+            None => self
+                .jobs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.score(pops))
+                .map(|(idx, _)| idx)?,
+        };
         self.pops += 1;
         // `remove`, not `swap_remove`: equal scores never tie (seq is unique),
         // so order in the vec does not matter, but keep it stable to read.
@@ -174,6 +195,33 @@ mod tests {
         }
         // One pop per push; the giant waits AGING_POPS pops, then jumps.
         assert_eq!(served_giant_at, Some(AGING_POPS as usize));
+    }
+
+    #[test]
+    fn a_deep_aged_queue_still_serves_a_new_critical_job_first() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let push = pusher(&order);
+        let mut q = Queue::default();
+        // The boot warmer primes hundreds of pipelines at once.
+        for n in 0..300usize {
+            push(&mut q, (1 << 24) + 100 + n, None, &format!("primed-{n}"));
+        }
+        // Pops 0..70: every primed job is now aged (waited >= AGING_POPS).
+        for _ in 0..70 {
+            q.pop().expect("a job")();
+        }
+        assert_eq!(q.pops, 70);
+        // A critical job arrives after its translation. Pops 70, 71, 73 are
+        // not aged slots, so it goes first on the next one.
+        push(&mut q, 400_000, None, "critical");
+        q.pop().expect("a job")();
+        assert_eq!(order.lock().last().map(String::as_str), Some("critical"));
+        // ...and an aged job is still served on every AGED_EVERY-th pop.
+        let before = order.lock().len();
+        for _ in 0..AGED_EVERY {
+            q.pop().expect("a job")();
+        }
+        assert_eq!(order.lock().len(), before + AGED_EVERY as usize);
     }
 
     #[test]
