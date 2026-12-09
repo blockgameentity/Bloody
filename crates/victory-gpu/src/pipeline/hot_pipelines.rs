@@ -21,8 +21,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use super::Shader;
 use super::record::STAGES;
@@ -194,88 +192,7 @@ pub(crate) fn note_compute(shader: &Shader) {
     tracing::info!("{}", Entry::Compute { hash: shader.hash().to_owned() }.format());
 }
 
-/// What [`build`] did.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Report {
-    pub asked: usize,
-    pub made: usize,
-    /// Refused by the translator or the driver.
-    pub refused: usize,
-    /// A shader of the entry was not among the containers given.
-    pub missing: usize,
-    pub seconds: u64,
-}
-
-impl Report {
-    pub fn line(&self) -> String {
-        format!(
-            "pipelines     {} asked, {} built into the driver cache, {} refused, {} missing a shader; {} s",
-            self.asked, self.made, self.refused, self.missing, self.seconds
-        )
-    }
-}
-
-fn stage_static(name: &str) -> Option<&'static str> {
-    STAGES.iter().copied().find(|s| *s == name)
-}
-
-/// Builds `entries` on `threads` threads against the run's device and caches,
-/// then writes both caches out. `containers` maps shader hash -> bytes.
-///
-/// Compile concurrency is the caller's `threads`: the giant-compile locks of
-/// the normal path still serialise the multi-hundred-MiB ones.
-pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: usize) -> Report {
-    let began = Instant::now();
-    // Offline: let the big-compile gates and the giant permit run as wide as
-    // the warm (both still wait under memory pressure).
-    super::big_gate::set_max(threads);
-    super::giant_permit::set_max_parallel(threads);
-    let next = AtomicUsize::new(0);
-    let counts = [const { AtomicUsize::new(0) }; 3];
-    let shader_of = |stage: &str, hash: &str| {
-        let bytes = containers.get(hash)?;
-        Some(super::shader(stage_static(stage)?, bytes))
-    };
-    std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, entries.len().max(1)) {
-            s.spawn(|| {
-                while let Some(entry) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let outcome = match entry {
-                        Entry::Compute { hash } => match shader_of("compute", hash) {
-                            Some(sh) => usize::from(!super::compute::warm(vec![sh])),
-                            None => 2,
-                        },
-                        Entry::Graphics { color, depth, topology, elements, shaders } => {
-                            let all: Option<Vec<_>> =
-                                shaders.iter().map(|(st, h)| shader_of(st, h)).collect();
-                            match all {
-                                Some(all) => {
-                                    usize::from(!super::vulkan::warm(&all, color, *depth, *topology, elements))
-                                }
-                                None => 2,
-                            }
-                        }
-                    };
-                    // 0 made, 1 refused, 2 missing
-                    counts[outcome].fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }
-    });
-    if let Some(queue) = crate::record::shared() {
-        let device = queue.device();
-        for cache in [super::vk_cache::cache(device), super::vk_cache::compute_cache(device)]
-            .into_iter()
-            .flatten()
-        {
-            if let Err(why) = cache.save() {
-                tracing::warn!(%why, "the warmed pipeline cache was not written");
-            }
-        }
-    }
-    let [made, refused, missing] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
-    Report { asked: entries.len(), made, refused, missing, seconds: began.elapsed().as_secs() }
-}
+pub use super::warm_build::{Report, build};
 
 #[cfg(test)]
 mod tests {

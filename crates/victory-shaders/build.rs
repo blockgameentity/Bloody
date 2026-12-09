@@ -7,6 +7,13 @@
 
 use std::path::{Path, PathBuf};
 
+/// A file that only exists under `#[cfg(test)]` (`tests*.rs`, `*_tests.rs`): editing a
+/// test must not retranslate the archive (every hot pipeline cold again).
+fn test_only(p: &Path) -> bool {
+    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    name.starts_with("tests") || name.ends_with("_tests") || name.ends_with("_test")
+}
+
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -15,7 +22,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+        } else if p.extension().is_some_and(|x| x == "rs") && !test_only(&p) {
             out.push(p);
         }
     }

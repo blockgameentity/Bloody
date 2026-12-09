@@ -82,7 +82,7 @@ impl<R: Read + Seek> Opened<R> {
         let mut reader = container::Reader::new(input)?;
         let meta: Meta = serde_json::from_slice(&reader.section(META)?)
             .map_err(|e| Error::Malformed(format!("meta.json: {e}")))?;
-        if meta.format_version != container::VERSION {
+        if !(container::MIN_VERSION..=container::VERSION).contains(&meta.format_version) {
             return Err(Error::Version { found: meta.format_version, supported: container::VERSION });
         }
         let submissions = serde_json::from_slice(&reader.section(COMMANDS)?)
@@ -93,6 +93,11 @@ impl<R: Read + Seek> Opened<R> {
     /// One blob's bytes.
     pub fn blob(&mut self, name: &str) -> Result<Vec<u8>, Error> {
         self.reader.section(name)
+    }
+
+    /// One blob inflated into `dst` (exactly its length).
+    pub fn blob_into(&mut self, name: &str, dst: &mut [u8]) -> Result<(), Error> {
+        self.reader.section_into(name, dst)
     }
 
     /// Whether a blob exists.
@@ -107,7 +112,7 @@ impl<R: Read + Seek> Opened<R> {
 }
 
 /// The switch `VICTORY_CAPTURE_MAX_MIB`'s default: raw bytes a capture may hold.
-pub const DEFAULT_LIMIT: u64 = 4 << 30;
+pub const DEFAULT_LIMIT: u64 = 12 << 30;
 
 #[cfg(test)]
 mod tests;

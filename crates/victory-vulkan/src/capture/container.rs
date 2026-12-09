@@ -22,6 +22,11 @@ pub const END_MAGIC: &[u8; 8] = b"VICTEND\0";
 /// section's meaning changes, never reuse a number.
 /// 2: `f32` fields as their bit patterns (`fbits`), so NaN and infinity survive.
 pub const VERSION: u32 = 2;
+/// The oldest format a reader still opens: 1 differs from 2 only in how `f32`
+/// fields are written, which `fbits` reads either way.
+pub const MIN_VERSION: u32 = 1;
+/// Raw bytes a streamed section holds in memory at once.
+pub const PIECE: u64 = 8 << 20;
 /// The largest index a reader will parse.
 const MAX_INDEX: u64 = 64 << 20;
 /// The largest section a reader will inflate.
@@ -124,6 +129,42 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
 
+    /// Adds a section of `raw` bytes produced piece by piece: `fill(offset, buf)` writes the bytes
+    /// at `offset` into `buf` (at most 8 MiB) or fails. Compressed straight onto the file, so memory
+    /// held is one piece, never the section. A failed fill rewinds the file to where the section
+    /// began (the caller truncates at the end, see `finish`'s size) and nothing is recorded.
+    pub fn section_stream(
+        &mut self,
+        name: &str,
+        raw: u64,
+        mut fill: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
+    ) -> Result<(), Error> {
+        self.check(name, raw)?;
+        let start = self.out.stream_position()?;
+        let mut buf = vec![0u8; (raw.min(PIECE) as usize).max(1)];
+        let done = (|| -> Result<(), Error> {
+            let mut enc = zstd::Encoder::new(&mut self.out, 3)?;
+            enc.include_checksum(true)?;
+            let mut at = 0u64;
+            while at < raw {
+                let n = (raw - at).min(PIECE) as usize;
+                fill(at, &mut buf[..n]).map_err(Error::Malformed)?;
+                enc.write_all(&buf[..n])?;
+                at += n as u64;
+            }
+            enc.finish()?;
+            Ok(())
+        })();
+        if let Err(e) = done {
+            self.out.seek(SeekFrom::Start(start))?;
+            return Err(e);
+        }
+        let end = self.out.stream_position()?;
+        self.index.insert(name.to_owned(), Entry { offset: start, stored: end - start, raw });
+        self.raw_total += raw;
+        Ok(())
+    }
+
     fn check(&self, name: &str, len: u64) -> Result<(), Error> {
         if self.index.contains_key(name) {
             return Err(Error::Malformed(format!("section {name:?} written twice")));
@@ -179,7 +220,7 @@ impl<R: Read + Seek> Reader<R> {
             return Err(Error::Malformed("no VICTCAP header".into()));
         }
         let found = u32::from_le_bytes(head[8..].try_into().unwrap());
-        if found != VERSION {
+        if !(MIN_VERSION..=VERSION).contains(&found) {
             return Err(Error::Version { found, supported: VERSION });
         }
         input.seek(SeekFrom::Start(size - 24))?;
@@ -219,6 +260,23 @@ impl<R: Read + Seek> Reader<R> {
     /// Whether a section exists.
     pub fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
+    }
+
+    /// Inflates a section straight into `dst`, which must be exactly its raw length: no second copy.
+    pub fn section_into(&mut self, name: &str, dst: &mut [u8]) -> Result<(), Error> {
+        let e = self.index.get(name).cloned().ok_or_else(|| Error::Missing(name.to_owned()))?;
+        if e.raw != dst.len() as u64 {
+            return Err(Error::Malformed(format!("section {name:?} holds {} bytes, the caller wants {}", e.raw, dst.len())));
+        }
+        self.input.seek(SeekFrom::Start(e.offset))?;
+        let stored = (&mut self.input).take(e.stored);
+        let mut dec = zstd::Decoder::new(stored)?;
+        dec.read_exact(dst)?;
+        let mut extra = [0u8; 1];
+        if dec.read(&mut extra)? != 0 {
+            return Err(Error::Malformed(format!("section {name:?} is longer than the index says")));
+        }
+        Ok(())
     }
 
     /// Inflates a section, checking its recorded length and checksum.
@@ -274,6 +332,13 @@ mod tests {
     }
 
     #[test]
+    fn the_previous_format_still_opens() {
+        let mut bytes = sample();
+        bytes[8..12].copy_from_slice(&MIN_VERSION.to_le_bytes());
+        assert!(Reader::new(Cursor::new(bytes)).is_ok());
+    }
+
+    #[test]
     fn a_truncated_file_is_refused() {
         let bytes = sample();
         let cut = bytes[..bytes.len() - 5].to_vec();
@@ -320,4 +385,79 @@ fn compress(data: &[u8]) -> std::io::Result<Vec<u8>> {
     enc.write_all(data)?;
     enc.finish()?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Peak resident set of this process (`VmHWM`), KiB.
+    fn hwm_kib() -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        s.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap()
+    }
+
+    /// Mostly-zero data with a counter every 64 KiB: compresses well, cannot be all one value.
+    fn fill(at: u64, buf: &mut [u8]) -> Result<(), String> {
+        buf.fill(0);
+        let first = at.next_multiple_of(65536);
+        let mut p = first;
+        while p < at + buf.len() as u64 {
+            buf[(p - at) as usize..][..8].copy_from_slice(&p.to_le_bytes());
+            p += 65536;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_streamed_section_round_trips_and_a_failed_one_leaves_no_trace() {
+        let mut w = Writer::new(Cursor::new(Vec::new()), 1 << 30).unwrap();
+        w.section_stream("big", 20 << 20, fill).unwrap();
+        let bad = w.section_stream("bad", 20 << 20, |at, b| if at >= 8 << 20 { Err("gone".into()) } else { fill(at, b) });
+        assert!(bad.is_err());
+        assert_eq!(w.raw_total(), 20 << 20, "a failed section counts for nothing");
+        w.section("after", b"tail").unwrap();
+        let (size, out) = w.finish().unwrap();
+        let mut bytes = out.into_inner();
+        bytes.truncate(size as usize);
+        let mut r = Reader::new(Cursor::new(bytes)).unwrap();
+        assert!(!r.has("bad"));
+        let mut dst = vec![1u8; 20 << 20];
+        r.section_into("big", &mut dst).unwrap();
+        let mut want = vec![0u8; 20 << 20];
+        fill(0, &mut want).unwrap();
+        assert!(dst == want);
+        assert_eq!(r.section("after").unwrap(), b"tail");
+        assert!(r.section_into("big", &mut dst[..100]).is_err(), "a wrong destination length is refused");
+    }
+
+    /// 2 GiB written and read back with the process's peak RSS growing by a small fraction of that.
+    #[test]
+    fn two_gib_streams_through_bounded_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.vcap");
+        let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let before = hwm_kib();
+        let mut w = Writer::new(file, 4 << 30).unwrap();
+        for i in 0..8 {
+            w.section_stream(&format!("mem/{i}"), 256 << 20, |at, b| fill(at, b)).unwrap();
+        }
+        assert_eq!(w.raw_total(), 2 << 30);
+        let (_, out) = w.finish().unwrap();
+        drop(out.into_inner().unwrap());
+        let wrote = hwm_kib();
+        // Reading: one 256 MiB destination at a time, as a replay's region would be.
+        let mut r = Reader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut dst = vec![0u8; 256 << 20];
+        for i in 0..8 {
+            r.section_into(&format!("mem/{i}"), &mut dst).unwrap();
+            assert_eq!(&dst[65536..65544], &65536u64.to_le_bytes());
+        }
+        let read = hwm_kib();
+        let disk = std::fs::metadata(&path).unwrap().len();
+        eprintln!("2 GiB raw, {} MiB on disk; peak RSS +{} MiB writing, +{} MiB reading (one 256 MiB destination)", disk >> 20, (wrote - before) >> 10, (read - before) >> 10);
+        assert!((wrote - before) < 64 << 10, "writing held {} MiB", (wrote - before) >> 10);
+        assert!((read - before) < 320 << 10, "reading held {} MiB", (read - before) >> 10);
+    }
 }

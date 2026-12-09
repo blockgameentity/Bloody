@@ -591,6 +591,9 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    if p.shaders.iter().any(|s| s.stage == "mesh") {
+        crate::WORLD_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let frame = crate::frame::current();
     let mut key16 = [0u8; 16];
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -1316,6 +1319,8 @@ pub mod precompile_status;
 pub mod warm_book;
 #[cfg(not(windows))]
 pub mod hot_pipelines;
+pub mod warm_index;
+mod warm_build;
 #[cfg(not(windows))]
 pub mod compute_warm;
 #[cfg(not(windows))]
