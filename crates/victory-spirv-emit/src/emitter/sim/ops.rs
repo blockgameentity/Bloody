@@ -287,7 +287,21 @@ pub(super) fn exec(
         166 => bool_(v(2).b() || v(3).b()),
         167 => bool_(v(2).b() && v(3).b()),
         168 => bool_(!v(2).b()),
-        169 => out(if v(2).b() { v(3) } else { v(4) }),
+        169 => match v(2) {
+            // A vector condition picks per component.
+            Val::Comp(cond) => {
+                let (Val::Comp(a), Val::Comp(b)) = (v(3), v(4)) else {
+                    panic!("a vector select of scalars")
+                };
+                out(Val::Comp(
+                    cond.iter()
+                        .zip(a.into_iter().zip(b))
+                        .map(|(c, (x, y))| if c.b() { x } else { y })
+                        .collect(),
+                ))
+            }
+            c => out(if c.b() { v(3) } else { v(4) }),
+        },
         170 => bool_(v(2).u() == v(3).u()),
         171 => bool_(v(2).u() != v(3).u()),
         172 => bool_(v(2).u() > v(3).u()),

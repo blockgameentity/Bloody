@@ -112,9 +112,9 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
 
     // r0: right angle at v0 (d12 is longest)
     let d12_ge_d20 = m.id();
-    m.op(188, &[bool_, d12_ge_d20, d12, d20]); // OpFOrdGreaterThanEqual
+    m.op(190, &[bool_, d12_ge_d20, d12, d20]); // OpFOrdGreaterThanEqual (190; 188 is ...LessThanEqual)
     let d12_ge_d01 = m.id();
-    m.op(188, &[bool_, d12_ge_d01, d12, d01]);
+    m.op(190, &[bool_, d12_ge_d01, d12, d01]);
     let r0 = m.id();
     m.op(167, &[bool_, r0, d12_ge_d20, d12_ge_d01]); // OpLogicalAnd
 
@@ -122,7 +122,7 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     let not_r0 = m.id();
     m.op(168, &[bool_, not_r0, r0]); // OpLogicalNot
     let d01_ge_d20 = m.id();
-    m.op(188, &[bool_, d01_ge_d20, d01, d20]);
+    m.op(190, &[bool_, d01_ge_d20, d01, d20]);
     let r2 = m.id();
     m.op(167, &[bool_, r2, not_r0, d01_ge_d20]); // OpLogicalAnd
 

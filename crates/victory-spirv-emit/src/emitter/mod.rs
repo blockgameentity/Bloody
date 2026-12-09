@@ -107,6 +107,8 @@ mod tests_mesh_prim;
 #[cfg(test)]
 mod tests_diff_scc;
 #[cfg(test)]
+mod tests_tiled_vs;
+#[cfg(test)]
 mod tests_lds;
 #[cfg(test)]
 mod tests_barrier_flow;

@@ -74,6 +74,8 @@ enum Ty {
 pub struct Outcome {
     /// Every variable's final value, by id.
     pub vars: HashMap<u32, Val>,
+    /// Every variable as it stood at each `OpEmitVertex`, in order.
+    pub emitted: Vec<HashMap<u32, Val>>,
 }
 
 pub fn f16_to_f32(h: u32) -> f32 {
@@ -234,6 +236,7 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
     let mut prev = 0u32;
     let mut current = 0u32;
     let mut steps = 0u64;
+    let mut emitted: Vec<HashMap<u32, Val>> = Vec::new();
     loop {
         steps += 1;
         assert!(steps < 5_000_000, "the module does not stop");
@@ -286,7 +289,8 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
                     value.expect("a phi with no edge from the previous block"),
                 );
             }
-            246 | 247 | 71 | 72 | 5 | 6 => {}
+            218 => emitted.push(vars.clone()),
+            219 | 246 | 247 | 71 | 72 | 5 | 6 => {}
             61 => {
                 let Val::Ptr(var, path) = get(&vals, o[2]) else {
                     panic!("load through a non-pointer")
@@ -325,7 +329,7 @@ pub fn run_with(module: &[u8], builtins: &[(u32, Val)]) -> Outcome {
         }
         let _ = (&var_types, current);
     }
-    Outcome { vars }
+    Outcome { vars, emitted }
 }
 
 fn zero_of(types: &HashMap<u32, Ty>, ty: u32) -> Val {
