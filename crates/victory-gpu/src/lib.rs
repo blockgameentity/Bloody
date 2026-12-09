@@ -192,6 +192,7 @@ mod tdr;
 mod texture;
 pub mod remap;
 #[cfg(not(windows))]
+mod args_snap;
 mod texcopy;
 pub mod present_timeline;
 pub mod timeline;

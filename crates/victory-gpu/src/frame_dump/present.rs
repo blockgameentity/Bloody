@@ -22,6 +22,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let mut st = state().lock();
     let passes = std::mem::take(&mut st.passes);
     let dispatches = std::mem::take(&mut st.dispatches);
+    let (dispatch_log, dispatch_values) = super::dispatches::take();
     let draw_inputs = std::mem::take(&mut st.draw_inputs);
     let pass_indirects = std::mem::take(&mut st.pass_indirects);
     // Retain `root_constants_slot4` across presents: frame N+1 command lists
@@ -63,6 +64,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         "frame={frame} shown={shown_str} passes={} draws={total_draws} dispatches={dispatches}\n",
         passes.len()
     ));
+    out.push_str(&super::dispatches::format_section(&dispatch_log, &dispatch_values));
     out.push_str(&preview::audit_material_chain(
         &passes,
         &st.root_constants_slot4,

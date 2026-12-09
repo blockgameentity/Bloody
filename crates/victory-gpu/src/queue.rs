@@ -1012,13 +1012,17 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let Some(shared) = crate::record::shared() else {
         return;
     };
+    let streams = crate::args_snap::inject(shared.device(), streams);
     crate::list::views::capture_draw_bind();
-    crate::frame_dump::record_submission(&streams);
     crate::record::contention_line();
     let lane = crate::record::submit2::select_lane(
         queue_kind,
         shared.has_async_compute(),
         &streams,
+    );
+    let dump_seq = crate::frame_dump::record_submission(
+        &streams,
+        if lane == crate::record::QueueLane::Compute { "compute" } else { "direct" },
     );
     let has_value_wait = crate::list::take_value_waits_any(lists);
     let is_compute = lane == crate::record::QueueLane::Compute;
@@ -1077,6 +1081,8 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
             }
             #[cfg(not(windows))]
             crate::texcopy::issued_on(is_compute, value, &streams);
+            crate::frame_dump::dispatches::note_value(dump_seq, value);
+            crate::args_snap::issued_on(is_compute, value, &streams);
             if let Ok(done) = recorder_guard.completed() {
                 let (gfx_done, comp_done) = if is_compute {
                     (
@@ -1244,6 +1250,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     #[cfg(not(windows))]
     if let Some(done) = completed {
         crate::texcopy::completed_on(is_compute, done);
+        crate::args_snap::completed_on(is_compute, done);
     }
     #[cfg(windows)]
     let _ = completed;

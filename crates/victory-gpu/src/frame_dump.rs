@@ -16,9 +16,8 @@
 //! — every row reads `not probed`.
 
 mod convert;
-// The image rules of a per-pass dump (PLAN §24 R3): what picture a target is
-// made into, decided from the console format. Pure, and not yet called by the
-// readback that would use it (`passes::dump_passes`).
+pub(crate) mod dispatches;
+// Image rules of a per-pass dump (PLAN §24 R3); not yet called by `passes::dump_passes`.
 mod dump;
 mod image;
 mod order;
@@ -30,7 +29,6 @@ mod probe;
 mod proxy_audit;
 use probe::{probe_path, write_probe_list};
 mod preview;
-
 pub(crate) use present::on_present;
 pub(crate) use preview::{capture_draw_inputs, record_draw_inputs};
 mod quads;
@@ -305,9 +303,10 @@ fn state() -> &'static Mutex<FrameState> {
 }
 
 /// Records all passes and draws in `streams` into the current frame buffer.
-pub(crate) fn record_submission(streams: &[Stream]) {
+pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
+    let seq = dispatches::record_streams(streams, lane);
     if dump_path().is_none() && !pass_targets_enabled() && probe_path().is_none() {
-        return;
+        return seq;
     }
     let mut st = state().lock();
     capture_draw_inputs(&mut st);
@@ -594,6 +593,7 @@ pub(crate) fn record_submission(streams: &[Stream]) {
             }
         }
     }
+    seq
 }
 
 #[cfg(test)]

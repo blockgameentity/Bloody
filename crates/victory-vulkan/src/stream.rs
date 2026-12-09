@@ -538,6 +538,23 @@ pub mod handles {
         format.as_raw()
     }
 
+    /// A pipeline handle from its raw number (frame-dump and test streams).
+    pub fn pipeline(raw: u64) -> ash::vk::Pipeline {
+        use ash::vk::Handle as _;
+        ash::vk::Pipeline::from_raw(raw)
+    }
+
+    /// The null pipeline layout.
+    pub fn no_layout() -> ash::vk::PipelineLayout {
+        ash::vk::PipelineLayout::null()
+    }
+
+    /// Raw handle value of a `VkBuffer`.
+    pub fn buffer_raw(buffer: ash::vk::Buffer) -> u64 {
+        use ash::vk::Handle as _;
+        buffer.as_raw()
+    }
+
     /// Raw handle value of a `VkPipeline` for diagnostics and frame dumps.
     pub fn pipeline_raw(pipeline: ash::vk::Pipeline) -> u64 {
         use ash::vk::Handle as _;

@@ -209,6 +209,9 @@ fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {
 pub(crate) fn note_compute_dispatch(list_id: usize) {
     if !active() { return; }
     let params = crate::list::roots::parameters(true);
+    if let Some((_, label, _)) = current_compute_shader(list_id) {
+        crate::args_snap::trace::dispatch(&label, &params);
+    }
     let mut addrs = Vec::with_capacity(params.len() * 2);
     for (_slot, addr) in params {
         if addr < 0x10000 { continue; }
@@ -216,6 +219,12 @@ pub(crate) fn note_compute_dispatch(list_id: usize) {
         push_table_addrs(addr, &mut addrs);
     }
     tracker().lock().note_compute_dispatch_addrs(list_id, crate::frame::current(), &addrs);
+}
+
+/// The title address an indirect call read its arguments from, for the buffer and
+/// offset a stream names.
+pub(crate) fn host_addr_of(buf: Buffer, offset: u64) -> Option<u64> {
+    tracker().lock().indirect_samples.get(&(buf, offset)).map(|s| s.host_addr)
 }
 
 pub(crate) fn note_indirect(kind: u32, address: u64, count_word: Option<u32>, words: [u32; 3], nonzero: bool) {
