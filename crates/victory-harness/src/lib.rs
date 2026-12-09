@@ -17,6 +17,7 @@ pub mod gpu_bisect;
 pub mod gpu_guard;
 pub mod gpu_lines;
 pub mod gpu_strikes;
+pub mod hot_pipelines;
 pub mod hot_shaders;
 pub mod kernel_fault;
 pub mod picture;

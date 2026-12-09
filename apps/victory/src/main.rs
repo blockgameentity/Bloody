@@ -30,6 +30,7 @@ mod windowed;
 // The Vulkan half of precompile: every host but Windows, which builds D3D12.
 #[cfg(windows)]
 mod warm;
+mod warm_pipelines;
 #[cfg(not(windows))]
 mod warm_vulkan;
 
@@ -366,6 +367,12 @@ enum Command {
         /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
         #[arg(long)]
         warm: Option<PathBuf>,
+        /// With `--warm`: also build the pipelines a run recorded
+        /// (`hot-pipelines.txt`, graphics and compute) into the Vulkan
+        /// pipeline cache a run loads, on `--jobs` threads. Needs a Vulkan
+        /// device; run inside the dev shell.
+        #[arg(long, requires = "warm")]
+        warm_pipelines: Option<PathBuf>,
     },
     /// Everything made ahead of a run, so that no run makes it mid-frame:
     /// every shader container in the title's folder translated into the
@@ -526,6 +533,7 @@ fn main() -> Result<()> {
             list,
             jobs,
             warm,
+            warm_pipelines,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT")
@@ -544,7 +552,7 @@ fn main() -> Result<()> {
                 victory_shader::emit::set_host_max_wave(n);
             }
             if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs);
+                return translate::warm(paths, &file, jobs, warm_pipelines.as_deref());
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }

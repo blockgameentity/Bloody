@@ -258,6 +258,7 @@ pub(crate) fn bind_for(
                 // ahead of weathering/decal passes on `FastGraphics`.
                 let lighting_or_sky = non_mesh && color.first() == Some(&97);
                 if !slot.started.swap(true, Ordering::AcqRel) {
+                    super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements);
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     let slot_job = slot.clone();
@@ -540,6 +541,18 @@ fn unsupported_graphics_stage(shaders: &[Arc<Shader>], mesh_supported: bool) -> 
             !matches!(s.stage, "vertex" | "pixel") && !(mesh_supported && s.stage == "mesh")
         })
         .map(|s| s.stage)
+}
+
+/// Builds one graphics pipeline now, on the calling thread, into the run's
+/// cache (`hot_pipelines::build`, the warm boot). `true` when it was made.
+pub(super) fn warm(
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+    elements: &[(u32, u32, u32)],
+) -> bool {
+    make(shaders, color, depth, topology, elements, combined_spirv_len(shaders)).is_some()
 }
 
 /// The pipeline a title pipeline's containers make, or `None`.

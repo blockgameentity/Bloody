@@ -112,11 +112,13 @@ pub fn warm_all(options: &Options) -> Result<()> {
     if !options.warm_all_used {
         return hot_shaders::warm_from(options);
     }
+    let mut pipelines = None;
     let mut merged = BTreeSet::new();
     let src = options.warm_from.clone().unwrap_or_else(|| PathBuf::from("latest"));
     match hot_shaders::resolve_warm_for_run(&src, &options.out) {
         Ok(file) => {
             let text = std::fs::read_to_string(&file)?;
+            pipelines = crate::hot_pipelines::beside(&file);
             let hot = hashes_in_text(&text);
             println!("warm-all-used {} hot shaders from {}", hot.len(), file.display());
             merged.extend(hot);
@@ -171,7 +173,7 @@ pub fn warm_all(options: &Options) -> Result<()> {
     let file = options.out.join("warm-all-used.txt");
     std::fs::write(&file, render(&merged))?;
     println!("warm-all-used {} distinct shaders -> {}", merged.len(), file.display());
-    hot_shaders::run_translate_warm(options, &file)
+    hot_shaders::run_translate_warm_with(options, &file, pipelines)
 }
 
 #[cfg(test)]

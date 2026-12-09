@@ -1309,6 +1309,8 @@ pub mod precompile_status;
 #[cfg(not(windows))]
 pub mod warm_book;
 #[cfg(not(windows))]
+pub mod hot_pipelines;
+#[cfg(not(windows))]
 pub(crate) mod draw_state;
 /// What the pipeline key costs: distinct values per key field, per run.
 #[cfg(not(windows))]

@@ -160,7 +160,15 @@ struct Checks<'a> {
 /// translated into the run's shader cache, on `jobs` threads; nothing is
 /// made on the GPU. A run of the title then finds them there instead of
 /// translating each at its first use.
-pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()> {
+pub fn warm(
+    paths: Vec<PathBuf>,
+    file: &Path,
+    jobs: Option<usize>,
+    pipelines: Option<&Path>,
+) -> Result<()> {
+    let entries = crate::warm_pipelines::load(pipelines)?;
+    let kept = Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new());
+    let needed = crate::warm_pipelines::needed(&entries);
     // `--warm all`: every container found, whatever its hash.
     let all = file.as_os_str() == "all";
     let mut wanted: HashSet<String> = HashSet::new();
@@ -179,6 +187,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             file.display()
         );
     }
+    wanted.extend(needed.iter().cloned());
     // `VICTORY_WARM_SECONDS=<n>`: stop taking new shaders after n seconds
     // (what is done stays in the cache; the next warm-up goes on from there).
     let limit = std::env::var("VICTORY_WARM_SECONDS")
@@ -239,6 +248,9 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                     &bytes,
                                 );
                             }
+                            if needed.contains(&hash) {
+                                kept.lock().insert(hash.clone(), bytes.to_vec());
+                            }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
                                 println!(
@@ -285,6 +297,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
         translated + there + failed,
         began.elapsed().as_secs_f64()
     );
+    crate::warm_pipelines::build(&entries, kept.into_inner(), threads)?;
     Ok(())
 }
 

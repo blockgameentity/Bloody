@@ -21,6 +21,7 @@ mod gpu_bisect;
 mod gpu_guard;
 mod gpu_lines;
 mod gpu_strikes;
+mod hot_pipelines;
 mod hot_shaders;
 mod kernel_fault;
 mod picture;
