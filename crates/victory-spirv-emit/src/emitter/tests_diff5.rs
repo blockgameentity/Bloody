@@ -104,6 +104,12 @@ fn differential_scalar_bitwise_and_64bit_ops() {
                     mismatches.push(format!("{name}({a:#x}, {b:#x}): got {got:#x} want {want:#x}"));
                     break 'outer;
                 }
+                if name != "s_mul_i32" {
+                    if let Some(m) = super::tests_diff_scc::scc_mismatch(name, op, super::tests_diff_scc::sop2_word(opcode), [a, b], [a, b]) {
+                        mismatches.push(m);
+                        break 'outer;
+                    }
+                }
             }
         }
     }

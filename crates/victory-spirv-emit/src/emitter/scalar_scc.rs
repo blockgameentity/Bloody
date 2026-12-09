@@ -114,3 +114,17 @@ impl Emitter<'_> {
         self.store_bit(b, victory_shader::ir::Reg::Scc, nonzero);
     }
 }
+
+impl Emitter<'_> {
+    /// `s_addk_i32`: SCC = signed overflow of `old + imm` (RDNA2 ISA:
+    /// `SCC = (tmp[31] == SIMM16[15]) && (tmp[31] != D[31])`).
+    pub(super) fn store_scc_addk(&mut self, b: &mut Builder, old: Id, imm: Id, sum: Id) {
+        let i32_ = self.types.i32_;
+        let a_r = b.bitwise_xor(i32_, old, sum);
+        let c_r = b.bitwise_xor(i32_, imm, sum);
+        let both = b.bitwise_and(i32_, a_r, c_r);
+        let zero = b.constant_i32(0);
+        let overflow = b.slt(self.types.bool_, both, zero);
+        self.store_bit(b, victory_shader::ir::Reg::Scc, overflow);
+    }
+}

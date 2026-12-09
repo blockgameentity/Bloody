@@ -407,6 +407,10 @@ fn differential_bitfield_half_and_scalar_opcodes() {
                 ));
                 break;
             }
+            if let Some(m) = super::tests_diff_scc::scc_mismatch(name, op, super::tests_diff_scc::sop2_word(opcode), [src, ctrl], [src, ctrl]) {
+                mismatches.push(m);
+                break;
+            }
         }
     }
 

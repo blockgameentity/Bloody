@@ -72,6 +72,9 @@ impl<'a> Emitter<'a> {
                 b.imul(self.types.i32_, old, literal)
             };
             self.store_i32(b, dst, out);
+            if name == "s_addk_i32" {
+                self.store_scc_addk(b, old, literal, out);
+            }
             return Ok(());
         }
         let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
@@ -697,7 +700,13 @@ impl<'a> Emitter<'a> {
         // 64-bit scalar moves, bitwise ops, and `s_cselect_b64` write both
         // `dst` and `dst + 1` (whether `dst` is `EXEC` or a regular SGPR pair).
         let second = src.get(1).copied().unwrap_or(a_reg);
-        let high = self.pair_high_of(b, inst, name, dst, a_reg, second);
+        // `s_getpc_b64` writes both dwords of its pair; the PC has no host
+        // meaning, so both are 0 (the low one is stored above).
+        let high = if name == "s_getpc_b64" {
+            Some(b.constant_i32(0))
+        } else {
+            self.pair_high_of(b, inst, name, dst, a_reg, second)
+        };
         if let Some(high) = high
             && let Reg::S(code) = dst
         {

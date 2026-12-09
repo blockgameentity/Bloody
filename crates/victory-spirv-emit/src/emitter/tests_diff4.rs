@@ -248,6 +248,10 @@ fn differential_scalar_carry_and_cmp() {
                 mismatches.push(format!("s_absdiff_i32({a:#x}, {b:#x}): got {got:#x} want {want:#x}"));
                 break 'abs_outer;
             }
+            if let Some(m) = super::tests_diff_scc::scc_mismatch("s_absdiff_i32", Op::SAbsdiffI32, super::tests_diff_scc::sop2_word(0x2c), [a, b], [a, b]) {
+                mismatches.push(m);
+                break 'abs_outer;
+            }
         }
     }
 

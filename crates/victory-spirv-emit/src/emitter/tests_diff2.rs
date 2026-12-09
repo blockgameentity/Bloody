@@ -154,6 +154,10 @@ fn differential_shifts_bitops_and_flbit() {
                     ));
                     break 'outer;
                 }
+                if let Some(m) = super::tests_diff_scc::scc_mismatch(name, op, super::tests_diff_scc::sop2_word(opcode), [val, sh], [val, sh & 31]) {
+                    mismatches.push(m);
+                    break 'outer;
+                }
             }
         }
     }
