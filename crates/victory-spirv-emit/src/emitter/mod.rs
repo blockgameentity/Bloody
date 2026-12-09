@@ -43,6 +43,9 @@ pub mod finite;
 mod flat;
 mod flow;
 mod guard;
+pub(crate) mod gvn;
+#[cfg(test)]
+mod tests_gvn;
 mod half;
 mod half_packed;
 mod heap_chain;

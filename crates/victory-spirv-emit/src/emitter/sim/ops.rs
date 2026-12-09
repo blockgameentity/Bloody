@@ -231,6 +231,8 @@ pub(super) fn exec(
             (Ty::Float, Val::Int(b)) => Val::Float(f32::from_bits(b)),
             (Ty::Int(32), Val::Float(f)) => int(f.to_bits()),
             (Ty::Int(32), Val::Int(b)) => int(b),
+            // A physical-storage pointer re-typed (the guard reads a table word as a `u64`).
+            (Ty::Pointer(_), Val::Phys(a)) => Val::Phys(a),
             (other, value) => panic!("bitcast of {value:?} to {other:?}"),
         }),
         109 | 110 => {

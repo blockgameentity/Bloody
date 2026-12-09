@@ -361,6 +361,7 @@ fn assemble<'a>(
     let spirv = module.finish("main", |b, function| {
         emitter.run(b, function);
     });
+    let spirv = crate::emitter::gvn::run(spirv, &crate::emitter::gvn::Roles::of(&emitter.helpers));
     (spirv, emitter)
 }
 

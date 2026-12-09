@@ -170,23 +170,20 @@ impl<'a> Emitter<'a> {
         b.load(u64_, at)
     }
 
-    /// The `u64` at byte `at` of the table: two dwords of the physical
-    /// `u32[]` the module already declares, low then high.
-    ///
-    /// Dwords and not a `u64[]`: the builder caches one `u64[]` type, the
-    /// parameter block's, and decorating it a second time with its stride is
-    /// "decorated with ArrayStride multiple times".
+    /// The 8-aligned `u64` at byte `offset` of the table, one `Aligned 8` load
+    /// through a bitcast of the dword pointer (a `u64[]` would be a second
+    /// stride decoration of the builder's cached `u64[]` type).
     fn word_at(&self, b: &mut Builder, dwords: Id, offset: Id) -> Id {
+        // One 8-byte load: every caller reads at a multiple of 8 from a table
+        // the host places on a 256-byte slot (`sanitize_publish::SLOT_BYTES`;
+        // `HEADER_TABLE_AT`, the hot entries and the 16-byte range entries are
+        // all 8-aligned). Two dword loads and the widening were 9 instructions
+        // of the ~130 every guarded access expands to once the driver inlines it.
         let u64_ = b.int(64, false);
-        let lo_ptr = self.dword_pointer(b, dwords, offset, 0);
-        let hi_ptr = self.dword_pointer(b, dwords, offset, 1);
-        let lo = b.load_aligned(self.types.u32_, lo_ptr, 4);
-        let hi = b.load_aligned(self.types.u32_, hi_ptr, 4);
-        let lo64 = b.uconvert(u64_, lo);
-        let hi64 = b.uconvert(u64_, hi);
-        let shift = b.constant_u64(32);
-        let high = b.shift_left(u64_, hi64, shift);
-        b.bitwise_or(u64_, lo64, high)
+        let ptr = self.dword_pointer(b, dwords, offset, 0);
+        let wide = b.pointer(StorageClass::PhysicalStorageBuffer, u64_);
+        let ptr = b.bitcast(wide, ptr);
+        b.load_aligned(u64_, ptr, 8)
     }
 
     /// Whether `span` bytes at `base + offset` lie wholly inside one of the
