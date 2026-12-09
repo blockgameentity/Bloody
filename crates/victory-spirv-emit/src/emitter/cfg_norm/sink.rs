@@ -15,7 +15,8 @@
 //! `p` as before. Nothing is duplicated, and each path runs the same blocks in
 //! the same order.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet};
+use victory_spirv::det::{HashMap};
 
 use super::{NormCfg, NormKind, NormNode};
 use crate::emitter::cfg_graph::{

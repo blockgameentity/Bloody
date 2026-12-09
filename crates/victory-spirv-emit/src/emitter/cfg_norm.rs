@@ -15,14 +15,15 @@
 //!    sub-region cloning (never cloning `s_barrier` blocks) so every selection
 //!    header dominates its entire selection construct.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use victory_spirv::det::HashMap;
 
 use victory_shader::structure::LaneExit;
 
 mod sink;
 
 use super::cfg_graph::{
-    bit_is_set, dominators, immediate_postdom, is_reducible, natural_loops, post_dominators,
+    bit_is_set, dom_children, dominated_by, dominators, dominators_with_idom, immediate_postdom, is_reducible, natural_loops, post_dominators,
     reachable_from_entry, reachable_preds,
 };
 
@@ -308,7 +309,8 @@ impl NormCfg {
             let succs = self.succs_vec();
             let reach = reachable_from_entry(&succs);
             let preds = reachable_preds(&succs, &reach);
-            let dom = dominators(&reach, &preds);
+            let (dom, idom) = dominators_with_idom(&reach, &preds);
+            let children = dom_children(&idom);
             if !is_reducible(&succs, &reach, &dom) {
                 return;
             }
@@ -319,7 +321,7 @@ impl NormCfg {
             let mut loop_order: Vec<usize> = loops.keys().copied().collect();
             loop_order.sort_by_key(|&h| (loops[&h].len(), h));
             let mut inner_loop: Vec<Option<usize>> = vec![None; n];
-            let mut loop_exit: HashMap<usize, Option<usize>> = HashMap::new();
+            let mut loop_exit: HashMap<usize, Option<usize>> = HashMap::default();
             for &h in &loop_order {
                 let body = &loops[&h];
                 for &b in body {
@@ -349,10 +351,8 @@ impl NormCfg {
                 }
                 let m_h = sel_merge[h];
                 let enc = inner_loop[h];
-                for u in 0..n {
-                    if !reach[u]
-                        || !bit_is_set(&dom[u], h)
-                        || m_h.is_some_and(|m| bit_is_set(&dom[u], m))
+                for u in dominated_by(&children, h) {
+                    if m_h.is_some_and(|m| bit_is_set(&dom[u], m))
                         || enc.is_some_and(|lh| !loops[&lh].contains(&u))
                     {
                         continue;
@@ -390,7 +390,7 @@ impl NormCfg {
                 break;
             };
             let region_set: BTreeSet<usize> = region.iter().copied().collect();
-            let mut remap: HashMap<usize, usize> = HashMap::with_capacity(region.len());
+            let mut remap: HashMap<usize, usize> = HashMap::with_capacity_and_hasher(region.len(), Default::default());
             for &old in &region {
                 let new_id = self.nodes.len();
                 self.nodes.push(self.nodes[old].clone());

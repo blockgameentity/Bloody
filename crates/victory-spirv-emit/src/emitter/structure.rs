@@ -21,7 +21,8 @@
 //! 4. **Final-graph reverse postorder** over all real and synthetic nodes so
 //!    every block is emitted after its dominator.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_shader::structure::LaneExit;
 
@@ -177,7 +178,7 @@ impl Structured {
         let post = post_dominators(&succs, &reachable);
 
         // Compute logical merges for loops and selections.
-        let mut loop_logical: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut loop_logical: HashMap<usize, Option<usize>> = HashMap::default();
         for &h in &loop_headers_inner_first {
             let body = &loop_bodies[&h];
             let exits_set: BTreeSet<usize> = body
@@ -201,7 +202,7 @@ impl Structured {
             }
         }
 
-        let mut sel_logical: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut sel_logical: HashMap<usize, Option<usize>> = HashMap::default();
         for i in 0..n {
             if !reachable[i] || succs[i].len() < 2 {
                 continue;
@@ -292,8 +293,8 @@ impl Structured {
             (dom_depth[c.header()], is_sel, c.header())
         });
 
-        let mut claimed_real: HashSet<usize> = HashSet::new();
-        let mut eff_merge: HashMap<Construct, Target> = HashMap::new();
+        let mut claimed_real: HashSet<usize> = HashSet::default();
+        let mut eff_merge: HashMap<Construct, Target> = HashMap::default();
         let mut trampolines: Vec<TrampolinePlan> = Vec::new();
         let mut trampoline_owner: Vec<(Construct, usize)> = Vec::new();
         let mut synthetic_merges: Vec<bool> = Vec::new();
@@ -426,7 +427,7 @@ impl Structured {
             .collect();
 
         // Redirect all edges through back-edges, trampolines, and edge shims.
-        let mut edge_targets: HashMap<(usize, usize), Target> = HashMap::new();
+        let mut edge_targets: HashMap<(usize, usize), Target> = HashMap::default();
         let mut edge_shims: Vec<EdgeShimPlan> = Vec::new();
         for (u, targets) in succs.iter().enumerate() {
             if !reachable[u] {

@@ -28,7 +28,7 @@
 //!
 //! [`Structured::guards`]: victory_shader::structure::Structured
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_shader::gfx10::Fields;
 use victory_shader::ir::{Inst, Reg, Value};

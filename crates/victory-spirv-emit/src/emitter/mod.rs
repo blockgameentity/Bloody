@@ -170,7 +170,7 @@ mod tests_register;
 #[cfg(test)]
 mod tests_valu;
 
-use std::collections::HashMap;
+use victory_spirv::det::HashMap;
 
 use victory_shader::binding::UserData;
 use victory_shader::gfx10::{Fields, Operand};
@@ -375,7 +375,7 @@ pub(crate) struct Emitter<'a> {
     /// dynamic address offsets (`Address::dynamic`) or register-address dwords
     /// (`Address::register`), so an in-place clobber such as
     /// `s_load_dwordx4 s[0:3], s[heap], s0` cannot corrupt later table lookups.
-    pub(crate) addr_terms: std::collections::HashSet<Value>,
+    pub(crate) addr_terms: victory_spirv::det::HashSet<Value>,
     pub(crate) addr_vars: HashMap<Value, Id>,
     /// The `VICTORY_PTR_CHECK` guard, when the switch is on ([`ptr_check`]).
     /// `None` everywhere else: an unset switch emits no instruction at all.
@@ -411,7 +411,7 @@ pub(crate) struct Emitter<'a> {
     /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
     /// wave64 shader spills uniform SGPRs into lanes `>= host_lanes` (`32..64`)
     /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
-    pub(crate) hi_lane_keys: std::collections::HashSet<(u8, u32)>,
+    pub(crate) hi_lane_keys: victory_spirv::det::HashSet<(u8, u32)>,
     pub(crate) hi_lane_spills: HashMap<(u8, u32), Id>,
 }
 
@@ -424,7 +424,7 @@ impl<'a> Emitter<'a> {
         io: &'a Io,
         res: &'a Resources,
     ) -> Emitter<'a> {
-        let mut regs = HashMap::new();
+        let mut regs = HashMap::default();
         for (reg, value) in &ir.inputs {
             regs.insert(*value, *reg);
         }
@@ -483,7 +483,7 @@ impl<'a> Emitter<'a> {
                 ext_sampled: [SampledBinding::NONE; 8],
                 ext_storage: [StorageBinding::NONE; 8],
             },
-            vars: HashMap::new(),
+            vars: HashMap::default(),
             regs,
             labels: Vec::new(),
             block: Id(0),
@@ -492,18 +492,18 @@ impl<'a> Emitter<'a> {
             samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
-            diagrams: lanes::Diagrams::new(),
+            diagrams: lanes::Diagrams::default(),
             glsl_set: Id(0),
             gap: None,
             returned: false,
             decls_at: None,
             cfg: structure::Structured::default(),
-            loop_steps: HashMap::new(),
+            loop_steps: HashMap::default(),
             exit_vars: Vec::new(),
             current_node: 0,
             node_labels: Vec::new(),
-            loop_body_labels: HashMap::new(),
-            loop_continue_labels: HashMap::new(),
+            loop_body_labels: HashMap::default(),
+            loop_continue_labels: HashMap::default(),
             trampoline_labels: Vec::new(),
             synthetic_merge_labels: Vec::new(),
             edge_shim_labels: Vec::new(),
@@ -522,7 +522,7 @@ impl<'a> Emitter<'a> {
             guards: guard::Guards::new(st),
             udiv: udiv::Plan::build(ir, st),
             addr_terms: Self::collect_addr_terms(res),
-            addr_vars: HashMap::new(),
+            addr_vars: HashMap::default(),
             ptr_check: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
@@ -538,7 +538,7 @@ impl<'a> Emitter<'a> {
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
-            hi_lane_spills: HashMap::new(),
+            hi_lane_spills: HashMap::default(),
         }
     }
 
@@ -548,8 +548,8 @@ impl<'a> Emitter<'a> {
     fn collect_hi_lane_spills(
         ir: &Program,
         host_lanes: u32,
-    ) -> std::collections::HashSet<(u8, u32)> {
-        let mut keys = std::collections::HashSet::new();
+    ) -> victory_spirv::det::HashSet<(u8, u32)> {
+        let mut keys = victory_spirv::det::HashSet::default();
         if !ir.wave64 || host_lanes >= wave::CONSOLE_WAVE {
             return keys;
         }

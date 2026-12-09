@@ -13,7 +13,7 @@
 //! Nothing here runs for a wave32 program: a mask is one dword there
 //! (`self.ir.wave64` is false) and the arms are unchanged.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Program, Reg};
@@ -56,7 +56,7 @@ impl WaveMaskBcnt {
     ];
 
     pub(crate) fn from_program(ir: &Program) -> Self {
-        let mut tracked = HashSet::new();
+        let mut tracked = HashSet::default();
         for block in &ir.blocks {
             for inst in &block.insts {
                 if inst.name() == "s_bcnt1_i32_b64"
@@ -102,7 +102,7 @@ impl WaveMaskBcnt {
                 break;
             }
         }
-        Self { tracked, vars: HashMap::new() }
+        Self { tracked, vars: HashMap::default() }
     }
 }
 

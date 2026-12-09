@@ -18,11 +18,20 @@ use super::cfg_graph::set_bit;
 /// predecessor lists are `preds` (entry node `0`). Unreachable nodes get an
 /// empty set; node `0` dominates itself only.
 pub(crate) fn dominators(reachable: &[bool], preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    dominators_with_idom(reachable, preds).0
+}
+
+/// [`dominators`] and each reachable node's immediate dominator (`usize::MAX`
+/// for unreachable nodes; the entry is its own).
+pub(crate) fn dominators_with_idom(
+    reachable: &[bool],
+    preds: &[Vec<usize>],
+) -> (Vec<Vec<u64>>, Vec<usize>) {
     let n = reachable.len();
     let words = n.div_ceil(64);
     let mut dom: Vec<Vec<u64>> = vec![Vec::new(); n];
     if n == 0 {
-        return dom;
+        return (dom, Vec::new());
     }
     // Successors of the reachable subgraph, from the predecessor lists.
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -95,7 +104,31 @@ pub(crate) fn dominators(reachable: &[bool], preds: &[Vec<usize>]) -> Vec<Vec<u6
             *d = vec![0u64; words];
         }
     }
-    dom
+    (dom, idom)
+}
+
+/// The dominator tree's child lists, from [`dominators_with_idom`]'s `idom`.
+pub(crate) fn dom_children(idom: &[usize]) -> Vec<Vec<usize>> {
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); idom.len()];
+    for (v, &d) in idom.iter().enumerate() {
+        if v != 0 && d != usize::MAX {
+            children[d].push(v);
+        }
+    }
+    children
+}
+
+/// Every node `h` dominates (itself included), ascending: the `u` with
+/// `reach[u] && bit_is_set(&dom[u], h)`, without scanning all nodes.
+pub(crate) fn dominated_by(children: &[Vec<usize>], h: usize) -> Vec<usize> {
+    let mut out = vec![h];
+    let mut i = 0;
+    while i < out.len() {
+        out.extend_from_slice(&children[out[i]]);
+        i += 1;
+    }
+    out.sort_unstable();
+    out
 }
 
 fn intersect(idom: &[usize], rpo: &[usize], mut a: usize, mut b: usize) -> usize {
@@ -244,6 +277,12 @@ mod tests {
                 dominators_fixpoint(&reach, &preds),
                 "round {round}, n {n}"
             );
+            let (dom, idom) = super::dominators_with_idom(&reach, &preds);
+            let children = super::dom_children(&idom);
+            for h in (0..n).filter(|&h| reach[h]) {
+                let old: Vec<usize> = (0..n).filter(|&u| reach[u] && super::super::cfg_graph::bit_is_set(&dom[u], h)).collect();
+                assert_eq!(super::dominated_by(&children, h), old, "subtree round {round}, n {n}, h {h}");
+            }
             let post = post_dominators_fixpoint(&succs, &reach);
             assert_eq!(
                 super::post_dominators(&succs, &reach),

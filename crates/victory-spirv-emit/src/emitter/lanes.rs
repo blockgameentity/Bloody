@@ -8,7 +8,7 @@
 //! becomes one expression per node. Nodes are memoised, so a condition two
 //! instructions share is emitted once.
 
-use std::collections::HashMap;
+use victory_spirv::det::HashMap;
 
 use victory_shader::structure::{Atom, Bool as Diagram};
 use victory_spirv::builder::Builder;
