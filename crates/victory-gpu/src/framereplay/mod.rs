@@ -16,6 +16,7 @@ mod memory;
 pub mod passes;
 mod pipes;
 mod run;
+mod split;
 #[cfg(test)]
 mod tests;
 
@@ -51,11 +52,14 @@ pub struct Options {
     pub retranslate_stages: Vec<String>,
     /// Only these submissions, both ends included (`--streams a..b`).
     pub streams: Option<(usize, usize)>,
+    /// One submission per render pass and per command outside a pass, the bound state re-sent
+    /// before each: a stream that runs long names its slow command (`--split`).
+    pub split: bool,
 }
 
 impl Options {
     pub fn new(capture: impl Into<PathBuf>) -> Options {
-        Options { capture: capture.into(), out: None, frames: 1, allow_incomplete: false, relocate: true, retranslate: None, retranslate_stages: vec!["pixel".into(), "compute".into()], streams: None }
+        Options { capture: capture.into(), out: None, frames: 1, allow_incomplete: false, relocate: true, retranslate: None, retranslate_stages: vec!["pixel".into(), "compute".into()], streams: None, split: false }
     }
 }
 

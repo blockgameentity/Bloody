@@ -68,6 +68,10 @@ pub struct Args {
     /// Replay only these submissions, both ends included (`0..68`, or one index).
     #[arg(long, value_name = "A..B")]
     pub streams: Option<String>,
+    /// One submission per render pass and per command outside a pass (the bound state re-sent
+    /// before each), each waited for under the stream bound: names a slow command.
+    #[arg(long)]
+    pub split: bool,
     /// Build the capture's pipelines into the on-disk pipeline caches and stop: opens a device but
     /// submits nothing, so run it under `scripts/heavy` (no GPU lock) before the locked replay.
     #[arg(long)]
@@ -130,6 +134,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     if let Some(s) = &args.streams {
         options.streams = Some(victory_gpu::framereplay::parse_streams(s).map_err(anyhow::Error::msg)?);
     }
+    options.split = args.split;
     if args.prepare {
         print!("{}", victory_gpu::framereplay::prepare(&options).map_err(anyhow::Error::msg)?);
         return Ok(());

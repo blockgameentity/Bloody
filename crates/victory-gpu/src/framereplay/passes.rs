@@ -13,6 +13,8 @@ use victory_vulkan::capture::CmdRec;
 pub struct Pass {
     pub streams: BTreeSet<usize>,
     pub draws: u64,
+    /// Draws recorded under a null host pipeline (the pipeline was not made yet at capture).
+    pub nulls: u64,
     pub attachments: Vec<u64>,
     /// Shader names (the part in parentheses of a pipeline label) with bind counts.
     pub shaders: BTreeMap<String, u64>,
@@ -72,6 +74,7 @@ pub fn collect(subs: &[Vec<CmdRec>], labels: &HashMap<u64, String>) -> Vec<(u64,
                 c if is_draw(c) => {
                     if let Some(p) = open.and_then(|raw| by.get_mut(&raw)) {
                         p.draws += 1;
+                        p.nulls += u64::from(bound.is_none_or(|b| b == 0));
                         let label = bound.and_then(|b| labels.get(&b)).map_or("(no pipeline)", String::as_str);
                         for n in names(label) {
                             *p.shaders.entry(n).or_default() += 1;
@@ -104,9 +107,10 @@ pub fn report(path: &std::path::Path) -> Result<String, String> {
         let top: Vec<String> = top.iter().take(4).map(|(n, k)| format!("{n} x{k}")).collect();
         let _ = writeln!(
             s,
-            "pass-{i:03}-{raw:x}  {w}x{h} fmt {f}  {}streams {span}, {} draws, {} attachments; {}",
+            "pass-{i:03}-{raw:x}  {w}x{h} fmt {f}  {}streams {span}, {} draws ({} null-bound), {} attachments; {}",
             if p.gbuffer() { "G-BUFFER " } else { "" },
             p.draws,
+            p.nulls,
             p.attachments.len(),
             top.join(", ")
         );
@@ -135,6 +139,7 @@ mod tests {
         let p = collect(&subs, &labels);
         assert_eq!(p.iter().map(|(r, _)| *r).collect::<Vec<_>>(), [7, 9]);
         assert_eq!((p[0].1.draws, p[0].1.streams.len()), (2, 2), "a draw outside a pass is not counted");
+        assert_eq!(p[0].1.nulls, 0);
         assert_eq!((p[1].1.draws, p[1].1.attachments.clone()), (2, vec![9, 10]));
         assert!(p[1].1.gbuffer() && !p[0].1.gbuffer());
         assert_eq!(names("compute:x"), Vec::<String>::new());

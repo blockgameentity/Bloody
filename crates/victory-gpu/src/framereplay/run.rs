@@ -175,7 +175,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let mut fixes = super::exec::Fixes::default();
     let bound = super::exec::stream_bound();
     let mut ms = Vec::new();
-    let mut slow: Vec<(u128, usize)> = Vec::new();
+    let mut slow: Vec<(u128, String)> = Vec::new();
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
@@ -186,13 +186,25 @@ pub fn run(opts: &Options) -> Result<String, String> {
                     fixes.dropped.push(format!("submission {si} command {ci} {}: {why}; dropped", rec.name()));
                 }
             }
-            let sub: Vec<CmdRec> = subs[si].iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, c)| c.clone()).collect();
-            let stream = stream_of(&sub, &maps).map_err(|e| format!("{text}decode of stream {si}: {e}"))?;
+            let pieces: Vec<(String, Vec<usize>)> = if opts.split {
+                super::split::segments(&subs[si])
+                    .into_iter()
+                    .map(|(prefix, own)| {
+                        let name = super::split::describe(si, &own, &open.submissions[si], &meta);
+                        (name, prefix.into_iter().chain(own).filter(|i| !drop.contains(i)).collect())
+                    })
+                    .collect()
+            } else {
+                vec![(format!("{si}"), (0..subs[si].len()).filter(|i| !drop.contains(i)).collect())]
+            };
+            for (piece, idx) in pieces {
+            let sub: Vec<CmdRec> = idx.iter().map(|i| subs[si][*i].clone()).collect();
+            let stream = stream_of(&sub, &maps).map_err(|e| format!("{text}decode of stream {piece}: {e}"))?;
             let value = shared.lock().execute_streams_with_waits(std::slice::from_ref(&stream), &[])?;
             let mut completed = || shared.lock().completed();
             let waited = super::exec::wait_bounded(&mut completed, value, bound);
             if let Ok(took) = &waited {
-                slow.push((took.as_micros(), si));
+                slow.push((took.as_micros(), piece.clone()));
             }
             if let Err(e) = waited {
                 let counts = validate::validate(&meta, std::slice::from_ref(&open.submissions[si]), &|_| true).counts;
@@ -202,7 +214,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 }
                 let _ = writeln!(text, "{}", super::exec::slowest(&slow));
                 let stopped = format!(
-                    "{text}STOPPED: stream {si} did not finish within {} ms ({e}); nothing after it was submitted. Its commands: {}",
+                    "{text}STOPPED: stream {piece} did not finish within {} ms ({e}); nothing after it was submitted. Its stream's commands: {}",
                     bound.as_millis(),
                     counts.join(",")
                 );
@@ -220,6 +232,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
                         std::process::exit(3);
                     }
                 }
+            }
             }
         }
         ms.push(t.elapsed().as_secs_f64() * 1e3);

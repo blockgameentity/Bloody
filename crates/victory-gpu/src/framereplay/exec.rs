@@ -123,10 +123,10 @@ pub(crate) fn drain(completed: &mut dyn FnMut() -> Result<u64, String>, value: u
     }
 }
 
-/// The five slowest streams, as `(microseconds, stream)` pairs, on one line.
-pub(crate) fn slowest(times: &[(u128, usize)]) -> String {
+/// The five slowest streams (or `--split` pieces), from `(microseconds, name)` pairs, on one line.
+pub(crate) fn slowest(times: &[(u128, String)]) -> String {
     let mut t = times.to_vec();
-    t.sort_unstable_by(|a, b| b.cmp(a));
+    t.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let top: Vec<String> = t.iter().take(5).map(|(us, si)| format!("{si} {:.1} ms", *us as f64 / 1e3)).collect();
     format!("slowest streams (submit to completion): {}", if top.is_empty() { "none".to_owned() } else { top.join(", ") })
 }
