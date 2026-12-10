@@ -1,6 +1,6 @@
 //! Memory instructions of the reference: scalar loads, raw buffer and global
 //! dword accesses, from the manual's addressing rules. Typed (format) buffer
-//! accesses, sub-dword and atomic accesses, LDS and images are not here, and
+//! accesses (`native_atomic.rs` has the buffer atomics), sub-dword accesses, LDS and images are not here, and
 //! refuse by name so the histogram says what is missing.
 
 use victory_shader::gfx10::{Fields, NULL, Operand};
@@ -65,6 +65,7 @@ impl Native<'_> {
                 self.image_zero(f).map(|()| true)
             }
             Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
+            Fields::Buffer { .. } if name.starts_with("buffer_atomic_") => self.buffer_atomic(name, f),
             Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
                 if name.starts_with("buffer_load_dword") || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>

@@ -28,7 +28,14 @@ const STORAGE_BUFFER: u32 = 12;
 const FUNCTION: u32 = 7;
 
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "1" || v == "spec")
+}
+
+/// `VICTORY_RESOLVE_LICM=spec`: also hoist a resolve that sits in a conditional block of the loop. The
+/// helpers check the table pointer and its range themselves (`ptr_check_admits`, `>= 64 KiB`), so a
+/// resolve that the loop would not have run is harmless: five guarded loads once per loop entry.
+fn speculative() -> bool {
+    std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "spec")
 }
 
 /// Hoists until no loop changes (at most four rounds, one nesting level each).
@@ -214,9 +221,19 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     for (h, latches, members) in &loops {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
+        let trace = std::env::var_os("VICTORY_LICM_TRACE").is_some();
+        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && roles.table.contains(&body[k].operands()[2])).count();
+        if trace {
+            let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
+            let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
+            eprintln!("LICM loop header=%{} blocks={} latches={} outside_preds={} resolves={} in_dominating_blocks={} writes_sb={}", body[blocks[*h].first - 1].operands()[0], members.len(), latches.len(), outside.len(), total, dom_calls, writes_sb);
+        }
         let [pre] = outside[..] else { continue };
         let term = blocks[pre].end - 1;
         if body[term].op != Op::Branch as u32 {
+            if trace {
+                eprintln!("LICM   preheader ends in op {} (not OpBranch): {} resolves stay", body[term].op, members.iter().map(|&bk| calls_in(bk)).sum::<usize>());
+            }
             continue;
         }
         let mut ins = term;
@@ -226,7 +243,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         let stored_in_loop = |var: u32| stores_at.get(&var).is_some_and(|v| v.iter().any(|&k| in_loop.contains(&block_of[k])));
         let mut memo: HashMap<u32, bool> = HashMap::new();
         for &bk in members {
-            if !latches.iter().all(|&l| dominates(&dom, bk, l)) {
+            if !speculative() && !latches.iter().all(|&l| dominates(&dom, bk, l)) {
                 continue;
             }
             for k in blocks[bk].first..blocks[bk].end {
@@ -236,6 +253,11 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                 }
                 let mut chain: Vec<usize> = Vec::new();
                 let ok = i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &mut memo, &mut chain));
+                if !ok && trace {
+                    let bad = i.operands()[3..].iter().find(|w| { let (mut c, mut m) = (Vec::new(), HashMap::new()); !invariant(**w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &mut m, &mut c) });
+                    let what = bad.map(|w| def.get(w).map_or("no def".to_owned(), |&d| format!("%{w} = op {}{}", body[d].op, if body[d].op == Op::Load as u32 { format!(" of %{} (fvar {}, escaped {}, stored in loop {})", body[d].operands()[2], fvars.contains(&body[d].operands()[2]), escaped.contains(&body[d].operands()[2]), stored_in_loop(body[d].operands()[2])) } else { String::new() })));
+                    eprintln!("LICM   stays: call %{} operand {:?}", i.operands()[1], what);
+                }
                 if ok {
                     chain.push(k);
                     chain.sort_unstable();
