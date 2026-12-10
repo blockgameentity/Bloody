@@ -250,7 +250,15 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
         let at = (offset - m.buffer_offset) as usize;
         let bytes = &cache[&m.section];
         let vals: Vec<u32> = (0..words).filter_map(|i| bytes.get(at + i * 4..at + i * 4 + 4)).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default())).collect();
-        let _ = writeln!(s, "  #{ci} {what} title {:#x}: {vals:?}", m.base + (offset - m.buffer_offset));
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bad = |b: &[u8]| victory_vulkan::capture::args::of(c).is_some_and(|(k, ..)| victory_vulkan::capture::args::absurd(k, b));
+        let mark = if bad(&raw) { "  ABSURD" } else { "" };
+        let _ = writeln!(s, "  #{ci} {what} title {:#x}: {vals:?}{mark}", m.base + (offset - m.buffer_offset));
+        if let Some(h) = open.meta.host_args.iter().find(|h| h.submission as usize == index && h.command as usize == ci) {
+            let kept: Vec<u32> = h.bytes.chunks_exact(4).take(words).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            let mark = if bad(&h.bytes[..(words * 4).min(h.bytes.len())]) { "  ABSURD" } else { "" };
+            let _ = writeln!(s, "      kept at submission: {kept:?}{mark}");
+        }
         let writers: Vec<String> = open.submissions[..=index].iter().enumerate().flat_map(|(si, sb)| sb.iter().enumerate().filter_map(move |(k, w)| match w {
             CmdRec::CopyBuffer { dst, dst_offset, size, .. } if *dst == buffer && offset >= *dst_offset && offset < dst_offset + size => Some(format!("{si}#{k}")),
             _ => None,
