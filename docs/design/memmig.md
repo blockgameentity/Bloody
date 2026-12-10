@@ -335,3 +335,32 @@ Tests: `tex_mark` emitter test (one load + one atomic or per sample, spirv-val c
 `VICTORY_TEX_FEEDBACK=1` (cold translate: the shader cache key changed, warm first or compare after a warm); read `tex.feedback.pumps/marks_seen`
 (marks_seen > 0 proves the shader marks arrive), `evicted`, `evict_reopened_slots`, `t.texture.*` re-uploads, fps p50/p99 against A and against no
 eviction at all (GPU ms of the top shaders: `--ab-live`).
+
+## 14. Read-hot placement (`VICTORY_DEVMEM_HOT_READS=N`) and where the GPU's reads come from
+
+Title buffers are host imports read over PCIe. The census already knew which granules the GPU wrote;
+it now also keeps, per 64 KiB granule, **read heat** (reads per frame, x16, a 7/8 moving average) and
+**read bytes** (`victory_devmem::ledger`).
+
+- **Measure (always with `VICTORY_DEVMEM=census`):** `devmem.read.host_bytes`, `devmem.read.vram_bytes`,
+  `devmem.read.vram_permille` (cumulative, from the roots of every compute dispatch and one in
+  `VICTORY_DEVMEM_DRAW_SAMPLE` (8) draws counted with that weight; attributed to VRAM when the executor
+  holds the granule at the time of the 1 s tick / 10 s counters dump). Bytes per frame =
+  delta / delta of `devmem.read.frame`. Not seen: vertex/index buffers (outside the roots) and bindless
+  resource-heap reads, so it is a lower bound of the PCIe traffic, exact for table/root-pointer reads.
+- **Place:** `policy::hot_candidates`: granules the GPU never wrote, the CPU quiet on (`Kind::ReadMostly`),
+  heat >= N, hottest first within `min(policy budget left, per-tick bytes, hot_room)`, no minimum run
+  (small constant buffers are the point). `hot_room` = `VICTORY_DEVMEM_HOT_PCT` (50, below the 55 % where
+  texture eviction starts) of the `VK_EXT_memory_budget` budget minus usage: 6 GiB on Pascal ->
+  3 GiB total, device-local use included. UMA keeps devmem off (unchanged).
+- **Coherence:** unchanged executor: every view is PROT_NONE before the copy, a CPU touch faults the
+  granule back (bytes read back from VRAM), the demotion goes into the ledger (CPU active -> not a
+  candidate for `quiet_frames`; two demotions ban it). Read-hot runs are also fed to the CPU-write scan
+  (uffd-wp / PAGEMAP_SCAN) so a write seen before the placement keeps the granule home.
+  `VICTORY_DEVMEM_RELEASE=1` then punches the host copy (no byte held twice).
+- **Limits:** granules the GPU writes keep going through `candidates` (unchanged); CPU-written hot data
+  (per-frame constant uploads) is not placed (stays zero-copy); the placement needs `VICTORY_DEVMEM=1
+  VICTORY_DEVMEM_EXEC=1` and a phys run covering the granule (same ban list as before).
+- Tests: ledger heat/bytes/hot_runs, policy hot_candidates (off by default, hottest within budget,
+  CPU/GPU-written excluded, cools off), `hot_room`, executor end-to-end (place, CPU touch fault-back,
+  not re-offered), gpu-side byte attribution and draw sampling.

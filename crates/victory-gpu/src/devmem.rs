@@ -24,6 +24,8 @@ mod exec;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
+pub(crate) mod hot;
+#[cfg(target_os = "linux")]
 mod watch;
 #[cfg(target_os = "linux")]
 mod retile;
@@ -96,6 +98,10 @@ pub(crate) fn state() -> &'static Mutex<State> {
         if let Some(mib) = std::env::var("VICTORY_DEVMEM_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
             policy.budget = mib << 20;
         }
+        #[cfg(target_os = "linux")]
+        {
+            policy.hot_heat16 = hot::heat_from_env();
+        }
         Mutex::new(State { ledger: Ledger::default(), policy })
     })
 }
@@ -111,6 +117,8 @@ fn class(address: u64) -> Class {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     let now = crate::frame::current();
+    #[cfg(target_os = "linux")]
+    exec::account_reads();
     let s = state().lock();
     out.push(("devmem.dispatches".into(), DISPATCHES.load(Relaxed)));
     out.push(("devmem.granules".into(), s.ledger.len() as u64));
@@ -124,6 +132,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
     bitmap_fields(out);
     #[cfg(target_os = "linux")]
     exec::fields(out);
+    #[cfg(target_os = "linux")]
+    hot::fields(out);
     let _ = GRANULE;
 }
 
@@ -147,6 +157,27 @@ pub(crate) fn on_dispatch(compute: bool) {
         s.ledger.note_gpu(a, n, false, frame, class(a));
     }
 }
+
+/// A draw is being recorded (roots flushed): one in `VICTORY_DEVMEM_DRAW_SAMPLE` is resolved like a
+/// dispatch and counted with that weight, reads only (a draw's writes are render targets).
+#[cfg(target_os = "linux")]
+pub(crate) fn on_draw() {
+    if mode() == Mode::Off || !hot::sample_draw() {
+        return;
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    exec::start();
+    let frame = crate::frame::current();
+    let (_, reads) = crate::taint::written_and_read(false);
+    let w = hot::draw_sample() as u32;
+    let mut s = state().lock();
+    for (a, n) in reads {
+        s.ledger.note_read_heat(a, n, frame, w);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn on_draw() {}
 
 static BITMAP_AT: AtomicU64 = AtomicU64::new(0);
 static BITMAP_POLLS: AtomicU64 = AtomicU64::new(0);

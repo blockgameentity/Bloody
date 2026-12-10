@@ -28,6 +28,38 @@ pub struct Granule {
     /// Frame of the last CPU touch seen (write fault, soft-dirty, our own host read); 0 = never.
     pub last_cpu_touch: u64,
     pub cpu_touches: u32,
+    /// Read heat: reads in `reads_frame` so far, and a per-frame average (x16) of the frames before.
+    pub reads_frame: u64,
+    pub reads_cur: u32,
+    pub reads_ema16: u32,
+    /// Bytes of reads that landed in this granule, total and as of the last `drain_read_bytes`.
+    pub read_bytes: u64,
+    pub read_bytes_acct: u64,
+}
+
+impl Granule {
+    /// Reads per frame (x16) as of `now`, without mutating: the average of the closed frames,
+    /// decayed 7/8 per frame, plus the open one when it is `now`.
+    pub fn heat16(&self, now: u64) -> u32 {
+        let gap = now.saturating_sub(self.reads_frame);
+        let mut ema = self.reads_ema16;
+        ema = ema - ema / 8 + self.reads_cur.saturating_mul(2);
+        for _ in 1..gap.min(48) {
+            ema -= ema / 8;
+        }
+        ema
+    }
+
+    /// Closes the open frame into the average once `frame` moves on. While a frame is open the
+    /// average already contains its reads so far (see `note_read_heat`).
+    fn roll(&mut self, frame: u64) {
+        if frame == self.reads_frame {
+            return;
+        }
+        self.reads_ema16 = self.heat16(frame);
+        self.reads_cur = 0;
+        self.reads_frame = frame;
+    }
 }
 
 /// How a granule is used, as far as it has been observed.
@@ -64,10 +96,51 @@ impl Ledger {
             if write {
                 e.gpu_writes += 1;
                 e.last_gpu_write = frame;
-            } else {
-                e.gpu_reads += 1;
             }
         }
+        if !write {
+            self.note_read_heat(base, len, frame, 1);
+        }
+    }
+
+    /// `weight` reads (a sampled draw stands for several) of `base..base+len` in `frame`: heat and
+    /// byte accounting. `note_gpu(.., false, ..)` calls it with weight 1.
+    pub fn note_read_heat(&mut self, base: u64, len: u64, frame: u64, weight: u32) {
+        let end = base + len.max(1);
+        for n in granules(base, len) {
+            let e = self.g.entry(n).or_default();
+            e.roll(frame);
+            e.gpu_reads += 1;
+            e.reads_cur = e.reads_cur.saturating_add(weight);
+            let (s, t) = (base.max(n * GRANULE), end.min((n + 1) * GRANULE));
+            e.read_bytes += (t - s) * u64::from(weight);
+        }
+    }
+
+    /// Read bytes accounted since the last call, per granule: `f(granule, bytes)`.
+    pub fn drain_read_bytes(&mut self, mut f: impl FnMut(u64, u64)) {
+        for (&n, e) in self.g.iter_mut() {
+            if e.read_bytes > e.read_bytes_acct {
+                f(n, e.read_bytes - e.read_bytes_acct);
+                e.read_bytes_acct = e.read_bytes;
+            }
+        }
+    }
+
+    /// Runs of consecutive granules the GPU never wrote whose read heat is at least `min_heat16`:
+    /// what the CPU-write scan must also watch before they are promoted.
+    pub fn hot_runs(&self, now: u64, min_heat16: u32) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (&n, e) in &self.g {
+            if e.gpu_writes != 0 || e.heat16(now) < min_heat16 {
+                continue;
+            }
+            match out.last_mut() {
+                Some((va, len)) if *va + *len == n * GRANULE => *len += GRANULE,
+                _ => out.push((n * GRANULE, GRANULE)),
+            }
+        }
+        out
     }
 
     pub fn note_cpu(&mut self, base: u64, len: u64, frame: u64) {
@@ -170,6 +243,47 @@ mod tests {
         let v: Vec<_> = granules(GRANULE - 1, 2).collect();
         assert_eq!(v, vec![0, 1]);
         assert_eq!(granules(0, 0).count(), 1);
+    }
+
+    #[test]
+    fn heat_is_reads_per_frame_and_decays() {
+        let mut l = Ledger::default();
+        for f in 1..=40 {
+            for _ in 0..6 {
+                l.note_gpu(0, 100, false, f, Class::Cached);
+            }
+        }
+        let h = l.get(0).unwrap().heat16(40);
+        assert!((85..=100).contains(&h), "6 reads/frame ~ 96, got {h}");
+        assert!(l.get(0).unwrap().heat16(60) < 16, "20 idle frames decay it below one read per frame");
+        assert_eq!(l.get(0).unwrap().read_bytes, 40 * 6 * 100);
+    }
+
+    #[test]
+    fn read_bytes_split_across_granules_and_drain_once() {
+        let mut l = Ledger::default();
+        l.note_read_heat(GRANULE - 10, 30, 1, 4);
+        let mut got = vec![];
+        l.drain_read_bytes(|n, b| got.push((n, b)));
+        assert_eq!(got, vec![(0, 40), (1, 80)]);
+        l.drain_read_bytes(|_, _| panic!("drained twice"));
+        l.note_read_heat(0, 1, 2, 1);
+        let mut n = 0;
+        l.drain_read_bytes(|_, b| n += b);
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn hot_runs_skip_written_and_cold() {
+        let mut l = Ledger::default();
+        for f in 1..=30 {
+            for _ in 0..8 {
+                l.note_read_heat(0, 2 * GRANULE, f, 1);
+            }
+            l.note_read_heat(5 * GRANULE, 1, f, 1);
+        }
+        l.note_gpu(GRANULE, 1, true, 30, Class::Cached);
+        assert_eq!(l.hot_runs(30, 4 * 16), vec![(0, GRANULE)]);
     }
 
     #[test]
