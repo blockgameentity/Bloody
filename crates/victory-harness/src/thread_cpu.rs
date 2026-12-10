@@ -86,13 +86,6 @@ impl Sampler {
         }
     }
 
-    /// One last reading while the child is still ending.
-    pub fn finish(&mut self, pid: u32, window_stats: Option<&Path>) {
-        let s = take(pid, window_stats);
-        if !s.threads.is_empty() {
-            self.snaps.push(s);
-        }
-    }
 }
 
 #[cfg(test)]
