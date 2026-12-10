@@ -22,6 +22,7 @@ pub(crate) mod heap_roots;
 #[cfg(not(windows))]
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
+pub(crate) mod root_kinds;
 mod stamp;
 mod stamp_cas;
 pub(crate) use stamp::{seal_of, SLOT_MARK};
@@ -1559,7 +1560,14 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         if crate::pipeline::compute::is_compute(&shaders) {
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
-                crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), command.is_some());
+                let bound = if command.is_some() {
+                    crate::taint::Bound::Ready
+                } else if let Some(why) = skipped.then(|| crate::pipeline::skip_reason(pipeline)).flatten() {
+                    crate::taint::Bound::Policy(why)
+                } else {
+                    crate::taint::Bound::Pending
+                };
+                crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), bound);
                 crate::indirect_audit::note_compute_pipeline(
                     this as usize,
                     cs.hash(),
@@ -2411,7 +2419,7 @@ extern "win64" fn execute_indirect(
             crate::indirect_audit::note_compute_dispatch(this as usize);
             crate::taint::on_dispatch(this as usize);
         }
-        if crate::taint::skip_indirect(*kind, address, stride, max, counter) {
+        if crate::taint::skip_indirect(this as usize, *kind, address, stride, max, counter) {
             return;
         }
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()

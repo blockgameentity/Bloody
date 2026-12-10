@@ -1,0 +1,133 @@
+use super::*;
+
+fn producer(b: &mut Book, frame: u64, spans: &[(u64, u64)]) -> Option<String> {
+    b.hit(frame, spans).map(|h| h.producer)
+}
+
+#[test]
+fn a_dropped_dispatch_taints_its_range_for_the_frame() {
+    let mut b = Book::default();
+    b.set_pipeline(1, "cs:Init", Bound::Pending);
+    assert_eq!(b.dropped(1).map(|d| d.1), Some(None));
+    b.add(10, "cs:Init", &[(0x1000, 0x100)]);
+    let h = b.hit(10, &[(0x1040, 12)]).unwrap();
+    assert_eq!((h.producer.as_str(), h.start, h.end), ("cs:Init", 0x1000, 0x1100));
+    // A span straddling the end still overlaps.
+    assert!(b.hit(10, &[(0x10fc, 12)]).is_some());
+}
+
+#[test]
+fn a_policy_skip_says_why_and_is_not_a_pending_compile() {
+    let mut b = Book::default();
+    b.set_pipeline(1, "2506e7c55e535e91", Bound::Policy("binary shaders off"));
+    b.set_pipeline(2, "8961485a51d21f55", Bound::Pending);
+    assert_eq!(b.dropped(1).unwrap().1, Some("binary shaders off"));
+    assert_eq!(b.dropped(2).unwrap().1, None);
+    b.count_drop("2506e7c55e535e91", Some("binary shaders off"));
+    b.count_drop("8961485a51d21f55", None);
+    let top: Vec<String> = b.top_drops(5).into_iter().map(|(k, _)| k).collect();
+    assert!(top.contains(&"2506e7c55e535e91 [skipped by policy: binary shaders off]".to_owned()));
+    assert!(top.contains(&"8961485a51d21f55".to_owned()));
+}
+
+/// wcap-3: the BVH builder `2506e7c5` names its outputs as root UAVs (slots
+/// 0, 4) and its inputs as root SRVs (slots 5..7). The mesh-indirect args the
+/// G-buffer read lay within 16 MiB of an input: tainting inputs skipped them.
+#[test]
+fn root_inputs_are_noted_but_never_skip() {
+    let mut b = Book::default();
+    let args = 0xf3_2d50_4ea0;
+    b.add(10, "bvh", &[(0xf3_4000_0000, 0x100_0000)]); // its UAV output
+    b.add_extra(10, "bvh", Extra::RootInputs, &[(0xf3_2d00_0000, 0x100_0000)]);
+    assert!(b.hit(10, &[(args, 32)]).is_none());
+    assert_eq!(b.extra_hit(10, &[(args, 32)]), Some(Extra::RootInputs));
+}
+
+#[test]
+fn a_policy_skip_under_free_taints_nothing_but_is_counted() {
+    let mut b = Book::default();
+    b.add_extra(10, "bvh", Extra::Policy, &[(0x1000, 0x100)]);
+    assert!(b.hit(10, &[(0x1000, 4)]).is_none());
+    assert!(b.wild_hit(10, 10).is_none());
+    assert_eq!(b.extra_hit(10, &[(0x1000, 4)]), Some(Extra::Policy));
+    assert_eq!(b.extra_hit(11, &[(0x1000, 4)]), None);
+}
+
+#[test]
+fn a_ready_write_clears_the_bytes_it_covers_and_keeps_the_rest() {
+    let mut b = Book::default();
+    b.add(10, "p", &[(0x1000, 0x1000)]);
+    assert!(b.any(10));
+    assert_eq!(b.clear(10, &[(0x1400, 0x400)]), 1);
+    assert!(b.hit(10, &[(0x1400, 0x400)]).is_none());
+    assert!(b.hit(10, &[(0x13fc, 4)]).is_some());
+    assert!(b.hit(10, &[(0x1800, 4)]).is_some());
+    assert_eq!(b.clear(10, &[(0x0, 0x10000)]), 2);
+    assert!(!b.any(10));
+    assert_eq!(b.clear(10, &[(0x0, 0x10000)]), 0);
+}
+
+#[test]
+fn reads_outside_the_range_are_kept() {
+    let mut b = Book::default();
+    b.add(10, "p", &[(0x1000, 0x100)]);
+    assert!(b.hit(10, &[(0x1100, 12)]).is_none());
+    assert!(b.hit(10, &[(0xff0, 0x10)]).is_none());
+}
+
+#[test]
+fn a_frame_wide_taint_skips_mesh_and_dispatch_but_not_draws_and_ends_with_the_frame() {
+    let mut b = Book::default();
+    b.add_wild(10, "cs:Cull");
+    assert_eq!(b.wild_hit(10, 10).as_deref(), Some("cs:Cull"));
+    assert!(b.wild_hit(10, 105).is_some());
+    assert!(b.wild_hit(10, 0).is_none());
+    assert!(b.wild_hit(11, 10).is_none());
+}
+
+#[test]
+fn the_most_dropped_producers_come_first() {
+    let mut b = Book::default();
+    for _ in 0..3 {
+        b.count_drop("b", None);
+    }
+    for _ in 0..5 {
+        b.count_drop("a", None);
+    }
+    b.count_drop("c", None);
+    assert_eq!(b.top_drops(2), vec![("a".to_owned(), 5), ("b".to_owned(), 3)]);
+}
+
+#[test]
+fn the_switch_is_off_only_for_zero() {
+    use std::ffi::OsStr;
+    assert!(switch(None));
+    assert!(switch(Some(OsStr::new("1"))));
+    assert!(!switch(Some(OsStr::new("0"))));
+}
+
+#[test]
+fn nothing_dropped_nothing_skipped() {
+    let mut b = Book::default();
+    b.set_pipeline(1, "h", Bound::Ready);
+    assert_eq!(b.dropped(1), None);
+    assert!(b.bound_name(1).is_some());
+    assert!(producer(&mut b, 10, &[(0x1000, 12)]).is_none());
+}
+
+#[test]
+fn the_taint_ends_with_the_frame() {
+    let mut b = Book::default();
+    b.add(10, "p", &[(0x1000, 0x100)]);
+    b.add_extra(10, "p", Extra::RootInputs, &[(0x1000, 0x100)]);
+    assert!(b.hit(11, &[(0x1000, 12)]).is_none());
+    assert!(b.extra_hit(11, &[(0x1000, 12)]).is_none());
+}
+
+#[test]
+fn a_ready_pipeline_after_a_dropped_one_stops_tainting() {
+    let mut b = Book::default();
+    b.set_pipeline(1, "p", Bound::Pending);
+    b.set_pipeline(1, "p", Bound::Ready);
+    assert_eq!(b.dropped(1), None);
+}
