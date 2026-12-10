@@ -176,10 +176,17 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let bound = super::exec::stream_bound();
     let mut ms = Vec::new();
     let mut slow: Vec<(u128, String)> = Vec::new();
+    let skip = super::skip::Skip::from_env();
+    let mut skipped_draws = 0usize;
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
             let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
+            if !skip.is_empty() {
+                let out = skip.drawn_out(si, &open.submissions[si], &meta);
+                skipped_draws += out.len();
+                drop.extend(out);
+            }
             for (ci, rec) in open.submissions[si].iter().enumerate() {
                 if let Some(why) = rebase.audit(rec).filter(|_| !drop.contains(&ci)) {
                     drop.insert(ci);
@@ -248,6 +255,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
         let _ = writeln!(text, "  {d}");
     }
     let _ = writeln!(text, "{}", super::exec::slowest(&slow));
+    if !skip.is_empty() {
+        let _ = writeln!(text, "skipped draws: {skipped_draws} ({skip:?})");
+    }
     let mut sorted = ms.clone();
     sorted.sort_by(f64::total_cmp);
     let _ = writeln!(

@@ -16,6 +16,7 @@ mod memory;
 pub mod passes;
 mod pipes;
 mod run;
+mod skip;
 mod split;
 #[cfg(test)]
 mod tests;
