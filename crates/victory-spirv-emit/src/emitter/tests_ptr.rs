@@ -155,7 +155,7 @@ fn the_guard_scans_the_table_the_header_names() {
             4,
             layout,
         )
-    });
+    }));
     let insts = parse(&on).expect("valid module");
     let mut converts = Vec::new();
     let mut in_scan_fn = false;
