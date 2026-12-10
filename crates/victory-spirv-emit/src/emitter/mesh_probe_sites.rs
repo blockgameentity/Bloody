@@ -23,7 +23,7 @@ use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::Emitter;
-use super::mesh_probe::{Probe, Word, probe};
+use super::mesh_probe::{Word, counting};
 
 /// Readfirstlane sites watched per program.
 pub const SITES: usize = 4;
@@ -43,7 +43,7 @@ pub(crate) struct SiteVars {
 impl<'a> Emitter<'a> {
     /// In the entry block: picks the sites and zeroes their state.
     pub(crate) fn mesh_probe_plan_sites(&mut self, b: &mut Builder) {
-        if probe() != Probe::NanInit || self.mesh_probe_firsts.is_none() {
+        if !counting() || self.mesh_probe_firsts.is_none() {
             return;
         }
         let mut sites = Vec::new();
@@ -69,6 +69,7 @@ impl<'a> Emitter<'a> {
             b.store(varied, f);
             self.mesh_probe_sites.push(SiteVars { site, result, seen, varied });
         }
+        self.mesh_probe_plan_seeds(b);
     }
 
     /// At a readfirstlane: records `first` (the broadcast of `value`).
@@ -89,7 +90,7 @@ impl<'a> Emitter<'a> {
     /// At the alloc point (uniform flow, after its workgroup barrier): lane 0
     /// publishes, a barrier, and every invocation counts its disagreements.
     pub(crate) fn mesh_probe_compare_sites(&mut self, b: &mut Builder) {
-        let (Some(firsts), false) = (self.mesh_probe_firsts, self.mesh_probe_sites.is_empty()) else {
+        let (Some(firsts), false) = (self.mesh_probe_firsts, self.mesh_probe_sites.is_empty() && self.mesh_probe_seeds.is_empty()) else {
             return;
         };
         let Some(row) = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied() else {
@@ -115,10 +116,12 @@ impl<'a> Emitter<'a> {
                 let p = b.access_chain(wg, firsts, &[at]);
                 b.store(p, n);
             }
+            e.mesh_probe_publish_seeds(b, firsts);
         });
         let scope = b.constant_u32(2); // Workgroup
         let sem = b.constant_u32(0x108); // WorkgroupMemory | AcquireRelease
         b.control_barrier(scope, scope, sem);
+        self.mesh_probe_compare_seeds(b, firsts, lid);
         let mut adds = Vec::new();
         let mut any = b.constant_bool(false);
         for (i, s) in sites.iter().enumerate() {
@@ -163,7 +166,7 @@ impl<'a> Emitter<'a> {
     /// invocation that asked: word [`REFUSED_CURSOR`] counts them, `REFUSED_AT + 2 i` holds the
     /// low dword, `+ 1` the high 16 address bits | `LocalInvocationIndex << 16` | `0x8000_0000`.
     pub(crate) fn mesh_probe_refused(&mut self, b: &mut Builder, live: Id, base_u64: Id, offset: Id) {
-        if probe() != Probe::NanInit || self.stage() != super::Stage::Mesh {
+        if !counting() || self.stage() != super::Stage::Mesh {
             return;
         }
         let Some(k) = self.mesh_probe_subgroup(b) else { return };

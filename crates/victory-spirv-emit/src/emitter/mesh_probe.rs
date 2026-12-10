@@ -5,6 +5,8 @@
 //!   exported as NaN, so every primitive using it is dropped by the
 //!   rasteriser instead of reaching the screen edge as a sliver;
 //! - `wcull:far`: also a vertex outside `FAR * |w|` in x or y.
+//! - `count`: the counters of `naninit` below, without its writes (the program draws as it
+//!   would).
 //! - `naninit`: at the allocation (`OpSetMeshOutputsEXT`) every vertex slot
 //!   below the allocated count gets a NaN position and every primitive slot
 //!   below its count the degenerate triangle `(0, 0, 0)`; a real export later
@@ -29,7 +31,8 @@
 //!   exported `20 + k`; invocations that reached the title's position export
 //!   `24 + k` and primitive export `28 + k` (before the allocation guard). Words 32-71:
 //!   readfirstlane agreement and pointer-guard refusals; 72 the refused-address cursor and
-//!   80-111 the first 16 refused addresses ([`super::mesh_probe_sites`]).
+//!   80-111 the first 16 refused addresses ([`super::mesh_probe_sites`]); 112-191 the seed
+//!   comparison ([`super::mesh_probe_seeds`]).
 //!
 //! Per vertex, not per primitive: a primitive's three vertices are written by
 //! other lanes, and reading their flags needs a workgroup barrier between the
@@ -49,7 +52,7 @@ pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
-pub const WORDS: u32 = 112;
+pub const WORDS: u32 = 192;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -61,6 +64,9 @@ pub enum Probe {
     WCull,
     WCullFar,
     NanInit,
+    /// `count`: every counter `naninit` keeps (and the seed comparison), without the NaN and
+    /// degenerate-triangle writes: the program draws what it drew.
+    Count,
 }
 
 pub fn parse(v: Option<&str>) -> Probe {
@@ -68,6 +74,7 @@ pub fn parse(v: Option<&str>) -> Probe {
         Some("wcull") => Probe::WCull,
         Some("wcull:far") => Probe::WCullFar,
         Some("naninit") => Probe::NanInit,
+        Some("count") => Probe::Count,
         _ => Probe::Off,
     }
 }
@@ -85,6 +92,11 @@ pub fn probe() -> Probe {
     parse(std::env::var("VICTORY_MESH_PROBE").ok().as_deref())
 }
 
+/// `naninit` or `count`: the counters (and the readfirstlane, refusal and seed records) are kept.
+pub fn counting() -> bool {
+    matches!(probe(), Probe::NanInit | Probe::Count)
+}
+
 /// The bucket of a program hash (its first 16 hex digits).
 pub fn bucket(hash: &str) -> u32 {
     let digits = &hash[..hash.len().min(16)];
@@ -96,7 +108,7 @@ impl Emitter<'_> {
     /// counting the vertex. `value` when the probe is off.
     pub(super) fn mesh_probe_position(&mut self, b: &mut Builder, value: Id, parts: &[Id]) -> Id {
         let mode = probe();
-        if mode == Probe::NanInit {
+        if matches!(mode, Probe::NanInit | Probe::Count) {
             let one = b.constant_u32(1);
             let mut adds = vec![(Word::At(1), one)];
             if let Some(k) = self.mesh_probe_subgroup(b) {
@@ -155,7 +167,7 @@ impl Emitter<'_> {
     /// `naninit`: an invocation reached the title's export of a position
     /// (`24 + k`) or a primitive (`28 + k`), before the allocation guard.
     pub(super) fn mesh_probe_reached(&mut self, b: &mut Builder, primitive: bool) {
-        if probe() == Probe::NanInit
+        if counting()
             && let Some(k) = self.mesh_probe_subgroup(b)
         {
             let one = b.constant_u32(1);
@@ -165,7 +177,7 @@ impl Emitter<'_> {
 
     /// `naninit`: one primitive exported (in the export's write block).
     pub(super) fn mesh_probe_primitive(&mut self, b: &mut Builder) {
-        if probe() == Probe::NanInit {
+        if counting() {
             let one = b.constant_u32(1);
             let mut adds = vec![(Word::At(3), one)];
             if let Some(k) = self.mesh_probe_subgroup(b) {
@@ -180,9 +192,10 @@ impl Emitter<'_> {
     /// primitive slot `< prims` this invocation owns (`LocalInvocationIndex +
     /// k * threads`), and invocation 0 counts the allocation.
     pub(crate) fn mesh_naninit(&mut self, b: &mut Builder, verts: Id, prims: Id) {
-        if probe() != Probe::NanInit {
+        if !counting() {
             return;
         }
+        let write = probe() == Probe::NanInit;
         let Some(idx_row) = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied() else {
             return;
         };
@@ -195,7 +208,7 @@ impl Emitter<'_> {
         let bool_ = self.types.bool_;
         self.flush_and_clear_ssa(b);
         let lid = b.load(u32_, idx_row.variable.id);
-        if let Some(pos) = self.interface.position {
+        if write && let Some(pos) = self.interface.position {
             let nan = b.constant_f32(f32::NAN);
             let v = b.composite_construct(self.types.f32_4, &[nan, nan, nan, nan]);
             let ptr = b.pointer(StorageClass::Output, self.types.f32_4);
@@ -210,7 +223,7 @@ impl Emitter<'_> {
                 });
             }
         }
-        if let Some(row) = self.interface.output(&victory_shader::io::Target::Primitive).copied() {
+        if write && let Some(row) = self.interface.output(&victory_shader::io::Target::Primitive).copied() {
             // Index 0, in the shape the export clamps its indices to (the
             // last vertex, zero when null): `mesh_verify` holds every
             // primitive store to it. Only with a vertex allocated, as the
@@ -371,6 +384,7 @@ mod tests {
         assert_eq!(parse(Some("wcull")), Probe::WCull);
         assert_eq!(parse(Some("wcull:far")), Probe::WCullFar);
         assert_eq!(parse(Some("naninit")), Probe::NanInit);
+        assert_eq!(parse(Some("count")), Probe::Count);
         assert_eq!(bucket("0000000000001001"), 1);
         assert_eq!(bucket("be45bb1201a39982"), (0xbe45bb1201a39982u64 % 4096) as u32);
         assert_eq!(bucket("be45bb1201a39982ffff"), bucket("be45bb1201a39982"), "only 16 digits count");

@@ -173,8 +173,9 @@ fn naninit_with_primitives_and_counters_validates() {
         }
         let words: Vec<u32> = tr.spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let adds = opcodes(&words).filter(|op| *op == 234).count();
-        // At the allocation: 2 totals, 8 per subgroup, 1 histogram; per export 3 (reached, total, subgroup).
-        let want = 11 + 3 * usize::from(export) + 3 * usize::from(prim);
+        // At the allocation: 2 totals, 8 per subgroup, 1 histogram; per export 3 (reached, total, subgroup);
+        // 2 in the pointer guard's refusal branch (count, cursor), which the entry's seed read calls.
+        let want = 11 + 3 * usize::from(export) + 3 * usize::from(prim) + 2;
         assert_eq!(adds, want, "OpAtomicIAdd (export {export}, prim {prim})");
     }
 }

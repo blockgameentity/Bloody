@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 112;
+pub const WORDS: u32 = 192;
 const N: usize = WORDS as usize;
 type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
@@ -21,7 +21,7 @@ const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
 /// Whether the probe is on (`VICTORY_MESH_PROBE=wcull`, `wcull:far` or `naninit`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "wcull" || v == "wcull:far" || v == "naninit"))
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "wcull" || v == "wcull:far" || v == "naninit" || v == "count"))
 }
 
 static ADDRESS: AtomicU64 = AtomicU64::new(0);
@@ -162,8 +162,40 @@ pub fn refused(w: &[u64], imports: &[(u64, u64)]) -> String {
         .collect();
     format!("{} refused, first {}: {}", w[72], rows.len(), rows.join("; "))
 }
+/// `naninit` or `count`: the counters of `naninit` (`count` without its writes).
 fn naninit() -> bool {
-    std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit")
+    std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit" || v == "count")
+}
+
+/// Root-seed names, by index (`victory_spirv_emit` `mesh_probe_seeds`).
+const SEED_NAMES: [&str; 10] =
+    ["slot1.lo", "slot1.hi", "slot2.lo", "slot2.hi", "slot3.lo", "slot3.hi", "slot4.lo", "slot4.hi", "table1.view0.lo", "table1.view0.hi"];
+
+/// The seed comparison of one program (words 112..192): subgroups that compared, by subgroup;
+/// every seed that differed from lane 0's somewhere, by subgroup; the first recorded differences.
+pub fn seeds(w: &[u64]) -> String {
+    let row = |base: usize| (0..4).map(|k| w[base + k].to_string()).collect::<Vec<_>>().join("/");
+    let differs: Vec<String> = (0..10)
+        .filter(|i| (0..4).any(|k| w[112 + 4 * i + k] > 0))
+        .map(|i| format!("{} {}", SEED_NAMES[i], row(112 + 4 * i)))
+        .collect();
+    let n = w[156].min(8) as usize;
+    let recs: Vec<String> = (0..n)
+        .filter(|r| w[160 + 4 * r] & 0x8000_0000 != 0)
+        .map(|r| {
+            let at = 160 + 4 * r;
+            let lid = w[at] & 0x7fff_ffff;
+            let name = SEED_NAMES.get(w[at + 1] as usize).copied().unwrap_or("?");
+            format!("lid {lid} sg{} {name} {:#x} vs lane0 {:#x}", (lid >> 5).min(3), w[at + 2], w[at + 3])
+        })
+        .collect();
+    format!(
+        "seeds compared by sg {}; differing {}; {} records: {}",
+        row(152),
+        if differs.is_empty() { "none".to_owned() } else { differs.join(", ") },
+        w[156],
+        recs.join("; ")
+    )
 }
 
 fn reader() {
@@ -191,12 +223,15 @@ fn reader() {
                 .take(20)
                 .map(|(b, w)| {
                     let (v, p) = unexported(w);
-                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {}); {}; {}", label(b), w[0], w[2], w[1], w[3], subgroups(w), sites(w))
+                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {}); {}; {}; {}", label(b), w[0], w[2], w[1], w[3], subgroups(w), sites(w), seeds(w))
                 })
                 .collect();
             for (b, w) in &now {
                 if w[72] > 0 && last.get(b).map_or(0, |l| l[72].min(16)) < w[72].min(16) {
                     tracing::warn!(program = %label(b), refused = %refused(w, &crate::sanitize::imports()), "mesh probe: pointer-guard refusals");
+                }
+                if w[156] > 0 && last.get(b).map_or(0, |l| l[156].min(8)) < w[156].min(8) {
+                    tracing::warn!(program = %label(b), seeds = %seeds(w), "mesh probe: root seeds differ between host subgroups of one workgroup");
                 }
             }
             drop(n);
@@ -223,6 +258,17 @@ fn reader() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seed_differences_name_the_seed_and_the_lane() {
+        let mut w = [0u64; super::N];
+        w[152..156].copy_from_slice(&[5, 5, 5, 5]);
+        w[112 + 4 * 8 + 1] = 32;
+        w[156] = 1;
+        w[160..164].copy_from_slice(&[0x8000_0000 | 40, 8, 0x3faa_799c, 0x0042_0000]);
+        let s = super::seeds(&w);
+        assert_eq!(s, "seeds compared by sg 5/5/5/5; differing table1.view0.lo 0/32/0/0; 1 records: lid 40 sg1 table1.view0.lo 0x3faa799c vs lane0 0x420000");
+    }
+
     #[test]
     fn refused_addresses_name_the_lane_and_the_nearest_imports() {
         let mut w = [0u64; super::N];

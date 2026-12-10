@@ -53,6 +53,7 @@ mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
 pub mod mesh_probe;
+mod mesh_probe_seeds;
 mod mesh_probe_sites;
 mod image_dim;
 mod image_ext;
@@ -425,6 +426,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_probe_firsts: Option<Id>,
     /// `naninit`: the readfirstlane sites watched (`mesh_probe_sites`).
     pub(crate) mesh_probe_sites: Vec<mesh_probe_sites::SiteVars>,
+    /// `VICTORY_MESH_PROBE=count|naninit`: the entry values compared across host subgroups.
+    pub(crate) mesh_probe_seeds: Vec<Id>,
     pub(crate) export_snapshot: Option<[Option<Id>; 4]>,
     /// Workgroup `[u32; 2]` sync scratch for `Stage::Compute` split-wave LDS
     /// barriers in state-machine mode (`[0]=any_alive`, `[1]=any_unblocked`).
@@ -568,6 +571,7 @@ impl<'a> Emitter<'a> {
             mesh_deferred: Vec::new(),
             mesh_probe_firsts: None,
             mesh_probe_sites: Vec::new(),
+            mesh_probe_seeds: Vec::new(),
             export_snapshot: None,
             compute_sync: None,
             lds_plan,
@@ -972,8 +976,8 @@ impl<'a> Emitter<'a> {
             let u32_ty = module.u32_ty;
             let arr = module.builder().array(u32_ty, 5);
             self.mesh_sync = Some(module.global(arr, StorageClass::Workgroup).id);
-            if mesh_probe::probe() == mesh_probe::Probe::NanInit {
-                let firsts = module.builder().array(u32_ty, 2 * mesh_probe_sites::SITES as u32);
+            if mesh_probe::counting() {
+                let firsts = module.builder().array(u32_ty, (2 * mesh_probe_sites::SITES + mesh_probe_seeds::SEEDS) as u32);
                 self.mesh_probe_firsts = Some(module.global(firsts, StorageClass::Workgroup).id);
             }
             let uses_lds = self.ir.blocks.iter().any(|blk| {
