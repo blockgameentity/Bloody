@@ -309,3 +309,29 @@ what a clamped run held) and `footprint.vram.textures_bytes`.
   `--screenshot last`, `evicted`, `evict_reopened_slots`, `t.texture.*` counts (re-uploads), fps p99 and a picture compare after
   settling. Watch for `evicted` growing without bound (thrash). A shader-side residency feedback (the unused WANTED bitmap) would make
   the order truly least-recently-sampled; not built.
+
+## 13. Least-recently-SAMPLED eviction (`VICTORY_TEX_FEEDBACK=1`, default off)
+
+**Host-only first (measured, rejected).** The heap is bindless: what a draw "can reach" is the whole descriptor heap, so a host
+mark at each draw/dispatch is all ~35k bound slots (coarse to the point of marking everything, which says nothing) and costs
+263 us per draw (debug build; 1.3 s/frame at 5000 draws, `feedback::tests::host_marking_cost_...`, ignored microbenchmark). Rejected on both
+counts. (Root-table textures already refresh per publish.)
+
+**Shader-side (built).** `victory-spirv-emit/src/emitter/tex_mark.rs`: after the Set 1 slot is read from the stamped descriptor, an
+`image_sample`/`image_gather`/`image_load` with a non-zero valid slot does `OpAtomicLoad` of the slot's bit and only when clear one
+`OpAtomicOr` (a hot texture = one cached load per sample, not an atomic: the `VICTORY_PTR_COUNT` lesson). The bitmap (262,144 bits =
+32 KiB, double-buffered, BAR-visible) is found through the pointer-guard header at byte 24 (`HEADER_SAMPLED_AT`, 0 = none), exactly
+like the devmem write bitmap: no parameter slot, no layout change; needs the guard (default on). `victory-vulkan/src/tex_feedback.rs` flips the
+header's pointer and returns the set slots of the one the GPU just left (no sleep; a late mark lands in the next window). Keyed in the 3 shader
+caches (`VICTORY_TEX_FEEDBACK`). `target/feedback.rs`: `pump` every 4 frames records `SAMPLED[slot] = frame`;
+eviction's candidate age is `max(last_used_frame, SAMPLED[any bound slot])`. Cost model (debug): pump 0.41 ms per take at 37k marked slots =
+~0.1 ms/frame amortised, fold 0.12 ms for 45k targets per eviction pass. GPU cost is unmeasured (one load + compare per sample per lane; run it).
+
+**Thrash guard.** `Thrash`: an evicted texture is pinned against eviction for 600 frames, doubling each time it comes back and is evicted again
+(cap x16, reset after 4x the pin). `pick_victims` orders unpinned least-recently-sampled first and takes pinned ones only when that is not enough.
+
+Tests: `tex_mark` emitter test (one load + one atomic or per sample, spirv-val clean, none when off), `drain`, `record`, `Thrash`, `pick_victims`
+(pinned last), vulkan/emitter contract constants. Unmeasured: shader cost, flicker rate. Runner: A = `VICTORY_EVICT_TARGET_MB=9000`; B = A +
+`VICTORY_TEX_FEEDBACK=1` (cold translate: the shader cache key changed, warm first or compare after a warm); read `tex.feedback.pumps/marks_seen`
+(marks_seen > 0 proves the shader marks arrive), `evicted`, `evict_reopened_slots`, `t.texture.*` re-uploads, fps p50/p99 against A and against no
+eviction at all (GPU ms of the top shaders: `--ab-live`).

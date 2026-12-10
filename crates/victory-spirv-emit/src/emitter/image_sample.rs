@@ -131,6 +131,7 @@ impl<'a> Emitter<'a> {
         let mods = parse_sample_mods(inst.name());
         let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
         let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+        self.tex_mark(b, raw_index, dim_ok);
 
         // Walk RDNA2 MIMG address dwords in hardware order:
         // [offset] -> [bias] -> [z_compare] -> [ddx, ddy] -> [coords, lod/cl].

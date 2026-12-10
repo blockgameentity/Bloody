@@ -36,6 +36,7 @@ pub mod depth_stencil;
 pub mod desc_heap;
 pub mod device_heap;
 pub mod image_rows;
+pub mod tex_feedback;
 pub mod descriptor;
 pub mod detile;
 pub mod device;

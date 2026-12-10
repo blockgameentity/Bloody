@@ -71,6 +71,7 @@ fn scan() -> Ledger {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     let l = scan();
+    super::feedback::fields(out);
     for (name, v) in [
         ("textures_n", l.textures_n),
         ("textures_bytes", l.textures_bytes),

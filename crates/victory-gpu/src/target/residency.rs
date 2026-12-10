@@ -106,8 +106,9 @@ pub(crate) fn reopened_slots() -> u64 {
 
 /// Least recently used first, until `need_free` bytes are covered (`(last_used, bytes, key)` in,
 /// `(key, bytes)` out; the oldest `last_used` goes first, ties by key for determinism).
-pub(crate) fn pick_victims(mut candidates: Vec<(u64, u64, usize)>, need_free: u64) -> Vec<(usize, u64)> {
-    candidates.sort_unstable_by_key(|&(frame, _, key)| (frame, key));
+pub(crate) fn pick_victims(mut candidates: Vec<(u64, u64, usize)>, need_free: u64, pinned: &dyn Fn(usize) -> bool) -> Vec<(usize, u64)> {
+    // Unpinned first (least recently used), pinned ones (recently evicted) only when that is not enough.
+    candidates.sort_unstable_by_key(|&(frame, _, key)| (pinned(key), frame, key));
     let mut freed = 0u64;
     let mut out = Vec::new();
     for (_, bytes, key) in candidates {
@@ -135,6 +136,7 @@ pub(crate) fn maintain(current_frame: u64) {
     super::footprint::register();
     #[cfg(target_os = "linux")]
     crate::phys::clip::maintain();
+    super::feedback::pump(current_frame);
     reclaim_dead_targets(current_frame);
     evict_lru_if_over_budget(current_frame);
 }
@@ -323,7 +325,7 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
                     return None;
                 }
                 let t = targets.get(&key)?;
-                let last_used = t.last_used_frame.load(Ordering::Relaxed);
+                let last_used = super::feedback::effective_last_used(t.last_used_frame.load(Ordering::Relaxed), &t.bound_slots);
                 if last_used > min_frame {
                     return None;
                 }
@@ -337,7 +339,8 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     }
     let mut freed = 0u64;
     let mut count = 0u64;
-    for (key, bytes) in pick_victims(candidates, need_free) {
+    for (key, bytes) in pick_victims(candidates, need_free, &|k| super::feedback::pinned(k, current_frame)) {
+        super::feedback::note_evicted(key, current_frame);
         super::made::retire(key);
         // Bindless descriptors stamped for it would stay on the stand-in for good: stamp them again.
         REOPENED_SLOTS.fetch_add(crate::list::heap_owners::reopen_for(key as u64) as u64, Ordering::Relaxed);
@@ -366,10 +369,13 @@ mod tests {
     #[test]
     fn victims_are_least_recently_used_first_and_stop_when_enough_is_freed() {
         let c = vec![(50, 10, 3), (10, 10, 1), (30, 10, 2), (10, 10, 0), (90, 10, 4)];
-        assert_eq!(pick_victims(c.clone(), 25), vec![(0, 10), (1, 10), (2, 10)]);
-        assert_eq!(pick_victims(c.clone(), 1), vec![(0, 10)]);
-        assert_eq!(pick_victims(c.clone(), 1000).len(), 5, "everything when that is not enough");
-        assert!(pick_victims(Vec::new(), 5).is_empty());
+        assert_eq!(pick_victims(c.clone(), 25, &|_| false), vec![(0, 10), (1, 10), (2, 10)]);
+        assert_eq!(pick_victims(c.clone(), 1, &|_| false), vec![(0, 10)]);
+        assert_eq!(pick_victims(c.clone(), 1000, &|_| false).len(), 5, "everything when that is not enough");
+        assert!(pick_victims(Vec::new(), 5, &|_| false).is_empty());
+        // A pinned (recently evicted) texture goes last even when it is the oldest.
+        assert_eq!(pick_victims(c.clone(), 25, &|k| k == 0), vec![(1, 10), (2, 10), (3, 10)]);
+        assert_eq!(pick_victims(c, 1000, &|k| k == 0 || k == 1).iter().map(|v| v.0).collect::<Vec<_>>(), vec![2, 3, 4, 0, 1]);
     }
 
     #[test]

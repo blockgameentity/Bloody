@@ -447,3 +447,19 @@ fn image_sample_1d_emits_dim1d_scalar_coord_and_2d_has_no_extra_dims() {
         "2D-only shader must not declare Sampled1D or Image1D"
     );
 }
+
+/// `VICTORY_TEX_FEEDBACK=1` (with the guard on): a pixel-shader `image_sample` marks its Set 1 slot with an
+/// `OpAtomicLoad` test and one `OpAtomicOr`; the module validates; off, there are none.
+#[test]
+fn the_texture_feedback_marks_a_sampled_slot_with_one_test_and_one_atomic_or() {
+    let count = |module: &[u8], op: Op| parse(module).expect("valid").iter().filter(|i| i.op == op as u32).count();
+    let body = mimg_2d(0x20, 10, 0, 0xF, false, false);
+    let off = super::tests_ptr::with_ptr_check(true, || translate_stage(HwStage::Ps, &body).0);
+    // SAFETY: the emitter only reads the variable; this test emits in its own nextest process.
+    unsafe { std::env::set_var("VICTORY_TEX_FEEDBACK", "1") };
+    let on = super::tests_ptr::with_ptr_check(true, || translate_stage(HwStage::Ps, &body).0);
+    unsafe { std::env::remove_var("VICTORY_TEX_FEEDBACK") };
+    assert_eq!(count(&off, Op::AtomicOr), 0);
+    assert_eq!(count(&on, Op::AtomicOr), 1, "one mark per sample");
+    assert_eq!(count(&on, Op::AtomicLoad), 1, "tested before the atomic");
+}
