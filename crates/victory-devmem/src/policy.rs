@@ -175,7 +175,7 @@ mod tests {
 /// the driver's budget (`VK_EXT_memory_budget`: the budget already accounts for other processes,
 /// and our own arena is inside `usage`). No sample = the policy budget alone .
 pub fn hot_room(budget: u64, usage: u64, pct: u64) -> u64 {
-    (budget / 100 * pct.min(100)).saturating_sub(usage)
+    ((budget as u128 * pct.min(100) as u128 / 100) as u64).saturating_sub(usage)
 }
 
 #[cfg(test)]
