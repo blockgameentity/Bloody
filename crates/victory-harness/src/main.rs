@@ -30,6 +30,7 @@ mod hot_shaders;
 mod idle_probe;
 mod lit_clock;
 mod pending_at;
+mod vram_watch;
 mod ab_misses;
 mod milestones;
 mod milestones_report;
