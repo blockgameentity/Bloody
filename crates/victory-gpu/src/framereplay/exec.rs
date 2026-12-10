@@ -24,12 +24,27 @@ pub(crate) trait Mem {
 }
 
 /// The replay's mappings of captured memory: `(captured buffer, offset, len, host pointer)`.
-pub(crate) struct Hosts(pub Vec<(u64, u64, u64, usize)>);
+pub(crate) struct Hosts(pub Vec<(u64, u64, u64, usize)>, pub Option<super::memory_dl::DeviceLocal>);
+
+impl Hosts {
+    /// Writes the ranges handed out back to device-local memory (`VICTORY_REPLAY_DEVICE_LOCAL`); a
+    /// no-op for imported memory, which the GPU reads where the host wrote it.
+    pub(crate) fn flush(&mut self) {
+        if let Some(dl) = self.1.as_mut() {
+            dl.flush(&self.0);
+        }
+    }
+}
 
 impl Mem for Hosts {
     fn bytes(&mut self, buffer: u64, offset: u64, len: u64) -> Option<&mut [u8]> {
-        let &(_, start, _, p) =
-            self.0.iter().find(|(b, o, l, _)| *b == buffer && offset >= *o && offset + len <= o + l)?;
+        let region = self.0.iter().position(|(b, o, l, _)| *b == buffer && offset >= *o && offset + len <= o + l)?;
+        let (_, start, _, p) = self.0[region];
+        if let Some(dl) = self.1.as_mut() {
+            // SAFETY: as below.
+            let host = unsafe { std::slice::from_raw_parts_mut((p + (offset - start) as usize) as *mut u8, len as usize) };
+            dl.pull(region, offset - start, host);
+        }
         // SAFETY: the mapping is the replay's own, `len` bytes from `offset` lie inside it (checked
         // above), and the GPU is idle on it: the previous stream was waited for.
         Some(unsafe { std::slice::from_raw_parts_mut((p + (offset - start) as usize) as *mut u8, len as usize) })

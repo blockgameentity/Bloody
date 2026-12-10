@@ -130,7 +130,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
         relocated += memory::relocate_mapped(&mapped, &moves);
     }
     if let Some(dl) = loaded.dl.as_ref() {
-        let copied = dl.fill(&mapped, &mut loaded.hosts);
+        let copied = dl.fill(&mapped)?;
         let _ = writeln!(text, "memory: VICTORY_REPLAY_DEVICE_LOCAL: {} MiB in {} device-local heaps (not imported host pages)", copied >> 20, dl.heaps.len());
     }
     for ring in &meta.ring {
@@ -187,7 +187,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
         Some(_) => open.blob(&meta.host_data_section).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let mut hosts = super::exec::Hosts(loaded.hosts.clone());
+    let mut hosts = super::exec::Hosts(loaded.hosts.clone(), loaded.dl.take());
     let mut restore = mode.map(|m| super::keep::Restore::new(m, &meta.host_data, &mut hosts, moves.clone()));
     let mut fixes = super::exec::Fixes::default();
     let bound = super::exec::stream_bound();
@@ -213,6 +213,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 r.apply(si, &meta.host_data, &host_data, &mut hosts);
             }
             let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
+            hosts.flush();
             if !skip.is_empty() {
                 let out = skip.drawn_out(si, &open.submissions[si], &meta);
                 skipped_draws += out.len();

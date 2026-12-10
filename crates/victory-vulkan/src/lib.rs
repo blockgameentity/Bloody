@@ -44,6 +44,7 @@ pub mod footprint;
 pub mod format;
 pub mod frame;
 pub mod hdr;
+pub mod device_heap;
 pub mod heap;
 pub mod host_copy;
 pub mod image;
