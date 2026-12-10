@@ -12,7 +12,7 @@
 //! A span is kept once and again only when its bytes changed since (counted); all of it is bounded
 //! by `VICTORY_CAPTURE_KEEP_MIB` (default 768). `compare` says how many spans differ after the frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use victory_vulkan::capture::CmdRec;
 use victory_vulkan::capture::model::HostData;
@@ -35,13 +35,21 @@ fn kib(var: &str, default: u64) -> u64 {
 pub(crate) struct Kept {
     pub recs: Vec<HostData>,
     pub bytes: Vec<u8>,
-    /// Title address -> (len, hash) of the last kept copy.
+    /// Title address -> (len, hash of the first [`PREFIX`] bytes) of the last kept copy.
     last: HashMap<u64, (u64, u64)>,
+    /// What one root slot's pointer names, scanned once a frame (tables are read once).
+    slots: HashMap<u64, Vec<(u64, u64)>>,
+    /// `(submission, title)` already looked at: a span is checked at most once per submission.
+    checked: HashSet<(u32, u64)>,
     pub blocks: u64,
     pub changed_within: u64,
     pub over_budget: u64,
     pub unreadable: u64,
 }
+
+/// Bytes of a kept span re-read to tell whether it changed since (the whole span is not re-read:
+/// that is tens of GB a frame on the title's submit thread, and the title's watchdog fired, `wcap-5`).
+const PREFIX: u64 = 4096;
 
 /// The parameter-block ring offset a command binds, if it binds one.
 pub(crate) fn block_offset(rec: &CmdRec) -> Option<u64> {
@@ -58,30 +66,35 @@ fn import_of(ranges: &[ImportRange], v: u64) -> Option<(&ImportRange, u64)> {
     ranges.iter().find(|r| r.device != 0 && v >= r.device && v < r.device + r.len).map(|r| (r, v - r.device))
 }
 
+fn word(b: &[u8], at: usize) -> Option<u64> {
+    b.get(at..at + 8).map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+}
+
+/// Spans `(device address, len)` one root slot's pointer `v` names: a table's views and the table,
+/// or the bytes from a plain pointer.
+fn slot_spans(v: u64, ranges: &[ImportRange], read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -> Vec<(u64, u64)> {
+    let (root_keep, view_keep) = (kib("VICTORY_CAPTURE_ROOT_KEEP_KIB", 1024), kib("VICTORY_CAPTURE_VIEW_KEEP_KIB", 4096));
+    let Some((r, into)) = import_of(ranges, v) else { return Vec::new() };
+    let table = read(r.base + into, TABLE_BYTES.min(r.len - into)).unwrap_or_default();
+    let mut out = Vec::new();
+    for at in (0..table.len().saturating_sub(31)).step_by(16) {
+        if u32::from_le_bytes(table[at..at + 4].try_into().unwrap()) != VIEW_TAG {
+            continue;
+        }
+        let len = u64::from(u32::from_le_bytes(table[at + 12..at + 16].try_into().unwrap()));
+        let Some(addr) = word(&table, at + 16) else { continue };
+        if len > 0 && import_of(ranges, addr).is_some() {
+            out.push((addr, len.min(view_keep)));
+        }
+    }
+    let own = if out.is_empty() { root_keep } else { table.len() as u64 };
+    out.push((v, own));
+    out
+}
+
 /// Spans `(device address, len)` one block names: table views and plain pointers.
 pub(crate) fn spans(block: &[u8], ranges: &[ImportRange], read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -> Vec<(u64, u64)> {
-    let (root_keep, view_keep) = (kib("VICTORY_CAPTURE_ROOT_KEEP_KIB", 1024), kib("VICTORY_CAPTURE_VIEW_KEEP_KIB", 4096));
-    let word = |b: &[u8], at: usize| b.get(at..at + 8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
-    let mut out = Vec::new();
-    for slot in 0..SLOTS as usize {
-        let Some(v) = word(block, slot * 8) else { break };
-        let Some((r, into)) = import_of(ranges, v) else { continue };
-        let table = read(r.base + into, TABLE_BYTES.min(r.len - into)).unwrap_or_default();
-        let mut views = 0;
-        for at in (0..table.len().saturating_sub(31)).step_by(16) {
-            if u32::from_le_bytes(table[at..at + 4].try_into().unwrap()) != VIEW_TAG {
-                continue;
-            }
-            let len = u64::from(u32::from_le_bytes(table[at + 12..at + 16].try_into().unwrap()));
-            let Some(addr) = word(&table, at + 16) else { continue };
-            if len > 0 && import_of(ranges, addr).is_some() {
-                out.push((addr, len.min(view_keep)));
-                views += 1;
-            }
-        }
-        out.push((v, if views > 0 { table.len() as u64 } else { root_keep }));
-    }
-    out
+    (0..SLOTS as usize).map_while(|slot| word(block, slot * 8)).flat_map(|v| slot_spans(v, ranges, read)).collect()
 }
 
 /// Keeps the spans block `offset` of the ring names, for stream `submission`.
@@ -89,25 +102,36 @@ pub(crate) fn note(kept: &mut Kept, submission: u32, offset: u64, ranges: &[Impo
     let Some(block) = victory_vulkan::pipeline::read_parameter_span(offset, SLOTS * 8) else { return };
     kept.blocks += 1;
     let budget = kib("VICTORY_CAPTURE_KEEP_MIB", 768) << 10;
-    for (v, want) in spans(&block, ranges, read) {
+    let mut named = Vec::new();
+    for v in (0..SLOTS as usize).map_while(|slot| word(&block, slot * 8)) {
+        if import_of(ranges, v).is_none() {
+            continue;
+        }
+        named.extend(kept.slots.entry(v).or_insert_with(|| slot_spans(v, ranges, read)).iter().copied());
+    }
+    for (v, want) in named {
         let Some((r, into)) = import_of(ranges, v) else { continue };
         let len = want.min(r.len - into);
         let title = r.base + into;
-        let Some(bytes) = read(title, len) else {
-            kept.unreadable += 1;
+        if !kept.checked.insert((submission, title)) {
             continue;
-        };
-        let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
-        match kept.last.get(&title) {
-            Some(&(l, h)) if l == len && h == hash => continue,
-            Some(_) => kept.changed_within += 1,
-            None => {}
+        }
+        if let Some(&(l, h)) = kept.last.get(&title) {
+            let now = read(title, PREFIX.min(len)).map(|b| xxhash_rust::xxh3::xxh3_64(&b));
+            if l == len && now == Some(h) {
+                continue;
+            }
+            kept.changed_within += 1;
         }
         if kept.bytes.len() as u64 + len > budget {
             kept.over_budget += 1;
             continue;
         }
-        kept.last.insert(title, (len, hash));
+        let Some(bytes) = read(title, len) else {
+            kept.unreadable += 1;
+            continue;
+        };
+        kept.last.insert(title, (len, xxhash_rust::xxh3::xxh3_64(&bytes[..PREFIX.min(len) as usize])));
         let at = kept.bytes.len() as u64;
         kept.bytes.extend_from_slice(&bytes);
         kept.recs.push(HostData { submission, buffer: r.buffer, offset: r.offset + into, title, len, at });
