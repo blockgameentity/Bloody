@@ -13,19 +13,37 @@ use victory_vulkan::capture::{CmdRec, Opened};
 
 use crate::emitter::sim::{self, Val, mem::Hooks};
 
-struct Captured {
-    open: Opened<File>,
+pub(super) struct Captured {
+    pub(super) open: Opened<File>,
     /// `(device address, len, section)` sorted by address.
-    ranges: Vec<(u64, u64, String)>,
-    cache: HashMap<String, Vec<u8>>,
-    block: Vec<u64>,
-    lane: u32,
-    misses: u64,
-    reads: u64,
-    first_miss: Option<u64>,
+    pub(super) ranges: Vec<(u64, u64, String)>,
+    pub(super) cache: HashMap<String, Vec<u8>>,
+    pub(super) block: Vec<u64>,
+    pub(super) lane: u32,
+    pub(super) misses: u64,
+    pub(super) reads: u64,
+    pub(super) first_miss: Option<u64>,
+    /// The workgroup's output counts (lane 0 makes the allocation; see `run.rs`).
+    pub(super) sync: Option<Vec<u32>>,
+    /// Bytes served before the capture's memory: the pointer guard's table ([`Captured::install_guard`]).
+    pub(super) pokes: HashMap<u64, u8>,
 }
 
 impl Captured {
+    /// A guard table at `header` that admits every address from 0x1_0000 up (as `fake::Mem::install_guard`):
+    /// the capture holds the title's memory, not the guard table our process kept.
+    pub(super) fn install_guard(&mut self, header: u64) {
+        let table = header + 0x1_0000;
+        let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
+        poke(header, 8, table);
+        for at in (table..table + 8192).step_by(8) {
+            poke(at, 8, 0);
+        }
+        poke(table + 4096, 4, 0);
+        poke(table + 4104, 8, 0x1_0000);
+        poke(table + 4112, 8, u64::MAX);
+    }
+
     fn bytes_at(&mut self, address: u64, n: usize) -> Option<Vec<u8>> {
         let i = self.ranges.partition_point(|r| r.0 <= address).checked_sub(1)?;
         let (base, len, section) = self.ranges[i].clone();
@@ -48,6 +66,9 @@ impl Hooks for Captured {
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
         self.reads += 1;
+        if self.pokes.contains_key(&address) {
+            return (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.pokes.get(&(address + k)).copied().unwrap_or(0)) << (8 * k));
+        }
         match self.bytes_at(address, bytes as usize) {
             Some(b) => b.iter().enumerate().fold(0, |v, (k, x)| v | u64::from(*x) << (8 * k)),
             None => {
@@ -64,9 +85,12 @@ impl Hooks for Captured {
     fn lane(&self) -> u32 {
         self.lane
     }
+    fn mesh_sync(&mut self) -> Option<Vec<u32>> {
+        self.sync.clone()
+    }
 }
 
-fn vec3(a: [u32; 3]) -> Val {
+pub(super) fn vec3(a: [u32; 3]) -> Val {
     Val::Comp(a.iter().map(|x| Val::Int(*x)).collect())
 }
 
@@ -88,8 +112,20 @@ fn capture_mesh() {
     let (mut bound, mut ring, mut seen) = (None::<u64>, None::<u64>, 0usize);
     let (mut last_dyn, mut last_off) = (None::<(Vec<u64>, Vec<u32>)>, None::<(Vec<u32>, Vec<u64>)>);
     let mut chosen = None;
-    'subs: for sub in &open.submissions {
-        for c in sub {
+    'subs: for (si, sub) in open.submissions.iter().enumerate() {
+        for (ci, c) in sub.iter().enumerate() {
+            // An indirect mesh draw: its first record, as kept at submission (`meta.host_args`).
+            let kept = |n: u32| {
+                meta.host_args.iter().find(|a| a.submission as usize == si && a.command as usize == ci).and_then(|a| {
+                    let s = a.stride.max(12) as usize * n as usize;
+                    a.bytes.get(s..s + 12).map(|w| [0, 4, 8].map(|o| u32::from_le_bytes(w[o..o + 4].try_into().unwrap())))
+                })
+            };
+            let groups = match c {
+                CmdRec::DrawMeshTasks { x, y, z } => Some([*x, *y, *z]),
+                CmdRec::DrawMeshTasksIndirect { .. } | CmdRec::DrawMeshTasksIndirectCount { .. } => kept(0),
+                _ => None,
+            };
             match c {
                 CmdRec::BindPipeline { compute: false, pipeline, .. } => bound = Some(*pipeline),
                 CmdRec::PushDescriptorBuffer { buffer, offset, .. }
@@ -101,13 +137,14 @@ fn capture_mesh() {
                     last_dyn = Some((sets.clone(), dynamic_offsets.clone()));
                 }
                 CmdRec::SetDescriptorOffsets { slots, offsets, .. } => last_off = Some((slots.clone(), offsets.clone())),
-                CmdRec::DrawMeshTasks { x, y, z } => {
+                _ if groups.is_some() => {
+                    let [x, y, z] = groups.expect("checked");
                     let p = meta.pipelines.iter().find(|p| Some(p.handle) == bound);
                     if p.is_some_and(|p| p.stages.iter().any(|s| s.hash == mesh)) {
                         if seen == want {
-                            println!("bind dyn {last_dyn:x?} offsets {last_off:x?} ring push {ring:x?}");
+                            println!("submission {si} command {ci} {}: bind dyn {last_dyn:x?} offsets {last_off:x?} ring push {ring:x?}", c.name());
                             ring = ring.or(last_off.as_ref().and_then(|o| o.1.first().copied())).or(last_dyn.as_ref().and_then(|d| d.1.first().map(|v| u64::from(*v))));
-                            chosen = Some((p.unwrap().clone(), ring, [*x, *y, *z]));
+                            chosen = Some((p.unwrap().clone(), ring, [x, y, z]));
                             break 'subs;
                         }
                         seen += 1;
@@ -129,7 +166,7 @@ fn capture_mesh() {
     println!("ring slice {} bytes; slots 0..16: {:x?}", bytes.len(), &block[..block.len().min(16)]);
     let stage = pipeline.stages.iter().find(|s| s.hash == mesh).expect("mesh stage");
     let module = open.blob(&stage.spirv).expect("module");
-    let mut cap = Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None };
+    let mut cap = Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, sync: None, pokes: HashMap::new() };
     for group in 0..groups[0].min(4) {
         let g = [group, 0, 0];
         for lane in [0u32, 1, 2, 31, 32, 63, 64, 127] {

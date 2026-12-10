@@ -16,4 +16,5 @@ mod native_typed;
 mod report;
 mod run;
 mod capture;
+mod census;
 mod tests;
