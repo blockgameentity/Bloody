@@ -20,13 +20,29 @@ pub(super) fn address_range(attributes: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (GRANULARITY, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits.min(window_bits())) - 1)
+    let top = (1usize << bits.min(window_bits())) - 1;
+    (1 << 32, top.min(heap_limit().map_or(usize::MAX, |l| l - 1)))
 }
 
 /// 39 when the sparse window is in direct mode (`VICTORY_SPARSE_DIRECT`: the window covers
 /// `[0, 2^39)`, so title memory must lie inside it), else 47 (no cap).
 fn window_bits() -> u64 {
     if std::env::var_os("VICTORY_SPARSE_DIRECT").is_some_and(|v| !v.is_empty() && v != "0") { 39 } else { 47 }
+}
+
+/// The title-heap ceiling of `vm_range::limit` (`VICTORY_TITLE_HEAP_BELOW_GIB`, or direct
+/// mode), so XMem arenas obey the same top as `VirtualAlloc`. Without it the sparse coverage
+/// load (window + `TITLE_HEAP_BELOW_GIB=512`, no direct mode) placed XMem at 973-993 GiB,
+/// outside the window: `sparse.outside` 11,917.
+fn heap_limit() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        victory_loader::linux::vm_range::limit()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// The free gaps of the address space within `lowest..=highest`, highest
@@ -115,6 +131,15 @@ mod tests {
         unsafe { std::env::set_var("VICTORY_SPARSE_DIRECT", "1") };
         assert_eq!(address_range(0x3), (1 << 32, (1 << 39) - 1));
         assert_eq!(address_range(0x3 | 2 << 12), (1 << 32, (1 << 39) - 1));
+        assert_eq!(address_range(0x4), (GRANULARITY, u32::MAX as usize), "32-bit memory is below 4 GiB");
+    }
+
+    #[test]
+    fn the_title_heap_ceiling_caps_xmem_without_direct_mode() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("VICTORY_TITLE_HEAP_BELOW_GIB", "512") };
+        assert_eq!(address_range(0x3), (1 << 32, (512usize << 30) - 1));
+        assert_eq!(address_range(0x3 | 2 << 12), (1 << 32, (512usize << 30) - 1));
         assert_eq!(address_range(0x4), (GRANULARITY, u32::MAX as usize), "32-bit memory is below 4 GiB");
     }
 
