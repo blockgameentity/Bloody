@@ -90,6 +90,29 @@ pub fn is_large_bar(properties: &vk::PhysicalDeviceMemoryProperties, index: u32)
     heap_bytes(properties, index) * 10 >= largest * 9
 }
 
+/// Whether the adapter has unified memory (an APU such as the Steam Deck's
+/// Van Gogh under RADV): a `DEVICE_LOCAL | HOST_VISIBLE` type exists and every
+/// device-local type shares its heap with such a type (RADV lists a plain
+/// `DEVICE_LOCAL` type on the same heap as the visible one when there is no
+/// dedicated VRAM). Then "VRAM placement" copies RAM to RAM and should stay
+/// off, and title memory should be imported or aliased rather than copied.
+/// Detection only (`docs/design/steamdeck.md`); nothing consumes it yet.
+pub fn is_uma(properties: &vk::PhysicalDeviceMemoryProperties) -> bool {
+    let types = &properties.memory_types[..properties.memory_type_count as usize];
+    let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
+    let visible_heaps: Vec<u32> = types
+        .iter()
+        .filter(|t| t.property_flags.contains(dl | hv))
+        .map(|t| t.heap_index)
+        .collect();
+    !visible_heaps.is_empty()
+        && types
+            .iter()
+            .filter(|t| t.property_flags.contains(dl))
+            .all(|t| visible_heaps.contains(&t.heap_index))
+}
+
 /// Whether a texture may be homed in memory type `index`.
 ///
 /// A `DEVICE_LOCAL | HOST_VISIBLE` type that is *not* a large BAR is the

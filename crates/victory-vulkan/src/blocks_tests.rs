@@ -10,7 +10,7 @@ use ash::vk::Handle as _;
 
 use super::blocks::{
     BLOCK, Block, CLASS, DEDICATED_ABOVE, Key, Kind, Request, best_fit, heap_bytes, homes_images,
-    is_large_bar, size_class,
+    is_large_bar, is_uma, size_class,
 };
 use super::{MemoryMode, image_mode};
 
@@ -318,4 +318,25 @@ fn image_blocks_are_on_unless_the_switch_says_off() {
     for off in ["0", "off", "false", "no"] {
         assert_eq!(image_mode(Some(off)), MemoryMode::Dedicated, "{off}");
     }
+}
+
+#[test]
+fn uma_means_every_device_local_type_shares_a_heap_with_a_visible_one() {
+    use vk::MemoryPropertyFlags as F;
+    let props = |types: &[(F, u32)]| {
+        let mut p = vk::PhysicalDeviceMemoryProperties::default();
+        p.memory_type_count = types.len() as u32;
+        for (i, (f, h)) in types.iter().enumerate() {
+            p.memory_types[i].property_flags = *f;
+            p.memory_types[i].heap_index = *h;
+        }
+        p
+    };
+    let hv = F::HOST_VISIBLE | F::HOST_COHERENT;
+    // RADV on an APU: one visible-VRAM heap (0) and GTT (1).
+    assert!(is_uma(&props(&[(F::DEVICE_LOCAL, 0), (hv, 1), (F::DEVICE_LOCAL | hv, 0)])));
+    // Discrete with ReBAR: a VRAM-only heap 0 apart from the BAR heap 2.
+    assert!(!is_uma(&props(&[(F::DEVICE_LOCAL, 0), (hv, 1), (F::DEVICE_LOCAL | hv, 2)])));
+    // Discrete without a BAR type.
+    assert!(!is_uma(&props(&[(F::DEVICE_LOCAL, 0), (hv, 1)])));
 }
