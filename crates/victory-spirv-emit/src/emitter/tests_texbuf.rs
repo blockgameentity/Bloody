@@ -98,7 +98,7 @@ impl Hooks for Texture {
 }
 
 fn w6(slot: u32) -> u32 {
-    slot | TEXBUF_BIT | (3 << TEXBUF_DWORDS_SHIFT)
+    slot | TEXBUF_BIT | (4 << TEXBUF_DWORDS_SHIFT)
 }
 
 #[test]
@@ -160,4 +160,17 @@ fn an_untagged_slot_keeps_the_memory_path() {
     let mut host = Texture { memory: tagged_slot(16, 0), ..Texture::default() };
     sim::run_hooked(&m, &[], &mut host);
     assert!(host.written.is_empty());
+}
+
+#[test]
+fn the_texel_size_tag_scales_the_byte_offset() {
+    // `program(index, ..)` has no byte offset, so check the index path for every size: the
+    // element index is a texel index whatever the texel is (1, 2, 4, 8 or 16 bytes).
+    for log2 in 0..=4u32 {
+        let m = with_switch(true, || compute_module_with(&program(7, STORE_XYZW_IDXEN), 8, layout()));
+        let mut host = Texture { memory: tagged_slot(7 | TEXBUF_BIT | (log2 << TEXBUF_DWORDS_SHIFT), 5), ..Texture::default() };
+        sim::run_hooked(&m, &[], &mut host);
+        assert_eq!(host.written.len(), 1, "log2 {log2}");
+        assert_eq!(host.written[0].0, [2, 1], "log2 {log2}: texel 7 of a 5-wide image");
+    }
 }

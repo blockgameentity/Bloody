@@ -7,12 +7,13 @@
 //! A texture has no host address of its own, so the stamp used to write address 0 and the
 //! guarded store was dropped silently. Now the stamp ([`victory_gpu`'s `list/texbuf.rs`]) tags
 //! such a slot: word `+24` carries the Set 2 storage-image slot with [`TEXBUF_BIT`] (and the
-//! texel size in bits 24..25), word `+12` the image width. A shader built with the switch
+//! texel size in bits 24..26), word `+12` the image width. A shader built with the switch
 //! branches on that tag: tagged accesses become `OpImageWrite`/`OpImageRead` of texel
 //! `(i % w, i / w)` of the very `VkImage` the title's SRV of the same resource names (both
 //! views come from one `Target`); untagged accesses are the guarded memory access as before.
 //!
-//! Limits: 2D, one layer, 32-bit channel formats of 1, 2 or 4 dwords per texel; an access
+//! Limits: 2D, one layer, mip 0, any uncompressed colour format of 1..16 bytes per texel (the
+//! storage image converts the channels: R8, R16G16, R8G8B8A8, R11G11B10, R16G16B16A16, R32...); an access
 //! naming fewer channels than the texel has writes zero in the rest.
 
 use victory_shader::gfx10::{Fields, Operand};
@@ -33,7 +34,7 @@ const DWORD: u32 = 4;
 /// Word `+24` flag: this slot is a buffer-form view of a texture. Must match
 /// `victory_vulkan::pipeline::TEXBUF_BIT`.
 pub(crate) const TEXBUF_BIT: u32 = 1 << 27;
-/// Texel dwords minus one live here (bits 24..25), 1, 2 or 4 dwords. Must match
+/// log2 of the texel bytes lives here (bits 24..26): 1 to 16 bytes. Must match
 /// `victory_vulkan::pipeline::TEXBUF_DWORDS_SHIFT`.
 pub(crate) const TEXBUF_DWORDS_SHIFT: u32 = 24;
 
@@ -197,16 +198,11 @@ impl<'a> Emitter<'a> {
                 byte_off = b.iadd(u32_, byte_off, add);
             }
         }
-        // Texel dwords - 1 is 0, 1 or 3: the byte shift is 2 + (v - (v >> 1)).
+        // The byte shift is the tag's log2 of the texel size (bits 24..26).
         let sh = b.constant_u32(TEXBUF_DWORDS_SHIFT);
-        let three = b.constant_u32(3);
-        let one = b.constant_u32(1);
-        let two = b.constant_u32(2);
+        let seven = b.constant_u32(7);
         let shifted = b.shift_right_logical(u32_, w6, sh);
-        let v = b.bitwise_and(u32_, shifted, three);
-        let half = b.shift_right_logical(u32_, v, one);
-        let sub = b.isub(u32_, v, half);
-        let shift = b.iadd(u32_, sub, two);
+        let shift = b.bitwise_and(u32_, shifted, seven);
         let step = b.shift_right_logical(u32_, byte_off, shift);
         let texel = b.iadd(u32_, idx, step);
         let x = b.umod(u32_, texel, width);
