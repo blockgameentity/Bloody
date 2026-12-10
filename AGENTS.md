@@ -75,6 +75,7 @@ for every design choice: host wave 64 is native there (no split-wave emulation);
 zero-copy title buffers the right design on the Deck (VRAM placement is a discrete-GPU-only option, off on
 UMA); every byte we duplicate (texture copies, mirrors, our heaps) comes out of the title's 16 GB; our CPU
 overhead competes with the title for 4 cores. NVIDIA-only workarounds stay NVIDIA-only. **No Deck is available yet (user, 2026-12-10): work toward 300+ fps on the RTX 4090 now**, keeping these rules so the Deck stays reachable. Judge every translation change
+by the generated NVIDIA code against the RDNA original, never by "it works".
 
 **Why the Deck (user, 2026-12-10): optimizations must scale down AND up the hardware price range.** Targets:
 RTX 4090 300+ fps; a **GTX 1060 6 GB (Pascal) ~120 fps**; and **memory better than the Series X itself**
@@ -85,7 +86,6 @@ budget: no byte held twice (a title buffer in host memory and in VRAM, a texture
 VRAM image, staging/mirror copies), our own heaps (mimalloc ~2.5 GB, glibc arenas ~1.5 GB, measured) are
 overhead to cut, and the title's live pools still stay whole (memory rule below); (c) VRAM is a budget to
 fit (6 GB), not an assumption of 24 GB.
-by the generated NVIDIA code against the RDNA original, never by "it works".
 
 - **Work backwards from the black screen first.** On 2026-12-10 the G-buffer drew real geometry for
   hours while nobody looked at why every pass after it was 0%; the cause (one refused lighting-feeder
