@@ -65,6 +65,7 @@ mod lane_ops;
 mod lane_rendezvous;
 mod lane_exact;
 pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
+pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
 pub mod split_hazard;
 mod split_uniform;

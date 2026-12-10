@@ -100,6 +100,14 @@ pub fn translate_full(
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
+    crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone()))
+}
+
+fn translate_once(
+    program: &NativeProgram,
+    force_machine: bool,
+    psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
+) -> Result<Translation, Error> {
     let p = victory_shader::spill::build(program)?;
     // Structurisation first: tracing per-lane descriptors needs it.
     let st = structure::structure_with(&p, crate::emitter::lane_exact_wanted(program, &p));
@@ -417,6 +425,13 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
 /// (`emitter::sim`).
 #[cfg(test)]
 pub(crate) fn translate_with_registers(
+    program: &NativeProgram,
+) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
+    crate::emitter::lane_exact_retrying(|| registers_once(program))
+}
+
+#[cfg(test)]
+fn registers_once(
     program: &NativeProgram,
 ) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
     let p = victory_shader::spill::build(program)?;

@@ -15,7 +15,8 @@
 //!   (post-dominates the entry, outside any cycle, before any guarded exit),
 //!   judged on that graph. Anywhere else the old answer stands.
 //!
-//! `VICTORY_LANE_EXACT=0` turns the plan off; `VICTORY_LANE_XCHG=1|rendezvous`
+//! `VICTORY_LANE_EXACT=0` turns the plan off, `=all` gives it to every program of the shape
+//! (default: only one the old plan refuses); `VICTORY_LANE_XCHG=1|rendezvous`
 //! keeps the barrier-at-uniform-points and the bounded poll respectively.
 
 use victory_shader::ir::Program;
@@ -44,8 +45,31 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     let StageIo::Cs(cs) = &program.io else {
         return false;
     };
-    cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
-        && ir.blocks.iter().any(|blk| blk.insts.iter().any(is_collective_kind))
+    let shape = cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
+        && ir.blocks.iter().any(|blk| blk.insts.iter().any(is_collective_kind));
+    // Default: only a program the old plan refuses (`retrying` sets FORCED for
+    // its second try); `VICTORY_LANE_EXACT=all` gives it to every such program.
+    shape && (FORCED.with(|f| f.get()) || std::env::var("VICTORY_LANE_EXACT").is_ok_and(|v| v == "all"))
+}
+
+thread_local! {
+    static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` as today; when it is refused for a lane exchange across the two
+/// host waves, runs it again with the exact plan. A program that translates
+/// today keeps today's code (no new barriers in a shader that renders).
+pub fn retrying<T>(f: impl Fn() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
+    let first = f();
+    match &first {
+        Err(e) if e.to_string().contains("is two host waves") => {
+            FORCED.with(|c| c.set(true));
+            let second = f();
+            FORCED.with(|c| c.set(false));
+            if second.is_ok() { second } else { first }
+        }
+        _ => first,
+    }
 }
 
 impl LaneXchg {

@@ -284,7 +284,10 @@ fn the_default_is_the_exact_barrier_exchange_not_the_rendezvous() {
 fn readlane_31_is_exchanged_for_the_upper_half() {
     let _guard = WAVE.lock();
     // SAFETY: the lock is held; nextest runs each test in its own process.
-    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    unsafe {
+        std::env::remove_var("VICTORY_LANE_XCHG");
+        std::env::set_var("VICTORY_LANE_EXACT", "all");
+    }
     victory_shader::emit::set_host_max_wave(32);
     let mut words = vop3(0x360, 3, [V0 + 8, 128 + 31, 0]);
     words.push(0xBF81_0000);
