@@ -7,11 +7,13 @@
 //! unless the caller says `allow_incomplete` (and then the gaps are printed
 //! first, in the report, not buried).
 
+pub mod cb;
 mod exec;
 mod handoff;
 mod reloc;
 mod retranslate;
 mod memory;
+pub mod passes;
 mod pipes;
 mod run;
 #[cfg(test)]
