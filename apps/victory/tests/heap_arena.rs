@@ -7,7 +7,7 @@ use std::process::Command;
 
 fn run(env: &[(&str, &str)]) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_victory"));
-    cmd.arg("config").env("VICTORY_HEADLESS", "1").env_remove("VICTORY_SPARSE_DIRECT").env_remove("VICTORY_TITLE_HEAP_BELOW_GIB");
+    cmd.arg("config").env("NO_COLOR", "1").env("VICTORY_HEADLESS", "1").env_remove("VICTORY_SPARSE_DIRECT").env_remove("VICTORY_TITLE_HEAP_BELOW_GIB");
     for (k, v) in env {
         cmd.env(k, v);
     }
