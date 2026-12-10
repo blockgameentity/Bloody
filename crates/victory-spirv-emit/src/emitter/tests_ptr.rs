@@ -142,7 +142,7 @@ fn the_guard_scans_the_table_the_header_names() {
         user_data: 0,
         slot: 0,
     }];
-    let on = with_ptr_check(true, || {
+    let on = super::ptr_regs::tests::unforced(|| with_ptr_check(true, || {
         compute_module_with(
             &[
                 0xBE84_0300, // s_mov_b32 s4, s0
@@ -189,7 +189,7 @@ fn the_snapshot_form_reads_the_table_once_and_still_scans() {
     use super::ptr_regs::tests::forced;
     use victory_spirv::enums::StorageClass;
     use victory_spirv::ops::Op;
-    let old = with_ptr_check(true, guarded_load_program);
+    let old = super::ptr_regs::tests::unforced(|| with_ptr_check(true, guarded_load_program));
     let new = forced(|| with_ptr_check(true, guarded_load_program));
     assert_ne!(old, new);
     let insts = victory_spirv::parse::parse(&new).expect("it parses");

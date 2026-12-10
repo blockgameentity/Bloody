@@ -82,7 +82,7 @@ mod names;
 mod operands;
 mod pixel_inputs;
 mod ptr_check;
-mod ptr_regs;
+pub(crate) mod ptr_regs;
 mod register_address;
 mod registers;
 mod relative;

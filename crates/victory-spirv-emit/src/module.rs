@@ -737,6 +737,12 @@ impl Module {
         self.interface = self.builder.globals().to_vec();
         self.builder
             .entry_point(self.stage.model(), function.id, name, &self.interface);
+        // A test reads the register variables back; the snapshot form's `Private`
+        // stores would otherwise let the optimiser prune them (harness artifact).
+        #[cfg(test)]
+        if crate::emitter::ptr_regs::private_form() {
+            return victory_spirv::opt::with_function_variables_kept(|| self.builder.finish());
+        }
         self.builder.finish()
     }
 }

@@ -364,7 +364,7 @@ fn v_cndmask_selects_src1_when_mask_nonzero_and_src0_when_zero() {
     // `v_cndmask_b32 v2, 0, -1, vcc_lo` (VOP3 0x101, vdst=2, src0=inline 0 (128), src1=inline -1 (193), src2=vcc_lo (106)).
     words.extend(vop3(0x101, 2, [128, 193, 106]));
     words.push(0xBF81_0000);
-    let module = compute_module(&words, 4);
+    let module = super::ptr_regs::tests::unforced(|| compute_module(&words, 4));
     let parsed = victory_spirv::parse::parse(&module).expect("valid SPIR-V");
     // Find constants 0 and -1 (0xffff_ffff) and verify OpSelect has (cond, -1, 0).
     let id_0 = parsed
@@ -397,7 +397,7 @@ fn v_writelane_selects_only_target_lane() {
     // `v_writelane_b32 v8, s3, 5` (VOP3 0x361, vdst=8, src0=s3, src1=inline 5 (128+5)).
     words.extend(vop3(0x361, 8, [3, 128 + 5, 0]));
     words.push(0xBF81_0000);
-    let module = compute_module(&words, 10);
+    let module = super::ptr_regs::tests::unforced(|| compute_module(&words, 10));
     assert_eq!(count(&module, Op::IEqual), 1, "must compare SubgroupLocalInvocationId == target_lane");
     assert_eq!(count(&module, Op::Select), 1, "must select new_val vs old_val");
 }

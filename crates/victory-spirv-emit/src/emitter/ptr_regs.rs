@@ -39,7 +39,7 @@ pub(crate) fn private_form() -> bool {
     // simulators read.
     #[cfg(test)]
     {
-        return regs || tests::FORCED.with(std::cell::Cell::get);
+        return tests::FORCED.with(std::cell::Cell::get).unwrap_or(regs);
     }
     #[cfg(not(test))]
     {
@@ -306,12 +306,21 @@ impl<'a> Emitter<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     thread_local! {
-        pub(crate) static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
     /// Runs `body` with the snapshot form on.
     pub(crate) fn forced<T>(body: impl FnOnce() -> T) -> T {
-        let before = FORCED.with(|s| s.replace(true));
+        let before = FORCED.with(|s| s.replace(Some(true)));
+        let out = body();
+        FORCED.with(|s| s.set(before));
+        out
+    }
+
+    /// Runs `body` with the per-access form, whatever the environment says: a test of
+    /// the module's shape (op counts, helper bodies) that is not about the snapshot.
+    pub(crate) fn unforced<T>(body: impl FnOnce() -> T) -> T {
+        let before = FORCED.with(|s| s.replace(Some(false)));
         let out = body();
         FORCED.with(|s| s.set(before));
         out
