@@ -291,6 +291,24 @@ pub fn to_console(format: vk::Format) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// Every console format whose Vulkan name says `UINT` or `SINT` takes the raw integer fetch
+    /// path (`is_integer`): none may fall to the float path, which returns converted or undefined
+    /// values for an integer image (the red-only lit target).
+    #[test]
+    fn every_integer_console_format_is_classed_integer() {
+        let mut seen = 0;
+        for dxgi in 0..=130u32 {
+            let Some(f) = from_console(dxgi) else { continue };
+            let name = format!("{f:?}");
+            let integer = (name.contains("_UINT") || name.contains("_SINT")) && !name.starts_with('D');
+            assert_eq!(is_integer(f), integer, "dxgi {dxgi} = {name}");
+            if integer {
+                seen += 1;
+            }
+        }
+        assert!(seen >= 20, "only {seen} integer formats seen");
+    }
+
     use super::*;
 
     /// The inverse is the real table, not a second one: every console number

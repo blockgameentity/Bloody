@@ -21,6 +21,7 @@ pub(crate) mod dispatches;
 mod dump;
 mod image;
 mod order;
+mod rects;
 mod passes;
 mod plan;
 mod png;
@@ -206,6 +207,8 @@ struct DrawKey {
 struct DrawRecord {
     key: DrawKey,
     param_offset: Option<u64>,
+    /// The scissor (x, y, w, h) in force at the draw: where a rect-list draw may write.
+    rect: Option<[i32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,11 +311,13 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
     if dump_path().is_none() && !pass_targets_enabled() && probe_path().is_none() {
         return seq;
     }
+    crate::list::stamp_census::enable();
     let mut st = state().lock();
     capture_draw_inputs(&mut st);
     for stream in streams {
         let mut active_pipeline: u64 = 0;
         let mut active_param_offset: Option<u64> = None;
+        let mut active_rect: Option<[i32; 4]> = None;
         let mut cur_depth_test: Option<bool> = None;
         let mut cur_depth_write: Option<bool> = None;
         let mut cur_depth_compare: Option<String> = None;
@@ -457,6 +462,9 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                         draws: Vec::new(),
                     });
                 }
+                Command::SetScissor(rects) => {
+                    active_rect = rects.first().map(|r| [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32]);
+                }
                 Command::BindPipeline { pipeline, .. } => {
                     active_pipeline = handles::pipeline_raw(*pipeline);
                 }
@@ -487,6 +495,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
+                            rect: active_rect,
                         });
                     }
                 }
@@ -508,6 +517,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 vertex_offset: *vertex_offset,
                             },
                             param_offset: active_param_offset,
+                            rect: active_rect,
                         });
                     }
                 }
@@ -528,6 +538,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
+                            rect: active_rect,
                         });
                     }
                 }
@@ -548,6 +559,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
+                            rect: active_rect,
                         });
                     }
                 }
@@ -563,6 +575,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
+                            rect: active_rect,
                         });
                     }
                 }
@@ -583,6 +596,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 vertex_offset: 0,
                             },
                             param_offset: active_param_offset,
+                            rect: active_rect,
                         });
                     }
                 }
