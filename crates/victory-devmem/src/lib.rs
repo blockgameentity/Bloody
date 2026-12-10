@@ -14,6 +14,7 @@ pub mod exec;
 pub mod park;
 pub mod ledger;
 pub mod policy;
+pub mod uma;
 
 /// The unit everything is tracked in: the console's 64 KiB page.
 pub const GRANULE: u64 = 64 << 10;

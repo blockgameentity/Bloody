@@ -39,7 +39,33 @@ use victory_devmem::{GRANULE, Mode, policy};
 
 pub(crate) fn mode() -> Mode {
     static M: OnceLock<Mode> = OnceLock::new();
-    *M.get_or_init(|| Mode::parse(std::env::var("VICTORY_DEVMEM").ok().as_deref()))
+    *M.get_or_init(|| {
+        let m = Mode::parse(std::env::var("VICTORY_DEVMEM").ok().as_deref());
+        if m != Mode::Off && unified_memory() {
+            tracing::info!("VICTORY_DEVMEM: unified-memory GPU (APU): title buffers stay zero-copy, devmem is off");
+            return Mode::Off;
+        }
+        m
+    })
+}
+
+/// The adapter shares memory with the CPU (no PCIe, no VRAM to place into). No device: not UMA.
+#[cfg(target_os = "linux")]
+fn unified_memory() -> bool {
+    use victory_devmem::uma::{MemHeap, is_uma};
+    let Some(q) = crate::record::shared() else { return false };
+    let (integrated, raw) = q.device().memory_summary();
+    let heaps: Vec<MemHeap> = raw.into_iter().map(|(size, device_local, host_visible)| MemHeap { size, device_local, host_visible }).collect();
+    let ram = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()))
+        .map_or(u64::MAX, |kb| kb << 10);
+    is_uma(integrated, &heaps, ram)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unified_memory() -> bool {
+    false
 }
 
 pub(crate) struct State {
