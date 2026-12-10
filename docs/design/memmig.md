@@ -174,3 +174,99 @@ no switch needed). Then, one switch per run, `--for 90`, compare `smaps` memfd P
 1. `env VICTORY_PHYS_WINDOW_MIB=8` (watch `fallback_*`, import time per frame).
 2. `env VICTORY_PHYS_SKIP_RT=1`, then `=punch` (read `phys.rt_punched_bytes`, `phys.retired_chunks`; picture must match).
 3. devmem + `VICTORY_DEVMEM_RELEASE=1` (chunks now retire: `release.granules_total` > 0 expected, `blocked_pinned` small).
+
+## 9. Texture source-page release (`VICTORY_DEVMEM_RELEASE_TEX=1`, default off) - pass 3
+
+Done (CPU-proved): `victory-devmem/src/exec/tex.rs` (`Executor::release_texture(id, va, len)`, texture-granule states
+Pending -> Released -> restored/Lost, `tex_fault`, `unrelease_range` for eviction, `tex_forget_range` on a remap,
+counters `tex_released_granules`/`tex_faultback_granules`) and `Host::restore_texture(id, va, len)` (default: error).
+Semantics: protect + exclude + mark, then unpin + punch once the GPU passed the mark and the granules were quiet; one touch
+of any granule rebuilds the WHOLE texture (a retile walks whole mips), unprotects and re-includes; a touch before the punch
+cancels; a failed restore leaves the pages PROT_NONE (`lost_granules`), never a wrong byte. 5 real-memfd executor tests.
+
+Byte exactness (`victory-gpu/src/devmem/retile.rs`, `TexPlan`): the pages come back as `Layout::tile` of every level's rows
+(the same `Layout::detile/tile` walk the CPU detile and `texcopy` use) into zeroed pages. That equals the original bytes only
+if the title's pages held texels plus zero padding, so `TexPlan::verify_exact(memory)` (detile all levels, tile into zeros,
+compare) is the gate run on the real bytes BEFORE a texture is offered; any stray byte in padding/tail slack refuses release.
+Tests: RGBA8/BC1/BC7, 4KB_S and 64KB_S, 256/512 px, 1, 2 and 10 mips: identical; a dirtied padding byte is refused; a memfd
+punch (st_blocks 0) then restore is byte exact. Not yet in: the producer of `TexPlan` input in `victory-gpu` (candidate
+selection: complete same-format image, no `mip_shift`, no packed neighbour, every granule byte covered) and
+`LinuxHost::restore_texture` (needs the image's per-level rows: `vkCmdCopyImageToBuffer` per level into a staging buffer
+(BC: blocks via the BLOCK_TEXEL view, as the G5 gate showed), then `TexPlan::restore` and a write into the memfd through the
+side mapping; the compute re-tile shader `retile_spirv` exists for >= 4 byte elements but the CPU walk is exact and the
+copy is the cost, so the GPU shader is an optimisation of the tile half only, to measure after the first live run).
+So there is no live effect yet; the 4.4 GB duplicate row is unlocked by that wiring, not by this commit.
+
+## 10. Compressing cold memory (MADV_PAGEOUT + zswap): evaluation
+
+Machine: zswap enabled (zstd, max_pool 25 %, shrinker on), 64 GiB swapfile (11 GiB used), no zram. The counters say the pool
+is already saturated by the desktop: `zswpout 132.6M` vs `zswpwb 64.2M` (about half of stored pages written back to disk).
+Probe `scripts/pageout_probe.c` (128 MiB anon, `MADV_PAGEOUT`, then a one-word touch of every page, this machine, under load):
+| page content | pageout | fault-back mean / p50 / p99 / max |
+|---|---|---|
+| mostly zero (reserved heap, touched once) | 5.7 us/page | 4.1 / 3.9 / 7.9 / 151 us |
+| pointer/table-like | 13.7 us/page | 7.7 / 7.3 / 13.3 / 217 us |
+| random (incompressible) | 8.9 us/page | 1.8 / 1.7 / 3.6 / 27 us (bypassed zswap or swap cache) |
+| 1/3 each | 10.0 us/page | 4.9 / 3.8 / 10.6 / 134 us |
+All 127 of 128 MiB left RSS. A fault costs ~4-8 us (an in-RAM zswap hit); pageout ~6-14 us/page, i.e. 1 GiB = 1.5-3.5 s of
+one core. A page that zswap evicted to disk costs a disk read (tens to hundreds of us; the `>100 us` tail).
+Verdict: works on this desktop, but the savings are small and bounded by what is idle AND not pinned:
+- Cannot apply: anything a Vulkan import pins (phys chunks 6.9 GB, 64 MiB mapping imports), the memfd XMem pages while
+  imported (MADV_PAGEOUT does not touch shmem pinned by the driver), GPU-visible heaps.
+- Candidates: title `VirtualAlloc` anon heaps (2.2/1.2/0.6 GiB blocks, 2.5 GiB resident in the 35 s smaps), our mimalloc
+  heap, glibc arenas (1.5 GiB), `shaders.rpf.containers` (file-backed: simply `MADV_DONTNEED`/drop, re-read from disk, no swap).
+  Untouched reserved memory is never resident, so it saves nothing: the "audio heap never touched" is already free.
+- Deck: no swap by default (SteamOS has zram 1 GiB-ish only), 4 cores competing with the title: a pageout daemon burns the
+  CPU the title needs and zram eats RAM it compresses into. Only a net gain for pages idle for a long time; keep OFF there.
+- Risk: the title's heap pages are touched by the allocator on free/alloc without notice (the faults cost 4-8 us each, 2-3
+  frames' worth of 3.3 ms budget at 300 fps if a hot path hits them): never page out anything touched in the last N s.
+Number for "title pages idle more than N s": needs the live process. Measure on the runner with unprivileged clear_refs
+(`echo 1 > /proc/<pid>/clear_refs` resets Referenced; after N s read `Anonymous:` minus `Referenced:` per anon mapping in
+`/proc/<pid>/smaps`, excluding mappings whose `VmFlags` has `io`/is a memfd/imported ranges). Do N = 5, 15, 30 s during a
+steady world load; that idle-anon total is the upper bound of this idea (guess from the 35 s smaps: <= 1-1.5 GiB of the
+4.3 GiB anon, so a zstd ~2.5x ratio would free <= ~0.8 GiB, versus 4.4 GiB for texture release). Default: not implemented.
+
+## 11. Texture release wired (pass 4): `devmem/texrel.rs`, `target/texsrc.rs`, `victory-vulkan/src/image_rows.rs`
+
+Flow (all behind `VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=1 VICTORY_DEVMEM_RELEASE_TEX=1`):
+1. `devmem-tick` (1/s) calls `texrel::scan`: up to 16 not-yet-seen read-only uploaded textures / 96 MiB per tick.
+2. Per texture, refusals are counted: `from != 0` or image/layout shape mismatch (`refused.shape`), `mip_shift != 0`
+   (`refused.mip_shift`: O14 drops mip 0 from the image of every large read-only texture, so these cannot be reproduced;
+   `VICTORY_MIP_CLAMP=0` trades VRAM for releasability: A/B it), no/multi-plane layout (`refused.format`), span smaller than
+   the layout (`refused.span`) or no whole 64 KiB granule inside it (`refused.smaller_than_a_granule`), pages unreadable.
+3. Proof 1 `TexPlan::verify_exact` on the title's bytes (`refused.verify_exact`: padding/tail slack not zero).
+   Proof 2: the VRAM image is read back per level (`image_rows::read_levels`) and compared with the rows the layout
+   detiles out of the pages (`refused.image_mismatch`: wrong format/size/stale image; `refused.image_read`: copy failed).
+   Both happen BEFORE any page is touched, so a texture that passes restores bit-identically by construction.
+4. The interior granules (whole 64 KiB granules inside the texture; edge granules shared with neighbours stay on the host)
+   go to `Executor::release_texture`: refused when granules are not Host state (`tex.refused_not_host`), aliased views
+   overlapping another release (`tex.refused_alias`), or protect/prepare failure (`tex.refused_other`). Aliased views of the same
+   pages are all protected and any of them faulting restores the texture.
+5. Release = unpin + punch as for buffers. Fault-back: `Host::restore_texture` -> `texrel::restore`: read levels from the
+   image, `TexPlan::restore`, write the interior granules through a memfd view; a failure leaves the pages PROT_NONE
+   (`devmem.tex.faultback.failed`).
+Eviction skips textures whose pages are released (`released_overlaps`) as before.
+
+Counters (counters-*.json / report footprint): `devmem.tex.candidates`, `.offered`, `.refused.*` (above), `.verified_bytes`,
+`.faultback.count|failed|bytes|us_total|us_max`; executor side `devmem.exec.tex.released_granules`,
+`.released_bytes_total`, `.released_now` (textures), `.faultback_granules`, `.refused_alias|not_host|other`;
+`devmem.exec.release.bytes_now` is released bytes now (buffers + textures). Fault-back ms = `us_total / count / 1000`.
+
+Tests (CPU): victory-devmem 68 (texture state machine, alias-view touch, cancel, eviction, lost image, pinned),
+`devmem::retile` 3 (RGBA8/BC1/BC7 1-10 mips exact, dirty padding refused, memfd punch+restore). Device (runner):
+`victory-vulkan copy_memory_tests::read_levels_returns_every_requested_level_tight` (ignored by default).
+The `dirty::live` flake: the test named granules by address of a mapping that was only 4 KiB aligned, so a write could land
+in the neighbouring granule depending on where mmap put it; the maps are now 64 KiB aligned.
+
+Runner commands (one game load each, PSS counted; `HEAVY_EXCLUSIVE=1`, `--max-rss 20480`):
+```
+A: VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=1                              (buffers only)
+B: A + VICTORY_DEVMEM_RELEASE_TEX=1
+C: B + VICTORY_MIP_CLAMP=0                                                                      (more textures eligible, +VRAM)
+scripts/gpu env VICTORY_GATES= cargo nextest run -p victory-vulkan --run-ignored only read_levels   (device test, once)
+```
+Read from report/counters: `devmem.tex.candidates/offered`, each `refused.*` (the mip_shift share says how much C is worth),
+`devmem.exec.tex.released_bytes_total`, `release.bytes_now`, `devmem.tex.faultback.count/us_total/failed` (expect ~0 faults:
+textures are never CPU-read after upload; any storm means a CPU reader of released texture pages, e.g. a re-upload),
+PSS vs A, frame time p50/p99, and `devmem.tex.refused.image_mismatch` must be 0 or small and explainable. Abort condition:
+`faultback.failed > 0` or a SIGSEGV at a released texture address.

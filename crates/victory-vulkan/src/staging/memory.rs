@@ -66,7 +66,7 @@ impl HostBuffer {
     pub fn new(device: &Device, bytes: u64) -> Result<HostBuffer, String> {
         let info = vk::BufferCreateInfo::default()
             .size(bytes.max(1))
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: `info` describes one buffer and outlives the call.
         let buffer = unsafe { device.device().create_buffer(&info, None) }

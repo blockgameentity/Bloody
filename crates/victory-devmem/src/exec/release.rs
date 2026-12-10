@@ -23,11 +23,13 @@ pub struct RelCfg {
     pub faultback_run: u64,
     /// Ticks a refused `unpin` is retried before the run is given up (kept in VRAM, host pages kept).
     pub retries: u32,
+    /// `VICTORY_DEVMEM_RELEASE_TEX=1`: textures (image-backed granules) may be released too.
+    pub tex: bool,
 }
 
 impl Default for RelCfg {
     fn default() -> Self {
-        RelCfg { enabled: false, quiet_ticks: 5, max_bytes: 4 << 30, faultback_run: 8, retries: 30 }
+        RelCfg { enabled: false, quiet_ticks: 5, max_bytes: 4 << 30, faultback_run: 8, retries: 30, tex: false }
     }
 }
 
@@ -42,6 +44,7 @@ impl RelCfg {
             max_bytes: num("VICTORY_DEVMEM_RELEASE_MAX_MIB").map_or(d.max_bytes, |m| m << 20),
             faultback_run: num("VICTORY_DEVMEM_RELEASE_AHEAD").unwrap_or(d.faultback_run),
             retries: d.retries,
+            tex: get("VICTORY_DEVMEM_RELEASE_TEX").is_some_and(|v| v.trim() == "1"),
         }
     }
 }

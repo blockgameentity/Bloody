@@ -298,11 +298,19 @@ mod live {
             fd
         }
     }
+    /// A shared mapping of `fd` at a 64 KiB-aligned address: the test names granules by address, and
+    /// an address only 4 KiB aligned put the writes in a different granule from run to run (the flake).
     fn map(fd: i32, len: usize) -> u64 {
-        // SAFETY: shared mapping of our own memfd.
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
-        assert!(p != libc::MAP_FAILED);
-        p as u64
+        let g = GRANULE as usize;
+        // SAFETY: reserve an anonymous range, then map our memfd over its aligned part.
+        unsafe {
+            let r = libc::mmap(std::ptr::null_mut(), len + g, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert!(r != libc::MAP_FAILED);
+            let at = (r as usize).next_multiple_of(g);
+            let p = libc::mmap(at as *mut _, len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0);
+            assert!(p != libc::MAP_FAILED);
+            p as u64
+        }
     }
 
     /// Needs userfaultfd; skips (passes) where the kernel refuses it.

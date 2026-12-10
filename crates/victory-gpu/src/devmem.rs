@@ -25,6 +25,10 @@ mod exec;
 mod host;
 #[cfg(target_os = "linux")]
 mod watch;
+#[cfg(target_os = "linux")]
+mod retile;
+#[cfg(target_os = "linux")]
+pub(crate) mod texrel;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn set_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
