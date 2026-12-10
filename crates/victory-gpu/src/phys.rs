@@ -70,6 +70,11 @@ pub struct PhysRun {
 pub type RunLookup = fn(u64) -> Option<PhysRun>;
 static LOOKUP: OnceLock<RunLookup> = OnceLock::new();
 
+/// The run showing `address` (`VICTORY_DEVMEM`: the pages behind a title address).
+pub(crate) fn run_at(address: u64) -> Option<PhysRun> {
+    LOOKUP.get()?(address)
+}
+
 /// Registers the title memory manager's answer (the first one stays).
 pub fn set_title_memory_runs(lookup: RunLookup) {
     let _ = LOOKUP.set(lookup);
@@ -144,9 +149,9 @@ pub(crate) fn plan(run: &PhysRun, address: u64, chunk: u64, align: u64, max_size
 }
 
 /// A private view of a backing's chunk.
-struct View {
-    ptr: *mut u8,
-    len: usize,
+pub(crate) struct View {
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
 }
 
 // SAFETY: a plain mapping owned by the chunk; nothing in it is aliased by Rust.
@@ -163,7 +168,7 @@ impl Drop for View {
 
 /// Maps `len` bytes of `fd` from `offset`, shared, with the address a multiple
 /// of `align`.
-fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
+pub(crate) fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
     let slack = if align > 4096 { align } else { 0 };
     // SAFETY: an anonymous reservation first, so the aligned part can be
     // replaced by the file mapping without racing another mmap.

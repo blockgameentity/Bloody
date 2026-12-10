@@ -1,0 +1,154 @@
+//! The Linux [`Host`]: mprotect on every view, staged copies through
+//! `victory_vulkan::device_heap::DeviceHeap`, import-table publish/retract.
+//!
+//! Rules this file keeps (a violation deadlocks the service thread or corrupts
+//! data): it never reads or writes title memory by its title address (the pages
+//! are PROT_NONE): bytes go through a fresh shared mapping of the backing memfd
+//! (`phys::map_view`); GPU waits are `device_wait_idle` under the queue lock.
+
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
+use victory_devmem::GRANULE;
+use victory_devmem::arena::Slot;
+use victory_devmem::exec::Host;
+use victory_devmem::park::Trap;
+use victory_vulkan::device_heap::DeviceHeap;
+
+/// One arena heap of device-local memory.
+pub(crate) const HEAP_BYTES: u64 = 256 << 20;
+
+static VIEWS: OnceLock<fn(u64, u64) -> Vec<(u64, u64)>> = OnceLock::new();
+pub(crate) static TRAP: OnceLock<Trap> = OnceLock::new();
+
+pub(crate) fn set_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
+    let _ = VIEWS.set(f);
+}
+
+pub(crate) fn have_views() -> bool {
+    VIEWS.get().is_some()
+}
+
+/// A heap made once and used under `heaps`' lock; its handles are plain ids and a mapping it never touches.
+struct SendHeap(DeviceHeap);
+// SAFETY: see above; every use is under the host's mutex.
+unsafe impl Send for SendHeap {}
+
+pub(crate) struct LinuxHost {
+    heaps: Mutex<Vec<SendHeap>>,
+}
+
+impl LinuxHost {
+    pub(crate) fn new() -> LinuxHost {
+        LinuxHost { heaps: Mutex::new(Vec::new()) }
+    }
+}
+
+fn device() -> Option<&'static victory_vulkan::device::Device> {
+    crate::record::shared().map(|q| q.device())
+}
+
+fn mprotect(ranges: &[(u64, u64)], prot: i32) -> Result<(), String> {
+    for &(a, l) in ranges {
+        // SAFETY: title memory the books say we mapped; a protection change only.
+        if unsafe { libc::mprotect(a as *mut _, l as usize, prot) } != 0 {
+            return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
+    for &(a, l) in ranges {
+        for g in (a..a + l).step_by(GRANULE as usize) {
+            f(g);
+        }
+    }
+}
+
+impl Host for LinuxHost {
+    fn views(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
+        let mut v = VIEWS.get().map_or_else(Vec::new, |f| f(va, len));
+        if !v.iter().any(|&(a, l)| a <= va && va + len <= a + l) {
+            v.push((va, len));
+        }
+        v
+    }
+
+    fn protect_none(&self, r: &[(u64, u64)]) -> Result<(), String> {
+        let trap = TRAP.get().ok_or("no trap")?;
+        // The count goes up first: a fault right after the mprotect must find it.
+        each_granule(r, |g| trap.protected(g));
+        let res = mprotect(r, libc::PROT_NONE);
+        if res.is_err() {
+            each_granule(r, |g| trap.unprotected(g));
+        }
+        res
+    }
+
+    fn unprotect(&self, r: &[(u64, u64)]) -> Result<(), String> {
+        let res = mprotect(r, libc::PROT_READ | libc::PROT_WRITE);
+        if let Some(trap) = TRAP.get() {
+            each_granule(r, |g| trap.unprotected(g));
+        }
+        res
+    }
+
+    fn upload(&self, va: u64, len: u64, slot: Slot) -> Result<(), String> {
+        let dev = device().ok_or("no device")?;
+        let mut heaps = self.heaps.lock();
+        while heaps.len() <= slot.heap as usize {
+            heaps.push(SendHeap(DeviceHeap::new(dev, HEAP_BYTES)?));
+        }
+        let mut done = 0;
+        while done < len {
+            let run = crate::phys::run_at(va + done).ok_or("not physical pages")?;
+            let n = (run.va + run.len - (va + done)).min(len - done);
+            let at = run.offset + (va + done - run.va);
+            let page = at & !4095;
+            let view = crate::phys::map_view(run.fd, page, (at - page) + n, 4096).ok_or("map_view")?;
+            // SAFETY: the view maps `(at - page) + n` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
+            heaps[slot.heap as usize].0.upload(dev, slot.offset + done, bytes)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn readback(&self, slot: Slot, va: u64, len: u64) -> Result<(), String> {
+        let dev = device().ok_or("no device")?;
+        let heaps = self.heaps.lock();
+        let heap = &heaps.get(slot.heap as usize).ok_or("no such heap")?.0;
+        let mut done = 0;
+        while done < len {
+            let run = crate::phys::run_at(va + done).ok_or("not physical pages")?;
+            let n = (run.va + run.len - (va + done)).min(len - done);
+            let at = run.offset + (va + done - run.va);
+            let page = at & !4095;
+            let view = crate::phys::map_view(run.fd, page, (at - page) + n, 4096).ok_or("map_view")?;
+            // SAFETY: the view maps `(at - page) + n` bytes, shared and writable.
+            let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), n as usize) };
+            heap.read(dev, slot.offset + done, out)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn publish(&self, va: u64, len: u64, slot: Slot) {
+        let heaps = self.heaps.lock();
+        let (buffer, address, _) = heaps[slot.heap as usize].0.placement();
+        crate::resource::devmem_publish(va, len, buffer, address + slot.offset, slot.offset);
+    }
+
+    fn retract(&self, va: u64, len: u64) {
+        crate::resource::devmem_retract(va, len);
+    }
+
+    fn wait_gpu(&self) {
+        if let Some(dev) = device() {
+            let _q = dev.queue_access();
+            // SAFETY: a device we hold; the queue lock keeps submissions out of the wait.
+            let _ = unsafe { dev.device().device_wait_idle() };
+        }
+    }
+}

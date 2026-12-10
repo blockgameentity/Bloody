@@ -1,8 +1,7 @@
 # Title buffers in GPU memory (`VICTORY_DEVMEM`)
 
-Status: design + CPU-side prototype (`crates/victory-devmem`, 14 unit tests;
-`victory-gpu/src/devmem.rs` census glue). Default off. Nothing here has run on the
-GPU. Numbers marked (est.) are estimates, not measurements.
+Status: design + CPU-tested prototype (`crates/victory-devmem`, 37 tests incl. G8 and a real-SIGSEGV
+test; glue in `victory-gpu/src/devmem*`). Default off. Nothing here has run on the GPU. Numbers marked (est.) are estimates, not measurements.
 
 ## 1. Why, and the target
 
@@ -165,46 +164,104 @@ Today for comparison: every GPU *read* of a title buffer crosses PCIe (cache mis
 so a buffer read by 3 passes costs ~3x its size per frame at best; the replay A/B shows the GPU
 side bound by it (41 % of GPU time).
 
-## 5. Prototype (this branch)
+## 5. G8 result (CPU only, this machine, kernel 7.3.7) -- PASS
 
-- `crates/victory-devmem` (portable, no OS/Vulkan; 14 tests): `ledger` (classification),
-  `policy` (candidates, budget), `arena` (VA -> VRAM map, budget, coalescing free list),
-  `coherence` (state machine, demotion pinning, storm breaker, evacuation), `Mode`.
-- `victory-gpu/src/devmem.rs`: `VICTORY_DEVMEM=census|1`; hook at `Dispatch` (not yet indirect
-  dispatch/draws); counters `devmem.*` in `counters-*.json`: `granules`, `bytes.{gpu_only,
-  cpu_written,shared,read_mostly,cold}`, `plan.{runs,bytes,largest}`. Behaviour-neutral
-  except the per-dispatch root resolution (same cost as one taint resolve).
-- **Not implemented:** the executor (staged upload, view protection through the XMem books'
-  alias list, IMPORTS replacement and restamp, SIGSEGV park/service thread), UFFD-WP dirty scan,
-  guard bitmap, indirect/draw hooks, class `Other` heap handling. `=1` currently only logs the
-  plan (same as census). This is deliberate: the classifier numbers decide whether the executor
-  is worth building (if `plan.bytes` is < 256 MiB the idea is moot), and the executor must not
-  be first run blind on the card.
+`crates/victory-devmem/tests/g8_uffd.rs`: userfaultfd write-protect in async mode
+(`UFFD_FEATURE_WP_ASYNC | WP_UNPOPULATED | WP_HUGETLBFS_SHMEM`, `UFFD_USER_MODE_ONLY`, no privilege
+needed) + `PAGEMAP_SCAN` (`WP_MATCHING | CHECK_WPASYNC`, category WRITTEN) on a memfd with two
+`MAP_SHARED` views.
 
-## 6. Risks
+| measurement | result |
+|---|---|
+| write through view A / view B, scan each view | exact: A's scan = {A's pages}, B's scan = {B's pages}, no signal, no handler |
+| **a write through A is NOT in B's scan** | tracking is per VMA/PTE: **the books must scan every view of a page and OR the results** (the alias list the executor already needs) |
+| a clean re-scan after a scan | empty (the scan re-arms atomically) |
+| `pwrite()` to the memfd (stand-in for DMA/GPU) | not reported: CPU writes are separated from device writes |
+| first write to an armed page | 0.70 us, resolved inside the kernel (mprotect + SIGSEGV handler: 1.96 us, measured too) |
+| scan of 2 GiB populated, nothing dirty | 0.50 ms (0.25 ms/GiB; 512 MiB: 0.10 ms) |
+| scan of 2 GiB, 16,384 dirty pages (64 MiB) | 0.81 ms; 4,096 dirty: 0.65 ms |
 
-1. Census blind spot (bindless UAVs) may hide most GPU-only bytes: then build the guard bitmap first.
-2. Aliased views: one missed alias of a protected page = silent stale data. The books must provide
-   *all* views (including later-created ones: a view mapped after promotion must start PROT_NONE).
-3. Title code that reads GPU-written data without a fence (race on console, "works" there because of
-   timing): becomes a readback storm; the breaker makes it fall back, not break.
-4. GPU address stored in title memory by earlier stamps (descriptors, root blocks) -> restamp
-   coverage; B (sparse) removes this class.
-5. VRAM: images already take 9.5 GB; 4 GiB default budget leaves ~10 GB; a 24 GB card's Linux
-   desktop also lives there (user's 4 monitors). Hard cap, no growth.
-6. Xid risk is real on any new GPU-visible address path (G3 lesson): the first live run is a
-   *census-only* run, then a tiny placement (<= 256 MiB) with the pointer guard on.
+So the dirty scan of 8 GiB of tracked granules is ~2-3 ms of CPU, once per submission group at
+worst, and CPU-written granules cost nothing per write. The mprotect fallback (measured, works,
+2 us per first write per page per arming) is only for kernels without WP_ASYNC. Not measured: cost
+with many VMAs (the XMem books show ~110 k extra views): scan per view; keep tracked views coalesced
+(`shown_ranges` already coalesces 64 KiB neighbours) and measure in the live census.
 
-## 7. Live A/B for the GPU agent (one run at a time, `scripts/gpu`, --window, --max-rss 20480)
+## 6. What is built (all behind switches, default off)
 
-Prerequisite: build this branch (`scripts/heavy`, 4 jobs).
-1. **Census** (safe, behaviour-neutral): world load as crawl-1, saved-profile seed, 60 s, with
-   `VICTORY_DEVMEM=census` vs a plain run of the same build. Compare: frames presented (overhead
-   must be < 3 %), then read `devmem.bytes.*` and `devmem.plan.*` in `counters-*.json` at the end.
-   Decision rule: `plan.bytes` >= 512 MiB -> build the executor; < 256 MiB -> build the guard
-   bitmap census next (bindless gap) before deciding.
-2. (After the executor exists, not now) `VICTORY_DEVMEM=1 VICTORY_DEVMEM_MAX_MIB=256`, same seed:
-   gates are 0 Xid, `devmem.demotions` < 1/frame, `devmem.storm` 0, GPU time by pipeline
-   (`gpu-stats`) vs baseline, then 1024, then 4096 MiB; each step only after the previous one is
-   clean. Never rerun a faulting run unchanged.
-3. G8 (CPU-only, no GPU): UFFD-WP async + `PAGEMAP_SCAN` on memfd with aliased views.
+- `victory-devmem` (portable, 37 tests): `ledger`, `policy`, `arena`, `coherence`, `bitmap`
+  (the GPU write-bitmap contract), `exec` (Executor over a `Host` trait; mock-host tests for ordering,
+  data round trip, pinning, storm breaker, evacuation, failed upload, budget, remap), `park` (the
+  async-signal-safe futex park + service rendezvous; `tests/trap_signal.rs` takes a real SIGSEGV on a
+  PROT_NONE page, serves it from another thread and retries the access).
+- **Census of bindless UAVs**: `VICTORY_DEVMEM_BITMAP=1` (with `VICTORY_DEVMEM=census`). The emitter
+  (`victory-spirv-emit` `emitter/devmem_mark.rs`) adds one relaxed `OpAtomicOr` after every guarded
+  store and buffer atomic: bit `(device_addr >> 16) & (2^22-1)` of a 512 KiB bitmap whose address is the
+  `u64` at byte 16 of the guard header (0 = none). The host (`victory-vulkan` `devmem_bitmap.rs`) keeps two
+  bitmaps in upload memory, flips the header pointer once a second, reads and clears the idle one;
+  `victory-gpu` decodes it against its import windows (`bitmap::decode`: window granules, collision
+  count, orphan bits) into the ledger. Keyed in all three shader caches (`VICTORY_DEVMEM_BITMAP`).
+  Emitter test: one `OpAtomicOr` in the store helper when asked, none otherwise; module validates.
+  **Coordination with `sparsewin`/`descheap`**: neither branch changes the emitter yet. The contract
+  (`victory_devmem::bitmap`) and the single call site `Emitter::devmem_mark(base, offset)` are all they
+  need to keep: if the guard leaves the hot path, call it at the store/atomic site with the final
+  device address (with the sparse window the address is `base + (va - origin)`; `index` and `decode`
+  are the only two places that know the mapping and change together). Cost: one atomic per guarded
+  store -- a measurement mode, not a default.
+- **Executor** (`VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1`; `=1` alone only plans): `victory-gpu/src/devmem/{exec,host}.rs`.
+  - Promote (per <= 16 MiB piece, <= `VICTORY_DEVMEM_PROMOTE_MIB`=64 MiB per second): protect every view
+    (`PROT_NONE`, from `victory-hle` `views_lookup` = the XMem books' `shown` list) -> staged upload
+    from a *separate* shared mapping of the backing memfd (never a title address) into an
+    arena `DeviceHeap` (256 MiB, DEVICE_LOCAL not HOST_VISIBLE: no BAR1; file ported from the replay
+    branch, commit 94550972) -> `resource::devmem_publish` (IMPORTS window = heap buffer + offset,
+    descriptors restamped through `heap_roots::on_import_retired`).
+  - Fault: SIGSEGV -> `victory_loader::linux::devtrap` hook -> `Trap::on_fault` (lock-free 2 MiB
+    bucket count, futex park) -> `devmem-svc` thread: retract, `device_wait_idle`, read back into
+    the pages, unprotect all views, quarantine the slot until the next tick's GPU wait.
+  - Breakers: 2 demotions pin a granule; > 64 in one frame (`VICTORY_DEVMEM_STORM`) switches the
+    feature off and the next tick evacuates everything; a service lock wait > 2 s answers "real fault"
+    and counts `devmem.exec.fault_timeouts`; a remap (`retire_imports`) brings the granules in
+    its range home first (`on_remap`, bounded wait). Only granules wholly inside one memfd run, of
+    class cached, and not write-combined are ever planned.
+  - Counters `devmem.exec.*` (promoted/demoted granules, upload/readback bytes, faults served/foreign,
+    resident, placed bytes, parked/passed, fault_timeouts, disabled).
+
+## 7. Known holes (read before the first live executor run)
+
+1. **Never run on the GPU.** The census is safe; the executor has only CPU/mock proof. Its first run is
+   `VICTORY_DEVMEM_MAX_MIB=256`, `VICTORY_DEVMEM_PROMOTE_MIB=16`.
+2. **A granule the title's CPU writes regularly looks GPU-only until promoted** (no CPU-write census
+   yet; the G8 scan is designed in 3.3, not wired). It costs at most 2 faults per granule before it
+   pins; the storm breaker bounds the rest. Wire the UFFD-WP scan into the ledger before raising the budget.
+3. `read(2)`/`write(2)` by the kernel into a PROT_NONE view returns `EFAULT` (DirectStorage writes by
+   page number through the section's own view, so it is unaffected; a file read into a promoted
+   granule would fail). Granules written by DirectStorage are textures' sources, not GPU-only data.
+4. Our own host reads of title memory by title address (`host::read`, detile, descriptor scans) on a
+   promoted granule take the fault path: correct, but they count as demotions.
+5. In-flight submissions that already named the VRAM address keep reading VRAM after a demotion (stale
+   w.r.t. later CPU writes); the console races the same way. The slot is quarantined until a GPU wait.
+6. `device_wait_idle` on the demotion path stalls the queue for the GPU's remaining work: fine at
+   < 1 demotion/frame, not at a storm (the breaker is the guard).
+7. Deadlock exposure: a thread holding `IMPORTS`/`heap_roots` locks that touches a promoted granule parks
+   while the service thread needs those locks in retract. The 2 s service timeout covers the executor
+   lock only. Mitigation to add if it shows: make `devmem_retract` `try_write_for`.
+8. Per-view dirty tracking multiplies scan work by the view count (5).
+
+## 8. Live runs for the GPU agent (one at a time, `scripts/gpu`, `--window`, `--max-rss 20480`)
+
+Build this branch with `scripts/heavy` (4 jobs). All numbers come from `counters-*.json` and the soak report.
+1. **Census, behaviour neutral (queued by the coordinator):** world load as crawl-1, saved-profile seed,
+   60 s, `VICTORY_DEVMEM=census VICTORY_DEVMEM_BITMAP=1` vs the same build plain. The bitmap run
+   changes the shader hash: **warm the caches first** (`precompile`, under `HEAVY_EXCLUSIVE=1 scripts/heavy`)
+   or compare against a plain run on the same cold cache. Read `devmem.bytes.*`, `devmem.plan.*`,
+   `devmem.bitmap.{polls,granule_marks,ambiguous_max,orphan_bits_max}`. Overhead gate: frames within 3%
+   (plain census) / within 10% (bitmap: one atomic per guarded store). `ambiguous_max` must be 0 (else
+   widen `BITS_LOG2`); a large `orphan_bits_max` means stores outside the imports (those are refused
+   by the guard anyway, but mark first: investigate).
+2. Decision: `plan.bytes` >= 512 MiB -> step 3; else report the numbers and stop.
+3. **Executor, small:** `VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_BITMAP=1
+   VICTORY_DEVMEM_MAX_MIB=256 VICTORY_DEVMEM_PROMOTE_MIB=16`, 60 s, same seed. Pass: no Xid, `devmem.exec.*`
+   shows promoted_granules > 0, `demoted_granules` < 1/frame, `disabled` 0, `fault_timeouts` 0,
+   `passed` 0, picture non-bg px within noise of the plain run. Fail on any Xid: stop, report, do not rerun
+   unchanged. Then 1024 and 4096 MiB, each only after the previous is clean; compare GPU time by pipeline
+   (`gpu-stats`) and frames against the plain run.

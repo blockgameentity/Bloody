@@ -1,0 +1,137 @@
+//! `VICTORY_DEVMEM=1` + `VICTORY_DEVMEM_EXEC=1`: the live executor. Two threads:
+//! `devmem-svc` answers faults parked by the SIGSEGV hook, `devmem-tick` once a
+//! second polls the write bitmap, plans and promotes a bounded amount.
+//! Off unless both variables are set; `VICTORY_DEVMEM=1` alone only plans.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use victory_devmem::exec::Executor;
+use victory_devmem::policy;
+use victory_devmem::{GRANULE, Mode};
+
+use super::host::{HEAP_BYTES, LinuxHost, TRAP, have_views};
+
+type Exec = Executor<LinuxHost>;
+
+static EXEC: OnceLock<Mutex<Exec>> = OnceLock::new();
+static PROMOTE_PER_TICK: AtomicU64 = AtomicU64::new(64 << 20);
+pub(super) static FAULT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn wanted() -> bool {
+    super::mode() == Mode::On && std::env::var_os("VICTORY_DEVMEM_EXEC").is_some_and(|v| v == "1")
+}
+
+
+/// Starts the threads once (idempotent). Needs the device and the books' view list.
+pub(crate) fn start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !wanted() {
+        return;
+    }
+    ONCE.call_once(|| {
+        if !have_views() || crate::record::shared().is_none() {
+            tracing::warn!("VICTORY_DEVMEM_EXEC: no view list or no device; executor stays off");
+            return;
+        }
+        let Ok(trap) = victory_devmem::park::Trap::new() else { return };
+        let _ = TRAP.set(trap);
+        let state = super::state().lock();
+        let storm = std::env::var("VICTORY_DEVMEM_STORM").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let exec = Executor::new(LinuxHost::new(), &state.policy, HEAP_BYTES, storm);
+        drop(state);
+        let _ = EXEC.set(Mutex::new(exec));
+        if let Some(mib) = std::env::var("VICTORY_DEVMEM_PROMOTE_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            PROMOTE_PER_TICK.store(mib << 20, Relaxed);
+        }
+        std::thread::Builder::new().name("devmem-svc".into()).spawn(service).ok();
+        std::thread::Builder::new().name("devmem-tick".into()).spawn(tick).ok();
+        tracing::info!("VICTORY_DEVMEM_EXEC: executor on (budget {} MiB)", super::state().lock().policy.budget >> 20);
+    });
+}
+
+fn service() {
+    let trap = TRAP.get().expect("trap set before the thread");
+    loop {
+        trap.serve_once(true, |addr| match EXEC.get().and_then(|e| e.try_lock_for(Duration::from_secs(2))) {
+            Some(mut e) => e.on_fault(addr),
+            None => {
+                FAULT_TIMEOUTS.fetch_add(1, Relaxed);
+                false
+            }
+        });
+    }
+}
+
+fn tick() {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        super::poll_bitmap();
+        let Some(exec) = EXEC.get() else { continue };
+        let frame = crate::frame::current();
+        let plan = {
+            let s = super::state().lock();
+            let mut e = exec.lock();
+            e.new_frame(frame);
+            let left = s.policy.budget.saturating_sub(e.placed_bytes());
+            policy::candidates(&s.ledger, &s.policy, frame, left.min(PROMOTE_PER_TICK.load(Relaxed)), &|g| {
+                crate::phys::run_at(g * GRANULE).is_none_or(|r| r.va > g * GRANULE || r.va + r.len < (g + 1) * GRANULE)
+            })
+        };
+        let mut e = exec.lock();
+        e.tick();
+        if !e.disabled() {
+            e.run_plan(&plan);
+        }
+        let demoted = e.take_demoted();
+        drop(e);
+        let mut s = super::state().lock();
+        for g in demoted {
+            s.ledger.note_cpu(g * GRANULE, 1, frame);
+        }
+    }
+}
+
+pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
+    out.push(("devmem.exec.fault_timeouts".into(), FAULT_TIMEOUTS.load(Relaxed)));
+    let Some(exec) = EXEC.get() else { return };
+    let e = exec.lock();
+    let s = &e.stats;
+    for (k, v) in [
+        ("promoted_granules", s.promoted_granules),
+        ("upload_bytes", s.upload_bytes),
+        ("demoted_granules", s.demoted_granules),
+        ("readback_bytes", s.readback_bytes),
+        ("faults_served", s.faults_served),
+        ("faults_foreign", s.faults_foreign),
+        ("promote_failed", s.promote_failed),
+        ("evacuated", s.evacuated),
+        ("resident_granules", e.resident_granules() as u64),
+        ("placed_bytes", e.placed_bytes()),
+        ("disabled", u64::from(e.disabled())),
+    ] {
+        out.push((format!("devmem.exec.{k}"), v));
+    }
+    if let Some(t) = TRAP.get() {
+        let (parked, passed) = t.counts();
+        out.push(("devmem.exec.parked".into(), parked));
+        out.push(("devmem.exec.passed".into(), passed));
+    }
+}
+
+pub(crate) fn on_remap(start: u64, end: u64) {
+    if let Some(exec) = EXEC.get() {
+        // The title thread asks: a bounded wait, and a granule that cannot be
+        // brought home in time is left (counted) rather than deadlocking the remap.
+        match exec.try_lock_for(Duration::from_secs(2)) {
+            Some(mut e) => {
+                e.evacuate_range(start, end);
+            }
+            None => {
+                FAULT_TIMEOUTS.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}

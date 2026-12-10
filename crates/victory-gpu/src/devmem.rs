@@ -19,6 +19,18 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
 
+#[cfg(target_os = "linux")]
+mod exec;
+#[cfg(target_os = "linux")]
+mod host;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
+    host::set_views(f);
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_views(_: fn(u64, u64) -> Vec<(u64, u64)>) {}
+
 use parking_lot::Mutex;
 use victory_devmem::ledger::{Class, Ledger};
 use victory_devmem::{GRANULE, Mode, policy};
@@ -28,15 +40,15 @@ pub(crate) fn mode() -> Mode {
     *M.get_or_init(|| Mode::parse(std::env::var("VICTORY_DEVMEM").ok().as_deref()))
 }
 
-struct State {
-    ledger: Ledger,
-    policy: policy::Policy,
+pub(crate) struct State {
+    pub(crate) ledger: Ledger,
+    pub(crate) policy: policy::Policy,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
-fn state() -> &'static Mutex<State> {
+pub(crate) fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
         let mut policy = policy::Policy::default();
         if let Some(mib) = std::env::var("VICTORY_DEVMEM_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -68,6 +80,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.plan.bytes".into(), plan.iter().map(|r| r.end - r.start).sum()));
     out.push(("devmem.plan.largest".into(), plan.iter().map(|r| r.end - r.start).max().unwrap_or(0)));
     bitmap_fields(out);
+    #[cfg(target_os = "linux")]
+    exec::fields(out);
     let _ = GRANULE;
 }
 
@@ -78,7 +92,8 @@ pub(crate) fn on_dispatch(compute: bool) {
     }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    poll_bitmap();
+    #[cfg(target_os = "linux")]
+    exec::start();
     let frame = crate::frame::current();
     let (writes, reads) = crate::taint::written_and_read(compute);
     DISPATCHES.fetch_add(1, Relaxed);
@@ -100,7 +115,7 @@ static BITMAP_ORPHANS: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_DEVMEM_BITMAP=1`: once a second, reads the GPU's write bitmap
 /// (guarded stores and atomics of every shader, bindless UAVs included) and
 /// feeds the ledger. Runs on whichever thread records a dispatch next.
-fn poll_bitmap() {
+pub(crate) fn poll_bitmap() {
     if !victory_vulkan::devmem_bitmap::requested() {
         return;
     }
@@ -129,4 +144,25 @@ pub(crate) fn bitmap_fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.bitmap.granule_marks".into(), BITMAP_GRANULES.load(Relaxed)));
     out.push(("devmem.bitmap.ambiguous_max".into(), BITMAP_AMBIGUOUS.load(Relaxed)));
     out.push(("devmem.bitmap.orphan_bits_max".into(), BITMAP_ORPHANS.load(Relaxed)));
+}
+
+/// The signal hook's answer; false while the executor is off.
+pub(crate) fn fault(address: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        host::TRAP.get().is_some_and(|t| t.on_fault(address))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = address;
+        false
+    }
+}
+
+/// The title remaps `start..end`: granules of it in VRAM come home first.
+pub(crate) fn on_remap(start: u64, end: u64) {
+    #[cfg(target_os = "linux")]
+    exec::on_remap(start, end);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (start, end);
 }

@@ -34,6 +34,7 @@ pub mod indirect_clamp;
 mod depth_copy_spv;
 pub mod depth_stencil;
 pub mod desc_heap;
+pub mod device_heap;
 pub mod descriptor;
 pub mod detile;
 pub mod device;

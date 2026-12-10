@@ -1471,6 +1471,7 @@ fn note_growable_span(base: u64, want_end: u64) {
 /// GPU is past it. The next view of those bytes imports them again. Answers
 /// how many were retired.
 pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
+    crate::devmem::on_remap(start, end);
     if end <= start {
         return 0;
     }
@@ -8330,4 +8331,19 @@ pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
         .iter()
         .map(|(r, &(_, device, _))| (r.start, device, r.end - r.start))
         .collect()
+}
+
+/// `VICTORY_DEVMEM`: the title addresses `va..va+len` now live in a device-local
+/// heap (`buffer`, `device` address of `va`, `into` = offset of `va` in the
+/// buffer). Descriptors stamped from the old window are restamped.
+pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
+    IMPORTS.write().insert(va..va + len, (buffer, device, into));
+    crate::list::heap_roots::on_import_retired(va, va + len);
+}
+
+/// Forgets the window of a device-local placement; the next bind of these
+/// addresses imports the host pages again.
+pub(crate) fn devmem_retract(va: u64, len: u64) {
+    IMPORTS.write().remove(va..va + len);
+    crate::list::heap_roots::on_import_retired(va, va + len);
 }

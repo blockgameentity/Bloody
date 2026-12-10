@@ -109,15 +109,26 @@ impl Coherence {
         }
     }
 
+    /// Marks one Vram granule `Reading` for an evacuation by the executor.
+    pub fn evacuate_one(&mut self, granule: u64) {
+        if let Some(e) = self.g.get_mut(&granule) && e.state == Some(State::Vram) {
+            e.state = Some(State::Reading);
+        }
+    }
+
     pub fn resident(&self) -> usize {
         self.g.values().filter(|e| e.state == Some(State::Vram)).count()
     }
 
-    /// Everything in VRAM must come home (feature off, remap of the whole arena, exit).
-    pub fn evacuate(&mut self) -> Vec<u64> {
-        let v: Vec<u64> = self.g.iter().filter(|(_, e)| e.state == Some(State::Vram)).map(|(g, _)| *g).collect();
-        for g in &v {
-            self.cpu_touch(*g);
+    /// Everything in VRAM must come home (feature off, exit): marks each `Reading`
+    /// (no demotion counted, no storm) and returns them for the host to read back.
+    pub fn evacuate_pending(&mut self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for (g, e) in self.g.iter_mut() {
+            if e.state == Some(State::Vram) {
+                e.state = Some(State::Reading);
+                v.push(*g);
+            }
         }
         v
     }
@@ -187,7 +198,7 @@ mod tests {
             c.promote(g);
             c.uploaded(g);
         }
-        let mut v = c.evacuate();
+        let mut v = c.evacuate_pending();
         v.sort();
         assert_eq!(v, vec![1, 2, 3]);
         assert_eq!(c.resident(), 0);

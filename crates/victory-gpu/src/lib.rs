@@ -297,3 +297,15 @@ static WORLD_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub fn world_drawn() -> bool {
     WORLD_DRAWN.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Registers the title memory manager's answer to "every address that shows the
+/// pages of `va..va+len`" (`VICTORY_DEVMEM`, which must protect every view).
+pub fn set_title_memory_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
+    devmem::set_views(f);
+}
+
+/// The SIGSEGV hook for `VICTORY_DEVMEM` (register with
+/// `victory_loader::linux::devtrap::set`): `true` = the page is accessible again.
+pub fn devmem_fault(address: u64) -> bool {
+    devmem::fault(address)
+}
