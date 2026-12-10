@@ -265,6 +265,7 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let (raw_index, raw_is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+        self.tex_mark(b, raw_index, dim_ok);
 
         let zero = b.constant_i32(0);
         let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);

@@ -36,6 +36,7 @@ mod compare;
 mod compute_inputs;
 mod d16;
 mod devmem_mark;
+mod tex_mark;
 mod diag;
 mod double;
 mod dpp;

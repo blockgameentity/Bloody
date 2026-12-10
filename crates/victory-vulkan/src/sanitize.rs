@@ -468,6 +468,9 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     if let Err(e) = crate::devmem_bitmap::open(device, table.header_ptr()) {
         tracing::warn!(%e, "VICTORY_DEVMEM_BITMAP: no bitmap");
     }
+    if let Err(e) = crate::tex_feedback::open(device, table.header_ptr()) {
+        tracing::warn!(%e, "VICTORY_TEX_FEEDBACK: no bitmap");
+    }
     *held = Some(table);
     crate::stats::pointer_table_published(built.len());
     tracing::info!(

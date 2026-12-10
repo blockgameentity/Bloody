@@ -609,3 +609,12 @@ mod tests {
         assert_eq!(program(), "", "the hook does not leak past the call");
     }
 }
+
+/// `VICTORY_TEX_FEEDBACK=1`: byte offset in the pointer-guard header of the `u64` device address of the
+/// sampled-slot bitmap (0 = none published: no mark). A translated `image_sample`/`image_load` sets bit
+/// `slot & (SAMPLED_MARK_BITS - 1)` (the Set 1 slot it read from the stamped descriptor), after an
+/// `OpAtomicLoad` shows it clear, so a hot texture costs one cached load per sample, not an atomic.
+pub const HEADER_SAMPLED_AT: u32 = 24;
+
+/// Bits of the sampled-slot bitmap: the Set 1 slot count (`victory_spirv_emit`'s `SAMPLED_COUNT`).
+pub const SAMPLED_MARK_BITS: u32 = 262_144;
