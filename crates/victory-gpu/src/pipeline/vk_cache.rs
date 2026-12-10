@@ -247,6 +247,46 @@ pub(crate) fn save_compute_soon() {
     );
 }
 
+/// A giant (> 1 MiB) compute compile costs 30-90 s of driver time: it is
+/// written out as soon as it finishes, not on the spaced timer, so a load or
+/// warm killed a minute later keeps it. A save is already merge-on-save
+/// (`victory_vulkan::cache`), so a burst only costs serialized writes; one
+/// writer thread at a time, going round while giants finish meanwhile.
+pub(crate) fn save_compute_now() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static AGAIN: AtomicBool = AtomicBool::new(false);
+    let Some(Some(cache)) = COMPUTE_CACHE.get() else {
+        return;
+    };
+    AGAIN.store(true, Ordering::Release);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("compute-cache-save-now".into()).spawn(move || {
+        loop {
+            AGAIN.store(false, Ordering::Release);
+            let began = Instant::now();
+            let result = {
+                let _guard = SAVE_LOCK.lock();
+                cache.save()
+            };
+            victory_core::arena::trim();
+            match result {
+                Ok(true) => {
+                    *LAST_COMPUTE_SAVE.lock() = Some((Instant::now(), began.elapsed()));
+                    tracing::info!(ms = began.elapsed().as_secs_f64() * 1e3, "the compute pipeline cache was written after a giant compile");
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(%e, "the compute pipeline cache was not written after a giant compile"),
+            }
+            RUNNING.store(false, Ordering::Release);
+            if !AGAIN.load(Ordering::Acquire) || RUNNING.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    });
+}
+
 /// How many times the file has been written.
 pub(crate) fn saves() -> u64 {
     SAVES.load(Ordering::Relaxed)

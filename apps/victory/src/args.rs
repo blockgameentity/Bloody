@@ -35,6 +35,12 @@ pub struct Precompile {
     /// Only the compute step (skip the shader cache and the other pipelines).
     #[arg(long)]
     pub compute_only: bool,
+    /// Only the giant compute pipelines (translated SPIR-V above 1 MiB, the
+    /// ones a run queues for a giant permit); implies `--compute-only`. One
+    /// already in the compute cache is skipped by the cache-only probe in
+    /// milliseconds, so a killed warm resumes where it stopped.
+    #[arg(long)]
+    pub giants: bool,
     /// (What the D3D12 step's worker processes are given.)
     #[arg(long, hide = true)]
     pub these: Option<String>,
