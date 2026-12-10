@@ -27,6 +27,12 @@ pub(super) struct Captured {
     pub(super) sync: Option<Vec<u32>>,
     /// Bytes served before the capture's memory: the pointer guard's table ([`Captured::install_guard`]).
     pub(super) pokes: HashMap<u64, u8>,
+    /// Whole-workgroup runs: the invocation now running, every data load `(invocation, address, bytes)`
+    /// when tracing, and the guard's refusals per invocation (its counter at `header + 8`).
+    pub(super) current: usize,
+    pub(super) trace: Option<Vec<(usize, u64, u32)>>,
+    pub(super) refused: HashMap<usize, u64>,
+    pub(super) header: u64,
 }
 
 impl Captured {
@@ -42,6 +48,29 @@ impl Captured {
         poke(table + 4096, 4, 0);
         poke(table + 4104, 8, 0x1_0000);
         poke(table + 4112, 8, u64::MAX);
+    }
+
+    /// A guard table at `header` admitting exactly `ranges` `(base, span)` (no hot entries).
+    pub(super) fn install_table(&mut self, header: u64, ranges: &[(u64, u64)]) {
+        let table = header + 0x1_0000;
+        self.header = header;
+        let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
+        poke(header, 8, table);
+        poke(header + 8, 8, 0);
+        for (k, (base, span)) in ranges.iter().enumerate().take(256) {
+            poke(table + 16 * k as u64, 8, *base);
+            poke(table + 16 * k as u64 + 8, 8, *span);
+        }
+        poke(table + 4096, 4, ranges.len().min(256) as u64);
+        // The two widest ranges also go in the hot slots as `(base, end)`: with two or
+        // fewer entries the guard checks only those.
+        let mut wide: Vec<(u64, u64)> = ranges.to_vec();
+        wide.sort_by_key(|r| std::cmp::Reverse(r.1));
+        for k in 0..2u64 {
+            let (b, e) = wide.get(k as usize).map_or((0, 0), |r| (r.0, r.0.saturating_add(r.1)));
+            poke(table + 4104 + 16 * k, 8, b);
+            poke(table + 4112 + 16 * k, 8, e);
+        }
     }
 
     fn bytes_at(&mut self, address: u64, n: usize) -> Option<Vec<u8>> {
@@ -69,6 +98,9 @@ impl Hooks for Captured {
         if self.pokes.contains_key(&address) {
             return (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.pokes.get(&(address + k)).copied().unwrap_or(0)) << (8 * k));
         }
+        if let Some(t) = self.trace.as_mut() {
+            t.push((self.current, address, bytes));
+        }
         match self.bytes_at(address, bytes as usize) {
             Some(b) => b.iter().enumerate().fold(0, |v, (k, x)| v | u64::from(*x) << (8 * k)),
             None => {
@@ -78,7 +110,14 @@ impl Hooks for Captured {
             }
         }
     }
-    fn store(&mut self, _address: u64, _bytes: u32, _value: u64) {}
+    fn store(&mut self, address: u64, _bytes: u32, _value: u64) {
+        if self.header != 0 && address == self.header + 8 {
+            *self.refused.entry(self.current).or_default() += 1;
+        }
+    }
+    fn invocation(&mut self, index: usize) {
+        self.current = index;
+    }
     fn step_limit(&self) -> u64 {
         2_000_000
     }
@@ -94,12 +133,10 @@ pub(super) fn vec3(a: [u32; 3]) -> Val {
     Val::Comp(a.iter().map(|x| Val::Int(*x)).collect())
 }
 
-#[test]
-#[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap> and ARCHDIFF_MESH=<hash>"]
-fn capture_mesh() {
-    let (Ok(path), Ok(mesh)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_MESH")) else { return };
-    let want: usize = std::env::var("ARCHDIFF_DRAW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+/// The `want`-th mesh draw of `mesh` in the capture at `path`: the captured memory as hooks,
+/// the translated mesh module the run emitted, and the draw's group counts.
+pub(super) fn open_draw(path: &str, mesh: &str, want: usize) -> (Captured, Vec<u8>, [u32; 3]) {
+    let mut open = Opened::open(File::open(path).expect("capture")).expect("open");
     let meta = open.meta.clone();
     let mut ranges: Vec<(u64, u64, String)> = meta
         .memory
@@ -123,7 +160,7 @@ fn capture_mesh() {
             };
             let groups = match c {
                 CmdRec::DrawMeshTasks { x, y, z } => Some([*x, *y, *z]),
-                CmdRec::DrawMeshTasksIndirect { .. } | CmdRec::DrawMeshTasksIndirectCount { .. } => kept(0),
+                CmdRec::DrawMeshTasksIndirect { .. } | CmdRec::DrawMeshTasksIndirectCount { .. } => kept(0).or(Some([0, 1, 1])),
                 _ => None,
             };
             match c {
@@ -140,7 +177,7 @@ fn capture_mesh() {
                 _ if groups.is_some() => {
                     let [x, y, z] = groups.expect("checked");
                     let p = meta.pipelines.iter().find(|p| Some(p.handle) == bound);
-                    if p.is_some_and(|p| p.stages.iter().any(|s| s.hash == mesh)) {
+                    if p.is_some_and(|p| p.stages.iter().any(|s| s.hash == *mesh)) {
                         if seen == want {
                             println!("submission {si} command {ci} {}: bind dyn {last_dyn:x?} offsets {last_off:x?} ring push {ring:x?}", c.name());
                             ring = ring.or(last_off.as_ref().and_then(|o| o.1.first().copied())).or(last_dyn.as_ref().and_then(|d| d.1.first().map(|v| u64::from(*v))));
@@ -154,7 +191,10 @@ fn capture_mesh() {
             }
         }
     }
-    let Some((pipeline, ring, groups)) = chosen else { panic!("no such draw (found {seen})") };
+    let Some((pipeline, ring, groups)) = chosen else {
+        let some: std::collections::BTreeSet<&str> = meta.pipelines.iter().flat_map(|p| p.stages.iter().map(|s| s.hash.as_str())).collect();
+        panic!("no such draw (found {seen}); {} pipelines, stage hashes e.g. {:?}", meta.pipelines.len(), some.iter().take(400).collect::<Vec<_>>())
+    };
     let ring = ring.expect("a ring push before the draw");
     println!("draw {want}: pipeline {:#x} {} groups {groups:?} ring offset {ring:#x}", pipeline.handle, pipeline.label);
     // One whole-ring blob (`meta.ring[0]`, `ring.bin`); the draw reads the slice at `ring`.
@@ -164,9 +204,18 @@ fn capture_mesh() {
     let bytes = whole[ring as usize..(ring as usize + 4096).min(whole.len())].to_vec();
     let block: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     println!("ring slice {} bytes; slots 0..16: {:x?}", bytes.len(), &block[..block.len().min(16)]);
-    let stage = pipeline.stages.iter().find(|s| s.hash == mesh).expect("mesh stage");
+    let stage = pipeline.stages.iter().find(|s| s.hash == *mesh).expect("mesh stage");
     let module = open.blob(&stage.spirv).expect("module");
-    let mut cap = Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, sync: None, pokes: HashMap::new() };
+    let cap = Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0 };
+    (cap, module, groups)
+}
+
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap> and ARCHDIFF_MESH=<hash>"]
+fn capture_mesh() {
+    let (Ok(path), Ok(mesh)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_MESH")) else { return };
+    let want: usize = std::env::var("ARCHDIFF_DRAW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut cap, module, groups) = open_draw(&path, &mesh, want);
     for group in 0..groups[0].min(4) {
         let g = [group, 0, 0];
         for lane in [0u32, 1, 2, 31, 32, 63, 64, 127] {

@@ -376,6 +376,7 @@ impl<'a> Emitter<'a> {
                 let is_exec =
                     matches!(a_reg, victory_shader::gfx10::Operand::Scalar { code: 126, .. });
                 let (lo_i32, hi_i32) = if is_exec {
+                    self.split_hazard("lane-count", false);
                     let zero = b.constant_i32(0);
                     let pred = b.inotequal(bool_, a, zero);
                     let group = b.constant_u32(super::dpp::SUBGROUP);

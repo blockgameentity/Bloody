@@ -131,6 +131,14 @@ impl Builder {
     /// Writes `OpVariable` with a callee-chosen id: a function variable is
     /// declared in the entry block but the sections reorder around it, so
     /// the block only documents where it came from.
+    /// [`Builder::declare_variable`] with an initial value (`OpVariable ... Function %init`).
+    pub fn declare_variable_init(&mut self, block: Id, pointer_type: Id, id: Id, init: Id) -> Id {
+        let space = crate::enums::StorageClass::Function as u32;
+        self.module.op_in_function(Op::Variable, Some(pointer_type), Some(id), &[space, init.0]);
+        let _ = block;
+        id
+    }
+
     pub fn declare_variable(&mut self, block: Id, pointer_type: Id, id: Id) -> Id {
         // The storage class is an operand (`Function` here: a declared
         // function variable is always that), and a module without it is not

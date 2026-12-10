@@ -9,11 +9,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use victory_isa_ref::{Op, Operands, Source, Wave, run_one};
+use victory_isa_ref::{Op, Operands, Wave, run_one, run_wave};
 use victory_isa_ref::{Dest, WAVE_LANES};
 use victory_shader::gfx10::{Fields, Instruction, NULL, Operand, Valu};
 
 use super::fake::Mem;
+use super::native_src::{is_wide, omod, sdwa_pick, sdwa_put};
 
 /// Which register a write lands in, for triage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -47,7 +48,19 @@ pub struct Native<'a> {
     pub taint: std::collections::BTreeSet<Key>,
     /// Whether the register writes of the instruction now running are tainted.
     pub(super) tainting: bool,
-    pub(super) exports: Vec<(u8, [Option<u32>; 4])>,
+    /// Exports `(lane, target, channels)`: positions 12..=15 and (whole-wave runs) primitives 20.
+    pub(super) exports: Vec<(usize, u8, [Option<u32>; 4])>,
+    /// Whole-wave execution: every lane of EXEC runs, cross-lane operations are the wave's.
+    pub full: bool,
+    /// `m0` at the last `s_sendmsg GS_ALLOC_REQ`.
+    pub sent: Option<u32>,
+    /// Whole-wave runs: registers holding lane masks (not compared; a mask is the
+    /// translator's control flow), apart from the descriptor taint.
+    pub mask_keys: std::collections::BTreeSet<Key>,
+    pub(super) masking: bool,
+    /// EXEC when each register was last written: a scalar written while a lane is off
+    /// is, by design, not that lane's value in the translation (it skips the region).
+    pub written_exec: BTreeMap<Key, u64>,
 }
 
 const IGNORED: &[&str] = &[
@@ -60,6 +73,14 @@ const IGNORED: &[&str] = &[
     "exp", "s_sendmsg",
 ];
 
+/// Where one instruction leaves a wave.
+pub enum Flow {
+    Next(usize),
+    /// `s_barrier` (only a whole-workgroup run waits at it).
+    Barrier(usize),
+    End,
+}
+
 pub fn run(
     list: &[Instruction],
     wave64: bool,
@@ -70,7 +91,7 @@ pub fn run(
     taint: std::collections::BTreeSet<Key>,
 ) -> Result<Done, String> {
     let at: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
-    let mut n = Native { wave, wave64, lane, mem, writer: BTreeMap::new(), now: "", lds: vec![0; 0x10000], taint, tainting: false, exports: Vec::new() };
+    let mut n = Native::new(wave, wave64, lane, mem, taint);
     let mut pc = 0usize;
     let mut steps = 0;
     loop {
@@ -78,41 +99,86 @@ pub fn run(
         if steps > max_steps {
             return Err("bound: the native program does not stop".into());
         }
+        pc = match n.step(list, &at, pc)? {
+            Flow::Next(p) | Flow::Barrier(p) => p,
+            Flow::End => {
+                let exports = n.exports.iter().filter(|e| (12..=15).contains(&e.1)).map(|e| (e.1, e.2)).collect();
+                return Ok(Done { wave: n.wave, writer: n.writer, steps, taint: n.taint, exports });
+            }
+        };
+    }
+}
+
+impl<'a> Native<'a> {
+    pub fn new(wave: Wave, wave64: bool, lane: usize, mem: &'a mut Mem, taint: std::collections::BTreeSet<Key>) -> Self {
+        Native {
+            wave,
+            wave64,
+            lane,
+            mem,
+            writer: BTreeMap::new(),
+            now: "",
+            lds: vec![0; 0x10000],
+            taint,
+            tainting: false,
+            exports: Vec::new(),
+            full: false,
+            sent: None,
+            mask_keys: std::collections::BTreeSet::new(),
+            masking: false,
+            written_exec: BTreeMap::new(),
+        }
+    }
+
+    /// Runs the instruction at `pc` of `list` (`at`: offset -> index).
+    pub fn step(&mut self, list: &[Instruction], at: &HashMap<usize, usize>, pc: usize) -> Result<Flow, String> {
+        let n = self;
         let inst = list.get(pc).ok_or("ref: ran off the code")?;
         let name = inst.name().ok_or("ref: unknown opcode")?;
         n.now = name;
         n.tainting = false;
-        let fields = inst.fields(wave64);
+        n.masking = false;
+        let fields = inst.fields(n.wave64);
         let next = inst.offset + 4 * inst.words.len();
         let mut target = None;
         if name == "s_endpgm" {
-            return Ok(Done { wave: n.wave, writer: n.writer, steps, taint: n.taint, exports: n.exports });
+            return Ok(Flow::End);
+        } else if name == "s_barrier" && n.full {
+            return Ok(Flow::Barrier(pc + 1));
+        } else if name == "s_sendmsg" && n.full {
+            n.message(&fields);
         } else if name == "exp" {
-            n.record_export(&fields)?;
+            n.per_lane(|n| n.record_export(&fields))?;
         } else if IGNORED.contains(&name) {
         } else if name == "s_branch" || name.starts_with("s_cbranch_") {
             let Fields::Sopp { imm } = fields else { return Err("ref: branch fields".into()) };
+            let mine = if n.full { n.wave.exec } else { n.wave.exec >> n.lane & 1 };
             let taken = match name {
                 "s_branch" => true,
                 "s_cbranch_scc0" => !n.wave.scc,
                 "s_cbranch_scc1" => n.wave.scc,
                 "s_cbranch_vccz" => n.wave.vcc == 0,
                 "s_cbranch_vccnz" => n.wave.vcc != 0,
-                // The branch follows this lane: the other lanes of the wave hold nothing seeded.
-                "s_cbranch_execz" => n.wave.exec >> n.lane & 1 == 0,
-                "s_cbranch_execnz" => n.wave.exec >> n.lane & 1 != 0,
+                // One lane: the branch follows it (the other lanes hold nothing seeded).
+                "s_cbranch_execz" => mine == 0,
+                "s_cbranch_execnz" => mine != 0,
                 other => return Err(format!("ref: {other}")),
             };
             if taken {
                 target = Some((next as i64 + 4 * i64::from(imm as i16)) as usize);
             }
-        } else if !n.opaque(name, &fields)? && !n.special(name, &fields)? && !n.memory(name, &fields)? && !n.lds(name, &fields)? {
+        } else if !n.opaque_any(name, &fields)?
+            && !n.counts(name, &fields)?
+            && !n.special(name, &fields)?
+            && !n.wave_op(name, &fields)?
+            && !n.memory_any(name, &fields)?
+        {
             n.alu(name, &fields)?;
         }
-        pc = match target {
+        Ok(Flow::Next(match target {
             Some(t) => *at.get(&t).ok_or("ref: branch into an instruction")?,
             None => pc + 1,
-        };
+        }))
     }
 }
 
@@ -126,6 +192,11 @@ impl Native<'_> {
     }
 
     fn taint_key(&mut self, key: Key) {
+        if self.masking {
+            self.mask_keys.insert(key);
+        } else {
+            self.mask_keys.remove(&key);
+        }
         if self.tainting {
             self.taint.insert(key);
         } else {
@@ -138,7 +209,7 @@ impl Native<'_> {
         match *op {
             // A lane mask (VCC, EXEC) is the wave's, not a register of this lane: the
             // translator keeps it as control flow and ballots.
-            Operand::Scalar { code: 106 | 107 | 126 | 127, .. } => true,
+            Operand::Scalar { code: 106 | 107 | 126 | 127, .. } => !self.full,
             Operand::Scalar { code, dwords } if code <= 105 => {
                 (0..dwords.max(1)).any(|k| self.taint.contains(&Key::S(code + k)))
             }
@@ -147,8 +218,9 @@ impl Native<'_> {
         }
     }
 
-    fn set_writer(&mut self, key: Key) {
+    pub(super) fn set_writer(&mut self, key: Key) {
         let now = self.now;
+        self.written_exec.insert(key, self.wave.exec);
         self.writer.insert(key, now);
     }
 
@@ -255,6 +327,9 @@ impl Native<'_> {
     /// A lane-mask destination: one dword in wave32, a pair in wave64.
     fn write_mask(&mut self, op: &Operand, m: u64) -> Result<(), String> {
         self.tainting = true;
+        if self.full {
+            (self.tainting, self.masking) = (false, true);
+        }
         let m = m & self.mask_all();
         if self.wave64 {
             self.write64(op, m)
@@ -282,6 +357,9 @@ impl Native<'_> {
         let (Some(d), [s]) = (dst, src.as_slice()) else { return Ok(false) };
         let wide = name.ends_with("b64");
         self.tainting = true;
+        if self.full {
+            (self.tainting, self.masking) = (false, true);
+        }
         let a = if wide { self.read64(s)? } else { u64::from(self.read(s)?) };
         let e = self.wave.exec;
         let r = match base {
@@ -322,13 +400,13 @@ impl Native<'_> {
                 (*dst, s, None, imm.map_or(0, |i| u32::from(i)))
             }
             Fields::Valu(v) => {
-                if v.dpp.is_some() || (v.opsel != 0 && name.contains("16")) {
+                if (v.dpp.is_some() && !self.full) || (v.opsel != 0 && name.contains("16")) {
                     return Err(format!("ref: modifier (dpp/opsel) on {name}"));
                 }
                 if v.sdwa.is_some() && matches!(info.dest, Dest::Vcc | Dest::Exec) {
                     return Err(format!("ref: sdwa compare {name}"));
                 }
-                if name.contains("readlane") && name != "v_readfirstlane_b32" {
+                if !self.full && name.contains("readlane") && name != "v_readfirstlane_b32" {
                     return Err("ref: single-lane model has no readlane".into());
                 }
                 (v.dst, v.src.clone(), Some(v), 0)
@@ -359,9 +437,10 @@ impl Native<'_> {
             return Err(format!("ref: {name} operand shape"));
         }
         let mut sources = Vec::new();
+        let mut dpp_writes = u64::MAX;
         for (k, s) in srcs.iter().take(used).enumerate() {
             let mut one = self.source(s, is_wide(s, name, k))?;
-            if name == "v_readfirstlane_b32" {
+            if name == "v_readfirstlane_b32" && !self.full {
                 // One lane is modelled; the first active lane of a wave-uniform value holds the same.
                 one.lanes = [one.scalar; WAVE_LANES];
             }
@@ -369,6 +448,10 @@ impl Native<'_> {
                 let (sel, sext) = (sd.src_sel[k], sd.sext >> k & 1 != 0);
                 one.scalar = sdwa_pick(one.scalar, sel, sext);
                 one.lanes = one.lanes.map(|w| sdwa_pick(w, sel, sext));
+            }
+            if let (0, Some(d)) = (k, valu.and_then(|v| v.dpp)) {
+                let (moved, writes) = self.dpp_source(&one, d);
+                (one, dpp_writes) = (moved, writes);
             }
             if let Some(v) = valu {
                 one = self.modify(one, v, k, name)?;
@@ -388,8 +471,11 @@ impl Native<'_> {
         if let Some(v) = valu {
             operands = operands.with_clamp(v.clamp);
         }
-        let out = run_one(op, &operands);
-        self.tainting = srcs.iter().any(|s| self.tainted(s));
+        let out = if self.full { run_wave(op, &operands, if self.wave64 { 64 } else { 32 }) } else { run_one(op, &operands) };
+        // Whole-wave: a lane mask read per lane (`v_cndmask`, a carry in) gives values, not a mask.
+        let read = if self.full && info.dest == Dest::Vgpr { &srcs[..used] } else { &srcs[..] };
+        self.tainting = read.iter().any(|s| self.tainted(s));
+        self.masking = self.full && info.dest == Dest::Sgpr && info.pair && srcs.iter().any(|s| self.is_mask(s));
         if self.tainting && (info.writes_scc || info.dest == Dest::Scc) {
             self.taint.insert(Key::Scc);
         } else if info.writes_scc || info.dest == Dest::Scc {
@@ -411,6 +497,30 @@ impl Native<'_> {
             Dest::Scc => {
                 self.wave.scc = out.scc;
                 self.set_writer(Key::Scc);
+            }
+            Dest::Vgpr if self.full => {
+                let d = dst.ok_or("ref: no destination")?;
+                if info.pair {
+                    return Err(format!("ref: 64-bit vector result of {name}"));
+                }
+                let lane = self.lane;
+                let on = self.wave.exec & dpp_writes;
+                for l in (0..WAVE_LANES).filter(|l| on >> l & 1 != 0) {
+                    self.lane = l;
+                    let mut r = out.vector[l];
+                    if let Some(v) = valu {
+                        r = omod(name, v.omod, r);
+                        if let Some(sd) = v.sdwa {
+                            r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
+                        }
+                    }
+                    self.write32(&d, r)?;
+                }
+                self.lane = lane;
+                if info.writes_vcc {
+                    let c = valu.and_then(|v| v.carry).unwrap_or(Operand::Scalar { code: 106, dwords: 2 });
+                    self.write_mask(&c, out.vcc)?;
+                }
             }
             Dest::Vgpr => {
                 if self.wave.exec >> self.lane & 1 != 0 {
@@ -443,106 +553,4 @@ impl Native<'_> {
         let _ = (pairs(self.wave64), WAVE_LANES);
         Ok(())
     }
-
-    /// One source operand as the oracle's [`Source`].
-    fn source(&self, op: &Operand, wide: bool) -> Result<Source, String> {
-        if wide {
-            if let Operand::Vector { reg, dwords: 2 } = *op {
-                let (mut lo, mut hi) = ([0; WAVE_LANES], [0; WAVE_LANES]);
-                lo[self.lane] = self.wave.vgpr[reg as usize][self.lane];
-                hi[self.lane] = self.wave.vgpr[reg as usize + 1][self.lane];
-                return Ok(Source::pair_of(&lo, &hi));
-            }
-            return Ok(Source::pair(self.read64(op)?));
-        }
-        if let Operand::Vector { .. } = op {
-            let mut s = Source::of(0);
-            s.lanes[self.lane] = self.read(op)?;
-            s.scalar = s.lanes[self.lane];
-            return Ok(s);
-        }
-        Ok(Source::of(self.read(op)?))
-    }
-
-    /// VOP3 `neg`/`abs` on a 32-bit float source (and on `v_cndmask_b32`, whose
-    /// sources the modifiers flip as floats too); anything else is refused.
-    fn modify(&self, mut s: Source, v: &Valu, k: usize, name: &str) -> Result<Source, String> {
-        let (neg, abs) = (v.neg >> k & 1 != 0, v.abs >> k & 1 != 0);
-        if !neg && !abs {
-            return Ok(s);
-        }
-        if !name.ends_with("_f32") && !name.contains("_f32_") && name != "v_cndmask_b32" {
-            return Err(format!("ref: neg/abs on {name}"));
-        }
-        let f = |w: u32| {
-            let w = if abs { w & 0x7fff_ffff } else { w };
-            if neg { w ^ 0x8000_0000 } else { w }
-        };
-        s.scalar = f(s.scalar);
-        s.lanes = s.lanes.map(f);
-        Ok(s)
-    }
-}
-
-/// Whether source `k` of `name` is read as 64 bits: a register pair, or a
-/// constant feeding the 64-bit operand of a `_b64`/`_i64`/`_u64` op (a shift
-/// count or bit-field operand stays 32-bit).
-fn is_wide(op: &Operand, name: &str, k: usize) -> bool {
-    match op {
-        Operand::Scalar { dwords: 2, .. } | Operand::Vector { dwords: 2, .. } => true,
-        Operand::Const(_) | Operand::Literal(_) => {
-            let sixty_four = name.ends_with("_b64") || name.ends_with("_i64") || name.ends_with("_u64");
-            let count = k == 1 && (name.contains("lsh") || name.contains("ash") || name.contains("bfe"));
-            sixty_four && !count
-        }
-        _ => false,
-    }
-}
-
-/// An SDWA source select: byte 0-3, word 4-5 (low, high) or the dword, with
-/// the selected field zero- or sign-extended.
-fn sdwa_pick(w: u32, sel: u8, sext: bool) -> u32 {
-    let (shift, bits) = match sel {
-        0..=3 => (8 * u32::from(sel), 8),
-        4 => (0, 16),
-        5 => (16, 16),
-        _ => return w,
-    };
-    let field = (w >> shift) & ((1u32 << bits) - 1);
-    if sext { (((field << (32 - bits)) as i32) >> (32 - bits)) as u32 } else { field }
-}
-
-/// An SDWA destination: the result lands in the selected field; the rest
-/// pads with zeros (0), the sign (1) or keeps `old` (2).
-fn sdwa_put(r: u32, old: u32, sel: u8, unused: u8) -> u32 {
-    let (shift, bits) = match sel {
-        0..=3 => (8 * u32::from(sel), 8),
-        4 => (0, 16),
-        5 => (16, 16),
-        _ => return r,
-    };
-    let mask = ((1u32 << bits) - 1) << shift;
-    let field = (r << shift) & mask;
-    match unused {
-        1 => {
-            let signed = ((((r << (32 - bits)) as i32) >> (32 - bits)) as u32) & !mask;
-            signed | field
-        }
-        2 => (old & !mask) | field,
-        _ => field,
-    }
-}
-
-/// The VOP3 output modifier on a 32-bit float result: x2, x4 or /2.
-fn omod(name: &str, mode: u8, bits: u32) -> u32 {
-    if mode == 0 || !name.contains("f32") {
-        return bits;
-    }
-    let f = f32::from_bits(bits);
-    (match mode {
-        1 => f * 2.0,
-        2 => f * 4.0,
-        _ => f * 0.5,
-    })
-    .to_bits()
 }

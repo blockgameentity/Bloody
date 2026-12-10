@@ -290,6 +290,11 @@ impl Builder {
 
     /// `OpVariable` in `space` of `pointer_type`, as words, for insertion at
     /// an earlier point of the body.
+    /// [`Builder::variable_words`] with an initializer.
+    pub fn variable_words_init(&self, pointer_type: Id, id: Id, space: StorageClass, init: Id) -> Vec<u32> {
+        vec![5 << 16 | Op::Variable as u32, pointer_type.0, id.0, space as u32, init.0]
+    }
+
     pub fn variable_words(&self, pointer_type: Id, id: Id, space: StorageClass) -> Vec<u32> {
         vec![
             4 << 16 | Op::Variable as u32,

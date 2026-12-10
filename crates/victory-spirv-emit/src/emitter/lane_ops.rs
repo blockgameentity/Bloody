@@ -112,6 +112,8 @@ impl<'a> Emitter<'a> {
             {
                 return Ok(word);
             }
+            let uniform = self.wave_uniform(inst, &v.src[0]);
+            self.split_hazard("readfirstlane", uniform);
             return Ok(b.group_broadcast_first(i32_, group, value));
         }
         Ok(value)
@@ -142,6 +144,9 @@ impl<'a> Emitter<'a> {
         {
             return Ok(b.load(i32_, var));
         }
+        // Any other lane read on a split wave reads the own host subgroup.
+        let uniform = self.wave_uniform(inst, &v.src[0]);
+        self.split_hazard("readlane", uniform);
         // On a 32-lane host, `v_readlane_b32 ..., 32` (and `36` = `host_lanes + 4`
         // for 8x8 tile `(4, 4)` quadrant reductions) is DXC's Wave64 upper-half
         // reduction read; return 0 without invoking UB on `OpGroupNonUniformShuffle`.

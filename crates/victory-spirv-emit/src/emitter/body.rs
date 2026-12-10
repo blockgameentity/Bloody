@@ -105,6 +105,7 @@ impl<'a> Emitter<'a> {
     /// shader's translation reports it with its offset, so a missing arm is
     /// an error and never a silently dropped operation.
     pub(super) fn instruction(&mut self, b: &mut Builder, inst: &Inst) {
+        self.hazard_at = inst.machine.offset;
         if self.udiv_instruction(b) {
             return;
         }

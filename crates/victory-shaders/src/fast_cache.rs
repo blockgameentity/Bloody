@@ -44,6 +44,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_PTR_FORM",
     "VICTORY_DESC_HEAP",
     "VICTORY_MESH_PROBE",
+    "VICTORY_ZERO_REGS",
+    "VICTORY_SPLIT_STRICT",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

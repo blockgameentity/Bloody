@@ -220,6 +220,7 @@ impl Emitter<'_> {
     /// `own` (a subgroup's count) plus the other half's: the console wave's.
     pub(crate) fn wave_count_total(&mut self, b: &mut Builder, own: Id) -> Id {
         if !self.can_exchange() {
+            self.split_hazard("lane-count", false);
             return own;
         }
         let u32_ = self.types.u32_;
