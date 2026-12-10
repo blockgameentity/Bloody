@@ -1252,12 +1252,26 @@ impl<'a> Emitter<'a> {
     fn new_variable(&mut self, b: &mut Builder, ty: Id) -> Id {
         let ptr = b.pointer(StorageClass::Function, ty);
         let id = b.id();
-        match self.decls_at {
-            Some(at) => {
+        // `VICTORY_ZERO_REGS=1`: a register starts as zero, never as whatever the
+        // GPU register held (a read before any store is otherwise undefined).
+        let init = match zero_regs() {
+            true if ty == self.types.i32_ => Some(b.constant_i32(0)),
+            true if ty == self.types.bool_ => Some(b.constant_bool(false)),
+            _ => None,
+        };
+        match (self.decls_at, init) {
+            (Some(at), Some(init)) => {
+                let words = b.variable_words_init(ptr, id, StorageClass::Function, init);
+                b.insert_function_words(at, &words);
+            }
+            (Some(at), None) => {
                 let words = b.variable_words(ptr, id, StorageClass::Function);
                 b.insert_function_words(at, &words);
             }
-            None => {
+            (None, Some(init)) => {
+                b.declare_variable_init(self.block, ptr, id, init);
+            }
+            (None, None) => {
                 b.declare_variable(self.block, ptr, id);
             }
         }
@@ -1266,3 +1280,10 @@ impl<'a> Emitter<'a> {
 }
 #[cfg(test)]
 mod archdiff;
+
+/// Whether register variables start at zero (`VICTORY_ZERO_REGS=1`, off by
+/// default): a read of a register no path stored is then 0, as `archdiff`'s
+/// simulator assumes, instead of the GPU register's leftover.
+pub(crate) fn zero_regs() -> bool {
+    std::env::var_os("VICTORY_ZERO_REGS").is_some_and(|v| v == "1")
+}
