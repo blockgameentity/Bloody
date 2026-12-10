@@ -28,6 +28,7 @@
 mod cleared;
 mod collect;
 mod hostargs;
+mod roots;
 mod snap;
 mod world;
 pub(crate) mod pipes;
@@ -130,6 +131,10 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
                         if hostargs::wants(&rec) {
                             let r = ranges.get_or_insert_with(crate::resource::import_ranges);
                             hostargs::note(&mut frame.host, sub, recs.len() as u32, &rec, r, &collect::read_own);
+                        }
+                        if let Some(off) = roots::block_offset(&rec) {
+                            let r = ranges.get_or_insert_with(crate::resource::import_ranges);
+                            roots::note(&mut frame.host.roots, sub, off, r, &collect::read_own);
                         }
                         recs.push(rec);
                     }

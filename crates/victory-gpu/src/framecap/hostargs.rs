@@ -35,6 +35,8 @@ pub(crate) struct Taken {
     pub samples: Vec<Sample>,
     /// Indirect commands whose records could not be read (no import, unreadable).
     pub unread: u64,
+    /// Root-pointer targets kept at submission ([`super::roots`]).
+    pub roots: super::roots::Kept,
 }
 
 /// The title address of byte `offset` of imported buffer `buffer`.

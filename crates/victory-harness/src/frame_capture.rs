@@ -71,6 +71,8 @@ pub struct FrameCapture {
     pub replayable: bool,
     /// Why not: no file, a `.partial` left behind, or the validator's first problems.
     pub note: String,
+    /// `Meta::transients`: what changed between a submission and the capture's read of memory.
+    pub transients: Vec<String>,
 }
 
 impl FrameCapture {
@@ -84,7 +86,7 @@ impl FrameCapture {
             .filter(|p| p.extension().is_some_and(|e| e == "vcap"))
             .collect();
         caps.sort();
-        let none = |note: String| FrameCapture { asked: asked.to_owned(), path: None, bytes: 0, replayable: false, note };
+        let none = |note: String| FrameCapture { asked: asked.to_owned(), path: None, bytes: 0, replayable: false, note, transients: Vec::new() };
         let Some(path) = caps.pop() else {
             let partial = std::fs::read_dir(dir)
                 .into_iter()
@@ -98,21 +100,23 @@ impl FrameCapture {
             });
         };
         let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let (replayable, note) = match check(&path) {
+        let (checked, transients) = check(&path);
+        let (replayable, note) = match checked {
             Ok(()) => (true, String::new()),
             Err(why) => (false, why),
         };
-        FrameCapture { asked: asked.to_owned(), path: Some(path), bytes, replayable, note }
+        FrameCapture { asked: asked.to_owned(), path: Some(path), bytes, replayable, note, transients }
     }
 
     pub fn line(&self) -> String {
         match &self.path {
             Some(p) => format!(
-                "frame capture {} ({:.1} MiB), replayable: {}{}",
+                "frame capture {} ({:.1} MiB), replayable: {}{}{}",
                 p.display(),
                 self.bytes as f64 / (1 << 20) as f64,
                 if self.replayable { "yes" } else { "no" },
-                if self.note.is_empty() { String::new() } else { format!(" ({})", self.note) }
+                if self.note.is_empty() { String::new() } else { format!(" ({})", self.note) },
+                self.transients.iter().map(|t| format!("\n  transients    {t}")).collect::<String>()
             ),
             None => format!("frame capture {}: none, replayable: no ({})", self.asked, self.note),
         }
@@ -133,16 +137,19 @@ impl FrameCapture {
 
 /// What `victory replay --inspect` decides, in this process: the file opens and
 /// the validator has no complaint.
-fn check(path: &Path) -> Result<(), String> {
+fn check(path: &Path) -> (Result<(), String>, Vec<String>) {
     use victory_vulkan::capture::{Opened, validate};
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let open = Opened::open(std::io::BufReader::new(f)).map_err(|e| e.to_string())?;
+    let open = match std::fs::File::open(path).map_err(|e| e.to_string()).and_then(|f| Opened::open(std::io::BufReader::new(f)).map_err(|e| e.to_string())) {
+        Ok(o) => o,
+        Err(e) => return (Err(e), Vec::new()),
+    };
+    let transients = open.meta.transients.clone();
     let report = validate::validate(&open.meta, &open.submissions, &|n| open.has_blob(n));
     if report.ok() {
-        return Ok(());
+        return (Ok(()), transients);
     }
     let first: Vec<&str> = report.problems.iter().take(3).map(String::as_str).collect();
-    Err(format!("{} problems: {}", report.problems.len(), first.join("; ")))
+    (Err(format!("{} problems: {}", report.problems.len(), first.join("; "))), transients)
 }
 
 #[cfg(test)]

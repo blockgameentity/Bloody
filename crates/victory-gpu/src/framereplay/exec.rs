@@ -45,6 +45,26 @@ pub(crate) struct Fixes {
     pub dropped: Vec<String>,
 }
 
+/// Writes back, before stream `si`, the root-pointer targets the capture kept at that submission
+/// (`Meta::host_data`, bytes in `section`); answers `(spans written, spans in no captured range)`.
+pub(crate) fn restore_data(si: usize, kept: &[victory_vulkan::capture::model::HostData], section: &[u8], mem: &mut dyn Mem) -> (usize, usize) {
+    let (mut written, mut missed) = (0, 0);
+    for h in kept.iter().filter(|h| h.submission as usize == si) {
+        let Some(src) = section.get(h.at as usize..(h.at + h.len) as usize) else {
+            missed += 1;
+            continue;
+        };
+        match mem.bytes(h.buffer, h.offset, h.len) {
+            Some(dst) => {
+                dst.copy_from_slice(src);
+                written += 1;
+            }
+            None => missed += 1,
+        }
+    }
+    (written, missed)
+}
+
 /// The kept argument bytes, by `(submission, command)`.
 pub(crate) fn snapshots(host: &[HostArgs]) -> HashMap<(u32, u32), &HostArgs> {
     host.iter().map(|h| ((h.submission, h.command), h)).collect()
@@ -275,5 +295,34 @@ mod guard_tests {
         let mut r = ring(0x44c_0000, 5);
         assert_eq!(restamp_guard(&off, None, &mut r, Some(0x9_0000)), Ok(0), "guard off: slot 62 is the title's");
         assert!(restamp_guard(&BTreeMap::new(), Some(0x44c_0000), &mut ring(0x44c_0000, 1), None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use victory_vulkan::capture::model::HostData;
+
+    struct Buf(Vec<u8>);
+    impl Mem for Buf {
+        fn bytes(&mut self, buffer: u64, offset: u64, len: u64) -> Option<&mut [u8]> {
+            (buffer == 7).then_some(())?;
+            self.0.get_mut(offset as usize..(offset + len) as usize)
+        }
+    }
+
+    #[test]
+    fn kept_root_targets_are_written_back_before_their_own_stream_only() {
+        let kept = vec![
+            HostData { submission: 2, buffer: 7, offset: 4, title: 0, len: 3, at: 0 },
+            HostData { submission: 3, buffer: 7, offset: 0, title: 0, len: 2, at: 3 },
+            HostData { submission: 2, buffer: 9, offset: 0, title: 0, len: 1, at: 0 },
+        ];
+        let section = [1u8, 2, 3, 4, 5];
+        let mut mem = Buf(vec![0; 8]);
+        assert_eq!(restore_data(2, &kept, &section, &mut mem), (1, 1));
+        assert_eq!(mem.0, [0, 0, 0, 0, 1, 2, 3, 0]);
+        assert_eq!(restore_data(3, &kept, &section, &mut mem), (1, 0));
+        assert_eq!(mem.0, [4, 5, 0, 0, 1, 2, 3, 0]);
     }
 }

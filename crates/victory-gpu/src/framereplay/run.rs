@@ -171,6 +171,13 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let (first, last_stream) = opts.streams.unwrap_or((0, subs.len().saturating_sub(1)));
     let last_stream = last_stream.min(subs.len().saturating_sub(1));
     let kept = super::exec::snapshots(&meta.host_args);
+    // Root-pointer targets as they were at submission (`VICTORY_REPLAY_HOST_DATA=0`: memory as read after the frame).
+    let host_data = if meta.host_data_section.is_empty() || std::env::var("VICTORY_REPLAY_HOST_DATA").is_ok_and(|v| v.trim() == "0") {
+        Vec::new()
+    } else {
+        open.blob(&meta.host_data_section).map_err(|e| e.to_string())?
+    };
+    let (mut data_written, mut data_missed) = (0usize, 0usize);
     let mut hosts = super::exec::Hosts(loaded.hosts.clone());
     let mut fixes = super::exec::Fixes::default();
     let bound = super::exec::stream_bound();
@@ -184,6 +191,11 @@ pub fn run(opts: &Options) -> Result<String, String> {
             if skip.skips_stream(si) {
                 let _ = writeln!(text, "stream {si}: left out (VICTORY_REPLAY_SKIP_STREAMS)");
                 continue;
+            }
+            if !host_data.is_empty() {
+                let (w, m) = super::exec::restore_data(si, &meta.host_data, &host_data, &mut hosts);
+                data_written += w;
+                data_missed += m;
             }
             let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
             if !skip.is_empty() {
@@ -258,6 +270,12 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for d in &fixes.dropped {
         let _ = writeln!(text, "  {d}");
     }
+    let _ = writeln!(
+        text,
+        "root targets at submission: {} kept, {data_written} spans written back over the frames, {data_missed} in no captured range{}",
+        meta.host_data.len(),
+        if host_data.is_empty() && !meta.host_data.is_empty() { " (VICTORY_REPLAY_HOST_DATA=0: not restored)" } else { "" }
+    );
     let _ = writeln!(text, "{}", super::exec::slowest(&slow));
     if !skip.is_empty() {
         let _ = writeln!(text, "skipped draws: {skipped_draws} ({skip:?})");
