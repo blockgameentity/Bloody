@@ -2,8 +2,7 @@
 //! buffer descriptors (a device address range, no `VkBuffer` in the
 //! descriptor) are written at chosen heap indices; a compute shader reaches
 //! them through `ResourceHeapEXT` / `SamplerHeapEXT` and fetches, samples,
-//! loads and stores. Run once with the driver's own descriptor size as the
-//! array stride and once with the title's constant 32 bytes for every kind.
+//! loads and stores, with the driver's own stride and with the title's 32 B.
 
 use std::marker::PhantomData;
 
@@ -312,8 +311,7 @@ fn run_once(
         Stride::SizeOf => (lim.image_size, lim.sampler_size, lim.buffer_size),
         Stride::Const32 => (32, 32, 32),
     };
-    let (img_a, mem_a) = make_image(g, 0xA000);
-    let (img_b, mem_b) = make_image(g, 0xB000);
+    let ((img_a, mem_a), (img_b, mem_b)) = (make_image(g, 0xA000), make_image(g, 0xB000));
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
     let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let (inb, inm) = g.buffer_with_memory(4096, usage, want);
@@ -395,13 +393,12 @@ fn run_once(
     for (i, v) in push_values.iter().enumerate() {
         push[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    // Block form: the six indices live in a storage buffer whose address is the
-    // only push data (`PUSH_ADDRESS`), the way a translated block is reached.
+    // Block form: indices in a storage buffer; its address is the only push data.
     let (blkb, blkm) = g.buffer_with_memory(4096, usage, want);
     if block {
         // SAFETY: 4096 mapped bytes, host-coherent.
         unsafe {
-            let p = g.device.map_memory(blkm, 0, 4096, vk::MemoryMapFlags::empty()).expect("map blk").cast::<u8>();
+            let p = g.device.map_memory(blkm, 0, 4096, vk::MemoryMapFlags::empty()).expect("map").cast::<u8>();
             std::ptr::copy_nonoverlapping(push.as_ptr(), p, 24);
         }
         push[..8].copy_from_slice(&g.address(blkb).to_le_bytes());
@@ -486,7 +483,6 @@ fn run_once(
         g.device.free_memory(mem_a, None);
         g.device.free_memory(mem_b, None);
     }
-    let want = want.map(|w: u32| w);
     if got == want {
         Ok(took)
     } else {
@@ -576,10 +572,8 @@ fn g4_descriptor_heap() {
     }
     // The block form (push-address mapping) must give the same eight words.
     if lim.image_size.max(lim.buffer_size).max(lim.sampler_size) <= 32 {
-        match run_once(&g, &dev, &lim, &res, &smp, Stride::Const32, TITLE_HIGHEST, true) {
-            Ok(t) => results.push(format!("block-push-address ok {t:?}")),
-            Err(e) => failures.push(format!("block form: {e}")),
-        }
+        let r = run_once(&g, &dev, &lim, &res, &smp, Stride::Const32, TITLE_HIGHEST, true);
+        match r { Ok(t) => results.push(format!("block-push-address ok {t:?}")), Err(e) => failures.push(format!("block form: {e}")) }
     }
     let cost = super::g4_cost::measure(&g, &dev, &lim, &res);
     let ok = failures.is_empty() && aligned;
