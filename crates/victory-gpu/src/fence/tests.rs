@@ -141,3 +141,29 @@ use super::*;
         }
         assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
     }
+
+#[cfg(not(windows))]
+#[test]
+fn a_blocking_fence_wait_wakes_in_microseconds_and_not_in_a_poll_tick() {
+    use std::time::{Duration, Instant};
+    let mut f = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+    let addr = f as usize;
+    let mut lat = Vec::new();
+    for round in 1..=500u64 {
+        let waiter = std::thread::spawn(move || {
+            let f = addr as This;
+            let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+            wait(f, round, std::ptr::null_mut());
+            Instant::now()
+        });
+        std::thread::sleep(Duration::from_micros(300));
+        let at = Instant::now();
+        set(f, round);
+        let woke = waiter.join().unwrap();
+        lat.push(woke.saturating_duration_since(at));
+    }
+    lat.sort();
+    let median = lat[lat.len() / 2];
+    assert!(median < Duration::from_micros(300), "median wake {median:?}");
+}

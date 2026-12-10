@@ -6,6 +6,11 @@
 //! and tallies, by class: reservations, texture bytes, CPU reads and writes by
 //! our own code, aliased pages.
 //!
+//! **These are the console's classes, not the host's mappings**: on Linux every title page is an
+//! ordinary cached `mmap` (`xmem/mapping.rs` passes no WC/UC attribute), so a "wc" read here costs a
+//! cached read: 1.1 ns per 12-byte descriptor in a sequential scan of a 38 MB heap and 7.4 ns for a
+//! random one (measured, i7-14700K), i.e. the 251M "wc" descriptor reads of lw4b were ~2 s in 280 s.
+//!
 //! An address in no `XMemVirtualAlloc` reservation (`XMemAlloc` blocks, the
 //! host's heaps, the title's `VirtualAlloc` arenas) is class [`Class::Other`].
 
