@@ -189,3 +189,42 @@ fn opcodes(words: &[u32]) -> impl Iterator<Item = u32> + '_ {
         Some(w & 0xffff)
     })
 }
+
+/// The function-control word of every `OpFunction` but the entry point's.
+fn helper_controls(spirv: &[u8]) -> Vec<u32> {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut at = 5;
+    let mut out = Vec::new();
+    while let Some(&w) = words.get(at) {
+        if w & 0xffff == 54 {
+            out.push(words[at + 3]);
+        }
+        at += ((w >> 16) as usize).max(1);
+    }
+    out.retain(|&c| c != 0);
+    out
+}
+
+#[test]
+fn mesh_guard_helpers_are_inline_by_default_and_dont_inline_under_zero() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_MESH_PROBE", "count") };
+    let translate = || {
+        victory_shader::emit::with_program("be45bb1201a39982", || {
+            crate::driver::translate_program(&naninit_program(true, true, true)).expect("translates")
+        })
+    };
+    let inline = helper_controls(&translate().spirv);
+    assert!(!inline.is_empty() && inline.iter().all(|&c| c == victory_spirv::enums::function_control::INLINE), "{inline:?}");
+    unsafe { std::env::set_var("VICTORY_GUARD_INLINE", "0") };
+    let outlined = helper_controls(&translate().spirv);
+    assert!(!outlined.is_empty() && outlined.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{outlined:?}");
+}
+
+#[test]
+fn compute_guard_helpers_stay_dont_inline_by_default() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_PTR_CHECK", "1") };
+    let c = helper_controls(&super::tests_ptr::guarded_load_program());
+    assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{c:?}");
+}

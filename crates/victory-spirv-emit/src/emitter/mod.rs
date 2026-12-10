@@ -453,16 +453,18 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    /// `VICTORY_GUARD_INLINE` (off by default; keyed in both shader caches): `1` declares the
-    /// outlined guard and load helpers (`guarded_load_*`, `guarded_store_*`, `ptr_check_*`,
-    /// `resolve_*`) `Inline` instead of `DontInline` in every stage, `mesh` in mesh programs only.
+    /// How the outlined guard and load helpers (`guarded_load_*`, `guarded_store_*`, `ptr_check_*`,
+    /// `resolve_*`) are declared. Default (`VICTORY_GUARD_INLINE` unset or `mesh`): `Inline` in mesh
+    /// programs, `DontInline` elsewhere; `0`: `DontInline` everywhere (the old form); `1`: `Inline`
+    /// everywhere. Keyed in both shader caches.
     /// The NVIDIA driver answers a `DontInline` helper call in a mesh program differently per host
     /// subgroup (wrong for subgroups 1-3 of a 128-thread workgroup: `rp-seed1`, fixed `rp-seed2`).
     pub(crate) fn helper_control(&self) -> u32 {
         use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
         match std::env::var("VICTORY_GUARD_INLINE").as_deref() {
+            Ok("0") => DONT_INLINE,
             Ok("1") => INLINE,
-            Ok("mesh") if self.stage() == Stage::Mesh => INLINE,
+            _ if self.stage() == Stage::Mesh => INLINE,
             _ => DONT_INLINE,
         }
     }
