@@ -63,6 +63,7 @@ pub(super) fn write_size_addr(slot: u64, addr: u64, size: u32) -> bool {
         {
             continue;
         }
+        note_odd("size_addr", slot, old8, old16, old24);
         crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 12, 12);
         return true;
     }
@@ -85,6 +86,9 @@ pub(super) fn store_tex(slot: u64, value: u32, only_if_zero: bool) -> bool {
         if (old >> 32) as u32 != seal_for(slot) || (only_if_zero && old as u32 != 0) {
             return false;
         }
+        if let (Some(q8), Some(q16)) = (q(slot, 8), q(slot, 16)) {
+            note_odd("store_tex", slot, q8.load(Acquire), q16.load(Acquire), old);
+        }
         if q24
             .compare_exchange(old, (old & !0xffff_ffff) | u64::from(value), AcqRel, Acquire)
             .is_ok()
@@ -105,6 +109,9 @@ pub(super) fn set_owed(slot: u64) -> bool {
         if (old >> 32) as u32 != seal_for(slot) {
             return false;
         }
+        if let (Some(q8), Some(q16)) = (q(slot, 8), q(slot, 16)) {
+            note_odd("set_owed", slot, q8.load(Acquire), q16.load(Acquire), old);
+        }
         let owed = u64::from(seal_for(slot)) << 32;
         if q24.compare_exchange(old, owed, AcqRel, Acquire).is_ok() {
             crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 24, 8);
@@ -114,3 +121,52 @@ pub(super) fn set_owed(slot: u64) -> bool {
     false
 }
 
+
+/// Whether `v` is shaped like a pointer into the title's own memory (its XMem
+/// arenas sit at 0xf0_0000_0000.., its heap at 0x200_0000_0000..) and so cannot be
+/// what a stale stamp left at `+16` (a device address).
+pub(super) fn title_pointer(v: u64) -> bool {
+    matches!(v >> 32, 0xf0..=0xff | 0x200)
+}
+
+static ODD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many of our writes found a title pointer where a stale stamp's device
+/// address should be (`stamp.odd_old` in the counters).
+pub(crate) fn odd_count() -> u64 {
+    ODD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts and logs (the first 32) a stamp write that found `old16` shaped like
+/// a title pointer at `+16`: the slot is probably a list node of the title's
+/// page allocator (`+0x4e9b480`), not a descriptor, and our write is the one
+/// that leaves `owner` = a device address (`+0x4e9b54a`, `bin0-1`).
+fn note_odd(what: &str, slot: u64, old8: u64, old16: u64, old24: u64) {
+    if !title_pointer(old16) {
+        return;
+    }
+    let n = ODD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 32 {
+        tracing::warn!(
+            what,
+            slot = format_args!("{slot:#x}"),
+            old8 = format_args!("{old8:#x}"),
+            old16 = format_args!("{old16:#x}"),
+            old24 = format_args!("{old24:#x}"),
+            "a stamp write found a title pointer at +16: the slot looks like a list node, not a descriptor"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_pointers_are_told_from_device_addresses() {
+        assert!(title_pointer(0xf3_bad8_d518));
+        assert!(title_pointer(0x200_4bd2_0ff0));
+        assert!(!title_pointer(0x4_fd20_0000));
+        assert!(!title_pointer(0));
+    }
+}
