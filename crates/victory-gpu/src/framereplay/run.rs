@@ -391,13 +391,18 @@ pub fn run(opts: &Options) -> Result<String, String> {
     if victory_vulkan::mesh_probe::enabled() {
         // The GPU is idle here (every stream waited for): the counters are final.
         for p in &meta.pipelines {
-            for s in p.stages.iter().filter(|s| s.stage == "mesh") {
+            for s in p.stages.iter().filter(|s| s.stage == "mesh" || s.stage == "compute") {
                 victory_vulkan::mesh_probe::note(&s.hash, &s.hash);
             }
         }
         let lines = victory_vulkan::mesh_probe::seed_lines();
         let _ = writeln!(text, "mesh probe: {} programs compared seeds", lines.len());
         for l in lines {
+            let _ = writeln!(text, "  {l}");
+        }
+        let refusals = victory_vulkan::mesh_probe::refusal_lines();
+        let _ = writeln!(text, "mesh probe: {} programs refused guarded accesses", refusals.len());
+        for l in refusals {
             let _ = writeln!(text, "  {l}");
         }
         victory_vulkan::mesh_probe::close();

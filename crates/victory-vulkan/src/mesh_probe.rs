@@ -187,6 +187,22 @@ pub fn seed_lines() -> Vec<String> {
         .collect()
 }
 
+/// One line per program whose pointer guard refused anything (mesh or compute, `count` / `naninit`):
+/// refusals by host subgroup and the recorded addresses. For a replay.
+pub fn refusal_lines() -> Vec<String> {
+    let n = names().lock();
+    let imports = crate::sanitize::imports();
+    read()
+        .into_iter()
+        .filter(|(_, w)| w[64..72].iter().any(|&x| x > 0))
+        .map(|(b, w)| {
+            let label = n.get(&b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
+            let row = |base: usize| (0..4).map(|k| w[base + k].to_string()).collect::<Vec<_>>().join("/");
+            format!("{label}: guard refused {} below-min {}; {}", row(64), row(68), refused(&w, &imports))
+        })
+        .collect()
+}
+
 /// `naninit` or `count`: the counters of `naninit` (`count` without its writes).
 fn naninit() -> bool {
     std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit" || v == "count")

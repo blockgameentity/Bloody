@@ -166,7 +166,7 @@ impl<'a> Emitter<'a> {
     /// invocation that asked: word [`REFUSED_CURSOR`] counts them, `REFUSED_AT + 2 i` holds the
     /// low dword, `+ 1` the high 16 address bits | `LocalInvocationIndex << 16` | `0x8000_0000`.
     pub(crate) fn mesh_probe_refused(&mut self, b: &mut Builder, live: Id, base_u64: Id, offset: Id) {
-        if !counting() || self.stage() != super::Stage::Mesh {
+        if !counting() || !matches!(self.stage(), super::Stage::Mesh | super::Stage::Compute) {
             return;
         }
         let Some(k) = self.mesh_probe_subgroup(b) else { return };
