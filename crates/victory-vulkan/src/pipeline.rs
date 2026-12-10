@@ -1824,87 +1824,6 @@ impl Pipeline {
         }
     }
 
-    /// A compute pipeline from one module.
-    ///
-    /// `cache` is the run's pipeline cache ([`crate::cache::Cache`]): the
-    /// driver's compiled code outlives the process through it, so a title's
-    /// tens of thousands of pipelines cost their first run once. Pass
-    /// `vk::PipelineCache::null()` for a run that wants none.
-    pub fn compute(
-        device: &Device,
-        layout: &Layout,
-        module: &ShaderModule,
-        cache: vk::PipelineCache,
-    ) -> Result<Pipeline, String> {
-        let stage = Stage {
-            stage: vk::ShaderStageFlags::COMPUTE,
-            module,
-        };
-        let mut inline_module = module
-            .inline_code()
-            .map(|code| vk::ShaderModuleCreateInfo::default().code(code));
-        let mut stage_info = stage.info();
-        if let Some(ref mut smci) = inline_module {
-            stage_info.p_next = std::ptr::from_mut(smci).cast::<std::ffi::c_void>();
-        }
-        let mut info = vk::ComputePipelineCreateInfo::default()
-            .flags(layout.pipeline_create_flags() | crate::shader_stats::flags(device))
-            .stage(stage_info)
-            .layout(layout.handle());
-        // Vulkan 1.4 `pipelineRobustness`: a title compute pass is the one
-        // place this backend runs title code that writes through descriptors
-        // with nothing drawn to show it went wrong, so its buffer accesses are
-        // bounds-checked per pipeline (`robustBufferAccess2`, which the
-        // device has when `robustness2` is on) without asking every graphics
-        // pipeline to pay for it.
-        let mut robust = vk::PipelineRobustnessCreateInfo::default()
-            .storage_buffers(vk::PipelineRobustnessBufferBehavior::ROBUST_BUFFER_ACCESS_2)
-            .uniform_buffers(vk::PipelineRobustnessBufferBehavior::ROBUST_BUFFER_ACCESS_2)
-            .vertex_inputs(vk::PipelineRobustnessBufferBehavior::DEVICE_DEFAULT)
-            .images(vk::PipelineRobustnessImageBehavior::DEVICE_DEFAULT);
-        if device.extensions.pipeline_robustness && device.extensions.robustness2 {
-            info.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
-        }
-        let raw = device.device().clone();
-        let original_p_next = info.p_next;
-        let created = if crate::pipeline_binary::active(device) {
-            let description = crate::pipeline_binary::Description::compute(layout, module);
-            let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-            pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
-            crate::pipeline_binary::create(
-                device,
-                &description,
-                &pipeline_create,
-                original_p_next,
-                |p_next| {
-                    info.p_next = p_next;
-                    // SAFETY: the stage borrows a live module, the layout was
-                    // made by this device, and the cache belongs to it.
-                    unsafe { raw.create_compute_pipelines(cache, &[info], None) }
-                        .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
-                },
-            )
-        } else {
-            // SAFETY: the stage borrows a live module, the layout was
-            // made by this device, and the cache belongs to it.
-            unsafe { raw.create_compute_pipelines(cache, &[info], None) }
-                .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
-        };
-        match created {
-            Ok(pipelines) => match pipelines.first() {
-                Some(pipeline) => Ok(Pipeline {
-                    device: device.device().clone(),
-                    pipeline: *pipeline,
-                    layout: layout.handle(),
-                    point: vk::PipelineBindPoint::COMPUTE,
-                    first_set: PARAMETERS_SET,
-                }),
-                None => Err("vkCreateComputePipelines made nothing".to_owned()),
-            },
-            Err(e) => Err(e),
-        }
-    }
-
     /// A graphics pipeline (or library) another module made: wraps the handle so
     /// it is destroyed with the object, like any other.
     pub(crate) fn from_raw(
@@ -1992,6 +1911,10 @@ impl Drop for Pipeline {
         unsafe { self.device.destroy_pipeline(self.pipeline, None) };
     }
 }
+
+#[path = "pipeline_compute.rs"]
+mod compute;
+pub use compute::{Probe, probe_supported};
 
 #[cfg(test)]
 mod tests {

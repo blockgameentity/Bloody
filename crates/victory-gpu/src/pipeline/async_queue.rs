@@ -53,14 +53,19 @@ impl QueuedJob {
         pops.saturating_sub(self.born) >= AGING_POPS
     }
 
-    fn score(&self, pops: u64) -> (usize, usize, u64) {
+    /// Whether nothing has asked for it yet (primed, never bound).
+    fn unwanted(&self) -> bool {
+        self.urgency.as_ref().is_none_or(|b| b.load(Ordering::Relaxed) == 0)
+    }
+
+    fn score(&self, bound_first: bool) -> (bool, usize, usize, u64) {
         let tier = self.priority >> 24;
         let size = self.priority & ((1 << 24) - 1);
         let urgency = self
             .urgency
             .as_ref()
             .map_or(0, |b| b.load(Ordering::Relaxed).min(MAX_URGENCY) as usize);
-        (tier, size / (1 + urgency), self.seq)
+        (bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
     }
 }
 
@@ -70,9 +75,18 @@ pub(super) struct Queue {
     jobs: Vec<QueuedJob>,
     next_seq: u64,
     pops: u64,
+    /// Jobs a bind is waiting for go before any job nobody asked for yet
+    /// (compute lanes: the boot warmer primes ~1000 pipelines by name tier,
+    /// and a primed giant must not hold a permit queue a frame is blocked on).
+    bound_first: bool,
 }
 
 impl Queue {
+    /// A queue that serves wanted jobs (a bind counted on their counter) first.
+    pub(super) fn bound_first() -> Self {
+        Self { bound_first: true, ..Self::default() }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.front.len() + self.jobs.len()
     }
@@ -92,12 +106,15 @@ impl Queue {
             return Some(job);
         }
         let pops = self.pops;
+        // With `bound_first`, aging only lifts a job nobody asked for while no
+        // asked-for job waits: a primed giant must not take every 4th permit.
+        let any_wanted = self.bound_first && self.jobs.iter().any(|e| !e.unwanted());
         let oldest_aged = (pops % AGED_EVERY == 0)
             .then(|| {
                 self.jobs
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| e.aged(pops))
+                    .filter(|(_, e)| e.aged(pops) && !(any_wanted && e.unwanted()))
                     .min_by_key(|(_, e)| e.seq)
                     .map(|(idx, _)| idx)
             })
@@ -108,7 +125,7 @@ impl Queue {
                 .jobs
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, entry)| entry.score(pops))
+                .min_by_key(|(_, entry)| entry.score(self.bound_first))
                 .map(|(idx, _)| idx)?,
         };
         self.pops += 1;
@@ -222,6 +239,35 @@ mod tests {
             q.pop().expect("a job")();
         }
         assert_eq!(order.lock().len(), before + AGED_EVERY as usize);
+    }
+
+    #[test]
+    fn a_bound_first_queue_serves_asked_for_jobs_before_primed_ones() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let push = pusher(&order);
+        let mut q = Queue::bound_first();
+        let (asked, later) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        // Primed by the boot warmer in name-tier order: a tier-0 giant nobody
+        // binds, then a ray-tracing giant (tier 64) the frame is blocked on.
+        push(&mut q, 1_500_000, Some(Arc::new(AtomicU64::new(0))), "primed-critical");
+        push(&mut q, (64 << 24) + 1_200_000, Some(Arc::clone(&asked)), "bound-rt");
+        push(&mut q, (1 << 24) + 1_100_000, Some(Arc::clone(&later)), "bound-later");
+        push(&mut q, 900_000, None, "no-counter");
+        note_blocked(&asked, true);
+        // Every primed job is aged; aging must not lift them over a wanted one.
+        q.pops = AGING_POPS * AGED_EVERY;
+        q.pop().expect("a job")();
+        note_blocked(&later, false);
+        drain(&mut q);
+        assert_eq!(*order.lock(), ["bound-rt", "bound-later", "no-counter", "primed-critical"]);
+        // The default queue keeps tier order for the same pushes.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let push = pusher(&order);
+        let mut q = Queue::default();
+        push(&mut q, 1_500_000, Some(Arc::new(AtomicU64::new(0))), "primed-critical");
+        push(&mut q, (64 << 24) + 1_200_000, Some(Arc::new(AtomicU64::new(4))), "bound-rt");
+        drain(&mut q);
+        assert_eq!(*order.lock(), ["primed-critical", "bound-rt"]);
     }
 
     #[test]

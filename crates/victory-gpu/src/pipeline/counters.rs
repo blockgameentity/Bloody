@@ -137,6 +137,12 @@ fn json(s: &Seen) -> String {
         ("queue_compute", super::async_make::pending(super::async_make::Lane::Compute)),
         ("queue_big_compute", super::async_make::pending(super::async_make::Lane::BigCompute)),
         ("queue_giant_compute", super::async_make::pending(super::async_make::Lane::GiantCompute)),
+        ("giant_probe_hits", super::giant_probe::counts()[0]),
+        ("giant_probe_misses", super::giant_probe::counts()[1]),
+        ("giant_probe_unsupported", super::giant_probe::counts()[2]),
+        ("giant_probe_errors", super::giant_probe::counts()[3]),
+        ("giant_probe_us_total", super::giant_probe::counts()[4]),
+        ("giant_probe_hit_us_max", super::giant_probe::counts()[5]),
     ]
     .into_iter()
     .map(|(name, n)| (name.to_owned(), n))
@@ -220,6 +226,7 @@ pub(crate) fn log_queue_depth() {
     ];
     let each: Vec<u64> = lanes.iter().map(|l| pending(*l)).collect();
     let total: u64 = each.iter().sum();
+    let [probe_hits, probe_misses, ..] = super::giant_probe::counts();
     tracing::info!(
         frame = crate::frame::current(),
         queued = total,
@@ -231,6 +238,8 @@ pub(crate) fn log_queue_depth() {
         compute = each[4],
         bigcompute = each[5],
         giantcompute = each[6],
+        probe_hits,
+        probe_misses,
         "compile queue depth"
     );
 }
