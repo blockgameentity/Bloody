@@ -41,6 +41,7 @@
 
 #[cfg(windows)]
 mod ahead;
+mod fence_serial;
 #[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]

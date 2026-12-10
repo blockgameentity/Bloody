@@ -698,6 +698,10 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
         queue_kind,
         unsafe { std::slice::from_raw_parts(lists, count as usize) },
     );
+    if crate::fence_serial::on() {
+        // SAFETY: as above.
+        crate::fence_serial::submitted(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    }
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -1300,6 +1304,9 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         && let Some(shared) = crate::record::shared_if_open()
     {
         shared.bridge().on_signal(this as usize, fence as usize, value);
+    }
+    if crate::fence_serial::on() {
+        crate::fence_serial::drain();
     }
     crate::fence::signal(fence, value)
 }
