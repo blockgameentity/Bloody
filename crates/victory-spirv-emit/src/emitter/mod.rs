@@ -393,6 +393,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) parameters: Option<Id>,
     /// The workgroup's shared memory, made when an LDS access needs it.
     pub(crate) shared: Option<Id>,
+    /// The constant byte address of the LDS access being emitted, when its address has no VGPR part.
+    pub(crate) lds_known: Option<u32>,
     /// The program's own code as a constant array (and its length in dwords),
     /// made when an access reads the constant table the compiler appends to it.
     pub(crate) code_table: Option<code_table::CodeTable>,
@@ -580,6 +582,7 @@ impl<'a> Emitter<'a> {
             site: (0, 0),
             parameters: None,
             shared: None,
+            lds_known: None,
             code_table: None,
             float16: false,
             float64: false,
