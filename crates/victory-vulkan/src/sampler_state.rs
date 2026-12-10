@@ -1,0 +1,242 @@
+//! Console samplers (S#) as Vulkan samplers (`VICTORY_SAMPLER_STATE=1`, off).
+//!
+//! Set 1 binding 1 is an array of [`SAMPLER_COUNT`] samplers. A translated
+//! `image_sample*` computes `victory_shader::sampler_state::index` from the
+//! four S# words in its SGPRs and samples the combined image of binding 0
+//! through `array[index]` (`OpSampledImage`), so the sampler the title asked
+//! for is the one used, whatever its source (a literal built in shader code,
+//! a sampler heap entry the host wrote the words of). The host writes a
+//! sampler into the bucket of every S# it learns of; a bucket nobody wrote
+//! holds the default (the stand-in sampler / a less-equal comparison one).
+
+use ash::vk;
+use std::collections::HashMap;
+use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonical, dense_index, index};
+
+/// Whether the switch is on (and the layout carries the array).
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_STATE").is_some_and(|v| v == "1"))
+}
+
+/// The set and binding of the array in Set 1.
+pub const SAMPLER_BINDING: u32 = 1;
+
+/// What the adapter allows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caps {
+    pub anisotropy: bool,
+    pub max_anisotropy: f32,
+    pub max_lod_bias: f32,
+    pub mirror_clamp: bool,
+}
+
+impl Caps {
+    pub fn query(device: &crate::device::Device) -> Caps {
+        // SAFETY: the physical device belongs to the instance.
+        let (p, f) = unsafe {
+            (
+                device.instance().get_physical_device_properties(device.physical()),
+                device.instance().get_physical_device_features(device.physical()),
+            )
+        };
+        Caps {
+            anisotropy: f.sampler_anisotropy == vk::TRUE,
+            max_anisotropy: p.limits.max_sampler_anisotropy,
+            max_lod_bias: p.limits.max_sampler_lod_bias,
+            // Core 1.2 `samplerMirrorClampToEdge`; NVIDIA has it, and a
+            // device without it gets the mirrored repeat.
+            mirror_clamp: true,
+        }
+    }
+}
+
+fn address(mode: u8, caps: Caps) -> vk::SamplerAddressMode {
+    match mode {
+        0 => vk::SamplerAddressMode::REPEAT,
+        1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        3 | 5 | 7 if caps.mirror_clamp => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        3 | 5 | 7 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        _ => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+    }
+}
+
+fn compare_op(func: u8) -> vk::CompareOp {
+    [
+        vk::CompareOp::NEVER,
+        vk::CompareOp::LESS,
+        vk::CompareOp::EQUAL,
+        vk::CompareOp::LESS_OR_EQUAL,
+        vk::CompareOp::GREATER,
+        vk::CompareOp::NOT_EQUAL,
+        vk::CompareOp::GREATER_OR_EQUAL,
+        vk::CompareOp::ALWAYS,
+    ][usize::from(func & 7)]
+}
+
+/// The `VkSamplerCreateInfo` of S# `w`: `compare` makes the comparison
+/// variant (with the S#'s function). Not expressed: `FORCE_UNNORMALIZED`,
+/// min/max `FILTER_MODE` (needs `samplerFilterMinmax`), custom border colours.
+pub fn create_info(w: [u32; 4], compare: bool, caps: Caps) -> vk::SamplerCreateInfo<'static> {
+    let s = Sharp::decode(w);
+    let linear = |f: u8| if f == 1 || f == 3 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    let aniso = (s.mag >= 2 || s.min >= 2) && caps.anisotropy && s.aniso_log2 > 0;
+    // No mip filter: the base level only.
+    let (min_lod, max_lod) = if s.mip == 0 {
+        (0.0, 0.0)
+    } else {
+        (s.min_lod, s.max_lod.max(s.min_lod))
+    };
+    vk::SamplerCreateInfo::default()
+        .mag_filter(linear(s.mag))
+        .min_filter(linear(s.min))
+        .mipmap_mode(if s.mip == 2 {
+            vk::SamplerMipmapMode::LINEAR
+        } else {
+            vk::SamplerMipmapMode::NEAREST
+        })
+        .address_mode_u(address(s.address[0], caps))
+        .address_mode_v(address(s.address[1], caps))
+        .address_mode_w(address(s.address[2], caps))
+        .mip_lod_bias(s.lod_bias.clamp(-caps.max_lod_bias, caps.max_lod_bias))
+        .anisotropy_enable(aniso)
+        .max_anisotropy(if aniso {
+            ((1u32 << s.aniso_log2) as f32).min(caps.max_anisotropy)
+        } else {
+            1.0
+        })
+        .compare_enable(compare)
+        .compare_op(if compare { compare_op(s.compare_func) } else { vk::CompareOp::NEVER })
+        .min_lod(min_lod)
+        .max_lod(max_lod)
+        .border_color(match s.border {
+            1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        })
+}
+
+/// The default of an unwritten bucket: the stand-in's linear clamp, and for
+/// the comparison half a less-equal comparison of the same.
+pub fn default_info(compare: bool, caps: Caps) -> vk::SamplerCreateInfo<'static> {
+    // Bilinear (1), linear mips (2), clamp (2), LOD 0..15.99, less-equal (3).
+    let w = [0x92 | 3 << 12, 0xFFF << 12, 1 << 20 | 1 << 22 | 2 << 26, 0];
+    create_info(w, compare, caps)
+}
+
+/// The samplers made for the S# seen so far.
+pub struct Registry {
+    device: ash::Device,
+    caps: Caps,
+    made: parking_lot::Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Canonical words -> the sampler made for them (one per S#, whatever
+    /// indices it is written to).
+    made: HashMap<[u32; 4], vk::Sampler>,
+    /// Index -> the canonical words it holds. A dense index is the S#'s alone;
+    /// a hash bucket may be wanted by two.
+    slots: HashMap<u32, [u32; 4]>,
+    collisions: u32,
+}
+
+/// Fewer than NVIDIA's `maxSamplerAllocationCount` (4000), with room for the
+/// stand-ins and the other users.
+const MAX_MADE: usize = 1500;
+
+impl Registry {
+    pub fn new(device: &crate::device::Device) -> Registry {
+        Registry {
+            device: device.device().clone(),
+            caps: Caps::query(device),
+            made: parking_lot::Mutex::new(State::default()),
+        }
+    }
+
+    pub fn caps(&self) -> Caps {
+        self.caps
+    }
+
+    /// Learns S# `w`: makes its two samplers (plain and comparison) and hands
+    /// each `(index, sampler)` to `write`: at the hash bucket (what a shader
+    /// computing the index at run time reads) and, when `literal` (a shader
+    /// holds these words as constants), at its dense index. Returns how many
+    /// samplers were made. Two S# on one hash bucket keep the first and count a
+    /// collision (the second then samples as the first); dense indices cannot
+    /// collide.
+    pub fn learn(&self, w: [u32; 4], literal: bool, mut write: impl FnMut(u32, vk::Sampler)) -> u32 {
+        let mut fresh = 0;
+        let mut st = self.made.lock();
+        for compare in [false, true] {
+            let key = canonical(w, compare);
+            let mut at = Vec::<u32>::with_capacity(2);
+            if !st.slots.contains_key(&index(w, compare)) || st.slots.get(&index(w, compare)) != Some(&key) {
+                at.push(index(w, compare));
+            }
+            if literal {
+                let d = dense_index(w, compare);
+                if st.slots.get(&d) != Some(&key) {
+                    at.push(d);
+                }
+            }
+            if at.is_empty() {
+                continue;
+            }
+            let sampler = match st.made.get(&key) {
+                Some(s) => *s,
+                None if st.made.len() >= MAX_MADE => continue,
+                None => {
+                    let info = create_info(w, compare, self.caps);
+                    // SAFETY: plain sampler creation on a live device.
+                    match unsafe { self.device.create_sampler(&info, None) } {
+                        Ok(s) => {
+                            st.made.insert(key, s);
+                            fresh += 1;
+                            s
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "vkCreateSampler for an S# failed");
+                            continue;
+                        }
+                    }
+                }
+            };
+            for i in at {
+                match st.slots.get(&i) {
+                    Some(have) if *have != key => st.collisions += 1,
+                    _ => {
+                        st.slots.insert(i, key);
+                        write(i, sampler);
+                    }
+                }
+            }
+        }
+        fresh
+    }
+
+    pub fn made(&self) -> usize {
+        self.made.lock().made.len()
+    }
+
+    pub fn collisions(&self) -> u32 {
+        self.made.lock().collisions
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        for s in self.made.lock().made.values() {
+            // SAFETY: made by this registry on this device.
+            unsafe { self.device.destroy_sampler(*s, None) };
+        }
+    }
+}
+
+const _: () = assert!(SAMPLER_COUNT == 2 * COMPARE_HALF);
+
+#[cfg(test)]
+#[path = "sampler_state_tests.rs"]
+mod tests;

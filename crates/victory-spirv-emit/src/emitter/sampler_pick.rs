@@ -1,0 +1,311 @@
+//! `VICTORY_SAMPLER_STATE=1`: the sampler of an `image_sample*` is the one
+//! its S# names, not Set 1's one stand-in.
+//!
+//! The four S# words are in four SGPRs (a literal built by `s_mov_b32`, or
+//! words the host wrote into the sampler heap slot the shader loaded from:
+//! `descriptor::create_sampler`). The shader masks them to the fields a host
+//! sampler has (`victory_shader::sampler_state::canonical`), hashes them with
+//! the same steps the host runs (`hash_with`) and samples the combined
+//! image's image through `samplers[index]` (Set 1 binding 1, `OpSampledImage`).
+//! A comparison sample (`image_sample_c*`) uses the upper half of the array,
+//! whose samplers compare with the S#'s function.
+
+use std::collections::HashMap;
+
+use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::ir::{Inst, Value};
+use victory_shader::sampler_state::{BUCKET_BITS, COMPARE_HALF, HashOps, hash_with};
+use victory_spirv::Id;
+use victory_spirv::builder::Builder;
+use victory_spirv::enums::StorageClass;
+
+use super::Emitter;
+
+/// Whether the translation picks samplers from S# (the cache keys carry the
+/// variable: `shader_cache::KEYED`, `fast_cache`, `emitter` key).
+pub(crate) fn sampler_state_on() -> bool {
+    std::env::var("VICTORY_SAMPLER_STATE").is_ok_and(|v| v == "1")
+}
+
+/// The hash steps on SPIR-V `i32` ids (multiply and xor wrap; the shift is logical).
+struct Ids<'b> {
+    b: &'b mut Builder,
+    ty: Id,
+}
+
+impl HashOps<Id> for Ids<'_> {
+    fn mul(&mut self, a: Id, k: u32) -> Id {
+        let k = self.b.constant_i32(k as i32);
+        self.b.imul(self.ty, a, k)
+    }
+    fn xor(&mut self, a: Id, c: Id) -> Id {
+        self.b.bitwise_xor(self.ty, a, c)
+    }
+    fn xor_shr(&mut self, a: Id, n: u32) -> Id {
+        let n = self.b.constant_i32(n as i32);
+        let s = self.b.shift_right_logical(self.ty, a, n);
+        self.b.bitwise_xor(self.ty, a, s)
+    }
+}
+
+/// The values the program gives SGPRs with `s_mov_b32` / `s_movk_i32` of a
+/// constant: where a literal S# is found.
+pub(crate) fn literal_values(blocks: &[victory_shader::ir::Block]) -> HashMap<Value, u32> {
+    let mut map = HashMap::new();
+    for inst in blocks.iter().flat_map(|b| &b.insts) {
+        let Fields::Sop { src, imm, .. } = &inst.fields else {
+            continue;
+        };
+        let word = match (inst.name(), src.first(), imm) {
+            ("s_mov_b32", Some(Operand::Literal(v)), _) => *v,
+            ("s_mov_b32", Some(Operand::Const(c)), _) => super::operands::const_value(*c) as u32,
+            ("s_movk_i32", _, Some(k)) => i32::from(*k as i16) as u32,
+            _ => continue,
+        };
+        if let Some((_, v)) = inst.writes.first() {
+            map.insert(*v, word);
+        }
+    }
+    map
+}
+
+impl Emitter<'_> {
+    /// The literal S# the instruction's sampler operand holds, when all four
+    /// words are constants the program set; recorded in `self.samplers` for
+    /// the host to make (`Shader::samplers`).
+    fn literal_sharp(&mut self, inst: &Inst, code: u8) -> Option<[u32; 4]> {
+        let map = self.literals.get_or_init(|| literal_values(&self.ir.blocks));
+        let mut w = [0u32; 4];
+        for (k, slot) in w.iter_mut().enumerate() {
+            let reg = victory_shader::ir::Reg::S(code.wrapping_add(k as u8));
+            *slot = *map.get(&inst.read(reg)?)?;
+        }
+        Some(w)
+    }
+
+    /// The index into Set 1's sampler array for the S# in `sampler`'s four
+    /// SGPRs, or `None` when the shader has no array (switch off, an
+    /// operand that is not an SGPR range).
+    pub(super) fn sampler_index(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        sampler: Option<Operand>,
+        compare: bool,
+    ) -> Option<Id> {
+        if self.types.sampler_array == Id(0) {
+            return None;
+        }
+        let Some(Operand::Scalar { code, .. }) = sampler else {
+            return None;
+        };
+        if code >= 100 {
+            return None;
+        }
+        if let Some(w) = self.literal_sharp(inst, code) {
+            // Both variants are made by the host from the words.
+            if !self.samplers.contains(&w) {
+                self.samplers.push(w);
+            }
+            // A literal names its sampler by a specialization constant the host
+            // sets to the S#'s dense index at pipeline creation: no hash, no
+            // collision, nothing persisted (`victory_shader::sampler_spec`).
+            let key = (victory_shader::sampler_state::canonical(w, compare), compare);
+            let spec = match self.sampler_specs.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let n = self.sampler_specs.len() as u32;
+                    let id = b.spec_constant_u32(0, n);
+                    b.name(id, &victory_shader::sampler_spec::name(n, compare, key.0));
+                    self.sampler_specs.insert(key, id);
+                    id
+                }
+            };
+            return Some(b.bitcast(self.types.i32_, spec));
+        }
+        let ty = self.types.i32_;
+        let keep = [0x6000_0FFFu32 | if compare { 0x7000 } else { 0 }, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];
+        let mut words = [Id(0); 4];
+        for (k, word) in words.iter_mut().enumerate() {
+            let raw = self.bits_of(b, inst, Operand::Scalar { code: code + k as u8, dwords: 1 });
+            let mask = b.constant_i32(keep[k] as i32);
+            *word = b.bitwise_and(ty, raw, mask);
+        }
+        let h = hash_with(&mut Ids { b, ty }, words);
+        let mask = b.constant_i32(((1u32 << BUCKET_BITS) - 1) as i32);
+        let bucket = b.bitwise_and(ty, h, mask);
+        Some(if compare {
+            let half = b.constant_i32(COMPARE_HALF as i32);
+            b.bitwise_or(ty, bucket, half)
+        } else {
+            bucket
+        })
+    }
+
+    /// `sampled` (a combined image sampler) with the sampler `index` of the
+    /// array in place of its own.
+    pub(super) fn with_sampler(
+        &mut self,
+        b: &mut Builder,
+        image: Id,
+        sampled_ty: Id,
+        sampled: Id,
+        index: Id,
+    ) -> Id {
+        let img = b.image_from_sampled(image, sampled);
+        let ptr = b.pointer(StorageClass::UniformConstant, self.types.sampler_ty);
+        let at = b.access_chain(ptr, self.types.sampler_array, &[index]);
+        let sampler = b.load(self.types.sampler_ty, at);
+        b.sampled_image(sampled_ty, img, sampler)
+    }
+}
+
+impl Emitter<'_> {
+    /// `image_sample_c*`: the comparison of `dref` against the depth texture,
+    /// returned in all four channels (a scalar in hardware's `x`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_dref(
+        &mut self,
+        b: &mut Builder,
+        sampled: Id,
+        coordinate: Id,
+        dref: Id,
+        grad: Option<(Id, Id)>,
+        explicit_lod: Option<Id>,
+        bias: Option<Id>,
+    ) -> Id {
+        use victory_spirv::builder::ImageOperands;
+        let f32_ = self.types.f32_;
+        let pixel = self.stage() == crate::module::Stage::Pixel;
+        let r = if let Some((ddx, ddy)) = grad {
+            b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x4, &[ddx, ddy]))
+        } else if let Some(lod) = explicit_lod {
+            b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x2, &[lod]))
+        } else if pixel {
+            match bias {
+                Some(bias) => b.image_sample_dref_implicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x1, &[bias])),
+                None => b.image_sample_dref_implicit_lod(f32_, sampled, coordinate, dref, ImageOperands::None),
+            }
+        } else {
+            let lod = b.constant_f32(0.0);
+            b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x2, &[lod]))
+        };
+        b.composite_construct(self.types.f32_4, &[r, r, r, r])
+    }
+}
+
+/// What a comparison sample needs to be safe on any image: whether the view is
+/// a depth one (`DEPTH_IMAGE_BIT` of the T#'s stamped word), the plain
+/// sampler's index and the S#'s compare function (word 0, bits 12-14).
+#[derive(Clone, Copy)]
+pub(crate) struct DrefGuard {
+    depth: Id,
+    plain: Id,
+    func: Id,
+}
+
+type SampleArgs = (Id, super::ImageDim, Id, Option<(Id, Id)>, Option<Id>, Option<Id>);
+
+impl Emitter<'_> {
+    /// The guard of an `image_sample_c*` through `rsrc` and `sampler`.
+    pub(super) fn dref_guard(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rsrc: Operand,
+        sampler: Option<Operand>,
+    ) -> Option<DrefGuard> {
+        let Some(Operand::Scalar { code, .. }) = sampler else {
+            return None;
+        };
+        let plain = self.sampler_index(b, inst, sampler, false)?;
+        let ty = self.types.i32_;
+        let zero = b.constant_i32(0);
+        let raw_tag = self.bits_of(b, inst, rsrc);
+        let slot_word = match rsrc {
+            Operand::Scalar { code, .. } if code < 100 => {
+                let word = self.bits_of(b, inst, Operand::Scalar { code: code.wrapping_add(6), dwords: 1 });
+                let magic = b.constant_i32(super::memory_guard::VIEW_TAG as i32);
+                let is_table = b.iequal(self.types.bool_, raw_tag, magic);
+                b.select(ty, is_table, word, zero)
+            }
+            _ => raw_tag,
+        };
+        let bit = b.constant_i32(super::DEPTH_IMAGE_BIT as i32);
+        let flagged = b.bitwise_and(ty, slot_word, bit);
+        let depth = b.inotequal(self.types.bool_, flagged, zero);
+        let w0 = self.bits_of(b, inst, Operand::Scalar { code, dwords: 1 });
+        let sh = b.constant_i32(12);
+        let shifted = b.shift_right_logical(ty, w0, sh);
+        let seven = b.constant_i32(7);
+        let func = b.bitwise_and(ty, shifted, seven);
+        Some(DrefGuard { depth, plain, func })
+    }
+
+    /// A comparison sample that reads a depth image through the comparison
+    /// sampler, and any other image through the plain sampler with the S#'s
+    /// function applied here to the first channel (`dref <func> texel`).
+    pub(super) fn dref_guarded(
+        &mut self,
+        b: &mut Builder,
+        args: SampleArgs,
+        pick: Option<Id>,
+        dref: Id,
+        guard: DrefGuard,
+    ) -> Id {
+        let (index, img_dim, coordinate, grad, explicit_lod, bias) = args;
+        let f4 = self.types.f32_4;
+        let out = self.new_variable(b, f4);
+        let (depth_lbl, other_lbl, merge_lbl) =
+            (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+        let (depth_at, other_at, merge_at) = (b.at(depth_lbl), b.at(other_lbl), b.at(merge_lbl));
+        b.selection_merge(merge_at, 0);
+        b.branch_conditional(guard.depth, depth_at, other_at);
+
+        b.label(depth_lbl);
+        self.block = depth_lbl;
+        let r = self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, Some(dref), None);
+        b.store(out, r);
+        b.branch(merge_at);
+
+        b.label(other_lbl);
+        self.block = other_lbl;
+        let texel =
+            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, Some(guard.plain), None, None);
+        let x = b.composite_extract(self.types.f32_, texel, 0);
+        let pass = self.compare_by_func(b, dref, x, guard.func);
+        let one = b.constant_f32(1.0);
+        let zero = b.constant_f32(0.0);
+        let v = b.select(self.types.f32_, pass, one, zero);
+        let splat = b.composite_construct(f4, &[v, v, v, v]);
+        b.store(out, splat);
+        b.branch(merge_at);
+
+        b.label(merge_lbl);
+        self.block = merge_lbl;
+        b.load(f4, out)
+    }
+
+    /// `dref <func> texel` for the S# compare function `func` (0 never, 1 less,
+    /// 2 equal, 3 less-equal, 4 greater, 5 not-equal, 6 greater-equal, 7 always).
+    fn compare_by_func(&mut self, b: &mut Builder, dref: Id, texel: Id, func: Id) -> Id {
+        let bool_ = self.types.bool_;
+        let tests = [
+            b.constant_bool(false),
+            b.ford_less_than(bool_, dref, texel),
+            b.ford_equal(bool_, dref, texel),
+            b.ford_less_than_equal(bool_, dref, texel),
+            b.ford_greater_than(bool_, dref, texel),
+            b.ford_not_equal(bool_, dref, texel),
+            b.ford_greater_than_equal(bool_, dref, texel),
+            b.constant_bool(true),
+        ];
+        let mut result = tests[7];
+        for (k, t) in tests.iter().enumerate().take(7) {
+            let kk = b.constant_i32(k as i32);
+            let is = b.iequal(bool_, func, kk);
+            result = b.select(bool_, is, *t, result);
+        }
+        result
+    }
+}

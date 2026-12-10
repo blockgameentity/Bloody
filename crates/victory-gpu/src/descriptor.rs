@@ -2070,9 +2070,28 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     (resource, desc)
 }
 
+/// `VICTORY_SAMPLER_STATE=1` (Linux): the slot holds the console's own four sampler
+/// words (S#), which a translated `image_sample*` hashes to pick its Vulkan
+/// sampler, instead of a view record (nothing reads a sampler record here).
+#[cfg(not(windows))]
+fn sharp_slot(handle: u64, desc: victory_shader::sampler_state::Desc) -> bool {
+    if handle == 0 || !crate::pipeline::sampler_state::enabled() {
+        return false;
+    }
+    let words = desc.to_sharp();
+    // SAFETY: the handle is a sampler descriptor slot, 16 bytes.
+    unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+    crate::pipeline::sampler_state::learn(words);
+    true
+}
+
 /// Device method.
 pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
+        #[cfg(not(windows))]
+        if sharp_slot(handle, victory_shader::sampler_state::Desc::from_d3d12(&desc)) {
+            return;
+        }
         record(handle, View::Sampler(desc));
     }
 }
@@ -2080,6 +2099,10 @@ pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], han
 /// Device method 0x1e8.
 pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
+        #[cfg(not(windows))]
+        if sharp_slot(handle, victory_shader::sampler_state::Desc::from_console(&desc)) {
+            return;
+        }
         record(handle, View::ConsoleSampler(desc));
     }
 }

@@ -214,6 +214,8 @@ mod tests {
 /// pipelines wait on the async compile lanes and how many binds are pending.
 /// The harness' milestone detector reads `compile queue depth` from the log.
 pub(crate) fn log_queue_depth() {
+    #[cfg(not(windows))]
+    super::sampler_state::log_stats();
     use super::async_make::{pending, Lane};
     let lanes = [
         Lane::FastGraphics,

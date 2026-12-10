@@ -66,6 +66,7 @@ mod image_dim;
 mod image_ext;
 mod image_load;
 mod image_sample;
+mod sampler_pick;
 mod image_store;
 mod interp;
 mod lane_ops;
@@ -133,6 +134,8 @@ mod tests_half;
 mod tests_heap;
 #[cfg(test)]
 mod tests_image_sample;
+#[cfg(test)]
+mod tests_sampler_state;
 #[cfg(test)]
 mod tests_image_dims;
 #[cfg(test)]
@@ -239,6 +242,8 @@ pub(crate) const SAMPLED_COUNT: u32 = 262_144;
 /// Flag bit stamped into `s[rsrc + 6]` for `*_UINT` image views.
 /// Must match `victory_vulkan::pipeline::UINT_IMAGE_BIT`.
 pub(crate) const UINT_IMAGE_BIT: u32 = 1 << 31;
+/// Must match `victory_vulkan::pipeline::DEPTH_IMAGE_BIT`.
+pub(crate) const DEPTH_IMAGE_BIT: u32 = 1 << 27;
 pub(crate) use image_dim::{IMAGE_DIM_MASK, ImageDim, ImageOp};
 use victory_spirv::module::Id;
 
@@ -312,6 +317,10 @@ pub(crate) struct Types {
     /// Arrayed / multisampled aliases, `[ext_index * 2 + uint]` (`ImageDim::ext_slot`).
     pub ext_sampled: [SampledBinding; 8],
     pub ext_storage: [StorageBinding; 8],
+    /// Set 1 binding 1 (`VICTORY_SAMPLER_STATE`): the sampler array variable
+    /// and `OpTypeSampler`; `Id(0)` when the shader declares none.
+    pub sampler_array: Id,
+    pub sampler_ty: Id,
 }
 
 impl Types {
@@ -359,6 +368,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) interface: Interface,
     pub(crate) user_data: Vec<UserData>,
     pub(crate) samplers: Vec<[u32; 4]>,
+    /// Constants the program moves into SGPRs, for literal S# (`sampler_pick`).
+    pub(crate) literals: std::cell::OnceCell<std::collections::HashMap<victory_shader::ir::Value, u32>>,
+    /// `(canonical S#, compare)` -> its specialization constant (`sampler_pick`).
+    pub(crate) sampler_specs: std::collections::HashMap<([u32; 4], bool), Id>,
     pub(crate) root_cbvs: Vec<u8>,
     pub(crate) root_srvs: Vec<u8>,
     /// The SPIR-V boolean each of structurisation's diagrams denotes.
@@ -559,6 +572,8 @@ impl<'a> Emitter<'a> {
                 u32_4: Id(0),
                 u32_array: Id(0),
                 sampled_2d: SampledBinding::NONE,
+                sampler_array: Id(0),
+                sampler_ty: Id(0),
                 sampled_2d_uint: SampledBinding::NONE,
                 sampled_3d: SampledBinding::NONE,
                 sampled_3d_uint: SampledBinding::NONE,
@@ -580,6 +595,8 @@ impl<'a> Emitter<'a> {
             interface: Interface::default(),
             user_data: Vec::new(),
             samplers: Vec::new(),
+            literals: std::cell::OnceCell::new(),
+            sampler_specs: std::collections::HashMap::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             diagrams: lanes::Diagrams::default(),
@@ -764,6 +781,7 @@ impl<'a> Emitter<'a> {
         let mut ext_want_sampled = [[false; 2]; 4];
         let mut ext_want_storage = [[false; 2]; 4];
         let (mut samp_1d, mut load_1d, mut store_1d) = (false, false, false);
+        let mut want_samplers = false;
         for blk in &self.ir.blocks {
             for i in &blk.insts {
                 let Fields::Image { dim, .. } = i.fields else {
@@ -773,6 +791,8 @@ impl<'a> Emitter<'a> {
                 if bvh::is_node_test(name) {
                     continue;
                 }
+                want_samplers |= sampler_pick::sampler_state_on()
+                    && (name.starts_with("image_sample") || name.starts_with("image_gather4"));
                 let img_dim = ImageDim::from_gfx10(dim).legacy();
                 let op = if name.starts_with("image_store") {
                     ImageOp::Store
@@ -823,6 +843,11 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        let (sampler_array, sampler_ty) = if want_samplers {
+            module.sampler_array(victory_shader::sampler_state::SAMPLER_COUNT)
+        } else {
+            (Id(0), Id(0))
+        };
         let make_sampled = |module: &mut Module, dim: victory_spirv::enums::Dim, uint: bool| {
             let block = match (dim, uint) {
                 (victory_spirv::enums::Dim::OneD, false) => module.sampled_images_1d(SAMPLED_COUNT).id,
@@ -1016,6 +1041,8 @@ impl<'a> Emitter<'a> {
             storage_1d_uint,
             ext_sampled,
             ext_storage,
+            sampler_array,
+            sampler_ty,
         };
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
         // One block dword per root parameter: the value *is* the address of

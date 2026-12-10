@@ -469,6 +469,18 @@ impl Module {
         Variable { id, ty: array, space }
     }
 
+    /// Set 1, Binding 1: `count` samplers (`VICTORY_SAMPLER_STATE`); returns the
+    /// variable and the `OpTypeSampler`. Declare it once.
+    pub fn sampler_array(&mut self, count: u32) -> (Id, Id) {
+        let sampler = self.builder.sampler();
+        let array = self.builder.array(sampler, count);
+        let id = self.builder.variable(array, StorageClass::UniformConstant, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[SAMPLED_SET]);
+        self.builder.decorate(id, Decoration::Binding, &[1]);
+        self.interface.push(id);
+        (id, sampler)
+    }
+
     /// The sampled images a shader can sample: `set = 1`, `binding = 0`, an
     /// array of `texture2D`.
     pub fn sampled_images(&mut self, count: u32) -> Variable {

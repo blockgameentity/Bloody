@@ -543,7 +543,9 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
                     first_set = bound.first_set(),
                     "the descriptor sets a title pipeline binds"
                 );
-                Some(Arc::new(bound))
+                let bound = Arc::new(bound);
+                super::sampler_state::flush(&bound);
+                Some(bound)
             }
             Err(why) => {
                 tracing::warn!(why, "no descriptor sets for any title pipeline");
