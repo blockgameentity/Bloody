@@ -479,12 +479,28 @@ impl Mirror {
         view: &vk::ImageViewCreateInfo<'_>,
         layout: vk::ImageLayout,
     ) -> Result<(), String> {
+        self.write_image_as(index, vk::DescriptorType::SAMPLED_IMAGE, view, layout)
+    }
+
+    /// [`Mirror::write_image`] for a descriptor of kind `ty` (`SAMPLED_IMAGE` or
+    /// `STORAGE_IMAGE`). Change-only: a write naming what the index already
+    /// names is skipped.
+    pub fn write_image_as(
+        &mut self,
+        index: u32,
+        ty: vk::DescriptorType,
+        view: &vk::ImageViewCreateInfo<'_>,
+        layout: vk::ImageLayout,
+    ) -> Result<(), String> {
+        if self.record.wants(index, Want::image(view)) {
+            return Ok(());
+        }
         let dest = self.resource_dest(index, self.sizes.image)?;
         let image = vk::ImageDescriptorInfoEXT::default()
             .view(view)
             .layout(layout);
         let mut info =
-            vk::ResourceDescriptorInfoEXT::default().ty(vk::DescriptorType::SAMPLED_IMAGE);
+            vk::ResourceDescriptorInfoEXT::default().ty(ty);
         info.data = vk::ResourceDescriptorDataEXT { p_image: &image };
         // SAFETY: `dest` is inside the bound resource heap's user range, and
         // every pointee outlives the call.

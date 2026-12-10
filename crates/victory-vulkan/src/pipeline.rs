@@ -822,6 +822,18 @@ pub const PARAMETERS_SLICES: u64 = 65_536;
 /// Total size of the parameters ring buffer.
 pub const PARAMETERS_BYTES: u64 = PARAMETERS_SLICE_BYTES * PARAMETERS_SLICES;
 
+/// The device address of the parameter ring (0 until the descriptor-buffer
+/// path made it): what a heap pipeline's `PUSH_ADDRESS` block is offset from.
+static PARAMETERS_ADDRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The device address of byte `offset` of the parameter ring, or `None`.
+pub fn parameters_address(offset: u64) -> Option<u64> {
+    match PARAMETERS_ADDRESS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        base => Some(base + offset),
+    }
+}
+
 static PARAMETERS_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_PARAM_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1205,6 +1217,18 @@ impl Bound {
             // SAFETY: `buffer` was created with `SHADER_DEVICE_ADDRESS` and
             // bound to `DEVICE_ADDRESS` memory just above.
             let params_address = unsafe { raw.get_buffer_device_address(&addr_info) };
+            let params_addr_for_heap = params_address;
+            PARAMETERS_ADDRESS.store(params_addr_for_heap, std::sync::atomic::Ordering::Relaxed);
+            crate::desc_heap::sets::prefill(
+                ash::vk::Handle::as_raw(stand_in.view()),
+                ash::vk::Handle::as_raw(stand_in.storage_view()),
+                &crate::image::SamplerDescription {
+                    filter: vk::Filter::LINEAR,
+                    address: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                    mipmap_mode: Some(vk::SamplerMipmapMode::LINEAR),
+                }
+                .create_info(),
+            );
             let desc_buffers = match crate::descriptor::bound::BoundDescriptorBuffers::new(
                 device,
                 layout.handle(),
@@ -1362,6 +1386,7 @@ impl Bound {
             let stand_in = image == self._stand_in.view();
             crate::capture::shadow::note_sampled(slot, if stand_in { 0 } else { image.as_raw() }, layout.as_raw());
         }
+        crate::desc_heap::sets::sampled(slot, ash::vk::Handle::as_raw(image), layout);
         if let Some(ref db) = self.desc_buffers {
             db.write_sampled(slot, image, self._stand_in.sampler(), layout);
             return;
@@ -1392,6 +1417,7 @@ impl Bound {
             return;
         }
         crate::capture::shadow::note_sampled(slot, 0, 0);
+        crate::desc_heap::sets::sampled(slot, ash::vk::Handle::as_raw(self._stand_in.view()), StandIn::layout());
         if let Some(ref db) = self.desc_buffers {
             db.clear_sampled(slot);
             return;
@@ -1410,6 +1436,7 @@ impl Bound {
         if crate::capture::shadow::armed() {
             crate::capture::shadow::note_storage(slot, if view_raw == self._stand_in.storage_view().as_raw() { 0 } else { view_raw });
         }
+        crate::desc_heap::sets::storage(slot, view_raw);
         if let Some(ref db) = self.desc_buffers {
             db.write_storage(slot, vk::ImageView::from_raw(view_raw));
             return;

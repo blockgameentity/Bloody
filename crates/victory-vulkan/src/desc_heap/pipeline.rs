@@ -28,8 +28,13 @@ pub fn needs_legacy(spirv: &[u32]) -> bool {
         if len == 0 {
             return true;
         }
-        if op == 71 && len >= 4 && spirv.get(i + 2) == Some(&34) && spirv.get(i + 3).is_some_and(|s| *s > 0) {
-            return true;
+        if op == 71 && len >= 4 {
+            let (dec, val) = (spirv.get(i + 2).copied(), spirv.get(i + 3).copied().unwrap_or(0));
+            // Sets 0, 1 and 2 are mapped; any other set, or a binding other
+            // than 0, has no mapping.
+            if (dec == Some(34) && val > 2) || (dec == Some(33) && val > 0) {
+                return true;
+            }
         }
         i += len;
     }
@@ -58,16 +63,42 @@ impl HeapPipeline {
 /// device gates have no `victory` device).
 pub fn make_raw(raw: &ash::Device, module: vk::ShaderModule) -> Result<vk::Pipeline, String> {
     {
-        let mapping = [vk::DescriptorSetAndBindingMappingEXT {
-            descriptor_set: 0,
+        let sets = |set, resource_mask, base: u32| vk::DescriptorSetAndBindingMappingEXT {
+            descriptor_set: set,
             first_binding: 0,
             binding_count: 1,
-            resource_mask: vk::SpirvResourceTypeFlagsEXT::READ_WRITE_STORAGE_BUFFER
-                | vk::SpirvResourceTypeFlagsEXT::READ_ONLY_STORAGE_BUFFER,
-            source: vk::DescriptorMappingSourceEXT::PUSH_ADDRESS,
-            source_data: vk::DescriptorMappingSourceDataEXT { push_address_offset: 0 },
+            resource_mask,
+            source: vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET,
+            source_data: vk::DescriptorMappingSourceDataEXT {
+                constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT {
+                    heap_offset: base * 32,
+                    heap_array_stride: 32,
+                    // One shared sampler: sampler heap slot 0, array stride 0.
+                    sampler_heap_offset: 0,
+                    sampler_heap_array_stride: 0,
+                    ..Default::default()
+                },
+            },
             ..Default::default()
-        }];
+        };
+        let mapping = [
+            vk::DescriptorSetAndBindingMappingEXT {
+                descriptor_set: 0,
+                first_binding: 0,
+                binding_count: 1,
+                resource_mask: vk::SpirvResourceTypeFlagsEXT::READ_WRITE_STORAGE_BUFFER
+                    | vk::SpirvResourceTypeFlagsEXT::READ_ONLY_STORAGE_BUFFER,
+                source: vk::DescriptorMappingSourceEXT::PUSH_ADDRESS,
+                source_data: vk::DescriptorMappingSourceDataEXT { push_address_offset: 0 },
+                ..Default::default()
+            },
+            sets(1, vk::SpirvResourceTypeFlagsEXT::COMBINED_SAMPLED_IMAGE, super::sets::SET1_BASE),
+            sets(
+                2,
+                vk::SpirvResourceTypeFlagsEXT::READ_ONLY_IMAGE | vk::SpirvResourceTypeFlagsEXT::READ_WRITE_IMAGE,
+                super::sets::SET2_BASE,
+            ),
+        ];
         let mut mapping_info =
             vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(&mapping);
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
@@ -144,9 +175,12 @@ mod tests {
     }
 
     #[test]
-    fn only_set_zero_is_a_heap_pipeline() {
+    fn sets_zero_to_two_binding_zero_are_mapped() {
         assert!(!needs_legacy(&module(&[(5, 0)])));
-        assert!(needs_legacy(&module(&[(5, 0), (6, 1)])));
-        assert!(needs_legacy(&module(&[(6, 2)])));
+        assert!(!needs_legacy(&module(&[(5, 0), (6, 1), (7, 2)])));
+        assert!(needs_legacy(&module(&[(6, 3)])));
+        let mut binding = module(&[(5, 0)]);
+        binding.extend([4 << 16 | 71, 5, 33, 1]);
+        assert!(needs_legacy(&binding));
     }
 }

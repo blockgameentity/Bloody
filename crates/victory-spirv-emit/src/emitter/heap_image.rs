@@ -348,6 +348,16 @@ impl<'a> Emitter<'a> {
         Ok(index)
     }
 
+    /// `index` held inside the user range of the heap: a published index of
+    /// `NO_INDEX` (a table outside the heap or past the cap) or an offset that
+    /// would pass the end reads the last slot, never the reserved range.
+    fn clamp_heap_index(&mut self, b: &mut Builder, index: Id) -> Id {
+        let u32_ = self.types.u32_;
+        let last = b.constant_u32(victory_shader::emit::HEAP_USER_SLOTS - 1);
+        let over = b.ugt(self.types.bool_, index, last);
+        b.select(u32_, over, last, index)
+    }
+
     /// The heap-sampled `texel` of the access at the current site: loads the
     /// image and the sampler by index and runs `sample` on their combination.
     pub(super) fn heap_sampled(
@@ -366,7 +376,13 @@ impl<'a> Emitter<'a> {
             let k = b.constant_u32(s.offset);
             b.iadd(u32_, table, k)
         };
-        let sampler_index = match s.sampler {
+        let image_index = self.clamp_heap_index(b, image_index);
+        // The legacy path ignores the S# and bakes one sampler into every view;
+        // the heap form does the same: sampler heap slot 0 is that sampler.
+        let _ = &s.sampler;
+        let sampler_index = if true {
+            b.constant_u32(0)
+        } else { match s.sampler {
             Samp::Immediate(n) => self.heap_img.as_ref().map_or(image_index, |h| h.immediates[n as usize]),
             Samp::Table { slot, offset } => {
                 let t = self.table_heap_index(b, slot)?;
@@ -377,7 +393,7 @@ impl<'a> Emitter<'a> {
                     b.iadd(u32_, t, k)
                 }
             }
-        };
+        } };
         let binding = self.types.sampled_binding(img_dim, false);
         let Some(h) = self.heap_img.as_mut() else {
             return Err(Error::Unsupported { offset: 0, what: "a heap sample with no heap declared" });
@@ -424,6 +440,7 @@ impl<'a> Emitter<'a> {
             let k = b.constant_u32(c.offset);
             b.iadd(u32_, table, k)
         };
+        let index = self.clamp_heap_index(b, index);
         let byte = self.add_smem_offset_from_zero(b, inst, *offset, *soffset);
         let first = self.dword_index(b, byte);
         let Some(h) = self.heap_img.as_ref() else {

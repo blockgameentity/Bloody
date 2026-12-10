@@ -249,6 +249,10 @@ fn mirror_index(start: u64, offset: u64, step: u64, words: &[u32; 3]) -> bool {
         Ok(index) => index,
         Err(_) => return false,
     };
+    // Indices from SET1_BASE up belong to the Set 1 / Set 2 mirror region.
+    if index >= victory_vulkan::desc_heap::sets::SET1_BASE {
+        return false;
+    }
     let address = u64::from(words[1]) | (u64::from(words[2]) << 32);
     // A record with no address is not a buffer descriptor; leave it to the
     // stamp, which handles the texture case. `words[0]` is the view tag.
