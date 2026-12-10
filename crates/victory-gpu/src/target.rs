@@ -116,6 +116,7 @@ mod shaped;
 pub(crate) mod residency;
 pub(crate) mod shown;
 mod storage;
+pub(crate) mod texsrc;
 pub(crate) use storage::{storage_placed_view, storage_view};
 pub(crate) mod warm_list;
 #[cfg(not(windows))]

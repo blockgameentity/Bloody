@@ -439,3 +439,17 @@ fn a_pinned_texture_is_given_up_and_the_switch_is_off_by_default() {
     assert!(!e.release_texture(1, e.host().base, GRANULE));
     assert!(RelCfg::parse(&|k| (k == "VICTORY_DEVMEM_RELEASE_TEX" || k == "VICTORY_DEVMEM_RELEASE").then(|| "1".to_string())).tex);
 }
+
+#[test]
+fn a_touch_through_an_alias_view_of_a_released_texture_restores_it_too() {
+    let mut e = setup(cfg());
+    let all = offer_texture(&mut e, 8, 3);
+    ticks(&mut e, 3);
+    assert!(e.released_overlaps(e.host().alias, e.host().alias + GRANULE), "the alias view counts as released");
+    assert!(e.on_fault(e.host().alias + GRANULE + 5, false));
+    for g in 0..3 {
+        assert_eq!(e.host().title_bytes(g), all[g as usize]);
+        assert!(!e.host().guarded(g));
+    }
+    assert!(!e.released_overlaps(e.host().alias, e.host().alias + 3 * GRANULE));
+}

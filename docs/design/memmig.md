@@ -225,3 +225,48 @@ Number for "title pages idle more than N s": needs the live process. Measure on 
 `/proc/<pid>/smaps`, excluding mappings whose `VmFlags` has `io`/is a memfd/imported ranges). Do N = 5, 15, 30 s during a
 steady world load; that idle-anon total is the upper bound of this idea (guess from the 35 s smaps: <= 1-1.5 GiB of the
 4.3 GiB anon, so a zstd ~2.5x ratio would free <= ~0.8 GiB, versus 4.4 GiB for texture release). Default: not implemented.
+
+## 11. Texture release wired (pass 4): `devmem/texrel.rs`, `target/texsrc.rs`, `victory-vulkan/src/image_rows.rs`
+
+Flow (all behind `VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=1 VICTORY_DEVMEM_RELEASE_TEX=1`):
+1. `devmem-tick` (1/s) calls `texrel::scan`: up to 16 not-yet-seen read-only uploaded textures / 96 MiB per tick.
+2. Per texture, refusals are counted: `from != 0` or image/layout shape mismatch (`refused.shape`), `mip_shift != 0`
+   (`refused.mip_shift`: O14 drops mip 0 from the image of every large read-only texture, so these cannot be reproduced;
+   `VICTORY_MIP_CLAMP=0` trades VRAM for releasability: A/B it), no/multi-plane layout (`refused.format`), span smaller than
+   the layout (`refused.span`) or no whole 64 KiB granule inside it (`refused.smaller_than_a_granule`), pages unreadable.
+3. Proof 1 `TexPlan::verify_exact` on the title's bytes (`refused.verify_exact`: padding/tail slack not zero).
+   Proof 2: the VRAM image is read back per level (`image_rows::read_levels`) and compared with the rows the layout
+   detiles out of the pages (`refused.image_mismatch`: wrong format/size/stale image; `refused.image_read`: copy failed).
+   Both happen BEFORE any page is touched, so a texture that passes restores bit-identically by construction.
+4. The interior granules (whole 64 KiB granules inside the texture; edge granules shared with neighbours stay on the host)
+   go to `Executor::release_texture`: refused when granules are not Host state (`tex.refused_not_host`), aliased views
+   overlapping another release (`tex.refused_alias`), or protect/prepare failure (`tex.refused_other`). Aliased views of the same
+   pages are all protected and any of them faulting restores the texture.
+5. Release = unpin + punch as for buffers. Fault-back: `Host::restore_texture` -> `texrel::restore`: read levels from the
+   image, `TexPlan::restore`, write the interior granules through a memfd view; a failure leaves the pages PROT_NONE
+   (`devmem.tex.faultback.failed`).
+Eviction skips textures whose pages are released (`released_overlaps`) as before.
+
+Counters (counters-*.json / report footprint): `devmem.tex.candidates`, `.offered`, `.refused.*` (above), `.verified_bytes`,
+`.faultback.count|failed|bytes|us_total|us_max`; executor side `devmem.exec.tex.released_granules`,
+`.released_bytes_total`, `.released_now` (textures), `.faultback_granules`, `.refused_alias|not_host|other`;
+`devmem.exec.release.bytes_now` is released bytes now (buffers + textures). Fault-back ms = `us_total / count / 1000`.
+
+Tests (CPU): victory-devmem 68 (texture state machine, alias-view touch, cancel, eviction, lost image, pinned),
+`devmem::retile` 3 (RGBA8/BC1/BC7 1-10 mips exact, dirty padding refused, memfd punch+restore). Device (runner):
+`victory-vulkan copy_memory_tests::read_levels_returns_every_requested_level_tight` (ignored by default).
+The `dirty::live` flake: the test named granules by address of a mapping that was only 4 KiB aligned, so a write could land
+in the neighbouring granule depending on where mmap put it; the maps are now 64 KiB aligned.
+
+Runner commands (one game load each, PSS counted; `HEAVY_EXCLUSIVE=1`, `--max-rss 20480`):
+```
+A: VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=1                              (buffers only)
+B: A + VICTORY_DEVMEM_RELEASE_TEX=1
+C: B + VICTORY_MIP_CLAMP=0                                                                      (more textures eligible, +VRAM)
+scripts/gpu env VICTORY_GATES= cargo nextest run -p victory-vulkan --run-ignored only read_levels   (device test, once)
+```
+Read from report/counters: `devmem.tex.candidates/offered`, each `refused.*` (the mip_shift share says how much C is worth),
+`devmem.exec.tex.released_bytes_total`, `release.bytes_now`, `devmem.tex.faultback.count/us_total/failed` (expect ~0 faults:
+textures are never CPU-read after upload; any storm means a CPU reader of released texture pages, e.g. a re-upload),
+PSS vs A, frame time p50/p99, and `devmem.tex.refused.image_mismatch` must be 0 or small and explainable. Abort condition:
+`faultback.failed > 0` or a SIGSEGV at a released texture address.

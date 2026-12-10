@@ -77,10 +77,21 @@ pub trait Host {
     fn restore_texture(&self, _id: u64, _va: u64, _len: u64) -> Result<(), String> {
         Err("no texture restore".into())
     }
+    /// Called before a texture's pages are protected: record whatever `restore`/`punch`/`unpin` need
+    /// (their backing). An error refuses the release.
+    fn prepare_texture(&self, _va: u64, _len: u64) -> Result<(), String> {
+        Ok(())
+    }
+    /// The texture left the released set (restored, cancelled or its memory was remapped).
+    fn forget_texture(&self, _id: u64) {}
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Stats {
+    /// Texture offers refused: more than one view (aliased pages), granules not in Host state, other.
+    pub tex_refused_alias: u64,
+    pub tex_refused_state: u64,
+    pub tex_refused_other: u64,
     pub promoted_granules: u64,
     pub upload_bytes: u64,
     pub demoted_granules: u64,

@@ -78,7 +78,58 @@ fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
     }
 }
 
+impl LinuxHost {
+    /// Records the backing (fd, offset, id) of every granule of `va..va+len` from the books, as `upload` does.
+    fn record_backing(&self, va: u64, len: u64) -> Result<(), String> {
+        let mut done = 0;
+        while done < len {
+            let run = crate::phys::run_at(va + done).ok_or("not physical pages")?;
+            let n = (run.va + run.len - (va + done)).min(len - done);
+            let at = run.offset + (va + done - run.va);
+            // SAFETY: a dup of the books' fd, owned by us from here.
+            let fd = unsafe { libc::dup(run.fd) };
+            if fd < 0 {
+                return Err("dup".into());
+            }
+            // SAFETY: `fd` is a fresh descriptor nobody else owns.
+            let owned: std::sync::Arc<std::os::fd::OwnedFd> = std::sync::Arc::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+            let mut b = self.backing.lock();
+            for g in (va + done..va + done + n).step_by(GRANULE as usize) {
+                b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done)), run.backing));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` into the backing pages of the granules starting at `va` (never by the title address).
+    fn write_pages(&self, va: u64, bytes: &[u8]) -> Result<(), String> {
+        for (i, chunk) in bytes.chunks(GRANULE as usize).enumerate() {
+            let g = (va + i as u64 * GRANULE) / GRANULE;
+            let (fd, at, _) = self.backing.lock().get(&g).cloned().ok_or("no backing recorded for the granule")?;
+            let page = at & !4095;
+            let view = crate::phys::map_view(std::os::fd::AsRawFd::as_raw_fd(&*fd), page, (at - page) + chunk.len() as u64, 4096).ok_or("map_view")?;
+            // SAFETY: the view maps `(at - page) + len` bytes, shared and writable.
+            let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), chunk.len()) };
+            out.copy_from_slice(chunk);
+        }
+        Ok(())
+    }
+}
+
 impl Host for LinuxHost {
+    fn prepare_texture(&self, va: u64, len: u64) -> Result<(), String> {
+        self.record_backing(va, len)
+    }
+
+    fn forget_texture(&self, id: u64) {
+        super::texrel::forget(id);
+    }
+
+    fn restore_texture(&self, id: u64, va: u64, len: u64) -> Result<(), String> {
+        super::texrel::restore(id, va, len, &|at, bytes| self.write_pages(at, bytes))
+    }
+
     fn views(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
         let mut v = VIEWS.get().map_or_else(Vec::new, |f| f(va, len));
         if !v.iter().any(|&(a, l)| a <= va && va + len <= a + l) {

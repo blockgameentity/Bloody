@@ -28,6 +28,11 @@ impl<H: Host> Executor<H> {
         va / GRANULE..(va + len).div_ceil(GRANULE)
     }
 
+    /// Every granule of every view (the canonical range and its aliases).
+    fn view_granules(views: &[(u64, u64)]) -> Vec<u64> {
+        views.iter().flat_map(|&(a, l)| Self::tex_granules(a, l)).collect()
+    }
+
     /// Offers texture `id` whose title pages are `va..va+len` (granule aligned, in `Host` state).
     /// `true`: protected and queued. The release happens in a later [`Executor::tick`].
     pub fn release_texture(&mut self, id: u64, va: u64, len: u64) -> bool {
@@ -39,16 +44,33 @@ impl<H: Host> Executor<H> {
         }
         let gs = Self::tex_granules(va, len);
         if gs.clone().any(|g| self.coh.state(g) != State::Host || self.tex_of.contains_key(&g) || self.released.contains(&g)) {
+            self.stats.tex_refused_state += 1;
             return false;
         }
         let views = self.host.views(va, len);
+        if self.host.prepare_texture(va, len).is_err() {
+            self.stats.tex_refused_other += 1;
+            return false;
+        }
         if self.host.protect_none(&views).is_err() {
+            self.stats.tex_refused_other += 1;
             let _ = self.host.unprotect(&views);
             return false;
         }
         self.host.exclude(va, len);
         let mark = self.host.mark();
-        for g in gs {
+        for g in Self::view_granules(&views) {
+            if self.tex_of.contains_key(&g) || self.released.contains(&g) {
+                self.stats.tex_refused_alias += 1;
+                for g in Self::view_granules(&views) {
+                    if self.tex_of.get(&g) == Some(&id) {
+                        self.tex_of.remove(&g);
+                    }
+                }
+                let _ = self.host.unprotect(&views);
+                self.host.include(va, len);
+                return false;
+            }
             self.tex_of.insert(g, id);
             self.tex_served.remove(&g);
         }
@@ -74,9 +96,10 @@ impl<H: Host> Executor<H> {
 
     fn tex_cancel(&mut self, id: u64) {
         let Some(t) = self.texs.remove(&id) else { return };
+        self.host.forget_texture(id);
         let _ = self.host.unprotect(&t.views);
         self.host.include(t.va, t.len);
-        for g in Self::tex_granules(t.va, t.len) {
+        for g in Self::view_granules(&t.views) {
             self.tex_of.remove(&g);
             self.tex_served.insert(g);
         }
@@ -94,10 +117,11 @@ impl<H: Host> Executor<H> {
             return false;
         }
         let t = self.texs.remove(&id).expect("present");
+        self.host.forget_texture(id);
         let _ = self.host.unprotect(&t.views);
         self.host.include(va, len);
         let n = len / GRANULE;
-        for g in Self::tex_granules(va, len) {
+        for g in Self::view_granules(&t.views) {
             self.tex_of.remove(&g);
             self.released.remove(&g);
             self.tex_served.insert(g);
@@ -132,7 +156,8 @@ impl<H: Host> Executor<H> {
                 if let Some(t) = self.texs.get_mut(&id) {
                     t.state = TexState::Released;
                 }
-                for g in Self::tex_granules(va, len) {
+                let views = self.texs.get(&id).map(|t| t.views.clone()).unwrap_or_default();
+                for g in Self::view_granules(&views) {
                     self.released.insert(g);
                 }
                 self.stats.released_granules += len / GRANULE;
@@ -156,16 +181,19 @@ impl<H: Host> Executor<H> {
 
     /// The title remaps `start..end`: textures there are dead, nothing to restore.
     pub(super) fn tex_forget_range(&mut self, start: u64, end: u64) {
-        let ids: Vec<u64> = self.texs.iter().filter(|(_, t)| t.va < end && start < t.va + t.len).map(|(i, _)| *i).collect();
+        let ids: Vec<u64> = self.texs.iter().filter(|(_, t)| t.views.iter().any(|&(a, l)| a < end && start < a + l)).map(|(i, _)| *i).collect();
         for id in ids {
             if let Some(t) = self.texs.remove(&id) {
+                self.host.forget_texture(id);
                 let _ = self.host.unprotect(&t.views);
                 self.host.include(t.va, t.len);
-                for g in Self::tex_granules(t.va, t.len) {
+                let was = matches!(t.state, TexState::Released);
+                for g in Self::view_granules(&t.views) {
                     self.tex_of.remove(&g);
-                    if self.released.remove(&g) {
-                        self.stats.released_bytes = self.stats.released_bytes.saturating_sub(GRANULE);
-                    }
+                    self.released.remove(&g);
+                }
+                if was {
+                    self.stats.released_bytes = self.stats.released_bytes.saturating_sub(t.len);
                 }
             }
         }
@@ -173,7 +201,7 @@ impl<H: Host> Executor<H> {
 
     /// Brings every released texture overlapping `start..end` home (the image is about to be evicted).
     pub fn unrelease_range(&mut self, start: u64, end: u64) -> bool {
-        let ids: Vec<u64> = self.texs.iter().filter(|(_, t)| t.va < end && start < t.va + t.len).map(|(i, _)| *i).collect();
+        let ids: Vec<u64> = self.texs.iter().filter(|(_, t)| t.views.iter().any(|&(a, l)| a < end && start < a + l)).map(|(i, _)| *i).collect();
         let mut ok = true;
         for id in ids {
             let pending = matches!(self.texs.get(&id).map(|t| &t.state), Some(TexState::Pending { .. }));

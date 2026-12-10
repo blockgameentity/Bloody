@@ -20,6 +20,8 @@ type Exec = Executor<LinuxHost>;
 static EXEC: OnceLock<Mutex<Exec>> = OnceLock::new();
 /// `VICTORY_DEVMEM_RELEASE=1` took effect (the eviction guard asks this lock-free first).
 static RELEASE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `VICTORY_DEVMEM_RELEASE_TEX=1` took effect.
+static TEX_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROMOTE_PER_TICK: AtomicU64 = AtomicU64::new(64 << 20);
 pub(super) static FAULT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
@@ -51,6 +53,7 @@ pub(crate) fn start() {
         let exec = Executor::new(LinuxHost::new(), &state.policy, HEAP_BYTES, storm).with_release(rel);
         if rel.enabled {
             RELEASE_ON.store(true, Relaxed);
+            TEX_ON.store(rel.tex, Relaxed);
             tracing::info!(?rel, "VICTORY_DEVMEM_RELEASE: host pages of migrated granules are released once the GPU is past them");
         }
         drop(state);
@@ -111,6 +114,10 @@ fn tick() {
         }
         let demoted = e.take_demoted();
         drop(e);
+        if TEX_ON.load(Relaxed) {
+            // The scan reads images: never under the executor lock; it locks per offer.
+            super::texrel::scan(&mut |id, va, len| exec.lock().release_texture(id, va, len));
+        }
         let mut s = super::state().lock();
         for g in demoted {
             s.ledger.note_cpu(g * GRANULE, 1, frame);
@@ -120,6 +127,7 @@ fn tick() {
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     watch::fields(out);
+    super::texrel::fields(out);
     out.push(("devmem.exec.fault_timeouts".into(), FAULT_TIMEOUTS.load(Relaxed)));
     let Some(exec) = EXEC.get() else { return };
     let e = exec.lock();
@@ -142,6 +150,13 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("release.failed", s.release_failed),
         ("release.over_cap", s.release_over_cap),
         ("release.lost_granules", s.lost_granules),
+        ("tex.released_granules", s.tex_released_granules),
+        ("tex.released_bytes_total", s.tex_released_granules * GRANULE),
+        ("tex.faultback_granules", s.tex_faultback_granules),
+        ("tex.refused_alias", s.tex_refused_alias),
+        ("tex.refused_not_host", s.tex_refused_state),
+        ("tex.refused_other", s.tex_refused_other),
+        ("tex.released_now", e.textures_released() as u64),
         ("resident_granules", e.resident_granules() as u64),
         ("placed_bytes", e.placed_bytes()),
         ("disabled", u64::from(e.disabled())),

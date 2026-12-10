@@ -168,3 +168,24 @@ fn a_read_back_lands_the_rows_where_the_footprint_puts_them() {
         }
     }
 }
+
+/// `image_rows::read_levels` returns each level's rows tightly packed, mip 0 and a small mip, in
+/// one submission (the texture-release fault-back). Device test: `--run-ignored only` on the GPU runner.
+#[test]
+#[ignore = "uses the GPU; run through scripts/gpu"]
+fn read_levels_returns_every_requested_level_tight() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut description = Description::sampled_2d(vk::Format::R8G8B8A8_UNORM, 8, 8);
+    description.mips = 2;
+    let image = Image::new(&device, description).expect("an image");
+    let level0: Vec<u8> = (0..8 * 8 * 4u32).map(|i| (i * 7) as u8).collect();
+    let level1: Vec<u8> = (0..4 * 4 * 4u32).map(|i| i as u8 ^ 0x33).collect();
+    crate::upload::upload_levels(&device, &image, &[((0, 0), &level0[..]), ((1, 0), &level1[..])]).expect("both mips");
+    crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let got = crate::image_rows::read_levels(&device, &image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &[(1, 0, 64), (0, 0, 256)])
+        .expect("the levels");
+    assert_eq!(got[0], level1);
+    assert_eq!(got[1], level0);
+}
