@@ -73,6 +73,18 @@ pub fn inspect(path: &Path) -> Result<String, String> {
             let _ = writeln!(text, "ring {line}");
         }
     }
+    // The replay's address audit, against the captured regions (a run also splits at import slices).
+    use victory_vulkan::capture::rebase::{Placed, Rebase};
+    let windows = memory::groups(&open.meta.memory);
+    let rebase = Rebase::new(windows.iter().map(|g| Placed { buffer: g.buffer, offset: g.offset, len: g.len, new_buffer: 0, new_offset: 0 }));
+    let bad: Vec<String> = open.submissions.iter().enumerate().flat_map(|(si, sub)| {
+        let rebase = &rebase;
+        sub.iter().enumerate().filter_map(move |(ci, rec)| rebase.audit(rec).map(|why| format!("submission {si} command {ci} {}: {why}", rec.name())))
+    }).collect();
+    let _ = writeln!(text, "address audit: {} command(s) name a range outside the captured windows (dropped at replay)", bad.len());
+    for b in bad.iter().take(20) {
+        let _ = writeln!(text, "  {b}");
+    }
     Ok(text)
 }
 
@@ -209,6 +221,15 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
                 (*buffer, *offset, if *indexed { 5 } else { 4 }, format!("draw_indirect count={count} indexed={indexed}"))
             }
             CmdRec::DispatchIndirect { buffer, offset } => (*buffer, *offset, 3, "dispatch_indirect".to_owned()),
+            CmdRec::DrawMeshTasks { x, y, z } | CmdRec::Dispatch { x, y, z } => {
+                let _ = writeln!(s, "  #{ci} {} {x}x{y}x{z} (direct)", c.name());
+                continue;
+            }
+            CmdRec::BindPipeline { compute, pipeline, .. } => {
+                let label = open.meta.pipelines.iter().find(|p| p.handle == *pipeline).map_or("(not captured)", |p| p.label.as_str());
+                let _ = writeln!(s, "  #{ci} bind_pipeline compute={compute} {pipeline:#x} {label}");
+                continue;
+            }
             _ => continue,
         };
         let Some(m) = open.meta.memory.iter().find(|m| m.buffer == buffer && offset >= m.buffer_offset && offset < m.buffer_offset + m.len).cloned() else {

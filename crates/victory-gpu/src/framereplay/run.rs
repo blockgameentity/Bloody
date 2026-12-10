@@ -175,25 +175,51 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let mut fixes = super::exec::Fixes::default();
     let bound = super::exec::stream_bound();
     let mut ms = Vec::new();
+    let mut slow: Vec<(u128, usize)> = Vec::new();
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
-            let drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
+            let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
+            for (ci, rec) in open.submissions[si].iter().enumerate() {
+                if let Some(why) = rebase.audit(rec).filter(|_| !drop.contains(&ci)) {
+                    drop.insert(ci);
+                    fixes.dropped.push(format!("submission {si} command {ci} {}: {why}; dropped", rec.name()));
+                }
+            }
             let sub: Vec<CmdRec> = subs[si].iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, c)| c.clone()).collect();
             let stream = stream_of(&sub, &maps).map_err(|e| format!("{text}decode of stream {si}: {e}"))?;
             let value = shared.lock().execute_streams_with_waits(std::slice::from_ref(&stream), &[])?;
             let mut completed = || shared.lock().completed();
-            if let Err(e) = super::exec::wait_bounded(&mut completed, value, bound) {
+            let waited = super::exec::wait_bounded(&mut completed, value, bound);
+            if let Ok(took) = &waited {
+                slow.push((took.as_micros(), si));
+            }
+            if let Err(e) = waited {
                 let counts = validate::validate(&meta, std::slice::from_ref(&open.submissions[si]), &|_| true).counts;
                 let counts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
                 for d in &fixes.dropped {
                     let _ = writeln!(text, "  {d}");
                 }
-                return Err(format!(
+                let _ = writeln!(text, "{}", super::exec::slowest(&slow));
+                let stopped = format!(
                     "{text}STOPPED: stream {si} did not finish within {} ms ({e}); nothing after it was submitted. Its commands: {}",
                     bound.as_millis(),
                     counts.join(",")
-                ));
+                );
+                // Nothing the stream can touch is freed while it runs (rp-w3's Xid 31).
+                let grace = super::exec::drain_grace();
+                match super::exec::drain(&mut completed, value, grace) {
+                    super::exec::Late::Finished(after) => {
+                        return Err(format!("{stopped}\n  it finished {} ms after the bound; torn down after that", after.as_millis()));
+                    }
+                    super::exec::Late::Running => {
+                        eprintln!(
+                            "{stopped}\n  still running {} ms after the bound: exiting without freeing memory or objects, the driver closes the channel first",
+                            grace.as_millis()
+                        );
+                        std::process::exit(3);
+                    }
+                }
             }
         }
         ms.push(t.elapsed().as_secs_f64() * 1e3);
@@ -208,6 +234,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for d in &fixes.dropped {
         let _ = writeln!(text, "  {d}");
     }
+    let _ = writeln!(text, "{}", super::exec::slowest(&slow));
     let mut sorted = ms.clone();
     sorted.sort_by(f64::total_cmp);
     let _ = writeln!(

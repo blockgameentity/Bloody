@@ -98,6 +98,39 @@ pub(crate) fn stream_bound() -> Duration {
     Duration::from_millis(std::env::var("VICTORY_REPLAY_STREAM_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
 }
 
+/// How long a stream that ran past the bound is still waited for before anything is torn
+/// down (`VICTORY_REPLAY_DRAIN_MS`, default 10,000 ms).
+pub(crate) fn drain_grace() -> Duration {
+    Duration::from_millis(std::env::var("VICTORY_REPLAY_DRAIN_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000))
+}
+
+/// What a stream past the bound did in the grace that followed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// It finished, this long after the bound: memory may be freed now.
+    Finished(Duration),
+    /// Still on the GPU: nothing it can touch may be freed, unmapped or destroyed. `rp-w3`
+    /// returned at the bound, dropped its imported windows under a running stream and the
+    /// front end's next write faulted (Xid 31 FAULT_PDE, 0.5 s after the bound).
+    Running,
+}
+
+/// After [`wait_bounded`] gave up: waits up to `grace` more before the caller may tear down.
+pub(crate) fn drain(completed: &mut dyn FnMut() -> Result<u64, String>, value: u64, grace: Duration) -> Late {
+    match wait_bounded(completed, value, grace) {
+        Ok(after) => Late::Finished(after),
+        Err(_) => Late::Running,
+    }
+}
+
+/// The five slowest streams, as `(microseconds, stream)` pairs, on one line.
+pub(crate) fn slowest(times: &[(u128, usize)]) -> String {
+    let mut t = times.to_vec();
+    t.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = t.iter().take(5).map(|(us, si)| format!("{si} {:.1} ms", *us as f64 / 1e3)).collect();
+    format!("slowest streams (submit to completion): {}", if top.is_empty() { "none".to_owned() } else { top.join(", ") })
+}
+
 /// Polls `completed` until it reaches `value`, at most `bound`.
 pub(crate) fn wait_bounded(completed: &mut dyn FnMut() -> Result<u64, String>, value: u64, bound: Duration) -> Result<Duration, String> {
     let began = Instant::now();
@@ -190,6 +223,20 @@ mod tests {
         assert!(e.contains("timeline at 68, wanted 69"), "{e}");
         let mut done = || Ok(69u64);
         assert!(wait_bounded(&mut done, 69, Duration::from_millis(20)).is_ok());
+    }
+
+    #[test]
+    fn a_stream_past_the_bound_is_drained_before_teardown() {
+        let mut calls = 0;
+        let mut slow = || {
+            calls += 1;
+            Ok(if calls > 3 { 190u64 } else { 189 })
+        };
+        assert!(matches!(drain(&mut slow, 190, Duration::from_millis(200)), Late::Finished(_)));
+        let mut hung = || Ok(189u64);
+        assert_eq!(drain(&mut hung, 190, Duration::from_millis(10)), Late::Running, "a hung stream frees nothing");
+        let mut lost = || Err::<u64, _>("device lost".to_owned());
+        assert_eq!(drain(&mut lost, 190, Duration::from_millis(10)), Late::Running, "an unknown timeline counts as running");
     }
 
     #[test]
