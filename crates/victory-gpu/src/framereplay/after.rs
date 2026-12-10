@@ -78,14 +78,37 @@ pub(crate) fn report(text: &mut String, streams: &[(usize, Stream)]) {
 /// (what its root pointers name: constants, UAVs, culling output) and one of its indirect
 /// records. Two replays of one capture that differ at a stream name the first stream whose
 /// results are not deterministic (`digests.txt`, `digest-spans.txt` in `--out`).
-pub(crate) fn digest(si: usize, sub: &[CmdRec], kept: &[victory_vulkan::capture::model::HostData], mem: &mut dyn Mem, spans: &mut String) -> String {
+/// `back` moves the replay's own device addresses back to the capture's first, so two replays
+/// whose imports landed at different addresses still hash alike.
+pub(crate) fn digest(
+    si: usize,
+    sub: &[CmdRec],
+    kept: &[victory_vulkan::capture::model::HostData],
+    mem: &mut dyn Mem,
+    back: &super::reloc::Moves,
+    spans: &mut String,
+    dump: Option<&std::path::Path>,
+) -> String {
     let mut roots = xxhash_rust::xxh3::Xxh3::new();
     let mut n = 0;
     for h in kept.iter().filter(|h| h.submission as usize == si) {
-        let hash: u64 = mem.bytes(h.buffer, h.offset, h.len).map_or(0, |b| xxhash_rust::xxh3::xxh3_64(b));
-        roots.update(&hash.to_le_bytes());
+        let (hash, set) = mem.bytes(h.buffer, h.offset, h.len).map_or((0, 0), |b| {
+            let skip = b.as_ptr().align_offset(8).min(b.len());
+            let mut copy = b.to_vec();
+            super::reloc::words(&mut copy[skip..], back);
+            if let Some(dir) = dump {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(dir.join(format!("{si}-{:x}.bin", h.title)), &copy);
+            }
+            let ordered = xxhash_rust::xxh3::xxh3_64(&copy);
+            mask_addresses(&mut copy[skip..]);
+            (ordered, multiset(&copy))
+        });
+        // The order-free hash is the one compared: culling appends through atomics, so its
+        // output order differs between two correct runs.
+        roots.update(&set.to_le_bytes());
         n += 1;
-        let _ = writeln!(spans, "{si} {:#x} {} {hash:016x}", h.title, h.len);
+        let _ = writeln!(spans, "{si} {:#x} {} {set:016x} ordered {hash:016x}", h.title, h.len);
     }
     let mut records = xxhash_rust::xxh3::Xxh3::new();
     let mut m = 0;
@@ -107,6 +130,34 @@ pub(crate) fn compare_digests(mine: &[String], theirs: &str) -> String {
         Some((a, b)) => format!("digest: FIRST DIFFERENCE at {a}  (other replay: {b})"),
         None => format!("digest: all {} streams agree with the other replay", mine.len().min(theirs.len())),
     }
+}
+
+/// A hash of the bytes' `u32` words as a multiset: equal for two buffers holding the same
+/// words in another order (an append buffer filled through atomics), different otherwise.
+pub(crate) fn multiset(bytes: &[u8]) -> u64 {
+    bytes.chunks_exact(4).fold(0u64, |acc, w| {
+        let mut z = u64::from(u32::from_le_bytes([w[0], w[1], w[2], w[3]])).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        acc.wrapping_add(z ^ (z >> 31))
+    })
+}
+
+/// Zeroes every aligned `u64` in `[2^28, 2^48)`: a device address. The GPU writes addresses of
+/// the replay's own buffers into its output (culling writes buffer addresses), and those land
+/// elsewhere in each replay process (`rp-d7`/`rp-d8`: every differing word of stream 1 was one,
+/// `0x2_b351900c` vs `0x1_2e48900c`). A heuristic: a data pair with a small high dword is
+/// masked too. Answers how many words were masked.
+pub(crate) fn mask_addresses(bytes: &mut [u8]) -> usize {
+    let mut n = 0;
+    for chunk in bytes.chunks_exact_mut(8) {
+        let w = u64::from_le_bytes((&*chunk).try_into().unwrap());
+        if (1 << 28..1 << 48).contains(&w) {
+            chunk.fill(0);
+            n += 1;
+        }
+    }
+    n
 }
 #[cfg(test)]
 mod tests {
@@ -139,6 +190,22 @@ mod tests {
         report(&mut text, &[(75, s)]);
         assert!(text.contains("1 of 3 non-empty (1 unreadable)"), "{text}");
         assert!(text.contains("75:1/3 (623 work)"), "{text}");
+    }
+
+    #[test]
+    fn device_addresses_are_masked_and_data_kept() {
+        let mut b = [0x2_b351_900cu64, 0x3f80_0000_3f80_0000, 7, 0xe1e0_0001].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(mask_addresses(&mut b), 2);
+        let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(w, [0, 0x3f80_0000_3f80_0000, 7, 0]);
+    }
+
+    #[test]
+    fn the_multiset_hash_ignores_order_only() {
+        let a = words(&[1, 2, 3]);
+        assert_eq!(multiset(&a), multiset(&words(&[3, 1, 2])));
+        assert_ne!(multiset(&a), multiset(&words(&[1, 2, 4])));
+        assert_ne!(multiset(&a), multiset(&words(&[1, 2, 3, 0])));
     }
 
     #[test]

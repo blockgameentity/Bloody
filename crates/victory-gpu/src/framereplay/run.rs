@@ -187,6 +187,11 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let mut skipped_draws = 0usize;
     let mut after_rows: Vec<(usize, super::after::Stream)> = Vec::new();
     let (mut digests, mut digest_spans) = (Vec::new(), String::new());
+    // `VICTORY_REPLAY_DUMP_SPANS=<stream>,...`: each such stream's root-target spans after it ran, as
+    // `<out>/spans/<stream>-<title>.bin` (device addresses moved back to the capture's).
+    let dump_streams: Vec<usize> = std::env::var("VICTORY_REPLAY_DUMP_SPANS").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    let dump_spans = opts.out.as_ref().map(|d| d.join("spans"));
+    let back = reloc::moved(moves.iter().map(|&(old, len, new)| (new, len, old)).collect());
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
@@ -263,7 +268,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
             }
             if ms.is_empty() {
                 after_rows.push((si, super::after::read(&open.submissions[si], &mut hosts)));
-                digests.push(super::after::digest(si, &open.submissions[si], &meta.host_data, &mut hosts, &mut digest_spans));
+                digests.push(super::after::digest(si, &open.submissions[si], &meta.host_data, &mut hosts, &back, &mut digest_spans, dump_spans.as_deref().filter(|_| dump_streams.contains(&si))));
             }
         }
         ms.push(t.elapsed().as_secs_f64() * 1e3);
