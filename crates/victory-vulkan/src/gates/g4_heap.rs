@@ -306,6 +306,7 @@ fn run_once(
     smp: &Heap,
     stride: Stride,
     idx_b: u32,
+    block: bool,
 ) -> Result<std::time::Duration, String> {
     let (stride_img, stride_smp, stride_buf) = match stride {
         Stride::SizeOf => (lim.image_size, lim.sampler_size, lim.buffer_size),
@@ -388,11 +389,23 @@ fn run_once(
     unsafe { dev.write_sampler_descriptors(&[sampler], &[sdest]) }
         .map_err(|e| format!("write sampler: {e}"))?;
 
-    let spv = g4_shader::assemble(&g4_shader::source(stride)).ok_or("spirv-as missing")?;
+    let spv = g4_shader::assemble(&g4_shader::source_as(stride, block)).ok_or("spirv-as missing")?;
     let push_values = [IMG_A, idx_b, SMP, BUF_IN, BUF_OUT, 0_u32];
     let mut push = [0_u8; 24];
     for (i, v) in push_values.iter().enumerate() {
         push[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    // Block form: the six indices live in a storage buffer whose address is the
+    // only push data (`PUSH_ADDRESS`), the way a translated block is reached.
+    let (blkb, blkm) = g.buffer_with_memory(4096, usage, want);
+    if block {
+        // SAFETY: 4096 mapped bytes, host-coherent.
+        unsafe {
+            let p = g.device.map_memory(blkm, 0, 4096, vk::MemoryMapFlags::empty()).expect("map blk").cast::<u8>();
+            std::ptr::copy_nonoverlapping(push.as_ptr(), p, 24);
+        }
+        push[..8].copy_from_slice(&g.address(blkb).to_le_bytes());
+        push[8..].fill(0);
     }
     // SAFETY: a heap pipeline has no layout (flag in a flags2 node); the module
     // is only needed while the pipeline is made.
@@ -401,6 +414,11 @@ fn run_once(
             .device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None)
             .expect("module");
+        if block {
+            let made = crate::desc_heap::pipeline::make_raw(&g.device, module);
+            g.device.destroy_shader_module(module, None);
+            made?
+        } else {
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
@@ -417,6 +435,7 @@ fn run_once(
             .map_err(|(_, e)| format!("create_compute_pipelines: {e}"));
         g.device.destroy_shader_module(module, None);
         made?[0]
+        }
     };
     let took = g
         .submit_wait(|cb| {
@@ -550,9 +569,16 @@ fn g4_descriptor_heap() {
             ));
             continue;
         }
-        match run_once(&g, &dev, &lim, &res, &smp, stride, idx_b) {
+        match run_once(&g, &dev, &lim, &res, &smp, stride, idx_b, false) {
             Ok(t) => results.push(format!("{stride:?}@{idx_b} ok {t:?}")),
             Err(e) => failures.push(e),
+        }
+    }
+    // The block form (push-address mapping) must give the same eight words.
+    if lim.image_size.max(lim.buffer_size).max(lim.sampler_size) <= 32 {
+        match run_once(&g, &dev, &lim, &res, &smp, Stride::Const32, TITLE_HIGHEST, true) {
+            Ok(t) => results.push(format!("block-push-address ok {t:?}")),
+            Err(e) => failures.push(format!("block form: {e}")),
         }
     }
     let cost = super::g4_cost::measure(&g, &dev, &lim, &res);

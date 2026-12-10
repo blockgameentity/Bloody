@@ -25,6 +25,7 @@
 //! other steps.
 
 mod mirror;
+pub mod pipeline;
 mod record;
 
 /// The `VK_EXT_descriptor_heap` entry points for `device`.

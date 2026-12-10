@@ -1,0 +1,152 @@
+//! Heap-form compute pipelines (`VICTORY_DESC_HEAP=1`): made with
+//! `PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT`, no layout, and a mapping for
+//! every legacy binding the module still declares.
+//!
+//! First slice: the parameter block (set 0, binding 0, the translator's u64
+//! root-argument SSBO) is a `PUSH_ADDRESS` at push offset 0, so a dispatch
+//! pushes the slice's device address with `vkCmdPushDataEXT` instead of binding
+//! a descriptor buffer with a dynamic offset. A module that still declares Set 1
+//! or Set 2 (sampled/storage image arrays) is not handled yet and must keep the
+//! legacy pipeline ([`needs_legacy`]): mapping those needs the reserved heap
+//! region of `docs/design/descheap.md`.
+
+use ash::{ext::descriptor_heap as ext, vk};
+
+use crate::device::{Device, ShaderModule};
+
+/// Push data size of the block address.
+pub const PUSH_BYTES: usize = 8;
+
+/// Whether `spirv` declares a descriptor set other than set 0 and so cannot be
+/// made as a heap pipeline by this slice. Module words, as `OpDecorate`s are
+/// scanned for `DescriptorSet` (decoration 34) with a value above 0.
+pub fn needs_legacy(spirv: &[u32]) -> bool {
+    let mut i = 5;
+    while i < spirv.len() {
+        let word = spirv[i];
+        let (op, len) = (word & 0xffff, (word >> 16) as usize);
+        if len == 0 {
+            return true;
+        }
+        if op == 71 && len >= 4 && spirv.get(i + 2) == Some(&34) && spirv.get(i + 3).is_some_and(|s| *s > 0) {
+            return true;
+        }
+        i += len;
+    }
+    false
+}
+
+/// A made heap compute pipeline: destroyed on drop.
+pub struct HeapPipeline {
+    device: ash::Device,
+    api: ext::Device,
+    pipeline: vk::Pipeline,
+}
+
+impl HeapPipeline {
+    /// Makes the pipeline for `module`. Errors when the extension is not on the
+    /// device; the caller keeps the legacy pipeline then.
+    pub fn compute(device: &Device, module: &ShaderModule) -> Result<HeapPipeline, String> {
+        let api = super::loader(device)?;
+        let raw = device.device().clone();
+        let pipeline = make_raw(&raw, module.handle())?;
+        Ok(HeapPipeline { device: raw, api, pipeline })
+    }
+}
+
+/// The block-mapped heap compute pipeline of `module`, from raw handles (the
+/// device gates have no `victory` device).
+pub fn make_raw(raw: &ash::Device, module: vk::ShaderModule) -> Result<vk::Pipeline, String> {
+    {
+        let mapping = [vk::DescriptorSetAndBindingMappingEXT {
+            descriptor_set: 0,
+            first_binding: 0,
+            binding_count: 1,
+            resource_mask: vk::SpirvResourceTypeFlagsEXT::READ_WRITE_STORAGE_BUFFER
+                | vk::SpirvResourceTypeFlagsEXT::READ_ONLY_STORAGE_BUFFER,
+            source: vk::DescriptorMappingSourceEXT::PUSH_ADDRESS,
+            source_data: vk::DescriptorMappingSourceDataEXT { push_address_offset: 0 },
+            ..Default::default()
+        }];
+        let mut mapping_info =
+            vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(&mapping);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        stage.p_next = std::ptr::from_mut(&mut mapping_info).cast();
+        let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
+            .flags(vk::PipelineCreateFlags2KHR::DESCRIPTOR_HEAP_EXT);
+        let mut info = vk::ComputePipelineCreateInfo::default().stage(stage);
+        info.p_next = std::ptr::from_mut(&mut flags).cast();
+        // SAFETY: the stage borrows a live module and the mapping outlives the
+        // call; a heap pipeline has no layout.
+        let made = unsafe { raw.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }
+            .map_err(|(_, e)| format!("vkCreateComputePipelines (heap): {e}"))?;
+        Ok(made[0])
+    }
+}
+
+impl HeapPipeline {
+
+    /// The raw pipeline.
+    pub fn handle(&self) -> vk::Pipeline {
+        self.pipeline
+    }
+
+    /// Records the bind: pipeline, both heaps, and the block address push.
+    ///
+    /// # Safety
+    /// `cb` must be recording on this device; the heaps must be live.
+    pub unsafe fn bind(
+        &self,
+        cb: vk::CommandBuffer,
+        heaps: &(vk::BindHeapInfoEXT<'_>, vk::BindHeapInfoEXT<'_>),
+        block_address: u64,
+    ) {
+        let bytes = block_address.to_le_bytes();
+        let push = vk::PushDataInfoEXT {
+            offset: 0,
+            data: vk::HostAddressRangeConstEXT {
+                address: bytes.as_ptr().cast(),
+                size: PUSH_BYTES,
+                _marker: std::marker::PhantomData,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            self.api.cmd_bind_resource_heap(cb, &heaps.0);
+            self.api.cmd_bind_sampler_heap(cb, &heaps.1);
+            self.api.cmd_push_data(cb, &push);
+        }
+    }
+}
+
+impl Drop for HeapPipeline {
+    fn drop(&mut self) {
+        // SAFETY: made by this device; the owner guarantees the GPU is done.
+        unsafe { self.device.destroy_pipeline(self.pipeline, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_legacy;
+
+    fn module(decorations: &[(u32, u32)]) -> Vec<u32> {
+        let mut m = vec![0x0723_0203, 0x10600, 0, 1, 0];
+        for &(target, set) in decorations {
+            m.extend([4 << 16 | 71, target, 34, set]);
+        }
+        m
+    }
+
+    #[test]
+    fn only_set_zero_is_a_heap_pipeline() {
+        assert!(!needs_legacy(&module(&[(5, 0)])));
+        assert!(needs_legacy(&module(&[(5, 0), (6, 1)])));
+        assert!(needs_legacy(&module(&[(6, 2)])));
+    }
+}
