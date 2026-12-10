@@ -320,6 +320,10 @@ pub(super) fn exec(
             Val::Double(d) => d.is_nan(),
             other => other.f().is_nan(),
         }),
+        157 => bool_(match v(2) {
+            Val::Double(d) => d.is_infinite(),
+            other => other.f().is_infinite(),
+        }),
         164 => bool_(v(2).b() == v(3).b()),
         165 => bool_(v(2).b() != v(3).b()),
         166 => bool_(v(2).b() || v(3).b()),

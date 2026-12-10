@@ -28,6 +28,13 @@ pub enum Side {
     Stamped,
 }
 
+thread_local! {
+    /// A test's data words in place of the seeded ones, repeating by word
+    /// address: edge values (`-32768`, a full 10-bit field) that random data
+    /// almost never holds. Windows keep their descriptors.
+    pub static PATTERN: std::cell::Cell<Option<&'static [u32]>> = const { std::cell::Cell::new(None) };
+}
+
 /// SplitMix64: a seeded, address-keyed hash.
 pub fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -64,6 +71,9 @@ impl Mem {
     /// A pseudo-random word that is as likely an integer as a float, and
     /// never a NaN, so both interpretations of a datum are well behaved.
     fn datum(&self, word_addr: u64) -> u32 {
+        if let Some(p) = PATTERN.with(std::cell::Cell::get) {
+            return p[(word_addr / 4) as usize % p.len()];
+        }
         let h = mix(self.seed ^ word_addr.wrapping_mul(0x2545_F491_4F6C_DD1D));
         let lo = (h >> 8) as u32;
         // Mostly small integers, which stay valid as indices, offsets and counts when

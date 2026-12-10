@@ -225,6 +225,9 @@ impl Recorder {
             Ok(()) => {}
             Err(e) => tracing::warn!(why = %e, "VICTORY_PTR_CHECK: no range table"),
         }
+        if let Err(e) = victory_vulkan::mesh_probe::open(ring.device()) {
+            tracing::warn!(why = %e, "VICTORY_MESH_PROBE: no counter buffer");
+        }
         match victory_vulkan::desc_heap::open(ring.device()) {
             Ok(true) => tracing::info!("VICTORY_DESC_HEAP: the mirror heap is bound"),
             Ok(false) => {}

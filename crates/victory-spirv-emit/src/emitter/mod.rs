@@ -52,6 +52,7 @@ mod heap_chain;
 mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
+pub mod mesh_probe;
 mod image_dim;
 mod image_ext;
 mod image_load;
@@ -128,6 +129,8 @@ mod tests_lane_xchg;
 mod tests_mesh_alloc;
 #[cfg(test)]
 mod tests_mesh_prim;
+#[cfg(test)]
+mod tests_mesh_probe;
 #[cfg(test)]
 mod tests_diff_scc;
 #[cfg(test)]

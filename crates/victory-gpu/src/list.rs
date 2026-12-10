@@ -1557,6 +1557,15 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // on a Vulkan target, and a bisect with it measured nothing.
         let skipped = crate::pipeline::is_skipped(pipeline);
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
+        if !crate::pipeline::compute::is_compute(&shaders) {
+            crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
+            if victory_vulkan::mesh_probe::enabled()
+                && let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
+            {
+                let hash = ms.hash().to_string();
+                victory_vulkan::mesh_probe::note(&hash, &victory_shaders::names::label(&hash));
+            }
+        }
         if crate::pipeline::compute::is_compute(&shaders) {
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
@@ -2057,6 +2066,9 @@ mod record_call {
                 );
             }
         }
+        if crate::taint::skip_draw(this as usize) {
+            return;
+        }
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
         record(
@@ -2080,6 +2092,9 @@ mod record_call {
         first_instance: u32,
     ) {
         crate::screen::note_draw();
+        if crate::taint::skip_draw(this as usize) {
+            return;
+        }
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
         record(
@@ -2105,6 +2120,9 @@ mod record_call {
 
     /// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
     pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
+        if crate::taint::skip_draw(this as usize) {
+            return;
+        }
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
         record(this, Command::DrawMeshTasks { x, y, z });
@@ -2420,6 +2438,9 @@ extern "win64" fn execute_indirect(
             crate::taint::on_dispatch(this as usize);
         }
         if crate::taint::skip_indirect(this as usize, *kind, address, stride, max, counter) {
+            return;
+        }
+        if matches!(*kind, 0 | 1 | 10) && crate::taint::skip_draw(this as usize) {
             return;
         }
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()

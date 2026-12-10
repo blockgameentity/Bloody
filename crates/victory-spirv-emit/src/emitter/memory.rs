@@ -329,9 +329,14 @@ impl<'a> Emitter<'a> {
             } else {
                 (offset, None)
             };
-            self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))?;
-            let mut raw = Vec::with_capacity(usize::from(n));
-            for k in 0..n {
+            // The hardware writes only the channels the opcode names
+            // (`_x` .. `_xyzw`): neither the staged dwords nor a channel the
+            // format has beyond them may land in the registers after those.
+            let named = name.rsplit_once("format_").map_or(0, |(_, c)| c.len() as u8);
+            let words = packed.words_for(named);
+            self.guarded_load_u64(b, base_u64, offset, words, |k| Reg::V(reg.wrapping_add(k)))?;
+            let mut raw = Vec::with_capacity(usize::from(words));
+            for k in 0..words {
                 let value = self.read_value(inst, Reg::V(reg.wrapping_add(k)));
                 let bits = self.load_i32(b, value).ok_or_else(|| unsupported(inst))?;
                 let mut bits = b.bitcast(self.types.u32_, bits);
@@ -340,12 +345,11 @@ impl<'a> Emitter<'a> {
                 }
                 raw.push(bits);
             }
-            for k in 0..packed.count() {
+            for k in 0..packed.count().min(named) {
                 let channel = self.packed_channel(b, &raw, &packed, k);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k)), channel);
             }
             // The channels the instruction names and the format lacks.
-            let named = name.rsplit_once("format_").map_or(0, |(_, c)| c.len() as u8);
             for k in packed.count()..named.min(4) {
                 let value = self.missing_channel(b, &packed, k);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k)), value);

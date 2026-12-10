@@ -181,6 +181,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
+            if skip.skips_stream(si) {
+                let _ = writeln!(text, "stream {si}: left out (VICTORY_REPLAY_SKIP_STREAMS)");
+                continue;
+            }
             let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
             if !skip.is_empty() {
                 let out = skip.drawn_out(si, &open.submissions[si], &meta);

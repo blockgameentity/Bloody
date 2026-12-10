@@ -189,4 +189,19 @@ impl Book {
         self.roll(frame);
         self.extra.iter().find(|(t, _)| overlap(t, spans)).map(|(_, why)| *why)
     }
+
+    /// Whether `frame` holds anything a draw could read: taint, or the writes of a policy skip.
+    pub(crate) fn any_for_draws(&mut self, frame: u64) -> bool {
+        self.roll(frame);
+        !self.ranges.is_empty() || self.extra.iter().any(|(_, why)| *why == Extra::Policy)
+    }
+
+    /// The range a dispatch skipped by policy would have written that `spans` overlaps.
+    pub(crate) fn policy_hit(&mut self, frame: u64, spans: &[(u64, u64)]) -> Option<Hit> {
+        self.roll(frame);
+        self.extra
+            .iter()
+            .find(|(t, why)| *why == Extra::Policy && overlap(t, spans))
+            .map(|(t, _)| Hit { producer: t.producer.clone(), start: t.start, end: t.end })
+    }
 }

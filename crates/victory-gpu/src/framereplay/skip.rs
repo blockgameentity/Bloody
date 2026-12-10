@@ -18,11 +18,14 @@ fn is_draw(c: &CmdRec) -> bool {
 pub(crate) struct Skip {
     hashes: Vec<String>,
     ranges: Vec<(usize, usize, usize)>,
+    streams: Vec<usize>,
 }
 
 impl Skip {
     pub(crate) fn from_env() -> Self {
-        Self::parse(&std::env::var("VICTORY_SKIP_SHADERS").unwrap_or_default(), &std::env::var("VICTORY_REPLAY_SKIP_CMDS").unwrap_or_default())
+        let mut s = Self::parse(&std::env::var("VICTORY_SKIP_SHADERS").unwrap_or_default(), &std::env::var("VICTORY_REPLAY_SKIP_CMDS").unwrap_or_default());
+        s.streams = Self::streams(&std::env::var("VICTORY_REPLAY_SKIP_STREAMS").unwrap_or_default());
+        s
     }
 
     pub(crate) fn parse(hashes: &str, ranges: &str) -> Self {
@@ -35,11 +38,29 @@ impl Skip {
                 Some((s.parse().ok()?, a.parse().ok()?, b.parse().ok()?))
             })
             .collect();
-        Self { hashes, ranges }
+        Self { hashes, ranges, streams: Vec::new() }
+    }
+
+    /// `VICTORY_REPLAY_SKIP_STREAMS=<n>,<a>..<b>`: whole streams left out (a stream that ran past the bound, say).
+    fn streams(v: &str) -> Vec<usize> {
+        v.split(',')
+            .flat_map(|r| {
+                let r = r.trim();
+                let (a, b) = r.split_once("..").unwrap_or((r, r));
+                match (a.parse::<usize>(), b.parse::<usize>()) {
+                    (Ok(a), Ok(b)) => (a..=b).collect(),
+                    _ => Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn skips_stream(&self, si: usize) -> bool {
+        self.streams.contains(&si)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.hashes.is_empty() && self.ranges.is_empty()
+        self.hashes.is_empty() && self.ranges.is_empty() && self.streams.is_empty()
     }
 
     /// Indices of `sub` (stream `si`, the capture's own handles) to leave out.
@@ -81,5 +102,16 @@ mod tests {
         let s = Skip::parse("", "4:0-1");
         assert_eq!(s.drawn_out(4, &sub, &Meta::default()), BTreeSet::from([0]));
         assert!(s.drawn_out(5, &sub, &Meta::default()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn streams_parse_singles_and_ranges() {
+        assert_eq!(Skip::streams("56, 60..62,x"), vec![56, 60, 61, 62]);
+        assert!(Skip::streams("").is_empty());
     }
 }

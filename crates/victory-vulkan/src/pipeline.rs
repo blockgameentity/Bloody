@@ -1012,6 +1012,13 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
                 .add(SLICE_INDEX_SLOT as usize)
                 .write_unaligned(seq_index);
         }
+        // `VICTORY_MESH_PROBE`: the counter buffer, in the slot the stamping would take.
+        if !stamping()
+            && let Some(address) = crate::mesh_probe::address()
+            && !words.iter().any(|(slot, _)| *slot == crate::mesh_probe::SLOT)
+        {
+            u64_ptr.add(crate::mesh_probe::SLOT as usize).write_unaligned(address);
+        }
         if stamping() && !words.iter().any(|(slot, _)| *slot == SLICE_SERIAL_SLOT) {
             u64_ptr
                 .add(SLICE_SERIAL_SLOT as usize)

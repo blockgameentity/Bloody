@@ -186,6 +186,13 @@ impl Packed {
     pub(crate) fn narrow(&self) -> bool {
         self.narrow
     }
+
+    /// The dwords holding the first `named` channels: an instruction naming
+    /// fewer channels than the format has reads (and writes) only those.
+    pub(crate) fn words_for(&self, named: u8) -> u8 {
+        let last = named.min(self.count).max(1);
+        self.fields[..usize::from(last)].iter().map(|f| f.dword + 1).max().unwrap_or(1).min(self.words)
+    }
 }
 
 impl Emitter<'_> {

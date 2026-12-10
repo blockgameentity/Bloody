@@ -84,8 +84,9 @@ impl Native<'_> {
                 let raw = dword >> shift & ((1u64 << bits) - 1) as u32;
                 let int = if signed { ((raw << (32 - bits)) as i32) >> (32 - bits) } else { raw as i32 };
                 match (norm, signed) {
-                    (false, true) => (int as f32).to_bits(),
-                    (false, false) => (raw as f32).to_bits(),
+                    // UINT/SINT return the integer (USCALED/SSCALED would convert it).
+                    (false, true) => int as u32,
+                    (false, false) => raw,
                     (true, true) => (int as f32 / ((1u32 << (bits - 1)) - 1) as f32).max(-1.0).to_bits(),
                     (true, false) => (raw as f32 / ((1u64 << bits) - 1) as f32).to_bits(),
                 }

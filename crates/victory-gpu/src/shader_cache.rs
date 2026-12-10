@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 41] = [
+const KEYED: [&str; 42] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -126,6 +126,8 @@ const KEYED: [&str; 41] = [
     "VICTORY_LIFT_UDIV",
     // `1` exchanges cross-half `v_readlane` through shared memory (opt-in).
     "VICTORY_LANE_XCHG",
+    // `wcull[:far]`: mesh positions checked, counted and dropped when degenerate (`mesh_probe`).
+    "VICTORY_MESH_PROBE",
 ];
 
 /// What identifies a translation beside its container: the translator
