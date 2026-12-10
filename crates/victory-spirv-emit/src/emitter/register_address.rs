@@ -60,6 +60,25 @@ impl<'a> Emitter<'a> {
         Ok(b.bitwise_or(u64_, low, high))
     }
 
+    /// [`Self::register_u64`] plus the instruction's byte `offset`, which is a
+    /// *signed* 32-bit value (`offset:-8`): added as a 64-bit two's complement
+    /// sum, because passed on as an unsigned dword index it reads 4 GiB away.
+    pub(super) fn register_at(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        register: Register,
+        offset: u32,
+    ) -> Result<Id, Error> {
+        let base = self.register_u64(b, inst, register)?;
+        if offset == 0 {
+            return Ok(base);
+        }
+        let step = b.constant_u64(i64::from(offset as i32) as u64);
+        let u64_ = b.int(64, false);
+        Ok(b.iadd(u64_, base, step))
+    }
+
     /// The 64-bit address `address` names when it is a register address, or
     /// `None` when a root parameter holds it.
     ///
@@ -94,8 +113,8 @@ impl<'a> Emitter<'a> {
         let Some(register) = address.register else {
             return Err(unsupported(inst));
         };
-        let base = self.register_u64(b, inst, register)?;
-        let offset = b.constant_u32(address.offset);
+        let base = self.register_at(b, inst, register, address.offset)?;
+        let offset = b.constant_u32(0);
         self.guarded_load_u64(b, base, offset, n, dst)
     }
 
@@ -111,8 +130,8 @@ impl<'a> Emitter<'a> {
         let Some(register) = address.register else {
             return Err(unsupported(inst));
         };
-        let base = self.register_u64(b, inst, register)?;
-        let offset = b.constant_u32(address.offset);
+        let base = self.register_at(b, inst, register, address.offset)?;
+        let offset = b.constant_u32(0);
         self.guarded_store_u64(b, base, offset, values)
     }
 }

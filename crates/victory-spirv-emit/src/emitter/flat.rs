@@ -20,8 +20,8 @@ impl<'a> Emitter<'a> {
     ) -> Result<(victory_spirv::module::Id, victory_spirv::module::Id), Error> {
         Ok(match address.register {
             Some(register) => {
-                let base = self.register_u64(b, inst, register)?;
-                (base, b.constant_u32(address.offset))
+                let base = self.register_at(b, inst, register, address.offset)?;
+                (base, b.constant_u32(0))
             }
             None if address.param == CODE => return Err(unsupported(inst)),
             None => (self.base_address(b, inst, address)?, self.byte_offset(b, address)?),

@@ -356,6 +356,12 @@ pub fn run_hooked(
                 store_phys(hooks, address, &Val::Int(new));
                 vals.insert(o[1], old);
             }
+            // `OpAtomicLoad` (the CAS loops' first read) through a physical address.
+            227 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
+                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
+                let value = load_phys(&types, hooks, o[0], address);
+                vals.insert(o[1], value);
+            }
             62 if matches!(get(&vals, o[0]), Val::Phys(_)) => {
                 let Val::Phys(address) = get(&vals, o[0]) else { unreachable!() };
                 let value = get(&vals, o[1]);
