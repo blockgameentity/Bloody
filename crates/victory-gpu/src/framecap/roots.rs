@@ -34,7 +34,9 @@ fn kib(var: &str, default: u64) -> u64 {
 #[derive(Default)]
 pub(crate) struct Kept {
     pub recs: Vec<HostData>,
-    pub bytes: Vec<u8>,
+    /// The kept bytes, on disk (`spill`), `len` of them: never in RAM.
+    pub store: Option<super::spill::Spill>,
+    pub len: u64,
     /// Title address -> (len, hash of the first [`PREFIX`] bytes) of the last kept copy.
     last: HashMap<u64, (u64, u64)>,
     /// What one root slot's pointer names, scanned once a frame (tables are read once).
@@ -123,7 +125,7 @@ pub(crate) fn note(kept: &mut Kept, submission: u32, offset: u64, ranges: &[Impo
             }
             kept.changed_within += 1;
         }
-        if kept.bytes.len() as u64 + len > budget {
+        if kept.len + len > budget {
             kept.over_budget += 1;
             continue;
         }
@@ -132,8 +134,14 @@ pub(crate) fn note(kept: &mut Kept, submission: u32, offset: u64, ranges: &[Impo
             continue;
         };
         kept.last.insert(title, (len, xxhash_rust::xxh3::xxh3_64(&bytes[..PREFIX.min(len) as usize])));
-        let at = kept.bytes.len() as u64;
-        kept.bytes.extend_from_slice(&bytes);
+        if kept.store.is_none() {
+            kept.store = super::dir().and_then(|d| super::spill::Spill::create(d).ok());
+        }
+        let Some(at) = kept.store.as_ref().and_then(|s| s.append(&bytes).ok()) else {
+            kept.unreadable += 1;
+            continue;
+        };
+        kept.len += len;
         kept.recs.push(HostData { submission, buffer: r.buffer, offset: r.offset + into, title, len, at });
     }
 }
@@ -142,9 +150,9 @@ pub(crate) fn note(kept: &mut Kept, submission: u32, offset: u64, ranges: &[Impo
 pub(crate) fn compare(kept: &Kept, read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -> String {
     let (mut moved, mut moved_bytes) = (0usize, 0u64);
     for h in &kept.recs {
-        let then = &kept.bytes[h.at as usize..(h.at + h.len) as usize];
+        let Some(then) = kept.store.as_ref().and_then(|s| s.read_vec(h.at, h.len)) else { continue };
         if let Some(now) = read(h.title, h.len) {
-            let diff = now.iter().zip(then).filter(|(a, b)| a != b).count() as u64;
+            let diff = now.iter().zip(then.iter()).filter(|(a, b)| a != b).count() as u64;
             if diff > 0 {
                 moved += 1;
                 moved_bytes += diff;
@@ -152,10 +160,10 @@ pub(crate) fn compare(kept: &Kept, read: &dyn Fn(u64, u64) -> Option<Vec<u8>>) -
         }
     }
     format!(
-        "root targets: {} blocks, {} spans kept at submission ({} MiB; {} changed within the frame, {} over budget, {} unreadable); {moved} read differently after the frame ({moved_bytes} bytes differ)",
+        "root targets: {} blocks, {} spans kept at submission ({} MiB on disk; {} changed within the frame, {} over budget, {} unreadable); {moved} read differently after the frame ({moved_bytes} bytes differ)",
         kept.blocks,
         kept.recs.len(),
-        kept.bytes.len() >> 20,
+        kept.len >> 20,
         kept.changed_within,
         kept.over_budget,
         kept.unreadable

@@ -1,4 +1,5 @@
 use super::*;
+use crate::framecap::spill::Spill;
 
 fn job(dir: &Path) -> Job {
     let cmd = CmdRec::Dispatch { x: 1, y: 1, z: 1 };
@@ -61,4 +62,46 @@ fn a_killed_writer_leaves_only_a_partial_that_does_not_open() {
 fn spirv_names_tell_equal_hashes_with_different_bytes_apart() {
     assert_ne!(spirv_name("rect", "", &[1]), spirv_name("rect", "", &[2]));
     assert_eq!(spirv_name("vertex", "ab", &[1]), spirv_name("vertex", "ab", &[1]));
+}
+
+#[test]
+fn images_and_root_data_stream_from_disk_into_the_vcap_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill = std::sync::Arc::new(Spill::create(dir.path()).unwrap());
+    // 24 MiB of "image" in three pieces, more than one section_stream piece.
+    let img: Vec<u8> = (0..24u32 << 20).map(|i| (i % 251) as u8).collect();
+    spill.put_image(0x77, 4, &img);
+    let mut j = job(dir.path());
+    j.meta.images.push(ImageRec { handle: 0x77, ..Default::default() });
+    j.known_images.insert(0x77);
+    j.initial = Reading::default();
+    let root = Spill::create(dir.path()).unwrap();
+    let off = root.append(&[5u8; 100]).unwrap();
+    j.host.roots.recs.push(HostData { submission: 0, buffer: 1, offset: 0, title: 0x1000, len: 100, at: off });
+    j.host.roots.len = 100;
+    j.host.roots.store = Some(root);
+    j.finals = snap::with_spill(spill);
+    let report = j.run_with_limit(1 << 30).unwrap();
+    assert!(report.contains("1 image contents"), "{report}");
+    let mut open = victory_vulkan::capture::Opened::open(std::fs::File::open(dir.path().join("frame-9.vcap")).unwrap()).unwrap();
+    assert_eq!(open.blob("img/77.bin").unwrap(), img);
+    assert_eq!(open.blob("host-data.bin").unwrap(), vec![5u8; 100]);
+    assert_eq!(open.meta.images[0].layout, 4);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the .vcap remains");
+}
+
+#[test]
+fn root_data_over_the_bound_is_dropped_and_counted_not_fatal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = job(dir.path());
+    j.ring = None;
+    let root = Spill::create(dir.path()).unwrap();
+    root.append(&vec![1u8; 4 << 20]).unwrap();
+    j.host.roots.len = 4 << 20;
+    j.host.roots.store = Some(root);
+    j.host.roots.recs.push(HostData { submission: 0, buffer: 1, offset: 0, title: 1, len: 4 << 20, at: 0 });
+    j.run_with_limit(1 << 20).unwrap();
+    let open = victory_vulkan::capture::Opened::open(std::fs::File::open(dir.path().join("frame-9.vcap")).unwrap()).unwrap();
+    assert!(open.meta.host_data.is_empty() && !open.meta.complete);
+    assert!(open.meta.not_captured.iter().any(|g| g.contains("did not fit")), "{:?}", open.meta.not_captured);
 }

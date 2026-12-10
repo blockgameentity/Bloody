@@ -19,7 +19,8 @@
 //! - `VICTORY_CAPTURE_AT=<s>` (`--capture at:<s>`): the first frame with work `s` seconds after arming.
 //! - `VICTORY_CAPTURE_AUTO=1`: the first lit-world frame (see [`Latch::Lit`]).
 //! - neither: the first frame with 200 or more draws and dispatches.
-//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the raw size bound (default 12288; ranges stream to disk, ~200 MiB held).
+//! - `VICTORY_CAPTURE_MAX_MIB=<n>`: the bound on the raw size of the file (default 12288); what does not fit is dropped and listed in `not_captured`.
+//! - `VICTORY_CAPTURE_RAM_MIB=<n>`: the bound on extra RAM the capture holds (default 512): image staging in flight (half), the compression batch and the ring. Image contents and root-target spans go through disk scratch files (`spill`), never RAM; set `VICTORY_CAPTURE_KEEP_MIB` for disk.
 //!
 //! One capture per process. Submissions are encoded as they are made (after
 //! pipeline injection, where `frame_dump` also looks); the world is read at
@@ -28,8 +29,10 @@
 mod cleared;
 pub(crate) mod collect;
 mod hostargs;
+mod out;
 mod roots;
 mod snap;
+mod spill;
 mod world;
 pub(crate) mod pipes;
 #[cfg(test)]
@@ -276,7 +279,13 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
         };
         let min = n.saturating_sub(snap::recent_frames());
         state.frame = Frame::default();
-        state.initial = Some(snap::begin("initial render targets", min, |c| c.writable && c.recent));
+        state.initial = Some(match spill::Spill::create(dir().map_or(std::path::Path::new("."), |d| d.as_path())) {
+            Ok(spill) => snap::begin("initial render targets", min, std::sync::Arc::new(spill), |c| c.writable && c.recent),
+            Err(e) => {
+                tracing::error!(%e, "VICTORY_CAPTURE: no scratch file, no initial image contents");
+                snap::Reading::default()
+            }
+        });
         state.collecting = Some(format!("{why}; captured frame is the next one ({})", n + 1));
         tracing::info!(frame = n + 1, "VICTORY_CAPTURE: initial image copies enqueued; collecting the next frame");
         return;
