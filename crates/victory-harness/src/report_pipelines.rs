@@ -97,6 +97,9 @@ impl PipelineStats {
         if let Some(line) = self.libraries() {
             out.push(format!("  libraries     {line}"));
         }
+        if let Some(line) = self.giants() {
+            out.push(format!("  giants        {line}"));
+        }
         out
     }
 
@@ -119,6 +122,35 @@ impl PipelineStats {
                 g("gpl_optimized_us_max") / 1000,
             )
         })
+    }
+
+    /// The giant computes (> 1 MiB of SPIR-V) in one line, `None` for a run
+    /// from before the cache-only probe. A giant still queued at the end was
+    /// never compiled, so it is not in the cache for the next load either
+    /// (gq-1: 188, an hour of cold compiles a load); one that missed was
+    /// compiled in this run and saved with it. Nobody has to remember to warm
+    /// them: the line names the command.
+    pub fn giants(&self) -> Option<String> {
+        if !self.fields.iter().any(|(n, _)| n == "giant_probe_hits") {
+            return None;
+        }
+        let g = |n: &str| self.get(n);
+        let uncached = g("queue_giant_compute");
+        let mut line = format!(
+            "{} from the cache, {} compiled cold in this run, {uncached} uncached",
+            g("giant_probe_hits"),
+            g("giant_probe_misses"),
+        );
+        if g("giant_probe_unsupported") > 0 {
+            line.push_str(" (no cache-only create on this device: every giant compiles cold)");
+        }
+        if uncached > 0 {
+            line.push_str(&format!(
+                " -- {uncached} giants uncached (run victory precompile --giants --compute-from <this --out> <shaders.rpf>, \
+                 under HEAVY_EXCLUSIVE=1 scripts/heavy nice -n 19)"
+            ));
+        }
+        Some(line)
     }
 
     /// `"pipelines":{...}` for `report.json`: the counters and the null binds.
@@ -210,5 +242,25 @@ mod tests {
         };
         let line = &stats.lines()[0];
         assert!(line.contains("(queued: G=3 GiantG=1 C=0 BigC=2 GiantC=0)"), "{line}");
+    }
+
+    /// gq-1 left 188 giants queued (never compiled, so not cached); gq2-1,
+    /// after `precompile --giants`, took all 291 from the cache.
+    #[test]
+    fn giants_left_uncached_name_the_warm_that_builds_them() {
+        let run = |text: &str| PipelineStats { fields: parse(text), null_binds: Some(0) };
+        let gq1 = run("{\"keys\":1,\"giant_probe_hits\":94,\"giant_probe_misses\":197,\"giant_probe_unsupported\":0,\"queue_giant_compute\":188}");
+        let line = gq1.giants().unwrap();
+        assert!(line.starts_with("94 from the cache, 197 compiled cold in this run, 188 uncached"), "{line}");
+        assert!(line.contains("188 giants uncached (run victory precompile --giants"), "{line}");
+        assert!(gq1.lines().iter().any(|l| l.starts_with("  giants        94 from the cache")));
+
+        let gq2 = run("{\"keys\":1,\"giant_probe_hits\":291,\"giant_probe_misses\":0,\"giant_probe_unsupported\":0,\"queue_giant_compute\":0}");
+        let line = gq2.giants().unwrap();
+        assert_eq!(line, "291 from the cache, 0 compiled cold in this run, 0 uncached");
+
+        let old = run("{\"keys\":1,\"queue_giant_compute\":5}");
+        assert!(old.giants().is_none(), "a run from before the probe has no giants line");
+        assert!(!old.lines().iter().any(|l| l.contains("giants")));
     }
 }
