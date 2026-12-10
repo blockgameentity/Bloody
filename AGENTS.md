@@ -74,7 +74,7 @@ Target: well beyond the console's frame rate: **300+ fps on this machine** (user
 for every design choice: host wave 64 is native there (no split-wave emulation); unified memory makes
 zero-copy title buffers the right design on the Deck (VRAM placement is a discrete-GPU-only option, off on
 UMA); every byte we duplicate (texture copies, mirrors, our heaps) comes out of the title's 16 GB; our CPU
-overhead competes with the title for 4 cores. NVIDIA-only workarounds stay NVIDIA-only. Judge every translation change
+overhead competes with the title for 4 cores. NVIDIA-only workarounds stay NVIDIA-only. **No Deck is available yet (user, 2026-12-10): work toward 300+ fps on the RTX 4090 now**, keeping these rules so the Deck stays reachable. Judge every translation change
 by the generated NVIDIA code against the RDNA original, never by "it works".
 
 - **Work backwards from the black screen first.** On 2026-12-10 the G-buffer drew real geometry for
