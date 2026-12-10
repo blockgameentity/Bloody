@@ -297,6 +297,7 @@ impl CommandBuffer<'_> {
         if scissors.is_empty() {
             return;
         }
+        crate::mesh_test::note_scissor(scissors);
         // SAFETY: recording is open; the slice borrows for the call.
         unsafe { self.device().cmd_set_scissor(self.raw(), 0, scissors) };
     }
