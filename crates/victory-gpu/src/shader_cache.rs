@@ -131,6 +131,7 @@ const KEYED: [&str; 44] = [
     "VICTORY_LIFT_UDIV",
     // `1` exchanges cross-half `v_readlane` through shared memory (opt-in).
     "VICTORY_LANE_XCHG",
+    "VICTORY_LANE_EXACT",
     // `wcull[:far]`: mesh positions checked, counted and dropped when degenerate (`mesh_probe`).
     "VICTORY_MESH_PROBE",
     // `1`: the guard and load helpers are `Inline` instead of `DontInline`.

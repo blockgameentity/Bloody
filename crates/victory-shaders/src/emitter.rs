@@ -85,6 +85,7 @@ const KEYED: &[&str] = &[
     "VICTORY_GUARD_INLINE",
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
+    "VICTORY_LANE_EXACT",
 ];
 
 /// The console's shaders, translated to SPIR-V.
