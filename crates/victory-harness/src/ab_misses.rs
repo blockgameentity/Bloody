@@ -6,11 +6,14 @@
 //! - graphics: the pipeline-library counters (`gpl_pre_raster` / `gpl_fragment` against their
 //!   `_cached`), from `VICTORY_PIPELINE_STATS`;
 //! - compute: the log's `a title compute pipeline is now a Vulkan pipeline hash=H ms=.. cached=..`
-//!   (`cached=false` = compiled in this run) and the time from the `first bind .. hash=H` line to it.
+//!   (a compile of at least `COLD_MS` = a real driver compile; the `cached=` flag is not used) and the time from the `first bind .. hash=H` line to it.
 
 use std::collections::HashMap;
 
 use crate::perf_log::parse_ts;
+
+/// A compile this slow (ms) went to the driver compiler; cache hits take well under 150 ms (ab5 max 135, p90 4).
+pub const COLD_MS: f64 = 250.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Misses {
@@ -47,11 +50,12 @@ impl Misses {
                 }
             } else if l.contains("a title compute pipeline is now a Vulkan pipeline") {
                 m.compute_pipelines += 1;
-                let cached = field(l, "cached=").is_some_and(|c| c == "true");
-                if !cached {
+                let ms = field(l, "ms=").and_then(|v| v.parse::<f64>().ok());
+                // A miss is a real driver compile: `cached=false` only means "not in our in-process
+                // map", and a driver pipeline-cache hit also logs it (ab5: 737 of 1044 lines, p90 4 ms).
+                if ms.is_some_and(|ms| ms >= COLD_MS) {
                     m.compute_misses += 1;
                 }
-                let ms = field(l, "ms=").and_then(|v| v.parse::<f64>().ok());
                 let hash = field(l, "hash=");
                 if let (Some(ms), Some(h)) = (ms, hash)
                     && m.slowest.as_ref().is_none_or(|(_, s)| ms > *s)
@@ -166,5 +170,37 @@ mod tests {
         let m = Misses::parse("", Some(&stats));
         assert_eq!((m.gfx_libraries, m.gfx_misses), (150, 10));
         assert!(m.json(true).contains("\"invalid\":true"));
+    }
+}
+
+#[cfg(test)]
+mod ab5_tests {
+    use super::*;
+
+    #[test]
+    fn cached_false_cache_hits_are_not_misses() {
+        // `cached=false` with a sub-millisecond compile is a driver pipeline-cache hit.
+        let log = "2026-12-10T09:31:27.495201Z  INFO a title compute pipeline is now a Vulkan pipeline hash=aa ms=0.278 cached=false\n\
+                   2026-12-10T09:31:27.495247Z  INFO a title compute pipeline is now a Vulkan pipeline hash=bb ms=104.0 cached=false\n";
+        let m = Misses::parse(log, None);
+        assert_eq!((m.compute_pipelines, m.compute_misses), (2, 0));
+        assert!(m.invalid(0).is_none());
+    }
+
+    /// ab5's real logs (the replay worktree), when they are on this machine: no side may be INVALID.
+    #[test]
+    fn ab5_logs_have_no_cold_compiles() {
+        let dir = std::path::Path::new("/home/desu/proj/Bloody/.claude/worktrees/replay/target/loop/ab5");
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut seen = 0;
+        for side in rd.filter_map(Result::ok).filter(|e| e.path().is_dir()) {
+            let Some(m) = Misses::load(&side.path(), None) else { continue };
+            seen += 1;
+            assert!(m.compute_pipelines > 500, "{:?}", side.path());
+            // A few real cold compiles (lds_exact changes the translation) are fine; 737 was the bug.
+            assert!(m.compute_misses <= 20, "{:?}: {}", side.path(), m.line());
+            assert!(m.invalid(50).is_none());
+        }
+        assert!(seen > 0);
     }
 }
