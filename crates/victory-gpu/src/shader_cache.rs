@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 42] = [
+const KEYED: [&str; 43] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -134,6 +134,7 @@ const KEYED: [&str; 42] = [
     "VICTORY_MESH_PROBE",
     // `1`: the guard and load helpers are `Inline` instead of `DontInline`.
     "VICTORY_GUARD_INLINE",
+    "VICTORY_LDS_EXACT",
 ];
 
 /// What identifies a translation beside its container: the translator

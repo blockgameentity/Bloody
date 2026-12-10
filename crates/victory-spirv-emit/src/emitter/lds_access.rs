@@ -56,6 +56,14 @@ impl<'a> Emitter<'a> {
             let step = b.constant_u32(extra);
             index = b.iadd(u32_, index, step);
         }
+        // An exact-size array (`VICTORY_LDS_EXACT`) wraps an out-of-range index
+        // into itself: a shared-memory access past the allocation is undefined
+        // on the device, a wrapped one is merely the title's own bug.
+        let len = super::lds_size::lds_dwords_for(self.program);
+        if len < super::memory::LDS_DWORDS {
+            let mask = b.constant_u32(len - 1);
+            index = b.bitwise_and(u32_, index, mask);
+        }
         let ptr_ty = b.pointer(StorageClass::Workgroup, u32_);
         b.access_chain(ptr_ty, shared, &[index])
     }

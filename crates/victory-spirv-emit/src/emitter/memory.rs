@@ -719,7 +719,7 @@ impl<'a> Emitter<'a> {
         if let Some(id) = self.shared {
             return id;
         }
-        let array = b.array(self.types.u32_, LDS_DWORDS);
+        let array = b.array(self.types.u32_, super::lds_size::lds_dwords_for(self.program));
         let id = b.variable(array, StorageClass::Workgroup, None);
         self.shared = Some(id);
         id

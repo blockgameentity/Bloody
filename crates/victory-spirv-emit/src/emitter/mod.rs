@@ -70,6 +70,7 @@ mod legacy;
 mod lanes;
 mod lds;
 mod lds_access;
+mod lds_size;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
@@ -149,6 +150,8 @@ mod tests_audit_writes;
 mod tests_audit_mem;
 #[cfg(test)]
 mod tests_lds;
+#[cfg(test)]
+mod tests_lds_exact;
 #[cfg(test)]
 mod tests_barrier_flow;
 #[cfg(test)]
@@ -1012,7 +1015,7 @@ impl<'a> Emitter<'a> {
                     .any(|i| matches!(i.fields, victory_shader::gfx10::Fields::Ds { .. }))
             });
             if uses_lds {
-                let lds_arr = module.builder().array(u32_ty, memory::LDS_DWORDS);
+                let lds_arr = module.builder().array(u32_ty, lds_size::lds_dwords_for(self.program));
                 self.shared = Some(module.global(lds_arr, StorageClass::Workgroup).id);
             }
         }
