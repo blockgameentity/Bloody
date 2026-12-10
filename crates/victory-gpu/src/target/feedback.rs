@@ -203,4 +203,16 @@ mod contract {
         assert_eq!(victory_vulkan::tex_feedback::SAMPLED_MARK_BITS, victory_shader::emit::SAMPLED_MARK_BITS);
         assert_eq!(victory_shader::emit::SAMPLED_MARK_BITS, victory_vulkan::pipeline::SAMPLED_COUNT);
     }
+
+    #[test]
+    fn guard_header_slots_never_overlap() {
+        let mut at = [
+            victory_devmem::bitmap::HEADER_BITMAP_AT,
+            victory_shader::emit::SPARSE_HEADER_BASE_AT,
+            victory_shader::emit::HEADER_SAMPLED_AT,
+        ];
+        at.sort_unstable();
+        assert!(at.windows(2).all(|w| w[1] >= w[0] + 8), "{at:?}");
+        assert!(at[2] as usize + 8 <= victory_vulkan::sanitize_publish::HEADER_BYTES);
+    }
 }

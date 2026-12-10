@@ -614,7 +614,11 @@ mod tests {
 /// sampled-slot bitmap (0 = none published: no mark). A translated `image_sample`/`image_load` sets bit
 /// `slot & (SAMPLED_MARK_BITS - 1)` (the Set 1 slot it read from the stamped descriptor), after an
 /// `OpAtomicLoad` shows it clear, so a hot texture costs one cached load per sample, not an atomic.
-pub const HEADER_SAMPLED_AT: u32 = 24;
+pub const HEADER_SAMPLED_AT: u32 = 32;
 
 /// Bits of the sampled-slot bitmap: the Set 1 slot count (`victory_spirv_emit`'s `SAMPLED_COUNT`).
 pub const SAMPLED_MARK_BITS: u32 = 262_144;
+
+// Guard-header map (one u64 each): 16 = devmem write bitmap (`victory_devmem::bitmap::HEADER_BITMAP_AT`),
+// 24 = sparse window base, 32 = sampled-slot bitmap. Two features once shared byte 24.
+const _: () = assert!(SPARSE_HEADER_BASE_AT != HEADER_SAMPLED_AT && SPARSE_HEADER_BASE_AT != 16 && HEADER_SAMPLED_AT != 16);

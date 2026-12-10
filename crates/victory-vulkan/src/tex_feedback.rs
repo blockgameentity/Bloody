@@ -6,7 +6,7 @@
 
 use parking_lot::Mutex;
 /// Mirrors `victory_shader::emit` (this crate does not depend on it; `victory-gpu` tests the equality).
-pub const HEADER_SAMPLED_AT: u32 = 24;
+pub const HEADER_SAMPLED_AT: u32 = 32;
 pub const SAMPLED_MARK_BITS: u32 = 262_144;
 
 /// Words of one bitmap.
