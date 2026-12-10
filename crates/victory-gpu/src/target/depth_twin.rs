@@ -26,6 +26,33 @@ use super::{TARGETS, This};
 static TWIN_KEYS: RwLock<Option<HashSet<usize>>> = RwLock::new(None);
 static TWIN_COUNT: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The compute pipeline this thread bound last, and a stencil-plane UAV view
+    /// created since (resource key, view dxgi, frame) that no pipeline has claimed.
+    static LAST_COMPUTE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static PENDING_STENCIL: std::cell::Cell<Option<(usize, u32, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A compute pipeline was bound on this thread. A UAV is created before the
+/// dispatch that uses it, so the first pipeline bound after a stencil-plane UAV
+/// creation is the likely user (the log line names both it and the one before).
+pub(crate) fn note_compute_bound(hash: &str) {
+    if let Some((key, view_dxgi, frame)) = PENDING_STENCIL.take() {
+        tracing::warn!(
+            key = format_args!("{key:#x}"),
+            view_dxgi,
+            frame,
+            next_compute = hash,
+            "stencil-plane UAV not routed: the compute pipeline bound after its creation"
+        );
+    }
+    LAST_COMPUTE.with(|l| {
+        let mut l = l.borrow_mut();
+        l.clear();
+        l.push_str(hash);
+    });
+}
+
 pub(crate) fn has_any_depth_uav_twin() -> bool {
     TWIN_COUNT.load(Ordering::Acquire) > 0
 }
@@ -100,10 +127,14 @@ pub(super) fn storage_view_for_depth(
     }
     if is_stencil_uav(view_dxgi) {
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        let frame = crate::frame::current();
+        PENDING_STENCIL.set(Some((key, view_dxgi, frame)));
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::warn!(
                 key = format_args!("{key:#x}"),
                 view_dxgi,
+                frame,
+                previous_compute = LAST_COMPUTE.with(|l| l.borrow().clone()),
                 "stencil-plane UAV on depth texture not routed to depth twin"
             );
         }

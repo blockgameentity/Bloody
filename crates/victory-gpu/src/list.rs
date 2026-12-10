@@ -1577,6 +1577,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 } else {
                     crate::taint::Bound::Pending
                 };
+                crate::target::note_compute_bound(&cs.hash().to_string());
                 crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), bound);
                 crate::indirect_audit::note_compute_pipeline(
                     this as usize,
