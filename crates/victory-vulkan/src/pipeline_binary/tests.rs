@@ -58,6 +58,7 @@ fn every_part_input_changes_the_description() {
             stages: vec![StageDescription {
                 stage: 1,
                 spirv: b"spirv".to_vec(),
+                spec: vec![],
             }],
             ..PartDescription::default()
         }],
@@ -104,10 +105,12 @@ fn every_part_input_changes_the_description() {
                 StageDescription {
                     stage: 1,
                     spirv: b"vertex".to_vec(),
+                    spec: vec![],
                 },
                 StageDescription {
                     stage: 16,
                     spirv: b"fragment".to_vec(),
+                    spec: vec![],
                 },
             ],
             ..base.parts[0].clone()
@@ -160,6 +163,7 @@ fn publish_with_bytes_handles_cache_hit_errors_empty_and_round_trip() {
             stages: vec![StageDescription {
                 stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
                 spirv: b"compute spirv".to_vec(),
+                spec: vec![],
             }],
             ..PartDescription::default()
         }],
@@ -229,4 +233,22 @@ fn publish_with_bytes_handles_cache_hit_errors_empty_and_round_trip() {
     );
     assert_eq!(fail_err, Err("driver refused".to_owned()));
     assert_eq!(released, 4);
+}
+
+/// Same SPIR-V, other literal-S# dense indices: another pipeline.
+#[test]
+fn specialization_values_change_the_description() {
+    let mk = |spec: Vec<u32>| Description {
+        layout: b"layout".to_vec(),
+        parts: vec![PartDescription {
+            kind: "graphics",
+            stages: vec![StageDescription { stage: 1, spirv: b"spirv".to_vec(), spec }],
+            ..PartDescription::default()
+        }],
+        optimized: None,
+    };
+    let (none, a, b) = (mk(vec![]), mk(vec![0, 16384]), mk(vec![0, 16385]));
+    assert_ne!(none.bytes(), a.bytes());
+    assert_ne!(a.bytes(), b.bytes());
+    assert_eq!(a.bytes(), mk(vec![0, 16384]).bytes());
 }

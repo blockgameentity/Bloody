@@ -23,7 +23,7 @@
 /// Hash bucket bits. Each half of Set 1's array is `1 << 15` entries: its lower
 /// part holds the hash buckets (S# the shader reads at run time: heap entries,
 /// patched words), its upper part the dense indices the host assigned to
-/// literal S# (`crate::sampler_map`), which never collide.
+/// literal S# (`crate::sampler_map`, delivered by specialization constants), which never collide.
 pub const BUCKET_BITS: u32 = 14;
 /// First dense index of a half.
 pub const DENSE_BASE: u32 = 1 << BUCKET_BITS;
@@ -94,7 +94,7 @@ impl HashOps<u32> for Host {
     }
 }
 
-/// The index into Set 1's sampler array of an S#: a 15-bit bucket, plus
+/// The hash-bucket index of an S# in Set 1's sampler array: a 14-bit bucket, plus
 /// [`COMPARE_HALF`] for a comparison sample. The host writes the sampler
 /// there, the translated shader computes the same index from its SGPRs.
 pub fn index(w: [u32; 4], compare: bool) -> u32 {
@@ -103,18 +103,13 @@ pub fn index(w: [u32; 4], compare: bool) -> u32 {
 }
 
 /// The dense index of a literal S# (the shader holds it as a constant): never
-/// shared with another S#; `None` when the map is full or cannot be kept (the
-/// caller then uses the hash bucket). Assigns on first use.
+/// shared with another S#; `None` when the map is full (the
+/// caller then uses the default slot). Assigns on first use.
 pub fn dense_index(w: [u32; 4], compare: bool) -> Option<u32> {
     let n = crate::sampler_map::dense(canonical(w, compare))?;
     Some(DENSE_BASE + n + if compare { COMPARE_HALF } else { 0 })
 }
 
-/// [`dense_index`] without assigning: what an earlier translation was given.
-pub fn dense_lookup(w: [u32; 4], compare: bool) -> Option<u32> {
-    let n = crate::sampler_map::lookup(canonical(w, compare))?;
-    Some(DENSE_BASE + n + if compare { COMPARE_HALF } else { 0 })
-}
 
 /// A decoded S#.
 #[derive(Debug, Clone, Copy, PartialEq)]

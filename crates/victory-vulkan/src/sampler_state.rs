@@ -11,7 +11,7 @@
 
 use ash::vk;
 use std::collections::HashMap;
-use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonical, dense_lookup, index};
+use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonical, dense_index, index};
 
 /// Whether the switch is on (and the layout carries the array).
 pub fn enabled() -> bool {
@@ -177,7 +177,7 @@ impl Registry {
                 at.push((index(w, compare), true));
             }
             if literal {
-                if let Some(d) = dense_lookup(w, compare) {
+                if let Some(d) = dense_index(w, compare) {
                     if st.slots.get(&d) != Some(&key) {
                         at.push((d, false));
                     }

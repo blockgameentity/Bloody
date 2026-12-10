@@ -78,9 +78,6 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(!off_c.contains(&(Op::ImageSampleDrefExplicitLod as u32)), "the compare is skipped when off");
 
     // SAFETY: this test owns its process (nextest).
-    let map = std::env::temp_dir().join(format!("victory-emit-samplermap-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&map);
-    unsafe { std::env::set_var("VICTORY_SAMPLER_MAP", map.join("sampler-map.txt")) };
     unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
     let sharp = [0x92, 0x00c0_0000, 0x1450_0000, 0];
     let on = translate(&lz, Some(sharp));
@@ -89,7 +86,14 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(o.contains(&(Op::SampledImage as u32)));
     assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)));
     assert!(!o.contains(&(Op::IMul as u32)), "a literal S# has a constant dense index, no hash");
-    let at = victory_shader::sampler_state::dense_lookup(sharp, false).expect("the translation assigned one");
+    // The constant is specialized by the host: one entry naming the canonical words.
+    assert!(o.contains(&(Op::SpecConstant as u32)));
+    let words: Vec<u32> = on.spirv.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let entries = victory_shader::sampler_spec::entries(&words);
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].compare);
+    assert_eq!(entries[0].canonical, victory_shader::sampler_state::canonical(sharp, false));
+    let at = victory_shader::sampler_spec::values(&entries)[0].1;
     assert!(at >= victory_shader::sampler_state::DENSE_BASE && at < victory_shader::sampler_state::COMPARE_HALF);
     assert_eq!(on.samplers, vec![sharp], "a literal S# is handed to the host");
     // Set 1, binding 1 carries the array.
@@ -107,7 +111,12 @@ fn the_sampler_comes_from_the_s_sharp() {
     // sampler and a comparison made in the shader: no Dref on it.
     assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)), "the non-depth fallback samples plain");
     assert!(o.contains(&(Op::FOrdLessThanEqual as u32)), "and compares by the S# function");
-    assert!(victory_shader::sampler_state::dense_lookup(sharp_c, true).unwrap() >= victory_shader::sampler_state::COMPARE_HALF);
+    let words_c: Vec<u32> = cmp.spirv.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let ec = victory_shader::sampler_spec::entries(&words_c);
+    // The comparison sample and the guard's plain fallback.
+    assert_eq!(ec.len(), 2);
+    let ci = ec.iter().position(|e| e.compare).expect("a comparison entry");
+    assert!(victory_shader::sampler_spec::values(&ec)[ci].1 >= victory_shader::sampler_state::COMPARE_HALF);
     assert_eq!(cmp.samplers, vec![sharp_c]);
 
     // A sampler that is not a literal (the words come from memory) has no
@@ -116,5 +125,4 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(unknown.samplers.is_empty());
     assert!(ops(&unknown.spirv).contains(&(Op::SampledImage as u32)));
     assert!(ops(&unknown.spirv).contains(&(Op::IMul as u32)), "the bucket of a runtime S# is hashed in the shader");
-    let _ = std::fs::remove_dir_all(&map);
 }

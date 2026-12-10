@@ -370,6 +370,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) samplers: Vec<[u32; 4]>,
     /// Constants the program moves into SGPRs, for literal S# (`sampler_pick`).
     pub(crate) literals: std::cell::OnceCell<std::collections::HashMap<victory_shader::ir::Value, u32>>,
+    /// `(canonical S#, compare)` -> its specialization constant (`sampler_pick`).
+    pub(crate) sampler_specs: std::collections::HashMap<([u32; 4], bool), Id>,
     pub(crate) root_cbvs: Vec<u8>,
     pub(crate) root_srvs: Vec<u8>,
     /// The SPIR-V boolean each of structurisation's diagrams denotes.
@@ -594,6 +596,7 @@ impl<'a> Emitter<'a> {
             user_data: Vec::new(),
             samplers: Vec::new(),
             literals: std::cell::OnceCell::new(),
+            sampler_specs: std::collections::HashMap::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             diagrams: lanes::Diagrams::default(),

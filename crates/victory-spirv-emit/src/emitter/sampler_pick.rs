@@ -107,11 +107,21 @@ impl Emitter<'_> {
             if !self.samplers.contains(&w) {
                 self.samplers.push(w);
             }
-            // A literal names its sampler by a constant dense index: no hash,
-            // no collision. (No map file: the hash bucket below.)
-            if let Some(at) = victory_shader::sampler_state::dense_index(w, compare) {
-                return Some(b.constant_i32(at as i32));
-            }
+            // A literal names its sampler by a specialization constant the host
+            // sets to the S#'s dense index at pipeline creation: no hash, no
+            // collision, nothing persisted (`victory_shader::sampler_spec`).
+            let key = (victory_shader::sampler_state::canonical(w, compare), compare);
+            let spec = match self.sampler_specs.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let n = self.sampler_specs.len() as u32;
+                    let id = b.spec_constant_u32(0, n);
+                    b.name(id, &victory_shader::sampler_spec::name(n, compare, key.0));
+                    self.sampler_specs.insert(key, id);
+                    id
+                }
+            };
+            return Some(b.bitcast(self.types.i32_, spec));
         }
         let ty = self.types.i32_;
         let keep = [0x6000_0FFFu32 | if compare { 0x7000 } else { 0 }, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];

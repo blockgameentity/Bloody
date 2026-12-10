@@ -1515,10 +1515,14 @@ pub(crate) fn raster_state() -> vk::PipelineRasterizationStateCreateInfo<'static
 impl Stage<'_> {
     /// The `VkPipelineShaderStageCreateInfo` for this stage.
     pub(crate) fn info(&self) -> vk::PipelineShaderStageCreateInfo<'_> {
-        vk::PipelineShaderStageCreateInfo::default()
+        let info = vk::PipelineShaderStageCreateInfo::default()
             .stage(self.stage)
             .module(self.module.handle())
-            .name(ENTRY_POINT)
+            .name(ENTRY_POINT);
+        match self.module.specialization() {
+            Some(spec) => info.specialization_info(spec),
+            None => info,
+        }
     }
 }
 

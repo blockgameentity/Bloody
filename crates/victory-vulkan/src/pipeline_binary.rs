@@ -117,6 +117,10 @@ pub struct PartDescription {
 pub struct StageDescription {
     pub stage: u32,
     pub spirv: Vec<u8>,
+    /// `(constant id, value)` pairs of the module's specialization (literal
+    /// S# dense indices differ per process): same SPIR-V, other values, other
+    /// pipeline.
+    pub spec: Vec<u32>,
 }
 
 pub fn format_topology(topology: vk::PrimitiveTopology) -> i32 {
@@ -128,6 +132,7 @@ impl StageDescription {
         Self {
             stage: stage.stage.as_raw(),
             spirv: bytemuck::cast_slice(stage.module.code()).to_vec(),
+            spec: stage.module.spec_values(),
         }
     }
 }
@@ -170,6 +175,7 @@ impl Description {
                 stages: vec![StageDescription {
                     stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
                     spirv: bytemuck::cast_slice(module.code()).to_vec(),
+                    spec: module.spec_values(),
                 }],
                 ..PartDescription::default()
             }],
@@ -210,6 +216,14 @@ impl Description {
             for stage in &part.stages {
                 put_u32(&mut out, stage.stage);
                 put_bytes(&mut out, &stage.spirv);
+                // Only a specialized stage adds to the key, so every other key stays.
+                if !stage.spec.is_empty() {
+                    put_bytes(&mut out, b"spec");
+                    put_u32(&mut out, stage.spec.len() as u32);
+                    for v in &stage.spec {
+                        put_u32(&mut out, *v);
+                    }
+                }
             }
             put_u32(&mut out, part.color.len() as u32);
             for format in &part.color {
