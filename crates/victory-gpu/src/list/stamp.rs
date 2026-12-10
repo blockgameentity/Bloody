@@ -125,6 +125,9 @@ pub(super) fn encode_tex_slot(
         victory_vulkan::view_shape::note_stamped_shape();
     }
     let mut encoded = slot | dim_bits;
+    if victory_vulkan::sampler_state::enabled() && is_depth_view(desc, plane, view_dxgi) {
+        encoded |= victory_vulkan::pipeline::DEPTH_IMAGE_BIT;
+    }
     if is_uint {
         encoded |= victory_vulkan::pipeline::UINT_IMAGE_BIT;
     }
@@ -437,3 +440,26 @@ fn note_stamped(slot_addr: u64, dev_addr: u64) {
 #[cfg(test)]
 #[path = "stamp_tests.rs"]
 mod tests;
+
+/// Whether the view a slot is stamped for samples a depth format, the one a
+/// comparison sampler may read (`DEPTH_IMAGE_BIT`).
+fn is_depth_view(
+    desc: Option<&crate::resource::ResourceDesc>,
+    plane: crate::target::Plane,
+    view_dxgi: u32,
+) -> bool {
+    use victory_vulkan::format;
+    if plane == crate::target::Plane::Stencil || format::is_stencil_srv(view_dxgi) {
+        return false;
+    }
+    if plane == crate::target::Plane::Depth || format::is_depth_srv(view_dxgi) {
+        return true;
+    }
+    let from_view = (view_dxgi != 0).then(|| format::from_console(view_dxgi)).flatten();
+    match from_view {
+        Some(f) => format::has_depth_aspect(f),
+        None => desc
+            .and_then(|d| d.vulkan_image().ok())
+            .is_some_and(|img| format::has_depth_aspect(img.format)),
+    }
+}

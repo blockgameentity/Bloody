@@ -65,6 +65,13 @@ pub const SAMPLED_COUNT: u32 = 262_144;
 /// Must match `victory_spirv_emit::emitter::UINT_IMAGE_BIT`.
 pub const UINT_IMAGE_BIT: u32 = 1 << 31;
 
+/// Flag bit 27 of the same word, set only with `VICTORY_SAMPLER_STATE=1`, when
+/// the image view has a depth format: a comparison sampler may only sample
+/// those (`VUID-vkCmdDraw-None-06479`), so `image_sample_c*` tests it.
+/// Must match `victory_spirv_emit::emitter::DEPTH_IMAGE_BIT`; the slot is
+/// 18 bits (`SAMPLED_COUNT - 1`) and the dimension tag starts at bit 28.
+pub const DEPTH_IMAGE_BIT: u32 = 1 << 27;
+
 /// Three-bit image-dimension tag stamped into bits `28..=30` of word `+24`
 /// (`s[rsrc + 6]`) so shaders never access a `VkImageView` through a
 /// mismatched `OpTypeImage` (`VUID-vkCmdDispatch-viewType-07752`), including
@@ -1442,8 +1449,8 @@ impl Bound {
     /// Learns the console sampler words `words` (`VICTORY_SAMPLER_STATE=1`): the
     /// host writes the Vulkan sampler into Set 1 binding 1 where a shader that
     /// hashes the same words will look. Returns the number of samplers made.
-    pub fn learn_sampler(&self, words: [u32; 4]) -> u32 {
-        self.desc_buffers.as_ref().map_or(0, |db| db.learn_sampler(words))
+    pub fn learn_sampler(&self, words: [u32; 4], literal: bool) -> u32 {
+        self.desc_buffers.as_ref().map_or(0, |db| db.learn_sampler(words, literal))
     }
 
     /// `(samplers made, bucket collisions)` of the S# registry.

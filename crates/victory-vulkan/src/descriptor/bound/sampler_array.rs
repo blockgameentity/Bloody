@@ -85,11 +85,11 @@ impl SamplerArray {
 impl BoundDescriptorBuffers {
     /// Learns S# `words`: makes its samplers and writes them into the array.
     /// Returns how many samplers were new (0 when off or already known).
-    pub fn learn_sampler(&self, words: [u32; 4]) -> u32 {
+    pub fn learn_sampler(&self, words: [u32; 4], literal: bool) -> u32 {
         let Some(array) = &self.sampler_array else {
             return 0;
         };
-        array.registry.learn(words, |at, s| {
+        array.registry.learn(words, literal, |at, s| {
             self.write_sampler(at, s);
         })
     }

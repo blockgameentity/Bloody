@@ -78,6 +78,9 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(!off_c.contains(&(Op::ImageSampleDrefExplicitLod as u32)), "the compare is skipped when off");
 
     // SAFETY: this test owns its process (nextest).
+    let map = std::env::temp_dir().join(format!("victory-emit-samplermap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&map);
+    unsafe { std::env::set_var("VICTORY_SAMPLER_MAP", map.join("sampler-map.txt")) };
     unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
     let sharp = [0x92, 0x00c0_0000, 0x1450_0000, 0];
     let on = translate(&lz, Some(sharp));
@@ -85,7 +88,9 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(o.contains(&(Op::TypeSampler as u32)));
     assert!(o.contains(&(Op::SampledImage as u32)));
     assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)));
-    assert!(o.contains(&(Op::IMul as u32)), "the bucket is hashed in the shader");
+    assert!(!o.contains(&(Op::IMul as u32)), "a literal S# has a constant dense index, no hash");
+    let at = victory_shader::sampler_state::dense_lookup(sharp, false).expect("the translation assigned one");
+    assert!(at >= victory_shader::sampler_state::DENSE_BASE && at < victory_shader::sampler_state::COMPARE_HALF);
     assert_eq!(on.samplers, vec![sharp], "a literal S# is handed to the host");
     // Set 1, binding 1 carries the array.
     let insts = parse(&on.spirv).unwrap();
@@ -98,7 +103,11 @@ fn the_sampler_comes_from_the_s_sharp() {
     let cmp = translate(&c_lz, Some(sharp_c));
     let o = ops(&cmp.spirv);
     assert!(o.contains(&(Op::ImageSampleDrefExplicitLod as u32)));
-    assert!(!o.contains(&(Op::ImageSampleExplicitLod as u32)));
+    // A non-depth image (the stand-in, a colour format) takes the plain
+    // sampler and a comparison made in the shader: no Dref on it.
+    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)), "the non-depth fallback samples plain");
+    assert!(o.contains(&(Op::FOrdLessThanEqual as u32)), "and compares by the S# function");
+    assert!(victory_shader::sampler_state::dense_lookup(sharp_c, true).unwrap() >= victory_shader::sampler_state::COMPARE_HALF);
     assert_eq!(cmp.samplers, vec![sharp_c]);
 
     // A sampler that is not a literal (the words come from memory) has no
@@ -106,4 +115,6 @@ fn the_sampler_comes_from_the_s_sharp() {
     let unknown = translate(&lz, None);
     assert!(unknown.samplers.is_empty());
     assert!(ops(&unknown.spirv).contains(&(Op::SampledImage as u32)));
+    assert!(ops(&unknown.spirv).contains(&(Op::IMul as u32)), "the bucket of a runtime S# is hashed in the shader");
+    let _ = std::fs::remove_dir_all(&map);
 }

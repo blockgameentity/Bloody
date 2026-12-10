@@ -369,3 +369,22 @@ fn stamping_never_clobbers_a_list_node_the_title_is_building() {
 }
 
 const VIEW_TAG_FOR_TEST: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// With `VICTORY_SAMPLER_STATE=1` a depth view is flagged for the comparison
+/// guard; colour, stencil and the stand-in slot are not.
+#[test]
+fn depth_views_carry_the_depth_flag_only_with_the_sampler_switch() {
+    use crate::target::Plane;
+    // SAFETY: nextest gives this test its own process; read once, at first use.
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
+    let bit = victory_vulkan::pipeline::DEPTH_IMAGE_BIT;
+    let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);
+    let rgba8 = crate::resource::ResourceDesc::sampled(28, 256, 256);
+    // Depth plane of D32S8 and a typed depth SRV (21 = R32_FLOAT_X8X24).
+    assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21, ViewShape::PLAIN), 23 | bit);
+    assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil, 22, ViewShape::PLAIN) & bit, 0);
+    assert_eq!(encode_tex_slot(17, Some(&rgba8), Plane::Default, 0, ViewShape::PLAIN) & bit, 0);
+    assert_eq!(encode_tex_slot(0, Some(&d32_s8), Plane::Depth, 21, ViewShape::PLAIN), 0);
+    // The bit sits above the 18-bit slot and below the dimension tag.
+    assert!(bit > victory_vulkan::pipeline::SAMPLED_COUNT - 1 && bit < victory_vulkan::pipeline::IMAGE_DIM_1D);
+}

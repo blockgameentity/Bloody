@@ -20,13 +20,17 @@
 //! The compare *function* is the sampler's; whether to compare is the
 //! instruction's (`image_sample_c*`), so one S# names two Vulkan samplers.
 
-/// Bucket bits: the sampler array of a Set 1 has `1 << (BUCKET_BITS + 1)`
-/// entries, the upper half for the comparison variants.
-pub const BUCKET_BITS: u32 = 15;
+/// Hash bucket bits. Each half of Set 1's array is `1 << 15` entries: its lower
+/// part holds the hash buckets (S# the shader reads at run time: heap entries,
+/// patched words), its upper part the dense indices the host assigned to
+/// literal S# (`crate::sampler_map`), which never collide.
+pub const BUCKET_BITS: u32 = 14;
+/// First dense index of a half.
+pub const DENSE_BASE: u32 = 1 << BUCKET_BITS;
 /// How many sampler descriptors Set 1's array holds.
-pub const SAMPLER_COUNT: u32 = 1 << (BUCKET_BITS + 1);
-/// Added to a bucket for a comparison sample.
-pub const COMPARE_HALF: u32 = 1 << BUCKET_BITS;
+pub const SAMPLER_COUNT: u32 = 1 << (BUCKET_BITS + 2);
+/// Added to an index for a comparison sample.
+pub const COMPARE_HALF: u32 = 1 << (BUCKET_BITS + 1);
 
 /// The bits of each word that change a sampler (the rest never matter to a
 /// host sampler: anisotropy threshold/bias, truncation, degamma, border
@@ -95,7 +99,21 @@ impl HashOps<u32> for Host {
 /// there, the translated shader computes the same index from its SGPRs.
 pub fn index(w: [u32; 4], compare: bool) -> u32 {
     let h = hash_with(&mut Host, canonical(w, compare));
-    (h & (COMPARE_HALF - 1)) | if compare { COMPARE_HALF } else { 0 }
+    (h & (DENSE_BASE - 1)) | if compare { COMPARE_HALF } else { 0 }
+}
+
+/// The dense index of a literal S# (the shader holds it as a constant): never
+/// shared with another S#; `None` when the map is full or cannot be kept (the
+/// caller then uses the hash bucket). Assigns on first use.
+pub fn dense_index(w: [u32; 4], compare: bool) -> Option<u32> {
+    let n = crate::sampler_map::dense(canonical(w, compare))?;
+    Some(DENSE_BASE + n + if compare { COMPARE_HALF } else { 0 })
+}
+
+/// [`dense_index`] without assigning: what an earlier translation was given.
+pub fn dense_lookup(w: [u32; 4], compare: bool) -> Option<u32> {
+    let n = crate::sampler_map::lookup(canonical(w, compare))?;
+    Some(DENSE_BASE + n + if compare { COMPARE_HALF } else { 0 })
 }
 
 /// A decoded S#.

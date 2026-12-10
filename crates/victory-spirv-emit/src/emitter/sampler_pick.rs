@@ -107,6 +107,11 @@ impl Emitter<'_> {
             if !self.samplers.contains(&w) {
                 self.samplers.push(w);
             }
+            // A literal names its sampler by a constant dense index: no hash,
+            // no collision. (No map file: the hash bucket below.)
+            if let Some(at) = victory_shader::sampler_state::dense_index(w, compare) {
+                return Some(b.constant_i32(at as i32));
+            }
         }
         let ty = self.types.i32_;
         let keep = [0x6000_0FFFu32 | if compare { 0x7000 } else { 0 }, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];
@@ -117,9 +122,8 @@ impl Emitter<'_> {
             *word = b.bitwise_and(ty, raw, mask);
         }
         let h = hash_with(&mut Ids { b, ty }, words);
-        let mask = b.constant_i32((COMPARE_HALF - 1) as i32);
+        let mask = b.constant_i32(((1u32 << BUCKET_BITS) - 1) as i32);
         let bucket = b.bitwise_and(ty, h, mask);
-        debug_assert!(COMPARE_HALF == 1 << BUCKET_BITS);
         Some(if compare {
             let half = b.constant_i32(COMPARE_HALF as i32);
             b.bitwise_or(ty, bucket, half)
@@ -177,5 +181,121 @@ impl Emitter<'_> {
             b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x2, &[lod]))
         };
         b.composite_construct(self.types.f32_4, &[r, r, r, r])
+    }
+}
+
+/// What a comparison sample needs to be safe on any image: whether the view is
+/// a depth one (`DEPTH_IMAGE_BIT` of the T#'s stamped word), the plain
+/// sampler's index and the S#'s compare function (word 0, bits 12-14).
+#[derive(Clone, Copy)]
+pub(crate) struct DrefGuard {
+    depth: Id,
+    plain: Id,
+    func: Id,
+}
+
+type SampleArgs = (Id, super::ImageDim, Id, Option<(Id, Id)>, Option<Id>, Option<Id>);
+
+impl Emitter<'_> {
+    /// The guard of an `image_sample_c*` through `rsrc` and `sampler`.
+    pub(super) fn dref_guard(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rsrc: Operand,
+        sampler: Option<Operand>,
+    ) -> Option<DrefGuard> {
+        let Some(Operand::Scalar { code, .. }) = sampler else {
+            return None;
+        };
+        let plain = self.sampler_index(b, inst, sampler, false)?;
+        let ty = self.types.i32_;
+        let zero = b.constant_i32(0);
+        let raw_tag = self.bits_of(b, inst, rsrc);
+        let slot_word = match rsrc {
+            Operand::Scalar { code, .. } if code < 100 => {
+                let word = self.bits_of(b, inst, Operand::Scalar { code: code.wrapping_add(6), dwords: 1 });
+                let magic = b.constant_i32(super::memory_guard::VIEW_TAG as i32);
+                let is_table = b.iequal(self.types.bool_, raw_tag, magic);
+                b.select(ty, is_table, word, zero)
+            }
+            _ => raw_tag,
+        };
+        let bit = b.constant_i32(super::DEPTH_IMAGE_BIT as i32);
+        let flagged = b.bitwise_and(ty, slot_word, bit);
+        let depth = b.inotequal(self.types.bool_, flagged, zero);
+        let w0 = self.bits_of(b, inst, Operand::Scalar { code, dwords: 1 });
+        let sh = b.constant_i32(12);
+        let shifted = b.shift_right_logical(ty, w0, sh);
+        let seven = b.constant_i32(7);
+        let func = b.bitwise_and(ty, shifted, seven);
+        Some(DrefGuard { depth, plain, func })
+    }
+
+    /// A comparison sample that reads a depth image through the comparison
+    /// sampler, and any other image through the plain sampler with the S#'s
+    /// function applied here to the first channel (`dref <func> texel`).
+    pub(super) fn dref_guarded(
+        &mut self,
+        b: &mut Builder,
+        args: SampleArgs,
+        pick: Option<Id>,
+        dref: Id,
+        guard: DrefGuard,
+    ) -> Id {
+        let (index, img_dim, coordinate, grad, explicit_lod, bias) = args;
+        let f4 = self.types.f32_4;
+        let out = self.new_variable(b, f4);
+        let (depth_lbl, other_lbl, merge_lbl) =
+            (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+        let (depth_at, other_at, merge_at) = (b.at(depth_lbl), b.at(other_lbl), b.at(merge_lbl));
+        b.selection_merge(merge_at, 0);
+        b.branch_conditional(guard.depth, depth_at, other_at);
+
+        b.label(depth_lbl);
+        self.block = depth_lbl;
+        let r = self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, Some(dref), None);
+        b.store(out, r);
+        b.branch(merge_at);
+
+        b.label(other_lbl);
+        self.block = other_lbl;
+        let texel =
+            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, Some(guard.plain), None, None);
+        let x = b.composite_extract(self.types.f32_, texel, 0);
+        let pass = self.compare_by_func(b, dref, x, guard.func);
+        let one = b.constant_f32(1.0);
+        let zero = b.constant_f32(0.0);
+        let v = b.select(self.types.f32_, pass, one, zero);
+        let splat = b.composite_construct(f4, &[v, v, v, v]);
+        b.store(out, splat);
+        b.branch(merge_at);
+
+        b.label(merge_lbl);
+        self.block = merge_lbl;
+        b.load(f4, out)
+    }
+
+    /// `dref <func> texel` for the S# compare function `func` (0 never, 1 less,
+    /// 2 equal, 3 less-equal, 4 greater, 5 not-equal, 6 greater-equal, 7 always).
+    fn compare_by_func(&mut self, b: &mut Builder, dref: Id, texel: Id, func: Id) -> Id {
+        let bool_ = self.types.bool_;
+        let tests = [
+            b.constant_bool(false),
+            b.ford_less_than(bool_, dref, texel),
+            b.ford_equal(bool_, dref, texel),
+            b.ford_less_than_equal(bool_, dref, texel),
+            b.ford_greater_than(bool_, dref, texel),
+            b.ford_not_equal(bool_, dref, texel),
+            b.ford_greater_than_equal(bool_, dref, texel),
+            b.constant_bool(true),
+        ];
+        let mut result = tests[7];
+        for (k, t) in tests.iter().enumerate().take(7) {
+            let kk = b.constant_i32(k as i32);
+            let is = b.iequal(bool_, func, kk);
+            result = b.select(bool_, is, *t, result);
+        }
+        result
     }
 }

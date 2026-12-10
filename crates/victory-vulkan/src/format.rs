@@ -774,3 +774,9 @@ mod texel_kind_tests {
         assert_eq!(texel_kind(numbers::r32_uint()), TexelKind::Integer);
     }
 }
+
+/// Whether `format` has a depth aspect (`D16`, `D32`, `X8_D24`, and the
+/// combined depth-stencil formats): the images a comparison sampler may read.
+pub fn has_depth_aspect(format: vk::Format) -> bool {
+    aspect(format).contains(vk::ImageAspectFlags::DEPTH)
+}

@@ -209,10 +209,17 @@ impl<'a> Emitter<'a> {
 
         let pick = self.sampler_index(b, inst, *sampler, dref.is_some());
         let dref = dref.filter(|_| pick.is_some());
+        // A comparison sampler may only read a depth image: anything else
+        // (the stand-in, a colour format) takes the plain sampler and a
+        // comparison made here.
+        let guard = match dref {
+            Some(_) => self.dref_guard(b, inst, *rsrc, *sampler),
+            None => None,
+        };
         let zero_i = b.constant_i32(0);
         let texel = if img_dim == ImageDim::TwoD && dref.is_none() {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
-            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref)
+            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref, guard)
         } else {
             // 1D/3D descriptors must never sample the 2D StandIn (slot 0) or a
             // mismatched-dimension view (`VUID-vkCmdDispatch-viewType-07752`).
@@ -231,7 +238,7 @@ impl<'a> Emitter<'a> {
             b.label(then_lbl);
             self.block = then_lbl;
             let sampled_texel =
-                self.emit_sample_call(b, raw_index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref);
+                self.emit_sample_call(b, raw_index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref, guard);
             b.store(texel_var, sampled_texel);
             b.branch(merge_at);
 
@@ -283,7 +290,7 @@ impl<'a> Emitter<'a> {
     /// Loads the Set 1 `OpTypeSampledImage` at `index` and emits the SPIR-V
     /// sample op (`ExplicitLod` in non-pixel stages or when `grad`/`lod` is set).
     #[allow(clippy::too_many_arguments)]
-    fn emit_sample_call(
+    pub(super) fn emit_sample_call(
         &mut self,
         b: &mut Builder,
         index: Id,
@@ -294,7 +301,12 @@ impl<'a> Emitter<'a> {
         bias: Option<Id>,
         pick: Option<Id>,
         dref: Option<Id>,
+        guard: Option<super::sampler_pick::DrefGuard>,
     ) -> Id {
+        if let (Some(dref), Some(guard)) = (dref, guard) {
+            let args = (index, img_dim, coordinate, grad, explicit_lod, bias);
+            return self.dref_guarded(b, args, pick, dref, guard);
+        }
         let binding = self.types.sampled_binding(img_dim, false);
         let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
         let at = b.access_chain(ptr, binding.block, &[index]);

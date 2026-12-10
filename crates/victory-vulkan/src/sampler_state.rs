@@ -11,7 +11,7 @@
 
 use ash::vk;
 use std::collections::HashMap;
-use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonical, index};
+use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonical, dense_lookup, index};
 
 /// Whether the switch is on (and the layout carries the array).
 pub fn enabled() -> bool {
@@ -134,8 +134,12 @@ pub struct Registry {
 
 #[derive(Default)]
 struct State {
-    /// Bucket -> (canonical words it was made for, handle).
-    by_index: HashMap<u32, ([u32; 4], vk::Sampler)>,
+    /// Canonical words -> the sampler made for them (one per S#, whatever
+    /// indices it is written to).
+    made: HashMap<[u32; 4], vk::Sampler>,
+    /// Index -> the canonical words it holds. A dense index is the S#'s alone;
+    /// a hash bucket may be wanted by two.
+    slots: HashMap<u32, [u32; 4]>,
     collisions: u32,
 }
 
@@ -156,41 +160,66 @@ impl Registry {
         self.caps
     }
 
-    /// Learns S# `w`: makes its two samplers (plain and comparison) when the
-    /// buckets are free and hands each `(index, sampler)` to `write`. Returns
-    /// how many were new. Two S# on one bucket keep the first and count a
-    /// collision (the second then samples as the first).
-    pub fn learn(&self, w: [u32; 4], mut write: impl FnMut(u32, vk::Sampler)) -> u32 {
+    /// Learns S# `w`: makes its two samplers (plain and comparison) and hands
+    /// each `(index, sampler)` to `write`: at the hash bucket (what a shader
+    /// computing the index at run time reads) and, when `literal` (a shader
+    /// holds these words as constants), at its dense index. Returns how many
+    /// samplers were made. Two S# on one hash bucket keep the first and count a
+    /// collision (the second then samples as the first); dense indices cannot
+    /// collide.
+    pub fn learn(&self, w: [u32; 4], literal: bool, mut write: impl FnMut(u32, vk::Sampler)) -> u32 {
         let mut fresh = 0;
         let mut st = self.made.lock();
         for compare in [false, true] {
-            let at = index(w, compare);
             let key = canonical(w, compare);
-            match st.by_index.get(&at) {
-                Some((have, _)) if *have == key => continue,
-                Some(_) => {
-                    st.collisions += 1;
-                    continue;
-                }
-                None if st.by_index.len() >= MAX_MADE => continue,
-                None => {}
+            let mut at = Vec::with_capacity(2);
+            if !st.slots.contains_key(&index(w, compare)) || st.slots.get(&index(w, compare)) != Some(&key) {
+                at.push((index(w, compare), true));
             }
-            let info = create_info(w, compare, self.caps);
-            // SAFETY: plain sampler creation on a live device.
-            match unsafe { self.device.create_sampler(&info, None) } {
-                Ok(s) => {
-                    st.by_index.insert(at, (key, s));
-                    write(at, s);
-                    fresh += 1;
+            if literal {
+                if let Some(d) = dense_lookup(w, compare) {
+                    if st.slots.get(&d) != Some(&key) {
+                        at.push((d, false));
+                    }
                 }
-                Err(e) => tracing::warn!(error = %e, "vkCreateSampler for an S# failed"),
+            }
+            if at.is_empty() {
+                continue;
+            }
+            let sampler = match st.made.get(&key) {
+                Some(s) => *s,
+                None if st.made.len() >= MAX_MADE => continue,
+                None => {
+                    let info = create_info(w, compare, self.caps);
+                    // SAFETY: plain sampler creation on a live device.
+                    match unsafe { self.device.create_sampler(&info, None) } {
+                        Ok(s) => {
+                            st.made.insert(key, s);
+                            fresh += 1;
+                            s
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "vkCreateSampler for an S# failed");
+                            continue;
+                        }
+                    }
+                }
+            };
+            for (i, hashed) in at {
+                match st.slots.get(&i) {
+                    Some(have) if hashed && *have != key => st.collisions += 1,
+                    _ => {
+                        st.slots.insert(i, key);
+                        write(i, sampler);
+                    }
+                }
             }
         }
         fresh
     }
 
     pub fn made(&self) -> usize {
-        self.made.lock().by_index.len()
+        self.made.lock().made.len()
     }
 
     pub fn collisions(&self) -> u32 {
@@ -200,7 +229,7 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        for (_, s) in self.made.lock().by_index.values() {
+        for s in self.made.lock().made.values() {
             // SAFETY: made by this registry on this device.
             unsafe { self.device.destroy_sampler(*s, None) };
         }

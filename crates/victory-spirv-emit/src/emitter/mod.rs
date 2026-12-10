@@ -242,6 +242,8 @@ pub(crate) const SAMPLED_COUNT: u32 = 262_144;
 /// Flag bit stamped into `s[rsrc + 6]` for `*_UINT` image views.
 /// Must match `victory_vulkan::pipeline::UINT_IMAGE_BIT`.
 pub(crate) const UINT_IMAGE_BIT: u32 = 1 << 31;
+/// Must match `victory_vulkan::pipeline::DEPTH_IMAGE_BIT`.
+pub(crate) const DEPTH_IMAGE_BIT: u32 = 1 << 27;
 pub(crate) use image_dim::{IMAGE_DIM_MASK, ImageDim, ImageOp};
 use victory_spirv::module::Id;
 
