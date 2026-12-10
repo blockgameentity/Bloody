@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use ash::vk;
 
+use crate::cache_merge::{self as merge, Stamp};
 use crate::device::Device;
 
 /// The file's magic, so a file that is not ours is not read as one.
@@ -62,6 +63,9 @@ pub struct Cache {
     /// The driver's byte count at the last write (or at open): a cache only
     /// grows, so the same length means nothing new and `save` writes nothing.
     saved_len: std::sync::atomic::AtomicUsize,
+    /// The version of the file this process last read or wrote: a save finding
+    /// another merges it first (`cache_merge`).
+    disk: parking_lot::Mutex<Option<Stamp>>,
 }
 
 /// What identifies the program that wrote a cache file.
@@ -96,7 +100,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// device creation and title loading, then consumed by [`Cache::open_with_prefetch`].
 pub struct Prefetch {
     path: PathBuf,
-    handle: std::thread::JoinHandle<Result<(u64, Vec<u8>), String>>,
+    handle: std::thread::JoinHandle<Result<(u64, Vec<u8>, Stamp), String>>,
 }
 
 /// Starts reading `<directory>/pipeline.cache` on a background thread so its
@@ -129,6 +133,7 @@ impl Cache {
             from_disk: false,
             loaded: 0,
             saved_len: 0.into(),
+            disk: parking_lot::Mutex::new(None),
         })
     }
 
@@ -149,8 +154,8 @@ impl Cache {
         let want = fingerprint(device);
         let prefetched = match prefetch {
             Some(p) if p.path == path => match p.handle.join() {
-                Ok(Ok((found, body))) if found == want => Some(Ok(body)),
-                Ok(Ok((found, body))) => {
+                Ok(Ok((found, body, stamp))) if found == want => Some(Ok((body, stamp))),
+                Ok(Ok((found, body, _))) => {
                     drop(body);
                     victory_core::arena::trim();
                     tracing::debug!(
@@ -172,14 +177,15 @@ impl Cache {
         let data = match prefetched {
             Some(Ok(body)) => Some(body),
             Some(Err(())) => None,
-            None => match read(&path, want) {
-                Ok(data) => data,
+            None => match read_checked(&path, Some(want)) {
+                Ok((_, body, stamp)) => Some((body, stamp)),
                 Err(why) => {
                     tracing::debug!(?path, %why, "pipeline cache not reused");
                     None
                 }
             },
         };
+        let (data, stamp) = data.map_or((None, None), |(body, stamp)| (Some(body), Some(stamp)));
         let loaded = data.as_ref().map_or(0, Vec::len);
         let creating = match data {
             Some(ref bytes) => vk::PipelineCacheCreateInfo::default().initial_data(bytes),
@@ -208,6 +214,7 @@ impl Cache {
             from_disk: loaded > 0,
             loaded,
             saved_len: loaded.into(),
+            disk: parking_lot::Mutex::new(stamp),
         })
     }
 
@@ -239,25 +246,51 @@ impl Cache {
             .map_err(|e| format!("vkGetPipelineCacheData: {e}"))
     }
 
-    /// Writes the cache to its file, atomically.
+    /// Writes the cache to its file, atomically, keeping what other
+    /// processes wrote there since this one last read or wrote it
+    /// ([`crate::cache_merge`]: under a `flock` on the directory, the file on
+    /// disk is merged with ours before the write).
     ///
     /// A cache with no path — [`Cache::none`] — writes nothing and answers
     /// `Ok(false)`, which is not a failure: a run that asked for no file is
-    /// not a run that lost one.
+    /// not a run that lost one. Nothing new of ours (the driver's byte count
+    /// as at the last write) writes nothing either.
     pub fn save(&self) -> Result<bool, String> {
         let Some(path) = self.path.as_ref() else {
             return Ok(false);
         };
-        let data = self.data()?;
-        if data.is_empty()
-            || data.len() == self.saved_len.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let own = merge::data_len(&self.device, self.cache)?;
+        if own == 0 || own == self.saved_len.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(false);
         }
+        let directory = path.parent().unwrap_or(Path::new("."));
+        let _lock = merge::lock_dir(directory)?;
         // The same fingerprint `open` checked, not a fresh one: `save`
         // has only handles, and a cache file has to match the adapter that
         // will read it back.
         let fingerprint = self.fingerprint;
+        let known = *self.disk.lock();
+        let on_disk = Stamp::at(path);
+        let mut merged_from = 0usize;
+        let data = if merge::must_merge(on_disk, known) {
+            match read_checked(path, Some(fingerprint)) {
+                Ok((_, disk, _)) => {
+                    merged_from = disk.len();
+                    let out = merge::merged(&self.device, self.cache, &disk);
+                    drop(disk);
+                    out?
+                }
+                Err(why) => {
+                    tracing::debug!(?path, %why, "the pipeline cache on disk is not merged, only replaced");
+                    self.data()?
+                }
+            }
+        } else {
+            self.data()?
+        };
+        if data.is_empty() {
+            return Ok(false);
+        }
         let temporary = path.with_extension(format!("cache.{}.new", std::process::id()));
         let written = (|| {
             let file =
@@ -272,19 +305,24 @@ impl Cache {
             // The rename below is what makes the write atomic; the flush is
             // what makes the bytes reach the file before it happens.
             file.flush()
-                .map_err(|e| format!("flushing {temporary:?}: {e}"))
+                .map_err(|e| format!("flushing {temporary:?}: {e}"))?;
+            file.get_ref().metadata().map(|m| Stamp::of(&m)).map_err(|e| format!("stat {temporary:?}: {e}"))
         })();
-        let renamed = written.and_then(|()| {
-            fs::rename(&temporary, path).map_err(|e| format!("renaming into {path:?}: {e}"))
+        let renamed = written.and_then(|stamp| {
+            fs::rename(&temporary, path).map_err(|e| format!("renaming into {path:?}: {e}"))?;
+            Ok(stamp)
         });
-        if let Err(e) = renamed {
-            // A temporary left behind is a whole cache's worth of disk.
-            let _ = fs::remove_file(&temporary);
-            return Err(e);
-        }
-        self.saved_len
-            .store(data.len(), std::sync::atomic::Ordering::Relaxed);
-        tracing::debug!(?path, bytes = data.len(), "pipeline cache written");
+        let stamp = match renamed {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                // A temporary left behind is a whole cache's worth of disk.
+                let _ = fs::remove_file(&temporary);
+                return Err(e);
+            }
+        };
+        *self.disk.lock() = Some(stamp);
+        self.saved_len.store(own, std::sync::atomic::Ordering::Relaxed);
+        tracing::debug!(?path, bytes = data.len(), own, merged_from, "pipeline cache written");
         Ok(true)
     }
 
@@ -329,7 +367,7 @@ fn remove_orphans(directory: &Path) {
 
 /// Reads the header first and then exact `length` bytes in a single buffer,
 /// checking `want` when supplied before allocating a ~277 MiB payload buffer.
-fn read_checked(path: &Path, want: Option<u64>) -> Result<(u64, Vec<u8>), String> {
+fn read_checked(path: &Path, want: Option<u64>) -> Result<(u64, Vec<u8>, Stamp), String> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -337,10 +375,9 @@ fn read_checked(path: &Path, want: Option<u64>) -> Result<(u64, Vec<u8>), String
         }
         Err(e) => return Err(format!("{e}")),
     };
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("stat {path:?}: {e}"))?
-        .len();
+    let meta = file.metadata().map_err(|e| format!("stat {path:?}: {e}"))?;
+    let stamp = Stamp::of(&meta);
+    let file_len = meta.len();
     if file_len < HEADER as u64 {
         return Err(format!("{file_len} bytes is shorter than a header"));
     }
@@ -371,12 +408,13 @@ fn read_checked(path: &Path, want: Option<u64>) -> Result<(u64, Vec<u8>), String
     let len = usize::try_from(length).map_err(|_| "pipeline cache exceeds usize".to_owned())?;
     let mut body = vec![0u8; len];
     file.read_exact(&mut body).map_err(|e| format!("{e}"))?;
-    Ok((found, body))
+    Ok((found, body, stamp))
 }
 
 /// The bytes of a cache file written for `want`, or why it is not used.
+#[cfg(test)]
 fn read(path: &Path, want: u64) -> Result<Option<Vec<u8>>, String> {
-    read_checked(path, Some(want)).map(|(_, body)| Some(body))
+    read_checked(path, Some(want)).map(|(_, body, _)| Some(body))
 }
 
 #[cfg(test)]
@@ -488,7 +526,7 @@ mod tests {
         fs::write(&path, &bytes).expect("write cache");
 
         let pre = prefetch_async(&directory);
-        let (fp, body) = pre.handle.join().expect("join").expect("read");
+        let (fp, body, _) = pre.handle.join().expect("join").expect("read");
         assert_eq!(fp, 42);
         assert_eq!(body, b"hello");
         let _ = fs::remove_dir_all(&directory);

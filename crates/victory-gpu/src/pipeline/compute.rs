@@ -50,6 +50,12 @@ pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
 /// The command that binds the compute pipeline standing for `shaders`, making
 /// it on first use, or `None` where it cannot be made.
 pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
+    bind_or_prime(shaders, true)
+}
+
+/// [`bind_command`]; `bound` = a title bind (counted on the slot's `binds`,
+/// which orders the queue), not the warmer priming it.
+fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
     let shader = shaders.iter().find(|s| s.stage == "compute")?;
     if super::skipped_among(shaders).is_some() {
         return None;
@@ -70,7 +76,9 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
         // bind until it is done is a bind of no pipeline: its dispatches wait.
         if slot.cell.get().is_none() {
             let producer = *slot.producer.get_or_init(|| args_producer(shader_name(shader).as_deref()));
-            super::async_queue::note_blocked(&slot.binds, producer);
+            if bound {
+                super::async_queue::note_blocked(&slot.binds, producer);
+            }
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
                 let container_bytes = shader.container().len();
@@ -109,7 +117,7 @@ pub(crate) fn prime(container: &[u8]) -> bool {
     let shader = super::shader("compute", container);
     // `bind_command` starts the asynchronous compile on the first call and
     // answers `None` until it is done; the slot is what a later bind reads.
-    let _ = bind_command(&[shader]);
+    let _ = bind_or_prime(&[shader], false);
     true
 }
 
@@ -361,8 +369,15 @@ fn make(
     let Some(Inputs { layout, translation }) = build_inputs(device, shaders, shader) else {
         return Built::Done(None);
     };
-    if let Some(next) = lane.and_then(|cur| next_tier(cur, translation.spirv.len())) {
-        return Built::Requeue(next, translation.spirv.len());
+    let spirv_bytes = translation.spirv.len();
+    let next = lane.and_then(|cur| next_tier(cur, spirv_bytes));
+    // A job that would wait for giant capacity first asks the driver's caches
+    // (`giant_probe`): most giants a world load queues are cache hits.
+    let probe = super::giant_probe::wanted(lane, next, spirv_bytes);
+    if let Some(next) = next
+        && !probe
+    {
+        return Built::Requeue(next, spirv_bytes);
     }
     if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
         let dir = std::path::PathBuf::from(dir);
@@ -386,10 +401,21 @@ fn make(
             return Built::Done(None);
         }
     };
+    let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let began = std::time::Instant::now();
+    if probe {
+        let ask = || Pipeline::compute_cached(device, layout, &module, cache);
+        let hit = super::giant_probe::try_cached(ask, &hash.to_string(), spirv_bytes);
+        if let Some(pipeline) = hit {
+            victory_core::arena::trim_soon();
+            return made(device, shader, &translation.spirv, pipeline, began, true);
+        }
+        if let Some(next) = next {
+            return Built::Requeue(next, spirv_bytes);
+        }
+    }
     // A compile that never logs its end below is one the driver is still in
     // (or hung in): this line names it.
-    let spirv_bytes = translation.spirv.len();
     crate::shader_traits::note(&hash.to_string(), &translation.spirv);
     tracing::info!(hash = %hash, spirv_bytes, "a title compute pipeline is being compiled");
     // Serialize giant compute compiles (>512 KiB SPIR-V) so
@@ -399,7 +425,6 @@ fn make(
     // queued 200+ of these 20-70 s compiles behind each other.
     let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
     let _flight = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::compute_poison::fly(&hash.to_string()));
-    let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let result = Pipeline::compute(device, layout, &module, cache);
     drop(_flight);
     drop(_big_guard);
@@ -409,32 +434,48 @@ fn make(
         victory_core::arena::trim_soon();
     }
     match result {
-        Ok(pipeline) => {
-            victory_vulkan::shader_stats::log(device, pipeline.handle(), &labelled(shader));
-            super::vk_cache::save_compute_soon();
-            crate::frame_dump::label_pipeline(
-                victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
-                format!("compute:{}", victory_shaders::names::label(&hash.to_string())),
-            );
-            if crate::framecap::armed() {
-                crate::framecap::pipes::note_compute(
-                    victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
-                    &hash.to_string(),
-                    &translation.spirv,
-                );
-            }
-            tracing::info!(
-                hash = %hash,
-                ms = began.elapsed().as_secs_f64() * 1e3,
-                "a title compute pipeline is now a Vulkan pipeline"
-            );
-            Built::Done(Some(Arc::new(pipeline)))
-        }
+        Ok(pipeline) => made(device, shader, &translation.spirv, pipeline, began, false),
         Err(e) => {
             super::vulkan::compute_refused(shaders, &e);
             Built::Done(None)
         }
     }
+}
+
+/// A made pipeline's bookkeeping: statistics, cache save, labels, capture.
+fn made(
+    device: &victory_vulkan::device::Device,
+    shader: &Shader,
+    spirv: &[u8],
+    pipeline: Pipeline,
+    began: std::time::Instant,
+    cached: bool,
+) -> Built {
+    let hash = shader.hash();
+    victory_vulkan::shader_stats::log(device, pipeline.handle(), &labelled(shader));
+    // A giant used to be written at once (`save_compute_now`): one ~570 MB
+    // merge-and-write per cold giant came to 50 GB in 14 min of `precompile
+    // --giants` (gwarm-2). The spaced writer keeps it within
+    // `COMPUTE_SAVE_GAP` and the exit and signal saves cover the rest.
+    super::vk_cache::save_compute_soon();
+    crate::frame_dump::label_pipeline(
+        victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+        format!("compute:{}", victory_shaders::names::label(&hash.to_string())),
+    );
+    if crate::framecap::armed() {
+        crate::framecap::pipes::note_compute(
+            victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
+            &hash.to_string(),
+            spirv,
+        );
+    }
+    tracing::info!(
+        hash = %hash,
+        ms = began.elapsed().as_secs_f64() * 1e3,
+        cached,
+        "a title compute pipeline is now a Vulkan pipeline"
+    );
+    Built::Done(Some(Arc::new(pipeline)))
 }
 
 /// `VICTORY_REFUSED_DUMP=dir`: the containers of a pipeline that did not
@@ -453,112 +494,5 @@ pub(super) fn dump_refused(shaders: &[Arc<Shader>]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pipeline::async_make::Lane;
-
-    #[test]
-    fn mid_sized_core_compute_shaders_avoid_big_compute_starvation() {
-        assert_eq!(lane_for_container(8_540), Lane::Compute);
-        assert_eq!(lane_for_container(13_180), Lane::Compute);
-        assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER), Lane::Compute);
-        assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER + 1), Lane::BigCompute);
-        assert_eq!(lane_for_container(65_000), Lane::BigCompute);
-
-        assert_eq!(next_tier(Lane::Compute, 64 * 1024), None);
-        assert_eq!(next_tier(Lane::Compute, BIG_SPIRV + 1), Some(Lane::BigCompute));
-        assert_eq!(next_tier(Lane::Compute, 192 * 1024), Some(Lane::BigCompute));
-        assert_eq!(next_tier(Lane::Compute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
-        assert_eq!(next_tier(Lane::BigCompute, BIG_SPIRV + 1), None);
-        assert_eq!(next_tier(Lane::BigCompute, 192 * 1024), None);
-        assert_eq!(next_tier(Lane::BigCompute, 295 * 1024), None);
-        assert_eq!(next_tier(Lane::BigCompute, GIANT_SPIRV), None);
-        assert_eq!(next_tier(Lane::BigCompute, GIANT_SPIRV + 1), Some(Lane::GiantCompute));
-        assert_eq!(next_tier(Lane::GiantCompute, GIANT_SPIRV + 1), None);
-    }
-
-    #[test]
-    fn raytracing_compute_queues_behind_lighting_and_culling() {
-        let big = 545 * 1024;
-        for critical in [
-            "tiled_lighting:CS_ClusterLightsWorldSpace",
-            "tiled_lighting:CS_GenerateMaterialMasks",
-            "CS_GenerateMaterialMasks",
-            "CS_MaterialTiles",
-            "CS_MaterialTilesInitial",
-            "CS_ResetMaterialTilesIndirectArgs",
-            "CS_SetMaterialTileIndirectArgs",
-            "subsurfacescatter:CS_SubsurfaceScatter",
-            "InstanceCulling:CS_Tree_BatchCull",
-            "meshlet_culling:CS_MeshletCull",
-            "scattering_transmittance_system:CS_SkyRadianceCache_Camera_Gather",
-            "scattering_transmittance_system:CS_ReconstructRaymarchClassifiedNoAlpha",
-            "deferred_tiled:CS_DepthProcessingHBO",
-            "deferred_lighting:LightMixOutputCS_Scene_Lights",
-            "indirect_diffuse_lighting:CS_FinalGather_0_1_1_0",
-            "indirect_light_probes:CS_IrradianceCache_Shade",
-        ] {
-            let p = rt_adjusted(Some(critical), big);
-            assert_eq!(
-                p, big,
-                "{critical} should get tier-0 bytes priority ahead of secondary compute shaders"
-            );
-        }
-        let gather = rt_adjusted(
-            Some("scattering_transmittance_system:CS_Gather_Classified_0"),
-            64 * 1024,
-        );
-        assert_eq!(gather, NORMAL_TIER + 64 * 1024);
-        let secondary = rt_adjusted(Some("ambient:CS_SecondaryPass"), 64 * 1024);
-        assert_eq!(secondary, NORMAL_TIER + 64 * 1024);
-        assert!(rt_adjusted(Some("scattering_transmittance_system:CS_SkyRadianceCache_Camera_Gather"), 9 * 1024) < secondary);
-        assert_eq!(rt_adjusted(None, big), NORMAL_TIER + big);
-        // Even a much smaller RT/particle/screenprobe shader sorts after a bigger normal one.
-        for deferred in [
-            "raytracing:CS_RaytracingResolve_Reflections",
-            "rtdirectionalshadows:CS_RTShadowTrace",
-            "sr_tracing:CS_Trace",
-            "sr_denoising:CS_Denoise",
-            "CS_RayMiss_Primary",
-            "indirect_diffuse_lighting:CS_ScreenProbes_ActivateRays",
-            "GpuParticleUpdate_Main",
-            "GpuParticleEmit_Sparks",
-        ] {
-            let p = rt_adjusted(Some(deferred), 16 * 1024);
-            assert!(p > secondary && p > big, "{deferred} should queue behind lighting/culling");
-        }
-    }
-
-    #[test]
-    fn only_multi_mib_compiles_hold_the_serializing_lock() {
-        assert!(SERIALIZED_SPIRV > 512 * 1024);
-        assert!(SERIALIZED_SPIRV > GIANT_SPIRV);
-    }
-}
-
-#[cfg(test)]
-mod producer_tests {
-    use super::args_producer;
-
-    #[test]
-    fn culling_kernels_are_args_producers() {
-        assert!(args_producer(Some("meshlet_culling:CS_BatchCullInitArgs")));
-        assert!(args_producer(Some("InstanceCulling:CS_Tree_BatchCull")));
-        assert!(!args_producer(Some("sky_scattering:CS_Foo")));
-        assert!(!args_producer(None));
-    }
-}
-
-#[cfg(test)]
-mod single_source_tests {
-    /// The run and the offline warm must not grow a second way to translate
-    /// or to create a compute pipeline: each appears once in this file.
-    #[test]
-    fn translation_and_creation_have_one_call_site() {
-        let src = include_str!("compute.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap()];
-        assert_eq!(code.matches("translate_or_cached(").count(), 1);
-        assert_eq!(code.matches("Pipeline::compute(").count(), 1);
-        assert_eq!(code.matches("build_inputs(").count(), 2, "definition and `make`");
-    }
-}
+#[path = "compute_tests.rs"]
+mod tests;

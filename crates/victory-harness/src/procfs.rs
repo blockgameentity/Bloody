@@ -257,7 +257,13 @@ fn ptrace_fallback_stacks(pid: u32) -> Vec<String> {
         .collect();
     tids.sort();
 
-    let mut out = Vec::new();
+    let execs = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map(|m| crate::ptrace_frames::executables(&m))
+        .unwrap_or_default();
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).ok();
+    // (header line, rip, return addresses): read while each thread is
+    // stopped, named after every thread is let go (naming loads DWARF).
+    let mut stopped: Vec<(String, u64, Vec<u64>)> = Vec::new();
     for tid in tids {
         let name = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
             .map(|s| s.trim().to_owned())
@@ -288,10 +294,12 @@ fn ptrace_fallback_stacks(pid: u32) -> Vec<String> {
                     let map = mapping_of(pid, regs.rip)
                         .and_then(|m| m.split_whitespace().last().map(str::to_owned))
                         .unwrap_or_else(|| "?".to_owned());
-                    out.push(format!(
+                    let header = format!(
                         "ptrace thread {tid} \"{name}\" rip={:#x} ({map}) rsp={:#x} rbp={:#x}",
                         regs.rip, regs.rsp, regs.rbp
-                    ));
+                    );
+                    let rets = mem.as_ref().map(|m| crate::ptrace_frames::scan(m, &execs, regs.rsp)).unwrap_or_default();
+                    stopped.push((header, regs.rip, rets));
                 }
             }
             libc::ptrace(
@@ -301,6 +309,12 @@ fn ptrace_fallback_stacks(pid: u32) -> Vec<String> {
                 std::ptr::null_mut::<libc::c_void>(),
             );
         }
+    }
+    let mut namer = crate::ptrace_frames::Namer::default();
+    let mut out = Vec::new();
+    for (header, rip, rets) in stopped {
+        out.push(header);
+        out.extend(crate::ptrace_frames::frame_lines(&execs, &mut namer, rip, &rets));
     }
     out
 }
@@ -330,6 +344,24 @@ fn ptrace_fallback_stacks(_pid: u32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_status_kb;
+
+    /// A real stopped process: `sleep` waits in libc, and the fallback now
+    /// names that wait instead of printing a bare `rip`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_ptrace_fallback_names_a_sleeping_childs_libc_wait() {
+        let Ok(mut child) = std::process::Command::new("sleep").arg("3").spawn() else {
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let lines = super::ptrace_fallback_stacks(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let text = lines.join("\n");
+        eprintln!("{text}");
+        assert!(text.contains("ptrace thread"), "{text}");
+        assert!(text.contains("      at libc.so.6+0x") && text.contains("sleep"), "{text}");
+    }
 
     #[test]
     fn parse_status_kb_reads_pss_and_vmrss() {

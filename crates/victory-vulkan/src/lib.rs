@@ -23,6 +23,7 @@ pub mod budget;
 pub mod buffer;
 pub mod capture;
 pub mod cache;
+mod cache_merge;
 pub mod checkpoints;
 pub mod command;
 pub mod copy_memory;
@@ -50,6 +51,7 @@ pub mod image_alloc;
 pub mod instance;
 pub mod loader;
 pub mod local_read;
+pub mod mesh_test;
 pub mod mirror;
 pub mod overlay;
 pub mod pipeline;
@@ -106,6 +108,8 @@ mod dynamic_tests;
 mod gates;
 #[cfg(test)]
 mod heap_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod cache_tests;
 #[cfg(test)]
 mod image_alloc_tests;
 #[cfg(test)]

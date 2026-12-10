@@ -450,7 +450,6 @@ pub(crate) fn builder_rests(why: &'static str) {
 }
 
 /// `VICTORY_BVH_BUILDER=1`.
-#[cfg(windows)]
 pub(crate) fn builder_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
@@ -1392,6 +1391,8 @@ pub(crate) mod unbound;
 mod integer_inputs;
 #[cfg(not(windows))]
 mod giant_permit;
+#[cfg(not(windows))]
+mod giant_probe;
 mod big_gate;
 mod compute_poison;
 mod storage_textures;

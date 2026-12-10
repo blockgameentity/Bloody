@@ -669,8 +669,8 @@ fn precompile(options: args::Precompile) -> Result<()> {
         println!("Precompiling on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
     }
     #[cfg(not(windows))]
-    if options.compute_only {
-        return warm_compute::run(options.paths, &options.compute_from, jobs, options.limit);
+    if options.compute_only || options.giants {
+        return warm_compute::run(options.paths, &options.compute_from, jobs, options.limit, options.giants);
     }
     translate::precompile(options.paths.clone(), jobs)?;
     #[cfg(windows)]
@@ -686,7 +686,7 @@ fn precompile(options: args::Precompile) -> Result<()> {
     {
         let _ = (options.again, options.used, options.these);
         warm_vulkan::precompile(options.limit, jobs)?;
-        warm_compute::run(options.paths, &options.compute_from, jobs, options.limit)
+        warm_compute::run(options.paths, &options.compute_from, jobs, options.limit, false)
     }
 }
 

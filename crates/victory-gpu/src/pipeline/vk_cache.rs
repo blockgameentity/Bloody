@@ -230,9 +230,28 @@ pub fn compute_cache(device: &Device) -> Option<&'static Cache> {
         .as_ref()
 }
 
+/// Set by an offline warm that writes the compute cache on its own
+/// checkpoints: the spaced writer then stays out of the way (each write is
+/// ~1.1 GB of I/O with the merge).
+static COMPUTE_BY_CALLER: AtomicBool = AtomicBool::new(false);
+
+/// The caller writes the compute cache itself from now on (an offline warm).
+pub fn compute_saves_by_caller() {
+    COMPUTE_BY_CALLER.store(true, Ordering::Release);
+}
+
+/// Least time between two writes of the compute cache (20x the last write
+/// when that is longer). The file is ~570 MB and a merge-on-save reads it
+/// back first, so one write costs ~1.1 GB of I/O: every 10 s during a
+/// giant-heavy load was tens of GB an hour.
+pub(crate) const COMPUTE_SAVE_GAP: Duration = Duration::from_secs(120);
+
 /// Saves the compute pipeline cache on a detached background thread so a
 /// worker never blocks on `vkGetPipelineCacheData`.
 pub(crate) fn save_compute_soon() {
+    if COMPUTE_BY_CALLER.load(Ordering::Acquire) {
+        return;
+    }
     let Some(Some(cache)) = COMPUTE_CACHE.get() else {
         return;
     };
@@ -241,11 +260,12 @@ pub(crate) fn save_compute_soon() {
         &COMPUTE_SCHEDULED,
         &COMPUTE_DIRTY,
         &LAST_COMPUTE_SAVE,
-        Duration::from_secs(10),
+        COMPUTE_SAVE_GAP,
         "compute-cache-save",
         false,
     );
 }
+
 
 /// How many times the file has been written.
 pub(crate) fn saves() -> u64 {
@@ -271,6 +291,22 @@ mod tests {
         // A 2 s write: 40 s spacing, 4 s ago leaves 36 s.
         assert_eq!(save_wait(Some((Duration::from_secs(4), Duration::from_secs(2))), GAP), Duration::from_secs(36));
     }
+
+    /// The ~570 MB compute cache: a burst of giants finishing one after
+    /// another is written at most once per 120 s (gwarm-2 wrote it once per
+    /// giant, 50 GB in 14 min), longer when one write is slow.
+    #[test]
+    fn the_compute_cache_is_written_at_most_every_two_minutes() {
+        let wait = |since: u64, cost_ms: u64| {
+            save_wait(Some((Duration::from_secs(since), Duration::from_millis(cost_ms))), COMPUTE_SAVE_GAP)
+        };
+        assert_eq!(wait(1, 3000), Duration::from_secs(119));
+        assert_eq!(wait(30, 3000), Duration::from_secs(90));
+        assert_eq!(wait(30, 10_000), Duration::from_secs(170));
+        // A whole giant compile (~20-60 s) later the gap is still not over.
+        assert!(wait(60, 3000) >= Duration::from_secs(60));
+    }
+
 
     /// A pipeline made while a write runs (or after the last write was
     /// scheduled) is not lost: the writer goes round again.

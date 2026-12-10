@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::hot_pipelines::{Entry, parse_line};
 
 /// How often the cache file is written while compiles go on.
-pub const SAVE_EVERY: Duration = Duration::from_secs(60);
+pub const SAVE_EVERY: Duration = Duration::from_secs(300);
 
 /// How often the warm looks at its own memory.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
@@ -134,6 +134,61 @@ pub fn order_biggest_first(jobs: &mut [Job]) {
     });
 }
 
+/// Keeps the jobs whose translated SPIR-V is giant (above the size that takes
+/// a giant permit at run time, `compute::SERIALIZED_SPIRV`), each sized by its
+/// SPIR-V, translated on `threads` threads (cached per translator build, as a
+/// run translates). Answers the giants and how many did not translate.
+pub fn keep_giants(jobs: Vec<Job>, threads: usize) -> (Vec<Job>, usize) {
+    let next = AtomicUsize::new(0);
+    let refused = AtomicUsize::new(0);
+    let sizes: Vec<AtomicUsize> = jobs.iter().map(|_| AtomicUsize::new(0)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, jobs.len().max(1)) {
+            s.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(at) else { break };
+                    let shader = super::shader("compute", &job.container);
+                    match victory_shaders::fast_cache::translate_or_cached(shader.hash(), shader.container()) {
+                        Ok((t, _)) => {
+                            sizes[at].store(t.spirv.len(), Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let giants = jobs
+        .into_iter()
+        .zip(sizes)
+        .filter_map(|(mut job, size)| {
+            let size = size.into_inner();
+            (size > super::compute::SERIALIZED_SPIRV).then(|| {
+                job.size = size;
+                job
+            })
+        })
+        .collect();
+    (giants, refused.into_inner())
+}
+
+/// `(hits, misses)` of the giant cache probe so far (`giant_probe`): a hit
+/// is a giant already in the compute cache, skipped in milliseconds.
+pub fn probe_counts() -> (u64, u64) {
+    let c = super::giant_probe::counts();
+    (c[0], c[1])
+}
+
+/// This process's resident and peak resident memory in MiB (`None` off Linux).
+pub fn rss_mib() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss = super::giant_permit::status_mib(&status, "VmRSS")?;
+    Some((rss, super::giant_permit::status_mib(&status, "VmHWM").unwrap_or(rss)))
+}
+
 /// Whether `container` is a compute program (and only that).
 pub fn is_compute(container: &[u8]) -> bool {
     super::compute::is_compute_container(container)
@@ -173,6 +228,7 @@ pub struct Done<'a> {
 /// `giant_permit` (`threads` at once while `MemAvailable` allows).
 pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> Report {
     let began = Instant::now();
+    super::vk_cache::compute_saves_by_caller();
     let threads = threads.clamp(1, jobs.len().max(1));
     super::giant_permit::set_max_parallel(threads);
     let next = AtomicUsize::new(0);

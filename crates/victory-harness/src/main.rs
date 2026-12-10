@@ -31,6 +31,8 @@ mod picture;
 mod picture_diff;
 mod picture_stats;
 mod procfs;
+#[cfg(target_os = "linux")]
+mod ptrace_frames;
 mod repeat;
 mod report;
 mod report_counters;
