@@ -243,3 +243,12 @@ pub(crate) fn log_queue_depth() {
         "compile queue depth"
     );
 }
+
+/// Total jobs queued on every compile lane (the settled-frame gate).
+pub(crate) fn queue_total() -> u64 {
+    use super::async_make::{pending, Lane};
+    [Lane::FastGraphics, Lane::Lighting, Lane::Graphics, Lane::GiantGraphics, Lane::Compute, Lane::BigCompute, Lane::GiantCompute]
+        .iter()
+        .map(|l| pending(*l))
+        .sum()
+}

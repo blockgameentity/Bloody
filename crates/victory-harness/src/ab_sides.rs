@@ -25,13 +25,15 @@ pub struct AbOptions {
     pub passes: bool,
     /// `MemAvailable` needed before each load, GiB.
     pub need_gib: u64,
+    /// First-bind translations a side may make before it is INVALID (its warm did not serve it).
+    pub max_misses: u64,
     /// How long to wait for it.
     pub ram_wait: Duration,
 }
 
 impl Default for AbOptions {
     fn default() -> Self {
-        AbOptions { sides: Vec::new(), skip_warm: false, warm_only: false, passes: false, need_gib: 14, ram_wait: Duration::from_secs(900) }
+        AbOptions { sides: Vec::new(), skip_warm: false, warm_only: false, passes: false, need_gib: 14, max_misses: 50, ram_wait: Duration::from_secs(900) }
     }
 }
 

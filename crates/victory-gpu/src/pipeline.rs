@@ -1380,6 +1380,15 @@ pub(crate) mod draw_state;
 mod counters;
 #[cfg(not(windows))]
 pub(crate) use counters::log_queue_depth;
+#[cfg(not(windows))]
+pub(crate) use counters::queue_total;
+#[cfg(windows)]
+pub(crate) fn queue_total() -> u64 { 0 }
+#[cfg(not(windows))]
+pub(crate) use unbound::total as null_bind_total;
+#[cfg(windows)]
+pub(crate) fn null_bind_total() -> u64 { 0 }
+pub(crate) use vulkan::pending as pending_binds;
 #[cfg(windows)]
 pub(crate) fn log_queue_depth() {}
 #[cfg(not(windows))]

@@ -1642,6 +1642,7 @@ extern "win64" fn present(
     }
     crate::isolator::on_present();
     crate::frame_dump::on_present(frame, shown_resource);
+    crate::settled::on_present(frame, shown_resource);
     crate::framecap::on_present(frame, shown_resource);
     crate::screenshot::capture_frame(frame, shown_resource);
     // The window, when this run has one: the frame is blitted into its

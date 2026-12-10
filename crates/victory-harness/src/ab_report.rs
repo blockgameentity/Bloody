@@ -21,6 +21,10 @@ pub struct SideResult {
     pub aborted: Option<String>,
     /// The side was warmed only, never loaded.
     pub warmed_only: bool,
+    /// First-bind translations and bind->compile latency (`ab_misses`).
+    pub misses: Option<crate::ab_misses::Misses>,
+    /// Why this side is not comparable: its warm did not serve its run.
+    pub invalid: Option<String>,
 }
 
 impl SideResult {
@@ -41,6 +45,8 @@ impl SideResult {
             xid: r.kernel_xid(),
             aborted: None,
             warmed_only: false,
+            misses: None,
+            invalid: None,
         }
     }
 
@@ -140,6 +146,17 @@ pub fn lines(results: &[SideResult], aborted: Option<&str>) -> Vec<String> {
         }
     }
     out.push(String::new());
+    out.push("warm served the run? (first-bind translations = cache misses; INVALID = deltas against it measure the cache):".to_owned());
+    for r in results.iter().filter(|r| !r.warmed_only) {
+        match &r.misses {
+            Some(m) => out.push(format!("  {:<22} {}{}", r.name, m.line(), r.invalid.as_ref().map_or(String::new(), |_| "  INVALID".to_owned()))),
+            None => out.push(format!("  {:<22} no log to read", r.name)),
+        }
+        if let Some(why) = &r.invalid {
+            out.push(format!("  {:<22}   INVALID: {why}", ""));
+        }
+    }
+    out.push(String::new());
     out.push("lit-world (non-zero % of the priority passes, by shader-family name):".to_owned());
     for r in results {
         match &r.lit {
@@ -180,7 +197,7 @@ pub fn json(results: &[SideResult], aborted: Option<&str>) -> String {
         .iter()
         .map(|r| {
             format!(
-                "{{\"name\":{},\"env\":{},\"verdict\":{},\"frames\":{},\"fps_p50\":{},\"fps_low1\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"pss_peak\":{},\"xid\":{},\"perf\":{},\"lit_world\":{}}}",
+                "{{\"name\":{},\"env\":{},\"verdict\":{},\"frames\":{},\"fps_p50\":{},\"fps_low1\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"pss_peak\":{},\"xid\":{},\"perf\":{},\"lit_world\":{},\"misses\":{},\"invalid\":{}}}",
                 json_quoted(&r.name),
                 json_quoted(&r.env),
                 json_quoted(&r.verdict),
@@ -192,7 +209,9 @@ pub fn json(results: &[SideResult], aborted: Option<&str>) -> String {
                 r.pss_peak,
                 r.xid.as_deref().map_or_else(|| "null".to_owned(), json_quoted),
                 r.perf.json(),
-                r.lit.as_ref().map_or_else(|| "null".to_owned(), LitWorld::json)
+                r.lit.as_ref().map_or_else(|| "null".to_owned(), LitWorld::json),
+                r.misses.as_ref().map_or_else(|| "null".to_owned(), |m| m.json(r.invalid.is_some())),
+                r.invalid.as_deref().map_or_else(|| "null".to_owned(), json_quoted)
             )
         })
         .collect();

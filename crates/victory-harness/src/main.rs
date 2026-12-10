@@ -29,6 +29,8 @@ mod hot_pipelines;
 mod hot_shaders;
 mod idle_probe;
 mod lit_clock;
+mod pending_at;
+mod ab_misses;
 mod milestones;
 mod milestones_report;
 mod kernel_fault;

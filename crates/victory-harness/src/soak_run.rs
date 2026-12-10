@@ -131,7 +131,7 @@ pub fn soak_with_env(
     let image_base = Arc::new(AtomicU64::new(0));
     let active_readers = Arc::new(AtomicUsize::new(0));
     let stop_matched = Arc::new(AtomicBool::new(false));
-    let stop_on: Arc<Option<String>> = Arc::new(options.stop_on.clone().or_else(|| options.frame_capture.is_some().then(|| crate::frame_capture::WRITTEN_LINE.to_owned())));
+    let stop_on: Arc<Option<String>> = Arc::new(crate::frame_capture::default_stop(options));
     let until_frame = options.until_frame;
     let wait_shot = options.screenshot.is_some();
 
@@ -583,6 +583,7 @@ pub fn soak_with_env(
             .zip(frame_capture_dir.as_deref())
             .map(|(asked, dir)| crate::frame_capture::FrameCapture::collect(asked, dir)),
         golden,
+        pending_at: crate::pending_at::PendingAt::load(std::path::Path::new(&log_file)),
         blocker: (options.frame_dump || passes_md_path.exists())
             .then(|| crate::blocker::Blocker::load(&options.out, Some(std::path::Path::new(&log_file)))),
         gpu_lock: crate::gpu_lock::GpuLock::from_env(),

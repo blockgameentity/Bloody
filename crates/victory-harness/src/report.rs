@@ -178,6 +178,8 @@ pub struct Report {
     pub frame_capture: Option<crate::frame_capture::FrameCapture>,
     /// Why the world frame is black: the chain of frame-sized targets, the first empty one and why.
     pub blocker: Option<crate::blocker::Blocker>,
+    /// What the compile queue still owed at the capture or dump.
+    pub pending_at: Option<crate::pending_at::PendingAt>,
     /// How long `scripts/gpu` made this run wait for the GPU lock.
     pub gpu_lock: Option<crate::gpu_lock::GpuLock>,
     /// The automatic pipeline warm that ran before the child.
@@ -245,6 +247,7 @@ impl Report {
             golden: None,
             frame_capture: None,
             blocker: None,
+            pending_at: None,
             gpu_lock: None,
             warm: None,
             perf: None,
