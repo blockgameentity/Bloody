@@ -26,7 +26,7 @@
 //! the frame's present. See `collect` for what is and is not captured.
 
 mod cleared;
-mod collect;
+pub(crate) mod collect;
 mod hostargs;
 mod roots;
 mod snap;

@@ -128,6 +128,7 @@ pub mod pipeline;
 // Not gated: nothing in it calls host D3D12, which is the point of it.
 pub mod record;
 mod framecap;
+mod table_watch;
 pub mod framereplay;
 #[cfg(windows)]
 mod picked;
