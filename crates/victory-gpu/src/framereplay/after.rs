@@ -73,6 +73,41 @@ pub(crate) fn report(text: &mut String, streams: &[(usize, Stream)]) {
     let _ = writeln!(text, "  by stream (non-empty/draws): {}", rows.join(" "));
 }
 
+
+/// One stream's digest after it finished: a hash of the root-target spans its submission kept
+/// (what its root pointers name: constants, UAVs, culling output) and one of its indirect
+/// records. Two replays of one capture that differ at a stream name the first stream whose
+/// results are not deterministic (`digests.txt`, `digest-spans.txt` in `--out`).
+pub(crate) fn digest(si: usize, sub: &[CmdRec], kept: &[victory_vulkan::capture::model::HostData], mem: &mut dyn Mem, spans: &mut String) -> String {
+    let mut roots = xxhash_rust::xxh3::Xxh3::new();
+    let mut n = 0;
+    for h in kept.iter().filter(|h| h.submission as usize == si) {
+        let hash: u64 = mem.bytes(h.buffer, h.offset, h.len).map_or(0, |b| xxhash_rust::xxh3::xxh3_64(b));
+        roots.update(&hash.to_le_bytes());
+        n += 1;
+        let _ = writeln!(spans, "{si} {:#x} {} {hash:016x}", h.title, h.len);
+    }
+    let mut records = xxhash_rust::xxh3::Xxh3::new();
+    let mut m = 0;
+    for rec in sub {
+        let Some((kind, buffer, offset, count)) = args::of(rec) else { continue };
+        if let Some(b) = mem.bytes(buffer, offset, kind.stride() * u64::from(count.max(1))) {
+            records.update(b);
+        }
+        m += 1;
+    }
+    format!("stream {si} roots {:016x} ({n} spans) records {:016x} ({m})", roots.digest(), records.digest())
+}
+
+/// `VICTORY_REPLAY_DIGEST_VS=<digests.txt>` of another replay of the same capture: the first
+/// stream whose digest differs, or that all agree.
+pub(crate) fn compare_digests(mine: &[String], theirs: &str) -> String {
+    let theirs: Vec<&str> = theirs.lines().collect();
+    match mine.iter().zip(&theirs).find(|(a, b)| a.as_str() != **b) {
+        Some((a, b)) => format!("digest: FIRST DIFFERENCE at {a}  (other replay: {b})"),
+        None => format!("digest: all {} streams agree with the other replay", mine.len().min(theirs.len())),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +139,12 @@ mod tests {
         report(&mut text, &[(75, s)]);
         assert!(text.contains("1 of 3 non-empty (1 unreadable)"), "{text}");
         assert!(text.contains("75:1/3 (623 work)"), "{text}");
+    }
+
+    #[test]
+    fn digests_name_the_first_stream_that_differs() {
+        let mine = vec!["stream 0 roots 1".to_owned(), "stream 1 roots 2".to_owned()];
+        assert!(compare_digests(&mine, "stream 0 roots 1\nstream 1 roots 9\n").contains("FIRST DIFFERENCE at stream 1 roots 2"));
+        assert!(compare_digests(&mine, "stream 0 roots 1\nstream 1 roots 2\n").contains("all 2 streams agree"));
     }
 }

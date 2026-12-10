@@ -186,6 +186,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let skip = super::skip::Skip::from_env();
     let mut skipped_draws = 0usize;
     let mut after_rows: Vec<(usize, super::after::Stream)> = Vec::new();
+    let (mut digests, mut digest_spans) = (Vec::new(), String::new());
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
@@ -262,6 +263,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
             }
             if ms.is_empty() {
                 after_rows.push((si, super::after::read(&open.submissions[si], &mut hosts)));
+                digests.push(super::after::digest(si, &open.submissions[si], &meta.host_data, &mut hosts, &mut digest_spans));
             }
         }
         ms.push(t.elapsed().as_secs_f64() * 1e3);
@@ -346,6 +348,18 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 Err(e) => {
                     skipped += 1;
                     tracing::info!(%e, image = format_args!("{raw:#x}"), "replay: pass target not read back");
+                }
+            }
+        }
+        let _ = std::fs::write(dir.join("digests.txt"), digests.join("\n") + "\n");
+        let _ = std::fs::write(dir.join("digest-spans.txt"), &digest_spans);
+        if let Ok(other) = std::env::var("VICTORY_REPLAY_DIGEST_VS") {
+            match std::fs::read_to_string(&other) {
+                Ok(t) => {
+                    let _ = writeln!(text, "{}", super::after::compare_digests(&digests, &t));
+                }
+                Err(e) => {
+                    let _ = writeln!(text, "digest: {other}: {e}");
                 }
             }
         }
