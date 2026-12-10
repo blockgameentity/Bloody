@@ -302,6 +302,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("lazy.{name}"), v.load(Relaxed)));
     }
+    out.push(("stamp.odd_old".to_owned(), super::stamp_cas::odd_count()));
 }
 
 /// Stores `value` at the texture-slot word of descriptor slot `slot` (`+24`).
