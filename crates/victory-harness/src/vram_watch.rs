@@ -74,7 +74,7 @@ impl Watch {
 
     /// Called every poll; asks `nvidia-smi` (the guarded helper, 10 s deadline) once per [`EVERY`], and
     /// never once the card is in trouble. `gpu_waits`: the child has logged a GPU timeline wait.
-    pub fn tick(&mut self, pid: u32, gpu_waits: bool) -> bool {
+    pub fn tick(&mut self, pid: u32, gpu_waits: bool, tail: &parking_lot::Mutex<std::collections::VecDeque<String>>) -> bool {
         let ask = || {
             let card = crate::vram::now().map(|v| v.used);
             let own = crate::gpu_strikes::nvidia_smi(&["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
@@ -82,11 +82,13 @@ impl Watch {
             (card, own)
         };
         let kernel = |within: Duration| crate::report::kernel_xid(within);
-        self.tick_with(gpu_waits, ask, kernel)
+        // The child's own card-level lines: the one matcher `ab_sides::card_level` also uses after a side.
+        let log = || crate::ab_sides::card_level(tail.lock().iter().map(String::as_str), None, 0);
+        self.tick_with(gpu_waits, ask, log, kernel)
     }
 
     /// [`Watch::tick`] with the two outside calls injected, so a test can count them.
-    pub fn tick_with(&mut self, gpu_waits: bool, ask: impl FnOnce() -> (Option<u64>, Option<u64>), kernel: impl FnOnce(Duration) -> Option<String>) -> bool {
+    pub fn tick_with(&mut self, gpu_waits: bool, ask: impl FnOnce() -> (Option<u64>, Option<u64>), log: impl FnOnce() -> Option<String>, kernel: impl FnOnce(Duration) -> Option<String>) -> bool {
         if !self.on() || self.trouble.is_some() {
             return self.breach.is_some();
         }
@@ -96,6 +98,8 @@ impl Watch {
         let began = *self.began.get_or_insert_with(Instant::now);
         if gpu_waits {
             self.trouble = Some("the child waits on a GPU timeline value".to_owned());
+        } else if let Some(why) = log() {
+            self.trouble = Some(format!("card-level line in the child's log: {why}"));
         } else if self.kernel_checked.is_none_or(|t| t.elapsed() >= KERNEL_EVERY) {
             self.kernel_checked = Some(Instant::now());
             if let Some(x) = kernel(began.elapsed() + Duration::from_secs(5)) {
@@ -159,12 +163,12 @@ mod trouble_tests {
         let mut w = watch();
         let mut calls = 0;
         // A GPU timeline wait flags trouble: nvidia-smi is not asked.
-        assert!(!w.tick_with(true, || { calls += 1; (Some(1), None) }, |_| None));
+        assert!(!w.tick_with(true, || { calls += 1; (Some(1), None) }, || None, |_| None));
         assert_eq!(calls, 0);
         assert!(w.trouble.is_some());
         // And it stays off, however long we wait.
         w.last = Some(Instant::now() - EVERY * 5);
-        assert!(!w.tick_with(false, || { calls += 1; (Some(1), None) }, |_| None));
+        assert!(!w.tick_with(false, || { calls += 1; (Some(1), None) }, || None, |_| None));
         assert_eq!(calls, 0);
     }
 
@@ -172,7 +176,7 @@ mod trouble_tests {
     fn a_kernel_line_flags_trouble_before_the_query() {
         let mut w = watch();
         let mut calls = 0;
-        w.tick_with(false, || { calls += 1; (Some(1), None) }, |_| Some("Xid 109".into()));
+        w.tick_with(false, || { calls += 1; (Some(1), None) }, || None, |_| Some("Xid 109".into()));
         assert_eq!(calls, 0);
         assert!(w.trouble.as_deref().unwrap().contains("Xid 109"));
     }
@@ -180,19 +184,46 @@ mod trouble_tests {
     #[test]
     fn a_smi_that_stops_answering_is_card_level_and_ends_the_queries() {
         let mut w = watch();
-        assert!(!w.tick_with(false, || (Some(5000), None), |_| None));
+        assert!(!w.tick_with(false, || (Some(5000), None), || None, |_| None));
         w.last = Some(Instant::now() - EVERY * 2);
-        assert!(!w.tick_with(false, || (None, None), |_| None));
+        assert!(!w.tick_with(false, || (None, None), || None, |_| None));
         assert!(w.trouble.as_deref().unwrap().contains("did not answer"));
         let mut calls = 0;
         w.last = Some(Instant::now() - EVERY * 2);
-        w.tick_with(false, || { calls += 1; (None, None) }, |_| None);
+        w.tick_with(false, || { calls += 1; (None, None) }, || None, |_| None);
         assert_eq!(calls, 0);
     }
 
     #[test]
     fn a_healthy_card_is_queried_and_can_breach() {
         let mut w = watch();
-        assert!(w.tick_with(false, || (Some(21000), None), |_| None));
+        assert!(w.tick_with(false, || (Some(21000), None), || None, |_| None));
+    }
+}
+
+#[cfg(test)]
+mod log_scan_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_level_log_line_flags_trouble_and_stops_queries() {
+        for line in ["x NVRM can't alloc VA space", "GPU is probably locked", "FAULT_UNBOUND_INST_BLOCK", "TLB invalidation failed", "GSP Timeout", "vkCreateDevice failed", "NVRM: Xid 154"] {
+            let tail = parking_lot::Mutex::new(std::collections::VecDeque::from(vec!["fine".to_owned(), line.to_owned()]));
+            let mut w = Watch::new(Some(20000));
+            let mut calls = 0;
+            let log = || crate::ab_sides::card_level(tail.lock().iter().map(String::as_str), None, 0);
+            w.tick_with(false, || { calls += 1; (Some(1), None) }, log, |_| None);
+            assert_eq!(calls, 0, "{line}");
+            assert!(w.trouble.as_deref().unwrap().contains("child's log"), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_log_leaves_the_watch_querying() {
+        let mut w = Watch::new(Some(20000));
+        let mut calls = 0;
+        w.tick_with(false, || { calls += 1; (Some(1), None) }, || None, |_| None);
+        assert_eq!(calls, 1);
+        assert!(w.trouble.is_none());
     }
 }
