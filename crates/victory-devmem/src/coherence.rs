@@ -120,6 +120,19 @@ impl Coherence {
         self.g.values().filter(|e| e.state == Some(State::Vram)).count()
     }
 
+    /// As [`Coherence::evacuate_pending`], leaving the granules `keep` says in VRAM (released ones:
+    /// they come home one by one, on a fault, never in bulk).
+    pub fn evacuate_pending_except(&mut self, keep: &dyn Fn(u64) -> bool) -> Vec<u64> {
+        let mut v = Vec::new();
+        for (g, e) in self.g.iter_mut() {
+            if e.state == Some(State::Vram) && !keep(*g) {
+                e.state = Some(State::Reading);
+                v.push(*g);
+            }
+        }
+        v
+    }
+
     /// Everything in VRAM must come home (feature off, exit): marks each `Reading`
     /// (no demotion counted, no storm) and returns them for the host to read back.
     pub fn evacuate_pending(&mut self) -> Vec<u64> {

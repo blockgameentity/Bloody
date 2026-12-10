@@ -33,6 +33,16 @@ pub(crate) fn set_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn set_views(_: fn(u64, u64) -> Vec<(u64, u64)>) {}
 
+/// See `exec::released_overlaps`: false off Linux and unless `VICTORY_DEVMEM_RELEASE=1` is active.
+#[cfg(target_os = "linux")]
+pub(crate) fn released_overlaps(start: u64, end: u64) -> bool {
+    exec::released_overlaps(start, end)
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn released_overlaps(_: u64, _: u64) -> bool {
+    false
+}
+
 use parking_lot::Mutex;
 use victory_devmem::ledger::{Class, Ledger};
 use victory_devmem::{GRANULE, Mode, policy};

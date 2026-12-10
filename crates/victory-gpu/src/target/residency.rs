@@ -292,6 +292,11 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
                 {
                     return None;
                 }
+                // Release after migrate: a texture whose source pages are released has its only
+                // copy of the texels in VRAM (design 4.3): evicting the image would lose them.
+                if super::made::span_of(key).is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e)) {
+                    return None;
+                }
                 let t = targets.get(&key)?;
                 let last_used = t.last_used_frame.load(Ordering::Relaxed);
                 if last_used > min_frame {

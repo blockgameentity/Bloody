@@ -37,7 +37,7 @@ unsafe impl Send for SendHeap {}
 
 /// Where a promoted granule's bytes live in the backing memfd: taken from the title's books at upload and
 /// used by the readback, so the fault path never asks the books (a faulting thread may hold their lock).
-type Backing = (std::sync::Arc<std::os::fd::OwnedFd>, u64);
+type Backing = (std::sync::Arc<std::os::fd::OwnedFd>, u64, u64);
 
 pub(crate) struct LinuxHost {
     heaps: Mutex<Vec<SendHeap>>,
@@ -123,7 +123,7 @@ impl Host for LinuxHost {
                 let owned: std::sync::Arc<std::os::fd::OwnedFd> = std::sync::Arc::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
                 let mut b = self.backing.lock();
                 for g in (va + done..va + done + n).step_by(GRANULE as usize) {
-                    b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done))));
+                    b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done)), run.backing));
                 }
             }
             let view = crate::phys::map_view(run.fd, page, (at - page) + n, 4096).ok_or("map_view")?;
@@ -144,7 +144,7 @@ impl Host for LinuxHost {
         let mut done = 0;
         while done < len {
             let g = (va + done) / GRANULE;
-            let (fd, at) = self.backing.lock().remove(&g).ok_or("no backing recorded for the granule")?;
+            let (fd, at, _) = self.backing.lock().remove(&g).ok_or("no backing recorded for the granule")?;
             let n = GRANULE.min(len - done);
             let page = at & !4095;
             let view = crate::phys::map_view(std::os::fd::AsRawFd::as_raw_fd(&*fd), page, (at - page) + n, 4096).ok_or("map_view")?;
@@ -175,6 +175,29 @@ impl Host for LinuxHost {
             q.wait_lane_value(QueueLane::Graphics, m.lanes[0]);
             q.wait_lane_value(QueueLane::Compute, m.lanes[1]);
         }
+    }
+
+    fn unpin(&self, va: u64, len: u64) -> bool {
+        // Only while no live chunk import covers the pages: a hole punched under a pin frees
+        // nothing and the import keeps showing the old page (design: docs/design/memmig.md 2.1).
+        let b = self.backing.lock();
+        (va..va + len).step_by(GRANULE as usize).all(|g| match b.get(&(g / GRANULE)) {
+            Some(&(_, at, id)) => !crate::phys::range_pinned(id, at, GRANULE),
+            None => false,
+        })
+    }
+
+    fn punch(&self, va: u64, len: u64) -> Result<(), String> {
+        let b = self.backing.lock();
+        for g in (va..va + len).step_by(GRANULE as usize) {
+            let (fd, at, _) = b.get(&(g / GRANULE)).ok_or("no backing recorded")?;
+            // SAFETY: a hole in the title's own backing memfd; KEEP_SIZE leaves the length alone.
+            let r = unsafe { libc::fallocate(std::os::fd::AsRawFd::as_raw_fd(&**fd), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, *at as i64, GRANULE as i64) };
+            if r != 0 {
+                return Err(format!("fallocate: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
     }
 
     fn reached(&self, m: &mut Mark) -> bool {

@@ -325,6 +325,20 @@ fn cap() -> u64 {
     })
 }
 
+/// Whether a live chunk import covers any byte of `at..at+len` of backing `backing` (the driver
+/// pins every page of an imported chunk, so such pages cannot be released).
+pub(crate) fn range_pinned(backing: u64, at: u64, len: u64) -> bool {
+    let Some(q) = crate::record::shared() else { return false };
+    let Some(l) = limits(q.device()) else { return true };
+    let size = CHUNK.min(l.max_size) & !(l.alignment.max(1) - 1);
+    if size == 0 {
+        return true;
+    }
+    let guard = CHUNKS.read();
+    let Some(m) = guard.as_ref() else { return false };
+    (at / size..=(at + len - 1) / size).any(|i| matches!(m.get(&(backing, i)), Some(Slot::Ready(c)) if c.keep.strong_count() > 0))
+}
+
 /// The chunk and window serving `address`, importing the chunk on first use.
 /// `None` is the old per-mapping import (see the module's list of reasons).
 pub(crate) fn place(address: u64) -> Option<Place> {

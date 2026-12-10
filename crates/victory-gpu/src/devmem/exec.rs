@@ -18,6 +18,8 @@ use super::watch;
 type Exec = Executor<LinuxHost>;
 
 static EXEC: OnceLock<Mutex<Exec>> = OnceLock::new();
+/// `VICTORY_DEVMEM_RELEASE=1` took effect (the eviction guard asks this lock-free first).
+static RELEASE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROMOTE_PER_TICK: AtomicU64 = AtomicU64::new(64 << 20);
 pub(super) static FAULT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
@@ -45,7 +47,12 @@ pub(crate) fn start() {
         crate::devmem::set_active();
         let state = super::state().lock();
         let storm = std::env::var("VICTORY_DEVMEM_STORM").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-        let exec = Executor::new(LinuxHost::new(), &state.policy, HEAP_BYTES, storm);
+        let rel = victory_devmem::exec::RelCfg::parse(&|k| std::env::var(k).ok());
+        let exec = Executor::new(LinuxHost::new(), &state.policy, HEAP_BYTES, storm).with_release(rel);
+        if rel.enabled {
+            RELEASE_ON.store(true, Relaxed);
+            tracing::info!(?rel, "VICTORY_DEVMEM_RELEASE: host pages of migrated granules are released once the GPU is past them");
+        }
         drop(state);
         let _ = EXEC.set(Mutex::new(exec));
         if let Some(mib) = std::env::var("VICTORY_DEVMEM_PROMOTE_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -127,6 +134,14 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("faults_held", s.faults_held),
         ("promote_failed", s.promote_failed),
         ("evacuated", s.evacuated),
+        ("release.granules_total", s.released_granules),
+        ("release.bytes_now", s.released_bytes),
+        ("release.faultback_granules", s.faultback_granules),
+        ("release.faultback_ahead", s.faultback_ahead),
+        ("release.blocked_pinned", s.release_blocked),
+        ("release.failed", s.release_failed),
+        ("release.over_cap", s.release_over_cap),
+        ("release.lost_granules", s.lost_granules),
         ("resident_granules", e.resident_granules() as u64),
         ("placed_bytes", e.placed_bytes()),
         ("disabled", u64::from(e.disabled())),
@@ -137,6 +152,18 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         let (parked, passed) = t.counts();
         out.push(("devmem.exec.parked".into(), parked));
         out.push(("devmem.exec.passed".into(), passed));
+    }
+}
+
+/// Whether title memory `start..end` has released host pages (VRAM holds its only copy). An image
+/// made from it must not be evicted without a fault-back first; busy executor = "yes" (skip).
+pub(crate) fn released_overlaps(start: u64, end: u64) -> bool {
+    if !RELEASE_ON.load(Relaxed) {
+        return false;
+    }
+    match EXEC.get().and_then(|e| e.try_lock_for(Duration::from_millis(2))) {
+        Some(e) => e.released_overlaps(start, end),
+        None => true,
     }
 }
 

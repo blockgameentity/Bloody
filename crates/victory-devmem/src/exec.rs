@@ -56,6 +56,16 @@ pub trait Host {
     /// Whether [`Host::wait`] on `m` would return at once.
     /// Takes the issued values once the lists older than the retract are gone (`m.drained`).
     fn reached(&self, m: &mut Mark) -> bool;
+    /// "Release after migrate": nothing (no GPU import, no mapping of ours) pins the pages of
+    /// `va..va+len` any more, so a hole may be punched. `false` keeps the pages (retried later).
+    fn unpin(&self, _va: u64, _len: u64) -> bool {
+        true
+    }
+    /// Frees the host pages of `va..va+len` (`fallocate(PUNCH_HOLE)` on the backing memfd). The
+    /// bytes are gone until a [`Host::readback`] writes them again.
+    fn punch(&self, _va: u64, _len: u64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -70,6 +80,18 @@ pub struct Stats {
     pub faults_held: u64,
     pub promote_failed: u64,
     pub evacuated: u64,
+    /// Host pages freed after the copy was safe in VRAM (cumulative granules, and bytes now released).
+    pub released_granules: u64,
+    pub released_bytes: u64,
+    /// Released granules written back into fresh host pages (by a fault or its read-ahead).
+    pub faultback_granules: u64,
+    pub faultback_ahead: u64,
+    /// Release attempts the host refused for good (still pinned after the retries).
+    pub release_blocked: u64,
+    pub release_failed: u64,
+    pub release_over_cap: u64,
+    /// A released granule whose VRAM copy could not be read back: left PROT_NONE (never zeros).
+    pub lost_granules: u64,
 }
 
 pub struct Executor<H: Host> {
@@ -85,8 +107,15 @@ pub struct Executor<H: Host> {
     /// this and never asks the title's memory books (a faulting thread may hold their lock).
     view_starts: BTreeMap<u64, Vec<u64>>,
     demoted_log: Vec<u64>,
+    rel: RelCfg,
+    ticks: u64,
+    pending: Vec<release::Pending>,
+    /// Granules whose host pages are punched out: VRAM holds the only copy.
+    released: std::collections::BTreeSet<u64>,
     pub stats: Stats,
 }
+
+pub use release::RelCfg;
 
 impl<H: Host> Executor<H> {
     pub fn new(host: H, p: &Policy, heap_bytes: u64, storm: u32) -> Executor<H> {
@@ -99,8 +128,18 @@ impl<H: Host> Executor<H> {
             served: BTreeMap::new(),
             view_starts: BTreeMap::new(),
             demoted_log: Vec::new(),
+            rel: RelCfg::default(),
+            ticks: 0,
+            pending: Vec::new(),
+            released: Default::default(),
             stats: Stats::default(),
         }
+    }
+
+    /// Turns on release-after-migrate (`VICTORY_DEVMEM_RELEASE=1`).
+    pub fn with_release(mut self, cfg: RelCfg) -> Self {
+        self.rel = cfg;
+        self
     }
 
     pub fn host(&self) -> &H {
@@ -199,6 +238,10 @@ impl<H: Host> Executor<H> {
         }
         self.arena.place(va, len, slot);
         self.host.publish(va, len, slot);
+        if self.rel.enabled {
+            let mark = self.host.mark();
+            self.pending.push(release::Pending { va, len, mark, tick: self.ticks, tries: 0 });
+        }
         self.stats.promoted_granules += len / GRANULE;
         self.stats.upload_bytes += len;
         len
@@ -222,7 +265,10 @@ impl<H: Host> Executor<H> {
         if held {
             self.stats.faults_held += 1;
         }
-        self.bring_home(g, !held);
+        if !self.bring_home(g, !held) {
+            return false;
+        }
+        self.faultback_ahead(g, !held);
         self.stats.faults_served += 1;
         true
     }
@@ -232,32 +278,74 @@ impl<H: Host> Executor<H> {
         starts.into_iter().map(|a| (a, GRANULE)).collect()
     }
 
-    fn bring_home(&mut self, g: u64, may_wait: bool) {
-        let Some([Action::Readback { .. }, Action::Rehost { .. }]) = self.coh.cpu_touch(g) else { return };
+    fn bring_home(&mut self, g: u64, may_wait: bool) -> bool {
+        let Some([Action::Readback { .. }, Action::Rehost { .. }]) = self.coh.cpu_touch(g) else { return true };
+        let ok = self.home(g, may_wait);
+        if ok {
+            self.stats.demoted_granules += 1;
+            *self.served.entry(g).or_insert(0) += 1;
+            self.demoted_log.push(g);
+        }
+        ok
+    }
+
+    /// Retract, wait, copy VRAM back into the pages, unprotect, quarantine the slot. `false`: the
+    /// granule was released and its VRAM copy could not be read: it stays PROT_NONE and keeps its slot.
+    fn home(&mut self, g: u64, may_wait: bool) -> bool {
         let (va, len) = (g * GRANULE, GRANULE);
         self.host.retract(va, len, may_wait);
         let mark = self.host.mark();
         self.host.wait(mark);
+        let was_released = self.released.contains(&g);
         let pieces = self.arena.unplace(va, len);
         let mut off = va;
+        let mut ok = true;
         for (slot, l) in &pieces {
             if self.host.readback(*slot, off, *l).is_ok() {
                 self.stats.readback_bytes += l;
+            } else {
+                ok = false;
             }
             off += l;
+        }
+        if was_released {
+            if !ok {
+                self.stats.lost_granules += 1;
+                self.coh.read_back(g);
+                return false;
+            }
+            self.released.remove(&g);
+            self.stats.released_bytes = self.stats.released_bytes.saturating_sub(len);
+            self.stats.faultback_granules += 1;
         }
         let views = self.home_views(g);
         let _ = self.host.unprotect(&views);
         self.quarantine.extend(pieces.into_iter().map(|(s, l)| (s, l, mark)));
         self.coh.read_back(g);
-        self.stats.demoted_granules += 1;
-        *self.served.entry(g).or_insert(0) += 1;
-        self.demoted_log.push(g);
+        true
+    }
+
+    /// A fault on a released granule probably continues into its neighbours (a CPU walking a
+    /// buffer): bring up to `faultback_run` released neighbours home on the same GPU wait.
+    fn faultback_ahead(&mut self, g: u64, may_wait: bool) {
+        if self.rel.faultback_run == 0 {
+            return;
+        }
+        for n in g + 1..=g + self.rel.faultback_run {
+            if !self.released.contains(&n) || self.coh.state(n) != State::Vram {
+                break;
+            }
+            self.coh.evacuate_one(n);
+            if self.home(n, may_wait) {
+                self.stats.faultback_ahead += 1;
+            }
+        }
     }
 
     /// Frees quarantined slots (after a GPU wait) and, once the breaker tripped,
     /// brings everything home. Call about once a second.
     pub fn tick(&mut self) {
+        self.ticks += 1;
         if self.coh.disabled() {
             self.evacuate();
         }
@@ -270,6 +358,7 @@ impl<H: Host> Executor<H> {
                 self.quarantine.push((s, l, m));
             }
         }
+        self.release_tick();
     }
 
     /// The title remaps `start..end` (its pages are other pages after this): bring home
@@ -292,30 +381,19 @@ impl<H: Host> Executor<H> {
     }
 
     pub fn evacuate(&mut self) {
-        for g in self.coh.evacuate_pending() {
+        let keep = std::mem::take(&mut self.released);
+        let moved = self.coh.evacuate_pending_except(&|g| keep.contains(&g));
+        self.released = keep;
+        for g in moved {
             self.bring_home_resident(g);
         }
     }
 
     fn bring_home_resident(&mut self, g: u64) {
         // `evacuate_pending` already moved the state to Reading.
-        let (va, len) = (g * GRANULE, GRANULE);
-        self.host.retract(va, len, true);
-        let mark = self.host.mark();
-        self.host.wait(mark);
-        let pieces = self.arena.unplace(va, len);
-        let mut off = va;
-        for (slot, l) in &pieces {
-            if self.host.readback(*slot, off, *l).is_ok() {
-                self.stats.readback_bytes += l;
-            }
-            off += l;
+        if self.home(g, true) {
+            self.stats.evacuated += 1;
         }
-        let views = self.home_views(g);
-        let _ = self.host.unprotect(&views);
-        self.quarantine.extend(pieces.into_iter().map(|(s, l)| (s, l, mark)));
-        self.coh.read_back(g);
-        self.stats.evacuated += 1;
     }
 
     /// Slots held in quarantine (for tests and counters).
@@ -323,6 +401,8 @@ impl<H: Host> Executor<H> {
         self.quarantine.len()
     }
 }
+
+mod release;
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]
