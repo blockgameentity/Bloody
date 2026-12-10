@@ -48,6 +48,19 @@ pub fn restamp(ring: &mut [u8], slot: u32, from: u64, to: u64) -> usize {
     n
 }
 
+/// Writes `to` into `slot` of every whole slice; answers how many words changed.
+pub fn set_all(ring: &mut [u8], slot: u32, to: u64) -> usize {
+    let at = slot as usize * 8;
+    let mut n = 0;
+    for s in ring.chunks_exact_mut(PARAMETERS_SLICE_BYTES as usize) {
+        if s[at..at + 8] != to.to_le_bytes() {
+            s[at..at + 8].copy_from_slice(&to.to_le_bytes());
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The capturing process's guard table header: the one `meta` recorded, else (older captures) the
 /// slot's most common non-zero word, which is what `pipeline::write_slice` puts in every slice.
 pub fn captured_table(meta_value: Option<u64>, ring: &[u8]) -> Option<u64> {

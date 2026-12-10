@@ -130,6 +130,8 @@ const KEYED: [&str; 42] = [
     "VICTORY_LANE_XCHG",
     // `wcull[:far]`: mesh positions checked, counted and dropped when degenerate (`mesh_probe`).
     "VICTORY_MESH_PROBE",
+    // `1`: the guard and load helpers are `Inline` instead of `DontInline`.
+    "VICTORY_GUARD_INLINE",
 ];
 
 /// What identifies a translation beside its container: the translator

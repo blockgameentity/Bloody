@@ -10,7 +10,7 @@
 
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
-use victory_spirv::enums::{StorageClass, function_control};
+use victory_spirv::enums::StorageClass;
 
 use super::Emitter;
 use super::memory_guard::{
@@ -58,7 +58,7 @@ impl<'a> Emitter<'a> {
             load_fn_name(n),
             ret_ty,
             &[u64_, self.types.u32_],
-            function_control::DONT_INLINE,
+            super::helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
@@ -145,7 +145,7 @@ impl<'a> Emitter<'a> {
             STORE_NAMES[usize::from(n - 1)],
             void,
             &param_tys,
-            function_control::DONT_INLINE,
+            super::helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
@@ -201,7 +201,7 @@ impl<'a> Emitter<'a> {
             "resolve_table_load_stride",
             ret_ty,
             &[u64_, u32_, u32_],
-            function_control::DONT_INLINE,
+            super::helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());

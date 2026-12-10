@@ -166,6 +166,15 @@ pub(crate) fn restamp_guard(
     Ok(if old == new { 0 } else { slots::restamp(ring, victory_vulkan::pipeline::POINTER_CHECK_SLOT, old, new) })
 }
 
+/// Points ring slot 61 (`VICTORY_MESH_PROBE`'s counter buffer) at this process's buffer, or at
+/// nothing (0: a probed program then counts nothing). The captured slices hold the capturing
+/// process's buffer address (when it probed) or a slice serial (stamping): a probed program
+/// replayed over either would write device memory this process never made. Slot 61 is never the
+/// title's (roots end below the resource heap slot 60). Answers how many slices changed.
+pub(crate) fn restamp_probe(ring: &mut [u8], now: Option<u64>) -> usize {
+    victory_vulkan::capture::slots::set_all(ring, victory_vulkan::mesh_probe::SLOT, now.unwrap_or(0))
+}
+
 /// `"a..b"` (both ends included) or `"n"`.
 pub(crate) fn parse_streams(text: &str) -> Result<(usize, usize), String> {
     let num = |s: &str| s.trim().parse::<usize>().map_err(|_| format!("--streams {text:?}: expected A..B or N"));

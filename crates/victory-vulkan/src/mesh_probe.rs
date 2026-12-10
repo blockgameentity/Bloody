@@ -84,7 +84,18 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
 /// The counters as the GPU left them: `(bucket, words)` with any count (see
 /// [`WORDS`]; `wcull*`: vertices, bad w, far; `naninit`: vertex slots,
 /// positions exported, primitive slots, primitives exported).
+/// Held while the counters are read; [`close`] takes it to retire the mapping.
+static READING: Mutex<()> = Mutex::new(());
+
+/// No more reads of the counter buffer (a replay calls it before its device goes away: the
+/// reader thread read the unmapped buffer at exit, SIGSEGV in `rp-seed2`).
+pub fn close() {
+    let _gate = READING.lock();
+    HOST.store(0, Relaxed);
+}
+
 fn read() -> Vec<(u32, Words)> {
+    let _gate = READING.lock();
     let host = HOST.load(Relaxed);
     if host == 0 {
         return Vec::new();
@@ -162,6 +173,20 @@ pub fn refused(w: &[u64], imports: &[(u64, u64)]) -> String {
         .collect();
     format!("{} refused, first {}: {}", w[72], rows.len(), rows.join("; "))
 }
+/// One line per program that compared seeds (`count` / `naninit`): its seeds, sites and subgroup
+/// counts as the GPU left them. For a replay, which ends before the reader's next second.
+pub fn seed_lines() -> Vec<String> {
+    let n = names().lock();
+    read()
+        .into_iter()
+        .filter(|(_, w)| w[152..156].iter().any(|&x| x > 0))
+        .map(|(b, w)| {
+            let label = n.get(&b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
+            format!("{label}: {}; {}; {}", seeds(&w), sites(&w), subgroups(&w))
+        })
+        .collect()
+}
+
 /// `naninit` or `count`: the counters of `naninit` (`count` without its writes).
 fn naninit() -> bool {
     std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit" || v == "count")

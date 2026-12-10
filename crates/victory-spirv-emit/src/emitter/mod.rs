@@ -1288,6 +1288,18 @@ mod archdiff;
 /// Whether register variables start at zero (`VICTORY_ZERO_REGS=1`, off by
 /// default): a read of a register no path stored is then 0, as `archdiff`'s
 /// simulator assumes, instead of the GPU register's leftover.
+/// `VICTORY_GUARD_INLINE=1` (off by default; keyed in both shader caches): the outlined guard and
+/// load helpers (`guarded_load_*`, `guarded_store_*`, `ptr_check_admits`, `resolve_table_*`, ...)
+/// are declared `Inline` instead of `DontInline`. An A/B for a driver that answers a helper call
+/// differently per subgroup of one workgroup (mesh probe `seeds`, `rp-seed1`).
+pub(crate) fn helper_control() -> u32 {
+    if std::env::var_os("VICTORY_GUARD_INLINE").is_some_and(|v| v == "1") {
+        victory_spirv::enums::function_control::INLINE
+    } else {
+        victory_spirv::enums::function_control::DONT_INLINE
+    }
+}
+
 pub(crate) fn zero_regs() -> bool {
     std::env::var_os("VICTORY_ZERO_REGS").is_some_and(|v| v == "1")
 }

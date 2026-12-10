@@ -292,7 +292,7 @@ impl<'a> Emitter<'a> {
             "resolve_table_stride",
             self.types.u32_,
             &[u64_, self.types.u32_, self.types.u32_],
-            victory_spirv::enums::function_control::DONT_INLINE,
+            super::helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
@@ -352,7 +352,7 @@ impl<'a> Emitter<'a> {
             "resolve_table_address",
             u64_,
             &[u64_, self.types.u32_, self.types.bool_, self.types.u32_],
-            victory_spirv::enums::function_control::DONT_INLINE,
+            super::helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());

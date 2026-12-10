@@ -131,6 +131,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
         let mut bytes = open.blob(&ring.section).map_err(|e| e.to_string())?;
         relocated += reloc::words(&mut bytes, &moves);
         restamped += super::exec::restamp_guard(&meta.env, meta.pointer_check_table, &mut bytes, victory_vulkan::sanitize::table_address())?;
+        let probe = super::exec::restamp_probe(&mut bytes, victory_vulkan::mesh_probe::address());
+        if probe > 0 {
+            let _ = writeln!(text, "mesh probe: slot 61 set to {:#x} in {probe} ring slices", victory_vulkan::mesh_probe::address().unwrap_or(0));
+        }
         if !victory_vulkan::pipeline::restore_parameters(&bytes) {
             return Err("the parameter ring could not be restored".into());
         }
@@ -384,5 +388,19 @@ pub fn run(opts: &Options) -> Result<String, String> {
         }
     }
     drop((pipelines, views, images));
+    if victory_vulkan::mesh_probe::enabled() {
+        // The GPU is idle here (every stream waited for): the counters are final.
+        for p in &meta.pipelines {
+            for s in p.stages.iter().filter(|s| s.stage == "mesh") {
+                victory_vulkan::mesh_probe::note(&s.hash, &s.hash);
+            }
+        }
+        let lines = victory_vulkan::mesh_probe::seed_lines();
+        let _ = writeln!(text, "mesh probe: {} programs compared seeds", lines.len());
+        for l in lines {
+            let _ = writeln!(text, "  {l}");
+        }
+        victory_vulkan::mesh_probe::close();
+    }
     Ok(text)
 }
