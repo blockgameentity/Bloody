@@ -184,3 +184,64 @@ pub(crate) fn issued() -> [u64; 2] {
     use std::sync::atomic::Ordering::Acquire;
     [ISSUED[0].load(Acquire), ISSUED[1].load(Acquire)]
 }
+
+/// Retract epochs of command lists (`victory_devmem::epoch`). `ACTIVE` is set once the executor
+/// runs; lists that began recording earlier are not tracked (nothing was published yet).
+static EPOCHS: victory_devmem::epoch::Epochs = victory_devmem::epoch::Epochs::new();
+static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn epochs() -> &'static victory_devmem::epoch::Epochs {
+    &EPOCHS
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_active() {
+    ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// A command list's registration for as long as its recording is alive (until reset or drop).
+#[derive(Default)]
+pub(crate) struct Recording(Option<u64>);
+
+impl Recording {
+    /// The list appended a command: registers at the first one after a reset.
+    #[inline]
+    pub(crate) fn touch(&mut self) {
+        if self.0.is_none() && ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            self.0 = Some(EPOCHS.begin());
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(e) = self.0.take() {
+            EPOCHS.end(e);
+        }
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_recorded_before_a_retract_holds_it_back_until_reset() {
+        set_active();
+        let mut list = crate::record::List::new();
+        list.push(victory_vulkan::stream::Command::Barrier(vec![]));
+        let r = EPOCHS.retract();
+        assert!(!EPOCHS.drained(r), "recording began before the retract");
+        // Submitting does not release it: the title may submit it again.
+        list.reset();
+        assert!(EPOCHS.drained(r));
+        // A list that begins after is not held against r.
+        list.push(victory_vulkan::stream::Command::Barrier(vec![]));
+        assert!(EPOCHS.drained(r));
+        drop(list);
+    }
+}

@@ -35,13 +35,18 @@ struct SendHeap(DeviceHeap);
 // SAFETY: see above; every use is under the host's mutex.
 unsafe impl Send for SendHeap {}
 
+/// Where a promoted granule's bytes live in the backing memfd: taken from the title's books at upload and
+/// used by the readback, so the fault path never asks the books (a faulting thread may hold their lock).
+type Backing = (std::sync::Arc<std::os::fd::OwnedFd>, u64);
+
 pub(crate) struct LinuxHost {
     heaps: Mutex<Vec<SendHeap>>,
+    backing: Mutex<std::collections::BTreeMap<u64, Backing>>,
 }
 
 impl LinuxHost {
     pub(crate) fn new() -> LinuxHost {
-        LinuxHost { heaps: Mutex::new(Vec::new()) }
+        LinuxHost { heaps: Mutex::new(Vec::new()), backing: Mutex::new(Default::default()) }
     }
 }
 
@@ -107,6 +112,20 @@ impl Host for LinuxHost {
             let n = (run.va + run.len - (va + done)).min(len - done);
             let at = run.offset + (va + done - run.va);
             let page = at & !4095;
+            {
+                // SAFETY: a dup of the books' fd, owned by us from here (a remap evacuates first, but
+                // the fd must not depend on it).
+                let fd = unsafe { libc::dup(run.fd) };
+                if fd < 0 {
+                    return Err("dup".into());
+                }
+                // SAFETY: `fd` is a fresh descriptor nobody else owns.
+                let owned: std::sync::Arc<std::os::fd::OwnedFd> = std::sync::Arc::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+                let mut b = self.backing.lock();
+                for g in (va + done..va + done + n).step_by(GRANULE as usize) {
+                    b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done))));
+                }
+            }
             let view = crate::phys::map_view(run.fd, page, (at - page) + n, 4096).ok_or("map_view")?;
             // SAFETY: the view maps `(at - page) + n` bytes.
             let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
@@ -120,13 +139,15 @@ impl Host for LinuxHost {
         let dev = device().ok_or("no device")?;
         let heaps = self.heaps.lock();
         let heap = &heaps.get(slot.heap as usize).ok_or("no such heap")?.0;
+        // Never `phys::run_at` here: that takes the title memory books' lock, which the faulting
+        // thread may hold. The backing was recorded at upload.
         let mut done = 0;
         while done < len {
-            let run = crate::phys::run_at(va + done).ok_or("not physical pages")?;
-            let n = (run.va + run.len - (va + done)).min(len - done);
-            let at = run.offset + (va + done - run.va);
+            let g = (va + done) / GRANULE;
+            let (fd, at) = self.backing.lock().remove(&g).ok_or("no backing recorded for the granule")?;
+            let n = GRANULE.min(len - done);
             let page = at & !4095;
-            let view = crate::phys::map_view(run.fd, page, (at - page) + n, 4096).ok_or("map_view")?;
+            let view = crate::phys::map_view(std::os::fd::AsRawFd::as_raw_fd(&*fd), page, (at - page) + n, 4096).ok_or("map_view")?;
             // SAFETY: the view maps `(at - page) + n` bytes, shared and writable.
             let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), n as usize) };
             heap.read(dev, slot.offset + done, out)?;
@@ -146,19 +167,29 @@ impl Host for LinuxHost {
     }
 
     fn mark(&self) -> Mark {
-        crate::devmem::issued()
+        Mark { lanes: crate::devmem::issued(), epoch: crate::devmem::epochs().retract(), drained: false }
     }
 
     fn wait(&self, m: Mark) {
         if let Some(q) = crate::record::shared() {
-            q.wait_lane_value(QueueLane::Graphics, m[0]);
-            q.wait_lane_value(QueueLane::Compute, m[1]);
+            q.wait_lane_value(QueueLane::Graphics, m.lanes[0]);
+            q.wait_lane_value(QueueLane::Compute, m.lanes[1]);
         }
     }
 
-    fn reached(&self, m: Mark) -> bool {
+    fn reached(&self, m: &mut Mark) -> bool {
+        if !m.drained {
+            if !crate::devmem::epochs().drained(m.epoch) {
+                return false;
+            }
+            // Every list that began before the retract is gone, so what they were submitted with is
+            // at most what has been issued now.
+            let now = crate::devmem::issued();
+            m.lanes = [m.lanes[0].max(now[0]), m.lanes[1].max(now[1])];
+            m.drained = true;
+        }
         let Some(q) = crate::record::shared() else { return true };
         let ok = |lane, v: u64| v == 0 || q.completed_for(lane).is_none_or(|c| c >= v);
-        ok(QueueLane::Graphics, m[0]) && ok(QueueLane::Compute, m[1])
+        ok(QueueLane::Graphics, m.lanes[0]) && ok(QueueLane::Compute, m.lanes[1])
     }
 }

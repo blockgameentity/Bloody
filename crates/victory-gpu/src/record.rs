@@ -53,6 +53,8 @@ pub struct List {
     /// reset and recorded again counts again, which is what a console
     /// allocator's reuse looks like from the outside.
     submitted: u64,
+    /// Retract epoch registration (`VICTORY_DEVMEM_EXEC`).
+    recording: crate::devmem::Recording,
 }
 
 impl List {
@@ -68,6 +70,7 @@ impl List {
 
     /// The recorded commands, for a layer that appends while recording.
     pub fn stream_mut(&mut self) -> &mut Stream {
+        self.recording.touch();
         &mut self.stream
     }
 
@@ -97,15 +100,18 @@ impl List {
     /// into it again — so this clears the stream rather than replacing it.
     pub fn reset(&mut self) {
         self.stream.clear();
+        self.recording.release();
     }
 
     /// Appends one command.
     pub fn push(&mut self, command: Command) {
+        self.recording.touch();
         self.stream.push(command);
     }
 
     /// Records a barrier set, dropping an empty one.
     pub fn barrier(&mut self, barriers: Vec<victory_vulkan::command::Barrier>) {
+        self.recording.touch();
         self.stream.barrier(barriers);
     }
 }

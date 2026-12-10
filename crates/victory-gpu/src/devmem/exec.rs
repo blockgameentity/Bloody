@@ -42,6 +42,7 @@ pub(crate) fn start() {
         }
         let Ok(trap) = victory_devmem::park::Trap::new() else { return };
         let _ = TRAP.set(trap);
+        crate::devmem::set_active();
         let state = super::state().lock();
         let storm = std::env::var("VICTORY_DEVMEM_STORM").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let exec = Executor::new(LinuxHost::new(), &state.policy, HEAP_BYTES, storm);

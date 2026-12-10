@@ -225,6 +225,16 @@ with many VMAs (the XMem books show ~110 k extra views): scan per view; keep tra
     and a per-granule clean-scan count is kept (`Watch`). A granule is plannable only after
     `VICTORY_DEVMEM_WATCH_TICKS` (3) clean scans; a view that cannot be armed/scanned leaves its
     granules unknown (never promoted, `devmem.watch.failed_views`); no userfaultfd = nothing is promoted.
+  - Retract epochs (`epoch.rs`, `devmem::Recording`): a command list registers the epoch current at its first
+    recorded command and releases it at `reset`/drop (not at submit: a title re-submits a list). A retract
+    bumps the epoch; its quarantined slot is freed only when no list that began earlier is alive
+    (`Mark.drained`), and then only after the timeline values issued at that moment are reached.
+    Lists that began before the executor started are untracked (nothing was published yet).
+  - Fault path takes no title-memory-books lock: the executor keeps each promoted granule's view starts,
+    the host keeps its memfd backing (dup'd fd + offset) from upload, so `views`/`run_at` are never
+    called on a fault or evacuation. `heap_roots::HEAP` is never taken either (`on_import_retired` is
+    atomics only). The tick thread still calls `views`/`run_at` at promote time: a held books lock only
+    delays it.
   - Lock safety: `IMPORTS` is a `held::TrackedRw` (thread-local depth, async-signal-safe to read).
     The SIGSEGV hook passes `held` to the service; a held fault retracts with `try_write` and, if busy,
     defers the table change to the lock's next release (`apply_deferred_retracts`, also each tick) while
@@ -253,12 +263,10 @@ with many VMAs (the XMem books show ~110 k extra views): scan per view; keep tra
 5. In-flight submissions that already named the VRAM address keep reading VRAM after a demotion (stale
    w.r.t. later CPU writes); the console races the same way. The slot is quarantined until a GPU wait.
 6. The demotion wait is a timeline wait for submissions issued before the retract (it can still be
-   long if the GPU is behind, but it no longer idles the device or takes the queue lock). A list recorded
-   before the retract and submitted after it may still name the VRAM address: same race as 5.
-7. Deadlock exposure is closed for `IMPORTS` only (tracked, tested: `resource/devmem_tests.rs`). Other
-   locks a faulting thread can hold while touching title memory (the XMem books' `MAPPINGS`, which
-   `views`/`run_at` take on the service thread; `heap_roots::HEAP`) are not tracked: the 2 s executor
-   timeout answers "real fault" if one of them bites.
+   long if the GPU is behind, but it no longer idles the device or takes the queue lock). A list recorded before the retract and submitted after it is covered by the retract epochs (6).
+7. Deadlock exposure: `IMPORTS` is tracked (`resource/devmem_tests.rs`); the books and `HEAP` locks are not
+   taken on the fault path (see section 6). Remaining: the 2 s executor-lock timeout when `tick` holds it
+   during a long upload (answers "real fault"; keep `VICTORY_DEVMEM_PROMOTE_MIB` small).
 8. Per-view dirty tracking multiplies scan work by the view count (5).
 
 ## 8. Live runs for the GPU agent (one at a time, `scripts/gpu`, `--window`, `--max-rss 20480`)

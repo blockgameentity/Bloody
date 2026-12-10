@@ -9,6 +9,7 @@ pub mod arena;
 pub mod bitmap;
 pub mod coherence;
 pub mod dirty;
+pub mod epoch;
 pub mod exec;
 pub mod park;
 pub mod ledger;

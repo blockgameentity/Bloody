@@ -18,6 +18,9 @@ struct World {
     fail_upload: bool,
     published: BTreeSet<u64>,
     issued: u64,
+    epoch: u64,
+    /// Start epochs of lists recorded and not reset yet.
+    open_lists: Vec<u64>,
     /// The GPU has finished every submission up to this value.
     done: u64,
 }
@@ -42,14 +45,18 @@ impl Host for Mock {
     fn protect_none(&self, r: &[(u64, u64)]) -> Result<(), String> {
         let mut w = self.0.borrow_mut();
         w.log.push("protect".into());
-        w.protected.extend(r.iter().copied());
+        for &(a, l) in r {
+            w.protected.extend((a..a + l).step_by(GRANULE as usize).map(|g| (g, GRANULE)));
+        }
         Ok(())
     }
     fn unprotect(&self, r: &[(u64, u64)]) -> Result<(), String> {
         let mut w = self.0.borrow_mut();
         w.log.push("unprotect".into());
-        for x in r {
-            w.protected.remove(x);
+        for &(a, l) in r {
+            for g in (a..a + l).step_by(GRANULE as usize) {
+                w.protected.remove(&(g, GRANULE));
+            }
         }
         Ok(())
     }
@@ -90,13 +97,22 @@ impl Host for Mock {
     fn mark(&self) -> Mark {
         let mut w = self.0.borrow_mut();
         w.issued += 1;
-        [w.issued, 0]
+        w.epoch += 1;
+        Mark { lanes: [w.issued, 0], epoch: w.epoch, drained: false }
     }
     fn wait(&self, _: Mark) {
         self.0.borrow_mut().log.push("wait".into());
     }
-    fn reached(&self, m: Mark) -> bool {
-        m[0] <= self.0.borrow().done
+    fn reached(&self, m: &mut Mark) -> bool {
+        let w = self.0.borrow();
+        if !m.drained {
+            if w.open_lists.iter().any(|&e| e < m.epoch) {
+                return false;
+            }
+            m.drained = true;
+            m.lanes[0] = m.lanes[0].max(w.issued);
+        }
+        m.lanes[0] <= w.done
     }
 }
 
@@ -118,7 +134,7 @@ fn promote_protects_every_view_before_the_copy_and_publishes_after() {
     assert_eq!(moved, 4 * GRANULE);
     assert_eq!(e.host().log(), ["protect", "upload", "publish"]);
     let w = e.host().0.borrow();
-    assert_eq!(w.protected.len(), 2, "the range and its alias");
+    assert_eq!(w.protected.len(), 8, "four granules, the range and its alias");
     assert_eq!(&w.vram[0][..16], &w.pages[..16]);
     drop(w);
     assert_eq!(e.resident_granules(), 4);
@@ -253,4 +269,29 @@ fn a_fault_from_a_thread_holding_the_table_lock_never_waits_for_it() {
     assert_eq!(e.stats.faults_held, 1);
     // The bytes are home even though the table change may still be deferred.
     assert_eq!(e.state(BASE), State::Host);
+}
+
+#[test]
+fn a_list_recorded_before_a_retract_and_submitted_after_it_keeps_the_slot_until_it_is_gone_and_done() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    // A list begins recording (epoch 0) and stamps the VRAM address.
+    e.host().0.borrow_mut().open_lists.push(0);
+    // The granule comes home; the GPU has finished everything issued so far.
+    assert!(e.on_fault(BASE + 1, false));
+    assert_eq!(e.quarantined(), 1);
+    e.tick();
+    assert_eq!(e.quarantined(), 1, "the old list is still alive: its submission may name the slot");
+    // The list is submitted later (a value beyond the mark) and the title resets it.
+    {
+        let mut w = e.host().0.borrow_mut();
+        w.open_lists.clear();
+        w.issued += 5; // its submission
+        w.done = 0; // not finished
+    }
+    e.tick();
+    assert_eq!(e.quarantined(), 1, "drained, but the submission has not completed");
+    e.host().0.borrow_mut().done = u64::MAX;
+    e.tick();
+    assert_eq!(e.quarantined(), 0);
 }
