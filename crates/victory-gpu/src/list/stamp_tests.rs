@@ -388,3 +388,26 @@ fn depth_views_carry_the_depth_flag_only_with_the_sampler_switch() {
     // The bit sits above the 18-bit slot and below the dimension tag.
     assert!(bit > victory_vulkan::pipeline::SAMPLED_COUNT - 1 && bit < victory_vulkan::pipeline::IMAGE_DIM_1D);
 }
+
+/// Every DXGI code that views a depth-stencil image: the stencil planes (22 = X32_TYPELESS_G8X24_UINT,
+/// 47 = X24_TYPELESS_G8_UINT, 120 = X16_TYPELESS_G8_UINT) take the raw uint path and the depth planes
+/// (20, 21 = R32_FLOAT_X8X24_TYPELESS, 40, 45, 46 = R24_UNORM_X8_TYPELESS, 55, 118, 119) stay float.
+/// The lw5 census showed `view_dxgi=21 image_fmt=130 path=float`: that is the depth plane, correct.
+#[test]
+fn every_depth_stencil_view_format_takes_the_right_path() {
+    use crate::target::Plane;
+    let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
+    let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);
+    for dxgi in 0..=130u32 {
+        let plane = Plane::from_dxgi(dxgi);
+        let got = encode_tex_slot(9, Some(&d32_s8), plane, dxgi, ViewShape::PLAIN) & bit != 0;
+        match dxgi {
+            22 | 47 | 120 => assert!(got, "stencil plane dxgi {dxgi} must take the uint path"),
+            20 | 21 | 40 | 45 | 46 | 55 | 118 | 119 => {
+                assert_eq!(plane, Plane::Depth, "dxgi {dxgi}");
+                assert!(!got, "depth plane dxgi {dxgi} must stay float");
+            }
+            _ => {}
+        }
+    }
+}
