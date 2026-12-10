@@ -214,10 +214,11 @@ mod twins {
     }
 
     #[test]
-    fn the_staging_budget_holds_a_world_frame() {
-        if std::env::var_os("VICTORY_CAPTURE_STAGING_MIB").is_none() {
-            // wcap-1's initial phase needed 2047+ MiB for 1626 images and missed one at 2048.
-            assert_eq!(super::super::snap::staging_budget(), 3072 << 20);
+    fn staging_in_flight_is_bounded_by_the_ram_budget_not_the_frame() {
+        if std::env::var_os("VICTORY_CAPTURE_STAGING_MIB").is_none() && std::env::var_os("VICTORY_CAPTURE_RAM_MIB").is_none() {
+            // A world frame's 2 GiB of targets stream through this window to disk.
+            assert_eq!(super::super::snap::staging_budget(), 256 << 20);
+            assert_eq!(super::super::spill::ram_budget(), 512 << 20);
         }
     }
 }

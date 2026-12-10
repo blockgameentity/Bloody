@@ -21,11 +21,9 @@
 //! gap and makes the capture incomplete.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use victory_vulkan::capture::container::Writer;
 use victory_vulkan::capture::decode::Refs;
 use victory_vulkan::capture::model::*;
 use victory_vulkan::capture::windows::{self, Win};
@@ -33,12 +31,13 @@ use victory_vulkan::capture::CmdRec;
 
 use super::cleared::cleared_first;
 use super::snap::{self, Reading};
+use super::out::{Out, lower_priority};
 use super::Frame;
 
 /// The raw bytes kept back from the memory budget for commands and tables.
 const SLACK: u64 = 256 << 20;
 /// Raw bytes compressed at once.
-const CHUNK: u64 = 128 << 20;
+pub(super) const CHUNK: u64 = 64 << 20;
 
 pub(crate) fn limit() -> u64 {
     std::env::var("VICTORY_CAPTURE_MAX_MIB")
@@ -67,7 +66,7 @@ pub(crate) fn read_own(at: u64, len: u64) -> Option<Vec<u8>> {
 }
 
 /// Fills `buf` from this process's memory at `at`, false if any of it is unreadable.
-fn read_into(at: u64, buf: &mut [u8]) -> bool {
+pub(super) fn read_into(at: u64, buf: &mut [u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
         let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
@@ -228,12 +227,13 @@ pub(crate) fn prepare(
         .chain(meta.storage_slots.iter().map(|s| s.1))
         .filter_map(|v| meta.views.iter().find(|x| x.handle == v).map(|x| x.image))
         .collect();
-    let finals = snap::begin("final textures", n.saturating_sub(recent), |c| {
+    let spill = initial.spill().or_else(|| super::spill::Spill::create(dir).ok().map(std::sync::Arc::new));
+    let finals = spill.map_or_else(snap::Reading::default, |spill| snap::begin("final textures", n.saturating_sub(recent), spill, |c| {
         known_images.contains(&c.raw)
             && !in_initial.contains(&c.raw)
             && !c.writable
             && (referenced.contains(&c.raw) || (slot_images.contains(&c.raw) && c.recent))
-    });
+    }));
 
     // SPIR-V of the used pipelines (small), and the ring (one memcpy).
     let mut spirv = Vec::new();
@@ -316,71 +316,6 @@ pub(crate) fn prepare(
     }
 }
 
-/// Raw bytes waiting to be compressed together.
-#[derive(Default)]
-struct Batch {
-    items: Vec<(String, Vec<u8>)>,
-    bytes: u64,
-}
-
-struct Out {
-    writer: Writer<BufWriter<std::fs::File>>,
-    pool: rayon::ThreadPool,
-    batch: Batch,
-    limit: u64,
-}
-
-impl Out {
-    fn new(file: std::fs::File, limit: u64) -> Result<Out, String> {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("capture-zstd-{i}"))
-            .start_handler(|_| lower_priority())
-            .build()
-            .map_err(|e| e.to_string())?;
-        let writer = Writer::new(BufWriter::with_capacity(1 << 20, file), limit).map_err(|e| e.to_string())?;
-        Ok(Out { writer, pool, batch: Batch::default(), limit })
-    }
-
-    /// Whether `len` more raw bytes (and the queued ones) fit.
-    fn fits(&self, len: u64) -> bool {
-        self.writer.fits(self.batch.bytes + len)
-    }
-
-    fn add(&mut self, name: String, data: Vec<u8>) -> Result<(), String> {
-        self.batch.bytes += data.len() as u64;
-        self.batch.items.push((name, data));
-        if self.batch.bytes >= CHUNK {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    /// A range of this process's memory as one section, read and compressed piece by piece.
-    fn add_range(&mut self, name: String, base: u64, len: u64) -> Result<(), String> {
-        self.flush()?;
-        self.writer
-            .section_stream(&name, len, |at, buf| read_into(base + at, buf).then_some(()).ok_or_else(|| format!("unreadable at +{at:#x}")))
-            .map_err(|e| e.to_string())
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
-        let items = std::mem::take(&mut self.batch.items);
-        self.batch.bytes = 0;
-        self.writer.sections_parallel(&items, &self.pool).map_err(|e| e.to_string())
-    }
-}
-
-/// The capture thread niced to the lowest priority: the title comes first.
-fn lower_priority() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: `who` 0 is the calling thread on Linux; this only lowers its priority.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-    }
-}
-
 impl Job {
     /// Writes `frame-<n>.vcap.partial`, then renames it. Any failure removes the partial.
     pub(crate) fn run(self) -> Result<String, String> {
@@ -419,7 +354,14 @@ impl Job {
         if !host.roots.recs.is_empty() {
             meta.host_data = host.roots.recs;
             meta.host_data_section = "host-data.bin".into();
-            out.add("host-data.bin".into(), host.roots.bytes)?;
+            match host.roots.store {
+                Some(s) if out.fits(host.roots.len) => out.add_spill("host-data.bin".into(), &s, 0, host.roots.len)?,
+                _ => {
+                    gaps.push(format!("root-target data ({} MiB) did not fit the {} MiB bound (VICTORY_CAPTURE_MAX_MIB)", host.roots.len >> 20, limit >> 20));
+                    meta.host_data.clear();
+                    meta.host_data_section.clear();
+                }
+            }
         }
 
         out.add("commands.json".into(), victory_vulkan::capture::commands_json(&subs).map_err(|e| e.to_string())?)?;
@@ -435,30 +377,30 @@ impl Job {
         }
 
         // Image contents: initial state of what the frame writes, final state of what it samples.
-        let (mut initial, mut finals) = (initial.finish(), finals.finish());
-        let mut refused: BTreeMap<u64, String> = initial.refused.iter().chain(&finals.refused).cloned().collect();
+        let in_initial: BTreeSet<u64> = initial.raws().collect();
+        let spill = initial.spill().or_else(|| finals.spill());
+        initial.wait();
+        finals.wait();
+        let mut refused: BTreeMap<u64, String> = spill.as_ref().map(|s| s.refused()).unwrap_or_default().into_iter().collect();
         let mut image_bytes = 0u64;
         for rec in &mut meta.images {
-            let (phase, found) = if initial.images.contains_key(&rec.handle) {
-                ("initial", initial.images.get_mut(&rec.handle))
-            } else {
-                ("final", finals.images.get_mut(&rec.handle))
-            };
-            let Some((layout, bytes)) = found else { continue };
+            let Some(slot) = spill.as_ref().and_then(|s| s.image(rec.handle)) else { continue };
+            let phase = if in_initial.contains(&rec.handle) { "initial" } else { "final" };
             if cleared.contains(&rec.handle) {
                 continue;
             }
-            if !out.fits(bytes.len() as u64) {
-                refused.insert(rec.handle, format!("{} MiB did not fit the {} MiB bound (VICTORY_CAPTURE_MAX_MIB)", bytes.len() >> 20, limit >> 20));
+            if !out.fits(slot.len) {
+                refused.insert(rec.handle, format!("{} MiB did not fit the {} MiB bound (VICTORY_CAPTURE_MAX_MIB)", slot.len >> 20, limit >> 20));
                 continue;
             }
             let name = format!("img/{:x}.bin", rec.handle);
-            rec.layout = *layout;
+            rec.layout = slot.layout;
             rec.phase = phase.to_owned();
             rec.content = Some(name.clone());
-            image_bytes += bytes.len() as u64;
-            // Moved out, not cloned: a copy would live until the loop ends.
-            out.add(name, std::mem::take(bytes))?;
+            image_bytes += slot.len;
+            if let Some(s) = spill.as_ref() {
+                out.add_spill(name, s, slot.off, slot.len)?;
+            }
         }
         let mut unread: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         for (raw, why) in refused {
@@ -471,7 +413,6 @@ impl Job {
         for (why, (first, count)) in unread {
             gaps.push(format!("contents of {count} image(s) not captured: {why} (first {first:#x})"));
         }
-        drop((initial, finals));
 
         // Title memory, read now (moments after the present).
         let (mut used, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);

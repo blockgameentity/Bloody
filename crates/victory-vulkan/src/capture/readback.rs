@@ -237,9 +237,15 @@ fn submit_batch(
 }
 
 impl Pending {
-    /// Waits (polling, bounded) for the copies, answers each image's bytes
-    /// (levels concatenated mip-major, no padding), and frees the staging.
-    pub fn finish(self) -> Vec<(usize, Result<Vec<u8>, String>)> {
+    /// Staging bytes this batch holds until it is finished.
+    pub fn staging_bytes(&self) -> u64 {
+        self.buffer_len() as u64
+    }
+
+    /// Waits (polling, bounded) for the copies, hands each image's bytes (levels concatenated
+    /// mip-major, no padding) to `sink` one at a time (only one image is ever copied out of the
+    /// staging at once), and frees the staging.
+    pub fn finish_each(self, mut sink: impl FnMut(usize, Result<Vec<u8>, String>)) {
         let started = std::time::Instant::now();
         loop {
             match self.fence.signalled_now() {
@@ -251,29 +257,29 @@ impl Pending {
                         _ => format!("the capture readback did not finish in {CEILING:?}"),
                     };
                     // A copy that may still run keeps what it writes to.
-                    let out = self.items.iter().map(|(i, ..)| (*i, Err(why.clone()))).collect();
+                    for (i, ..) in &self.items {
+                        sink(*i, Err(why.clone()));
+                    }
                     std::mem::forget(self);
-                    return out;
+                    return;
                 }
             }
         }
-        // SAFETY: the submission has finished; nothing else touches the buffer.
-        let all = unsafe { self.buffer.read(0, self.buffer_len()) };
-        let out = match all {
-            Ok(bytes) => self
-                .items
-                .iter()
-                .map(|(i, levels, base)| {
-                    let mut packed = Vec::new();
-                    for l in levels {
-                        let s = (base + l.offset) as usize;
-                        packed.extend_from_slice(&bytes[s..s + l.bytes as usize]);
+        for (i, levels, base) in &self.items {
+            let mut packed = Vec::new();
+            let mut failed = None;
+            for l in levels {
+                // SAFETY: the submission has finished; nothing else touches the buffer.
+                match unsafe { self.buffer.read(base + l.offset, l.bytes as usize) } {
+                    Ok(b) => packed.extend_from_slice(&b),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
                     }
-                    (*i, Ok(packed))
-                })
-                .collect(),
-            Err(e) => self.items.iter().map(|(i, ..)| (*i, Err(e.clone()))).collect(),
-        };
+                }
+            }
+            sink(*i, failed.map_or(Ok(packed), Err));
+        }
         let Pending { device, pool, fence, mut heap, buffer, .. } = self;
         drop(buffer);
         // SAFETY: the GPU work is finished; the pool and heap are ours.
@@ -282,7 +288,7 @@ impl Pending {
             heap.destroy(&device);
         }
         drop(fence);
-        out
+
     }
 
     fn buffer_len(&self) -> usize {
