@@ -31,6 +31,9 @@ pub struct Footprint {
     pub vram_ledger: bool,
     /// The driver's own usage figure at the sample (`usage_device_bytes`).
     pub vram_usage: u64,
+    /// `--max-vram` peaks, MiB: the whole card and the child's own (0 = not read).
+    pub vram_peak_card: u64,
+    pub vram_peak_own: u64,
     /// `--idle-probe` readings: anonymous memory not touched for N seconds.
     pub idle: Vec<crate::idle_probe::Idle>,
 }
@@ -117,6 +120,13 @@ impl Footprint {
                 cell("glibc arenas", c.arenas)
             ));
         }
+        if self.vram_peak_card > 0 || self.vram_peak_own > 0 {
+            out.push(format!(
+                "footprint     VRAM peak (--max-vram): card {} MiB (whole device, desktop included), own {}",
+                self.vram_peak_card,
+                if self.vram_peak_own > 0 { format!("{} MiB", self.vram_peak_own) } else { "not listed by nvidia-smi".to_owned() }
+            ));
+        }
         let total = self.vram_total();
         if total > 0 {
             let vram = total as f64 / GIB;
@@ -154,7 +164,7 @@ impl Footprint {
             })
             .collect();
         format!(
-            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
+            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
             self.at_s,
             self.host_pss,
             self.title_memfd,
@@ -169,6 +179,8 @@ impl Footprint {
             self.vram_writable,
             self.vram_other,
             self.vram_usage,
+            self.vram_peak_card,
+            self.vram_peak_own,
             idle.join(","),
             json_quoted("PSS bytes; other_anon mixes title heaps, glibc arenas and driver host memory (not separable)")
         )
@@ -211,5 +223,19 @@ mod tests {
         let only_budget = vec![("smaps.t20.pss_kb".to_owned(), 1024), ("smaps.t20.usage_device_bytes".to_owned(), 1 << 30)];
         let f = Footprint::from_fields(&only_budget).unwrap();
         assert!(f.lines().join("\n").contains("driver usage figure"));
+    }
+}
+
+#[cfg(test)]
+mod vram_peak_tests {
+    use super::*;
+
+    #[test]
+    fn vram_peaks_print_and_serialise() {
+        let f = Footprint { vram_peak_card: 21000, vram_peak_own: 12000, ..Footprint::default() };
+        assert!(f.lines().iter().any(|l| l.contains("card 21000 MiB") && l.contains("own 12000 MiB")));
+        assert!(f.json().contains("\"vram_peak_card_mib\":21000"));
+        let g = Footprint { vram_peak_card: 5, ..Footprint::default() };
+        assert!(g.lines()[0].contains("not listed"));
     }
 }
