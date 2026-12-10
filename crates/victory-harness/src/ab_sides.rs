@@ -77,6 +77,22 @@ pub fn parse_sides(spec: &str) -> Result<Vec<Side>> {
     Ok(sides)
 }
 
+/// The part of a side's env a warm depends on: the switches in `keyed` (all of
+/// them when `keyed` is `None`), sorted. A switch outside it changes only how the
+/// load runs, not what a warm builds.
+pub fn keyed_env(env: &[(String, String)], keyed: Option<&[String]>) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = env.iter().filter(|(k, _)| keyed.is_none_or(|ks| ks.contains(k))).cloned().collect();
+    v.sort();
+    v
+}
+
+/// For each side, the index of the first side with the same warm: sides that
+/// share it (one translate run serves them all) are warmed once.
+pub fn warm_owners(sides: &[Side], keyed: Option<&[String]>) -> Vec<usize> {
+    let envs: Vec<_> = sides.iter().map(|s| keyed_env(&s.env, keyed)).collect();
+    (0..sides.len()).map(|i| (0..=i).find(|j| envs[*j] == envs[i]).unwrap_or(i)).collect()
+}
+
 /// `1-guard_inline-0`: the index, the first switch's name and value.
 pub fn slug(n: usize, env: &[(String, String)]) -> String {
     let Some((k, v)) = env.first() else { return format!("{n}-plain") };
@@ -175,6 +191,17 @@ mod tests {
         assert_eq!(names(&p), ["0-plain", "1-a-1", "2-b-2"]);
         assert!(parse_sides("  ").is_err());
         assert!(parse_sides("novalue;x").is_err());
+    }
+
+    #[test]
+    fn sides_that_differ_only_in_runtime_switches_share_one_warm() {
+        let keyed = vec!["VICTORY_GUARD_INLINE".to_owned(), "VICTORY_LICM".to_owned()];
+        let sides = parse_sides("plain,VICTORY_GUARD_INLINE=0,VICTORY_PTR_CHECK=1,VICTORY_GUARD_INLINE=0;VICTORY_X=2").unwrap();
+        // plain, a keyed switch, a runtime-only switch (same translation as plain), keyed again with a runtime extra.
+        assert_eq!(warm_owners(&sides, Some(&keyed)), vec![0, 1, 0, 1]);
+        // With no key list every switch counts.
+        assert_eq!(warm_owners(&sides, None), vec![0, 1, 2, 3]);
+        assert!(keyed_env(&sides[2].env, Some(&keyed)).is_empty());
     }
 
     #[test]

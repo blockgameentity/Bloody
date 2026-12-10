@@ -2,8 +2,6 @@
 //! `--watch` memory targets, and captures stall stacks before killing.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -19,8 +17,8 @@ use crate::gpu_lines::GpuSummary;
 use crate::procfs::{self, MemReader};
 use crate::report::{Progress, Report, WatchReport};
 use crate::run::{end, end_gracefully};
-use crate::soak_paths::{resident, screenshot_dir, screenshot_file};
-use crate::{headless_setting, sample};
+use crate::soak_paths::{resident, screenshot_file};
+use crate::sample;
 
 /// How often a run's CPU and I/O counters are read while it is alive.
 const SAMPLE_CLOCK: Duration = Duration::from_millis(10);
@@ -51,179 +49,19 @@ pub fn soak_with_env(
     let rss_start = resident();
     let began = Instant::now();
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let trace_file = options.out.join(format!(
-        "calls-{attempt_id}-{}-{seq}.txt",
-        std::process::id()
-    ));
-
-    // The whole log, beside the report: the report keeps a filtered tail, and
-    // the INFO line that says what a run was doing is usually not in it. A
-    // caller that named a log file keeps its own.
-    let log_file = std::env::var_os("VICTORY_LOG_FILE").unwrap_or_else(|| {
-        let ours = options.out.join(format!("run-{attempt_id}-{seq}.log"));
-        // The child appends; a file left by an earlier soak into this folder
-        // would make two runs one log.
-        let _ = std::fs::remove_file(&ours);
-        ours.into_os_string()
-    });
-
-    let seh_trace = std::env::var_os("VICTORY_SEH_TRACE")
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "1".to_owned());
-
-    let timeline_path = options.timeline.as_ref().map(|path| {
-        if path.is_absolute() {
-            path.clone()
-        } else {
-            options.out.join(path)
-        }
-    });
-    let _ = timeline_path
-        .as_ref()
-        .map(|path| std::fs::remove_file(path));
-
-    let frame_dump_path = options.frame_dump.then(|| {
-        let p = options.out.join("frame-dump.txt");
-        let _ = std::fs::remove_file(&p);
-        p
-    });
-
-    let frame_capture_dir = options.frame_capture.is_some().then(|| options.out.join("capture"));
-    let frame_capture_env: Vec<(&str, String)> = match (&options.frame_capture, &frame_capture_dir) {
-        (Some(pick), Some(dir)) => {
-            let _ = std::fs::create_dir_all(dir);
-            let mut env = crate::frame_capture::Pick::parse(pick).map(|p| p.env(dir)).unwrap_or_default();
-            env.push(("VICTORY_CAPTURE_MAX_MIB", std::env::var("VICTORY_CAPTURE_MAX_MIB").unwrap_or_else(|_| crate::frame_capture::Pick::MAX_MIB.to_string())));
-            env
-        }
-        _ => Vec::new(),
-    };
-    let paths = crate::soak_paths::RunPaths::new(options, attempt_id, seq);
-    let pipeline_stats = &paths.pipeline_stats;
-    let gpu_stats_path = &paths.gpu_stats;
-    let counters_path = &paths.counters;
+    let setup = crate::soak_setup::Setup::prepare(options, attempt_id, seq)?;
+    let trace_file = setup.trace_file.clone();
+    let log_file = setup.log_file.clone();
+    let timeline_path = setup.timeline_path.clone();
+    let frame_dump_path = setup.frame_dump_path.clone();
+    let frame_capture_dir = setup.frame_capture_dir.clone();
+    let paths = &setup.paths;
     let window_stats_path = &paths.window_stats;
     let fault_path = &paths.device_fault;
     let range_probe_path = &paths.range_probe;
     let trace_dt_path = &paths.trace_dt;
-    let seeded_data = match options.seed_data.as_deref() {
-        Some(src) => {
-            let dst = crate::data_dir::seeded_dest(&options.out, attempt_id);
-            crate::data_dir::seed_into(src, &dst)?;
-            Some(dst)
-        }
-        None => None,
-    };
-
-    let mut cmd = Command::new(&options.command[0]);
-    // `--window` is the one way a soak child is not headless: it says nothing, and
-    // an exported `VICTORY_HEADLESS` does not leak in.
-    let headless = (!options.window).then(crate::headless_setting).flatten();
-    cmd.args(&options.command[1..])
-        .current_dir(options.cwd.as_deref().unwrap_or_else(|| Path::new(".")))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("RUST_BACKTRACE", "1")
-        .env_remove("VICTORY_HEADLESS")
-        .envs(headless.map(|v| ("VICTORY_HEADLESS", v)))
-        .envs(
-            // A windowed run with `VICTORY_PAD` unset reads the real devices (live input),
-            // so nothing presses A and the title sits on its start screen: a soak
-            // keeps the scripted pad unless the caller chose one.
-            (options.window && std::env::var_os("VICTORY_PAD").is_none())
-                .then_some(("VICTORY_PAD", "default")),
-        )
-        .env("VICTORY_SEH_TRACE", seh_trace)
-        .env("VICTORY_TRACE_FILE", &trace_file)
-        .env("VICTORY_WINDOW_STATS", &window_stats_path)
-        .env("VICTORY_LOG_FILE", &log_file)
-        .env("VICTORY_PIPELINE_STATS", &pipeline_stats)
-        .env("VICTORY_GPU_STATS", &gpu_stats_path)
-        .env("VICTORY_COUNTERS", &counters_path)
-        .env("VICTORY_DEVICE_FAULT", &fault_path)
-        .env("MIMALLOC_PURGE_DELAY", std::env::var("MIMALLOC_PURGE_DELAY").unwrap_or("10".into()))
-        .env("MIMALLOC_ARENA_EAGER_COMMIT", std::env::var("MIMALLOC_ARENA_EAGER_COMMIT").unwrap_or("0".into()))
-        .envs(seeded_data.as_ref().map(|p| ("VICTORY_DATA_DIR", p)))
-        .envs(frame_dump_path.as_ref().map(|p| ("VICTORY_FRAME_DUMP", p)))
-        .envs(frame_capture_env.iter().map(|(k, v)| (*k, v)))
-        .envs(options.pass_dump.map(|f| ("VICTORY_PASS_DUMP", f.to_string())))
-        .envs((options.validate || options.gpu_av).then_some((
-            "VK_INSTANCE_LAYERS",
-            "VK_LAYER_KHRONOS_validation",
-        )))
-        .envs(options.gpu_av.then_some((
-            "VK_LAYER_ENABLES",
-            "VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT",
-        )))
-        .envs(
-            range_probe_path
-                .as_ref()
-                .map(|p| (crate::report_range_probe::SWITCH, p)),
-        )
-        .envs(
-            trace_dt_path
-                .as_ref()
-                .map(|p| (crate::report_trace_dt::SWITCH, p)),
-        )
-        .envs(timeline_path.as_ref().map(|p| ("VICTORY_TIMELINE", p)))
-        .envs(
-            options
-                .scenario
-                .as_ref()
-                .map(|path| ("VICTORY_SCENARIO", path)),
-        )
-        .envs(options.break_rva.as_ref().map(|v| ("VICTORY_BREAK_RVA", v)))
-        .envs(
-            options
-                .watch_write
-                .as_ref()
-                .map(|v| ("VICTORY_WATCH_WRITE", v)),
-        )
-        .envs(options.hle_ret.as_ref().map(|v| ("VICTORY_HLE_RET", v)))
-        .envs(options.patch.as_ref().map(|v| ("VICTORY_TITLE_PATCH", v)))
-        .envs(
-            options
-                .screenshot
-                .as_ref()
-                .map(|v| ("VICTORY_SCREENSHOT", v)),
-        )
-        // The directory is always stated, never left to the child's default
-        // ("."): `Report::picture` reads `current.png` from this directory, and
-        // a run whose capture landed in the child's working directory was a run
-        // the harness reported as "no picture" while the file existed.
-        .envs(
-            options
-                .screenshot
-                .as_ref()
-                .map(|_| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
-        )
-        // A windowed run with a capture also keeps what the window was given
-        // (`window.png`, once a second), next to the title's own `current.png`.
-        .envs((options.window && options.screenshot.is_some()).then(|| {
-            (
-                "VICTORY_WINDOW_CAPTURE",
-                PathBuf::from(screenshot_dir(options)).join("window.png"),
-            )
-        }))
-        .envs(
-            options
-                .skip_movie
-                .as_ref()
-                .map(|v| ("VICTORY_SKIP_MOVIE", v)),
-        )
-        .envs(options.speed_setting().map(|v| ("VICTORY_SPEED", v)))
-        .envs(
-            options
-                .frame_step
-                .map(|ms| ("VICTORY_FRAME_STEP", ms.to_string())),
-        )
-        .envs(
-            options
-                .draw_limit
-                .map(|n| ("VICTORY_DRAW_LIMIT", n.to_string())),
-        )
-        .envs(options.dump_passes.then_some(("VICTORY_PASS_TARGETS", "1")))
-        .envs(extra_env.iter().copied());
+    let seeded_data = setup.seeded_data.clone();
+    let mut cmd = setup.command(options, extra_env);
     // Said here as well as by the child: the harness is what decided it, and
     // a run whose report keeps only the child's last lines would otherwise
     // never show which way movies were asked for.
@@ -336,6 +174,9 @@ pub fn soak_with_env(
     let mut pss_sampled = Instant::now();
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
     let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path()));
+    let mut idle_probe = crate::idle_probe::Probe::new(&options.idle_probe, options.for_duration / 2);
+    let mut lit_clock = crate::lit_clock::LitClock::new(&options.out, options.lit_threshold);
+    let mut lit_sampled = Instant::now();
     let mut stalled = false;
     let mut stall_kind = String::new();
     let mut waiting_in = String::new();
@@ -421,6 +262,11 @@ pub fn soak_with_env(
             pss_sampled = Instant::now();
         }
         thread_cpu.tick(child.id(), Some(window_stats_path.as_path()));
+        if lit_sampled.elapsed() >= PSS_CLOCK {
+            lit_sampled = Instant::now();
+            idle_probe.tick(child.id(), began.elapsed());
+            lit_clock.poll(child_began.elapsed().as_secs_f64());
+        }
 
         if !options.watches.is_empty() {
             let base = {
@@ -627,66 +473,13 @@ pub fn soak_with_env(
             }
         });
 
-    let pipelines = crate::report_pipelines::PipelineStats::load(
-        &pipeline_stats,
-        Some(std::path::Path::new(&log_file)),
-    );
-
-    let gpu_stats = crate::report_gpu::GpuStats::load(&gpu_stats_path);
-    let counters = crate::report_counters::Counters::load(&counters_path);
-    let triage = crate::report_triage::PipelineTriage::load(std::path::Path::new(&log_file));
-    let zero_pass = crate::zero_pass_triage::ZeroPassTriage::load(
-        &options.out,
-        Some(std::path::Path::new(&log_file)),
-        pipelines.as_ref(),
-        triage.as_ref(),
-    );
-    let hazards = crate::report_hazards::Hazards::load(counters.as_ref(), std::path::Path::new(&log_file));
-    let vuids = crate::report_progress::VuidSummary::load(std::path::Path::new(&log_file));
-    if let Err(why) = crate::hot_shaders::extract_from_log(
-        std::path::Path::new(&log_file),
-        &options.out.join("hot-shaders.txt"),
-    ) {
-        tracing::debug!(%why, "could not write hot-shaders.txt");
-    }
-    if let Err(why) = crate::hot_pipelines::extract_from_log(
-        std::path::Path::new(&log_file),
-        &options.out.join(crate::hot_pipelines::FILE),
-    ) {
-        tracing::debug!(%why, "could not write hot-pipelines.txt");
-    } else if let Err(why) = crate::warm_auto::update_book_from_run(&options.out) {
-        tracing::debug!(%why, "could not update the hot-pipelines book");
-    }
-    let shown_path = picture
-        .as_ref()
-        .and_then(|p| match crate::picture_diff::write_shown(&p.path) {
-            Ok(shown) => Some(shown),
-            Err(why) => {
-                tracing::debug!(%why, "shown.png could not be written");
-                None
-            }
-        });
-    if let Some(sheet) = crate::contact_sheet::build_for_dir(&options.out) {
-        tracing::info!(path = %sheet.display(), "wrote contact-sheet.png");
-    }
-    let golden = options.golden.as_deref().and_then(|ref_png| {
-        let pic = picture.as_ref()?;
-        match crate::picture_diff::compare_golden(
-            ref_png,
-            shown_path.as_deref(),
-            &pic.path,
-            &options.out.join("golden-diff.png"),
-        ) {
-            Ok(diff) => Some(diff),
-            Err(why) => {
-                tracing::warn!(%why, "golden diff failed");
-                None
-            }
-        }
-    });
+    let crate::soak_setup::Loaded { pipelines, gpu_stats, counters, triage, zero_pass, hazards, vuids } =
+        crate::soak_setup::load(options, paths, &log_file);
+    let golden = crate::soak_setup::artefacts(options, &log_file, picture.as_ref());
     let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
     let presented_log = crate::report::presented_in(log_text.lines());
-    let perf = {
+    lit_clock.poll(child_began.elapsed().as_secs_f64());
+    let mut perf = {
         let mut names = std::collections::HashMap::new();
         crate::blocker_parse::load_names_file(&mut names);
         let window_now = crate::report_window::WindowStats::load(&window_stats_path);
@@ -698,6 +491,8 @@ pub fn soak_with_env(
             ran_s: ran.as_secs_f64(),
         })
     };
+    perf.first_lit = lit_clock.first.clone();
+    perf.lit_polled = lit_clock.polled;
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);
     let window = crate::report_window::WindowStats::load(&window_stats_path);
@@ -718,7 +513,10 @@ pub fn soak_with_env(
         .map(|text| text.lines().map(str::to_owned).collect())
         .unwrap_or_default();
 
-    let footprint = crate::footprint::Footprint::load(counters.as_ref());
+    let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
+    if !idle_probe.done.is_empty() {
+        footprint.get_or_insert_with(Default::default).idle = idle_probe.done.clone();
+    }
     let mut report = Report {
         ran,
         status,

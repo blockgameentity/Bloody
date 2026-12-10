@@ -29,9 +29,16 @@ pub struct Report {
     /// Wall seconds of the translate/key phase and of the compile phase.
     pub translate_seconds: u64,
     pub compile_seconds: u64,
+    /// The slowest compiles: (milliseconds, `compute:HASH` or `stage:HASH+stage:HASH`), slowest first.
+    pub slowest: Vec<(u64, String)>,
 }
 
 impl Report {
+    /// One `pipelines     slow ...` line per slow compile (the harness's `warm` section reads them).
+    pub fn slow_lines(&self) -> Vec<String> {
+        self.slowest.iter().map(|(ms, what)| format!("pipelines     slow {ms} ms {what}")).collect()
+    }
+
     /// The harness reads `N asked, M built ..., K refused, L missing` out of this.
     pub fn line(&self) -> String {
         format!(
@@ -46,6 +53,16 @@ impl Report {
             self.compile_seconds,
             self.unchanged
         )
+    }
+}
+
+/// Slow compiles kept in a [`Report`].
+const SLOWEST: usize = 10;
+
+fn entry_label(entry: &Entry) -> String {
+    match entry {
+        Entry::Compute { hash } => format!("compute:{hash}"),
+        Entry::Graphics { shaders, .. } => shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect::<Vec<_>>().join("+"),
     }
 }
 
@@ -137,6 +154,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 3];
     let completed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let timed: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
     let finished = AtomicBool::new(false);
     let checkpoint = Duration::from_secs(
         std::env::var("VICTORY_WARM_CHECKPOINT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900),
@@ -169,6 +187,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                 s.spawn(|| {
                     while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let entry = &entries[i];
+                        let started = Instant::now();
                         let outcome = match entry {
                             Entry::Compute { hash } => match shader_of("compute", hash) {
                                 Some(sh) => usize::from(!super::compute::warm(vec![sh])),
@@ -182,6 +201,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                                 }
                             }
                         };
+                        timed.lock().push((started.elapsed().as_millis() as u64, entry_label(entry)));
                         // 0 made, 1 refused, 2 missing
                         counts[outcome].fetch_add(1, Ordering::Relaxed);
                         if let (0, Some(k)) = (outcome, keys[i].as_ref()) {
@@ -213,5 +233,11 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
         seconds: began.elapsed().as_secs(),
         translate_seconds,
         compile_seconds: compile_began.elapsed().as_secs(),
+        slowest: {
+            let mut t = timed.into_inner();
+            t.sort_by(|a, b| b.0.cmp(&a.0));
+            t.truncate(SLOWEST);
+            t
+        },
     }
 }

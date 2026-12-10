@@ -31,6 +31,8 @@ pub struct Footprint {
     pub vram_ledger: bool,
     /// The driver's own usage figure at the sample (`usage_device_bytes`).
     pub vram_usage: u64,
+    /// `--idle-probe` readings: anonymous memory not touched for N seconds.
+    pub idle: Vec<crate::idle_probe::Idle>,
 }
 
 fn get(fields: &[(String, u64)], name: &str) -> Option<u64> {
@@ -104,6 +106,17 @@ impl Footprint {
                 out.push(format!("  {} {what}", g(b)));
             }
         }
+        for i in &self.idle {
+            let c = &i.classes;
+            let cell = |name: &str, b: crate::idle_probe::Bytes| format!("{name} {} of {} MiB", crate::idle_probe::mib(b.idle), crate::idle_probe::mib(b.anon));
+            out.push(format!(
+                "footprint     idle after {} s (anonymous, not referenced since clear_refs): {}, {}, {}",
+                i.after_s,
+                cell("title anon", c.title_anon),
+                cell("mimalloc", c.mimalloc),
+                cell("glibc arenas", c.arenas)
+            ));
+        }
         let total = self.vram_total();
         if total > 0 {
             let vram = total as f64 / GIB;
@@ -129,8 +142,19 @@ impl Footprint {
     }
 
     pub fn json(&self) -> String {
+        let idle: Vec<String> = self
+            .idle
+            .iter()
+            .map(|i| {
+                let c = &i.classes;
+                format!(
+                    "{{\"after_s\":{},\"title_anon\":[{},{}],\"mimalloc\":[{},{}],\"arenas\":[{},{}]}}",
+                    i.after_s, c.title_anon.anon, c.title_anon.idle, c.mimalloc.anon, c.mimalloc.idle, c.arenas.anon, c.arenas.idle
+                )
+            })
+            .collect();
         format!(
-            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"note\":{}}}",
+            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
             self.at_s,
             self.host_pss,
             self.title_memfd,
@@ -145,6 +169,7 @@ impl Footprint {
             self.vram_writable,
             self.vram_other,
             self.vram_usage,
+            idle.join(","),
             json_quoted("PSS bytes; other_anon mixes title heaps, glibc arenas and driver host memory (not separable)")
         )
     }

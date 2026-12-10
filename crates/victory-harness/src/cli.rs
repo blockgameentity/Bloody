@@ -195,6 +195,10 @@ pub struct Options {
     pub warm_auto: bool,
     /// `--ab-live` and its helpers: the sides and how they are warmed and loaded.
     pub ab: crate::ab_sides::AbOptions,
+    /// `--idle-probe 5,15,30`: read idle anonymous memory at these offsets after the midpoint.
+    pub idle_probe: Vec<u64>,
+    /// `--lit-threshold PCT`: lit HDR % that counts as a lit frame (time to first lit frame).
+    pub lit_threshold: f64,
     /// Do not seed an empty `VICTORY_PIPELINE_CACHE_DIR` from the shared cache (`--cold-cache`).
     pub cold_cache: bool,
     /// Wall-clock cap counted from child start (`--max-wall SECONDS`), 0 = none.
@@ -289,6 +293,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         warm_all_used: false,
         warm_auto: false,
         ab: crate::ab_sides::AbOptions::default(),
+        idle_probe: Vec::new(),
+        lit_threshold: crate::lit_clock::DEFAULT_PCT,
         cold_cache: false,
         max_wall: Duration::ZERO,
         blocker_of: None,
@@ -436,6 +442,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--dump-passes" => options.dump_passes = true,
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--warm-all-used" => options.warm_all_used = true,
+            "--idle-probe" => options.idle_probe = crate::idle_probe::parse_offsets(&value("--idle-probe")?).map_err(anyhow::Error::msg)?,
+            "--lit-threshold" => options.lit_threshold = value("--lit-threshold")?.trim().parse().context("--lit-threshold wants a percentage")?,
             "--ab-live" => options.ab.sides = crate::ab_sides::parse_sides(&value("--ab-live")?)?,
             "--ab-skip-warm" => options.ab.skip_warm = true,
             "--ab-warm-only" => options.ab.warm_only = true,

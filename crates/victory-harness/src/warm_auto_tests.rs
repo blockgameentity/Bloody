@@ -98,7 +98,7 @@ fn translates_summary_line_parses_and_the_report_line_reads() {
     let line = "pipelines     812 asked, 790 built into the driver cache, 9 refused, 13 missing a shader; 241 s";
     assert_eq!(parse_build_line(line), Some((812, 790, 9, 13)));
     assert_eq!(parse_build_line("pipelines     3000 recorded in hot-pipelines.txt"), None);
-    let s = Summary { built: 790, cached: 2200, refused: 9, missing: 0, seconds: 241.4, note: None };
+    let s = Summary { built: 790, cached: 2200, refused: 9, missing: 0, seconds: 241.4, note: None, slowest: vec![] };
     assert_eq!(s.line(), "warm          790 built, 2200 already cached, 9 refused, 241 s");
     assert!(s.json().contains("\"cached\":2200"));
     assert_eq!(hashes_of_token(G1), vec!["5fdfc8d9993a7b3b", "a65d3d1c7388e353"]);
@@ -114,4 +114,19 @@ fn warm_threads_and_ceiling_follow_max_rss() {
     assert!(super::over_ceiling(17 << 30, 16384));
     assert!(!super::over_ceiling(16 << 30, 16384));
     assert!(!super::over_ceiling(99 << 30, 0));
+}
+
+#[test]
+fn slow_compiles_parse_and_print_with_names() {
+    assert_eq!(parse_slow_line("pipelines     slow 12345 ms compute:ffdf73bddb63bc03"), Some((12345, "compute:ffdf73bddb63bc03".to_owned())));
+    assert_eq!(
+        parse_slow_line("pipelines     slow 80 ms vertex:aa+pixel:bb"),
+        Some((80, "vertex:aa+pixel:bb".to_owned()))
+    );
+    assert_eq!(parse_slow_line("pipelines     5 asked"), None);
+    let s = Summary { built: 3, slowest: vec![(900, "compute:ffdf73bddb63bc03(CS_X)".into()), (5, "compute:11".into())], seconds: 12.0, ..Summary::default() };
+    let lines = s.slow_lines();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("warm slow     #1 ") && lines[0].contains("900 ms") && lines[0].contains("CS_X"), "{lines:?}");
+    assert!(s.json().contains("\"slowest\":[{\"ms\":900,\"what\":\"compute:ffdf73bddb63bc03(CS_X)\"}"), "{}", s.json());
 }

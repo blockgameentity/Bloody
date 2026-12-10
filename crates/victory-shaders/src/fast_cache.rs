@@ -41,6 +41,11 @@ const DEBUG_PROBES: &[&str] = &[
 /// address, so slot 62 holds whatever the title put there and the guard
 /// dereferences it -- a title word used as a pointer, which is the shape of the
 /// `0x1813f?_00xxxxxx` faults this switch exists to explain.
+/// The switches that key a cached module in the fast cache.
+pub fn key_vars() -> &'static [&'static str] {
+    PROBE_VARS
+}
+
 const PROBE_VARS: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",

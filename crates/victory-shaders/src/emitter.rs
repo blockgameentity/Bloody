@@ -43,6 +43,11 @@ use crate::walk::Translator;
 /// The list is deliberately explicit: a switch added to the emitter without
 /// being added here would serve stale translations, so the tests check that the
 /// list has no duplicates and that a value changes the key.
+/// The switches the emitter key hashes.
+pub fn key_vars() -> &'static [&'static str] {
+    KEYED
+}
+
 const KEYED: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",

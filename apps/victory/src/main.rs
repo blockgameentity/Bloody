@@ -398,6 +398,10 @@ enum Command {
         /// and exit: static, no device, no archive.
         #[arg(long)]
         translator_id: bool,
+        /// Print every environment switch a cached translation is keyed by, one per
+        /// line, and exit: static, no device, no archive.
+        #[arg(long)]
+        key_vars: bool,
     },
     /// Everything made ahead of a run, so that no run makes it mid-frame:
     /// every shader container in the title's folder translated into the
@@ -567,7 +571,17 @@ fn main() -> Result<()> {
             warm,
             warm_pipelines,
             translator_id,
+            key_vars,
         } => {
+            if key_vars {
+                let mut all: Vec<&str> = victory_shaders::fast_cache::key_vars().iter().chain(victory_shaders::emitter::key_vars()).copied().collect();
+                all.sort_unstable();
+                all.dedup();
+                for v in all {
+                    println!("{v}");
+                }
+                return Ok(());
+            }
             if translator_id {
                 println!("{}", victory_shaders::fast_cache::TRANSLATOR_HASH);
                 return Ok(());

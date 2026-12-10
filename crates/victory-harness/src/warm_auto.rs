@@ -41,6 +41,8 @@ pub struct Summary {
     pub missing: usize,
     pub seconds: f64,
     pub note: Option<String>,
+    /// The slowest compiles of the warm: (ms, `compute:HASH` / `stage:HASH+...`).
+    pub slowest: Vec<(u64, String)>,
 }
 
 impl Summary {
@@ -53,14 +55,28 @@ impl Summary {
         )
     }
 
+    /// `warm slow` lines: the slowest compiles with the shader names when known.
+    pub fn slow_lines(&self) -> Vec<String> {
+        let mut names = std::collections::HashMap::new();
+        if !self.slowest.is_empty() {
+            crate::blocker_parse::load_names_file(&mut names);
+        }
+        self.slowest
+            .iter()
+            .enumerate()
+            .map(|(i, (ms, what))| format!("warm slow     #{:<2} {ms:>8} ms  {}", i + 1, crate::perf::named(what, what, &names)))
+            .collect()
+    }
+
     pub fn json(&self) -> String {
         format!(
-            "{{\"built\":{},\"cached\":{},\"refused\":{},\"missing\":{},\"seconds\":{:.1},\"note\":{}}}",
+            "{{\"built\":{},\"cached\":{},\"refused\":{},\"missing\":{},\"seconds\":{:.1},\"slowest\":[{}],\"note\":{}}}",
             self.built,
             self.cached,
             self.refused,
             self.missing,
             self.seconds,
+            self.slowest.iter().map(|(ms, w)| format!("{{\"ms\":{ms},\"what\":{}}}", format!("\"{}\"", crate::blocker_parse::esc(w)))).collect::<Vec<_>>().join(","),
             self.note.as_deref().map_or_else(|| "null".to_owned(), |n| format!("\"{}\"", crate::blocker_parse::esc(n)))
         )
     }
@@ -296,6 +312,39 @@ pub fn hashes_of_token(t: &str) -> Vec<String> {
         .collect()
 }
 
+/// Switches that change what a warm builds without being in a translation key:
+/// how pipelines are made and which programs exist.
+const PIPELINE_VARS: [&str; 5] = ["VICTORY_GPL", "VICTORY_GPL_RELINK", "VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE", "VICTORY_BVH_BUILDER"];
+
+/// Every env switch a warm depends on: `victory translate --key-vars` (the
+/// translation keys of all three caches) plus [`PIPELINE_VARS`]. `None` when the
+/// binary cannot say (an older build): the caller then treats every switch as keyed.
+pub fn key_vars(bin: &Path) -> Option<Vec<String>> {
+    let out = Command::new(bin).args(["translate", "--key-vars"]).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut vars: Vec<String> = text.lines().map(str::trim).filter(|l| l.starts_with("VICTORY_")).map(str::to_owned).collect();
+    if !out.status.success() || vars.is_empty() {
+        return None;
+    }
+    vars.extend(PIPELINE_VARS.iter().map(|s| (*s).to_owned()));
+    vars.sort();
+    vars.dedup();
+    Some(vars)
+}
+
+/// What a `translate --warm` printed: the counts and the slowest compiles.
+pub struct Built {
+    pub counts: (usize, usize, usize, usize),
+    pub slowest: Vec<(u64, String)>,
+}
+
+/// `pipelines     slow 12345 ms compute:HASH` -> (12345, "compute:HASH").
+pub fn parse_slow_line(line: &str) -> Option<(u64, String)> {
+    let rest = line.trim().strip_prefix("pipelines     slow ")?;
+    let (ms, what) = rest.split_once(" ms ")?;
+    Some((ms.trim().parse().ok()?, what.trim().to_owned()))
+}
+
 /// Counts out of translate's `pipelines     N asked, M built ..., K refused, L missing a shader; T s`.
 pub fn parse_build_line(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.split_once("pipelines ")?.1.trim();
@@ -370,8 +419,9 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
     std::fs::write(&shaders, hashes.iter().map(|h| format!("{h}\n")).collect::<String>())?;
     println!("warm          {} pipelines to build ({} already in the index {})", todo.len(), s.cached, active.join(&index).display());
     match run_translate(options, &shaders, &pipes, env) {
-        Ok(Some((_, built, refused, missing))) => {
+        Ok(Some(Built { counts: (_, built, refused, missing), slowest })) => {
             (s.built, s.refused, s.missing) = (built, refused, missing);
+            s.slowest = slowest;
             let mut now = done;
             now.extend(todo.iter().map(|t| (*t).clone()));
             if let Some(Err(why)) = translator.as_deref().map(|t| save_index_named(&active, &now, t, &index)) {
@@ -406,7 +456,7 @@ pub(crate) fn over_ceiling(rss_bytes: u64, max_rss_mib: u64) -> bool {
 }
 
 /// Runs `victory translate --warm` at nice 19 on every core, echoing its output.
-fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String, String)]) -> Result<Option<(usize, usize, usize, usize)>> {
+fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String, String)]) -> Result<Option<Built>> {
     let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
     let jobs = warm_jobs(std::thread::available_parallelism().map_or(8, |n| n.get()), options.max_rss).to_string();
     let mut cmd = Command::new("nice");
@@ -439,13 +489,15 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
     let stdout = child.stdout.take().context("no stdout")?;
     let reader = std::thread::spawn(move || {
         let mut found = None;
+        let mut slow = Vec::new();
         for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
             println!("{line}");
             if let Some(c) = parse_build_line(&line) {
                 found = Some(c);
             }
+            slow.extend(parse_slow_line(&line));
         }
-        found
+        found.map(|c| Built { counts: c, slowest: slow })
     });
     loop {
         if let Some(status) = child.try_wait()? {
