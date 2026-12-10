@@ -72,7 +72,21 @@ impl<'a> Emitter<'a> {
                 b.constant_u32(max_v.saturating_sub(1)),
             )
         };
-        if is_prim || matches!(export.target, victory_shader::io::Target::Position(0)) {
+        let compute = self.mesh_compute();
+        let in_bounds = if compute {
+            // Also inside the slot the host reserved, and only with the area addresses published.
+            let ok = self.mesh_out.map(|o| o.ok);
+            let cap = b.constant_u32(if is_prim { max_p } else { max_v });
+            let under = b.ult(bool_, local_idx, cap);
+            let both = b.logical_and(bool_, in_bounds, under);
+            match ok {
+                Some(ok) => b.logical_and(bool_, both, ok),
+                None => b.constant_bool(false),
+            }
+        } else {
+            in_bounds
+        };
+        if !compute && (is_prim || matches!(export.target, victory_shader::io::Target::Position(0))) {
             self.mesh_probe_reached(b, is_prim);
         }
         self.flush_and_clear_ssa(b);
@@ -113,18 +127,34 @@ impl<'a> Emitter<'a> {
             let i2 = clamp_v(b, i2);
             let uvec3 = b.vector(u32_, 3);
             let tri = b.composite_construct(uvec3, &[i0, i1, i2]);
-            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, uvec3);
-            let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
-            b.store(at, tri);
-            self.mesh_probe_primitive(b);
+            if compute {
+                self.mesh_store_triangle(b, local_idx, [i0, i1, i2]);
+            } else {
+                let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, uvec3);
+                let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
+                b.store(at, tri);
+                self.mesh_probe_primitive(b);
+            }
         } else if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
             let (lo_val, hi_val) = self.unpack_fp16_export(b, export);
-            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
-            let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
-            b.store(at, lo_val);
-            if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
-                let hi_at = b.access_chain(ptr_ty, hi_row.variable.id, &[local_idx]);
-                b.store(hi_at, hi_val);
+            if compute {
+                if let Some(k) = row.location.and_then(|l| self.mesh_record_of(l)) {
+                    self.mesh_store_vec4(b, local_idx, k, lo_val);
+                }
+                if pack2
+                    && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1))
+                    && let Some(k) = hi_row.location.and_then(|l| self.mesh_record_of(l))
+                {
+                    self.mesh_store_vec4(b, local_idx, k, hi_val);
+                }
+            } else {
+                let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
+                let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
+                b.store(at, lo_val);
+                if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
+                    let hi_at = b.access_chain(ptr_ty, hi_row.variable.id, &[local_idx]);
+                    b.store(hi_at, hi_val);
+                }
             }
         } else {
             let mut parts = Vec::with_capacity(4);
@@ -136,19 +166,30 @@ impl<'a> Emitter<'a> {
                 parts.push(id);
             }
             let val = b.composite_construct(self.types.f32_4, &parts);
-            let val = if matches!(export.target, victory_shader::io::Target::Position(0)) {
+            let val = if !compute && matches!(export.target, victory_shader::io::Target::Position(0)) {
                 self.mesh_probe_position(b, val, &parts)
             } else {
                 val
             };
-            let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
-            let at = if matches!(export.target, victory_shader::io::Target::Position(_)) {
-                let zero = b.constant_u32(0);
-                b.access_chain(ptr_ty, row.variable.id, &[local_idx, zero])
+            if compute {
+                let k = if matches!(export.target, victory_shader::io::Target::Position(_)) {
+                    Some(0)
+                } else {
+                    row.location.and_then(|l| self.mesh_record_of(l))
+                };
+                if let Some(k) = k {
+                    self.mesh_store_vec4(b, local_idx, k, val);
+                }
             } else {
-                b.access_chain(ptr_ty, row.variable.id, &[local_idx])
-            };
-            b.store(at, val);
+                let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
+                let at = if matches!(export.target, victory_shader::io::Target::Position(_)) {
+                    let zero = b.constant_u32(0);
+                    b.access_chain(ptr_ty, row.variable.id, &[local_idx, zero])
+                } else {
+                    b.access_chain(ptr_ty, row.variable.id, &[local_idx])
+                };
+                b.store(at, val);
+            }
         }
         self.flush_and_clear_ssa(b);
         b.branch(merge_blk);

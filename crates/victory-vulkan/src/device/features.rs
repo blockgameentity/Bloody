@@ -83,6 +83,8 @@ pub struct Extensions {
     pub pipeline_binary: bool,
     /// `VK_EXT_mesh_shader` with `meshShader` enabled (P12).
     pub mesh_shader: bool,
+    /// `shaderFloat16` (1/64 rate on Pascal; `VICTORY_F16=f32` lowers packed f16 ALU to singles).
+    pub shader_float16: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,

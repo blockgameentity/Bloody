@@ -57,6 +57,7 @@ mod heap_chain;
 mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
+pub mod mesh_compute;
 pub mod mesh_probe;
 mod mesh_probe_seeds;
 mod mesh_probe_sites;
@@ -441,6 +442,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) addr_cache: memory_guard::BlockAddrCache,
     /// Mesh-shader output limits `(max_vertices, max_primitives)`.
     pub(crate) mesh_limits: (u32, u32),
+    /// The compute form of a mesh program: addresses and slot, made in the entry block ([`mesh_compute`]).
+    pub(crate) mesh_out: Option<mesh_compute::MeshOut>,
     /// Workgroup `[u32; 5]` sync/alloc scratch for `Stage::Mesh` state machine.
     pub(crate) mesh_sync: Option<Id>,
     /// Where a structured mesh shader allocates its outputs ([`mesh_alloc`]).
@@ -612,6 +615,7 @@ impl<'a> Emitter<'a> {
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
             mesh_limits: (256, 256),
+            mesh_out: None,
             mesh_sync: None,
             mesh_alloc: None,
             mesh_deferred: Vec::new(),
@@ -1272,6 +1276,9 @@ impl<'a> Emitter<'a> {
         };
         let info = b.bitcast(self.types.i32_, info_u32);
         self.store_i32(b, Reg::S(3), info);
+        if self.mesh_compute() {
+            self.mesh_out_setup(b);
+        }
     }
 
     /// A function variable per register dword, made once.

@@ -36,6 +36,10 @@ pub struct Translation {
     /// position: what a geometry stage between it and the pixel shader passes
     /// on (`crate::rect_gs`).
     pub vertex_outputs: Vec<u32>,
+    /// The compute form of a mesh program, for the pull vertex shader and the host:
+    /// `[max_vertices, max_primitives, output...]` with one entry per record after the
+    /// position, in order: `location | FLAT << 31`. Empty for every other module.
+    pub mesh_pull: Vec<u32>,
     /// The module is the per-lane state machine, not structured control flow.
     pub machine: bool,
 }
@@ -323,6 +327,7 @@ fn translation(
     spirv: Vec<u8>,
     emitter: crate::emitter::Emitter<'_>,
 ) -> Translation {
+    let mesh_pull = mesh_pull_of(&emitter);
     Translation {
         machine: emitter.use_machine,
         spirv,
@@ -333,6 +338,7 @@ fn translation(
         root_srvs: emitter.root_srvs,
         vertex_inputs: emitter.interface.attribute_locations(),
         vertex_outputs: emitter.interface.output_locations(),
+        mesh_pull,
     }
 }
 
@@ -483,4 +489,22 @@ pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
         }
     }
     Ok(None)
+}
+
+/// [`Translation::mesh_pull`] of an emitter: empty unless the program was made as the compute form.
+fn mesh_pull_of(emitter: &crate::emitter::Emitter<'_>) -> Vec<u32> {
+    if !emitter.mesh_compute() {
+        return Vec::new();
+    }
+    let (max_v, max_p) = emitter.mesh_limits;
+    let flat = emitter.interface.mesh_flat_locations();
+    let mut out = vec![max_v, max_p];
+    out.extend(
+        emitter
+            .interface
+            .output_locations()
+            .into_iter()
+            .map(|l| l | if flat.contains(&l) { crate::mesh_pull::FLAT } else { 0 }),
+    );
+    out
 }

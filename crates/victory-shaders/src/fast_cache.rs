@@ -77,6 +77,8 @@ pub struct CachedSpirv {
     pub spirv: Vec<u8>,
     pub vertex_inputs: Vec<(u32, u8)>,
     pub vertex_outputs: Vec<u32>,
+    /// `Translation::mesh_pull`: the compute form of a mesh program (empty otherwise).
+    pub mesh_pull: Vec<u32>,
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
 }
@@ -123,7 +125,21 @@ fn spirv_cache_subdir(base_hash: &str, host_max_wave: u32, probes: &str) -> Stri
     } else {
         String::new()
     };
-    format!("spirv-{base_hash}{wave}{probes}")
+    format!("spirv-{base_hash}{wave}{}{probes}", form_suffix())
+}
+
+/// Modules of another form (mesh as compute, f16 in f32) never meet a plain run's. These are
+/// also forced by the device (no mesh shaders, no shaderFloat16), not only by env, so they are
+/// named here rather than through `PROBE_VARS`.
+fn form_suffix() -> String {
+    let mut s = String::new();
+    if victory_shader::emit::mesh_fallback() {
+        s.push_str("-mf");
+    }
+    if victory_shader::emit::f16_f32() {
+        s.push_str("-f16");
+    }
+    s
 }
 
 /// `-p<16 hex>` naming the set translation switches (`PROBE_VARS`, name and value), or ""
@@ -317,6 +333,7 @@ pub fn translate_or_cached(
         spirv: t.spirv,
         vertex_inputs: t.vertex_inputs,
         vertex_outputs: t.vertex_outputs,
+        mesh_pull: t.mesh_pull,
         root_cbvs: t.root_cbvs,
         root_srvs: t.root_srvs,
     };
@@ -367,6 +384,7 @@ mod tests {
             spirv: vec![0x03, 0x02, 0x23, 0x07, 0, 0, 1, 0],
             vertex_inputs: vec![(0, 4), (1, 4), (2, 2)],
             vertex_outputs: vec![0, 1, 2, 3],
+            mesh_pull: Vec::new(),
             root_cbvs: vec![0],
             root_srvs: vec![],
         };

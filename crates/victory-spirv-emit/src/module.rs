@@ -121,14 +121,17 @@ pub struct Module {
     pointer_check: Option<Variable>,
     /// Mesh-shader output limits `(max_vertices, max_primitives)`.
     mesh_limits: (u32, u32),
+    /// A mesh program made as a compute shader (`victory_shader::emit::mesh_fallback`).
+    mesh_compute: bool,
 }
 
 impl Module {
     /// A module for `stage`, with every type it can need declared.
     pub fn new(stage: Stage) -> Module {
+        let mesh_compute = stage == Stage::Mesh && victory_shader::emit::mesh_fallback();
         let mut builder = Builder::new();
         builder.capability(Capability::Shader);
-        if stage == Stage::Mesh {
+        if stage == Stage::Mesh && !mesh_compute {
             builder.capability(Capability::MeshShadingEXT);
             builder.extension("SPV_EXT_mesh_shader");
         }
@@ -218,6 +221,7 @@ impl Module {
             ext_images: image_ext::ExtImages::default(),
             pointer_check: None,
             mesh_limits: (256, 256),
+            mesh_compute,
             interface: Vec::new(),
             void,
         }
@@ -261,8 +265,22 @@ impl Module {
         self.mesh_limits
     }
 
+    /// Whether a mesh program is made as a compute shader (outputs go to memory).
+    pub fn mesh_compute(&self) -> bool {
+        self.mesh_compute
+    }
+
+    /// The stand-in for an output the compute form does not declare: the emitter
+    /// keeps a row per output (it names the target) but never loads or stores it.
+    fn mesh_dummy(&self) -> Variable {
+        Variable { id: Id(0), ty: Id(0), space: StorageClass::Output }
+    }
+
     /// `gl_MeshVerticesEXT`: `Output` array of `{ BuiltIn Position vec4 }` structs.
     pub fn mesh_vertices(&mut self, max_vertices: u32) -> Variable {
+        if self.mesh_compute {
+            return self.mesh_dummy();
+        }
         let v4 = self.vec(self.f32_ty, 4);
         let block = self.builder.struct_of(&[v4]);
         self.builder.decorate(block, Decoration::Block, &[]);
@@ -284,6 +302,9 @@ impl Module {
 
     /// `gl_PrimitiveTriangleIndicesEXT`: `Output` array of `uvec3`.
     pub fn mesh_primitives(&mut self, max_primitives: u32) -> Variable {
+        if self.mesh_compute {
+            return self.mesh_dummy();
+        }
         let uvec3 = self.builder.vector(self.u32_ty, 3);
         let array = self.builder.array(uvec3, max_primitives.max(1));
         let id = self.builder.variable(array, StorageClass::Output, None);
@@ -299,6 +320,9 @@ impl Module {
 
     /// A per-vertex mesh output array at `location`: `Output` array of `elem_ty`.
     pub fn mesh_output_at(&mut self, location: u32, max_vertices: u32, elem_ty: Id) -> Variable {
+        if self.mesh_compute {
+            return self.mesh_dummy();
+        }
         let array = self.builder.array(elem_ty, max_vertices.max(1));
         let id = self.builder.variable(array, StorageClass::Output, None);
         self.builder.decorate_location(id, location);
@@ -712,7 +736,7 @@ impl Module {
                 &[x, y, z],
             );
         }
-        if self.stage == Stage::Mesh {
+        if self.stage == Stage::Mesh && !self.mesh_compute {
             let (max_v, max_p) = self.mesh_limits;
             self.builder.execution_mode(
                 function.id,
@@ -736,7 +760,12 @@ impl Module {
         // entry-point interface rule.
         self.interface = self.builder.globals().to_vec();
         self.builder
-            .entry_point(self.stage.model(), function.id, name, &self.interface);
+            .entry_point(
+                if self.mesh_compute { ExecutionModel::GlCompute } else { self.stage.model() },
+                function.id,
+                name,
+                &self.interface,
+            );
         // A test reads the register variables back; the snapshot form's `Private`
         // stores would otherwise let the optimiser prune them (harness artifact).
         #[cfg(test)]

@@ -103,7 +103,7 @@ impl<'a> Emitter<'a> {
 
     /// Unpacks both half lanes of source `at` in one `UnpackHalf2x16`, applying
     /// `op_sel`/`op_sel_hi` and per-lane `neg`/`neg_hi`.
-    fn unpacked_pair_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> (Id, Id) {
+    pub(super) fn unpacked_pair_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> (Id, Id) {
         let f32_ = self.types.f32_;
         let pair = if let Operand::Const(code) = v.src[at]
             && let Some(bits) = super::half::inline_half(code)
@@ -135,6 +135,9 @@ impl<'a> Emitter<'a> {
         if let Some(op) = stem.strip_suffix("_f16") {
             if !matches!(op, "add" | "mul" | "min" | "max" | "fma") {
                 return Err(unsupported(inst));
+            }
+            if victory_shader::emit::f16_f32() {
+                return Ok(self.packed_f16_as_f32(b, inst, v, op));
             }
             let v2f16 = self.v2f16_type(b);
             let a = self.packed_f16_src(b, inst, v, 0, v2f16);
@@ -419,6 +422,9 @@ impl<'a> Emitter<'a> {
         ) {
             return Ok(None);
         }
+        if victory_shader::emit::f16_f32() {
+            return Ok(Some(self.native_f16_as_f32(b, inst, v, dst, op)));
+        }
         let f16_ = self.require_float16(b);
         let v2f16 = b.vector(f16_, 2);
         let a = self.half_f16(b, inst, v, 0, f16_, v2f16);
@@ -447,5 +453,79 @@ impl<'a> Emitter<'a> {
             _ => unreachable!(),
         };
         Ok(Some(self.finish_half_f16(b, inst, v, dst, res, f16_, v2f16)))
+    }
+}
+
+/// `VICTORY_F16=f32`: the same operations on singles, rounded to half once at
+/// the end (a product or sum of two halves is exact in a single, so only `fma`
+/// can differ from the native half form, and only in a double-rounding tie).
+/// For a GPU with no (or 1/64-rate) `shaderFloat16`, such as Pascal.
+impl<'a> Emitter<'a> {
+    fn packed_f16_as_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, op: &str) -> Id {
+        let f32_ = self.types.f32_;
+        let (a_lo, a_hi) = self.unpacked_pair_f32(b, inst, v, 0);
+        let (c_lo, c_hi) = self.unpacked_pair_f32(b, inst, v, 1);
+        let mut lane = |this: &mut Self, b: &mut Builder, a: Id, c: Id, d: Option<Id>| match op {
+            "add" => b.fadd(f32_, a, c),
+            "mul" => b.fmul(f32_, a, c),
+            "min" => this.glsl(b, f32_, Glsl::NMin, &[a, c]),
+            "max" => this.glsl(b, f32_, Glsl::NMax, &[a, c]),
+            _ => this.glsl(b, f32_, Glsl::Fma, &[a, c, d.unwrap_or(a)]),
+        };
+        let (d_lo, d_hi) = if op == "fma" {
+            let (l, h) = self.unpacked_pair_f32(b, inst, v, 2);
+            (Some(l), Some(h))
+        } else {
+            (None, None)
+        };
+        let lo = lane(self, b, a_lo, c_lo, d_lo);
+        let hi = lane(self, b, a_hi, c_hi, d_hi);
+        let (lo, hi) = if v.clamp {
+            let zero = b.constant_f32(0.0);
+            let one = b.constant_f32(1.0);
+            let mut clamp = |this: &mut Self, b: &mut Builder, x: Id| {
+                let t = this.glsl(b, f32_, Glsl::NMax, &[x, zero]);
+                this.glsl(b, f32_, Glsl::NMin, &[t, one])
+            };
+            (clamp(self, b, lo), clamp(self, b, hi))
+        } else {
+            (lo, hi)
+        };
+        let packed = self.pack_halves(b, lo, hi);
+        b.bitcast(self.types.i32_, packed)
+    }
+
+    fn native_f16_as_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, dst: Reg, op: &str) -> Id {
+        let f32_ = self.types.f32_;
+        let src = |this: &mut Self, b: &mut Builder, at: usize| this.half_f32(b, inst, v, at).expect("half source");
+        let a = src(self, b, 0);
+        let c = src(self, b, 1);
+        let res = match op {
+            "add" => b.fadd(f32_, a, c),
+            "sub" => b.fsub(f32_, a, c),
+            "subrev" => b.fsub(f32_, c, a),
+            "mul" => b.fmul(f32_, a, c),
+            "max" => self.glsl(b, f32_, Glsl::NMax, &[a, c]),
+            "min" => self.glsl(b, f32_, Glsl::NMin, &[a, c]),
+            "fmac" => {
+                let acc = match inst.read(dst).and_then(|val| self.load_i32(b, val)) {
+                    Some(old) => {
+                        let u = b.bitcast(self.types.u32_, old);
+                        let mask = b.constant_u32(0xFFFF);
+                        let low = b.bitwise_and(self.types.u32_, u, mask);
+                        self.unpack_half(b, low)
+                    }
+                    None => b.constant_f32(0.0),
+                };
+                self.glsl(b, f32_, Glsl::Fma, &[a, c, acc])
+            }
+            _ => {
+                let d = src(self, b, 2);
+                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+            }
+        };
+        let modified = self.output_modifier(b, res, v).expect("omod");
+        let field = self.half_of_f32(b, modified);
+        self.finish_half_field(b, inst, v, dst, field).expect("half dst")
     }
 }

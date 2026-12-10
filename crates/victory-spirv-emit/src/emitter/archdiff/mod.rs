@@ -18,6 +18,7 @@ mod native_src;
 mod native_wave;
 mod wg;
 mod tests_wg;
+mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_hazard;
 mod undef_census;
