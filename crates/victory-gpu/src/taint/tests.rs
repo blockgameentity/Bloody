@@ -131,3 +131,10 @@ fn a_ready_pipeline_after_a_dropped_one_stops_tainting() {
     b.set_pipeline(1, "p", Bound::Ready);
     assert_eq!(b.dropped(1), None);
 }
+
+#[test]
+fn policy_skips_are_free_unless_taint_is_asked_for() {
+    assert!(free_switch(None));
+    assert!(free_switch(Some("free")));
+    assert!(!free_switch(Some("taint")));
+}

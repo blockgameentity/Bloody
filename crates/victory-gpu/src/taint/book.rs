@@ -19,7 +19,7 @@ pub(crate) enum Bound {
 pub(crate) enum Extra {
     /// Root SRVs and CBVs of a dropped dispatch.
     RootInputs,
-    /// The writes of a dispatch skipped by policy, under `VICTORY_TAINT_POLICY=free`.
+    /// The writes of a dispatch skipped by policy, (the default; `VICTORY_TAINT_POLICY=taint` taints them).
     Policy,
 }
 

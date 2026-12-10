@@ -19,9 +19,10 @@
 //!
 //! A dispatch skipped by *policy* (`binary shaders off`: the BVH builder's
 //! programs, `ray tracing off`, `VICTORY_SKIP_PIPELINES`) is no compile that
-//! will finish: `VICTORY_TAINT_POLICY=free` makes it taint nothing (the
-//! indirect clamp, `VICTORY_INDIRECT_CLAMP`, still zeroes args over the
-//! limits). What the old rules would have skipped on top is counted
+//! will finish: it taints nothing (`VICTORY_TAINT_POLICY=taint` = the old
+//! rule; the indirect clamp, `VICTORY_INDIRECT_CLAMP`, still zeroes args over
+//! the limits). G-buffer 0.18% (wcap-3, old rule) -> 91.11% / 90.24% (tp-1,
+//! wcap-4), no Xid. What the old rules would have skipped on top is counted
 //! (`taint.would_skip_*`) without skipping.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -45,10 +46,15 @@ fn switch(v: Option<&std::ffi::OsStr>) -> bool {
     v.is_none_or(|v| v != "0")
 }
 
-/// `VICTORY_TAINT_POLICY=free`: a dispatch skipped by policy taints nothing.
+/// A dispatch skipped by policy taints nothing, by default;
+/// `VICTORY_TAINT_POLICY=taint` treats it like a pending compile (the old rule).
 fn policy_free() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TAINT_POLICY").is_ok_and(|v| v == "free"))
+    *ON.get_or_init(|| free_switch(std::env::var("VICTORY_TAINT_POLICY").ok().as_deref()))
+}
+
+fn free_switch(v: Option<&str>) -> bool {
+    v != Some("taint")
 }
 
 /// `VICTORY_TAINT_RAW=all`: root SRVs and CBVs are tainted like root UAVs (the old rule).
