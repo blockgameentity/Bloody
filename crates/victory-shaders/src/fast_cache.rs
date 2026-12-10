@@ -3,9 +3,9 @@
 //! Stores translated SPIR-V modules and their vertex-interface metadata in
 //! `<cache>/spirv-<translator>/<hash>.zst` using atomic temp-file renames, so every boot
 //! after the first loads translated shaders in microseconds with zero launch
-//! penalty. Automatically bypassed when any shader-altering probe env var is
-//! active (`VICTORY_FRAGMENT_TEST`, `VICTORY_VERTEX_TEST`, `VICTORY_SLICE_STAMP`,
-//! `VICTORY_SHADER_LOOP_LIMIT`, or `VICTORY_SPIRV_CACHE=0`).
+//! penalty. Bypassed for the debug probes (`VICTORY_FRAGMENT_TEST[_ONLY]`,
+//! `VICTORY_VERTEX_TEST`, `VICTORY_SLICE_STAMP`) and `VICTORY_SPIRV_CACHE=0`; every other
+//! translation switch (`PROBE_VARS`) keys the folder by its value (`-p<hash>`).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -15,7 +15,22 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// The translator build (`build.rs`: a hash of the translator crates' sources).
 pub const TRANSLATOR_HASH: &str = env!("VICTORY_TRANSLATOR_HASH");
 
-/// Probe env vars that alter emitted SPIR-V; cache is bypassed when any is set.
+/// Debug probes that make one-off modules (painted colours, stamps): the cache is bypassed
+/// while any is set, so a probe run never fills the disk with modules nobody reuses.
+const DEBUG_PROBES: &[&str] = &[
+    "VICTORY_FRAGMENT_TEST",
+    "VICTORY_FRAGMENT_TEST_ONLY",
+    "VICTORY_VERTEX_TEST",
+    "VICTORY_SLICE_STAMP",
+];
+
+/// Env vars that alter emitted SPIR-V. Their values key the cache folder (`-p<hash>`).
+///
+/// A set one used to bypass the cache entirely, which made every A/B side with a translation
+/// switch re-translate the whole world at first bind (live A/B 2026-12-10: 12.5 s from bind
+/// to compile start, ~370 computes never compiled in 100 s): the side's own warm could not
+/// serve its run. Keyed folders keep the old guarantee (a module made under one setting is
+/// never served under another) and let a warmed side be served.
 ///
 /// `VICTORY_PTR_CHECK` is one of them because it changes every guarded module
 /// and the entry is keyed by the shader's hash alone -- the hash of the
@@ -102,12 +117,34 @@ where
 /// Hosts whose waves are narrower than the console's 64 lanes (e.g. 32 on
 /// NVIDIA) get their own `-w<lanes>` folder so stale 64-lane translations are
 /// never served to a 32-lane device.
-fn spirv_cache_subdir(base_hash: &str, host_max_wave: u32) -> String {
-    if host_max_wave > 0 && host_max_wave < 64 {
-        format!("spirv-{base_hash}-w{host_max_wave}")
+fn spirv_cache_subdir(base_hash: &str, host_max_wave: u32, probes: &str) -> String {
+    let wave = if host_max_wave > 0 && host_max_wave < 64 {
+        format!("-w{host_max_wave}")
     } else {
-        format!("spirv-{base_hash}")
+        String::new()
+    };
+    format!("spirv-{base_hash}{wave}{probes}")
+}
+
+/// `-p<16 hex>` naming the set translation switches (`PROBE_VARS`, name and value), or ""
+/// when none is set: a plain run keeps its folder, each distinct setting gets its own.
+fn probe_suffix(get: impl Fn(&str) -> Option<String>) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut any = false;
+    for k in PROBE_VARS {
+        let Some(v) = get(k).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        any = true;
+        for b in k.bytes().chain([b'=']).chain(v.bytes()).chain([0]) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
     }
+    if any { format!("-p{h:016x}") } else { String::new() }
+}
+
+fn env_probe_suffix() -> String {
+    probe_suffix(|k| std::env::var(k).ok())
 }
 
 /// Resolves the on-disk SPIR-V cache directory, or `None` when disabled/probed.
@@ -122,7 +159,7 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
         if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") {
             return Base::Disabled;
         }
-        if PROBE_VARS
+        if DEBUG_PROBES
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
         {
@@ -131,7 +168,12 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
         if let Some(custom) = std::env::var_os("VICTORY_SPIRV_CACHE_DIR")
             && !custom.is_empty()
         {
-            let dir = PathBuf::from(custom);
+            let probes = env_probe_suffix();
+            let dir = if probes.is_empty() {
+                PathBuf::from(custom)
+            } else {
+                PathBuf::from(custom).join(probes.trim_start_matches('-'))
+            };
             let _ = std::fs::create_dir_all(&dir);
             return Base::Custom(dir);
         }
@@ -149,6 +191,7 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
             let sub = spirv_cache_subdir(
                 env!("VICTORY_TRANSLATOR_HASH"),
                 victory_shader::emit::host_max_wave(),
+                &env_probe_suffix(),
             );
             let dir = cfg.cache_subdir(&sub).ok()?;
             let _ = std::fs::create_dir_all(&dir);
@@ -363,8 +406,33 @@ mod tests {
 
     #[test]
     fn spirv_cache_subdir_isolates_narrow_host_waves() {
-        assert_eq!(spirv_cache_subdir("abcd", 0), "spirv-abcd");
-        assert_eq!(spirv_cache_subdir("abcd", 64), "spirv-abcd");
-        assert_eq!(spirv_cache_subdir("abcd", 32), "spirv-abcd-w32");
+        assert_eq!(spirv_cache_subdir("abcd", 0, ""), "spirv-abcd");
+        assert_eq!(spirv_cache_subdir("abcd", 64, ""), "spirv-abcd");
+        assert_eq!(spirv_cache_subdir("abcd", 32, ""), "spirv-abcd-w32");
+        assert_eq!(spirv_cache_subdir("abcd", 32, "-p1"), "spirv-abcd-w32-p1");
+    }
+
+    #[test]
+    fn translation_switches_key_the_folder_instead_of_disabling_it() {
+        let none = probe_suffix(|_| None);
+        assert_eq!(none, "", "a plain run keeps its folder");
+        let empty = probe_suffix(|_| Some(String::new()));
+        assert_eq!(empty, "", "an empty value counts as unset");
+        let lds = probe_suffix(|k| (k == "VICTORY_LDS_EXACT").then(|| "1".into()));
+        let lds0 = probe_suffix(|k| (k == "VICTORY_LDS_EXACT").then(|| "0".into()));
+        let gvn = probe_suffix(|k| (k == "VICTORY_GVN_ROOT").then(|| "1".into()));
+        let both = probe_suffix(|k| {
+            matches!(k, "VICTORY_LDS_EXACT" | "VICTORY_GVN_ROOT").then(|| "1".into())
+        });
+        for s in [&lds, &lds0, &gvn, &both] {
+            assert!(s.starts_with("-p") && s.len() == 18, "{s}");
+        }
+        let all = [&lds, &lds0, &gvn, &both];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b, "distinct settings must not share a folder");
+            }
+        }
+        assert_eq!(lds, probe_suffix(|k| (k == "VICTORY_LDS_EXACT").then(|| "1".into())));
     }
 }
