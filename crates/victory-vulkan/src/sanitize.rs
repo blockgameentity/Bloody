@@ -453,6 +453,14 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     // SAFETY: the heap was asked for `HEAP_BYTES`, is mapped, page-aligned, and
     // never freed (forgotten above).
     let mut table = unsafe { Publisher::new(at.as_ptr() as usize, address) };
+    if crate::sparse_window::direct_requested() {
+        // Shaders fold every address into the window: it must exist, and its
+        // base must be in the header before any of them runs.
+        let base = crate::sparse_window::init(device)
+            .map_err(|e| format!("VICTORY_SPARSE_DIRECT: {e}"))?;
+        table.set_window_base(base);
+        tracing::info!(base = format_args!("{base:#x}"), "VICTORY_SPARSE_DIRECT: the window base is in the guard header");
+    }
     let built = self::table();
     warn_if_dropped(&built);
     write_table(&mut table, &built);

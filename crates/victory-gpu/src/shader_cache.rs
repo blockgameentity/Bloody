@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 44] = [
+const KEYED: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -141,6 +141,7 @@ const KEYED: [&str; 44] = [
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
     "VICTORY_RESOLVE_LICM",
+    "VICTORY_SPARSE_DIRECT",
 ];
 
 /// What identifies a translation beside its container: the translator

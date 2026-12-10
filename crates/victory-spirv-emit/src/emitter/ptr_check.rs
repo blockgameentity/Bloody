@@ -200,6 +200,11 @@ impl<'a> Emitter<'a> {
         if std::env::var("VICTORY_PTR_FORM").is_ok_and(|v| v == "stub") {
             return b.constant_bool(true);
         }
+        // `VICTORY_SPARSE_DIRECT`: every dereference folds its address into the
+        // window (`sparse_direct`), so there is nothing left to admit.
+        if self.sparse_direct() {
+            return b.constant_bool(true);
+        }
         if let Some(regs) = self.guard_regs {
             return self.ptr_check_admits_regs(b, regs, base, offset, span);
         }

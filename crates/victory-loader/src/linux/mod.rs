@@ -33,5 +33,6 @@ pub mod tls;
 pub mod unwind;
 pub mod vm;
 pub mod devtrap;
+pub mod vm_range;
 pub mod watch;
 pub mod watchpoints;

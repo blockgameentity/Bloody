@@ -73,6 +73,15 @@ impl Publisher {
         self.mapped
     }
 
+    /// Writes the sparse window's device address at `SPARSE_HEADER_BASE_AT` (one aligned
+    /// store; the header is never rewritten otherwise).
+    pub fn set_window_base(&mut self, base: u64) {
+        let at = victory_shader::emit::SPARSE_HEADER_BASE_AT as usize;
+        assert!(at + 8 <= HEADER_BYTES);
+        // SAFETY: inside the header of a live mapping, 8-byte aligned.
+        unsafe { std::ptr::write_volatile((self.mapped + at) as *mut u64, base) };
+    }
+
     /// The header's device address: what parameter slot 62 carries.
     pub fn address(&self) -> u64 {
         self.address

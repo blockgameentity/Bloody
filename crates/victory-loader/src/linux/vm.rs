@@ -398,6 +398,10 @@ fn commit_limit() -> usize {
 /// Address space of `len` bytes on a multiple of `align`, wherever the
 /// kernel likes: that much more is mapped, then the ends are cut off.
 fn reserve_anywhere(len: usize, align: usize) -> Result<usize, u32> {
+    // `VICTORY_TITLE_HEAP_BELOW_GIB` / `VICTORY_SPARSE_DIRECT`: below the sparse window's top.
+    if let Some(at) = super::vm_range::reserve_below(len, align, RESERVE) {
+        return Ok(at);
+    }
     // SAFETY: a fresh anonymous mapping; nothing is replaced.
     let p = unsafe {
         libc::mmap(
