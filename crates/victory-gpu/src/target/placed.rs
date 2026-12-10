@@ -31,17 +31,22 @@ use super::plane::{Plane, plane_views};
 use super::{DESCRIPTIONS, TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
-/// O14: Returns `1` for large (`>= 1024`) read-only placed textures with at
-/// least 3 mips so the host `VkImage` skips mip 0 (75% less VRAM, 4x less
-/// detile work). Enabled by default; `VICTORY_MIP_CLAMP=0` opts out.
+/// O14 (opt-in VRAM saver, `VICTORY_MIP_CLAMP=1`): `1` for large (`>= 1024`) read-only placed
+/// textures with at least 3 mips so the host `VkImage` skips mip 0 (75% less VRAM, 4x less detile
+/// work). **Off by default**: mip 0 is resident and the world is shown at the title's full
+/// resolution; the clamp halves it for every eligible texture (it was on by default before).
 fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ON.get_or_init(|| !std::env::var_os("VICTORY_MIP_CLAMP").is_some_and(|v| v == "0"));
-    if enabled && has_layout && desc.mip_clamp_eligible() {
-        1
-    } else {
-        0
-    }
+    let enabled = *ON.get_or_init(|| clamp_enabled(std::env::var("VICTORY_MIP_CLAMP").ok().as_deref()));
+    clamp_shift(enabled, desc, has_layout)
+}
+
+fn clamp_enabled(var: Option<&str>) -> bool {
+    var == Some("1")
+}
+
+fn clamp_shift(enabled: bool, desc: &ResourceDesc, has_layout: bool) -> u32 {
+    u32::from(enabled && has_layout && desc.mip_clamp_eligible())
 }
 
 /// Selects the host `VkImage` mip shift: read-only placed textures with a
@@ -332,6 +337,19 @@ pub(super) fn view_from_rel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Full resolution by default: a 2048x2048 read-only BC7 with 12 mips and mip 0 resident keeps mip 0.
+    #[test]
+    fn the_o14_clamp_is_opt_in_and_a_default_load_keeps_mip_zero() {
+        let big = ResourceDesc::sampled(78, 2048, 2048).with_mips_and_flags(12, 0);
+        assert!(big.mip_clamp_eligible());
+        assert!(!clamp_enabled(None));
+        assert!(!clamp_enabled(Some("0")));
+        assert!(clamp_enabled(Some("1")));
+        assert_eq!(clamp_shift(clamp_enabled(None), &big, true), 0);
+        assert_eq!(mip_shift_for(&big, true, 0), 0, "nothing unmapped: nothing dropped");
+        assert_eq!(clamp_shift(clamp_enabled(Some("1")), &big, true), 1, "the opt-in still clamps");
+    }
 
     #[test]
     fn mip_shift_for_drops_unmapped_high_mips_for_readonly_streamed_textures() {

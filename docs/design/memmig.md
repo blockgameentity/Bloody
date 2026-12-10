@@ -232,7 +232,7 @@ Flow (all behind `VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=
 1. `devmem-tick` (1/s) calls `texrel::scan`: up to 16 not-yet-seen read-only uploaded textures / 96 MiB per tick.
 2. Per texture, refusals are counted: `from != 0` or image/layout shape mismatch (`refused.shape`), `mip_shift != 0`
    (`refused.mip_shift`: O14 drops mip 0 from the image of every large read-only texture, so these cannot be reproduced;
-   `VICTORY_MIP_CLAMP=0` trades VRAM for releasability: A/B it), no/multi-plane layout (`refused.format`), span smaller than
+   the O14 clamp is now opt-in (`VICTORY_MIP_CLAMP=1`), so by default this count should be ~0), no/multi-plane layout (`refused.format`), span smaller than
    the layout (`refused.span`) or no whole 64 KiB granule inside it (`refused.smaller_than_a_granule`), pages unreadable.
 3. Proof 1 `TexPlan::verify_exact` on the title's bytes (`refused.verify_exact`: padding/tail slack not zero).
    Proof 2: the VRAM image is read back per level (`image_rows::read_levels`) and compared with the rows the layout
@@ -262,7 +262,7 @@ Runner commands (one game load each, PSS counted; `HEAVY_EXCLUSIVE=1`, `--max-rs
 ```
 A: VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=1                              (buffers only)
 B: A + VICTORY_DEVMEM_RELEASE_TEX=1
-C: B + VICTORY_MIP_CLAMP=0                                                                      (more textures eligible, +VRAM)
+C: B + VICTORY_MIP_CLAMP=1                                                                      (O14 VRAM saver: half-res, expect refused.mip_shift to rise)
 scripts/gpu env VICTORY_GATES= cargo nextest run -p victory-vulkan --run-ignored only read_levels   (device test, once)
 ```
 Read from report/counters: `devmem.tex.candidates/offered`, each `refused.*` (the mip_shift share says how much C is worth),
