@@ -544,12 +544,12 @@ impl Drop for ActiveGuard {
 }
 
 fn start(lane: Lane) -> &'static Pool {
-    let pool: &'static Pool = Box::leak(Box::new(Pool {
-        queue: Mutex::new(Queue::default()),
-        ready: Condvar::new(),
-    }));
-    let track_fg = is_foreground(lane);
     let compute_lane = matches!(lane, Lane::Compute | Lane::BigCompute | Lane::GiantCompute);
+    // Compute lanes hold ~1000 primed pipelines nobody has bound yet: a bind
+    // waiting goes first (`Queue::bound_first`).
+    let queue = if compute_lane { Queue::bound_first() } else { Queue::default() };
+    let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(queue), ready: Condvar::new() }));
+    let track_fg = is_foreground(lane);
     for n in 0..lane.workers() {
         let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
             victory_core::topology::pin_compile_worker();

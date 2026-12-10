@@ -1374,6 +1374,8 @@ pub(crate) mod unbound;
 mod integer_inputs;
 #[cfg(not(windows))]
 mod giant_permit;
+#[cfg(not(windows))]
+mod giant_probe;
 mod big_gate;
 mod compute_poison;
 mod storage_textures;
