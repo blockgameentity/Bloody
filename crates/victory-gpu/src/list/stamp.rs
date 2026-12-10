@@ -250,7 +250,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     let Some(view) = decoded else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
-    let (target_host, byte_size, buf_stride) = match view {
+    let (target_host, mut byte_size, buf_stride) = match view {
         View::Constant(buf, size) => (Some(buf), size, 0),
         View::Placed(unordered, res_words, desc) => {
             let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
@@ -298,6 +298,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     let mut owed = None;
     let mut retry_placed = false;
     let mut placed_owner = None;
+    let mut texbuf_width = 0u32;
     let tex_slot = match view {
         View::Shader(res, srv_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = srv_desc.map_or(0, |d| d[0]);
@@ -312,7 +313,10 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, view_dxgi, shape);
-            encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape)
+            let enc = encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape);
+            let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi);
+            texbuf_width = width;
+            enc
         }
         View::Placed(false, res_words, view_words) => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
@@ -364,10 +368,16 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             } else {
                 crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi, shape)
             };
-            encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape)
+            let enc = encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape);
+            let (enc, width) = super::texbuf::apply(addr, enc, Some(&desc), view_dxgi);
+            texbuf_width = width;
+            enc
         }
         _ => 0,
     };
+    if texbuf_width != 0 && dev_addr == 0 {
+        byte_size = texbuf_width;
+    }
     // Eliminate TOCTOU clobbers: if the guest overwrote the slot while
     // `import_at` / texture lookup ran, do not write stamped words into it.
     if crate::descriptor::record_at(slot_addr) != Some(words) {

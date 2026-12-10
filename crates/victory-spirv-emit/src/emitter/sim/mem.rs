@@ -29,6 +29,12 @@ pub trait Hooks {
     fn texel(&mut self, _op: u32, _channel: u32) -> Option<f32> {
         None
     }
+    /// `OpImageWrite` of a storage image: texel bits `texel` at `coord` (ignored by default).
+    fn image_write(&mut self, _coord: [u32; 2], _texel: [u32; 4]) {}
+    /// `OpImageRead` of a storage image at `coord`, as raw texel bits; `None` answers zero.
+    fn image_read(&mut self, _coord: [u32; 2]) -> Option<[u32; 4]> {
+        None
+    }
     /// Instructions a run may take before it is called endless.
     fn step_limit(&self) -> u64 {
         50_000_000

@@ -24,6 +24,7 @@ mod bitops;
 pub(crate) mod inline_auto;
 mod body;
 mod buffer_atomic;
+mod texbuf;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
@@ -216,6 +217,8 @@ mod tests_psv;
 #[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
+#[cfg(test)]
+mod tests_texbuf;
 #[cfg(test)]
 mod tests_sparse;
 #[cfg(test)]
@@ -784,6 +787,12 @@ impl<'a> Emitter<'a> {
         let mut want_samplers = false;
         for blk in &self.ir.blocks {
             for i in &blk.insts {
+                if texbuf::enabled(stage)
+                    && matches!(i.fields, Fields::Buffer { .. })
+                    && (i.name().starts_with("buffer_store_format") || i.name().starts_with("buffer_load_format"))
+                {
+                    store_2d = true;
+                }
                 let Fields::Image { dim, .. } = i.fields else {
                     continue;
                 };

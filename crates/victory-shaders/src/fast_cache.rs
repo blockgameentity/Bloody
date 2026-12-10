@@ -62,6 +62,8 @@ const PROBE_VARS: &[&str] = &[
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
     "VICTORY_PTR_COUNT",
+    // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
+    "VICTORY_UAV_TEX_BUFFER",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_PTR_FORM",

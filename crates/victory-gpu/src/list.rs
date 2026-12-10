@@ -27,6 +27,7 @@ pub(crate) mod root_kinds;
 mod stamp;
 mod stamp_cas;
 pub(crate) mod stamp_census;
+mod texbuf;
 pub(crate) use stamp::{seal_of, SLOT_MARK};
 pub(crate) mod table_cache;
 pub(crate) mod tex_lazy;

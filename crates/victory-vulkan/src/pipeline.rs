@@ -64,6 +64,10 @@ pub const SAMPLED_COUNT: u32 = 262_144;
 /// `VUID-vkCmdDispatch-format-07753` and float FTZ corruption of bitmasks.
 /// Must match `victory_spirv_emit::emitter::UINT_IMAGE_BIT`.
 pub const UINT_IMAGE_BIT: u32 = 1 << 31;
+/// Word `+24` flag of a buffer-form view of a texture (`VICTORY_UAV_TEX_BUFFER`); texel dwords - 1
+/// sit at [`TEXBUF_DWORDS_SHIFT`]. Must match `victory_spirv_emit::emitter::texbuf`.
+pub const TEXBUF_BIT: u32 = 1 << 27;
+pub const TEXBUF_DWORDS_SHIFT: u32 = 24;
 
 /// Flag bit 27 of the same word, set only with `VICTORY_SAMPLER_STATE=1`, when
 /// the image view has a depth format: a comparison sampler may only sample
