@@ -27,6 +27,8 @@ pub mod picture;
 pub mod picture_diff;
 pub mod picture_stats;
 pub mod procfs;
+#[cfg(target_os = "linux")]
+pub mod ptrace_frames;
 pub mod repeat;
 pub mod report;
 pub mod report_counters;
