@@ -144,6 +144,9 @@ impl Report {
         if let Some(p) = &self.pending_at {
             lines.push(p.line(self.blocker.as_ref().map(|b| b.unbound_dispatches)));
         }
+        if let Some(p) = &self.profile {
+            lines.extend(p.lines());
+        }
         if let Some(blocker) = &self.blocker {
             lines.extend(blocker.lines());
         }

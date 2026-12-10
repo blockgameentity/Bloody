@@ -42,6 +42,14 @@ fn get(fields: &[(String, u64)], name: &str) -> Option<u64> {
     fields.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
 }
 
+/// Attaches the idle-probe readings and the `--max-vram` peaks (a run with neither keeps its footprint as it was).
+pub fn attach(footprint: &mut Option<Footprint>, idle: &[crate::idle_probe::Idle], vram: &crate::vram_watch::Watch) {
+    if !idle.is_empty() {
+        footprint.get_or_insert_with(Default::default).idle = idle.to_vec();
+    }
+    vram.apply(footprint);
+}
+
 impl Footprint {
     pub fn from_fields(fields: &[(String, u64)]) -> Option<Footprint> {
         let at_s = fields

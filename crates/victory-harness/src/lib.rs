@@ -26,6 +26,8 @@ pub mod hot_shaders;
 pub mod idle_probe;
 pub mod lit_clock;
 pub mod pending_at;
+pub mod profile_fold;
+pub mod profiler;
 pub mod vram_watch;
 pub mod ab_misses;
 pub mod milestones;
