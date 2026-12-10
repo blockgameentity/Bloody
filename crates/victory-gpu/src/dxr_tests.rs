@@ -214,10 +214,21 @@ use super::*;
         let elements = [0x1_0000u64, 0x1_0800, 0x1_1000]
             .map(|d| element_bytes(&desc(d), 0, 0))
             .concat();
-        let (kept, left) = without_overlaps(std::ptr::null_mut(), 3, elements.as_ptr() as u64).unwrap();
+        let (kept, left) = narrowed(std::ptr::null_mut(), 3, elements.as_ptr() as u64).unwrap();
         assert_eq!(left, 2);
         assert_eq!(kept, [&elements[..ELEMENT_BYTES], &elements[2 * ELEMENT_BYTES..]].concat());
         // Nothing overlaps: the call is the title's own.
         let apart = [0x1_0000u64, 0x1_1000].map(|d| element_bytes(&desc(d), 0, 0)).concat();
-        assert!(without_overlaps(std::ptr::null_mut(), 2, apart.as_ptr() as u64).is_none());
+        assert!(narrowed(std::ptr::null_mut(), 2, apart.as_ptr() as u64).is_none());
+    }
+
+    #[test]
+    fn sizes_are_answered_without_the_builder() {
+        // `answers()` reads only `VICTORY_BVH_SIZE_ANSWER`, never the builder opt-in.
+        assert!(parse_answers(None));
+        assert!(!parse_answers(Some("0")));
+        let src = include_str!("dxr.rs");
+        let body = &src[src.find("pub fn answers()").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("builder_allowed"));
     }

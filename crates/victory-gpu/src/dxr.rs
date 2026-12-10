@@ -29,11 +29,13 @@ pub fn parse_answers(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
 }
 
-/// Whether compacted sizes are answered at the builder's call.
+/// Whether compacted sizes are answered at the builder's call. Independent of
+/// `VICTORY_BVH_BUILDER`: with the builder's compute programs skipped nothing
+/// ever stores a size, so the title would read a stale or zero one and its
+/// copy of the structure could overrun (the DLL's CPU prebuild still runs).
 pub fn answers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_answers(std::env::var("VICTORY_BVH_SIZE_ANSWER").ok().as_deref())
-        && crate::pipeline::builder_allowed())
+    *ON.get_or_init(|| parse_answers(std::env::var("VICTORY_BVH_SIZE_ANSWER").ok().as_deref()))
 }
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`, as the title
@@ -448,9 +450,14 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
 /// The elements of a batched build without those whose result would overlap an
 /// earlier one's ([`crate::dxr_bounds`]); `None` when all stay.
 fn without_overlaps(this: *mut c_void, n: u32, descs: u64) -> Option<(Vec<u8>, u32)> {
-    if !crate::dxr_bounds::enabled() {
+    // With the builder's programs skipped nothing is written to a result.
+    if !crate::dxr_bounds::enabled() || !crate::pipeline::builder_allowed() {
         return None;
     }
+    narrowed(this, n, descs)
+}
+
+fn narrowed(this: *mut c_void, n: u32, descs: u64) -> Option<(Vec<u8>, u32)> {
     let bytes = title_bytes(descs, ELEMENT_BYTES * (n as usize).min(4096))?;
     let spans: Vec<(u64, Option<u64>)> = bytes
         .chunks_exact(ELEMENT_BYTES)
