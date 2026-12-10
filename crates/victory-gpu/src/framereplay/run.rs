@@ -32,6 +32,8 @@ impl RawMap for Maps {
 }
 
 pub fn run(opts: &Options) -> Result<String, String> {
+    super::memguard::check_start()?;
+    super::memguard::watch();
     let mut open = super::open(&opts.capture)?;
     let mut text = describe(&open);
     let report = validate::validate(&open.meta, &open.submissions, &|n| open.has_blob(n));

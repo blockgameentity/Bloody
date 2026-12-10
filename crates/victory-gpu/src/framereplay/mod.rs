@@ -15,6 +15,7 @@ mod handoff;
 mod keep;
 mod reloc;
 mod retranslate;
+mod memguard;
 mod memory;
 pub mod passes;
 mod pipes;
