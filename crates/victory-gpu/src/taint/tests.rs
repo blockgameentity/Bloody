@@ -138,3 +138,34 @@ fn policy_skips_are_free_unless_taint_is_asked_for() {
     assert!(free_switch(Some("free")));
     assert!(!free_switch(Some("taint")));
 }
+
+#[test]
+fn draw_taint_switch_and_what_it_skips() {
+    use super::draws::{Mode, parse, skips};
+    assert_eq!(parse(None), Mode::Off);
+    assert_eq!(parse(Some("0")), Mode::Off);
+    assert_eq!(parse(Some("count")), Mode::Count);
+    assert_eq!(parse(Some("1")), Mode::Pending);
+    assert_eq!(parse(Some("all")), Mode::All);
+    assert!(!skips(Mode::Count, true, false));
+    assert!(skips(Mode::Pending, true, false));
+    assert!(!skips(Mode::Pending, false, true));
+    assert!(skips(Mode::All, false, true));
+    assert!(!skips(Mode::All, false, false));
+}
+
+#[test]
+fn a_draw_sees_pending_taint_and_policy_writes_but_not_root_inputs() {
+    let mut b = Book::default();
+    assert!(!b.any_for_draws(10));
+    b.add_extra(10, "in", Extra::RootInputs, &[(0x9000, 0x100)]);
+    assert!(!b.any_for_draws(10), "root inputs are not something a draw can read stale");
+    b.add_extra(10, "bvh", Extra::Policy, &[(0x5000, 0x100)]);
+    assert!(b.any_for_draws(10));
+    assert_eq!(b.policy_hit(10, &[(0x50f0, 0x20)]).map(|h| h.producer), Some("bvh".into()));
+    assert!(b.policy_hit(10, &[(0x9000, 4)]).is_none(), "root inputs are no policy write");
+    assert!(b.hit(10, &[(0x50f0, 4)]).is_none(), "a policy write is not taint");
+    b.add(10, "cull", &[(0x1000, 0x100)]);
+    assert_eq!(producer(&mut b, 10, &[(0x10ff, 1)]), Some("cull".into()));
+    assert!(!b.any_for_draws(11), "all of it ends with the frame");
+}

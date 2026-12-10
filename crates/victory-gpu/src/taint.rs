@@ -31,10 +31,12 @@ use std::sync::{Once, OnceLock};
 use parking_lot::Mutex;
 
 mod book;
+mod draws;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use book::{Book, Bound, Extra};
+pub(crate) use draws::{set_graphics, skip_draw};
 
 /// Whether tainting is on (`VICTORY_TAINT_SKIP=0` is off).
 pub(crate) fn enabled() -> bool {
@@ -142,9 +144,14 @@ fn buffer_of(r: usize) -> Option<(u64, u64)> {
 }
 
 fn roots() -> Roots {
+    roots_of(true)
+}
+
+/// [`roots`] of the compute (`true`) or graphics root signature.
+fn roots_of(compute: bool) -> Roots {
     use crate::descriptor::View;
     let mut out = Roots::default();
-    for (slot, addr) in crate::list::roots::parameters(true) {
+    for (slot, addr) in crate::list::roots::parameters(compute) {
         if addr < 0x10000 {
             continue;
         }
@@ -169,7 +176,7 @@ fn roots() -> Roots {
         }
         if !any_view && let Some((_, _, room)) = crate::resource::device_span(addr) {
             let span = (addr, room.min(RAW_SPAN));
-            if raw_all() || crate::list::root_kinds::is_uav(true, slot) {
+            if raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
                 out.raw.push(span);
             } else {
                 out.raw_inputs.push(span);
