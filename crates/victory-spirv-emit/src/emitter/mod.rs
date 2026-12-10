@@ -196,6 +196,8 @@ mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_export_compr;
 #[cfg(test)]
+mod tests_ps_sim;
+#[cfg(test)]
 mod tests_pixel;
 
 #[cfg(test)]

@@ -24,6 +24,11 @@ pub trait Hooks {
     fn mesh_sync(&mut self) -> Option<Vec<u32>> {
         None
     }
+    /// Channel `channel` (0..4) of the texel an image instruction (`op`: 95 fetch, 87-94 sample) returns,
+    /// as 32-bit float bits; `None` (the default) answers zero.
+    fn texel(&mut self, _op: u32, _channel: u32) -> Option<f32> {
+        None
+    }
     /// Instructions a run may take before it is called endless.
     fn step_limit(&self) -> u64 {
         50_000_000

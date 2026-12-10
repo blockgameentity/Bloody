@@ -282,8 +282,17 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             inv.vals.insert(o[1], Val::Int(0));
         }
         86..=98 | 100..=107 => {
-            let zero = zero_of(&p.types, o[0]);
-            inv.vals.insert(o[1], zero);
+            let mut v = zero_of(&p.types, o[0]);
+            if (87..=95).contains(&i.op) {
+                if let Val::Comp(parts) = &mut v {
+                    for (c, part) in parts.iter_mut().enumerate() {
+                        if let Some(x) = hooks.texel(i.op, c as u32) {
+                            *part = match part { Val::Int(_) => Val::Int(x.to_bits()), _ => Val::Float(x) };
+                        }
+                    }
+                }
+            }
+            inv.vals.insert(o[1], v);
         }
         99 => {}
         61 | 227 => {
