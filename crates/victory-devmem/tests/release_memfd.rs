@@ -24,6 +24,7 @@ struct Real {
     pinned: Cell<bool>,
     gpu_done: Cell<bool>,
     fail_readback: Cell<bool>,
+    log: RefCell<Vec<String>>,
 }
 
 fn map_at(fd: i32, at: Option<u64>, len: u64) -> u64 {
@@ -62,6 +63,7 @@ impl Real {
             pinned: Cell::new(false),
             gpu_done: Cell::new(true),
             fail_readback: Cell::new(false),
+            log: RefCell::new(Vec::new()),
         };
         // Pseudo-random contents, written through the title's view.
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -150,7 +152,14 @@ impl Host for Real {
         m.drained = true;
         self.gpu_done.get()
     }
-    fn unpin(&self, _: u64, _: u64) -> bool {
+    fn exclude(&self, va: u64, _: u64) {
+        self.log.borrow_mut().push(format!("exclude {}", (va - self.base) / GRANULE));
+    }
+    fn include(&self, va: u64, _: u64) {
+        self.log.borrow_mut().push(format!("include {}", (va - self.base) / GRANULE));
+    }
+    fn unpin(&self, va: u64, _: u64) -> bool {
+        self.log.borrow_mut().push(format!("unpin {}", (va - self.base) / GRANULE));
         !self.pinned.get()
     }
     fn punch(&self, va: u64, len: u64) -> Result<(), String> {
@@ -314,4 +323,23 @@ fn off_by_default_nothing_is_ever_punched() {
     let get = |k: &str| (k == "VICTORY_DEVMEM_RELEASE").then(|| "1".to_string());
     assert!(RelCfg::parse(&get).enabled);
     assert!(!RelCfg::parse(&|_| None).enabled);
+}
+
+#[test]
+fn exclusion_precedes_the_unpin_and_a_fault_back_allows_imports_again() {
+    let mut e = setup(cfg());
+    promote(&mut e, 2);
+    ticks(&mut e, 3);
+    let log = e.host().log.borrow().clone();
+    let (ex, un) = (log.iter().position(|l| l == "exclude 0").unwrap(), log.iter().position(|l| l == "unpin 0").unwrap());
+    assert!(ex < un, "no import may pin the pages from before the retire: {log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("include")), "still released: still excluded");
+    assert!(e.on_fault(e.host().base, false));
+    assert!(e.host().log.borrow().iter().any(|l| l == "include 0"));
+    // A blocked run that is given up is allowed back (its host pages were never released).
+    let mut e = setup(cfg());
+    e.host().pinned.set(true);
+    promote(&mut e, 1);
+    ticks(&mut e, 10);
+    assert!(e.host().log.borrow().iter().any(|l| l == "include 0"));
 }

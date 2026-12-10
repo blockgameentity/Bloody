@@ -297,6 +297,7 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
             let (now, peak, waiting) = crate::remap::deferred();
             [("deferred_bytes", now), ("deferred_peak_bytes", peak), ("deferred_waiting", waiting)]
         })
+        .chain(clip::fields())
 }
 
 fn default_cap_mib() -> u64 {
@@ -325,18 +326,10 @@ fn cap() -> u64 {
     })
 }
 
-/// Whether a live chunk import covers any byte of `at..at+len` of backing `backing` (the driver
-/// pins every page of an imported chunk, so such pages cannot be released).
-pub(crate) fn range_pinned(backing: u64, at: u64, len: u64) -> bool {
-    let Some(q) = crate::record::shared() else { return false };
-    let Some(l) = limits(q.device()) else { return true };
-    let size = CHUNK.min(l.max_size) & !(l.alignment.max(1) - 1);
-    if size == 0 {
-        return true;
-    }
-    let guard = CHUNKS.read();
-    let Some(m) = guard.as_ref() else { return false };
-    (at / size..=(at + len - 1) / size).any(|i| matches!(m.get(&(backing, i)), Some(Slot::Ready(c)) if c.keep.strong_count() > 0))
+/// The chunk size and import alignment in force (adapter limits), for retiring chunks.
+pub(crate) fn chunk_geometry() -> Option<(u64, u64)> {
+    let l = limits(crate::record::shared()?.device())?;
+    Some((CHUNK.min(l.max_size) & !(l.alignment.max(1) - 1), l.alignment))
 }
 
 /// The chunk and window serving `address`, importing the chunk on first use.
@@ -365,6 +358,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
                 count(3);
                 None
             })?;
+            let plan = clip::clip(&plan, &run, address, limits.alignment)?;
             // The buffer offset must not exceed the title address (the
             // import table derives a base from it).
             if plan.va_lo < plan.into {
@@ -414,6 +408,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 }
 
 mod backing;
+pub(crate) mod clip;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
 pub use prewarm::prewarm_physical_backing;

@@ -66,6 +66,11 @@ pub trait Host {
     fn punch(&self, _va: u64, _len: u64) -> Result<(), String> {
         Ok(())
     }
+    /// `va..va+len` is about to be released: no GPU import may pin its pages from now on (called before
+    /// the first `unpin`, idempotent).
+    fn exclude(&self, _va: u64, _len: u64) {}
+    /// The granules are home again (or the release was given up): imports of them are allowed.
+    fn include(&self, _va: u64, _len: u64) {}
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -321,6 +326,9 @@ impl<H: Host> Executor<H> {
         let views = self.home_views(g);
         let _ = self.host.unprotect(&views);
         self.quarantine.extend(pieces.into_iter().map(|(s, l)| (s, l, mark)));
+        if self.rel.enabled {
+            self.host.include(va, len);
+        }
         self.coh.read_back(g);
         true
     }

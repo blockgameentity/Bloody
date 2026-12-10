@@ -92,6 +92,7 @@ impl<H: Host> Executor<H> {
                     continue;
                 }
                 let e = s + len;
+                self.host.exclude(s, len);
                 if !self.host.unpin(s, len) {
                     blocked = true;
                     continue;
@@ -110,6 +111,9 @@ impl<H: Host> Executor<H> {
                 p.tries += 1;
                 if p.tries >= self.rel.retries {
                     self.stats.release_blocked += 1;
+                    for (s, e) in self.unreleased_runs(p.va, p.va + p.len) {
+                        self.host.include(s, e - s);
+                    }
                 } else {
                     self.pending.push(p);
                 }

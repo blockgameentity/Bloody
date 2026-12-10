@@ -45,6 +45,12 @@ pub(crate) struct LinuxHost {
 }
 
 impl LinuxHost {
+    /// `(backing id, backing offset)` of each granule of `va..va+len` recorded at upload.
+    fn pages(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
+        let b = self.backing.lock();
+        (va..va + len).step_by(GRANULE as usize).filter_map(|g| b.get(&(g / GRANULE)).map(|&(_, at, id)| (id, at))).collect()
+    }
+
     pub(crate) fn new() -> LinuxHost {
         LinuxHost { heaps: Mutex::new(Vec::new()), backing: Mutex::new(Default::default()) }
     }
@@ -177,14 +183,23 @@ impl Host for LinuxHost {
         }
     }
 
+    fn exclude(&self, va: u64, len: u64) {
+        for (id, at) in self.pages(va, len) {
+            crate::phys::clip::exclude(id, at, GRANULE);
+        }
+    }
+
+    fn include(&self, va: u64, len: u64) {
+        for (id, at) in self.pages(va, len) {
+            crate::phys::clip::include(id, at, GRANULE);
+        }
+    }
+
     fn unpin(&self, va: u64, len: u64) -> bool {
-        // Only while no live chunk import covers the pages: a hole punched under a pin frees
-        // nothing and the import keeps showing the old page (design: docs/design/memmig.md 2.1).
-        let b = self.backing.lock();
-        (va..va + len).step_by(GRANULE as usize).all(|g| match b.get(&(g / GRANULE)) {
-            Some(&(_, at, id)) => !crate::phys::range_pinned(id, at, GRANULE),
-            None => false,
-        })
+        // Retire the chunks that cover the pages (their windows leave the table, the buffer is freed
+        // once the GPU is past it) and report true only when the driver really let go.
+        let Some((size, align)) = crate::phys::chunk_geometry() else { return false };
+        self.pages(va, len).into_iter().all(|(id, at)| crate::phys::clip::retire_over(id, at, GRANULE, size, align))
     }
 
     fn punch(&self, va: u64, len: u64) -> Result<(), String> {

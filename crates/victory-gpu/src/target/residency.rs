@@ -110,6 +110,8 @@ pub fn reclaimed_dead_total() -> u64 {
 /// Runs periodic dead-texture reclamation and P6 VRAM budget LRU eviction.
 pub(crate) fn maintain(current_frame: u64) {
     super::footprint::register();
+    #[cfg(target_os = "linux")]
+    crate::phys::clip::maintain();
     reclaim_dead_targets(current_frame);
     evict_lru_if_over_budget(current_frame);
 }
