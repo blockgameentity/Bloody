@@ -2078,6 +2078,8 @@ mod record_call {
         }
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
+        #[cfg(not(windows))]
+        crate::devmem::on_draw();
         record(
             this,
             Command::Draw {
@@ -2104,6 +2106,8 @@ mod record_call {
         }
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
+        #[cfg(not(windows))]
+        crate::devmem::on_draw();
         record(
             this,
             Command::DrawIndexed {

@@ -194,6 +194,11 @@ impl<H: Host> Executor<H> {
         self.coh.state(va / GRANULE)
     }
 
+    /// Whether the granule at `va` is currently served from VRAM (placed or being read back).
+    pub fn in_vram(&self, va: u64) -> bool {
+        matches!(self.state(va), State::Vram | State::Reading)
+    }
+
     pub fn placed_bytes(&self) -> u64 {
         self.arena.placed_bytes()
     }

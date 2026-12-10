@@ -295,3 +295,29 @@ fn a_list_recorded_before_a_retract_and_submitted_after_it_keeps_the_slot_until_
     e.tick();
     assert_eq!(e.quarantined(), 0);
 }
+
+#[test]
+fn a_read_hot_buffer_is_placed_serves_the_gpu_and_comes_home_on_a_cpu_touch() {
+    use crate::ledger::Ledger;
+    use crate::policy::hot_candidates;
+    let mut e = exec(8, 2, 100);
+    let p = Policy { hot_heat16: 4 * 16, ..Policy::default() };
+    let mut l = Ledger::default();
+    for f in 1..=30 {
+        l.note_read_heat(BASE, 2 * GRANULE, f, 6); // read 6x a frame
+        l.note_read_heat(BASE + 4 * GRANULE, GRANULE, f, 1); // warm
+    }
+    assert!(!e.in_vram(BASE), "reads over PCIe until placed");
+    let plan = hot_candidates(&l, &p, 31, u64::MAX, &|_| false);
+    assert_eq!(plan, vec![BASE..BASE + 2 * GRANULE]);
+    e.run_plan(&plan);
+    assert!(e.in_vram(BASE) && e.in_vram(BASE + GRANULE) && !e.in_vram(BASE + 4 * GRANULE));
+    // The title writes the buffer: the same bytes come home, the plan no longer offers it.
+    assert!(e.on_fault(BASE + 10, false));
+    assert!(!e.in_vram(BASE) && e.in_vram(BASE + GRANULE));
+    for g in e.take_demoted() {
+        l.note_cpu(g * GRANULE, 1, 31);
+    }
+    let again = hot_candidates(&l, &p, 32, u64::MAX, &|_| false);
+    assert!(!again.iter().any(|r| r.start <= BASE && BASE < r.end), "the touched granule is not re-offered while the CPU is active");
+}

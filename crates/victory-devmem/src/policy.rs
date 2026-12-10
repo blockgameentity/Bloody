@@ -18,12 +18,43 @@ pub struct Policy {
     pub min_run: u64,
     /// A granule demoted this many times stays on the host for the run.
     pub max_demotions: u32,
+    /// Hot-read promotion: reads per frame (x16) a never-GPU-written granule needs; 0 = off.
+    pub hot_heat16: u32,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { budget: 4 << 30, min_gpu_writes: 8, quiet_frames: 120, min_run: 4 * GRANULE, max_demotions: 2 }
+        Policy { budget: 4 << 30, min_gpu_writes: 8, quiet_frames: 120, min_run: 4 * GRANULE, max_demotions: 2, hot_heat16: 0 }
     }
+}
+
+/// Read-hot candidates (`hot_heat16 > 0`): granules the GPU only reads, the CPU has been quiet
+/// on, read at least `hot_heat16 / 16` times per frame. Hottest first until `budget_left` is
+/// spent (a small hot constant buffer beats a big warm one), then coalesced. No minimum run:
+/// the point is the many small buffers. A granule the GPU writes goes through `candidates`.
+pub fn hot_candidates(l: &Ledger, p: &Policy, now: u64, budget_left: u64, banned: &dyn Fn(u64) -> bool) -> Vec<Range<u64>> {
+    if p.hot_heat16 == 0 {
+        return Vec::new();
+    }
+    let mut hot: Vec<(u64, u32)> = l
+        .iter()
+        .filter(|(n, g)| g.gpu_writes == 0 && !banned(*n) && l.kind(*n, now, p.quiet_frames) == Kind::ReadMostly)
+        .map(|(n, g)| (n, g.heat16(now)))
+        .filter(|&(_, h)| h >= p.hot_heat16)
+        .collect();
+    hot.sort_by_key(|&(n, h)| (std::cmp::Reverse(h), n));
+    hot.truncate((budget_left / GRANULE) as usize);
+    let mut ns: Vec<u64> = hot.into_iter().map(|(n, _)| n).collect();
+    ns.sort_unstable();
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for n in ns {
+        let (s, e) = (n * GRANULE, (n + 1) * GRANULE);
+        match out.last_mut() {
+            Some(r) if r.end == s => r.end = e,
+            _ => out.push(s..e),
+        }
+    }
+    out
 }
 
 /// Candidate runs (granule-aligned byte ranges), coalesced, longest first,
@@ -94,5 +125,69 @@ mod tests {
         l.note_cpu(5 * GRANULE, 1, 9);
         let c = candidates(&l, &Policy::default(), 10, u64::MAX, &|_| false);
         assert_eq!(c, vec![0..5 * GRANULE, 6 * GRANULE..10 * GRANULE]);
+    }
+
+    fn heat(l: &mut Ledger, first: u64, n: u64, per_frame: u32) {
+        for f in 1..=30 {
+            l.note_read_heat(first * GRANULE, n * GRANULE, f, per_frame);
+        }
+    }
+
+    #[test]
+    fn hot_reads_are_off_by_default_and_pick_the_hottest_within_budget() {
+        let mut l = Ledger::default();
+        heat(&mut l, 0, 3, 5); // hot, coalesced
+        heat(&mut l, 10, 1, 40); // hottest, single granule
+        heat(&mut l, 20, 2, 1); // warm: under N
+        let mut p = Policy::default();
+        assert!(hot_candidates(&l, &p, 31, u64::MAX, &|_| false).is_empty());
+        p.hot_heat16 = 4 * 16;
+        let c = hot_candidates(&l, &p, 31, u64::MAX, &|_| false);
+        assert_eq!(c, vec![0..3 * GRANULE, 10 * GRANULE..11 * GRANULE]);
+        let c = hot_candidates(&l, &p, 31, 2 * GRANULE, &|_| false);
+        assert_eq!(c.iter().map(|r| r.end - r.start).sum::<u64>(), 2 * GRANULE);
+        assert!(c.contains(&(10 * GRANULE..11 * GRANULE)), "the hottest is kept when the budget cuts");
+        let c = hot_candidates(&l, &p, 31, u64::MAX, &|n| n == 1);
+        assert_eq!(c, vec![0..GRANULE, 2 * GRANULE..3 * GRANULE, 10 * GRANULE..11 * GRANULE]);
+    }
+
+    #[test]
+    fn a_granule_the_cpu_writes_or_the_gpu_writes_is_not_a_hot_read() {
+        let mut l = Ledger::default();
+        heat(&mut l, 0, 3, 5);
+        l.note_cpu(GRANULE, 1, 30);
+        l.note_gpu(2 * GRANULE, 1, true, 30, Class::Cached);
+        let p = Policy { hot_heat16: 64, ..Policy::default() };
+        assert_eq!(hot_candidates(&l, &p, 31, u64::MAX, &|_| false), vec![0..GRANULE]);
+    }
+
+    #[test]
+    fn a_cooled_granule_leaves_the_plan() {
+        let mut l = Ledger::default();
+        heat(&mut l, 0, 1, 5);
+        let p = Policy { hot_heat16: 64, ..Policy::default() };
+        assert_eq!(hot_candidates(&l, &p, 31, u64::MAX, &|_| false).len(), 1);
+        assert!(hot_candidates(&l, &p, 90, u64::MAX, &|_| false).is_empty());
+    }
+}
+
+/// Bytes the read-hot path may still place while device memory use stays under `pct` percent of
+/// the driver's budget (`VK_EXT_memory_budget`: the budget already accounts for other processes,
+/// and our own arena is inside `usage`). No sample = the policy budget alone .
+pub fn hot_room(budget: u64, usage: u64, pct: u64) -> u64 {
+    (budget / 100 * pct.min(100)).saturating_sub(usage)
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn room_is_what_is_left_under_the_share_of_the_budget() {
+        let gib = 1u64 << 30;
+        assert_eq!(hot_room(6 * gib, 2 * gib, 50), gib, "Pascal: 3 GiB share minus 2 GiB used");
+        assert_eq!(hot_room(6 * gib, 4 * gib, 50), 0, "already over the share: nothing is added");
+        assert_eq!(hot_room(0, 0, 50), 0);
+        assert_eq!(hot_room(24 * gib, 0, 500), 24 * gib, "a share over 100 is 100");
     }
 }

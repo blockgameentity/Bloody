@@ -88,7 +88,13 @@ fn tick() {
         let Some(exec) = EXEC.get() else { continue };
         let frame = crate::frame::current();
         // CPU-write evidence first: a granule the title wrote through any view is not GPU-only.
-        let runs = super::state().lock().ledger.written_runs();
+        let runs = {
+            let s = super::state().lock();
+            let mut r = s.ledger.written_runs();
+            // Read-hot granules are scanned too: a CPU write seen before the placement keeps them home.
+            r.extend(s.ledger.hot_runs(frame, s.policy.hot_heat16.max(1)).into_iter().filter(|_| s.policy.hot_heat16 > 0));
+            r
+        };
         let written = watch::scan(&views_host, &runs);
         if !written.is_empty() {
             let mut s = super::state().lock();
@@ -101,11 +107,20 @@ fn tick() {
             let mut e = exec.lock();
             e.new_frame(frame);
             let left = s.policy.budget.saturating_sub(e.placed_bytes());
-            policy::candidates(&s.ledger, &s.policy, frame, left.min(PROMOTE_PER_TICK.load(Relaxed)), &|g| {
+            let per_tick = left.min(PROMOTE_PER_TICK.load(Relaxed));
+            let banned = |g: u64| {
                 !watch::ready(g)
                     || crate::phys::run_at(g * GRANULE).is_none_or(|r| r.va > g * GRANULE || r.va + r.len < (g + 1) * GRANULE)
-            })
+            };
+            let mut plan = policy::candidates(&s.ledger, &s.policy, frame, per_tick, &banned);
+            let used: u64 = plan.iter().map(|r| r.end - r.start).sum();
+            // Read-hot buffers share the per-tick bytes and the driver-budget room with it.
+            let hot_left = super::hot::room(left).min(per_tick.saturating_sub(used));
+            plan.extend(policy::hot_candidates(&s.ledger, &s.policy, frame, hot_left, &banned));
+            plan.sort_by_key(|r| r.start);
+            plan
         };
+        account_reads();
         let mut e = exec.lock();
         e.tick();
         crate::resource::apply_deferred_retracts();
@@ -123,6 +138,15 @@ fn tick() {
             s.ledger.note_cpu(g * GRANULE, 1, frame);
         }
     }
+}
+
+/// Attributes the read bytes counted since the last call to host or VRAM by the executor's state
+/// (no executor, or it is busy: host).
+pub(crate) fn account_reads() {
+    let exec = EXEC.get();
+    let mut s = super::state().lock();
+    let guard = exec.and_then(|e| e.try_lock_for(Duration::from_millis(2)));
+    super::hot::account(&mut s.ledger, &|va| guard.as_ref().is_some_and(|e| e.in_vram(va)));
 }
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
