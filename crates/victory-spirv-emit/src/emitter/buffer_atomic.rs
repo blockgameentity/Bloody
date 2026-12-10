@@ -164,7 +164,7 @@ impl<'a> Emitter<'a> {
         self.block = then_label;
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let base = self.direct_ptr(b, ptr_ty, base_u64);
         let ptr = self.dword_pointer(b, base, offset, 0);
         let u32_ = self.types.u32_;
         let v = operands[0];

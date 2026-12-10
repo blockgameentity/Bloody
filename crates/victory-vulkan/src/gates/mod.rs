@@ -26,6 +26,7 @@ mod g7_sparse;
 mod g7_window;
 mod g8_clamp;
 mod g9_cache_probe;
+mod g10_direct;
 mod host;
 mod p4_bar1;
 mod p4_blocks;
@@ -213,6 +214,7 @@ impl Gate {
         core.sparse_residency_buffer = offered.sparse_residency_buffer;
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(v12.buffer_device_address == vk::TRUE)
+            .buffer_device_address_capture_replay(v12.buffer_device_address_capture_replay == vk::TRUE)
             .runtime_descriptor_array(v12.runtime_descriptor_array == vk::TRUE)
             .timeline_semaphore(v12.timeline_semaphore == vk::TRUE)
             .descriptor_indexing(v12.descriptor_indexing == vk::TRUE);

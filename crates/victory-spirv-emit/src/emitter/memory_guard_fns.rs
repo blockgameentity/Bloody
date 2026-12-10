@@ -98,7 +98,7 @@ impl<'a> Emitter<'a> {
         self.block = then_label;
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let base = self.direct_ptr(b, ptr_ty, base_u64);
         let base_idx = self.dword_index(b, offset);
         let mut loaded = [zero; 16];
         for k in 0..n {
@@ -175,7 +175,7 @@ impl<'a> Emitter<'a> {
         self.block = then_label;
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(ptr_ty, base_u64);
+        let base = self.direct_ptr(b, ptr_ty, base_u64);
         let base_idx = self.dword_index(b, offset);
         for (k, &bits) in values.iter().enumerate() {
             let ptr = self.dword_pointer_at(b, base, base_idx, k as u8);
@@ -232,7 +232,7 @@ impl<'a> Emitter<'a> {
         self.block = then_label;
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(ptr_ty, table_u64);
+        let base = self.direct_ptr(b, ptr_ty, table_u64);
         let tag_ptr = self.dword_pointer(b, base, table_off, 0);
         let tag = b.load_aligned(u32_, tag_ptr, DWORD);
         let want_tag = b.constant_u32(VIEW_TAG);

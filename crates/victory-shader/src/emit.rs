@@ -57,6 +57,19 @@ pub const RESOURCE_HEAP_SLOT: u32 = 60;
 /// guard's own null test refuses every access rather than dereferencing it.
 pub const POINTER_CHECK_SLOT: u32 = 62;
 
+/// `VICTORY_SPARSE_DIRECT`: the sparse window every shader address is folded
+/// into. 2^39 bytes (512 GiB: the largest window the RTX 4090 binds, gate G7).
+pub const SPARSE_WINDOW_BITS: u32 = 39;
+/// The window's size in bytes.
+pub const SPARSE_WINDOW_BYTES: u64 = 1 << SPARSE_WINDOW_BITS;
+/// Never-bound virtual bytes after the window, so `folded base + u32 offset +
+/// access width` stays inside the sparse buffer (reads 0, writes dropped): 4 GiB
+/// of offset plus 1 MiB of width.
+pub const SPARSE_PAD_BYTES: u64 = (4 << 30) + (1 << 20);
+/// Byte offset in the guard header (the block `POINTER_CHECK_SLOT` names) of
+/// the window's device address, one `u64`, written by the host.
+pub const SPARSE_HEADER_BASE_AT: u32 = 16;
+
 /// Title memory's slot in the view table: which table entry a translated
 /// shader reads a title address through.
 pub const SLOT_MEMORY: u32 = 0;

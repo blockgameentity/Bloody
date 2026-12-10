@@ -209,7 +209,7 @@ impl<'a> Emitter<'a> {
         self.block = then_label;
         let array = self.physical_array(b);
         let pointer_type = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = b.convert_u_to_ptr(pointer_type, address);
+        let base = self.direct_ptr(b, pointer_type, address);
         for k in 0..NODE_DWORDS {
             let source = self.dword_pointer(b, base, at_zero, k);
             let value = b.load_aligned(u32_, source, DWORD);

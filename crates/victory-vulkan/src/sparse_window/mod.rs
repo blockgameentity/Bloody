@@ -49,6 +49,12 @@ pub fn requested() -> bool {
     })
 }
 
+/// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the
+/// window (needs `VICTORY_SPARSE_WINDOW` and a 512 GiB window).
+pub fn direct_requested() -> bool {
+    requested() && std::env::var_os("VICTORY_SPARSE_DIRECT").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Whether the switch is on and the adapter offers both sparse features and
 /// queue `index` of `family`, which device creation then also requests.
 pub fn offered(
@@ -128,8 +134,11 @@ fn create(device: &Device) -> Option<Window> {
     let size = gib("VICTORY_SPARSE_WINDOW_GIB").unwrap_or(512 << 30);
     let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or((1u64 << 40).saturating_sub(size));
     let raw = device.device();
+    // `VICTORY_SPARSE_DIRECT`: a never-bound tail so a folded base plus a u32 offset
+    // and the access width stays inside the buffer (reads 0, writes dropped).
+    let pad = if direct_requested() { victory_shader::emit::SPARSE_PAD_BYTES } else { 0 };
     let info = vk::BufferCreateInfo::default()
-        .size(size)
+        .size(size + pad)
         .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
         .usage(
             vk::BufferUsageFlags::STORAGE_BUFFER
@@ -215,7 +224,15 @@ pub fn bind(
     let w = window(device)?;
     let Some(off) = w.geometry.offset(va, len) else {
         let n = COUNT[OUTSIDE].fetch_add(1, Relaxed);
-        if n < 8 {
+        if direct_requested() && n < 64 {
+            // A direct-mode shader folds every address into the window: this range
+            // reads 0 (the console would read the title's bytes). Not a valid run.
+            tracing::warn!(
+                va = format_args!("{va:#x}"),
+                len,
+                "VICTORY_SPARSE_DIRECT: a range outside the sparse window is unreachable for shaders"
+            );
+        } else if n < 8 {
             tracing::info!(
                 va = format_args!("{va:#x}"),
                 len,
@@ -225,6 +242,9 @@ pub fn bind(
         return None;
     };
     if memory_offset % w.geometry.page != 0 {
+        if direct_requested() {
+            tracing::warn!(va = format_args!("{va:#x}"), "VICTORY_SPARSE_DIRECT: an unaligned import is unreachable for shaders");
+        }
         COUNT[UNALIGNED].fetch_add(1, Relaxed);
         return None;
     }
@@ -291,4 +311,23 @@ fn unbind(w: &Window, ranges: &[std::ops::Range<u64>]) {
     } else {
         COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
     }
+}
+
+/// Makes the window now and answers its device address (the shaders' fold base).
+/// `VICTORY_SPARSE_DIRECT` modules fold every address into
+/// `base .. base + 2^39`, so the window must exist, be exactly 512 GiB and be
+/// published before the first such shader runs.
+pub fn init(device: &Device) -> Result<u64, String> {
+    if !requested() {
+        return Err("VICTORY_SPARSE_WINDOW is not set".to_owned());
+    }
+    let w = window(device).ok_or("the sparse window could not be made")?;
+    if w.geometry.size != victory_shader::emit::SPARSE_WINDOW_BYTES {
+        return Err(format!(
+            "VICTORY_SPARSE_DIRECT folds into {} bytes, the window is {}",
+            victory_shader::emit::SPARSE_WINDOW_BYTES,
+            w.geometry.size
+        ));
+    }
+    Ok(w.base)
 }

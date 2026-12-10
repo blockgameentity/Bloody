@@ -82,6 +82,7 @@ mod names;
 mod operands;
 mod pixel_inputs;
 mod ptr_check;
+mod sparse_direct;
 pub(crate) mod ptr_regs;
 mod register_address;
 mod registers;
@@ -198,6 +199,8 @@ mod tests_psv;
 #[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
+#[cfg(test)]
+mod tests_sparse;
 #[cfg(test)]
 mod tests_register;
 #[cfg(test)]
@@ -478,6 +481,7 @@ impl<'a> Emitter<'a> {
         use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
         match std::env::var("VICTORY_GUARD_INLINE").as_deref() {
             Ok("0") => DONT_INLINE,
+            _ if self.sparse_direct() => INLINE,
             Ok("1") => INLINE,
             _ if self.stage() == Stage::Mesh => INLINE,
             _ => DONT_INLINE,

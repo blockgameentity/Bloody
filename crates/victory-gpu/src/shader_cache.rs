@@ -136,6 +136,7 @@ const KEYED: [&str; 44] = [
     // `1`: the guard and load helpers are `Inline` instead of `DontInline`.
     "VICTORY_GUARD_INLINE",
     "VICTORY_LDS_EXACT",
+    "VICTORY_SPARSE_DIRECT",
 ];
 
 /// What identifies a translation beside its container: the translator
