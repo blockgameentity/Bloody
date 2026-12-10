@@ -51,6 +51,7 @@ pub mod image_alloc;
 pub mod instance;
 pub mod loader;
 pub mod local_read;
+pub mod mesh_test;
 pub mod mirror;
 pub mod overlay;
 pub mod pipeline;

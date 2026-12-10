@@ -1852,25 +1852,17 @@ impl Command {
                 *count_offset,
                 *max_count,
             ),
-            Command::DrawMeshTasks { x, y, z } => commands.draw_mesh_tasks(*x, *y, *z),
-            Command::DrawMeshTasksIndirect {
-                buffer,
-                offset,
-                count,
-            } => commands.draw_mesh_tasks_indirect(*buffer, *offset, *count),
-            Command::DrawMeshTasksIndirectCount {
-                buffer,
-                offset,
-                count_buffer,
-                count_offset,
-                max_count,
-            } => commands.draw_mesh_tasks_indirect_count(
-                *buffer,
-                *offset,
-                *count_buffer,
-                *count_offset,
-                *max_count,
-            ),
+            Command::DrawMeshTasks { x, y, z } => {
+                crate::mesh_test::around(commands, || commands.draw_mesh_tasks(*x, *y, *z))
+            }
+            Command::DrawMeshTasksIndirect { buffer, offset, count } => {
+                crate::mesh_test::around(commands, || commands.draw_mesh_tasks_indirect(*buffer, *offset, *count))
+            }
+            Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+                crate::mesh_test::around(commands, || {
+                    commands.draw_mesh_tasks_indirect_count(*buffer, *offset, *count_buffer, *count_offset, *max_count)
+                })
+            }
             Command::MultiDraw {
                 draws,
                 instance_count,
