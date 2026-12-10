@@ -453,6 +453,20 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
+    /// `VICTORY_GUARD_INLINE` (off by default; keyed in both shader caches): `1` declares the
+    /// outlined guard and load helpers (`guarded_load_*`, `guarded_store_*`, `ptr_check_*`,
+    /// `resolve_*`) `Inline` instead of `DontInline` in every stage, `mesh` in mesh programs only.
+    /// The NVIDIA driver answers a `DontInline` helper call in a mesh program differently per host
+    /// subgroup (wrong for subgroups 1-3 of a 128-thread workgroup: `rp-seed1`, fixed `rp-seed2`).
+    pub(crate) fn helper_control(&self) -> u32 {
+        use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+        match std::env::var("VICTORY_GUARD_INLINE").as_deref() {
+            Ok("1") => INLINE,
+            Ok("mesh") if self.stage() == Stage::Mesh => INLINE,
+            _ => DONT_INLINE,
+        }
+    }
+
     /// A translation of `program`, whose earlier stages already ran.
     pub(crate) fn new(
         program: &'a NativeProgram,
@@ -1288,18 +1302,6 @@ mod archdiff;
 /// Whether register variables start at zero (`VICTORY_ZERO_REGS=1`, off by
 /// default): a read of a register no path stored is then 0, as `archdiff`'s
 /// simulator assumes, instead of the GPU register's leftover.
-/// `VICTORY_GUARD_INLINE=1` (off by default; keyed in both shader caches): the outlined guard and
-/// load helpers (`guarded_load_*`, `guarded_store_*`, `ptr_check_admits`, `resolve_table_*`, ...)
-/// are declared `Inline` instead of `DontInline`. An A/B for a driver that answers a helper call
-/// differently per subgroup of one workgroup (mesh probe `seeds`, `rp-seed1`).
-pub(crate) fn helper_control() -> u32 {
-    if std::env::var_os("VICTORY_GUARD_INLINE").is_some_and(|v| v == "1") {
-        victory_spirv::enums::function_control::INLINE
-    } else {
-        victory_spirv::enums::function_control::DONT_INLINE
-    }
-}
-
 pub(crate) fn zero_regs() -> bool {
     std::env::var_os("VICTORY_ZERO_REGS").is_some_and(|v| v == "1")
 }

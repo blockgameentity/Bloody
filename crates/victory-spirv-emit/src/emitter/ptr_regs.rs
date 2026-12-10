@@ -225,7 +225,7 @@ impl<'a> Emitter<'a> {
             "ptr_check_search",
             bool_,
             &[u64_, u64_, u64_, u32_],
-            super::helper_control(),
+            self.helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
