@@ -18,10 +18,15 @@
 //! host writes into parameter slot [`SLOT`] (`victory_vulkan::mesh_probe`):
 //! per program bucket ([`bucket`] of the program hash), [`WORDS`] `u32`s. A
 //! null slot counts nothing.
-//! - `wcull*`: `[vertices, bad w, far, 0]`;
+//! - `wcull*`: `[vertices, bad w, far]`, the rest 0;
 //! - `naninit`: `[vertex slots allocated, positions exported, primitive slots
 //!   allocated, primitives exported]`, so allocated minus exported is what kept
-//!   the NaN (or the degenerate triangle).
+//!   the NaN (or the degenerate triangle); then by host subgroup k =
+//!   `min(LocalInvocationIndex >> 5, 3)` (the console wave is `k >> 1`, its
+//!   lower 32 lanes the even k): vertex slots allocated `4 + k`, positions
+//!   exported `8 + k`, a histogram of the allocated vertex count `12 + h` (0-32,
+//!   33-64, 65-96, 97+), primitive slots allocated `16 + k`, primitives
+//!   exported `20 + k`.
 //!
 //! Per vertex, not per primitive: a primitive's three vertices are written by
 //! other lanes, and reading their flags needs a workgroup barrier between the
@@ -41,7 +46,7 @@ pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
-pub const WORDS: u32 = 4;
+pub const WORDS: u32 = 24;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -64,6 +69,13 @@ pub fn parse(v: Option<&str>) -> Probe {
     }
 }
 
+/// A counter of a bucket: a fixed word, or a fixed word plus a computed offset.
+#[derive(Clone, Copy)]
+enum Word {
+    At(u32),
+    Plus(u32, Id),
+}
+
 pub fn probe() -> Probe {
     parse(std::env::var("VICTORY_MESH_PROBE").ok().as_deref())
 }
@@ -81,7 +93,11 @@ impl Emitter<'_> {
         let mode = probe();
         if mode == Probe::NanInit {
             let one = b.constant_u32(1);
-            self.mesh_probe_add(b, &[(1, one)]);
+            let mut adds = vec![(Word::At(1), one)];
+            if let Some(k) = self.mesh_probe_subgroup(b) {
+                adds.push((Word::Plus(8, k), one));
+            }
+            self.mesh_probe_add(b, &adds);
             return value;
         }
         if mode == Probe::Off || parts.len() != 4 {
@@ -125,7 +141,7 @@ impl Emitter<'_> {
         let nothing = b.constant_u32(0);
         let bad_n = b.select(u32_, bad, one, nothing);
         let far_n = b.select(u32_, far, one, nothing);
-        self.mesh_probe_add(b, &[(0, one), (1, bad_n), (2, far_n)]);
+        self.mesh_probe_add(b, &[(Word::At(0), one), (Word::At(1), bad_n), (Word::At(2), far_n)]);
         let nan = b.constant_f32(f32::NAN);
         let out: Vec<Id> = parts.iter().map(|&c| b.select(f32_, cull, nan, c)).collect();
         b.composite_construct(self.types.f32_4, &out)
@@ -135,7 +151,11 @@ impl Emitter<'_> {
     pub(super) fn mesh_probe_primitive(&mut self, b: &mut Builder) {
         if probe() == Probe::NanInit {
             let one = b.constant_u32(1);
-            self.mesh_probe_add(b, &[(3, one)]);
+            let mut adds = vec![(Word::At(3), one)];
+            if let Some(k) = self.mesh_probe_subgroup(b) {
+                adds.push((Word::Plus(20, k), one));
+            }
+            self.mesh_probe_add(b, &adds);
         }
     }
 
@@ -213,7 +233,34 @@ impl Emitter<'_> {
         }
         let zero = b.constant_u32(0);
         let first = b.iequal(bool_, lid, zero);
-        self.mesh_probe_if(b, first, |b, e| e.mesh_probe_add(b, &[(0, verts), (2, prims)]));
+        self.mesh_probe_if(b, first, |b, e| {
+            let mut adds = vec![(Word::At(0), verts), (Word::At(2), prims)];
+            // Per host subgroup k: the slots it owns, clamp(count - 32k, 0, 32).
+            let c32 = b.constant_u32(32);
+            for k in 0..4u32 {
+                for (word, count) in [(4, verts), (16, prims)] {
+                    let lo = b.constant_u32(32 * k);
+                    let above = b.ugt(bool_, count, lo);
+                    let d = b.isub(u32_, count, lo);
+                    let d = b.select(u32_, above, d, zero);
+                    let big = b.ugt(bool_, d, c32);
+                    let n = b.select(u32_, big, c32, d);
+                    adds.push((Word::At(word + k), n));
+                }
+            }
+            // Histogram of the allocated vertices: 0-32, 33-64, 65-96, 97+.
+            let one = b.constant_u32(1);
+            let five = b.constant_u32(5);
+            let three = b.constant_u32(3);
+            let less = b.isub(u32_, verts, one);
+            let h = b.shift_right_logical(u32_, less, five);
+            let none = b.iequal(bool_, verts, zero);
+            let h = b.select(u32_, none, zero, h);
+            let over = b.ugt(bool_, h, three);
+            let h = b.select(u32_, over, three, h);
+            adds.push((Word::Plus(12, h), one));
+            e.mesh_probe_add(b, &adds);
+        });
         self.flush_and_clear_ssa(b);
     }
 
@@ -232,9 +279,21 @@ impl Emitter<'_> {
         self.block = merge_label;
     }
 
+    /// The host subgroup of this invocation, `min(LocalInvocationIndex >> 5, 3)`.
+    fn mesh_probe_subgroup(&mut self, b: &mut Builder) -> Option<Id> {
+        let row = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied()?;
+        let u32_ = self.types.u32_;
+        let lid = b.load(u32_, row.variable.id);
+        let five = b.constant_u32(5);
+        let k = b.shift_right_logical(u32_, lid, five);
+        let three = b.constant_u32(3);
+        let over = b.ugt(self.types.bool_, k, three);
+        Some(b.select(u32_, over, three, k))
+    }
+
     /// Adds each `(word, n)` to this program's bucket, when the counter
     /// buffer's address is set.
-    fn mesh_probe_add(&mut self, b: &mut Builder, adds: &[(u32, Id)]) {
+    fn mesh_probe_add(&mut self, b: &mut Builder, adds: &[(Word, Id)]) {
         let Some(block) = self.parameters else { return };
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
@@ -258,8 +317,14 @@ impl Emitter<'_> {
             let scope = b.constant_u32(1).0; // Device
             let relaxed = b.constant_u32(0).0;
             let word_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
-            for (k, n) in adds {
-                let i = b.constant_u32(base + k);
+            for (w, n) in adds {
+                let i = match w {
+                    Word::At(k) => b.constant_u32(base + k),
+                    Word::Plus(k, off) => {
+                        let c = b.constant_u32(base + k);
+                        b.iadd(u32_, c, off)
+                    }
+                };
                 let p = b.access_chain(word_ptr, dwords, &[i]);
                 b.atomic_iadd(u32_, p, scope, relaxed, n);
             }

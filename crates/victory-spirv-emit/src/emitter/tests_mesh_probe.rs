@@ -173,8 +173,8 @@ fn naninit_with_primitives_and_counters_validates() {
         }
         let words: Vec<u32> = tr.spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let adds = opcodes(&words).filter(|op| *op == 234).count();
-        // Two at the allocation, one per position export, one per primitive export.
-        let want = 2 + usize::from(export) + usize::from(prim);
+        // At the allocation: 2 totals, 8 per subgroup, 1 histogram; per export 2.
+        let want = 11 + 2 * usize::from(export) + 2 * usize::from(prim);
         assert_eq!(adds, want, "OpAtomicIAdd (export {export}, prim {prim})");
     }
 }

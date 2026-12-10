@@ -13,7 +13,9 @@ use parking_lot::Mutex;
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 4;
+pub const WORDS: u32 = 24;
+const N: usize = WORDS as usize;
+type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
 
 /// Whether the probe is on (`VICTORY_MESH_PROBE=wcull`, `wcull:far` or `naninit`).
@@ -82,14 +84,14 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
 /// The counters as the GPU left them: `(bucket, words)` with any count (see
 /// [`WORDS`]; `wcull*`: vertices, bad w, far; `naninit`: vertex slots,
 /// positions exported, primitive slots, primitives exported).
-fn read() -> Vec<(u32, [u64; 4])> {
+fn read() -> Vec<(u32, Words)> {
     let host = HOST.load(Relaxed);
     if host == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for bucket in 0..BUCKETS {
-        let mut w = [0u64; 4];
+        let mut w: Words = [0u64; N];
         for (k, v) in w.iter_mut().enumerate() {
             let at = host + (u64::from(bucket * WORDS) + k as u64) * 4;
             // SAFETY: inside the mapped, never-freed counter buffer; a torn read of a counter
@@ -105,8 +107,21 @@ fn read() -> Vec<(u32, [u64; 4])> {
 
 /// `naninit`: the slots no export wrote, `(vertices, primitives)` (allocated
 /// minus exported; an export counted twice cannot make it negative).
-pub fn unexported(w: &[u64; 4]) -> (u64, u64) {
+pub fn unexported(w: &[u64]) -> (u64, u64) {
     (w[0].saturating_sub(w[1]), w[2].saturating_sub(w[3]))
+}
+
+/// `naninit`: per host subgroup k (`LocalInvocationIndex >> 5`; console wave
+/// `k >> 1`) the vertex and primitive slots no export wrote, of those
+/// allocated, and the histogram of allocated vertex counts.
+pub fn subgroups(w: &[u64]) -> String {
+    let per: Vec<String> = (0..4)
+        .map(|k| {
+            let (va, ve, pa, pe) = (w[4 + k], w[8 + k], w[16 + k], w[20 + k]);
+            format!("sg{k} v {}/{va} p {}/{pa}", va.saturating_sub(ve), pa.saturating_sub(pe))
+        })
+        .collect();
+    format!("unexported/allocated {}; verts 0-32 {} 33-64 {} 65-96 {} 97+ {}", per.join(", "), w[12], w[13], w[14], w[15])
 }
 
 fn naninit() -> bool {
@@ -114,7 +129,7 @@ fn naninit() -> bool {
 }
 
 fn reader() {
-    let mut last: HashMap<u32, [u64; 4]> = HashMap::new();
+    let mut last: HashMap<u32, Words> = HashMap::new();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let now = read();
@@ -122,30 +137,30 @@ fn reader() {
         if !changed {
             continue;
         }
-        let mut sum = [0u64; 4];
+        let mut sum: Words = [0u64; N];
         for (_, w) in &now {
-            for k in 0..4 {
+            for k in 0..N {
                 sum[k] += w[k];
             }
         }
         let n = names().lock();
         let label = |b: &u32| n.get(b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
         if naninit() {
-            let mut rows: Vec<&(u32, [u64; 4])> = now.iter().filter(|(_, w)| unexported(w) != (0, 0) || w[1] > w[0] || w[3] > w[2]).collect();
+            let mut rows: Vec<&(u32, Words)> = now.iter().filter(|(_, w)| unexported(w) != (0, 0) || w[1] > w[0] || w[3] > w[2]).collect();
             rows.sort_by_key(|(_, w)| std::cmp::Reverse(unexported(w).0 * 4 + unexported(w).1));
             let lines: Vec<String> = rows
                 .iter()
                 .take(20)
                 .map(|(b, w)| {
                     let (v, p) = unexported(w);
-                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {})", label(b), w[0], w[2], w[1], w[3])
+                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {}); {}", label(b), w[0], w[2], w[1], w[3], subgroups(w))
                 })
                 .collect();
             drop(n);
             let (v, p) = unexported(&sum);
-            tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
+            tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, by_subgroup = %subgroups(&sum), programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
         } else {
-            let mut rows: Vec<&(u32, [u64; 4])> = now.iter().filter(|(_, w)| w[1] + w[2] > 0).collect();
+            let mut rows: Vec<&(u32, Words)> = now.iter().filter(|(_, w)| w[1] + w[2] > 0).collect();
             rows.sort_by_key(|(_, w)| std::cmp::Reverse(w[1] * 4 + w[2]));
             let lines: Vec<String> = rows
                 .iter()
@@ -175,5 +190,9 @@ mod tests {
     fn unexported_is_allocated_minus_exported_and_never_negative() {
         assert_eq!(super::unexported(&[128, 100, 64, 64]), (28, 0));
         assert_eq!(super::unexported(&[10, 12, 4, 1]), (0, 3));
+        let mut w = [0u64; super::N];
+        (w[4], w[5], w[8], w[9]) = (32, 32, 32, 0);
+        (w[16], w[20], w[13]) = (10, 4, 7);
+        assert_eq!(super::subgroups(&w), "unexported/allocated sg0 v 0/32 p 6/10, sg1 v 32/32 p 0/0, sg2 v 0/0 p 0/0, sg3 v 0/0 p 0/0; verts 0-32 0 33-64 7 65-96 0 97+ 0");
     }
 }
