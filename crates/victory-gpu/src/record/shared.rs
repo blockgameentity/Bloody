@@ -264,6 +264,7 @@ pub(super) fn wait_on(
     value: u64,
     last_submit: Option<&(u64, String)>,
 ) -> Result<(), String> {
+    let _budget = crate::counters::time(crate::counters::Stage::TimelineWait);
     let started = Instant::now();
     let mut said = false;
     loop {

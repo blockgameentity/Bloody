@@ -38,6 +38,7 @@ mod kernel_fault;
 mod footprint;
 mod lit_world;
 mod perf;
+mod perf_frame;
 mod perf_log;
 mod thread_cpu;
 mod picture;

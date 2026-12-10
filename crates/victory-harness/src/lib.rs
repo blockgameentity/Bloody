@@ -34,6 +34,7 @@ pub mod kernel_fault;
 pub mod footprint;
 pub mod lit_world;
 pub mod perf;
+pub mod perf_frame;
 pub mod perf_log;
 pub mod thread_cpu;
 pub mod picture;

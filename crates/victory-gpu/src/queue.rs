@@ -951,6 +951,7 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
 }
 
 fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
+    let _budget = crate::counters::time(crate::counters::Stage::Submit);
     if lists.is_empty() {
         return;
     }
@@ -1034,11 +1035,13 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
     // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
     // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
+    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
     let _submitting = if is_compute {
         crate::record::COMPUTE_SUBMITTING.lock()
     } else {
         crate::record::SUBMITTING.lock()
     };
+    locking.done();
     let pending = if is_compute {
         shared
             .lock_compute()
@@ -1046,8 +1049,10 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     } else {
         shared.lock().slot_wait(streams.len())
     };
-    if let Some(pending) = pending
-        && let Err(e) = pending.wait()
+    let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
+    let slot_result = pending.map(|p| p.wait());
+    slot_wait.done();
+    if let Some(Err(e)) = slot_result
     {
         tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
     }
@@ -1060,6 +1065,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     {
         waits.push(sem);
     }
+    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
     let mut recorder_guard = if is_compute {
         match shared.lock_compute() {
             Some(g) => g,
@@ -1068,11 +1074,15 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     } else {
         shared.lock()
     };
+    locking.done();
     victory_vulkan::sanitize::flush_if_dirty();
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;
-    match recorder_guard.execute_streams_with_waits(&streams, &waits) {
+    let executing = crate::counters::time(crate::counters::Stage::Execute);
+    let executed = recorder_guard.execute_streams_with_waits(&streams, &waits);
+    executing.done();
+    match executed {
         Ok(value) => {
             shared.bridge().on_submit(queue_id, lane, value);
             if let Some(w) = table_watch {

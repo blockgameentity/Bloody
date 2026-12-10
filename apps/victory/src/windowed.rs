@@ -160,6 +160,7 @@ impl Sink for WindowSink {
         );
 
         let win_size = title::shared().size();
+        let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::Present);
         let test_spike = overlay_test_enabled();
         let presented = if test_spike {
             let mut atlas_slot = self.atlas.lock();

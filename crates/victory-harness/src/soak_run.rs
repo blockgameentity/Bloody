@@ -173,7 +173,7 @@ pub fn soak_with_env(
     let mut pss_peak = pss_start;
     let mut pss_sampled = Instant::now();
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
-    let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path()));
+    let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path())).with_counters(paths.counters.clone());
     let (mut idle_probe, mut vram_watch) = (crate::idle_probe::Probe::new(&options.idle_probe, options.for_duration / 2), crate::vram_watch::Watch::new(options.max_vram));
     let mut lit_clock = crate::lit_clock::LitClock::new(&options.out, options.lit_threshold);
     let (mut lit_sampled, mut stalled) = (Instant::now(), false);

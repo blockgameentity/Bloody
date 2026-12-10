@@ -417,6 +417,7 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
     if milliseconds == 0 {
         return WAIT_TIMEOUT;
     }
+    let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
     let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     let trace = wait_trace_enabled();
     let began = trace.then(Instant::now);

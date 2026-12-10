@@ -27,6 +27,8 @@ pub struct Snap {
     /// Frames the window had presented by then (`VICTORY_WINDOW_STATS`), when it says.
     pub frames: Option<f64>,
     pub threads: Vec<ThreadTicks>,
+    /// Stage timers (`t.<stage>.<thread>.sum_us` / `.count`) of the counters file at that moment.
+    pub stages: Vec<(String, u64)>,
 }
 
 /// `(comm, utime + stime)` of one `stat` line. The name sits in parentheses and
@@ -38,6 +40,20 @@ pub fn parse_stat(stat: &str) -> Option<(String, u64)> {
     let rest: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
     // After the name: state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
     Some((comm, rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?))
+}
+
+/// The stage timers (`t.<stage>.<thread>.sum_us` and `.count`) of a counters file
+/// (a flat JSON object of integers).
+pub fn stages_of(json: &str) -> Vec<(String, u64)> {
+    json.trim().trim_start_matches('{').trim_end_matches('}')
+        .split(',')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once(':')?;
+            let k = k.trim().trim_matches('"');
+            (k.starts_with("t.") && (k.ends_with(".sum_us") || k.ends_with(".count"))).then_some(())?;
+            Some((k.to_owned(), v.trim().parse().ok()?))
+        })
+        .collect()
 }
 
 /// `"frames":N` of a window-stats file's text.
@@ -52,7 +68,7 @@ fn now() -> f64 {
 }
 
 /// Reads every thread of `pid` now.
-pub fn take(pid: u32, window_stats: Option<&Path>) -> Snap {
+pub fn take(pid: u32, window_stats: Option<&Path>, counters: Option<&Path>) -> Snap {
     let mut threads = Vec::new();
     if let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) {
         for e in dir.flatten() {
@@ -65,24 +81,32 @@ pub fn take(pid: u32, window_stats: Option<&Path>) -> Snap {
         }
     }
     let frames = window_stats.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| frames_of(&t));
-    Snap { unix: now(), frames, threads }
+    let stages = counters.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| stages_of(&t)).unwrap_or_default();
+    Snap { unix: now(), frames, threads, stages }
 }
 
 /// Takes a snapshot whenever [`CLOCK`] has passed.
 pub struct Sampler {
     pub snaps: Vec<Snap>,
     last: Instant,
+    counters: Option<std::path::PathBuf>,
 }
 
 impl Sampler {
     pub fn start(pid: u32, window_stats: Option<&Path>) -> Sampler {
-        Sampler { snaps: vec![take(pid, window_stats)], last: Instant::now() }
+        Sampler { snaps: vec![take(pid, window_stats, None)], last: Instant::now(), counters: None }
+    }
+
+    /// Also read the stage timers of this `VICTORY_COUNTERS` file at every snapshot.
+    pub fn with_counters(mut self, path: std::path::PathBuf) -> Sampler {
+        self.counters = Some(path);
+        self
     }
 
     pub fn tick(&mut self, pid: u32, window_stats: Option<&Path>) {
         if self.last.elapsed() >= CLOCK {
             self.last = Instant::now();
-            self.snaps.push(take(pid, window_stats));
+            self.snaps.push(take(pid, window_stats, self.counters.as_deref()));
         }
     }
 
@@ -100,6 +124,12 @@ mod tests {
     }
 
     #[test]
+    fn stage_timers_come_out_of_the_counters_file() {
+        let t = "{\"t.submit.guest-20.sum_us\":5,\"t.submit.all.count\":2,\"t.submit.all.p50_us\":1,\"heap.count\":9}";
+        assert_eq!(stages_of(t), vec![("t.submit.guest-20.sum_us".to_owned(), 5), ("t.submit.all.count".to_owned(), 2)]);
+    }
+
+    #[test]
     fn frames_come_out_of_the_window_stats() {
         let t = include_str!("../fixtures/window-stats.json");
         assert_eq!(frames_of(t), Some(11335.0));
@@ -108,7 +138,7 @@ mod tests {
 
     #[test]
     fn this_process_can_be_sampled() {
-        let s = take(std::process::id(), None);
+        let s = take(std::process::id(), None, None);
         assert!(!s.threads.is_empty());
         assert!(s.unix > 1.7e9);
     }
