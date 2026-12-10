@@ -13,13 +13,13 @@ use parking_lot::Mutex;
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 3;
+pub const WORDS: u32 = 4;
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
 
-/// Whether the probe is on (`VICTORY_MESH_PROBE=wcull` or `wcull:far`).
+/// Whether the probe is on (`VICTORY_MESH_PROBE=wcull`, `wcull:far` or `naninit`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "wcull" || v == "wcull:far"))
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "wcull" || v == "wcull:far" || v == "naninit"))
 }
 
 static ADDRESS: AtomicU64 = AtomicU64::new(0);
@@ -79,30 +79,42 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     Ok(())
 }
 
-/// The counters as the GPU left them: `(bucket, [vertices, bad w, far])` with any count.
-fn read() -> Vec<(u32, [u64; 3])> {
+/// The counters as the GPU left them: `(bucket, words)` with any count (see
+/// [`WORDS`]; `wcull*`: vertices, bad w, far; `naninit`: vertex slots,
+/// positions exported, primitive slots, primitives exported).
+fn read() -> Vec<(u32, [u64; 4])> {
     let host = HOST.load(Relaxed);
     if host == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for bucket in 0..BUCKETS {
-        let mut w = [0u64; 3];
+        let mut w = [0u64; 4];
         for (k, v) in w.iter_mut().enumerate() {
             let at = host + (u64::from(bucket * WORDS) + k as u64) * 4;
             // SAFETY: inside the mapped, never-freed counter buffer; a torn read of a counter
             // the GPU is adding to is one count off, which a once-a-second log can take.
             *v = u64::from(unsafe { std::ptr::read_volatile(at as *const u32) });
         }
-        if w[0] != 0 {
+        if w.iter().any(|&x| x != 0) {
             out.push((bucket, w));
         }
     }
     out
 }
 
+/// `naninit`: the slots no export wrote, `(vertices, primitives)` (allocated
+/// minus exported; an export counted twice cannot make it negative).
+pub fn unexported(w: &[u64; 4]) -> (u64, u64) {
+    (w[0].saturating_sub(w[1]), w[2].saturating_sub(w[3]))
+}
+
+fn naninit() -> bool {
+    std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit")
+}
+
 fn reader() {
-    let mut last: HashMap<u32, [u64; 3]> = HashMap::new();
+    let mut last: HashMap<u32, [u64; 4]> = HashMap::new();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let now = read();
@@ -110,28 +122,45 @@ fn reader() {
         if !changed {
             continue;
         }
-        let (mut verts, mut bad, mut far) = (0u64, 0u64, 0u64);
+        let mut sum = [0u64; 4];
         for (_, w) in &now {
-            verts += w[0];
-            bad += w[1];
-            far += w[2];
+            for k in 0..4 {
+                sum[k] += w[k];
+            }
         }
-        let mut rows: Vec<&(u32, [u64; 3])> = now.iter().filter(|(_, w)| w[1] + w[2] > 0).collect();
-        rows.sort_by_key(|(_, w)| std::cmp::Reverse(w[1] * 4 + w[2]));
         let n = names().lock();
-        let lines: Vec<String> = rows
-            .iter()
-            .take(15)
-            .map(|(b, w)| {
-                let delta = last.get(b).map_or(w[1], |l| w[1].saturating_sub(l[1]));
-                let label = n.get(b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
-                format!("{label}: bad w {} (+{delta}/s), far {} of {} vertices", w[1], w[2], w[0])
-            })
-            .collect();
-        drop(n);
-        tracing::warn!(vertices = verts, bad_w = bad, far, programs = now.len(), top = ?lines, "mesh probe: positions by mesh program (cumulative)");
+        let label = |b: &u32| n.get(b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
+        if naninit() {
+            let mut rows: Vec<&(u32, [u64; 4])> = now.iter().filter(|(_, w)| unexported(w) != (0, 0) || w[1] > w[0] || w[3] > w[2]).collect();
+            rows.sort_by_key(|(_, w)| std::cmp::Reverse(unexported(w).0 * 4 + unexported(w).1));
+            let lines: Vec<String> = rows
+                .iter()
+                .take(20)
+                .map(|(b, w)| {
+                    let (v, p) = unexported(w);
+                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {})", label(b), w[0], w[2], w[1], w[3])
+                })
+                .collect();
+            drop(n);
+            let (v, p) = unexported(&sum);
+            tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
+        } else {
+            let mut rows: Vec<&(u32, [u64; 4])> = now.iter().filter(|(_, w)| w[1] + w[2] > 0).collect();
+            rows.sort_by_key(|(_, w)| std::cmp::Reverse(w[1] * 4 + w[2]));
+            let lines: Vec<String> = rows
+                .iter()
+                .take(15)
+                .map(|(b, w)| {
+                    let delta = last.get(b).map_or(w[1], |l| w[1].saturating_sub(l[1]));
+                    format!("{}: bad w {} (+{delta}/s), far {} of {} vertices", label(b), w[1], w[2], w[0])
+                })
+                .collect();
+            drop(n);
+            tracing::warn!(vertices = sum[0], bad_w = sum[1], far = sum[2], programs = now.len(), top = ?lines, "mesh probe: positions by mesh program (cumulative)");
+        }
         last = now.into_iter().collect();
     }
+
 }
 
 #[cfg(test)]
@@ -140,5 +169,11 @@ mod tests {
     fn buckets_take_the_first_16_digits() {
         assert_eq!(super::bucket("0000000000001001"), 1);
         assert_eq!(super::bucket("be45bb1201a39982ffff"), super::bucket("be45bb1201a39982"));
+    }
+
+    #[test]
+    fn unexported_is_allocated_minus_exported_and_never_negative() {
+        assert_eq!(super::unexported(&[128, 100, 64, 64]), (28, 0));
+        assert_eq!(super::unexported(&[10, 12, 4, 1]), (0, 3));
     }
 }

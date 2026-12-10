@@ -5,11 +5,23 @@
 //!   exported as NaN, so every primitive using it is dropped by the
 //!   rasteriser instead of reaching the screen edge as a sliver;
 //! - `wcull:far`: also a vertex outside `FAR * |w|` in x or y.
+//! - `naninit`: at the allocation (`OpSetMeshOutputsEXT`) every vertex slot
+//!   below the allocated count gets a NaN position and every primitive slot
+//!   below its count the degenerate triangle `(0, 0, 0)`; a real export later
+//!   in the same invocation overwrites its own slot (a slot is written only by
+//!   the invocation of that index), so no barrier is needed. A slot that no
+//!   export wrote then draws nothing instead of whatever the output memory
+//!   held (a vertex at clip `(0, 0, z, w)` is a fan converging on the screen
+//!   centre).
 //!
 //! Each exported vertex is counted into a host buffer whose device address the
 //! host writes into parameter slot [`SLOT`] (`victory_vulkan::mesh_probe`):
-//! per program bucket ([`bucket`] of the program hash), `[vertices, bad w,
-//! far]` as `u32`s. A null slot counts nothing.
+//! per program bucket ([`bucket`] of the program hash), [`WORDS`] `u32`s. A
+//! null slot counts nothing.
+//! - `wcull*`: `[vertices, bad w, far, 0]`;
+//! - `naninit`: `[vertex slots allocated, positions exported, primitive slots
+//!   allocated, primitives exported]`, so allocated minus exported is what kept
+//!   the NaN (or the degenerate triangle).
 //!
 //! Per vertex, not per primitive: a primitive's three vertices are written by
 //! other lanes, and reading their flags needs a workgroup barrier between the
@@ -28,8 +40,8 @@ use super::Emitter;
 pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
-/// `u32` counters per bucket: vertices, bad w, far.
-pub const WORDS: u32 = 3;
+/// `u32` counters per bucket (see the module doc for each mode's four).
+pub const WORDS: u32 = 4;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -40,12 +52,14 @@ pub enum Probe {
     Off,
     WCull,
     WCullFar,
+    NanInit,
 }
 
 pub fn parse(v: Option<&str>) -> Probe {
     match v {
         Some("wcull") => Probe::WCull,
         Some("wcull:far") => Probe::WCullFar,
+        Some("naninit") => Probe::NanInit,
         _ => Probe::Off,
     }
 }
@@ -65,6 +79,11 @@ impl Emitter<'_> {
     /// counting the vertex. `value` when the probe is off.
     pub(super) fn mesh_probe_position(&mut self, b: &mut Builder, value: Id, parts: &[Id]) -> Id {
         let mode = probe();
+        if mode == Probe::NanInit {
+            let one = b.constant_u32(1);
+            self.mesh_probe_add(b, &[(1, one)]);
+            return value;
+        }
         if mode == Probe::Off || parts.len() != 4 {
             return value;
         }
@@ -102,15 +121,120 @@ impl Emitter<'_> {
         let not_bad = b.logical_not(bool_, bad);
         let far = b.logical_and(bool_, far_any, not_bad);
         let cull = if mode == Probe::WCullFar { b.logical_or(bool_, bad, far) } else { bad };
-        self.mesh_probe_count(b, bad, far);
+        let one = b.constant_u32(1);
+        let nothing = b.constant_u32(0);
+        let bad_n = b.select(u32_, bad, one, nothing);
+        let far_n = b.select(u32_, far, one, nothing);
+        self.mesh_probe_add(b, &[(0, one), (1, bad_n), (2, far_n)]);
         let nan = b.constant_f32(f32::NAN);
         let out: Vec<Id> = parts.iter().map(|&c| b.select(f32_, cull, nan, c)).collect();
-        let _ = u32_;
         b.composite_construct(self.types.f32_4, &out)
     }
 
-    /// Adds one vertex, and `bad` / `far` as 0 or 1, to this program's bucket.
-    fn mesh_probe_count(&mut self, b: &mut Builder, bad: Id, far: Id) {
+    /// `naninit`: one primitive exported (in the export's write block).
+    pub(super) fn mesh_probe_primitive(&mut self, b: &mut Builder) {
+        if probe() == Probe::NanInit {
+            let one = b.constant_u32(1);
+            self.mesh_probe_add(b, &[(3, one)]);
+        }
+    }
+
+    /// `naninit`, right after `OpSetMeshOutputsEXT(verts, prims)`: a NaN
+    /// position in every vertex slot `< verts` and `(0, 0, 0)` in every
+    /// primitive slot `< prims` this invocation owns (`LocalInvocationIndex +
+    /// k * threads`), and invocation 0 counts the allocation.
+    pub(crate) fn mesh_naninit(&mut self, b: &mut Builder, verts: Id, prims: Id) {
+        if probe() != Probe::NanInit {
+            return;
+        }
+        let Some(idx_row) = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied() else {
+            return;
+        };
+        let threads = match &self.program.io {
+            victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 255) as u32,
+            _ => 64,
+        };
+        let (max_v, max_p) = self.mesh_limits;
+        let u32_ = self.types.u32_;
+        let bool_ = self.types.bool_;
+        self.flush_and_clear_ssa(b);
+        let lid = b.load(u32_, idx_row.variable.id);
+        if let Some(pos) = self.interface.position {
+            let nan = b.constant_f32(f32::NAN);
+            let v = b.composite_construct(self.types.f32_4, &[nan, nan, nan, nan]);
+            let ptr = b.pointer(StorageClass::Output, self.types.f32_4);
+            for k in 0..max_v.div_ceil(threads) {
+                let off = b.constant_u32(k * threads);
+                let slot = b.iadd(u32_, lid, off);
+                let ok = b.ult(bool_, slot, verts);
+                self.mesh_probe_if(b, ok, |b, _| {
+                    let zero = b.constant_u32(0);
+                    let at = b.access_chain(ptr, pos.variable.id, &[slot, zero]);
+                    b.store(at, v);
+                });
+            }
+        }
+        if let Some(row) = self.interface.output(&victory_shader::io::Target::Primitive).copied() {
+            // Index 0, in the shape the export clamps its indices to (the
+            // last vertex, zero when null): `mesh_verify` holds every
+            // primitive store to it. Only with a vertex allocated, as the
+            // export: an index past the allocated vertices is Xid 32.
+            // (The builder folds a constant condition, so the terms are not.)
+            let uvec3 = b.vector(u32_, 3);
+            let zero = b.constant_u32(0);
+            let last = match self.mesh_sync {
+                Some(sync) => {
+                    let wg = b.pointer(StorageClass::Workgroup, u32_);
+                    let p = b.access_chain(wg, sync, &[zero]);
+                    let v = b.load(u32_, p);
+                    let one = b.constant_u32(1);
+                    b.isub(u32_, v, one)
+                }
+                None => b.constant_u32(max_v.saturating_sub(1)),
+            };
+            let over = b.ugt(bool_, zero, last);
+            let clamped = b.select(u32_, over, last, zero);
+            let all = b.constant_u32(u32::MAX);
+            let never = b.ugt(bool_, lid, all);
+            let index = b.select(u32_, never, zero, clamped);
+            let tri = b.composite_construct(uvec3, &[index, index, index]);
+            let ptr = b.pointer(StorageClass::Output, uvec3);
+            let has_verts = b.ugt(bool_, verts, zero);
+            for k in 0..max_p.div_ceil(threads) {
+                let off = b.constant_u32(k * threads);
+                let slot = b.iadd(u32_, lid, off);
+                let below = b.ult(bool_, slot, prims);
+                let ok = b.logical_and(bool_, below, has_verts);
+                self.mesh_probe_if(b, ok, |b, _| {
+                    let at = b.access_chain(ptr, row.variable.id, &[slot]);
+                    b.store(at, tri);
+                });
+            }
+        }
+        let zero = b.constant_u32(0);
+        let first = b.iequal(bool_, lid, zero);
+        self.mesh_probe_if(b, first, |b, e| e.mesh_probe_add(b, &[(0, verts), (2, prims)]));
+        self.flush_and_clear_ssa(b);
+    }
+
+    /// `body` in a selection on `cond`.
+    fn mesh_probe_if(&mut self, b: &mut Builder, cond: Id, body: impl FnOnce(&mut Builder, &mut Self)) {
+        let then_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(cond, then_block, merge_block);
+        b.label(then_label);
+        self.block = then_label;
+        body(b, self);
+        b.branch(merge_block);
+        b.label(merge_label);
+        self.block = merge_label;
+    }
+
+    /// Adds each `(word, n)` to this program's bucket, when the counter
+    /// buffer's address is set.
+    fn mesh_probe_add(&mut self, b: &mut Builder, adds: &[(u32, Id)]) {
         let Some(block) = self.parameters else { return };
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
@@ -125,32 +249,21 @@ impl Emitter<'_> {
         let address = b.load(u64_, at);
         let null = b.constant_u64(0);
         let live = b.inotequal(bool_, address, null);
-        let then_label = b.reserve_label().label;
-        let merge_label = b.reserve_label().label;
-        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(live, then_block, merge_block);
-        b.label(then_label);
-        self.block = then_label;
-        let words = self.physical_array(b);
-        let dwords_ty = b.pointer(StorageClass::PhysicalStorageBuffer, words);
-        let dwords = b.convert_u_to_ptr(dwords_ty, address);
-        let base = bucket(&victory_shader::emit::program()) * WORDS;
-        let one = b.constant_u32(1);
-        let nothing = b.constant_u32(0);
-        let scope = b.constant_u32(1).0; // Device
-        let relaxed = b.constant_u32(0).0;
-        let word_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
-        let bad_n = b.select(u32_, bad, one, nothing);
-        let far_n = b.select(u32_, far, one, nothing);
-        for (k, n) in [(0u32, one), (1, bad_n), (2, far_n)] {
-            let i = b.constant_u32(base + k);
-            let p = b.access_chain(word_ptr, dwords, &[i]);
-            b.atomic_iadd(u32_, p, scope, relaxed, n);
-        }
-        b.branch(merge_block);
-        b.label(merge_label);
-        self.block = merge_label;
+        let adds = adds.to_vec();
+        self.mesh_probe_if(b, live, move |b, e| {
+            let words = e.physical_array(b);
+            let dwords_ty = b.pointer(StorageClass::PhysicalStorageBuffer, words);
+            let dwords = b.convert_u_to_ptr(dwords_ty, address);
+            let base = bucket(&victory_shader::emit::program()) * WORDS;
+            let scope = b.constant_u32(1).0; // Device
+            let relaxed = b.constant_u32(0).0;
+            let word_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+            for (k, n) in adds {
+                let i = b.constant_u32(base + k);
+                let p = b.access_chain(word_ptr, dwords, &[i]);
+                b.atomic_iadd(u32_, p, scope, relaxed, n);
+            }
+        });
     }
 }
 
@@ -164,6 +277,7 @@ mod tests {
         assert_eq!(parse(Some("1")), Probe::Off);
         assert_eq!(parse(Some("wcull")), Probe::WCull);
         assert_eq!(parse(Some("wcull:far")), Probe::WCullFar);
+        assert_eq!(parse(Some("naninit")), Probe::NanInit);
         assert_eq!(bucket("0000000000001001"), 1);
         assert_eq!(bucket("be45bb1201a39982"), (0xbe45bb1201a39982u64 % 4096) as u32);
         assert_eq!(bucket("be45bb1201a39982ffff"), bucket("be45bb1201a39982"), "only 16 digits count");
