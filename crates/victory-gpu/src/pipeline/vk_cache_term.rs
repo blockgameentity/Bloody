@@ -7,11 +7,47 @@
 //! allocate and call the driver), so it writes one byte to a pipe, and a
 //! thread of ours reads it, flushes both caches and leaves with `_exit`.
 //! `VICTORY_SAVE_ON_TERM=0` turns it off.
+//!
+//! The flush is bounded ([`FLUSH_BOUND`]) and skipped once [`gpu_hung`] was
+//! called: the driver's cache calls can wait behind a channel that never
+//! finishes (`rp-w6h`: SIGTERM logged, process alive 5 s later, GPU at 100 %
+//! for minutes until SIGKILL), so a stop never waits on the GPU.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+
+static HUNG: AtomicBool = AtomicBool::new(false);
+
+/// The longest a `SIGTERM` waits for the cache flush before leaving anyway.
+const FLUSH_BOUND: Duration = Duration::from_secs(2);
+
+/// Marks the device as running work that will not finish: a later `SIGTERM`
+/// leaves at once, without asking the driver for cache data.
+pub(crate) fn gpu_hung() {
+    HUNG.store(true, Relaxed);
+}
+
+/// Leaves the process now: no atexit handlers, no destructors, no driver
+/// teardown. `std::process::exit` runs libc `exit`, whose handlers include the
+/// driver's, and those wait for the channel (`rp-w6h`: main thread in `poll`
+/// for 3 min after "exiting", GPU at 100 %); the kernel tears the channel down
+/// once the process is gone (6 s after SIGKILL there).
+pub(crate) fn exit_now(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    let _ = std::io::stdout().flush();
+    imp::exit(code)
+}
 
 #[cfg(target_os = "linux")]
 mod imp {
     use std::sync::Once;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    pub fn exit(code: i32) -> ! {
+        // SAFETY: `_exit` ends the process without running any user code.
+        unsafe { libc::_exit(code) }
+    }
 
     static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -48,11 +84,26 @@ mod imp {
                         return;
                     }
                 }
+                if super::HUNG.load(Ordering::Relaxed) {
+                    eprintln!("SIGTERM: a stream is still running on the GPU: leaving without the cache flush");
+                    exit(143);
+                }
                 tracing::info!("SIGTERM: writing the pipeline caches before exit");
-                super::super::vk_cache::flush_all();
-                // SAFETY: leaves without running destructors on live GPU state,
-                // as the SIGKILL this replaces did.
-                unsafe { libc::_exit(143) };
+                static DONE: AtomicBool = AtomicBool::new(false);
+                let flusher = std::thread::Builder::new().name("cache-term-flush".into()).spawn(|| {
+                    super::super::vk_cache::flush_all();
+                    DONE.store(true, Ordering::Release);
+                });
+                let began = std::time::Instant::now();
+                while flusher.is_ok() && !DONE.load(Ordering::Acquire) && began.elapsed() < super::FLUSH_BOUND {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if !DONE.load(Ordering::Acquire) {
+                    eprintln!("SIGTERM: the cache flush did not finish in {} ms: leaving without it", super::FLUSH_BOUND.as_millis());
+                }
+                // Leaves without running destructors on live GPU state, as the
+                // SIGKILL this replaces did.
+                exit(143);
             });
             if spawned.is_err() {
                 return;
@@ -73,9 +124,106 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     pub fn install() {}
+
+    pub fn exit(code: i32) -> ! {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            // SAFETY: ends this process; no DLL detach (the driver's) runs.
+            unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        }
+        std::process::exit(code)
+    }
 }
 
 /// Installs the handler, once per process.
 pub(crate) fn install() {
     imp::install();
+}
+
+/// The stops tested in a child process whose atexit handler never returns,
+/// the stand-in for a driver teardown waiting on a hung channel.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::{Command, ExitStatus};
+    use std::time::{Duration, Instant};
+
+    const MODE: &str = "VICTORY_TEST_TERM_MODE";
+
+    extern "C" fn hang() {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// In the child: what the mode asks; never returns.
+    fn child(mode: &str) -> ! {
+        // SAFETY: registers a plain function.
+        unsafe { libc::atexit(hang) };
+        match mode {
+            "exit_now" => super::exit_now(3),
+            "std_exit" => std::process::exit(3),
+            "term_hung" | "term" => {
+                super::imp::install();
+                if mode == "term_hung" {
+                    super::gpu_hung();
+                }
+                // SAFETY: signals this process.
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            other => panic!("unknown mode {other}"),
+        }
+    }
+
+    /// Runs `test` again as a child in `mode`; its status, or `None` when it
+    /// was still alive after `within` (then killed).
+    fn run(test: &str, mode: &str, within: Duration) -> Option<ExitStatus> {
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env(MODE, mode)
+            .env_remove("VICTORY_SAVE_ON_TERM")
+            .spawn()
+            .unwrap();
+        let began = Instant::now();
+        while began.elapsed() < within {
+            if let Some(s) = c.try_wait().unwrap() {
+                return Some(s);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        None
+    }
+
+    fn name(f: &str) -> String {
+        format!("pipeline::vk_cache_term::tests::{f}")
+    }
+
+    #[test]
+    fn exit_now_leaves_past_a_hanging_exit_handler_and_std_exit_does_not() {
+        if let Ok(mode) = std::env::var(MODE) {
+            child(&mode);
+        }
+        let me = name("exit_now_leaves_past_a_hanging_exit_handler_and_std_exit_does_not");
+        let quick = run(&me, "exit_now", Duration::from_secs(10));
+        assert_eq!(quick.and_then(|s| s.code()), Some(3), "exit_now: {quick:?}");
+        // The old path: the handler runs and the process stays (what rp-w6h did).
+        assert_eq!(run(&me, "std_exit", Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn sigterm_leaves_at_once_whether_or_not_a_stream_hung() {
+        if let Ok(mode) = std::env::var(MODE) {
+            child(&mode);
+        }
+        let me = name("sigterm_leaves_at_once_whether_or_not_a_stream_hung");
+        for mode in ["term_hung", "term"] {
+            let s = run(&me, mode, Duration::from_secs(10));
+            assert_eq!(s.and_then(|s| s.code()), Some(143), "{mode}: {s:?}");
+        }
+    }
 }

@@ -241,6 +241,8 @@ pub fn run(opts: &Options) -> Result<String, String> {
                     bound.as_millis(),
                     counts.join(",")
                 );
+                // A SIGTERM from here on leaves at once (no cache flush behind the stream).
+                crate::pipeline::vk_cache_term::gpu_hung();
                 // Nothing the stream can touch is freed while it runs (rp-w3's Xid 31).
                 let grace = super::exec::drain_grace();
                 match super::exec::drain(&mut completed, value, grace) {
@@ -252,7 +254,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
                             "{stopped}\n  still running {} ms after the bound: exiting without freeing memory or objects, the driver closes the channel first",
                             grace.as_millis()
                         );
-                        std::process::exit(3);
+                        // `_exit`: libc `exit` runs the driver's handlers, which wait for the
+                        // channel (rp-w6h sat 3 min at 100 % GPU after this line).
+                        crate::pipeline::vk_cache_term::exit_now(3);
                     }
                 }
             }
