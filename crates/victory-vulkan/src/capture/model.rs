@@ -89,7 +89,7 @@ pub struct ImageRec {
 pub struct ViewRec {
     pub handle: u64,
     pub image: u64,
-    /// How the view was made: "whole", "depth", "stencil", "first:<mip>:<plane>" or "other" (a view whose range is not known: the replay cannot make it).
+    /// How the view was made: "whole", "depth", "stencil", "cast" (whole range, in `format`), "first:<mip>:<plane>" or "other" (a view whose range is not known: the replay cannot make it).
     pub role: String,
     pub format: i32,
     pub base_mip: u32,

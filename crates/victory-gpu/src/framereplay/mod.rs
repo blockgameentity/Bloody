@@ -120,6 +120,9 @@ pub(crate) fn describe<R: std::io::Read + std::io::Seek>(open: &Opened<R>) -> St
     for l in &m.accepted_limits {
         let _ = writeln!(s, "accepted limit: {l}");
     }
+    for r in &open.repairs {
+        let _ = writeln!(s, "repaired on open: {r}");
+    }
     let counts: Vec<String> = report.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let _ = writeln!(s, "commands: {}", counts.join(" "));
     if report.ok() {

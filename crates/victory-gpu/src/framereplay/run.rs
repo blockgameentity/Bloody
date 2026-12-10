@@ -135,6 +135,12 @@ pub fn run(opts: &Options) -> Result<String, String> {
         }
         bound.update_storage_raw(slot, v.raw());
     }
+    // Depth twins the frame writes before copying: start them zeroed in `GENERAL`, as the live twin starts.
+    for rec in meta.images.iter().filter(|r| r.label.starts_with(victory_vulkan::capture::twins::LABEL)) {
+        if filled.insert(rec.handle) {
+            build::zero_fill(device, &images[&rec.handle], true)?;
+        }
+    }
 
     if skipped_slots > 0 {
         let _ = writeln!(text, "WARNING: {skipped_slots} descriptor slot(s) name a view or image the capture does not hold and were left unset");

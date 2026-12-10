@@ -35,6 +35,17 @@ pub enum DepthCopyMode {
     Steps16,
 }
 
+impl DepthCopyMode {
+    /// The formats of a depth-plane UAV twin's views `(read, storage float, storage uint)`:
+    /// the copy reads the first, the title's UAVs write through the other two.
+    pub fn twin_view_formats(self) -> (vk::Format, vk::Format, vk::Format) {
+        match self {
+            DepthCopyMode::Steps16 => (vk::Format::R16_UINT, vk::Format::R16_UNORM, vk::Format::R16_UINT),
+            DepthCopyMode::Float => (vk::Format::R32_SFLOAT, vk::Format::R32_SFLOAT, vk::Format::R32_UINT),
+        }
+    }
+}
+
 /// Parameters for one fullscreen depth copy outside an active render pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DepthCopy {

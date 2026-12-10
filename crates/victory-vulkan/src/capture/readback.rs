@@ -105,7 +105,7 @@ pub fn enqueue(device: &Device, images: &[(&Image, i32)], staging_budget: u64, w
         }
         let need = layout_of(image).1;
         if out.staging + size + need > staging_budget {
-            out.immediate.push((i, Err(format!("{} MiB did not fit the staging budget (VICTORY_CAPTURE_STAGING_MIB)", need >> 20))));
+            out.immediate.push((i, Err("the staging budget (VICTORY_CAPTURE_STAGING_MIB) was used up".to_owned())));
             continue;
         }
         if size + need > BATCH {

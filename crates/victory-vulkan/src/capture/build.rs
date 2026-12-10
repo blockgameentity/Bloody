@@ -49,6 +49,8 @@ pub fn view(device: &Device, image: &Image, rec: &ViewRec) -> Result<ImageView, 
         "whole" => ImageView::new(device, image, image.aspects()),
         "depth" => ImageView::depth_only(device, image),
         "stencil" => ImageView::stencil_only(device, image),
+        // Every mip and layer, read as the view's own format (a depth twin's `R16_UINT` read view of its `R16_UNORM` image).
+        "cast" => ImageView::with_range(device, image, image.whole(), vk::Format::from_raw(rec.format)),
         other => {
             // "first:<mip>:<plane>": a streamed texture's view starting at its first resident mip.
             let mut parts = other.strip_prefix("first:").map(|r| r.split(':'));
