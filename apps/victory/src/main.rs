@@ -532,8 +532,9 @@ fn main() -> Result<()> {
     victory_core::logging::init("info");
     victory_core::heap_sample::start_from_env();
     #[cfg(target_os = "linux")]
-    if let Some(at) = heap_arena::in_use() {
-        tracing::info!(probe = format_args!("{at:#x}"), "the Rust heap is below the sparse window ceiling (VICTORY_HEAP_ARENA_GIB)");
+    {
+        let (status, start, len) = heap_arena::status();
+        tracing::info!(status, start = format_args!("{start:#x}"), gib = len >> 30, probe = format_args!("{:#x}", heap_arena::in_use().unwrap_or(0)), "the Rust heap arena (status 4 = below the sparse window ceiling)");
     }
     match cli.command {
         Command::Inspect {

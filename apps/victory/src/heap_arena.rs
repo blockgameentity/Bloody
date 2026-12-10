@@ -10,6 +10,7 @@
 //! switched off. If the arena fills, mimalloc still falls back to the OS (2 TiB), which the
 //! `sparse.outside` counter would show.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::ffi::{CStr, c_int, c_long, c_void};
 
 /// Highest address the heap arena may end at, in GiB, when asked for: the env semantics of
@@ -61,26 +62,54 @@ pub fn reserve(ceiling: usize, len: usize) -> Option<usize> {
 
 /// Reserves the arena and registers it with mimalloc. Returns `(start, len)` when one is in use.
 pub fn install() -> Option<(usize, usize)> {
+    STATUS.store(1, Relaxed);
     let (ceiling, len) = plan(
         env(c"VICTORY_TITLE_HEAP_BELOW_GIB"),
         env(c"VICTORY_SPARSE_DIRECT"),
         env(c"VICTORY_HEAP_ARENA_GIB"),
     )?;
+    STATUS.store(2, Relaxed);
     let start = reserve(ceiling, len)?;
+    STATUS.store(3, Relaxed);
     // SAFETY: mimalloc option setters allocate nothing.
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, 0 as c_long) };
-    // SAFETY: an owned, 256 MiB-aligned, PROT_NONE reservation nothing else maps;
-    // `is_committed = false` makes mimalloc commit (mprotect) what it uses.
-    let ok = unsafe {
-        let mut id: libmimalloc_sys::mi_arena_id_t = std::mem::zeroed();
-        libmimalloc_sys::mi_manage_os_memory_ex(start as *const _, len, false, false, false, -1, false, &mut id)
-    };
-    if !ok {
-        // SAFETY: the reservation above, given to nobody.
-        unsafe { libc::munmap(start as *mut _, len) };
+    // mimalloc v3 refuses an arena over 16 GiB, so the reservation is handed over in 8 GiB chunks.
+    const CHUNK: usize = 8 << 30;
+    let mut done = 0;
+    while done < len {
+        let n = CHUNK.min(len - done);
+        // SAFETY: an owned, 256 MiB-aligned, PROT_NONE range nothing else maps;
+        // `is_committed = false` makes mimalloc commit (mprotect) what it uses.
+        let ok = unsafe {
+            let mut id: libmimalloc_sys::mi_arena_id_t = std::mem::zeroed();
+            libmimalloc_sys::mi_manage_os_memory_ex((start + done) as *const _, n, false, false, false, -1, false, &mut id)
+        };
+        if !ok {
+            break;
+        }
+        done += n;
+    }
+    if done < len {
+        // SAFETY: the part of the reservation given to nobody.
+        unsafe { libc::munmap((start + done) as *mut _, len - done) };
+    }
+    if done == 0 {
         return None;
     }
+    let len = done;
+    START.store(start, Relaxed);
+    LEN.store(len, Relaxed);
+    STATUS.store(4, Relaxed);
     Some((start, len))
+}
+
+static STATUS: AtomicUsize = AtomicUsize::new(0);
+static START: AtomicUsize = AtomicUsize::new(0);
+static LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// How far the constructor got: 0 never ran, 1 no plan (env unset), 2 no address range, 3 mimalloc refused, 4 installed.
+pub fn status() -> (usize, usize, usize) {
+    (STATUS.load(Relaxed), START.load(Relaxed), LEN.load(Relaxed))
 }
 
 extern "C" fn early() {
@@ -89,7 +118,7 @@ extern "C" fn early() {
 
 /// Runs before `main` and before Rust's runtime allocates anything.
 #[used]
-#[unsafe(link_section = ".init_array")]
+#[unsafe(link_section = ".init_array.00101")]
 static EARLY: extern "C" fn() = early;
 
 /// Whether the constructor made the arena (the log line in `main`): the arena is at the
