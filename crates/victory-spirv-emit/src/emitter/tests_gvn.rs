@@ -101,3 +101,68 @@ fn an_unknown_callee_is_left_alone() {
     let out = run(spirv, &Roles::default());
     assert_eq!(tally(&out), (4, 0));
 }
+
+/// Entry block only: `load(root)`, a call of `store_helper`, `load(root)` again,
+/// through two separate access chains of one `StorageBuffer` block variable.
+fn root_module() -> (Vec<u8>, u32) {
+    use victory_spirv::enums::StorageClass;
+    let mut m = Module::new();
+    m.op(Op::Capability, None, None, &[Capability::Shader as u32]);
+    m.op(Op::MemoryModel, None, None, &[AddressingModel::Logical as u32, MemoryModel::Glsl450 as u32]);
+    let main = m.id();
+    m.op_string(Op::EntryPoint, &[ExecutionModel::GlCompute as u32, main.0], "main");
+    m.op(Op::ExecutionMode, None, None, &[main.0, ExecutionMode::LocalSize as u32, 1, 1, 1]);
+    let (void, u32_, block, ptr_block, ptr_u32, zero) = (m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+    let (fn_main, fn_store, var) = (m.id(), m.id(), m.id());
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+    m.op(Op::TypeStruct, None, Some(block), &[u32_.0]);
+    m.op(Op::TypePointer, None, Some(ptr_block), &[StorageClass::StorageBuffer as u32, block.0]);
+    m.op(Op::TypePointer, None, Some(ptr_u32), &[StorageClass::StorageBuffer as u32, u32_.0]);
+    m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(fn_store), &[u32_.0, u32_.0]);
+    m.op(Op::Constant, Some(u32_), Some(zero), &[0]);
+    m.op(Op::Variable, Some(ptr_block), Some(var), &[StorageClass::StorageBuffer as u32]);
+    let store_helper = m.id();
+    m.op(Op::Function, Some(u32_), Some(store_helper), &[function_control::DONT_INLINE, fn_store.0]);
+    let p = m.id();
+    m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
+    let l = m.id();
+    m.op(Op::Label, None, Some(l), &[]);
+    m.op(Op::ReturnValue, None, None, &[p.0]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, fn_main.0]);
+    let entry = m.id();
+    m.op(Op::Label, None, Some(entry), &[]);
+    for k in 0..2 {
+        let (chain, loaded) = (m.id(), m.id());
+        m.op(Op::AccessChain, Some(ptr_u32), Some(chain), &[var.0, zero.0]);
+        m.op(Op::Load, Some(u32_), Some(loaded), &[chain.0]);
+        if k == 0 {
+            let r = m.id();
+            m.op(Op::FunctionCall, Some(u32_), Some(r), &[store_helper.0, loaded.0]);
+        }
+    }
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    (m.finish(), store_helper.0)
+}
+
+fn root_copies(on: bool) -> usize {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_GVN_ROOT", if on { "1" } else { "0" }) };
+    let (spirv, store) = root_module();
+    let out = run(spirv, &Roles { stores: vec![store], ..Roles::default() });
+    parse(&out).expect("parses").iter().filter(|i| i.op == Op::CopyObject as u32).count()
+}
+
+#[test]
+fn a_guarded_store_keeps_the_root_block_numbered_only_when_asked() {
+    assert_eq!(root_copies(false), 1, "default: only the access chain is shared, the load stays");
+}
+
+#[test]
+fn gvn_root_numbers_the_root_block_across_a_guarded_store() {
+    // The second access chain and the second load both become copies.
+    assert_eq!(root_copies(true), 2);
+}

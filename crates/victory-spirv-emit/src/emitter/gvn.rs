@@ -45,6 +45,8 @@ pub(crate) struct Roles {
     /// Functions that write nothing a load could see (the refusal counter
     /// and the pointer-range scan).
     pub neutral: Vec<u32>,
+    /// Guarded stores: they write user memory (never the root-parameter block).
+    pub stores: Vec<u32>,
 }
 
 /// One value-number key: opcode, result type, operand ids (mapped).
@@ -99,6 +101,7 @@ fn numbered(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     let class_of = |ptr: u32| res_ty.get(&ptr).and_then(|t| ptr_ty_class.get(t)).copied();
     let local = |c: Option<u32>| matches!(c, Some(7 | 6 | 3 | 4)); // Function, Private, Output, Workgroup
 
+    let root_ro = root_block_read_only();
     let mut writes_sb = false;
     let mut writes_mem = false;
     for i in body {
@@ -117,13 +120,18 @@ fn numbered(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             }
         }
         // A UAV texture store may alias buffer memory a guarded load reads.
+        // Under `VICTORY_GVN_ROOT=1` neither it nor a guarded store counts as a
+        // write of the root-parameter block (host-owned, outside every admitted
+        // range), so the block's loads stay numbered in shaders that store.
         if i.op == Op::ImageWrite as u32 {
             writes_mem = true;
-            writes_sb = true;
+            writes_sb |= !root_ro;
         }
         if i.op == Op::FunctionCall as u32 {
             let f = o[2];
-            if !roles.table.contains(&f) && !roles.loads.contains(&f) && !roles.neutral.contains(&f) {
+            if root_ro && roles.stores.contains(&f) {
+                writes_mem = true;
+            } else if !roles.table.contains(&f) && !roles.loads.contains(&f) && !roles.neutral.contains(&f) {
                 writes_mem = true;
                 writes_sb = true;
             }
@@ -291,6 +299,15 @@ impl Roles {
             table: ids(&[h.resolve_table, h.resolve_stride, h.resolve_load_stride]),
             loads,
             neutral: ids(&[h.admits, h.refused]),
+            stores: ids(&h.guarded_store),
         }
     }
+}
+
+/// `VICTORY_GVN_ROOT=1` (off by default): a store never invalidates the
+/// numbering of the root-parameter block's loads. The block is the host's ring
+/// slice, no admitted range contains it, and a guarded store to its address is
+/// refused, so a dispatch cannot change what its root parameters read.
+pub(crate) fn root_block_read_only() -> bool {
+    std::env::var_os("VICTORY_GVN_ROOT").is_some_and(|v| v == "1")
 }

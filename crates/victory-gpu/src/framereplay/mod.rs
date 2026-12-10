@@ -194,6 +194,7 @@ pub fn submissions(path: &Path) -> Result<String, String> {
     use victory_vulkan::capture::CmdRec;
     let open = open(path)?;
     let label = |h: u64| open.meta.pipelines.iter().find(|p| p.handle == h).map_or_else(|| format!("{h:#x}"), |p| p.label.clone());
+    let mut totals: std::collections::BTreeMap<String, (u64, u64, u64)> = std::collections::BTreeMap::new();
     let mut s = String::new();
     for (i, sub) in open.submissions.iter().enumerate() {
         let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
@@ -202,8 +203,16 @@ pub fn submissions(path: &Path) -> Result<String, String> {
             *counts.entry(c.name()).or_default() += 1;
             match c {
                 CmdRec::BindPipeline { compute: true, pipeline, .. } => bound = *pipeline,
-                CmdRec::Dispatch { x, y, z } => ran.push(format!("{} {x}x{y}x{z}", label(bound))),
-                CmdRec::DispatchIndirect { .. } => ran.push(format!("{} indirect", label(bound))),
+                CmdRec::Dispatch { x, y, z } => {
+                    ran.push(format!("{} {x}x{y}x{z}", label(bound)));
+                    let t = totals.entry(label(bound)).or_default();
+                    t.0 += 1;
+                    t.1 += u64::from(*x) * u64::from(*y) * u64::from(*z);
+                }
+                CmdRec::DispatchIndirect { .. } => {
+                    ran.push(format!("{} indirect", label(bound)));
+                    totals.entry(label(bound)).or_default().2 += 1;
+                }
                 _ => {}
             }
         }
@@ -215,6 +224,12 @@ pub fn submissions(path: &Path) -> Result<String, String> {
         }
         if ran.len() > 8 {
             let _ = writeln!(s, "       ... {} more dispatches", ran.len() - 8);
+        }
+    }
+    if std::env::var_os("VICTORY_LIST_TOTALS").is_some() {
+        let _ = writeln!(s, "dispatch totals by pipeline (direct dispatches, workgroups, indirect dispatches):");
+        for (k, (n, g, ind)) in &totals {
+            let _ = writeln!(s, "  {k}  direct={n} groups={g} indirect={ind}");
         }
     }
     Ok(s)
