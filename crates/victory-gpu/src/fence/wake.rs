@@ -1,8 +1,8 @@
 //! A blocked `SetEventOnCompletion(value, NULL)` parks on a condition variable
 //! that every fence write notifies, instead of `thread::sleep(1 ms)` polling
-//! (up to 1 ms plus timer slack per blocking wait). `VICTORY_WAIT_WAKE=0`
-//! brings the polling back. The park is bounded (2 ms) so a value written
-//! straight into the fence's memory by something that does not notify is seen.
+//! (up to 1 ms plus timer slack per blocking wait). Off until a live A/B: `VICTORY_WAIT_WAKE=1`
+//! turns it on (default = the old polling). The park is bounded (2 ms)
+//! so a value written straight into the fence's memory by something that does not notify is seen.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -16,7 +16,7 @@ static WAITERS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(windows))]
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_WAKE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_WAKE").is_ok_and(|v| v == "1"))
 }
 
 /// A fence value moved: wake the parked waiters.

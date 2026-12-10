@@ -2,7 +2,7 @@
 //! condition variable and every signal (`SetEvent`, `ReleaseMutex`,
 //! `ReleaseSemaphore`) bumps its epoch, so a wake costs a futex round trip
 //! instead of up to 1 ms of `thread::sleep` polling (which also costs the
-//! timer slack). `VICTORY_WAIT_WAKE=0` brings the polling back.
+//! timer slack). Off until a live A/B: `VICTORY_WAIT_WAKE=1` turns it on (default = the old polling).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,7 +22,7 @@ const SAFETY_SLICE: Duration = Duration::from_millis(20);
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_WAKE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_WAKE").is_ok_and(|v| v == "1"))
 }
 
 /// Called by every signaller after it changed an object (state lock may be held).

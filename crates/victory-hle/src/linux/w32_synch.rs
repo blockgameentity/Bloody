@@ -1142,6 +1142,8 @@ mod tests {
     /// WaitAny wakes on a signal from another thread well under the old 1 ms poll.
     #[test]
     fn wait_any_wakes_on_a_signal_in_microseconds() {
+        // SAFETY: nextest runs each test in its own process; set before the switch is first read.
+        unsafe { std::env::set_var("VICTORY_WAIT_WAKE", "1") };
         let a = make(Waitable::event(false, false));
         let b = make(Waitable::event(false, false));
         let list = handles_of(&[a, b]);

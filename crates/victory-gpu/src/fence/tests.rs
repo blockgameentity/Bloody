@@ -146,6 +146,8 @@ use super::*;
 #[test]
 fn a_blocking_fence_wait_wakes_in_microseconds_and_not_in_a_poll_tick() {
     use std::time::{Duration, Instant};
+    // SAFETY: nextest runs each test in its own process; set before the switch is first read.
+    unsafe { std::env::set_var("VICTORY_WAIT_WAKE", "1") };
     let mut f = std::ptr::null();
     assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
     let addr = f as usize;
