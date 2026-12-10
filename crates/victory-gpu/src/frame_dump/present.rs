@@ -121,6 +121,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         ));
 
         out.push_str(&order::order_line(pass, &pipes));
+        out.push_str(&super::rects::rows_lines(pass, &pipes, idx));
         if let Some(refs) = pass_indirects.get(&idx) {
             for audit in crate::indirect_audit::summarize_pass_indirects(idx, refs) {
                 out.push_str(&crate::indirect_audit::format_audit_line(&audit));
@@ -204,6 +205,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     } else {
         crate::buffer_dump::dump_on_present(frame, Path::new("."));
     }
+    out.push_str(&crate::list::stamp_census::lines());
     let _ = std::fs::write(path, &out);
     if let Some(line) = keep_match(&out) {
         KEPT.store(true, std::sync::atomic::Ordering::Relaxed);

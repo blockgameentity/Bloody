@@ -213,6 +213,7 @@ mod tests {
                     vertex_offset: 0,
                 },
                 param_offset: None,
+                rect: None,
             });
         }
         record

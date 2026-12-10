@@ -124,6 +124,18 @@ pub(super) fn encode_tex_slot(
     if !shape.is_plain() {
         victory_vulkan::view_shape::note_stamped_shape();
     }
+    let image_fmt = desc.and_then(|d| d.vulkan_image().ok()).map(|i| i.format.as_raw());
+    super::stamp_census::note(
+        view_dxgi,
+        image_fmt,
+        if plane == crate::target::Plane::Stencil {
+            "stencil"
+        } else if is_uint {
+            "uint"
+        } else {
+            "float"
+        },
+    );
     let mut encoded = slot | dim_bits;
     if is_uint {
         encoded |= victory_vulkan::pipeline::UINT_IMAGE_BIT;
