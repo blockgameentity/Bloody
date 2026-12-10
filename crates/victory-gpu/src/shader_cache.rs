@@ -137,6 +137,7 @@ const KEYED: &[&str] = &[
     // `1`: the guard and load helpers are `Inline` instead of `DontInline`.
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
+    "VICTORY_GUARD_INLINE_GFX_MAX_KIB",
     "VICTORY_DEVMEM_BITMAP",
     "VICTORY_TEX_FEEDBACK",
     "VICTORY_LDS_EXACT",
