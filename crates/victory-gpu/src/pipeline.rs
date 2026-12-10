@@ -752,7 +752,27 @@ fn skipped_shader(p: &Pipeline) -> Option<String> {
 /// default: with them bound, world loads crashed 55-80 s in on corrupted title data.
 fn binary_shaders_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BINARY_SHADERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| binary_opt_in(|name| std::env::var(name).ok()))
+}
+
+/// `VICTORY_BINARY_SHADERS=1` or `VICTORY_BVH_BUILDER=1` (the builder's Windows name) opts in.
+fn binary_opt_in(get: impl Fn(&str) -> Option<String>) -> bool {
+    ["VICTORY_BINARY_SHADERS", "VICTORY_BVH_BUILDER"]
+        .iter()
+        .any(|name| get(name).is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod binary_opt_in_tests {
+    use super::binary_opt_in;
+
+    #[test]
+    fn either_name_opts_in() {
+        assert!(!binary_opt_in(|_| None));
+        assert!(binary_opt_in(|n| (n == "VICTORY_BVH_BUILDER").then(|| "1".to_owned())));
+        assert!(binary_opt_in(|n| (n == "VICTORY_BINARY_SHADERS").then(|| "1".to_owned())));
+        assert!(!binary_opt_in(|_| Some("0".to_owned())));
+    }
 }
 
 /// The hash of the first of `shaders` named by `VICTORY_SKIP_PIPELINES`.
