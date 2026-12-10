@@ -99,6 +99,75 @@ fn wants_frame(which: &str, number: u64) -> bool {
     which.parse::<u64>() == Ok(number)
 }
 
+/// Writes every offscreen pass target of the last frame (`frame_dump::last_pass_metas`, which
+/// `VICTORY_PASS_TARGETS=1` records) as `pass-<idx>-<key>.png` into `dir`, and `passes.md` there.
+/// The screenshot path calls it beside a written frame; a frame capture beside its `.vcap`, so a
+/// replay has the live numbers of the frame it replays (`framereplay::fidelity`).
+pub(crate) fn dump_pass_targets(device: &victory_vulkan::device::Device, dir: &std::path::Path, number: u64, shown: Option<usize>) {
+    let mut rows = Vec::new();
+    for meta in crate::frame_dump::last_pass_metas() {
+        let idx = meta.pass_idx;
+        let key = meta.target_key;
+        if shown == Some(key) {
+            continue;
+        }
+        let fname = format!("pass-{idx}-{key:x}.png");
+        let pass_path = dir.join(&fname);
+        if let Ok(s) = crate::target::write_pass_png_summary(device, &pass_path, key) {
+            let fmt_bits = if s.format_bits != 0 { s.format_bits } else { meta.format_bits };
+            let fmt_name = crate::target::format_name(fmt_bits);
+            tracing::info!(
+                frame = number,
+                pass = idx,
+                addr = format_args!("{key:#x}"),
+                width = s.width,
+                height = s.height,
+                format = %fmt_name,
+                non_zero_px = s.non_zero_px,
+                pct = format_args!("{:.2}%", s.non_zero_pct()),
+                nan_px = s.nan_px,
+                inf_px = s.inf_px,
+                neg_px = s.neg_px,
+                luma = format_args!("{:.4}..{:.4}", s.min_luma, s.max_luma),
+                r = format_args!("{}..{}", s.min[0], s.max[0]),
+                g = format_args!("{}..{}", s.min[1], s.max[1]),
+                b = format_args!("{}..{}", s.min[2], s.max[2]),
+                a = format_args!("{}..{}", s.min[3], s.max[3]),
+                path = %pass_path.display(),
+                "pass target summary: pass={idx} addr={key:#x} {}x{} fmt={fmt_name} non_zero_px={} ({:.2}%) nan={} inf={} neg={} luma=[{:.3}..{:.3}] R[{}..{}] G[{}..{}] B[{}..{}] A[{}..{}]",
+                s.width,
+                s.height,
+                s.non_zero_px,
+                s.non_zero_pct(),
+                s.nan_px,
+                s.inf_px,
+                s.neg_px,
+                s.min_luma,
+                s.max_luma,
+                s.min[0],
+                s.max[0],
+                s.min[1],
+                s.max[1],
+                s.min[2],
+                s.max[2],
+                s.min[3],
+                s.max[3],
+            );
+            rows.push(PassMdRow {
+                pass_idx: idx,
+                addr: key,
+                summary: s,
+                format_name: fmt_name,
+                shaders: meta.shaders,
+                png_name: fname,
+            });
+        }
+    }
+    if !rows.is_empty() {
+        let _ = std::fs::write(dir.join("passes.md"), format_passes_md(number, &rows));
+    }
+}
+
 /// Gives `all` / `last`'s one-a-second budget back after a write that failed.
 fn give_back(which: &str) {
     if which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") {
@@ -136,68 +205,7 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
             && std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
         {
             let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let mut rows = Vec::new();
-            for meta in crate::frame_dump::last_pass_metas() {
-                let idx = meta.pass_idx;
-                let key = meta.target_key;
-                if shown == Some(key) {
-                    continue;
-                }
-                let fname = format!("pass-{idx}-{key:x}.png");
-                let pass_path = dir.join(&fname);
-                if let Ok(s) = crate::target::write_pass_png_summary(queue.device(), &pass_path, key) {
-                    let fmt_bits = if s.format_bits != 0 { s.format_bits } else { meta.format_bits };
-                    let fmt_name = crate::target::format_name(fmt_bits);
-                    tracing::info!(
-                        frame = number,
-                        pass = idx,
-                        addr = format_args!("{key:#x}"),
-                        width = s.width,
-                        height = s.height,
-                        format = %fmt_name,
-                        non_zero_px = s.non_zero_px,
-                        pct = format_args!("{:.2}%", s.non_zero_pct()),
-                        nan_px = s.nan_px,
-                        inf_px = s.inf_px,
-                        neg_px = s.neg_px,
-                        luma = format_args!("{:.4}..{:.4}", s.min_luma, s.max_luma),
-                        r = format_args!("{}..{}", s.min[0], s.max[0]),
-                        g = format_args!("{}..{}", s.min[1], s.max[1]),
-                        b = format_args!("{}..{}", s.min[2], s.max[2]),
-                        a = format_args!("{}..{}", s.min[3], s.max[3]),
-                        path = %pass_path.display(),
-                        "pass target summary: pass={idx} addr={key:#x} {}x{} fmt={fmt_name} non_zero_px={} ({:.2}%) nan={} inf={} neg={} luma=[{:.3}..{:.3}] R[{}..{}] G[{}..{}] B[{}..{}] A[{}..{}]",
-                        s.width,
-                        s.height,
-                        s.non_zero_px,
-                        s.non_zero_pct(),
-                        s.nan_px,
-                        s.inf_px,
-                        s.neg_px,
-                        s.min_luma,
-                        s.max_luma,
-                        s.min[0],
-                        s.max[0],
-                        s.min[1],
-                        s.max[1],
-                        s.min[2],
-                        s.max[2],
-                        s.min[3],
-                        s.max[3],
-                    );
-                    rows.push(PassMdRow {
-                        pass_idx: idx,
-                        addr: key,
-                        summary: s,
-                        format_name: fmt_name,
-                        shaders: meta.shaders,
-                        png_name: fname,
-                    });
-                }
-            }
-            if !rows.is_empty() {
-                let _ = std::fs::write(dir.join("passes.md"), format_passes_md(number, &rows));
-            }
+            dump_pass_targets(queue.device(), dir, number, shown);
         }
         res
     };

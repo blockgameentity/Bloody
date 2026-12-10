@@ -322,6 +322,12 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
         if std::env::var_os("ARCHDIFF_EXPORTS").is_some() {
             let f = |c: &Option<u32>| c.map(|w| f32::from_bits(w));
             eprintln!("export pos{} seed {seed} lane {lane}: {:?}", target - 12, channels.iter().map(f).collect::<Vec<_>>());
+            let mut nz = Vec::new();
+            for v in outcome.vars.values() {
+                collect_vec4(v, &mut nz);
+            }
+            let v0 = by_reg.get(&Reg::V(0)).and_then(|id| outcome.vars.get(id)).map(|v| format!("{v:?}"));
+            eprintln!("  native v0 {:#x} v1..4 {:x?} translated v0 {v0:?}, non-zero vec4s {}: {:x?}", done.wave.vgpr[0][lane], (1..5).map(|r| done.wave.vgpr[r][lane]).collect::<Vec<_>>(), nz.len(), nz.iter().take(3).collect::<Vec<_>>());
         }
         if channels.iter().flatten().all(|&w| w == 0) {
             continue;

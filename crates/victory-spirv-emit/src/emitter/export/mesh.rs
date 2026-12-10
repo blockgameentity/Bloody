@@ -72,6 +72,9 @@ impl<'a> Emitter<'a> {
                 b.constant_u32(max_v.saturating_sub(1)),
             )
         };
+        if is_prim || matches!(export.target, victory_shader::io::Target::Position(0)) {
+            self.mesh_probe_reached(b, is_prim);
+        }
         self.flush_and_clear_ssa(b);
         let write_blk = b.reserve_label();
         let merge_blk = b.reserve_label();
@@ -113,6 +116,7 @@ impl<'a> Emitter<'a> {
             let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, uvec3);
             let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
             b.store(at, tri);
+            self.mesh_probe_primitive(b);
         } else if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
             let (lo_val, hi_val) = self.unpack_fp16_export(b, export);
             let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);

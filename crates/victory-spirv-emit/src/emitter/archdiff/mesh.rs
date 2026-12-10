@@ -18,8 +18,14 @@ const CASES: [(u64, usize); 6] = [(7, 5), (8, 0), (9, 37), (10, 63), (12, 3), (1
 /// The cases of `ms_exports`: `ARCHDIFF_CASES=n` seeds (default the six above),
 /// each on lane `seed % 8` so that lanes below the vertex count are on.
 fn cases() -> Vec<(u64, usize)> {
+    // `ARCHDIFF_LANES=32,47,63`: the lanes the seeds cycle through (default 0..8).
+    let lanes: Vec<usize> = std::env::var("ARCHDIFF_LANES")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .filter(|l: &Vec<usize>| !l.is_empty())
+        .unwrap_or_else(|| (0..8).collect());
     match std::env::var("ARCHDIFF_CASES").ok().and_then(|v| v.parse::<u64>().ok()) {
-        Some(n) => (100..100 + n).map(|s| (s, (s % 8) as usize)).collect(),
+        Some(n) => (100..100 + n).map(|s| (s, lanes[s as usize % lanes.len()])).collect(),
         None => CASES.to_vec(),
     }
 }

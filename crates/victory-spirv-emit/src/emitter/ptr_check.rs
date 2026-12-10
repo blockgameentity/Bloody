@@ -218,7 +218,7 @@ impl<'a> Emitter<'a> {
             "ptr_check_admits",
             bool_,
             &[u64_, count_ty, u64_],
-            victory_spirv::enums::function_control::DONT_INLINE,
+            self.helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
@@ -403,7 +403,7 @@ impl<'a> Emitter<'a> {
             "ptr_check_refused",
             void_ty,
             &[bool_],
-            victory_spirv::enums::function_control::DONT_INLINE,
+            self.helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());

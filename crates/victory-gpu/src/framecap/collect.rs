@@ -164,6 +164,8 @@ pub(crate) fn prepare(
     meta.unsupported_commands = frame.unsupported;
     meta.presented_image = presented;
     meta.pointer_check_table = victory_vulkan::sanitize::table_address();
+    meta.pointer_check_ranges = victory_vulkan::sanitize::table().ranges().iter().map(|r| (r.base(), r.end() - r.base())).collect();
+    meta.guard_imports = victory_vulkan::sanitize::imports();
     if let Some(shared) = crate::record::shared_if_open()
         && let Some((layout, bound)) = crate::pipeline::vulkan::world(shared.device())
     {
@@ -408,9 +410,17 @@ impl Job {
         let Job { n: _, mut meta, subs, spirv, ring, initial, finals, ranges, cleared, known_images, referenced_buffers, mut gaps, host, .. } = self;
         // Before anything slow: the transient ring moves on while the capture writes.
         meta.transients = super::hostargs::compare(&host, &read_own);
+        let roots_line = super::roots::compare(&host.roots, &read_own);
+        tracing::info!("frame capture: {roots_line}");
+        meta.transients.push(roots_line);
         meta.host_args = host.args;
         let file = std::fs::File::create(partial).map_err(|e| format!("{}: {e}", partial.display()))?;
         let mut out = Out::new(file, limit)?;
+        if !host.roots.recs.is_empty() {
+            meta.host_data = host.roots.recs;
+            meta.host_data_section = "host-data.bin".into();
+            out.add("host-data.bin".into(), host.roots.bytes)?;
+        }
 
         out.add("commands.json".into(), victory_vulkan::capture::commands_json(&subs).map_err(|e| e.to_string())?)?;
         let mut seen = BTreeSet::new();

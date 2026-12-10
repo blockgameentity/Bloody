@@ -698,6 +698,10 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
         queue_kind,
         unsafe { std::slice::from_raw_parts(lists, count as usize) },
     );
+    if crate::fence_serial::on() {
+        // SAFETY: as above.
+        crate::fence_serial::submitted(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    }
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -1027,6 +1031,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let has_value_wait = crate::list::take_value_waits_any(lists);
     let is_compute = lane == crate::record::QueueLane::Compute;
     crate::framecap::on_submission(queue_kind, is_compute, &streams);
+    let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
     // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
     // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
     let _submitting = if is_compute {
@@ -1070,6 +1075,9 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     match recorder_guard.execute_streams_with_waits(&streams, &waits) {
         Ok(value) => {
             shared.bridge().on_submit(queue_id, lane, value);
+            if let Some(w) = table_watch {
+                crate::table_watch::issued(w, value);
+            }
             if let Some((_, other_val)) = cross_wait {
                 shared.bridge().note_waited(lane, other_val);
             }
@@ -1300,6 +1308,9 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         && let Some(shared) = crate::record::shared_if_open()
     {
         shared.bridge().on_signal(this as usize, fence as usize, value);
+    }
+    if crate::fence_serial::on() {
+        crate::fence_serial::drain();
     }
     crate::fence::signal(fence, value)
 }
