@@ -335,6 +335,7 @@ pub fn soak_with_env(
     let mut pss_peak = pss_start;
     let mut pss_sampled = Instant::now();
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
+    let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path()));
     let mut stalled = false;
     let mut stall_kind = String::new();
     let mut waiting_in = String::new();
@@ -419,6 +420,7 @@ pub fn soak_with_env(
             pss_peak = pss_peak.max(current_pss);
             pss_sampled = Instant::now();
         }
+        thread_cpu.tick(child.id(), Some(window_stats_path.as_path()));
 
         if !options.watches.is_empty() {
             let base = {
@@ -684,6 +686,18 @@ pub fn soak_with_env(
     });
     let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
     let presented_log = crate::report::presented_in(log_text.lines());
+    let perf = {
+        let mut names = std::collections::HashMap::new();
+        crate::blocker_parse::load_names_file(&mut names);
+        let window_now = crate::report_window::WindowStats::load(&window_stats_path);
+        crate::perf::compute(&crate::perf::Inputs {
+            log: &log_text,
+            window: window_now.as_ref(),
+            snaps: &thread_cpu.snaps,
+            names: &names,
+            ran_s: ran.as_secs_f64(),
+        })
+    };
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);
     let window = crate::report_window::WindowStats::load(&window_stats_path);
@@ -704,6 +718,7 @@ pub fn soak_with_env(
         .map(|text| text.lines().map(str::to_owned).collect())
         .unwrap_or_default();
 
+    let footprint = crate::footprint::Footprint::load(counters.as_ref());
     let mut report = Report {
         ran,
         status,
@@ -774,6 +789,9 @@ pub fn soak_with_env(
             .then(|| crate::blocker::Blocker::load(&options.out, Some(std::path::Path::new(&log_file)))),
         gpu_lock: crate::gpu_lock::GpuLock::from_env(),
         warm: crate::warm_auto::last(),
+        footprint,
+        lit_world: crate::lit_world::LitWorld::load(&options.out),
+        perf: Some(perf),
         revision: crate::revision::current(),
     };
     report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);

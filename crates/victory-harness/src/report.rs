@@ -180,6 +180,12 @@ pub struct Report {
     pub gpu_lock: Option<crate::gpu_lock::GpuLock>,
     /// The automatic pipeline warm that ran before the child.
     pub warm: Option<crate::warm_auto::Summary>,
+    /// fps, GPU ms/frame, CPU ms/frame per thread, top pipelines (steady window).
+    pub perf: Option<crate::perf::Perf>,
+    /// Non-zero % of the priority passes, by shader-family name (`passes.md`).
+    pub lit_world: Option<crate::lit_world::LitWorld>,
+    /// Host PSS by owner and the VRAM ledger against the budgets.
+    pub footprint: Option<crate::footprint::Footprint>,
     pub revision: crate::revision::Revision,
 }
 
@@ -239,6 +245,9 @@ impl Report {
             blocker: None,
             gpu_lock: None,
             warm: None,
+            perf: None,
+            lit_world: None,
+            footprint: None,
             revision: crate::revision::Revision::default(),
         }
     }
@@ -382,6 +391,15 @@ impl Report {
         }
         if let Some(counters) = &self.counters {
             lines.extend(counters.lines());
+        }
+        if let Some(lit) = &self.lit_world {
+            lines.extend(lit.lines());
+        }
+        if let Some(perf) = &self.perf {
+            lines.extend(perf.lines());
+        }
+        if let Some(fp) = &self.footprint {
+            lines.extend(fp.lines());
         }
         if let Some(window) = &self.window {
             lines.extend(window.lines());
@@ -644,7 +662,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"footprint\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -709,6 +727,9 @@ impl Report {
             self.blocker.as_ref().map_or_else(|| "null".to_owned(), crate::blocker::Blocker::json),
             self.gpu_lock.as_ref().map_or_else(|| "null".to_owned(), crate::gpu_lock::GpuLock::json),
             self.warm.as_ref().map_or_else(|| "null".to_owned(), crate::warm_auto::Summary::json),
+            self.perf.as_ref().map_or_else(|| "null".to_owned(), crate::perf::Perf::json),
+            self.lit_world.as_ref().map_or_else(|| "null".to_owned(), crate::lit_world::LitWorld::json),
+            self.footprint.as_ref().map_or_else(|| "null".to_owned(), crate::footprint::Footprint::json),
         )
     }
 
