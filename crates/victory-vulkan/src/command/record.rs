@@ -467,6 +467,7 @@ impl<'a> Pool<'a> {
                 graphics_pipeline: std::cell::Cell::new(false),
                 mesh_pipeline: std::cell::Cell::new(false),
                 compute_pipeline: std::cell::Cell::new(false),
+                heap_compute: std::cell::Cell::new(false),
                 index_buffer: std::cell::Cell::new(false),
             })
             .collect())
@@ -508,6 +509,9 @@ pub struct CommandBuffer<'a> {
     pub(crate) mesh_pipeline: std::cell::Cell<bool>,
     /// Whether a compute pipeline is bound: what a dispatch needs.
     pub(crate) compute_pipeline: std::cell::Cell<bool>,
+    /// Whether the bound compute pipeline is a heap pipeline (no layout; its
+    /// block comes by push data, `desc_heap::pipeline`).
+    pub(crate) heap_compute: std::cell::Cell<bool>,
     /// Whether an index buffer has been bound in this recording.
     pub(crate) index_buffer: std::cell::Cell<bool>,
 }
@@ -525,6 +529,7 @@ impl<'a> CommandBuffer<'a> {
             graphics_pipeline: std::cell::Cell::new(false),
             mesh_pipeline: std::cell::Cell::new(false),
             compute_pipeline: std::cell::Cell::new(false),
+                heap_compute: std::cell::Cell::new(false),
             index_buffer: std::cell::Cell::new(false),
         }
     }
@@ -570,6 +575,7 @@ impl<'a> CommandBuffer<'a> {
         self.graphics_pipeline.set(false);
         self.mesh_pipeline.set(false);
         self.compute_pipeline.set(false);
+        self.heap_compute.set(false);
         self.index_buffer.set(false);
         Ok(())
     }
@@ -684,6 +690,9 @@ impl CommandBuffer<'_> {
         self.bind_graphics(g);
         self.mesh_pipeline.set(m);
         self.compute_pipeline.set(c);
+        if bind_point == vk::PipelineBindPoint::COMPUTE {
+            self.heap_compute.set(pipeline != vk::Pipeline::null() && crate::desc_heap::pipeline::is_heap(pipeline));
+        }
         if pipeline == vk::Pipeline::null() {
             tracing::warn!(
                 ?bind_point,
@@ -739,6 +748,44 @@ pub(crate) fn next_bind_state(
 }
 
 impl<'a> CommandBuffer<'a> {
+
+    /// Whether the compute pipeline bound now is a heap pipeline.
+    pub fn heap_compute(&self) -> bool {
+        self.heap_compute.get()
+    }
+
+    /// Pushes the parameter block at byte `offset` of the ring to the bound heap
+    /// compute pipeline, binding the run's heaps first. Returns false when the
+    /// ring or the mirror has no address (nothing recorded).
+    pub fn push_heap_block(&self, offset: u64) -> bool {
+        let Some(address) = crate::pipeline::parameters_address(offset) else {
+            return false;
+        };
+        let Some(heaps) = crate::desc_heap::bind_infos() else {
+            return false;
+        };
+        let Ok(api) = crate::desc_heap::loader(self.backend_device()) else {
+            return false;
+        };
+        let bytes = address.to_le_bytes();
+        let push = ash::vk::PushDataInfoEXT {
+            offset: 0,
+            data: ash::vk::HostAddressRangeConstEXT {
+                address: bytes.as_ptr().cast(),
+                size: bytes.len(),
+                _marker: std::marker::PhantomData,
+            },
+            ..Default::default()
+        };
+        // SAFETY: recording is open, the extension is enabled, the heaps live as
+        // long as the run, and `bytes` outlives the call.
+        unsafe {
+            api.cmd_bind_resource_heap(self.raw(), &heaps.0);
+            api.cmd_bind_sampler_heap(self.raw(), &heaps.1);
+            api.cmd_push_data(self.raw(), &push);
+        }
+        true
+    }
 
     /// Binds a compute pipeline: `bind_pipeline` with the point fixed.
     pub fn bind_compute_pipeline(&self, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {

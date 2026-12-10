@@ -123,6 +123,12 @@ fn fast_now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// The bound view heap as `(start, count, step)`, or `None` before one is set.
+pub(crate) fn geometry() -> Option<(u64, u32, u64)> {
+    let heap = HEAP.lock();
+    (heap.start != 0).then_some((heap.start, heap.count, heap.step))
+}
+
 /// Returns the guest virtual base address of the active resource descriptor heap, or `0`.
 pub(crate) fn start_addr() -> u64 {
     HEAP.lock().start
@@ -243,6 +249,10 @@ fn mirror_index(start: u64, offset: u64, step: u64, words: &[u32; 3]) -> bool {
         Ok(index) => index,
         Err(_) => return false,
     };
+    // Indices from SET1_BASE up belong to the Set 1 / Set 2 mirror region.
+    if index >= victory_vulkan::desc_heap::sets::SET1_BASE {
+        return false;
+    }
     let address = u64::from(words[1]) | (u64::from(words[2]) << 32);
     // A record with no address is not a buffer descriptor; leave it to the
     // stamp, which handles the texture case. `words[0]` is the view tag.

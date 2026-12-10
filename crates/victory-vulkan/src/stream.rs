@@ -1615,6 +1615,25 @@ fn record_begin_target(
 }
 
 impl Command {
+    /// A set bind of the compute point while a heap compute pipeline is bound:
+    /// the block goes by push data instead (`desc_heap::pipeline`). True when
+    /// this command was that bind and has been recorded.
+    fn heap_block(&self, commands: &CommandBuffer<'_>) -> bool {
+        if !commands.heap_compute() {
+            return false;
+        }
+        let offset = match self {
+            Command::BindDescriptorSets { point, dynamic_offsets, .. }
+                if *point == vk::PipelineBindPoint::COMPUTE =>
+            {
+                u64::from(dynamic_offsets.first().copied().unwrap_or(0))
+            }
+            Command::PushDescriptorBuffer { point, offset, .. } if *point == vk::PipelineBindPoint::COMPUTE => *offset,
+            _ => return false,
+        };
+        commands.push_heap_block(offset)
+    }
+
     /// Records this one command.
     pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
         self.record_with_depth_cmp(commands, None)
@@ -1627,6 +1646,9 @@ impl Command {
         commands: &CommandBuffer<'_>,
         desc_state: &mut crate::descriptor::bound::CommandBindState,
     ) -> Result<(), String> {
+        if self.heap_block(commands) {
+            return Ok(());
+        }
         match self {
             Command::BindDescriptorSets {
                 point,
@@ -1659,6 +1681,9 @@ impl Command {
         commands: &CommandBuffer<'_>,
         depth_compare: Option<vk::CompareOp>,
     ) -> Result<(), String> {
+        if self.heap_block(commands) {
+            return Ok(());
+        }
         match self {
             Command::Barrier(barriers) => commands.barrier(barriers),
             Command::BeginRendering {

@@ -71,6 +71,11 @@ impl HeapChain {
         }
     }
 
+    /// The `StorageBuffer` untyped pointer type of a loaded buffer.
+    pub(crate) fn storage_pointer(&self) -> Id {
+        self.buffer
+    }
+
     /// The heap variable itself, for the entry point's interface and for a
     /// second access.
     pub(crate) fn heap(&self) -> Id {

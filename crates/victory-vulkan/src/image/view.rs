@@ -72,6 +72,7 @@ impl ImageView {
         // it was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
+        crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
             device: device.device().clone(),
             view,
@@ -97,6 +98,7 @@ impl ImageView {
         // it was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
+        crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
             device: device.device().clone(),
             view,
@@ -219,6 +221,7 @@ impl ImageView {
         // and the range is inside what the image was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
+        crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
             device: device.device().clone(),
             view,
@@ -249,6 +252,7 @@ impl ImageView {
         // `range` is inside the image's levels/layers.
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView (min_lod): {e}"))?;
+        crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
             device: device.device().clone(),
             view,
@@ -325,6 +329,7 @@ impl ImageView {
         // and the caller checked the range against the image's layers/mips.
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView ({view_type:?}): {e}"))?;
+        crate::desc_heap::views::note(view, &info);
         crate::view_shape::note_shaped_view();
         Ok(ImageView {
             device: device.device().clone(),
@@ -395,6 +400,7 @@ impl ImageView {
 
 impl Drop for ImageView {
     fn drop(&mut self) {
+        crate::desc_heap::views::forget(self.view);
         // SAFETY: this object created the view and holds the device clone.
         unsafe { self.device.destroy_image_view(self.view, None) };
     }

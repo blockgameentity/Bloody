@@ -23,6 +23,31 @@ pub const OUT_WORDS: usize = 8;
 
 /// The module text for `stride`.
 pub fn source(stride: Stride) -> String {
+    source_as(stride, false)
+}
+
+/// [`source`], with the six indices read from a parameter block instead of push
+/// constants when `block`: a legacy `set 0 binding 0` storage buffer, the form the
+/// translator declares, which a heap pipeline maps with `PUSH_ADDRESS`.
+pub fn source_as(stride: Stride, block: bool) -> String {
+    let text = source_text(stride);
+    if !block {
+        return text;
+    }
+    let mut t = text
+        .replace("%res_heap %smp_heap %pc\n", "%res_heap %smp_heap %blk\n")
+        .replace("OpDecorate %pc_t Block", "OpDecorate %blk_t Block\n               OpDecorate %blk DescriptorSet 0\n               OpDecorate %blk Binding 0\n               OpDecorate %blk_arr ArrayStride 4\n               OpMemberDecorate %blk_t 0 Offset 0\n               OpDecorate %pc_t Block")
+        .replace("         %pc = OpVariable %ptr_pc PushConstant\n", "    %blk_arr = OpTypeRuntimeArray %u32\n      %blk_t = OpTypeStruct %blk_arr\n    %ptr_blk = OpTypePointer StorageBuffer %blk_t\n%ptr_blk_u32 = OpTypePointer StorageBuffer %u32\n        %blk = OpVariable %ptr_blk StorageBuffer\n");
+    for n in 0..5 {
+        t = t.replace(
+            &format!("OpAccessChain %ptr_pc_u32 %pc %c{n}"),
+            &format!("OpAccessChain %ptr_blk_u32 %blk %c0 %c{n}"),
+        );
+    }
+    t
+}
+
+fn source_text(stride: Stride) -> String {
     let (img, smp, buf) = match stride {
         Stride::SizeOf => (
             "%img_stride = OpConstantSizeOfEXT %u32 %img_t",
@@ -213,6 +238,23 @@ fn g4_shader_assembles_and_validates() {
     for stride in [Stride::SizeOf, Stride::Const32] {
         if let Some(words) = assemble(&source(stride)) {
             assert_eq!(words[0], 0x0723_0203, "SPIR-V magic");
+        }
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    /// The block form is valid SPIR-V (spirv-val, when on `PATH`) and has no
+    /// push-constant variable left.
+    #[test]
+    fn the_block_form_assembles_and_has_no_push_constants() {
+        let text = source_as(Stride::Const32, true);
+        assert!(!text.contains("OpVariable %ptr_pc PushConstant"));
+        assert!(text.contains("OpDecorate %blk DescriptorSet 0"));
+        if Command::new("spirv-as").arg("--version").output().is_ok() {
+            assert!(assemble(&text).is_some());
         }
     }
 }

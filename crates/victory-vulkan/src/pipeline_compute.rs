@@ -40,6 +40,21 @@ struct Failed {
 }
 
 impl Pipeline {
+    /// A heap-form compute pipeline (`VICTORY_DESC_HEAP`): no layout, the block
+    /// by push data, Sets 1 and 2 mapped into the heap's reserved region.
+    pub fn compute_heap(device: &Device, module: &ShaderModule) -> Result<Pipeline, String> {
+        let raw = device.device().clone();
+        let pipeline = crate::desc_heap::pipeline::make_raw_inline(&raw, module.handle(), module.inline_code())?;
+        crate::desc_heap::pipeline::register(pipeline);
+        Ok(Pipeline {
+            device: raw,
+            pipeline,
+            layout: vk::PipelineLayout::null(),
+            point: vk::PipelineBindPoint::COMPUTE,
+            first_set: PARAMETERS_SET,
+        })
+    }
+
     /// A compute pipeline from one module.
     ///
     /// `cache` is the run's pipeline cache ([`crate::cache::Cache`]): the

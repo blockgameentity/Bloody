@@ -377,11 +377,25 @@ fn make(
     let Some(Inputs { layout, translation }) = build_inputs(device, shaders, shader) else {
         return Built::Done(None);
     };
+    // A heap-form module (`VICTORY_DESC_HEAP=1`) can only run as a heap pipeline.
+    let heap_form = victory_vulkan::desc_heap::asked()
+        && victory_spirv_emit::emitter::heap_image::module_uses_descriptor_heap(&translation.spirv);
+    if !victory_spirv_emit::emitter::heap_image::device_can_run_heap_form(
+        device.extensions.descriptor_heap,
+        heap_form,
+    ) {
+        // Pascal, or `VICTORY_CAPS_MASK=descriptor_heap`: no layout-less pipeline can be made.
+        super::vulkan::compute_refused(
+            shaders,
+            &format!("compute {hash} is heap form but the device lacks VK_EXT_descriptor_heap; run without VICTORY_DESC_HEAP=1"),
+        );
+        return Built::Done(None);
+    }
     let spirv_bytes = translation.spirv.len();
     let next = lane.and_then(|cur| next_tier(cur, spirv_bytes));
     // A job that would wait for giant capacity first asks the driver's caches
     // (`giant_probe`): most giants a world load queues are cache hits.
-    let probe = super::giant_probe::wanted(lane, next, spirv_bytes);
+    let probe = !heap_form && super::giant_probe::wanted(lane, next, spirv_bytes);
     if let Some(next) = next
         && !probe
     {
@@ -433,7 +447,16 @@ fn make(
     // queued 200+ of these 20-70 s compiles behind each other.
     let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
     let _flight = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::compute_poison::fly(&hash.to_string()));
-    let result = Pipeline::compute(device, layout, &module, cache);
+    let result = if heap_form {
+        let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if victory_vulkan::desc_heap::pipeline::needs_legacy(&words) {
+            Err(format!("compute {hash} uses the heap but declares a binding the heap mapping lacks"))
+        } else {
+            Pipeline::compute_heap(device, &module)
+        }
+    } else {
+        Pipeline::compute(device, layout, &module, cache)
+    };
     drop(_flight);
     drop(_big_guard);
     if spirv_bytes > 64 * 1024 {

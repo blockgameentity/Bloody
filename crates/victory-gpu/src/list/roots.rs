@@ -566,6 +566,7 @@ fn device_words(
     let heap = precomputed_heap.unwrap_or_else(super::heap_roots::word);
     let heap_dev = heap.map_or(0, |(_, dev)| dev);
     words.extend(heap);
+    words.extend(super::heap_index::for_publish(roots));
     (words, heap_dev)
 }
 
