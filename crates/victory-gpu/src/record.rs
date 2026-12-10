@@ -187,6 +187,14 @@ impl Recorder {
         crate::framecap::init();
         crate::pipeline::vk_cache::prefetch();
         let clamps = victory_vulkan::robust::Clamps::of(&device);
+        // A device without mesh shaders or half-rate-or-better f16 gets the compute mesh form and the
+        // f32 lowering (VICTORY_MESH_FALLBACK=compute / VICTORY_F16=f32 force them on any device).
+        if !device.extensions.mesh_shader {
+            victory_shader::emit::set_mesh_fallback_forced(true);
+        }
+        if !device.extensions.shader_float16 {
+            victory_shader::emit::set_f16_f32_forced(true);
+        }
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
         let subgroup_size = device.subgroup_size();
         if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {

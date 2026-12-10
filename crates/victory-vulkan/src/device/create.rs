@@ -547,7 +547,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         shader_subgroup_rotate: offered.shader_subgroup_rotate,
         pipeline_robustness: offered.pipeline_robustness,
         pipeline_binary: offered.pipeline_binary && enabled.contains(&vk::KHR_PIPELINE_BINARY_NAME),
-        mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME),
+        mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME), shader_float16: offered.shader_float16,
         ray_tracing: offered.ray_tracing,
         ..Extensions::default()
     }

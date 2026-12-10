@@ -212,3 +212,32 @@ no Pascal number was measured.
 - gpuinfo.org device list could not be read (empty table on fetch); no gpuinfo report for the 1060 was available.
 - Mesh shaders being Turing+ and Pascal's FP16/L2/BAR figures, and the 48 KB shared-memory limit, are from background knowledge and not re-fetched: marked **verify**.
 - Our numbers: `.claude/worktrees/replay/target/loop/wcap-10/{run-1-1.log,counters-1-1.json}` and the `victory replay --inspect` of `capture/frame-15216.vcap`.
+
+## 6. As built (branch `pascal`, CPU-proven)
+
+Done, all behind switches that default off and are keyed in the shader caches (`-mf` / `-f16` fast-cache subdirs, `shader_cache` hash):
+
+- **`VICTORY_MESH_FALLBACK=compute`** (forced on when the device has no `mesh_shader`, `record.rs`): the emitter translates a `Stage::Mesh`
+  program as `GLCompute` (same `LocalSize`, no `MeshShadingEXT`, no `OpSetMeshOutputsEXT`). It writes through three block slots
+  (`MESH_CMD_SLOT` 57, `MESH_INDEX_SLOT` 58, `MESH_VERTEX_SLOT` 59: u64 device addresses; all non-zero or nothing is stored):
+  the 5-dword `DrawIndexedIndirect` command at `cmd + slot*20` (slot = flattened `WorkgroupId` over `NumWorkgroups`;
+  `indexCount = 3*min(prims, max_p)`, `firstIndex = slot*max_p*3`, `vertexOffset = slot*max_v`), triangles as 3 u32 at
+  `idx + (slot*max_p + i)*12`, vertices as `(1 + n_params)` vec4 records at `vtx + (slot*max_v + i)*stride`
+  (record 0 = position, then params by ascending Location). `Translation.mesh_pull` = `[max_v, max_p, locations (| FLAT)...]`;
+  `mesh_pull::pull_vertex_shader` is the matching pull VS (indexed by `gl_VertexIndex`).
+- **Proof**: `archdiff/tests_mesh_compute.rs` runs real `MS_VS_Transform*`, `MSR_VS*`, `MSNC_VS*` containers of `shaders.rpf` as whole workgroups on the
+  simulator in both forms (workgroup 0..2 of 3, so slot arithmetic is checked) and compares counts, the draw command, every position and
+  param vec4 and every triangle bit for bit, plus `spirv-val` on the compute module: 80 (`MS_VS_Transform`) + 25 + 25 + 25 containers agree, 0 differ.
+  A synthetic test checks no mesh capability/op and a GLCompute entry point.
+- **`VICTORY_F16=f32`** (forced when `shaderFloat16` is absent): scalar `v_{add,sub,subrev,mul,min,max,fma,mad,fmamk,fmaak,fmac}_f16` and
+  `v_pk_{add,mul,min,max,fma}_f16` compute on singles and round once at the end (no `Float16` capability). Existing isa-ref fuzzers
+  (`tests_diff4`, `tests_diff7*`, `tests_half`) pass with `VICTORY_F16=f32` set in the environment, plus a unit test.
+  Only `fma` can differ from the native half result (double rounding in a tie).
+- **`VICTORY_MESH_PROBE=count`** already existed; the `naninit` WARN now also prints `meshlets=`.
+
+Not done (needs GPU runs, so it is untested and unwired): the runtime half. A compute-form translation is not yet bound anywhere: `pipeline/vulkan.rs`
+still refuses mesh pipelines when `mesh_shader` is absent, and `DrawMeshTasks*` is not translated into dispatch + barrier + `DrawIndexedIndirect(Count)`.
+It needs: (1) a compute pipeline from the compute-form SPIR-V and a graphics pipeline from `pull_vertex_shader` + the title's PS per mesh pair;
+(2) a scratch ring (cmd + index + vertex areas) sized `groups * max_*`, its three addresses stamped per draw into slots 57-59; (3) the dispatch
+outside the render pass (the `dispatch_reopen` path in `stream.rs`), a compute-to-indirect/vertex barrier; (4) for the title's indirect mesh draws
+(2,647 per frame in wcap-10) a group-count cap, a zeroed command area, and `DrawIndexedIndirectCount` over the capped count.

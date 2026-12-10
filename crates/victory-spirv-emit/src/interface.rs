@@ -134,40 +134,16 @@ impl Interface {
 
     /// Mesh inputs: `gl_LocalInvocationIndex` (`u32`) and `gl_WorkGroupID` (`uvec3`).
     fn declare_mesh_inputs(&mut self, module: &mut Module) {
-        let local_idx = module.builtin(BuiltIn::LocalInvocationIndex, module.u32_ty);
-        self.builtins.insert(
-            BuiltIn::LocalInvocationIndex,
-            Row {
-                location: None,
-                builtin: Some(BuiltIn::LocalInvocationIndex),
-                variable: local_idx,
-                components: 1,
-            },
-        );
         let u32_ty = module.u32_ty;
         let uvec3 = module.builder().vector(u32_ty, 3);
-        let wg_id = module.builtin(BuiltIn::WorkgroupId, uvec3);
-        self.builtins.insert(
-            BuiltIn::WorkgroupId,
-            Row {
-                location: None,
-                builtin: Some(BuiltIn::WorkgroupId),
-                variable: wg_id,
-                components: 3,
-            },
-        );
+        let mut rows = vec![(BuiltIn::LocalInvocationIndex, u32_ty, 1), (BuiltIn::WorkgroupId, uvec3, 3)];
         if module.mesh_compute() {
             // The compute form flattens the workgroup id into the slot it writes.
-            let num = module.builtin(BuiltIn::NumWorkgroups, uvec3);
-            self.builtins.insert(
-                BuiltIn::NumWorkgroups,
-                Row {
-                    location: None,
-                    builtin: Some(BuiltIn::NumWorkgroups),
-                    variable: num,
-                    components: 3,
-                },
-            );
+            rows.push((BuiltIn::NumWorkgroups, uvec3, 3));
+        }
+        for (builtin, ty, components) in rows {
+            let variable = module.builtin(builtin, ty);
+            self.builtins.insert(builtin, Row { location: None, builtin: Some(builtin), variable, components });
         }
     }
 
@@ -421,9 +397,7 @@ impl Interface {
             }
             let location = match key {
                 Key::Color(n) => u32::from(n),
-                // An interpolated attribute: the same slot the pixel shader's
-                // Input of that attribute declares (see
-                // `declare_fragment_inputs`), so the pair matches.
+                // The slot the pixel shader's Input of this attribute declares.
                 Key::Param { row } => attribute_location(row),
                 _ => {
                     let l = self.next;
@@ -518,12 +492,12 @@ impl Interface {
         all
     }
 
-    /// Every `Location` an output row of this interface declares, sorted.
     /// Locations the pull vertex shader must decorate `Flat`.
     pub fn mesh_flat_locations(&self) -> &[u32] {
         &self.mesh_flat
     }
 
+        /// Every `Location` an output row declares, sorted.
     pub fn output_locations(&self) -> Vec<u32> {
         let mut all: Vec<u32> = self
             .outputs
@@ -596,26 +570,10 @@ pub fn writes_color(stage: HwStage) -> bool {
     stage == HwStage::Ps
 }
 
-/// The `Location` an interpolated attribute takes, in both stages.
-///
-/// One function rather than two orderings: a vertex shader's `Output` and a
-/// pixel shader's `Input` must name the same slot for the same attribute
-/// (`VUID-RuntimeSpirv-OpEntryPoint-08743`), and the only way to guarantee
-/// that is for both to derive it from the attribute's console number instead
-/// of from the order each shader happens to use it in.
-///
-/// A *row* is the unit, not a channel: a console interpolator is a `vec4`
-/// and its two channels are two components of it, so numbering `(row,
-/// channel)` separately gave the two channels of one row the same slot and
-/// `spirv-val` refused the module ("Entry-point has conflicting input
-/// location assignment at location 3, component 0"). A row is one location.
+/// The `Location` an interpolated attribute takes, in both stages: derived from the console row number so a
+/// vertex `Output` and a pixel `Input` agree (`VUID-RuntimeSpirv-OpEntryPoint-08743`). A row (a `vec4`) is one
+/// location, not one per channel. Above the eight colour targets, which share the namespace.
 fn attribute_location(row: u8) -> u32 {
-    // Above the colour targets, because the two share one namespace: a
-    // fragment stage writes colours at 0-7 (D3D's eight render targets) and a
-    // vertex stage writes its interpolators out, so an interpolator at row 0
-    // and colour target 0 were the same `Location` and `spirv-val` refused
-    // the module — "Entry-point has conflicting output location assignment at
-    // location 0, component 0" — for every pipeline that exported both.
     PARAM_BASE + u32::from(row)
 }
 

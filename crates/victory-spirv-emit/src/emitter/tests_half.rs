@@ -335,3 +335,29 @@ fn perm_b32_const_selector_fast_path() {
     let r = run(&[mov(0, s0), mov(1, s1), vop3(0x344, 2, [V0, V1, 128])]);
     assert_eq!(r.v(2), 0xABAB_ABAB);
 }
+
+/// `VICTORY_F16=f32`: the same exact results as the native half forms above,
+/// computed on singles (no `Float16` capability needed).
+#[test]
+fn f16_as_f32_gives_the_native_half_results() {
+    victory_shader::emit::with_f16_f32(true, || {
+        let r = run(&[
+            mov(0, ONE_HALF | 0xDEAD_0000),
+            mov(1, TWO_HALF),
+            mov(2, 0xFFFF_FFFF),
+            vop2(0x32, 2, V0, V1),
+            vop2(0x33, 3, V1, V0),
+            vop2(0x35, 4, V0, V1),
+            vop2(0x39, 5, V0, V1),
+            vop2(0x3A, 6, V0, V1),
+        ]);
+        assert_eq!([r.v(2), r.v(3), r.v(4), r.v(5), r.v(6)], [0x4200, ONE_HALF, TWO_HALF, TWO_HALF, ONE_HALF]);
+        let r = run(&[
+            mov(0, TWO_HALF << 16 | ONE_HALF),
+            mov(1, TWO_HALF << 16 | TWO_HALF),
+            mov(2, 0x3800_3800),
+            vop3p(0x0E, 3, [V0, V1, V2], 0, 0b111, 0, 0),
+        ]);
+        assert_eq!(r.v(3), 0x4480_4100);
+    });
+}

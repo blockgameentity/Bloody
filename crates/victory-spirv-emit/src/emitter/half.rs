@@ -283,7 +283,7 @@ impl<'a> Emitter<'a> {
 
     /// A 16-bit result: the low half with the high one clear, or (`op_sel[3]`)
     /// the high half with the low one kept.
-    fn finish_half_field(
+    pub(super) fn finish_half_field(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
