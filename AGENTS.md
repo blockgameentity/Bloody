@@ -61,6 +61,46 @@ stalls, or faults.
   optimize host/driver overhead and reclaim truly freed/dead allocations, never
   shrink or cripple the title's live streaming/asset pools.
 
+### Priorities (user, 2026-12-10) and the mistakes that wasted a 9-hour session
+
+The goals, in this order: **(1) a lit 3D world on screen** (passes #4 G-buffer, #63 lit HDR, #80-#86,
+#108-#113, #119 final fully drawn), **(2) near-native SASS quality** of translated shaders, **(3) title
+GPU buffers in GPU memory** (not read over PCIe). 120 fps on this machine is the long-term target.
+
+- **Work backwards from the black screen first.** On 2026-12-10 the G-buffer drew real geometry for
+  hours while nobody looked at why every pass after it was 0%; the cause (one refused lighting-feeder
+  compute, `CS_GenerateShaderBinOffsets` fc788bafe4e1a25e, `v_readlane` of lane 63 at host wave 32, so
+  its consumers are taint-skipped and #63 stays empty) took one agent ~15 minutes to name. Always keep
+  someone on the *first empty pass after content* (`passes.md`, `blocker`, `zero_pass_triage`) while
+  others chase artefacts or speed. An artefact in a pass nobody can see is not the top priority.
+- **A game load is a slow, noisy detector: prove on the CPU first.** The spike-fan hunt burned ~12
+  four-minute loads, one hypothesis each. Silent miscompiles (4 GiB carry, typed-fetch clobber,
+  half-wave cross-lane ops) are found in minutes by `emitter/archdiff` (whole-workgroup mode:
+  `ARCHDIFF_WG=<hash>`, `capture_wg` on a `.vcap` with the real guard table) and the split-hazard census.
+  What a CPU model cannot see is the driver: the fans were **NVIDIA returning junk from `DontInline`
+  helper calls to host subgroups 1-3 of mesh workgroups** (found by a per-subgroup probe in a
+  *replay*, fixed by `Inline` helpers in mesh, now default; `VICTORY_GUARD_INLINE=0` = old).
+- **Replay is for pictures, not for absolute cost.** `victory replay` is deterministic at picture level
+  (per-stream digests), but sort/scan kernels read element counts from captured memory and ran >= 100x
+  their live cost (bece/d523/c92d: 0.5-1 s per bind in replay, < 6 ms live). Use replay for 0-px picture
+  diffs and per-kernel *direction*; decide perf defaults only on a live A/B.
+- **Count the machine, not only the slice.** The user runs other apps (VRChat grew to 20 GB): two
+  capture loads were OOM-killed by the 24 GB slice and two runs had to be stopped at 3-4 GB available.
+  Check `free -g` *right before* each start (>= 14 GB for a load, >= 10 GB for a replay or build); judge
+  a run by PSS, not RSS (memfd views count twice in RSS). Frame capture now streams to disk
+  (`VICTORY_CAPTURE_RAM_MIB`, default 512); `VICTORY_CAPTURE_MAX_MIB` bounds the file, not RAM.
+- **Known costs of the current design (measured 2026-12-10, use them instead of re-deriving):**
+  all title buffers are host-memory imports read over PCIe (7.5 GB pinned; textures alone are VRAM
+  images). Plain-VRAM placement cut replay GPU time 41% (tiny dispatches 50x). The pointer guard costs
+  ~6 dependent table loads per access, ~300 checks per pixel in `PS_Textured_Eight`; every compute
+  declared a 64 KiB LDS array. Replay of wcap-10, 0 px changed: `VICTORY_LDS_EXACT=1` 5386 ms/frame,
+  `+ VICTORY_GUARD_TABLE_REGS=1` 4702, `+ VICTORY_GUARD_INLINE=auto` (compute <= 256 KiB inlined, +15%
+  cold build) 3333 (-38%). The world was ~1.6 fps live, GPU-bound (~340 ms GPU per frame; the title
+  waits on us, we wait on the GPU).
+- **One owner per area, one GPU runner.** Agents edit only their own worktree/branch; exactly one agent
+  runs GPU loads/replays and takes A/B requests from the others. Never rerun something that ran away
+  or was OOM-killed without changing the cause first.
+
 ## The GPU is the user's desktop: never take it down
 
 The RTX 4090 that runs the title also runs the user's Wayfire session (all four
