@@ -192,6 +192,7 @@ impl<'a> Emitter<'a> {
                 self.cas_loop(b, combine, ptr, operands, DEVICE)
             }
         };
+        self.devmem_mark(b, base_u64, offset);
         if let Some(dst) = dst {
             let bits = b.bitcast(self.types.i32_, old);
             self.store_i32(b, Reg::V(dst), bits);

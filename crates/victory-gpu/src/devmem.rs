@@ -67,6 +67,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.plan.runs".into(), plan.len() as u64));
     out.push(("devmem.plan.bytes".into(), plan.iter().map(|r| r.end - r.start).sum()));
     out.push(("devmem.plan.largest".into(), plan.iter().map(|r| r.end - r.start).max().unwrap_or(0)));
+    bitmap_fields(out);
     let _ = GRANULE;
 }
 
@@ -77,6 +78,7 @@ pub(crate) fn on_dispatch(compute: bool) {
     }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
+    poll_bitmap();
     let frame = crate::frame::current();
     let (writes, reads) = crate::taint::written_and_read(compute);
     DISPATCHES.fetch_add(1, Relaxed);
@@ -87,4 +89,44 @@ pub(crate) fn on_dispatch(compute: bool) {
     for (a, n) in reads {
         s.ledger.note_gpu(a, n, false, frame, class(a));
     }
+}
+
+static BITMAP_AT: AtomicU64 = AtomicU64::new(0);
+static BITMAP_POLLS: AtomicU64 = AtomicU64::new(0);
+static BITMAP_GRANULES: AtomicU64 = AtomicU64::new(0);
+static BITMAP_AMBIGUOUS: AtomicU64 = AtomicU64::new(0);
+static BITMAP_ORPHANS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_DEVMEM_BITMAP=1`: once a second, reads the GPU's write bitmap
+/// (guarded stores and atomics of every shader, bindless UAVs included) and
+/// feeds the ledger. Runs on whichever thread records a dispatch next.
+fn poll_bitmap() {
+    if !victory_vulkan::devmem_bitmap::requested() {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if BITMAP_AT.swap(now, Relaxed) == now {
+        return;
+    }
+    let Some(words) = victory_vulkan::devmem_bitmap::take() else { return };
+    use victory_devmem::bitmap::{Window, decode};
+    let windows: Vec<Window> =
+        crate::resource::import_windows().into_iter().map(|(va, device, len)| Window { va, device, len }).collect();
+    let d = decode(&words, &windows);
+    BITMAP_POLLS.fetch_add(1, Relaxed);
+    BITMAP_AMBIGUOUS.fetch_max(d.ambiguous, Relaxed);
+    BITMAP_ORPHANS.fetch_max(d.orphan_bits, Relaxed);
+    let frame = crate::frame::current();
+    let mut s = state().lock();
+    for (va, len) in d.written {
+        BITMAP_GRANULES.fetch_add(1, Relaxed);
+        s.ledger.note_gpu(va, len, true, frame, class(va));
+    }
+}
+
+pub(crate) fn bitmap_fields(out: &mut Vec<(String, u64)>) {
+    out.push(("devmem.bitmap.polls".into(), BITMAP_POLLS.load(Relaxed)));
+    out.push(("devmem.bitmap.granule_marks".into(), BITMAP_GRANULES.load(Relaxed)));
+    out.push(("devmem.bitmap.ambiguous_max".into(), BITMAP_AMBIGUOUS.load(Relaxed)));
+    out.push(("devmem.bitmap.orphan_bits_max".into(), BITMAP_ORPHANS.load(Relaxed)));
 }

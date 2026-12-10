@@ -181,6 +181,7 @@ impl<'a> Emitter<'a> {
             let ptr = self.dword_pointer_at(b, base, base_idx, k as u8);
             b.store_aligned(ptr, bits, DWORD);
         }
+        self.devmem_mark(b, base_u64, offset);
         b.branch(merge_block);
 
         b.label(merge_label);

@@ -8321,3 +8321,13 @@ mod import_span_tests {
         assert_eq!(hole, None);
     }
 }
+
+/// `(title address, device address, length)` of every import window
+/// (`VICTORY_DEVMEM` census decodes the GPU's write bitmap against these).
+pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
+    IMPORTS
+        .read()
+        .iter()
+        .map(|(r, &(_, device, _))| (r.start, device, r.end - r.start))
+        .collect()
+}

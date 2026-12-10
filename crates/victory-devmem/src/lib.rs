@@ -6,6 +6,7 @@
 //! the [`Action`]s it answers.
 
 pub mod arena;
+pub mod bitmap;
 pub mod coherence;
 pub mod ledger;
 pub mod policy;
