@@ -55,7 +55,7 @@ mod tests_gvn;
 mod half;
 mod half_packed;
 mod heap_chain;
-pub(crate) mod heap_image;
+pub mod heap_image;
 mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;

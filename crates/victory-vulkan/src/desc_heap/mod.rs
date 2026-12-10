@@ -86,6 +86,13 @@ fn mirror(at: usize) -> &'static Mirror {
     unsafe { &*(at as *const Mirror) }
 }
 
+/// The run's heap bind infos (resources, samplers), or `None` with no mirror.
+pub fn bind_infos() -> Option<(ash::vk::BindHeapInfoEXT<'static>, ash::vk::BindHeapInfoEXT<'static>)> {
+    let held = MIRROR.lock();
+    let mirror = mirror((*held)?);
+    Some((mirror.bind_info(), mirror.sampler_bind_info()))
+}
+
 /// The stream command that binds the run's mirror, or `None` when there is
 /// none to bind.
 pub fn bind_command() -> Option<crate::stream::Command> {

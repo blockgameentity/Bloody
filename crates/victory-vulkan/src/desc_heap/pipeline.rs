@@ -41,6 +41,30 @@ pub fn needs_legacy(spirv: &[u32]) -> bool {
     false
 }
 
+fn heap_set() -> &'static parking_lot::RwLock<std::collections::HashSet<u64>> {
+    static SET: std::sync::OnceLock<parking_lot::RwLock<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Records `pipeline` as a heap pipeline (no layout; block by push data).
+pub fn register(pipeline: vk::Pipeline) {
+    use ash::vk::Handle as _;
+    heap_set().write().insert(pipeline.as_raw());
+}
+
+/// Forgets a destroyed heap pipeline.
+pub fn unregister(pipeline: vk::Pipeline) {
+    use ash::vk::Handle as _;
+    heap_set().write().remove(&pipeline.as_raw());
+}
+
+/// Whether `pipeline` was made by [`make_raw`] and registered.
+pub fn is_heap(pipeline: vk::Pipeline) -> bool {
+    use ash::vk::Handle as _;
+    heap_set().read().contains(&pipeline.as_raw())
+}
+
 /// A made heap compute pipeline: destroyed on drop.
 pub struct HeapPipeline {
     device: ash::Device,
@@ -62,6 +86,15 @@ impl HeapPipeline {
 /// The block-mapped heap compute pipeline of `module`, from raw handles (the
 /// device gates have no `victory` device).
 pub fn make_raw(raw: &ash::Device, module: vk::ShaderModule) -> Result<vk::Pipeline, String> {
+    make_raw_inline(raw, module, None)
+}
+
+/// [`make_raw`] for a module given as inline code (no `VkShaderModule`).
+pub fn make_raw_inline(
+    raw: &ash::Device,
+    module: vk::ShaderModule,
+    inline: Option<&[u32]>,
+) -> Result<vk::Pipeline, String> {
     {
         let sets = |set, resource_mask, base: u32| vk::DescriptorSetAndBindingMappingEXT {
             descriptor_set: set,
@@ -105,6 +138,10 @@ pub fn make_raw(raw: &ash::Device, module: vk::ShaderModule) -> Result<vk::Pipel
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main");
+        let mut smci = inline.map(|code| vk::ShaderModuleCreateInfo::default().code(code));
+        if let Some(ref mut smci) = smci {
+            mapping_info.p_next = std::ptr::from_mut(smci).cast();
+        }
         stage.p_next = std::ptr::from_mut(&mut mapping_info).cast();
         let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
             .flags(vk::PipelineCreateFlags2KHR::DESCRIPTOR_HEAP_EXT);

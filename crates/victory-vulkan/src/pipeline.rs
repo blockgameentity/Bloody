@@ -1995,6 +1995,7 @@ pub(crate) fn is_mesh_pipeline(pipeline: vk::Pipeline) -> bool {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         use ash::vk::Handle;
+        crate::desc_heap::pipeline::unregister(self.pipeline);
         mesh_pipelines().write().remove(&self.pipeline.as_raw());
         // SAFETY: this object created the pipeline on this device and holds
         // the clone that keeps the device alive until after this call.

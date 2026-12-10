@@ -92,7 +92,9 @@ fn the_index_is_the_published_table_index_plus_the_offset() {
     };
     assert!(has_const(TABLE_INDEX_BASE), "block slot {TABLE_INDEX_BASE}");
     assert!(has_const(1), "T# one descriptor in");
-    assert!(has_const(4), "S# four descriptors in");
+    // The S# is ignored (the legacy path bakes one sampler per view): sampler slot 0,
+    // and the index is held to the heap's user range.
+    assert!(has_const(victory_shader::emit::HEAP_USER_SLOTS - 1), "index clamp");
     let _ = IMMEDIATE_SAMPLER_BASE;
 }
 
