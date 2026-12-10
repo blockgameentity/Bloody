@@ -1,4 +1,4 @@
-//! `--capture <frame|needle|auto>`: the child writes one frame as a
+//! `--capture <frame|needle|auto|settled>`: the child writes one frame as a
 //! `victory replay` capture (`VICTORY_CAPTURE=<out>/capture`), and the report
 //! says where it is, how big, and whether it can be replayed.
 //!
@@ -6,6 +6,9 @@
 //! - `auto`: the first lit-world frame, the harness's `lit` milestone
 //!   (`VICTORY_CAPTURE_AUTO=1`: mesh and deferred pipelines drew and the frame has
 //!   200 or more draws and dispatches);
+//! - `settled`: the first lit-world frame after every compile lane drained and null binds fell
+//!   under `VICTORY_SETTLED_MAX_NULL` (10) per 10 s for `VICTORY_SETTLED_HOLD_S` (2) s with a steady frame size;
+//!   the report says what was still pending (`pending_at`);
 //! - `world[:min]`: the first frame whose G-buffer pass (4+ colour attachments) holds `min`
 //!   (default 50) direct draws (`VICTORY_CAPTURE_WORLD`), far earlier than `auto`;
 //! - `at:<seconds>`: the first frame with work after that many seconds (`VICTORY_CAPTURE_AT`);
@@ -20,6 +23,8 @@ pub enum Pick {
     Frame(u64),
     Needle(String),
     Auto,
+    /// `settled`: the first lit frame after the compile queue drained (`VICTORY_CAPTURE_SETTLED=1`).
+    Settled,
     /// `world[:min]`: the first frame whose G-buffer pass has `min` (default 50) direct draws.
     World(Option<u64>),
     /// `at:<seconds>`: the first frame with work that many seconds after arming.
@@ -35,6 +40,7 @@ impl Pick {
         Ok(match t.parse::<u64>() {
             Ok(n) => Pick::Frame(n),
             Err(_) if t == "auto" => Pick::Auto,
+            Err(_) if t == "settled" => Pick::Settled,
             Err(_) if t == "world" => Pick::World(None),
             Err(_) if t.starts_with("world:") => Pick::World(Some(t[6..].parse().map_err(|_| anyhow::anyhow!("--capture world:<min> wants a draw count"))?)),
             Err(_) if t.starts_with("at:") => Pick::At(t[3..].parse().map_err(|_| anyhow::anyhow!("--capture at:<seconds> wants a number"))?),
@@ -49,6 +55,7 @@ impl Pick {
             Pick::Frame(n) => env.push(("VICTORY_CAPTURE_FRAME", n.to_string())),
             Pick::Needle(n) => env.push(("VICTORY_CAPTURE_KEEP", n.clone())),
             Pick::Auto => env.push(("VICTORY_CAPTURE_AUTO", "1".to_owned())),
+            Pick::Settled => env.push(("VICTORY_CAPTURE_SETTLED", "1".to_owned())),
             Pick::World(m) => env.push(("VICTORY_CAPTURE_WORLD", m.unwrap_or(50).to_string())),
             Pick::At(s) => env.push(("VICTORY_CAPTURE_AT", s.to_string())),
         }
@@ -61,6 +68,20 @@ impl Pick {
 
 /// The log line that says the capture thread finished (`--stop-on` default).
 pub const WRITTEN_LINE: &str = "frame capture written";
+
+/// The log line of `--dump-at settled` (`--stop-on` default when no capture is asked).
+pub const DUMPED_LINE: &str = "VICTORY_DUMP_AT=settled: pass targets written";
+
+/// What ends the run by default: a written capture, else a settled dump.
+pub fn default_stop(options: &crate::cli::Options) -> Option<String> {
+    options.stop_on.clone().or_else(|| {
+        if options.frame_capture.is_some() {
+            Some(WRITTEN_LINE.to_owned())
+        } else {
+            options.dump_at_settled.then(|| DUMPED_LINE.to_owned())
+        }
+    })
+}
 
 /// What a run left in `<out>/capture`.
 #[derive(Clone, Debug, PartialEq, Eq)]

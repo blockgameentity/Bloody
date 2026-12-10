@@ -207,6 +207,8 @@ pub(crate) enum Latch {
     World { min: u64, any: bool },
     /// `--capture at:<s>`: the first frame with work after `s` seconds.
     At(f64),
+    /// `--capture settled`: a lit-world frame after the compile queue drained ([`crate::settled`]).
+    Settled,
     Busy,
 }
 
@@ -220,6 +222,8 @@ impl Latch {
         } else if let Some(m) = get("VICTORY_CAPTURE_WORLD") {
             let any = get("VICTORY_CAPTURE_WORLD_INDIRECT").is_some_and(|v| v != "0");
             Latch::World { min: m.parse().unwrap_or(world::WORLD_MIN), any }
+        } else if get("VICTORY_CAPTURE_SETTLED").is_some_and(|v| v != "0") {
+            Latch::Settled
         } else if get("VICTORY_CAPTURE_AUTO").is_some_and(|v| v != "0") {
             Latch::Lit
         } else if let Some(n) = get("VICTORY_CAPTURE_FRAME").and_then(|s| s.parse().ok()) {
@@ -255,6 +259,12 @@ impl Latch {
                 (frame.work >= LIT_WORK && has(LIT_MESH) && has(LIT_DEFERRED))
                     .then(|| format!("lit world: {} draws+dispatches with {LIT_MESH} and {LIT_DEFERRED}", frame.work))
             }
+            Latch::Settled => {
+                let lines = Self::lines(frame, label);
+                let has = |s: &str| lines.iter().any(|l| l.contains(s));
+                (crate::settled::is_settled() && frame.work >= LIT_WORK && has(LIT_MESH) && has(LIT_DEFERRED))
+                    .then(|| format!("settled lit world: {} draws+dispatches, compile queue drained", frame.work))
+            }
             Latch::World { min, any } => world::world_why(frame, *min, *any),
             Latch::At(s) => world::at_why(frame, *s, world::elapsed()),
             Latch::Busy => (frame.work >= 200).then(|| format!("first frame with {} draws+dispatches", frame.work)),
@@ -277,6 +287,7 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
             state.frame = Frame::default();
             return;
         };
+        crate::settled::pending_line("capture", n + 1);
         let min = n.saturating_sub(snap::recent_frames());
         state.frame = Frame::default();
         state.initial = Some(match spill::Spill::create(dir().map_or(std::path::Path::new("."), |d| d.as_path())) {

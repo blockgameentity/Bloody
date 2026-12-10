@@ -186,6 +186,8 @@ pub struct Options {
     pub draw_limit: Option<usize>,
     /// Also dump offscreen pass targets alongside `current.png` (`--dump-passes`).
     pub dump_passes: bool,
+    /// `--dump-at settled`: dump the pass targets on the first settled frame (`VICTORY_DUMP_AT`).
+    pub dump_at_settled: bool,
     /// Pre-warm shader cache before launching the title from a `hot-shaders.txt`
     /// file or previous soak `--out` directory (`--warm-from <path>`).
     pub warm_from: Option<PathBuf>,
@@ -289,6 +291,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         stop_on_world: None,
         draw_limit: None,
         dump_passes: false,
+        dump_at_settled: false,
         warm_from: None,
         warm_all_used: false,
         warm_auto: false,
@@ -440,6 +443,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 })?);
             }
             "--dump-passes" => options.dump_passes = true,
+            "--dump-at" => match value("--dump-at")?.trim() {
+                "settled" => options.dump_at_settled = true,
+                other => anyhow::bail!("--dump-at wants `settled`, not `{other}`"),
+            },
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--warm-all-used" => options.warm_all_used = true,
             "--idle-probe" => options.idle_probe = crate::idle_probe::parse_offsets(&value("--idle-probe")?).map_err(anyhow::Error::msg)?,
@@ -449,6 +456,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--ab-warm-only" => options.ab.warm_only = true,
             "--ab-passes" => options.ab.passes = true,
             "--ab-need-gib" => options.ab.need_gib = value("--ab-need-gib")?.trim().parse().context("--ab-need-gib wants whole GiB")?,
+            "--ab-max-misses" => options.ab.max_misses = value("--ab-max-misses")?.trim().parse().context("--ab-max-misses wants a whole count")?,
             "--ab-ram-wait" => options.ab.ram_wait = seconds("--ab-ram-wait")?,
             "--warm-auto" => options.warm_auto = true,
             "--no-warm" => options.warm_auto = false,

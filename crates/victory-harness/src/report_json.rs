@@ -115,7 +115,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"footprint\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"footprint\":{},\"pending_at\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -183,6 +183,7 @@ impl Report {
             self.perf.as_ref().map_or_else(|| "null".to_owned(), crate::perf::Perf::json),
             self.lit_world.as_ref().map_or_else(|| "null".to_owned(), crate::lit_world::LitWorld::json),
             self.footprint.as_ref().map_or_else(|| "null".to_owned(), crate::footprint::Footprint::json),
+            self.pending_at.as_ref().map_or_else(|| "null".to_owned(), |p| p.json(self.blocker.as_ref().map(|b| b.unbound_dispatches))),
         )
     }
 

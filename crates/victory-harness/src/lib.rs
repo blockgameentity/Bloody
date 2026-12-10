@@ -25,6 +25,8 @@ pub mod hot_pipelines;
 pub mod hot_shaders;
 pub mod idle_probe;
 pub mod lit_clock;
+pub mod pending_at;
+pub mod ab_misses;
 pub mod milestones;
 pub mod milestones_report;
 pub mod kernel_fault;

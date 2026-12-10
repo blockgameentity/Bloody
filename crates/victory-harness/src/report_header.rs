@@ -141,6 +141,9 @@ impl Report {
         if let Some(zero_pass) = &self.zero_pass {
             lines.extend(zero_pass.lines());
         }
+        if let Some(p) = &self.pending_at {
+            lines.push(p.line(self.blocker.as_ref().map(|b| b.unbound_dispatches)));
+        }
         if let Some(blocker) = &self.blocker {
             lines.extend(blocker.lines());
         }

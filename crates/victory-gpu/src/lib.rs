@@ -161,6 +161,7 @@ pub mod root;
 // rendering pass will name. Not gated: it is `victory_vulkan`'s device and
 // `victory_shader`'s translation, neither of which is host D3D12.
 pub mod screenshot;
+mod settled;
 pub mod target;
 pub mod window;
 mod root_portable;

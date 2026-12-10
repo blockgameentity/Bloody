@@ -207,7 +207,9 @@ impl Setup {
                 .draw_limit
                 .map(|n| ("VICTORY_DRAW_LIMIT", n.to_string())),
         )
-        .envs(options.dump_passes.then_some(("VICTORY_PASS_TARGETS", "1")))
+        .envs((options.dump_passes || options.dump_at_settled).then_some(("VICTORY_PASS_TARGETS", "1")))
+        .envs(options.dump_at_settled.then_some(("VICTORY_DUMP_AT", "settled")))
+        .envs((options.dump_at_settled && options.screenshot.is_none()).then(|| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))))
         .envs(extra_env.iter().copied());
     cmd
     }

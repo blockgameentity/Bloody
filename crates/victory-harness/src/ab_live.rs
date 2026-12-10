@@ -97,6 +97,11 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
             result.aborted = Some(sign.clone());
             aborted = Some(format!("{}: card-level sign: {sign}", side.name));
         }
+        result.misses = crate::ab_misses::Misses::load(&opts.out, report.pipelines.as_ref());
+        result.invalid = result.misses.as_ref().and_then(|m| m.invalid(ab.max_misses));
+        if let Some(why) = &result.invalid {
+            println!("ab-live       {} INVALID: {why}", side.name);
+        }
         results.push(result);
         write(options, &results, aborted.as_deref())?;
         if aborted.is_some() {

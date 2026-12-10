@@ -111,3 +111,8 @@ fn batch(seen: &Seen, total: u64) {
         tracing::info!("unbound-top|{}|{}|{}|{}", e.code, e.last.elapsed().as_millis(), e.count, e.stages);
     }
 }
+
+/// Binds of no pipeline so far (the settled-frame gate).
+pub(crate) fn total() -> u64 {
+    TOTAL.load(Ordering::Relaxed)
+}

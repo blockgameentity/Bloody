@@ -1,0 +1,185 @@
+//! "Settled" frames: `--capture settled` (`VICTORY_CAPTURE_SETTLED=1`) and `--dump-at settled`
+//! (`VICTORY_DUMP_AT=settled`) wait for the first frame after the compile queue has drained, instead
+//! of the first world frame (lw2 took one with 2,727 binds pending and 5,657 `pipe:0x0`).
+//!
+//! A present is *settled* once all of this held for `VICTORY_SETTLED_HOLD_S` (default 2) seconds:
+//! every compile lane is empty, no bind waited on a worker, null binds (binds of no pipeline) are at
+//! most `VICTORY_SETTLED_MAX_NULL` (default 10) per 10 s, and the frame's size (draws + dispatches
+//! since the last present) stays within 10 % of the last one (the cheap stand-in for a stable lit
+//! score; the harness holds the real one). `pending_line` logs what was pending at the frame a
+//! capture or dump took, whichever latch took it, for the report's "pending at capture" line.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use parking_lot::Mutex;
+
+/// What one present looked like.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sample {
+    pub at_s: f64,
+    pub queued: u64,
+    pub pending_binds: u64,
+    pub null_binds: u64,
+    pub work: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Tracker {
+    hold_s: f64,
+    max_null_per_10s: f64,
+    /// Since when every condition held.
+    since: Option<f64>,
+    last: Option<Sample>,
+    /// `(time, null total)` at the start of the window.
+    null_base: Option<(f64, u64)>,
+}
+
+impl Tracker {
+    pub(crate) fn new(hold_s: f64, max_null_per_10s: f64) -> Tracker {
+        Tracker { hold_s, max_null_per_10s, ..Tracker::default() }
+    }
+
+    /// Feeds one present; true when the frame is settled.
+    pub(crate) fn observe(&mut self, s: Sample) -> bool {
+        let prev = self.last.replace(s);
+        let (t0, n0) = *self.null_base.get_or_insert((s.at_s, s.null_binds));
+        let span = (s.at_s - t0).max(1.0);
+        let null_rate = (s.null_binds.saturating_sub(n0)) as f64 * 10.0 / span;
+        // Slide the null window once it is older than 10 s.
+        if s.at_s - t0 >= 10.0 {
+            self.null_base = Some((s.at_s, s.null_binds));
+        }
+        let steady = prev.is_some_and(|p| p.work > 0 && s.work.abs_diff(p.work) * 10 <= p.work);
+        let quiet = s.queued == 0 && s.pending_binds == prev.map_or(s.pending_binds, |p| p.pending_binds) && null_rate <= self.max_null_per_10s && s.work > 0;
+        if quiet && steady {
+            let since = *self.since.get_or_insert(s.at_s);
+            s.at_s - since >= self.hold_s
+        } else {
+            self.since = None;
+            false
+        }
+    }
+}
+
+struct State {
+    tracker: Tracker,
+    prev_work: u64,
+    dumped: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static SETTLED: AtomicBool = AtomicBool::new(false);
+
+fn start() -> Instant {
+    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(Instant::now)
+}
+
+fn env_f(key: &str, default: f64) -> f64 {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// `VICTORY_CAPTURE_SETTLED=1` or `VICTORY_DUMP_AT=settled`.
+pub(crate) fn wanted() -> (bool, bool) {
+    let on = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.is_empty() && v != "0");
+    (on("VICTORY_CAPTURE_SETTLED"), std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "settled"))
+}
+
+/// The live counters, as a sample.
+pub(crate) fn sample() -> Sample {
+    let work = victory_vulkan::command::issued::draws().0 + victory_vulkan::command::issued::dispatches().0;
+    Sample {
+        at_s: start().elapsed().as_secs_f64(),
+        queued: crate::pipeline::queue_total(),
+        pending_binds: crate::pipeline::pending_binds(),
+        null_binds: crate::pipeline::null_bind_total(),
+        work,
+    }
+}
+
+/// Whether the last present was settled (what `Latch::Settled` asks).
+pub(crate) fn is_settled() -> bool {
+    SETTLED.load(Ordering::Relaxed)
+}
+
+/// The log line a reader gets as "pending at capture".
+pub(crate) fn pending_line(what: &str, frame: u64) {
+    let s = sample();
+    tracing::info!(
+        frame,
+        queued = s.queued,
+        pending_binds = s.pending_binds,
+        null_binds = s.null_binds,
+        "pending at {what}: frame={frame} queued={} pending_binds={} null_binds={}",
+        s.queued,
+        s.pending_binds,
+        s.null_binds
+    );
+}
+
+/// Called at every present, before the capture latch. Cheap when nothing asked for "settled".
+pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
+    let (capture, dump) = wanted();
+    if !capture && !dump {
+        return;
+    }
+    let mut guard = STATE.lock();
+    let st = guard.get_or_insert_with(|| State {
+        tracker: Tracker::new(env_f("VICTORY_SETTLED_HOLD_S", 2.0), env_f("VICTORY_SETTLED_MAX_NULL", 10.0)),
+        prev_work: 0,
+        dumped: false,
+    });
+    let mut s = sample();
+    let total = s.work;
+    s.work = total.saturating_sub(st.prev_work);
+    st.prev_work = total;
+    let settled = st.tracker.observe(s);
+    SETTLED.store(settled, Ordering::Relaxed);
+    if settled && dump && !st.dumped {
+        st.dumped = true;
+        drop(guard);
+        if let Some(queue) = crate::record::shared() {
+            let dir = std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+            crate::screenshot::dump_pass_targets(queue.device(), &dir, frame, shown);
+            tracing::info!(frame, "VICTORY_DUMP_AT=settled: pass targets written");
+            pending_line("dump", frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(at_s: f64, queued: u64, nulls: u64, work: u64) -> Sample {
+        Sample { at_s, queued, pending_binds: 0, null_binds: nulls, work }
+    }
+
+    #[test]
+    fn a_busy_queue_is_never_settled() {
+        let mut t = Tracker::new(2.0, 10.0);
+        for i in 0..20 {
+            assert!(!t.observe(s(i as f64, 5, 0, 1000)));
+        }
+    }
+
+    #[test]
+    fn settles_after_the_hold_once_the_queue_drains() {
+        let mut t = Tracker::new(2.0, 10.0);
+        assert!(!t.observe(s(0.0, 9, 0, 1000)));
+        assert!(!t.observe(s(1.0, 0, 0, 1000))); // steady needs a previous frame, hold starts
+        assert!(!t.observe(s(2.0, 0, 0, 1000)));
+        assert!(t.observe(s(3.0, 0, 0, 1000)));
+    }
+
+    #[test]
+    fn null_binds_over_the_rate_or_a_size_jump_reset_the_hold() {
+        let mut t = Tracker::new(1.0, 10.0);
+        t.observe(s(0.0, 0, 0, 1000));
+        t.observe(s(1.0, 0, 0, 1000));
+        assert!(t.observe(s(2.0, 0, 0, 1000)));
+        assert!(!t.observe(s(3.0, 0, 0, 1500)), "size jumped 50 %");
+        assert!(!t.observe(s(4.0, 0, 500, 1500)), "500 nulls in 4 s");
+    }
+}
