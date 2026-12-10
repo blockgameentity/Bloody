@@ -16,6 +16,7 @@ mod keep;
 mod reloc;
 mod retranslate;
 mod memguard;
+mod memory_dl;
 mod memory;
 pub mod passes;
 mod pipes;

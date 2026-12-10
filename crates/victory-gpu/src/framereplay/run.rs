@@ -116,7 +116,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
         let _ = writeln!(text, "WARNING: {skipped_slots} descriptor slot(s) name a view or image the capture does not hold and were left unset");
     }
     // Memory and the parameter ring.
-    let (loaded, mapped) = memory::load(&meta, |name, dst| open.blob_into(name, dst).map_err(|e| e.to_string()))?;
+    let (mut loaded, mapped) = memory::load(&meta, device, |name, dst| open.blob_into(name, dst).map_err(|e| e.to_string()))?;
     // The guard table must hold this process's imports before anything reads it (only the title's queue flushes it).
     victory_vulkan::sanitize::flush_if_dirty();
     let mut restamped = 0;
@@ -128,6 +128,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let moves = if opts.relocate { loaded.moves.clone() } else { Vec::new() };
     if !moves.is_empty() {
         relocated += memory::relocate_mapped(&mapped, &moves);
+    }
+    if let Some(dl) = loaded.dl.as_ref() {
+        let copied = dl.fill(&mapped, &mut loaded.hosts);
+        let _ = writeln!(text, "memory: VICTORY_REPLAY_DEVICE_LOCAL: {} MiB in {} device-local heaps (not imported host pages)", copied >> 20, dl.heaps.len());
     }
     for ring in &meta.ring {
         let mut bytes = open.blob(&ring.section).map_err(|e| e.to_string())?;
