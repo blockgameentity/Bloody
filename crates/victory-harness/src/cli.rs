@@ -193,6 +193,8 @@ pub struct Options {
     pub warm_all_used: bool,
     /// Run the automatic pipeline warm before a game-loading run (`--warm-auto`; off by default, it is heavy).
     pub warm_auto: bool,
+    /// `--ab-live` and its helpers: the sides and how they are warmed and loaded.
+    pub ab: crate::ab_sides::AbOptions,
     /// Do not seed an empty `VICTORY_PIPELINE_CACHE_DIR` from the shared cache (`--cold-cache`).
     pub cold_cache: bool,
     /// Wall-clock cap counted from child start (`--max-wall SECONDS`), 0 = none.
@@ -286,6 +288,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         warm_from: None,
         warm_all_used: false,
         warm_auto: false,
+        ab: crate::ab_sides::AbOptions::default(),
         cold_cache: false,
         max_wall: Duration::ZERO,
         blocker_of: None,
@@ -433,6 +436,12 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--dump-passes" => options.dump_passes = true,
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--warm-all-used" => options.warm_all_used = true,
+            "--ab-live" => options.ab.sides = crate::ab_sides::parse_sides(&value("--ab-live")?)?,
+            "--ab-skip-warm" => options.ab.skip_warm = true,
+            "--ab-warm-only" => options.ab.warm_only = true,
+            "--ab-passes" => options.ab.passes = true,
+            "--ab-need-gib" => options.ab.need_gib = value("--ab-need-gib")?.trim().parse().context("--ab-need-gib wants whole GiB")?,
+            "--ab-ram-wait" => options.ab.ram_wait = seconds("--ab-ram-wait")?,
             "--warm-auto" => options.warm_auto = true,
             "--no-warm" => options.warm_auto = false,
             "--cold-cache" => options.cold_cache = true,
@@ -500,7 +509,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         + usize::from(options.bisect_hidden.is_some())
         + usize::from(options.bisect.is_some())
         + usize::from(options.bisect_gpu)
-        + usize::from(options.bisect_world);
+        + usize::from(options.bisect_world)
+        + usize::from(!options.ab.sides.is_empty());
     if modes > 1 {
         anyhow::bail!(
             "--bisect, --bisect-gpu, --bisect-blank, --bisect-hidden and --bisect-world are separate modes"

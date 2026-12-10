@@ -4,6 +4,9 @@
 
 // `main.rs` keeps its own list: a binary reads as the CLI it is, and the two
 // lists are the same module files either way.
+pub mod ab_live;
+pub mod ab_report;
+pub mod ab_sides;
 pub mod bisect_blank;
 pub mod bisect_hidden;
 pub mod bisect_world;
