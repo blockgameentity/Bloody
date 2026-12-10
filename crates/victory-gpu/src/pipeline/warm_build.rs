@@ -89,6 +89,7 @@ fn save_caches() {
 /// default `threads`).
 pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: usize) -> Report {
     let began = Instant::now();
+    super::vk_cache::compute_saves_by_caller();
     super::big_gate::set_max(threads);
     let giant = std::env::var("VICTORY_WARM_GIANT_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(threads);
     super::giant_permit::set_max_parallel(giant.max(1));

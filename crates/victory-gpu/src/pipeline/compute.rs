@@ -453,11 +453,11 @@ fn made(
 ) -> Built {
     let hash = shader.hash();
     victory_vulkan::shader_stats::log(device, pipeline.handle(), &labelled(shader));
-    if !cached && spirv.len() > SERIALIZED_SPIRV {
-        super::vk_cache::save_compute_now();
-    } else {
-        super::vk_cache::save_compute_soon();
-    }
+    // A giant used to be written at once (`save_compute_now`): one ~570 MB
+    // merge-and-write per cold giant came to 50 GB in 14 min of `precompile
+    // --giants` (gwarm-2). The spaced writer keeps it within
+    // `COMPUTE_SAVE_GAP` and the exit and signal saves cover the rest.
+    super::vk_cache::save_compute_soon();
     crate::frame_dump::label_pipeline(
         victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
         format!("compute:{}", victory_shaders::names::label(&hash.to_string())),

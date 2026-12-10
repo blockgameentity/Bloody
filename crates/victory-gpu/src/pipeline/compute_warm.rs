@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::hot_pipelines::{Entry, parse_line};
 
 /// How often the cache file is written while compiles go on.
-pub const SAVE_EVERY: Duration = Duration::from_secs(60);
+pub const SAVE_EVERY: Duration = Duration::from_secs(300);
 
 /// How often the warm looks at its own memory.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
@@ -228,6 +228,7 @@ pub struct Done<'a> {
 /// `giant_permit` (`threads` at once while `MemAvailable` allows).
 pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> Report {
     let began = Instant::now();
+    super::vk_cache::compute_saves_by_caller();
     let threads = threads.clamp(1, jobs.len().max(1));
     super::giant_permit::set_max_parallel(threads);
     let next = AtomicUsize::new(0);
