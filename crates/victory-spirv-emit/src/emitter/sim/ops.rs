@@ -340,18 +340,27 @@ pub(super) fn exec(
             }
             c => out(if c.b() { v(3) } else { v(4) }),
         },
-        170 => bool_(v(2).u() == v(3).u()),
-        171 => bool_(v(2).u() != v(3).u()),
-        172 => bool_(v(2).u() > v(3).u()),
+        170 | 171 | 172 | 174 | 178 => {
+            // 64-bit operands compare whole (an address against a limit).
+            let (a, b) = match (v(2), v(3)) {
+                (Val::Long(a), Val::Long(b)) => (a, b),
+                (a, b) => (u64::from(a.u()), u64::from(b.u())),
+            };
+            bool_(match op {
+                170 => a == b,
+                171 => a != b,
+                172 => a > b,
+                174 => a >= b,
+                _ => a <= b,
+            })
+        }
         173 => bool_(signed(2) > signed(3)),
-        174 => bool_(v(2).u() >= v(3).u()),
         175 => bool_(signed(2) >= signed(3)),
         176 => match (v(2), v(3)) {
             (Val::Long(a), Val::Long(b)) => bool_(a < b),
             (a, b) => bool_(a.u() < b.u()),
         },
         177 => bool_(signed(2) < signed(3)),
-        178 => bool_(v(2).u() <= v(3).u()),
         179 => bool_(signed(2) <= signed(3)),
         180..=191 => match (v(2), v(3)) {
             (Val::Double(a), Val::Double(b)) => {

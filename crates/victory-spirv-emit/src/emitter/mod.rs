@@ -159,6 +159,8 @@ mod tests_mad64;
 #[cfg(test)]
 mod tests_global_atomic;
 #[cfg(test)]
+mod tests_global_mem;
+#[cfg(test)]
 mod tests_diff5;
 #[cfg(test)]
 mod tests_diff6;

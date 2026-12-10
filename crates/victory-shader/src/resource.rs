@@ -695,10 +695,24 @@ impl<'a> Tracer<'a> {
             // and that is refused rather than guessed at.
             if crate::emit::register_address() && extra.dynamic.is_none() {
                 let register = self.register_base(s.dynamic, hi);
-                if let Some(register) = register {
+                if let Some(mut register) = register {
+                    // The register file holds the *whole* low dword (constants
+                    // already added) and a high dword that already includes
+                    // their carry: `lo` is the truth, and only the
+                    // instruction's own offset is left. (`s.dynamic` plus a
+                    // separate offset counted that carry twice: `v_add_co_u32
+                    // lo, vcc, -16, lo` + `v_add_co_ci_u32 hi, vcc, 0, hi`
+                    // addressed 4 GiB off.)
+                    let offset = match lo {
+                        Term::Value(full) => {
+                            register.lo = full;
+                            extra.offset
+                        }
+                        Term::Const(_) => s.offset.wrapping_add(extra.offset),
+                    };
                     return Ok(Address {
                         param: REGISTER,
-                        offset: s.offset.wrapping_add(extra.offset),
+                        offset,
                         dynamic: None,
                         register: Some(register),
                     });
@@ -727,7 +741,8 @@ impl<'a> Tracer<'a> {
                 };
                 return Ok(Address {
                     param: REGISTER,
-                    offset: s.offset.wrapping_add(extra.offset),
+                    // `lo_val` is the whole low dword, constants included.
+                    offset: extra.offset,
                     dynamic: None,
                     register: Some(Register {
                         lo: lo_val,
@@ -793,7 +808,8 @@ impl<'a> Tracer<'a> {
                 };
                 return Ok(Address {
                     param: REGISTER,
-                    offset: s.offset.wrapping_add(extra.offset),
+                    // `lo_val` is the whole low dword, constants included.
+                    offset: extra.offset,
                     dynamic: None,
                     register: Some(Register {
                         lo: lo_val,
