@@ -64,7 +64,7 @@ const PROBES: [&str; 5] = [
     "VICTORY_EMIT_DUMP",
 ];
 
-const KEYED: [&str; 43] = [
+const KEYED: [&str; 44] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -126,6 +126,7 @@ const KEYED: [&str; 43] = [
     // where the operands are proven finite/non-zero (`victory-spirv-emit`, `finite`).
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_PTR_FORM",
+    "VICTORY_GUARD_TABLE_REGS",
     // AMD's unsigned divide lifted to `OpUDiv`/`OpUMod` or left expanded.
     "VICTORY_LIFT_UDIV",
     // `1` exchanges cross-half `v_readlane` through shared memory (opt-in).

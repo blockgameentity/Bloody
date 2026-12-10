@@ -153,6 +153,8 @@ mod tests_lds;
 #[cfg(test)]
 mod tests_lds_exact;
 #[cfg(test)]
+mod tests_guard_regs;
+#[cfg(test)]
 mod tests_barrier_flow;
 #[cfg(test)]
 mod tests_lds_barrier;
