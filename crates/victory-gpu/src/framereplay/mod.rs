@@ -210,11 +210,13 @@ pub fn submissions(path: &Path) -> Result<String, String> {
         let lane = open.meta.submissions.get(i).map_or("?", |m| m.lane.as_str());
         let counts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let _ = writeln!(s, "{i:4} {lane:8} {}", counts.join(","));
-        for r in ran.iter().take(8) {
+        // `VICTORY_REPLAY_LIST_ALL=1`: every dispatch, not the first eight.
+        let shown = if std::env::var_os("VICTORY_REPLAY_LIST_ALL").is_some_and(|v| v == "1") { ran.len() } else { 8 };
+        for r in ran.iter().take(shown) {
             let _ = writeln!(s, "       dispatch {r}");
         }
-        if ran.len() > 8 {
-            let _ = writeln!(s, "       ... {} more dispatches", ran.len() - 8);
+        if ran.len() > shown {
+            let _ = writeln!(s, "       ... {} more dispatches", ran.len() - shown);
         }
     }
     Ok(s)
