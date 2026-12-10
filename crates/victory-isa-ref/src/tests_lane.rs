@@ -1,7 +1,7 @@
 //! The cross-lane permutations at 64 lanes: what a wave64 program reads where
 //! a 32-lane host would read its own half, from the ISA manual.
 
-use crate::lane::{dpp_writes, dpp8, dpp16, first_active, quad_perm, readlane, swizzle};
+use crate::lane::{dpp_writes, dpp8, dpp16, first_active, permlanex16, quad_perm, readlane, swizzle};
 use crate::op::Op;
 use crate::reg::{Lanes, WAVE_LANES};
 use crate::run::{Operands, Source, run_wave};
@@ -327,4 +327,25 @@ fn the_wave_is_64_lanes_wide() {
     let values = counting();
     assert_eq!(values[63], 0x100 + 63);
     assert_ne!(values[0], values[32]);
+}
+
+// --- v_permlanex16_b32 -------------------------------------------------------
+
+/// Each lane reads the opposite row of its 32-lane half, at the selector's
+/// position: selectors `0x76543210` / `0xfedcba98` are the identity, `-1` is
+/// lane 15 of the other row for every lane, and the pairs are (0,1) and (2,3).
+#[test]
+fn permlanex16_swaps_rows_inside_each_32_lane_half() {
+    for lane in 0..64usize {
+        assert_eq!(permlanex16(0x7654_3210, 0xfedc_ba98, lane), (lane ^ 16), "identity {lane}");
+        assert_eq!(permlanex16(!0, !0, lane), ((lane ^ 16) & !15) | 15, "all 15s {lane}");
+        assert_eq!(permlanex16(0, 0, lane), (lane ^ 16) & !15, "all 0s {lane}");
+    }
+    assert_eq!(permlanex16(!0, !0, 40), 63);
+    let out = run_wave(
+        Op::VPermlanex16B32,
+        &Operands::with(&[counting_source(), Source::of(!0), Source::of(!0)]),
+        64,
+    );
+    assert_eq!(out.vector[40], 0x100 + 63);
 }

@@ -74,6 +74,11 @@ pub(crate) struct LaneXchg {
     pub(crate) collective: bool,
     /// That instruction's own lane-active bit, when the lane analysis gave it a guard.
     pub(crate) active: Option<Id>,
+    /// The exact mode: the console wave is the whole workgroup, every exchange
+    /// is two workgroup barriers at a point every invocation reaches, no poll.
+    pub(crate) exact: bool,
+    /// The block being emitted is a uniform point of the exact plan.
+    pub(crate) site_ok: bool,
 }
 
 impl LaneXchg {
@@ -94,6 +99,9 @@ impl LaneXchg {
         // a dispatch of many workgroups whose partner half is absent pays it per
         // workgroup.
         let mode = std::env::var("VICTORY_LANE_XCHG").unwrap_or_default();
+        if !matches!(mode.as_str(), "1" | "2" | "rendezvous") {
+            return Self::analyze_exact(program, ir, st, host_lanes, mode == "0");
+        }
         if program.stage != HwStage::Cs
             || !ir.wave64
             || host_lanes >= wave::CONSOLE_WAVE
@@ -154,6 +162,8 @@ impl LaneXchg {
             spent: None,
             collective: false,
             active: None,
+            exact: false,
+            site_ok: false,
         }
     }
 
@@ -163,6 +173,10 @@ impl LaneXchg {
             let u32_ty = module.u32_ty;
             let arr = module.builder().array(u32_ty, size);
             self.var = Some(module.global(arr, StorageClass::Workgroup).id);
+            if self.exact {
+                let arr = module.builder().array(u32_ty, size);
+                self.aux = Some(module.global(arr, StorageClass::Workgroup).id);
+            }
             if self.spin {
                 let arr = module.builder().array(u32_ty, size);
                 self.counters = Some(module.global(arr, StorageClass::Workgroup).id);

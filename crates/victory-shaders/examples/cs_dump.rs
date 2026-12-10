@@ -9,6 +9,10 @@ use victory_spirv_emit::driver::translate_program;
 
 fn main() {
     let mut args = std::env::args().skip(1);
+    // The device states the width in a run; this static tool reads the variable its doc names.
+    if let Some(w) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_host_max_wave(w);
+    }
     let data = std::fs::read(args.next().expect("archive")).expect("read");
     let out = std::path::PathBuf::from(args.next().expect("out dir"));
     let only: Vec<String> = args.collect();
@@ -25,7 +29,14 @@ fn main() {
         let Some(cs) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else { return };
         let label = victory_shader::emit::with_program(&hash, || translate_program(&cs));
         match label {
-            Ok(t) => std::fs::write(out.join(format!("{hash}.spv")), t.spirv).expect("write"),
+            Ok(t) => {
+                // `CS_DUMP_LIST=1`: one `hash ok bytes` line per program, nothing written (a census).
+                if std::env::var_os("CS_DUMP_LIST").is_some() {
+                    println!("{hash} ok {}", t.spirv.len());
+                } else {
+                    std::fs::write(out.join(format!("{hash}.spv")), t.spirv).expect("write");
+                }
+            }
             Err(e) => eprintln!("{hash}: {e}"),
         }
     });

@@ -21,6 +21,9 @@ impl<'a> Emitter<'a> {
     /// anywhere (PLAN §24 R7). A wave32 program is never refused: no lane of it
     /// crosses a wave.
     pub(crate) fn lane_past_host_wave(&self, inst: &Inst, lane: Option<Operand>) -> Option<Error> {
+        if self.lane_xchg.exact && self.lane_xchg.site_ok && self.can_exchange() && matches!(inst.name(), "v_readlane_b32" | "v_readfirstlane_b32") {
+            return None;
+        }
         if !self.split_wave() {
             return None;
         }

@@ -184,7 +184,7 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     });
     let (module, registers) = translated
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
-        .map_err(|e| format!("translate: {}", e.to_string().chars().take(80).collect::<String>()))?;
+        .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?;
     if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
         let _ = std::fs::write(format!("{dir}/wg-{host}-{}.spv", program.code.len()), &module);
     }

@@ -47,7 +47,7 @@ impl Hooks for SimHooks {
         self.mem.write(address, bytes, value);
     }
     fn step_limit(&self) -> u64 {
-        300_000
+        std::env::var("ARCHDIFF_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(300_000)
     }
     fn mesh_sync(&mut self) -> Option<Vec<u32>> {
         self.sync.clone()

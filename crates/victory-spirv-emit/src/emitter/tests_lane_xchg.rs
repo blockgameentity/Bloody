@@ -260,15 +260,52 @@ fn the_rendezvous_polls_share_a_total_budget() {
     assert!(has(SPIN_LIMIT) && has(TOTAL_SPIN_LIMIT));
 }
 
-/// With `VICTORY_LANE_XCHG` unset the rendezvous is off: a read of lane 63 on a
-/// 32-lane host is refused by name, as before it existed. World loads with it on
-/// still ended in Xid 109 (`CS_GenerateShaderBinOffsets`); a refusal drops the
-/// pipeline's work instead of risking the card.
+/// With `VICTORY_LANE_XCHG` unset a console wave64 that is the whole workgroup
+/// (64 invocations) gets the exact exchange (`lane_exact.rs`): two workgroup
+/// barriers at a point every invocation reaches, no atomics and no poll.
 #[test]
-fn the_default_is_the_refusal_not_the_rendezvous() {
+fn the_default_is_the_exact_barrier_exchange_not_the_rendezvous() {
     let _guard = WAVE.lock();
     // SAFETY: the lock is held; nextest runs each test in its own process.
     unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 16);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(count(&module, Op::ControlBarrier), 2, "store, meet, read, meet");
+    assert_eq!(count(&module, Op::AtomicIAdd), 0, "no arrival counters");
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
+}
+
+/// A lane below 32 is read exactly too: the upper host half names the *lower*
+/// half's lane 31 (the scan carry of `CS_GenerateShaderBinOffsets`, `0xd8`).
+#[test]
+fn readlane_31_is_exchanged_for_the_upper_half() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("VICTORY_LANE_XCHG");
+        std::env::set_var("VICTORY_LANE_EXACT", "all");
+    }
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = vop3(0x360, 3, [V0 + 8, 128 + 31, 0]);
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 16);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(count(&module, Op::ControlBarrier), 2);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0, "not the own half's lane 31");
+}
+
+/// `VICTORY_LANE_EXACT=0` restores the refusal by name.
+#[test]
+fn the_exact_exchange_can_be_turned_off() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("VICTORY_LANE_XCHG");
+        std::env::set_var("VICTORY_LANE_EXACT", "0");
+    }
     victory_shader::emit::set_host_max_wave(32);
     let mut words = vop3(0x360, 3, [V0 + 8, 128 + 63, 0]);
     words.push(0xBF81_0000);

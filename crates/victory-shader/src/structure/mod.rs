@@ -148,9 +148,40 @@ impl Structured {
     }
 }
 
+/// Whether block `b` ends in a forward branch that only skips work for a wave
+/// with no lane in a mask (`s_cbranch_execz`: with no lane in EXEC every instruction of the region is a no-op) over a region
+/// that never ends the program. A wave64 that is a whole host workgroup runs
+/// its two host subgroups through such a region together (`structure_with`
+/// with `skip_free`), so a cross-half exchange inside it is reached by every
+/// invocation; each instruction in it keeps its own lane guard.
+pub fn mask_skip(p: &Program, b: usize) -> bool {
+    let Exit::Branch { taken, .. } = p.blocks[b].exit else {
+        return false;
+    };
+    let Some(last) = p.blocks[b].insts.last() else {
+        return false;
+    };
+    if !matches!(last.name(), "s_cbranch_execz") {
+        return false;
+    }
+    let (from, to) = (p.blocks[b].offset, p.blocks[taken].offset);
+    to > from
+        && !p
+            .blocks
+            .iter()
+            .any(|k| k.offset > from && k.offset < to && matches!(k.exit, Exit::End | Exit::Indirect))
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
+    structure_with(program, false)
+}
+
+/// [`structure`], optionally with every [`mask_skip`] branch never taken: the
+/// region it jumps over is entered by all lanes and guarded per instruction.
+pub fn structure_with(program: &Program, skip_free: bool) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.skip_free = skip_free;
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -200,6 +231,8 @@ struct Lanes<'a> {
     when: Vec<Option<Bool>>,
     /// See [`Structured::active`].
     active: HashSet<Value>,
+    /// Branches of [`mask_skip`] are never taken.
+    skip_free: bool,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each

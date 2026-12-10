@@ -400,13 +400,13 @@ impl Native<'_> {
                 (*dst, s, None, imm.map_or(0, |i| u32::from(i)))
             }
             Fields::Valu(v) => {
-                if (v.dpp.is_some() && !self.full) || (v.opsel != 0 && name.contains("16")) {
+                if (v.dpp.is_some() && !self.full) || (v.opsel != 0 && name.contains("16") && !name.starts_with("v_permlane")) {
                     return Err(format!("ref: modifier (dpp/opsel) on {name}"));
                 }
                 if v.sdwa.is_some() && matches!(info.dest, Dest::Vcc | Dest::Exec) {
                     return Err(format!("ref: sdwa compare {name}"));
                 }
-                if !self.full && name.contains("readlane") && name != "v_readfirstlane_b32" {
+                if !self.full && (name.contains("readlane") || name.starts_with("v_permlane")) && name != "v_readfirstlane_b32" {
                     return Err("ref: single-lane model has no readlane".into());
                 }
                 (v.dst, v.src.clone(), Some(v), 0)

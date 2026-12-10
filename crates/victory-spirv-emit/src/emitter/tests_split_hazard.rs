@@ -13,6 +13,10 @@ use super::tests_valu::{V0, V1, smov, vop1};
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 fn program(words: &[u32]) -> NativeProgram {
+    // These tests are about the recorder; the exact exchange (`lane_exact.rs`) answers a
+    // 64-invocation workgroup's readfirstlane without a hazard, so it is off here.
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT", "0") };
     NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
