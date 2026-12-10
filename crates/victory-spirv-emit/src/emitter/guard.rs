@@ -110,6 +110,9 @@ impl<'a> Emitter<'a> {
 
     /// Runs one instruction of block `i` under its guard.
     pub(crate) fn guarded(&mut self, b: &mut Builder, i: usize, at: usize, inst: &Inst) {
+        self.lane_xchg.site_ok = self.lane_xchg.exact
+            && self.lane_xchg.uniform.get(i).copied().unwrap_or(false)
+            && (self.machine.is_none() || i == 0);
         // A barrier is **never** per-lane, whatever guard the lane analysis
         // put on it.
         //

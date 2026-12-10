@@ -63,6 +63,8 @@ mod image_store;
 mod interp;
 mod lane_ops;
 mod lane_rendezvous;
+mod lane_exact;
+pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
 mod lane_xchg;
 pub mod split_hazard;
 mod split_uniform;

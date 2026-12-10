@@ -129,6 +129,9 @@ impl Emitter<'_> {
     }
     /// Whether the exchange is declared and initialised for this program.
     pub(crate) fn can_exchange(&self) -> bool {
+        if self.lane_xchg.exact {
+            return self.lane_xchg.site_ok && self.split_wave();
+        }
         self.lane_xchg.spin && self.lane_xchg.phase.is_some() && self.split_wave()
     }
 
@@ -154,6 +157,9 @@ impl Emitter<'_> {
         mine: [Id; 2],
         from: Id,
     ) -> Option<[Id; 2]> {
+        if self.lane_xchg.exact {
+            return self.wave_exchange_exact(b, mine, from);
+        }
         let (Some(xchg), Some(aux), Some(count), Some(phase)) = (
             self.lane_xchg.var,
             self.lane_xchg.aux,

@@ -1,0 +1,168 @@
+//! The exact cross-half exchange of a console wave64 that is the whole host
+//! workgroup (64 invocations, two host subgroups of 32).
+//!
+//! No rendezvous, no poll: every invocation stores its words in a workgroup
+//! slot, all meet at an `OpControlBarrier`, each reads the slot of the lane it
+//! wants, and a second barrier keeps the next exchange from overwriting a word
+//! a slower half has not read. That is legal only where every invocation of the
+//! workgroup arrives, so the plan has two halves:
+//!
+//! * the structuriser does not skip a region over a wave-wide mask test
+//!   (`s_cbranch_execz` / `vccz` forward, [`victory_shader::structure::mask_skip`]):
+//!   both halves enter it and each instruction keeps its lane guard, which is
+//!   what the console does (a lane outside EXEC changes nothing);
+//! * an exchange is made only in a block every invocation runs exactly once
+//!   (post-dominates the entry, outside any cycle, before any guarded exit),
+//!   judged on that graph. Anywhere else the old answer stands.
+//!
+//! `VICTORY_LANE_EXACT=0` turns the plan off; `VICTORY_LANE_XCHG=1|rendezvous`
+//! keeps the barrier-at-uniform-points and the bounded poll respectively.
+
+use victory_shader::ir::Program;
+use victory_shader::native::{HwStage, NativeProgram, StageIo};
+use victory_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+use super::lane_rendezvous::is_collective_kind;
+use super::lds_barrier::{blocks_in_cycles, reachable_from_entry};
+use super::{lane_xchg::LaneXchg, wave};
+
+/// Whether `program` gets the exact plan: a compute wave64 that is a whole
+/// workgroup of 64 invocations on a host of narrower waves, reading across the
+/// halves somewhere.
+pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
+    if std::env::var("VICTORY_LANE_EXACT").is_ok_and(|v| v == "0")
+        || matches!(
+            std::env::var("VICTORY_LANE_XCHG").unwrap_or_default().as_str(),
+            "1" | "2" | "rendezvous"
+        )
+    {
+        return false;
+    }
+    if program.stage != HwStage::Cs || !ir.wave64 || wave::host_lanes() >= wave::CONSOLE_WAVE {
+        return false;
+    }
+    let StageIo::Cs(cs) = &program.io else {
+        return false;
+    };
+    cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
+        && ir.blocks.iter().any(|blk| blk.insts.iter().any(is_collective_kind))
+}
+
+impl LaneXchg {
+    /// The plan of [`exact_wanted`] programs; everything else is the default.
+    pub(crate) fn analyze_exact(
+        program: &NativeProgram,
+        ir: &Program,
+        st: &Structured,
+        _host_lanes: u32,
+        off: bool,
+    ) -> Self {
+        if off || !exact_wanted(program, ir) {
+            return Self::default();
+        }
+        let n = ir.blocks.len();
+        // The graph as lanes run it: a branch whose lane condition is constant
+        // goes one way; one over `Uniform` atoms only goes the same way in every
+        // invocation; anything else is divergent.
+        let mut succ: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut divergent = vec![false; n];
+        for b in 0..n {
+            succ.push(match st.exits.get(b) {
+                Some(&LaneExit::Branch { when, taken, not_taken }) => {
+                    if when == Bool::FALSE {
+                        vec![not_taken]
+                    } else if when == Bool::TRUE {
+                        vec![taken]
+                    } else {
+                        divergent[b] = !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
+                        vec![taken, not_taken]
+                    }
+                }
+                _ => ir.blocks[b].exit.successors(),
+            });
+        }
+        let early: Vec<bool> = (0..n)
+            .map(|b| {
+                ir.blocks[b].insts.iter().enumerate().any(|(at, inst)| {
+                    matches!(inst.name(), "s_endpgm" | "s_trap")
+                        && st.guards.get(b).and_then(|g| g.get(at)).copied().flatten().is_some()
+                })
+            })
+            .collect();
+        // A guarded exit lets some lanes leave: it divides the lanes like a branch.
+        (0..n).for_each(|b| divergent[b] |= early[b]);
+        let reach = reachable_from_entry(n, &succ);
+        let cyc = blocks_in_cycles(n, &succ);
+        // `to` is reached from `from` along some path (not counting `from` itself unless on a cycle).
+        let reaches = |from: usize, to: usize| -> bool {
+            let mut seen = vec![false; n];
+            let mut stack = succ[from].clone();
+            while let Some(x) = stack.pop() {
+                if x == to {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    stack.extend(succ[x].iter().copied());
+                }
+            }
+            false
+        };
+        // Some path from `from` ends the program (or a lane's guarded exit) without passing `via`.
+        let escapes = |from: usize, via: usize| -> bool {
+            let mut seen = vec![false; n];
+            let mut stack = vec![from];
+            while let Some(x) = stack.pop() {
+                if x == via || std::mem::replace(&mut seen[x], true) {
+                    continue;
+                }
+                if succ[x].is_empty() || early[x] {
+                    return true;
+                }
+                stack.extend(succ[x].iter().copied());
+            }
+            false
+        };
+        let uniform = (0..n)
+            .map(|blk| {
+                reach[blk]
+                    && !cyc[blk]
+                    && !early[blk]
+                    && (0..n).all(|x| !divergent[x] || x == blk || !reaches(x, blk) || !escapes(x, blk))
+            })
+            .collect();
+        Self { size: Some(wave::CONSOLE_WAVE), uniform, exact: true, ..Self::default() }
+    }
+}
+
+impl super::Emitter<'_> {
+    /// `mine` stored, a barrier, the words of invocation `from`, a barrier
+    /// (see the module comment); only at a uniform site ([`Self::can_exchange`]).
+    pub(crate) fn wave_exchange_exact(
+        &mut self,
+        b: &mut victory_spirv::builder::Builder,
+        mine: [victory_spirv::module::Id; 2],
+        from: victory_spirv::module::Id,
+    ) -> Option<[victory_spirv::module::Id; 2]> {
+        use victory_spirv::enums::{BuiltIn, StorageClass};
+        let (Some(xchg), Some(aux)) = (self.lane_xchg.var, self.lane_xchg.aux) else {
+            return None;
+        };
+        let u32_ = self.types.u32_;
+        let ptr = b.pointer(StorageClass::Workgroup, u32_);
+        let index_var = self.interface.builtin(BuiltIn::LocalInvocationIndex).copied()?.variable.id;
+        let index = b.load(u32_, index_var);
+        for (array, word) in [(xchg, mine[0]), (aux, mine[1])] {
+            let slot = b.access_chain(ptr, array, &[index]);
+            b.store(slot, word);
+        }
+        self.emit_workgroup_lds_barrier(b);
+        let holds = [self.new_variable(b, u32_), self.new_variable(b, u32_)];
+        for (array, hold) in [xchg, aux].into_iter().zip(holds) {
+            let theirs = b.access_chain(ptr, array, &[from]);
+            let got = b.load(u32_, theirs);
+            b.store(hold, got);
+        }
+        self.emit_workgroup_lds_barrier(b);
+        Some([b.load(u32_, holds[0]), b.load(u32_, holds[1])])
+    }
+}

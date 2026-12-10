@@ -29,7 +29,14 @@ fn main() {
         let Some(cs) = progs.into_iter().find(|p| p.stage == HwStage::Cs) else { return };
         let label = victory_shader::emit::with_program(&hash, || translate_program(&cs));
         match label {
-            Ok(t) => std::fs::write(out.join(format!("{hash}.spv")), t.spirv).expect("write"),
+            Ok(t) => {
+                // `CS_DUMP_LIST=1`: one `hash ok bytes` line per program, nothing written (a census).
+                if std::env::var_os("CS_DUMP_LIST").is_some() {
+                    println!("{hash} ok {}", t.spirv.len());
+                } else {
+                    std::fs::write(out.join(format!("{hash}.spv")), t.spirv).expect("write");
+                }
+            }
             Err(e) => eprintln!("{hash}: {e}"),
         }
     });
