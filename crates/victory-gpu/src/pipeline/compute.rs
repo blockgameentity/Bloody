@@ -380,6 +380,17 @@ fn make(
     // A heap-form module (`VICTORY_DESC_HEAP=1`) can only run as a heap pipeline.
     let heap_form = victory_vulkan::desc_heap::asked()
         && victory_spirv_emit::emitter::heap_image::module_uses_descriptor_heap(&translation.spirv);
+    if !victory_spirv_emit::emitter::heap_image::device_can_run_heap_form(
+        device.extensions.descriptor_heap,
+        heap_form,
+    ) {
+        // Pascal, or `VICTORY_CAPS_MASK=descriptor_heap`: no layout-less pipeline can be made.
+        super::vulkan::compute_refused(
+            shaders,
+            &format!("compute {hash} is heap form but the device lacks VK_EXT_descriptor_heap; run without VICTORY_DESC_HEAP=1"),
+        );
+        return Built::Done(None);
+    }
     let spirv_bytes = translation.spirv.len();
     let next = lane.and_then(|cur| next_tier(cur, spirv_bytes));
     // A job that would wait for giant capacity first asks the driver's caches

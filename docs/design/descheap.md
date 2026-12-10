@@ -117,3 +117,24 @@ Not done, and coupled (a heap pipeline has no layout, so everything it touches m
 Expected writes (crawl-1, 98.5 s, 11,335 frames): 82,369 sampled binds + 2,380 ring binds + 702 storage binds, i.e. about 0.85k image
 descriptor writes/s = 7.3 per frame; at 300-450 ns that is 37 ms in the whole run (0.04%). Highest heap index written 341,414 (cap 1,045,552).
 Heap publishes stamp 87-779 descriptors each (`looked` 1.3-1.8k), so a change-only write is needed to avoid rewriting ~27k per publish.
+
+## Review follow-ups (sampler state, device gate, Legacy)
+
+- **S# is ignored in heap form, so heap form is not default-eligible.** It uses one
+  shared sampler (sampler heap slot 0): no console filtering, wrap/border or
+  shadow compare. The `sampler` branch (`VICTORY_SAMPLER_STATE=1`) turns each
+  literal S# into an index through specialization constants. Hook: `heap_sampled`
+  must use that index as the sampler *heap* index (host fills sampler heap slot n
+  from the S# words of dense index n) and `SAMPLER_STATE_IN_HEAP_FORM` flips to
+  true. Until then `VICTORY_DESC_HEAP=1` + `VICTORY_SAMPLER_STATE=1` gives the
+  **legacy form** (the S# wins; tested, `form_allowed`). Not built on their code;
+  waiting for that branch to merge (it must also key `VICTORY_SAMPLER_STATE` in
+  the three cache-key lists).
+- **Legacy fallback is not built; the gate is.** A heap-form module is never
+  built on a device without `VK_EXT_descriptor_heap` (Pascal or
+  `VICTORY_CAPS_MASK=descriptor_heap`): `compute.rs` refuses it with a message
+  (`device_can_run_heap_form`, tested). Translation is device-independent and
+  cached under the env value, so a Pascal run must simply not set
+  `VICTORY_DESC_HEAP=1`; heap form stays opt-in, never a default for all GPUs.
+  An out-of-range table index is clamped to the last user slot (a stand-in
+  descriptor), never a fault; `Verdict::Legacy`/`note_span` only count today.

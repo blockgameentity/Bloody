@@ -142,3 +142,24 @@ fn a_table_cbv_is_read_through_a_heap_buffer() {
     assert_eq!(count(&on, Op::FunctionCall), 0, "no guarded helper");
     assert!(count(&off, Op::FunctionCall) > 0);
 }
+
+/// The S# must win until heap form can carry it: both switches = legacy form.
+#[test]
+fn heap_form_yields_to_sampler_state() {
+    use super::heap_image::{form_allowed, SAMPLER_STATE_IN_HEAP_FORM};
+    assert!(form_allowed(true, false));
+    assert!(!form_allowed(false, false));
+    assert!(!form_allowed(false, true));
+    assert_eq!(form_allowed(true, true), SAMPLER_STATE_IN_HEAP_FORM);
+    assert!(!SAMPLER_STATE_IN_HEAP_FORM, "flip only with the sampler branch's index");
+}
+
+/// A device without `VK_EXT_descriptor_heap` (Pascal) never builds a heap-form module.
+#[test]
+fn heap_form_needs_the_device_extension() {
+    use super::heap_image::device_can_run_heap_form as ok;
+    assert!(!ok(false, true), "Pascal: heap-form module refused");
+    assert!(ok(false, false), "legacy module runs anywhere");
+    assert!(ok(true, true));
+    assert!(ok(true, false));
+}

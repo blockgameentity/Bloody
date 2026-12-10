@@ -47,9 +47,47 @@ use crate::Error;
 /// slot` must stay below the heap-base slots (59, 60).
 const MAX_TABLE_SLOT: u8 = 20;
 
-/// Whether `VICTORY_DESC_HEAP=1` asked for heap descriptors.
+/// Whether the heap form can carry the S# of a sample: it cannot yet. The
+/// legacy path with `VICTORY_SAMPLER_STATE=1` (branch `sampler`) turns each
+/// literal S# into a sampler index by a specialization constant; the heap
+/// form must use that index into the *sampler heap* (heap slot = the S#'s
+/// dense index, filled by the host from the same words). Until that branch is
+/// merged and this const is flipped, heap form ignores the S# (one shared
+/// sampler at heap slot 0), which loses the console's filtering, wrap/border
+/// and shadow compare: so heap form is **not default-eligible**, and a run that
+/// asks for both switches gets the legacy form (the S# wins).
+///
+/// Hook: in `heap_sampled` replace the fixed `0` with the sampler branch's
+/// `sampler_index` (an `i32` spec-constant id) bitcast to `u32`. That branch
+/// must also add `VICTORY_SAMPLER_STATE` to the three cache-key lists.
+pub const SAMPLER_STATE_IN_HEAP_FORM: bool = false;
+
+/// Whether `VICTORY_SAMPLER_STATE=1` asked for the S# to be honoured.
+fn sampler_state_requested() -> bool {
+    std::env::var_os("VICTORY_SAMPLER_STATE").is_some_and(|v| v == "1")
+}
+
+/// Whether heap form may be used, given the two switches.
+pub fn form_allowed(heap: bool, sampler_state: bool) -> bool {
+    heap && (!sampler_state || SAMPLER_STATE_IN_HEAP_FORM)
+}
+
+/// Whether `VICTORY_DESC_HEAP=1` asked for heap descriptors (and the S# need
+/// not be honoured, see [`SAMPLER_STATE_IN_HEAP_FORM`]).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1")
+    form_allowed(
+        std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1"),
+        sampler_state_requested(),
+    )
+}
+
+/// The device gate: a heap-form module needs `VK_EXT_descriptor_heap` (absent
+/// on Pascal, or hidden by `VICTORY_CAPS_MASK=descriptor_heap`) and can never
+/// run without it, so the host refuses to build one rather than bind a
+/// layout-less pipeline the driver cannot make. Heap form is therefore opt-in
+/// per run for a device that has the extension, never a default for all.
+pub fn device_can_run_heap_form(extension: bool, uses_heap: bool) -> bool {
+    extension || !uses_heap
 }
 
 /// Whether a finished module declares the descriptor-heap capability, i.e. its
