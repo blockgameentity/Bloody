@@ -31,6 +31,7 @@ pub mod rect_gs;
 pub mod report;
 pub mod sanitize;
 pub mod symbol;
+pub mod undef_check;
 pub mod validate;
 pub mod validate_ffi;
 
