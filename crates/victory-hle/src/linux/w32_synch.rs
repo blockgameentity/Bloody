@@ -35,6 +35,13 @@ use victory_loader::linux::teb;
 use crate::{HleModule, hle_export};
 
 mod diag;
+mod multi;
+
+/// Tells `WaitForMultipleObjects` waiters that an object changed.
+#[inline]
+fn wake_multi() {
+    multi::wake();
+}
 use diag::{title_frame, watched};
 
 /// `WAIT_OBJECT_0`: the wait took its object.
@@ -513,6 +520,7 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
         } else {
             object.changed.notify_one();
         }
+        wake_multi();
     }
     1
 }
@@ -571,6 +579,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
     if state.recursion == 0 {
         state.owner = 0;
         object.changed.notify_one();
+        wake_multi();
     }
     1
 }
@@ -635,6 +644,7 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
         } else if release > 1 {
             object.changed.notify_all();
         }
+        wake_multi();
         return 1;
     }
     0
@@ -698,6 +708,9 @@ pub extern "win64" fn WaitForMultipleObjects(
         }
         &heap_buf
     };
+    if multi::enabled() {
+        return multi::wait(objects, wait_all != 0, milliseconds, INFINITE);
+    }
     if wait_all == 0 {
         for (index, found) in objects.iter().enumerate() {
             let mut state = found.state.lock();
@@ -1120,5 +1133,63 @@ mod tests {
             }
         });
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    fn handles_of(h: &[usize]) -> Vec<usize> {
+        h.to_vec()
+    }
+
+    /// WaitAny wakes on a signal from another thread well under the old 1 ms poll.
+    #[test]
+    fn wait_any_wakes_on_a_signal_in_microseconds() {
+        let a = make(Waitable::event(false, false));
+        let b = make(Waitable::event(false, false));
+        let list = handles_of(&[a, b]);
+        let mut lat = Vec::new();
+        for _ in 0..1000 {
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let s2 = started.clone();
+            let t = std::thread::spawn(move || {
+                while !s2.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                std::thread::sleep(Duration::from_micros(200));
+                let at = Instant::now();
+                SetEvent(b);
+                at
+            });
+            started.store(true, Ordering::Release);
+            let r = WaitForMultipleObjects(2, list.as_ptr(), 0, 1000);
+            let done = Instant::now();
+            let at = t.join().unwrap();
+            assert_eq!(r, WAIT_OBJECT_0 + 1);
+            lat.push(done.saturating_duration_since(at));
+        }
+        lat.sort();
+        let median = lat[lat.len() / 2];
+        assert!(median < Duration::from_micros(200), "median wake {median:?}");
+    }
+
+    #[test]
+    fn wait_multi_timeout_all_and_any_semantics_hold() {
+        let a = make(Waitable::event(true, false));
+        let b = make(Waitable::event(true, false));
+        let list = handles_of(&[a, b]);
+        let t0 = Instant::now();
+        assert_eq!(WaitForMultipleObjects(2, list.as_ptr(), 0, 30), WAIT_TIMEOUT);
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(29) && took < Duration::from_millis(80), "{took:?}");
+        assert_eq!(WaitForMultipleObjects(2, list.as_ptr(), 0, 0), WAIT_TIMEOUT);
+        SetEvent(b);
+        // Any: index of the signalled one; All: still timing out until both are set.
+        assert_eq!(WaitForMultipleObjects(2, list.as_ptr(), 0, 10), WAIT_OBJECT_0 + 1);
+        assert_eq!(WaitForMultipleObjects(2, list.as_ptr(), 1, 10), WAIT_TIMEOUT);
+        SetEvent(a);
+        assert_eq!(WaitForMultipleObjects(2, list.as_ptr(), 1, 10), WAIT_OBJECT_0);
+        // An auto-reset event is consumed by one wait.
+        let c = make(Waitable::event(false, true));
+        let one = handles_of(&[c]);
+        assert_eq!(WaitForMultipleObjects(1, one.as_ptr(), 0, 10), WAIT_OBJECT_0);
+        assert_eq!(WaitForMultipleObjects(1, one.as_ptr(), 0, 10), WAIT_TIMEOUT);
     }
 }

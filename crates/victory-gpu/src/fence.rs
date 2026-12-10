@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+mod wake;
+
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
         0x0a753dcf,
@@ -197,7 +199,7 @@ fn block_until(fence: &Fence, value: u64) {
             );
         }
         #[cfg(not(windows))]
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        wake::park(fence, value);
         if fence.value.load(Ordering::Acquire) >= value {
             return;
         }
@@ -230,6 +232,7 @@ pub(crate) fn set(this: This, value: u64) {
         !reached
     });
     drop(waiters);
+    wake::notify();
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
@@ -260,6 +263,8 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    drop(waiters);
+    wake::notify();
 }
 pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
