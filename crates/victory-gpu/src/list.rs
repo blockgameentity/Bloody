@@ -2116,6 +2116,7 @@ mod record_call {
         #[cfg(not(windows))]
         super::state::flush_roots(this, true);
         crate::indirect_audit::note_compute_dispatch(this as usize);
+        crate::devmem::on_dispatch(true);
         crate::taint::on_dispatch(this as usize);
         record(this, Command::Dispatch { x, y, z });
     }

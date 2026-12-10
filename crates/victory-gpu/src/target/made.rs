@@ -158,6 +158,10 @@ impl MadeIndex {
         hit
     }
 
+    fn span_of(&self, key: usize) -> Option<(u64, u64)> {
+        self.by_key.get(&key).map(|r| (r.start, r.end))
+    }
+
     fn sample_window(&self, cursor: usize, limit: usize) -> (usize, Vec<(usize, u64, u64)>) {
         let len = self.by_key.len();
         if len == 0 || limit == 0 {
@@ -253,6 +257,8 @@ pub(super) fn uploaded_with_phys(
 /// `Target` retirement (never marks it `DIRTY` for CPU re-upload).
 pub(super) fn track_writable_phys(key: usize, start: u64, len: u64, phys: PhysKey) {
     let end = start.saturating_add(len);
+    #[cfg(target_os = "linux")]
+    crate::phys::clip::rt_backed(start, len);
     made_from()
         .write()
         .insert(key, start, end, Some(phys), false, true);
@@ -449,6 +455,10 @@ impl Drop for RetiredTarget {
 /// Forgets the image for `key`, so the next bind makes a new one from the
 /// memory as it is now. The old image may still be named by a list in flight,
 /// so it is handed to `crate::remap` and freed once the GPU is past it.
+pub(crate) fn span_of(key: usize) -> Option<(u64, u64)> {
+    made_from().read().span_of(key)
+}
+
 pub(crate) fn retire(key: usize) {
     crate::hazard::forget(key);
     super::depth_twin::unregister_depth_uav_twin(key);

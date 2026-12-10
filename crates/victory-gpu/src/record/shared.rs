@@ -133,6 +133,21 @@ impl Shared {
         tl.value().ok()
     }
 
+    /// Blocks until `lane`'s timeline reaches `value` (0 = nothing to wait for), holding no
+    /// recorder lock and not the queue lock. A lost device or an absent lane returns at once.
+    pub fn wait_lane_value(&self, lane: QueueLane, value: u64) {
+        if value == 0 {
+            return;
+        }
+        let tl = match lane {
+            QueueLane::Graphics => Some(&self.graphics_timeline),
+            QueueLane::Compute => self.compute_timeline.as_ref(),
+        };
+        if let Some(tl) = tl {
+            let _ = wait_on(tl, value, None);
+        }
+    }
+
     /// Locks the async compute [`Recorder`] (independent of [`Self::lock`]).
     pub fn lock_compute(&self) -> Option<parking_lot::MutexGuard<'_, Recorder>> {
         self.compute.as_ref().map(|m| m.lock())

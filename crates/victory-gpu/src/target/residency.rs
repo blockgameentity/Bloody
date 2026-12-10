@@ -110,6 +110,8 @@ pub fn reclaimed_dead_total() -> u64 {
 /// Runs periodic dead-texture reclamation and P6 VRAM budget LRU eviction.
 pub(crate) fn maintain(current_frame: u64) {
     super::footprint::register();
+    #[cfg(target_os = "linux")]
+    crate::phys::clip::maintain();
     reclaim_dead_targets(current_frame);
     evict_lru_if_over_budget(current_frame);
 }
@@ -290,6 +292,11 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
                     .and_then(|d| d.get(&key))
                     .is_some_and(|desc| desc.gpu_writable())
                 {
+                    return None;
+                }
+                // Release after migrate: a texture whose source pages are released has its only
+                // copy of the texels in VRAM (design 4.3): evicting the image would lose them.
+                if super::made::span_of(key).is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e)) {
                     return None;
                 }
                 let t = targets.get(&key)?;

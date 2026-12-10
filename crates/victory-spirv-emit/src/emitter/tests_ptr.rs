@@ -203,3 +203,19 @@ fn the_snapshot_form_reads_the_table_once_and_still_scans() {
     let loops = insts.iter().filter(|i| i.op == Op::LoopMerge as u32).count();
     assert_eq!(loops, 1, "the scan stays a loop, in its own function");
 }
+
+/// `VICTORY_DEVMEM_BITMAP=1`: a guarded store marks its granule with one
+/// `OpAtomicOr` (and the module validates); without it there is none.
+#[test]
+fn the_devmem_bitmap_adds_one_atomic_or_per_guarded_store_when_asked() {
+    use victory_spirv::ops::Op;
+    let count = |spirv: &[u8]| {
+        victory_spirv::parse::parse(spirv).expect("valid").iter().filter(|i| i.op == Op::AtomicOr as u32).count()
+    };
+    let plain = with_ptr_check(true, guarded_store_program);
+    // SAFETY: the emitter only reads the variable; nextest runs this test in its own process.
+    unsafe { std::env::set_var("VICTORY_DEVMEM_BITMAP", "1") };
+    let marked = with_ptr_check(true, guarded_store_program);
+    assert_eq!(count(&plain), 0);
+    assert!(count(&marked) >= 1, "the store helper carries the mark");
+}

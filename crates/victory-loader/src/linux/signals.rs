@@ -463,6 +463,13 @@ extern "C" fn on_signal(signal: i32, info: *mut libc::siginfo_t, raw: *mut libc:
     if signal == libc::SIGTRAP && trap == 1 && super::probes::on_single_step(uc) {
         return;
     }
+    // `VICTORY_DEVMEM`: title memory whose bytes live in VRAM (any access).
+    if signal == libc::SIGSEGV
+        && trap == 14
+        && super::devtrap::take(g[libc::REG_CR2 as usize] as usize)
+    {
+        return;
+    }
     // A write to a block the GPU side guards, by title code or ours: taken
     // before anyone sees it, and the write is retried.
     if signal == libc::SIGSEGV

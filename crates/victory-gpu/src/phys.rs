@@ -70,6 +70,11 @@ pub struct PhysRun {
 pub type RunLookup = fn(u64) -> Option<PhysRun>;
 static LOOKUP: OnceLock<RunLookup> = OnceLock::new();
 
+/// The run showing `address` (`VICTORY_DEVMEM`: the pages behind a title address).
+pub(crate) fn run_at(address: u64) -> Option<PhysRun> {
+    LOOKUP.get()?(address)
+}
+
 /// Registers the title memory manager's answer (the first one stays).
 pub fn set_title_memory_runs(lookup: RunLookup) {
     let _ = LOOKUP.set(lookup);
@@ -144,9 +149,9 @@ pub(crate) fn plan(run: &PhysRun, address: u64, chunk: u64, align: u64, max_size
 }
 
 /// A private view of a backing's chunk.
-struct View {
-    ptr: *mut u8,
-    len: usize,
+pub(crate) struct View {
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
 }
 
 // SAFETY: a plain mapping owned by the chunk; nothing in it is aliased by Rust.
@@ -163,7 +168,7 @@ impl Drop for View {
 
 /// Maps `len` bytes of `fd` from `offset`, shared, with the address a multiple
 /// of `align`.
-fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
+pub(crate) fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
     let slack = if align > 4096 { align } else { 0 };
     // SAFETY: an anonymous reservation first, so the aligned part can be
     // replaced by the file mapping without racing another mmap.
@@ -292,6 +297,7 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
             let (now, peak, waiting) = crate::remap::deferred();
             [("deferred_bytes", now), ("deferred_peak_bytes", peak), ("deferred_waiting", waiting)]
         })
+        .chain(clip::fields())
 }
 
 fn default_cap_mib() -> u64 {
@@ -320,6 +326,12 @@ fn cap() -> u64 {
     })
 }
 
+/// The chunk size and import alignment in force (adapter limits), for retiring chunks.
+pub(crate) fn chunk_geometry() -> Option<(u64, u64)> {
+    let l = limits(crate::record::shared()?.device())?;
+    Some((CHUNK.min(l.max_size) & !(l.alignment.max(1) - 1), l.alignment))
+}
+
 /// The chunk and window serving `address`, importing the chunk on first use.
 /// `None` is the old per-mapping import (see the module's list of reasons).
 pub(crate) fn place(address: u64) -> Option<Place> {
@@ -346,6 +358,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
                 count(3);
                 None
             })?;
+            let plan = clip::clip(&plan, &run, address, limits.alignment)?;
             // The buffer offset must not exceed the title address (the
             // import table derives a base from it).
             if plan.va_lo < plan.into {
@@ -395,6 +408,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 }
 
 mod backing;
+pub(crate) mod clip;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
 pub use prewarm::prewarm_physical_backing;

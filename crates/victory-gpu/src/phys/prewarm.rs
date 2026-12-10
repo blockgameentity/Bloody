@@ -93,6 +93,8 @@ pub(crate) fn ensure_chunk(
         guard.finish(None);
         return None;
     };
+    super::clip::RESIDENT_BEFORE.fetch_add(super::clip::resident_bytes(view.ptr, len as usize), Relaxed);
+    super::clip::IMPORTED.fetch_add(len, Relaxed);
     let imported = victory_vulkan::mirror::import(queue.device(), view.ptr as usize, len);
     let (import, memory, buffer) = match imported {
         Ok(i) => i,
@@ -270,6 +272,11 @@ fn run_prewarm(job: PrewarmJob) {
         let len = end - start;
         if len == 0 {
             break;
+        }
+        if super::clip::any_excluded(job.backing, start, len) {
+            chunk_idx += 1;
+            start = end;
+            continue;
         }
         if ensure_chunk(
             job.backing,

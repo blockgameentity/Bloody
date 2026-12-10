@@ -47,6 +47,8 @@ fn books_lock() -> &'static parking_lot::RwLock<Books> {
     BOOKS.get_or_init(|| {
         victory_gpu::counters::register_provider(census);
         victory_gpu::set_title_memory_runs(run_lookup);
+        victory_gpu::set_title_memory_views(views_lookup);
+        victory_loader::linux::devtrap::set(victory_gpu::devmem_fault);
         parking_lot::RwLock::new(Books::default())
     })
 }
@@ -57,6 +59,36 @@ fn books() -> parking_lot::RwLockWriteGuard<'static, Books> {
 
 fn books_read() -> parking_lot::RwLockReadGuard<'static, Books> {
     books_lock().read()
+}
+
+/// `VICTORY_DEVMEM`: every address that shows the pages of `[va, va + len)`, as ranges.
+fn views_lookup(va: u64, len: u64) -> Vec<(u64, u64)> {
+    let g = books_read();
+    let mut addrs: Vec<usize> = Vec::new();
+    let mut at = va as usize;
+    let end = (va + len) as usize;
+    while at < end {
+        if let Some((&s, run)) = g.views.range(..=at).next_back() {
+            if at < s + run.pages * PAGE {
+                let page = (Arc::as_ptr(&run.first.backing) as usize, run.first.index + (at - s) / PAGE);
+                if let Some(list) = g.shown.get(&page) {
+                    addrs.extend_from_slice(list);
+                }
+            }
+        }
+        at += PAGE;
+    }
+    drop(g);
+    addrs.sort_unstable();
+    addrs.dedup();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for a in addrs {
+        match out.last_mut() {
+            Some((s, l)) if *s + *l == a as u64 => *l += PAGE as u64,
+            _ => out.push((a as u64, PAGE as u64)),
+        }
+    }
+    out
 }
 
 /// The GPU side's question: which pages does this title address show?

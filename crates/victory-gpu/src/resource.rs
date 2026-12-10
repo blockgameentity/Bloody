@@ -1424,8 +1424,29 @@ pub(crate) fn unmirrored(address: u64) {
 /// `base..end -> (buffer, device address of base, offset of base in the buffer)` per imported
 /// range, `O(log n)` lookup. The offset is 0 for a host-pointer import of the range itself and
 /// the place in a chunk for a [`crate::phys`] one.
-static IMPORTS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
+static IMPORTS: std::sync::LazyLock<crate::held::TrackedRw<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
+    std::sync::LazyLock::new(|| crate::held::TrackedRw::new(rangemap::RangeMap::new(), apply_deferred_retracts));
+
+/// Retracts a service thread could not apply because the faulting thread held `IMPORTS`.
+static DEFERRED_RETRACTS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static DEFERRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Applies the deferred retracts that the table can take now (after any `IMPORTS` guard drops).
+pub(crate) fn apply_deferred_retracts() {
+    use std::sync::atomic::Ordering::Acquire;
+    if DEFERRED_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let Some(mut all) = IMPORTS.try_write() else { return };
+    let list = {
+        let mut q = DEFERRED_RETRACTS.lock();
+        DEFERRED_COUNT.store(0, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    for (va, len) in list {
+        all.remove(va..va + len);
+    }
+}
 
 /// What each import in [`IMPORTS`] is made of, by the base of its range.
 /// Wrapped in `Arc` so async GPU detile dispatches can pin the imported
@@ -1471,6 +1492,7 @@ fn note_growable_span(base: u64, want_end: u64) {
 /// GPU is past it. The next view of those bytes imports them again. Answers
 /// how many were retired.
 pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
+    crate::devmem::on_remap(start, end);
     if end <= start {
         return 0;
     }
@@ -1622,6 +1644,24 @@ pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, in
 /// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
 /// chunk outlives every remap, and a remap only removes this entry.
 #[cfg(target_os = "linux")]
+/// Removes every import window that names `buffer` (a retired chunk) and restamps descriptors
+/// that pointed into it; returns the title ranges dropped.
+pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
+    let mut gone = Vec::new();
+    {
+        let mut all = IMPORTS.write();
+        let ranges: Vec<_> = all.iter().filter(|(_, v)| v.0 == buffer).map(|(r, _)| r.clone()).collect();
+        for r in ranges {
+            all.remove(r.clone());
+            gone.push((r.start, r.end));
+        }
+    }
+    for &(s, e) in &gone {
+        crate::list::heap_roots::on_import_retired(s, e);
+    }
+    gone
+}
+
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
     IMPORTS.write().insert(
         place.va_lo..place.va_hi,
@@ -1767,6 +1807,10 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if crate::phys::clip::excluded_va(address) {
+        return None;
+    }
     if let Some((buffer, _)) = imported_place(address) {
         crate::counters::import_hit();
         return Some(buffer);
@@ -1992,6 +2036,10 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if crate::phys::clip::excluded_va(address) {
+        return None;
+    }
     if byte_size < MIN_SPAN_IMPORT {
         return import_at(address);
     }
@@ -8321,3 +8369,47 @@ mod import_span_tests {
         assert_eq!(hole, None);
     }
 }
+
+/// `(title address, device address, length)` of every import window
+/// (`VICTORY_DEVMEM` census decodes the GPU's write bitmap against these).
+pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
+    IMPORTS
+        .read()
+        .iter()
+        .map(|(r, &(_, device, _))| (r.start, device, r.end - r.start))
+        .collect()
+}
+
+/// `VICTORY_DEVMEM`: the title addresses `va..va+len` now live in a device-local
+/// heap (`buffer`, `device` address of `va`, `into` = offset of `va` in the
+/// buffer). Descriptors stamped from the old window are restamped.
+pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
+    IMPORTS.write().insert(va..va + len, (buffer, device, into));
+    crate::list::heap_roots::on_import_retired(va, va + len);
+}
+
+/// Forgets the window of a device-local placement; the next bind of these
+/// addresses imports the host pages again.
+/// `may_wait == false` (the faulting thread holds `IMPORTS`): the table change is deferred to
+/// the lock's next release when the lock is busy; the cached heap address is dropped at once.
+pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
+    if may_wait {
+        IMPORTS.write().remove(va..va + len);
+    } else if let Some(mut all) = IMPORTS.try_write() {
+        all.remove(va..va + len);
+    } else {
+        let mut q = DEFERRED_RETRACTS.lock();
+        q.push((va, len));
+        DEFERRED_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+    }
+    crate::list::heap_roots::on_import_retired(va, va + len);
+}
+
+#[cfg(test)]
+pub(crate) fn devmem_deferred() -> usize {
+    DEFERRED_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+#[path = "resource/devmem_tests.rs"]
+mod devmem_tests;

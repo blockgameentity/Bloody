@@ -6,6 +6,8 @@
 //! the answer before touching the driver so a missing capability is a clear
 //! error rather than a `vkAllocateMemory` failure.
 
+use ash::vk;
+
 use super::Device;
 use crate::heap::Heap;
 use crate::resource::{Class, memory_type};
@@ -19,6 +21,29 @@ impl Device {
     /// so it must be [destroyed](Heap::destroy) before this device is
     /// dropped. Nothing else may have been handed the address of the memory
     /// yet.
+    /// `(integrated GPU, [(heap size, device-local, some type host-visible)])`: what unified-memory
+    /// detection needs.
+    pub fn memory_summary(&self) -> (bool, Vec<(u64, bool, bool)>) {
+        // SAFETY: the device is live, which `&self` guarantees.
+        let (props, mem) = unsafe {
+            (
+                self.instance().get_physical_device_properties(self.physical()),
+                self.instance().get_physical_device_memory_properties(self.physical()),
+            )
+        };
+        let heaps = mem.memory_heaps[..mem.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let visible = mem.memory_types[..mem.memory_type_count as usize].iter().any(|t| {
+                    t.heap_index as usize == i && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                });
+                (h.size, h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), visible)
+            })
+            .collect();
+        (props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU, heaps)
+    }
+
     pub unsafe fn heap(&self, class: Class, bytes: u64) -> Result<Heap, String> {
         // SAFETY: the device is live, which `&self` guarantees.
         let properties = unsafe {

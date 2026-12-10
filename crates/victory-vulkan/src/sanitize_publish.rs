@@ -68,6 +68,11 @@ impl Publisher {
         Self { mapped, address, published: 0 }
     }
 
+    /// The mapped header (for `devmem_bitmap`).
+    pub fn header_ptr(&self) -> usize {
+        self.mapped
+    }
+
     /// The header's device address: what parameter slot 62 carries.
     pub fn address(&self) -> u64 {
         self.address
