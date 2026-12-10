@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 24;
+pub const WORDS: u32 = 32;
 const N: usize = WORDS as usize;
 type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
@@ -118,7 +118,7 @@ pub fn subgroups(w: &[u64]) -> String {
     let per: Vec<String> = (0..4)
         .map(|k| {
             let (va, ve, pa, pe) = (w[4 + k], w[8 + k], w[16 + k], w[20 + k]);
-            format!("sg{k} v {}/{va} p {}/{pa}", va.saturating_sub(ve), pa.saturating_sub(pe))
+            format!("sg{k} v {}/{va} p {}/{pa} reached v {} p {}", va.saturating_sub(ve), pa.saturating_sub(pe), w[24 + k], w[28 + k])
         })
         .collect();
     format!("unexported/allocated {}; verts 0-32 {} 33-64 {} 65-96 {} 97+ {}", per.join(", "), w[12], w[13], w[14], w[15])
@@ -193,6 +193,6 @@ mod tests {
         let mut w = [0u64; super::N];
         (w[4], w[5], w[8], w[9]) = (32, 32, 32, 0);
         (w[16], w[20], w[13]) = (10, 4, 7);
-        assert_eq!(super::subgroups(&w), "unexported/allocated sg0 v 0/32 p 6/10, sg1 v 32/32 p 0/0, sg2 v 0/0 p 0/0, sg3 v 0/0 p 0/0; verts 0-32 0 33-64 7 65-96 0 97+ 0");
+        assert_eq!(super::subgroups(&w), "unexported/allocated sg0 v 0/32 p 6/10 reached v 0 p 0, sg1 v 32/32 p 0/0 reached v 0 p 0, sg2 v 0/0 p 0/0 reached v 0 p 0, sg3 v 0/0 p 0/0 reached v 0 p 0; verts 0-32 0 33-64 7 65-96 0 97+ 0");
     }
 }

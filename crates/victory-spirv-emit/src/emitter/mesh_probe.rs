@@ -26,7 +26,8 @@
 //!   lower 32 lanes the even k): vertex slots allocated `4 + k`, positions
 //!   exported `8 + k`, a histogram of the allocated vertex count `12 + h` (0-32,
 //!   33-64, 65-96, 97+), primitive slots allocated `16 + k`, primitives
-//!   exported `20 + k`.
+//!   exported `20 + k`; invocations that reached the title's position export
+//!   `24 + k` and primitive export `28 + k` (before the allocation guard).
 //!
 //! Per vertex, not per primitive: a primitive's three vertices are written by
 //! other lanes, and reading their flags needs a workgroup barrier between the
@@ -46,7 +47,7 @@ pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
-pub const WORDS: u32 = 24;
+pub const WORDS: u32 = 32;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -145,6 +146,17 @@ impl Emitter<'_> {
         let nan = b.constant_f32(f32::NAN);
         let out: Vec<Id> = parts.iter().map(|&c| b.select(f32_, cull, nan, c)).collect();
         b.composite_construct(self.types.f32_4, &out)
+    }
+
+    /// `naninit`: an invocation reached the title's export of a position
+    /// (`24 + k`) or a primitive (`28 + k`), before the allocation guard.
+    pub(super) fn mesh_probe_reached(&mut self, b: &mut Builder, primitive: bool) {
+        if probe() == Probe::NanInit
+            && let Some(k) = self.mesh_probe_subgroup(b)
+        {
+            let one = b.constant_u32(1);
+            self.mesh_probe_add(b, &[(Word::Plus(if primitive { 28 } else { 24 }, k), one)]);
+        }
     }
 
     /// `naninit`: one primitive exported (in the export's write block).

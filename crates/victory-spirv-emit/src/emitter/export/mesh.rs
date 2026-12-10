@@ -72,6 +72,9 @@ impl<'a> Emitter<'a> {
                 b.constant_u32(max_v.saturating_sub(1)),
             )
         };
+        if is_prim || matches!(export.target, victory_shader::io::Target::Position(0)) {
+            self.mesh_probe_reached(b, is_prim);
+        }
         self.flush_and_clear_ssa(b);
         let write_blk = b.reserve_label();
         let merge_blk = b.reserve_label();
