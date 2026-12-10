@@ -23,6 +23,8 @@ use std::sync::{Once, OnceLock};
 mod exec;
 #[cfg(target_os = "linux")]
 mod host;
+#[cfg(target_os = "linux")]
+mod watch;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn set_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
@@ -150,7 +152,8 @@ pub(crate) fn bitmap_fields(out: &mut Vec<(String, u64)>) {
 pub(crate) fn fault(address: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
-        host::TRAP.get().is_some_and(|t| t.on_fault(address))
+        // `held::any` is a thread-local read: fine in a signal handler.
+        host::TRAP.get().is_some_and(|t| t.on_fault_held(address, crate::held::any()))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -165,4 +168,19 @@ pub(crate) fn on_remap(start: u64, end: u64) {
     exec::on_remap(start, end);
     #[cfg(not(target_os = "linux"))]
     let _ = (start, end);
+}
+
+/// The newest submission value issued per lane (graphics, compute). A retract takes this as
+/// its mark: only submissions issued before it can still name the VRAM address.
+static ISSUED: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+pub(crate) fn note_issued(compute: bool, value: u64) {
+    ISSUED[usize::from(compute)].fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn issued() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Acquire;
+    [ISSUED[0].load(Acquire), ISSUED[1].load(Acquire)]
 }

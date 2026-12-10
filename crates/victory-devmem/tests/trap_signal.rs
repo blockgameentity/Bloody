@@ -43,7 +43,7 @@ fn a_protected_page_is_served_from_a_service_thread_and_the_access_retries() {
         libc::mprotect(p.add(PAGE).cast(), PAGE, libc::PROT_NONE);
         let svc = std::thread::spawn(move || {
             let t = TRAP.get().unwrap();
-            t.serve_once(true, |addr| {
+            t.serve_once(true, |addr, _| {
                 let page = addr & !(PAGE as u64 - 1);
                 libc::mprotect(page as *mut _, PAGE, libc::PROT_READ | libc::PROT_WRITE);
                 std::ptr::copy_nonoverlapping(vram.as_ptr(), page as *mut u8, PAGE); // the readback

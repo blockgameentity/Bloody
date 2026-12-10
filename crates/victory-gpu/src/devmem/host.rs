@@ -4,14 +4,15 @@
 //! Rules this file keeps (a violation deadlocks the service thread or corrupts
 //! data): it never reads or writes title memory by its title address (the pages
 //! are PROT_NONE): bytes go through a fresh shared mapping of the backing memfd
-//! (`phys::map_view`); GPU waits are `device_wait_idle` under the queue lock.
+//! (`phys::map_view`); GPU waits are timeline waits on the values issued before the retract (no queue lock, no idle).
 
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 use victory_devmem::GRANULE;
 use victory_devmem::arena::Slot;
-use victory_devmem::exec::Host;
+use victory_devmem::exec::{Host, Mark};
+use crate::record::QueueLane;
 use victory_devmem::park::Trap;
 use victory_vulkan::device_heap::DeviceHeap;
 
@@ -140,15 +141,24 @@ impl Host for LinuxHost {
         crate::resource::devmem_publish(va, len, buffer, address + slot.offset, slot.offset);
     }
 
-    fn retract(&self, va: u64, len: u64) {
-        crate::resource::devmem_retract(va, len);
+    fn retract(&self, va: u64, len: u64, may_wait: bool) {
+        crate::resource::devmem_retract(va, len, may_wait);
     }
 
-    fn wait_gpu(&self) {
-        if let Some(dev) = device() {
-            let _q = dev.queue_access();
-            // SAFETY: a device we hold; the queue lock keeps submissions out of the wait.
-            let _ = unsafe { dev.device().device_wait_idle() };
+    fn mark(&self) -> Mark {
+        crate::devmem::issued()
+    }
+
+    fn wait(&self, m: Mark) {
+        if let Some(q) = crate::record::shared() {
+            q.wait_lane_value(QueueLane::Graphics, m[0]);
+            q.wait_lane_value(QueueLane::Compute, m[1]);
         }
+    }
+
+    fn reached(&self, m: Mark) -> bool {
+        let Some(q) = crate::record::shared() else { return true };
+        let ok = |lane, v: u64| v == 0 || q.completed_for(lane).is_none_or(|c| c >= v);
+        ok(QueueLane::Graphics, m[0]) && ok(QueueLane::Compute, m[1])
     }
 }

@@ -120,6 +120,22 @@ impl Ledger {
         out
     }
 
+    /// Runs of consecutive granules the GPU has written: what the CPU-write scan must watch
+    /// (a granule only read by the GPU is never a promotion candidate).
+    pub fn written_runs(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (&n, e) in &self.g {
+            if e.gpu_writes == 0 {
+                continue;
+            }
+            match out.last_mut() {
+                Some((va, len)) if *va + *len == n * GRANULE => *len += GRANULE,
+                _ => out.push((n * GRANULE, GRANULE)),
+            }
+        }
+        out
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (u64, &Granule)> {
         self.g.iter().map(|(k, v)| (*k, v))
     }

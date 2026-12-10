@@ -216,8 +216,19 @@ with many VMAs (the XMem books show ~110 k extra views): scan per view; keep tra
     branch, commit 94550972) -> `resource::devmem_publish` (IMPORTS window = heap buffer + offset,
     descriptors restamped through `heap_roots::on_import_retired`).
   - Fault: SIGSEGV -> `victory_loader::linux::devtrap` hook -> `Trap::on_fault` (lock-free 2 MiB
-    bucket count, futex park) -> `devmem-svc` thread: retract, `device_wait_idle`, read back into
-    the pages, unprotect all views, quarantine the slot until the next tick's GPU wait.
+    bucket count, futex park) -> `devmem-svc` thread: retract, wait for the timeline values issued before the retract (`Host::mark` /
+    `wait`: `ISSUED` per lane, no queue lock, no idle), read back into the pages, unprotect all views,
+    quarantine the slot with its mark; `tick` frees it once `reached(mark)` (never blocks).
+  - CPU-write evidence (`dirty.rs`, `devmem/watch.rs`): each tick the ledger's GPU-written runs are
+    armed (userfaultfd WP async) and `PAGEMAP_SCAN`ned through **every** view (`views_lookup`), the
+    per-view dirty pages are folded back to canonical granules and OR-ed, `note_cpu` is called for them
+    and a per-granule clean-scan count is kept (`Watch`). A granule is plannable only after
+    `VICTORY_DEVMEM_WATCH_TICKS` (3) clean scans; a view that cannot be armed/scanned leaves its
+    granules unknown (never promoted, `devmem.watch.failed_views`); no userfaultfd = nothing is promoted.
+  - Lock safety: `IMPORTS` is a `held::TrackedRw` (thread-local depth, async-signal-safe to read).
+    The SIGSEGV hook passes `held` to the service; a held fault retracts with `try_write` and, if busy,
+    defers the table change to the lock's next release (`apply_deferred_retracts`, also each tick) while
+    the bytes still come home at once.
   - Breakers: 2 demotions pin a granule; > 64 in one frame (`VICTORY_DEVMEM_STORM`) switches the
     feature off and the next tick evacuates everything; a service lock wait > 2 s answers "real fault"
     and counts `devmem.exec.fault_timeouts`; a remap (`retire_imports`) brings the granules in
@@ -230,9 +241,10 @@ with many VMAs (the XMem books show ~110 k extra views): scan per view; keep tra
 
 1. **Never run on the GPU.** The census is safe; the executor has only CPU/mock proof. Its first run is
    `VICTORY_DEVMEM_MAX_MIB=256`, `VICTORY_DEVMEM_PROMOTE_MIB=16`.
-2. **A granule the title's CPU writes regularly looks GPU-only until promoted** (no CPU-write census
-   yet; the G8 scan is designed in 3.3, not wired). It costs at most 2 faults per granule before it
-   pins; the storm breaker bounds the rest. Wire the UFFD-WP scan into the ledger before raising the budget.
+2. **CPU-write evidence is one scan per second**: a granule the CPU writes only between two scans and
+   then goes quiet for 3 scans is still promoted (cost: one fault, then pinned after 2). Writes by
+   other processes/DMA (DirectStorage via pwrite) are not seen by the page-table bit (G8). Not run on a real
+   title yet: the first live run must show `devmem.watch.failed_views` small.
 3. `read(2)`/`write(2)` by the kernel into a PROT_NONE view returns `EFAULT` (DirectStorage writes by
    page number through the section's own view, so it is unaffected; a file read into a promoted
    granule would fail). Granules written by DirectStorage are textures' sources, not GPU-only data.
@@ -240,11 +252,13 @@ with many VMAs (the XMem books show ~110 k extra views): scan per view; keep tra
    promoted granule take the fault path: correct, but they count as demotions.
 5. In-flight submissions that already named the VRAM address keep reading VRAM after a demotion (stale
    w.r.t. later CPU writes); the console races the same way. The slot is quarantined until a GPU wait.
-6. `device_wait_idle` on the demotion path stalls the queue for the GPU's remaining work: fine at
-   < 1 demotion/frame, not at a storm (the breaker is the guard).
-7. Deadlock exposure: a thread holding `IMPORTS`/`heap_roots` locks that touches a promoted granule parks
-   while the service thread needs those locks in retract. The 2 s service timeout covers the executor
-   lock only. Mitigation to add if it shows: make `devmem_retract` `try_write_for`.
+6. The demotion wait is a timeline wait for submissions issued before the retract (it can still be
+   long if the GPU is behind, but it no longer idles the device or takes the queue lock). A list recorded
+   before the retract and submitted after it may still name the VRAM address: same race as 5.
+7. Deadlock exposure is closed for `IMPORTS` only (tracked, tested: `resource/devmem_tests.rs`). Other
+   locks a faulting thread can hold while touching title memory (the XMem books' `MAPPINGS`, which
+   `views`/`run_at` take on the service thread; `heap_roots::HEAP`) are not tracked: the 2 s executor
+   timeout answers "real fault" if one of them bites.
 8. Per-view dirty tracking multiplies scan work by the view count (5).
 
 ## 8. Live runs for the GPU agent (one at a time, `scripts/gpu`, `--window`, `--max-rss 20480`)

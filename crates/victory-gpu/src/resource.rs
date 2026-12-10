@@ -1424,8 +1424,29 @@ pub(crate) fn unmirrored(address: u64) {
 /// `base..end -> (buffer, device address of base, offset of base in the buffer)` per imported
 /// range, `O(log n)` lookup. The offset is 0 for a host-pointer import of the range itself and
 /// the place in a chunk for a [`crate::phys`] one.
-static IMPORTS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
-    std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
+static IMPORTS: std::sync::LazyLock<crate::held::TrackedRw<rangemap::RangeMap<u64, (u64, u64, u64)>>> =
+    std::sync::LazyLock::new(|| crate::held::TrackedRw::new(rangemap::RangeMap::new(), apply_deferred_retracts));
+
+/// Retracts a service thread could not apply because the faulting thread held `IMPORTS`.
+static DEFERRED_RETRACTS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static DEFERRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Applies the deferred retracts that the table can take now (after any `IMPORTS` guard drops).
+pub(crate) fn apply_deferred_retracts() {
+    use std::sync::atomic::Ordering::Acquire;
+    if DEFERRED_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let Some(mut all) = IMPORTS.try_write() else { return };
+    let list = {
+        let mut q = DEFERRED_RETRACTS.lock();
+        DEFERRED_COUNT.store(0, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    for (va, len) in list {
+        all.remove(va..va + len);
+    }
+}
 
 /// What each import in [`IMPORTS`] is made of, by the base of its range.
 /// Wrapped in `Arc` so async GPU detile dispatches can pin the imported
@@ -8343,7 +8364,26 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
 
 /// Forgets the window of a device-local placement; the next bind of these
 /// addresses imports the host pages again.
-pub(crate) fn devmem_retract(va: u64, len: u64) {
-    IMPORTS.write().remove(va..va + len);
+/// `may_wait == false` (the faulting thread holds `IMPORTS`): the table change is deferred to
+/// the lock's next release when the lock is busy; the cached heap address is dropped at once.
+pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
+    if may_wait {
+        IMPORTS.write().remove(va..va + len);
+    } else if let Some(mut all) = IMPORTS.try_write() {
+        all.remove(va..va + len);
+    } else {
+        let mut q = DEFERRED_RETRACTS.lock();
+        q.push((va, len));
+        DEFERRED_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+    }
     crate::list::heap_roots::on_import_retired(va, va + len);
 }
+
+#[cfg(test)]
+pub(crate) fn devmem_deferred() -> usize {
+    DEFERRED_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+#[path = "resource/devmem_tests.rs"]
+mod devmem_tests;

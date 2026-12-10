@@ -562,6 +562,7 @@ impl Recorder {
             }
         }
         self.last_submit = Some((value, describe(base_streams)));
+        crate::devmem::note_issued(is_compute, value);
         self.next = value;
         if !is_compute {
             victory_vulkan::stats::issued(value);

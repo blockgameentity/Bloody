@@ -8,9 +8,9 @@
 //! 3. `publish`: the import table now names the VRAM window (descriptors are restamped).
 //!
 //! Fault (the service thread, the faulting thread parked):
-//! `retract` (new binds see host memory again) -> `wait_gpu` -> `readback` -> `unprotect`
+//! `retract` (new binds see host memory again) -> `wait(mark)` -> `readback` -> `unprotect`
 //! all views -> the VRAM slot goes to quarantine and is freed by the next
-//! [`Executor::tick`] after a `wait_gpu` (a submission recorded between retract and
+//! [`Executor::tick`] after a `wait(mark)` (a submission recorded between retract and
 //! the wait may still name it).
 
 use std::collections::BTreeMap;
@@ -21,6 +21,9 @@ use crate::arena::{Arena, Slot};
 use crate::coherence::{Coherence, State};
 use crate::policy::Policy;
 use crate::Action;
+
+/// Timeline values (graphics, compute) of the last issued submissions.
+pub type Mark = [u64; 2];
 
 pub trait Host {
     /// Every range that shows the pages of `va..va+len` (the range itself included).
@@ -34,9 +37,15 @@ pub trait Host {
     /// The import table names VRAM for `va..va+len`.
     fn publish(&self, va: u64, len: u64, slot: Slot);
     /// The import table forgets the VRAM window (host windows return on the next bind).
-    fn retract(&self, va: u64, len: u64);
-    /// Every submission recorded so far has finished.
-    fn wait_gpu(&self);
+    /// `may_wait == false`: the faulting thread may hold the lock the table sits behind, so the
+    /// call must not wait for it (it may defer the change to that lock's next release).
+    fn retract(&self, va: u64, len: u64, may_wait: bool);
+    /// The submissions issued so far, as a point on the GPU timelines (cheap, takes no queue lock).
+    fn mark(&self) -> Mark;
+    /// Blocks until every submission up to `m` has finished. Later submissions are not waited for.
+    fn wait(&self, m: Mark);
+    /// Whether [`Host::wait`] on `m` would return at once.
+    fn reached(&self, m: Mark) -> bool;
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -47,6 +56,8 @@ pub struct Stats {
     pub readback_bytes: u64,
     pub faults_served: u64,
     pub faults_foreign: u64,
+    /// Faults whose thread held a tracked lock: served without waiting for it.
+    pub faults_held: u64,
     pub promote_failed: u64,
     pub evacuated: u64,
 }
@@ -56,8 +67,8 @@ pub struct Executor<H: Host> {
     arena: Arena,
     coh: Coherence,
     max_piece: u64,
-    /// Retracted slots waiting for a `wait_gpu`.
-    quarantine: Vec<(Slot, u64)>,
+    /// Retracted slots, each with the GPU mark taken at its retract.
+    quarantine: Vec<(Slot, u64, Mark)>,
     /// Granules brought home by a fault, with how many times.
     served: BTreeMap<u64, u32>,
     demoted_log: Vec<u64>,
@@ -178,7 +189,7 @@ impl<H: Host> Executor<H> {
 
     /// The title's CPU (or ours) touched `addr`. `true`: the access may be retried;
     /// `false`: not ours, a real fault.
-    pub fn on_fault(&mut self, addr: u64) -> bool {
+    pub fn on_fault(&mut self, addr: u64, held: bool) -> bool {
         let g = addr / GRANULE;
         match self.coh.state(g) {
             State::Vram => {}
@@ -191,16 +202,20 @@ impl<H: Host> Executor<H> {
                 return false;
             }
         }
-        self.bring_home(g);
+        if held {
+            self.stats.faults_held += 1;
+        }
+        self.bring_home(g, !held);
         self.stats.faults_served += 1;
         true
     }
 
-    fn bring_home(&mut self, g: u64) {
+    fn bring_home(&mut self, g: u64, may_wait: bool) {
         let Some([Action::Readback { .. }, Action::Rehost { .. }]) = self.coh.cpu_touch(g) else { return };
         let (va, len) = (g * GRANULE, GRANULE);
-        self.host.retract(va, len);
-        self.host.wait_gpu();
+        self.host.retract(va, len, may_wait);
+        let mark = self.host.mark();
+        self.host.wait(mark);
         let pieces = self.arena.unplace(va, len);
         let mut off = va;
         for (slot, l) in &pieces {
@@ -211,7 +226,7 @@ impl<H: Host> Executor<H> {
         }
         let views = self.host.views(va, len);
         let _ = self.host.unprotect(&views);
-        self.quarantine.extend(pieces);
+        self.quarantine.extend(pieces.into_iter().map(|(s, l)| (s, l, mark)));
         self.coh.read_back(g);
         self.stats.demoted_granules += 1;
         *self.served.entry(g).or_insert(0) += 1;
@@ -224,11 +239,12 @@ impl<H: Host> Executor<H> {
         if self.coh.disabled() {
             self.evacuate();
         }
-        if !self.quarantine.is_empty() {
-            self.host.wait_gpu();
-            for (s, l) in std::mem::take(&mut self.quarantine) {
-                self.arena.free(s, l);
-            }
+        // A slot is free once the GPU passed the mark taken at its retract: only submissions
+        // issued before it can name the VRAM address. Nothing blocks here.
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.quarantine).into_iter().partition(|q| self.host.reached(q.2));
+        self.quarantine = wait;
+        for (s, l, _) in ready {
+            self.arena.free(s, l);
         }
     }
 
@@ -260,8 +276,9 @@ impl<H: Host> Executor<H> {
     fn bring_home_resident(&mut self, g: u64) {
         // `evacuate_pending` already moved the state to Reading.
         let (va, len) = (g * GRANULE, GRANULE);
-        self.host.retract(va, len);
-        self.host.wait_gpu();
+        self.host.retract(va, len, true);
+        let mark = self.host.mark();
+        self.host.wait(mark);
         let pieces = self.arena.unplace(va, len);
         let mut off = va;
         for (slot, l) in &pieces {
@@ -272,7 +289,7 @@ impl<H: Host> Executor<H> {
         }
         let views = self.host.views(va, len);
         let _ = self.host.unprotect(&views);
-        self.quarantine.extend(pieces);
+        self.quarantine.extend(pieces.into_iter().map(|(s, l)| (s, l, mark)));
         self.coh.read_back(g);
         self.stats.evacuated += 1;
     }

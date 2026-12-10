@@ -17,6 +17,9 @@ struct World {
     log: Vec<String>,
     fail_upload: bool,
     published: BTreeSet<u64>,
+    issued: u64,
+    /// The GPU has finished every submission up to this value.
+    done: u64,
 }
 
 struct Mock(RefCell<World>);
@@ -25,7 +28,7 @@ impl Mock {
     fn new(granules: u64) -> Mock {
         let mut w = World::default();
         w.pages = (0..granules * GRANULE).map(|i| (i % 251) as u8).collect();
-        Mock(RefCell::new(w))
+        { w.done = u64::MAX; Mock(RefCell::new(w)) }
     }
     fn log(&self) -> Vec<String> {
         self.0.borrow().log.clone()
@@ -77,15 +80,23 @@ impl Host for Mock {
             w.published.insert(g);
         }
     }
-    fn retract(&self, va: u64, len: u64) {
+    fn retract(&self, va: u64, len: u64, may_wait: bool) {
         let mut w = self.0.borrow_mut();
-        w.log.push("retract".into());
+        w.log.push(if may_wait { "retract" } else { "retract-nowait" }.into());
         for g in (va..va + len).step_by(GRANULE as usize) {
             w.published.remove(&g);
         }
     }
-    fn wait_gpu(&self) {
+    fn mark(&self) -> Mark {
+        let mut w = self.0.borrow_mut();
+        w.issued += 1;
+        [w.issued, 0]
+    }
+    fn wait(&self, _: Mark) {
         self.0.borrow_mut().log.push("wait".into());
+    }
+    fn reached(&self, m: Mark) -> bool {
+        m[0] <= self.0.borrow().done
     }
 }
 
@@ -120,7 +131,7 @@ fn a_touch_brings_the_gpu_written_bytes_home_before_the_cpu_resumes() {
     e.run_plan(&[BASE..BASE + 4 * GRANULE]);
     gpu_writes(&e, BASE + GRANULE, 0xEE);
     e.host().0.borrow_mut().log.clear();
-    assert!(e.on_fault(BASE + GRANULE + 100));
+    assert!(e.on_fault(BASE + GRANULE + 100, false));
     assert_eq!(e.host().log(), ["retract", "wait", "readback", "unprotect"]);
     let w = e.host().0.borrow();
     assert_eq!(w.pages[GRANULE as usize], 0xEE, "the CPU sees what the GPU wrote");
@@ -130,7 +141,7 @@ fn a_touch_brings_the_gpu_written_bytes_home_before_the_cpu_resumes() {
     assert_eq!(e.quarantined(), 1, "the slot is not reusable until the GPU is waited for");
     e.tick();
     assert_eq!(e.quarantined(), 0);
-    assert!(e.on_fault(BASE + GRANULE + 8), "a second thread on the same granule retries");
+    assert!(e.on_fault(BASE + GRANULE + 8, false), "a second thread on the same granule retries");
     assert_eq!((e.stats.faults_served, e.stats.demoted_granules), (1, 1));
 }
 
@@ -138,7 +149,7 @@ fn a_touch_brings_the_gpu_written_bytes_home_before_the_cpu_resumes() {
 fn a_fault_outside_the_placed_ranges_is_a_real_fault() {
     let mut e = exec(8, 2, 100);
     e.run_plan(&[BASE..BASE + 2 * GRANULE]);
-    assert!(!e.on_fault(BASE + 5 * GRANULE));
+    assert!(!e.on_fault(BASE + 5 * GRANULE, false));
     assert_eq!(e.stats.faults_foreign, 0, "a Host granule is simply not ours");
 }
 
@@ -147,7 +158,7 @@ fn a_granule_that_came_home_twice_is_never_placed_again() {
     let mut e = exec(8, 2, 100);
     for _ in 0..2 {
         assert_eq!(e.run_plan(&[BASE..BASE + 4 * GRANULE]) > 0, true);
-        assert!(e.on_fault(BASE));
+        assert!(e.on_fault(BASE, false));
         e.tick();
     }
     // granule 0 is pinned: the third plan moves the other three only
@@ -176,7 +187,7 @@ fn a_fault_storm_trips_the_breaker_and_tick_evacuates_everything() {
     e.new_frame(1);
     gpu_writes(&e, BASE + 7 * GRANULE, 0x77);
     for g in 0..3 {
-        assert!(e.on_fault(BASE + g * GRANULE));
+        assert!(e.on_fault(BASE + g * GRANULE, false));
     }
     assert!(e.disabled());
     e.tick();
@@ -212,8 +223,34 @@ fn a_remap_brings_only_the_remapped_granules_home() {
 fn demotions_are_reported_to_the_ledger_once() {
     let mut e = exec(8, 2, 100);
     e.run_plan(&[BASE..BASE + 4 * GRANULE]);
-    e.on_fault(BASE + GRANULE);
-    e.on_fault(BASE + 3 * GRANULE);
+    e.on_fault(BASE + GRANULE, false);
+    e.on_fault(BASE + 3 * GRANULE, false);
     assert_eq!(e.take_demoted(), vec![BASE / GRANULE + 1, BASE / GRANULE + 3]);
     assert!(e.take_demoted().is_empty());
+}
+
+#[test]
+fn a_slot_stays_quarantined_until_the_gpu_passes_the_mark_taken_at_its_retract() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.host().0.borrow_mut().done = 0; // nothing has finished
+    assert!(e.on_fault(BASE + 5, false));
+    assert_eq!(e.quarantined(), 1);
+    e.tick();
+    assert_eq!(e.quarantined(), 1, "the GPU has not reached the mark: tick must not block or free");
+    e.host().0.borrow_mut().done = u64::MAX;
+    e.tick();
+    assert_eq!(e.quarantined(), 0);
+}
+
+#[test]
+fn a_fault_from_a_thread_holding_the_table_lock_never_waits_for_it() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.host().0.borrow_mut().log.clear();
+    assert!(e.on_fault(BASE + 7, true));
+    assert_eq!(e.host().log(), ["retract-nowait", "wait", "readback", "unprotect"]);
+    assert_eq!(e.stats.faults_held, 1);
+    // The bytes are home even though the table change may still be deferred.
+    assert_eq!(e.state(BASE), State::Host);
 }

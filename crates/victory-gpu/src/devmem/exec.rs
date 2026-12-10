@@ -13,6 +13,7 @@ use victory_devmem::policy;
 use victory_devmem::{GRANULE, Mode};
 
 use super::host::{HEAP_BYTES, LinuxHost, TRAP, have_views};
+use super::watch;
 
 type Exec = Executor<LinuxHost>;
 
@@ -36,6 +37,9 @@ pub(crate) fn start() {
             tracing::warn!("VICTORY_DEVMEM_EXEC: no view list or no device; executor stays off");
             return;
         }
+        if !watch::start() {
+            return;
+        }
         let Ok(trap) = victory_devmem::park::Trap::new() else { return };
         let _ = TRAP.set(trap);
         let state = super::state().lock();
@@ -55,8 +59,8 @@ pub(crate) fn start() {
 fn service() {
     let trap = TRAP.get().expect("trap set before the thread");
     loop {
-        trap.serve_once(true, |addr| match EXEC.get().and_then(|e| e.try_lock_for(Duration::from_secs(2))) {
-            Some(mut e) => e.on_fault(addr),
+        trap.serve_once(true, |addr, held| match EXEC.get().and_then(|e| e.try_lock_for(Duration::from_secs(2))) {
+            Some(mut e) => e.on_fault(addr, held),
             None => {
                 FAULT_TIMEOUTS.fetch_add(1, Relaxed);
                 false
@@ -66,22 +70,34 @@ fn service() {
 }
 
 fn tick() {
+    let views_host = LinuxHost::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         super::poll_bitmap();
         let Some(exec) = EXEC.get() else { continue };
         let frame = crate::frame::current();
+        // CPU-write evidence first: a granule the title wrote through any view is not GPU-only.
+        let runs = super::state().lock().ledger.written_runs();
+        let written = watch::scan(&views_host, &runs);
+        if !written.is_empty() {
+            let mut s = super::state().lock();
+            for g in &written {
+                s.ledger.note_cpu(g * GRANULE, 1, frame);
+            }
+        }
         let plan = {
             let s = super::state().lock();
             let mut e = exec.lock();
             e.new_frame(frame);
             let left = s.policy.budget.saturating_sub(e.placed_bytes());
             policy::candidates(&s.ledger, &s.policy, frame, left.min(PROMOTE_PER_TICK.load(Relaxed)), &|g| {
-                crate::phys::run_at(g * GRANULE).is_none_or(|r| r.va > g * GRANULE || r.va + r.len < (g + 1) * GRANULE)
+                !watch::ready(g)
+                    || crate::phys::run_at(g * GRANULE).is_none_or(|r| r.va > g * GRANULE || r.va + r.len < (g + 1) * GRANULE)
             })
         };
         let mut e = exec.lock();
         e.tick();
+        crate::resource::apply_deferred_retracts();
         if !e.disabled() {
             e.run_plan(&plan);
         }
@@ -95,6 +111,7 @@ fn tick() {
 }
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
+    watch::fields(out);
     out.push(("devmem.exec.fault_timeouts".into(), FAULT_TIMEOUTS.load(Relaxed)));
     let Some(exec) = EXEC.get() else { return };
     let e = exec.lock();
@@ -106,6 +123,7 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("readback_bytes", s.readback_bytes),
         ("faults_served", s.faults_served),
         ("faults_foreign", s.faults_foreign),
+        ("faults_held", s.faults_held),
         ("promote_failed", s.promote_failed),
         ("evacuated", s.evacuated),
         ("resident_granules", e.resident_granules() as u64),

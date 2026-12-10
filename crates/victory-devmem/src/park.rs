@@ -28,6 +28,8 @@ const PASS: u32 = 4;
 struct Slot {
     state: AtomicU32,
     addr: AtomicU64,
+    /// The faulting thread holds a lock the service must not wait for.
+    held: AtomicU32,
 }
 
 pub struct Trap {
@@ -54,7 +56,7 @@ impl Trap {
         }
         Ok(Trap {
             counts: (0..BUCKETS).map(|_| AtomicU16::new(0)).collect(),
-            slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0) }),
+            slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0) }),
             efd,
             parked: AtomicU64::new(0),
             passed: AtomicU64::new(0),
@@ -81,6 +83,12 @@ impl Trap {
 
     /// Signal-handler entry. `true`: retry the faulting access.
     pub fn on_fault(&self, addr: u64) -> bool {
+        self.on_fault_held(addr, false)
+    }
+
+    /// As [`Trap::on_fault`]; `held`: this thread holds a lock the service thread could need
+    /// (the service answers without waiting for it).
+    pub fn on_fault_held(&self, addr: u64, held: bool) -> bool {
         if !self.is_watched(addr) {
             return false;
         }
@@ -95,6 +103,7 @@ impl Trap {
             unsafe { libc::sched_yield() };
         };
         slot.addr.store(addr, Relaxed);
+        slot.held.store(u32::from(held), Relaxed);
         slot.state.store(ASKED, Release);
         self.parked.fetch_add(1, Relaxed);
         let one = 1u64;
@@ -114,7 +123,7 @@ impl Trap {
     }
 
     /// One round of service: answers every asked slot. Blocks until woken when `wait`.
-    pub fn serve_once(&self, wait: bool, mut answer: impl FnMut(u64) -> bool) -> usize {
+    pub fn serve_once(&self, wait: bool, mut answer: impl FnMut(u64, bool) -> bool) -> usize {
         if wait {
             let mut n = 0u64;
             // SAFETY: read(2) of 8 bytes from our eventfd.
@@ -123,7 +132,7 @@ impl Trap {
         let mut done = 0;
         for s in &self.slots {
             if s.state.load(Acquire) == ASKED {
-                let ok = answer(s.addr.load(Relaxed));
+                let ok = answer(s.addr.load(Relaxed), s.held.load(Relaxed) != 0);
                 s.state.store(if ok { RESUME } else { PASS }, Release);
                 futex(&s.state, libc::FUTEX_WAKE, 1);
                 done += 1;
@@ -171,7 +180,7 @@ mod tests {
         let svc = {
             let (t, served) = (t.clone(), served.clone());
             std::thread::spawn(move || {
-                let n = t.serve_once(true, |a| {
+                let n = t.serve_once(true, |a, _| {
                     served.store(a, SeqCst);
                     true
                 });
@@ -190,7 +199,7 @@ mod tests {
         t.protected(0x8000_0000);
         let svc = {
             let t = t.clone();
-            std::thread::spawn(move || t.serve_once(true, |_| false))
+            std::thread::spawn(move || t.serve_once(true, |_, _| false))
         };
         assert!(!t.on_fault(0x8000_0000));
         svc.join().unwrap();
@@ -208,7 +217,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut total = 0;
                 while total < 16 {
-                    total += t.serve_once(true, |_| true);
+                    total += t.serve_once(true, |_, _| true);
                 }
             })
         };
@@ -223,5 +232,30 @@ mod tests {
         }
         svc.join().unwrap();
         assert_eq!(t.counts().0, 16);
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_service_is_told_when_the_faulting_thread_holds_a_lock() {
+        let t = Arc::new(Trap::new().unwrap());
+        t.protected(0x2_0000_0000);
+        let seen = Arc::new(AtomicU32::new(9));
+        let svc = {
+            let (t, seen) = (t.clone(), seen.clone());
+            std::thread::spawn(move || {
+                t.serve_once(true, |_, held| {
+                    seen.store(u32::from(held), SeqCst);
+                    true
+                })
+            })
+        };
+        assert!(t.on_fault_held(0x2_0000_0000, true));
+        svc.join().unwrap();
+        assert_eq!(seen.load(SeqCst), 1);
     }
 }
