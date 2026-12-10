@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 
-use victory_spirv::parse::parse;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -130,328 +129,10 @@ pub fn run_hooked(
     builtins: &[(u32, Val)],
     hooks: &mut dyn mem::Hooks,
 ) -> Outcome {
-    let mut funcs: HashMap<u32, usize> = HashMap::new();
-    let mut slots: HashMap<u32, (u32, u32)> = HashMap::new();
-    let mut calls: Vec<(usize, u32, u32, u32)> = Vec::new();
-    let mut stores: HashMap<u32, u32> = HashMap::new();
-    let insts = parse(module).expect("a module");
-    let mut types: HashMap<u32, Ty> = HashMap::new();
-    let mut vals: HashMap<u32, Val> = HashMap::new();
-    let mut vars: HashMap<u32, Val> = HashMap::new();
-    let mut var_types: HashMap<u32, u32> = HashMap::new();
-    let mut glsl_sets: Vec<u32> = Vec::new();
-    let mut preset: Vec<(u32, Val)> = Vec::new();
-    // Where the function body starts.
-    let mut body = None;
-    for (at, i) in insts.iter().enumerate() {
-        let o = &i.operands;
-        match i.op {
-            11 => glsl_sets.push(o[0]),
-            71 if o.get(1) == Some(&34) => slots.entry(o[0]).or_default().0 = o[2],
-            71 if o.get(1) == Some(&33) => slots.entry(o[0]).or_default().1 = o[2],
-            // `OpDecorate %id BuiltIn n`: a built-in a test may preset.
-            71 if o.get(1) == Some(&11) => {
-                if let Some((_, value)) = builtins.iter().find(|(n, _)| Some(n) == o.get(2)) {
-                    preset.push((o[0], value.clone()));
-                }
-            }
-            19 => {
-                types.insert(o[0], Ty::Void);
-            }
-            20 => {
-                types.insert(o[0], Ty::Bool);
-            }
-            21 => {
-                types.insert(o[0], Ty::Int(o[1]));
-            }
-            22 => {
-                types.insert(
-                    o[0],
-                    match o[1] {
-                        16 => Ty::Half,
-                        64 => Ty::Double,
-                        _ => Ty::Float,
-                    },
-                );
-            }
-            23 => {
-                types.insert(o[0], Ty::Vector(o[1], o[2]));
-            }
-            28 => {
-                let length = vals.get(&o[2]).map_or(0, Val::u);
-                types.insert(o[0], Ty::Array(o[1], length));
-            }
-            29 => {
-                types.insert(o[0], Ty::Array(o[1], 0));
-            }
-            30 => {
-                types.insert(o[0], Ty::Struct(o[1..].to_vec()));
-            }
-            32 => {
-                types.insert(o[0], Ty::Pointer(o[2]));
-            }
-            33 | 24 | 25 | 26 | 27 => {
-                types.insert(o[0], Ty::Other);
-            }
-            41 => {
-                vals.insert(o[1], Val::Bool(true));
-            }
-            42 => {
-                vals.insert(o[1], Val::Bool(false));
-            }
-            43 => {
-                let v = match &types[&o[0]] {
-                    Ty::Int(64) => {
-                        Val::Long(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32)
-                    }
-                    Ty::Half => Val::Half(o[2] as u16),
-                    Ty::Float => Val::Float(f32::from_bits(o[2])),
-                    Ty::Double => Val::Double(f64::from_bits(
-                        u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32,
-                    )),
-                    _ => Val::Int(o[2]),
-                };
-                vals.insert(o[1], v);
-            }
-            44 => {
-                vals.insert(
-                    o[1],
-                    Val::Comp(o[2..].iter().map(|p| vals[p].clone()).collect()),
-                );
-            }
-            // A module-scope `OpUndef` (an export's disabled channel): zero.
-            1 | 46 => {
-                let zero = zero_of(&types, o[0]);
-                vals.insert(o[1], zero);
-            }
-            // Images and samplers (`UniformConstant`) are not simulated.
-            59 if body.is_none() && o[2] == 0 => {}
-            59 if body.is_none() => {
-                let Ty::Pointer(pointee) = types[&o[0]].clone() else {
-                    panic!("variable of a non-pointer")
-                };
-                let init = match o.get(3) {
-                    Some(c) => vals[c].clone(),
-                    None => zero_of(&types, pointee),
-                };
-                // A `StorageBuffer` the fake memory serves (the root block).
-                let init = match slots.get(&o[1]).filter(|_| o[2] == 12) {
-                    Some(&(set, binding)) => match hooks.storage(set, binding) {
-                        Some(words) => {
-                            Val::Comp(vec![Val::Comp(words.into_iter().map(Val::Long).collect())])
-                        }
-                        None => init,
-                    },
-                    None => init,
-                };
-                let init = match (&init, o[2]) {
-                    (Val::Comp(w), 4) if w.len() == 5 && w.iter().all(|x| matches!(x, Val::Int(_))) => {
-                        match hooks.mesh_sync() {
-                            Some(words) => Val::Comp(words.into_iter().map(Val::Int).collect()),
-                            None => init,
-                        }
-                    }
-                    _ => init,
-                };
-                vars.insert(o[1], init);
-                vals.insert(o[1], Val::Ptr(o[1], vec![]));
-                var_types.insert(o[1], pointee);
-            }
-            54 if body.is_none() => {
-                body = Some(at + 1);
-                funcs.insert(o[1], at + 1);
-            }
-            54 => {
-                funcs.insert(o[1], at + 1);
-            }
-            _ => {}
-        }
-    }
-    for (id, value) in preset {
-        vars.insert(id, value);
-    }
-    let body = body.expect("a function");
-    // Block starts.
-    let mut labels: HashMap<u32, usize> = HashMap::new();
-    for (at, i) in insts.iter().enumerate().skip(body) {
-        if i.op == 248 {
-            labels.insert(i.operands[0], at);
-        }
-    }
-    let mut pc = body;
-    let mut prev = 0u32;
-    let mut current = 0u32;
-    let mut steps = 0u64;
-    let mut emitted: Vec<HashMap<u32, Val>> = Vec::new();
-    loop {
-        steps += 1;
-        assert!(steps < hooks.step_limit(), "the module does not stop");
-        let i = &insts[pc];
-        let o = &i.operands;
-        pc += 1;
-        let get = |vals: &HashMap<u32, Val>, id: u32| -> Val {
-            vals.get(&id)
-                .unwrap_or_else(|| panic!("no value %{id}"))
-                .clone()
-        };
-        match i.op {
-            248 => {
-                prev = current;
-                current = o[0];
-            }
-            // Variables inside the function: declared where they are.
-            59 => {
-                let Ty::Pointer(pointee) = types[&o[0]].clone() else {
-                    panic!("variable of a non-pointer")
-                };
-                vars.insert(o[1], zero_of(&types, pointee));
-                vals.insert(o[1], Val::Ptr(o[1], vec![]));
-                var_types.insert(o[1], pointee);
-            }
-            // A call: the callee's parameters take the arguments; the frame
-            // saves where to come back to. Ids are unique, so no frame copies.
-            57 => {
-                let entry = funcs[&o[2]];
-                let mut k = entry;
-                for arg in &o[3..] {
-                    assert_eq!(insts[k].op, 55, "a parameter per argument");
-                    vals.insert(insts[k].operands[1], get(&vals, *arg));
-                    k += 1;
-                }
-                calls.push((pc, o[1], prev, current));
-                pc = k;
-            }
-            253 | 254 | 56 if !calls.is_empty() => {
-                let (back, result, p, c) = calls.pop().expect("a frame");
-                if i.op == 254 {
-                    let value = get(&vals, o[0]);
-                    vals.insert(result, value);
-                }
-                (pc, prev, current) = (back, p, c);
-            }
-            // Physical storage buffer addresses (`archdiff`'s fake memory).
-            120 => {
-                let address = match get(&vals, o[2]) {
-                    Val::Long(a) => a,
-                    Val::Int(a) => u64::from(a),
-                    other => panic!("OpConvertUToPtr of {other:?}"),
-                };
-                vals.insert(o[1], Val::Phys(address));
-            }
-            117 => {
-                let Val::Phys(a) = get(&vals, o[2]) else { panic!("PtrToU of a non-address") };
-                vals.insert(o[1], Val::Long(a));
-            }
-            61 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
-                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
-                let value = load_phys(&types, hooks, o[0], address);
-                vals.insert(o[1], value);
-            }
-            // Atomics through a physical address: a plain read-modify-write.
-            229..=242 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
-                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
-                let old = load_phys(&types, hooks, o[0], address);
-                let word = |k: usize| o.get(k).map(|id| get(&vals, *id).u());
-                let new = ops::atomic_new(i.op, old.u(), word(5).unwrap_or(0), word(6), word(7));
-                store_phys(hooks, address, &Val::Int(new));
-                vals.insert(o[1], old);
-            }
-            // `OpAtomicLoad` (the CAS loops' first read) through a physical address.
-            227 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
-                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
-                let value = load_phys(&types, hooks, o[0], address);
-                vals.insert(o[1], value);
-            }
-            62 if matches!(get(&vals, o[0]), Val::Phys(_)) => {
-                let Val::Phys(address) = get(&vals, o[0]) else { unreachable!() };
-                let value = get(&vals, o[1]);
-                store_phys(hooks, address, &value);
-            }
-            65 | 66 if matches!(get(&vals, o[2]), Val::Phys(_)) => {
-                let Val::Phys(address) = get(&vals, o[2]) else { unreachable!() };
-                let Ty::Pointer(pointee) = types[&o[0]].clone() else { panic!("a pointer type") };
-                assert_eq!(o.len(), 4, "a physical chain with one index");
-                let index = u64::from(get(&vals, o[3]).u());
-                let at = address.wrapping_add(index * u64::from(size_of_ty(&types, pointee)));
-                vals.insert(o[1], Val::Phys(at));
-            }
-            // `OpGroupNonUniformBallot`: this invocation is the one lane.
-            339 => {
-                let lane = hooks.lane();
-                let bit = get(&vals, o[3]).b();
-                let mut words = vec![Val::Int(0); 4];
-                words[(lane / 32) as usize] = Val::Int(u32::from(bit) << (lane % 32));
-                vals.insert(o[1], Val::Comp(words));
-            }
-            56 | 253 => break,
-            249 => pc = labels[&o[0]],
-            250 => {
-                let target = if get(&vals, o[0]).b() { o[1] } else { o[2] };
-                pc = labels[&target];
-            }
-            251 => {
-                let selector = get(&vals, o[0]).u();
-                let mut target = o[1];
-                for pair in o[2..].chunks(2) {
-                    if pair[0] == selector {
-                        target = pair[1];
-                    }
-                }
-                pc = labels[&target];
-            }
-            255 => panic!("reached OpUnreachable"),
-            245 => {
-                let value = o[2..]
-                    .chunks(2)
-                    .find(|p| p[1] == prev)
-                    .map(|p| get(&vals, p[0]));
-                vals.insert(
-                    o[1],
-                    value.expect("a phi with no edge from the previous block"),
-                );
-            }
-            218 => emitted.push(vars.clone()),
-            219 | 246 | 247 | 71 | 72 | 5 | 6 => {}
-            61 => {
-                let Val::Ptr(var, path) = get(&vals, o[2]) else {
-                    panic!("load through a non-pointer")
-                };
-                let mut at = &vars[&var];
-                for &k in &path {
-                    let Val::Comp(parts) = at else {
-                        panic!("indexing a scalar")
-                    };
-                    at = &parts[k];
-                }
-                vals.insert(o[1], at.clone());
-            }
-            62 => {
-                let Val::Ptr(var, path) = get(&vals, o[0]) else {
-                    panic!("store through a non-pointer")
-                };
-                let value = get(&vals, o[1]);
-                *stores.entry(var).or_default() += 1;
-                store(vars.get_mut(&var).expect("a variable"), &path, value);
-            }
-            65 | 66 => {
-                let Val::Ptr(var, mut path) = get(&vals, o[2]) else {
-                    panic!("access chain of a non-pointer")
-                };
-                for index in &o[3..] {
-                    path.push(get(&vals, *index).u() as usize);
-                }
-                vals.insert(o[1], Val::Ptr(var, path));
-            }
-            _ => {
-                let result = exec(&types, &vals, &glsl_sets, &mut vars, i.op, o);
-                if let Some((id, value)) = result {
-                    vals.insert(id, value);
-                }
-            }
-        }
-        let _ = (&var_types, current);
-    }
-    Outcome { vars, emitted, stores }
+    let g = group::run_group(module, &[builtins.to_vec()], 64, 1, hooks);
+    let mut vars = g.vars.into_iter().next().unwrap_or_default();
+    vars.extend(g.shared);
+    Outcome { vars, emitted: g.emitted, stores: g.stores.into_iter().next().unwrap_or_default() }
 }
 
 fn zero_of(types: &HashMap<u32, Ty>, ty: u32) -> Val {
@@ -466,6 +147,8 @@ fn zero_of(types: &HashMap<u32, Ty>, ty: u32) -> Val {
         // A runtime array has no length; a small stand-in is plenty for tests.
         Ty::Array(e, n) => Val::Comp((0..(*n).max(1)).map(|_| zero_of(types, *e)).collect()),
         Ty::Struct(fields) => Val::Comp(fields.iter().map(|f| zero_of(types, *f)).collect()),
+        // An image, sampler or sampled image: an opaque handle.
+        Ty::Other => Val::Int(0),
         other => panic!("no zero for {other:?}"),
     }
 }
@@ -484,5 +167,52 @@ fn store(at: &mut Val, path: &[usize], value: Val) {
 
 mod ops;
 pub mod mem;
-use mem::{load_phys, size_of_ty, store_phys};
-use ops::exec;
+
+
+pub mod group;
+mod prep;
+mod step;
+
+thread_local! {
+    /// `Some(seed)`: a variable read before any store holds random bits that
+    /// differ per host subgroup (what a GPU register left over from other work
+    /// looks like), not zero. Set by [`with_poison`].
+    static POISON: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with undefined variables poisoned from `seed`.
+pub fn with_poison<T>(seed: u64, f: impl FnOnce() -> T) -> T {
+    let old = POISON.replace(Some(seed));
+    let out = f();
+    POISON.set(old);
+    out
+}
+
+/// The poison stream for variable `var` of an invocation in host subgroup `sg`,
+/// or `None` when poisoning is off.
+pub(crate) fn poison_seed(var: u32, sg: usize) -> Option<u64> {
+    POISON.get().map(|s| s ^ (u64::from(var) << 20) ^ ((sg as u64 + 1) << 44))
+}
+
+/// A value of type `ty` made of the random bits `seed` drives (splitmix64).
+pub(crate) fn poison_of(types: &HashMap<u32, Ty>, ty: u32, seed: &mut u64) -> Val {
+    let mut next = || {
+        *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    match &types[&ty] {
+        Ty::Bool => Val::Bool(next() & 1 != 0),
+        Ty::Int(64) => Val::Long(next()),
+        Ty::Int(_) => Val::Int(next() as u32),
+        Ty::Half => Val::Half(next() as u16),
+        Ty::Float => Val::Float(f32::from_bits(next() as u32)),
+        Ty::Double => Val::Double(f64::from_bits(next())),
+        Ty::Vector(e, n) => Val::Comp((0..*n).map(|_| poison_of(types, *e, seed)).collect()),
+        Ty::Array(e, n) => Val::Comp((0..(*n).max(1)).map(|_| poison_of(types, *e, seed)).collect()),
+        Ty::Struct(fields) => Val::Comp(fields.iter().map(|f| poison_of(types, *f, seed)).collect()),
+        _ => zero_of(types, ty),
+    }
+}

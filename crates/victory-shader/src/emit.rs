@@ -350,7 +350,21 @@ pub fn set_host_max_wave(lanes: u32) {
 /// cross-lane code stays inside 32-lane halves run in 32-lane waves, which is
 /// faster — and is why the setting exists at all.
 pub fn host_max_wave() -> u32 {
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+    HOST_WAVE_HERE.with(std::cell::Cell::get).unwrap_or_else(|| HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `f` with this thread's host wave stated as `lanes`, whatever the process says:
+/// a test translating one program for two widths at once (the whole-workgroup
+/// differential runs a 32-lane and a 64-lane host side by side on many threads).
+pub fn with_host_max_wave<T>(lanes: u32, f: impl FnOnce() -> T) -> T {
+    let before = HOST_WAVE_HERE.with(|c| c.replace(Some(lanes)));
+    let out = f();
+    HOST_WAVE_HERE.with(|c| c.set(before));
+    out
+}
+
+thread_local! {
+    static HOST_WAVE_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

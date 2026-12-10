@@ -26,14 +26,14 @@ pub enum Verdict {
 pub static EXPORTS_CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Where the harness puts the pointer-check header.
-const GUARD_HEADER: u64 = 0x7000_0000;
+pub(super) const GUARD_HEADER: u64 = 0x7000_0000;
 
 /// What the translated module's fake memory answers.
-struct SimHooks {
-    mem: Mem,
-    block: Vec<u64>,
-    lane: u32,
-    sync: Option<Vec<u32>>,
+pub(super) struct SimHooks {
+    pub(super) mem: Mem,
+    pub(super) block: Vec<u64>,
+    pub(super) lane: u32,
+    pub(super) sync: Option<Vec<u32>>,
 }
 
 impl Hooks for SimHooks {
@@ -57,7 +57,7 @@ impl Hooks for SimHooks {
     }
 }
 
-fn silence_panics() {
+pub(super) fn silence_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if std::env::var_os("ARCHDIFF_TRACE").is_none() {
@@ -66,7 +66,7 @@ fn silence_panics() {
     });
 }
 
-fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+pub(super) fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
     let text = p
         .downcast_ref::<String>()
         .cloned()
@@ -76,18 +76,18 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Seeds, root values and where the descriptor windows are.
-struct Setup {
-    wave: Wave,
-    block: Vec<u64>,
-    windows: Vec<(u64, u64, u64)>,
-    lane: usize,
-    group: [u32; 3],
-    local: [u32; 3],
+pub(super) struct Setup {
+    pub(super) wave: Wave,
+    pub(super) block: Vec<u64>,
+    pub(super) windows: Vec<(u64, u64, u64)>,
+    pub(super) lane: usize,
+    pub(super) group: [u32; 3],
+    pub(super) local: [u32; 3],
     /// Registers that hold root pointers: the translator keeps them as parameters, not registers.
-    pointers: std::collections::BTreeSet<Key>,
+    pub(super) pointers: std::collections::BTreeSet<Key>,
 }
 
-fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane: usize) -> Result<Setup, String> {
+pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed: u64, lane: usize) -> Result<Setup, String> {
     let (threads, mesh) = match &program.io {
         StageIo::Cs(cs) => (cs.threads, false),
         StageIo::Ms(ms) => ([ms.threads, 1, 1], true),
@@ -384,7 +384,7 @@ fn has_vec4(v: &Val, channels: &[Option<u32>; 4]) -> bool {
 }
 
 /// NaNs of any payload are one value; everything else is bit-exact.
-fn same(a: u32, b: u32) -> bool {
+pub(super) fn same(a: u32, b: u32) -> bool {
     let nan = |x: u32| x & 0x7f80_0000 == 0x7f80_0000 && x & 0x007f_ffff != 0;
     a == b || (nan(a) && nan(b))
 }
@@ -412,7 +412,7 @@ fn collect_vec4(v: &Val, out: &mut Vec<[u32; 4]>) {
 /// Equal as floats up to a relative 1e-5 plus an absolute 1e-30: the reference flushes
 /// denormal operands and the module does not, so random (integer-looking) data
 /// differs by denormals the title's real data never carries.
-fn near(a: u32, b: u32) -> bool {
+pub(super) fn near(a: u32, b: u32) -> bool {
     if same(a, b) {
         return true;
     }

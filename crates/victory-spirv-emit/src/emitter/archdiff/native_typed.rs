@@ -111,12 +111,16 @@ impl Native<'_> {
         Ok(())
     }
 
-    /// Half-precision conversions the reference has no semantics for: the
-    /// destination becomes a tainted zero, so everything computed from it is
+}
+
+/// Half-precision conversions the reference has no semantics for.
+pub(super) const OPAQUE: &[&str] = &["v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_pack_b32_f16", "v_cvt_f16_f32", "v_cvt_pkrtz_f16_f32"];
+
+impl Native<'_> {
+    /// One of [`OPAQUE`]: the destination becomes a tainted zero, so everything computed from it is
     /// left out of the comparison (they feed packed 16-bit parameter exports,
     /// not positions). `Ok(true)` when `name` was one of them.
     pub(super) fn opaque(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
-        const OPAQUE: &[&str] = &["v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_pack_b32_f16", "v_cvt_f16_f32", "v_cvt_pkrtz_f16_f32"];
         let Fields::Valu(v) = f else { return Ok(false) };
         if !OPAQUE.contains(&name) {
             return Ok(false);
@@ -131,7 +135,8 @@ impl Native<'_> {
     /// Parameter, primitive and compressed exports are not recorded.
     pub(super) fn record_export(&mut self, f: &Fields) -> Result<(), String> {
         let Fields::Exp { target, src, compr: false, .. } = f else { return Ok(()) };
-        if !(12..=15).contains(target) || self.wave.exec >> self.lane & 1 == 0 {
+        let prim = *target == 20 && self.full;
+        if !((12..=15).contains(target) || prim) || self.wave.exec >> self.lane & 1 == 0 {
             return Ok(());
         }
         let mut channels = [None; 4];
@@ -140,7 +145,7 @@ impl Native<'_> {
                 channels[k] = Some(self.read(op)?);
             }
         }
-        self.exports.push((*target, channels));
+        self.exports.push((self.lane, *target, channels));
         Ok(())
     }
 }

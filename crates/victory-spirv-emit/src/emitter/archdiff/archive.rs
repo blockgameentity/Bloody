@@ -12,6 +12,8 @@ pub const ARCHIVE: &str = "/home/desu/gta6/GTA6.Xbox.v1.0.2.1-CYBERLEEK/shaders.
 /// One named container's native program of the wanted stage.
 pub struct Entry {
     pub name: String,
+    /// The container's 16-hex-digit content hash (`shader-names`).
+    pub hash: String,
     pub program: NativeProgram,
 }
 
@@ -35,6 +37,9 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
     let stage = wanted_stage();
     // `ARCHDIFF_SKIP=n`: leave out the first n matches (programs of one name differ by variant).
     let mut skip: usize = std::env::var("ARCHDIFF_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // `ARCHDIFF_HASH=<hex>[,<hex>...]`: only containers whose content hash starts so.
+    let hashes: Option<Vec<String>> =
+        std::env::var("ARCHDIFF_HASH").ok().map(|v| v.split(',').map(str::to_owned).collect());
     let mut out = Vec::new();
     for record in sgd5::records(data) {
         let Some(name) = record.name else { continue };
@@ -42,6 +47,10 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
             continue;
         }
         let Some(bytes) = record.unpack() else { continue };
+        let hash = hash16(&bytes);
+        if hashes.as_ref().is_some_and(|h| !h.iter().any(|x| hash.starts_with(x.as_str()))) {
+            continue;
+        }
         let Ok(container) = Container::parse(&bytes) else { continue };
         let Some(dxil) = container.part(FourCC::DXIL) else { continue };
         let Ok(programs) = native_programs(dxil.data) else { continue };
@@ -50,7 +59,7 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
                 skip -= 1;
                 continue;
             }
-            out.push(Entry { name: name.to_owned(), program });
+            out.push(Entry { name: name.to_owned(), hash, program });
             if out.len() >= limit {
                 break;
             }
@@ -85,4 +94,9 @@ pub fn end_after(program: &NativeProgram, list: &[victory_shader::gfx10::Instruc
         }
     }
     cut
+}
+
+/// The 16 hex digits the shader-name table and the logs name a container by.
+pub fn hash16(container: &[u8]) -> String {
+    victory_core::hash::hash(container).to_hex()[..16].to_owned()
 }

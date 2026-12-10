@@ -1,0 +1,377 @@
+//! Whole-workgroup differential: every invocation of one workgroup, on both
+//! sides. The reference runs each console wave with its whole EXEC
+//! (`Native::full`: cross-lane reads, DPP, swizzles, `s_barrier` across the
+//! waves, LDS shared); the translated module runs on `sim::group` with host
+//! subgroups of the host's wave width and real `OpGroupNonUniform*`
+//! semantics. What is compared: every live register of every invocation
+//! (the console lane's VGPR, its wave's SGPR), every store to memory, and a
+//! mesh program's allocation counts, vertex positions and primitives.
+//!
+//! The one-invocation diff (`run.rs`) runs a lane with `exec = 1 << lane`, so
+//! a value a console wave shares between its two host halves was never wrong
+//! there. Here it is: a `v_readfirstlane` of the upper half, a ballot count, a
+//! readlane past lane 31 answer per host subgroup.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use victory_isa_ref::{WAVE_LANES, Wave};
+use victory_shader::gfx10::Instruction;
+use victory_shader::io::{self, Input};
+use victory_shader::ir::{self, Reg};
+use victory_shader::native::{HwStage, NativeProgram, StageIo};
+
+use super::fake::{Mem, Side};
+use super::native::{Flow, Key, Native};
+use super::run::{GUARD_HEADER, SimHooks, near, panic_text, same, setup, silence_panics};
+use crate::emitter::sim::{Val, group};
+
+/// The outcome of one (program, seed) workgroup.
+#[derive(Debug)]
+pub enum WgVerdict {
+    Match { invocations: usize, registers: usize, stores: usize },
+    /// `(class, detail)`: class `kind:what`, detail names the host subgroups.
+    Mismatch(Vec<(String, String)>),
+    Skip(String),
+}
+
+/// One console wave of the reference, between barriers.
+struct WaveRun {
+    wave: Wave,
+    pc: usize,
+    writer: BTreeMap<Key, &'static str>,
+    taint: BTreeSet<Key>,
+    masks: BTreeSet<Key>,
+    written: BTreeMap<Key, u64>,
+    exports: Vec<(usize, u8, [Option<u32>; 4])>,
+    sent: Option<u32>,
+    state: u8,
+}
+
+const READY: u8 = 0;
+const BARRIER: u8 = 1;
+const DONE: u8 = 2;
+
+/// Runs every wave of the workgroup to its end, waves taking turns between `s_barrier`s.
+fn native_group(list: &[Instruction], wave64: bool, waves: Vec<Wave>, mem: &mut Mem, pointers: &BTreeSet<Key>) -> Result<Vec<WaveRun>, String> {
+    let at: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
+    let mut runs: Vec<WaveRun> = waves
+        .into_iter()
+        .map(|wave| WaveRun { wave, pc: 0, writer: BTreeMap::new(), taint: pointers.clone(), masks: BTreeSet::new(), written: BTreeMap::new(), exports: Vec::new(), sent: None, state: READY })
+        .collect();
+    let mut n = Native::new(Wave::new(), wave64, 0, mem, BTreeSet::new());
+    n.full = true;
+    let limit = 60_000usize;
+    loop {
+        for r in runs.iter_mut().filter(|r| r.state == READY) {
+            std::mem::swap(&mut n.wave, &mut r.wave);
+            std::mem::swap(&mut n.writer, &mut r.writer);
+            std::mem::swap(&mut n.taint, &mut r.taint);
+            std::mem::swap(&mut n.mask_keys, &mut r.masks);
+            std::mem::swap(&mut n.written_exec, &mut r.written);
+            std::mem::swap(&mut n.exports, &mut r.exports);
+            n.sent = r.sent;
+            let mut steps = 0;
+            let out = loop {
+                steps += 1;
+                if steps > limit {
+                    break Err("bound: the native program does not stop".to_owned());
+                }
+                match n.step(list, &at, r.pc) {
+                    Ok(Flow::Next(p)) => r.pc = p,
+                    Ok(Flow::Barrier(p)) => {
+                        r.pc = p;
+                        r.state = BARRIER;
+                        break Ok(());
+                    }
+                    Ok(Flow::End) => {
+                        r.state = DONE;
+                        break Ok(());
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            std::mem::swap(&mut n.wave, &mut r.wave);
+            std::mem::swap(&mut n.writer, &mut r.writer);
+            std::mem::swap(&mut n.taint, &mut r.taint);
+            std::mem::swap(&mut n.mask_keys, &mut r.masks);
+            std::mem::swap(&mut n.written_exec, &mut r.written);
+            std::mem::swap(&mut n.exports, &mut r.exports);
+            r.sent = n.sent;
+            out?;
+        }
+        if runs.iter().all(|r| r.state == DONE) {
+            return Ok(runs);
+        }
+        // An ended wave does not hold a barrier on the console.
+        runs.iter_mut().filter(|r| r.state == BARRIER).for_each(|r| r.state = READY);
+    }
+}
+
+/// The workgroup's threads `[x, y, z]`.
+fn threads(program: &NativeProgram) -> Option<[u32; 3]> {
+    match &program.io {
+        StageIo::Cs(cs) => Some(cs.threads.map(|t| t.max(1))),
+        StageIo::Ms(ms) => Some([ms.threads.max(1), 1, 1]),
+        _ => None,
+    }
+}
+
+/// Runs `program`'s workgroup for `seed` on a host of `host`-lane subgroups (32 or 64).
+pub fn compare(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<Reg>>) -> WgVerdict {
+    silence_panics();
+    match inner(program, seed, host, live) {
+        Ok(v) => v,
+        Err(e) => WgVerdict::Skip(e),
+    }
+}
+
+fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<Reg>>) -> Result<WgVerdict, String> {
+    if !matches!(program.stage, HwStage::Cs | HwStage::Ms) {
+        return Err("input: not a compute or mesh program".into());
+    }
+    let cap = std::env::var("ARCHDIFF_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(16000usize);
+    if program.code.len() > cap {
+        return Err(format!("bound: program over {cap} bytes"));
+    }
+    let t = threads(program).ok_or("input: no thread counts")?;
+    let total = (t[0] * t[1] * t[2]) as usize;
+    let max = std::env::var("ARCHDIFF_WG_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
+    if total > max {
+        return Err(format!("bound: workgroup of {total} over {max}"));
+    }
+    let width = if program.wave64 { 64 } else { 32 };
+    let list = victory_shader::gfx10::decode(&program.code).map_err(|e| format!("ref: decode {e}"))?;
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).map_err(|e| format!("translate: ir {e}"))?;
+    let io = io::raise(&p, program).map_err(|e| format!("translate: io {e}"))?;
+    let s = setup(program, &p, &io, seed, 0)?;
+    let mesh = program.stage == HwStage::Ms;
+
+    // The reference: one console wave per `width` threads.
+    let mut waves = Vec::new();
+    for w in 0..total.div_ceil(width) {
+        let mut wave = s.wave.clone();
+        let lanes = (total - w * width).min(width);
+        for (reg, value) in &p.inputs {
+            let Some((_, input)) = io.inputs.iter().find(|(v, _)| v == value) else { continue };
+            for l in 0..lanes {
+                let id = (w * width + l) as u32;
+                let local = [id % t[0], id / t[0] % t[1], id / (t[0] * t[1])];
+                let word = match input {
+                    Input::ThreadIdInGroup(c) => local[*c as usize % 3],
+                    Input::GroupId(c) => s.group[*c as usize % 3],
+                    Input::MeshGroup if mesh => s.group[0].wrapping_mul(t[0]),
+                    Input::MergedWaveInfo if mesh => t[0].clamp(1, 255) | (w as u32 & 0xf) << 24,
+                    other => return Err(format!("input: {other:?}")),
+                };
+                match reg {
+                    Reg::S(r) => wave.sgpr[*r as usize] = word,
+                    Reg::V(r) => wave.vgpr[*r as usize][l] = word,
+                    Reg::Scc => {}
+                }
+            }
+        }
+        wave.exec = if lanes >= 64 { u64::MAX } else { (1u64 << lanes) - 1 };
+        waves.push(wave);
+    }
+    let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
+    native_mem.shifted = mesh;
+    let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers)?;
+
+    // The translation, as one workgroup of host subgroups.
+    let translated = victory_shader::emit::with_host_max_wave(host, || {
+        catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
+    });
+    let (module, registers) = translated
+        .map_err(|p| format!("translate: panic {}", panic_text(p)))?
+        .map_err(|e| format!("translate: {}", e.to_string().chars().take(80).collect::<String>()))?;
+    if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
+        let _ = std::fs::write(format!("{dir}/wg-{host}-{}.spv", program.code.len()), &module);
+    }
+    let subgroup = host.min(width as u32);
+    let invocations: Vec<Vec<(u32, Val)>> = (0..total as u32).map(|i| group::builtins(i, t, s.group, subgroup)).collect();
+    let mut hooks = SimHooks { mem: Mem::new(seed, Side::Stamped, s.windows.clone()), block: s.block.clone(), lane: 0, sync: None };
+    hooks.block[62] = GUARD_HEADER;
+    hooks.mem.shifted = mesh;
+    hooks.mem.install_guard(GUARD_HEADER);
+    // `ARCHDIFF_POISON=<seed>`: variables read before any store hold random bits per host subgroup.
+    let poison: Option<u64> = std::env::var("ARCHDIFF_POISON").ok().and_then(|v| v.parse().ok());
+    let g = catch_unwind(AssertUnwindSafe(|| match poison {
+        Some(s) => crate::emitter::sim::with_poison(s, || group::run_group(&module, &invocations, subgroup, width, &mut hooks)),
+        None => group::run_group(&module, &invocations, subgroup, width, &mut hooks),
+    }))
+        .map_err(|p| format!("sim: {}", panic_text(p)))?;
+
+    let mut out = Tally::default();
+    for note in &g.notes {
+        out.add(format!("ub:{}", note.split(" (").next().unwrap_or(note)), note.clone(), 0);
+    }
+    // Registers, per invocation.
+    let by_reg: BTreeMap<Reg, u32> = registers.iter().map(|(r, id)| (*r, *id)).collect();
+    let mut compared = 0;
+    for (k, vars) in g.vars.iter().enumerate() {
+        let (r, lane) = (&runs[k / width], k % width);
+        let sg = k / subgroup as usize;
+        for (key, writer) in r.writer.iter().filter(|(k, _)| !r.taint.contains(k) && !r.masks.contains(k)) {
+            let (reg, want) = match key {
+                Key::S(n) => (Reg::S(*n), r.wave.sgpr[*n as usize]),
+                Key::V(n) => (Reg::V(*n), r.wave.vgpr[*n as usize][lane]),
+                Key::Scc => (Reg::Scc, u32::from(r.wave.scc)),
+            };
+            if live.is_some_and(|l| !l.contains(&reg)) {
+                continue;
+            }
+            if !matches!(key, Key::V(_)) && r.written.get(key).is_some_and(|e| e >> lane & 1 == 0) {
+                continue;
+            }
+            let threshold = if p.inputs.iter().any(|(r, _)| *r == reg) { 2 } else { 1 };
+            let Some(id) = by_reg.get(&reg).filter(|id| g.stores[k].get(id).copied().unwrap_or(0) >= threshold) else { continue };
+            let got = match vars.get(id) {
+                Some(Val::Int(v)) => *v,
+                Some(Val::Bool(b)) => u32::from(*b),
+                Some(Val::Float(f)) => f.to_bits(),
+                _ => continue,
+            };
+            compared += 1;
+            if !same(want, got) {
+                out.add(format!("reg:{writer} {reg:?}"), format!("inv {k} (lane {lane}) native {want:#x} translated {got:#x}"), sg);
+            }
+        }
+    }
+    // Memory.
+    let (a, b) = (native_mem.stored(), hooks.mem.stored());
+    for addr in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        let (x, y) = (a.get(addr), b.get(addr));
+        if x != y {
+            let tag = native_mem.log.iter().rev().find(|l| (l.0..l.0 + u64::from(l.1)).contains(addr)).map_or("", |l| l.3);
+            let kind = match (x, y) {
+                (Some(_), None) => "missing",
+                (None, Some(_)) => "extra",
+                _ => "value",
+            };
+            out.add(format!("mem:{kind}:{tag}"), format!("{addr:#x} native {x:x?} translated {y:x?}"), 0);
+        }
+    }
+    if mesh {
+        mesh_outputs(&runs, &g, width, subgroup as usize, &mut out);
+    }
+    Ok(if out.classes.is_empty() {
+        WgVerdict::Match { invocations: total, registers: compared, stores: native_mem.log.len() }
+    } else {
+        WgVerdict::Mismatch(out.finish())
+    })
+}
+
+/// Mismatches grouped by class: how many in each host subgroup, and one example.
+#[derive(Default)]
+pub(super) struct Tally {
+    classes: BTreeMap<String, (BTreeMap<usize, usize>, String)>,
+}
+
+impl Tally {
+    pub(super) fn add(&mut self, class: String, detail: String, sg: usize) {
+        let e = self.classes.entry(class).or_insert_with(|| (BTreeMap::new(), detail));
+        *e.0.entry(sg).or_default() += 1;
+    }
+
+    fn finish(self) -> Vec<(String, String)> {
+        self.classes
+            .into_iter()
+            .map(|(c, (by, ex))| {
+                let sgs: Vec<String> = by.iter().map(|(s, n)| format!("sg{s}:{n}")).collect();
+                (c, format!("[{}] e.g. {ex}", sgs.join(" ")))
+            })
+            .collect()
+    }
+}
+
+/// Allocation counts, positions and primitives of a mesh workgroup.
+fn mesh_outputs(runs: &[WaveRun], g: &group::Group, width: usize, subgroup: usize, out: &mut Tally) {
+    let sent: Vec<u32> = runs.iter().filter_map(|r| r.sent).collect();
+    let Some(&m0) = sent.first() else { return };
+    let (nv, np) = ((m0 & 0xfff) as usize, (m0 >> 12 & 0xfff) as usize);
+    for (k, c) in g.mesh.iter().enumerate() {
+        if *c != Some((nv as u32, np as u32)) {
+            out.add("mesh:counts".into(), format!("inv {k}: native ({nv}, {np}) translated {c:?}"), k / subgroup);
+        }
+    }
+    // Native exports by thread: the last of each target.
+    let mut pos: HashMap<usize, [Option<u32>; 4]> = HashMap::new();
+    let mut prim: HashMap<usize, u32> = HashMap::new();
+    for (w, r) in runs.iter().enumerate() {
+        for (lane, target, ch) in &r.exports {
+            match target {
+                12 => {
+                    pos.insert(w * width + lane, *ch);
+                }
+                20 => {
+                    prim.insert(w * width + lane, ch[0].unwrap_or(0));
+                }
+                _ => {}
+            }
+        }
+    }
+    let prim_var = g.builtins.iter().find(|b| b.1 == 5296).and_then(|b| g.shared.get(&b.0));
+    let vert_var = g.shared.values().find(|v| matches!(v, Val::Comp(items) if items.first().is_some_and(is_vertex_block)));
+    if let Some(Val::Comp(verts)) = vert_var {
+        for t in 0..nv.min(verts.len()) {
+            let Some(want) = pos.get(&t) else { continue };
+            let got = match &verts[t] {
+                Val::Comp(m) => vec4_bits(&m[0]),
+                _ => None,
+            };
+            let ok = got.is_some_and(|g| want.iter().zip(g).all(|(w, g)| w.is_none_or(|w| near(w, g))));
+            if !ok {
+                out.add("mesh:position".into(), format!("vertex {t}: native {want:x?} translated {got:x?}"), t / subgroup);
+            }
+        }
+    }
+    if let Some(Val::Comp(tris)) = prim_var {
+        let last = (nv as u32).saturating_sub(1);
+        for t in 0..np.min(tris.len()) {
+            let Some(&raw) = prim.get(&t) else { continue };
+            let idx = |k: u32| if raw >> 31 != 0 { 0 } else { (raw >> (10 * k) & 0x1ff).min(last) };
+            let want = [idx(0), idx(1), idx(2)];
+            let got: Vec<u32> = match &tris[t] {
+                Val::Comp(c) => c.iter().map(|x| if let Val::Int(i) = x { *i } else { u32::MAX }).collect(),
+                _ => vec![],
+            };
+            if got != want {
+                out.add("mesh:primitive".into(), format!("prim {t}: native {want:?} (raw {raw:#x}) translated {got:?}"), t / subgroup);
+            }
+        }
+    }
+}
+
+fn is_vertex_block(v: &Val) -> bool {
+    matches!(v, Val::Comp(m) if m.first().is_some_and(|p| vec4_bits(p).is_some()))
+}
+
+fn vec4_bits(v: &Val) -> Option<[u32; 4]> {
+    let Val::Comp(c) = v else { return None };
+    let f = |x: &Val| match x {
+        Val::Float(f) => Some(f.to_bits()),
+        _ => None,
+    };
+    match c.as_slice() {
+        [a, b, c, d] => Some([f(a)?, f(b)?, f(c)?, f(d)?]),
+        _ => None,
+    }
+}
+
+const _: usize = WAVE_LANES;
+
+/// Classes a 32-lane host shows that a 64-lane host of the same program and seed
+/// does not: what splitting the console wave in two costs, apart from every
+/// difference the translation has anyway (denormals, unmodelled ops).
+pub fn split_only(program: &NativeProgram, seed: u64, live: Option<&BTreeSet<Reg>>) -> WgVerdict {
+    let narrow = compare(program, seed, 32, live);
+    let WgVerdict::Mismatch(m) = narrow else { return narrow };
+    let wide: BTreeSet<String> = match compare(program, seed, 64, live) {
+        WgVerdict::Mismatch(w) => w.into_iter().map(|c| c.0).collect(),
+        WgVerdict::Skip(why) => return WgVerdict::Skip(format!("wide: {why}")),
+        WgVerdict::Match { .. } => BTreeSet::new(),
+    };
+    let only: Vec<(String, String)> = m.into_iter().filter(|c| !wide.contains(&c.0)).collect();
+    if only.is_empty() { WgVerdict::Match { invocations: 0, registers: 0, stores: 0 } } else { WgVerdict::Mismatch(only) }
+}

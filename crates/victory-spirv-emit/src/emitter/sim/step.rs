@@ -1,0 +1,327 @@
+//! One instruction of one invocation: everything but the cross-invocation
+//! operations (subgroup collectives and barriers), which `group.rs` runs over
+//! the invocations that reach them together.
+
+use std::collections::HashMap;
+
+use super::mem::{Hooks, load_phys, size_of_ty, store_phys};
+use super::ops::{atomic_new, exec};
+use super::prep::Prep;
+use super::{Ty, Val, store, zero_of};
+
+/// One invocation's state.
+#[derive(Clone)]
+pub(crate) struct Inv {
+    pub pc: usize,
+    pub prev: u32,
+    pub current: u32,
+    pub vals: HashMap<u32, Val>,
+    /// Variables only this invocation sees (function, private, input).
+    pub vars: HashMap<u32, Val>,
+    /// `(return pc, result id, prev, current)` per active call.
+    pub calls: Vec<(usize, u32, u32, u32)>,
+    pub stores: HashMap<u32, u32>,
+    pub steps: u64,
+    /// `OpSetMeshOutputsEXT` operands, the last one this invocation executed.
+    pub mesh: Option<(u32, u32)>,
+    pub emitted: Vec<HashMap<u32, Val>>,
+    /// This invocation's index in the workgroup.
+    pub index: usize,
+    /// Private variables not stored to yet (a read of one is undefined on a GPU).
+    pub undefined: std::collections::HashSet<u32>,
+    /// The host subgroup this invocation is in (poisoned values differ by it).
+    pub sg: usize,
+}
+
+/// What the scheduler watches across invocations: reads of variables nothing
+/// stored yet, and workgroup variables one host subgroup reads in the same
+/// barrier interval another wrote (a race: the GPU orders neither).
+#[derive(Default)]
+pub(crate) struct Watch {
+    pub epoch: u32,
+    pub subgroup: usize,
+    pub undefined: std::collections::HashSet<u32>,
+    pub written: HashMap<(u32, Vec<usize>), (usize, u32)>,
+    pub notes: Vec<String>,
+    pub seen: std::collections::HashSet<(u8, u32)>,
+}
+
+impl Watch {
+    fn note(&mut self, kind: u8, var: u32, what: String) {
+        if self.seen.insert((kind, var)) && self.notes.len() < 32 {
+            self.notes.push(what);
+        }
+    }
+
+    fn read(&mut self, inv: &Inv, shared: bool, var: u32, path: &[usize]) {
+        if !shared {
+            if inv.undefined.contains(&var) {
+                self.note(0, var, format!("undefined: %{var} read before any store (invocation {})", inv.index));
+            }
+            return;
+        }
+        if self.undefined.contains(&var) {
+            self.note(1, var, format!("undefined: workgroup %{var} read before any store (invocation {})", inv.index));
+        }
+        let sg = self.subgroup.max(1);
+        for n in 0..=path.len() {
+            if let Some(&(w, e)) = self.written.get(&(var, path[..n].to_vec()))
+                && e == self.epoch
+                && w / sg != inv.index / sg
+            {
+                self.note(2, var, format!("race: %{var}{:?} written by invocation {w}, read by {} in the same barrier interval", &path[..n], inv.index));
+            }
+        }
+    }
+
+    fn wrote(&mut self, inv: &Inv, shared: bool, var: u32, path: &[usize]) {
+        if shared {
+            self.undefined.remove(&var);
+            self.written.insert((var, path.to_vec()), (inv.index, self.epoch));
+        }
+    }
+}
+
+/// What the instruction just run asks of the scheduler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Event {
+    Next,
+    /// `OpControlBarrier` of workgroup execution scope (the pc is past it).
+    Barrier,
+    End,
+    /// A subgroup collective at `pc`: not run; the scheduler runs it.
+    Collective,
+}
+
+/// Subgroup operations: `OpGroupNonUniform*` (333..=366 and the quad forms).
+pub(crate) fn is_collective(op: u32) -> bool {
+    (333..=367).contains(&op)
+}
+
+impl Inv {
+    pub fn new(p: &Prep, builtins: &[(u32, Val)]) -> Inv {
+        let mut vars = HashMap::new();
+        for (id, init) in &p.vars {
+            if !p.shared(*id) {
+                vars.insert(*id, init.clone());
+            }
+        }
+        for (id, n) in &p.builtins {
+            if let Some((_, value)) = builtins.iter().find(|(b, _)| b == n) {
+                vars.insert(*id, value.clone());
+            }
+        }
+        Inv {
+            pc: p.body,
+            prev: 0,
+            current: 0,
+            vals: p.vals.clone(),
+            vars,
+            calls: Vec::new(),
+            stores: HashMap::new(),
+            steps: 0,
+            mesh: None,
+            emitted: Vec::new(),
+            index: 0,
+            undefined: p.vars.keys().filter(|v| !p.shared(**v) && !p.defined.contains(*v) && !builtins.iter().any(|b| p.builtins.iter().any(|(id, n)| id == *v && *n == b.0))).copied().collect(),
+            sg: 0,
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Val {
+        self.vals.get(&id).unwrap_or_else(|| panic!("no value %{id}")).clone()
+    }
+
+    /// The position in the program as a scheduler orders it: each active
+    /// call's site, outermost first, then the pc.
+    pub fn position(&self) -> impl Iterator<Item = usize> + '_ {
+        self.calls.iter().map(|c| c.0).chain(std::iter::once(self.pc))
+    }
+}
+
+fn root<'a>(inv: &'a mut Inv, shared: &'a mut HashMap<u32, Val>, var: u32) -> &'a mut Val {
+    if shared.contains_key(&var) {
+        shared.get_mut(&var).expect("checked")
+    } else {
+        inv.vars.get_mut(&var).expect("a variable")
+    }
+}
+
+pub(crate) fn read_var(inv: &Inv, shared: &HashMap<u32, Val>, var: u32, path: &[usize]) -> Val {
+    let mut at = shared.get(&var).or_else(|| inv.vars.get(&var)).expect("a variable");
+    for &k in path {
+        let Val::Comp(parts) = at else { panic!("indexing a scalar") };
+        at = &parts[k];
+    }
+    at.clone()
+}
+
+pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hooks: &mut dyn Hooks, watch: &mut Watch) -> Event {
+    inv.steps += 1;
+    assert!(inv.steps < hooks.step_limit(), "the module does not stop");
+    let i = &p.insts[inv.pc];
+    let o = &i.operands;
+    if is_collective(i.op) {
+        return Event::Collective;
+    }
+    inv.pc += 1;
+    match i.op {
+        248 => {
+            inv.prev = inv.current;
+            inv.current = o[0];
+        }
+        // Variables inside the function: declared where they are.
+        59 => {
+            let Ty::Pointer(pointee) = p.types[&o[0]].clone() else { panic!("variable of a non-pointer") };
+            let fresh = match super::poison_seed(o[1], inv.sg) {
+                Some(mut seed) if o.get(3).is_none() => super::poison_of(&p.types, pointee, &mut seed),
+                _ => zero_of(&p.types, pointee),
+            };
+            inv.vars.insert(o[1], fresh);
+            if o.get(3).is_none() {
+                inv.undefined.insert(o[1]);
+            }
+            inv.vals.insert(o[1], Val::Ptr(o[1], vec![]));
+        }
+        // A call: the callee's parameters take the arguments; the frame
+        // saves where to come back to. Ids are unique, so no frame copies.
+        57 => {
+            let entry = p.funcs[&o[2]];
+            let mut k = entry;
+            for arg in &o[3..] {
+                assert_eq!(p.insts[k].op, 55, "a parameter per argument");
+                let v = inv.get(*arg);
+                inv.vals.insert(p.insts[k].operands[1], v);
+                k += 1;
+            }
+            inv.calls.push((inv.pc, o[1], inv.prev, inv.current));
+            inv.pc = k;
+        }
+        253 | 254 | 56 if !inv.calls.is_empty() => {
+            let (back, result, pr, cu) = inv.calls.pop().expect("a frame");
+            if i.op == 254 {
+                let value = inv.get(o[0]);
+                inv.vals.insert(result, value);
+            }
+            (inv.pc, inv.prev, inv.current) = (back, pr, cu);
+        }
+        56 | 253 => return Event::End,
+        120 => {
+            let address = match inv.get(o[2]) {
+                Val::Long(a) => a,
+                Val::Int(a) => u64::from(a),
+                other => panic!("OpConvertUToPtr of {other:?}"),
+            };
+            inv.vals.insert(o[1], Val::Phys(address));
+        }
+        117 => {
+            let Val::Phys(a) = inv.get(o[2]) else { panic!("PtrToU of a non-address") };
+            inv.vals.insert(o[1], Val::Long(a));
+        }
+        61 | 227 if matches!(inv.get(o[2]), Val::Phys(_)) => {
+            let Val::Phys(address) = inv.get(o[2]) else { unreachable!() };
+            let value = load_phys(&p.types, hooks, o[0], address);
+            inv.vals.insert(o[1], value);
+        }
+        229..=242 if matches!(inv.get(o[2]), Val::Phys(_)) => {
+            let Val::Phys(address) = inv.get(o[2]) else { unreachable!() };
+            let old = load_phys(&p.types, hooks, o[0], address);
+            let word = |k: usize| o.get(k).map(|id| inv.get(*id).u());
+            let new = atomic_new(i.op, old.u(), word(5).unwrap_or(0), word(6), word(7));
+            store_phys(hooks, address, &Val::Int(new));
+            inv.vals.insert(o[1], old);
+        }
+        62 if matches!(inv.get(o[0]), Val::Phys(_)) => {
+            let Val::Phys(address) = inv.get(o[0]) else { unreachable!() };
+            store_phys(hooks, address, &inv.get(o[1]));
+        }
+        65 | 66 if matches!(inv.get(o[2]), Val::Phys(_)) => {
+            let Val::Phys(address) = inv.get(o[2]) else { unreachable!() };
+            let Ty::Pointer(pointee) = p.types[&o[0]].clone() else { panic!("a pointer type") };
+            assert_eq!(o.len(), 4, "a physical chain with one index");
+            let index = u64::from(inv.get(o[3]).u());
+            let at = address.wrapping_add(index * u64::from(size_of_ty(&p.types, pointee)));
+            inv.vals.insert(o[1], Val::Phys(at));
+        }
+        249 => inv.pc = p.labels[&o[0]],
+        250 => {
+            let target = if inv.get(o[0]).b() { o[1] } else { o[2] };
+            inv.pc = p.labels[&target];
+        }
+        251 => {
+            let selector = inv.get(o[0]).u();
+            let mut target = o[1];
+            for pair in o[2..].chunks(2) {
+                if pair[0] == selector {
+                    target = pair[1];
+                }
+            }
+            inv.pc = p.labels[&target];
+        }
+        255 => panic!("reached OpUnreachable"),
+        245 => {
+            let prev = inv.prev;
+            let value = o[2..].chunks(2).find(|q| q[1] == prev).map(|q| inv.get(q[0]));
+            inv.vals.insert(o[1], value.expect("a phi with no edge from the previous block"));
+        }
+        218 => {
+            let mut all = inv.vars.clone();
+            all.extend(shared.iter().map(|(k, v)| (*k, v.clone())));
+            inv.emitted.push(all);
+        }
+        // `OpControlBarrier`: a workgroup execution scope waits for the workgroup.
+        224 => {
+            if inv.get(o[0]).u() == 2 {
+                return Event::Barrier;
+            }
+        }
+        5295 => inv.mesh = Some((inv.get(o[0]).u(), inv.get(o[1]).u())),
+        219 | 246 | 247 | 71 | 72 | 5 | 6 | 225 => {}
+        // An image or sampler handle, and what images answer: zero.
+        61 if matches!(inv.get(o[2]), Val::Ptr(v, _) if p.class.get(&v) == Some(&0)) => {
+            inv.vals.insert(o[1], Val::Int(0));
+        }
+        86..=98 | 100..=107 => {
+            let zero = zero_of(&p.types, o[0]);
+            inv.vals.insert(o[1], zero);
+        }
+        99 => {}
+        61 | 227 => {
+            let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("load through a non-pointer") };
+            watch.read(inv, shared.contains_key(&var), var, &path);
+            let v = read_var(inv, shared, var, &path);
+            inv.vals.insert(o[1], v);
+        }
+        62 | 228 => {
+            let (Val::Ptr(var, path), value) = (inv.get(o[0]), inv.get(o[if i.op == 62 { 1 } else { 3 }])) else {
+                panic!("store through a non-pointer")
+            };
+            *inv.stores.entry(var).or_default() += 1;
+            inv.undefined.remove(&var);
+            watch.wrote(inv, shared.contains_key(&var), var, &path);
+            store(root(inv, shared, var), &path, value);
+        }
+        229..=242 => {
+            let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("atomic through a non-pointer") };
+            let old = read_var(inv, shared, var, &path);
+            let word = |k: usize| o.get(k).map(|id| inv.get(*id).u());
+            let new = atomic_new(i.op, old.u(), word(5).unwrap_or(0), word(6), word(7));
+            store(root(inv, shared, var), &path, Val::Int(new));
+            inv.vals.insert(o[1], old);
+        }
+        65 | 66 => {
+            let Val::Ptr(var, mut path) = inv.get(o[2]) else { panic!("access chain of a non-pointer") };
+            for index in &o[3..] {
+                path.push(inv.get(*index).u() as usize);
+            }
+            inv.vals.insert(o[1], Val::Ptr(var, path));
+        }
+        _ => {
+            let mut none = HashMap::new();
+            if let Some((id, value)) = exec(&p.types, &inv.vals, &p.glsl_sets, &mut none, i.op, o) {
+                inv.vals.insert(id, value);
+            }
+        }
+    }
+    Event::Next
+}

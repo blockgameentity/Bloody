@@ -285,6 +285,10 @@ fn capture_mesh_census() {
         first_miss: None,
         sync: None,
         pokes: HashMap::new(),
+        current: 0,
+        trace: None,
+        refused: HashMap::new(),
+        header: 0,
     };
     let mut total = Tally::default();
     for d in picked {

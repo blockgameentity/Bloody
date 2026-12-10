@@ -29,7 +29,7 @@ fn explain() {
             // Instructions after number `n` become `s_endpgm`; branches keep their targets.
             e.program = archive::end_after(&e.program, &list, n - 1);
         }
-        println!("== {} wave64={} layout={:?}", e.name, e.program.wave64, e.program.layout);
+        println!("== {} {} wave64={} layout={:?}", e.hash, e.name, e.program.wave64, e.program.layout);
         for i in victory_shader::gfx10::decode(&e.program.code).unwrap() {
             if i.name() == Some("s_endpgm") && std::env::var_os("ARCHDIFF_PREFIX").is_some() {
                 continue;
