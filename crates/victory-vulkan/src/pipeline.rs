@@ -878,6 +878,27 @@ pub fn read_parameters(offset: u64, len: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Like [`read_parameters`] over the whole ring, but only the 1 KiB slices that start at
+/// `offsets` (byte offsets, `span` bytes each) are read from the mapping; every other byte of the
+/// returned `PARAMETERS_BYTES` vector stays zero. The ring is write-combined memory and a full
+/// read of it took ~2 s on the title's thread (a world capture stalled the title that long).
+pub fn read_parameter_slices(offsets: impl IntoIterator<Item = (u64, u64)>) -> Option<Vec<u8>> {
+    let base = (*PARAMETERS.lock())?;
+    let mut out = vec![0u8; PARAMETERS_BYTES as usize];
+    let mut slices = std::collections::BTreeSet::new();
+    for (off, span) in offsets {
+        let first = off / PARAMETERS_SLICE_BYTES;
+        let last = off.saturating_add(span.max(1) - 1) / PARAMETERS_SLICE_BYTES;
+        slices.extend(first..=last.min(PARAMETERS_SLICES - 1));
+    }
+    for s in slices.into_iter().filter(|s| *s < PARAMETERS_SLICES) {
+        let at = (s * PARAMETERS_SLICE_BYTES) as usize;
+        // SAFETY: `at + slice` is inside the ring (`s < PARAMETERS_SLICES`), mapped for the process's life.
+        unsafe { std::ptr::copy_nonoverlapping((base + at) as *const u8, out.as_mut_ptr().add(at), PARAMETERS_SLICE_BYTES as usize) };
+    }
+    Some(out)
+}
+
 /// Overwrites the start of the parameters ring with `bytes`: a frame replay
 /// restoring the slices a capture kept. `false` when the block does not exist
 /// or `bytes` is longer than it.

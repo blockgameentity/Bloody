@@ -51,3 +51,12 @@ fn the_ring_is_kept_for_every_way_a_draw_reads_it() {
     assert!(!reads_ring(&[vec![static_sets, draw]]), "no push and no offsets: no ring");
     assert!(!reads_ring(&[]));
 }
+
+#[test]
+fn ring_reads_name_each_slice_the_commands_use() {
+    use super::collect::ring_reads;
+    use victory_vulkan::capture::CmdRec;
+    let a = CmdRec::SetDescriptorOffsets { compute: false, layout: 1, first_set: 0, slots: vec![0], offsets: vec![4096, 4096, 8192] };
+    let b = CmdRec::BindDescriptorSets { compute: false, layout: 1, first_set: 0, sets: vec![], dynamic_offsets: vec![64] };
+    assert_eq!(ring_reads(&[vec![a, b]]), vec![(64, 1), (4096, 1), (8192, 1)]);
+}
