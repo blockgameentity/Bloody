@@ -592,3 +592,6 @@ fn pack_constants(consts: &ConstantSnapshot, out: &mut SmallVec<[(u32, u64); 16]
 #[cfg(test)]
 #[path = "roots_tests.rs"]
 mod tests;
+
+mod mesh;
+pub(crate) use mesh::publish_with;

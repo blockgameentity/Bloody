@@ -72,6 +72,7 @@ pub mod rt_alias;
 pub mod devmem_bitmap;
 pub mod sanitize;
 pub mod mesh_probe;
+pub mod mesh_scratch;
 pub mod sanitize_publish;
 pub mod shader_stats;
 pub mod sparse_window;

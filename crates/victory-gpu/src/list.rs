@@ -1592,15 +1592,19 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             if let Some(mut list) = vulkan(this) {
                 match command {
                     Some(command) => {
+                        crate::mesh_fallback::note_compute_bind(this, Some(command.clone()));
                         list.stream_mut().push(command);
                         if let Some(sets) = sets {
                             list.stream_mut().push(sets);
                         }
                     }
                     // As for graphics: no dispatch through the one before.
-                    None => list.stream_mut().push(victory_vulkan::stream::Command::unbind(
-                        victory_vulkan::stream::handles::compute(),
-                    )),
+                    None => {
+                        crate::mesh_fallback::note_compute_bind(this, None);
+                        list.stream_mut().push(victory_vulkan::stream::Command::unbind(
+                            victory_vulkan::stream::handles::compute(),
+                        ));
+                    }
                 }
             }
             state::saw_pipeline();
@@ -2129,6 +2133,9 @@ mod record_call {
         }
         #[cfg(not(windows))]
         super::state::flush_roots(this, false);
+        if crate::mesh_fallback::enabled() && crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Direct { x, y, z }) {
+            return;
+        }
         record(this, Command::DrawMeshTasks { x, y, z });
     }
 
@@ -2232,6 +2239,20 @@ mod record_call {
             }
             10 if max == 1 || stride == 12 => {
                 super::state::flush_roots(this, false);
+                if crate::mesh_fallback::enabled() {
+                    // One scratch region per draw: each command of the run is its own dispatch and draw.
+                    // A GPU-side count is only taken for one command: past the count the arguments are
+                    // whatever the producer left.
+                    if (count_span.is_some() && max > 1) || max > 64 {
+                        tracing::warn!(max, counted = count_span.is_some(), "an indirect mesh draw run is too long for the compute fallback: dropped");
+                        return true;
+                    }
+                    for i in 0..max {
+                        let offset = args.1 + u64::from(i) * u64::from(stride);
+                        crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Indirect { buffer: args.0, offset });
+                    }
+                    return true;
+                }
                 let cmd = match count_span {
                     Some(c) => Command::DrawMeshTasksIndirectCount {
                         buffer: buffer(args.0),

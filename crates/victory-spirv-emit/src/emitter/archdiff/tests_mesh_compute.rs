@@ -21,7 +21,7 @@ use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use super::archive;
 use super::fake::{Mem, Side};
 use super::run::{GUARD_HEADER, SimHooks, panic_text, setup, silence_panics};
-use crate::emitter::mesh_compute::{COMMAND_BYTES, MESH_CMD_SLOT, MESH_INDEX_SLOT, MESH_VERTEX_SLOT};
+use crate::emitter::mesh_compute::{COMMAND_BYTES, MESH_CAP_SLOT, MESH_CMD_SLOT, MESH_INDEX_SLOT, MESH_VERTEX_SLOT};
 use crate::emitter::sim::{Val, group};
 
 const CMD: u64 = 0x7a00_0000;
@@ -65,6 +65,7 @@ fn run_form(program: &NativeProgram, seed: u64, host: u32, compute: bool, slot: 
         hooks.block[MESH_CMD_SLOT as usize] = CMD;
         hooks.block[MESH_INDEX_SLOT as usize] = IDX;
         hooks.block[MESH_VERTEX_SLOT as usize] = VTX;
+        hooks.block[MESH_CAP_SLOT as usize] = 3;
         // Unwritten slots read zero, as the mesh form's zeroed output arrays do.
         for (base, len) in [(CMD, 64u64), (IDX, 3 * 256 * 12), (VTX, 3 * 256 * 16 * 24)] {
             (0..len / 4).for_each(|k| hooks.mem.poke(base + 4 * k, 4, 0));

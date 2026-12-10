@@ -116,6 +116,7 @@ mod indirect;
 mod hlsl;
 #[cfg(windows)]
 mod mesh_rest;
+mod mesh_fallback;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
