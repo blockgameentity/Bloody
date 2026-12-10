@@ -279,7 +279,7 @@ pub fn soak_with_env(
             }
         }
 
-        if vram_watch.tick(child.id()) {
+        if vram_watch.tick(child.id(), timeline_wait.load(Ordering::Acquire) > 0) {
             tracing::warn!(why = ?vram_watch.breach, "killed a run past its VRAM ceiling");
             (end(&mut child), stopped = Some("past its VRAM ceiling"));
             break crate::run::reap(&mut child);
