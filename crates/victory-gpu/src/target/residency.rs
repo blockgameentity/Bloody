@@ -109,6 +109,7 @@ pub fn reclaimed_dead_total() -> u64 {
 
 /// Runs periodic dead-texture reclamation and P6 VRAM budget LRU eviction.
 pub(crate) fn maintain(current_frame: u64) {
+    super::footprint::register();
     reclaim_dead_targets(current_frame);
     evict_lru_if_over_budget(current_frame);
 }
@@ -201,6 +202,44 @@ fn shrink_maps() {
     super::phys_cache::prune_dead();
 }
 
+/// Eviction watermark knobs: `VICTORY_EVICT_PCT` (percent of the budget,
+/// default 55) and `VICTORY_EVICT_TARGET_MB` (absolute usage above which
+/// read-only textures are evicted; wins over the percentage). The percentage
+/// of a small card's budget is far too low (a 6 GB card: ~3 GB, below the
+/// render targets alone), so a 6 GB run sets the target, e.g. 5000.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EvictSettings {
+    pub pct: u64,
+    pub target_bytes: Option<u64>,
+}
+
+pub(crate) fn parse_evict(pct: Option<&str>, target_mb: Option<&str>) -> EvictSettings {
+    let pct = pct
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|p| (1..=100).contains(p))
+        .unwrap_or(EVICT_WATERMARK_PCT);
+    let target_bytes = target_mb
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .and_then(|mb| mb.checked_mul(1 << 20));
+    EvictSettings { pct, target_bytes }
+}
+
+fn evict_settings() -> EvictSettings {
+    static S: std::sync::OnceLock<EvictSettings> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        parse_evict(
+            std::env::var("VICTORY_EVICT_PCT").ok().as_deref(),
+            std::env::var("VICTORY_EVICT_TARGET_MB").ok().as_deref(),
+        )
+    })
+}
+
+/// The usage above which eviction starts.
+pub(crate) fn evict_limit(budget: u64, s: EvictSettings) -> u64 {
+    s.target_bytes.unwrap_or_else(|| budget.saturating_mul(s.pct) / 100)
+}
+
 /// P6: Checks `VK_EXT_memory_budget` at most once per frame and evicts
 /// least-recently-used read-only uploaded textures when VRAM usage exceeds
 /// the watermark. Returns `(evicted_count, freed_bytes_est)`.
@@ -218,7 +257,7 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     if !sample.exact || sample.budget == 0 {
         return (0, 0);
     }
-    let limit = sample.budget.saturating_mul(EVICT_WATERMARK_PCT) / 100;
+    let limit = evict_limit(sample.budget, evict_settings());
     if sample.usage <= limit {
         return (0, 0);
     }
@@ -296,6 +335,18 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evict_limit_defaults_pct_and_target_wins() {
+        let d = parse_evict(None, None);
+        assert_eq!(d, EvictSettings { pct: 55, target_bytes: None });
+        assert_eq!(evict_limit(100 << 30, d), 55 << 30);
+        let t = parse_evict(Some("90"), Some("5000"));
+        assert_eq!(evict_limit(100 << 30, t), 5000 << 20);
+        assert_eq!(parse_evict(Some("0"), Some("x")), d);
+        assert_eq!(parse_evict(Some("101"), Some("0")), d);
+        assert_eq!(evict_limit(1000, parse_evict(Some("90"), None)), 900);
+    }
 
     #[test]
     fn residency_and_wanted_bitmaps_track_slots_cleanly() {
