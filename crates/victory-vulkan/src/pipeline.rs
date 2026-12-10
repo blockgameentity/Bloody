@@ -179,6 +179,15 @@ pub fn descriptor_buffer_active(device: &Device) -> bool {
             .is_some_and(|p| p.can_host_title_sets(PARAMETERS_SLICES, SAMPLED_COUNT))
 }
 
+/// Set 1 binding 1: the S# sampler array (`sampler_state`).
+fn samplers_binding() -> vk::DescriptorSetLayoutBinding<'static> {
+    vk::DescriptorSetLayoutBinding::default()
+        .binding(crate::sampler_state::SAMPLER_BINDING)
+        .descriptor_type(vk::DescriptorType::SAMPLER)
+        .descriptor_count(victory_shader::sampler_state::SAMPLER_COUNT)
+        .stage_flags(vk::ShaderStageFlags::ALL)
+}
+
 fn create_title_set_layouts(
     device: &Device,
     use_descriptor_buffer: bool,
@@ -191,7 +200,14 @@ fn create_title_set_layouts(
         if set_index == PARAMETERS_SET as usize {
             b.descriptor_type = set0_descriptor_type(use_descriptor_buffer, push_parameters);
         }
-        let one = [b];
+        // Set 1 also carries the S# sampler array when `VICTORY_SAMPLER_STATE=1`.
+        let with_samplers = set_index == SAMPLED_SET as usize
+            && use_descriptor_buffer
+            && crate::sampler_state::enabled();
+        let sampler_binding = samplers_binding();
+        let both = [b, sampler_binding];
+        let one_only = [b];
+        let one: &[vk::DescriptorSetLayoutBinding<'_>] = if with_samplers { &both } else { &one_only };
         let create_flags = set_layout_create_flags(
             set_index as u32,
             use_descriptor_buffer,
@@ -199,16 +215,19 @@ fn create_title_set_layouts(
             device.extensions.descriptor_indexing,
         );
         let mut set_info = vk::DescriptorSetLayoutCreateInfo::default()
-            .bindings(&one)
+            .bindings(one)
             .flags(create_flags);
         let binding_flag = set_binding_flags(
             set_index as u32,
             use_descriptor_buffer,
             device.extensions.descriptor_indexing,
         );
-        let flags_arr = [binding_flag.unwrap_or_else(vk::DescriptorBindingFlags::empty)];
+        let flag = binding_flag.unwrap_or_else(vk::DescriptorBindingFlags::empty);
+        let flags_both = [flag, vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+        let flags_one = [flag];
+        let flags_arr: &[vk::DescriptorBindingFlags] = if with_samplers { &flags_both } else { &flags_one };
         let mut partial =
-            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags_arr);
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(flags_arr);
         if binding_flag.is_some() {
             partial.p_next = set_info.p_next;
             set_info.p_next = std::ptr::from_mut(&mut partial).cast();
@@ -1418,6 +1437,18 @@ impl Bound {
             return;
         }
         self.update_storage_raw(slot, self._stand_in.storage_view().as_raw());
+    }
+
+    /// Learns the console sampler words `words` (`VICTORY_SAMPLER_STATE=1`): the
+    /// host writes the Vulkan sampler into Set 1 binding 1 where a shader that
+    /// hashes the same words will look. Returns the number of samplers made.
+    pub fn learn_sampler(&self, words: [u32; 4]) -> u32 {
+        self.desc_buffers.as_ref().map_or(0, |db| db.learn_sampler(words))
+    }
+
+    /// `(samplers made, bucket collisions)` of the S# registry.
+    pub fn sampler_stats(&self) -> (usize, u32) {
+        self.desc_buffers.as_ref().map_or((0, 0), |db| db.sampler_stats())
     }
 
     /// Raw-handle form of [`update_sampled`](Self::update_sampled) for callers

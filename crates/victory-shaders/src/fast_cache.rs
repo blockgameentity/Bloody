@@ -59,6 +59,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
+    // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
+    "VICTORY_SAMPLER_STATE",
     "VICTORY_PTR_COUNT",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",

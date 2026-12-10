@@ -469,6 +469,14 @@ impl Sampler {
         })
     }
 
+    /// Creates a sampler from a ready create info (`sampler_state`).
+    pub fn from_info(device: &Device, info: &vk::SamplerCreateInfo<'_>) -> Result<Sampler, String> {
+        // SAFETY: plain sampler creation on a live device.
+        let sampler = unsafe { device.device().create_sampler(info, None) }
+            .map_err(|e| format!("vkCreateSampler: {e}"))?;
+        Ok(Sampler { device: device.device().clone(), sampler })
+    }
+
     /// The handle a descriptor names.
     pub fn handle(&self) -> vk::Sampler {
         self.sampler

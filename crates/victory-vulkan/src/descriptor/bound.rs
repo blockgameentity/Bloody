@@ -206,7 +206,11 @@ pub struct BoundDescriptorBuffers {
     /// Pre-encoded stand-in bytes for O(1) lock-free `clear_sampled` / `clear_storage`.
     stand_in_sampled: Vec<u8>,
     stand_in_storage: Vec<u8>,
+    /// Set 1 binding 1, with `VICTORY_SAMPLER_STATE=1`.
+    sampler_array: Option<sampler_array::SamplerArray>,
 }
+
+mod sampler_array;
 
 impl BoundDescriptorBuffers {
     /// Allocates and initializes Set 0 (`PARAMETERS_SLICES` storage-buffer slices),
@@ -368,6 +372,14 @@ impl BoundDescriptorBuffers {
                 );
             }
         }
+        let sampler_array = sampler_array::SamplerArray::new(
+            device,
+            &loader,
+            &plan,
+            set_layouts[1],
+            samp_base,
+            stand_in_sampler,
+        )?;
         std::sync::atomic::fence(Ordering::Release);
 
         let mut bindings = [(0u64, vk::BufferUsageFlags::empty()); 2];
@@ -406,6 +418,7 @@ impl BoundDescriptorBuffers {
             sampled_buffer,
             stand_in_sampled,
             stand_in_storage,
+            sampler_array,
         })
     }
 

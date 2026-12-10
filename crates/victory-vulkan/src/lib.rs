@@ -71,6 +71,7 @@ pub mod resource;
 pub mod robust;
 pub mod rt_alias;
 pub mod devmem_bitmap;
+pub mod sampler_state;
 pub mod sanitize;
 pub mod mesh_probe;
 pub mod mesh_scratch;

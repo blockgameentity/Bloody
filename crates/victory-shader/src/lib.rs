@@ -17,6 +17,7 @@ pub mod ir;
 pub mod native;
 pub mod psv;
 pub mod resource;
+pub mod sampler_state;
 pub mod signature;
 pub mod spill;
 pub use victory_spirv as spirv;

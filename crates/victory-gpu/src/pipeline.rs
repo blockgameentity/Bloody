@@ -1334,6 +1334,9 @@ pub(crate) mod host;
 /// `CommandBuffer::can_draw` that a bind can supply without a rendering pass.
 #[cfg(not(windows))]
 pub(crate) mod vulkan;
+/// The console samplers handed to Set 1's sampler array (`VICTORY_SAMPLER_STATE`).
+#[cfg(not(windows))]
+pub(crate) mod sampler_state;
 /// The title's topology, which the Vulkan pipelines are keyed and built on.
 #[cfg(not(windows))]
 pub(crate) mod topology;

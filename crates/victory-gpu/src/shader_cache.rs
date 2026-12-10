@@ -132,6 +132,8 @@ const KEYED: &[&str] = &[
     // `1` exchanges cross-half `v_readlane` through shared memory (opt-in).
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
+    // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
+    "VICTORY_SAMPLER_STATE",
     // `wcull[:far]`: mesh positions checked, counted and dropped when degenerate (`mesh_probe`).
     "VICTORY_MESH_PROBE",
     // `1`: the guard and load helpers are `Inline` instead of `DontInline`.
@@ -324,6 +326,8 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
+    #[cfg(not(windows))]
+    crate::pipeline::sampler_state::learn_all(&shader.samplers);
     Ok(shader)
 }
 

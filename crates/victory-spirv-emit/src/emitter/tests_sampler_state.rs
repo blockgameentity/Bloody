@@ -1,0 +1,109 @@
+//! `VICTORY_SAMPLER_STATE=1`: an `image_sample*` samples through the sampler
+//! its S# names (`sampler_pick`), and `image_sample_c*` compares.
+
+use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+use victory_spirv::ops::Op;
+use victory_spirv::parse::parse;
+
+use super::tests::validate;
+use super::tests_image_sample::mimg_dim;
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// Words of `s_mov_b32 s<sdst>, <value>` (an inline 0 or a literal).
+fn mov(sdst: u32, value: u32) -> Vec<u32> {
+    if value == 0 {
+        vec![0xBE80_0380 | sdst << 16]
+    } else {
+        vec![0xBE80_03FF | sdst << 16, value]
+    }
+}
+
+fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translation {
+    let mut words = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF40C_0202, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+        0xFA00_0000,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    for k in 0..6u32 {
+        words.push(0x7E00_0280 + (k << 17) + k); // v_mov_b32 v<k>, <k>
+    }
+    if let Some(w) = sharp {
+        for (k, w) in w.iter().enumerate() {
+            words.extend(mov(16 + k as u32, *w));
+        }
+    }
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let program = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 24,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let _ = ComputeIo { threads: [1, 1, 1], rsrc2: 0 };
+    let t = crate::driver::translate_program(&program).expect("shader translates");
+    if let Some(error) = validate(&t.spirv) {
+        panic!("shader failed spirv-val:\n{error}");
+    }
+    t
+}
+
+fn ops(module: &[u8]) -> Vec<u32> {
+    parse(module).expect("valid module").iter().map(|i| i.op).collect()
+}
+
+/// One test body: the switch is process-wide, so the cases share a process.
+#[test]
+fn the_sampler_comes_from_the_s_sharp() {
+    // Off: nothing changes (no sampler array, no OpSampledImage, no Dref).
+    let lz = mimg_dim(1, 0x27, 10, 0, 0xF, false, false);
+    let c_lz = mimg_dim(1, 0x2f, 10, 0, 0x1, false, false);
+    let off = ops(&translate(&lz, None).spirv);
+    assert!(!off.contains(&(Op::TypeSampler as u32)));
+    assert!(!off.contains(&(Op::SampledImage as u32)));
+    let off_c = ops(&translate(&c_lz, None).spirv);
+    assert!(!off_c.contains(&(Op::ImageSampleDrefExplicitLod as u32)), "the compare is skipped when off");
+
+    // SAFETY: this test owns its process (nextest).
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
+    let sharp = [0x92, 0x00c0_0000, 0x1450_0000, 0];
+    let on = translate(&lz, Some(sharp));
+    let o = ops(&on.spirv);
+    assert!(o.contains(&(Op::TypeSampler as u32)));
+    assert!(o.contains(&(Op::SampledImage as u32)));
+    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)));
+    assert!(o.contains(&(Op::IMul as u32)), "the bucket is hashed in the shader");
+    assert_eq!(on.samplers, vec![sharp], "a literal S# is handed to the host");
+    // Set 1, binding 1 carries the array.
+    let insts = parse(&on.spirv).unwrap();
+    assert!(insts.iter().any(|i| i.op == Op::Decorate as u32
+        && i.operands.get(1) == Some(&(victory_spirv::enums::Decoration::Binding as u32))
+        && i.operands.get(2) == Some(&1)));
+
+    // A comparison sample compares, with the S#'s function in the key.
+    let sharp_c = [0x92 | 3 << 12, 0x00c0_0000, 0x1450_0000, 0];
+    let cmp = translate(&c_lz, Some(sharp_c));
+    let o = ops(&cmp.spirv);
+    assert!(o.contains(&(Op::ImageSampleDrefExplicitLod as u32)));
+    assert!(!o.contains(&(Op::ImageSampleExplicitLod as u32)));
+    assert_eq!(cmp.samplers, vec![sharp_c]);
+
+    // A sampler that is not a literal (the words come from memory) has no
+    // entry for the host, but still picks at run time.
+    let unknown = translate(&lz, None);
+    assert!(unknown.samplers.is_empty());
+    assert!(ops(&unknown.spirv).contains(&(Op::SampledImage as u32)));
+}
