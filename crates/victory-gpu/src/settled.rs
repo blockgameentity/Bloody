@@ -118,6 +118,13 @@ pub(crate) fn pending_line(what: &str, frame: u64) {
     );
 }
 
+/// The settled dump also needs a world-sized frame: a loading screen or menu is "settled" too
+/// (lw4: the dump fired at 12.7 s on the loading screen, frame 2318). `min_work` draws+dispatches in
+/// this frame (`VICTORY_SETTLED_MIN_WORK`, default the lit capture's `LIT_WORK`).
+fn dump_ready(settled: bool, frame_work: u64, min_work: u64) -> bool {
+    settled && frame_work >= min_work
+}
+
 /// Called at every present, before the capture latch. Cheap when nothing asked for "settled".
 pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let (capture, dump) = wanted();
@@ -134,9 +141,11 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let total = s.work;
     s.work = total.saturating_sub(st.prev_work);
     st.prev_work = total;
+    let frame_work = s.work;
     let settled = st.tracker.observe(s);
     SETTLED.store(settled, Ordering::Relaxed);
-    if settled && dump && !st.dumped {
+    let min_work = env_f("VICTORY_SETTLED_MIN_WORK", crate::framecap::LIT_WORK as f64) as u64;
+    if dump && !st.dumped && dump_ready(settled, frame_work, min_work) {
         st.dumped = true;
         drop(guard);
         if let Some(queue) = crate::record::shared() {
@@ -181,5 +190,12 @@ mod tests {
         assert!(t.observe(s(2.0, 0, 0, 1000)));
         assert!(!t.observe(s(3.0, 0, 0, 1500)), "size jumped 50 %");
         assert!(!t.observe(s(4.0, 0, 500, 1500)), "500 nulls in 4 s");
+    }
+
+    #[test]
+    fn a_settled_loading_screen_is_not_dumped() {
+        assert!(!dump_ready(true, 40, 200), "a menu or loading screen settles too");
+        assert!(!dump_ready(false, 5000, 200), "a busy world frame that is not settled");
+        assert!(dump_ready(true, 5000, 200));
     }
 }
