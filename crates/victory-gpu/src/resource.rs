@@ -1606,6 +1606,18 @@ pub(crate) fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
 
+/// Registers `bytes` at `base` as `into` bytes into `buffer`, whose device address there is
+/// `device` (a replay's device-local copy of captured memory).
+pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, into: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let end = base.saturating_add(bytes);
+    IMPORTS.write().insert(base..end, (buffer, device, into));
+    IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
+    IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+}
+
 /// Registers a window of a chunk import ([`crate::phys`]): the title addresses
 /// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
 /// chunk outlives every remap, and a remap only removes this entry.

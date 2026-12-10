@@ -25,6 +25,8 @@ pub(super) struct Loaded {
     pub moved_ranges: usize,
     /// `(captured buffer, offset, len, host pointer)` of each region's mapping.
     pub hosts: Vec<(u64, u64, u64, usize)>,
+    /// `VICTORY_REPLAY_DEVICE_LOCAL=1`: the device-local heaps the regions live in.
+    pub dl: Option<super::memory_dl::DeviceLocal>,
 }
 
 /// Windows that continue each other: `(record index, bytes skipped at its
@@ -100,9 +102,10 @@ fn map_region(_: u64) -> Result<*mut u8, String> {
 /// Maps and imports every captured window.
 pub(super) fn load(
     meta: &Meta,
+    device: &victory_vulkan::device::Device,
     mut blob_into: impl FnMut(&str, &mut [u8]) -> Result<(), String>,
 ) -> Result<(Loaded, Vec<(*mut u8, usize)>), String> {
-    let mut out = Loaded { placed: Vec::new(), moves: Vec::new(), ranges: 0, regions: 0, bytes: 0, moved_ranges: 0, hosts: Vec::new() };
+    let mut out = Loaded { placed: Vec::new(), moves: Vec::new(), ranges: 0, regions: 0, bytes: 0, moved_ranges: 0, hosts: Vec::new(), dl: super::memory_dl::enabled().then(Default::default) };
     let mut mapped = Vec::new();
     let mut all: Moves = Vec::new();
     for g in groups(&meta.memory) {
@@ -128,6 +131,16 @@ pub(super) fn load(
             }
             at += used;
             out.ranges += 1;
+        }
+        if let Some(dl) = out.dl.as_mut() {
+            let (buffer, into, dev) = dl.place(device, p as u64, g.len)?;
+            if let Some(d) = g.device {
+                all.push((d, g.len, dev));
+            }
+            out.placed.push(Placed { buffer: g.buffer, offset: g.offset, len: g.len, new_buffer: buffer, new_offset: into });
+            out.regions += 1;
+            out.bytes += g.len;
+            continue;
         }
         // An import covers a slice of the mapping at most (64 MiB): walk it.
         let mut done = 0u64;

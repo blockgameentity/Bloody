@@ -88,6 +88,8 @@ pub(super) fn make<R: std::io::Read + std::io::Seek>(
         let cache = if rec.compute { compute } else { graphics };
         match build::pipeline(device, layout, rec, &spirv, &color, depth, cache) {
             Ok(p) => {
+                // GPU time by pipeline (`VICTORY_GPU_TIMESTAMPS`) names replayed pipelines like live ones.
+                crate::frame_dump::label_pipeline(build::raw_of(p.handle()), rec.label.clone());
                 out.ids.insert(id, build::raw_of(p.handle()));
                 out.pipelines.push(p);
                 built += 1;

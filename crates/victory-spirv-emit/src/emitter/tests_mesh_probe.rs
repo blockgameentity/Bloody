@@ -228,3 +228,25 @@ fn compute_guard_helpers_stay_dont_inline_by_default() {
     let c = helper_controls(&super::tests_ptr::guarded_load_program());
     assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{c:?}");
 }
+
+#[test]
+fn compute_guard_helpers_inline_under_auto_only_below_the_size_cap() {
+    use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe {
+        std::env::set_var("VICTORY_PTR_CHECK", "1");
+        std::env::set_var("VICTORY_GUARD_INLINE", "auto");
+    }
+    let small = super::tests_ptr::guarded_load_program();
+    let c = helper_controls(&small);
+    assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "small compute module under auto: {c:?}");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0") };
+    let big = super::tests_ptr::guarded_load_program();
+    let c = helper_controls(&big);
+    assert!(!c.is_empty() && c.iter().all(|&c| c == DONT_INLINE), "over the cap: {c:?}");
+    assert_eq!(small.len(), big.len(), "only control words change");
+    let mut patched = big.clone();
+    assert_eq!(super::inline_auto::inline_helpers(&mut patched), c.len());
+    assert!(crate::validate::validate(&patched).reason().is_none());
+}

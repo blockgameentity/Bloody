@@ -136,6 +136,7 @@ const KEYED: [&str; 44] = [
     "VICTORY_MESH_PROBE",
     // `1`: the guard and load helpers are `Inline` instead of `DontInline`.
     "VICTORY_GUARD_INLINE",
+    "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
 ];

@@ -1,0 +1,50 @@
+//! `VICTORY_GUARD_INLINE=auto`: mesh programs get `Inline` guard/load helpers
+//! (as the default), compute programs get them only when the module is small
+//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 256), so the giant culling kernels
+//! (1-22 MB) keep `DontInline` and the driver's compile time stays bounded.
+//! Inlining roughly halves the sort/scan kernels on the GPU (replay of
+//! `wcap-10`: `CS_SortRayTiles` 1041 -> 454 ms per bind, frame -38 %).
+//!
+//! The decision needs the module's size, so compute is emitted with
+//! `DontInline` (the only functions declared so are the helpers) and the
+//! control word of each `OpFunction` is rewritten afterwards.
+
+use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+
+const OP_FUNCTION: u32 = 54;
+
+pub(crate) fn is_auto() -> bool {
+    std::env::var("VICTORY_GUARD_INLINE").as_deref() == Ok("auto")
+}
+
+/// Modules up to this many bytes get inlined helpers under `auto`.
+pub(crate) fn max_bytes() -> usize {
+    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 10
+}
+
+/// Rewrites every `DontInline` function of `spirv` to `Inline`; answers how many.
+pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut at = 20; // after the header
+    while at + 4 <= spirv.len() {
+        let word = |i: usize| u32::from_le_bytes(spirv[i..i + 4].try_into().unwrap());
+        let first = word(at);
+        let (count, op) = ((first >> 16) as usize, first & 0xffff);
+        if count == 0 {
+            break;
+        }
+        if op == OP_FUNCTION && count >= 5 && word(at + 12) == DONT_INLINE {
+            spirv[at + 12..at + 16].copy_from_slice(&INLINE.to_le_bytes());
+            n += 1;
+        }
+        at += count * 4;
+    }
+    n
+}
+
+/// The `auto` rule for a finished module of `stage`.
+pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) {
+    if is_auto() && stage == crate::module::Stage::Compute && spirv.len() <= max_bytes() {
+        inline_helpers(spirv);
+    }
+}
