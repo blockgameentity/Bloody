@@ -57,6 +57,7 @@ impl Slot {
         if !self.started.load(Ordering::Acquire) || self.gave_up.load(Ordering::Acquire) {
             return;
         }
+        let _budget = crate::counters::time(crate::counters::Stage::PipeWait);
         let deadline = std::time::Instant::now() + limit;
         // Poison is recovered; a pipeline worker's panic must not strand
         // every later submission.

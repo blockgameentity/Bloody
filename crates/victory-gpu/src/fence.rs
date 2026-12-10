@@ -172,6 +172,7 @@ const BLOCKED_LONG: std::time::Duration = std::time::Duration::from_secs(2);
 /// value: submissions sent to the card and not waited for
 /// (`crate::host::late`), and what queues hold behind a wait.
 fn block_until(fence: &Fence, value: u64) {
+    let _budget = crate::counters::time(crate::counters::Stage::FenceBlock);
     let start = std::time::Instant::now();
     let mut said = false;
     loop {

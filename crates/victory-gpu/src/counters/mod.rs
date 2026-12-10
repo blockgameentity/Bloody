@@ -62,15 +62,35 @@ pub enum Stage {
     ViewDecode,
     /// `bind_placed_texture`: cache lookup plus a make when missing.
     BindPlaced,
+    /// Frame budget (`perf frame`): the whole `submit_to_vulkan` (the title's
+    /// `ExecuteCommandLists`, on its own thread), waits included.
+    Submit,
+    /// ... of which waiting for the per-lane `SUBMITTING` lock.
+    SubmitLock,
+    /// ... of which waiting on the timeline for a free slot before recording.
+    SlotWait,
+    /// ... of which `execute_streams_with_waits`: recording and `vkQueueSubmit`.
+    Execute,
+    /// Any blocking wait on the GPU timeline (`record::shared::wait_on`).
+    TimelineWait,
+    /// A fence block: the title waited on `SetEventOnCompletion`.
+    FenceBlock,
+    /// A bind that waited for a pipeline compile on a worker (`made::Slot::wait`).
+    PipeWait,
+    /// A guest wait (`WaitForSingleObject` and friends) that had to block.
+    GuestWait,
+    /// The window sink: blit, overlay and present (includes the acquire).
+    Present,
 }
 
-const STAGES: usize = 14;
+const STAGES: usize = 23;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
-    "publish", "gather", "stamp", "view_decode", "bind_placed",
+    "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
+    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present",
 ];
 /// Distinct thread names kept; the rest share the last row.
-const THREADS: usize = 12;
+const THREADS: usize = 64;
 
 static HISTS: [[Hist; THREADS]; STAGES] = [const { [const { Hist::new() }; THREADS] }; STAGES];
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());

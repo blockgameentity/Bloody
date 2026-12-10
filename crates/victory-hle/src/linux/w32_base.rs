@@ -380,6 +380,7 @@ pub extern "win64" fn Sleep(milliseconds: u32) {
         std::thread::yield_now();
         return;
     }
+    let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
     let scale = clock::scale();
     if scale == 1.0 {
         std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));

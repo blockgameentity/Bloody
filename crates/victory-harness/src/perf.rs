@@ -57,6 +57,8 @@ pub struct Perf {
     pub lit_polled: bool,
     pub threads: Vec<ThreadCost>,
     pub pipelines: Vec<PipeCost>,
+    /// Where a frame's wall time goes (`perf frame` lines), when the counters had stage timers.
+    pub budget: Option<crate::perf_frame::FrameBudget>,
 }
 
 pub struct Inputs<'a> {
@@ -102,6 +104,7 @@ pub fn compute(i: &Inputs) -> Perf {
     p.steady_frames = between(&frames, steady, t1);
     gpu(&mut p, i, &frames, steady);
     threads(&mut p, i, &frames, steady);
+    budget(&mut p, i, &frames, steady);
     p
 }
 
@@ -202,6 +205,14 @@ fn threads(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
     p.threads = out;
 }
 
+/// The frame budget: stage timers between the first snapshot of the steady window and the last.
+fn budget(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
+    let Some(last) = i.snaps.last() else { return };
+    let Some(first) = i.snaps.iter().find(|s| s.unix >= steady && !s.stages.is_empty()).filter(|s| s.unix < last.unix) else { return };
+    let Some(f) = between(frames, first.unix, last.unix) else { return };
+    p.budget = crate::perf_frame::compute(first, last, f, p.gpu_ms_frame);
+}
+
 /// `"key":number` after `"perf":{` in a previous report.json.
 fn prev_num(prev_json: &str, key: &str) -> Option<f64> {
     let body = &prev_json[prev_json.find("\"perf\":{")?..];
@@ -271,6 +282,9 @@ impl Perf {
                 .collect();
             out.push(format!("perf cpu      ms/frame per busy thread: {}", cells.join(", ")));
         }
+        if let Some(b) = &self.budget {
+            out.extend(b.lines());
+        }
         if !self.pipelines.is_empty() {
             out.push(format!("perf gpu      top {} pipelines (ms/frame, ms/bind, binds/frame):", self.pipelines.len()));
             for (n, c) in self.pipelines.iter().enumerate() {
@@ -309,7 +323,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}]}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -323,7 +337,8 @@ impl Perf {
             self.gpu_blocks,
             n(self.first_lit.as_ref().map(|h| h.secs)),
             threads.join(","),
-            pipes.join(",")
+            pipes.join(","),
+            self.budget.as_ref().map_or("null".to_owned(), |b| b.json())
         )
     }
 }
@@ -347,9 +362,9 @@ mod tests {
             ]
         };
         vec![
-            Snap { unix: t, frames: Some(0.0), threads: th(0, 0) },
-            Snap { unix: t + 50.0, frames: Some(1000.0), threads: th(2000, 1000) },
-            Snap { unix: t + 100.0, frames: Some(2000.0), threads: th(4000, 1500) },
+            Snap { unix: t, frames: Some(0.0), threads: th(0, 0), ..Snap::default() },
+            Snap { unix: t + 50.0, frames: Some(1000.0), threads: th(2000, 1000), stages: vec![("t.submit.all.sum_us".into(), 0), ("t.submit.all.count".into(), 0)] },
+            Snap { unix: t + 100.0, frames: Some(2000.0), threads: th(4000, 1500), stages: vec![("t.submit.all.sum_us".into(), 10_000_000), ("t.submit.all.count".into(), 2000), ("t.submit.guest-19.sum_us".into(), 10_000_000)] },
         ]
     }
 
@@ -377,6 +392,10 @@ mod tests {
         assert!(text.contains("perf cpu") && text.contains("guest-19 20.00 ms"), "{text}");
         assert!(text.contains("ms/bind"), "{text}");
         assert!(p.json().contains("\"gpu_blocks\":"));
+        // Stage timers: 10 s of submit over the 1000 frames after the +50 s snapshot = 10 ms/frame.
+        let b = p.budget.as_ref().expect("a budget");
+        assert!((b.stages[0].ms_frame - 10.0).abs() < 1e-6, "{b:?}");
+        assert!(text.contains("perf frame    wall 50.0 ms/frame"), "{text}");
     }
 
     #[test]

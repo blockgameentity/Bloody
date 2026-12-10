@@ -1363,6 +1363,8 @@ pub(crate) mod async_workers;
 #[cfg(not(windows))]
 pub mod bg_precompile;
 #[cfg(not(windows))]
+mod bg_world;
+#[cfg(not(windows))]
 pub mod boot_warm;
 pub mod precompile_status;
 #[cfg(not(windows))]

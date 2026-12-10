@@ -165,14 +165,15 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
     );
 
     std::thread::scope(|s| {
+        let (next, done, seen, counts, jobs) = (&next, &done, &seen, &counts, &jobs);
         for worker_idx in 0..threads {
             let _ = std::thread::Builder::new()
                 .name(format!("bg-precompile-{worker_idx}"))
-                .spawn_scoped(s, || {
+                .spawn_scoped(s, move || {
                     set_idle_priority();
                     victory_core::topology::pin_background_worker();
                     loop {
-                        if status.stop_requested() {
+                        if !super::bg_world::park_in_world(worker_idx, &|| status.stop_requested()) {
                             break;
                         }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
