@@ -96,6 +96,11 @@ pub(crate) fn words(
 ) -> (SmallVec<[(u32, u64); 8]>, Verdict) {
     let mut out = SmallVec::new();
     let mut verdict = Verdict::Heap;
+    // Root slots 32 and up share the block with the index words: such a
+    // signature keeps the guarded pipelines and publishes no index.
+    if roots.iter().skip(TABLE_INDEX_BASE as usize).any(|r| *r != Root::None) {
+        return (out, Verdict::Legacy);
+    }
     for (slot, root) in roots.iter().take(MAX_SLOT + 1).enumerate() {
         let Root::Address(table) = root else {
             continue;
@@ -140,6 +145,16 @@ mod tests {
         let (w, v) = words(&roots, 0x1000, 32, 1_245_184, &[0, 2, 0, 0]);
         assert_eq!(v, Verdict::Heap);
         assert_eq!(w.as_slice(), &[(TABLE_INDEX_BASE + 1, u64::from(HEAP_USER_SLOTS - 2))]);
+    }
+
+    #[test]
+    fn a_signature_past_32_parameters_stays_legacy() {
+        let mut roots = [Root::None; 40];
+        roots[0] = Root::Address(0x1000);
+        roots[35] = Root::Constants;
+        let (w, v) = words(&roots, 0x1000, 32, 100, &[1; 21]);
+        assert_eq!(v, Verdict::Legacy);
+        assert!(w.is_empty());
     }
 
     #[test]
