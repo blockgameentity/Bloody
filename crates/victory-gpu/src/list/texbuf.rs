@@ -22,29 +22,22 @@ pub(super) fn enabled() -> bool {
     std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some_and(|v| v == "1")
 }
 
-/// `(texel dwords, is_uint)` of a `VkFormat` raw value the tagged path serves: `R32`, `R32G32`
-/// and `R32G32B32A32` as `UINT` or `SFLOAT`.
-pub(super) fn texel_of(format_raw: i32) -> Option<(u32, bool)> {
-    match format_raw {
-        98 => Some((1, true)),
-        100 => Some((1, false)),
-        101 => Some((2, true)),
-        103 => Some((2, false)),
-        107 => Some((4, true)),
-        109 => Some((4, false)),
-        _ => None,
-    }
+/// log2 of the texel bytes of a `VkFormat` raw value the tagged path serves: any uncompressed
+/// colour format of 1, 2, 4, 8 or 16 bytes per texel (the storage image does the channel
+/// conversion). `None` for block-compressed, depth/stencil and odd sizes.
+pub(super) fn texel_log2(format_raw: i32) -> Option<u32> {
+    victory_vulkan::format::color_texel_log2(format_raw)
 }
 
 /// The tagged word `+24` and the width for a slot already encoded as `encoded` (a Set 2 slot
 /// plus dimension/uint bits), or `None` when the resource is not a plain 2D one-layer texture
 /// of a served format. `dimension` is D3D12's (3 = 2D).
 pub(super) fn tag(encoded: u32, format_raw: i32, dimension: u32, layers: u32, width: u32) -> Option<(u32, u32)> {
-    let (dwords, _) = texel_of(format_raw)?;
+    let log2 = texel_log2(format_raw)?;
     if encoded == 0 || dimension != 3 || layers != 1 || width == 0 {
         return None;
     }
-    Some((encoded | TEXBUF_BIT | ((dwords - 1) << TEXBUF_DWORDS_SHIFT), width))
+    Some((encoded | TEXBUF_BIT | (log2 << TEXBUF_DWORDS_SHIFT), width))
 }
 
 /// Applies [`tag`] to a UAV texture view's stamp: returns the word to stamp and the width for
@@ -125,7 +118,7 @@ mod tests {
         assert_eq!(w, 5);
         assert_ne!(word & TEXBUF_BIT, 0);
         assert_eq!(word & 0x3ffff, 7);
-        assert_eq!((word >> TEXBUF_DWORDS_SHIFT) & 3, 3);
+        assert_eq!((word >> TEXBUF_DWORDS_SHIFT) & 7, 4);
         assert_eq!(word & victory_vulkan::pipeline::UINT_IMAGE_BIT, 0);
     }
 
@@ -134,11 +127,14 @@ mod tests {
         let enc = 9 | victory_vulkan::pipeline::UINT_IMAGE_BIT;
         let (word, _) = tag(enc, 98, 3, 1, 4096).unwrap();
         assert_ne!(word & victory_vulkan::pipeline::UINT_IMAGE_BIT, 0);
-        assert_eq!((word >> TEXBUF_DWORDS_SHIFT) & 3, 0);
+        assert_eq!((word >> TEXBUF_DWORDS_SHIFT) & 7, 2);
         assert!(tag(0, 109, 3, 1, 5).is_none(), "no storage slot");
         assert!(tag(enc, 109, 4, 1, 5).is_none(), "3D");
         assert!(tag(enc, 109, 3, 2, 5).is_none(), "array");
-        assert!(tag(enc, 37, 3, 1, 5).is_none(), "8-bit channels");
+        assert!(tag(enc, 145, 3, 1, 5).is_none(), "BC7 block format");
+        assert!(tag(enc, 126, 3, 1, 5).is_none(), "depth");
+        assert_eq!(tag(enc, 37, 3, 1, 5).map(|t| (t.0 >> TEXBUF_DWORDS_SHIFT) & 7), Some(2), "R8G8B8A8_UNORM, 4 bytes");
+        assert_eq!(tag(enc, 97, 3, 1, 5).map(|t| (t.0 >> TEXBUF_DWORDS_SHIFT) & 7), Some(3), "R16G16B16A16_SFLOAT, 8 bytes");
         assert!(tag(enc, 109, 3, 1, 0).is_none(), "no width");
     }
 
@@ -146,7 +142,7 @@ mod tests {
     fn tag_bits_do_not_overlap_the_slot_or_dimension() {
         use victory_vulkan::pipeline::{IMAGE_DIM_MASK, SAMPLED_COUNT, UINT_IMAGE_BIT};
         let used = (SAMPLED_COUNT - 1) | IMAGE_DIM_MASK | UINT_IMAGE_BIT;
-        let mine = TEXBUF_BIT | (3 << TEXBUF_DWORDS_SHIFT);
+        let mine = TEXBUF_BIT | (7 << TEXBUF_DWORDS_SHIFT);
         assert_eq!(used & mine, 0);
     }
 }

@@ -798,3 +798,15 @@ mod texel_kind_tests {
 pub fn has_depth_aspect(format: vk::Format) -> bool {
     aspect(format).contains(vk::ImageAspectFlags::DEPTH)
 }
+
+/// log2 of the bytes per texel of the raw `VkFormat` value `bits`, for an uncompressed colour
+/// format of 1, 2, 4, 8 or 16 bytes per texel; `None` for block-compressed, depth/stencil and
+/// other sizes (the buffer-form view of a texture, `VICTORY_UAV_TEX_BUFFER`).
+pub fn color_texel_log2(bits: i32) -> Option<u32> {
+    let format = vk::Format::from_raw(bits);
+    if aspect(format) != vk::ImageAspectFlags::COLOR {
+        return None;
+    }
+    let bytes = byte_size(format, 1, 1)?;
+    (bytes.is_power_of_two() && bytes <= 16).then(|| bytes.trailing_zeros())
+}
