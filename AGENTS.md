@@ -4,6 +4,9 @@ Notes for anyone — human or agent — working in this repository.
 
 ## Ground rules
 
+- **Wait on a PID or an output marker, never `until ! pgrep -f <pattern>`**: `-f` matches the waiting
+  shell's own command line and other agents' loops holding the same text, so the loop never ends (2026-12-10: six
+  such shells hung 17-60 min). Use `tail --pid=<pid> -f /dev/null`, `wait`, or the job in the foreground.
 - **Search with `rg` and `fd`**, never shell `grep`/`find` (slow). Renai is
   exempt: it runs inside luau functions anyway.
 - **Disassemble with `victory inspect`**, never `objdump` or another decoder.
