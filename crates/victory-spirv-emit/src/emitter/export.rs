@@ -414,6 +414,20 @@ impl<'a> Emitter<'a> {
                 parts.push(b.constant_f32(colour[k as usize]));
                 continue;
             }
+            if export.compressed {
+                // `compr`: dword k/2 holds channels 2*(k/2) (low) and +1 (high) as
+                // two f16s, whatever the render target's own format.
+                let id = match self.export_value(b, &export, (k as usize / 2) * 2) {
+                    Some(bits) => {
+                        let u = b.bitcast(self.types.u32_, bits);
+                        let pair = self.glsl(b, self.types.f32_2, super::trans::Glsl::UnpackHalf2x16, &[u]);
+                        b.composite_extract(f32_, pair, k % 2)
+                    }
+                    None => b.undef(f32_),
+                };
+                parts.push(id);
+                continue;
+            }
             let value = export.values[k as usize];
             let id = match value {
                 Some(value) => {
