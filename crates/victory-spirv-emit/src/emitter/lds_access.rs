@@ -36,6 +36,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
         let mut at = b.constant_u32(offset);
+        self.lds_known = if matches!(addr, Some(Operand::Vector { .. })) { None } else { Some(offset) };
         if let Some(Operand::Vector { reg, .. }) = addr {
             let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(reg))) else {
                 return Err(unsupported(inst));
@@ -46,8 +47,12 @@ impl<'a> Emitter<'a> {
         Ok(at)
     }
 
-    /// A pointer to the LDS dword holding byte address `byte`, `extra` dwords on.
-    fn lds_dword(&mut self, b: &mut Builder, byte: Id, extra: u32) -> Id {
+    /// A pointer to the LDS dword holding byte address `byte`, `extra` dwords on,
+    /// and, under `VICTORY_LDS_EXACT`, the in-range flag (`None`: provably in
+    /// range or unchecked). An out-of-range pointer is the spare dword past the
+    /// allocation, so a store lands nowhere anyone reads; a load or an atomic's
+    /// old value must go through [`Self::lds_gate`].
+    fn lds_dword(&mut self, b: &mut Builder, byte: Id, extra: u32) -> (Id, Option<Id>) {
         let u32_ = self.types.u32_;
         let shared = self.shared_memory(b);
         let two = b.constant_u32(2);
@@ -56,8 +61,25 @@ impl<'a> Emitter<'a> {
             let step = b.constant_u32(extra);
             index = b.iadd(u32_, index, step);
         }
+        let mut ok = None;
+        if let Some(bound) = super::lds_size::lds_bound(self.program) {
+            let known = self.lds_known.map(|k| (k >> 2).saturating_add(extra));
+            if !known.is_some_and(|i| i < bound) {
+                let limit = b.constant_u32(bound);
+                let inside = b.ult(self.types.bool_, index, limit);
+                index = b.select(u32_, inside, index, limit);
+                ok = Some(inside);
+            }
+        }
         let ptr_ty = b.pointer(StorageClass::Workgroup, u32_);
-        b.access_chain(ptr_ty, shared, &[index])
+        (b.access_chain(ptr_ty, shared, &[index]), ok)
+    }
+
+    /// `value`, or 0 when the access was out of range (the console's answer).
+    fn lds_gate(&mut self, b: &mut Builder, ok: Option<Id>, value: Id) -> Id {
+        let Some(ok) = ok else { return value };
+        let zero = b.constant_u32(0);
+        b.select(self.types.u32_, ok, value, zero)
     }
 
     /// The `u32` a VGPR holds.
@@ -111,11 +133,14 @@ impl<'a> Emitter<'a> {
             for (k, offset) in [*offset0, *offset1].into_iter().enumerate() {
                 let at = b.constant_u32(u32::from(offset) * scale);
                 let byte = b.iadd(u32_, base, at);
+                let known = self.lds_known;
                 for d in 0..per {
-                    let ptr = self.lds_dword(b, byte, d);
+                    self.lds_known = known.map(|k| k + u32::from(offset) * scale);
+                    let (ptr, ok) = self.lds_dword(b, byte, d);
                     if name.starts_with("ds_read2") {
                         let reg = Self::vgpr_of(dst, inst)?;
                         let value = b.load(u32_, ptr);
+                        let value = self.lds_gate(b, ok, value);
                         let bits = b.bitcast(i32_, value);
                         let slot = (k as u32 * per + d) as u8;
                         self.store_i32(b, Reg::V(reg.wrapping_add(slot)), bits);
@@ -141,12 +166,13 @@ impl<'a> Emitter<'a> {
                 return Err(unsupported(inst));
             };
             let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
-            let ptr = self.lds_dword(b, byte, 0);
+            let (ptr, ok) = self.lds_dword(b, byte, 0);
             let compare = self.vgpr_u32(b, inst, compare)?;
             let new = self.vgpr_u32(b, inst, new)?;
             let scope = b.constant_u32(WORKGROUP).0;
             let relaxed = b.constant_u32(0).0;
             let old = b.atomic_compare_exchange(u32_, ptr, scope, relaxed, relaxed, new, compare);
+            let old = self.lds_gate(b, ok, old);
             if let Some(Operand::Vector { reg, .. }) = dst {
                 let bits = b.bitcast(i32_, old);
                 self.store_i32(b, Reg::V(reg), bits);
@@ -156,7 +182,7 @@ impl<'a> Emitter<'a> {
         // The read-modify-writes.
         if let Some((operation, returns)) = ds_rmw(name) {
             let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
-            let ptr = self.lds_dword(b, byte, 0);
+            let (ptr, ok) = self.lds_dword(b, byte, 0);
             let wanted = if operation.two_operands() { 2 } else { 1 };
             let mut values = Vec::with_capacity(wanted);
             for k in 0..wanted {
@@ -164,6 +190,7 @@ impl<'a> Emitter<'a> {
                 values.push(self.vgpr_u32(b, inst, reg)?);
             }
             let old = self.ds_atomic(b, operation, ptr, &values);
+            let old = self.lds_gate(b, ok, old);
             if returns {
                 let reg = Self::vgpr_of(dst, inst)?;
                 let bits = b.bitcast(i32_, old);
@@ -184,7 +211,7 @@ impl<'a> Emitter<'a> {
         };
         if let Some(bits) = sub {
             let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
-            let ptr = self.lds_dword(b, byte, 0);
+            let (ptr, ok) = self.lds_dword(b, byte, 0);
             // The field's place in its dword: the address within the dword,
             // in bits (a half is two-byte aligned).
             let within = b.constant_u32(if bits == 8 { 3 } else { 2 });
@@ -213,6 +240,7 @@ impl<'a> Emitter<'a> {
             }
             let reg = Self::vgpr_of(dst, inst)?;
             let word = b.load(u32_, ptr);
+            let word = self.lds_gate(b, ok, word);
             let moved = b.shift_right_logical(u32_, word, shift);
             let field = b.bitwise_and(u32_, moved, mask);
             let mut value = b.bitcast(i32_, field);
@@ -243,7 +271,7 @@ impl<'a> Emitter<'a> {
         let n = dwords(name).ok_or_else(|| unsupported(inst))?;
         let byte = self.lds_byte_address(b, inst, addr, wide_offset)?;
         for k in 0..u32::from(n) {
-            let ptr = self.lds_dword(b, byte, k);
+            let (ptr, ok) = self.lds_dword(b, byte, k);
             if storing {
                 let reg = Self::vgpr_of(data.first().copied(), inst)?;
                 let value = self.vgpr_u32(b, inst, reg.wrapping_add(k as u8))?;
@@ -251,6 +279,7 @@ impl<'a> Emitter<'a> {
             } else {
                 let reg = Self::vgpr_of(dst, inst)?;
                 let value = b.load(u32_, ptr);
+                let value = self.lds_gate(b, ok, value);
                 let bits = b.bitcast(i32_, value);
                 self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), bits);
             }

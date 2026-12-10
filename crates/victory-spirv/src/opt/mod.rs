@@ -183,6 +183,20 @@ fn walk_section(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
     })
 }
 
+thread_local! {
+    static KEEP_FUNCTION_VARIABLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with each function's `Function`-variable loads and stores kept intact, as a function
+/// with no external write gets. A test that reads register variables back from the
+/// interpreter needs them even when the module also stores to `Private` memory.
+pub fn with_function_variables_kept<T>(f: impl FnOnce() -> T) -> T {
+    let before = KEEP_FUNCTION_VARIABLES.replace(true);
+    let out = f();
+    KEEP_FUNCTION_VARIABLES.set(before);
+    out
+}
+
 /// Optimizes `module` in place (copy/algebraic forwarding, local Function-var
 /// forwarding, O(N) backward DCE, dead Function `OpVariable` pruning, and
 /// annotation cleanup).
@@ -196,8 +210,11 @@ pub fn optimize(module: &mut Module) {
     };
     let (is_fn_var, simple_var) =
         classify_fn_vars(&mut meta, &insts, &infos, module.section(Section::Function));
-    let fn_external =
+    let mut fn_external =
         compute_fn_external_effects(&meta, &insts, module.section(Section::Function), &is_fn_var);
+    if KEEP_FUNCTION_VARIABLES.get() {
+        fn_external.iter_mut().for_each(|e| *e = false);
+    }
 
     let func_buf = module.section_mut(Section::Function);
     let mut dead = vec![false; insts.len()];
