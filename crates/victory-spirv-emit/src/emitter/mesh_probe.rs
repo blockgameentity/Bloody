@@ -94,7 +94,8 @@ pub fn probe() -> Probe {
 
 /// `naninit` or `count`: the counters (and the readfirstlane, refusal and seed records) are kept.
 pub fn counting() -> bool {
-    matches!(probe(), Probe::NanInit | Probe::Count)
+    // The compute form of a mesh program has no output arrays to probe.
+    matches!(probe(), Probe::NanInit | Probe::Count) && !victory_shader::emit::mesh_fallback()
 }
 
 /// The bucket of a program hash (its first 16 hex digits).

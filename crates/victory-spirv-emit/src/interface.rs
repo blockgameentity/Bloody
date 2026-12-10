@@ -65,6 +65,8 @@ pub struct Interface {
     attributes: HashMap<(u8, u8), Row>,
     /// The next free location.
     next: u32,
+    /// Locations of flat mesh outputs, when a mesh program is made as compute.
+    mesh_flat: Vec<u32>,
 }
 
 impl Interface {
@@ -154,6 +156,19 @@ impl Interface {
                 components: 3,
             },
         );
+        if module.mesh_compute() {
+            // The compute form flattens the workgroup id into the slot it writes.
+            let num = module.builtin(BuiltIn::NumWorkgroups, uvec3);
+            self.builtins.insert(
+                BuiltIn::NumWorkgroups,
+                Row {
+                    location: None,
+                    builtin: Some(BuiltIn::NumWorkgroups),
+                    variable: num,
+                    components: 3,
+                },
+            );
+        }
     }
 
     /// Compute inputs: `gl_LocalInvocationID` and `gl_WorkGroupID` (`uvec3`),
@@ -426,7 +441,12 @@ impl Interface {
                 module.output_at(location, ty)
             };
             if let (Key::Param { row }, Target::Param { .. }) = (key, export.target) {
-                crate::psv_rows::flat_output(module, io, variable.id, row);
+                if !module.mesh_compute() {
+                    crate::psv_rows::flat_output(module, io, variable.id, row);
+                } else if crate::psv_rows::constant_output(io, row) {
+                    // The pull vertex shader decorates these `Flat` itself.
+                    self.mesh_flat.push(location);
+                }
             }
             // Smooth interpolation by default: matches `declare_fragment_inputs`
             // and `rect_gs`'s `vec4` outputs without `Flat`.
@@ -499,6 +519,11 @@ impl Interface {
     }
 
     /// Every `Location` an output row of this interface declares, sorted.
+    /// Locations the pull vertex shader must decorate `Flat`.
+    pub fn mesh_flat_locations(&self) -> &[u32] {
+        &self.mesh_flat
+    }
+
     pub fn output_locations(&self) -> Vec<u32> {
         let mut all: Vec<u32> = self
             .outputs

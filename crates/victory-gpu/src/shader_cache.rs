@@ -219,6 +219,13 @@ fn build() -> [u8; 16] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Keyed only while on, so the caches of a plain run stay warm.
+    if victory_shader::emit::mesh_fallback() {
+        hash.update(b"VICTORY_MESH_FALLBACK=compute\0");
+    }
+    if victory_shader::emit::f16_f32() {
+        hash.update(b"VICTORY_F16=f32\0");
+    }
     *hash.finalize().as_bytes()
 }
 

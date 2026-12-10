@@ -137,11 +137,11 @@ impl<'a> Emitter<'a> {
                             .as_ref()
                             .is_some_and(|a| a.kind == AllocKind::Message)
                         {
-                            b.set_mesh_outputs(verts, prims);
+                            self.set_mesh_outputs(b, verts, prims);
                             self.mesh_naninit(b, verts, prims);
                         }
                     } else {
-                        b.set_mesh_outputs(verts, prims);
+                        self.set_mesh_outputs(b, verts, prims);
                         self.mesh_naninit(b, verts, prims);
                     }
                 }

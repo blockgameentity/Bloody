@@ -94,7 +94,7 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// each of these, so a module built under one setting is never served to a
 /// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
 /// keeps the list and the code in step.
-pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS,VICTORY_ADDRESS_PHI";
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS,VICTORY_ADDRESS_PHI,VICTORY_MESH_FALLBACK,VICTORY_F16";
 
 /// The program being translated, per thread: one slot, so [`with_program`]
 /// and [`program`] see the same one (a function-local `static` would give
@@ -444,6 +444,65 @@ thread_local! {
 /// Whether pixel programs are being made for a masked draw.
 pub fn pixel_mask() -> bool {
     PIXEL_MASK.get()
+}
+
+
+/// `VICTORY_MESH_FALLBACK=compute`: a mesh program is translated as a compute
+/// shader that stores its exports into a scratch buffer, drawn afterwards by a
+/// vertex-pulling vertex shader (`victory_spirv_emit::mesh_pull`), for GPUs
+/// with no mesh stage. A caller states "the device has no mesh shaders" with
+/// [`set_mesh_fallback_forced`]; a test or a tool asks for one thread with
+/// [`with_mesh_fallback`]. Off by default; keyed in the caches only while on.
+pub fn mesh_fallback() -> bool {
+    MESH_FALLBACK_HERE.with(std::cell::Cell::get).unwrap_or_else(|| {
+        MESH_FALLBACK_FORCED.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var("VICTORY_MESH_FALLBACK").is_ok_and(|v| v == "compute")
+    })
+}
+
+/// The device has no mesh stage (or the caller wants the fallback): every mesh program from now on is the compute form.
+pub fn set_mesh_fallback_forced(on: bool) {
+    MESH_FALLBACK_FORCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `f` with this thread's mesh fallback stated, whatever the process says.
+pub fn with_mesh_fallback<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = MESH_FALLBACK_HERE.with(|c| c.replace(Some(on)));
+    let out = f();
+    MESH_FALLBACK_HERE.with(|c| c.set(before));
+    out
+}
+
+thread_local! {
+    static MESH_FALLBACK_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static F16_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static MESH_FALLBACK_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static F16_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_F16=f32`: packed and scalar 16-bit float ALU is computed in 32-bit
+/// float and rounded to half where a result is stored, instead of with the
+/// `Float16` capability (Pascal runs f16 at 1/64 rate, and a host without
+/// `shaderFloat16` cannot create the module). Forced with [`set_f16_f32_forced`].
+pub fn f16_f32() -> bool {
+    F16_HERE.with(std::cell::Cell::get).unwrap_or_else(|| {
+        F16_FORCED.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var("VICTORY_F16").is_ok_and(|v| v == "f32")
+    })
+}
+
+/// The device has no (fast) `shaderFloat16`: lower f16 ALU to f32.
+pub fn set_f16_f32_forced(on: bool) {
+    F16_FORCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `f` with this thread's f16 lowering stated.
+pub fn with_f16_f32<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = F16_HERE.with(|c| c.replace(Some(on)));
+    let out = f();
+    F16_HERE.with(|c| c.set(before));
+    out
 }
 
 #[cfg(test)]

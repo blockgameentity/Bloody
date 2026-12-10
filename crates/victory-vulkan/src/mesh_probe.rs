@@ -277,7 +277,7 @@ fn reader() {
             }
             drop(n);
             let (v, p) = unexported(&sum);
-            tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, by_subgroup = %subgroups(&sum), readfirstlane = %sites(&sum), programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
+            tracing::warn!(meshlets = sum[12] + sum[13] + sum[14] + sum[15], vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, by_subgroup = %subgroups(&sum), readfirstlane = %sites(&sum), programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
         } else {
             let mut rows: Vec<&(u32, Words)> = now.iter().filter(|(_, w)| w[1] + w[2] > 0).collect();
             rows.sort_by_key(|(_, w)| std::cmp::Reverse(w[1] * 4 + w[2]));

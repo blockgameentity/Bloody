@@ -426,7 +426,7 @@ impl<'a> Emitter<'a> {
         let p1 = b.access_chain(ptr_ty, sync, &[one_u]);
         let verts = b.load(u32_, p0);
         let prims = b.load(u32_, p1);
-        b.set_mesh_outputs(verts, prims);
+        self.set_mesh_outputs(b, verts, prims);
         self.mesh_naninit(b, verts, prims);
         let mark_blk = b.reserve_label();
         let mark_done = b.reserve_label();

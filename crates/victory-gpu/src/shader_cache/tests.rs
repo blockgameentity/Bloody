@@ -174,6 +174,8 @@ fn every_switch_of_the_translator_is_in_the_key() {
         "VICTORY_BVH_BUILDER",
         "VICTORY_BVH_RAY_QUERY",
         "VICTORY_RDNA_FLOAT",
+        "VICTORY_MESH_FALLBACK",
+        "VICTORY_F16",
     ];
     // What it says or writes out beside a translation, the host it is told
     // of (`host_settings` holds what it learns of it), where its tools are,

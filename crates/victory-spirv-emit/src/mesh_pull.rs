@@ -18,6 +18,10 @@
 //! 8 bytes of push constants here; the real integration reads a parameter
 //! block slot like `POINTER_CHECK_SLOT`.
 
+/// Set in an entry of [`crate::driver::Translation::mesh_pull`] (and of [`pull_vertex_shader`]'s
+/// `locations`) when the output is flat-shaded.
+pub const FLAT: u32 = 1 << 31;
+
 /// Sizes of one meshlet's slot, and what a frame of them costs in bandwidth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotLayout {
@@ -28,6 +32,13 @@ pub struct SlotLayout {
 }
 
 impl SlotLayout {
+    /// The layout of a `Translation::mesh_pull` (`[max_v, max_p, outputs...]`).
+    pub fn of(pull: &[u32]) -> Option<SlotLayout> {
+        let (&v, rest) = pull.split_first()?;
+        let (&p, outputs) = rest.split_first()?;
+        Some(SlotLayout::new(v, p, outputs.len() as u32))
+    }
+
     pub fn new(max_vertices: u32, max_primitives: u32, params: u32) -> SlotLayout {
         SlotLayout {
             max_vertices: max_vertices.clamp(1, 256),
@@ -110,7 +121,12 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     for &(id, loc) in &outs {
         match loc {
             None => m.op(71, &[id, 11, 0]), // BuiltIn Position
-            Some(at) => m.op(71, &[id, 30, at]),
+            Some(at) => {
+                m.op(71, &[id, 30, at & !FLAT]);
+                if at & FLAT != 0 {
+                    m.op(71, &[id, 14]); // Flat
+                }
+            }
         }
     }
     m.op(19, &[void]);

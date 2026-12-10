@@ -69,7 +69,7 @@ impl<'a> Emitter<'a> {
         let p1 = b.access_chain(ptr, sync, &[c1]);
         let verts = b.load(u32_, p0);
         let prims = b.load(u32_, p1);
-        b.set_mesh_outputs(verts, prims);
+        self.set_mesh_outputs(b, verts, prims);
         self.mesh_naninit(b, verts, prims);
         self.mesh_probe_compare_sites(b);
         for d in self.mesh_deferred.clone() {
