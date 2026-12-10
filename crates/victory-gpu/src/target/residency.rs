@@ -97,6 +97,29 @@ pub fn drain_wanted() -> Vec<u32> {
     out
 }
 
+/// Heap descriptor slots asked to be stamped again after their texture was evicted.
+static REOPENED_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reopened_slots() -> u64 {
+    REOPENED_SLOTS.load(Ordering::Relaxed)
+}
+
+/// Least recently used first, until `need_free` bytes are covered (`(last_used, bytes, key)` in,
+/// `(key, bytes)` out; the oldest `last_used` goes first, ties by key for determinism).
+pub(crate) fn pick_victims(mut candidates: Vec<(u64, u64, usize)>, need_free: u64) -> Vec<(usize, u64)> {
+    candidates.sort_unstable_by_key(|&(frame, _, key)| (frame, key));
+    let mut freed = 0u64;
+    let mut out = Vec::new();
+    for (_, bytes, key) in candidates {
+        out.push((key, bytes));
+        freed = freed.saturating_add(bytes);
+        if freed >= need_free {
+            break;
+        }
+    }
+    out
+}
+
 /// Total number of textures evicted by P6 LRU eviction in this process.
 pub fn evicted_total() -> u64 {
     EVICTED_TOTAL.load(Ordering::Relaxed)
@@ -312,17 +335,14 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     if candidates.is_empty() {
         return (0, 0);
     }
-    candidates.sort_unstable_by_key(|&(frame, _, _)| frame);
-
     let mut freed = 0u64;
     let mut count = 0u64;
-    for (_, bytes, key) in candidates {
+    for (key, bytes) in pick_victims(candidates, need_free) {
         super::made::retire(key);
+        // Bindless descriptors stamped for it would stay on the stand-in for good: stamp them again.
+        REOPENED_SLOTS.fetch_add(crate::list::heap_owners::reopen_for(key as u64) as u64, Ordering::Relaxed);
         freed = freed.saturating_add(bytes);
         count += 1;
-        if freed >= need_free {
-            break;
-        }
     }
     if count > 0 {
         shrink_maps();
@@ -342,6 +362,15 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn victims_are_least_recently_used_first_and_stop_when_enough_is_freed() {
+        let c = vec![(50, 10, 3), (10, 10, 1), (30, 10, 2), (10, 10, 0), (90, 10, 4)];
+        assert_eq!(pick_victims(c.clone(), 25), vec![(0, 10), (1, 10), (2, 10)]);
+        assert_eq!(pick_victims(c.clone(), 1), vec![(0, 10)]);
+        assert_eq!(pick_victims(c.clone(), 1000).len(), 5, "everything when that is not enough");
+        assert!(pick_victims(Vec::new(), 5).is_empty());
+    }
 
     #[test]
     fn evict_limit_defaults_pct_and_target_wins() {

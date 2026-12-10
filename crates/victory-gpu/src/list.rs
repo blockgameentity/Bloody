@@ -18,6 +18,7 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod heap_owners;
 pub(crate) mod heap_roots;
 #[cfg(not(windows))]
 pub(crate) mod indirect_stats;

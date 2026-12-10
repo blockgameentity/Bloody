@@ -282,6 +282,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     };
     let mut owed = None;
     let mut retry_placed = false;
+    let mut placed_owner = None;
     let tex_slot = match view {
         View::Shader(res, srv_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = srv_desc.map_or(0, |d| d[0]);
@@ -300,6 +301,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         }
         View::Placed(false, res_words, view_words) => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
+            placed_owner = Some(addr);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
             let view_dxgi = view_words[0];
             let plane = crate::target::Plane::from_dxgi(view_dxgi);
@@ -355,6 +357,9 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     // `import_at` / texture lookup ran, do not write stamped words into it.
     if crate::descriptor::record_at(slot_addr) != Some(words) {
         return Stamp::Nothing;
+    }
+    if let Some(addr) = placed_owner {
+        super::heap_owners::note(slot_addr, addr);
     }
     if let Some(want) = owed {
         if !write_addr(slot_addr, dev_addr, byte_size) {
