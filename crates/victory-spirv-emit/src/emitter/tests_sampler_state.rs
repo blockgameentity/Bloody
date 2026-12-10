@@ -74,6 +74,8 @@ fn the_sampler_comes_from_the_s_sharp() {
     let off = ops(&translate(&lz, None).spirv);
     assert!(!off.contains(&(Op::TypeSampler as u32)));
     assert!(!off.contains(&(Op::SampledImage as u32)));
+    assert!(!off.contains(&(Op::SpecConstant as u32)), "no specialization when off");
+    assert!(!translate(&lz, None).spirv.windows(15).any(|w| w == b"victory.sampler"), "no sampler names when off");
     let off_c = ops(&translate(&c_lz, None).spirv);
     assert!(!off_c.contains(&(Op::ImageSampleDrefExplicitLod as u32)), "the compare is skipped when off");
 

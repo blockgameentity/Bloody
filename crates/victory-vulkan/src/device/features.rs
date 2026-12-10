@@ -502,7 +502,8 @@ pub(super) fn available_features(
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         shader_float64: core.shader_float64 == vk::TRUE,
-        sampler_anisotropy: core.sampler_anisotropy == vk::TRUE,
+        // Only with the switch: the device is otherwise exactly main's.
+        sampler_anisotropy: crate::sampler_state::enabled() && core.sampler_anisotropy == vk::TRUE,
         shader_float16: twelve.shader_float16 == vk::TRUE,
         storage_write_without_format: core.shader_storage_image_write_without_format == vk::TRUE,
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,

@@ -39,6 +39,23 @@ impl SamplerArray {
                 .instance()
                 .get_physical_device_properties2(device.physical(), &mut q)
         };
+        // The array and the combined-image-sampler array both count as samplers
+        // in the set: the adapter must allow both (NVIDIA and Pascal report
+        // 1M+; a smaller limit turns the switch off with this error).
+        let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut q12 = vk::PhysicalDeviceProperties2::default();
+        q12.p_next = std::ptr::from_mut(&mut v12).cast();
+        // SAFETY: the structs live across the query.
+        unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut q12) };
+        let need = SAMPLER_COUNT + crate::pipeline::SAMPLED_COUNT;
+        if v12.max_descriptor_set_update_after_bind_samplers < need
+            || v12.max_per_stage_descriptor_update_after_bind_samplers < need
+        {
+            return Err(format!(
+                "the adapter allows {} / {} update-after-bind samplers (set / stage), {need} needed",
+                v12.max_descriptor_set_update_after_bind_samplers, v12.max_per_stage_descriptor_update_after_bind_samplers
+            ));
+        }
         let size = p.sampler_descriptor_size;
         if size == 0 || size > 256 {
             return Err(format!("samplerDescriptorSize {size} is unusable"));

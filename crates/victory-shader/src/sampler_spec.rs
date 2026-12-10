@@ -9,6 +9,8 @@
 //! `VkSpecializationInfo`. The SPIR-V therefore carries no index that another
 //! process could number differently.
 
+use crate::sampler_state::dense_index;
+#[cfg(test)]
 use crate::sampler_state::{COMPARE_HALF, DENSE_BASE};
 
 /// The `OpName` prefix.
@@ -62,18 +64,10 @@ pub fn entries(words: &[u32]) -> Vec<Entry> {
     out
 }
 
-/// The value of each entry's constant in this process: its dense index in
-/// Set 1's array (the compare half for a comparison sample); the default
-/// slot 0 of the half when the registry is full.
+/// The value of each entry's constant: a pure function of its words
+/// (`dense_index`), the same in every process.
 pub fn values(entries: &[Entry]) -> Vec<(u32, u32)> {
-    entries
-        .iter()
-        .map(|e| {
-            let half = if e.compare { COMPARE_HALF } else { 0 };
-            let at = crate::sampler_map::dense(e.canonical).map_or(half, |n| DENSE_BASE + n + half);
-            (e.spec_id, at)
-        })
-        .collect()
+    entries.iter().map(|e| (e.spec_id, dense_index(e.canonical, e.compare))).collect()
 }
 
 #[cfg(test)]
@@ -88,14 +82,80 @@ mod tests {
         assert_eq!(parse("other"), None);
     }
 
+    /// The 13 distinct literal S# words of the title's 1,201 sampling shaders
+    /// (census of `shaders.rpf`, the plain and the comparison use of each).
+    const CENSUS: [[u32; 4]; 13] = [
+        [0x92, 0xc0_0000, 0x1450_0000, 0],
+        [0x92, 0xc0_0000, 0x1850_0000, 0],
+        [0, 0xc0_0000, 0x1850_0000, 0],
+        [0x3092, 0xc0_0000, 0x1850_0000, 0],
+        [0x1b6, 0xc0_0000, 0x1850_0000, 0],
+        [0, 0xc0_0000, 0x1450_0000, 0],
+        [0x180, 0xc0_0000, 0x1450_0000, 0],
+        [0x1b6, 0xc0_0000, 0x1450_0000, 0],
+        [0x492, 0xc0_0000, 0x18f0_0000, 0],
+        [0x400, 0xc0_0000, 0x18f0_0000, 0],
+        [0x692, 0xc0_0000, 0x18f0_0000, 0],
+        [0, 0xc0_0000, 0x1850_3f80, 0],
+        [0x32, 0xc0_0000, 0x1850_0000, 0],
+    ];
+
+    fn entries_of(order: &[usize]) -> Vec<Entry> {
+        order
+            .iter()
+            .enumerate()
+            .flat_map(|(spec, k)| {
+                let w = CENSUS[*k];
+                [false, true].map(|c| Entry { spec_id: spec as u32 * 2 + u32::from(c), compare: c, canonical: crate::sampler_state::canonical(w, c) })
+            })
+            .collect()
+    }
+
+    /// Two independent processes (a warm and a run) that meet the same S# in
+    /// other orders compute the same value for each: nothing is first-come.
     #[test]
-    fn values_are_dense_and_the_compare_half_is_offset() {
-        let a = Entry { spec_id: 0, compare: false, canonical: [11, 12, 13, 14] };
-        let b = Entry { spec_id: 1, compare: true, canonical: [21, 22, 23, 24] };
-        let v = values(&[a, b, a]);
-        assert!(v[0].1 >= DENSE_BASE && v[0].1 < COMPARE_HALF);
-        assert!(v[1].1 >= COMPARE_HALF + DENSE_BASE);
-        assert_eq!(v[0], (0, v[2].1));
-        assert_ne!(v[0].1, v[1].1);
+    fn values_do_not_depend_on_order_or_process() {
+        let forward: Vec<usize> = (0..13).collect();
+        let backward: Vec<usize> = (0..13).rev().collect();
+        let by_words = |order: &[usize]| {
+            let e = entries_of(order);
+            let v = values(&e);
+            let mut m: Vec<(([u32; 4], bool), u32)> = e.iter().zip(&v).map(|(e, (_, v))| ((e.canonical, e.compare), *v)).collect();
+            m.sort();
+            m
+        };
+        assert_eq!(by_words(&forward), by_words(&backward));
+        let again = by_words(&[5, 2, 9, 0, 12, 7, 1, 11, 3, 10, 6, 4, 8]);
+        assert_eq!(by_words(&forward), again);
+        // Same words, another spec id: same value.
+        let a = Entry { spec_id: 0, compare: false, canonical: CENSUS[0] };
+        let b = Entry { spec_id: 9, ..a };
+        assert_eq!(values(&[a])[0].1, values(&[b])[0].1);
+    }
+
+    #[test]
+    fn values_stay_in_the_literal_part_and_the_compare_half_is_offset() {
+        for (e, (_, v)) in entries_of(&(0..13).collect::<Vec<_>>()).iter().zip(values(&entries_of(&(0..13).collect::<Vec<_>>()))) {
+            let base = if e.compare { COMPARE_HALF } else { 0 };
+            assert!(v >= base + DENSE_BASE && v < base + COMPARE_HALF, "{v:#x}");
+        }
+    }
+
+    /// The collision rate on the title's literals: none of the distinct keys (13 S# x plain
+    /// and comparison) share an index in the 16,384-entry literal table
+    /// (expected for 26 keys: ~2%).
+    #[test]
+    fn dense_table_collisions() {
+        let e = entries_of(&(0..13).collect::<Vec<_>>());
+        let mut seen = std::collections::HashMap::new();
+        let mut collisions = 0;
+        for (e, (_, v)) in e.iter().zip(values(&e)) {
+            // `0x3092` and `0x92` are one plain sampler: the compare function is
+            // masked off unless the sample compares.
+            if seen.insert(v, (e.canonical, e.compare)).is_some_and(|k| k != (e.canonical, e.compare)) {
+                collisions += 1;
+            }
+        }
+        assert_eq!(collisions, 0);
     }
 }

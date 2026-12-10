@@ -172,15 +172,14 @@ impl Registry {
         let mut st = self.made.lock();
         for compare in [false, true] {
             let key = canonical(w, compare);
-            let mut at = Vec::with_capacity(2);
+            let mut at = Vec::<u32>::with_capacity(2);
             if !st.slots.contains_key(&index(w, compare)) || st.slots.get(&index(w, compare)) != Some(&key) {
-                at.push((index(w, compare), true));
+                at.push(index(w, compare));
             }
             if literal {
-                if let Some(d) = dense_index(w, compare) {
-                    if st.slots.get(&d) != Some(&key) {
-                        at.push((d, false));
-                    }
+                let d = dense_index(w, compare);
+                if st.slots.get(&d) != Some(&key) {
+                    at.push(d);
                 }
             }
             if at.is_empty() {
@@ -205,9 +204,9 @@ impl Registry {
                     }
                 }
             };
-            for (i, hashed) in at {
+            for i in at {
                 match st.slots.get(&i) {
-                    Some(have) if hashed && *have != key => st.collisions += 1,
+                    Some(have) if *have != key => st.collisions += 1,
                     _ => {
                         st.slots.insert(i, key);
                         write(i, sampler);

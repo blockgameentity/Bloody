@@ -23,7 +23,7 @@
 /// Hash bucket bits. Each half of Set 1's array is `1 << 15` entries: its lower
 /// part holds the hash buckets (S# the shader reads at run time: heap entries,
 /// patched words), its upper part the dense indices the host assigned to
-/// literal S# (`crate::sampler_map`, delivered by specialization constants), which never collide.
+/// literal S# (`dense_index`, delivered by specialization constants).
 pub const BUCKET_BITS: u32 = 14;
 /// First dense index of a half.
 pub const DENSE_BASE: u32 = 1 << BUCKET_BITS;
@@ -102,14 +102,17 @@ pub fn index(w: [u32; 4], compare: bool) -> u32 {
     (h & (DENSE_BASE - 1)) | if compare { COMPARE_HALF } else { 0 }
 }
 
-/// The dense index of a literal S# (the shader holds it as a constant): never
-/// shared with another S#; `None` when the map is full (the
-/// caller then uses the default slot). Assigns on first use.
-pub fn dense_index(w: [u32; 4], compare: bool) -> Option<u32> {
-    let n = crate::sampler_map::dense(canonical(w, compare))?;
-    Some(DENSE_BASE + n + if compare { COMPARE_HALF } else { 0 })
+/// The index of a literal S# (the shader holds it as a specialization
+/// constant): a pure function of the canonical words, the *high* bits of the
+/// same hash as [`index`] folded into the upper part of the half, so every
+/// process (a warm, a run, an A/B side) computes the same value and the
+/// pipeline keys that include it agree. Two literals can share an index (the
+/// host counts it and the later one samples as the first); `dense_table_collisions`
+/// measures the rate on the title's literals.
+pub fn dense_index(w: [u32; 4], compare: bool) -> u32 {
+    let h = hash_with(&mut Host, canonical(w, compare));
+    DENSE_BASE + ((h >> 18) & (DENSE_BASE - 1)) + if compare { COMPARE_HALF } else { 0 }
 }
-
 
 /// A decoded S#.
 #[derive(Debug, Clone, Copy, PartialEq)]
