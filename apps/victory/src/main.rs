@@ -5,7 +5,8 @@
 
 #[cfg(not(feature = "alloc-probe"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: victory_core::heap_sample::Sampling<mimalloc::MiMalloc> =
+    victory_core::heap_sample::Sampling(mimalloc::MiMalloc);
 #[cfg(feature = "alloc-probe")]
 #[global_allocator]
 static GLOBAL: victory_gpu::alloc_probe::Counting<mimalloc::MiMalloc> =
@@ -523,6 +524,7 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     victory_core::logging::init("info");
+    victory_core::heap_sample::start_from_env();
     match cli.command {
         Command::Inspect {
             file,

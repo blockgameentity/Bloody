@@ -13,6 +13,7 @@
 
 /// `VICTORY_ARENA_MAX`: how many glibc malloc arenas this process may make.
 pub mod arena;
+pub mod heap_sample;
 pub mod config;
 /// The title clock locked to presents (`VICTORY_FRAME_STEP`).
 pub mod frame_clock;
