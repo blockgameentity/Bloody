@@ -17,6 +17,8 @@ mod audio_ux;
 mod census;
 mod descriptions;
 mod frames;
+#[cfg(target_os = "linux")]
+mod heap_arena;
 mod hud;
 mod inspect;
 mod keybinds_ui;
@@ -529,6 +531,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     victory_core::logging::init("info");
     victory_core::heap_sample::start_from_env();
+    #[cfg(target_os = "linux")]
+    if let Some(at) = heap_arena::in_use() {
+        tracing::info!(probe = format_args!("{at:#x}"), "the Rust heap is below the sparse window ceiling (VICTORY_HEAP_ARENA_GIB)");
+    }
     match cli.command {
         Command::Inspect {
             file,
