@@ -139,6 +139,9 @@ fn submit(device: &Device, image: &Image, buffer: &Buffer, levels: &[Level]) -> 
     if result.is_ok() {
         // SAFETY: the submission finished.
         unsafe { raw.destroy_command_pool(pool, None) };
+        // The tracker must know, or the stream's first barrier moves the image
+        // from UNDEFINED and the driver may drop what was just uploaded.
+        crate::target_layout::set(image.handle(), vk::ImageLayout::GENERAL);
     }
     result
 }

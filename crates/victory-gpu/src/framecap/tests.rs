@@ -221,3 +221,39 @@ mod twins {
         }
     }
 }
+
+/// Indirect records are kept as the title's memory held them at submission; the comparison with
+/// the later read says how many moved (`wcap-2`: the transient ring was reused before the capture read it).
+#[test]
+fn host_written_arguments_are_kept_at_submission_and_their_later_change_is_counted() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::hostargs::{Taken, compare, note, title_of};
+    use crate::resource::ImportRange;
+    use victory_vulkan::capture::CmdRec;
+
+    let ranges = [ImportRange { base: 0xfbf0_0000, len: 0x10_0000, buffer: 9, device: 0x5_0000_0000, offset: 0x2000 }];
+    assert_eq!(title_of(&ranges, 9, 0x2010), Some(0xfbf0_0010));
+    assert_eq!(title_of(&ranges, 8, 0x2010), None, "another buffer");
+    assert_eq!(title_of(&ranges, 9, 0x10), None, "before the range");
+
+    let sane: Vec<u8> = [36u32, 2, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let memory: RefCell<HashMap<u64, Vec<u8>>> = RefCell::new(HashMap::from([(0xfbf0_0010, sane.clone()), (0xfbf0_1000, vec![7; 64])]));
+    let read = |at: u64, len: u64| memory.borrow().get(&at).map(|b| b[..len as usize].to_vec());
+    let mut taken = Taken::default();
+    note(&mut taken, 68, 288, &CmdRec::DrawIndirect { buffer: 9, offset: 0x2010, count: 1, indexed: true }, &ranges, &read);
+    note(&mut taken, 68, 1, &CmdRec::BindVertexBuffers { first: 0, buffers: vec![(9, 0x3000)] }, &ranges, &|a, _| read(a, 64));
+    note(&mut taken, 68, 2, &CmdRec::DrawIndirect { buffer: 4, offset: 0, count: 1, indexed: false }, &ranges, &read);
+    assert_eq!((taken.args.len(), taken.samples.len(), taken.unread), (1, 1, 1));
+    assert_eq!((taken.args[0].submission, taken.args[0].command, taken.args[0].stride), (68, 288, 20));
+    assert_eq!(taken.args[0].bytes, sane);
+
+    // The ring moves on: floats where the record was.
+    let floats: Vec<u8> = [1_217_943_553u32, 1_097_859_072, 1, 1, 1].iter().flat_map(|w| w.to_le_bytes()).collect();
+    memory.borrow_mut().insert(0xfbf0_0010, floats);
+    memory.borrow_mut().insert(0xfbf0_1000, vec![8; 64]);
+    let lines = compare(&taken, &|a, l| read(a, l.min(64)));
+    assert!(lines[0].contains("1 commands kept") && lines[0].contains("1 read differently") && lines[0].contains("1 absurd then, 0 absurd at submission"), "{lines:?}");
+    assert!(lines[1].contains("1 binds sampled") && lines[1].contains("1 read differently"), "{lines:?}");
+}

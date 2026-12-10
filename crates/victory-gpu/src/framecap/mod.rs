@@ -27,6 +27,7 @@
 
 mod cleared;
 mod collect;
+mod hostargs;
 mod snap;
 mod world;
 pub(crate) mod pipes;
@@ -91,6 +92,8 @@ pub(crate) struct Frame {
     pub work: u64,
     /// Draws into G-buffer passes (the `world` latch).
     pub(crate) gbuffer: world::Gbuffer,
+    /// Host-written transients as they were at submission (`hostargs`).
+    pub(crate) host: hostargs::Taken,
 }
 
 /// What the capture is doing: tallying frames to find its frame, or holding the
@@ -116,12 +119,20 @@ pub(crate) fn on_submission(queue_kind: u32, compute: bool, streams: &[Stream]) 
     let want_lines = matches!(latch(), Latch::Needle(_) | Latch::Lit);
     let mut pipe = 0u64;
     let mut gbuf = frame.gbuffer;
+    let mut ranges: Option<Vec<crate::resource::ImportRange>> = None;
     for stream in streams {
         let mut recs = Vec::with_capacity(if encode { stream.len() } else { 0 });
+        let sub = frame.subs.len() as u32;
         for c in stream.commands() {
             if encode {
                 match victory_vulkan::capture::encode::encode(c) {
-                    Ok(rec) => recs.push(rec),
+                    Ok(rec) => {
+                        if hostargs::wants(&rec) {
+                            let r = ranges.get_or_insert_with(crate::resource::import_ranges);
+                            hostargs::note(&mut frame.host, sub, recs.len() as u32, &rec, r, &collect::read_own);
+                        }
+                        recs.push(rec);
+                    }
                     Err(e) => *frame.unsupported.entry(e.0.to_owned()).or_default() += 1,
                 }
             }

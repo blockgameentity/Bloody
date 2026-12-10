@@ -7,11 +7,10 @@ use std::time::Instant;
 use victory_vulkan::capture::build::{self, raw_of};
 use victory_vulkan::capture::decode::{RawMap, stream_of};
 use victory_vulkan::capture::rebase::{Rebase, key_of};
-use victory_vulkan::capture::{CmdRec, model::*, validate};
+use victory_vulkan::capture::{CmdRec, validate};
 use victory_vulkan::image::{Image, ImageView};
-use victory_vulkan::pipeline::Pipeline;
 
-use super::{Options, describe, memory, reloc, retranslate};
+use super::{Options, describe, memory, reloc};
 
 #[derive(Default)]
 struct Maps {
@@ -30,37 +29,6 @@ impl RawMap for Maps {
     fn pipeline(&self, raw: u64) -> Option<u64> { self.pipelines.get(&raw).copied() }
     fn layout(&self, _: u64) -> Option<u64> { Some(self.layout) }
     fn set(&self, raw: u64) -> Option<u64> { self.sets.get(&raw).copied() }
-}
-
-/// Gives each graphics bind a variant id for the formats of the pass it
-/// belongs to; returns the variants `(id, captured handle, colour, depth)`.
-type Variant = (u64, u64, Vec<i32>, Option<i32>);
-
-fn variants(subs: &mut [Vec<CmdRec>]) -> Vec<Variant> {
-    let mut ids: HashMap<(u64, Vec<i32>, Option<i32>), u64> = HashMap::new();
-    let mut out = Vec::new();
-    for sub in subs.iter_mut() {
-        let formats = build::bind_formats(sub);
-        for (c, f) in sub.iter_mut().zip(formats) {
-            if let CmdRec::BindPipeline { compute: false, pipeline, .. } = c
-                && *pipeline != 0
-            {
-                match f {
-                    Some((color, depth)) => {
-                        let next = (1u64 << 62) | out.len() as u64;
-                        let id = *ids.entry((*pipeline, color.clone(), depth)).or_insert_with(|| {
-                            out.push((next, *pipeline, color, depth));
-                            next
-                        });
-                        *pipeline = id;
-                    }
-                    // A bind no pass follows draws nothing.
-                    None => *pipeline = 0,
-                }
-            }
-        }
-    }
-    out
 }
 
 pub fn run(opts: &Options) -> Result<String, String> {
@@ -147,6 +115,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
     }
     // Memory and the parameter ring.
     let (loaded, mapped) = memory::load(&meta, |name, dst| open.blob_into(name, dst).map_err(|e| e.to_string()))?;
+    // The guard table must hold this process's imports before anything reads it (only the title's queue flushes it).
+    victory_vulkan::sanitize::flush_if_dirty();
+    let mut restamped = 0;
     let rebase = Rebase::new(loaded.placed.iter().copied());
     for raw in rebase.replay_buffers() {
         maps.buffers.insert(key_of(raw), raw);
@@ -159,6 +130,7 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for ring in &meta.ring {
         let mut bytes = open.blob(&ring.section).map_err(|e| e.to_string())?;
         relocated += reloc::words(&mut bytes, &moves);
+        restamped += super::exec::restamp_guard(&meta.env, meta.pointer_check_table, &mut bytes, victory_vulkan::sanitize::table_address())?;
         if !victory_vulkan::pipeline::restore_parameters(&bytes) {
             return Err("the parameter ring could not be restored".into());
         }
@@ -168,13 +140,14 @@ pub fn run(opts: &Options) -> Result<String, String> {
     }
     let _ = writeln!(
         text,
-        "memory: {} windows in {} regions, {} MiB mapped and imported; {} device ranges moved, {} words relocated{}",
+        "memory: {} windows in {} regions, {} MiB mapped and imported; {} device ranges moved, {} words relocated{}; guard table header rewritten in {} ring slices",
         loaded.ranges,
         loaded.regions,
         loaded.bytes >> 20,
         loaded.moved_ranges,
         relocated,
-        if opts.relocate { "" } else { " (relocation off)" }
+        if opts.relocate { "" } else { " (relocation off)" },
+        restamped
     );
 
     // Pipelines, one per (handle, pass formats).
@@ -188,63 +161,58 @@ pub fn run(opts: &Options) -> Result<String, String> {
         }
         let _ = writeln!(text, "WARNING: offsets in no window (first {}); those commands will not resolve", first.join(", "));
     }
-    let wanted = variants(&mut subs);
-    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
-    let stage_keys: Vec<(String, String)> = meta.pipelines.iter().flat_map(|p| p.stages.iter().map(|s| (s.stage.clone(), s.hash.clone()))).collect();
-    let mut swap = retranslate::Swap::new(opts.retranslate.as_deref(), &opts.retranslate_stages, &stage_keys)?;
-    let (mut built, mut refused) = (0usize, 0usize);
-    let began = Instant::now();
-    let mut jobs: Vec<(u64, u64, Vec<i32>, Option<i32>)> = wanted;
-    for p in meta.pipelines.iter().filter(|p| p.compute) {
-        jobs.push((p.handle, p.handle, Vec::new(), None));
-    }
-    let mut pipelines: Vec<Pipeline> = Vec::new();
-    for (id, handle, color, depth) in jobs {
-        let Some(rec) = meta.pipelines.iter().find(|p| p.handle == handle) else { continue };
-        let mut spirv = Vec::new();
-        for s in &rec.stages {
-            if !blobs.contains_key(&s.spirv) {
-                blobs.insert(s.spirv.clone(), open.blob(&s.spirv).map_err(|e| e.to_string())?);
-            }
-            spirv.push(swap.apply(&s.stage, &s.hash, &blobs[&s.spirv]));
-        }
-        match build::pipeline(device, layout, rec, &spirv, &color, depth) {
-            Ok(p) => {
-                maps.pipelines.insert(id, raw_of(p.handle()));
-                pipelines.push(p);
-                built += 1;
-            }
-            Err(e) => {
-                tracing::warn!(%e, label = %rec.label, "replay: pipeline refused; its binds become null");
-                maps.pipelines.insert(id, 0);
-                refused += 1;
-            }
-        }
-    }
-    let _ = writeln!(text, "{}", swap.summary());
-    let _ = writeln!(text, "pipelines: {built} built, {refused} refused, {:.1} s", began.elapsed().as_secs_f64());
+    let wanted = super::pipes::variants(&mut subs);
+    let made = super::pipes::make(device, layout, &mut open, wanted, opts)?;
+    text.push_str(&made.text);
+    maps.pipelines.extend(made.ids.iter().map(|(k, v)| (*k, *v)));
+    let pipelines = made.pipelines;
 
-    // Execute.
-    let streams = subs
-        .iter()
-        .map(|s| stream_of(s, &maps))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{text}decode: {e}"))?;
+    // Execute, one stream at a time: indirect records checked before, a hard bound after.
+    let (first, last_stream) = opts.streams.unwrap_or((0, subs.len().saturating_sub(1)));
+    let last_stream = last_stream.min(subs.len().saturating_sub(1));
+    let kept = super::exec::snapshots(&meta.host_args);
+    let mut hosts = super::exec::Hosts(loaded.hosts.clone());
+    let mut fixes = super::exec::Fixes::default();
+    let bound = super::exec::stream_bound();
     let mut ms = Vec::new();
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
-        let mut last = 0;
-        for s in &streams {
-            last = shared.lock().execute_streams_with_waits(std::slice::from_ref(s), &[])?;
+        for si in first..=last_stream {
+            let drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
+            let sub: Vec<CmdRec> = subs[si].iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, c)| c.clone()).collect();
+            let stream = stream_of(&sub, &maps).map_err(|e| format!("{text}decode of stream {si}: {e}"))?;
+            let value = shared.lock().execute_streams_with_waits(std::slice::from_ref(&stream), &[])?;
+            let mut completed = || shared.lock().completed();
+            if let Err(e) = super::exec::wait_bounded(&mut completed, value, bound) {
+                let counts = validate::validate(&meta, std::slice::from_ref(&open.submissions[si]), &|_| true).counts;
+                let counts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                for d in &fixes.dropped {
+                    let _ = writeln!(text, "  {d}");
+                }
+                return Err(format!(
+                    "{text}STOPPED: stream {si} did not finish within {} ms ({e}); nothing after it was submitted. Its commands: {}",
+                    bound.as_millis(),
+                    counts.join(",")
+                ));
+            }
         }
-        shared.lock().wait(last)?;
         ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let _ = writeln!(
+        text,
+        "streams {first}..={last_stream}: {} indirect commands checked, {} restored from submission-time bytes, {} dropped",
+        fixes.checked,
+        fixes.restored,
+        fixes.dropped.len()
+    );
+    for d in &fixes.dropped {
+        let _ = writeln!(text, "  {d}");
     }
     let mut sorted = ms.clone();
     sorted.sort_by(f64::total_cmp);
     let _ = writeln!(
         text,
-        "executed {} time(s): first {:.2} ms, min {:.2} ms, median {:.2} ms (host wall, submit to completion)",
+        "executed {} time(s): first {:.2} ms, min {:.2} ms, median {:.2} ms (host wall, submit to completion, waited per stream)",
         ms.len(),
         ms[0],
         sorted[0],
@@ -271,6 +239,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 Ok((w, h, rgba)) => {
                     let png = victory_vulkan::png::rgba_png(w, h, &rgba);
                     let name = format!("pass-{i:03}-{raw:x}.png");
+                    let lit = rgba.chunks_exact(4).filter(|p| p.iter().any(|b| *b != 0)).count();
+                    let fmt = meta.images.iter().find(|r| r.handle == *raw).map_or(0, |r| r.format);
+                    let _ = writeln!(text, "  {name}  {w}x{h} fmt {fmt}  non-zero {:.2}%", 100.0 * lit as f64 / (u64::from(w) * u64::from(h)).max(1) as f64);
                     std::fs::write(dir.join(&name), &png).map_err(|e| e.to_string())?;
                     if meta.presented_image == Some(*raw) {
                         std::fs::write(dir.join("presented.png"), &png).map_err(|e| e.to_string())?;

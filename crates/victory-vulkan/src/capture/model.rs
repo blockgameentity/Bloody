@@ -48,6 +48,17 @@ pub struct Meta {
     pub sets: Vec<(u64, String)>,
     /// The image the frame presented, when known.
     pub presented_image: Option<u64>,
+    /// The `VICTORY_PTR_CHECK` guard table header the capturing process wrote into ring slot 62
+    /// (`capture::slots`); a replay writes its own there.
+    #[serde(default)]
+    pub pointer_check_table: Option<u64>,
+    /// Indirect arguments as the title's memory held them when the submission was made (host-written
+    /// transients are overwritten before the capture reads memory): a replay restores them.
+    #[serde(default)]
+    pub host_args: Vec<HostArgs>,
+    /// What changed between a submission and the capture's read of memory (one line per kind).
+    #[serde(default)]
+    pub transients: Vec<String>,
     /// The sum of the raw bytes of every section.
     pub raw_bytes: u64,
 }
@@ -170,4 +181,18 @@ pub fn memory_section(base: u64) -> String {
 /// The name of the blob section for a parameter-ring slice.
 pub fn ring_section(offset: u64) -> String {
     format!("ring/{offset:08x}.bin")
+}
+
+/// One indirect command's argument bytes, read when its submission was made.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HostArgs {
+    /// Submission and command index in `commands.json`.
+    pub submission: u32,
+    pub command: u32,
+    /// The title address the bytes were read at.
+    pub title: u64,
+    /// Bytes per record (`capture::args::Kind::stride`).
+    #[serde(default)]
+    pub stride: u32,
+    pub bytes: Vec<u8>,
 }

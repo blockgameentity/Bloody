@@ -9,6 +9,7 @@
 //!
 //! Nothing here touches a device: capture and inspection are CPU-only.
 
+pub mod args;
 pub mod build;
 pub mod cmd;
 pub mod container;
@@ -21,6 +22,7 @@ pub mod readback;
 pub mod rebase;
 pub mod restore;
 pub mod shadow;
+pub mod slots;
 pub mod twins;
 pub mod validate;
 pub mod windows;

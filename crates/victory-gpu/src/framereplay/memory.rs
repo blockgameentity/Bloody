@@ -23,6 +23,8 @@ pub(super) struct Loaded {
     pub regions: usize,
     pub bytes: u64,
     pub moved_ranges: usize,
+    /// `(captured buffer, offset, len, host pointer)` of each region's mapping.
+    pub hosts: Vec<(u64, u64, u64, usize)>,
 }
 
 /// Windows that continue each other: `(record index, bytes skipped at its
@@ -100,12 +102,13 @@ pub(super) fn load(
     meta: &Meta,
     mut blob_into: impl FnMut(&str, &mut [u8]) -> Result<(), String>,
 ) -> Result<(Loaded, Vec<(*mut u8, usize)>), String> {
-    let mut out = Loaded { placed: Vec::new(), moves: Vec::new(), ranges: 0, regions: 0, bytes: 0, moved_ranges: 0 };
+    let mut out = Loaded { placed: Vec::new(), moves: Vec::new(), ranges: 0, regions: 0, bytes: 0, moved_ranges: 0, hosts: Vec::new() };
     let mut mapped = Vec::new();
     let mut all: Moves = Vec::new();
     for g in groups(&meta.memory) {
         let p = map_region(g.len)?;
         mapped.push((p, g.len as usize));
+        out.hosts.push((g.buffer, g.offset, g.len, p as usize));
         let mut at = 0u64;
         for &(i, skip, used) in &g.members {
             let rec = &meta.memory[i];
