@@ -136,3 +136,13 @@ pub fn readlane(index: u32) -> usize {
 pub fn first_active(exec: Mask) -> usize {
     exec.trailing_zeros().min(63) as usize
 }
+
+/// The lane `v_permlanex16_b32` reads at `lane`: the opposite row of 16 of its
+/// 32-lane half (rows 0/1 and 2/3 of a wave64 wave swap), at the position the
+/// lane's 4-bit selector names. `lo` holds the selectors of lanes 0-7 of a row,
+/// `hi` those of lanes 8-15 (the instruction's two SGPR operands).
+pub fn permlanex16(lo: u32, hi: u32, lane: usize) -> usize {
+    let word = if lane & 8 == 0 { lo } else { hi };
+    let nibble = (word >> (4 * (lane & 7))) & 15;
+    ((lane ^ 16) & !15) | nibble as usize
+}

@@ -85,6 +85,7 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // the value. There is no `rev` in the name, and the reversed reading
         // is what `v_lshlrev_b32` is for; this had `(S1 << S0) + S2`.
         VLshlAddU32 => (shl32(a, b).wrapping_add(c), None),
+        VPermlanex16B32 => (operands.sources[0].lane(crate::lane::permlanex16(b, c, lane)), None),
         VAddLshlU32 => (shl32(a.wrapping_add(b), c), None),
         VXadU32 => ((a ^ b).wrapping_add(c), None),
         VLshlOrB32 => (shl32(a, b) | c, None),

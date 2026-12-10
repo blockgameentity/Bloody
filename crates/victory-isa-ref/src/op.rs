@@ -250,6 +250,9 @@ ops! {
     VAlignbitB32  => "v_alignbit_b32", Vgpr, 3;
     VAlignbyteB32 => "v_alignbyte_b32", Vgpr, 3;
     VPermB32      => "v_perm_b32", Vgpr, 3;
+    // `v_permlanex16_b32`: lane `n` reads the lane a 4-bit selector names in the opposite
+    // row of 16 of its 32-lane half (`lane::permlanex16`); the selectors are two SGPRs.
+    VPermlanex16B32 => "v_permlanex16_b32", Vgpr, 3;
     VMin3I32      => "v_min3_i32", Vgpr, 3;
     VMin3U32      => "v_min3_u32", Vgpr, 3;
     VMax3I32      => "v_max3_i32", Vgpr, 3;
