@@ -175,6 +175,7 @@ impl HeapPlan {
                     if let Some(d) = d
                         && let Some((load, a, first, slot)) = Self::table_of(res, program, &d.source)
                         && (a.offset + first * 4) % 32 == 0
+                        && (a.offset + first * 4) / 32 < victory_shader::emit::HEAP_USER_SLOTS
                     {
                         loads.insert(load);
                         plan.buffers.insert(site, Cbv { slot, offset: (a.offset + first * 4) / 32 });
@@ -207,7 +208,7 @@ impl HeapPlan {
                     continue;
                 };
                 let bytes = a.offset + first * 4;
-                if bytes % 32 != 0 {
+                if bytes % 32 != 0 || bytes / 32 >= victory_shader::emit::HEAP_USER_SLOTS {
                     continue;
                 }
                 let sampler = match &smp.source {
@@ -225,7 +226,7 @@ impl HeapPlan {
                             continue;
                         };
                         let sbytes = sa.offset + sfirst * 4;
-                        if sbytes % 16 != 0 {
+                        if sbytes % 16 != 0 || sbytes / 16 >= victory_shader::emit::SAMPLER_USER_SLOTS {
                             continue;
                         }
                         loads.insert(sload);

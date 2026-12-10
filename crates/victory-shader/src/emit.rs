@@ -57,6 +57,14 @@ pub const TABLE_INDEX_BASE: u32 = 32;
 /// specializes constant `SpecId n`.
 pub const IMMEDIATE_SAMPLER_BASE: u32 = 2048;
 
+/// How many 32-byte resource descriptors a heap holds on the RTX 4090: the
+/// 32 MiB user range minus the driver's 96,768 B reserve (G4). A table index
+/// plus offset at or past it must never reach the heap.
+pub const HEAP_USER_SLOTS: u32 = 1_045_552;
+
+/// The sampler heap's descriptors (128 KiB minus 512 B reserved, 32 B each).
+pub const SAMPLER_USER_SLOTS: u32 = 4_080;
+
 /// The slot that carries the device address of `VICTORY_PTR_CHECK`'s
 /// imported-range table, when the pointer guard is on.
 ///

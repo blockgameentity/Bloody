@@ -95,3 +95,25 @@ title index (only storage buffers today), immediate-sampler entries; (3) publish
 `block[32+slot]` in `list/roots.rs`; (4) drop Set 1 declarations of converted accesses (the
 OpTypeImage still comes from them). Stores/atomics are untouched by this slice, so the devmem
 bitmap mark (`devmem_mark`) is unaffected.
+
+## Follow-up slice (host side, CPU only)
+
+Done: `HEAP_USER_SLOTS` (1,045,552) / `SAMPLER_USER_SLOTS` (4,080) in `victory-shader::emit`; the emitter plan
+refuses statically any table offset at or past them. `list/heap_index.rs` publishes `block[32 + root slot]` (table
+index in descriptors, `NO_INDEX` = u64::MAX) from `roots::device_words` when `VICTORY_DESC_HEAP=1`; a table outside the heap or whose
+reach (`note_span`, set when a heap pipeline is made) passes the cap yields `Verdict::Legacy` and bumps `heap_index::LEGACY`.
+The run-time fallback is a pipeline *variant* choice (bind the guarded build), not a branch in the shader.
+Unit tests: 3 (index, cap edge, unused-table case).
+
+Not done, and coupled (a heap pipeline has no layout, so everything it touches must be mapped):
+1. Pipeline creation: `PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT` + `ShaderDescriptorSetAndBindingMappingInfoEXT`
+   (ash has `DescriptorSetAndBindingMappingEXT`, source `PUSH_ADDRESS` with `push_address_offset`, `HEAP_DATA`, `CONSTANT_OFFSET`).
+   Set 0 block -> push address of the slice (`vkCmdPushDataEXT`, replaces the dynamic offset); Set 1 / Set 2 arrays -> constant heap offsets
+   into a reserved region of the heap; a module whose images are not all converted keeps Set 1/2 through those mappings.
+2. Image/sampler writes: `Mirror::write_image/write_sampler` exist; the missing part is calling them from `bind_sampled_texture` /
+   `bind_placed_texture` / `stamp_slot` at the title's heap index. `Record::note` already makes writes change-only.
+3. Step 4 (dropping Set 1 variables) needs `OpTypeImage` types declared independently of the Set 1 variables; only worthwhile once 1 exists.
+
+Expected writes (crawl-1, 98.5 s, 11,335 frames): 82,369 sampled binds + 2,380 ring binds + 702 storage binds, i.e. about 0.85k image
+descriptor writes/s = 7.3 per frame; at 300-450 ns that is 37 ms in the whole run (0.04%). Highest heap index written 341,414 (cap 1,045,552).
+Heap publishes stamp 87-779 descriptors each (`looked` 1.3-1.8k), so a change-only write is needed to avoid rewriting ~27k per publish.

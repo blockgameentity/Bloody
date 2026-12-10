@@ -123,6 +123,12 @@ fn fast_now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// The bound view heap as `(start, count, step)`, or `None` before one is set.
+pub(crate) fn geometry() -> Option<(u64, u32, u64)> {
+    let heap = HEAP.lock();
+    (heap.start != 0).then_some((heap.start, heap.count, heap.step))
+}
+
 /// Returns the guest virtual base address of the active resource descriptor heap, or `0`.
 pub(crate) fn start_addr() -> u64 {
     HEAP.lock().start
