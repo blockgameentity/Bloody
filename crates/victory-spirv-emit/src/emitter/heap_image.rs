@@ -60,7 +60,7 @@ const MAX_TABLE_SLOT: u8 = 20;
 /// Hook: in `heap_sampled` replace the fixed `0` with the sampler branch's
 /// `sampler_index` (an `i32` spec-constant id) bitcast to `u32`. That branch
 /// must also add `VICTORY_SAMPLER_STATE` to the three cache-key lists.
-pub const SAMPLER_STATE_IN_HEAP_FORM: bool = false;
+pub const SAMPLER_STATE_IN_HEAP_FORM: bool = true;
 
 /// Whether `VICTORY_SAMPLER_STATE=1` asked for the S# to be honoured.
 fn sampler_state_requested() -> bool {
@@ -74,6 +74,16 @@ pub fn form_allowed(heap: bool, sampler_state: bool) -> bool {
 
 /// Whether `VICTORY_DESC_HEAP=1` asked for heap descriptors (and the S# need
 /// not be honoured, see [`SAMPLER_STATE_IN_HEAP_FORM`]).
+/// Whether a program of `stage` may take the heap form. Compute always (with
+/// `VICTORY_DESC_HEAP=1`); pixel, vertex and mesh stages only with
+/// `VICTORY_DESC_HEAP_GFX=1`, which is **static analysis only** until the graphics host
+/// exists: a heap-form graphics module in a layout-ful pipeline is invalid.
+pub(crate) fn enabled_for(stage: victory_shader::native::HwStage) -> bool {
+    enabled()
+        && (stage == victory_shader::native::HwStage::Cs
+            || std::env::var_os("VICTORY_DESC_HEAP_GFX").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn enabled() -> bool {
     form_allowed(
         std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1"),
@@ -201,6 +211,7 @@ impl HeapPlan {
     /// Decides the conversions of `ir`.
     pub(crate) fn build(program: &NativeProgram, ir: &Program, res: &Resources) -> HeapPlan {
         let mut plan = HeapPlan::default();
+        let ss = super::sampler_pick::sampler_state_on();
         let mut loads: HashSet<Site> = HashSet::new();
         for (b, block) in ir.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
@@ -249,7 +260,12 @@ impl HeapPlan {
                 if bytes % 32 != 0 || bytes / 32 >= victory_shader::emit::HEAP_USER_SLOTS {
                     continue;
                 }
-                let sampler = match &smp.source {
+                let sampler = if ss {
+                    // The S# is honoured by `heap_sampler_slot` from its own registers:
+                    // a literal is a spec constant, anything else a run-time hash.
+                    let _ = smp;
+                    Samp::Immediate(0)
+                } else { match &smp.source {
                     Source::Constant(words) if words.len() == 4 => {
                         let w = [words[0], words[1], words[2], words[3]];
                         let n = plan.immediate.iter().position(|s| *s == w).unwrap_or_else(|| {
@@ -270,13 +286,35 @@ impl HeapPlan {
                         loads.insert(sload);
                         Samp::Table { slot: sslot, offset: sbytes / 16 }
                     }
-                };
+                } };
                 loads.insert(load);
                 plan.samples.insert(site, Sample { slot, offset: bytes / 32, sampler });
             }
         }
+        if ss && (plan.is_empty() || Self::has_unhonourable_sample(ir)) {
+            // A sample the heap sampler cannot carry (compare needs the depth guard of
+            // the T# stamp; gather and `_cl` are not emitted here) would need the S# array
+            // (set 1 binding 1), which a heap pipeline does not map: the module stays legacy.
+            return HeapPlan::default();
+        }
         plan.skip = Self::dead_loads(ir, &plan, &loads);
         plan
+    }
+
+    /// Whether some sample or gather cannot take its S# from the sampler heap: anything
+    /// but a plain `image_sample*` whose sampler operand is four SGPRs.
+    fn has_unhonourable_sample(ir: &Program) -> bool {
+        ir.blocks.iter().flat_map(|blk| &blk.insts).any(|i| {
+            let Fields::Image { sampler, .. } = &i.fields else {
+                return false;
+            };
+            let n = i.name();
+            if super::bvh::is_node_test(n) || !(n.starts_with("image_sample") || n.starts_with("image_gather4")) {
+                return false;
+            }
+            let plain = n.starts_with("image_sample") && !n.split('_').any(|t| t == "c" || t == "cl");
+            !(plain && matches!(sampler, Some(Operand::Scalar { code, dwords: 4 }) if *code < 100))
+        })
     }
 
     /// The loads among `loads` whose written values are read only by
@@ -329,8 +367,22 @@ impl HeapImg {
         let sampler_array = b.heap_array(sampler_ty, stride);
         let pointer = b.untyped_pointer(StorageClass::UniformConstant);
         // One specialization constant per immediate sampler: its heap index.
-        let immediates = (0..plan.immediate.len() as u32)
-            .map(|n| b.spec_constant_u32(IMMEDIATE_SAMPLER_BASE + n, n))
+        // With `VICTORY_SAMPLER_STATE=1` each is named like the legacy path's (`sampler_spec`),
+        // so the host sets it at pipeline creation to the *sampler heap slot* it wrote
+        // that S# at (`desc_heap::sampler_slots`); default 0 = the stand-in sampler.
+        let named = false; // heap sampler slots are named lazily by `heap_sampler_slot`
+        let immediates = plan
+            .immediate
+            .iter()
+            .enumerate()
+            .map(|(n, w)| {
+                let id = b.spec_constant_u32(IMMEDIATE_SAMPLER_BASE + n as u32, 0);
+                if named {
+                    let key = victory_shader::sampler_state::canonical(*w, false);
+                    b.name(id, &victory_shader::sampler_spec::name(IMMEDIATE_SAMPLER_BASE + n as u32, false, key));
+                }
+                id
+            })
             .collect();
         let chain = (!plan.buffers.is_empty()).then(|| super::heap_chain::HeapChain::declare(b, resource_heap));
         let data = if chain.is_some() {
@@ -402,6 +454,7 @@ impl<'a> Emitter<'a> {
         &mut self,
         b: &mut Builder,
         img_dim: ImageDim,
+        sampler_slot: Option<Id>,
     ) -> Result<Id, Error> {
         let Some(&s) = self.heap_plan.samples.get(&self.site) else {
             return Err(Error::Unsupported { offset: 0, what: "a heap sample that was not planned" });
@@ -417,21 +470,11 @@ impl<'a> Emitter<'a> {
         let image_index = self.clamp_heap_index(b, image_index);
         // The legacy path ignores the S# and bakes one sampler into every view;
         // the heap form does the same: sampler heap slot 0 is that sampler.
-        let _ = &s.sampler;
-        let sampler_index = if true {
-            b.constant_u32(0)
-        } else { match s.sampler {
-            Samp::Immediate(n) => self.heap_img.as_ref().map_or(image_index, |h| h.immediates[n as usize]),
-            Samp::Table { slot, offset } => {
-                let t = self.table_heap_index(b, slot)?;
-                if offset == 0 {
-                    t
-                } else {
-                    let k = b.constant_u32(offset);
-                    b.iadd(u32_, t, k)
-                }
-            }
-        } };
+        let sampler_index = match sampler_slot {
+            Some(slot) => slot,
+            None => b.constant_u32(0),
+        };
+        let _ = s.sampler;
         let binding = self.types.sampled_binding(img_dim, false);
         let Some(h) = self.heap_img.as_mut() else {
             return Err(Error::Unsupported { offset: 0, what: "a heap sample with no heap declared" });
@@ -504,5 +547,72 @@ impl<'a> Emitter<'a> {
             self.store_i32(b, Reg::S(code.wrapping_add(k)), bits);
         }
         Ok(true)
+    }
+}
+
+/// Sampler heap slots below this are literal S# (`desc_heap::sampler_slots`); from here
+/// up a run-time hash of the S# words picks `FIRST_HASHED + bucket % HASHED`.
+pub const FIRST_HASHED_SLOT: u32 = victory_shader::emit::SAMPLER_FIRST_HASHED;
+/// Slots of the hashed range: `SAMPLER_USER_SLOTS - FIRST_HASHED_SLOT - 1` (4,080 - 257 + 1).
+pub const HASHED_SLOTS: u32 = victory_shader::emit::SAMPLER_HASHED_SLOTS;
+
+impl<'a> Emitter<'a> {
+    /// Whether this module is heap form under `VICTORY_SAMPLER_STATE=1`: every sample
+    /// takes its sampler from the sampler heap.
+    pub(super) fn heap_sampler_state(&self) -> bool {
+        !self.heap_plan.is_empty() && super::sampler_pick::sampler_state_on()
+    }
+
+    /// The sampler heap slot (`u32`) of the S# in `sampler`'s four SGPRs: a literal is
+    /// a specialization constant (named like the legacy path's, the host sets the slot
+    /// it wrote that S# at), anything else `FIRST_HASHED_SLOT + bucket % HASHED_SLOTS`
+    /// of the same run-time hash the legacy array index uses (the host writes the
+    /// sampler there when it learns the words).
+    pub(super) fn heap_sampler_slot(
+        &mut self,
+        b: &mut Builder,
+        inst: &victory_shader::ir::Inst,
+        sampler: Option<Operand>,
+    ) -> Option<Id> {
+        let Some(Operand::Scalar { code, .. }) = sampler else {
+            return None;
+        };
+        if code >= 100 {
+            return None;
+        }
+        if let Some(w) = self.literal_sharp_words(inst, code) {
+            let key = (victory_shader::sampler_state::canonical(w, false), false);
+            let spec = match self.sampler_specs.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let n = self.sampler_specs.len() as u32;
+                    let id = b.spec_constant_u32(n, 0);
+                    b.name(id, &victory_shader::sampler_spec::name(n, false, key.0));
+                    self.sampler_specs.insert(key, id);
+                    id
+                }
+            };
+            return Some(spec);
+        }
+        let bucket = self.runtime_bucket(b, inst, code);
+        let u32_ = self.types.u32_;
+        let bucket = b.bitcast(u32_, bucket);
+        let n = b.constant_u32(HASHED_SLOTS);
+        let m = b.umod(u32_, bucket, n);
+        let base = b.constant_u32(FIRST_HASHED_SLOT);
+        Some(b.iadd(u32_, base, m))
+    }
+
+    /// `sampled` (a combined image sampler of Set 1) with the heap sampler `slot` in
+    /// place of its own.
+    pub(super) fn heap_with_sampler(&mut self, b: &mut Builder, image: Id, sampled_ty: Id, sampled: Id, slot: Id) -> Id {
+        let Some(h) = self.heap_img.as_ref() else {
+            return sampled;
+        };
+        let (sheap, ptr, sarray, sty) = (h.sampler_heap, h.pointer, h.sampler_array, h.sampler_ty);
+        let img = b.image_from_sampled(image, sampled);
+        let at = b.untyped_access_chain(ptr, sarray, sheap, &[slot]);
+        let sampler = b.load(sty, at);
+        b.sampled_image(sampled_ty, img, sampler)
     }
 }

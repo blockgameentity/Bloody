@@ -65,6 +65,14 @@ pub const HEAP_USER_SLOTS: u32 = 1_045_552;
 /// The sampler heap's descriptors (128 KiB minus 512 B reserved, 32 B each).
 pub const SAMPLER_USER_SLOTS: u32 = 4_080;
 
+/// Sampler heap slots below this hold literal S# (`desc_heap::sampler_slots`, probed from a
+/// stateless first choice); from here up a run-time hash of the S# words picks
+/// `SAMPLER_FIRST_HASHED + bucket % SAMPLER_HASHED_SLOTS` (shader and host agree).
+pub const SAMPLER_FIRST_HASHED: u32 = 256;
+
+/// Slots of the hashed range.
+pub const SAMPLER_HASHED_SLOTS: u32 = SAMPLER_USER_SLOTS - SAMPLER_FIRST_HASHED;
+
 /// The slot that carries the device address of `VICTORY_PTR_CHECK`'s
 /// imported-range table, when the pointer guard is on.
 ///

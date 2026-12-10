@@ -140,3 +140,35 @@ Heap publishes stamp 87-779 descriptors each (`looked` 1.3-1.8k), so a change-on
   `VICTORY_DESC_HEAP=1`; heap form stays opt-in, never a default for all GPUs.
   An out-of-range table index is clamped to the last user slot (a stand-in
   descriptor), never a fault; `Verdict::Legacy`/`note_span` only count today.
+
+## Sampler state in heap form (`VICTORY_SAMPLER_STATE=1` + `VICTORY_DESC_HEAP=1`)
+
+- A literal S# (`Source::Constant`, 4 words) of a plain `image_sample*` becomes a spec
+  constant named like the legacy one (`victory.sampler.<2048+n>.0.<canonical words>`).
+  At module creation `Spec::of` sees `DescriptorHeapEXT` and sets it to the **sampler
+  heap slot** from `desc_heap::sampler_slots::slot_of` instead of the Set 1 array index:
+  stateless first choice `1 + dense_index % 4079`, linear probe on a collision (only
+  then does a value depend on order; 13 literals in the title), the sampler written
+  into the mirror's sampler heap from `sampler_state::create_info` (same words, same
+  `Caps`, so the same filter/wrap/border/aniso as the legacy path). Slot 0 = the
+  stand-in (no mirror, heap full).
+- **Whole module or nothing under sampler state.** A heap pipeline maps set 1
+  binding 0 only; the legacy S# array (set 1 binding 1, 65,536 hashed samplers) has no
+  heap mapping (the sampler heap has 4,080 slots). So with the switch on, a module with
+  any sample/gather that is not a converted plain literal-S# sample (computed S#,
+  table S#, `_c` compare, gather4) is left entirely legacy. Compare samples need the
+  depth-image guard (`dref_guard` reads the T# stamp), which a heap descriptor does not
+  carry; a compare sampler heap slot exists in `sampler_slots` terms but the guard is
+  what must be replaced first (a view-aspect test per image descriptor), not done.
+- Graphics stages: translation is **compute only** by default (`enabled_for`); pixel,
+  vertex and mesh stages convert only with `VICTORY_DESC_HEAP_GFX=1`, which is static
+  analysis (sassq) until the graphics host exists, because a heap-form module in a
+  layout-ful pipeline is invalid. What the graphics host needs: each stage's pNext
+  gets the same `ShaderDescriptorSetAndBindingMappingInfoEXT` (block `PUSH_ADDRESS`,
+  sets 1/2 constant offsets); pipeline and every GPL part `flags2 DESCRIPTOR_HEAP`,
+  layout null; the push of the block address at every graphics bind; and, the hard
+  part, **one decision per pipeline**: all stages of a heap pipeline must have no
+  unmapped binding, but stages are translated one at a time, so a VS in heap form
+  paired with a PS that stayed legacy (set 1 binding 1) cannot be linked. Needs either a
+  legacy twin translation of the heap stage (scoped override, own cache key) or the
+  decision made from the whole pipeline before translating.

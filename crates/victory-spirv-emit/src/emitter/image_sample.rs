@@ -220,7 +220,10 @@ impl<'a> Emitter<'a> {
             None
         };
 
-        let pick = self.sampler_index(b, inst, *sampler, dref.is_some());
+        let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
+        // Heap form under `VICTORY_SAMPLER_STATE`: this access's sampler is a sampler heap slot.
+        let hslot = if self.heap_sampler_state() { self.heap_sampler_slot(b, inst, *sampler) } else { None };
+        self.heap_leftover_sampler = if heap { None } else { hslot };
         let dref = dref.filter(|_| pick.is_some());
         // A comparison sampler may only read a depth image: anything else
         // (the stand-in, a colour format) takes the plain sampler and a
@@ -231,7 +234,7 @@ impl<'a> Emitter<'a> {
         };
         let zero_i = b.constant_i32(0);
         let texel = if heap {
-            let sampled = self.heap_sampled(b, img_dim)?;
+            let sampled = self.heap_sampled(b, img_dim, hslot)?;
             self.emit_sample_with(b, sampled, coordinate, grad, explicit_lod, bias)
         } else if img_dim == ImageDim::TwoD && dref.is_none() {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
@@ -262,6 +265,8 @@ impl<'a> Emitter<'a> {
             self.block = merge_lbl;
             b.load(self.types.f32_4, texel_var)
         };
+
+        self.heap_leftover_sampler = None;
 
         // `dmask` picks the components, and they land in consecutive registers
         // from `data` (packed 2x `f16` per register when `d16` is set). A
@@ -327,6 +332,11 @@ impl<'a> Emitter<'a> {
         let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
         let at = b.access_chain(ptr, binding.block, &[index]);
         let sampled = b.load(binding.sampled, at);
+        let sampled = if let Some(slot) = self.heap_leftover_sampler {
+            self.heap_with_sampler(b, binding.image, binding.sampled, sampled, slot)
+        } else {
+            sampled
+        };
         // `VICTORY_SAMPLER_STATE`: the S#'s sampler in place of the combined one.
         let sampled = match pick {
             Some(si) => self.with_sampler(b, binding.image, binding.sampled, sampled, si),

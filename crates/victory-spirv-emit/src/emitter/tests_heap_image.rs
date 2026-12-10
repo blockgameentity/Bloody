@@ -13,18 +13,28 @@ use super::tests_image_sample::mimg_dim;
 /// `s_mov s4,s0; s_mov s5,0; s_load_dwordx8 s[8:15],[s4:5],0x20;
 /// s_load_dwordx4 s[16:19],[s4:5],0x40; waitcnt; <image_sample dim>; endpgm`.
 fn program(dim: u8) -> NativeProgram {
+    program_with(dim, false)
+}
+
+/// `literal`: the S# is four `s_mov_b32` constants, not a table load.
+fn program_with(dim: u8, literal: bool) -> NativeProgram {
     let mut words: Vec<u32> = vec![
         0xBE84_0300,
         0xBE85_0380,
         0xF40C_0202, // s_load_dwordx8 s8
         0xFA00_0020,
-        0xF408_0402, // s_load_dwordx4 s16
-        0xFA00_0040,
+    ];
+    if literal {
+        words.extend([0xBE90_03FF, 0x92, 0xBE91_03FF, 0xC0_0000, 0xBE92_03FF, 0x1450_0000, 0xBE93_0380]);
+    } else {
+        words.extend([0xF408_0402, 0xFA00_0040]); // s_load_dwordx4 s16
+    }
+    words.extend([
         0xBF8C_C07F,
         0x7E00_0280, // v0..v2 distinct
         0x7E02_0281,
         0x7E04_0282,
-    ];
+    ]);
     words.extend(mimg_dim(dim, 0x20, 10, 0, 0xF, false, false));
     words.push(0xBF81_0000);
     NativeProgram {
@@ -46,15 +56,25 @@ fn program(dim: u8) -> NativeProgram {
 }
 
 fn translate(dim: u8, heap: bool) -> Vec<u8> {
+    translate_with(program(dim), heap, false)
+}
+
+fn translate_with(p: NativeProgram, heap: bool, sampler_state: bool) -> Vec<u8> {
     let before = std::env::var_os("VICTORY_DESC_HEAP");
     // SAFETY: the emitter only reads the variable; nextest runs one test per process.
     unsafe { std::env::set_var("VICTORY_DESC_HEAP", if heap { "1" } else { "0" }) };
-    let t = crate::driver::translate_program(&program(dim)).expect("it translates");
+    let before_s = std::env::var_os("VICTORY_SAMPLER_STATE");
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", if sampler_state { "1" } else { "0" }) };
+    let t = crate::driver::translate_program(&p).expect("it translates");
     // SAFETY: as above.
     unsafe {
         match before {
             Some(v) => std::env::set_var("VICTORY_DESC_HEAP", v),
             None => std::env::remove_var("VICTORY_DESC_HEAP"),
+        }
+        match before_s {
+            Some(v) => std::env::set_var("VICTORY_SAMPLER_STATE", v),
+            None => std::env::remove_var("VICTORY_SAMPLER_STATE"),
         }
     }
     if let Some(e) = validate(&t.spirv) {
@@ -143,15 +163,39 @@ fn a_table_cbv_is_read_through_a_heap_buffer() {
     assert!(count(&off, Op::FunctionCall) > 0);
 }
 
-/// The S# must win until heap form can carry it: both switches = legacy form.
+/// Both switches no longer exclude each other: heap form carries the S#.
 #[test]
-fn heap_form_yields_to_sampler_state() {
-    use super::heap_image::{form_allowed, SAMPLER_STATE_IN_HEAP_FORM};
-    assert!(form_allowed(true, false));
-    assert!(!form_allowed(false, false));
+fn heap_form_carries_sampler_state() {
+    use super::heap_image::{SAMPLER_STATE_IN_HEAP_FORM, form_allowed};
+    assert!(SAMPLER_STATE_IN_HEAP_FORM);
+    assert!(form_allowed(true, true));
     assert!(!form_allowed(false, true));
-    assert_eq!(form_allowed(true, true), SAMPLER_STATE_IN_HEAP_FORM);
-    assert!(!SAMPLER_STATE_IN_HEAP_FORM, "flip only with the sampler branch's index");
+}
+
+/// A literal S# is a named specialization constant (the host sets it to the
+/// sampler heap slot) and the module is heap form.
+#[test]
+fn a_literal_sharp_is_a_named_heap_slot_constant() {
+    let spv = translate_with(program_with(1, true), true, true);
+    assert!(module_uses_descriptor_heap(&spv));
+    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let e = victory_shader::sampler_spec::entries(&words);
+    assert_eq!(e.len(), 1, "one literal S#");
+    assert_eq!(e[0].spec_id, 0);
+    assert!(!e[0].compare);
+    let w = [0x92, 0xc0_0000, 0x1450_0000, 0];
+    assert_eq!(e[0].canonical, victory_shader::sampler_state::canonical(w, false));
+}
+
+/// A table S# (words known only at run time) is hashed in the shader to a hashed-range
+/// sampler heap slot: heap form, no spec constants, one `OpUMod`.
+#[test]
+fn a_table_sharp_is_hashed_to_a_sampler_heap_slot() {
+    let spv = translate_with(program(1), true, true);
+    assert!(module_uses_descriptor_heap(&spv));
+    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    assert!(victory_shader::sampler_spec::entries(&words).is_empty());
+    assert!(count(&spv, Op::UMod) >= 1, "bucket % hashed slots");
 }
 
 /// A device without `VK_EXT_descriptor_heap` (Pascal) never builds a heap-form module.
