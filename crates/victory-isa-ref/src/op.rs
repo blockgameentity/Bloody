@@ -418,5 +418,8 @@ ops! {
     VCmpxNeqF32 => "v_cmpx_neq_f32", Exec, 2;
     VCmpxNltF32 => "v_cmpx_nlt_f32", Exec, 2;
     VCmpxTF32   => "v_cmpx_t_f32", Exec, 2;
+    // `v_cmp_class_f32 src, mask`: bit k of the mask selects one class of src.
+    VCmpClassF32  => "v_cmp_class_f32", Vcc, 2;
+    VCmpxClassF32 => "v_cmpx_class_f32", Exec, 2;
 
 }

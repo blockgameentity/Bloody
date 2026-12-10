@@ -429,3 +429,26 @@ fn the_clamp_bit_limits_a_float_result_to_0_1() {
     );
     assert_eq!(out.vector[0], 0.75f32.to_bits());
 }
+
+#[test]
+fn class_selects_one_of_ten_classes_by_mask_bit() {
+    let probes: [(u32, u32); 10] = [
+        (0x7f80_0001, 0), // signaling NaN
+        (NAN, 1),
+        (NINF.to_bits(), 2),
+        ((-1.5f32).to_bits(), 3),
+        ((-D_MIN).to_bits(), 4),
+        ((-0.0f32).to_bits(), 5),
+        (0.0f32.to_bits(), 6),
+        (D_MIN.to_bits(), 7),
+        (1.5f32.to_bits(), 8),
+        (PINF.to_bits(), 9),
+    ];
+    for (value, class) in probes {
+        for bit in 0..10u32 {
+            let srcs = [Source::of(value), Source::of(1 << bit)];
+            let held = run_one(Op::VCmpClassF32, &Operands::with(&srcs)).vcc & 1 != 0;
+            assert_eq!(held, bit == class, "{value:#x} against mask bit {bit}");
+        }
+    }
+}

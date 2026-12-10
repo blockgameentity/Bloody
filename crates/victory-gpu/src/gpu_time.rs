@@ -18,8 +18,10 @@ use victory_vulkan::timestamps::{self, TimestampPool};
 /// How often the busiest pipelines are logged.
 const WINDOW: Duration = Duration::from_secs(5);
 
-/// How many pipelines a log line names.
-const TOP: usize = 12;
+/// Pipelines listed per window; `VICTORY_GPU_TIME_TOP=<n>` changes it (40 covers the world's tail).
+fn top_n() -> usize {
+    std::env::var("VICTORY_GPU_TIME_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(40)
+}
 
 /// One pool per ring slot, and whether its marks are still to be read.
 #[derive(Default)]
@@ -134,7 +136,8 @@ fn log(window: &Window) {
     let mut busiest: Vec<_> = window.by_pipeline.iter().collect();
     busiest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let mut top = String::new();
-    for (&label, &(ms, n)) in busiest.into_iter().take(TOP) {
+    let shown = top_n();
+    for (&label, &(ms, n)) in busiest.into_iter().take(shown) {
         use std::fmt::Write;
         let _ = write!(top, "\n    {ms:9.1} ms {:5.1}% x{n:<6} ", 100.0 * ms / total.max(1e-9));
         match label {

@@ -285,7 +285,29 @@ fn predicate(op: Op, a: u32, b: u32) -> bool {
         VCmpNleF32 | VCmpxNleF32 => unordered(x, y) || x > y,
         VCmpNeqF32 | VCmpxNeqF32 => unordered(x, y) || x != y,
         VCmpNltF32 | VCmpxNltF32 => unordered(x, y) || x >= y,
+        // Bits of `b`: 0 signaling NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal,
+        // 5 -0, 6 +0, 7 +denormal, 8 +normal, 9 +inf.
+        VCmpClassF32 | VCmpxClassF32 => b >> float_class(a) & 1 != 0,
         _ => unreachable!("{} is not a compare", op.name()),
+    }
+}
+
+/// The class number (0..=9) of an f32 as `v_cmp_class_f32` numbers them.
+fn float_class(bits: u32) -> u32 {
+    let x = f32::from_bits(bits);
+    let neg = bits >> 31 != 0;
+    if x.is_nan() {
+        return if bits >> 22 & 1 == 0 { 0 } else { 1 };
+    }
+    match (x.classify(), neg) {
+        (std::num::FpCategory::Infinite, true) => 2,
+        (std::num::FpCategory::Normal, true) => 3,
+        (std::num::FpCategory::Subnormal, true) => 4,
+        (std::num::FpCategory::Zero, true) => 5,
+        (std::num::FpCategory::Zero, false) => 6,
+        (std::num::FpCategory::Subnormal, false) => 7,
+        (std::num::FpCategory::Normal, false) => 8,
+        _ => 9,
     }
 }
 

@@ -61,7 +61,7 @@ fn native_group(list: &[Instruction], wave64: bool, waves: Vec<Wave>, mem: &mut 
         .collect();
     let mut n = Native::new(Wave::new(), wave64, 0, mem, BTreeSet::new());
     n.full = true;
-    let limit = 60_000usize;
+    let limit = std::env::var("ARCHDIFF_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60_000usize);
     loop {
         for r in runs.iter_mut().filter(|r| r.state == READY) {
             std::mem::swap(&mut n.wave, &mut r.wave);
