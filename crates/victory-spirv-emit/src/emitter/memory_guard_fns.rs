@@ -119,6 +119,7 @@ impl<'a> Emitter<'a> {
         if let Some(check) = self.ptr_check {
             self.ptr_check_refused(b, check, live);
         }
+        self.mesh_probe_refused(b, live);
         b.branch(merge_block);
 
         b.label(merge_label);

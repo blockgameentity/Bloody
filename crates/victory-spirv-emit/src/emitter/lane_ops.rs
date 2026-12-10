@@ -112,7 +112,9 @@ impl<'a> Emitter<'a> {
             {
                 return Ok(word);
             }
-            return Ok(b.group_broadcast_first(i32_, group, value));
+            let first = b.group_broadcast_first(i32_, group, value);
+            self.mesh_probe_first_lane(b, value, first);
+            return Ok(first);
         }
         Ok(value)
     }

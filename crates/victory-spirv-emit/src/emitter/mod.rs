@@ -53,6 +53,7 @@ mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
 pub mod mesh_probe;
+mod mesh_probe_sites;
 mod image_dim;
 mod image_ext;
 mod image_load;
@@ -420,6 +421,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_alloc: Option<mesh_alloc::MeshAlloc>,
     /// Exports waiting for the alloc point; the dwords one performed there reads.
     pub(crate) mesh_deferred: Vec<mesh_defer::Deferred>,
+    /// `naninit`: lane 0's readfirstlane results, published at the alloc point.
+    pub(crate) mesh_probe_firsts: Option<Id>,
+    /// `naninit`: the readfirstlane sites watched (`mesh_probe_sites`).
+    pub(crate) mesh_probe_sites: Vec<mesh_probe_sites::SiteVars>,
     pub(crate) export_snapshot: Option<[Option<Id>; 4]>,
     /// Workgroup `[u32; 2]` sync scratch for `Stage::Compute` split-wave LDS
     /// barriers in state-machine mode (`[0]=any_alive`, `[1]=any_unblocked`).
@@ -561,6 +566,8 @@ impl<'a> Emitter<'a> {
             mesh_sync: None,
             mesh_alloc: None,
             mesh_deferred: Vec::new(),
+            mesh_probe_firsts: None,
+            mesh_probe_sites: Vec::new(),
             export_snapshot: None,
             compute_sync: None,
             lds_plan,
@@ -965,6 +972,10 @@ impl<'a> Emitter<'a> {
             let u32_ty = module.u32_ty;
             let arr = module.builder().array(u32_ty, 5);
             self.mesh_sync = Some(module.global(arr, StorageClass::Workgroup).id);
+            if mesh_probe::probe() == mesh_probe::Probe::NanInit {
+                let firsts = module.builder().array(u32_ty, 2 * mesh_probe_sites::SITES as u32);
+                self.mesh_probe_firsts = Some(module.global(firsts, StorageClass::Workgroup).id);
+            }
             let uses_lds = self.ir.blocks.iter().any(|blk| {
                 blk.insts
                     .iter()
@@ -1084,6 +1095,7 @@ impl<'a> Emitter<'a> {
         } else {
             if self.stage() == Stage::Mesh {
                 self.plan_mesh_alloc(b);
+                self.mesh_probe_plan_sites(b);
             }
             self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level);
             self.emit_structured(b);

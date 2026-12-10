@@ -27,7 +27,8 @@
 //!   exported `8 + k`, a histogram of the allocated vertex count `12 + h` (0-32,
 //!   33-64, 65-96, 97+), primitive slots allocated `16 + k`, primitives
 //!   exported `20 + k`; invocations that reached the title's position export
-//!   `24 + k` and primitive export `28 + k` (before the allocation guard).
+//!   `24 + k` and primitive export `28 + k` (before the allocation guard). Words 32-71:
+//!   readfirstlane agreement and pointer-guard refusals ([`super::mesh_probe_sites`]).
 //!
 //! Per vertex, not per primitive: a primitive's three vertices are written by
 //! other lanes, and reading their flags needs a workgroup barrier between the
@@ -47,7 +48,7 @@ pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
-pub const WORDS: u32 = 32;
+pub const WORDS: u32 = 72;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -72,9 +73,11 @@ pub fn parse(v: Option<&str>) -> Probe {
 
 /// A counter of a bucket: a fixed word, or a fixed word plus a computed offset.
 #[derive(Clone, Copy)]
-enum Word {
+pub(crate) enum Word {
     At(u32),
     Plus(u32, Id),
+    /// The bucket's base plus a computed word.
+    Dyn(Id),
 }
 
 pub fn probe() -> Probe {
@@ -277,7 +280,7 @@ impl Emitter<'_> {
     }
 
     /// `body` in a selection on `cond`.
-    fn mesh_probe_if(&mut self, b: &mut Builder, cond: Id, body: impl FnOnce(&mut Builder, &mut Self)) {
+    pub(crate) fn mesh_probe_if(&mut self, b: &mut Builder, cond: Id, body: impl FnOnce(&mut Builder, &mut Self)) {
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
@@ -292,7 +295,7 @@ impl Emitter<'_> {
     }
 
     /// The host subgroup of this invocation, `min(LocalInvocationIndex >> 5, 3)`.
-    fn mesh_probe_subgroup(&mut self, b: &mut Builder) -> Option<Id> {
+    pub(crate) fn mesh_probe_subgroup(&mut self, b: &mut Builder) -> Option<Id> {
         let row = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied()?;
         let u32_ = self.types.u32_;
         let lid = b.load(u32_, row.variable.id);
@@ -305,7 +308,7 @@ impl Emitter<'_> {
 
     /// Adds each `(word, n)` to this program's bucket, when the counter
     /// buffer's address is set.
-    fn mesh_probe_add(&mut self, b: &mut Builder, adds: &[(Word, Id)]) {
+    pub(crate) fn mesh_probe_add(&mut self, b: &mut Builder, adds: &[(Word, Id)]) {
         let Some(block) = self.parameters else { return };
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
@@ -334,6 +337,10 @@ impl Emitter<'_> {
                     Word::At(k) => b.constant_u32(base + k),
                     Word::Plus(k, off) => {
                         let c = b.constant_u32(base + k);
+                        b.iadd(u32_, c, off)
+                    }
+                    Word::Dyn(off) => {
+                        let c = b.constant_u32(base);
                         b.iadd(u32_, c, off)
                     }
                 };

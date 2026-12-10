@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 32;
+pub const WORDS: u32 = 72;
 const N: usize = WORDS as usize;
 type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
@@ -124,6 +124,16 @@ pub fn subgroups(w: &[u64]) -> String {
     format!("unexported/allocated {}; verts 0-32 {} 33-64 {} 65-96 {} 97+ {}", per.join(", "), w[12], w[13], w[14], w[15])
 }
 
+/// `naninit`: per watched readfirstlane site i, by host subgroup: invocations
+/// whose result differs from lane 0's, and whose operand varied within its
+/// subgroup; then the pointer guard's refusals by subgroup (outside the ranges,
+/// below the minimum address).
+pub fn sites(w: &[u64]) -> String {
+    let row = |base: usize| (0..4).map(|k| w[base + k].to_string()).collect::<Vec<_>>().join("/");
+    let per: Vec<String> = (0..4).map(|i| format!("rfl{i} differs {} varied {}", row(32 + 4 * i), row(48 + 4 * i))).collect();
+    format!("{}; guard refused {} below-min {}", per.join(", "), row(64), row(68))
+}
+
 fn naninit() -> bool {
     std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit")
 }
@@ -153,12 +163,12 @@ fn reader() {
                 .take(20)
                 .map(|(b, w)| {
                     let (v, p) = unexported(w);
-                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {}); {}", label(b), w[0], w[2], w[1], w[3], subgroups(w))
+                    format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {}); {}; {}", label(b), w[0], w[2], w[1], w[3], subgroups(w), sites(w))
                 })
                 .collect();
             drop(n);
             let (v, p) = unexported(&sum);
-            tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, by_subgroup = %subgroups(&sum), programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
+            tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, by_subgroup = %subgroups(&sum), readfirstlane = %sites(&sum), programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
         } else {
             let mut rows: Vec<&(u32, Words)> = now.iter().filter(|(_, w)| w[1] + w[2] > 0).collect();
             rows.sort_by_key(|(_, w)| std::cmp::Reverse(w[1] * 4 + w[2]));
@@ -193,6 +203,9 @@ mod tests {
         let mut w = [0u64; super::N];
         (w[4], w[5], w[8], w[9]) = (32, 32, 32, 0);
         (w[16], w[20], w[13]) = (10, 4, 7);
+        w[33] = 5;
+        w[69] = 2;
+        assert_eq!(super::sites(&w), "rfl0 differs 0/5/0/0 varied 0/0/0/0, rfl1 differs 0/0/0/0 varied 0/0/0/0, rfl2 differs 0/0/0/0 varied 0/0/0/0, rfl3 differs 0/0/0/0 varied 0/0/0/0; guard refused 0/0/0/0 below-min 0/2/0/0");
         assert_eq!(super::subgroups(&w), "unexported/allocated sg0 v 0/32 p 6/10 reached v 0 p 0, sg1 v 32/32 p 0/0 reached v 0 p 0, sg2 v 0/0 p 0/0 reached v 0 p 0, sg3 v 0/0 p 0/0 reached v 0 p 0; verts 0-32 0 33-64 7 65-96 0 97+ 0");
     }
 }
