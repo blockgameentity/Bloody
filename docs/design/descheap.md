@@ -127,9 +127,11 @@ Heap publishes stamp 87-779 descriptors each (`looked` 1.3-1.8k), so a change-on
   must use that index as the sampler *heap* index (host fills sampler heap slot n
   from the S# words of dense index n) and `SAMPLER_STATE_IN_HEAP_FORM` flips to
   true. Until then `VICTORY_DESC_HEAP=1` + `VICTORY_SAMPLER_STATE=1` gives the
-  **legacy form** (the S# wins; tested, `form_allowed`). Not built on their code;
-  waiting for that branch to merge (it must also key `VICTORY_SAMPLER_STATE` in
-  the three cache-key lists).
+  **legacy form** (the S# wins; tested, `form_allowed`). The sampler branch is now in main (`sampler_pick.rs`, `VICTORY_SAMPLER_STATE` is
+  keyed). Still to do before flipping the const: the host fills sampler heap slot
+  n from the dense S# list, `heap_sampled` uses `pick` (literal S#) as the heap
+  index, and compare (`dref`) samples keep the legacy form (the depth guard).
+  Not done here: it needs the sampler-heap fill, a host change on their module.
 - **Legacy fallback is not built; the gate is.** A heap-form module is never
   built on a device without `VK_EXT_descriptor_heap` (Pascal or
   `VICTORY_CAPS_MASK=descriptor_heap`): `compute.rs` refuses it with a message
