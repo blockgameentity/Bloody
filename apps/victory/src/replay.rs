@@ -30,6 +30,19 @@ pub struct Args {
     /// (`victory translate --warm-pipelines`), to warm a replay's compiles off the GPU lock.
     #[arg(long, value_name = "FILE")]
     pub hot_pipelines: Option<PathBuf>,
+    /// With `--inspect`: list every submission (index, lane, command counts, dispatched pipelines).
+    #[arg(long)]
+    pub list: bool,
+    /// With `--inspect`: print the captured indirect arguments of this submission's draws and dispatches.
+    #[arg(long, value_name = "SUBMISSION")]
+    pub args: Option<usize>,
+    /// With `--inspect`: a command's constant buffer from the captured bytes,
+    /// `SUBMISSION:COMMAND[:[sSLOT+]DESCRIPTOR_OFFSET[:WORD,WORD...]]` (defaults slot 0, 0x600, 0x72c).
+    #[arg(long, value_name = "S:C[:VOFF[:W,..]]")]
+    pub cb: Vec<String>,
+    /// With `--inspect`: the pass targets in the replay's numbering, with streams, draws and shaders (G-buffer marked).
+    #[arg(long)]
+    pub passes: bool,
     /// Run a capture that says it is incomplete (the picture is not the title's).
     #[arg(long)]
     pub allow_incomplete: bool,
@@ -52,6 +65,17 @@ pub struct Args {
     /// Which stages `--retranslate` covers (vertex stages lose the run's integer-attribute retyping).
     #[arg(long, default_value = "pixel,compute")]
     pub retranslate_stages: String,
+    /// Replay only these submissions, both ends included (`0..68`, or one index).
+    #[arg(long, value_name = "A..B")]
+    pub streams: Option<String>,
+    /// One submission per render pass and per command outside a pass (the bound state re-sent
+    /// before each), each waited for under the stream bound: names a slow command.
+    #[arg(long)]
+    pub split: bool,
+    /// Build the capture's pipelines into the on-disk pipeline caches and stop: opens a device but
+    /// submits nothing, so run it under `scripts/heavy` (no GPU lock) before the locked replay.
+    #[arg(long)]
+    pub prepare: bool,
 }
 
 /// `VAR=value` split, refusing anything that is not a `VICTORY_*`/`VK_*` or
@@ -72,6 +96,21 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     if args.inspect {
         let text = victory_gpu::framereplay::inspect(&args.capture).map_err(anyhow::Error::msg)?;
         print!("{text}");
+        if args.list {
+            print!("{}", victory_gpu::framereplay::submissions(&args.capture).map_err(anyhow::Error::msg)?);
+        }
+        if let Some(n) = args.args {
+            print!("{}", victory_gpu::framereplay::indirect_args(&args.capture, n).map_err(anyhow::Error::msg)?);
+        }
+        for spec in &args.cb {
+            match victory_gpu::framereplay::cb::report(&args.capture, spec) {
+                Ok(t) => print!("{t}"),
+                Err(e) => println!("cb {spec}: {e}"),
+            }
+        }
+        if args.passes {
+            print!("{}", victory_gpu::framereplay::passes::report(&args.capture).map_err(anyhow::Error::msg)?);
+        }
         if let Some(out) = &args.hot_pipelines {
             let lines = victory_gpu::framereplay::hot_pipelines(&args.capture).map_err(anyhow::Error::msg)?;
             std::fs::write(out, lines).with_context(|| format!("writing {}", out.display()))?;
@@ -92,6 +131,14 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     options.relocate = !args.no_relocate;
     options.retranslate.clone_from(&args.retranslate);
     options.retranslate_stages = args.retranslate_stages.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+    if let Some(s) = &args.streams {
+        options.streams = Some(victory_gpu::framereplay::parse_streams(s).map_err(anyhow::Error::msg)?);
+    }
+    options.split = args.split;
+    if args.prepare {
+        print!("{}", victory_gpu::framereplay::prepare(&options).map_err(anyhow::Error::msg)?);
+        return Ok(());
+    }
     let text = victory_gpu::framereplay::run(&options).map_err(anyhow::Error::msg)?;
     print!("{text}");
     Ok(())

@@ -21,13 +21,19 @@ const SHADER_READ_ONLY: i32 = 5;
 const TRANSFER_SRC: i32 = 6;
 const TRANSFER_DST: i32 = 7;
 const PRESENT_SRC: i32 = 1_000_001_002;
+/// Depth/stencil attachment and read-only layouts (core 1.0, 1.1 `_KHR_maintenance2`, 1.2 separate
+/// depth/stencil, 1.3 `_synchronization2`): `restore::upload` leaves a depth image in `GENERAL`,
+/// which every one of them may be used as.
+const DEPTH_LAYOUTS: [i32; 10] =
+    [3, 4, 1_000_117_000, 1_000_117_001, 1_000_241_000, 1_000_241_001, 1_000_241_002, 1_000_241_003, 1_000_314_000, 1_000_314_001];
 
 /// The handoff for the layout the title's tracker had `image` in; a layout the
-/// replay has no rule for (depth/stencil, video, ...) is an error naming it.
+/// replay has no rule for (video, fragment density, ...) is an error naming it.
 pub(crate) fn handoff(image: &ImageRec) -> Result<Handoff, String> {
     match image.layout {
         SHADER_READ_ONLY => Ok(Handoff::ReadOnly),
         UNDEFINED | GENERAL | COLOR_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST | PRESENT_SRC => Ok(Handoff::General),
+        l if DEPTH_LAYOUTS.contains(&l) => Ok(Handoff::General),
         other => Err(format!(
             "image {:#x} ({}) was in VkImageLayout {other} when captured; a replay hands images over in GENERAL or SHADER_READ_ONLY only",
             image.handle, image.label
@@ -64,13 +70,14 @@ mod tests {
     #[test]
     fn layouts_map_to_a_handoff_or_a_named_refusal() {
         assert_eq!(handoff(&image(5, true)), Ok(Handoff::ReadOnly));
-        for l in [0, 1, 2, 6, 7, 1_000_001_002] {
+        for l in [0, 1, 2, 3, 4, 6, 7, 1_000_001_002, 1_000_241_000, 1_000_314_001] {
             assert_eq!(handoff(&image(l, true)), Ok(Handoff::General), "layout {l}");
         }
-        let e = handoff(&image(3, true)).unwrap_err();
-        assert!(e.contains("0x10") && e.contains("VkImageLayout 3"), "{e}");
-        assert!(check_images(&[image(3, false), image(1, true)]).is_ok(), "no contents: nothing to hand over");
-        assert!(check_images(&[image(1, true), image(4, true)]).is_err());
+        // VIDEO_DECODE_DST_KHR: no rule.
+        let e = handoff(&image(1_000_024_000, true)).unwrap_err();
+        assert!(e.contains("0x10") && e.contains("VkImageLayout 1000024000"), "{e}");
+        assert!(check_images(&[image(1_000_024_000, false), image(1, true)]).is_ok(), "no contents: nothing to hand over");
+        assert!(check_images(&[image(1, true), image(1_000_024_000, true)]).is_err());
     }
 
     #[test]

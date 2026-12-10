@@ -49,6 +49,8 @@ pub fn view(device: &Device, image: &Image, rec: &ViewRec) -> Result<ImageView, 
         "whole" => ImageView::new(device, image, image.aspects()),
         "depth" => ImageView::depth_only(device, image),
         "stencil" => ImageView::stencil_only(device, image),
+        // Every mip and layer, read as the view's own format (a depth twin's `R16_UINT` read view of its `R16_UNORM` image).
+        "cast" => ImageView::with_range(device, image, image.whole(), vk::Format::from_raw(rec.format)),
         other => {
             // "first:<mip>:<plane>": a streamed texture's view starting at its first resident mip.
             let mut parts = other.strip_prefix("first:").map(|r| r.split(':'));
@@ -108,6 +110,7 @@ fn stage_flags(name: &str) -> Result<vk::ShaderStageFlags, String> {
 
 /// A pipeline from its record and the SPIR-V of each stage (same order as
 /// `rec.stages`), for these attachment formats (raw `VkFormat` numbers).
+/// `cache` is the pipeline cache to create it against (`None`: no cache).
 pub fn pipeline(
     device: &Device,
     layout: &Layout,
@@ -115,7 +118,9 @@ pub fn pipeline(
     spirv: &[Vec<u8>],
     color: &[i32],
     depth: Option<i32>,
+    cache: Option<&crate::cache::Cache>,
 ) -> Result<Pipeline, String> {
+    let cache = cache.map_or(vk::PipelineCache::null(), crate::cache::Cache::handle);
     let modules: Vec<_> = rec
         .stages
         .iter()
@@ -124,7 +129,7 @@ pub fn pipeline(
         .collect::<Result<_, String>>()?;
     if rec.compute {
         let (_, module) = modules.first().ok_or("a compute pipeline with no stage")?;
-        return Pipeline::compute(device, layout, module, vk::PipelineCache::null());
+        return Pipeline::compute(device, layout, module, cache);
     }
     let stages: Vec<Stage<'_>> = modules.iter().map(|(stage, module)| Stage { stage: *stage, module }).collect();
     let color: Vec<_> = color.iter().map(|f| vk::Format::from_raw(*f)).collect();
@@ -135,7 +140,7 @@ pub fn pipeline(
         &color,
         depth.map(vk::Format::from_raw),
         Graphics::default(),
-        vk::PipelineCache::null(),
+        cache,
     )
 }
 

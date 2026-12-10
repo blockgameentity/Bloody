@@ -2,7 +2,7 @@
 //!
 //! [`begin`] runs on a title thread with its submit locks held, and only
 //! *enqueues* GPU copies into staging buffers (bounded by
-//! `VICTORY_CAPTURE_STAGING_MIB`, default 2048): it never waits for the GPU. The
+//! `VICTORY_CAPTURE_STAGING_MIB`, default 3072; a world frame needed ~2 GiB): it never waits for the GPU. The
 //! copies are ordered on the queue behind everything the title submitted before,
 //! and wait on the compute queue's timeline on the GPU. [`Reading::finish`] runs
 //! on the capture's own thread: it waits on the fences and reads the staging.
@@ -44,7 +44,7 @@ pub(crate) fn recent_frames() -> u64 {
 
 /// Staging bytes one phase may hold at once.
 pub(crate) fn staging_budget() -> u64 {
-    std::env::var("VICTORY_CAPTURE_STAGING_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048) << 20
+    std::env::var("VICTORY_CAPTURE_STAGING_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3072) << 20
 }
 
 /// Enqueues copies of the candidates `pick` selects, in chunks of [`chunk_images`] images. The

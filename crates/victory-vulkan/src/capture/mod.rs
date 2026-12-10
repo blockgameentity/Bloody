@@ -9,6 +9,7 @@
 //!
 //! Nothing here touches a device: capture and inspection are CPU-only.
 
+pub mod args;
 pub mod build;
 pub mod cmd;
 pub mod container;
@@ -21,6 +22,8 @@ pub mod readback;
 pub mod rebase;
 pub mod restore;
 pub mod shadow;
+pub mod slots;
+pub mod twins;
 pub mod validate;
 pub mod windows;
 
@@ -73,6 +76,8 @@ impl Capture {
 pub struct Opened<R: Read + Seek> {
     pub meta: Meta,
     pub submissions: Vec<Vec<CmdRec>>,
+    /// What opening fixed up in an older file (`twins::recreate`), one line each.
+    pub repairs: Vec<String>,
     reader: container::Reader<R>,
 }
 
@@ -80,14 +85,15 @@ impl<R: Read + Seek> Opened<R> {
     /// Opens and checks a capture (magic, version, trailer, meta, commands).
     pub fn open(input: R) -> Result<Self, Error> {
         let mut reader = container::Reader::new(input)?;
-        let meta: Meta = serde_json::from_slice(&reader.section(META)?)
+        let mut meta: Meta = serde_json::from_slice(&reader.section(META)?)
             .map_err(|e| Error::Malformed(format!("meta.json: {e}")))?;
         if !(container::MIN_VERSION..=container::VERSION).contains(&meta.format_version) {
             return Err(Error::Version { found: meta.format_version, supported: container::VERSION });
         }
-        let submissions = serde_json::from_slice(&reader.section(COMMANDS)?)
+        let submissions: Vec<Vec<CmdRec>> = serde_json::from_slice(&reader.section(COMMANDS)?)
             .map_err(|e| Error::Malformed(format!("commands.json: {e}")))?;
-        Ok(Opened { meta, submissions, reader })
+        let repairs = twins::recreate(&mut meta, &submissions);
+        Ok(Opened { meta, submissions, repairs, reader })
     }
 
     /// One blob's bytes.

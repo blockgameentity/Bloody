@@ -105,6 +105,67 @@ impl Rebase {
 }
 
 /// Calls `f` with each `(buffer, offset)` a command names.
+impl Rebase {
+    /// The first byte range `rec` names (in capture coordinates) that does not lie whole inside one
+    /// captured window: its start in a gap, or its end past the window (a copy, an index buffer, an
+    /// indirect array or count, a pushed descriptor range). `None` = every range fits, or names a
+    /// buffer that is not a captured chunk.
+    pub fn audit(&self, rec: &CmdRec) -> Option<String> {
+        for (buffer, offset, len, what) in spans(rec) {
+            let Some(v) = self.by_buffer.get(&buffer) else { continue };
+            let i = v.partition_point(|p| p.offset <= offset).checked_sub(1);
+            match i.map(|i| v[i]) {
+                Some(p) if offset < p.offset + p.len => {
+                    if offset.saturating_add(len) > p.offset + p.len {
+                        return Some(format!(
+                            "{what} {buffer:#x}+{offset:#x} len {len:#x} runs {:#x} past its window ({:#x}+{:#x})",
+                            offset + len - (p.offset + p.len),
+                            p.offset,
+                            p.len
+                        ));
+                    }
+                }
+                _ => return Some(format!("{what} {buffer:#x}+{offset:#x} lies in no captured window")),
+            }
+        }
+        None
+    }
+}
+
+/// `(buffer, offset, bytes, what)` of every buffer range `rec` names; 1 byte where the record does not say.
+pub fn spans(rec: &CmdRec) -> Vec<(u64, u64, u64, &'static str)> {
+    let size = |s: u64| if s == 0 || s == u64::MAX { 1 } else { s };
+    let draw = |indexed: bool| if indexed { 20u64 } else { 16 };
+    match rec {
+        CmdRec::PushDescriptorBuffer { buffer, offset, range, .. } => vec![(*buffer, *offset, size(*range), "descriptor range")],
+        CmdRec::BindIndexBuffer { buffer, offset, size: s, .. } => vec![(*buffer, *offset, size(*s), "index buffer")],
+        CmdRec::DrawIndirect { buffer, offset, count, indexed } => {
+            vec![(*buffer, *offset, draw(*indexed) * u64::from((*count).max(1)), "indirect args")]
+        }
+        CmdRec::DrawMeshTasksIndirect { buffer, offset, count } => vec![(*buffer, *offset, 12 * u64::from((*count).max(1)), "indirect args")],
+        CmdRec::DispatchIndirect { buffer, offset } => vec![(*buffer, *offset, 12, "indirect args")],
+        CmdRec::BeginConditional { buffer, offset, .. } => vec![(*buffer, *offset, 4, "condition")],
+        CmdRec::DrawIndirectCount { buffer, offset, count_buffer, count_offset, max_count, indexed } => vec![
+            (*buffer, *offset, draw(*indexed) * u64::from((*max_count).max(1)), "indirect args"),
+            (*count_buffer, *count_offset, 4, "indirect count"),
+        ],
+        CmdRec::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => vec![
+            (*buffer, *offset, 12 * u64::from((*max_count).max(1)), "indirect args"),
+            (*count_buffer, *count_offset, 4, "indirect count"),
+        ],
+        CmdRec::BindVertexBuffers { buffers, .. } => buffers.iter().map(|(b, o)| (*b, *o, 1, "vertex buffer")).collect(),
+        CmdRec::Dynamic(DynRec::BindVertexBuffers2 { buffers, .. }) => {
+            buffers.iter().map(|b| (b.buffer, b.offset, b.size.map_or(1, size), "vertex buffer")).collect()
+        }
+        CmdRec::CopyBuffer { src, src_offset, dst, dst_offset, size: s } => {
+            vec![(*src, *src_offset, size(*s), "copy source"), (*dst, *dst_offset, size(*s), "copy destination")]
+        }
+        CmdRec::CopyBufferToImage { src, src_offset, .. } => vec![(*src, *src_offset, 1, "copy source")],
+        CmdRec::CopyImageToBuffer { buffer, buffer_offset, .. } => vec![(*buffer, *buffer_offset, 1, "copy destination")],
+        _ => Vec::new(),
+    }
+}
+
 pub fn visit(rec: &mut CmdRec, f: &mut dyn FnMut(&mut u64, &mut u64)) {
     match rec {
         CmdRec::PushDescriptorBuffer { buffer, offset, .. }
@@ -181,5 +242,22 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(&subs[0][3], CmdRec::CopyBuffer { src, src_offset: 0x40, dst: 5, dst_offset: 9, .. } if *src == key_of(79)));
+    }
+
+    #[test]
+    fn a_range_must_lie_whole_inside_its_window() {
+        let t = table();
+        let copy = |dst_offset, size| CmdRec::CopyBuffer { src: 5, src_offset: 0, dst: 10, dst_offset, size };
+        assert_eq!(t.audit(&copy(0x1000, 0x2000)), None, "exactly the window");
+        let past = t.audit(&copy(0x2f00, 0x200)).unwrap();
+        assert!(past.contains("copy destination") && past.contains("runs 0x100 past"), "{past}");
+        assert!(t.audit(&copy(0x3000, 4)).unwrap().contains("no captured window"), "a destination in the gap");
+        let count = CmdRec::DrawIndirectCount { buffer: 10, offset: 0x1000, count_buffer: 11, count_offset: 0xfe, max_count: 1, indexed: true };
+        assert!(t.audit(&count).unwrap().contains("indirect count"), "a count straddling the window end");
+        let many = CmdRec::DrawIndirect { buffer: 10, offset: 0x8000, count: 0x101, indexed: false };
+        assert!(t.audit(&many).unwrap().contains("indirect args"), "0x101 records of 16 B leave a 0x1000 window");
+        assert_eq!(t.audit(&CmdRec::BindIndexBuffer { buffer: 10, offset: 0x1000, index_type: 1, size: u64::MAX }), None, "whole size = 1 byte");
+        assert_eq!(t.audit(&CmdRec::CopyBuffer { src: 5, src_offset: 0, dst: 6, dst_offset: 0, size: 1 << 40 }), None, "not a captured chunk");
+        assert_eq!(t.audit(&CmdRec::DrawMeshTasks { x: 1, y: 1, z: 1 }), None);
     }
 }

@@ -17,6 +17,9 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
     let (mut out_images, mut out_views) = (Vec::new(), Vec::new());
     for (key, t) in targets {
         let image_raw = t.image.raw();
+        if let Some(twin) = &t.depth_uav_twin {
+            twin_records(*key, image_raw, twin, images, views, &mut out_images, &mut out_views);
+        }
         let mut mine: Vec<(u64, String, i32)> = vec![(t.view.raw(), "whole".into(), t.image.format_bits())];
         if let Some(v) = &t.depth_view {
             mine.push((v.raw(), "depth".into(), t.image.format_bits()));
@@ -93,13 +96,90 @@ pub(crate) fn candidates(min_frame: u64) -> Vec<Candidate> {
     const WRITABLE: u32 = 0x8 | 0x10 | 0x20; // STORAGE | COLOR_ATTACHMENT | DEPTH_STENCIL_ATTACHMENT
     let guard = TARGETS.lock();
     let Some(targets) = guard.as_ref() else { return Vec::new() };
-    targets
-        .values()
-        .map(|t| Candidate {
-            raw: t.image.raw(),
-            image: std::sync::Arc::clone(&t.image),
-            recent: t.last_used_frame.load(Ordering::Relaxed) >= min_frame,
-            writable: t.image.description().usage.as_raw() & WRITABLE != 0,
-        })
-        .collect()
+    let mut out = Vec::with_capacity(targets.len());
+    for t in targets.values() {
+        let recent = t.last_used_frame.load(Ordering::Relaxed) >= min_frame;
+        let of = |image: &std::sync::Arc<victory_vulkan::image::Image>| Candidate {
+            raw: image.raw(),
+            image: std::sync::Arc::clone(image),
+            recent,
+            writable: image.description().usage.as_raw() & WRITABLE != 0,
+        };
+        out.push(of(&t.image));
+        // A depth twin is the title's UAV view of the depth plane: read with its depth target.
+        if let Some(twin) = &t.depth_uav_twin {
+            out.push(of(&twin.image));
+        }
+    }
+    out
+}
+
+/// The depth-plane UAV twin of target `key` (image `depth`), when the commands name it or one
+/// of its views (a `CopyDepthFromImage` source, a storage slot the title's UAV writes through).
+fn twin_records(
+    key: usize,
+    depth: u64,
+    twin: &super::depth_twin::DepthUavTwin,
+    images: &BTreeSet<u64>,
+    views: &BTreeSet<u64>,
+    out_images: &mut Vec<ImageRec>,
+    out_views: &mut Vec<ViewRec>,
+) {
+    let parts = TwinParts {
+        key,
+        depth,
+        image: twin.image.raw(),
+        format: twin.image.format_bits(),
+        description: twin.image.description(),
+        mode: twin.mode,
+        views: [twin.read_view.raw(), twin.storage_float_view.raw(), twin.storage_uint_view.raw()],
+    };
+    if let Some((image, mine)) = parts.records(images, views) {
+        out_images.push(image);
+        out_views.extend(mine);
+    }
+}
+
+/// What a capture records of a depth twin, apart from the live objects.
+pub(crate) struct TwinParts {
+    pub key: usize,
+    /// The depth target's image.
+    pub depth: u64,
+    pub image: u64,
+    pub format: i32,
+    pub description: victory_vulkan::image::Description,
+    pub mode: victory_vulkan::depth_copy::DepthCopyMode,
+    /// `(read, storage float, storage uint)` views.
+    pub views: [u64; 3],
+}
+
+impl TwinParts {
+    /// The twin's image and its three views (each a whole-range "cast" in its own format), or
+    /// `None` when neither the image nor a view is among the named ones.
+    pub(crate) fn records(&self, images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> Option<(ImageRec, Vec<ViewRec>)> {
+        use victory_vulkan::capture::twins;
+        if !images.contains(&self.image) && !self.views.iter().any(|v| views.contains(v)) {
+            return None;
+        }
+        let d = &self.description;
+        let (read, float, uint) = self.mode.twin_view_formats();
+        let image = ImageRec {
+            handle: self.image,
+            format: self.format,
+            width: d.width,
+            height: d.height,
+            kind: victory_vulkan::capture::build::kind_of(d).into(),
+            depth: d.depth,
+            mips: d.mips,
+            layers: d.layers,
+            usage: d.usage.as_raw(),
+            label: format!("{} of image {:#x} (target key {:#x})", twins::LABEL, self.depth, self.key),
+            layout: 0,
+            phase: String::new(),
+            content: None,
+        };
+        let formats = [read, float, uint];
+        let mine = self.views.iter().zip(formats).map(|(v, f)| twins::twin_view(*v, self.image, f.as_raw())).collect();
+        Some((image, mine))
+    }
 }

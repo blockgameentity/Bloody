@@ -134,18 +134,7 @@ impl ImageView {
         twin: &Image,
         mode: crate::depth_copy::DepthCopyMode,
     ) -> Result<(ImageView, ImageView, ImageView), String> {
-        let (read_fmt, float_fmt, uint_fmt) = match mode {
-            crate::depth_copy::DepthCopyMode::Steps16 => (
-                vk::Format::R16_UINT,
-                vk::Format::R16_UNORM,
-                vk::Format::R16_UINT,
-            ),
-            crate::depth_copy::DepthCopyMode::Float => (
-                vk::Format::R32_SFLOAT,
-                vk::Format::R32_SFLOAT,
-                vk::Format::R32_UINT,
-            ),
-        };
+        let (read_fmt, float_fmt, uint_fmt) = mode.twin_view_formats();
         let range = twin.whole();
         let read_view = Self::with_range(device, twin, range, read_fmt)?;
         let storage_float = Self::with_range(device, twin, range, float_fmt)?;

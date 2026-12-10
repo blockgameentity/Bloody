@@ -312,7 +312,9 @@ impl Image {
             layers: 1,
             usage: vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST,
+                | vk::ImageUsageFlags::TRANSFER_DST
+                // A frame capture reads it back.
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             prefers_dedicated: false,
             block_view_compatible: false,
             mutable_format: true,
