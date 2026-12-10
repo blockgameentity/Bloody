@@ -1,0 +1,348 @@
+//! Loop-invariant hoist of descriptor-table resolves (`VICTORY_RESOLVE_LICM=1`).
+//!
+//! The console loads a buffer descriptor into SGPRs once, before a loop; the
+//! translation resolves it again at every use, so a loop body executes
+//! `resolve_table_*` (five loads and a pointer-range check) per access although
+//! its table offset never changes inside the loop. `NVIDIA` cannot hoist a
+//! `DontInline` call. This pass moves such a call, and the chain of pure
+//! instructions that feeds it, to the loop's preheader on the finished module.
+//!
+//! What is invariant: a call of a `table` helper whose operands are invariant;
+//! a load of a `Function` variable that is stored nowhere in the loop (and is
+//! never address-taken); a load through the root-parameter block when nothing
+//! in the function writes a `StorageBuffer` (the `VICTORY_GVN_ROOT` rule);
+//! whitelisted pure arithmetic of invariants. Only a call in a block that
+//! dominates every latch (it runs each iteration) moves, to the loop's single
+//! non-latch predecessor when that block ends in a plain `OpBranch`. Nested
+//! loops hoist one level per round.
+
+use std::collections::{HashMap, HashSet};
+
+use victory_spirv::ops::Op;
+use victory_spirv::parse::{Instruction, parse};
+
+use super::cfg_dom::dominators_with_idom;
+use super::gvn::Roles;
+
+const STORAGE_BUFFER: u32 = 12;
+const FUNCTION: u32 = 7;
+
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "1")
+}
+
+/// Hoists until no loop changes (at most four rounds, one nesting level each).
+pub(crate) fn run(mut spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
+    for _ in 0..4 {
+        match round(&spirv, roles) {
+            Some(out) => spirv = out,
+            None => break,
+        }
+    }
+    spirv
+}
+
+struct Block {
+    first: usize,
+    end: usize,
+    succ: Vec<usize>,
+}
+
+fn pure(op: u32) -> bool {
+    matches!(op, 12 | 65 | 66 | 79 | 80 | 81 | 83 | 109..=152 | 164..=190 | 194..=205)
+}
+
+fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
+    dom[b].get(a / 64).is_some_and(|w| w >> (a % 64) & 1 != 0)
+}
+
+fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
+    let all = parse(spirv)?;
+    let main = all.iter().find(|i| i.op == Op::EntryPoint as u32)?.operands()[1];
+    let start = all.iter().position(|i| i.op == Op::Function as u32 && i.operands()[1] == main)?;
+    let stop = start + all[start..].iter().position(|i| i.op == Op::FunctionEnd as u32)?;
+    let body = &all[start + 1..stop];
+
+    let mut ptr_class: HashMap<u32, u32> = HashMap::new();
+    let mut res_ty: HashMap<u32, u32> = HashMap::new();
+    let mut fvars: HashSet<u32> = HashSet::new();
+    for i in &all {
+        let o = i.operands();
+        match i.op {
+            x if x == Op::TypePointer as u32 => {
+                ptr_class.insert(o[0], o[1]);
+            }
+            x if x == Op::Variable as u32 => {
+                res_ty.insert(o[1], o[0]);
+                if o[2] == FUNCTION {
+                    fvars.insert(o[1]);
+                }
+            }
+            x if [Op::AccessChain, Op::InBoundsAccessChain, Op::CopyObject, Op::ConvertUToPtr].iter().any(|p| *p as u32 == x) => {
+                res_ty.insert(o[1], o[0]);
+            }
+            _ => {}
+        }
+    }
+    let class_of = |ptr: u32| res_ty.get(&ptr).and_then(|t| ptr_class.get(t)).copied();
+
+    // Function variables that only loads and stores touch, and where they are stored.
+    let mut escaped: HashSet<u32> = HashSet::new();
+    let mut stores_at: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut writes_sb = false;
+    for (k, i) in body.iter().enumerate() {
+        let o = i.operands();
+        let skip = match i.op {
+            x if x == Op::Load as u32 => 2,
+            x if x == Op::Store as u32 => {
+                stores_at.entry(o[0]).or_default().push(k);
+                1
+            }
+            _ => 0,
+        };
+        if skip == 0 && i.op != Op::Variable as u32 {
+            for w in o {
+                if fvars.contains(w) {
+                    escaped.insert(*w);
+                }
+            }
+        } else if i.op == Op::Store as u32 {
+            if o.get(1).is_some_and(|w| fvars.contains(w)) {
+                escaped.insert(o[1]);
+            }
+            let c = class_of(o[0]);
+            writes_sb |= !matches!(c, Some(7 | 6 | 3 | 4 | 5349 | 5364));
+        }
+        if i.op == Op::FunctionCall as u32 {
+            let f = o[2];
+            if !roles.table.contains(&f) && !roles.loads.contains(&f) && !roles.neutral.contains(&f) && !roles.stores.contains(&f) {
+                writes_sb = true;
+            }
+        }
+        if i.op == Op::ImageWrite as u32 || (Op::AtomicExchange as u32..=Op::AtomicXor as u32).contains(&i.op) {
+            let c = if i.op == Op::ImageWrite as u32 { None } else { class_of(o[2]) };
+            writes_sb |= c.is_none_or(|c| c == STORAGE_BUFFER) && i.op != Op::ImageWrite as u32;
+        }
+    }
+
+    // Blocks.
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut at: HashMap<u32, usize> = HashMap::new();
+    let mut block_of = vec![0usize; body.len()];
+    for (k, i) in body.iter().enumerate() {
+        if i.op == Op::Label as u32 {
+            if let Some(b) = blocks.last_mut() {
+                b.end = k;
+            }
+            at.insert(i.operands()[0], blocks.len());
+            blocks.push(Block { first: k + 1, end: body.len(), succ: Vec::new() });
+        }
+        block_of[k] = blocks.len().saturating_sub(1);
+    }
+    for b in &mut blocks {
+        let term = body.get(b.end.checked_sub(1)?)?;
+        let o = term.operands();
+        let labels: Vec<u32> = match term.op {
+            x if x == Op::Branch as u32 => vec![o[0]],
+            x if x == Op::BranchConditional as u32 => vec![o[1], o[2]],
+            x if x == Op::Switch as u32 => {
+                let mut v = vec![o[1]];
+                v.extend(o[2..].chunks(2).map(|c| c[1]));
+                v
+            }
+            _ => Vec::new(),
+        };
+        b.succ = labels.iter().filter_map(|l| at.get(l).copied()).collect();
+    }
+    let n = blocks.len();
+    if n == 0 {
+        return None;
+    }
+    let mut reachable = vec![false; n];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(v) = stack.pop() {
+        for &s in &blocks[v].succ {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (v, b) in blocks.iter().enumerate() {
+        if reachable[v] {
+            for &s in &b.succ {
+                preds[s].push(v);
+            }
+        }
+    }
+    let (dom, _) = dominators_with_idom(&reachable, &preds);
+
+    let def: HashMap<u32, usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.op != Op::Label as u32 && i.op != Op::Store as u32 && i.word_count() >= 3 && has_result(i))
+        .map(|(k, i)| (i.operands()[1], k))
+        .collect();
+
+    // Loops, smallest first.
+    let mut loops: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
+    for (v, b) in blocks.iter().enumerate() {
+        if !reachable[v] || b.end < 2 || body[b.end - 2].op != Op::LoopMerge as u32 {
+            continue;
+        }
+        let latches: Vec<usize> = preds[v].iter().copied().filter(|&p| dominates(&dom, v, p)).collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let mut inside: HashSet<usize> = HashSet::from([v]);
+        let mut work = latches.clone();
+        while let Some(x) = work.pop() {
+            if inside.insert(x) {
+                work.extend(preds[x].iter().copied());
+            }
+        }
+        let mut members: Vec<usize> = inside.into_iter().collect();
+        members.sort_unstable();
+        loops.push((v, latches, members));
+    }
+    loops.sort_by_key(|l| l.2.len());
+
+    let mut moved: HashSet<usize> = HashSet::new();
+    let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
+    for (h, latches, members) in &loops {
+        let in_loop: HashSet<usize> = members.iter().copied().collect();
+        let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
+        let [pre] = outside[..] else { continue };
+        let term = blocks[pre].end - 1;
+        if body[term].op != Op::Branch as u32 {
+            continue;
+        }
+        let mut ins = term;
+        if ins > blocks[pre].first && matches!(body[ins - 1].op, 246 | 247) {
+            ins -= 1;
+        }
+        let stored_in_loop = |var: u32| stores_at.get(&var).is_some_and(|v| v.iter().any(|&k| in_loop.contains(&block_of[k])));
+        let mut memo: HashMap<u32, bool> = HashMap::new();
+        for &bk in members {
+            if !latches.iter().all(|&l| dominates(&dom, bk, l)) {
+                continue;
+            }
+            for k in blocks[bk].first..blocks[bk].end {
+                let i = &body[k];
+                if i.op != Op::FunctionCall as u32 || !roles.table.contains(&i.operands()[2]) || moved.contains(&k) {
+                    continue;
+                }
+                let mut chain: Vec<usize> = Vec::new();
+                let ok = i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &mut memo, &mut chain));
+                if ok {
+                    chain.push(k);
+                    chain.sort_unstable();
+                    chain.dedup();
+                    moved.extend(chain.iter().copied());
+                    inserts.entry(ins).or_default().extend(chain);
+                }
+            }
+        }
+    }
+    if moved.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(spirv.len());
+    out.extend_from_slice(&spirv[..20]);
+    let put = |out: &mut Vec<u8>, i: &Instruction<'_>| {
+        out.extend_from_slice(&(i.word_count() << 16 | i.op).to_le_bytes());
+        for w in i.operands() {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    };
+    for (idx, i) in all.iter().enumerate() {
+        if idx > start && idx < stop {
+            let k = idx - start - 1;
+            if let Some(list) = inserts.get(&k) {
+                let mut sorted = list.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                for m in sorted {
+                    put(&mut out, &body[m]);
+                }
+            }
+            if moved.contains(&k) {
+                continue;
+            }
+        }
+        put(&mut out, i);
+    }
+    Some(out)
+}
+
+/// Whether the instruction defines a result id at operand 1 (type first).
+fn has_result(i: &Instruction<'_>) -> bool {
+    // Every result-bearing instruction a loop body holds starts `[type, result, ..]`;
+    // statements (stores, branches, merges, barriers) are listed out.
+    !matches!(i.op, 0 | 62 | 63 | 99 | 218 | 219 | 224 | 225 | 228 | 246..=255)
+        && i.operands().len() >= 2
+}
+
+/// Whether value `id` is the same at every iteration; the in-loop defs it needs go to `chain`.
+#[allow(clippy::too_many_arguments)]
+fn invariant(
+    id: u32,
+    body: &[Instruction<'_>],
+    def: &HashMap<u32, usize>,
+    in_loop: &HashSet<usize>,
+    block_of: &[usize],
+    moved: &HashSet<usize>,
+    fvars: &HashSet<u32>,
+    escaped: &HashSet<u32>,
+    stored_in_loop: &dyn Fn(u32) -> bool,
+    class_of: &dyn Fn(u32) -> Option<u32>,
+    writes_sb: bool,
+    roles: &Roles,
+    memo: &mut HashMap<u32, bool>,
+    chain: &mut Vec<usize>,
+) -> bool {
+    let Some(&k) = def.get(&id) else { return true };
+    if !in_loop.contains(&block_of[k]) {
+        return true;
+    }
+    if let Some(&r) = memo.get(&id) {
+        if r {
+            chain.push(k);
+        }
+        return r;
+    }
+    if moved.contains(&k) {
+        return false;
+    }
+    let i = &body[k];
+    let o = i.operands();
+    let mut rec = |ids: &[u32], chain: &mut Vec<usize>, memo: &mut HashMap<u32, bool>| {
+        ids.iter().all(|w| invariant(*w, body, def, in_loop, block_of, moved, fvars, escaped, stored_in_loop, class_of, writes_sb, roles, memo, chain))
+    };
+    let ok = match i.op {
+        x if x == Op::Load as u32 => {
+            let ptr = o[2];
+            if fvars.contains(&ptr) {
+                !escaped.contains(&ptr) && !stored_in_loop(ptr) && o.len() == 3
+            } else if class_of(ptr) == Some(STORAGE_BUFFER) {
+                !writes_sb && o.len() == 3 && rec(&[ptr], chain, memo)
+            } else {
+                false
+            }
+        }
+        x if x == Op::FunctionCall as u32 => roles.table.contains(&o[2]) && rec(&o[3..], chain, memo),
+        x if pure(x) => {
+            let chain_ok = if x == Op::AccessChain as u32 || x == Op::InBoundsAccessChain as u32 { class_of(o[1]) == Some(STORAGE_BUFFER) } else { true };
+            chain_ok && rec(&o[2..], chain, memo)
+        }
+        _ => false,
+    };
+    memo.insert(id, ok);
+    if ok {
+        chain.push(k);
+    }
+    ok
+}

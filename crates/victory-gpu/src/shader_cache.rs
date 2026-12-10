@@ -139,6 +139,7 @@ const KEYED: [&str; 44] = [
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
+    "VICTORY_RESOLVE_LICM",
 ];
 
 /// What identifies a translation beside its container: the translator

@@ -52,6 +52,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
+    "VICTORY_RESOLVE_LICM",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

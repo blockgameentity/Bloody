@@ -45,6 +45,9 @@ mod flat;
 mod flow;
 mod guard;
 pub(crate) mod gvn;
+pub(crate) mod licm;
+#[cfg(test)]
+mod tests_licm;
 #[cfg(test)]
 mod tests_gvn;
 mod half;
