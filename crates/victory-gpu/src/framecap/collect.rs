@@ -164,6 +164,8 @@ pub(crate) fn prepare(
     meta.unsupported_commands = frame.unsupported;
     meta.presented_image = presented;
     meta.pointer_check_table = victory_vulkan::sanitize::table_address();
+    meta.pointer_check_ranges = victory_vulkan::sanitize::table().ranges().iter().map(|r| (r.base(), r.end() - r.base())).collect();
+    meta.guard_imports = victory_vulkan::sanitize::imports();
     if let Some(shared) = crate::record::shared_if_open()
         && let Some((layout, bound)) = crate::pipeline::vulkan::world(shared.device())
     {

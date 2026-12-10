@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 72;
+pub const WORDS: u32 = 112;
 const N: usize = WORDS as usize;
 type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
@@ -134,6 +134,34 @@ pub fn sites(w: &[u64]) -> String {
     format!("{}; guard refused {} below-min {}", per.join(", "), row(64), row(68))
 }
 
+
+/// `naninit`: the refused addresses a program recorded (words 72 and 80..112 of its bucket),
+/// each with the invocation that asked and the nearest import below and above it
+/// (`imports`: `(device address, length)`, as `sanitize::imports`).
+pub fn refused(w: &[u64], imports: &[(u64, u64)]) -> String {
+    let n = w[72].min(16) as usize;
+    let rows: Vec<String> = (0..n)
+        .filter(|i| w[81 + 2 * i] & 0x8000_0000 != 0)
+        .map(|i| {
+            let (lo, hi) = (w[80 + 2 * i], w[81 + 2 * i]);
+            let addr = ((hi & 0xffff) << 32) | lo;
+            let lid = (hi >> 16) & 0x7fff;
+            let inside = imports.iter().find(|(s, l)| addr >= *s && addr < s + l);
+            let below = imports.iter().filter(|(s, l)| s + l <= addr).max_by_key(|(s, l)| s + l);
+            let above = imports.iter().filter(|(s, _)| *s > addr).min_by_key(|(s, _)| *s);
+            let near = match inside {
+                Some((s, l)) => format!("inside import {s:#x}..{:#x} (not in the guard table)", s + l),
+                None => format!(
+                    "below {} above {}",
+                    below.map_or("none".into(), |(s, l)| format!("{s:#x}..{:#x} (+{:#x})", s + l, addr - (s + l))),
+                    above.map_or("none".into(), |(s, l)| format!("{s:#x}..{:#x} (-{:#x})", s + l, s - addr))
+                ),
+            };
+            format!("{addr:#x} lid {lid} sg{} {near}", (lid >> 5).min(3))
+        })
+        .collect();
+    format!("{} refused, first {}: {}", w[72], rows.len(), rows.join("; "))
+}
 fn naninit() -> bool {
     std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "naninit")
 }
@@ -166,6 +194,11 @@ fn reader() {
                     format!("{}: {v} of {} vertex slots and {p} of {} primitive slots unexported (exported {} / {}); {}; {}", label(b), w[0], w[2], w[1], w[3], subgroups(w), sites(w))
                 })
                 .collect();
+            for (b, w) in &now {
+                if w[72] > 0 && last.get(b).map_or(0, |l| l[72].min(16)) < w[72].min(16) {
+                    tracing::warn!(program = %label(b), refused = %refused(w, &crate::sanitize::imports()), "mesh probe: pointer-guard refusals");
+                }
+            }
             drop(n);
             let (v, p) = unexported(&sum);
             tracing::warn!(vertex_slots = sum[0], positions = sum[1], unexported_vertices = v, primitive_slots = sum[2], primitives = sum[3], unexported_primitives = p, by_subgroup = %subgroups(&sum), readfirstlane = %sites(&sum), programs = now.len(), top = ?lines, "mesh probe naninit: slots no export wrote, by mesh program (cumulative)");
@@ -190,6 +223,21 @@ fn reader() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refused_addresses_name_the_lane_and_the_nearest_imports() {
+        let mut w = [0u64; super::N];
+        w[72] = 3;
+        let addr: u64 = 0x2_1234_5678;
+        w[80] = addr & 0xffff_ffff;
+        w[81] = (addr >> 32) | (40 << 16) | 0x8000_0000;
+        w[82] = 0x2000;
+        w[83] = 0x8000_0000;
+        let imports = [(0x2_1200_0000, 0x10_0000), (0x2_2000_0000, 0x1000), (0x1000, 0x2000)];
+        let s = super::refused(&w, &imports);
+        assert!(s.starts_with("3 refused, first 2: 0x212345678 lid 40 sg1 below 0x212000000..0x212100000 (+0x245678) above 0x220000000..0x220001000 (-0xdcba988)"), "{s}");
+        assert!(s.contains("0x2000 lid 0 sg0 inside import 0x1000..0x3000"), "{s}");
+    }
+
     #[test]
     fn buckets_take_the_first_16_digits() {
         assert_eq!(super::bucket("0000000000001001"), 1);

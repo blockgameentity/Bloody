@@ -166,6 +166,10 @@ pub(crate) fn describe<R: std::io::Read + std::io::Seek>(open: &Opened<R>) -> St
     for t in &m.transients {
         let _ = writeln!(s, "at submission vs after the frame: {t}");
     }
+    if !m.pointer_check_ranges.is_empty() || !m.guard_imports.is_empty() {
+        let r: Vec<String> = m.pointer_check_ranges.iter().map(|(b, n)| format!("{b:#x}..{:#x}", b + n)).collect();
+        let _ = writeln!(s, "guard table at capture: {} ranges, {} imports: {}", r.len(), m.guard_imports.len(), r.join(" "));
+    }
     if !m.host_args.is_empty() {
         let _ = writeln!(s, "indirect arguments kept at submission: {} commands", m.host_args.len());
     } else if open.submissions.iter().flatten().any(|c| victory_vulkan::capture::args::of(c).is_some()) {

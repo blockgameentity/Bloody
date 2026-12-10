@@ -66,6 +66,13 @@ pub struct Meta {
     /// What changed between a submission and the capture's read of memory (one line per kind).
     #[serde(default)]
     pub transients: Vec<String>,
+    /// The `VICTORY_PTR_CHECK` table the capturing process had published: merged `(base, span)`
+    /// ranges a guarded access must fall in (a replay's own table is built from its own imports).
+    #[serde(default)]
+    pub pointer_check_ranges: Vec<(u64, u64)>,
+    /// The imports that table was merged from: `(device address, length)`, unmerged.
+    #[serde(default)]
+    pub guard_imports: Vec<(u64, u64)>,
     /// The sum of the raw bytes of every section.
     pub raw_bytes: u64,
 }

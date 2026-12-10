@@ -158,8 +158,11 @@ impl<'a> Emitter<'a> {
     }
 
     /// In the pointer guard's refusal branch: one refusal by this
-    /// invocation's host subgroup (`live`: the address was a device address).
-    pub(crate) fn mesh_probe_refused(&mut self, b: &mut Builder, live: Id) {
+    /// invocation's host subgroup (`live`: the address was a device address),
+    /// and the first [`REFUSED_KEPT`] live refused addresses (`base + offset`) with the
+    /// invocation that asked: word [`REFUSED_CURSOR`] counts them, `REFUSED_AT + 2 i` holds the
+    /// low dword, `+ 1` the high 16 address bits | `LocalInvocationIndex << 16` | `0x8000_0000`.
+    pub(crate) fn mesh_probe_refused(&mut self, b: &mut Builder, live: Id, base_u64: Id, offset: Id) {
         if probe() != Probe::NanInit || self.stage() != super::Stage::Mesh {
             return;
         }
@@ -170,5 +173,55 @@ impl<'a> Emitter<'a> {
         let at = b.iadd(u32_, base, k);
         let one = b.constant_u32(1);
         self.mesh_probe_add(b, &[(Word::Dyn(at), one)]);
+        let Some(row) = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied() else { return };
+        let lid = b.load(u32_, row.variable.id);
+        let u64_ = b.int(64, false);
+        let off64 = b.uconvert(u64_, offset);
+        let address = b.iadd(u64_, base_u64, off64);
+        self.mesh_probe_if(b, live, move |b, e| {
+            e.mesh_probe_buffer(b, move |b, e, dwords, first| {
+                let (u32_, bool_) = (e.types.u32_, e.types.bool_);
+                let word_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+                let scope = b.constant_u32(1).0;
+                let relaxed = b.constant_u32(0).0;
+                let cursor_at = b.constant_u32(first + REFUSED_CURSOR);
+                let cursor = b.access_chain(word_ptr, dwords, &[cursor_at]);
+                let one = b.constant_u32(1);
+                let slot = b.atomic_iadd(u32_, cursor, scope, relaxed, one);
+                let kept = b.constant_u32(REFUSED_KEPT);
+                let room = b.ult(bool_, slot, kept);
+                e.mesh_probe_if(b, room, move |b, e| {
+                    let u32_ = e.types.u32_;
+                    let u64_ = b.int(64, false);
+                    let two = b.constant_u32(2);
+                    let rel = b.imul(u32_, slot, two);
+                    let start = b.constant_u32(first + REFUSED_AT);
+                    let lo_at = b.iadd(u32_, start, rel);
+                    let hi_at = b.iadd(u32_, lo_at, one);
+                    let lo = b.uconvert(u32_, address);
+                    let thirty_two = b.constant_u32(32);
+                    let shifted = b.shift_right_logical(u64_, address, thirty_two);
+                    let hi = b.uconvert(u32_, shifted);
+                    let mask = b.constant_u32(0xffff);
+                    let hi = b.bitwise_and(u32_, hi, mask);
+                    let sixteen = b.constant_u32(16);
+                    let lane = b.shift_left(u32_, lid, sixteen);
+                    let tag = b.constant_u32(0x8000_0000);
+                    let hi = b.bitwise_or(u32_, hi, lane);
+                    let hi = b.bitwise_or(u32_, hi, tag);
+                    let p = b.access_chain(word_ptr, dwords, &[lo_at]);
+                    b.store_aligned(p, lo, 4);
+                    let p = b.access_chain(word_ptr, dwords, &[hi_at]);
+                    b.store_aligned(p, hi, 4);
+                });
+            });
+        });
     }
 }
+
+/// Word counting the refused addresses an invocation recorded (bucket-relative).
+pub const REFUSED_CURSOR: u32 = 72;
+/// The first refused-address pair.
+pub const REFUSED_AT: u32 = 80;
+/// Refused addresses kept per program.
+pub const REFUSED_KEPT: u32 = 16;

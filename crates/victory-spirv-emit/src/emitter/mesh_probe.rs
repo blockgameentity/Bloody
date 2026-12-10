@@ -28,7 +28,8 @@
 //!   33-64, 65-96, 97+), primitive slots allocated `16 + k`, primitives
 //!   exported `20 + k`; invocations that reached the title's position export
 //!   `24 + k` and primitive export `28 + k` (before the allocation guard). Words 32-71:
-//!   readfirstlane agreement and pointer-guard refusals ([`super::mesh_probe_sites`]).
+//!   readfirstlane agreement and pointer-guard refusals; 72 the refused-address cursor and
+//!   80-111 the first 16 refused addresses ([`super::mesh_probe_sites`]).
 //!
 //! Per vertex, not per primitive: a primitive's three vertices are written by
 //! other lanes, and reading their flags needs a workgroup barrier between the
@@ -48,7 +49,7 @@ pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
-pub const WORDS: u32 = 72;
+pub const WORDS: u32 = 112;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -309,26 +310,9 @@ impl Emitter<'_> {
     /// Adds each `(word, n)` to this program's bucket, when the counter
     /// buffer's address is set.
     pub(crate) fn mesh_probe_add(&mut self, b: &mut Builder, adds: &[(Word, Id)]) {
-        let Some(block) = self.parameters else { return };
-        let bool_ = self.types.bool_;
-        let u32_ = self.types.u32_;
-        let u64_ = b.int(64, false);
-        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
-        let array = b.runtime_array(u64_);
-        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
-        let member = b.constant_u32(0);
-        let array = b.access_chain(array_ty, block, &[member]);
-        let index = b.constant_u32(SLOT);
-        let at = b.access_chain(ptr_ty, array, &[index]);
-        let address = b.load(u64_, at);
-        let null = b.constant_u64(0);
-        let live = b.inotequal(bool_, address, null);
         let adds = adds.to_vec();
-        self.mesh_probe_if(b, live, move |b, e| {
-            let words = e.physical_array(b);
-            let dwords_ty = b.pointer(StorageClass::PhysicalStorageBuffer, words);
-            let dwords = b.convert_u_to_ptr(dwords_ty, address);
-            let base = bucket(&victory_shader::emit::program()) * WORDS;
+        self.mesh_probe_buffer(b, move |b, e, dwords, base| {
+            let u32_ = e.types.u32_;
             let scope = b.constant_u32(1).0; // Device
             let relaxed = b.constant_u32(0).0;
             let word_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
@@ -347,6 +331,31 @@ impl Emitter<'_> {
                 let p = b.access_chain(word_ptr, dwords, &[i]);
                 b.atomic_iadd(u32_, p, scope, relaxed, n);
             }
+        });
+    }
+
+    /// Runs `body` with the counter buffer (a `PhysicalStorageBuffer` `u32[]`) and this
+    /// program's first word, when the buffer's address is set.
+    pub(crate) fn mesh_probe_buffer(&mut self, b: &mut Builder, body: impl FnOnce(&mut Builder, &mut Self, Id, u32)) {
+        let Some(block) = self.parameters else { return };
+        let bool_ = self.types.bool_;
+        let u64_ = b.int(64, false);
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
+        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
+        let member = b.constant_u32(0);
+        let array = b.access_chain(array_ty, block, &[member]);
+        let index = b.constant_u32(SLOT);
+        let at = b.access_chain(ptr_ty, array, &[index]);
+        let address = b.load(u64_, at);
+        let null = b.constant_u64(0);
+        let live = b.inotequal(bool_, address, null);
+        self.mesh_probe_if(b, live, move |b, e| {
+            let words = e.physical_array(b);
+            let dwords_ty = b.pointer(StorageClass::PhysicalStorageBuffer, words);
+            let dwords = b.convert_u_to_ptr(dwords_ty, address);
+            let base = bucket(&victory_shader::emit::program()) * WORDS;
+            body(b, e, dwords, base);
         });
     }
 }
