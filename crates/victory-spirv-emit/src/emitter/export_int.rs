@@ -57,7 +57,7 @@ impl<'a> Emitter<'a> {
                 self.export_value(b, export, k)
             };
             parts.push(match bits {
-                Some(bits) if kind == IntKind::Uint => b.bitcast(scalar, bits),
+                Some(bits) if kind == IntKind::Uint || export.compressed => b.bitcast(scalar, bits),
                 Some(bits) => bits,
                 None => b.undef(scalar),
             });
