@@ -91,6 +91,7 @@ pub fn run(
     from: &[PathBuf],
     jobs: Option<usize>,
     limit: Option<usize>,
+    giants: bool,
 ) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     let mut files: Vec<PathBuf> = Vec::new();
@@ -111,10 +112,6 @@ pub fn run(
     }
     let paths = crate::default_paths(paths)?;
     let mut list = find_containers(&paths, &wanted);
-    compute_warm::order_biggest_first(&mut list);
-    if let Some(n) = limit {
-        list.truncate(n);
-    }
     println!(
         "compute        {} are compute programs found in the title's files ({} MiB of containers)",
         list.len(),
@@ -127,19 +124,39 @@ pub fn run(
     if lanes != 0 && victory_shader::emit::host_max_wave() == 0 {
         victory_shader::emit::set_host_max_wave(lanes);
     }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())).max(1);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    if giants {
+        let (kept, refused) = compute_warm::keep_giants(std::mem::take(&mut list), cores);
+        println!("compute        {} giants (SPIR-V > 1 MiB), {refused} did not translate", kept.len());
+        list = kept;
+    }
+    compute_warm::order_biggest_first(&mut list);
+    if let Some(n) = limit {
+        list.truncate(n);
+    }
+    let threads = jobs.unwrap_or(cores).max(1);
+    let began = std::time::Instant::now();
+    let cold = std::sync::atomic::AtomicUsize::new(0);
     println!("compute        building on {threads} threads, biggest first, saving every 60 s");
     let report = compute_warm::build(&list, threads, |d| {
-        if d.ms >= 1000.0 || d.finished.is_multiple_of(25) || d.finished == d.total {
+        // A giant already in the cache comes back from the probe in ms.
+        let n_cold = cold.fetch_add(usize::from(d.ok && d.ms >= 2000.0), std::sync::atomic::Ordering::Relaxed)
+            + usize::from(d.ok && d.ms >= 2000.0);
+        if giants || d.ms >= 1000.0 || d.finished.is_multiple_of(25) || d.finished == d.total {
+            let (hits, misses) = compute_warm::probe_counts();
+            let hours = began.elapsed().as_secs_f64() / 3600.0;
             println!(
-                "compute        {}/{} {} size {} {} in {:.0} ms",
+                "compute        {}/{} {} size {} {} in {:.0} ms  [{} s: {n_cold} compiled cold ({:.0}/h), probe {hits} hit {misses} miss, rss {} MiB, peak {} MiB]",
                 d.finished,
                 d.total,
                 d.hash,
                 d.size,
                 if d.ok { "ok" } else { "REFUSED" },
-                d.ms
+                d.ms,
+                began.elapsed().as_secs(),
+                n_cold as f64 / hours.max(1e-9),
+                compute_warm::rss_mib().map_or(0, |r| r.0),
+                compute_warm::rss_mib().map_or(0, |r| r.1),
             );
         }
     });

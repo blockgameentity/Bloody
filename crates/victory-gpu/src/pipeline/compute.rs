@@ -453,7 +453,11 @@ fn made(
 ) -> Built {
     let hash = shader.hash();
     victory_vulkan::shader_stats::log(device, pipeline.handle(), &labelled(shader));
-    super::vk_cache::save_compute_soon();
+    if !cached && spirv.len() > SERIALIZED_SPIRV {
+        super::vk_cache::save_compute_now();
+    } else {
+        super::vk_cache::save_compute_soon();
+    }
     crate::frame_dump::label_pipeline(
         victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()),
         format!("compute:{}", victory_shaders::names::label(&hash.to_string())),
