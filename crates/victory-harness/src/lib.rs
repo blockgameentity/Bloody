@@ -23,6 +23,8 @@ pub mod gpu_lines;
 pub mod gpu_strikes;
 pub mod hot_pipelines;
 pub mod hot_shaders;
+pub mod idle_probe;
+pub mod lit_clock;
 pub mod milestones;
 pub mod milestones_report;
 pub mod kernel_fault;

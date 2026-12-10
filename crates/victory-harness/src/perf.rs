@@ -51,6 +51,10 @@ pub struct Perf {
     pub gpu_ms_frame: Option<f64>,
     pub gpu_busy_pct: Option<f64>,
     pub gpu_blocks: usize,
+    /// Seconds to the first pass dump whose lit HDR passes the threshold (`None` = not measured or never).
+    pub first_lit: Option<crate::lit_clock::Hit>,
+    /// Passes were polled during the run (so `first_lit: None` means "never").
+    pub lit_polled: bool,
     pub threads: Vec<ThreadCost>,
     pub pipelines: Vec<PipeCost>,
 }
@@ -218,6 +222,7 @@ pub fn vs_line(prev_json: &str, now: &Perf) -> Option<String> {
         cell("1% low", "fps_low1", now.fps_low1, 1),
         cell("GPU ms/frame", "gpu_ms_frame", now.gpu_ms_frame, 2),
         cell("steady fps", "steady_fps", steady, 1),
+        cell("first lit s", "first_lit_s", now.first_lit.as_ref().map(|h| h.secs), 1),
     ]
     .into_iter()
     .flatten()
@@ -240,6 +245,12 @@ impl Perf {
             opt(self.frames, 0),
             self.ran_s
         ));
+        if self.lit_polled {
+            out.push(match &self.first_lit {
+                Some(h) => format!("perf lit      first lit frame at {:.1} s (frame {}, lit HDR {:.1}%)", h.secs, h.frame.map_or("?".to_owned(), |f| f.to_string()), h.lit_pct),
+                None => "perf lit      no pass dump had the lit HDR above the threshold (never lit in the dumps seen)".to_owned(),
+            });
+        }
         if self.steady_s > 0.0 {
             let fps = self.steady_frames.map(|f| f / self.steady_s);
             out.push(format!(
@@ -298,7 +309,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"threads\":[{}],\"pipelines\":[{}]}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}]}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -310,6 +321,7 @@ impl Perf {
             n(self.gpu_ms_frame),
             n(self.gpu_busy_pct),
             self.gpu_blocks,
+            n(self.first_lit.as_ref().map(|h| h.secs)),
             threads.join(","),
             pipes.join(",")
         )

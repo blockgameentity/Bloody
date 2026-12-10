@@ -56,9 +56,6 @@ pub fn soak_with_env(
     let frame_dump_path = setup.frame_dump_path.clone();
     let frame_capture_dir = setup.frame_capture_dir.clone();
     let paths = &setup.paths;
-    let pipeline_stats = &paths.pipeline_stats;
-    let gpu_stats_path = &paths.gpu_stats;
-    let counters_path = &paths.counters;
     let window_stats_path = &paths.window_stats;
     let fault_path = &paths.device_fault;
     let range_probe_path = &paths.range_probe;
@@ -177,6 +174,9 @@ pub fn soak_with_env(
     let mut pss_sampled = Instant::now();
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
     let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path()));
+    let mut idle_probe = crate::idle_probe::Probe::new(&options.idle_probe, options.for_duration / 2);
+    let mut lit_clock = crate::lit_clock::LitClock::new(&options.out, options.lit_threshold);
+    let mut lit_sampled = Instant::now();
     let mut stalled = false;
     let mut stall_kind = String::new();
     let mut waiting_in = String::new();
@@ -262,6 +262,11 @@ pub fn soak_with_env(
             pss_sampled = Instant::now();
         }
         thread_cpu.tick(child.id(), Some(window_stats_path.as_path()));
+        if lit_sampled.elapsed() >= PSS_CLOCK {
+            lit_sampled = Instant::now();
+            idle_probe.tick(child.id(), began.elapsed());
+            lit_clock.poll(child_began.elapsed().as_secs_f64());
+        }
 
         if !options.watches.is_empty() {
             let base = {
@@ -473,7 +478,8 @@ pub fn soak_with_env(
     let golden = crate::soak_setup::artefacts(options, &log_file, picture.as_ref());
     let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
     let presented_log = crate::report::presented_in(log_text.lines());
-    let perf = {
+    lit_clock.poll(child_began.elapsed().as_secs_f64());
+    let mut perf = {
         let mut names = std::collections::HashMap::new();
         crate::blocker_parse::load_names_file(&mut names);
         let window_now = crate::report_window::WindowStats::load(&window_stats_path);
@@ -485,6 +491,8 @@ pub fn soak_with_env(
             ran_s: ran.as_secs_f64(),
         })
     };
+    perf.first_lit = lit_clock.first.clone();
+    perf.lit_polled = lit_clock.polled;
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);
     let window = crate::report_window::WindowStats::load(&window_stats_path);
@@ -505,7 +513,10 @@ pub fn soak_with_env(
         .map(|text| text.lines().map(str::to_owned).collect())
         .unwrap_or_default();
 
-    let footprint = crate::footprint::Footprint::load(counters.as_ref());
+    let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
+    if !idle_probe.done.is_empty() {
+        footprint.get_or_insert_with(Default::default).idle = idle_probe.done.clone();
+    }
     let mut report = Report {
         ran,
         status,

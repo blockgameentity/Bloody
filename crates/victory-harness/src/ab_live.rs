@@ -38,7 +38,14 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
     for (i, side) in ab.sides.iter().enumerate() {
         println!("ab-live       side {i}: {} = {}", side.name, ab_report::env_label(&side.env));
     }
-    for side in &ab.sides {
+    // The switches a warm depends on, asked of the binary that will warm: sides that differ only in
+    // the rest share the warm of the first side with the same keyed env (nothing to build twice).
+    let keyed = crate::warm_auto::key_vars(&crate::hot_shaders::resolve_victory_bin(&options.command));
+    if keyed.is_none() {
+        println!("ab-live       `victory translate --key-vars` unavailable: warming every side with its whole env");
+    }
+    let owners = ab_sides::warm_owners(&ab.sides, keyed.as_deref());
+    for (i, side) in ab.sides.iter().enumerate() {
         println!("ab-live       === {} ===", side.name);
         let mut opts = options.clone();
         opts.out = options.out.join(&side.name);
@@ -48,7 +55,9 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
         let translation_env = side.env.clone();
         if !ab.skip_warm {
             opts.warm_auto = true;
-            if let Err(why) = crate::warm_auto::auto_with_env(&opts, &translation_env) {
+            if owners[i] != i {
+                println!("warm          shared with side {} ({}): same translation keys, nothing to build", owners[i], ab.sides[owners[i]].name);
+            } else if let Err(why) = crate::warm_auto::auto_with_env(&opts, &ab_sides::keyed_env(&translation_env, keyed.as_deref())) {
                 println!("warm          skipped: {why:#}");
             }
         }

@@ -27,6 +27,8 @@ mod gpu_lines;
 mod gpu_strikes;
 mod hot_pipelines;
 mod hot_shaders;
+mod idle_probe;
+mod lit_clock;
 mod milestones;
 mod milestones_report;
 mod kernel_fault;

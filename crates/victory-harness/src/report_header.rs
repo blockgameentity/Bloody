@@ -45,6 +45,9 @@ impl Report {
             ),
             crate::vram_proc::ProcessVram::line(self.vram.as_ref()),
         ]);
+        if let Some(w) = &self.warm {
+            lines.extend(w.slow_lines());
+        }
         lines.extend(self.cost.report_lines());
         if self.progress.imports_bound > 0
             || self.progress.tls_callbacks > 0
