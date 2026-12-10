@@ -3,7 +3,8 @@
 //! A replay that does not draw what the live frame drew answers nothing about the frame
 //! (`wcap-4` G-buffer: live 90.24 % non-zero, replays 0-0.18 % before the indirect-args and
 //! relocation fixes). The soak that took the capture writes `passes.md` beside `capture/`
-//! (`VICTORY_PASS_TARGETS=1`; `VICTORY_REPLAY_LIVE_PASSES=<file>` names another). Targets are
+//! (`VICTORY_PASS_TARGETS=1`; a frame capture writes its own frame's into `capture/`, preferred;
+//! `VICTORY_REPLAY_LIVE_PASSES=<file>` names another). Targets are
 //! matched by size and format, then by the shader names that drew them (two targets
 //! both drawn by named shaders, none shared, are not a pair: the replay's Bink target is not the
 //! live G-buffer), then in order of first use; a pair diverges when the two non-zero
@@ -29,6 +30,11 @@ pub(crate) struct Target {
 pub(crate) fn live_file(capture: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("VICTORY_REPLAY_LIVE_PASSES") {
         return Some(PathBuf::from(p));
+    }
+    // The capture's own (written with it, the same frame) before the soak's (a screenshot's frame).
+    let own = capture.parent()?.join("passes.md");
+    if own.is_file() {
+        return Some(own);
     }
     let p = capture.parent()?.parent()?.join("passes.md");
     p.is_file().then_some(p)

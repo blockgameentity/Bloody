@@ -286,6 +286,14 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
     DONE.store(true, Ordering::Relaxed);
     let Some(dir) = dir() else { return };
     let presented = shown.and_then(crate::target::image_of_key);
+    // The captured frame's own pass targets, beside the `.vcap` (`VICTORY_PASS_TARGETS=1`): what a
+    // replay of it is held against (`framereplay::fidelity`).
+    if std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
+        && let Some(queue) = crate::record::shared()
+    {
+        crate::screenshot::dump_pass_targets(queue.device(), dir, n, shown);
+        tracing::info!(frame = n, dir = %dir.display(), "VICTORY_CAPTURE: pass targets of the captured frame written");
+    }
     let job = collect::prepare(dir, n, &why, frame, initial.unwrap_or_default(), presented);
     // The rest is the capture thread's: the title carries on.
     let spawned = std::thread::Builder::new().name("capture".into()).spawn(move || match job.run() {
