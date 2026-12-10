@@ -93,7 +93,7 @@ fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
 
 /// Encodes a Set 1 / Set 2 texture slot for word `+24` (`s[rsrc + 6]`), setting
 /// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `plane == Plane::Stencil`,
-/// when `view_dxgi` (non-zero typed SRV/UAV format) resolves to an unsigned
+/// when `view_dxgi` (non-zero typed SRV/UAV format) resolves to an unsigned or signed
 /// integer Vulkan format (`*_UINT`), or when `desc` itself does, and stamping
 /// the image dimension tag: the resolved `shape`'s (array, cube) or the
 /// plain one of `desc.dimension` (`IMAGE_DIM_1D` / `IMAGE_DIM_2D` / `IMAGE_DIM_3D`).
@@ -112,11 +112,11 @@ pub(super) fn encode_tex_slot(
         .flatten();
     let is_uint = plane == crate::target::Plane::Stencil
         || match view_fmt {
-            Some(fmt) => victory_vulkan::format::is_uint(fmt),
+            Some(fmt) => victory_vulkan::format::is_integer(fmt),
             None => desc.is_some_and(|d| {
                 d.vulkan_image()
                     .ok()
-                    .is_some_and(|img| victory_vulkan::format::is_uint(img.format))
+                    .is_some_and(|img| victory_vulkan::format::is_integer(img.format))
             }),
         };
     let kind = ImageKind::from_resource_dimension(desc.map_or(3, crate::resource::ResourceDesc::dimension));

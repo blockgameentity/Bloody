@@ -95,6 +95,13 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
     assert_eq!(encode_tex_slot(17, Some(&rgba8_unorm), Plane::Default, 0, ViewShape::PLAIN), 17);
     assert_eq!(encode_tex_slot(17, Some(&r32_float), Plane::Default, 0, ViewShape::PLAIN), 17);
     assert_eq!(encode_tex_slot(17, None, Plane::Default, 0, ViewShape::PLAIN), 17);
+    // SINT images (a packed G-buffer target such as R32_SINT) are read raw like UINT ones: through
+    // the float path they would return converted or undefined values, never the title's bits.
+    let r32_sint = crate::resource::ResourceDesc::sampled(43, 240, 135);
+    let r16g16_sint = crate::resource::ResourceDesc::sampled(38, 240, 135);
+    assert_eq!(encode_tex_slot(17, Some(&r32_sint), Plane::Default, 0, ViewShape::PLAIN), 17 | bit);
+    assert_eq!(encode_tex_slot(17, Some(&r16g16_sint), Plane::Default, 0, ViewShape::PLAIN), 17 | bit);
+    assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 43, ViewShape::PLAIN), 19 | bit);
     // Typeless R32_TYPELESS (39) viewed as R32_UINT (42) sets UINT_IMAGE_BIT;
     // viewed as R32_FLOAT (41) or default (0) stays float.
     assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 42, ViewShape::PLAIN), 19 | bit);
