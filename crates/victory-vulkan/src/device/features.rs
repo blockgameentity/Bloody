@@ -243,6 +243,7 @@ pub(super) struct Offered {
     /// `shaderFloat16` (Vulkan 1.2): native `OpCapability Float16` (`vec2<f16>`).
     pub(super) shader_float16: bool,
     pub(super) storage_write_without_format: bool,
+    pub(super) storage_read_without_format: bool,
     pub(super) fragment_stores: bool,
     pub(super) vertex_stores: bool,
     /// `geometryShader`: the stage that completes a console rectangle list.
@@ -298,6 +299,9 @@ impl Offered {
         }
         if self.storage_write_without_format {
             core = core.shader_storage_image_write_without_format(true);
+        }
+        if self.storage_read_without_format {
+            core = core.shader_storage_image_read_without_format(true);
         }
         if self.fragment_stores {
             core = core.fragment_stores_and_atomics(true);
@@ -499,6 +503,7 @@ pub(super) fn available_features(
         shader_float64: core.shader_float64 == vk::TRUE,
         shader_float16: twelve.shader_float16 == vk::TRUE,
         storage_write_without_format: core.shader_storage_image_write_without_format == vk::TRUE,
+        storage_read_without_format: core.shader_storage_image_read_without_format == vk::TRUE,
         fragment_stores: core.fragment_stores_and_atomics == vk::TRUE,
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
         geometry_shader: core.geometry_shader == vk::TRUE,

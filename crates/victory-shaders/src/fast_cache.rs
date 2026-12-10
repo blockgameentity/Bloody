@@ -60,6 +60,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
     "VICTORY_PTR_COUNT",
+    // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
+    "VICTORY_UAV_TEX_BUFFER",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_PTR_FORM",

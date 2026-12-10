@@ -356,67 +356,19 @@ impl<'a> Emitter<'a> {
             }
             return Ok(());
         }
-        if storing {
-            let mut vals = Vec::with_capacity(usize::from(n));
-            for k in 0..n {
-                let value = self.load_i32(b, self.read_value(inst, Reg::V(reg.wrapping_add(k))));
-                let Some(value) = value else {
-                    return Err(unsupported(inst));
-                };
-                vals.push(b.bitcast(self.types.u32_, value));
+        let tail = super::texbuf::Tail {
+            storing,
+            n,
+            reg,
+            format_span,
+            base_u64,
+            offset,
+        };
+        match access_base {
+            AccessBase::Table(table_addr) if super::texbuf::enabled(self.stage()) => {
+                self.buffer_tail_texbuf(b, inst, table_addr, &tail)
             }
-            if let Some(span) = format_span
-                && n > 1
-            {
-                for (k, &val) in vals.iter().enumerate() {
-                    let byte_pos = b.constant_u32((k as u32) * DWORD);
-                    let in_stride = b.ult(self.types.bool_, byte_pos, span);
-                    let then_blk = b.reserve_label();
-                    let merge_blk = b.reserve_label();
-                    b.selection_merge(merge_blk, 0);
-                    b.branch_conditional(in_stride, then_blk, merge_blk);
-                    b.label(then_blk.label);
-                    let dw_off = if k == 0 {
-                        offset
-                    } else {
-                        b.iadd(self.types.u32_, offset, byte_pos)
-                    };
-                    self.guarded_store_u64(b, base_u64, dw_off, &[val])?;
-                    b.branch(merge_blk);
-                    b.label(merge_blk.label);
-                }
-                return Ok(());
-            }
-            self.guarded_store_u64(b, base_u64, offset, &vals)
-        } else {
-            if let Some(span) = format_span
-                && n > 1
-            {
-                let zero_i = b.constant_i32(0);
-                for k in 0..n {
-                    let dst_reg = Reg::V(reg.wrapping_add(k));
-                    self.store_i32(b, dst_reg, zero_i);
-                    let byte_pos = b.constant_u32(u32::from(k) * DWORD);
-                    let in_stride = b.ult(self.types.bool_, byte_pos, span);
-                    self.flush_and_clear_ssa(b);
-                    let then_blk = b.reserve_label();
-                    let merge_blk = b.reserve_label();
-                    b.selection_merge(merge_blk, 0);
-                    b.branch_conditional(in_stride, then_blk, merge_blk);
-                    b.label(then_blk.label);
-                    let dw_off = if k == 0 {
-                        offset
-                    } else {
-                        b.iadd(self.types.u32_, offset, byte_pos)
-                    };
-                    self.guarded_load_u64(b, base_u64, dw_off, 1, |_| dst_reg)?;
-                    self.flush_and_clear_ssa(b);
-                    b.branch(merge_blk);
-                    b.label(merge_blk.label);
-                }
-                return Ok(());
-            }
-            self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))
+            _ => self.buffer_plain_tail(b, inst, &tail),
         }
     }
 

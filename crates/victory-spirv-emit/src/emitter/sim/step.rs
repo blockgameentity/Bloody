@@ -281,6 +281,17 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         61 if matches!(inv.get(o[2]), Val::Ptr(v, _) if p.class.get(&v) == Some(&0)) => {
             inv.vals.insert(o[1], Val::Int(0));
         }
+        // `OpImageRead` of a storage image: the host's texel at the coordinate (zero by default).
+        98 if hooks.image_read(coord_of(&inv.get(o[3]))).is_some() => {
+            let bits = hooks.image_read(coord_of(&inv.get(o[3]))).unwrap_or([0; 4]);
+            let mut v = zero_of(&p.types, o[0]);
+            if let Val::Comp(parts) = &mut v {
+                for (c, part) in parts.iter_mut().enumerate() {
+                    *part = match part { Val::Int(_) => Val::Int(bits[c]), _ => Val::Float(f32::from_bits(bits[c])) };
+                }
+            }
+            inv.vals.insert(o[1], v);
+        }
         86..=98 | 100..=107 => {
             let mut v = zero_of(&p.types, o[0]);
             if (87..=95).contains(&i.op) {
@@ -294,7 +305,15 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             }
             inv.vals.insert(o[1], v);
         }
-        99 => {}
+        99 => {
+            let texel = match inv.get(o[2]) {
+                Val::Comp(parts) => parts.iter().map(|x| match x { Val::Float(f) => f.to_bits(), other => other.u() }).collect::<Vec<u32>>(),
+                other => vec![other.u()],
+            };
+            let mut four = [0u32; 4];
+            four[..texel.len().min(4)].copy_from_slice(&texel[..texel.len().min(4)]);
+            hooks.image_write(coord_of(&inv.get(o[1])), four);
+        }
         61 | 227 => {
             let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("load through a non-pointer") };
             watch.read(inv, shared.contains_key(&var), var, &path);
@@ -333,4 +352,12 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         }
     }
     Event::Next
+}
+
+/// A 2D integer image coordinate (`x`, `y`) as raw words.
+fn coord_of(v: &Val) -> [u32; 2] {
+    match v {
+        Val::Comp(p) if p.len() >= 2 => [p[0].u(), p[1].u()],
+        other => [other.u(), 0],
+    }
 }

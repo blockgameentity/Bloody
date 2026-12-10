@@ -113,6 +113,8 @@ const KEYED: &[&str] = &[
     "VICTORY_PTR_CHECK",
     // Whether a refused access bumps the table's counter (an atomic per refusal).
     "VICTORY_PTR_COUNT",
+    // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
+    "VICTORY_UAV_TEX_BUFFER",
     // Register variables start at zero (`OpVariable ... %null`).
     "VICTORY_ZERO_REGS",
     // A split-wave hazard that is not provably uniform refuses the program.

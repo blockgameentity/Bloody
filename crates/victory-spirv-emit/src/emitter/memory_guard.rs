@@ -37,7 +37,7 @@ const IMPORT_SPAN: u32 = 64 * 1024 * 1024;
 /// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
 /// the buffer's byte length (`0` for textures/unknown) for D3D12 OOB write
 /// discard.
-const SLOT_BYTE_LEN_OFFSET: u32 = 12;
+pub(super) const SLOT_BYTE_LEN_OFFSET: u32 = 12;
 
 /// Byte offset inside each 32-byte descriptor slot where `victory-gpu` writes
 /// the resolved 64-bit Vulkan device address of the view's underlying buffer.
@@ -62,6 +62,7 @@ pub(crate) struct HelperFns {
     pub resolve_table: Option<Id>,
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
+    pub texbuf: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,
@@ -456,6 +457,9 @@ impl<'a> Emitter<'a> {
         }
         if let Some(id) = self.helpers.resolve_load_stride {
             self.emit_resolve_load_stride_fn(b, id);
+        }
+        if let Some(id) = self.helpers.texbuf {
+            self.emit_texbuf_fn(b, id);
         }
         let helpers = self.helpers;
         if let Some(id) = helpers.admits {
