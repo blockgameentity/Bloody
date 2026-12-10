@@ -17,7 +17,7 @@
 //!   `vertexOffset = slot * max_v`; `instanceCount` 0 when nothing is drawn).
 //!
 //! A workgroup that never allocates leaves its command as the host zeroed it.
-//! Nothing is stored when any of the three slots is zero.
+//! Nothing is stored when any of the three slots is zero or `slot >= block[MESH_CAP_SLOT]`.
 
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::{BuiltIn, StorageClass};
@@ -30,6 +30,9 @@ use super::Emitter;
 pub const MESH_CMD_SLOT: u32 = 57;
 pub const MESH_INDEX_SLOT: u32 = 58;
 pub const MESH_VERTEX_SLOT: u32 = 59;
+/// Slot holding how many workgroups the areas hold (`slot < cap` or nothing is stored: the scratch is
+/// finite and an indirect draw's group count is the GPU's).
+pub const MESH_CAP_SLOT: u32 = 56;
 
 /// Bytes of one `VkDrawIndexedIndirectCommand`.
 pub const COMMAND_BYTES: u64 = 20;
@@ -64,6 +67,7 @@ impl<'a> Emitter<'a> {
         let cmd = self.block_word(b, MESH_CMD_SLOT).unwrap_or(zero64);
         let idx = self.block_word(b, MESH_INDEX_SLOT).unwrap_or(zero64);
         let vtx = self.block_word(b, MESH_VERTEX_SLOT).unwrap_or(zero64);
+        let cap = self.block_word(b, MESH_CAP_SLOT).unwrap_or(zero64);
         let c_ok = b.inotequal(bool_, cmd, zero64);
         let i_ok = b.inotequal(bool_, idx, zero64);
         let v_ok = b.inotequal(bool_, vtx, zero64);
@@ -93,6 +97,9 @@ impl<'a> Emitter<'a> {
             }
             _ => b.constant_u32(0),
         };
+        let slot64 = b.uconvert(u64_, slot);
+        let fits = b.ult(bool_, slot64, cap);
+        let ok = b.logical_and(bool_, ok, fits);
         self.mesh_out = Some(MeshOut { ok, slot, cmd, idx, vtx });
     }
 

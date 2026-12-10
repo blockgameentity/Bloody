@@ -53,10 +53,18 @@ pub(crate) fn bind_command(shaders: &[Arc<Shader>]) -> Option<Command> {
     bind_or_prime(shaders, true)
 }
 
+/// [`bind_command`] for the mesh shader among `shaders` (its compute form, `crate::mesh_fallback`).
+pub(crate) fn bind_mesh_command(shaders: &[Arc<Shader>]) -> Option<Command> {
+    bind_or_prime(shaders, true)
+}
+
 /// [`bind_command`]; `bound` = a title bind (counted on the slot's `binds`,
 /// which orders the queue), not the warmer priming it.
 fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
-    let shader = shaders.iter().find(|s| s.stage == "compute")?;
+    // The compute form of a mesh program (`VICTORY_MESH_FALLBACK=compute`) is a compute pipeline of its own.
+    let shader = shaders
+        .iter()
+        .find(|s| s.stage == "compute" || (s.stage == "mesh" && victory_shader::emit::mesh_fallback()))?;
     if super::skipped_among(shaders).is_some() {
         return None;
     }

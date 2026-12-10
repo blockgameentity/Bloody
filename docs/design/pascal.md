@@ -235,9 +235,26 @@ Done, all behind switches that default off and are keyed in the shader caches (`
   Only `fma` can differ from the native half result (double rounding in a tie).
 - **`VICTORY_MESH_PROBE=count`** already existed; the `naninit` WARN now also prints `meshlets=`.
 
-Not done (needs GPU runs, so it is untested and unwired): the runtime half. A compute-form translation is not yet bound anywhere: `pipeline/vulkan.rs`
-still refuses mesh pipelines when `mesh_shader` is absent, and `DrawMeshTasks*` is not translated into dispatch + barrier + `DrawIndexedIndirect(Count)`.
-It needs: (1) a compute pipeline from the compute-form SPIR-V and a graphics pipeline from `pull_vertex_shader` + the title's PS per mesh pair;
-(2) a scratch ring (cmd + index + vertex areas) sized `groups * max_*`, its three addresses stamped per draw into slots 57-59; (3) the dispatch
-outside the render pass (the `dispatch_reopen` path in `stream.rs`), a compute-to-indirect/vertex barrier; (4) for the title's indirect mesh draws
-(2,647 per frame in wcap-10) a group-count cap, a zeroed command area, and `DrawIndexedIndirectCount` over the capped count.
+### 6.1 Runtime (written CPU-only, never run on a GPU)
+
+`victory-gpu/src/mesh_fallback.rs` (+ `victory-vulkan/src/mesh_scratch.rs`, `list/roots/mesh.rs`), live path only:
+
+- **Pipelines.** With `VICTORY_MESH_FALLBACK=compute` (forced when the device has no mesh shader, `record.rs`): the graphics pipeline of a
+  mesh + pixel pair is made whole (not GPL) with the mesh stage replaced by `pull_vertex_shader` (`pipeline/vulkan.rs`); the mesh
+  program's compute form is a compute pipeline of its own (`compute::bind_mesh_command`, same slot map as title compute pipelines, async compile,
+  a bind is dropped until it is ready).
+- **Per draw** (`list.rs::draw_mesh_tasks`, `execute_indirect` kind 10): `barrier, [zero the command area, barrier], bind compute + sets,
+  dispatch / dispatch_indirect, barrier, graphics sets, bind index buffer, draw_indexed_indirect(cap), then the list's own sets, index buffer and
+  compute bind again` (`mesh_fallback::sequence`, unit-tested for order and counts). The sets point at a per-draw copy of the graphics root
+  slice with slots 56-59 = cap, command, index and vertex area addresses (`roots::publish_with`; slot 56 is new: the compute form stores nothing
+  for `slot >= cap`, so a GPU-side group count larger than the scratch is clipped, not a wild write). One 256 MiB device-local scratch
+  (`VICTORY_MESH_SCRATCH_MIB`) is reused by every draw, fenced both ways (`mesh_scratch::Hazard`); a draw holds `min(groups, fit)` meshlet slots
+  (`plan`: unit-tested that the areas fit, do not overlap, and that the emitter's store addresses equal the pull VS / index-fetch read addresses).
+  The pull VS reads its base from slice slot 59 (set 0 binding 0), not a push constant.
+- **Limits (these drop draws):** more meshlets in one draw than the scratch holds (~16k at 128 x 128); an indirect run longer than 64 commands, or a
+  GPU-counted run with `max > 1` (past the count the arguments are stale); a pipeline still compiling. Each logs `a mesh draw was not recorded`
+  / `an indirect mesh draw run is too long`.
+- **Not supported: `victory replay`.** A capture holds the mesh-form SPIR-V and `DrawMeshTasks*` commands; lowering them needs the compute form
+  retranslated from the archive plus per-draw slices. A/B this live (`victory-soak --ab-live`), not by replay.
+- **Known costs:** one render-pass close/reopen per mesh draw (a dispatch inside a pass closes it, `stream.rs` dispatch-reopen); a full barrier pair per
+  draw; scratch reuse serialises mesh draws on the GPU.

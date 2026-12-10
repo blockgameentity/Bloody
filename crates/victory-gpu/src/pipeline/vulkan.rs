@@ -593,8 +593,10 @@ fn make(
     // (amplification, domain, hull, geometry, or mesh when disabled via
     // VICTORY_MESH_SHADERS=0 or unsupported by the device) instead of skipping
     // the stage and compiling a broken fragment-only pipeline.
-    let mesh_enabled = device.extensions.mesh_shader
-        && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0");
+    // The compute mesh fallback takes the mesh stage as a pull vertex shader (`crate::mesh_fallback`).
+    let fallback = victory_shader::emit::mesh_fallback();
+    let mesh_enabled = fallback
+        || (device.extensions.mesh_shader && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0"));
     if let Some(stage) = unsupported_graphics_stage(shaders, mesh_enabled) {
         refused(
             shaders,
@@ -644,6 +646,19 @@ fn make(
                     return None;
                 }
             };
+        // The mesh stage of the compute fallback is a vertex stage that pulls the records the
+        // compute form stored (`victory_spirv_emit::mesh_pull`).
+        let (mut translation, stage) = (translation, stage);
+        let stage = if fallback && stage == 6 {
+            if victory_spirv_emit::mesh_pull::SlotLayout::of(&translation.mesh_pull).is_none() {
+                refused(shaders, &format!("mesh {hash} has no compute form to pull from"));
+                return None;
+            }
+            translation.spirv = victory_spirv_emit::mesh_pull::pull_vertex_shader(&translation.mesh_pull[2..]);
+            0u8
+        } else {
+            stage
+        };
         crate::shader_traits::note(hash, &translation.spirv);
         {
             use std::sync::atomic::{AtomicU64, Ordering};

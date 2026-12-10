@@ -150,6 +150,11 @@ pub(super) fn make(
     if shaders.len() != 2 {
         return None;
     }
+    // The compute mesh fallback draws through a pull vertex shader, which needs the vertex-input
+    // library a mesh part does not have: made whole (`vulkan::make`).
+    if victory_shader::emit::mesh_fallback() && shaders.iter().any(|s| s.stage == "mesh") {
+        return None;
+    }
     let ps = shaders.iter().find(|s| s.stage == "pixel")?;
     let (vertex_input, pre) = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
         // Mesh graphics pipelines have no vertex-input library (3-part GPL:

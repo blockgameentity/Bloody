@@ -15,8 +15,8 @@
 //! Vertex record: `1 + params` `vec4<f32>` -- position first, then one vec4
 //! per `Location` in ascending order (what `Interface::declare_outputs`
 //! declares for a mesh stage). The buffer's device address is the first
-//! 8 bytes of push constants here; the real integration reads a parameter
-//! block slot like `POINTER_CHECK_SLOT`.
+//! 8 bytes of the parameter block (set 0 binding 0) at `MESH_VERTEX_SLOT`; the
+//! same slice the compute form reads.
 
 /// Set in an entry of [`crate::driver::Translation::mesh_pull`] (and of [`pull_vertex_shader`]'s
 /// `locations`) when the output is flat-shaded.
@@ -77,7 +77,7 @@ impl SlotLayout {
 
 /// The vertex-pull vertex shader (SPIR-V 1.0 words, `PhysicalStorageBuffer64`)
 /// for records of `1 + locations.len()` vec4s: `Position`, then one `Output`
-/// per location, read from the address in push constant 0 at
+/// per location, read from the address in block slot `MESH_VERTEX_SLOT` at
 /// `address + gl_VertexIndex * stride`.
 pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     let mut m = Words::default();
@@ -87,10 +87,12 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     let v4 = m.id();
     let u32_ = m.id();
     let u64_ = m.id();
-    let pc_struct = m.id();
-    let pc_ptr = m.id();
-    let pc_var = m.id();
-    let pc_u64_ptr = m.id();
+    let arr = m.id();
+    let blk = m.id();
+    let blk_ptr = m.id();
+    let blk_var = m.id();
+    let sb_u64 = m.id();
+    let c_slot = m.id();
     let psb_v4 = m.id();
     let in_u32_ptr = m.id();
     let vertex_index = m.id();
@@ -109,6 +111,7 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     m.op(17, &[11]); // Int64
     m.op(17, &[5347]); // PhysicalStorageBufferAddresses
     m.op(10, &string("SPV_KHR_physical_storage_buffer"));
+    m.op(10, &string("SPV_KHR_storage_buffer_storage_class"));
     m.op(14, &[5348, 1]); // PhysicalStorageBuffer64 GLSL450
     let mut entry = vec![0, main]; // Vertex
     entry.extend(string("main"));
@@ -116,8 +119,12 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     entry.extend(outs.iter().map(|o| o.0));
     m.op(15, &entry);
     m.op(71, &[vertex_index, 11, 42]); // BuiltIn VertexIndex
-    m.op(71, &[pc_struct, 2]); // Block
-    m.op(72, &[pc_struct, 0, 35, 0]); // member 0 Offset 0
+    m.op(71, &[arr, 6, 8]); // ArrayStride 8
+    m.op(71, &[blk, 2]); // Block
+    m.op(72, &[blk, 0, 35, 0]); // member 0 Offset 0
+    m.op(72, &[blk, 0, 24]); // NonWritable
+    m.op(71, &[blk_var, 34, 0]); // DescriptorSet 0
+    m.op(71, &[blk_var, 33, 0]); // Binding 0
     for &(id, loc) in &outs {
         match loc {
             None => m.op(71, &[id, 11, 0]), // BuiltIn Position
@@ -135,10 +142,11 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     m.op(23, &[v4, f32_, 4]);
     m.op(21, &[u32_, 32, 0]);
     m.op(21, &[u64_, 64, 0]);
-    m.op(30, &[pc_struct, u64_]);
-    m.op(32, &[pc_ptr, 9, pc_struct]); // PushConstant
-    m.op(59, &[pc_ptr, pc_var, 9]);
-    m.op(32, &[pc_u64_ptr, 9, u64_]);
+    m.op(29, &[arr, u64_]);
+    m.op(30, &[blk, arr]);
+    m.op(32, &[blk_ptr, 12, blk]); // StorageBuffer
+    m.op(59, &[blk_ptr, blk_var, 12]);
+    m.op(32, &[sb_u64, 12, u64_]);
     m.op(32, &[psb_v4, 5349, v4]); // PhysicalStorageBuffer
     m.op(32, &[in_u32_ptr, 1, u32_]);
     m.op(59, &[in_u32_ptr, vertex_index, 1]);
@@ -147,6 +155,7 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
         m.op(59, &[out_v4_ptr, id, 3]);
     }
     m.op(43, &[u32_, c0_u32, 0]);
+    m.op(43, &[u32_, c_slot, crate::emitter::mesh_compute::MESH_VERTEX_SLOT]);
     // 64-bit stride constant (low, high).
     m.op(43, &[u64_, stride, stride_bytes as u32, (stride_bytes >> 32) as u32]);
 
@@ -158,7 +167,7 @@ pub fn pull_vertex_shader(locations: &[u32]) -> Vec<u8> {
     let label = m.id();
     m.op(248, &[label]);
     let base_ptr = m.id();
-    m.op(65, &[pc_u64_ptr, base_ptr, pc_var, c0_u32]);
+    m.op(65, &[sb_u64, base_ptr, blk_var, c0_u32, c_slot]);
     let base = m.id();
     m.op(61, &[u64_, base, base_ptr]);
     let vi = m.id();
