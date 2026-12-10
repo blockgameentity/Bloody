@@ -64,8 +64,11 @@ stalls, or faults.
 ### Priorities (user, 2026-12-10) and the mistakes that wasted a 9-hour session
 
 The goals, in this order: **(1) a lit 3D world on screen** (passes #4 G-buffer, #63 lit HDR, #80-#86,
-#108-#113, #119 final fully drawn), **(2) near-native SASS quality** of translated shaders, **(3) title
-GPU buffers in GPU memory** (not read over PCIe). 120 fps on this machine is the long-term target.
+#108-#113, #119 final fully drawn), **(2) translated shader code that beats the console's own**, not
+merely "near-native" (user, 2026-12-10: quality and performance better than the console game; Vulkan
+1.4, Rust and the CPU are the means), **(3) title GPU buffers in GPU memory** (not read over PCIe).
+Target: well beyond the console's frame rate; 120 fps on this machine. Judge every translation change
+by the generated NVIDIA code against the RDNA original, never by "it works".
 
 - **Work backwards from the black screen first.** On 2026-12-10 the G-buffer drew real geometry for
   hours while nobody looked at why every pass after it was 0%; the cause (one refused lighting-feeder
