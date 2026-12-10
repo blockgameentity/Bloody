@@ -71,6 +71,12 @@ pub trait Host {
     fn exclude(&self, _va: u64, _len: u64) {}
     /// The granules are home again (or the release was given up): imports of them are allowed.
     fn include(&self, _va: u64, _len: u64) {}
+    /// Rebuilds the console-tiled bytes of texture `id` (the VRAM image's texels, re-tiled) into the
+    /// pages of `va..va+len`, which are fresh (punched) pages. The pages are the title's: write them
+    /// through a mapping that is not PROT_NONE.
+    fn restore_texture(&self, _id: u64, _va: u64, _len: u64) -> Result<(), String> {
+        Err("no texture restore".into())
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -97,6 +103,9 @@ pub struct Stats {
     pub release_over_cap: u64,
     /// A released granule whose VRAM copy could not be read back: left PROT_NONE (never zeros).
     pub lost_granules: u64,
+    /// Texture-backed granules released / restored by a fault or an eviction (cumulative).
+    pub tex_released_granules: u64,
+    pub tex_faultback_granules: u64,
 }
 
 pub struct Executor<H: Host> {
@@ -113,6 +122,10 @@ pub struct Executor<H: Host> {
     view_starts: BTreeMap<u64, Vec<u64>>,
     demoted_log: Vec<u64>,
     rel: RelCfg,
+    texs: std::collections::BTreeMap<u64, tex::Tex>,
+    tex_of: std::collections::BTreeMap<u64, u64>,
+    /// Granules a restore already brought home (a second parked thread must retry, not fault).
+    tex_served: std::collections::BTreeSet<u64>,
     ticks: u64,
     pending: Vec<release::Pending>,
     /// Granules whose host pages are punched out: VRAM holds the only copy.
@@ -134,6 +147,9 @@ impl<H: Host> Executor<H> {
             view_starts: BTreeMap::new(),
             demoted_log: Vec::new(),
             rel: RelCfg::default(),
+            texs: Default::default(),
+            tex_of: Default::default(),
+            tex_served: Default::default(),
             ticks: 0,
             pending: Vec::new(),
             released: Default::default(),
@@ -256,6 +272,9 @@ impl<H: Host> Executor<H> {
     /// `false`: not ours, a real fault.
     pub fn on_fault(&mut self, addr: u64, held: bool) -> bool {
         let g = addr / GRANULE;
+        if let Some(answer) = self.tex_fault(g) {
+            return answer;
+        }
         match self.coh.state(g) {
             State::Vram => {}
             // Already coming home (a second thread on the same granule): the first
@@ -367,12 +386,14 @@ impl<H: Host> Executor<H> {
             }
         }
         self.release_tick();
+        self.tex_tick();
     }
 
     /// The title remaps `start..end` (its pages are other pages after this): bring home
     /// what lives in VRAM there, before the mapping changes.
     pub fn evacuate_range(&mut self, start: u64, end: u64) -> usize {
         let mut n = 0;
+        self.tex_forget_range(start, end);
         for g in (start / GRANULE)..end.div_ceil(GRANULE) {
             if self.coh.state(g) == State::Vram {
                 self.coh.evacuate_one(g);
@@ -411,6 +432,7 @@ impl<H: Host> Executor<H> {
 }
 
 mod release;
+mod tex;
 
 #[cfg(test)]
 #[path = "exec_tests.rs"]

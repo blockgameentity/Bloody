@@ -174,3 +174,54 @@ no switch needed). Then, one switch per run, `--for 90`, compare `smaps` memfd P
 1. `env VICTORY_PHYS_WINDOW_MIB=8` (watch `fallback_*`, import time per frame).
 2. `env VICTORY_PHYS_SKIP_RT=1`, then `=punch` (read `phys.rt_punched_bytes`, `phys.retired_chunks`; picture must match).
 3. devmem + `VICTORY_DEVMEM_RELEASE=1` (chunks now retire: `release.granules_total` > 0 expected, `blocked_pinned` small).
+
+## 9. Texture source-page release (`VICTORY_DEVMEM_RELEASE_TEX=1`, default off) - pass 3
+
+Done (CPU-proved): `victory-devmem/src/exec/tex.rs` (`Executor::release_texture(id, va, len)`, texture-granule states
+Pending -> Released -> restored/Lost, `tex_fault`, `unrelease_range` for eviction, `tex_forget_range` on a remap,
+counters `tex_released_granules`/`tex_faultback_granules`) and `Host::restore_texture(id, va, len)` (default: error).
+Semantics: protect + exclude + mark, then unpin + punch once the GPU passed the mark and the granules were quiet; one touch
+of any granule rebuilds the WHOLE texture (a retile walks whole mips), unprotects and re-includes; a touch before the punch
+cancels; a failed restore leaves the pages PROT_NONE (`lost_granules`), never a wrong byte. 5 real-memfd executor tests.
+
+Byte exactness (`victory-gpu/src/devmem/retile.rs`, `TexPlan`): the pages come back as `Layout::tile` of every level's rows
+(the same `Layout::detile/tile` walk the CPU detile and `texcopy` use) into zeroed pages. That equals the original bytes only
+if the title's pages held texels plus zero padding, so `TexPlan::verify_exact(memory)` (detile all levels, tile into zeros,
+compare) is the gate run on the real bytes BEFORE a texture is offered; any stray byte in padding/tail slack refuses release.
+Tests: RGBA8/BC1/BC7, 4KB_S and 64KB_S, 256/512 px, 1, 2 and 10 mips: identical; a dirtied padding byte is refused; a memfd
+punch (st_blocks 0) then restore is byte exact. Not yet in: the producer of `TexPlan` input in `victory-gpu` (candidate
+selection: complete same-format image, no `mip_shift`, no packed neighbour, every granule byte covered) and
+`LinuxHost::restore_texture` (needs the image's per-level rows: `vkCmdCopyImageToBuffer` per level into a staging buffer
+(BC: blocks via the BLOCK_TEXEL view, as the G5 gate showed), then `TexPlan::restore` and a write into the memfd through the
+side mapping; the compute re-tile shader `retile_spirv` exists for >= 4 byte elements but the CPU walk is exact and the
+copy is the cost, so the GPU shader is an optimisation of the tile half only, to measure after the first live run).
+So there is no live effect yet; the 4.4 GB duplicate row is unlocked by that wiring, not by this commit.
+
+## 10. Compressing cold memory (MADV_PAGEOUT + zswap): evaluation
+
+Machine: zswap enabled (zstd, max_pool 25 %, shrinker on), 64 GiB swapfile (11 GiB used), no zram. The counters say the pool
+is already saturated by the desktop: `zswpout 132.6M` vs `zswpwb 64.2M` (about half of stored pages written back to disk).
+Probe `scripts/pageout_probe.c` (128 MiB anon, `MADV_PAGEOUT`, then a one-word touch of every page, this machine, under load):
+| page content | pageout | fault-back mean / p50 / p99 / max |
+|---|---|---|
+| mostly zero (reserved heap, touched once) | 5.7 us/page | 4.1 / 3.9 / 7.9 / 151 us |
+| pointer/table-like | 13.7 us/page | 7.7 / 7.3 / 13.3 / 217 us |
+| random (incompressible) | 8.9 us/page | 1.8 / 1.7 / 3.6 / 27 us (bypassed zswap or swap cache) |
+| 1/3 each | 10.0 us/page | 4.9 / 3.8 / 10.6 / 134 us |
+All 127 of 128 MiB left RSS. A fault costs ~4-8 us (an in-RAM zswap hit); pageout ~6-14 us/page, i.e. 1 GiB = 1.5-3.5 s of
+one core. A page that zswap evicted to disk costs a disk read (tens to hundreds of us; the `>100 us` tail).
+Verdict: works on this desktop, but the savings are small and bounded by what is idle AND not pinned:
+- Cannot apply: anything a Vulkan import pins (phys chunks 6.9 GB, 64 MiB mapping imports), the memfd XMem pages while
+  imported (MADV_PAGEOUT does not touch shmem pinned by the driver), GPU-visible heaps.
+- Candidates: title `VirtualAlloc` anon heaps (2.2/1.2/0.6 GiB blocks, 2.5 GiB resident in the 35 s smaps), our mimalloc
+  heap, glibc arenas (1.5 GiB), `shaders.rpf.containers` (file-backed: simply `MADV_DONTNEED`/drop, re-read from disk, no swap).
+  Untouched reserved memory is never resident, so it saves nothing: the "audio heap never touched" is already free.
+- Deck: no swap by default (SteamOS has zram 1 GiB-ish only), 4 cores competing with the title: a pageout daemon burns the
+  CPU the title needs and zram eats RAM it compresses into. Only a net gain for pages idle for a long time; keep OFF there.
+- Risk: the title's heap pages are touched by the allocator on free/alloc without notice (the faults cost 4-8 us each, 2-3
+  frames' worth of 3.3 ms budget at 300 fps if a hot path hits them): never page out anything touched in the last N s.
+Number for "title pages idle more than N s": needs the live process. Measure on the runner with unprivileged clear_refs
+(`echo 1 > /proc/<pid>/clear_refs` resets Referenced; after N s read `Anonymous:` minus `Referenced:` per anon mapping in
+`/proc/<pid>/smaps`, excluding mappings whose `VmFlags` has `io`/is a memfd/imported ranges). Do N = 5, 15, 30 s during a
+steady world load; that idle-anon total is the upper bound of this idea (guess from the 35 s smaps: <= 1-1.5 GiB of the
+4.3 GiB anon, so a zstd ~2.5x ratio would free <= ~0.8 GiB, versus 4.4 GiB for texture release). Default: not implemented.

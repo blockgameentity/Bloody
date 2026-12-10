@@ -25,6 +25,9 @@ struct Real {
     gpu_done: Cell<bool>,
     fail_readback: Cell<bool>,
     log: RefCell<Vec<String>>,
+    /// What the image would give back (the retile's output), one copy of the texture's bytes.
+    image: RefCell<Vec<u8>>,
+    fail_restore: Cell<bool>,
 }
 
 fn map_at(fd: i32, at: Option<u64>, len: u64) -> u64 {
@@ -64,6 +67,8 @@ impl Real {
             gpu_done: Cell::new(true),
             fail_readback: Cell::new(false),
             log: RefCell::new(Vec::new()),
+            image: RefCell::new(Vec::new()),
+            fail_restore: Cell::new(false),
         };
         // Pseudo-random contents, written through the title's view.
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -152,6 +157,18 @@ impl Host for Real {
         m.drained = true;
         self.gpu_done.get()
     }
+    fn restore_texture(&self, _id: u64, va: u64, len: u64) -> Result<(), String> {
+        if self.fail_restore.get() {
+            return Err("image gone".into());
+        }
+        let off = (va - self.base) as usize;
+        let img = self.image.borrow();
+        // SAFETY: the side mapping covers the memfd; writing it repopulates the punched pages.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.side.add(off), len as usize) };
+        dst.copy_from_slice(&img[off..off + len as usize]);
+        self.log.borrow_mut().push("restore".into());
+        Ok(())
+    }
     fn exclude(&self, va: u64, _: u64) {
         self.log.borrow_mut().push(format!("exclude {}", (va - self.base) / GRANULE));
     }
@@ -171,7 +188,7 @@ impl Host for Real {
 }
 
 fn cfg() -> RelCfg {
-    RelCfg { enabled: true, quiet_ticks: 2, max_bytes: 1 << 30, faultback_run: 0, retries: 3 }
+    RelCfg { enabled: true, quiet_ticks: 2, max_bytes: 1 << 30, faultback_run: 0, retries: 3, tex: true }
 }
 
 fn setup(rel: RelCfg) -> Executor<Real> {
@@ -342,4 +359,83 @@ fn exclusion_precedes_the_unpin_and_a_fault_back_allows_imports_again() {
     promote(&mut e, 1);
     ticks(&mut e, 10);
     assert!(e.host().log.borrow().iter().any(|l| l == "include 0"));
+}
+
+/// Offers granules `0..n` as one texture whose image holds exactly the pages' current bytes.
+fn offer_texture(e: &mut Executor<Real>, id: u64, n: u64) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = (0..N).map(|g| e.host().title_bytes(g)).collect();
+    *e.host().image.borrow_mut() = all.concat();
+    assert!(e.release_texture(id, e.host().base, n * GRANULE));
+    all
+}
+
+#[test]
+fn a_texture_release_punches_and_one_touch_restores_the_whole_texture_exactly() {
+    let mut e = setup(cfg());
+    let all = offer_texture(&mut e, 5, 6);
+    let full = e.host().blocks_bytes();
+    assert!(e.host().guarded(0));
+    ticks(&mut e, 3);
+    assert_eq!(e.textures_released(), 1);
+    assert_eq!(e.host().blocks_bytes(), full - 6 * GRANULE, "no arena slot, no VRAM copy of ours: the host pages are freed");
+    assert!(e.released_overlaps(e.host().base, e.host().base + GRANULE));
+    assert!(e.on_fault(e.host().base + 3 * GRANULE + 9, false));
+    for g in 0..6 {
+        assert!(!e.host().guarded(g), "granule {g} is home");
+        assert_eq!(e.host().title_bytes(g), all[g as usize], "granule {g}");
+    }
+    assert_eq!((e.stats.tex_released_granules, e.stats.tex_faultback_granules), (6, 6));
+    assert_eq!(e.host().blocks_bytes(), full);
+    assert!(!e.released_overlaps(e.host().base, e.host().base + 6 * GRANULE));
+    // A second thread parked on another granule of the texture retries instead of faulting.
+    assert!(e.on_fault(e.host().base + 5 * GRANULE, false));
+    // Memory that is not a released texture is a real fault.
+    assert!(!e.on_fault(e.host().base + 9 * GRANULE, false));
+}
+
+#[test]
+fn a_touch_before_the_punch_cancels_the_texture_release() {
+    let mut e = setup(cfg());
+    offer_texture(&mut e, 1, 4);
+    assert!(e.on_fault(e.host().base, false));
+    assert!(!e.host().guarded(2));
+    ticks(&mut e, 5);
+    assert_eq!(e.textures_released(), 0);
+    assert!(e.host().log.borrow().iter().any(|l| l == "include 0"));
+}
+
+#[test]
+fn a_texture_whose_image_cannot_be_read_stays_guarded() {
+    let mut e = setup(cfg());
+    offer_texture(&mut e, 2, 2);
+    ticks(&mut e, 3);
+    e.host().fail_restore.set(true);
+    assert!(!e.on_fault(e.host().base, false));
+    assert!(e.host().guarded(1));
+    assert_eq!(e.stats.lost_granules, 2);
+    assert!(!e.on_fault(e.host().base + GRANULE, false), "and stays a fault");
+}
+
+#[test]
+fn eviction_brings_a_released_texture_home_before_the_image_goes() {
+    let mut e = setup(cfg());
+    let all = offer_texture(&mut e, 3, 4);
+    ticks(&mut e, 3);
+    assert!(e.released_overlaps(e.host().base, e.host().base + 4 * GRANULE));
+    assert!(e.unrelease_range(e.host().base + GRANULE, e.host().base + 2 * GRANULE));
+    assert!(!e.released_overlaps(e.host().base, e.host().base + 4 * GRANULE));
+    assert_eq!(e.host().title_bytes(2), all[2]);
+}
+
+#[test]
+fn a_pinned_texture_is_given_up_and_the_switch_is_off_by_default() {
+    let mut e = setup(cfg());
+    e.host().pinned.set(true);
+    offer_texture(&mut e, 4, 2);
+    ticks(&mut e, 10);
+    assert_eq!((e.textures_released(), e.stats.release_blocked), (0, 1));
+    assert!(!e.host().guarded(0), "protection was lifted");
+    let mut e = setup(RelCfg { tex: false, ..cfg() });
+    assert!(!e.release_texture(1, e.host().base, GRANULE));
+    assert!(RelCfg::parse(&|k| (k == "VICTORY_DEVMEM_RELEASE_TEX" || k == "VICTORY_DEVMEM_RELEASE").then(|| "1".to_string())).tex);
 }
