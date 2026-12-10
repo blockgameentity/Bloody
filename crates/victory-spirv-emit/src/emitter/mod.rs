@@ -378,6 +378,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) literals: std::cell::OnceCell<std::collections::HashMap<victory_shader::ir::Value, u32>>,
     /// `(canonical S#, compare)` -> its specialization constant (`sampler_pick`).
     pub(crate) sampler_specs: std::collections::HashMap<([u32; 4], bool), Id>,
+    /// Heap form under sampler state: the sampler heap slot of the unconverted (Set 1) sample being emitted.
+    pub(crate) heap_leftover_sampler: Option<Id>,
     pub(crate) root_cbvs: Vec<u8>,
     pub(crate) root_srvs: Vec<u8>,
     /// The SPIR-V boolean each of structurisation's diagrams denotes.
@@ -606,6 +608,7 @@ impl<'a> Emitter<'a> {
             samplers: Vec::new(),
             literals: std::cell::OnceCell::new(),
             sampler_specs: std::collections::HashMap::new(),
+            heap_leftover_sampler: None,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             diagrams: lanes::Diagrams::default(),
@@ -659,7 +662,7 @@ impl<'a> Emitter<'a> {
             compute_sync: None,
             lds_plan,
             desc_heap: None,
-            heap_plan: if heap_image::enabled() {
+            heap_plan: if heap_image::enabled_for(program.stage) {
                 heap_image::HeapPlan::build(program, ir, res)
             } else {
                 heap_image::HeapPlan::default()
@@ -815,7 +818,7 @@ impl<'a> Emitter<'a> {
                 if bvh::is_node_test(name) {
                     continue;
                 }
-                want_samplers |= sampler_pick::sampler_state_on()
+                want_samplers |= sampler_pick::sampler_state_on() && self.heap_plan.is_empty()
                     && (name.starts_with("image_sample") || name.starts_with("image_gather4"));
                 let img_dim = ImageDim::from_gfx10(dim).legacy();
                 let op = if name.starts_with("image_store") {

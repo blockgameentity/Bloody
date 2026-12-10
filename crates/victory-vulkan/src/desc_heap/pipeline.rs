@@ -221,3 +221,24 @@ mod tests {
         assert!(needs_legacy(&binding));
     }
 }
+
+/// Whether `spirv` declares `DescriptorHeapEXT` (capability 5128), i.e. is a
+/// heap-form module whose sampler constants are sampler heap slots.
+pub fn declares_heap(spirv: &[u32]) -> bool {
+    let mut i = 5;
+    while i < spirv.len() {
+        let (op, len) = (spirv[i] & 0xffff, (spirv[i] >> 16) as usize);
+        if len == 0 {
+            return false;
+        }
+        if op == 17 && spirv.get(i + 1) == Some(&5128) {
+            return true;
+        }
+        // Capabilities, extensions and imports come before the memory model.
+        if op == 14 {
+            return false;
+        }
+        i += len;
+    }
+    false
+}

@@ -45,7 +45,13 @@ impl Spec {
         if found.is_empty() {
             return None;
         }
-        let values = victory_shader::sampler_spec::values(&found);
+        // A heap-form module names *sampler heap slots*, not Set 1 array indices.
+        let heap = crate::desc_heap::pipeline::declares_heap(words);
+        let values = if heap {
+            found.iter().map(|e| (e.spec_id, crate::desc_heap::sampler_slots::slot_of(e.canonical))).collect()
+        } else {
+            victory_shader::sampler_spec::values(&found)
+        };
         let entries = values
             .iter()
             .enumerate()

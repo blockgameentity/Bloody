@@ -26,6 +26,7 @@
 
 mod mirror;
 pub mod pipeline;
+pub mod sampler_slots;
 pub mod sets;
 pub mod views;
 mod record;
@@ -71,6 +72,7 @@ pub fn open(device: &crate::device::Device) -> Result<bool, String> {
     match Mirror::open(device)? {
         Some(mirror) => {
             *held = Some(Box::into_raw(Box::new(mirror)) as usize);
+            sampler_slots::init(device);
             Ok(true)
         }
         None => Ok(false),

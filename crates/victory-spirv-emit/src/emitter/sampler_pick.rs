@@ -123,6 +123,22 @@ impl Emitter<'_> {
             };
             return Some(b.bitcast(self.types.i32_, spec));
         }
+        Some(self.runtime_hash(b, inst, code, compare))
+    }
+
+    /// [`Self::literal_sharp`] for the heap form.
+    pub(super) fn literal_sharp_words(&mut self, inst: &Inst, code: u8) -> Option<[u32; 4]> {
+        self.literal_sharp(inst, code)
+    }
+
+    /// The 14-bit hash bucket (`i32`) of the S# in the SGPRs from `code`, plain variant.
+    pub(super) fn runtime_bucket(&mut self, b: &mut Builder, inst: &Inst, code: u8) -> Id {
+        self.runtime_hash(b, inst, code, false)
+    }
+
+    /// The S# words in the SGPRs from `code`, hashed at run time to its bucket
+    /// (`| COMPARE_HALF` for a comparison sample).
+    fn runtime_hash(&mut self, b: &mut Builder, inst: &Inst, code: u8, compare: bool) -> Id {
         let ty = self.types.i32_;
         let keep = [0x6000_0FFFu32 | if compare { 0x7000 } else { 0 }, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];
         let mut words = [Id(0); 4];
@@ -134,12 +150,12 @@ impl Emitter<'_> {
         let h = hash_with(&mut Ids { b, ty }, words);
         let mask = b.constant_i32(((1u32 << BUCKET_BITS) - 1) as i32);
         let bucket = b.bitwise_and(ty, h, mask);
-        Some(if compare {
+        if compare {
             let half = b.constant_i32(COMPARE_HALF as i32);
             b.bitwise_or(ty, bucket, half)
         } else {
             bucket
-        })
+        }
     }
 
     /// `sampled` (a combined image sampler) with the sampler `index` of the
