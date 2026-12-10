@@ -227,6 +227,17 @@ pub fn name_of(hash: &str) -> Option<String> {
         .map(|n| short(n).to_owned())
 }
 
+/// Whether the table is loaded and the title gave `hash16` no name: a container
+/// that is not in `shaders.rpf` (the exe and DLLs carry some of their own, such as
+/// the ray-tracing structure builder's programs). `false` until the table loads.
+pub fn is_unnamed(hash: &str) -> bool {
+    INDEX.get().and_then(Option::as_ref).is_some_and(|t| unnamed_in(t, hash))
+}
+
+fn unnamed_in(table: &HashMap<String, String>, hash: &str) -> bool {
+    !table.contains_key(hash)
+}
+
 /// The title's full `"effect:entry"` name for `hash16`, if the table has one yet.
 pub fn full_name_of(hash: &str) -> Option<String> {
     INDEX
@@ -347,5 +358,18 @@ mod tests {
         assert_eq!(label("0123456789abcdef"), "0123456789abcdef");
         assert_eq!(name_of("0123456789abcdef"), None);
         assert_eq!(effect_of(b"DXBC"), None);
+    }
+}
+
+#[cfg(test)]
+mod unnamed_tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_the_archive_does_not_name_is_unnamed() {
+        let mut t = HashMap::new();
+        t.insert("5983e7a1cb6cacb2".to_owned(), "fx:PS_Foo".to_owned());
+        assert!(!unnamed_in(&t, "5983e7a1cb6cacb2"));
+        assert!(unnamed_in(&t, "0123456789abcdef"));
     }
 }

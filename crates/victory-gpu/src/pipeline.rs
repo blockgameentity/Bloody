@@ -747,11 +747,24 @@ fn skipped_shader(p: &Pipeline) -> Option<String> {
     skipped_among(&p.shaders)
 }
 
+/// Whether compute pipelines whose container is not in `shaders.rpf` (the exe's and
+/// DLLs' own programs, 0acb18d1) are bound: `VICTORY_BINARY_SHADERS=1` opts in. Off by
+/// default: with them bound, world loads crashed 55-80 s in on corrupted title data.
+fn binary_shaders_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BINARY_SHADERS").is_some_and(|v| v == "1"))
+}
+
 /// The hash of the first of `shaders` named by `VICTORY_SKIP_PIPELINES`.
 /// Every path that makes a bind from shaders (re-binds on a topology or
 /// stride change, injection into a submitted list) asks this, so a skipped
 /// pipeline cannot come back through one that kept only its shaders.
 pub(crate) fn skipped_among(shaders: &[Arc<Shader>]) -> Option<String> {
+    if !binary_shaders_enabled() {
+        if let Some(s) = shaders.iter().find(|s| s.stage == "compute" && victory_shaders::names::is_unnamed(s.hash())) {
+            return Some(s.hash().to_string());
+        }
+    }
     if pc_graphics::is_rt_shader_skipped(shaders) {
         return shaders
             .iter()
