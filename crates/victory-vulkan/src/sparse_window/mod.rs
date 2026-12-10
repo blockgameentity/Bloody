@@ -132,7 +132,10 @@ fn create(device: &Device) -> Option<Window> {
         return None;
     }
     let size = gib("VICTORY_SPARSE_WINDOW_GIB").unwrap_or(512 << 30);
-    let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or((1u64 << 40).saturating_sub(size));
+    // Direct mode: the window is `[0, 512 GiB)` (title memory is placed below it, `vm_range`,
+    // `xmem/mapping/range.rs`); otherwise the top 512 GiB under 2^40.
+    let default_origin = if direct_requested() { 0 } else { (1u64 << 40).saturating_sub(size) };
+    let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or(default_origin);
     let raw = device.device();
     // `VICTORY_SPARSE_DIRECT`: a never-bound tail so a folded base plus a u32 offset
     // and the access width stays inside the buffer (reads 0, writes dropped).

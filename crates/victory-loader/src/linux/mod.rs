@@ -32,5 +32,6 @@ pub mod tls;
 /// which is what a title's own stack walk and its `throw` both use.
 pub mod unwind;
 pub mod vm;
+pub mod vm_range;
 pub mod watch;
 pub mod watchpoints;

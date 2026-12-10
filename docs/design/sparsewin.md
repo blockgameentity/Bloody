@@ -59,7 +59,7 @@ then the caller's `u32` offset and the access width are added. Properties
   The guard returned 0 for all of these. This difference only exists for *wild*
   pointers; it cannot fault. It is the one semantic risk, see "Not proven".
 * Cost: sub, and, add (3 64-bit ALU ops) + one L1-hit load of K from the guard
-  header (`+16`, `SPARSE_HEADER_BASE_AT`) in `Header` mode, none with a fixed base.
+  header (`+24`, `SPARSE_HEADER_BASE_AT`) in `Header` mode, none with a fixed base.
   No table, no loop, no call (helpers become `Inline`: the branchless body is
   small, so the 7-13 GiB IR blow-up that made them `DontInline` does not recur).
 
@@ -75,7 +75,7 @@ wild-pointer difference ever matters (one `select` more, same helpers).
   (needs a pinned base, G10 stage 3). Both keyed in `fast_cache::PROBE_VARS` and
   `shader_cache` (new translation) and need `VICTORY_PTR_CHECK` on (the header).
 * `sanitize::open` creates the window eagerly when direct is requested, writes K at
-  header+16 before the first shader, and **fails the recorder** if the window cannot
+  header+24 before the first shader, and **fails the recorder** if the window cannot
   be made (a direct module with no K would fault). Buffer = 2^39 + PAD (window must be
   exactly 512 GiB: `VICTORY_SPARSE_WINDOW_GIB` unset).
 * Fold is wired at every raw dereference: `guarded_load/store_*`, `resolve_table_*`
@@ -157,3 +157,34 @@ queue. Unmaps (`Held::drop`) unbind with the same cost. Batch via
 1. Coverage (window on, guard still on): world load with `VICTORY_SPARSE_WINDOW=1`; read `sparse.bound/outside/unaligned/failed` in `counters-*.json`. Direct needs `outside+unaligned+failed == 0` (or the memory they name unused by shaders).
 2. Direct: same load with `VICTORY_SPARSE_WINDOW=1 VICTORY_SPARSE_DIRECT=1`, `VICTORY_GPU_TIMESTAMPS=1 VICTORY_SHADER_STATS=1`. Compare against the baseline load: Xid none, picture (`--screenshot last`, `--diff`), `passes.md` G-buffer %, top-10 slowest shaders ms/dispatch, SASS size/spills (`victory sass-board`). Pre-warm the pipelines off-lock first (all SPIR-V is cold: new translation hash).
 3. Fixed base (translator-only today): `VICTORY_SPARSE_DIRECT=0x<base>` folds against a constant that the host does not yet place the buffer at (opaque-address creation is not wired in `sparse_window`): do not run it on the card until G10 stage 3 accepts a base and `create` uses it.
+
+## Update 2026-12-10 (coordinator review)
+
+**Default form is now compare-and-select**, not the pure fold: `a' = (a - K) < 2^39 ? a : K + 2^39`. Every
+out-of-window address (the world's wild accesses) goes to the never-bound pad: reads 0, writes dropped, never onto
+a bound page, so a wild store cannot corrupt title data. Property test `tests_sparse` (200k random + edges): outside
+-> pad, inside -> unchanged. `VICTORY_SPARSE_DIRECT=fold` keeps the pure fold (diagnostic); `=0x<hex>` = select with a
+constant base; `=fold:0x<hex>` both.
+
+sassq re-score (12 hot shaders, expanded SPIR-V instrs): guard 485,561; **select 249,601 (-48.6%)**; fold 246,825
+(-49.2%); fixed-base select 227,393 (-53.2%); guard off 216,289 (-55.5%). The compare+select costs 2,776 instrs more than the fold
+over the whole set: negligible next to the 236k the table scan cost.
+
+**Header offset:** K lives at guard header **+24** (`SPARSE_HEADER_BASE_AT`); +16 is the devmem bitmap address
+(devmem 46e63860, `devmem_mark`). Direct mode must keep the `devmem_mark` call at every store/atomic site when
+`VICTORY_DEVMEM_BITMAP=1` (mark the *original* title address, before the window select).
+
+**Coverage (counted from crawl-1/crawl-3/wcap-10 logs, "imported contiguous buffer span" lines, 25 of 261 imports logged):**
+23-25 imports (590-740 MiB) at 0xf0_xxxx_xxxx (512 GiB..1 TiB), 2 (359 MiB) at 0xf4700000/0xf5200000 (the resource
+heap region, below 4 GiB), **none at 2^46.8**. The `0x75e4...`/`0x140000000`/`0x180000000` bases I first quoted are
+*image* loads (`victory_loader::linux::image`), not imports: the exe is never shown as imported in these logs, and the
+DLL images are code. So with the old origin (512 GiB..1 TiB) the two low heaps (the resource heap!) fall outside;
+with the new direct default origin 0 and size 512 GiB, the low heaps and the exe image fit, and the 0xf0.. arenas do not
+-> hence the placement change below (everything the title allocates goes under 2^39):
+* `xmem/mapping/range.rs`: in direct mode XMem arenas are capped at 2^39 (`address_range`, unit-tested).
+* `victory-loader/src/linux/vm_range.rs` (new): `VICTORY_TITLE_HEAP_BELOW_GIB=<n>` (implied 512 by
+  `VICTORY_SPARSE_DIRECT`) places `VirtualAlloc`/`map_view` reservations top-down in `[4 GiB, n GiB)` from
+  `/proc/self/maps` gaps, falling back to anywhere (unit-tested: gap order, pick, a real reservation).
+* `sparse_window`: default origin is 0 in direct mode (`VICTORY_SPARSE_ORIGIN_GIB` still overrides).
+Unmeasured: the real `sparse.outside` counter on a load (A/B step 1 below); the title's own DLL data/stack/TEB are
+host memory and never imported.

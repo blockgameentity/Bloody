@@ -20,7 +20,13 @@ pub(super) fn address_range(attributes: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (GRANULARITY, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    (1 << 32, (1 << bits.min(window_bits())) - 1)
+}
+
+/// 39 when the sparse window is in direct mode (`VICTORY_SPARSE_DIRECT`: the window covers
+/// `[0, 2^39)`, so title memory must lie inside it), else 47 (no cap).
+fn window_bits() -> u64 {
+    if std::env::var_os("VICTORY_SPARSE_DIRECT").is_some_and(|v| !v.is_empty() && v != "0") { 39 } else { 47 }
 }
 
 /// The free gaps of the address space within `lowest..=highest`, highest
@@ -102,6 +108,15 @@ pub(super) unsafe fn mmap_in_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_mode_keeps_xmem_inside_the_512_gib_window() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("VICTORY_SPARSE_DIRECT", "1") };
+        assert_eq!(address_range(0x3), (1 << 32, (1 << 39) - 1));
+        assert_eq!(address_range(0x3 | 2 << 12), (1 << 32, (1 << 39) - 1));
+        assert_eq!(address_range(0x4), (GRANULARITY, u32::MAX as usize), "32-bit memory is below 4 GiB");
+    }
 
     #[test]
     fn ranges() {

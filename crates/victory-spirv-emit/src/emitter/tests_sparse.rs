@@ -40,7 +40,7 @@ fn direct_mode_drops_the_table_scan_and_inlines_the_helpers() {
     let ((p_ops, _), (d_ops, d_ctl)) = (shape(&plain), shape(&direct));
     assert!(p_ops.get(&246).copied().unwrap_or(0) >= 1, "the plain guard loops over the table");
     assert_eq!(d_ops.get(&246).copied().unwrap_or(0), 0, "no loop in direct mode");
-    assert!(d_ops.get(&199).copied().unwrap_or(0) >= 1, "the fold masks the address");
+    assert!(d_ops.get(&169).copied().unwrap_or(0) >= 1, "the address is selected into the window");
     assert!(d_ctl.iter().all(|c| c & 2 == 0), "no DontInline helper left: {d_ctl:?}");
     assert!(direct.len() < plain.len(), "{} < {} bytes", direct.len(), plain.len());
 }
@@ -60,22 +60,56 @@ fn fold(address: u64, k: u64) -> u64 {
     k.wrapping_add(address.wrapping_sub(k) & (SPARSE_WINDOW_BYTES - 1))
 }
 
+use super::sparse_direct::{Form, model};
+
 #[test]
-fn every_address_folds_inside_the_window_and_a_window_address_is_unchanged() {
-    let k = 0x7_1234_0000u64; // an arbitrary, unaligned-to-the-window base
+fn the_default_form_sends_every_outside_address_to_the_pad_never_to_a_bound_page() {
+    let k = 0x7_1234_0000u64; // an arbitrary window base
+    let pad = k + SPARSE_WINDOW_BYTES;
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     for i in 0..200_000u64 {
         x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let wild = if i % 4 == 0 { x } else { x >> (i % 64) };
-        let f = fold(wild, k);
-        assert!(f >= k && f - k < SPARSE_WINDOW_BYTES, "{wild:#x} -> {f:#x}");
-        // Whatever a caller adds (a u32 offset plus the widest access) stays in the buffer.
-        assert!(f - k + u64::from(u32::MAX) + 64 < SPARSE_WINDOW_BYTES + SPARSE_PAD_BYTES);
-        let inside = k + (x % SPARSE_WINDOW_BYTES);
-        assert_eq!(fold(inside, k), inside);
+        let inside = wild.wrapping_sub(k) < SPARSE_WINDOW_BYTES;
+        let a = model(Form::Select, wild, k);
+        if inside {
+            assert_eq!(a, wild, "a window address is unchanged");
+        } else {
+            assert_eq!(a, pad, "{wild:#x} must go to the pad");
+        }
+        // Whatever follows (a u32 offset and the widest access) stays in the buffer;
+        // every outside address, offset included, is in the never-bound tail.
+        if !inside {
+            assert!(a + u64::from(u32::MAX) + 64 < k + SPARSE_WINDOW_BYTES + SPARSE_PAD_BYTES);
+            assert!(a - k >= SPARSE_WINDOW_BYTES, "not a window page");
+        }
     }
     for edge in [0, 1, k - 1, k, k + SPARSE_WINDOW_BYTES - 1, k + SPARSE_WINDOW_BYTES, u64::MAX] {
-        let f = fold(edge, k);
-        assert!(f >= k && f - k < SPARSE_WINDOW_BYTES);
+        let a = model(Form::Select, edge, k);
+        let inside = edge.wrapping_sub(k) < SPARSE_WINDOW_BYTES;
+        assert!(inside || a == pad);
     }
+}
+
+#[test]
+fn the_fold_form_stays_in_the_window_and_is_the_identity_inside_it() {
+    let k = 0x7_1234_0000u64;
+    for a in [0, 1, k - 8, k, k + 4096, k + SPARSE_WINDOW_BYTES + 24, u64::MAX] {
+        let f = model(Form::Fold, a, k);
+        assert!(f.wrapping_sub(k) < SPARSE_WINDOW_BYTES);
+        if a.wrapping_sub(k) < SPARSE_WINDOW_BYTES {
+            assert_eq!(f, a);
+        }
+    }
+}
+
+#[test]
+fn the_select_form_spells_a_compare_and_a_select_and_fold_a_mask() {
+    let sel = with_direct("1", || super::tests_ptr::with_ptr_check(true, guarded_store_program));
+    let fold = with_direct("fold", || super::tests_ptr::with_ptr_check(true, guarded_store_program));
+    let (s, f) = (shape(&sel).0, shape(&fold).0);
+    // OpSelect = 169, OpBitwiseAnd = 199, OpULessThan = 176.
+    assert!(s.get(&169).copied().unwrap_or(0) > f.get(&169).copied().unwrap_or(0), "select form selects");
+    assert!(s.get(&176).copied().unwrap_or(0) >= 1);
+    assert_eq!(s.get(&246).copied().unwrap_or(0), 0);
 }

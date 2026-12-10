@@ -68,7 +68,7 @@ pub const SPARSE_WINDOW_BYTES: u64 = 1 << SPARSE_WINDOW_BITS;
 pub const SPARSE_PAD_BYTES: u64 = (4 << 30) + (1 << 20);
 /// Byte offset in the guard header (the block `POINTER_CHECK_SLOT` names) of
 /// the window's device address, one `u64`, written by the host.
-pub const SPARSE_HEADER_BASE_AT: u32 = 16;
+pub const SPARSE_HEADER_BASE_AT: u32 = 24;
 
 /// Title memory's slot in the view table: which table entry a translated
 /// shader reads a title address through.
