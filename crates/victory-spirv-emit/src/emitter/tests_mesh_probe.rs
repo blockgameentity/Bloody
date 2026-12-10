@@ -250,3 +250,35 @@ fn compute_guard_helpers_inline_under_auto_only_below_the_size_cap() {
     assert_eq!(super::inline_auto::inline_helpers(&mut patched), c.len());
     assert!(crate::validate::validate(&patched).reason().is_none());
 }
+
+#[test]
+fn gfx_inline_covers_pixel_and_vertex_modules_only_under_gfx() {
+    use super::inline_auto::apply;
+    use crate::module::Stage;
+    use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_PTR_CHECK", "1") };
+    let base = super::tests_ptr::guarded_load_program();
+    let controls = |stage, mode: &str, gfx_cap: Option<&str>| {
+        // SAFETY: as above (single-threaded test body).
+        unsafe {
+            std::env::set_var("VICTORY_GUARD_INLINE", mode);
+            match gfx_cap {
+                Some(v) => std::env::set_var("VICTORY_GUARD_INLINE_GFX_MAX_KIB", v),
+                None => std::env::remove_var("VICTORY_GUARD_INLINE_GFX_MAX_KIB"),
+            }
+        }
+        let mut m = base.clone();
+        apply(stage, &mut m);
+        assert!(crate::validate::validate(&m).reason().is_none());
+        helper_controls(&m)
+    };
+    for stage in [Stage::Pixel, Stage::Vertex] {
+        assert!(controls(stage, "auto", None).iter().all(|&c| c == DONT_INLINE), "auto leaves {stage:?} alone");
+        let c = controls(stage, "gfx", None);
+        assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "gfx inlines {stage:?}: {c:?}");
+        assert!(controls(stage, "gfx", Some("0")).iter().all(|&c| c == DONT_INLINE), "gfx over the cap");
+    }
+    let c = controls(Stage::Compute, "gfx", None);
+    assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "gfx keeps auto's compute rule");
+}

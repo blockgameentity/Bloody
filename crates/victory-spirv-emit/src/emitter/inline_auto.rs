@@ -14,7 +14,22 @@ use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
 const OP_FUNCTION: u32 = 54;
 
 pub(crate) fn is_auto() -> bool {
-    std::env::var("VICTORY_GUARD_INLINE").as_deref() == Ok("auto")
+    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Ok("auto" | "gfx"))
+}
+
+/// `VICTORY_GUARD_INLINE=gfx`: `auto`, and pixel and vertex programs too (up to
+/// [`gfx_max_bytes`]). `auto` leaves them `DontInline`: `PS_Textured_Eight`
+/// (`bb2eec6d462ddbbc`, 38 ms per bind in lw4b, 427 KiB of SPIR-V) makes 357
+/// serial guard/load calls per pixel, each a call boundary the driver cannot
+/// schedule loads across.
+pub(crate) fn is_gfx() -> bool {
+    std::env::var("VICTORY_GUARD_INLINE").as_deref() == Ok("gfx")
+}
+
+/// Pixel/vertex modules up to this many bytes get inlined helpers under `gfx`
+/// (`VICTORY_GUARD_INLINE_GFX_MAX_KIB`, default 1024).
+pub(crate) fn gfx_max_bytes() -> usize {
+    std::env::var("VICTORY_GUARD_INLINE_GFX_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) << 10
 }
 
 /// Modules up to this many bytes get inlined helpers under `auto`.
@@ -44,7 +59,13 @@ pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
 
 /// The `auto` rule for a finished module of `stage`.
 pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) {
-    if is_auto() && stage == crate::module::Stage::Compute && spirv.len() <= max_bytes() {
+    use crate::module::Stage;
+    let cap = match stage {
+        Stage::Compute if is_auto() => max_bytes(),
+        Stage::Pixel | Stage::Vertex if is_gfx() => gfx_max_bytes(),
+        _ => return,
+    };
+    if spirv.len() <= cap {
         inline_helpers(spirv);
     }
 }
