@@ -8,6 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use victory_core::scenario;
 
+mod ab_live;
+mod ab_report;
+mod ab_sides;
 mod bisect_blank;
 mod bisect_hidden;
 mod bisect_world;
@@ -27,6 +30,11 @@ mod hot_shaders;
 mod milestones;
 mod milestones_report;
 mod kernel_fault;
+mod footprint;
+mod lit_world;
+mod perf;
+mod perf_log;
+mod thread_cpu;
 mod picture;
 mod picture_diff;
 mod picture_stats;
@@ -154,7 +162,9 @@ fn run() -> Result<()> {
     }
     println!("{}", gpu_lock::line_or_unknown(gpu_lock::GpuLock::from_env().as_ref()));
     // Before the watchdog arms: the warm is not part of the run's clock.
-    if let Err(why) = warm_auto::auto(&options) {
+    if options.ab.sides.is_empty()
+        && let Err(why) = warm_auto::auto(&options)
+    {
         println!("warm          skipped: {why:#}");
     }
 
@@ -163,10 +173,14 @@ fn run() -> Result<()> {
         let trials = options
             .trials
             .unwrap_or(options.repeat.unwrap_or(1))
-            .saturating_add(u64::from(options.bisect.is_some()) * 8);
+            .saturating_add(u64::from(options.bisect.is_some()) * 8)
+            .saturating_add(options.ab.sides.len() as u64);
         let work = per_trial.saturating_mul(u32::try_from(trials).unwrap_or(u32::MAX));
         let budget = work.saturating_add(Duration::from_secs(if options.bisect.is_some() {
             3600
+        } else if !options.ab.sides.is_empty() {
+            // A warm per side (16+ min each when the hashes are cold) and the RAM waits.
+            (3600 + options.ab.ram_wait.as_secs()) * options.ab.sides.len() as u64
         } else {
             60
         }));
@@ -247,6 +261,9 @@ fn run() -> Result<()> {
         let res = gpu_bisect::run(&options, &budget);
         drop(place);
         return res;
+    }
+    if !options.ab.sides.is_empty() {
+        return ab_live::run(&options, &budget);
     }
     if options.bisect_hidden.is_some() {
         return bisect_hidden::run(&options, budget.max_rss << 20);

@@ -172,15 +172,25 @@ fn with_translator(identity: &str, translator: &str) -> String {
 
 /// The translator build id of `bin` (`translate --translator-id`, static).
 pub fn translator_id(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).args(["translate", "--translator-id"]).output().ok()?;
+    translator_id_env(bin, &[])
+}
+
+/// [`translator_id`] under the environment of one side of an A/B.
+pub fn translator_id_env(bin: &Path, env: &[(String, String)]) -> Option<String> {
+    let out = Command::new(bin).args(["translate", "--translator-id"]).envs(env.iter().map(|(k, v)| (k, v))).output().ok()?;
     let id = String::from_utf8(out.stdout).ok()?.trim().to_owned();
     (out.status.success() && !id.is_empty()).then_some(id)
 }
 
 /// The tokens an index remembers, when its identity still holds for `dir`.
 pub fn load_index(dir: &Path, translator: Option<&str>) -> HashSet<String> {
+    load_index_named(dir, translator, INDEX)
+}
+
+/// [`load_index`] of the index file `name` (a side of an A/B has its own).
+pub fn load_index_named(dir: &Path, translator: Option<&str>, name: &str) -> HashSet<String> {
     let Some(translator) = translator else { return HashSet::new() };
-    let Ok(text) = std::fs::read_to_string(dir.join(INDEX)) else { return HashSet::new() };
+    let Ok(text) = std::fs::read_to_string(dir.join(name)) else { return HashSet::new() };
     let mut lines = text.lines();
     match lines.next().and_then(|l| l.strip_prefix("identity ")) {
         Some(id) if identity_holds(id, &with_translator(&identity(dir), translator)) => lines.map(str::to_owned).collect(),
@@ -190,6 +200,11 @@ pub fn load_index(dir: &Path, translator: Option<&str>) -> HashSet<String> {
 
 /// Writes the index for `dir` with `done` and the cache's identity now.
 pub fn save_index(dir: &Path, done: &HashSet<String>, translator: &str) -> Result<()> {
+    save_index_named(dir, done, translator, INDEX)
+}
+
+/// [`save_index`] to the index file `name`.
+pub fn save_index_named(dir: &Path, done: &HashSet<String>, translator: &str, name: &str) -> Result<()> {
     let mut tokens: Vec<&String> = done.iter().collect();
     tokens.sort();
     let mut text = format!("identity {}\n", with_translator(&identity(dir), translator));
@@ -198,9 +213,9 @@ pub fn save_index(dir: &Path, done: &HashSet<String>, translator: &str) -> Resul
         text.push('\n');
     }
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{INDEX}.{}.new", std::process::id()));
+    let tmp = dir.join(format!("{name}.{}.new", std::process::id()));
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(INDEX))?;
+    std::fs::rename(&tmp, dir.join(name))?;
     Ok(())
 }
 
@@ -293,6 +308,26 @@ pub fn parse_build_line(line: &str) -> Option<(usize, usize, usize, usize)> {
 
 /// The whole step: seed, merge, skip what is built, build the rest.
 pub fn auto(options: &Options) -> Result<Option<Summary>> {
+    auto_with_env(options, &[])
+}
+
+/// The index file of a warm under `env`: the plain one when it is empty.
+pub fn index_name(env: &[(String, String)]) -> String {
+    if env.is_empty() {
+        return INDEX.to_owned();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in env.iter().flat_map(|(k, v)| k.bytes().chain([b'=']).chain(v.bytes()).chain([b';'])) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    format!("warm-built-{h:016x}.idx")
+}
+
+/// [`auto`] with the translation environment of one A/B side: every switch
+/// changes the translation hash, so the side is warmed with its own env and
+/// its own built index.
+pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Option<Summary>> {
+    *LAST.get_or_init(Default::default).lock() = None;
     if !options.warm_auto || options.warm_from.is_some() || options.warm_all_used || !loads_game(&options.command) {
         return Ok(None);
     }
@@ -319,8 +354,9 @@ pub fn auto(options: &Options) -> Result<Option<Summary>> {
         return Ok(finish(s, began));
     }
     let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
-    let translator = translator_id(&bin);
-    let done = load_index(&active, translator.as_deref());
+    let translator = translator_id_env(&bin, env);
+    let index = index_name(env);
+    let done = load_index_named(&active, translator.as_deref(), &index);
     let todo: Vec<&String> = all.iter().filter(|t| !done.contains(*t)).collect();
     s.cached = all.len() - todo.len();
     if todo.is_empty() {
@@ -332,13 +368,13 @@ pub fn auto(options: &Options) -> Result<Option<Summary>> {
     std::fs::write(&pipes, todo.iter().map(|t| format!("{t}\n")).collect::<String>())?;
     let hashes: std::collections::BTreeSet<String> = todo.iter().flat_map(|t| hashes_of_token(t)).collect();
     std::fs::write(&shaders, hashes.iter().map(|h| format!("{h}\n")).collect::<String>())?;
-    println!("warm          {} pipelines to build ({} already in the index {})", todo.len(), s.cached, active.join(INDEX).display());
-    match run_translate(options, &shaders, &pipes) {
+    println!("warm          {} pipelines to build ({} already in the index {})", todo.len(), s.cached, active.join(&index).display());
+    match run_translate(options, &shaders, &pipes, env) {
         Ok(Some((_, built, refused, missing))) => {
             (s.built, s.refused, s.missing) = (built, refused, missing);
             let mut now = done;
             now.extend(todo.iter().map(|t| (*t).clone()));
-            if let Some(Err(why)) = translator.as_deref().map(|t| save_index(&active, &now, t)) {
+            if let Some(Err(why)) = translator.as_deref().map(|t| save_index_named(&active, &now, t, &index)) {
                 println!("warm          index not saved: {why:#}");
             }
         }
@@ -370,7 +406,7 @@ pub(crate) fn over_ceiling(rss_bytes: u64, max_rss_mib: u64) -> bool {
 }
 
 /// Runs `victory translate --warm` at nice 19 on every core, echoing its output.
-fn run_translate(options: &Options, shaders: &Path, pipes: &Path) -> Result<Option<(usize, usize, usize, usize)>> {
+fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String, String)]) -> Result<Option<(usize, usize, usize, usize)>> {
     let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
     let jobs = warm_jobs(std::thread::available_parallelism().map_or(8, |n| n.get()), options.max_rss).to_string();
     let mut cmd = Command::new("nice");
@@ -384,6 +420,7 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path) -> Result<Opti
             cmd.env(k, v);
         }
     }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
     #[cfg(target_os = "linux")]
     {
