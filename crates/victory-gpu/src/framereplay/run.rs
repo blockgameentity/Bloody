@@ -171,20 +171,21 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let (first, last_stream) = opts.streams.unwrap_or((0, subs.len().saturating_sub(1)));
     let last_stream = last_stream.min(subs.len().saturating_sub(1));
     let kept = super::exec::snapshots(&meta.host_args);
-    // Root-pointer targets as they were at submission (`VICTORY_REPLAY_HOST_DATA=0`: memory as read after the frame).
-    let host_data = if meta.host_data_section.is_empty() || std::env::var("VICTORY_REPLAY_HOST_DATA").is_ok_and(|v| v.trim() == "0") {
-        Vec::new()
-    } else {
-        open.blob(&meta.host_data_section).map_err(|e| e.to_string())?
+    // Root-pointer targets as they were at submission (`keep::Mode`, `VICTORY_REPLAY_HOST_DATA`).
+    let mode = if meta.host_data_section.is_empty() { None } else { super::keep::Mode::from_env() };
+    let host_data = match mode {
+        Some(_) => open.blob(&meta.host_data_section).map_err(|e| e.to_string())?,
+        None => Vec::new(),
     };
-    let (mut data_written, mut data_missed) = (0usize, 0usize);
     let mut hosts = super::exec::Hosts(loaded.hosts.clone());
+    let mut restore = mode.map(|m| super::keep::Restore::new(m, &meta.host_data, &mut hosts, moves.clone()));
     let mut fixes = super::exec::Fixes::default();
     let bound = super::exec::stream_bound();
     let mut ms = Vec::new();
     let mut slow: Vec<(u128, String)> = Vec::new();
     let skip = super::skip::Skip::from_env();
     let mut skipped_draws = 0usize;
+    let mut after_rows: Vec<(usize, super::after::Stream)> = Vec::new();
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
@@ -192,10 +193,8 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 let _ = writeln!(text, "stream {si}: left out (VICTORY_REPLAY_SKIP_STREAMS)");
                 continue;
             }
-            if !host_data.is_empty() {
-                let (w, m) = super::exec::restore_data(si, &meta.host_data, &host_data, &mut hosts);
-                data_written += w;
-                data_missed += m;
+            if let Some(r) = restore.as_mut() {
+                r.apply(si, &meta.host_data, &host_data, &mut hosts);
             }
             let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
             if !skip.is_empty() {
@@ -261,6 +260,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 }
             }
             }
+            if ms.is_empty() {
+                after_rows.push((si, super::after::read(&open.submissions[si], &mut hosts)));
+            }
         }
         ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
@@ -274,12 +276,16 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for d in &fixes.dropped {
         let _ = writeln!(text, "  {d}");
     }
-    let _ = writeln!(
-        text,
-        "root targets at submission: {} kept, {data_written} spans written back over the frames, {data_missed} in no captured range{}",
-        meta.host_data.len(),
-        if host_data.is_empty() && !meta.host_data.is_empty() { " (VICTORY_REPLAY_HOST_DATA=0: not restored)" } else { "" }
-    );
+    match &restore {
+        Some(r) => {
+            let _ = writeln!(text, "{}", r.summary(meta.host_data.len()));
+        }
+        None if !meta.host_data.is_empty() => {
+            let _ = writeln!(text, "root targets at submission: {} kept, none written back (VICTORY_REPLAY_HOST_DATA=0)", meta.host_data.len());
+        }
+        None => {}
+    }
+    super::after::report(&mut text, &after_rows);
     let _ = writeln!(text, "{}", super::exec::slowest(&slow));
     if !skip.is_empty() {
         let _ = writeln!(text, "skipped draws: {skipped_draws} ({skip:?})");
@@ -309,15 +315,28 @@ pub fn run(opts: &Options) -> Result<String, String> {
             }
         }
         let (mut wrote, mut skipped) = (0, 0);
+        let mut drawn = Vec::new();
+        let labels: std::collections::HashMap<u64, String> = meta.pipelines.iter().map(|p| (p.handle, p.label.clone())).collect();
+        let drew: std::collections::HashMap<u64, Vec<String>> = super::passes::collect(&open.submissions, &labels)
+            .into_iter()
+            .map(|(raw, p)| (raw, p.shaders.into_keys().collect()))
+            .collect();
         for (i, raw) in order.iter().enumerate() {
             let Some(image) = images.get(raw) else { continue };
             match victory_vulkan::readback::read_image_rgba_tracked(device, image) {
                 Ok((w, h, rgba)) => {
                     let png = victory_vulkan::png::rgba_png(w, h, &rgba);
                     let name = format!("pass-{i:03}-{raw:x}.png");
-                    let lit = rgba.chunks_exact(4).filter(|p| p.iter().any(|b| *b != 0)).count();
+                    // RGB, as the live `passes.md` counts (`target::shown`): an alpha-only target
+                    // (`wcap-6` G-buffer: RGB 0, alpha up to 0.5) is not drawn.
+                    let px = u64::from(w) * u64::from(h);
+                    let pct = |n: usize| 100.0 * n as f64 / px.max(1) as f64;
+                    let lit = rgba.chunks_exact(4).filter(|p| p[..3].iter().any(|b| *b != 0)).count();
+                    let any = rgba.chunks_exact(4).filter(|p| p.iter().any(|b| *b != 0)).count();
                     let fmt = meta.images.iter().find(|r| r.handle == *raw).map_or(0, |r| r.format);
-                    let _ = writeln!(text, "  {name}  {w}x{h} fmt {fmt}  non-zero {:.2}%", 100.0 * lit as f64 / (u64::from(w) * u64::from(h)).max(1) as f64);
+                    let _ = writeln!(text, "  {name}  {w}x{h} fmt {fmt}  non-zero {:.2}% (with alpha {:.2}%)", pct(lit), pct(any));
+                    let format = crate::target::shown::format_name(fmt);
+                    drawn.push(super::fidelity::Target { name: name.trim_end_matches(".png").to_owned(), w, h, format, pct: pct(lit), shaders: drew.get(raw).cloned().unwrap_or_default() });
                     std::fs::write(dir.join(&name), &png).map_err(|e| e.to_string())?;
                     if meta.presented_image == Some(*raw) {
                         std::fs::write(dir.join("presented.png"), &png).map_err(|e| e.to_string())?;
@@ -331,6 +350,19 @@ pub fn run(opts: &Options) -> Result<String, String> {
             }
         }
         let _ = writeln!(text, "wrote {wrote} pass target PNGs to {} ({skipped} not readable)", dir.display());
+        match super::fidelity::live_file(&opts.capture) {
+            Some(f) => match std::fs::read_to_string(&f) {
+                Ok(md) => {
+                    super::fidelity::compare(&mut text, &super::fidelity::parse(&md), &drawn, &f);
+                }
+                Err(e) => {
+                    let _ = writeln!(text, "fidelity: {}: {e}", f.display());
+                }
+            },
+            None => {
+                let _ = writeln!(text, "fidelity: no live passes.md beside the capture (VICTORY_PASS_TARGETS=1 on the capturing soak, or VICTORY_REPLAY_LIVE_PASSES=<file>)");
+            }
+        }
     }
     drop((pipelines, views, images));
     Ok(text)

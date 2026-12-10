@@ -8,8 +8,11 @@
 //! first, in the report, not buried).
 
 pub mod cb;
+mod after;
 mod exec;
+mod fidelity;
 mod handoff;
+mod keep;
 mod reloc;
 mod retranslate;
 mod memory;
@@ -228,6 +231,8 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
                 (*buffer, *offset, if *indexed { 5 } else { 4 }, format!("draw_indirect count={count} indexed={indexed}"))
             }
             CmdRec::DispatchIndirect { buffer, offset } => (*buffer, *offset, 3, "dispatch_indirect".to_owned()),
+            // The first record's three group counts (a run of `count` records at stride 12).
+            CmdRec::DrawMeshTasksIndirect { buffer, offset, count } => (*buffer, *offset, 3, format!("draw_mesh_tasks_indirect count={count}")),
             CmdRec::DrawMeshTasks { x, y, z } | CmdRec::Dispatch { x, y, z } => {
                 let _ = writeln!(s, "  #{ci} {} {x}x{y}x{z} (direct)", c.name());
                 continue;

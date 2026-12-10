@@ -1,0 +1,108 @@
+//! What the replay's own GPU left in the indirect records of a stream, read back from the
+//! replay's mappings once the stream finished.
+//!
+//! A world frame's mesh draws read group counts the culling compute of the same stream
+//! writes (`wcap-6` submission 75: 499 `draw_mesh_tasks_indirect`, all `[0, 1, 1]` after the
+//! frame and at submission). Neither copy says what the replay drew; this does: per stream,
+//! how many indirect draws found a non-zero record after the stream, and how many groups.
+
+use std::fmt::Write as _;
+
+use victory_vulkan::capture::CmdRec;
+use victory_vulkan::capture::args::{self, Kind};
+
+use super::exec::Mem;
+
+/// One stream's indirect draws as the replay left them.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Stream {
+    pub draws: usize,
+    /// Draws with at least one non-empty record.
+    pub live: usize,
+    /// Mesh-task groups (or vertices x instances) over all records.
+    pub work: u64,
+    pub unreadable: usize,
+}
+
+/// The work one record asks for: `x * y * z` groups, `count * instances` vertices.
+fn work(kind: Kind, record: &[u8]) -> u64 {
+    let w: Vec<u64> = record.chunks_exact(4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
+    match kind {
+        Kind::Groups => w.iter().take(3).product(),
+        Kind::Draw | Kind::DrawIndexed => w.first().copied().unwrap_or(0) * w.get(1).copied().unwrap_or(0),
+    }
+}
+
+/// Reads back every indirect draw record of `sub` (dispatches are not counted).
+pub(crate) fn read(sub: &[CmdRec], mem: &mut dyn Mem) -> Stream {
+    let mut s = Stream::default();
+    for rec in sub {
+        if matches!(rec, CmdRec::DispatchIndirect { .. }) {
+            continue;
+        }
+        let Some((kind, buffer, offset, count)) = args::of(rec) else { continue };
+        s.draws += 1;
+        let stride = kind.stride();
+        let Some(bytes) = mem.bytes(buffer, offset, stride * u64::from(count.max(1))) else {
+            s.unreadable += 1;
+            continue;
+        };
+        let total: u64 = bytes.chunks(stride as usize).map(|r| work(kind, r)).sum();
+        if total > 0 {
+            s.live += 1;
+        }
+        s.work = s.work.saturating_add(total);
+    }
+    s
+}
+
+/// The report: totals, then each stream that has indirect draws.
+pub(crate) fn report(text: &mut String, streams: &[(usize, Stream)]) {
+    let draws: usize = streams.iter().map(|(_, s)| s.draws).sum();
+    if draws == 0 {
+        return;
+    }
+    let live: usize = streams.iter().map(|(_, s)| s.live).sum();
+    let unreadable: usize = streams.iter().map(|(_, s)| s.unreadable).sum();
+    let _ = writeln!(text, "indirect draws as the replay's GPU left their records: {live} of {draws} non-empty ({unreadable} unreadable)");
+    let rows: Vec<String> = streams
+        .iter()
+        .filter(|(_, s)| s.draws > 0)
+        .map(|(si, s)| format!("{si}:{}/{} ({} work)", s.live, s.draws, s.work))
+        .collect();
+    let _ = writeln!(text, "  by stream (non-empty/draws): {}", rows.join(" "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Buf(Vec<u8>);
+    impl Mem for Buf {
+        fn bytes(&mut self, buffer: u64, offset: u64, len: u64) -> Option<&mut [u8]> {
+            (buffer == 1).then_some(())?;
+            self.0.get_mut(offset as usize..(offset + len) as usize)
+        }
+    }
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn counts_the_draws_the_gpu_gave_work_and_skips_dispatches() {
+        let mut mem = Buf([words(&[0, 1, 1]), words(&[623, 1, 1]), words(&[4, 2, 1])].concat());
+        let sub = [
+            CmdRec::DrawMeshTasksIndirect { buffer: 1, offset: 0, count: 1 },
+            CmdRec::DrawMeshTasksIndirect { buffer: 1, offset: 12, count: 1 },
+            CmdRec::DispatchIndirect { buffer: 1, offset: 24 },
+            CmdRec::DrawMeshTasksIndirect { buffer: 9, offset: 0, count: 1 },
+        ];
+        let s = read(&sub, &mut mem);
+        assert_eq!(s, Stream { draws: 3, live: 1, work: 623, unreadable: 1 });
+        let mut text = String::new();
+        report(&mut text, &[(75, s)]);
+        assert!(text.contains("1 of 3 non-empty (1 unreadable)"), "{text}");
+        assert!(text.contains("75:1/3 (623 work)"), "{text}");
+    }
+}
