@@ -186,7 +186,7 @@ pub fn vs_line(prev_json: &str, now: &LitWorld) -> Option<String> {
             })
         })
         .collect();
-    (!cells.is_empty()).then(|| format!("  lit-world  {}", cells.join(" | ")))
+    (!cells.is_empty()).then(|| format!("delta lit    : {}", cells.join(" | ")))
 }
 
 #[cfg(test)]

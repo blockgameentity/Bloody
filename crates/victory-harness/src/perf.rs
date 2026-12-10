@@ -198,6 +198,33 @@ fn threads(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
     p.threads = out;
 }
 
+/// `"key":number` after `"perf":{` in a previous report.json.
+fn prev_num(prev_json: &str, key: &str) -> Option<f64> {
+    let body = &prev_json[prev_json.find("\"perf\":{")?..];
+    let k = format!("\"{key}\":");
+    let v = &body[body.find(&k)? + k.len()..];
+    v[..v.find([',', '}'])?].parse().ok()
+}
+
+/// `--vs` line: fps and GPU ms/frame against a previous `report.json`.
+pub fn vs_line(prev_json: &str, now: &Perf) -> Option<String> {
+    let cell = |name: &str, key: &str, now: Option<f64>, digits: usize| {
+        let before = prev_num(prev_json, key);
+        (before.is_some() || now.is_some()).then(|| format!("{name} {} -> {}", opt(before, digits), opt(now, digits)))
+    };
+    let steady = now.steady_frames.map(|f| f / now.steady_s.max(1e-9));
+    let cells: Vec<String> = [
+        cell("fps p50", "fps_p50", now.fps_p50, 1),
+        cell("1% low", "fps_low1", now.fps_low1, 1),
+        cell("GPU ms/frame", "gpu_ms_frame", now.gpu_ms_frame, 2),
+        cell("steady fps", "steady_fps", steady, 1),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!cells.is_empty()).then(|| format!("delta perf   : {}", cells.join(" | ")))
+}
+
 fn opt(v: Option<f64>, digits: usize) -> String {
     v.filter(|v| v.is_finite()).map_or_else(|| "?".to_owned(), |v| format!("{v:.digits$}"))
 }
@@ -271,7 +298,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"threads\":[{}],\"pipelines\":[{}]}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"threads\":[{}],\"pipelines\":[{}]}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -279,6 +306,7 @@ impl Perf {
             self.ran_s,
             self.steady_s,
             n(self.steady_frames),
+            n(self.steady_frames.map(|f| f / self.steady_s.max(1e-9))),
             n(self.gpu_ms_frame),
             n(self.gpu_busy_pct),
             self.gpu_blocks,
@@ -337,6 +365,18 @@ mod tests {
         assert!(text.contains("perf cpu") && text.contains("guest-19 20.00 ms"), "{text}");
         assert!(text.contains("ms/bind"), "{text}");
         assert!(p.json().contains("\"gpu_blocks\":"));
+    }
+
+    #[test]
+    fn vs_line_compares_with_a_previous_report() {
+        let names = HashMap::new();
+        let w = WindowStats::parse(include_str!("../fixtures/window-stats.json"));
+        let p = compute(&Inputs { log: LOG, window: Some(&w), snaps: &snaps(), names: &names, ran_s: 98.5 });
+        let prev = format!("{{\"perf\":{}}}", p.json());
+        let line = vs_line(&prev, &p).unwrap();
+        assert!(line.starts_with("delta perf   : fps p50 1000.0 -> 1000.0"), "{line}");
+        assert!(line.contains("steady fps 20.0 -> 20.0"), "{line}");
+        assert!(vs_line("{}", &Perf::default()).is_none());
     }
 
     #[test]
