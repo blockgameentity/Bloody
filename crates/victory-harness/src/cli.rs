@@ -76,6 +76,9 @@ pub struct Options {
     pub vram: Option<u64>,
     /// `--max-vram MiB`: stop the run when the card's used VRAM (or the child's own) passes it (`vram_watch`).
     pub max_vram: Option<u64>,
+    /// `--profile-threads <glob,...>` and `--profile-hz` (`profiler`).
+    pub profile_threads: Vec<String>,
+    pub profile_hz: u32,
     pub timeline: Option<PathBuf>,
     pub period: Duration,
     pub period_set: bool,
@@ -252,6 +255,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         rss_clamped: None,
         vram: Some(1024),
         max_vram: None,
+        profile_threads: Vec::new(),
+        profile_hz: crate::profiler::DEFAULT_HZ,
         timeline: None,
         period: Duration::from_millis(250),
         period_set: false,
@@ -367,6 +372,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--max-rss" | "--max-pss" => options.max_rss = value("--max-rss")?.parse()?,
             "--vram" => options.vram = Some(value("--vram")?.parse()?),
             "--no-vram" => options.vram = None,
+            "--profile-threads" => options.profile_threads = value("--profile-threads")?.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
+            "--profile-hz" => options.profile_hz = value("--profile-hz")?.trim().parse().context("--profile-hz wants Hz")?,
             "--max-vram" => options.max_vram = Some(value("--max-vram")?.trim().parse().context("--max-vram wants MiB")?),
             "--cpu" => options.cpu = true,
             "--window" => options.window = true,

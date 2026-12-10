@@ -1,0 +1,263 @@
+//! `--profile-threads <name-glob,...> [--profile-hz 499]`: a sampling profiler for named child
+//! threads, for the question "where does the title's submit thread spend its time in our code",
+//! without `perf` call graphs (`perf_event_paranoid=2` allows no call graphs, and `perf` is not
+//! installed here).
+//!
+//! How: during the steady window (second half of `--for`) a sampler thread of the soak wakes
+//! `hz` times a second and, for each thread whose `comm` matches a glob, `PTRACE_SEIZE`s it,
+//! `PTRACE_INTERRUPT`s it, reads `rip` and the stack's return-address candidates
+//! (`ptrace_frames::scan`, the stall report's scan), and `PTRACE_DETACH`es. SEIZE/INTERRUPT, not
+//! ATTACH: no SIGSTOP is sent, so a sampled thread's sleeps and syscalls are not interrupted with
+//! EINTR. Stacks are folded and named after the run (`profile_fold`, `ptrace_frames::Namer` =
+//! addr2line), written as `<out>/profile-<thread>.folded` and summarised in a `profile` section.
+//!
+//! Overhead, measured and reported (`profile` line: stopped ms, % per thread): the sampled thread is stopped for
+//! ~90 us per sample (measured on a `sleep` child: 87 us), so 199 Hz (default, under 2 %) costs that thread ~1.7 %,
+//! 499 Hz ~4.4 %, and every other thread nothing;
+//! 99 Hz ~0.9 %. The tracee runs again as soon as the registers and stack are read.
+//! Title (guest) code is not in a file mapping: its frames stay raw addresses.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use crate::profile_fold::{Folded, Sample, glob};
+
+pub const DEFAULT_HZ: u32 = 199;
+const TOP: usize = 30;
+
+/// What the sampler thread collected.
+#[derive(Default)]
+struct Raw {
+    samples: BTreeMap<String, Vec<Sample>>,
+    execs: Vec<crate::ptrace_frames::Exec>,
+    stopped: Duration,
+    began: Option<Instant>,
+}
+
+/// The profile of a run: folded stacks per thread and the measured cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub threads: Vec<Folded>,
+    pub hz: u32,
+    pub stopped_ms: f64,
+    pub span_s: f64,
+    pub files: Vec<PathBuf>,
+}
+
+impl Profile {
+    /// Share of the span the sampled threads were stopped, summed over threads, per thread.
+    pub fn overhead_pct(&self) -> f64 {
+        let n = self.threads.len().max(1) as f64;
+        if self.span_s > 0.0 { 100.0 * self.stopped_ms / 1000.0 / self.span_s / n } else { 0.0 }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!(
+            "profile       {} thread(s) at {} Hz over {:.1} s; sampled threads stopped {:.0} ms in total = {:.2}% overhead per thread, 0% elsewhere",
+            self.threads.len(),
+            self.hz,
+            self.span_s,
+            self.stopped_ms,
+            self.overhead_pct()
+        )];
+        for t in &self.threads {
+            out.extend(t.lines(TOP));
+        }
+        for f in &self.files {
+            out.push(format!("  folded stacks {}", f.display()));
+        }
+        out
+    }
+
+    pub fn json(&self) -> String {
+        let threads: Vec<String> = self
+            .threads
+            .iter()
+            .map(|t| {
+                let rows: Vec<String> = t
+                    .table(TOP)
+                    .iter()
+                    .map(|(f, s, i)| format!("{{\"frame\":{},\"self\":{s},\"inclusive\":{i}}}", crate::report::json_quoted(f)))
+                    .collect();
+                format!("{{\"thread\":{},\"samples\":{},\"top\":[{}]}}", crate::report::json_quoted(&t.thread), t.samples, rows.join(","))
+            })
+            .collect();
+        format!("{{\"hz\":{},\"span_s\":{:.2},\"stopped_ms\":{:.1},\"overhead_pct\":{:.3},\"threads\":[{}]}}", self.hz, self.span_s, self.stopped_ms, self.overhead_pct(), threads.join(","))
+    }
+}
+
+/// The soak's handle: starts the sampler at the steady window and collects it at the end.
+pub struct Profiler {
+    globs: Vec<String>,
+    hz: u32,
+    start_at: Duration,
+    stop: Arc<AtomicBool>,
+    raw: Arc<Mutex<Raw>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Profiler {
+    /// `start_at`: child time at which sampling begins (the `--for` midpoint).
+    pub fn new(globs: &[String], hz: u32, start_at: Duration) -> Profiler {
+        Profiler { globs: globs.to_vec(), hz: hz.clamp(1, 2000), start_at, stop: Arc::new(AtomicBool::new(false)), raw: Arc::default(), handle: None }
+    }
+
+    pub fn on(&self) -> bool {
+        !self.globs.is_empty()
+    }
+
+    /// Called about once a second with the child's time.
+    pub fn tick(&mut self, pid: u32, elapsed: Duration) {
+        if self.on() && self.handle.is_none() && elapsed >= self.start_at {
+            let (globs, hz, stop, raw) = (self.globs.clone(), self.hz, Arc::clone(&self.stop), Arc::clone(&self.raw));
+            self.handle = std::thread::Builder::new().name("profiler".into()).spawn(move || sampler(pid, &globs, hz, &stop, &raw)).ok();
+        }
+    }
+
+    /// Stops sampling, names and folds the stacks, writes the `.folded` files into `out`.
+    pub fn finish(&mut self, out: &Path) -> Option<Profile> {
+        self.stop.store(true, Ordering::Release);
+        self.handle.take()?.join().ok()?;
+        let raw = std::mem::take(&mut *self.raw.lock());
+        let span_s = raw.began.map_or(0.0, |b| b.elapsed().as_secs_f64());
+        let mut namer = crate::ptrace_frames::Namer::default();
+        let mut p = Profile { hz: self.hz, stopped_ms: raw.stopped.as_secs_f64() * 1e3, span_s, ..Profile::default() };
+        for (thread, samples) in &raw.samples {
+            let folded = Folded::fold(thread, samples, &mut |a| namer.name(&raw.execs, a));
+            let file = out.join(format!("profile-{}.folded", thread.replace(['/', ' '], "_")));
+            if std::fs::write(&file, folded.text()).is_ok() {
+                p.files.push(file);
+            }
+            p.threads.push(folded);
+        }
+        (!p.threads.is_empty()).then_some(p)
+    }
+}
+
+fn sampler(pid: u32, globs: &[String], hz: u32, stop: &AtomicBool, raw: &Mutex<Raw>) {
+    let period = Duration::from_secs_f64(1.0 / f64::from(hz));
+    raw.lock().began = Some(Instant::now());
+    let (mut targets, mut refreshed) = (Vec::new(), None::<Instant>);
+    let mut mem = None;
+    let mut next = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        if refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            refreshed = Some(Instant::now());
+            targets = targets_of(pid, globs);
+            raw.lock().execs = std::fs::read_to_string(format!("/proc/{pid}/maps")).map(|m| crate::ptrace_frames::executables(&m)).unwrap_or_default();
+            mem = std::fs::File::open(format!("/proc/{pid}/mem")).ok();
+        }
+        let execs = raw.lock().execs.clone();
+        for (tid, name) in &targets {
+            let t0 = Instant::now();
+            let sample = mem.as_ref().and_then(|m| sample_one(*tid, m, &execs));
+            let cost = t0.elapsed();
+            let mut r = raw.lock();
+            r.stopped += cost;
+            if let Some(s) = sample {
+                r.samples.entry(name.clone()).or_default().push(s);
+            }
+        }
+        next += period;
+        match next.checked_duration_since(Instant::now()) {
+            Some(wait) => std::thread::sleep(wait),
+            None => next = Instant::now(),
+        }
+    }
+}
+
+/// `(tid, comm)` of the threads whose name matches one of `globs`.
+fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    let mut v: Vec<(i32, String)> = tasks
+        .flatten()
+        .filter_map(|e| {
+            let tid: i32 = e.file_name().to_string_lossy().parse().ok()?;
+            let name = std::fs::read_to_string(e.path().join("comm")).ok()?.trim().to_owned();
+            globs.iter().any(|g| glob(g, &name)).then_some((tid, name))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn sample_one(tid: i32, mem: &std::fs::File, execs: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
+    let null = std::ptr::null_mut::<libc::c_void>;
+    // SAFETY: the soak is the child's parent (Yama ptrace_scope=1 allows it); this thread seized
+    // `tid`, stops it, reads registers and detaches before returning, as `procfs`' fallback does.
+    unsafe {
+        if libc::ptrace(libc::PTRACE_SEIZE, tid, null(), null()) != 0 {
+            return None;
+        }
+        let mut sample = None;
+        if libc::ptrace(libc::PTRACE_INTERRUPT, tid, null(), null()) == 0 && stopped(tid) {
+            let mut regs: libc::user_regs_struct = std::mem::zeroed();
+            if libc::ptrace(libc::PTRACE_GETREGS, tid, null(), (&raw mut regs).cast::<libc::c_void>()) == 0 {
+                sample = Some(Sample { rip: regs.rip, rets: crate::ptrace_frames::scan(mem, execs, regs.rsp) });
+            }
+        }
+        libc::ptrace(libc::PTRACE_DETACH, tid, null(), null());
+        sample
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn stopped(tid: i32) -> bool {
+    let until = Instant::now() + Duration::from_millis(20);
+    let mut status: libc::c_int = 0;
+    while Instant::now() < until {
+        // SAFETY: the caller seized `tid`.
+        match unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) } {
+            r if r == tid => return libc::WIFSTOPPED(status),
+            r if r < 0 => return false,
+            _ => std::thread::yield_now(),
+        }
+    }
+    false
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn sample_one(_: i32, _: &std::fs::File, _: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_text_json_and_overhead() {
+        let t = Folded::fold("title-main", &vec![Sample { rip: 1, rets: vec![] }; 4], &mut |_| "f".into());
+        let p = Profile { threads: vec![t], hz: 499, stopped_ms: 200.0, span_s: 10.0, files: vec![] };
+        assert!((p.overhead_pct() - 2.0).abs() < 1e-9);
+        assert!(p.lines()[0].contains("2.00% overhead"));
+        assert!(p.json().contains("\"thread\":\"title-main\""));
+    }
+
+    #[test]
+    fn a_child_threads_stack_is_sampled_and_the_thread_keeps_running() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut p = Profiler::new(&["*".to_owned()], 200, Duration::ZERO);
+        p.tick(child.id(), Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(400));
+        let dir = std::env::temp_dir().join(format!("victory-profile-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prof = p.finish(&dir);
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        assert!(alive, "sampling must not kill or stop the child");
+        let prof = prof.expect("samples from a sleeping child (ptrace is allowed on our own child)");
+        assert!(prof.threads[0].samples > 10, "{}", prof.threads[0].samples);
+        eprintln!("profile test: {} samples, {:.0} ms stopped, {:.2}% overhead", prof.threads[0].samples, prof.stopped_ms, prof.overhead_pct());
+        assert!(prof.overhead_pct() < 50.0);
+        assert!(!prof.files.is_empty() && prof.files[0].exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

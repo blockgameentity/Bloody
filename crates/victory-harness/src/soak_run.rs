@@ -174,7 +174,7 @@ pub fn soak_with_env(
     let mut pss_sampled = Instant::now();
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
     let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path())).with_counters(paths.counters.clone());
-    let (mut idle_probe, mut vram_watch) = (crate::idle_probe::Probe::new(&options.idle_probe, options.for_duration / 2), crate::vram_watch::Watch::new(options.max_vram));
+    let (mut idle_probe, mut vram_watch, mut profiler) = (crate::idle_probe::Probe::new(&options.idle_probe, options.for_duration / 2), crate::vram_watch::Watch::new(options.max_vram), crate::profiler::Profiler::new(&options.profile_threads, options.profile_hz, options.for_duration / 2));
     let mut lit_clock = crate::lit_clock::LitClock::new(&options.out, options.lit_threshold);
     let (mut lit_sampled, mut stalled) = (Instant::now(), false);
     let mut stall_kind = String::new();
@@ -264,6 +264,7 @@ pub fn soak_with_env(
         if lit_sampled.elapsed() >= PSS_CLOCK {
             lit_sampled = Instant::now();
             idle_probe.tick(child.id(), began.elapsed());
+            profiler.tick(child.id(), began.elapsed());
             lit_clock.poll(child_began.elapsed().as_secs_f64());
         }
 
@@ -381,6 +382,7 @@ pub fn soak_with_env(
     };
 
     let ran = began.elapsed();
+    let profile = profiler.finish(&options.out);
     let vram = vram_sampler.finish();
     // Wait for reader threads to drain the final fault/backtrace lines BEFORE cloning `tail`.
     // Bounded grace prevents a leaked grandchild fd from hanging the harness.
@@ -515,10 +517,7 @@ pub fn soak_with_env(
         .unwrap_or_default();
 
     let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
-    if !idle_probe.done.is_empty() {
-        footprint.get_or_insert_with(Default::default).idle = idle_probe.done.clone();
-    }
-    vram_watch.apply(&mut footprint);
+    crate::footprint::attach(&mut footprint, &idle_probe.done, &vram_watch);
     let mut report = Report {
         ran,
         status,
@@ -585,6 +584,7 @@ pub fn soak_with_env(
             .zip(frame_capture_dir.as_deref())
             .map(|(asked, dir)| crate::frame_capture::FrameCapture::collect(asked, dir)),
         golden,
+        profile,
         pending_at: crate::pending_at::PendingAt::load(std::path::Path::new(&log_file)),
         blocker: (options.frame_dump || passes_md_path.exists())
             .then(|| crate::blocker::Blocker::load(&options.out, Some(std::path::Path::new(&log_file)))),
