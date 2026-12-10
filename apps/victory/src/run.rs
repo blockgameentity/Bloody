@@ -625,10 +625,10 @@ fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
 
 /// Binds imports of the title's acceleration-structure builder to the
 /// wrappers that answer its compacted-size queries, when they are on.
-#[cfg(windows)]
+#[cfg(any(windows, target_arch = "x86_64"))]
 struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_arch = "x86_64"))]
 impl victory_loader::ImportResolver for BuilderWatch<'_> {
     fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
         use victory_loader::{Provenance, Resolution};
@@ -1182,6 +1182,9 @@ pub fn run(
     // and every soak sat through the intro movie in real time.
     victory_hle::modules::bink::announce();
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // The builder's two methods get the size-answering wrappers (`VICTORY_BVH_BUILDER=1`).
+    #[cfg(target_arch = "x86_64")]
+    let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",

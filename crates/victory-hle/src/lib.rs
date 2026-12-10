@@ -54,7 +54,7 @@ pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 /// The title's acceleration-structure builder, watched for sizes answered at
 /// its call (`VICTORY_BVH_SIZE_ANSWER`).
-#[cfg(windows)]
+#[cfg(any(windows, target_arch = "x86_64"))]
 pub use victory_gpu::dxr;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;

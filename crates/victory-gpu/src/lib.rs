@@ -72,8 +72,10 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
-#[cfg(windows)]
+#[cfg(any(windows, target_arch = "x86_64"))]
 pub mod dxr;
+#[cfg(any(windows, target_arch = "x86_64"))]
+mod dxr_bounds;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
