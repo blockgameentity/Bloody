@@ -262,7 +262,7 @@ Runner commands (one game load each, PSS counted; `HEAVY_EXCLUSIVE=1`, `--max-rs
 ```
 A: VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1 VICTORY_DEVMEM_RELEASE=1                              (buffers only)
 B: A + VICTORY_DEVMEM_RELEASE_TEX=1
-C: B + VICTORY_MIP_CLAMP=1                                                                      (O14 VRAM saver: half-res, expect refused.mip_shift to rise)
+C: B + VICTORY_MIP_CLAMP=1                                                                      (O14 VRAM saver, quarter-size images: expect refused.mip_shift to rise)
 scripts/gpu env VICTORY_GATES= cargo nextest run -p victory-vulkan --run-ignored only read_levels   (device test, once)
 ```
 Read from report/counters: `devmem.tex.candidates/offered`, each `refused.*` (the mip_shift share says how much C is worth),
@@ -270,3 +270,42 @@ Read from report/counters: `devmem.tex.candidates/offered`, each `refused.*` (th
 textures are never CPU-read after upload; any storm means a CPU reader of released texture pages, e.g. a re-upload),
 PSS vs A, frame time p50/p99, and `devmem.tex.refused.image_mismatch` must be 0 or small and explainable. Abort condition:
 `faultback.failed > 0` or a SIGSEGV at a released texture address.
+
+## 12. Full-resolution textures: VRAM estimate and eviction as the safety net
+
+Correction: with the O14 clamp off the eligible textures' images are ~4x larger (the clamped image was the chain from
+mip 1 = 1/4 of the full chain), not 4/3.
+
+**Estimate (lw-on, clamp was ON in that run)**: `image.live_bytes` 4447 MiB (35,145 images). Per `memfoot.md`: 677 wc-streamed
+textures = 2071 MiB (avg 3.06 MiB: large, the O14 candidates) and 42,816 cached textures = 1516 MiB (avg 36 KiB: far
+below 1024 px, not eligible). If all 677 are eligible (upper bound): 2071 -> ~8280 MiB, +6.2 GB, total VRAM 8.9 -> ~15 GB, over 55 %
+of a 22 GB budget (12.1 GB) so eviction WILL run. If half are: +3.1 GB, ~12 GB. Lower bound: others in the 1516 MiB being eligible
+only adds. The logs hold no per-image size histogram, so this is a range (+3 .. +6.2 GB), now measurable: new counters
+`footprint.vram.o14_eligible_n/bytes` (uploaded read-only textures the clamp would halve, at their current size: multiply by 4 for
+what a clamped run held) and `footprint.vram.textures_bytes`.
+
+**Eviction as the safety net, checked (target/residency.rs, victory-vulkan/src/budget.rs)**
+- Budget: `heap_budget` of VK_EXT_memory_budget is the per-process estimate the driver gives *after* other processes' usage
+  (it shrinks when the desktop / VRChat allocate); `heap_usage` is this process only. The trigger `usage > 55 % of budget` is therefore
+  relative to what is left for us. Caveat: both are summed over every DEVICE_LOCAL heap (a ReBAR BAR heap is counted in both).
+  No CPU test possible beyond the arithmetic (existing `budget` tests); read `budget_device_bytes`/`usage_device_bytes` in a run
+  while VRChat is open.
+- Victim order: least recently *bound*, not sampled. `Target.last_used_frame` is refreshed when a texture is bound/stamped
+  (`touch`, `view_from`), and a bindless heap texture that is sampled every frame through an already-stamped slot is NOT touched.
+  So for heap textures the order is oldest-stamped first, and a hot one can be evicted. Nothing observes per-draw sampling of
+  bindless slots (the RESIDENT/WANTED bitmaps in `residency.rs` exist but nothing calls them: no shader feedback is wired).
+  Unit test: `victims_are_least_recently_used_first_and_stop_when_enough_is_freed`.
+- Coming back: **it did not.** Eviction retires the image and clears the Set 1 slot to the stand-in, but a heap descriptor stays
+  `Done` and is only re-stamped when the title rewrites it (`gather`: `words != seen || Open`), so an evicted bindless texture
+  stayed on the stand-in (white) permanently (table-root textures were re-resolved per publish and did come back). Fixed:
+  `list/heap_owners.rs` remembers the heap slots stamped per placed texture (`stamp.rs`), and eviction calls
+  `heap_roots::retry(slot)` for them (`reopen_for`), so the next publish re-stamps; with lazy textures (default) the slot is on the
+  stand-in until a `tex-make` worker has rebuilt the image at full resolution from the title's pages (still resident in host
+  memory, unless texture release took them: those are skipped by eviction). Counter `footprint.vram.evict_reopened_slots`.
+  The delay is not provable on the CPU: at least one publish plus the worker's detile/upload (p50 131 us, p99 11.5 ms per texture
+  in lw-on `t.texture`), so usually one to a few frames of stand-in. A hot texture evicted by the order above flickers, then its
+  bind refreshes `last_used_frame` and protects it for 16+ frames.
+- Not done (needs the GPU): measuring flicker/thrash. Runner: `VICTORY_EVICT_TARGET_MB=9000` (forces eviction on the 4090) vs unset,
+  `--screenshot last`, `evicted`, `evict_reopened_slots`, `t.texture.*` counts (re-uploads), fps p99 and a picture compare after
+  settling. Watch for `evicted` growing without bound (thrash). A shader-side residency feedback (the unused WANTED bitmap) would make
+  the order truly least-recently-sampled; not built.

@@ -20,6 +20,10 @@ pub(crate) struct Ledger {
     pub other_bytes: u64,
     /// Bytes of images of at least 16 MiB each (render-target-sized), any class.
     pub big_bytes: u64,
+    /// Uploaded read-only textures the O14 clamp would have halved (>= 1024, >= 3 mips): what
+    /// full resolution costs. With the clamp on (`VICTORY_MIP_CLAMP=1`) these hold a quarter of that.
+    pub o14_eligible_n: u64,
+    pub o14_eligible_bytes: u64,
 }
 
 const BIG: u64 = 16 << 20;
@@ -57,6 +61,10 @@ fn scan() -> Ledger {
             .and_then(|d| d.get(key))
             .is_some_and(|d| d.gpu_writable());
         add(&mut l, up, writable, t.vram_bytes);
+        if up && !writable && descs.as_ref().and_then(|d| d.get(key)).is_some_and(|d| d.mip_clamp_eligible()) {
+            l.o14_eligible_n += 1;
+            l.o14_eligible_bytes += t.vram_bytes;
+        }
     }
     l
 }
@@ -71,6 +79,9 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("other_n", l.other_n),
         ("other_bytes", l.other_bytes),
         ("big_bytes", l.big_bytes),
+        ("o14_eligible_n", l.o14_eligible_n),
+        ("o14_eligible_bytes", l.o14_eligible_bytes),
+        ("evict_reopened_slots", super::residency::reopened_slots()),
     ] {
         out.push((format!("footprint.vram.{name}"), v));
     }
