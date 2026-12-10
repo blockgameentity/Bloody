@@ -809,6 +809,24 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// Why `this` is skipped by policy rather than still compiling: `None` when it
+/// is not skipped (a null bind of it is a pending or refused compile).
+pub(crate) fn skip_reason(this: This) -> Option<&'static str> {
+    if this.is_null() {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    if !binary_shaders_enabled()
+        && shaders.iter().any(|s| s.stage == "compute" && victory_shaders::names::is_unnamed(s.hash()))
+    {
+        return Some("binary shaders off");
+    }
+    if pc_graphics::is_rt_shader_skipped(shaders) {
+        return Some("ray tracing off");
+    }
+    skipped_among(shaders).map(|_| "VICTORY_SKIP_PIPELINES")
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 pub(crate) fn note_drop(this: This) {

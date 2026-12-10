@@ -269,47 +269,48 @@ pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
 /// block is code's to write, and this title needs it written: its vertex
 /// pipeline declares no vertex attributes at all (measured, `attributes=[]`),
 /// so its positions come out of the root arguments rather than a vertex buffer.
-fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool) {
+fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool, uav: bool) {
     crate::probe!("root");
+    super::root_kinds::note(compute, slot, uav);
     super::roots::set_for(this, compute, slot, address, is_table);
 }
 
 /// `SetGraphicsRootDescriptorTable`.
 pub(super) extern "win64" fn root_table(this: This, slot: u32, handle: u64) {
-    root(this, false, slot, handle, true);
+    root(this, false, slot, handle, true, false);
 }
 
 /// `SetGraphicsRootShaderResourceView`.
 pub(super) extern "win64" fn root_srv(this: This, slot: u32, address: u64) {
-    root(this, false, slot, address, false);
+    root(this, false, slot, address, false, false);
 }
 
 /// `SetGraphicsRootConstantBufferView`.
 pub(super) extern "win64" fn root_cbv(this: This, slot: u32, address: u64) {
-    root(this, false, slot, address, false);
+    root(this, false, slot, address, false, false);
 }
 
 /// `SetGraphicsRootUnorderedAccessView`.
 pub(super) extern "win64" fn root_uav(this: This, slot: u32, address: u64) {
-    root(this, false, slot, address, false);
+    root(this, false, slot, address, false, true);
 }
 
 /// The same four for a compute list: one block, and a dispatch reads the same
 /// slots.
 pub(super) extern "win64" fn root_table_c(this: This, slot: u32, handle: u64) {
-    root(this, true, slot, handle, true);
+    root(this, true, slot, handle, true, false);
 }
 
 pub(super) extern "win64" fn root_srv_c(this: This, slot: u32, address: u64) {
-    root(this, true, slot, address, false);
+    root(this, true, slot, address, false, false);
 }
 
 pub(super) extern "win64" fn root_cbv_c(this: This, slot: u32, address: u64) {
-    root(this, true, slot, address, false);
+    root(this, true, slot, address, false, false);
 }
 
 pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
-    root(this, true, slot, address, false);
+    root(this, true, slot, address, false, true);
 }
 
 /// `ClearRenderTargetView` / `ClearDepthStencilView` on the Vulkan path:

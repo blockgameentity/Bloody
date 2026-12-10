@@ -1,0 +1,44 @@
+//! Which root slots were last set as root *UAVs* (`Set*RootUnorderedAccessView`),
+//! per bind point, mirroring `roots::parameters`' "last set" snapshot.
+//!
+//! A root SRV or CBV is an input: a dispatch that is dropped does not fail to
+//! write it. `taint` only widens root UAVs into written ranges.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+static LAST_UAV: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `slot` of the graphics or compute bind point was set; `uav` when as a root UAV.
+pub(crate) fn note(compute: bool, slot: u32, uav: bool) {
+    if slot >= 64 {
+        return;
+    }
+    let bit = 1u64 << slot;
+    let w = &LAST_UAV[usize::from(compute)];
+    if uav {
+        w.fetch_or(bit, Relaxed);
+    } else {
+        w.fetch_and(!bit, Relaxed);
+    }
+}
+
+/// Whether `slot` was last set as a root UAV.
+pub(crate) fn is_uav(compute: bool, slot: u32) -> bool {
+    slot < 64 && LAST_UAV[usize::from(compute)].load(Relaxed) & (1u64 << slot) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_is_a_uav_until_set_as_something_else() {
+        note(true, 40, true);
+        assert!(is_uav(true, 40));
+        assert!(!is_uav(false, 40));
+        note(true, 40, false);
+        assert!(!is_uav(true, 40));
+        note(true, 70, true);
+        assert!(!is_uav(true, 70));
+    }
+}
