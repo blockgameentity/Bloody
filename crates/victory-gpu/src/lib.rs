@@ -166,6 +166,8 @@ mod sampler;
 mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(test)]
+mod mesh_probe_tests;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

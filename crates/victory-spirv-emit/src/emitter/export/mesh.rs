@@ -132,6 +132,11 @@ impl<'a> Emitter<'a> {
                 parts.push(id);
             }
             let val = b.composite_construct(self.types.f32_4, &parts);
+            let val = if matches!(export.target, victory_shader::io::Target::Position(0)) {
+                self.mesh_probe_position(b, val, &parts)
+            } else {
+                val
+            };
             let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
             let at = if matches!(export.target, victory_shader::io::Target::Position(_)) {
                 let zero = b.constant_u32(0);

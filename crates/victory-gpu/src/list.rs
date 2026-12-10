@@ -1559,6 +1559,12 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
         if !crate::pipeline::compute::is_compute(&shaders) {
             crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
+            if victory_vulkan::mesh_probe::enabled()
+                && let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
+            {
+                let hash = ms.hash().to_string();
+                victory_vulkan::mesh_probe::note(&hash, &victory_shaders::names::label(&hash));
+            }
         }
         if crate::pipeline::compute::is_compute(&shaders) {
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
