@@ -494,6 +494,10 @@ extern "win64" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *
         Vec::new()
     };
     let real = REAL[BATCHED].load(Ordering::Relaxed);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) < 20 {
+        tracing::info!(n, answered = answered.len(), "a batched build");
+    }
     let narrowed = if real != 0 && answers() { without_overlaps(this, n, descs as u64) } else { None };
     if real != 0 {
         // SAFETY: the method the title imported, with the title's arguments.
@@ -531,6 +535,7 @@ pub fn hook(symbol: &str, real: usize) -> Option<usize> {
     }
     let (which, wrapper) = wrapper_of(symbol)?;
     REAL[which].store(real, Ordering::Relaxed);
+    tracing::info!(symbol, "the builder's method is wrapped: compacted sizes are answered at the call");
     Some(wrapper)
 }
 
