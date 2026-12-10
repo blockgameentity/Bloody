@@ -18,3 +18,4 @@ mod run;
 mod capture;
 mod census;
 mod tests;
+mod tests_typed;
