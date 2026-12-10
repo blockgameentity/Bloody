@@ -115,6 +115,8 @@ const KEYED: [&str; 42] = [
     "VICTORY_PTR_COUNT",
     // Register variables start at zero (`OpVariable ... %null`).
     "VICTORY_ZERO_REGS",
+    // A split-wave hazard that is not provably uniform refuses the program.
+    "VICTORY_SPLIT_STRICT",
     // The bound on the state machine's dispatches (`VICTORY_MACHINE_BUDGET`):
     // a module that returns early is a different module.
     "VICTORY_MACHINE_BUDGET",

@@ -186,3 +186,31 @@ fn out_of_row(ctrl: u16, lane: usize) -> bool {
         _ => false,
     }
 }
+
+impl Native<'_> {
+    /// Bit counts the reference has no op for: `s_bcnt1_i32_b32/b64` (SCC = result != 0)
+    /// and `v_bcnt_u32_b32` (`popcount(src0) + src1`, per lane): the popcount of a lane
+    /// mask is the split's own question, so it is computed, not tainted.
+    pub(super) fn counts(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
+        match (name, f) {
+            ("s_bcnt1_i32_b32" | "s_bcnt1_i32_b64", Fields::Sop { dst: Some(d), src, .. }) if src.len() == 1 => {
+                let v = if name.ends_with("b64") { self.read64(&src[0])? } else { u64::from(self.read(&src[0])?) };
+                let n = v.count_ones();
+                self.write32(d, n)?;
+                self.wave.scc = n != 0;
+                self.set_writer(Key::Scc);
+                Ok(true)
+            }
+            ("v_bcnt_u32_b32", Fields::Valu(v)) => {
+                let Some(d) = v.dst else { return Err("ref: v_bcnt_u32_b32 destination".into()) };
+                let (a, b) = (v.src[0], v.src[1]);
+                self.per_lane(|n| {
+                    let r = n.read(&a)?.count_ones().wrapping_add(n.read(&b)?);
+                    n.write32(&d, r)
+                })?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}

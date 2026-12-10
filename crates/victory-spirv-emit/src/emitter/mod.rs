@@ -62,6 +62,8 @@ mod interp;
 mod lane_ops;
 mod lane_rendezvous;
 mod lane_xchg;
+pub mod split_hazard;
+mod split_uniform;
 mod legacy;
 mod lanes;
 mod lds;
@@ -121,6 +123,8 @@ mod tests_image_sample;
 mod tests_image_dims;
 #[cfg(test)]
 mod tests_lane;
+#[cfg(test)]
+mod tests_split_hazard;
 #[cfg(test)]
 mod tests_lane_rendezvous;
 #[cfg(test)]
@@ -339,6 +343,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) glsl_set: Id,
     /// The first instruction the emitter could not translate.
     pub gap: Option<Error>,
+    /// The machine offset of the instruction being emitted (split hazards name it).
+    pub(crate) hazard_at: usize,
+    /// Wave-uniform IR values, computed at the first split hazard ([`split_uniform`]).
+    pub(crate) split_uniform: std::cell::OnceCell<split_uniform::Uniform>,
     /// Whether the instruction just written terminated the function
     /// (`s_endpgm`): the block's own exit must not be written then.
     returned: bool,
@@ -524,6 +532,8 @@ impl<'a> Emitter<'a> {
             diagrams: lanes::Diagrams::default(),
             glsl_set: Id(0),
             gap: None,
+            hazard_at: 0,
+            split_uniform: std::cell::OnceCell::new(),
             returned: false,
             decls_at: None,
             cfg: structure::Structured::default(),

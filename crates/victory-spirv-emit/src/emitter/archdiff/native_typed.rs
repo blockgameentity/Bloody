@@ -100,11 +100,12 @@ impl Native<'_> {
     /// reference returns zeros and what is compared is everything that does not
     /// depend on the texel.
     pub(super) fn image_zero(&mut self, f: &Fields) -> Result<(), String> {
-        let Fields::Image { data: Operand::Vector { reg, .. }, dmask, tfe: false, d16: false, .. } = f else {
+        let Fields::Image { data: Operand::Vector { reg, .. }, dmask, tfe: false, d16, .. } = f else {
             return Err("ref: image_load operands".into());
         };
         if self.wave.exec >> self.lane & 1 != 0 {
-            for k in 0..dmask.count_ones() as u8 {
+            let n = if *d16 { dmask.count_ones().div_ceil(2) } else { dmask.count_ones() };
+            for k in 0..n.max(1) as u8 {
                 self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, 0)?;
             }
         }
@@ -114,7 +115,14 @@ impl Native<'_> {
 }
 
 /// Half-precision conversions the reference has no semantics for.
-pub(super) const OPAQUE: &[&str] = &["v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_pack_b32_f16", "v_cvt_f16_f32", "v_cvt_pkrtz_f16_f32"];
+pub(super) const OPAQUE: &[&str] = &[
+    "v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_pack_b32_f16", "v_cvt_f16_f32", "v_cvt_pkrtz_f16_f32",
+    // Value ops the reference has no rule for (`v_mac`/`v_mad_legacy` are unfused): a
+    // tainted zero keeps them out of the comparison and the rest of the program in it.
+    "v_cvt_f32_f16", "v_mac_f32", "v_madak_f32", "v_madmk_f32", "v_mad_legacy_f32", "v_mac_legacy_f32",
+    "v_fma_mix_f32", "v_subrev_co_ci_u32", "v_cubema_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubeid_f32",
+    "v_cvt_pk_u8_f32",
+];
 
 impl Native<'_> {
     /// One of [`OPAQUE`]: the destination becomes a tainted zero, so everything computed from it is

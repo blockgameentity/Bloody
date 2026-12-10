@@ -168,6 +168,7 @@ impl<'a> Native<'a> {
                 target = Some((next as i64 + 4 * i64::from(imm as i16)) as usize);
             }
         } else if !n.opaque_any(name, &fields)?
+            && !n.counts(name, &fields)?
             && !n.special(name, &fields)?
             && !n.wave_op(name, &fields)?
             && !n.memory_any(name, &fields)?
@@ -217,7 +218,7 @@ impl Native<'_> {
         }
     }
 
-    fn set_writer(&mut self, key: Key) {
+    pub(super) fn set_writer(&mut self, key: Key) {
         let now = self.now;
         self.written_exec.insert(key, self.wave.exec);
         self.writer.insert(key, now);

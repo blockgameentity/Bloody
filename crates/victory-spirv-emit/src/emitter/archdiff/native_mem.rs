@@ -60,7 +60,11 @@ impl Native<'_> {
                 }
                 Ok(true)
             }
-            Fields::Image { .. } if name == "image_load" => self.image_zero(f).map(|()| true),
+            // Textures are not simulated on either side: loads and samples read zero, stores vanish.
+            Fields::Image { .. } if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") => {
+                self.image_zero(f).map(|()| true)
+            }
+            Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
             Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
                 if name.starts_with("buffer_load_dword") || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>

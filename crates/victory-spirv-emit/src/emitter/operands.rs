@@ -111,6 +111,9 @@ impl<'a> Emitter<'a> {
         let count = b.group_ballot_bit_count(u32_, group, 2, ballot);
         // The upper host half's prefix starts after every set bit of the lower
         // half (`lane_rendezvous.rs`); each half's own ballot is its subgroup.
+        if !self.can_exchange() {
+            self.split_hazard("lane-count", false);
+        }
         let count = if self.can_exchange() {
             let own = b.group_ballot_bit_count(u32_, group, 0, ballot);
             let below = self.lower_half_count(b, own);

@@ -147,6 +147,16 @@ fn main() -> Result<()> {
                 victory_shader::emit::set_host_max_wave(wave_lanes);
             }
             println!("host wave: {} lanes", if wave_lanes == 0 { 64 } else { wave_lanes });
+            // A split wave (wave64 on a narrower host) can answer a cross-lane
+            // read from one host subgroup with no error at all. The gate turns
+            // every such hazard that is not provably wave-uniform into a refusal
+            // with its reason (`emitter::split_hazard`), so `--strict` fails on
+            // silent ones. `VICTORY_SPLIT_STRICT=0` in the environment opts out.
+            if strict && wave_lanes != 0 && wave_lanes < 64 && std::env::var_os("VICTORY_SPLIT_STRICT").is_none() {
+                // SAFETY: set once at start, before any worker thread exists.
+                unsafe { std::env::set_var("VICTORY_SPLIT_STRICT", "1") };
+                println!("  split hazards: refused unless wave-uniform (VICTORY_SPLIT_STRICT=1)");
+            }
             let cfg = victory_core::Config::load()?;
             let roots = if paths.is_empty() {
                 victory_shaders::roots(&cfg)
