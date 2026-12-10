@@ -35,7 +35,7 @@ pub(crate) fn resident() -> u64 {
 /// Every per-run file a soak writes, so two runs of one `--repeat` never share
 /// one (the child appends, and the run is ended with SIGKILL: a file left by an
 /// earlier run would make two runs one file).
-pub(crate) struct RunPaths {
+pub struct RunPaths {
     pub(crate) pipeline_stats: PathBuf,
     pub(crate) gpu_stats: PathBuf,
     pub(crate) counters: PathBuf,
