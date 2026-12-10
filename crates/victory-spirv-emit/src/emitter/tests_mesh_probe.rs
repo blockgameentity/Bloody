@@ -104,3 +104,127 @@ fn off_by_default_the_export_is_unchanged() {
     unsafe { std::env::remove_var("VICTORY_MESH_PROBE") };
     assert_eq!(exported([0.5, 0.5, 0.5, 0.0]), [0.5, 0.5, 0.5, 0.0]);
 }
+
+/// `exp prim v4 done` (target 20, en = 1).
+const EXP_PRIM: [u32; 2] = [0xF800_0941, 0x0000_0004];
+
+/// [`program`], with or without the position export, plus a primitive export
+/// of `(0, 1, 2)` when `prim`.
+fn naninit_program(export: bool, prim: bool, with_block: bool) -> NativeProgram {
+    let mut p = program([0.5, -0.25, 0.5, 1.0], with_block);
+    let mut words: Vec<u32> = p.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    words.pop(); // s_endpgm
+    if !export {
+        words.truncate(words.len() - 2);
+    }
+    if prim {
+        words.push(0x7E00_02FF | (4 << 17)); // v_mov_b32 v4, literal
+        words.push(1 << 10 | 2 << 20);
+        words.extend(EXP_PRIM);
+    }
+    words.push(ENDPGM);
+    p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    p
+}
+
+/// The vertex slots' positions after one invocation `lid` ran (the output
+/// array is the variable holding the most `vec4`s).
+fn slots(p: &NativeProgram, lid: u32) -> Vec<[f32; 4]> {
+    let tr = crate::driver::translate_program(p).expect("translates");
+    if let Some(why) = crate::validate::validate(&tr.spirv).reason() {
+        panic!("invalid SPIR-V: {why}");
+    }
+    let outcome = sim::run_with(&tr.spirv, &[(LOCAL_INVOCATION_INDEX, Val::Int(lid))]);
+    outcome
+        .vars
+        .values()
+        .map(|v| {
+            let mut found = Vec::new();
+            vec4s(v, &mut found);
+            found
+        })
+        .max_by_key(Vec::len)
+        .unwrap_or_default()
+}
+
+#[test]
+fn naninit_keeps_an_exported_slot_and_leaves_nan_in_an_unexported_one() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_MESH_PROBE", "naninit") };
+    // The program allocates 4 vertices and 1 primitive (M0 = 1 << 12 | 4).
+    let s = slots(&naninit_program(true, false, false), 0);
+    assert_eq!(s[0], [0.5, -0.25, 0.5, 1.0], "the export overwrites its own slot");
+    let s = slots(&naninit_program(false, false, false), 2);
+    assert!(s[2].iter().all(|c| c.is_nan()), "an allocated slot no export wrote: {:?}", s[2]);
+    let s = slots(&naninit_program(false, false, false), 5);
+    assert!(s.get(5).is_none_or(|v| !v.iter().any(|c| c.is_nan())), "slot 5 is past the 4 allocated: {:?}", s.get(5));
+}
+
+#[test]
+fn naninit_with_primitives_and_counters_validates() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_MESH_PROBE", "naninit") };
+    for (export, prim) in [(true, true), (false, true), (true, false)] {
+        let tr = victory_shader::emit::with_program("be45bb1201a39982", || {
+            crate::driver::translate_program(&naninit_program(export, prim, true)).expect("translates")
+        });
+        if let Some(why) = crate::validate::validate(&tr.spirv).reason() {
+            panic!("invalid SPIR-V (export {export}, prim {prim}): {why}");
+        }
+        let words: Vec<u32> = tr.spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let adds = opcodes(&words).filter(|op| *op == 234).count();
+        // At the allocation: 2 totals, 8 per subgroup, 1 histogram; per export 3 (reached, total, subgroup);
+        // 2 in the pointer guard's refusal branch (count, cursor), which the entry's seed read calls.
+        let want = 11 + 3 * usize::from(export) + 3 * usize::from(prim) + 2;
+        assert_eq!(adds, want, "OpAtomicIAdd (export {export}, prim {prim})");
+    }
+}
+
+/// The opcodes of a module's instructions (after the 5-word header).
+fn opcodes(words: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    let mut at = 5;
+    std::iter::from_fn(move || {
+        let w = *words.get(at)?;
+        at += ((w >> 16) as usize).max(1);
+        Some(w & 0xffff)
+    })
+}
+
+/// The function-control word of every `OpFunction` but the entry point's.
+fn helper_controls(spirv: &[u8]) -> Vec<u32> {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut at = 5;
+    let mut out = Vec::new();
+    while let Some(&w) = words.get(at) {
+        if w & 0xffff == 54 {
+            out.push(words[at + 3]);
+        }
+        at += ((w >> 16) as usize).max(1);
+    }
+    out.retain(|&c| c != 0);
+    out
+}
+
+#[test]
+fn mesh_guard_helpers_are_inline_by_default_and_dont_inline_under_zero() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_MESH_PROBE", "count") };
+    let translate = || {
+        victory_shader::emit::with_program("be45bb1201a39982", || {
+            crate::driver::translate_program(&naninit_program(true, true, true)).expect("translates")
+        })
+    };
+    let inline = helper_controls(&translate().spirv);
+    assert!(!inline.is_empty() && inline.iter().all(|&c| c == victory_spirv::enums::function_control::INLINE), "{inline:?}");
+    unsafe { std::env::set_var("VICTORY_GUARD_INLINE", "0") };
+    let outlined = helper_controls(&translate().spirv);
+    assert!(!outlined.is_empty() && outlined.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{outlined:?}");
+}
+
+#[test]
+fn compute_guard_helpers_stay_dont_inline_by_default() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_PTR_CHECK", "1") };
+    let c = helper_controls(&super::tests_ptr::guarded_load_program());
+    assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{c:?}");
+}

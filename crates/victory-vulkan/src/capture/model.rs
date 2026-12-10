@@ -56,6 +56,13 @@ pub struct Meta {
     /// transients are overwritten before the capture reads memory): a replay restores them.
     #[serde(default)]
     pub host_args: Vec<HostArgs>,
+    /// Title memory the frame's root pointers and table views named, as it was when each
+    /// submission was made (`framecap::roots`): a replay writes it back before that submission.
+    /// The bytes are in section [`Meta::host_data_section`], each record's at `at`.
+    #[serde(default)]
+    pub host_data: Vec<HostData>,
+    #[serde(default)]
+    pub host_data_section: String,
     /// What changed between a submission and the capture's read of memory (one line per kind).
     #[serde(default)]
     pub transients: Vec<String>,
@@ -202,4 +209,19 @@ pub struct HostArgs {
     #[serde(default)]
     pub stride: u32,
     pub bytes: Vec<u8>,
+}
+
+/// One span of title memory a submission's root parameters named, kept at submission time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostData {
+    /// The stream index in `commands.json` before which the bytes are written back.
+    pub submission: u32,
+    /// The captured buffer and offset the span lies at (the replay's `Hosts` key).
+    pub buffer: u64,
+    pub offset: u64,
+    /// The title address the bytes were read at.
+    pub title: u64,
+    pub len: u64,
+    /// Where the bytes start in [`Meta::host_data_section`].
+    pub at: u64,
 }

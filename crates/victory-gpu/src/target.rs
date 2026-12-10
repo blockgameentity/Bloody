@@ -113,7 +113,7 @@ pub(crate) use probe::probe_dump;
 mod refused;
 mod shaped;
 pub(crate) mod residency;
-mod shown;
+pub(crate) mod shown;
 mod storage;
 pub(crate) use storage::{storage_placed_view, storage_view};
 pub(crate) mod warm_list;

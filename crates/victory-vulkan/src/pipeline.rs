@@ -882,6 +882,20 @@ pub fn read_parameters(offset: u64, len: u64) -> Option<Vec<u8>> {
 /// `offsets` (byte offsets, `span` bytes each) are read from the mapping; every other byte of the
 /// returned `PARAMETERS_BYTES` vector stays zero. The ring is write-combined memory and a full
 /// read of it took ~2 s on the title's thread (a world capture stalled the title that long).
+/// `len` bytes of the parameters ring from `offset` (clamped to the ring), copied now: a capture
+/// reading one block's root slots at submission, without copying the whole ring.
+pub fn read_parameter_span(offset: u64, len: u64) -> Option<Vec<u8>> {
+    let base = (*PARAMETERS.lock())?;
+    let end = offset.saturating_add(len).min(PARAMETERS_BYTES);
+    if offset >= end {
+        return None;
+    }
+    let mut out = vec![0u8; (end - offset) as usize];
+    // SAFETY: `offset..end` is inside the ring, which stays mapped for the process's life.
+    unsafe { std::ptr::copy_nonoverlapping((base + offset as usize) as *const u8, out.as_mut_ptr(), out.len()) };
+    Some(out)
+}
+
 pub fn read_parameter_slices(offsets: impl IntoIterator<Item = (u64, u64)>) -> Option<Vec<u8>> {
     let base = (*PARAMETERS.lock())?;
     let mut out = vec![0u8; PARAMETERS_BYTES as usize];

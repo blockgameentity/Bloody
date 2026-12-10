@@ -114,7 +114,9 @@ impl<'a> Emitter<'a> {
             }
             let uniform = self.wave_uniform(inst, &v.src[0]);
             self.split_hazard("readfirstlane", uniform);
-            return Ok(b.group_broadcast_first(i32_, group, value));
+            let first = b.group_broadcast_first(i32_, group, value);
+            self.mesh_probe_first_lane(b, value, first);
+            return Ok(first);
         }
         Ok(value)
     }

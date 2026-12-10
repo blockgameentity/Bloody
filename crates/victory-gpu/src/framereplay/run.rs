@@ -131,6 +131,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
         let mut bytes = open.blob(&ring.section).map_err(|e| e.to_string())?;
         relocated += reloc::words(&mut bytes, &moves);
         restamped += super::exec::restamp_guard(&meta.env, meta.pointer_check_table, &mut bytes, victory_vulkan::sanitize::table_address())?;
+        let probe = super::exec::restamp_probe(&mut bytes, victory_vulkan::mesh_probe::address());
+        if probe > 0 {
+            let _ = writeln!(text, "mesh probe: slot 61 set to {:#x} in {probe} ring slices", victory_vulkan::mesh_probe::address().unwrap_or(0));
+        }
         if !victory_vulkan::pipeline::restore_parameters(&bytes) {
             return Err("the parameter ring could not be restored".into());
         }
@@ -171,19 +175,36 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let (first, last_stream) = opts.streams.unwrap_or((0, subs.len().saturating_sub(1)));
     let last_stream = last_stream.min(subs.len().saturating_sub(1));
     let kept = super::exec::snapshots(&meta.host_args);
+    // Root-pointer targets as they were at submission (`keep::Mode`, `VICTORY_REPLAY_HOST_DATA`).
+    let mode = if meta.host_data_section.is_empty() { None } else { super::keep::Mode::from_env() };
+    let host_data = match mode {
+        Some(_) => open.blob(&meta.host_data_section).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
     let mut hosts = super::exec::Hosts(loaded.hosts.clone());
+    let mut restore = mode.map(|m| super::keep::Restore::new(m, &meta.host_data, &mut hosts, moves.clone()));
     let mut fixes = super::exec::Fixes::default();
     let bound = super::exec::stream_bound();
     let mut ms = Vec::new();
     let mut slow: Vec<(u128, String)> = Vec::new();
     let skip = super::skip::Skip::from_env();
     let mut skipped_draws = 0usize;
+    let mut after_rows: Vec<(usize, super::after::Stream)> = Vec::new();
+    let (mut digests, mut digest_spans) = (Vec::new(), String::new());
+    // `VICTORY_REPLAY_DUMP_SPANS=<stream>,...`: each such stream's root-target spans after it ran, as
+    // `<out>/spans/<stream>-<title>.bin` (device addresses moved back to the capture's).
+    let dump_streams: Vec<usize> = std::env::var("VICTORY_REPLAY_DUMP_SPANS").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    let dump_spans = opts.out.as_ref().map(|d| d.join("spans"));
+    let back = reloc::moved(moves.iter().map(|&(old, len, new)| (new, len, old)).collect());
     for _ in 0..opts.frames.max(1) {
         let t = Instant::now();
         for si in first..=last_stream {
             if skip.skips_stream(si) {
                 let _ = writeln!(text, "stream {si}: left out (VICTORY_REPLAY_SKIP_STREAMS)");
                 continue;
+            }
+            if let Some(r) = restore.as_mut() {
+                r.apply(si, &meta.host_data, &host_data, &mut hosts);
             }
             let mut drop = super::exec::check_args(si, &open.submissions[si], &mut hosts, &kept, &mut fixes);
             if !skip.is_empty() {
@@ -229,6 +250,8 @@ pub fn run(opts: &Options) -> Result<String, String> {
                     bound.as_millis(),
                     counts.join(",")
                 );
+                // A SIGTERM from here on leaves at once (no cache flush behind the stream).
+                crate::pipeline::vk_cache_term::gpu_hung();
                 // Nothing the stream can touch is freed while it runs (rp-w3's Xid 31).
                 let grace = super::exec::drain_grace();
                 match super::exec::drain(&mut completed, value, grace) {
@@ -240,10 +263,16 @@ pub fn run(opts: &Options) -> Result<String, String> {
                             "{stopped}\n  still running {} ms after the bound: exiting without freeing memory or objects, the driver closes the channel first",
                             grace.as_millis()
                         );
-                        std::process::exit(3);
+                        // `_exit`: libc `exit` runs the driver's handlers, which wait for the
+                        // channel (rp-w6h sat 3 min at 100 % GPU after this line).
+                        crate::pipeline::vk_cache_term::exit_now(3);
                     }
                 }
             }
+            }
+            if ms.is_empty() {
+                after_rows.push((si, super::after::read(&open.submissions[si], &mut hosts)));
+                digests.push(super::after::digest(si, &open.submissions[si], &meta.host_data, &mut hosts, &back, &mut digest_spans, dump_spans.as_deref().filter(|_| dump_streams.contains(&si))));
             }
         }
         ms.push(t.elapsed().as_secs_f64() * 1e3);
@@ -258,6 +287,16 @@ pub fn run(opts: &Options) -> Result<String, String> {
     for d in &fixes.dropped {
         let _ = writeln!(text, "  {d}");
     }
+    match &restore {
+        Some(r) => {
+            let _ = writeln!(text, "{}", r.summary(meta.host_data.len()));
+        }
+        None if !meta.host_data.is_empty() => {
+            let _ = writeln!(text, "root targets at submission: {} kept, none written back (VICTORY_REPLAY_HOST_DATA=0)", meta.host_data.len());
+        }
+        None => {}
+    }
+    super::after::report(&mut text, &after_rows);
     let _ = writeln!(text, "{}", super::exec::slowest(&slow));
     if !skip.is_empty() {
         let _ = writeln!(text, "skipped draws: {skipped_draws} ({skip:?})");
@@ -287,15 +326,28 @@ pub fn run(opts: &Options) -> Result<String, String> {
             }
         }
         let (mut wrote, mut skipped) = (0, 0);
+        let mut drawn = Vec::new();
+        let labels: std::collections::HashMap<u64, String> = meta.pipelines.iter().map(|p| (p.handle, p.label.clone())).collect();
+        let drew: std::collections::HashMap<u64, Vec<String>> = super::passes::collect(&open.submissions, &labels)
+            .into_iter()
+            .map(|(raw, p)| (raw, p.shaders.into_keys().collect()))
+            .collect();
         for (i, raw) in order.iter().enumerate() {
             let Some(image) = images.get(raw) else { continue };
             match victory_vulkan::readback::read_image_rgba_tracked(device, image) {
                 Ok((w, h, rgba)) => {
                     let png = victory_vulkan::png::rgba_png(w, h, &rgba);
                     let name = format!("pass-{i:03}-{raw:x}.png");
-                    let lit = rgba.chunks_exact(4).filter(|p| p.iter().any(|b| *b != 0)).count();
+                    // RGB, as the live `passes.md` counts (`target::shown`): an alpha-only target
+                    // (`wcap-6` G-buffer: RGB 0, alpha up to 0.5) is not drawn.
+                    let px = u64::from(w) * u64::from(h);
+                    let pct = |n: usize| 100.0 * n as f64 / px.max(1) as f64;
+                    let lit = rgba.chunks_exact(4).filter(|p| p[..3].iter().any(|b| *b != 0)).count();
+                    let any = rgba.chunks_exact(4).filter(|p| p.iter().any(|b| *b != 0)).count();
                     let fmt = meta.images.iter().find(|r| r.handle == *raw).map_or(0, |r| r.format);
-                    let _ = writeln!(text, "  {name}  {w}x{h} fmt {fmt}  non-zero {:.2}%", 100.0 * lit as f64 / (u64::from(w) * u64::from(h)).max(1) as f64);
+                    let _ = writeln!(text, "  {name}  {w}x{h} fmt {fmt}  non-zero {:.2}% (with alpha {:.2}%)", pct(lit), pct(any));
+                    let format = crate::target::shown::format_name(fmt);
+                    drawn.push(super::fidelity::Target { name: name.trim_end_matches(".png").to_owned(), w, h, format, pct: pct(lit), shaders: drew.get(raw).cloned().unwrap_or_default() });
                     std::fs::write(dir.join(&name), &png).map_err(|e| e.to_string())?;
                     if meta.presented_image == Some(*raw) {
                         std::fs::write(dir.join("presented.png"), &png).map_err(|e| e.to_string())?;
@@ -308,8 +360,52 @@ pub fn run(opts: &Options) -> Result<String, String> {
                 }
             }
         }
+        let _ = std::fs::write(dir.join("digests.txt"), digests.join("\n") + "\n");
+        let _ = std::fs::write(dir.join("digest-spans.txt"), &digest_spans);
+        if let Ok(other) = std::env::var("VICTORY_REPLAY_DIGEST_VS") {
+            match std::fs::read_to_string(&other) {
+                Ok(t) => {
+                    let _ = writeln!(text, "{}", super::after::compare_digests(&digests, &t));
+                }
+                Err(e) => {
+                    let _ = writeln!(text, "digest: {other}: {e}");
+                }
+            }
+        }
         let _ = writeln!(text, "wrote {wrote} pass target PNGs to {} ({skipped} not readable)", dir.display());
+        match super::fidelity::live_file(&opts.capture) {
+            Some(f) => match std::fs::read_to_string(&f) {
+                Ok(md) => {
+                    super::fidelity::compare(&mut text, &super::fidelity::parse(&md), &drawn, &f);
+                }
+                Err(e) => {
+                    let _ = writeln!(text, "fidelity: {}: {e}", f.display());
+                }
+            },
+            None => {
+                let _ = writeln!(text, "fidelity: no live passes.md beside the capture (VICTORY_PASS_TARGETS=1 on the capturing soak, or VICTORY_REPLAY_LIVE_PASSES=<file>)");
+            }
+        }
     }
     drop((pipelines, views, images));
+    if victory_vulkan::mesh_probe::enabled() {
+        // The GPU is idle here (every stream waited for): the counters are final.
+        for p in &meta.pipelines {
+            for s in p.stages.iter().filter(|s| s.stage == "mesh" || s.stage == "compute") {
+                victory_vulkan::mesh_probe::note(&s.hash, &s.hash);
+            }
+        }
+        let lines = victory_vulkan::mesh_probe::seed_lines();
+        let _ = writeln!(text, "mesh probe: {} programs compared seeds", lines.len());
+        for l in lines {
+            let _ = writeln!(text, "  {l}");
+        }
+        let refusals = victory_vulkan::mesh_probe::refusal_lines();
+        let _ = writeln!(text, "mesh probe: {} programs refused guarded accesses", refusals.len());
+        for l in refusals {
+            let _ = writeln!(text, "  {l}");
+        }
+        victory_vulkan::mesh_probe::close();
+    }
     Ok(text)
 }

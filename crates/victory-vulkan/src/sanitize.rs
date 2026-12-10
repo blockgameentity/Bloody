@@ -556,6 +556,11 @@ fn write_table(table: &mut Publisher, built: &ImportTable) {
     table.publish(&built.words());
 }
 
+/// Every import the table is built from, unmerged: `(device address, length)`.
+pub fn imports() -> Vec<(u64, u64)> {
+    IMPORTS.lock().clone()
+}
+
 pub fn table() -> ImportTable {
     if let Some(built) = TABLE.lock().as_ref() {
         return built.clone();

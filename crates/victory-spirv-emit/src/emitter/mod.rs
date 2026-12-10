@@ -53,6 +53,8 @@ mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
 pub mod mesh_probe;
+mod mesh_probe_seeds;
+mod mesh_probe_sites;
 mod image_dim;
 mod image_ext;
 mod image_load;
@@ -428,6 +430,12 @@ pub(crate) struct Emitter<'a> {
     pub(crate) mesh_alloc: Option<mesh_alloc::MeshAlloc>,
     /// Exports waiting for the alloc point; the dwords one performed there reads.
     pub(crate) mesh_deferred: Vec<mesh_defer::Deferred>,
+    /// `naninit`: lane 0's readfirstlane results, published at the alloc point.
+    pub(crate) mesh_probe_firsts: Option<Id>,
+    /// `naninit`: the readfirstlane sites watched (`mesh_probe_sites`).
+    pub(crate) mesh_probe_sites: Vec<mesh_probe_sites::SiteVars>,
+    /// `VICTORY_MESH_PROBE=count|naninit`: the entry values compared across host subgroups.
+    pub(crate) mesh_probe_seeds: Vec<Id>,
     pub(crate) export_snapshot: Option<[Option<Id>; 4]>,
     /// Workgroup `[u32; 2]` sync scratch for `Stage::Compute` split-wave LDS
     /// barriers in state-machine mode (`[0]=any_alive`, `[1]=any_unblocked`).
@@ -453,6 +461,22 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
+    /// How the outlined guard and load helpers (`guarded_load_*`, `guarded_store_*`, `ptr_check_*`,
+    /// `resolve_*`) are declared. Default (`VICTORY_GUARD_INLINE` unset or `mesh`): `Inline` in mesh
+    /// programs, `DontInline` elsewhere; `0`: `DontInline` everywhere (the old form); `1`: `Inline`
+    /// everywhere. Keyed in both shader caches.
+    /// The NVIDIA driver answers a `DontInline` helper call in a mesh program differently per host
+    /// subgroup (wrong for subgroups 1-3 of a 128-thread workgroup: `rp-seed1`, fixed `rp-seed2`).
+    pub(crate) fn helper_control(&self) -> u32 {
+        use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+        match std::env::var("VICTORY_GUARD_INLINE").as_deref() {
+            Ok("0") => DONT_INLINE,
+            Ok("1") => INLINE,
+            _ if self.stage() == Stage::Mesh => INLINE,
+            _ => DONT_INLINE,
+        }
+    }
+
     /// A translation of `program`, whose earlier stages already ran.
     pub(crate) fn new(
         program: &'a NativeProgram,
@@ -571,6 +595,9 @@ impl<'a> Emitter<'a> {
             mesh_sync: None,
             mesh_alloc: None,
             mesh_deferred: Vec::new(),
+            mesh_probe_firsts: None,
+            mesh_probe_sites: Vec::new(),
+            mesh_probe_seeds: Vec::new(),
             export_snapshot: None,
             compute_sync: None,
             lds_plan,
@@ -975,6 +1002,10 @@ impl<'a> Emitter<'a> {
             let u32_ty = module.u32_ty;
             let arr = module.builder().array(u32_ty, 5);
             self.mesh_sync = Some(module.global(arr, StorageClass::Workgroup).id);
+            if mesh_probe::counting() {
+                let firsts = module.builder().array(u32_ty, (2 * mesh_probe_sites::SITES + mesh_probe_seeds::SEEDS) as u32);
+                self.mesh_probe_firsts = Some(module.global(firsts, StorageClass::Workgroup).id);
+            }
             let uses_lds = self.ir.blocks.iter().any(|blk| {
                 blk.insts
                     .iter()
@@ -1094,6 +1125,7 @@ impl<'a> Emitter<'a> {
         } else {
             if self.stage() == Stage::Mesh {
                 self.plan_mesh_alloc(b);
+                self.mesh_probe_plan_sites(b);
             }
             self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level);
             self.emit_structured(b);

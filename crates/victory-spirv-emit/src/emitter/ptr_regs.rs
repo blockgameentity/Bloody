@@ -225,7 +225,7 @@ impl<'a> Emitter<'a> {
             "ptr_check_search",
             bool_,
             &[u64_, u64_, u64_, u32_],
-            victory_spirv::enums::function_control::DONT_INLINE,
+            self.helper_control(),
         );
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());

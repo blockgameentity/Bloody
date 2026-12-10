@@ -8,8 +8,11 @@
 //! first, in the report, not buried).
 
 pub mod cb;
+mod after;
 mod exec;
+mod fidelity;
 mod handoff;
+mod keep;
 mod reloc;
 mod retranslate;
 mod memory;
@@ -163,6 +166,10 @@ pub(crate) fn describe<R: std::io::Read + std::io::Seek>(open: &Opened<R>) -> St
     for t in &m.transients {
         let _ = writeln!(s, "at submission vs after the frame: {t}");
     }
+    if !m.pointer_check_ranges.is_empty() || !m.guard_imports.is_empty() {
+        let r: Vec<String> = m.pointer_check_ranges.iter().map(|(b, n)| format!("{b:#x}..{:#x}", b + n)).collect();
+        let _ = writeln!(s, "guard table at capture: {} ranges, {} imports: {}", r.len(), m.guard_imports.len(), r.join(" "));
+    }
     if !m.host_args.is_empty() {
         let _ = writeln!(s, "indirect arguments kept at submission: {} commands", m.host_args.len());
     } else if open.submissions.iter().flatten().any(|c| victory_vulkan::capture::args::of(c).is_some()) {
@@ -228,6 +235,8 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
                 (*buffer, *offset, if *indexed { 5 } else { 4 }, format!("draw_indirect count={count} indexed={indexed}"))
             }
             CmdRec::DispatchIndirect { buffer, offset } => (*buffer, *offset, 3, "dispatch_indirect".to_owned()),
+            // The first record's three group counts (a run of `count` records at stride 12).
+            CmdRec::DrawMeshTasksIndirect { buffer, offset, count } => (*buffer, *offset, 3, format!("draw_mesh_tasks_indirect count={count}")),
             CmdRec::DrawMeshTasks { x, y, z } | CmdRec::Dispatch { x, y, z } => {
                 let _ = writeln!(s, "  #{ci} {} {x}x{y}x{z} (direct)", c.name());
                 continue;
@@ -250,7 +259,15 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
         let at = (offset - m.buffer_offset) as usize;
         let bytes = &cache[&m.section];
         let vals: Vec<u32> = (0..words).filter_map(|i| bytes.get(at + i * 4..at + i * 4 + 4)).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default())).collect();
-        let _ = writeln!(s, "  #{ci} {what} title {:#x}: {vals:?}", m.base + (offset - m.buffer_offset));
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bad = |b: &[u8]| victory_vulkan::capture::args::of(c).is_some_and(|(k, ..)| victory_vulkan::capture::args::absurd(k, b));
+        let mark = if bad(&raw) { "  ABSURD" } else { "" };
+        let _ = writeln!(s, "  #{ci} {what} title {:#x}: {vals:?}{mark}", m.base + (offset - m.buffer_offset));
+        if let Some(h) = open.meta.host_args.iter().find(|h| h.submission as usize == index && h.command as usize == ci) {
+            let kept: Vec<u32> = h.bytes.chunks_exact(4).take(words).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            let mark = if bad(&h.bytes[..(words * 4).min(h.bytes.len())]) { "  ABSURD" } else { "" };
+            let _ = writeln!(s, "      kept at submission: {kept:?}{mark}");
+        }
         let writers: Vec<String> = open.submissions[..=index].iter().enumerate().flat_map(|(si, sb)| sb.iter().enumerate().filter_map(move |(k, w)| match w {
             CmdRec::CopyBuffer { dst, dst_offset, size, .. } if *dst == buffer && offset >= *dst_offset && offset < dst_offset + size => Some(format!("{si}#{k}")),
             _ => None,

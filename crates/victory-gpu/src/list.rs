@@ -831,6 +831,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
+    crate::fence_serial::forget(this);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()
@@ -3030,6 +3031,10 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.defer_write(address as *mut u8, what, bytes);
+        return;
+    }
+    if crate::fence_serial::on() {
+        crate::fence_serial::hold(this, address, what, bytes);
         return;
     }
     let _ = this;

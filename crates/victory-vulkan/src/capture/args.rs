@@ -45,6 +45,10 @@ pub const MAX_INSTANCES: u32 = 1 << 20;
 pub const MAX_WORK: u64 = 1 << 30;
 /// Most workgroups along one axis (mesh tasks and dispatches; the live path clamps these on the GPU too).
 pub const MAX_GROUPS: u32 = 1 << 16;
+/// Most workgroups one record may launch in all (`x * y * z`): `wcap-6` submission 81 read
+/// `[40, 63345, 63346]` and `[62613, 62614, 62615]` (memory reused after the producer, every
+/// axis under [`MAX_GROUPS`]) and ran past the replay's stream bound.
+pub const MAX_GROUP_WORK: u64 = 1 << 24;
 
 /// `(kind, buffer, offset, records)` of a command that reads indirect records from a fixed count
 /// (the `*Count` forms read up to `max_count`; their count word is not checked here).
@@ -78,7 +82,9 @@ pub fn absurd(kind: Kind, record: &[u8]) -> bool {
             let (count, instances) = (w[0], w[1]);
             count > MAX_COUNT || instances > MAX_INSTANCES || u64::from(count) * u64::from(instances) > MAX_WORK
         }
-        Kind::Groups => w.iter().any(|g| *g > MAX_GROUPS),
+        Kind::Groups => {
+            w.iter().any(|g| *g > MAX_GROUPS) || w.iter().map(|&g| u64::from(g)).product::<u64>() > MAX_GROUP_WORK
+        }
     }
 }
 
@@ -111,6 +117,11 @@ mod tests {
         }
         assert!(absurd(Kind::Groups, &rec(&[1, 1 << 20, 1])));
         assert!(!absurd(Kind::Groups, &rec(&[16, 1, 1])));
+        assert!(absurd(Kind::Groups, &rec(&[40, 63_345, 63_346])), "wcap-6 81#78: every axis small, the product not");
+        assert!(absurd(Kind::Groups, &rec(&[62_613, 62_614, 62_615])), "wcap-6 81#86");
+        assert!(!absurd(Kind::Groups, &rec(&[65_535, 1, 1])));
+        assert!(!absurd(Kind::Groups, &rec(&[480, 270, 1])), "a 4K screen in 8x8 groups");
+        assert!(!absurd(Kind::Groups, &rec(&[0, 63_345, 63_346])), "an empty dispatch");
         assert!(absurd(Kind::Draw, &rec(&[3, 1, 0])), "short");
     }
 

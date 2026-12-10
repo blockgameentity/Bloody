@@ -81,6 +81,23 @@ pub(crate) struct Swap {
     pub failed: Vec<String>,
     /// `VICTORY_SPIRV_OVERRIDE` is set: a replay where it matched nothing is reported.
     pub override_set: bool,
+    /// Stages left as captured because their captured SPIR-V is over the size cap.
+    pub too_big: usize,
+    /// Stages left as captured because a hash list was given and does not name them.
+    pub not_listed: usize,
+}
+
+/// `VICTORY_REPLAY_RETRANSLATE_MAX_KIB` (default 256): a stage whose captured SPIR-V is larger
+/// keeps it. The giants (> 1 MiB) compile cold for minutes on the replay's thread while it holds
+/// the GPU lock; `0` lifts the cap.
+fn max_bytes() -> usize {
+    std::env::var("VICTORY_REPLAY_RETRANSLATE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).saturating_mul(1024)
+}
+
+/// `VICTORY_REPLAY_RETRANSLATE_ONLY=<hash,...>` (16-digit prefixes): only these are retranslated.
+fn only() -> Option<HashSet<String>> {
+    let v = std::env::var("VICTORY_REPLAY_RETRANSLATE_ONLY").ok().filter(|v| !v.is_empty())?;
+    Some(v.split(',').map(|h| key(h.trim()).to_owned()).collect())
 }
 
 impl Swap {
@@ -113,7 +130,15 @@ impl Swap {
             return v.clone();
         }
         let mut out = original.to_vec();
+        let listed = only().is_none_or(|o| o.contains(key(hash)));
+        let small = max_bytes() == 0 || original.len() <= max_bytes();
+        if stage_wanted(&self.stages, stage) && self.containers.contains_key(key(hash)) {
+            self.not_listed += usize::from(!listed);
+            self.too_big += usize::from(listed && !small);
+        }
         if stage_wanted(&self.stages, stage)
+            && listed
+            && small
             && let Some(container) = self.containers.get(key(hash))
         {
             match translate(key(hash), container) {
@@ -134,6 +159,9 @@ impl Swap {
 
     pub(crate) fn summary(&self) -> String {
         let mut s = format!("shaders: {} retranslated, {} overridden", self.retranslated, self.overridden);
+        if self.too_big + self.not_listed > 0 {
+            s += &format!(" ({} kept as captured: over VICTORY_REPLAY_RETRANSLATE_MAX_KIB; {} not in VICTORY_REPLAY_RETRANSLATE_ONLY)", self.too_big, self.not_listed);
+        }
         if !self.failed.is_empty() {
             s += &format!(", {} failed to translate (captured SPIR-V kept): {}", self.failed.len(), self.failed.iter().take(3).cloned().collect::<Vec<_>>().join("; "));
         }
