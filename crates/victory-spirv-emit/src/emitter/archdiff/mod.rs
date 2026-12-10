@@ -29,4 +29,3 @@ mod capture_wg;
 mod census;
 mod tests;
 mod tests_typed;
-mod undef_census;
