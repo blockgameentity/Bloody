@@ -55,6 +55,7 @@ mod tests_gvn;
 mod half;
 mod half_packed;
 mod heap_chain;
+pub(crate) mod heap_image;
 mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
@@ -132,6 +133,8 @@ pub(crate) mod tests_guard;
 mod tests_half;
 #[cfg(test)]
 mod tests_heap;
+#[cfg(test)]
+mod tests_heap_image;
 #[cfg(test)]
 mod tests_image_sample;
 #[cfg(test)]
@@ -483,6 +486,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lds_plan: lds_barrier::SplitWaveLdsPlan,
     /// P1 `SPV_EXT_descriptor_heap` chain when `VICTORY_DESC_HEAP=1`.
     pub(crate) desc_heap: Option<heap_chain::HeapChain>,
+    /// `VICTORY_DESC_HEAP=1`: the accesses read through the heap by index.
+    pub(crate) heap_plan: heap_image::HeapPlan,
+    pub(crate) heap_img: Option<heap_image::HeapImg>,
     /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
     /// `s_bcnt1_i32_b64` ([`masks::WaveMaskBcnt`]).
     pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
@@ -650,6 +656,12 @@ impl<'a> Emitter<'a> {
             compute_sync: None,
             lds_plan,
             desc_heap: None,
+            heap_plan: if heap_image::enabled() {
+                heap_image::HeapPlan::build(program, ir, res)
+            } else {
+                heap_image::HeapPlan::default()
+            },
+            heap_img: None,
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
@@ -787,6 +799,9 @@ impl<'a> Emitter<'a> {
                 let Fields::Image { dim, .. } = i.fields else {
                     continue;
                 };
+                // A heap-converted access still declares its alias: the `OpTypeImage` the
+                // heap array is made of comes from it (dropping the Set 1 variable is the
+                // pipeline-layout step of docs/design/descheap.md).
                 let name = i.name();
                 if bvh::is_node_test(name) {
                     continue;
@@ -1088,20 +1103,10 @@ impl<'a> Emitter<'a> {
             self.compute_sync = Some(module.global(arr, StorageClass::Workgroup).id);
         }
         self.lane_xchg.declare(module);
-        if std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1") {
-            let b = module.builder();
-            b.require_version(0x0001_0600);
-            b.extension("SPV_KHR_untyped_pointers");
-            b.extension("SPV_EXT_descriptor_heap");
-            b.capability(victory_spirv::ops::Capability::UntypedPointersKHR);
-            b.capability(victory_spirv::ops::Capability::DescriptorHeapEXT);
-            let heap = b.untyped_variable(StorageClass::UniformConstant, None);
-            b.decorate(
-                heap,
-                Decoration::BuiltIn,
-                &[victory_spirv::enums::BuiltIn::ResourceHeapEXT as u32],
-            );
-            self.desc_heap = Some(heap_chain::HeapChain::declare(b, heap));
+        if !self.heap_plan.is_empty() {
+            let img = heap_image::HeapImg::declare(module.builder(), &self.heap_plan, self.types.u32_array);
+            self.samplers.clone_from(&self.heap_plan.immediate);
+            self.heap_img = Some(img);
         }
         self.declare_ptr_check(module);
         self.declare_guard_regs(module);

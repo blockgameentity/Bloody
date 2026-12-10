@@ -98,6 +98,11 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let (dim, rsrc) = (*dim, *rsrc);
+        if self.heap_sample().is_some() {
+            // `VICTORY_DESC_HEAP`: the descriptor is the heap's, of the instruction's own
+            // dimension; no tag to read, no alias to pick.
+            return self.image_sample_as(b, inst, ImageDim::for_op(dim, ImageOp::Sample));
+        }
         self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d| {
             s.image_sample_as(b, inst, d)
         })
@@ -131,8 +136,16 @@ impl<'a> Emitter<'a> {
         };
         let mods = parse_sample_mods(inst.name());
         let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
-        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
-        self.tex_mark(b, raw_index, dim_ok);
+        let heap = self.heap_sample().is_some();
+        let (raw_index, _, dim_ok) = if heap {
+            let zero = b.constant_i32(0);
+            (zero, zero, zero)
+        } else {
+            self.image_slot_info(b, inst, *rsrc, img_dim)
+        };
+        if !heap {
+            self.tex_mark(b, raw_index, dim_ok);
+        }
 
         // Walk RDNA2 MIMG address dwords in hardware order:
         // [offset] -> [bias] -> [z_compare] -> [ddx, ddy] -> [coords, lod/cl].
@@ -217,7 +230,10 @@ impl<'a> Emitter<'a> {
             None => None,
         };
         let zero_i = b.constant_i32(0);
-        let texel = if img_dim == ImageDim::TwoD && dref.is_none() {
+        let texel = if heap {
+            let sampled = self.heap_sampled(b, img_dim)?;
+            self.emit_sample_with(b, sampled, coordinate, grad, explicit_lod, bias)
+        } else if img_dim == ImageDim::TwoD && dref.is_none() {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
             self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref, guard)
         } else {
@@ -319,6 +335,19 @@ impl<'a> Emitter<'a> {
         if let Some(dref) = dref {
             return self.sample_dref(b, sampled, coordinate, dref, grad, explicit_lod, bias);
         }
+        self.emit_sample_with(b, sampled, coordinate, grad, explicit_lod, bias)
+    }
+
+    /// The sample op of an already loaded `sampled` image (Set 1 or the heap's).
+    fn emit_sample_with(
+        &mut self,
+        b: &mut Builder,
+        sampled: Id,
+        coordinate: Id,
+        grad: Option<(Id, Id)>,
+        explicit_lod: Option<Id>,
+        bias: Option<Id>,
+    ) -> Id {
         if let Some((ddx, ddy)) = grad {
             b.image_sample_explicit_lod(
                 self.types.f32_4,

@@ -47,6 +47,16 @@ pub const VIEW_INTEGER: u32 = 2;
 /// resource descriptor heap, which the root signature gives no slot of its own.
 pub const RESOURCE_HEAP_SLOT: u32 = 60;
 
+/// First block slot of the descriptor-heap table indices (`VICTORY_DESC_HEAP`):
+/// `block[TABLE_INDEX_BASE + root slot]` is the heap index, in descriptors, of
+/// the table root argument `root slot` points to (root slots 0..=20).
+pub const TABLE_INDEX_BASE: u32 = 32;
+
+/// The sampler heap index of immediate sampler 0 (`VICTORY_DESC_HEAP`); sampler
+/// `n` of a translation is `IMMEDIATE_SAMPLER_BASE + n` unless the pipeline
+/// specializes constant `SpecId n`.
+pub const IMMEDIATE_SAMPLER_BASE: u32 = 2048;
+
 /// The slot that carries the device address of `VICTORY_PTR_CHECK`'s
 /// imported-range table, when the pointer guard is on.
 ///

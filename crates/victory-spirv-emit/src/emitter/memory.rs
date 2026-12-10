@@ -77,6 +77,12 @@ impl<'a> Emitter<'a> {
     /// Every dword of the result is one `OpLoad` of one `u32`, in register
     /// order, so the arm does not depend on the shape of the load.
     fn smem(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        if self.heap_skips_load() {
+            return Ok(());
+        }
+        if self.heap_buffer_load(b, inst)? {
+            return Ok(());
+        }
         let Fields::Smem {
             data,
             offset: smem_off,

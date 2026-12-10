@@ -497,6 +497,8 @@ impl Builder {
             operands.push(data.0);
         }
         self.module.op(Op::UntypedVariableKHR, Some(ty), Some(v), &operands);
+        // A module-scope variable the entry point references (SPIR-V 1.4+).
+        self.interface.push(v);
         v
     }
 

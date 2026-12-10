@@ -1,0 +1,97 @@
+# Descriptor-heap shaders (`VICTORY_DESC_HEAP=1`, off by default)
+
+Goal: translated shaders that beat the console's. The pointer guard is 45-75 % of
+translated instructions, and a large part of it guards *descriptor reads*: every
+image/buffer view is a guarded 16/32-byte read of the title's T#/V# words
+(`resolve_table_address` + `guarded_load_4/8`) before use. `VK_EXT_descriptor_heap`
+(gate G4 PASS on the RTX 4090) lets the host write real Vulkan descriptors at the
+title's own heap index, so the shader needs only the index.
+
+## Numbers (sassq, `crates/victory-shaders/examples/sassq.rs`, wave 32, static)
+
+Slice implemented: `image_sample*` (plain, non-compare, non-MS) and
+`s_buffer_load_dword*` whose descriptor is loaded from a root **table** at a
+constant offset; the `s_load` of the descriptor is dropped when nothing else reads it.
+"expanded" = SPIR-V instructions with helper bodies counted at every call.
+
+| shader | expanded base -> heap | guarded accesses | descriptor resolves |
+|---|---|---|---|
+| TAA2_Resolve | 17673 -> 9295 (-47 %) | 63 -> 19 | 23 -> 0 |
+| PS_Textured_Eight | 57435 -> 29842 (-48 %) | 263 -> 73 | 44 -> 9 |
+| UpdateParticles | 208841 -> 79039 (-62 %) | 847 -> 143 | 394 -> 38 |
+| scattering_b | 50464 -> 15084 (-70 %) | 233 -> 27 | 75 -> 1 |
+| LightMixOutput | 46621 -> 29320 (-37 %) | 198 -> 115 | 83 -> 36 |
+| MS_VS_Transform | 9262 -> 4865 (-47 %) | 42 -> 17 | 14 -> 3 |
+| composite_PS | 198 -> 52 (-74 %) | 1 -> 0 | 0 |
+
+Raw `spv` count moves little (+-5 %): the win is the helper bodies NVIDIA inlines.
+Not measured: real SASS (needs the driver; GPU runner).
+
+## Census: what can be expressed (`examples/descheap_census.rs`)
+
+Per descriptor operand, source kind (Resources::descriptors):
+TAA2: 35 image + 19 s_buffer descriptors, all `loaded:table:const`; samplers all
+immediate constants. PS_Textured_Eight: 43 image + 9 buf + 151 s_buffer `table:const`,
+23 images `heap:dyn` (SM 6.6 `ResourceDescriptorHeap[i]`), 25 samplers from a table.
+Whole-archive census was queued behind other exclusive jobs and not completed; run descheap_census under HEAVY_EXCLUSIVE.
+Inexpressible by an index: descriptors built in VGPRs/`Built` (V# around a raw
+address), `Fetched`/`Lanes`/`LanePhi` (per-lane), phi/select of different descriptors,
+code-constant tables, `register` addresses. Those keep the guarded path (a shader may
+mix both).
+
+## Index mapping
+
+- Title heap index `i` = our heap index `i`, at `i*32` bytes (G4: one stride, 32, for
+  every kind; no remap table). Resource heap max 1,045,552 slots; title high-water 341,410.
+- Root table argument `slot` (D3D12 gpu handle -> host address `a` in the title heap):
+  the host publishes `block[TABLE_INDEX_BASE(32) + slot] = (a - heap_start)/step`
+  (`victory_shader::emit::TABLE_INDEX_BASE`). Do **not** subtract device addresses in the
+  shader: imports/phys chunks are not linear. Limit: root slots 0..=20.
+- T# at byte offset `off` in the table: index = `table + off/32`. V#/CBV same (32-byte slots,
+  `off%32==0` else not converted). Sampler tables: 16-byte S# on the console, index
+  `table + off/16`, stored at `index*32` in our sampler heap (separate `block[32+slot]`).
+- Immediate samplers: sampler heap index `IMMEDIATE_SAMPLER_BASE(2048)+n`, `n` = position in
+  `Translation::samplers`; emitted as `OpSpecConstant` (`SpecId n`) so a pipeline may relocate.
+- SM 6.6 dynamic (`heap:dyn`): index = `dyn >> 5` clamped to the heap; not done (23 of 66 images in
+  PS_Textured_Eight). Root descriptors (64-bit buffer address) keep the pointer path or get a
+  reserved heap slot written per bind (buffer write ~10 ns). Root constants unaffected.
+
+## How T#/S#/V# fields are honoured
+
+The host builds the descriptor from the T# when the title writes it (heap_roots/descriptor::record):
+format -> view format; width/height/depth/levels -> image + subresourceRange (base/last level =
+mip clamp); dst_sel swizzle -> `VkComponentMapping`; type -> view type (1D/2D/3D/cube/array; cube is
+the 2D-array alias with face as layer, as today); S# -> `VkSamplerCreateInfo` (filter, wrap,
+aniso, border, lod clamp, bias). Today the sampler is the *view's* baked sampler and the S# is ignored
+(`emit_sample_call`); the heap path samples with the instruction's own S#, which is more faithful.
+Null/unbound T# -> stand-in descriptor of the instruction's dimension (host), so no tag/slot/dim
+select remains in the shader.
+
+Not expressible statically: **float vs uint** sampled type for `image_load`/`image_store`
+(today a run-time branch on bit 31 of `s[rsrc+6]`). A UINT image cannot be read through a float
+`OpTypeImage`. Options: (a) static kind from the consumer (not reliable), (b) second descriptor
+bank at `index + 2^19` holding an integer-reinterpreted view (only where format classes are
+compatible), (c) keep today's path for load/store. Sampling is always float, so samples are done.
+
+## Host write cost
+
+G4: image descriptor write 300-450 ns, buffer 10 ns, sampler similar. The measured title load makes
+~28k texture stamps/s (rd-on1, 859,699 in 30 s): 28k x 0.45 us = ~13 ms/s, ~1.3 % of one core, and
+the image creation (5-7 ms per placed texture today) dominates by 4 orders. The heap is memory the
+title already treats as non-volatile-while-in-flight, so mirroring index for index keeps its own
+synchronization.
+
+## What exists / what is missing for a GPU run
+
+Done (CPU, tested): emitter slice (`emitter/heap_image.rs`), SPIR-V validated by `spirv-val`
+(`tests_heap_image.rs`: 3 tests), `module_uses_descriptor_heap(spirv)`, builder: untyped variables
+join the entry interface, cache keys (`VICTORY_DESC_HEAP` in the three shader-cache key lists).
+Existing (P1): mirror heap bind per pass (`desc_heap`), `Mirror::write_storage_buffer`.
+Missing, in order: (1) pipelines of heap modules created with
+`PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT` plus `VkShaderDescriptorSetAndBindingMappingInfoEXT`
+mapping the remaining legacy bindings (parameter block, Set 1/2 arrays still declared by mixed
+modules, push constants -> `vkCmdPushDataEXT`); (2) host writes of image/sampler descriptors at the
+title index (only storage buffers today), immediate-sampler entries; (3) publishing
+`block[32+slot]` in `list/roots.rs`; (4) drop Set 1 declarations of converted accesses (the
+OpTypeImage still comes from them). Stores/atomics are untouched by this slice, so the devmem
+bitmap mark (`devmem_mark`) is unaffected.
