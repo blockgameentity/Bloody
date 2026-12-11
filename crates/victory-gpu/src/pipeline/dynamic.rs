@@ -38,11 +38,14 @@ pub(crate) fn uses_depth(state: &State) -> bool {
 }
 
 /// The title's blend for `state`: its own description's, or alpha blending for
-/// a 16-byte vertex that described none (Scaleform's text and fills).
+/// a 16-byte vertex that described none (Scaleform's text and fills). Only a pipeline with a
+/// vertex stage has a vertex stride: a mesh pipeline inherits the list's last one, and the
+/// fallback alpha-blended the G-buffer's mesh draws (RT0 x the exported alpha: black walls).
 fn blend_of(state: &State) -> Option<victory_vulkan::pipeline::Blend> {
+    let has_vertex = state.bind.as_ref().is_some_and(|(_, shaders)| shaders.iter().any(|s| s.stage == "vertex"));
     match state.blend {
         Some(control) => victory_vulkan::translate::gfx10_blend(control),
-        None if state.stride == Some(16) => Some(victory_vulkan::pipeline::Blend {
+        None if state.stride == Some(16) && has_vertex => Some(victory_vulkan::pipeline::Blend {
             src: victory_vulkan::translate::blend_factor(5).unwrap(),
             dst: victory_vulkan::translate::blend_factor(6).unwrap(),
             op: victory_vulkan::translate::blend_op(1).unwrap(),
@@ -256,11 +259,22 @@ mod tests {
     #[test]
     fn a_change_of_stride_changes_only_the_vertex_input() {
         let _serial = crate::test_serial::lock();
-        let a = block_in(&State { stride: Some(16), ..with_bind() }, 1, false).unwrap();
-        let b = block_in(&State { stride: Some(24), ..with_bind() }, 1, false).unwrap();
+        let vertex = super::super::test_shader_with_hash("vertex", "00000000000000aa");
+        let bind = || State { bind: Some((Command::Barrier(Vec::new()), Arc::from([vertex.clone()]))), ..State::default() };
+        let a = block_in(&State { stride: Some(16), ..bind() }, 1, false).unwrap();
+        let b = block_in(&State { stride: Some(24), ..bind() }, 1, false).unwrap();
         // A sixteen byte vertex with no description blends: that is the title's
         // text, and its blend rides along with the stride.
         let differing: Vec<_> = (0..a.len()).filter(|&at| a[at] != b[at]).collect();
         assert_eq!(differing, [2, 3]);
+    }
+
+    #[test]
+    fn a_mesh_pipeline_does_not_blend_by_the_list_stride() {
+        let _serial = crate::test_serial::lock();
+        let mesh = super::super::test_shader_with_hash("mesh", "00000000000000bb");
+        let state = State { stride: Some(16), bind: Some((Command::Barrier(Vec::new()), Arc::from([mesh]))), ..State::default() };
+        let calls = block_in(&state, 4, true).unwrap();
+        assert!(calls.iter().any(|c| matches!(c, DynamicState::ColorBlendEnable { enable, .. } if enable.iter().all(|e| !e))));
     }
 }
