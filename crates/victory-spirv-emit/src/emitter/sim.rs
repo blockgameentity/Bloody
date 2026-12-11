@@ -170,7 +170,7 @@ pub mod mem;
 
 
 pub mod group;
-mod prep;
+pub(crate) mod prep;
 mod step;
 
 thread_local! {

@@ -83,9 +83,15 @@ pub fn run_group(
     hooks: &mut dyn Hooks,
 ) -> Group {
     let p = prepare(module, hooks);
+    run_prepared(&p, invocations, subgroup, unit, hooks)
+}
+
+/// [`run_group`] on a module already prepared (`sim::prep::prepare`): many workgroups of one big
+/// module without parsing it again for each.
+pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: u32, unit: usize, hooks: &mut dyn Hooks) -> Group {
     let mut shared: HashMap<u32, Val> =
         p.vars.iter().filter(|(id, _)| p.shared(**id)).map(|(k, v)| (*k, v.clone())).collect();
-    let mut invs: Vec<Inv> = invocations.iter().map(|b| Inv::new(&p, b)).collect();
+    let mut invs: Vec<Inv> = invocations.iter().map(|b| Inv::new(p, b)).collect();
     for (k, inv) in invs.iter_mut().enumerate() {
         inv.index = k;
         inv.sg = k / (subgroup.max(1) as usize);
@@ -139,14 +145,14 @@ pub fn run_group(
             while first < at.len() {
                 let sg = at[first] / subgroup as usize;
                 let end = at[first..].iter().position(|k| k / subgroup as usize != sg).map_or(at.len(), |n| first + n);
-                collective(&p, &mut invs, &at[first..end], subgroup, hooks.lane(), &mut notes);
+                collective(p, &mut invs, &at[first..end], subgroup, hooks.lane(), &mut notes);
                 first = end;
             }
             continue;
         }
         for k in at {
             hooks.invocation(k);
-            match step(&p, &mut invs[k], &mut shared, hooks, &mut watch) {
+            match step(p, &mut invs[k], &mut shared, hooks, &mut watch) {
                 Event::Next | Event::Collective => {}
                 Event::Barrier => state[k] = S::Barrier,
                 Event::End => state[k] = S::Done,

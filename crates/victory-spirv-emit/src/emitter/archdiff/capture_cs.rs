@@ -1,0 +1,385 @@
+//! A captured compute dispatch's *live* module run as whole workgroups on the frame's captured
+//! memory (its state at the start of the frame), recording every store. What a culling kernel
+//! would write if it ran on the CPU: the question "does it find anything visible" answered without
+//! the GPU. Image samples answer zero (`Hooks::texel`).
+//!
+//! `ARCHDIFF_CAPTURE=<frame.vcap> ARCHDIFF_CS=<first>[,<last>] [ARCHDIFF_DISPATCH=n]
+//! [ARCHDIFF_GROUPS=<cap per dispatch>] [ARCHDIFF_STORES=40] cargo nextest run -p victory-spirv-emit
+//! capture_cs --run-ignored all --no-capture`: the `n`-th dispatch of `first`, then every compute
+//! dispatch after it in its submission up to the first `last` (a chain: each sees what the
+//! previous ones stored, an indirect dispatch reads its group counts from that memory), then the
+//! indirect mesh-draw arguments of the rest of the submission as the chain left them.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::time::Instant;
+
+use victory_vulkan::capture::model::memory_section;
+use victory_vulkan::capture::{CmdRec, Meta, Opened};
+
+use super::capture::Captured;
+use super::capture_wg::env;
+use crate::emitter::sim::{Val, group, mem::Hooks};
+
+/// `Captured` plus the bytes this run stored, served back to later loads.
+struct Recording {
+    cap: Captured,
+    /// `ARCHDIFF_TRACE=<hash prefix>`: loads left to print for the job running now.
+    trace_left: usize,
+    written: HashMap<u64, u8>,
+    stores: Vec<(usize, u64, u32, u64)>,
+}
+
+impl Hooks for Recording {
+    fn storage(&mut self, set: u32, binding: u32) -> Option<Vec<u64>> {
+        self.cap.storage(set, binding)
+    }
+    fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        let base = self.cap.load(address, bytes);
+        let over = (0..u64::from(bytes)).any(|k| self.written.contains_key(&(address + k)));
+        let v = if over {
+            (0..u64::from(bytes)).fold(0, |v, k| {
+                let b = self.written.get(&(address + k)).copied().unwrap_or((base >> (8 * k)) as u8);
+                v | u64::from(b) << (8 * k)
+            })
+        } else {
+            base
+        };
+        if self.trace_left > 0 && self.cap.current == env("ARCHDIFF_TRACE_INV", 0) as usize && !(0x7000_0000..0x7002_0000).contains(&address) {
+            self.trace_left -= 1;
+            let after = if over && v != base { format!(" (after the frame {base:#x})") } else { String::new() };
+            println!("    load inv {} {address:#x} x{bytes} = {v:#x}{after}", self.cap.current);
+        }
+        v
+    }
+    fn store(&mut self, address: u64, bytes: u32, value: u64) {
+        self.cap.store(address, bytes, value);
+        for k in 0..u64::from(bytes) {
+            self.written.insert(address + k, (value >> (8 * k)) as u8);
+        }
+        self.stores.push((self.cap.current, address, bytes, value));
+    }
+    fn lane(&self) -> u32 {
+        self.cap.lane()
+    }
+    fn invocation(&mut self, index: usize) {
+        self.cap.invocation(index);
+    }
+    /// `ARCHDIFF_TEXEL=<f32>`: every sampled or fetched texel channel (a depth pyramid answered as one value).
+    fn texel(&mut self, _op: u32, _channel: u32) -> Option<f32> {
+        std::env::var("ARCHDIFF_TEXEL").ok().and_then(|v| v.parse().ok())
+    }
+    fn image_read(&mut self, _coord: [u32; 2]) -> Option<[u32; 4]> {
+        self.texel(98, 0).map(|x| [x.to_bits(); 4])
+    }
+    fn step_limit(&self) -> u64 {
+        u64::from(env("ARCHDIFF_STEPS", 2_000_000))
+    }
+}
+
+/// Where an indirect command's arguments are: the device address of `offset` in the imported `buffer`.
+fn indirect_address(meta: &Meta, buffer: u64, offset: u64) -> Option<u64> {
+    meta.memory
+        .iter()
+        .find(|m| m.buffer == buffer && (m.buffer_offset..m.buffer_offset + m.len).contains(&offset))
+        .and_then(|m| Some(m.device_address? + offset - m.buffer_offset))
+}
+
+/// `OpExecutionMode %main LocalSize x y z` of a module.
+fn local_size(module: &[u8]) -> [u32; 3] {
+    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut at = 5;
+    while at < w.len() {
+        let (n, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
+        if op == 16 && n >= 6 && w.get(at + 2) == Some(&17) {
+            return [w[at + 3], w[at + 4], w[at + 5]];
+        }
+        at += n.max(1);
+    }
+    [64, 1, 1]
+}
+
+enum Groups {
+    Direct([u32; 3]),
+    Indirect(Option<u64>),
+}
+
+struct Job {
+    command: usize,
+    hash: String,
+    label: String,
+    module: Vec<u8>,
+    block: Vec<u64>,
+    groups: Groups,
+}
+
+/// The submission holding the `want`-th dispatch of `first`.
+fn submission_of(open: &Opened<File>, first: &str, want: usize) -> usize {
+    let meta = &open.meta;
+    let mut seen = 0usize;
+    for (si, sub) in open.submissions.iter().enumerate() {
+        let mut bound = None::<u64>;
+        for c in sub {
+            if let CmdRec::BindPipeline { compute: true, pipeline, .. } = c {
+                bound = Some(*pipeline);
+            }
+            if matches!(c, CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. }) {
+                let p = meta.pipelines.iter().find(|p| Some(p.handle) == bound);
+                if p.is_some_and(|p| p.stages.iter().any(|s| s.hash == *first)) {
+                    if seen == want {
+                        return si;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+    }
+    panic!("no dispatch {want} of {first} (found {seen})")
+}
+
+/// The chain's dispatches, and the indirect mesh draws after it: `(command, argument address)`.
+fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize, Vec<Job>, Vec<(usize, Option<u64>)>) {
+    let meta = open.meta.clone();
+    let whole = meta.ring.first().map(|r| open.blob(&r.section).expect("ring blob")).expect("a parameter ring");
+    let si = submission_of(open, first, want);
+    // Dispatches of `first` in earlier submissions count towards `want`.
+    let before: usize = open.submissions[..si]
+        .iter()
+        .map(|sub| {
+            let mut bound = None::<u64>;
+            sub.iter()
+                .filter(|c| {
+                    if let CmdRec::BindPipeline { compute: true, pipeline, .. } = c {
+                        bound = Some(*pipeline);
+                    }
+                    matches!(c, CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. })
+                        && meta.pipelines.iter().find(|p| Some(p.handle) == bound).is_some_and(|p| p.stages.iter().any(|s| s.hash == *first))
+                })
+                .count()
+        })
+        .sum();
+    let sub = open.submissions[si].clone();
+    let (mut bound, mut off, mut jobs, mut draws) = (None, None::<u64>, Vec::new(), Vec::new());
+    let (mut started, mut done, mut nth) = (false, false, before);
+    for (ci, c) in sub.iter().enumerate() {
+        match c {
+            CmdRec::BindPipeline { compute: true, pipeline, .. } => bound = Some(*pipeline),
+            CmdRec::SetDescriptorOffsets { offsets, .. } => off = offsets.first().copied(),
+            CmdRec::BindDescriptorSets { compute: true, dynamic_offsets, .. } if !dynamic_offsets.is_empty() => {
+                off = dynamic_offsets.first().map(|&o| u64::from(o))
+            }
+            CmdRec::DrawMeshTasksIndirect { buffer, offset, .. } | CmdRec::DrawMeshTasksIndirectCount { buffer, offset, .. }
+                if done =>
+            {
+                draws.push((ci, indirect_address(&meta, *buffer, *offset)))
+            }
+            CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. } if !done => {
+                let Some(p) = meta.pipelines.iter().find(|p| Some(p.handle) == bound) else { continue };
+                let Some(stage) = p.stages.first() else { continue };
+                if stage.hash == *first {
+                    started |= nth == want;
+                    nth += 1;
+                }
+                if !started {
+                    continue;
+                }
+                let at = off.expect("a parameter offset before the dispatch") as usize;
+                let block = whole[at..(at + 4096).min(whole.len())]
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let groups = match c {
+                    CmdRec::Dispatch { x, y, z } => Groups::Direct([*x, *y, *z]),
+                    CmdRec::DispatchIndirect { buffer, offset } => Groups::Indirect(indirect_address(&meta, *buffer, *offset)),
+                    _ => unreachable!(),
+                };
+                let module = open.blob(&stage.spirv).expect("module");
+                jobs.push(Job { command: ci, hash: stage.hash.clone(), label: p.label.clone(), module, block, groups });
+                done = stage.hash == *last;
+            }
+            _ => {}
+        }
+    }
+    // The indirect mesh draws of the later submissions too (command numbers there are 100000 x submission + command).
+    for (sj, later) in open.submissions.iter().enumerate().skip(si + 1) {
+        for (ci, c) in later.iter().enumerate() {
+            if let CmdRec::DrawMeshTasksIndirect { buffer, offset, .. } | CmdRec::DrawMeshTasksIndirectCount { buffer, offset, .. } = c {
+                draws.push((100_000 * sj + ci, indirect_address(&meta, *buffer, *offset)));
+            }
+        }
+    }
+    (si, jobs, draws)
+}
+
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap> and ARCHDIFF_CS=<hash>[,<hash>]"]
+fn capture_cs() {
+    let (Ok(path), Ok(list)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_CS")) else { return };
+    let (first, last) = list.split_once(',').unwrap_or((&list, &list));
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let (si, mut jobs, draws) = plan(&mut open, first, last, env("ARCHDIFF_DISPATCH", 0) as usize);
+    if env("ARCHDIFF_RETRANSLATE", 0) != 0 {
+        retranslate(&mut jobs);
+    }
+    let mut ranges: Vec<(u64, u64, String)> =
+        open.meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
+    ranges.sort();
+    println!("submission {si}: {} dispatches in the chain, {} indirect mesh draws after it", jobs.len(), draws.len());
+    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, written: HashMap::new(), stores: Vec::new() };
+    // Root targets as they were at submission (`Meta::host_data`, what a replay writes back): the
+    // memory sections were read after the frame, when the title may have rewritten them.
+    let meta = rec.cap.open.meta.clone();
+    let kept = rec.cap.open.blob(&meta.host_data_section).unwrap_or_default();
+    let (mut spans, mut bytes, mut differ) = (0usize, 0usize, 0usize);
+    for h in meta.host_data.iter().filter(|h| h.submission as usize <= si) {
+        let Some(m) = meta.memory.iter().find(|m| (m.base..m.base + m.len).contains(&h.title)) else { continue };
+        let Some(dev) = m.device_address.map(|d| d + h.title - m.base) else { continue };
+        let Some(src) = kept.get(h.at as usize..(h.at + h.len) as usize) else { continue };
+        for (k, &byte) in src.iter().enumerate() {
+            let at = dev + k as u64;
+            differ += usize::from(rec.cap.load(at, 1) as u8 != byte);
+            rec.written.insert(at, byte);
+        }
+        spans += 1;
+        bytes += src.len();
+    }
+    println!("kept at submission: {spans} spans, {bytes} bytes written back ({differ} differ from the memory read after the frame)");
+    let header = 0x7000_0000;
+    rec.cap.install_guard(header);
+    let cap_groups = env("ARCHDIFF_GROUPS", 1 << 20);
+    for job in &jobs {
+        let mut block = job.block.clone();
+        if block.len() > 62 {
+            block[62] = header;
+        }
+        rec.cap.block = block;
+        let groups = match job.groups {
+            Groups::Direct(g) => g,
+            Groups::Indirect(Some(a)) => [0, 4, 8].map(|o| rec.load(a + o, 4) as u32),
+            Groups::Indirect(None) => [0, 0, 0],
+        };
+        if std::env::var("ARCHDIFF_SKIP_CS").is_ok_and(|v| v.split(',').any(|h| !h.is_empty() && job.hash.starts_with(h))) {
+            println!("  cmd {:4} {} skipped (ARCHDIFF_SKIP_CS)", job.command, &job.hash[..8]);
+            continue;
+        }
+        let local = local_size(&job.module);
+        let threads = local[0] * local[1] * local[2];
+        let total = (groups[0] * groups[1] * groups[2]).min(cap_groups);
+        if env("ARCHDIFF_PLAN_ONLY", 0) != 0 {
+            println!("  cmd {:4} {} {} groups {groups:?} x {local:?}", job.command, &job.hash[..8], job.label);
+            continue;
+        }
+        let (s0, m0, t0) = (rec.stores.len(), rec.cap.misses, Instant::now());
+        let prepared = crate::emitter::sim::prep::prepare(&job.module, &mut rec);
+        rec.trace_left = if std::env::var("ARCHDIFF_TRACE").is_ok_and(|h| !h.is_empty() && job.hash.starts_with(&h)) { env("ARCHDIFF_TRACE_N", 64) as usize } else { 0 };
+        if rec.trace_left > 0 {
+            println!("    block[0..16] {:x?}", &rec.cap.block[..rec.cap.block.len().min(16)]);
+        }
+        let mut panics = 0;
+        for n in 0..total {
+            let g = [n % groups[0].max(1), n / groups[0].max(1) % groups[1].max(1), n / (groups[0] * groups[1]).max(1)];
+            let invs: Vec<Vec<(u32, Val)>> = (0..threads).map(|i| group::builtins(i, local, g, 64)).collect();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| group::run_prepared(&prepared, &invs, 64, 64, &mut rec)));
+            panics += usize::from(r.is_err());
+        }
+        println!(
+            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {panics} panics, {:.1} s",
+            job.command,
+            &job.hash[..8],
+            job.label.chars().take(56).collect::<String>(),
+            rec.stores.len() - s0,
+            rec.cap.misses - m0,
+            rec.cap.first_miss.take(),
+            t0.elapsed().as_secs_f32()
+        );
+    }
+    let mut nonzero = 0;
+    for (k, (ci, a)) in draws.iter().enumerate() {
+        let args = a.map(|a| [0, 4, 8].map(|o| rec.load(a + o, 4) as u32));
+        nonzero += usize::from(args.is_some_and(|g| g[0] != 0));
+        if k < env("ARCHDIFF_DRAWS", 24) as usize {
+            println!("  draw cmd {ci} args at {a:x?}: {args:?}");
+        }
+    }
+    println!("indirect mesh draws after the chain: {nonzero} of {} with x != 0", draws.len());
+    let mut pages: BTreeMap<u64, (usize, Vec<(u64, u64)>)> = BTreeMap::new();
+    for &(_, a, _, v) in &rec.stores {
+        let e = pages.entry(a & !0xfff).or_default();
+        e.0 += 1;
+        if e.1.len() < 4 {
+            e.1.push((a, v));
+        }
+    }
+    println!("{} stores in {} pages", rec.stores.len(), pages.len());
+    for (p, (n, some)) in pages.iter().take(env("ARCHDIFF_STORES", 40) as usize) {
+        println!("  page {p:#x}: {n} stores, e.g. {some:x?}");
+    }
+}
+
+/// `ARCHDIFF_CAPTURE` + `ARCHDIFF_ADDR=<hex device address>`: every command of the capture that
+/// writes or names that address before `ARCHDIFF_UNTIL=<submission>` (copies, fills, dispatch
+/// arguments), and which spans kept at submission cover it, with their first words.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_ADDR"]
+fn capture_who_writes() {
+    let (Ok(path), Ok(addr)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_ADDR")) else { return };
+    let addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).expect("hex address");
+    let until = env("ARCHDIFF_UNTIL", 2) as usize;
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = open.meta.clone();
+    let m = meta.memory.iter().find(|m| m.device_address.is_some_and(|d| (d..d + m.len).contains(&addr)));
+    println!("{addr:#x}: memory range {:x?}", m.map(|m| (m.base, m.len, m.device_address, m.buffer, m.buffer_offset)));
+    let span = |buffer: u64, offset: u64, size: u64| indirect_address(&meta, buffer, offset).is_some_and(|d| (d..d + size.max(1)).contains(&addr));
+    for (si, sub) in open.submissions.iter().enumerate().take(until) {
+        for (ci, c) in sub.iter().enumerate() {
+            let hit = match c {
+                CmdRec::CopyBuffer { dst, dst_offset, size, .. } => span(*dst, *dst_offset, *size),
+                _ => false,
+            };
+            if hit {
+                println!("  submission {si} command {ci}: {c:?}");
+            }
+        }
+    }
+    let kept = open.blob(&meta.host_data_section).unwrap_or_default();
+    for h in &meta.host_data {
+        let Some(m) = meta.memory.iter().find(|m| (m.base..m.base + m.len).contains(&h.title)) else { continue };
+        let Some(dev) = m.device_address.map(|d| d + h.title - m.base) else { continue };
+        if (dev..dev + h.len).contains(&addr) {
+            let at = (h.at + addr - dev) as usize;
+            let words: Vec<u32> = kept.get(at..at + 32).unwrap_or(&[]).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            println!("  kept before submission {}: title {:#x} len {:#x}, words at the address {words:x?}", h.submission, h.title, h.len);
+        }
+    }
+}
+
+/// `ARCHDIFF_RETRANSLATE=1`: every job's program from `shaders.rpf`, translated by this build's
+/// emitter (with the run's switches) in place of the module the capture kept: whether a
+/// translator change alters what the chain computes.
+fn retranslate(jobs: &mut [Job]) {
+    let Some(data) = super::archive::open() else { panic!("no shaders.rpf (ARCHDIFF_ARCHIVE)") };
+    let wanted: std::collections::HashSet<String> = jobs.iter().map(|j| j.hash.clone()).collect();
+    let mut made: HashMap<String, Vec<u8>> = HashMap::new();
+    for record in victory_game::sgd5::records(&data) {
+        let Some(bytes) = record.unpack() else { continue };
+        let hash = super::archive::hash16(&bytes);
+        if !wanted.contains(&hash) || made.contains_key(&hash) {
+            continue;
+        }
+        let Ok(container) = victory_shader::Container::parse(&bytes) else { continue };
+        let Some(dxil) = container.part(victory_shader::FourCC::DXIL) else { continue };
+        let Ok(programs) = victory_shader::native::native_programs(dxil.data) else { continue };
+        let Some(program) = programs.into_iter().find(|p| p.stage == victory_shader::native::HwStage::Cs) else { continue };
+        match victory_shader::emit::with_program(&hash, || crate::driver::translate_with_registers(&program)) {
+            Ok((module, _)) => drop(made.insert(hash, module)),
+            Err(e) => println!("  retranslate {hash}: {e}"),
+        }
+    }
+    for job in jobs.iter_mut() {
+        match made.get(&job.hash) {
+            Some(m) => job.module = m.clone(),
+            None => println!("  {} kept the captured module (not retranslated)", job.hash),
+        }
+    }
+    println!("retranslated {} of {} programs", made.len(), wanted.len());
+}
