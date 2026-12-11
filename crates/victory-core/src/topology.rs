@@ -91,9 +91,28 @@ fn detect_host() -> Topology {
     classify_cores(&entries)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn detect_host() -> Topology {
+    let sets: Vec<(usize, u8)> = crate::winhost::cpu_sets().iter().map(|c| (c.index, c.class)).collect();
+    classify_efficiency(&sets)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn detect_host() -> Topology {
     Topology::default()
+}
+
+/// Windows' split: `(logical index, EfficiencyClass)` pairs; the highest class
+/// is the P-cores, every lower one an E-core. One class everywhere = homogeneous
+/// (all P, no E), like [`classify_cores`]. (A frequency metric cannot be reused:
+/// classes 1 and 0 would put the E-cores at "0 = unknown".)
+pub fn classify_efficiency(cpus: &[(usize, u8)]) -> Topology {
+    let top = cpus.iter().map(|&(_, c)| c).max().unwrap_or(0);
+    let (p, e): (Vec<_>, Vec<_>) = cpus.iter().partition(|&&(_, c)| c == top);
+    Topology {
+        p_cores: p.into_iter().map(|&(i, _)| i).collect(),
+        e_cores: e.into_iter().map(|&(i, _)| i).collect(),
+    }
 }
 
 /// Pins the calling background worker thread onto host E-cores (when present)
@@ -130,6 +149,16 @@ pub fn pin_background_worker() {
             sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr());
         }
     }
+    // Windows: a soft CPU-set preference (the scheduler may still widen it), not
+    // a hard mask.
+    #[cfg(windows)]
+    {
+        let topo = host();
+        if topo.e_cores.is_empty() {
+            return;
+        }
+        crate::winhost::set_current_cpu_sets(&crate::winhost::ids_for(&topo.e_cores));
+    }
 }
 
 /// Where pipeline-compile workers may run: `VICTORY_COMPILE_CORES=auto` (default,
@@ -165,6 +194,9 @@ pub fn pin_compile_worker() {
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
+            // Windows: BELOW_NORMAL is the nice +10 stand-in (Win32 has no finer step).
+            #[cfg(windows)]
+            crate::compile_boost::lower_current_thread();
         }
     }
 }
@@ -180,6 +212,28 @@ mod tests {
         assert_eq!(parse_compile_cores(Some("junk")), CompileCores::Auto);
         assert_eq!(parse_compile_cores(Some(" Shared ")), CompileCores::Shared);
         assert_eq!(parse_compile_cores(Some("all")), CompileCores::Shared);
+    }
+
+    #[test]
+    fn efficiency_classes_split_p_from_e() {
+        let hybrid: Vec<(usize, u8)> = (0..16).map(|i| (i, 1)).chain((16..28).map(|i| (i, 0))).collect();
+        let t = classify_efficiency(&hybrid);
+        assert_eq!((t.p_cores.len(), t.e_cores.len()), (16, 12));
+        assert_eq!(t.e_cores[0], 16);
+        let homo: Vec<(usize, u8)> = (0..8).map(|i| (i, 0)).collect();
+        let t = classify_efficiency(&homo);
+        assert_eq!((t.p_cores.len(), t.e_cores.len()), (8, 0));
+        assert_eq!(classify_efficiency(&[]), Topology::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_topology_matches_cpu_sets() {
+        let t = host();
+        assert_eq!(t.p_cores.len() + t.e_cores.len(), crate::winhost::cpu_sets().len());
+        assert!(!t.p_cores.is_empty());
+        pin_background_worker(); // must not panic, hybrid or not
+        crate::winhost::set_current_cpu_sets(&[]);
     }
 
     #[test]

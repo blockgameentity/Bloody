@@ -9,15 +9,17 @@
 //! threads never read as "the title got busy" and flip the mode back (an
 //! all-threads count read 22 "title" cores on a 16-thread P-core set).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use parking_lot::Mutex;
 
 /// Registered compile-worker thread ids.
+#[cfg(target_os = "linux")]
 static WORKERS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-static BOOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static BOOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const SAMPLE: Duration = Duration::from_millis(500);
+pub(crate) const SAMPLE: Duration = Duration::from_millis(500);
 /// Spread out below this share of the P-core threads (two samples running).
 const BOOST_BELOW: f64 = 0.50;
 /// Pull back above this share (one sample: the title gets its cores at once).
@@ -55,6 +57,7 @@ pub fn boosted() -> bool {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use std::time::Instant;
 
     fn tid() -> i32 {
         // SAFETY: gettid has no preconditions.
@@ -173,7 +176,10 @@ mod imp {
 #[cfg(target_os = "linux")]
 pub use imp::register;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub use crate::compile_boost_win::{lower_current_thread, register};
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn register() {}
 
 #[cfg(test)]
