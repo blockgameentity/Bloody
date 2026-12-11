@@ -135,6 +135,24 @@ pub fn init(device: &Device) {
     let exact = device.extensions.extras.memory_budget;
     EXACT.store(exact, Relaxed);
     *SOURCE.lock() = Some((device.instance().clone(), device.physical(), exact));
+    // Said once at creation, on every host: what the driver lets this process have.
+    // Under WDDM (Windows) the budget is the OS's and moves with the other
+    // processes on the card (a desktop, a browser), and the OS may demote
+    // low-priority device-local memory to host RAM when it shrinks; `refresh` keeps
+    // reading it, and `admits_for_frame` admits against the live number.
+    {
+        // Read, not stored: the cached sample stays unset until the first `refresh`,
+        // so admission behaves as it did before this line existed.
+        let (budget, usage) = read(device.instance(), device.physical(), exact);
+        tracing::info!(
+            budget_mb = budget >> 20,
+            usage_mb = usage >> 20,
+            exact,
+            priority = device.extensions.extras.memory_priority,
+            wddm = cfg!(windows),
+            "device-local memory budget (VK_EXT_memory_budget when exact)"
+        );
+    }
 }
 
 /// Sums device-local heaps, using either the extension's live values or heap
@@ -160,12 +178,9 @@ fn local_heaps(
     total
 }
 
-/// Reads the budget and usage of the device-local heaps, summed.
-pub fn refresh() {
-    let Some((instance, physical, exact)) = SOURCE.lock().clone() else {
-        return;
-    };
-    let (budget, usage) = if exact {
+/// The budget and usage of the device-local heaps, summed, read from the driver now.
+fn read(instance: &ash::Instance, physical: vk::PhysicalDevice, exact: bool) -> (u64, u64) {
+    if exact {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceMemoryProperties2::default();
         props.p_next = std::ptr::from_mut(&mut budget).cast::<c_void>();
@@ -177,7 +192,15 @@ pub fn refresh() {
         // SAFETY: a physical device belonging to this live instance.
         let props = unsafe { instance.get_physical_device_memory_properties(physical) };
         local_heaps(&props, None)
+    }
+}
+
+/// Reads the budget and usage of the device-local heaps, summed.
+pub fn refresh() {
+    let Some((instance, physical, exact)) = SOURCE.lock().clone() else {
+        return;
     };
+    let (budget, usage) = read(&instance, physical, exact);
     let cap = SETTINGS.get().and_then(|s| s.cap_bytes);
     BUDGET.store(cap.map_or(budget, |cap| budget.min(cap)), Relaxed);
     USAGE.store(usage, Relaxed);

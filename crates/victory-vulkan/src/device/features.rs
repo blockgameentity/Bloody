@@ -48,6 +48,9 @@ pub struct Extensions {
     /// `VK_EXT_external_memory_host`: a page of the title's own memory can be
     /// imported as a `VkDeviceMemory`.
     pub external_memory_host: bool,
+    /// `VK_EXT_full_screen_exclusive` (Windows only): a swapchain may ask for
+    /// application-controlled exclusive full screen. Off unless `VICTORY_FULLSCREEN_EXCLUSIVE` asks.
+    pub full_screen_exclusive: bool,
     /// `VkPhysicalDeviceVulkan13Features::dynamicRendering`.
     pub dynamic_rendering: bool,
     /// The adapter reports Vulkan 1.4 or newer (`vk::API_VERSION_1_4`).

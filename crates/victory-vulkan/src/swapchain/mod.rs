@@ -4,6 +4,7 @@
 //! driver, so the decisions Vulkan leaves to the application are tested on a
 //! machine with no Vulkan at all. [`object`] carries those decisions out.
 
+pub mod fullscreen;
 pub mod hdr;
 pub mod maintenance;
 pub mod object;

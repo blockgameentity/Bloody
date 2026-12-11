@@ -57,6 +57,8 @@ pub struct Surface {
     surface: vk::SurfaceKHR,
     device: ash::Device,
     hdr_caps: HdrCaps,
+    /// The window's `HWND` on Windows (exclusive full screen needs its monitor).
+    hwnd: Option<isize>,
 }
 
 /// Whether this run was asked to be headless.
@@ -149,6 +151,7 @@ impl Surface {
             surface,
             device: device.device().clone(),
             hdr_caps: HdrCaps::default(),
+            hwnd: None,
         })
     }
 
@@ -170,6 +173,7 @@ impl Surface {
         }
         let entry = crate::loader::entry()?;
         let instance = device.instance();
+        let mut hwnd = None;
         let surface = match (display, window) {
             (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) => {
                 let loader = ash::khr::wayland_surface::Instance::load(entry, instance);
@@ -210,6 +214,7 @@ impl Surface {
                 let loader = ash::khr::win32_surface::Instance::load(entry, instance);
                 // `ash` spells the two Win32 fields `isize`, whatever their
                 // C type is.
+                hwnd = Some(window.hwnd.get());
                 let info = vk::Win32SurfaceCreateInfoKHR::default()
                     .hwnd(window.hwnd.get())
                     .hinstance(window.hinstance.map_or(0, |h| h.get()));
@@ -237,7 +242,13 @@ impl Surface {
             surface,
             device: device.device().clone(),
             hdr_caps,
+            hwnd,
         })
+    }
+
+    /// The window's `HWND` (Windows), for exclusive full screen.
+    pub fn hwnd(&self) -> Option<isize> {
+        self.hwnd
     }
 
     /// HDR surface format capabilities enumerated on creation.
