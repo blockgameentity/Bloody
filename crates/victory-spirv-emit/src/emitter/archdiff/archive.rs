@@ -23,10 +23,11 @@ pub fn open() -> Option<Vec<u8>> {
     std::fs::read(Path::new(&path)).ok()
 }
 
-/// The stage `ARCHDIFF_STAGE` asks for (`cs` default, `ms`).
+/// The stage `ARCHDIFF_STAGE` asks for (`cs` default, `ms`, `ps`).
 pub fn wanted_stage() -> HwStage {
     match std::env::var("ARCHDIFF_STAGE").as_deref() {
         Ok("ms") => HwStage::Ms,
+        Ok("ps") => HwStage::Ps,
         _ => HwStage::Cs,
     }
 }

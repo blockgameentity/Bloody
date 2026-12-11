@@ -88,6 +88,8 @@ pub fn create_info(w: [u32; 4], compare: bool, caps: Caps) -> vk::SamplerCreateI
     } else {
         (s.min_lod, s.max_lod.max(s.min_lod))
     };
+    let floor = min_lod_floor();
+    let (min_lod, max_lod) = (min_lod.max(floor), max_lod.max(floor));
     vk::SamplerCreateInfo::default()
         .mag_filter(linear(s.mag))
         .min_filter(linear(s.min))
@@ -240,3 +242,13 @@ const _: () = assert!(SAMPLER_COUNT == 2 * COMPARE_HALF);
 #[cfg(test)]
 #[path = "sampler_state_tests.rs"]
 mod tests;
+
+/// `VICTORY_SAMPLER_MIN_LOD=<lod>` (diagnostic, off): every S# sampler skips the levels finer
+/// than `lod` (min and max LOD raised to it), to tell a texture whose fine levels hold no
+/// texels yet (streaming) from a wrong texture: the picture fills in if the fine levels are it.
+fn min_lod_floor() -> f32 {
+    static FLOOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_SAMPLER_MIN_LOD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
+    })
+}

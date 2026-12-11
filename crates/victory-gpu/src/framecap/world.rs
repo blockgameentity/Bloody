@@ -66,10 +66,12 @@ pub(crate) fn elapsed() -> f64 {
     super::armed_at().elapsed().as_secs_f64()
 }
 
-/// `world`: why the frame is a world frame, or `None`.
+/// `world`: why the frame is a world frame, or `None`. `VICTORY_CAPTURE_WORLD_SKIP=<k>` takes
+/// the k-th world frame instead of the first: the first ones often hold the G-buffer draws of
+/// pipelines still compiling (a flat green G-buffer, or a probed program not in it yet).
 pub(crate) fn world_why(frame: &Frame, min: u64, any: bool) -> Option<String> {
     let g = &frame.gbuffer;
-    g.is_world(min, any).then(|| {
+    (g.is_world(min, any) && past_skip()).then(|| {
         format!("world: {} direct + {} indirect draws in the G-buffer pass (min {min}{})", g.direct, g.indirect, if any { ", indirect counted" } else { "" })
     })
 }
@@ -162,4 +164,16 @@ pass #8: target=unknown 1024x4096 fmts=[] depth=Some(124) draws=7
         g.draw(false);
         assert_eq!((g.direct, g.indirect), (1, 1));
     }
+}
+
+/// Counts world frames against `VICTORY_CAPTURE_WORLD_SKIP` (default 0): true from the
+/// (k+1)-th call on.
+fn past_skip() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static SKIP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let skip = *SKIP.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_WORLD_SKIP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    SEEN.fetch_add(1, Ordering::Relaxed) >= skip
 }

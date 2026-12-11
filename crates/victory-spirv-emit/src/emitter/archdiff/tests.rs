@@ -37,8 +37,13 @@ fn explain() {
             println!("{:5x}  {}", i.offset, i.text(e.program.wave64));
         }
         if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
-            if let Ok((m, _)) = crate::driver::translate_with_registers(&e.program) {
-                std::fs::write(format!("{dir}/{}.spv", e.name.replace([':', '/'], "_")), m).unwrap();
+            // Named, so `VICTORY_FRAGMENT_TEST_ONLY` / `VICTORY_FRAGMENT_PROBE` apply to the dump.
+            let translated = victory_shader::emit::with_program(&e.hash, || crate::driver::translate_with_registers(&e.program));
+            match translated {
+                Ok((m, _)) => {
+                    std::fs::write(format!("{dir}/{}.spv", e.name.replace([':', '/'], "_")), m).unwrap();
+                }
+                Err(e) => println!("translate: {e}"),
             }
         }
         for lane in [0usize, 5] {
