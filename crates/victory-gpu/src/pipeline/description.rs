@@ -297,7 +297,6 @@ pub(super) fn dump(
 /// description with no container of its own is built from. Each block long
 /// enough to be code is looked up by its program header; a stage found twice
 /// keeps the first.
-#[cfg(not(windows))]
 pub(super) fn archived(blocks: &[Block]) -> Vec<(&'static str, &'static [u8])> {
     static STAGE_BY_PTR: std::sync::OnceLock<
         parking_lot::Mutex<rustc_hash::FxHashMap<usize, Option<&'static str>>>,

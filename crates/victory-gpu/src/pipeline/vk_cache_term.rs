@@ -39,10 +39,36 @@ pub(crate) fn exit_now(code: i32) -> ! {
     imp::exit(code)
 }
 
+/// What the stop request does, on a thread of ours (never in a signal handler):
+/// flush both caches within [`FLUSH_BOUND`] unless the GPU is hung, then leave.
+fn terminated() -> ! {
+    use std::sync::atomic::Ordering;
+    if HUNG.load(Ordering::Relaxed) {
+        eprintln!("SIGTERM: a stream is still running on the GPU: leaving without the cache flush");
+        imp::exit(143);
+    }
+    tracing::info!("SIGTERM: writing the pipeline caches before exit");
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let flusher = std::thread::Builder::new().name("cache-term-flush".into()).spawn(|| {
+        super::vk_cache::flush_all();
+        DONE.store(true, Ordering::Release);
+    });
+    let began = std::time::Instant::now();
+    while flusher.is_ok() && !DONE.load(Ordering::Acquire) && began.elapsed() < FLUSH_BOUND {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !DONE.load(Ordering::Acquire) {
+        eprintln!("SIGTERM: the cache flush did not finish in {} ms: leaving without it", FLUSH_BOUND.as_millis());
+    }
+    // Leaves without running destructors on live GPU state, as the
+    // SIGKILL this replaces did.
+    imp::exit(143)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::sync::Once;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     pub fn exit(code: i32) -> ! {
         // SAFETY: `_exit` ends the process without running any user code.
@@ -84,26 +110,7 @@ mod imp {
                         return;
                     }
                 }
-                if super::HUNG.load(Ordering::Relaxed) {
-                    eprintln!("SIGTERM: a stream is still running on the GPU: leaving without the cache flush");
-                    exit(143);
-                }
-                tracing::info!("SIGTERM: writing the pipeline caches before exit");
-                static DONE: AtomicBool = AtomicBool::new(false);
-                let flusher = std::thread::Builder::new().name("cache-term-flush".into()).spawn(|| {
-                    super::super::vk_cache::flush_all();
-                    DONE.store(true, Ordering::Release);
-                });
-                let began = std::time::Instant::now();
-                while flusher.is_ok() && !DONE.load(Ordering::Acquire) && began.elapsed() < super::FLUSH_BOUND {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                if !DONE.load(Ordering::Acquire) {
-                    eprintln!("SIGTERM: the cache flush did not finish in {} ms: leaving without it", super::FLUSH_BOUND.as_millis());
-                }
-                // Leaves without running destructors on live GPU state, as the
-                // SIGKILL this replaces did.
-                exit(143);
+                super::terminated();
             });
             if spawned.is_err() {
                 return;
@@ -121,17 +128,51 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows: the console's stop events (`CTRL_BREAK`, window close, logoff,
+/// shutdown -- what a `SIGTERM` is on Linux; `CTRL_C` stays the plain interrupt)
+/// run the same flush on the handler's own thread, where allocating and calling
+/// the driver is allowed, and `TerminateProcess` is the `_exit`: `ExitProcess`
+/// would run the driver's DLL detach, which waits behind a hung channel.
+#[cfg(windows)]
+mod imp {
+    use std::sync::Once;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    pub fn exit(code: i32) -> ! {
+        // SAFETY: ends this process without running any user code.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        // `TerminateProcess` on the own process does not return; keep the type honest.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    unsafe extern "system" fn on_stop(event: u32) -> i32 {
+        // CTRL_BREAK_EVENT 1, CTRL_CLOSE_EVENT 2, CTRL_LOGOFF_EVENT 5, CTRL_SHUTDOWN_EVENT 6.
+        if matches!(event, 1 | 2 | 5 | 6) {
+            super::terminated()
+        }
+        0
+    }
+
+    pub fn install() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("VICTORY_SAVE_ON_TERM").is_some_and(|v| v == "0") {
+                return;
+            }
+            // SAFETY: registers a function that lives for the process.
+            unsafe { SetConsoleCtrlHandler(Some(on_stop), 1) };
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     pub fn install() {}
 
     pub fn exit(code: i32) -> ! {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-            // SAFETY: ends this process; no DLL detach (the driver's) runs.
-            unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
-        }
         std::process::exit(code)
     }
 }

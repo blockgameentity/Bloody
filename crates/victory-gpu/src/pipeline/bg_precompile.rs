@@ -62,18 +62,9 @@ fn worker_count(job_count: usize) -> usize {
     (avail / 4).clamp(1, 4).min(job_count.max(1))
 }
 
-#[cfg(target_os = "linux")]
 fn set_idle_priority() {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: `pid = 0` configures the calling thread only; failure under
-    // restricted containers or cgroups is ignored cleanly.
-    unsafe {
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-    }
+    crate::host_os::idle_priority();
 }
-
-#[cfg(not(target_os = "linux"))]
-fn set_idle_priority() {}
 
 /// Spawns the non-blocking background precompilation coordinator thread for
 /// `archive` (`shaders.rpf`) if enabled. Safe to call once per process.
@@ -236,11 +227,7 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
     });
 
     status.finish();
-    #[cfg(unix)]
-    {
-        // SAFETY: read-only file mapping of `shaders.rpf`; drops linear-scan PTEs.
-        let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
-    }
+    crate::host_os::release_mapped_pages(&map);
     drop(map);
     victory_core::arena::trim();
 

@@ -265,7 +265,7 @@ pub(crate) fn epochs() -> &'static victory_devmem::epoch::Epochs {
     &EPOCHS
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn set_active() {
     ACTIVE.store(true, std::sync::atomic::Ordering::Release);
 }

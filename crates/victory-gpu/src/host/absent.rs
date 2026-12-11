@@ -18,19 +18,9 @@
 //! `victory-vulkan` is what replaces the rest, and when it has a one-to-one
 //! target for each `host::` call here, this file goes away.
 
-/// Whether there is a host D3D12 device. There is not, on this target.
-pub fn is_present() -> bool {
-    false
-}
-
 /// Reads `bytes` from `address` into `out`: impossible with no host device, so
 /// the caller's fallback is taken (a value that cannot be read is "wait").
 pub fn read_into(_address: *const u8, _out: &mut [u8]) -> bool {
-    false
-}
-
-/// Whether host memory at `address` has been committed for `bytes`.
-pub fn committed(_address: *const u8, _bytes: usize) -> bool {
     false
 }
 

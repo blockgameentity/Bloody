@@ -31,16 +31,7 @@ fn memory_cap_mib() -> Option<u64> {
     if let Some(v) = std::env::var("VICTORY_PRECOMPILE_MAX_MIB").ok().and_then(|v| v.trim().parse().ok()) {
         return Some(v);
     }
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let total_kib: u64 = meminfo
-        .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(total_kib / 1024 / 2)
+    crate::host_os::memory_mib().map(|(_, total)| total / 2)
 }
 
 /// The log line a run writes when a compute compile starts.
@@ -184,9 +175,7 @@ pub fn probe_counts() -> (u64, u64) {
 
 /// This process's resident and peak resident memory in MiB (`None` off Linux).
 pub fn rss_mib() -> Option<(u64, u64)> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let rss = super::giant_permit::status_mib(&status, "VmRSS")?;
-    Some((rss, super::giant_permit::status_mib(&status, "VmHWM").unwrap_or(rss)))
+    crate::host_os::own_resident_mib()
 }
 
 /// Whether `container` is a compute program (and only that).

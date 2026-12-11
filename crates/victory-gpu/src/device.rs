@@ -213,19 +213,6 @@ pub extern "win64" fn configure_virtual_memory(config: *mut VirtualMemory) -> HR
 }
 
 fn user_space() -> (u64, u64) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-        // SAFETY: plain data, filled in by the call.
-        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer.
-        unsafe { GetSystemInfo(&mut info) };
-        (
-            info.lpMinimumApplicationAddress as u64,
-            info.lpMaximumApplicationAddress as u64,
-        )
-    }
-    #[cfg(not(windows))]
     (0x1_0000, 0x7fff_fffe_ffff)
 }
 
@@ -346,12 +333,6 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Reads `out.len()` bytes of `at` from this process's own address space,
-/// false (and `out` untouched) where any of them has nothing behind it.
-#[cfg(windows)]
-fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
-    crate::host::read_into(at as *const u8, out)
-}
 
 /// Reads `out.len()` bytes of `at` from this process's own address space,
 /// false where any of them has nothing behind it.
@@ -360,20 +341,23 @@ fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
 /// answers `EIO` for a page that is not there instead of raising; a read of a
 /// process's own memory needs no more than that, and it keeps this file's
 /// diagnostics off the fault path.
-#[cfg(not(windows))]
 fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
-    use std::os::unix::fs::FileExt;
-    static MEM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    let Some(mem) = MEM.get_or_init(|| std::fs::File::open("/proc/self/mem").ok()) else {
-        return false;
+    #[cfg(unix)]
+    let read = {
+        static MEM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+        let Some(mem) = MEM.get_or_init(|| std::fs::File::open("/proc/self/mem").ok()) else {
+            return false;
+        };
+        crate::file_at::read_exact_at(mem, out, at as u64).is_ok()
     };
-    match mem.read_exact_at(out, at as u64) {
-        Ok(()) => true,
-        Err(_) => {
-            out.fill(0);
-            false
-        }
+    // `ReadProcessMemory` on our own process: a page that is not there is a failed
+    // call, not an exception, and a short read is a failure too.
+    #[cfg(windows)]
+    let read = crate::host_os::read_own_memory(at as u64, out);
+    if !read {
+        out.fill(0);
     }
+    read
 }
 
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
@@ -469,13 +453,6 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "win64" fn removed_reason(_: This) -> HRESULT {
-    #[cfg(windows)]
-    if let Some(host) = crate::host::host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            return e.code().0;
-        }
-    }
     S_OK
 }
 
@@ -611,24 +588,6 @@ mod tests {
         slot::<extern "win64" fn(This) -> u32>(fence, 0x10)(fence);
     }
 
-    /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
-    #[cfg(windows)]
-    #[test]
-    fn the_hosts_children_hand_out_newer_device_levels() {
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FENCE_FLAG_NONE, ID3D12Device5, ID3D12Fence,
-        };
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
-        };
-        // SAFETY: plain calls on the host device and its fence.
-        unsafe {
-            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut device: Option<ID3D12Device5> = None;
-            assert!(fence.GetDevice(&mut device).is_ok());
-            assert!(device.is_some());
-        }
-    }
 
     #[test]
     fn virtual_memory_configuration_reports_user_space() {

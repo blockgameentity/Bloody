@@ -212,24 +212,13 @@ impl Element {
     }
 }
 
-/// Whether `len` bytes of title CPU memory at `at` are there to read.
-#[cfg(windows)]
-fn committed(at: u64, len: usize) -> bool {
-    crate::texture::committed(at as *const u8, len)
-}
 
 /// Linux: the title's memory is this process's, answered from the XMem books or the maps.
-#[cfg(not(windows))]
 fn committed(at: u64, len: usize) -> bool {
     crate::maps::readable_end(at).is_some_and(|end| end >= at.saturating_add(len as u64))
 }
 
-#[cfg(windows)]
-fn write_title(at: u64, bytes: &[u8]) {
-    crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), bytes.len());
-}
 
-#[cfg(not(windows))]
 fn write_title(at: u64, bytes: &[u8]) {
     // SAFETY: a compacted-size slot the title gave the builder, checked as
     // committed by the caller; the title reads it only after this call.

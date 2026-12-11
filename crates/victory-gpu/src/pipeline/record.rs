@@ -353,11 +353,6 @@ pub fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
 /// that half has no cache to point at, so this is a no-op there and the warm
 /// translates each container again — slower, and never wrong.
 pub fn use_translations(dir: std::path::PathBuf) {
-    #[cfg(windows)]
-    {
-        crate::shader_cache::use_shader_cache(dir);
-    }
-    #[cfg(not(windows))]
     {
         tracing::debug!(
             ?dir,

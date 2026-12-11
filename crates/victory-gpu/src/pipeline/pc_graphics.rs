@@ -96,7 +96,6 @@ fn find_or_unpack_twin(twin_hash: &str) -> Option<Arc<Shader>> {
     if let Some(cached) = TWINS.lock().as_ref().and_then(|m| m.get(twin_hash)).cloned() {
         return Some(cached);
     }
-    #[cfg(not(windows))]
     if let Some(bytes) = super::native_index::unpack_matching_hash(twin_hash) {
         let shader = super::archived_shader("pixel", bytes);
         TWINS

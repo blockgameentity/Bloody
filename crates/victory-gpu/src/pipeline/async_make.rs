@@ -475,18 +475,9 @@ pub(crate) fn p99_exceeds_budget() -> bool {
     P99_US.load(Ordering::Relaxed) > P99_BUDGET_US
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn set_idle_priority() {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: `pid = 0` configures the calling thread only; failure under
-    // restricted containers or cgroups is ignored cleanly.
-    unsafe {
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-    }
+    crate::host_os::idle_priority();
 }
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn set_idle_priority() {}
 
 fn low_latency_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

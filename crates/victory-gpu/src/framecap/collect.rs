@@ -49,37 +49,13 @@ pub(crate) fn limit() -> u64 {
 /// `len` bytes of this process's memory at `at`, or `None` if any of it is unreadable.
 /// Through `process_vm_readv`, which reports a missing page instead of faulting.
 pub(crate) fn read_own(at: u64, len: u64) -> Option<Vec<u8>> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut out = vec![0u8; len as usize];
-        let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
-        let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: out.len() };
-        // SAFETY: both iovecs describe `len` bytes; the kernel validates the remote one.
-        let got = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-        (got >= 0 && got as u64 == len).then_some(out)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (at, len);
-        None
-    }
+    let mut out = vec![0u8; len as usize];
+    crate::host_os::read_own_memory(at, &mut out).then_some(out)
 }
 
 /// Fills `buf` from this process's memory at `at`, false if any of it is unreadable.
 pub(super) fn read_into(at: u64, buf: &mut [u8]) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-        let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: buf.len() };
-        // SAFETY: both iovecs describe `buf.len()` bytes; the kernel validates the remote one.
-        let got = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-        got >= 0 && got as usize == buf.len()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (at, buf);
-        false
-    }
+    crate::host_os::read_own_memory(at, buf)
 }
 
 /// Push-descriptor ring buffers named by the commands.
