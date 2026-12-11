@@ -125,6 +125,13 @@ mod tests {
         assert_eq!(s.image(9), Some(Slot { layout: 5, off: 4, len: 10 }));
         assert_eq!(s.read_vec(0, 4).unwrap(), [1, 2, 3, 4]);
         assert_eq!(s.refused().len(), 1);
+        // Windows deletes the file when its handle closes (`FILE_FLAG_DELETE_ON_CLOSE`), not at once.
+        #[cfg(unix)]
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the scratch file is unlinked");
+        #[cfg(windows)]
+        {
+            drop(s);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the scratch file is gone with its handle");
+        }
     }
 }

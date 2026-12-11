@@ -173,7 +173,14 @@ impl Recorder {
     /// may be in flight at once — a frame's worth is the useful number, and
     /// zero is refused because a queue with nowhere to record is not a queue.
     pub fn open(request: &CStr, required: &[&CStr], slots: u32) -> Result<Option<Recorder>, String> {
-        let Some(device) = device::create(request, required)? else {
+        let created = match device::create(request, required) {
+            Ok(created) => created,
+            // Windows' loader fails the *instance* where Linux's finds zero adapters:
+            // no installable driver is "no Vulkan here", the same answer.
+            Err(e) if e.contains("vkCreateInstance failed") && e.to_lowercase().contains("unable to find a vulkan driver") => None,
+            Err(e) => return Err(e),
+        };
+        let Some(device) = created else {
             return Ok(None);
         };
         Ok(Some(Recorder::new(device, slots)?))
