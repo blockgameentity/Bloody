@@ -195,7 +195,15 @@ pub(crate) fn placed_texture_cached(
     let mut map = PLACED_SLOTS.lock();
     let entries = map.as_ref()?.get(&addr)?;
     let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
-    if !desc_matches || crate::hazard::stale(addr as usize) {
+    // A small texture the CPU rewrote in place since its image was made (the CPU
+    // occlusion buffer, `placed_volatile`) is stale too; one the GPU wrote never is.
+    let rewritten = || {
+        crate::hazard::placed_owner(addr, desc) == addr as usize
+            && !crate::hazard::gpu_written(addr as usize)
+            && super::placed_volatile::rewritten(addr, desc)
+    };
+    if !desc_matches || crate::hazard::stale(addr as usize) || rewritten() {
+        super::placed_volatile::forget(addr);
         if let Some(m) = map.as_mut() {
             m.remove(&addr);
         }
@@ -292,6 +300,7 @@ pub(crate) fn make_placed_texture(
             entries.push((first, plane, view_key, slot, *desc));
         }
     }
+    super::placed_volatile::made(addr, desc);
     if said_bind() {
         tracing::info!(
             addr = format_args!("{addr:#x}"),

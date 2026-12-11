@@ -913,6 +913,7 @@ mod big_gate;
 mod compute_poison;
 mod storage_textures;
 mod textures;
+mod placed_volatile;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 pub(crate) mod compute;
 pub(crate) mod spirv_override;
