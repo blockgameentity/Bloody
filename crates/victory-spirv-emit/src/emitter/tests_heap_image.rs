@@ -96,8 +96,10 @@ fn a_table_sample_reads_the_heap_by_index() {
         assert_eq!(count(&on, Op::FunctionCall), 0, "dim {dim}");
         assert!(count(&off, Op::FunctionCall) > 0, "the guarded form calls helpers");
         assert!(on.len() < off.len(), "dim {dim}: {} < {}", on.len(), off.len());
-        // The sample is the same op.
-        assert_eq!(count(&on, Op::ImageSampleExplicitLod), count(&off, Op::ImageSampleExplicitLod));
+        // The sample is the same op; the guarded 2D form has a second arm for a
+        // 2D-array view (`image_ext::with_sample_alias`), the heap form has its own type.
+        let arms = if dim == 1 { 2 } else { 1 };
+        assert_eq!(arms * count(&on, Op::ImageSampleExplicitLod), count(&off, Op::ImageSampleExplicitLod));
     }
 }
 

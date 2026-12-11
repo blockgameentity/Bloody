@@ -154,8 +154,8 @@ fn resinfo_asks_the_right_size() {
 
 #[test]
 fn plain_dims_declare_no_extended_alias_and_no_dispatch() {
+    // A 2D *sample* declares the 2D-array alias (`with_sample_alias`): see below.
     for (stage, dim, op) in [
-        (HwStage::Ps, TWO_D, OP_SAMPLE),
         (HwStage::Cs, TWO_D, OP_LOAD),
         (HwStage::Cs, TWO_D, OP_STORE),
         (HwStage::Cs, ONE_D, OP_LOAD),
@@ -172,4 +172,15 @@ fn plain_dims_declare_no_extended_alias_and_no_dispatch() {
 fn multisampled_sampling_has_no_form_and_falls_back_to_plain_2d() {
     let i = insts_of(HwStage::Ps, MSAA, OP_SAMPLE);
     assert!(!image_types(&i).iter().any(|t| t.2 == 1));
+}
+
+/// A plain 2D sample declares the 2D-array float alias too and dispatches on
+/// the descriptor's tag (`image_ext::with_sample_alias`): the hardware samples a
+/// 2D-array view through a 2D instruction at its first layer.
+#[test]
+fn a_plain_2d_sample_declares_the_2d_array_alias() {
+    // SAFETY: the emitter only reads it; nextest runs one test per process.
+    unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "1") };
+    let i = insts_of(HwStage::Ps, TWO_D, OP_SAMPLE);
+    assert!(image_types(&i).iter().any(|t| t.1 == 1 && t.2 == 0), "2D-array alias");
 }

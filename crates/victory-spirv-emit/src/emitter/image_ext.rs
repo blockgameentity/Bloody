@@ -13,6 +13,9 @@ use crate::Error;
 /// GFX10 MIMG `dim` of a cube (`SQ_RSRC_IMG_CUBE`).
 pub(super) const DIM_CUBE: u8 = 3;
 
+/// GFX10 MIMG `dim` of a plain 2D image (`SQ_RSRC_IMG_2D`).
+pub(super) const DIM_2D: u8 = 1;
+
 impl<'a> Emitter<'a> {
     /// Runs `body` once with `ext`, or, when `ext` is an arrayed / multisampled
     /// alias, in two arms: the exact one for a descriptor whose tag names `ext`
@@ -31,6 +34,40 @@ impl<'a> Emitter<'a> {
         if !ext.is_extended() {
             return body(self, b, ext);
         }
+        self.two_armed(b, inst, rsrc, ext, ext.legacy(), body)
+    }
+
+    /// A plain 2D *sample* of a descriptor the host stamped as a 2D array (a
+    /// `TEXTURE2DARRAY` view, which the title's bindless materials sample as
+    /// `Texture2D`): the hardware reads its first layer, so this does too, through
+    /// the array alias at layer 0 (the coordinate gains a layer in `image_sample_as`); before, the tag mismatch
+    /// took the stand-in and every such texel was black (G-buffer walls).
+    /// `VICTORY_ARRAY_AS_2D=0` keeps the old single arm.
+    pub(super) fn with_sample_alias(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rsrc: Operand,
+        dim: ImageDim,
+        body: impl Fn(&mut Self, &mut Builder, ImageDim) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if dim != ImageDim::TwoD || !array_as_2d() {
+            return self.with_image_alias(b, inst, rsrc, dim, body);
+        }
+        self.two_armed(b, inst, rsrc, ImageDim::TwoDArray, ImageDim::TwoD, body)
+    }
+
+    /// `body` with `exact` where the descriptor's tag names it and its slot is
+    /// not the stand-in, else with `other`.
+    fn two_armed(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        rsrc: Operand,
+        ext: ImageDim,
+        other: ImageDim,
+        body: impl Fn(&mut Self, &mut Builder, ImageDim) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let (index, _, tag_ok) = self.image_slot_info(b, inst, rsrc, ext);
         let zero = b.constant_i32(0);
         let nonzero = b.inotequal(self.types.bool_, index, zero);
@@ -51,7 +88,7 @@ impl<'a> Emitter<'a> {
 
         b.label(plain_lbl);
         self.block = plain_lbl;
-        body(self, b, ext.legacy())?;
+        body(self, b, other)?;
         self.flush_and_clear_ssa(b);
         b.branch(merge_at);
 
@@ -104,4 +141,10 @@ mod tests {
             assert_eq!(cube_layer_ref(face as f32), face as f32);
         }
     }
+}
+
+/// Whether a plain 2D sample reads a 2D-array-stamped descriptor's first layer
+/// ([`Emitter::with_sample_alias`]); `VICTORY_ARRAY_AS_2D=0` = the stand-in, as before.
+pub(crate) fn array_as_2d() -> bool {
+    std::env::var_os("VICTORY_ARRAY_AS_2D").is_none_or(|v| v != "0")
 }

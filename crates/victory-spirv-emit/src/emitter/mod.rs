@@ -850,6 +850,14 @@ impl<'a> Emitter<'a> {
                         _ => ext_want_sampled[k][0] = true,
                     }
                 }
+                // A plain 2D sample may meet a 2D-array view (`image_ext::with_sample_alias`).
+                if op == ImageOp::Sample
+                    && ImageDim::for_op(dim, op) == ImageDim::TwoD
+                    && image_ext::array_as_2d()
+                    && let Some(k) = ImageDim::TwoDArray.ext_index()
+                {
+                    ext_want_sampled[k][0] = true;
+                }
                 if name.starts_with("image_store") {
                     match img_dim {
                         ImageDim::OneD => store_1d = true,

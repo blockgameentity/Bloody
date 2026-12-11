@@ -49,6 +49,7 @@ pub fn key_vars() -> &'static [&'static str] {
 }
 
 const KEYED: &[&str] = &[
+    "VICTORY_ARRAY_AS_2D",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",

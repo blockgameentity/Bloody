@@ -82,6 +82,12 @@ pub(super) fn translate_stage(stage: HwStage, body: &[u32]) -> (Vec<u8>, Vec<(Re
         io,
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
+    // These tests read one sample's operands; the second arm a 2D sample gains for a
+    // 2D-array view (`with_sample_alias`) is `tests_image_dims`' business.
+    // SAFETY: the emitter only reads it; nextest runs one test per process.
+    if std::env::var_os("VICTORY_ARRAY_AS_2D").is_none() {
+        unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "0") };
+    }
     let (module, regs) =
         crate::driver::translate_with_registers(&program).expect("shader translates");
     if let Some(error) = validate(&module) {

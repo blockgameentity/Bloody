@@ -25,6 +25,7 @@ use victory_spirv::enums::StorageClass;
 
 use super::body::unsupported;
 use super::trans::Glsl;
+use super::image_ext::DIM_2D;
 use super::{Emitter, ImageDim, ImageOp};
 use crate::Error;
 
@@ -103,7 +104,7 @@ impl<'a> Emitter<'a> {
             // dimension; no tag to read, no alias to pick.
             return self.image_sample_as(b, inst, ImageDim::for_op(dim, ImageOp::Sample));
         }
-        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d| {
+        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d| {
             s.image_sample_as(b, inst, d)
         })
     }
@@ -205,6 +206,12 @@ impl<'a> Emitter<'a> {
         let coordinate = if img_dim == ImageDim::TwoDArray && (*dim & 7) == super::image_ext::DIM_CUBE
         {
             self.cube_layer(b, coordinate)
+        } else if img_dim == ImageDim::TwoDArray && (*dim & 7) == DIM_2D {
+            // A 2D instruction on a 2D-array view (`with_sample_alias`): its first layer.
+            let x = b.composite_extract(self.types.f32_, coordinate, 0);
+            let y = b.composite_extract(self.types.f32_, coordinate, 1);
+            let layer = b.constant_f32(0.0);
+            b.composite_construct(self.types.f32_3, &[x, y, layer])
         } else {
             coordinate
         };

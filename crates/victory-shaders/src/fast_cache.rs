@@ -49,6 +49,8 @@ pub fn key_vars() -> &'static [&'static str] {
 }
 
 const PROBE_VARS: &[&str] = &[
+    // `emitter::image_ext::array_as_2d`: a 2D sample of a 2D-array view.
+    "VICTORY_ARRAY_AS_2D",
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_FRAGMENT_PROBE",
