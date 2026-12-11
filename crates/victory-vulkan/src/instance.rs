@@ -59,6 +59,14 @@ pub fn requested_version() -> u32 {
         .map_or(ceiling, |offered| offered.min(ceiling))
 }
 
+/// Whether a `vkCreateInstance` error means "no Vulkan driver here" rather than
+/// "Vulkan refused something": the Windows loader answers
+/// `VK_ERROR_INCOMPATIBLE_DRIVER` ("Unable to find a Vulkan driver") where the
+/// Linux loader makes an instance with zero devices.
+pub fn is_no_driver(error: vk::Result) -> bool {
+    error == vk::Result::ERROR_INCOMPATIBLE_DRIVER
+}
+
 /// The adapters this machine has, or why the query failed. No device is
 /// created and nothing is allocated: an instance is made, the physical
 /// devices read, and the instance destroyed.
@@ -86,8 +94,14 @@ pub fn probe() -> Result<Vec<Info>, String> {
     let create_info = vk::InstanceCreateInfo::default().application_info(&app);
     // SAFETY: `create_info` describes a valid instance and the loader is
     // open for the life of the process.
-    let instance = unsafe { entry.create_instance(&create_info, None) }
-        .map_err(|e| format!("vkCreateInstance failed: {e}"))?;
+    let instance = match unsafe { entry.create_instance(&create_info, None) } {
+        Ok(instance) => instance,
+        // A loader with no driver behind it (Windows with no ICD, or one hidden by
+        // `VK_DRIVER_FILES`): no adapters, the answer a Linux loader gives by making
+        // an instance that lists none.
+        Err(e) if is_no_driver(e) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("vkCreateInstance failed: {e}")),
+    };
     // SAFETY: an instance this function just created.
     let devices = unsafe { instance.enumerate_physical_devices() };
     let described = devices

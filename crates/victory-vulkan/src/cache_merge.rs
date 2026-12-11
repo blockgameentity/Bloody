@@ -47,7 +47,8 @@ pub(crate) fn must_merge(on_disk: Option<Stamp>, known: Option<Stamp>) -> bool {
 }
 
 /// An exclusive lock on `<directory>/pipeline.cache.lock`, held until dropped
-/// (closing the descriptor releases a `flock`). Off Unix there is no lock: the
+/// (closing the descriptor releases a `flock`; on Windows `LockFileEx` on the whole
+/// file, released when the handle closes). On any other host there is no lock: the
 /// rename is still atomic, only the merge can race.
 pub(crate) struct DirLock {
     _file: Option<fs::File>,
@@ -76,7 +77,25 @@ pub(crate) fn lock_dir(directory: &Path) -> Result<DirLock, String> {
             }
         }
     }
+    #[cfg(windows)]
+    lock_exclusive_windows(&file).map_err(|e| format!("LockFileEx {path:?}: {e}"))?;
     Ok(DirLock { _file: Some(file) })
+}
+
+/// Blocks until this handle holds an exclusive `LockFileEx` lock on byte range
+/// `0..u32::MAX` of the file (the lock file is empty; locking past the end is allowed).
+#[cfg(windows)]
+fn lock_exclusive_windows(file: &fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    // SAFETY: a zeroed OVERLAPPED is offset 0 with no event, valid for a synchronous
+    // handle; the handle is open for the whole call.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is an open handle this function borrows; without
+    // `LOCKFILE_FAIL_IMMEDIATELY` the call blocks until the lock is granted.
+    let ok = unsafe { LockFileEx(file.as_raw_handle(), 0x2 /* LOCKFILE_EXCLUSIVE_LOCK */, 0, u32::MAX, 0, &mut overlapped) };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// The bytes of `disk` (a driver payload checked for this adapter) with
@@ -116,7 +135,7 @@ mod tests {
     fn only_a_file_someone_else_wrote_is_merged() {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let a = Stamp { len: 10, modified: Some(t) };
-        let b = Stamp { len: 10, modified: Some(t + Duration::from_nanos(1)) };
+        let b = Stamp { len: 10, modified: Some(t + Duration::from_millis(1)) };
         assert!(!must_merge(None, Some(a)), "no file: nothing to merge");
         assert!(!must_merge(Some(a), Some(a)), "our own last write");
         assert!(must_merge(Some(b), Some(a)), "same length, rewritten since");
@@ -133,7 +152,7 @@ mod tests {
             let _second = lock_dir(&path).expect("the second lock");
             tx.send(()).expect("send");
         });
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "the second waits while the first holds");
         drop(held);
         rx.recv_timeout(Duration::from_secs(5)).expect("the second gets it once the first is dropped");

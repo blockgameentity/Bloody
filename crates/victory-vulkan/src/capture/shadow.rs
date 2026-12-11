@@ -66,12 +66,19 @@ pub fn storage() -> Vec<(u32, u64)> {
     t.storage.iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, v)| (i as u32, *v)).collect()
 }
 
+/// The tests share the process-wide `ARMED` flag and `TABLES`: libtest (the Windows
+/// runner) runs them as threads of one process, so a test that arms the shadow
+/// must not be seen by the one that asserts it is off.
+#[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_write_is_kept_and_a_reset_forgets_it() {
+        let _serial = TEST_LOCK.lock();
         arm();
         note_sampled(5, 0xaa, 3);
         note_sampled(9, 0xbb, 1);
@@ -79,6 +86,9 @@ mod tests {
         note_storage(2, 0xcc);
         assert!(sampled().contains(&(9, 0xbb, 1)) && !sampled().iter().any(|s| s.0 == 5));
         assert!(storage().contains(&(2, 0xcc)));
+        // Leave the process as found: disarmed, nothing kept, nothing allocated.
+        ARMED.store(false, Ordering::Release);
+        *TABLES.lock() = Tables::default();
     }
 }
 
@@ -91,6 +101,7 @@ mod off_tests {
     /// in a debug build.
     #[test]
     fn unarmed_writes_do_no_work() {
+        let _serial = TEST_LOCK.lock();
         assert!(!armed());
         let t = std::time::Instant::now();
         for i in 0..10_000_000u32 {

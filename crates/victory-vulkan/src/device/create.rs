@@ -192,8 +192,16 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     // SAFETY: `create_info` describes a valid instance, the strings it
     // borrows outlive the call, and the loader is open for the process's
     // life.
-    let instance = unsafe { entry.create_instance(&create_info, None) }
-        .map_err(|e| format!("vkCreateInstance failed: {e}"))?;
+    let instance = match unsafe { entry.create_instance(&create_info, None) } {
+        Ok(instance) => instance,
+        // No driver behind the loader (Windows answers `INCOMPATIBLE_DRIVER`; Linux
+        // makes an instance with zero devices): "cannot run", not a failure.
+        Err(e) if crate::instance::is_no_driver(e) => {
+            tracing::info!("the Vulkan loader found no driver: {e}");
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("vkCreateInstance failed: {e}")),
+    };
     tracing::debug!(
         required = required.len(),
         "instance created; looking for an adapter"
@@ -327,6 +335,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME,
         #[cfg(target_os = "linux")]
         vk::KHR_EXTERNAL_MEMORY_FD_NAME,
+        // Windows: application-controlled exclusive full screen (swapchain/fullscreen.rs).
+        // Enabling the extension changes nothing until a swapchain chains its info.
+        #[cfg(windows)]
+        vk::EXT_FULL_SCREEN_EXCLUSIVE_NAME,
     ];
     // Kept as `&'static CStr` so the pointers below live as long as the
     // create info that borrows them. The two buffer-device-address extensions
@@ -532,6 +544,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
             && enabled.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
             && enabled.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME),
         external_memory_host: enabled.contains(&vk::EXT_EXTERNAL_MEMORY_HOST_NAME),
+        full_screen_exclusive: enabled.contains(&vk::EXT_FULL_SCREEN_EXCLUSIVE_NAME),
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
         dynamic_rendering: offered.dynamic_rendering,
