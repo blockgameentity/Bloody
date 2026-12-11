@@ -245,3 +245,31 @@ pub(super) fn made_ok(
     }
     Arc::new(pipeline)
 }
+
+/// Graphics slots whose compile was started and that hold no pipeline yet:
+/// `(running, finished without a pipeline)` -- the second must stay 0 (a job
+/// that completed its guard without `cell.set`), the first is work in flight.
+pub(crate) fn stranded() -> (usize, usize) {
+    let Some(map) = super::MADE.get() else { return (0, 0) };
+    let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
+    let open = slots.iter().filter(|s| s.started.load(Ordering::Acquire) && s.cell.get().is_none());
+    open.fold((0, 0), |(run, fin), s| {
+        if *s.done.lock().unwrap_or_else(|e| e.into_inner()) { (run, fin + 1) } else { (run + 1, fin) }
+    })
+}
+
+/// `VICTORY_SYNC_ONLY=<hash>[,...]` (off by default): a bind of a pipeline that holds one of
+/// these programs waits up to 10 s for its compile (`bind_in_inner`), so a probed program
+/// (`VICTORY_FRAGMENT_PROBE`, whose module is never cached) is in the frame a capture takes.
+/// Every other pipeline stays asynchronous: a global `VICTORY_ASYNC_PIPELINES=0` on a cold
+/// cache keeps the title's thread past its 30 s watchdog.
+pub(crate) fn sync_only(shaders: &[Arc<Shader>]) -> Option<std::time::Duration> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_SYNC_ONLY")
+            .map(|v| v.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    (!list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| s.hash().starts_with(h.as_str()))))
+        .then(|| std::time::Duration::from_secs(10))
+}

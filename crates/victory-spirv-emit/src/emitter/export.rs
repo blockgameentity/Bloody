@@ -139,6 +139,20 @@ impl<'a> Emitter<'a> {
             && matches!(export.target, victory_shader::io::Target::Color(0))
         {
             std::env::var("VICTORY_FRAGMENT_TEST").ok().and_then(|v| {
+                // `id`: the program's hash, its first three bytes as r, g, b
+                // (alpha 1), so one dump names the program behind every pixel
+                // (`passes.md` PNGs keep 8 bits; look the bytes up in the pass's
+                // shader list).
+                if v.trim() == "id" {
+                    let program = victory_shader::emit::program();
+                    let byte = |i: usize| {
+                        program
+                            .get(i * 2..i * 2 + 2)
+                            .and_then(|s| u8::from_str_radix(s, 16).ok())
+                            .map_or(0.0, |b| f32::from(b) / 255.0)
+                    };
+                    return Some([byte(0), byte(1), byte(2), 1.0]);
+                }
                 let parts: Vec<f32> = v
                     .split(',')
                     .filter_map(|p| p.trim().parse::<f32>().ok())

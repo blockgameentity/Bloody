@@ -215,6 +215,7 @@ mod tests {
 /// pipelines wait on the async compile lanes and how many binds are pending.
 /// The harness' milestone detector reads `compile queue depth` from the log.
 pub(crate) fn log_queue_depth() {
+    let stranded = super::vulkan::stranded();
     super::sampler_state::log_stats();
     use super::async_make::{pending, Lane};
     let lanes = [
@@ -242,6 +243,9 @@ pub(crate) fn log_queue_depth() {
         giantcompute = each[6],
         probe_hits,
         probe_misses,
+        active = super::async_make::active(),
+        stranded_running = stranded.0,
+        stranded_finished = stranded.1,
         "compile queue depth"
     );
 }

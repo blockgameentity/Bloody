@@ -270,6 +270,9 @@ fn capture_target_passes() {
     for (si, sub) in open.submissions.iter().enumerate() {
         let mut open_at: Option<usize> = None;
         let mut kinds: HashMap<&'static str, usize> = HashMap::new();
+        // `ARCHDIFF_DYN=1`: the distinct depth/stencil states and stencil references set in the pass.
+        let mut dyns: Vec<String> = Vec::new();
+        let dyn_on = std::env::var_os("ARCHDIFF_DYN").is_some();
         for (ci, c) in sub.iter().enumerate() {
             match c {
                 CmdRec::BeginTarget { color, depth, .. } => {
@@ -279,14 +282,26 @@ fn capture_target_passes() {
                 }
                 CmdRec::EndRendering if open_at.is_some() => {
                     println!("sub {si} #{}..#{ci}: {kinds:?}", open_at.unwrap_or(0));
+                    for d in dyns.drain(..) {
+                        println!("    {d}");
+                    }
                     open_at = None;
                 }
-                _ if open_at.is_some() => *kinds.entry(c.name()).or_default() += 1,
+                _ if open_at.is_some() => {
+                    *kinds.entry(c.name()).or_default() += 1;
+                    let t = format!("{c:?}");
+                    if dyn_on && (t.contains("Stencil") || t.contains("Depth") || t.contains("Viewport")) && !dyns.contains(&t) {
+                        dyns.push(t);
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(at) = open_at {
             println!("sub {si} #{at}..end: {kinds:?}");
+            for d in dyns.drain(..) {
+                println!("    {d}");
+            }
         }
     }
 }
@@ -331,6 +346,10 @@ fn capture_image_texels() {
         let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let nonzero = words.iter().filter(|&&x| x != 0).count();
         println!(": {} B, {nonzero} of {} words non-zero", bytes.len(), words.len());
+        // `ARCHDIFF_RAW=<dir>`: the bytes as `<handle>-<fmt>.raw`, for `magick -size WxH gray:`.
+        if let Ok(dir) = std::env::var("ARCHDIFF_RAW") {
+            let _ = std::fs::write(format!("{dir}/{:x}-{}.raw", i.handle, i.format), &bytes);
+        }
         println!("  {:08x?}", &words[..words.len().min(shown)]);
         // `ARCHDIFF_HIST=8|16|32`: the 20 most frequent element values of that width.
         if let Some(bits) = std::env::var("ARCHDIFF_HIST").ok().and_then(|v| v.parse::<usize>().ok()) {

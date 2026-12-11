@@ -359,6 +359,11 @@ pub(crate) fn submit_front(job: Job) {
     pool.ready.notify_one();
 }
 
+/// Compile jobs running on any lane now (foreground and warm).
+pub(crate) fn active() -> usize {
+    ACTIVE_COMPILERS.load(Ordering::Relaxed)
+}
+
 /// Current queued job count for `lane` (excluding jobs currently running on workers).
 pub(crate) fn pending(lane: Lane) -> u64 {
     POOLS[lane.index()]

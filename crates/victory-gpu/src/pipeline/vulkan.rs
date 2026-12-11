@@ -47,6 +47,7 @@ static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> 
 type Made = Arc<Slot>;
 
 mod made;
+pub(crate) use made::stranded;
 use made::{Built, Slot, made_ok, settle};
 
 /// The layout every emitted module is written against.
@@ -415,12 +416,14 @@ fn bind_in_inner(
     let color: smallvec::SmallVec<[i32; 8]> = color.iter().map(|(_, _, format)| format.as_raw()).collect();
     let depth = depth.map(|(_, _, format)| format.as_raw());
     let topology = draw.bind_topology.unwrap_or_else(|| draw.topology_class());
+    let sync = made::sync_only(shaders);
+    let wait = wait || sync.is_some();
     if wait
         && super::async_make::enabled()
         && let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology)
         && slot.cell.get().is_none()
     {
-        slot.wait();
+        sync.map_or_else(|| slot.wait(), |limit| slot.wait_for(limit));
     }
     let made = bind_for(draw, shaders, &color, depth, topology);
     if wait && super::async_make::enabled() && made.is_none() {
@@ -428,7 +431,7 @@ fn bind_in_inner(
         // call that started the compile. Waiting only for slots that already
         // existed above would still submit this one-shot list with a null.
         if let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology) {
-            slot.wait();
+            sync.map_or_else(|| slot.wait(), |limit| slot.wait_for(limit));
             return bind_for(draw, shaders, &color, depth, topology);
         }
     }

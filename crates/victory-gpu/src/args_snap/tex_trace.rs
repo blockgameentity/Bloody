@@ -113,7 +113,7 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
                         lines,
                         "\n  root {root} table {table:#x} slot {slot} {kind} dim={dim} fmt={fmt} {w}x{h} mips={mips} flags={flags:#x} view_dxgi={} mem={addr:#x} stamped_slot={} enc={w6:#x}",
                         desc[0],
-                        w6 & 0xffff,
+                        w6 & (victory_vulkan::pipeline::SAMPLED_COUNT - 1),
                     );
                 }
                 continue;
@@ -130,7 +130,7 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
                     lines,
                     "\n  root {root} table {table:#x} slot {slot} {kind} res={r:#x} dim={dim} fmt={fmt} {w}x{h} mips={mips} flags={flags:#x} view_dxgi={view_dxgi} mem={:#x} stamped_slot={} enc={w6:#x}",
                     ptr as u64,
-                    w6 & 0xffff,
+                    w6 & (victory_vulkan::pipeline::SAMPLED_COUNT - 1),
                 );
             }
         }
