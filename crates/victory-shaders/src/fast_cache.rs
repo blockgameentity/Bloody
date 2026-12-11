@@ -224,6 +224,8 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
             );
             let dir = cfg.cache_subdir(&sub).ok()?;
             let _ = std::fs::create_dir_all(&dir);
+            static PRUNE: std::sync::Once = std::sync::Once::new();
+            PRUNE.call_once(|| crate::cache_prune::spawn(cfg.cache_dir.clone(), env!("VICTORY_TRANSLATOR_HASH")));
             Some(dir)
         }
     }

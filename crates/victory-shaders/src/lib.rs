@@ -25,6 +25,7 @@
 //! the cache and the manifest are testable without a GPU, a title or the
 //! emitter.
 
+pub mod cache_prune;
 pub mod emitter;
 pub mod fast_cache;
 pub mod gaps;
