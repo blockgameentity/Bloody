@@ -282,7 +282,7 @@ pub(crate) struct AllocationInfo {
 }
 
 mod snapshot;
-pub(crate) use snapshot::{ImportRange, import_ranges};
+pub(crate) use snapshot::{ImportRange, import_ranges, read_mirror};
 
 #[cfg(test)]
 mod translation_tests {
@@ -2197,6 +2197,11 @@ impl Drop for Memory {
         // with the `VkDeviceMemory` they came from; freeing the pointer here
         // would be a second free of memory the driver owns.
         if self.mirror.is_some() {
+            // Its range leaves the address table first: left there, a later `device_span` in it
+            // (a new allocation the allocator put at the same address) named the destroyed
+            // buffer, and a frame capture read unmapped memory (cap7: 15 ranges unreadable).
+            let base = self.ptr.as_ptr() as u64;
+            MIRRORS.write().remove(base..base.saturating_add(self.layout.size() as u64));
             return;
         }
         match (self.attributes, ALLOCATOR.get()) {

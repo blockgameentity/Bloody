@@ -55,7 +55,7 @@ pub(crate) fn read_own(at: u64, len: u64) -> Option<Vec<u8>> {
 
 /// Fills `buf` from this process's memory at `at`, false if any of it is unreadable.
 pub(super) fn read_into(at: u64, buf: &mut [u8]) -> bool {
-    crate::host_os::read_own_memory(at, buf)
+    crate::host_os::read_own_memory(at, buf) || crate::resource::read_mirror(at, buf)
 }
 
 /// Push-descriptor ring buffers named by the commands.
