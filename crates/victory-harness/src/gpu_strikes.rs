@@ -31,8 +31,17 @@ pub fn lock_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("VICTORY_GPU_LOCK_DIR") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    home.join(".cache/victory")
+    #[cfg(windows)]
+    {
+        // `%LOCALAPPDATA%\victory`: the Windows `~/.cache/victory`.
+        let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("victory")
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        home.join(".cache/victory")
+    }
 }
 
 /// No-op: strike ledgers and `gpu.STOP` files are no longer written.

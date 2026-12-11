@@ -459,8 +459,16 @@ pub(crate) fn over_ceiling(rss_bytes: u64, max_rss_mib: u64) -> bool {
 fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String, String)]) -> Result<Option<Built>> {
     let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
     let jobs = warm_jobs(std::thread::available_parallelism().map_or(8, |n| n.get()), options.max_rss).to_string();
-    let mut cmd = Command::new("nice");
-    cmd.args(["-n", "19"]).arg(&bin).arg("translate").arg("--warm").arg(shaders).arg("--jobs").arg(&jobs);
+    // Windows has no `nice`: the same effect is IDLE_PRIORITY_CLASS, set by `die_with_soak` below.
+    #[cfg(windows)]
+    let mut cmd = Command::new(&bin);
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("nice");
+        c.args(["-n", "19"]).arg(&bin);
+        c
+    };
+    cmd.arg("translate").arg("--warm").arg(shaders).arg("--jobs").arg(&jobs);
     cmd.arg("--warm-pipelines").arg(pipes);
     if let Some(rpf) = crate::hot_shaders::find_shaders_rpf(&options.command) {
         cmd.arg(rpf);
@@ -472,20 +480,12 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
     }
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: prctl on the child between fork and exec. It must not outlive a
-        // soak killed during the warm: it inherits scripts/gpu's flock (fd 9).
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-    }
+    // It must not outlive a soak killed during the warm: it inherits scripts/gpu's flock (fd 9).
+    // (Linux PDEATHSIG; Windows a kill-on-close Job Object, joined right after the spawn.)
+    crate::run::die_with_soak(&mut cmd, true);
     println!("warm          translate --warm on {jobs} threads at nice 19, ceiling {} MiB, via {}", options.max_rss, bin.display());
     let mut child = cmd.spawn().with_context(|| format!("running {} translate --warm", bin.display()))?;
+    crate::run::adopt(&child, 0).context("putting translate --warm in its Job Object")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let reader = std::thread::spawn(move || {
         let mut found = None;
@@ -508,12 +508,12 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
         // The soak's RSS guard only watches the game child; the warm is a child
         // too (one 21 GB anon run took the cgroup down), so it gets the ceiling.
         if over_ceiling(crate::procfs::resident_of(child.id()), options.max_rss) {
-            let _ = child.kill();
+            crate::run::end(&mut child);
             let _ = child.wait();
             anyhow::bail!("translate --warm passed --max-rss {} MiB and was stopped", options.max_rss);
         }
         if crate::interrupt::requested().is_some() {
-            let _ = child.kill();
+            crate::run::end(&mut child);
             let _ = child.wait();
             anyhow::bail!("interrupted during the warm");
         }

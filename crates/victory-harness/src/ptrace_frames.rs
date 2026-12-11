@@ -10,9 +10,20 @@
 //! frames above it.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+
+/// Reads another process's memory at an address: `/proc/<pid>/mem` through a `File` on Linux,
+/// `ReadProcessMemory` through `winhost::proc::ProcMem` on Windows. A short read is not an error.
+pub trait ReadMem {
+    fn read_at(&self, buf: &mut [u8], address: u64) -> std::io::Result<usize>;
+}
+
+#[cfg(unix)]
+impl ReadMem for std::fs::File {
+    fn read_at(&self, buf: &mut [u8], address: u64) -> std::io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(self, buf, address)
+    }
+}
 
 /// How far above `rsp` the scan reads, and how many frames a thread keeps.
 const STACK_BYTES: u64 = 48 << 10;
@@ -31,6 +42,7 @@ pub struct Exec {
 /// The executable file mappings of `/proc/<pid>/maps` text, each with the
 /// load base of its file (the start of the file's offset-0 mapping minus 0;
 /// ELF objects here put vaddr 0 at file offset 0).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn executables(maps: &str) -> Vec<Exec> {
     let mut bases: HashMap<String, u64> = HashMap::new();
     let mut out = Vec::new();
@@ -70,7 +82,7 @@ pub fn after_call(before: &[u8; 8]) -> bool {
 }
 
 /// Return-address candidates on a stopped thread's stack, innermost first.
-pub fn scan(mem: &File, execs: &[Exec], rsp: u64) -> Vec<u64> {
+pub fn scan(mem: &impl ReadMem, execs: &[Exec], rsp: u64) -> Vec<u64> {
     let mut stack = vec![0u8; STACK_BYTES as usize];
     let Ok(got) = mem.read_at(&mut stack, rsp & !7) else {
         return Vec::new();
@@ -180,6 +192,7 @@ mod tests {
         assert!(!after_call(&[0x11; 8]));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_libc_address_is_named_from_libcs_own_symbols() {
         // Our own process: name an address inside `write` through its libc.

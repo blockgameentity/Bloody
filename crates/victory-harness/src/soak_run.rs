@@ -87,8 +87,8 @@ pub fn soak_with_env(
             .speed_setting()
             .unwrap_or_else(|| "1 (real time)".to_owned())
     );
-    #[cfg(unix)]
-    cmd.process_group(0);
+    // A process group (Linux) / a Job Object (Windows) so the whole tree ends with the run.
+    crate::run::prepare(&mut cmd);
     // No core dump: a crash is a report, not a 9 GiB file.
     //
     // The title's address space is the whole console's, so a fault in it makes
@@ -123,6 +123,8 @@ pub fn soak_with_env(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", options.command[0].to_string_lossy()))?;
+    // Windows: into its Job Object (hard commit limit 150 % of --max-rss), then it runs.
+    crate::run::adopt(&child, max_rss).context("putting the child in its Job Object")?;
 
     let child_began = Instant::now();
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -360,6 +362,10 @@ pub fn soak_with_env(
             }
             waiting_in = procfs::wchan_of(child.id());
             waiting_threads = procfs::threads_of(child.id());
+            #[cfg(windows)]
+            if waiting_in.is_empty() {
+                waiting_in = "not on Windows (no kernel wait channel per thread; the suspend-scan stacks below show where each thread is)".to_owned();
+            }
             stall_stacks = crate::stall_fmt::format_stall_stacks(
                 &options.command,
                 &procfs::capture_stall_stacks(child.id(), &tail),
@@ -407,7 +413,7 @@ pub fn soak_with_env(
         .unwrap_or_default();
     let tail = tail.lock().clone();
 
-    let signal = status.and_then(|s| {
+    let signal: Option<i32> = status.and_then(|s| {
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
@@ -415,6 +421,7 @@ pub fn soak_with_env(
         }
         #[cfg(not(unix))]
         {
+            let _ = s;
             None
         }
     });
@@ -594,6 +601,7 @@ pub fn soak_with_env(
         lit_world: crate::lit_world::LitWorld::load(&options.out),
         perf: Some(perf),
         revision: crate::revision::current(),
+        host_notes: crate::host_notes::lines(options),
     };
     report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);
     Ok(report)

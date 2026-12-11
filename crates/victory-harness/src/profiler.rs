@@ -16,6 +16,12 @@
 //! 499 Hz ~4.4 %, and every other thread nothing;
 //! 99 Hz ~0.9 %. The tracee runs again as soon as the registers and stack are read.
 //! Title (guest) code is not in a file mapping: its frames stay raw addresses.
+//!
+//! Windows: the same sampler with `SuspendThread` + `GetThreadContext` + `ReadProcessMemory`
+//! (`winhost::stacks::sample_thread`) in place of the ptrace calls, thread names from
+//! `GetThreadDescription`, modules from a Toolhelp snapshot; frames print as `module+0xoffset`.
+//! The stopped time of each sample is measured and printed exactly as on Linux; a suspended
+//! thread is held from suspend to resume, which is the same order of cost (~100 us) as ptrace.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -143,14 +149,15 @@ fn sampler(pid: u32, globs: &[String], hz: u32, stop: &AtomicBool, raw: &Mutex<R
     let period = Duration::from_secs_f64(1.0 / f64::from(hz));
     raw.lock().began = Some(Instant::now());
     let (mut targets, mut refreshed) = (Vec::new(), None::<Instant>);
-    let mut mem = None;
+    let mut mem: Option<HostMem> = None;
     let mut next = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             refreshed = Some(Instant::now());
             targets = targets_of(pid, globs);
-            raw.lock().execs = std::fs::read_to_string(format!("/proc/{pid}/maps")).map(|m| crate::ptrace_frames::executables(&m)).unwrap_or_default();
-            mem = std::fs::File::open(format!("/proc/{pid}/mem")).ok();
+            let (execs, opened) = host_view(pid);
+            raw.lock().execs = execs;
+            mem = opened;
         }
         let execs = raw.lock().execs.clone();
         for (tid, name) in &targets {
@@ -171,7 +178,44 @@ fn sampler(pid: u32, globs: &[String], hz: u32, stop: &AtomicBool, raw: &Mutex<R
     }
 }
 
+/// How the sampler reads the child's memory: `/proc/<pid>/mem` or `ReadProcessMemory`.
+#[cfg(not(windows))]
+type HostMem = std::fs::File;
+#[cfg(windows)]
+type HostMem = crate::winhost::proc::ProcMem;
+
+/// The child's executable ranges and an open handle on its memory.
+#[cfg(not(windows))]
+fn host_view(pid: u32) -> (Vec<crate::ptrace_frames::Exec>, Option<HostMem>) {
+    let execs = std::fs::read_to_string(format!("/proc/{pid}/maps")).map(|m| crate::ptrace_frames::executables(&m)).unwrap_or_default();
+    (execs, std::fs::File::open(format!("/proc/{pid}/mem")).ok())
+}
+
+#[cfg(windows)]
+fn host_view(pid: u32) -> (Vec<crate::ptrace_frames::Exec>, Option<HostMem>) {
+    (crate::winhost::stacks::modules(pid), crate::winhost::proc::ProcMem::open(pid))
+}
+
+/// `(tid, name)` of the threads whose name (`GetThreadDescription`) matches one of `globs`.
+#[cfg(windows)]
+fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
+    let mut v: Vec<(i32, String)> = crate::winhost::threads::snapshot(pid)
+        .into_iter()
+        .filter(|t| globs.iter().any(|g| glob(g, &t.name)))
+        .map(|t| (t.tid as i32, t.name))
+        .collect();
+    v.sort();
+    v
+}
+
+#[cfg(windows)]
+fn sample_one(tid: i32, mem: &HostMem, execs: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
+    let r = crate::winhost::stacks::sample_thread(mem, execs, tid as u32)?;
+    Some(Sample { rip: r.rip, rets: r.rets })
+}
+
 /// `(tid, comm)` of the threads whose name matches one of `globs`.
+#[cfg(not(windows))]
 fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
     let mut v: Vec<(i32, String)> = tasks
@@ -187,7 +231,7 @@ fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn sample_one(tid: i32, mem: &std::fs::File, execs: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
+fn sample_one(tid: i32, mem: &HostMem, execs: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
     let null = std::ptr::null_mut::<libc::c_void>;
     // SAFETY: the soak is the child's parent (Yama ptrace_scope=1 allows it); this thread seized
     // `tid`, stops it, reads registers and detaches before returning, as `procfs`' fallback does.
@@ -222,8 +266,8 @@ unsafe fn stopped(tid: i32) -> bool {
     false
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn sample_one(_: i32, _: &std::fs::File, _: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
+#[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "x86_64"))))]
+fn sample_one(_: i32, _: &HostMem, _: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
     None
 }
 
@@ -242,8 +286,12 @@ mod tests {
 
     #[test]
     fn a_child_threads_stack_is_sampled_and_the_thread_keeps_running() {
+        // `cmd` waits for `ping` on Windows: its threads are parked, like `sleep`'s.
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 6 127.0.0.1 >nul"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        #[cfg(not(windows))]
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
         let mut p = Profiler::new(&["*".to_owned()], 200, Duration::ZERO);
         p.tick(child.id(), Duration::from_secs(1));
         std::thread::sleep(Duration::from_millis(400));

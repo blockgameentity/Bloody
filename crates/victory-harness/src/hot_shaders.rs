@@ -253,24 +253,22 @@ pub fn run_translate_warm_with(
     }
     // `translate --warm` must not outlive a soak killed during the warm: it
     // inherits `scripts/gpu`'s flock (fd 9) and would hold every later GPU run.
-    #[cfg(target_os = "linux")]
-    // SAFETY: prctl on the child itself between fork and exec; this thread
-    // waits on it in `status()` below, so it outlives the child.
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
+    // (Linux PDEATHSIG; Windows a kill-on-close Job Object, joined right after the spawn.)
+    crate::run::die_with_soak(&mut cmd, false);
     println!(
         "warm-from     {} ({jobs} threads via {})",
         hot_file.display(),
         bin.display()
     );
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("running {} translate --warm", bin.display()))?;
+    crate::run::adopt(&child, 0).context("putting translate --warm in its Job Object")?;
+    let status = child
+        .wait()
+        .with_context(|| format!("waiting for {} translate --warm", bin.display()))?;
+    #[cfg(windows)]
+    crate::winhost::job::release(child.id());
     anyhow::ensure!(
         status.success(),
         "--warm-from failed ({status}) running {} translate --warm {}",

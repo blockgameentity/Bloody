@@ -38,6 +38,24 @@ pub struct Sample {
 impl Sample {
     /// Reads `pid`'s counters, or `None` where `/proc` does not say (a process
     /// that has exited, or a host without `/proc`).
+    ///
+    /// Windows: `GetProcessTimes` (10 ms ticks), `GetProcessIoCounters` (bytes through **every**
+    /// I/O API, pipes and console included, not only the disk as `/proc/<pid>/io` counts) and
+    /// the working set as `rss`.
+    #[cfg(windows)]
+    pub fn take(pid: u32) -> Option<Sample> {
+        use crate::winhost::proc;
+        let p = proc::open(pid)?;
+        let (read_bytes, write_bytes) = proc::io_bytes(&p).unwrap_or((0, 0));
+        Some(Sample {
+            cpu_ticks: proc::to_ticks(proc::cpu_100ns(&p)?),
+            read_bytes,
+            write_bytes,
+            rss: proc::mem_info(&p).map_or(0, |m| m.working_set),
+        })
+    }
+
+    #[cfg(not(windows))]
     pub fn take(pid: u32) -> Option<Sample> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The executable's name is in parentheses and may contain spaces, so
@@ -120,9 +138,11 @@ impl Sample {
         [
             format!("cpu           {:.2}s of the run", self.cpu_seconds()),
             format!(
-                "disk          {} MiB read, {} MiB written",
+                "disk          {} MiB read, {} MiB written{}",
                 self.read_bytes >> 20,
-                self.write_bytes >> 20
+                self.write_bytes >> 20,
+                // `GetProcessIoCounters` counts every transfer (pipes, console, network too).
+                if cfg!(windows) { " (Windows: all I/O transfers, not only the disk)" } else { "" }
             ),
         ]
     }
@@ -228,6 +248,35 @@ mod tests {
         // this is exactly the mistake that shipped three times.
         assert_ne!(fields[14 - 3], fields[10 - 3], "utime is not minflt");
         assert_eq!(fields[11], "0", "index 11 is cminflt, not utime");
+    }
+
+    /// A real child: `cmd /c ping` burns no CPU but is alive, has memory, and its counters read;
+    /// then this process, which has burned some, reads CPU and a non-zero I/O delta.
+    #[cfg(windows)]
+    #[test]
+    fn a_real_child_and_this_process_are_sampled() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 3 127.0.0.1 >nul"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let s = Sample::take(child.id()).expect("a live child");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(s.rss > (256 << 10), "{s:?}");
+        let before = Sample::take(std::process::id()).unwrap();
+        let t = std::time::Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < std::time::Duration::from_millis(150) {
+            x = x.wrapping_add(std::hint::black_box(1));
+        }
+        std::fs::write(std::env::temp_dir().join(format!("victory-sample-{}", std::process::id())), vec![7u8; 1 << 20]).unwrap();
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("victory-sample-{}", std::process::id())));
+        let d = Sample::take(std::process::id()).unwrap().since(&before);
+        assert!(x > 0 && d.cpu_ticks >= 5, "150 ms of spinning is at least 5 ticks: {d:?}");
+        assert!(d.write_bytes >= 1 << 20, "{d:?}");
+        assert!(Sample::take(0xFFFF_FFF0).is_none(), "a pid that is not there is None");
     }
 
     /// A parenthesised name may contain anything, including spaces and

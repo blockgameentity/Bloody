@@ -193,6 +193,8 @@ pub struct Report {
     /// Host PSS by owner and the VRAM ledger against the budgets.
     pub footprint: Option<crate::footprint::Footprint>,
     pub revision: crate::revision::Revision,
+    /// What this host cannot do that the Linux soak can (`host_notes`): empty on Linux.
+    pub host_notes: Vec<String>,
 }
 
 impl Report {
@@ -257,6 +259,7 @@ impl Report {
             lit_world: None,
             footprint: None,
             revision: crate::revision::Revision::default(),
+            host_notes: Vec::new(),
         }
     }
 
@@ -407,6 +410,15 @@ pub fn write_report(
 /// time), when this user may read the kernel log. Without the window, every
 /// report quoted the last Xid the machine ever had: an Xid 109 from 01:36,
 /// another process, headed each run of the next hour.
+///
+/// Windows: the System event log's `nvlddmkm` / Display-TDR records (`kernel_events`), worded
+/// as the Windows event they are; the Xid number is not invented for them.
+#[cfg(windows)]
+pub fn kernel_xid(within: Duration) -> Option<String> {
+    crate::kernel_events::query(within).map(|l| crate::kernel_fault::with_page(&l))
+}
+
+#[cfg(not(windows))]
 pub fn kernel_xid(within: Duration) -> Option<String> {
     let since = format!("-{}s", within.as_secs().max(1));
     let output = std::process::Command::new("journalctl")
