@@ -1,6 +1,7 @@
 //! Arithmetic, comparisons, bit operations and composites: one method per
 //! instruction a translated shader emits.
 
+use crate::enums::Decoration;
 use crate::module::Id;
 use crate::ops::Op;
 
@@ -20,6 +21,34 @@ macro_rules! binary {
             )*
         }
     };
+}
+
+/// Declares `method` as a float instruction the driver must not fuse with another:
+/// `NoContraction`. RDNA runs a `v_mul_f32` then a `v_add_f32` as two roundings (the
+/// console's compiler wrote `v_fma`/`v_fmac` where it wanted one), and a driver that
+/// contracts one shader's pair and not another's gives two passes different depth
+/// for one triangle: the G-buffer's GREATER_OR_EQUAL then fails against its own
+/// depth prepass on every face but the edges.
+macro_rules! exact {
+    ($($name:ident => $op:ident,)*) => {
+        impl Builder {
+            $(
+                #[doc = concat!("`Op", stringify!($op), "`, decorated `NoContraction`.")]
+                pub fn $name(&mut self, ty: Id, a: Id, b: Id) -> Id {
+                    let id = self.module.id();
+                    self.module.op(Op::$op, Some(ty), Some(id), &[a.0, b.0]);
+                    self.decorate(id, Decoration::NoContraction, &[]);
+                    id
+                }
+            )*
+        }
+    };
+}
+
+exact! {
+    fadd => FAdd,
+    fsub => FSub,
+    fmul => FMul,
 }
 
 /// Declares `method` as a unary instruction.
@@ -47,9 +76,6 @@ binary! {
     umod => UMod,
     srem => SRem,
     smod => SMod,
-    fadd => FAdd,
-    fsub => FSub,
-    fmul => FMul,
     fdiv => FDiv,
     frem => FRem,
     fmod => FMod,

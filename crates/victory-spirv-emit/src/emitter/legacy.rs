@@ -6,7 +6,6 @@
 use victory_shader::gfx10::Valu;
 use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
-use victory_spirv::enums::Decoration;
 use victory_spirv::module::Id;
 
 use super::finite::{self, Lift};
@@ -22,9 +21,8 @@ impl<'a> Emitter<'a> {
     /// `x + 0.0`, which maps `-0.0` to `+0.0` and leaves every other value.
     fn add_plus_zero(&mut self, b: &mut Builder, x: Id) -> Id {
         let zero = b.constant_f32(0.0);
-        let sum = b.fadd(self.types.f32_, x, zero);
-        b.decorate(sum, Decoration::NoContraction, &[]);
-        sum
+        // `fadd` is decorated `NoContraction` by the builder.
+        b.fadd(self.types.f32_, x, zero)
     }
 
     /// `v_mul_legacy_f32` with the VOP3 output modifier and clamp.
@@ -45,9 +43,8 @@ impl<'a> Emitter<'a> {
         } else {
             finite::count(1);
             let product = b.fmul(f32_, a, c);
-            // The console rounds the product on its own; a driver must not
-            // fuse it with a following add (the select kept it apart).
-            b.decorate(product, Decoration::NoContraction, &[]);
+            // The console rounds the product on its own: `fmul` is decorated
+            // `NoContraction` by the builder, so no driver fuses it with an add.
             if lift == Lift::AddZero { self.add_plus_zero(b, product) } else { product }
         };
         self.output_modifier(b, out, v)

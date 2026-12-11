@@ -51,6 +51,9 @@ struct Meta {
     int_width: Vec<u16>,
     bool_const: Vec<u8>,
     decorated: Vec<bool>,
+    /// Decorated `NoContraction` only (not in `decorated`): two such values of one
+    /// instruction still merge, never with an undecorated twin (the CSE key says which).
+    exact: Vec<bool>,
     volatile_or_aliased: Vec<bool>,
     glsl_sets: Vec<u32>,
 }
@@ -65,6 +68,7 @@ impl Meta {
             int_width: vec![0; bound],
             bool_const: vec![0; bound],
             decorated: vec![false; bound],
+            exact: vec![false; bound],
             volatile_or_aliased: vec![false; bound],
             glsl_sets: Vec::new(),
         };
@@ -79,7 +83,9 @@ impl Meta {
         for (op, ops) in walk_section(module.section(Section::Annotation)) {
             if (op == Op::Decorate as u32 || op == Op::DecorateId as u32) && ops.len() >= 2 {
                 let target = ops[0] as usize;
-                if target < bound {
+                if target < bound && op == Op::Decorate as u32 && ops.len() == 2 && ops[1] == Decoration::NoContraction as u32 {
+                    meta.exact[target] = true;
+                } else if target < bound {
                     meta.decorated[target] = true;
                     if op == Op::Decorate as u32
                         && (ops[1] == Decoration::Volatile as u32

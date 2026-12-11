@@ -293,6 +293,7 @@ pub(super) fn pass_forward_and_fold(
                 let mut key = Vec::with_capacity(ops.len());
                 key.push(op);
                 key.push(ops[0]);
+                key.push(u32::from(meta.exact[res as usize]));
                 key.extend_from_slice(&ops[2..]);
                 match bb_cse.get(&key) {
                     Some(&existing) => {
