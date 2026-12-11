@@ -460,6 +460,21 @@ pub fn stream_of(recs: &[CmdRec], map: &dyn RawMap) -> Result<crate::stream::Str
     Ok(crate::stream::Stream::from_commands(commands))
 }
 
+/// [`stream_of`], but a copy that names a handle the capture does not hold is left out
+/// (returned) instead of failing the stream: what `--allow-incomplete` replays.
+pub fn stream_of_lossy(recs: &[CmdRec], map: &dyn RawMap) -> Result<(crate::stream::Stream, Vec<Unresolved>), Unresolved> {
+    let r = Raw(map);
+    let (mut commands, mut dropped) = (Vec::with_capacity(recs.len()), Vec::new());
+    for c in recs {
+        match decode(c, &r) {
+            Ok(cmd) => commands.push(cmd),
+            Err(e) if e.op.starts_with("copy_") => dropped.push(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((crate::stream::Stream::from_commands(commands), dropped))
+}
+
 /// `VICTORY_REPLAY_DEPTH_EQUAL=always` (replay probe).
 fn equal_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

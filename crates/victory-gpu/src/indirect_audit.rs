@@ -211,6 +211,7 @@ pub(crate) fn note_compute_dispatch(list_id: usize) {
     let params = crate::list::roots::parameters(true);
     if let Some((_, label, _)) = current_compute_shader(list_id) {
         crate::args_snap::trace::dispatch(&label, &params);
+        crate::args_snap::tex_trace::dispatch(&label, &params);
     }
     let mut addrs = Vec::with_capacity(params.len() * 2);
     for (_slot, addr) in params {

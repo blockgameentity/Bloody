@@ -14,6 +14,7 @@
 //! dispatch, next to the address the draws read.
 
 mod plan;
+pub(crate) mod tex_trace;
 pub(crate) mod trace;
 
 use std::collections::HashMap;

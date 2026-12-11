@@ -1,0 +1,235 @@
+//! Which captured images one command's table descriptors name: the root block the command
+//! reads (ring slice), the table pointer in a block slot, the stamped texture slot in word 6
+//! of each 32-byte descriptor, and the Set 1 / Set 2 slot -> view -> image the capture kept.
+//!
+//! `ARCHDIFF_CAPTURE=<frame.vcap> ARCHDIFF_SUB=<submission> ARCHDIFF_CMD=<command>
+//! ARCHDIFF_TABLE=<block slot>:<byte offset>[:uav],... cargo nextest run -p victory-spirv-emit
+//! capture_slots --run-ignored all --no-capture`. A `UsedResource` of `shader-info` gives the
+//! block slot (`slot`) and the offset (`table_offset_dwords * 4`); `kind: Uav` takes `:uav`.
+
+use std::collections::HashMap;
+use std::fs::File;
+
+use victory_vulkan::capture::model::memory_section;
+use victory_vulkan::capture::{CmdRec, Opened};
+
+/// The compute ring offset in force at `(sub, cmd)` (`ARCHDIFF_GRAPHICS=1`: the graphics one).
+fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
+    let meta = &open.meta;
+    let (mut ring, mut off, mut dynamic) = (None, None, None);
+    for c in open.submissions.get(sub)?.iter().take(cmd) {
+        match c {
+            CmdRec::PushDescriptorBuffer { buffer, offset, compute: true, .. } if meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
+                ring = Some(*offset);
+            }
+            CmdRec::SetDescriptorOffsets { offsets, compute: true, .. } => off = offsets.first().copied(),
+            CmdRec::BindDescriptorSets { dynamic_offsets, compute: true, .. } if !dynamic_offsets.is_empty() => {
+                dynamic = dynamic_offsets.first().map(|v| u64::from(*v));
+            }
+            _ => {}
+        }
+    }
+    ring.or(off).or(dynamic)
+}
+
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE, ARCHDIFF_SUB, ARCHDIFF_CMD and ARCHDIFF_TABLE"]
+fn capture_slots() {
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(path), Some(sub), Some(cmd), Some(table)) = (var("ARCHDIFF_CAPTURE"), var("ARCHDIFF_SUB"), var("ARCHDIFF_CMD"), var("ARCHDIFF_TABLE")) else {
+        return;
+    };
+    let (sub, cmd): (usize, usize) = (sub.parse().expect("ARCHDIFF_SUB"), cmd.parse().expect("ARCHDIFF_CMD"));
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = open.meta.clone();
+    if std::env::var_os("ARCHDIFF_LIST").is_some() {
+        for (i, c) in open.submissions[sub].iter().enumerate().take(cmd + 1) {
+            match c {
+                CmdRec::PushDescriptorBuffer { .. } | CmdRec::SetDescriptorOffsets { .. } | CmdRec::BindDescriptorSets { .. } | CmdRec::PushConstants { .. } => println!("  #{i} {c:x?}"),
+                _ => println!("  #{i} {}", c.name()),
+            }
+        }
+    }
+    let ring = ring_at(&open, sub, cmd).expect("no ring offset before the command");
+    let whole = open.blob(&meta.ring.first().expect("a ring in the capture").section).expect("ring blob");
+    let block: Vec<u64> = whole[ring as usize..(ring as usize + 512).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    println!("submission {sub} command {cmd}: {}; ring offset {ring:#x}; block 0..8 {:x?}", open.submissions[sub][cmd].name(), &block[..8.min(block.len())]);
+    let mut ranges: Vec<(u64, u64, String, u64)> = meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base), m.base))).collect();
+    ranges.sort();
+    let host = open.blob(&meta.host_data_section).unwrap_or_default();
+    let mut cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut read = |at: u64, n: usize| -> Option<Vec<u8>> {
+        let i = ranges.partition_point(|r| r.0 <= at).checked_sub(1)?;
+        let (base, len, section, title_base) = ranges[i].clone();
+        if at + n as u64 > base + len {
+            return None;
+        }
+        // The bytes as the submission saw them, when the capture kept them (`host_data`): table
+        // memory is a transient the title rewrites within the frame.
+        let title = title_base + (at - base);
+        let kept = meta.host_data.iter().filter(|h| h.submission as usize <= sub && h.title <= title && title + n as u64 <= h.title + h.len).max_by_key(|h| h.submission);
+        if std::env::var_os("ARCHDIFF_DEBUG").is_some() {
+            let any = meta.host_data.iter().filter(|h| h.title <= title && title < h.title + h.len).map(|h| h.submission).collect::<Vec<_>>();
+            println!("    read {at:#x} (title {title:#x}): kept by submissions {any:?}, used {:?}", kept.map(|h| h.submission));
+        }
+        if let Some(h) = kept {
+            let from = (h.at + (title - h.title)) as usize;
+            if let Some(b) = host.get(from..from + n) {
+                return Some(b.to_vec());
+            }
+        }
+        if !cache.contains_key(&section) {
+            cache.insert(section.clone(), open.blob(&section).ok()?);
+        }
+        cache[&section].get((at - base) as usize..(at - base) as usize + n).map(<[u8]>::to_vec)
+    };
+    let sampled: HashMap<u32, (u64, i32)> = meta.sampled_slots.iter().map(|(s, v, l)| (*s, (*v, *l))).collect();
+    let storage: HashMap<u32, u64> = meta.storage_slots.iter().map(|(s, v)| (*s, *v)).collect();
+    for entry in table.split(',') {
+        let parts: Vec<&str> = entry.split(':').collect();
+        let slot: usize = parts[0].parse().expect("block slot");
+        let off = u64::from_str_radix(parts.get(1).copied().unwrap_or("0").trim_start_matches("0x"), 16).expect("hex offset");
+        let uav = parts.get(2) == Some(&"uav");
+        let base = block.get(slot).copied().unwrap_or(0);
+        let Some(bytes) = read(base + off, 32) else {
+            println!("  block[{slot}]={base:#x} +{off:#x}: not in a captured range");
+            continue;
+        };
+        let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let enc = w[6];
+        let tex = enc & 0xffff;
+        let view = if uav { storage.get(&tex).map(|v| (*v, -1)) } else { sampled.get(&tex).copied() };
+        let what = view.map_or_else(
+            || "no view in that slot".to_owned(),
+            |(v, layout)| {
+                let vr = meta.views.iter().find(|r| r.handle == v);
+                let img = vr.and_then(|vr| meta.images.iter().find(|i| i.handle == vr.image));
+                format!(
+                    "view {v:#x} ({}, fmt {}, mips {}+{}, layout {layout}) of image {:#x} {}x{} fmt {} [{}]",
+                    vr.map_or("?", |r| r.role.as_str()),
+                    vr.map_or(-1, |r| r.format),
+                    vr.map_or(0, |r| r.base_mip),
+                    vr.map_or(0, |r| r.mips),
+                    img.map_or(0, |i| i.handle),
+                    img.map_or(0, |i| i.width),
+                    img.map_or(0, |i| i.height),
+                    img.map_or(-1, |i| i.format),
+                    img.map_or("", |i| i.label.as_str())
+                )
+            },
+        );
+        println!("  block[{slot}]={base:#x} +{off:#x} {}: words {w:08x?} -> slot {tex} (enc {enc:#x}): {what}", if uav { "uav" } else { "srv" });
+    }
+}
+
+/// `ARCHDIFF_IMAGE=<handle>[,...]`: every Set 1 / Set 2 slot and view that names the image.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_IMAGE"]
+fn capture_image_slots() {
+    let (Ok(path), Ok(images)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_IMAGE")) else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = &open.meta;
+    for h in images.split(',').filter_map(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {
+        let img = meta.images.iter().find(|i| i.handle == h);
+        println!("image {h:#x}: {:?}", img.map(|i| (i.width, i.height, i.format, i.usage, &i.label, &i.phase)));
+        let views: Vec<_> = meta.views.iter().filter(|v| v.image == h).collect();
+        for v in &views {
+            let s1: Vec<u32> = meta.sampled_slots.iter().filter(|s| s.1 == v.handle).map(|s| s.0).collect();
+            let s2: Vec<u32> = meta.storage_slots.iter().filter(|s| s.1 == v.handle).map(|s| s.0).collect();
+            println!("  view {:#x} {} fmt {} aspect {:#x}: sampled slots {s1:?} storage slots {s2:?}", v.handle, v.role, v.format, v.aspect);
+        }
+        if let Some(label) = img.map(|i| i.label.split(" mip").next().unwrap_or("").to_owned()) {
+            for o in meta.images.iter().filter(|o| o.handle != h && o.label.starts_with(&label) && !label.is_empty()) {
+                println!("  same key: image {:#x} {}x{} fmt {} [{}]", o.handle, o.width, o.height, o.format, o.label);
+            }
+        }
+    }
+}
+
+/// `ARCHDIFF_SLOT=<n>`: every dispatch and draw (submissions up to `ARCHDIFF_SUB`, default all) whose
+/// root tables (block slots 0..4, first 8 KiB) hold a view record stamped with texture slot `n`.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_SLOT"]
+fn capture_slot_users() {
+    let (Ok(path), Ok(want)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_SLOT")) else { return };
+    let want: u32 = want.parse().expect("slot");
+    let last: usize = std::env::var("ARCHDIFF_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = open.meta.clone();
+    let whole = open.blob(&meta.ring.first().expect("ring").section).expect("ring blob");
+    let ranges: Vec<(u64, u64, String)> = {
+        let mut r: Vec<_> = meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
+        r.sort();
+        r
+    };
+    let mut cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let subs = open.submissions.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for (si, sub) in subs.iter().enumerate().take(last.saturating_add(1)) {
+        let (mut ring, mut bound) = (None::<u64>, String::new());
+        for (ci, c) in sub.iter().enumerate() {
+            match c {
+                CmdRec::BindDescriptorSets { dynamic_offsets, .. } if !dynamic_offsets.is_empty() => ring = dynamic_offsets.first().map(|v| u64::from(*v)),
+                CmdRec::SetDescriptorOffsets { offsets, .. } => ring = offsets.first().copied(),
+                CmdRec::BindPipeline { pipeline, .. } => {
+                    bound = meta.pipelines.iter().find(|p| p.handle == *pipeline).map_or_else(String::new, |p| p.label.clone());
+                }
+                CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. } | CmdRec::Draw { .. } | CmdRec::DrawIndexed { .. } | CmdRec::DrawMeshTasksIndirect { .. } => {
+                    let Some(r) = ring else { continue };
+                    let Some(slice) = whole.get(r as usize..r as usize + 40) else { continue };
+                    for (bs, p) in slice.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).enumerate() {
+                        let Some(i) = ranges.partition_point(|x| x.0 <= p).checked_sub(1) else { continue };
+                        let (base, len, section) = ranges[i].clone();
+                        if p >= base + len {
+                            continue;
+                        }
+                        if !cache.contains_key(&section) {
+                            let Ok(b) = open.blob(&section) else { continue };
+                            cache.insert(section.clone(), b);
+                        }
+                        let blob = &cache[&section];
+                        let start = (p - base) as usize;
+                        let end = (start + 8192).min(blob.len());
+                        for at in (start..end.saturating_sub(31)).step_by(32) {
+                            let w = |k: usize| u32::from_le_bytes(blob[at + 4 * k..at + 4 * k + 4].try_into().unwrap());
+                            if w(0) == 0x4549_5676 && w(6) & 0xffff == want && w(6) != 0 && seen.insert((si, ci, bs, at - start)) {
+                                println!("sub {si} #{ci} {} [{bound}]: block[{bs}] +{:#x} enc {:#x}", c.name(), at - start, w(6));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `ARCHDIFF_COPIES=1`: every image copy of the frame, with images named `[WxH fmt]`.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_COPIES"]
+fn capture_copies() {
+    let (Ok(path), Ok(_)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_COPIES")) else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = &open.meta;
+    let name = |h: u64| meta.images.iter().find(|i| i.handle == h).map_or_else(|| format!("{h:#x}"), |i| format!("{h:#x}[{}x{} fmt {}]", i.width, i.height, i.format));
+    for (si, sub) in open.submissions.iter().enumerate() {
+        for (ci, c) in sub.iter().enumerate() {
+            let line = match c {
+                CmdRec::CopyImage { from, to, extent } => format!("{} -> {} {extent:?}", name(*from), name(*to)),
+                CmdRec::CopyImageRegion { .. } | CmdRec::CopyDepthFromImage { .. } | CmdRec::CopyBufferToImage { .. } | CmdRec::CopyImageToBuffer { .. } => {
+                    let dbg = format!("{c:x?}");
+                    let mut out = dbg.clone();
+                    for i in &meta.images {
+                        let h = format!("{:x}", i.handle);
+                        if dbg.contains(&h) {
+                            out = out.replace(&h, &format!("{h}[{}x{} fmt {}]", i.width, i.height, i.format));
+                        }
+                    }
+                    out
+                }
+                _ => continue,
+            };
+            println!("sub {si} #{ci} {}: {line}", c.name());
+        }
+    }
+}

@@ -92,6 +92,29 @@ pub fn read_image_rgba_in(
     read_image_rgba_in_stats(device, image, current).map(|(w, h, rgba, _)| (w, h, rgba))
 }
 
+/// The image's bytes as they are, row after row, for a format that is not a
+/// picture (`R32_UINT` masks, ...), from its last recorded layout.
+pub fn read_image_raw_tracked(device: &Device, image: &Image) -> Result<(u32, u32, Vec<u8>), String> {
+    let current = crate::target_layout::get(image.handle());
+    if current == vk::ImageLayout::UNDEFINED {
+        return Err("target layout is still UNDEFINED (not yet rendered)".to_owned());
+    }
+    let extent = image.extent();
+    let (width, height) = (extent.width, extent.height);
+    if !image.description().usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        return Err(format!("a {width}x{height} {:?} image was not created with TRANSFER_SRC", image.format()));
+    }
+    // A depth/stencil image gives its depth aspect alone: 4 bytes a texel (D32), 2 (D16).
+    let (size, aspect) = match image.format() {
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT => {
+            (u64::from(width) * u64::from(height) * 4, vk::ImageAspectFlags::DEPTH)
+        }
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => (u64::from(width) * u64::from(height) * 2, vk::ImageAspectFlags::DEPTH),
+        f => (byte_size(f, width, height).ok_or_else(|| format!("{f:?} has no known byte size"))?, vk::ImageAspectFlags::COLOR),
+    };
+    staged_readback_aspect(device, image, current, width, height, size, aspect).map(|bytes| (width, height, bytes))
+}
+
 fn read_image_rgba_in_stats(
     device: &Device,
     image: &Image,
@@ -242,6 +265,18 @@ fn staged_readback(
     height: u32,
     size: u64,
 ) -> Result<Vec<u8>, String> {
+    staged_readback_aspect(device, image, current, width, height, size, vk::ImageAspectFlags::COLOR)
+}
+
+fn staged_readback_aspect(
+    device: &Device,
+    image: &Image,
+    current: vk::ImageLayout,
+    width: u32,
+    height: u32,
+    size: u64,
+    aspect: vk::ImageAspectFlags,
+) -> Result<Vec<u8>, String> {
     // function returns; `Heap` has no `Drop` that frees, which is why the
     // `destroy` below is not optional.
     // One heap alignment on top of the pixels: `Heap` starts its cursor one
@@ -286,7 +321,8 @@ fn staged_readback(
         // `copy_for` states the whole of mip 0, layer 0, tightly packed: the
         // buffer holds the image with no padding, which is what makes the
         // read below a straight `to_vec`.
-        let copy = [copy_for(width, height)];
+        let mut copy = [copy_for(width, height)];
+        copy[0].image_subresource.aspect_mask = aspect;
         // SAFETY: recording is open; the image is in the transfer source
         // layout the barrier just put it in and asks for `TRANSFER_SRC`
         // (checked above); the destination buffer asks for `TRANSFER_DST`

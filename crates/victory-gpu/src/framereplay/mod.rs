@@ -9,6 +9,7 @@
 
 pub mod cb;
 mod after;
+mod dump_format;
 mod exec;
 mod fidelity;
 mod handoff;

@@ -238,7 +238,15 @@ pub fn run(opts: &Options) -> Result<String, String> {
             };
             for (piece, idx) in pieces {
             let sub: Vec<CmdRec> = idx.iter().map(|i| subs[si][*i].clone()).collect();
-            let stream = stream_of(&sub, &maps).map_err(|e| format!("{text}decode of stream {piece}: {e}"))?;
+            let stream = if opts.allow_incomplete {
+                let (stream, dropped) = victory_vulkan::capture::decode::stream_of_lossy(&sub, &maps).map_err(|e| format!("{text}decode of stream {piece}: {e}"))?;
+                for e in dropped {
+                    let _ = writeln!(text, "stream {piece}: left out (--allow-incomplete) {e}");
+                }
+                stream
+            } else {
+                stream_of(&sub, &maps).map_err(|e| format!("{text}decode of stream {piece}: {e}"))?
+            };
             let value = shared.lock().execute_streams_with_waits(std::slice::from_ref(&stream), &[])?;
             let mut completed = || shared.lock().completed();
             let waited = super::exec::wait_bounded(&mut completed, value, bound);
@@ -366,6 +374,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
                     tracing::info!(%e, image = format_args!("{raw:#x}"), "replay: pass target not read back");
                 }
             }
+        }
+        let dump_formats = super::dump_format::formats();
+        if !dump_formats.is_empty() {
+            super::dump_format::dump(device, &images, &meta, dir, &dump_formats, &mut text);
         }
         let _ = std::fs::write(dir.join("digests.txt"), digests.join("\n") + "\n");
         let _ = std::fs::write(dir.join("digest-spans.txt"), &digest_spans);
