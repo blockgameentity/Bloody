@@ -2,7 +2,8 @@
 //! faulting thread on a futex while a service thread (not a signal context: it
 //! may lock, allocate, talk to Vulkan) decides and does the work.
 //!
-//! Handler side ([`Trap::on_fault`]): one array lookup (`counts`, a 2 MiB bucket
+//! Handler side ([`Trap::on_fault`]; Linux: SIGSEGV, Windows: the vectored exception handler):
+//! one array lookup (`counts`, a 2 MiB bucket
 //! count of protected granules; a miss costs nothing and the fault goes on to
 //! the normal handler), claim a slot with a CAS, publish the address, `write` to an
 //! eventfd (async-signal-safe), `futex_wait` for the answer. Never allocates, never
@@ -11,9 +12,9 @@
 //! Service side ([`Trap::serve`], on its own thread): `read` the eventfd, answer every
 //! filled slot with `answer(addr)` (`true` = retry the access, `false` = a real fault).
 
-#![cfg(unix)]
-
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::*};
+
+use crate::park_sys as sys;
 
 const SLOTS: usize = 64;
 const BUCKETS: usize = 1 << 20;
@@ -35,29 +36,18 @@ struct Slot {
 pub struct Trap {
     counts: Box<[AtomicU16]>,
     slots: [Slot; SLOTS],
-    efd: i32,
+    bell: sys::Bell,
     parked: AtomicU64,
     passed: AtomicU64,
 }
 
-fn futex(addr: &AtomicU32, op: i32, val: u32) {
-    // SAFETY: a futex call on a live atomic; errors (EAGAIN, EINTR) mean "look again".
-    unsafe {
-        libc::syscall(libc::SYS_futex, addr as *const AtomicU32, op | libc::FUTEX_PRIVATE_FLAG, val, 0usize, 0usize, 0u32);
-    }
-}
-
 impl Trap {
     pub fn new() -> std::io::Result<Trap> {
-        // SAFETY: plain syscall.
-        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-        if efd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        let bell = sys::Bell::new()?;
         Ok(Trap {
             counts: (0..BUCKETS).map(|_| AtomicU16::new(0)).collect(),
             slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0) }),
-            efd,
+            bell,
             parked: AtomicU64::new(0),
             passed: AtomicU64::new(0),
         })
@@ -99,16 +89,13 @@ impl Trap {
                 }
             }
             // Every slot busy (64 threads parked): let the others finish.
-            // SAFETY: sched_yield is async-signal-safe.
-            unsafe { libc::sched_yield() };
+            sys::yield_now();
         };
         slot.addr.store(addr, Relaxed);
         slot.held.store(u32::from(held), Relaxed);
         slot.state.store(ASKED, Release);
         self.parked.fetch_add(1, Relaxed);
-        let one = 1u64;
-        // SAFETY: write(2) of 8 bytes to our eventfd.
-        unsafe { libc::write(self.efd, (&one as *const u64).cast(), 8) };
+        self.bell.ring();
         loop {
             let s = slot.state.load(Acquire);
             if s == RESUME || s == PASS {
@@ -118,23 +105,21 @@ impl Trap {
                 }
                 return s == RESUME;
             }
-            futex(&slot.state, libc::FUTEX_WAIT, s);
+            sys::wait(&slot.state, s);
         }
     }
 
     /// One round of service: answers every asked slot. Blocks until woken when `wait`.
     pub fn serve_once(&self, wait: bool, mut answer: impl FnMut(u64, bool) -> bool) -> usize {
         if wait {
-            let mut n = 0u64;
-            // SAFETY: read(2) of 8 bytes from our eventfd.
-            unsafe { libc::read(self.efd, (&mut n as *mut u64).cast(), 8) };
+            self.bell.wait();
         }
         let mut done = 0;
         for s in &self.slots {
             if s.state.load(Acquire) == ASKED {
                 let ok = answer(s.addr.load(Relaxed), s.held.load(Relaxed) != 0);
                 s.state.store(if ok { RESUME } else { PASS }, Release);
-                futex(&s.state, libc::FUTEX_WAKE, 1);
+                sys::wake(&s.state);
                 done += 1;
             }
         }
@@ -143,20 +128,11 @@ impl Trap {
 
     /// Wakes a blocked [`Trap::serve_once`] (shutdown).
     pub fn poke(&self) {
-        let one = 1u64;
-        // SAFETY: as above.
-        unsafe { libc::write(self.efd, (&one as *const u64).cast(), 8) };
+        self.bell.ring();
     }
 
     pub fn counts(&self) -> (u64, u64) {
         (self.parked.load(Relaxed), self.passed.load(Relaxed))
-    }
-}
-
-impl Drop for Trap {
-    fn drop(&mut self) {
-        // SAFETY: our own fd.
-        unsafe { libc::close(self.efd) };
     }
 }
 

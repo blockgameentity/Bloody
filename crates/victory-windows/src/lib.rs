@@ -20,6 +20,7 @@
 
 pub mod console_insn;
 pub mod crash;
+pub mod devtrap;
 pub(crate) mod hits;
 #[cfg(feature = "diagnostics")]
 pub mod profile;
