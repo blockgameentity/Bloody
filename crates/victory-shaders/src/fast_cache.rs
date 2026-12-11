@@ -68,6 +68,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_WAVE_REDUCE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).
+    "VICTORY_OFFSET_CLAMP",
     "VICTORY_PTR_COUNT",
     // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
     "VICTORY_UAV_TEX_BUFFER",

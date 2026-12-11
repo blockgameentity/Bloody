@@ -132,6 +132,15 @@ impl BlockAddrCache {
 }
 
 impl<'a> Emitter<'a> {
+    /// Offsets go unclamped under the pointer guard (it refuses `base + offset` outside every import):
+    /// the 64 MiB fence cut the 174 MB instance buffer, so `CS_*_BatchCull` read every batch past
+    /// 64 MiB at exactly +64 MiB. `VICTORY_OFFSET_CLAMP=1` (or `VICTORY_PTR_FORM=stub`) keeps it.
+    pub(crate) fn offsets_unclamped(&self) -> bool {
+        self.ptr_check.is_some()
+            && !std::env::var("VICTORY_OFFSET_CLAMP").is_ok_and(|v| v == "1")
+            && !std::env::var("VICTORY_PTR_FORM").is_ok_and(|v| v == "stub")
+    }
+
     /// Adds an SMEM `s_buffer_load_*` immediate + `soffset` to `offset`,
     /// clamped to `IMPORT_SPAN`.
     pub(crate) fn add_smem_offset(
@@ -155,6 +164,9 @@ impl<'a> Emitter<'a> {
             let add = b.bitcast(self.types.u32_, bits);
             offset = b.iadd(self.types.u32_, offset, add);
         }
+        if self.offsets_unclamped() {
+            return offset;
+        }
         let ceiling = b.constant_u32(IMPORT_SPAN);
         let over = b.ugt(self.types.bool_, offset, ceiling);
         b.select(self.types.u32_, over, ceiling, offset)
@@ -174,7 +186,8 @@ impl<'a> Emitter<'a> {
             Operand::Scalar { code: 125, .. } | Operand::Const(128)
         );
         if !has_soff {
-            return b.constant_u32((imm as u32).min(IMPORT_SPAN));
+            let imm = imm as u32;
+            return b.constant_u32(if self.offsets_unclamped() { imm } else { imm.min(IMPORT_SPAN) });
         }
         let zero = b.constant_u32(0);
         self.add_smem_offset(b, inst, zero, imm, soffset)

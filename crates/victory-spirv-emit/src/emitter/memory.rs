@@ -465,7 +465,8 @@ impl<'a> Emitter<'a> {
     /// not a runtime decision.
     pub(crate) fn byte_offset(&mut self, b: &mut Builder, address: Address) -> Result<Id, Error> {
         let Some(d) = address.dynamic else {
-            return Ok(b.constant_u32(address.offset.min(IMPORT_SPAN as u32)));
+            let o = address.offset;
+            return Ok(b.constant_u32(if self.offsets_unclamped() { o } else { o.min(IMPORT_SPAN as u32) }));
         };
         let base = b.constant_u32(address.offset);
         let Some(value) = self.load_addr_term(b, d) else {
@@ -476,6 +477,9 @@ impl<'a> Emitter<'a> {
         };
         let bits = b.bitcast(self.types.u32_, value);
         let offset = b.iadd(self.types.u32_, base, bits);
+        if self.offsets_unclamped() {
+            return Ok(offset);
+        }
         // Always clamped, and the exemption `robustBufferAccess2` used to give
         // is gone. That feature clamps to the *physical device's* address
         // space, not to a buffer's range, so a shader's computed address that
