@@ -196,6 +196,13 @@ fn tree_usage(apps: &[(u32, u64)], tree: &HashSet<u32>) -> Option<u64> {
 }
 
 /// `pid` and every process descended from it, from `/proc/<pid>/task/*/children`.
+/// Windows: Toolhelp's parent ids.
+#[cfg(windows)]
+fn tree_of(pid: u32) -> HashSet<u32> {
+    crate::winhost::proc::tree_of(pid)
+}
+
+#[cfg(not(windows))]
 fn tree_of(pid: u32) -> HashSet<u32> {
     let mut tree = HashSet::from([pid]);
     let mut queue = vec![pid];

@@ -67,7 +67,13 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
         }
         let need = ab.need_gib << 20;
         let waited = ab_sides::wait_for_ram(
-            || std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| ab_sides::mem_available_kib(&t)),
+            || {
+                // `budget::available_ram` (MiB) is `/proc/meminfo` on Linux and `GlobalMemoryStatusEx` on Windows.
+                #[cfg(windows)]
+                return budget::available_ram().map(|mib| mib << 10);
+                #[cfg(not(windows))]
+                std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| ab_sides::mem_available_kib(&t))
+            },
             need,
             std::time::Duration::from_secs(15),
             ab.ram_wait,

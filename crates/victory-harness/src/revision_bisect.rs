@@ -239,6 +239,9 @@ fn success(output: Output) -> Result<Output> {
 mod tests {
     use super::*;
 
+    // Unix path spelling (`/tmp/checkout` joined with `target/..`): the mapping itself is portable,
+    // the literals are not.
+    #[cfg(unix)]
     #[test]
     fn maps_workspace_binaries_and_leaves_title_data_alone() {
         let root = Path::new("/work/repo");

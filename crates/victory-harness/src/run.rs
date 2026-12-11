@@ -31,14 +31,73 @@ pub const EXIT_ERROR: i32 = -1;
 pub fn end(child: &mut std::process::Child) {
     let pid = child.id();
     if pid != 0 {
-        // SAFETY: `kill` has no memory-safety preconditions; a failure is
-        // answered by the fallback below.
-        let sent = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        if sent != 0 {
-            tracing::debug!(pid, "the group kill found nothing; killing the child alone");
+        #[cfg(unix)]
+        {
+            // SAFETY: `kill` has no memory-safety preconditions; a failure is
+            // answered by the fallback below.
+            let sent = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            if sent != 0 {
+                tracing::debug!(pid, "the group kill found nothing; killing the child alone");
+            }
+        }
+        // The Job Object is the process group here: `TerminateJobObject` ends the whole tree.
+        #[cfg(windows)]
+        if !crate::winhost::job::kill_tree(pid) {
+            tracing::debug!(pid, "no job for this child; killing it alone");
         }
     }
     let _ = child.kill();
+}
+
+/// Makes `cmd` a child the soak owns the whole tree of: a process group of its own on Linux
+/// (`kill(-pid)`), a console process group in a Job Object on Windows (started suspended; call
+/// [`adopt`] right after `spawn`). Call on the thread that spawns.
+pub fn prepare(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    crate::winhost::job::prepare(cmd);
+}
+
+/// Completes [`prepare`] on a spawned child. `max_rss_bytes` (0 = none) becomes the Windows Job
+/// Object's hard commit limit at 150 % of it; Linux has its cgroup slice instead and does
+/// nothing here. An error means the child could not be put in its job and was killed.
+pub fn adopt(child: &std::process::Child, max_rss_bytes: u64) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return crate::winhost::job::adopt(child, max_rss_bytes);
+    #[cfg(not(windows))]
+    {
+        let _ = (child, max_rss_bytes);
+        Ok(())
+    }
+}
+
+/// A helper process (`translate --warm`) must not outlive a soak that is killed: Linux says so
+/// with `PR_SET_PDEATHSIG`, Windows with a kill-on-close Job Object ([`adopt`] after `spawn`).
+///
+/// `idle_priority` is the `nice -n 19` of a CPU-bound helper: Linux wraps the command in `nice`
+/// itself, Windows gets `IDLE_PRIORITY_CLASS` from here.
+pub fn die_with_soak(cmd: &mut std::process::Command, idle_priority: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl on the child between fork and exec; the forking thread outlives it.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    crate::winhost::job::prepare_with(cmd, if idle_priority { 0x40 } else { 0 });
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (cmd, idle_priority);
+    #[cfg(target_os = "linux")]
+    let _ = idle_priority;
 }
 /// Asks a run that is healthy to stop: `SIGTERM` to the group, so the title's
 /// process writes its pipeline caches (`vk_cache_term`), then [`end`] if it is
@@ -50,19 +109,46 @@ pub fn end_gracefully(child: &mut std::process::Child) {
     if grace.is_zero() || pid == 0 {
         return end(child);
     }
-    // SAFETY: `kill` has no memory-safety preconditions.
-    if unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } != 0 {
-        return end(child);
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill` has no memory-safety preconditions.
+        if unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } != 0 {
+            return end(child);
+        }
+        if wait_exit(child, grace) {
+            return;
+        }
     }
-    let until = Instant::now() + grace;
+    // The child may wait on its stop event (`VICTORY_SOAK_STOP_EVENT`): it gets half the grace
+    // to leave on its own; then Ctrl-Break (which ends a child with no handler at once, and is
+    // the child's chance to write its caches when it has a console handler).
+    #[cfg(windows)]
+    {
+        let evented = crate::winhost::job::signal_event(pid);
+        if evented && wait_exit(child, grace / 2) {
+            return;
+        }
+        if !crate::winhost::job::ctrl_break(pid) && !evented {
+            return end(child);
+        }
+        if wait_exit(child, grace) {
+            return;
+        }
+    }
+    tracing::warn!(?grace, "the run did not exit after the stop request (SIGTERM / Ctrl-Break); killing it");
+    end(child);
+}
+
+/// Waits up to `limit` for the child to exit; whether it did.
+fn wait_exit(child: &mut std::process::Child, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
     while Instant::now() < until {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    tracing::warn!(?grace, "the run did not exit after SIGTERM; killing it");
-    end(child);
+    false
 }
 
 /// The grace [`end_gracefully`] gives a run to write its caches.
@@ -92,7 +178,12 @@ pub fn reap(child: &mut std::process::Child) -> Option<std::process::ExitStatus>
         let until = Instant::now() + GRACE;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return Some(status),
+                Ok(Some(status)) => {
+                    // The job's kill-on-close ends anything the child left behind.
+                    #[cfg(windows)]
+                    crate::winhost::job::release(child.id());
+                    return Some(status);
+                }
                 Ok(None) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -166,6 +257,7 @@ mod grace_tests {
         assert!(parse_grace(Some("0")).is_zero());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_that_handles_sigterm_is_waited_for_and_one_that_does_not_is_killed() {
         use std::process::{Command, Stdio};
@@ -190,5 +282,46 @@ mod grace_tests {
         end_gracefully(&mut stubborn);
         assert!(began.elapsed() >= Duration::from_millis(300));
         assert!(stubborn.wait().is_ok());
+    }
+
+    /// The Windows run: the child is a job member, so one stop request ends `cmd` *and* the
+    /// `ping` it started, within the grace.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_child_and_its_grandchild_end_within_the_grace() {
+        use std::process::{Command, Stdio};
+        // SAFETY: test-only env change; nothing here reads it concurrently with a write.
+        unsafe { std::env::set_var("VICTORY_SOAK_TERM_GRACE_MS", "1500") };
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "ping -n 60 127.0.0.1 >nul"]).stdout(Stdio::null());
+        prepare(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        adopt(&child, 0).unwrap();
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        end_gracefully(&mut child);
+        assert!(began.elapsed() < Duration::from_secs(6), "{:?}", began.elapsed());
+        eprintln!("end_gracefully took {:?}", began.elapsed());
+        // The tree kill is asynchronous in the kernel: the bounded reap is what sees the exit.
+        assert!(reap(&mut child).is_some());
+        crate::winhost::job::release(pid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn end_kills_the_tree_at_once_and_reap_releases_the_job() {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "ping -n 60 127.0.0.1 >nul"]).stdout(Stdio::null());
+        prepare(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        adopt(&child, 0).unwrap();
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(crate::winhost::job::active_processes(pid), Some(2));
+        end(&mut child);
+        assert!(reap(&mut child).is_some());
+        assert_eq!(crate::winhost::job::active_processes(pid), None, "reap released the job");
     }
 }

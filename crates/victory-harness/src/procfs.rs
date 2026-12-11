@@ -2,12 +2,14 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 /// O0.3: Kernel memory and scheduler counters sampled from `/proc/<pid>/status`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct KernelStatus {
     pub vm_pte_kib: u64,
     pub vm_pmd_kib: u64,
@@ -17,6 +19,7 @@ pub(crate) struct KernelStatus {
     pub nonvoluntary_ctxt_switches: u64,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 impl KernelStatus {
     /// Parses `/proc/<pid>/status` text into `KernelStatus`.
     pub(crate) fn parse(text: &str) -> Self {
@@ -49,7 +52,19 @@ impl KernelStatus {
 }
 
 /// Resident set size of `pid`, in bytes, or 0 where the host does not say.
+///
+/// Windows: the working set (`K32GetProcessMemoryInfo`).
 pub(crate) fn resident_of(pid: u32) -> u64 {
+    #[cfg(windows)]
+    return crate::winhost::proc::open(pid)
+        .and_then(|p| crate::winhost::proc::mem_info(&p))
+        .map_or(0, |m| m.working_set);
+    #[cfg(not(windows))]
+    resident_of_linux(pid)
+}
+
+#[cfg(not(windows))]
+fn resident_of_linux(pid: u32) -> u64 {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
         return 0;
     };
@@ -63,7 +78,20 @@ pub(crate) fn resident_of(pid: u32) -> u64 {
 /// Counts private pages in full and splits shared pages (such as `MAP_SHARED`
 /// `victory-xmem` mappings) by the number of processes mapping them, falling
 /// back to [`resident_of`] when `smaps_rollup` is unreadable or returns 0.
+///
+/// Windows: the proportional working set (`winhost::proc::proportional_ws`), which is not PSS
+/// (`winhost::MEMORY_NOTE` says how); falls back to the working set when unreadable.
 pub(crate) fn pss_of(pid: u32) -> u64 {
+    #[cfg(windows)]
+    return crate::winhost::proc::open(pid)
+        .and_then(|p| crate::winhost::proc::proportional_working_set(&p))
+        .unwrap_or_else(|| resident_of(pid));
+    #[cfg(not(windows))]
+    pss_of_linux(pid)
+}
+
+#[cfg(not(windows))]
+fn pss_of_linux(pid: u32) -> u64 {
     let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) else {
         return resident_of(pid);
     };
@@ -73,6 +101,7 @@ pub(crate) fn pss_of(pid: u32) -> u64 {
     if pss > 0 { pss } else { resident_of(pid) }
 }
 
+#[cfg(not(windows))]
 fn parse_status_kb(text: &str, field: &str) -> Option<u64> {
     text.lines()
         .find(|l| l.starts_with(field))
@@ -128,17 +157,37 @@ pub(crate) fn threads_of(pid: u32) -> Vec<String> {
 }
 
 /// Keeps `/proc/<pid>/mem` open across polls so `--watch` does not reopen it every 5 ms.
+///
+/// Windows: `ReadProcessMemory` on a handle opened once.
 pub(crate) struct MemReader {
     pid: u32,
+    #[cfg(unix)]
     file: Option<std::fs::File>,
+    #[cfg(windows)]
+    mem: Option<crate::winhost::proc::ProcMem>,
 }
 
 impl MemReader {
     pub(crate) fn new(pid: u32) -> Self {
-        Self { pid, file: None }
+        Self {
+            pid,
+            #[cfg(unix)]
+            file: None,
+            #[cfg(windows)]
+            mem: None,
+        }
     }
 
     pub(crate) fn read_word(&mut self, address: u64) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            use crate::ptrace_frames::ReadMem;
+            if self.mem.is_none() {
+                self.mem = crate::winhost::proc::ProcMem::open(self.pid);
+            }
+            let mut word = [0u8; 8];
+            return (self.mem.as_ref()?.read_at(&mut word, address).ok()? == 8).then(|| u64::from_le_bytes(word));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -152,7 +201,7 @@ impl MemReader {
             }
             None
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = address;
             None
@@ -161,7 +210,16 @@ impl MemReader {
 }
 
 /// Whether `address` is mapped in `pid`'s address space, and with what permissions.
+/// Windows: `VirtualQueryEx` (`base-end protect=.. image|mapped|private commit|reserve`).
 pub(crate) fn mapping_of(pid: u32, address: u64) -> Option<String> {
+    #[cfg(windows)]
+    return crate::winhost::proc::mapping_of(&crate::winhost::proc::open(pid)?, address);
+    #[cfg(not(windows))]
+    mapping_of_linux(pid, address)
+}
+
+#[cfg(not(windows))]
+fn mapping_of_linux(pid: u32, address: u64) -> Option<String> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
     for line in maps.lines() {
         let Some((range, rest)) = line.split_once(' ') else {
@@ -181,6 +239,7 @@ pub(crate) fn mapping_of(pid: u32, address: u64) -> Option<String> {
 }
 
 /// How long to wait for the child's own all-threads stack dump.
+#[cfg(not(windows))]
 const STACK_DUMP_WAIT: Duration = Duration::from_secs(8);
 
 /// Captures thread stacks from a stalled child before `SIGKILL`.
@@ -191,6 +250,15 @@ const STACK_DUMP_WAIT: Duration = Duration::from_secs(8);
 ///    resolved stacks for every thread to stderr (captured into `tail`).
 ///    If `VIctory: stacks of` arrives, those richer symbolized stacks replace the
 ///    raw `ptrace` lines.
+///
+/// Windows: there is no in-process dumper to ask, so the host-side suspend and stack scan
+/// (`winhost::stacks::stall_stacks`) is the whole answer.
+#[cfg(windows)]
+pub(crate) fn capture_stall_stacks(pid: u32, _tail: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
+    crate::winhost::stacks::stall_stacks(pid)
+}
+
+#[cfg(not(windows))]
 pub(crate) fn capture_stall_stacks(pid: u32, tail: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
     let ptrace_lines = ptrace_fallback_stacks(pid);
     let before_len = tail.lock().len();
@@ -336,14 +404,43 @@ unsafe fn wait_stopped(tid: i32, status: &mut libc::c_int, timeout: Duration) ->
     false
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn ptrace_fallback_stacks(_pid: u32) -> Vec<String> {
     Vec::new()
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::parse_status_kb;
+
+    /// The Windows halves against this very process: memory, the proportional figure, a word
+    /// read through `ReadProcessMemory`, `VirtualQueryEx`, and a real child's stall stacks.
+    #[cfg(windows)]
+    #[test]
+    fn this_process_and_a_real_child_answer_through_win32() {
+        let me = std::process::id();
+        let (rss, pss) = (super::resident_of(me), super::pss_of(me));
+        assert!(rss > (1 << 20) && pss > (1 << 20) && pss <= rss + (64 << 20), "rss {rss} pss {pss}");
+        let word = 0xfeed_beef_cafe_f00du64;
+        let mut reader = super::MemReader::new(me);
+        assert_eq!(reader.read_word((&raw const word) as usize as u64), Some(word));
+        assert_eq!(reader.read_word(8), None);
+        assert!(super::mapping_of(me, (&raw const word) as usize as u64).is_some_and(|m| m.contains("commit")));
+        assert_eq!(super::mapping_of(me, 8), None);
+        assert_eq!(super::wchan_of(me), "", "no wait channels on Windows");
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 4 127.0.0.1 >nul"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let tail = std::sync::Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
+        let stacks = super::capture_stall_stacks(child.id(), &tail);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(stacks.iter().any(|l| l.starts_with("suspend thread")), "{stacks:?}");
+    }
 
     /// A real stopped process: `sleep` waits in libc, and the fallback now
     /// names that wait instead of printing a bare `rip`.
@@ -364,6 +461,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn parse_status_kb_reads_pss_and_vmrss() {
         let rollup = "\
 7f000000-7f001000 ---p 00000000 00:00 0                                  [rollup]

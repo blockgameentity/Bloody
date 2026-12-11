@@ -311,12 +311,12 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
         .env("RUST_BACKTRACE", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
+    crate::run::prepare(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", search.command[0].to_string_lossy()))?;
+    crate::run::adopt(&child, 0).context("putting the child in its Job Object")?;
 
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let last = Arc::new(Mutex::new(Instant::now()));
@@ -406,7 +406,9 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     let _ = std::fs::remove_file(&path);
 
     let lines = tail.lock().clone();
-    let signal = status.and_then(|s| {
+    // Windows has no signals: a crash is an NTSTATUS exit code (`0xC0000005`), which the
+    // `failed` test below already sees.
+    let signal: Option<i32> = status.and_then(|s| {
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
@@ -414,6 +416,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
         }
         #[cfg(not(unix))]
         {
+            let _ = s;
             None
         }
     });

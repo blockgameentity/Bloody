@@ -108,6 +108,14 @@ impl Budget {
 
 /// The host's total RAM, in MiB, or `None` where it cannot be read.
 pub fn total_ram() -> Option<u64> {
+    #[cfg(windows)]
+    return windows_ram_mib().map(|(total, _)| total);
+    #[cfg(not(windows))]
+    total_ram_linux()
+}
+
+#[cfg(not(windows))]
+fn total_ram_linux() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kib: u64 = info
         .lines()
@@ -133,7 +141,30 @@ pub fn clamp_rss(asked: u64, total_mib: u64) -> (u64, bool) {
 /// A machine whose kernel does not say (an old one, or a container with a
 /// stripped `/proc`) gets `None`, and the RAM part of the guard is skipped
 /// rather than guessed.
+///
+/// Windows: `ullAvailPhys` of `GlobalMemoryStatusEx` (standby cache counts as available, as
+/// `MemAvailable` counts the page cache).
 pub fn available_ram() -> Option<u64> {
+    #[cfg(windows)]
+    return windows_ram_mib().map(|(_, avail)| avail);
+    #[cfg(not(windows))]
+    available_ram_linux()
+}
+
+/// `(total, available)` physical RAM in MiB from `GlobalMemoryStatusEx`. Local to this file
+/// because the benches include `budget.rs` on its own, without the `winhost` module.
+#[cfg(windows)]
+fn windows_ram_mib() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed plain-data struct with `dwLength` set, as the API requires.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: valid out pointer.
+    (unsafe { GlobalMemoryStatusEx(&raw mut m) } != 0).then(|| (m.ullTotalPhys >> 20, m.ullAvailPhys >> 20))
+}
+
+#[cfg(not(windows))]
+fn available_ram_linux() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kib: u64 = info
         .lines()
@@ -332,6 +363,10 @@ mod tests {
 
     use super::*;
 
+    /// `in_flight` is process-wide: libtest (Windows `wintest`) runs tests as threads of one
+    /// process, nextest as one process each, so the tests that read it take turns.
+    static SLOTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     /// The per-run figure includes the host's reserve: a run that used the
     /// reserve would leave the rest of the machine swapping.
     #[test]
@@ -348,6 +383,7 @@ mod tests {
     /// refused rather than admitted.
     #[test]
     fn a_budget_the_host_cannot_meet_is_refused() {
+        let _turn = SLOTS.lock();
         if let Some(free) = available_ram() {
             assert!(free > 0, "a machine with no RAM is not a machine");
         }
@@ -370,6 +406,7 @@ mod tests {
     /// second until the first is dropped.
     #[test]
     fn the_slot_ceiling_holds_and_releases_on_drop() {
+        let _turn = SLOTS.lock();
         let budget = Budget {
             slots: 1,
             vram: 0,

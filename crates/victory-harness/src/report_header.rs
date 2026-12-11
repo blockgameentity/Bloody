@@ -45,6 +45,10 @@ impl Report {
             ),
             crate::vram_proc::ProcessVram::line(self.vram.as_ref()),
         ]);
+        // The figures above are not Linux's: say what they are.
+        #[cfg(windows)]
+        lines.push(crate::winhost::MEMORY_NOTE.to_owned());
+        lines.extend(self.host_notes.iter().map(|n| format!("not on {n}")));
         if let Some(w) = &self.warm {
             lines.extend(w.slow_lines());
         }

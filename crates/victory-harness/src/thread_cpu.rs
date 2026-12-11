@@ -33,6 +33,7 @@ pub struct Snap {
 
 /// `(comm, utime + stime)` of one `stat` line. The name sits in parentheses and
 /// may itself hold spaces or parentheses, so the fields are counted from the last `)`.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn parse_stat(stat: &str) -> Option<(String, u64)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -68,8 +69,17 @@ fn now() -> f64 {
 }
 
 /// Reads every thread of `pid` now.
+///
+/// Windows: Toolhelp thread snapshot + `GetThreadTimes` (kernel + user, 10 ms ticks) + the name
+/// from `GetThreadDescription` (what `std::thread::Builder::name` sets; `thread-<tid>` when a
+/// thread has none, which is every thread of the title that never named itself).
 pub fn take(pid: u32, window_stats: Option<&Path>, counters: Option<&Path>) -> Snap {
     let mut threads = Vec::new();
+    #[cfg(windows)]
+    for t in crate::winhost::threads::snapshot(pid) {
+        threads.push(ThreadTicks { tid: t.tid, comm: t.name, ticks: crate::winhost::proc::to_ticks(t.cpu_100ns) });
+    }
+    #[cfg(not(windows))]
     if let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) {
         for e in dir.flatten() {
             let Some(tid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
