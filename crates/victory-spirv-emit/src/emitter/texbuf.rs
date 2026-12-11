@@ -44,6 +44,15 @@ pub(crate) fn enabled(stage: Stage) -> bool {
         && std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some_and(|v| v == "1")
 }
 
+/// Whether `name` is an access the tagged-texture form applies to: the typed `*_format_*`
+/// forms only. The image bindings are declared from a scan for exactly these names
+/// (`emitter/mod.rs`), so a plain `buffer_load_dword` through a table (a structured buffer,
+/// never a texture) must keep the memory path: branching it would name an undeclared storage
+/// image and refuse the whole program.
+pub(crate) fn applies_to(name: &str) -> bool {
+    name.starts_with("buffer_store_format") || name.starts_with("buffer_load_format")
+}
+
 /// What the plain tail of a MUBUF/MTBUF access needs, computed before it.
 pub(super) struct Tail {
     pub storing: bool,

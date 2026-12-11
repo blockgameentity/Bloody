@@ -371,7 +371,7 @@ impl<'a> Emitter<'a> {
             offset,
         };
         match access_base {
-            AccessBase::Table(table_addr) if super::texbuf::enabled(self.stage()) => {
+            AccessBase::Table(table_addr) if super::texbuf::enabled(self.stage()) && super::texbuf::applies_to(name) => {
                 self.buffer_tail_texbuf(b, inst, table_addr, &tail)
             }
             _ => self.buffer_plain_tail(b, inst, &tail),

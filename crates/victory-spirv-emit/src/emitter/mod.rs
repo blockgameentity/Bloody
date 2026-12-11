@@ -804,7 +804,7 @@ impl<'a> Emitter<'a> {
             for i in &blk.insts {
                 if texbuf::enabled(stage)
                     && matches!(i.fields, Fields::Buffer { .. })
-                    && (i.name().starts_with("buffer_store_format") || i.name().starts_with("buffer_load_format"))
+                    && texbuf::applies_to(i.name())
                 {
                     store_2d = true;
                 }
