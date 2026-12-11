@@ -124,6 +124,44 @@ fit (6 GB), not an assumption of 24 GB.
   runs GPU loads/replays and takes A/B requests from the others. Never rerun something that ran away
   or was OOM-killed without changing the cause first.
 
+## Lighting and frame time: state at 2026-12-11 (measured, do not repeat)
+
+Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,bs1..bs3,rr1,tl1}`).
+
+- **Fixed: opaque world culled away by a 64 MiB offset clamp** (`db11c364`). The emitter clamped SMEM/MUBUF byte
+  offsets to 64 MiB; the title's instance buffer is 174 MB, so `CS_*_BatchCull` read every batch header past
+  64 MiB as zero (found on the CPU with `archdiff::capture_cs`). Unclamped under the pointer guard
+  (`VICTORY_OFFSET_CLAMP=1` = old): indirect mesh draws with non-zero args 6.3 % -> 12.9 %, palm tree and street
+  detail in G-buffer RT0. Building walls are still black in RT0.
+- **Lighting blocker: tile classification, not the TL shader math.** With every `TL_PS_*` painted red (`tl1`,
+  `--dump-at 75,105`), the lit target is 4.7-9.9 % non-zero while the G-buffer is 42-54 %: the `VS_TiledLighting`
+  draws cover only one horizontal band of 16x16 tiles. `VS_TiledLighting` draws a tile only when
+  `CS_MaterialTiles` set its material bit; that comes from `CS_GenerateMaterialMasks` (8a807bf7cf216f60), which
+  treats a pixel as sky (mask 1.0, no material) when its depth SRV (table `+0xdc0`) loads exactly 0.0, or when a
+  per-8x8 flag image (`+0x680`) is non-zero. **Next:** check what that depth SRV resolves to (the GPU-written depth
+  image, or a texture made from title memory that is zero); the planned tool is `VICTORY_DUMP_VIEWS=<hash>`
+  (every view of a shader's root tables in the frame dump, with its shape and whether `hazard::placed_owner`
+  maps it to a GPU-written image). The `exp ... compr` decode (`export.rs`) and the D16-in-D24 EQUAL depth
+  (`depth_copy`, same `0x37800080` scale as the VS) were checked and are right. The shown frame goes black, then
+  flat cream: the auto-exposure scales up a nearly empty lit target.
+- **Replay does not reproduce the world for lighting**: `oc3`'s capture replays with the G-buffer at 0 % (live 42 %)
+  and 20 targets unreadable; use live runs with `--dump-at` for this chain.
+- **Frame time: measure only on plain loads.** A plain load (`rr1` side 0) is GPU-bound: 418 ms/frame wall, GPU busy
+  308 ms (74 %), ~2.3 fps steady. With `--capture` + `VICTORY_PASS_TARGETS` (`bs1`/`bs3`) the same scene reads
+  0.8 fps and GPU 31 % busy: the tooling, not the title. Top GPU costs: `smh_sim_*` hair solver (~60 ms/frame),
+  `CS_Gather_Classified_0` 34-40 ms/bind, `CS_UpdateParticles` 15-25 ms, `CS_ScreenProbes_TraceRays*` 10-15 ms.
+- **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
+  (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
+  (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining
+  misses are `miss_new` (the cache is per list and cleared on barriers; a shared cache is the next step).
+- **Tried and reverted: rotating ring slots** (submissions always record into slots `0..n` and wait for the
+  previous submission). A live A/B (`rr1`): steady fps 2.2 -> 2.3 (noise) and the rotating side ended
+  `GPU TIMELINE FROZEN` (8 s, no Xid). The frame is GPU-bound, so overlap buys nothing yet; don't retry it
+  before the GPU cost is down.
+- **Warm after an emitter change**: `scripts/warmd` took ~80 min on 24 jobs; ~15 giant computes (InstanceCulling,
+  lighting) take 15-21 min each to compile, one 33 min. Any translator source edit (even a comment) changes the
+  translator hash and needs this again: batch emitter changes.
+
 ## The GPU is the user's desktop: never take it down
 
 The RTX 4090 that runs the title also runs the user's Wayfire session (all four
@@ -291,6 +329,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `warm` slowest-10 (`report.txt` `warm slow #N ... ms name`, `warm.slowest` in `report.json`) | `victory translate --warm-pipelines` now prints `pipelines     slow <ms> ms <compute:HASH / stage:HASH+...>` for its 10 slowest compiles (`Report::slowest`, `warm_build.rs`); the soak parses them, names them from the shader-names table and prints them under the `warm  N built, M already cached, K refused, T s` line. **`--ab-live` shares warms**: `victory translate --key-vars` (static; the translation-key lists of `fast_cache`/`emitter`) plus GPL/wave/BVH switches say which env vars a warm depends on; sides with the same keyed env are warmed once (`warm shared with side N`), a side differing only in runtime switches (`VICTORY_PTR_CHECK`-free, e.g. pacing/probe switches) builds nothing. Sides with different keyed env cannot share one translate process (one env per process): each distinct set is one warm, with its own built index. |
 | `--lit-threshold PCT` and "first lit" (`perf lit` line, `perf.first_lit_s`) | seconds from child start to the first `passes.md` (`<out>/passes.md` or `capture/passes.md`, polled once a second) whose lit HDR target is >= PCT % non-zero (default 1). Needs pass dumps (`--dump-passes`, `--frame-dump`, `--capture auto`); resolution = the dump cadence. `perf lit  no pass dump ...` = polled, never lit; no line = no dumps. `--vs` shows `first lit s a -> b`. |
 | `--capture settled`, `--dump-at settled`, `pending at capture` | **settled frame** (child-side, `victory-gpu/src/settled.rs`): `--capture settled` (`VICTORY_CAPTURE_SETTLED=1`) takes the first lit-world frame (the `auto` test) after every compile lane has been empty, no bind has waited on a worker, null binds are <= `VICTORY_SETTLED_MAX_NULL` (10) per 10 s and the frame size (draws+dispatches) is within 10 % of the previous one, all for `VICTORY_SETTLED_HOLD_S` (2) s. `--dump-at settled` (`VICTORY_DUMP_AT=settled`, implies `VICTORY_PASS_TARGETS=1`, ends the run on the dump) writes `passes.md` and the pass PNGs on that frame instead. Every capture (any latch) and settled dump logs `pending at capture|dump: frame=N queued=Q pending_binds=P null_binds=B`; `report.txt` prints `pending at capture  frame N: Q queued, ... -> picture complete / PICTURE INCOMPLETE` (with the blocker's `pipe:0x0` dispatch count when `--frame-dump` ran; `pending_at` in `report.json`). CPU-proved only (unit tests); a settled frame may never come on a run that keeps compiling: `--max-wall` bounds it. |
+| `--dump-at 75,105` (seconds) | **pass targets at fixed times of one load** (`VICTORY_DUMP_AT=t:75,105`, implies `VICTORY_PASS_TARGETS=1`): at the first present past each time (counted from the first present) the pass targets and `passes.md` go to `<out>/at-<s>/`, and the run goes on (no `--stop-on` needed). `report.txt` gets one `lit-world     at-<s>: ...` line per dump. Use it instead of `--capture` when the question is "what do the passes hold at 75 s vs 105 s" (a capture latches early green frames and costs 2-3x frame time). Combine with `VICTORY_FRAGMENT_TEST=1,0,0,1 VICTORY_FRAGMENT_TEST_ONLY=<hash,...>` (scoped: only the named programs bypass the cache) to see where a shader family covers pixels live. |
 | `--max-vram MiB` | **VRAM ceiling for the running child** (the older `--vram` is only the launch-time admission check of `vram.rs`: it refuses to start on a full card and never looks again). Every 2 s `nvidia-smi` gives the whole card's `memory.used` (desktop and VRChat included) and the child's own `used_memory` (`--query-compute-apps`; not listed for some Vulkan processes, then only the card is judged); the run is stopped gracefully when either passes the ceiling, `stopped: past its VRAM ceiling` (like `--max-rss`). Peaks of both are the `footprint     VRAM peak (--max-vram)` line and `vram_peak_card_mib`/`vram_peak_own_mib` in the footprint json. Every call goes through the guarded `gpu_strikes::nvidia_smi` (10 s deadline); the watch stops querying for good once the card is in trouble (a kernel Xid line in the run's window, a card-level line in the child's own log by the same matcher `--ab-live` uses, a GPU timeline wait in the child, or an `nvidia-smi` that stops answering). Off unless given (no extra nvidia-smi spawns). |
 | `--profile-threads <glob,...>` `[--profile-hz 199]` | **where a named thread spends its time, with host call stacks and no perf**: in the second half of `--for` a sampler of the soak seizes each matching thread (`comm` glob, e.g. `title-main,guest-20`) `--profile-hz` times a second (`PTRACE_SEIZE`+`INTERRUPT`, no SIGSTOP so its syscalls are not interrupted; stops it ~90 us, reads `rip` and the stack's return-address candidates as the stall report does, detaches). Stacks are folded (`a;b;c N`, outermost first) into `<out>/profile-<thread>.folded` and a `profile` section in `report.txt`/`report.json` gives the top-30 self and inclusive % per thread, symbolised by addr2line (`ptrace_frames`; the title's own guest code stays raw addresses). **Overhead is measured and printed** (`profile  ... stopped N ms = P% overhead per thread, 0% elsewhere`): ~0.9 % of the sampled thread at 99 Hz, ~1.7 % at 199 (default), ~4.4 % at 499; other threads are not touched. Frames are scan-derived (like stall stacks), so a stale return address can show up; use `perf` is not an option here (paranoid 2, no call graphs). CPU-proved only (a live sample of a `sleep` child, folding/table tests). |
 | `--idle-probe 5,15,30` | at the `--for` midpoint writes `1` to `/proc/<child>/clear_refs` (referenced bits only; **never 4**, which clears soft-dirty bits that devmem may use), then at +N s sums `Anonymous - Referenced` of `smaps` per class (title VirtualAlloc anon, mimalloc, glibc arenas/`[heap]` by a 64 MiB-alignment heuristic; memfd/imported ranges and files excluded) into `footprint     idle after N s ...` lines and `footprint.idle` in `report.json`. Clearing accessed bits makes the kernel's page aging see everything as cold once; harmless when not swapping. |

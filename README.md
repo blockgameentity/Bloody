@@ -53,9 +53,29 @@ cargo build --release -p victory
 
 ## Current Status
 
-- **Stability**: 180 s full world soaks run cleanly with **0 Xids, 0 VUIDs, 0 GPU timeline freezes, and 0 crashes**.
-- **Verified subsystems**: full Linux `cpal` / Spatial Audio output, zero-overhead Vulkan 2D overlay plane, PC graphics settings + live Vignette/RT toggles, DLSS/DLSS-G/HDR10 device & swapchain paths, and **first 3D world geometry rendering in GBuffer RT0**.
-- **Active focus**: full 3D scene lighting, post-process, and final display output bring-up.
+Measured 2026-12-11 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.73.04), warm shader cache, street scene,
+windowed (`target/loop/rr1`, `target/loop/tl1`).
+
+![G-buffer albedo (top) and the lit HDR target with every tiled-lighting shader painted red (bottom)](docs/status/lighting-band.png)
+
+*Top: G-buffer RT0, 42 % covered (street, palm tree, poles, signs; building walls still black). Bottom: the lit
+target with every `TL_PS_*` painted red: the lighting draws reach only **one horizontal band of tiles**. The
+rest of the frame gets no light, and the auto-exposure scales the nearly empty image up to a flat cream.*
+
+- **Stability**: 110 s windowed world loads with **0 Xids**, no GPU timeline freeze, no crash.
+- **What's drawn**: the 3D world in the G-buffer (42-54 % of the frame). Since `db11c364` the culling kernels read the
+  whole 174 MB instance buffer: they had been reading every batch header past 64 MiB as zero. Indirect mesh draws with
+  non-zero args doubled (6.3 % -> 12.9 %).
+- **Where it stops**: lighting. `CS_GenerateMaterialMasks` / `CS_MaterialTiles` mark only one band of tiles as
+  lit-material, so `VS_TiledLighting` skips the rest. The lit HDR target is 4.7-9.9 % non-zero, and the presented
+  frame is black or overexposed cream.
+- **Frame time**: **2.2-2.4 fps**, GPU-bound. 418 ms wall per frame, of which 308 ms is GPU time (74 % busy).
+  The biggest costs are the hair solver (`smh_sim_*`, ~60 ms/frame), `CS_Gather_Classified_0` (34-40 ms) and particle
+  update (15-25 ms). Descriptor stamping CPU time per frame halved (`ac2768de`) but sits off the critical path.
+- **New tooling**: `victory-soak --dump-at 75,105` writes the pass targets at those times of one live load. Combined
+  with `VICTORY_FRAGMENT_TEST_ONLY`, it shows where a shader family covers pixels without a capture.
+- **Verified subsystems** (unchanged): Linux `cpal` / Spatial Audio output, Vulkan 2D overlay plane, PC graphics
+  settings, DLSS/DLSS-G/HDR10 device and swapchain paths.
 
 ---
 
