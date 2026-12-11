@@ -169,6 +169,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_whole_granule_set_comes_back_through_real_memfd_pages() {
         // The release in miniature: memfd pages hold the texture, are punched, and are rebuilt from the rows.

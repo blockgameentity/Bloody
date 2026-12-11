@@ -1,4 +1,4 @@
-//! The Linux [`Host`]: mprotect on every view, staged copies through
+//! The title-memory [`Host`]: mprotect on every view, staged copies through
 //! `victory_vulkan::device_heap::DeviceHeap`, import-table publish/retract.
 //!
 //! Rules this file keeps (a violation deadlocks the service thread or corrupts
@@ -37,22 +37,22 @@ unsafe impl Send for SendHeap {}
 
 /// Where a promoted granule's bytes live in the backing memfd: taken from the title's books at upload and
 /// used by the readback, so the fault path never asks the books (a faulting thread may hold their lock).
-type Backing = (std::sync::Arc<std::os::fd::OwnedFd>, u64, u64);
+type Backing = (std::sync::Arc<super::backing::Held>, u64, u64);
 
-pub(crate) struct LinuxHost {
+pub(crate) struct TitleHost {
     heaps: Mutex<Vec<SendHeap>>,
     backing: Mutex<std::collections::BTreeMap<u64, Backing>>,
 }
 
-impl LinuxHost {
+impl TitleHost {
     /// `(backing id, backing offset)` of each granule of `va..va+len` recorded at upload.
     fn pages(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
         let b = self.backing.lock();
         (va..va + len).step_by(GRANULE as usize).filter_map(|g| b.get(&(g / GRANULE)).map(|&(_, at, id)| (id, at))).collect()
     }
 
-    pub(crate) fn new() -> LinuxHost {
-        LinuxHost { heaps: Mutex::new(Vec::new()), backing: Mutex::new(Default::default()) }
+    pub(crate) fn new() -> TitleHost {
+        TitleHost { heaps: Mutex::new(Vec::new()), backing: Mutex::new(Default::default()) }
     }
 }
 
@@ -60,15 +60,6 @@ fn device() -> Option<&'static victory_vulkan::device::Device> {
     crate::record::shared().map(|q| q.device())
 }
 
-fn mprotect(ranges: &[(u64, u64)], prot: i32) -> Result<(), String> {
-    for &(a, l) in ranges {
-        // SAFETY: title memory the books say we mapped; a protection change only.
-        if unsafe { libc::mprotect(a as *mut _, l as usize, prot) } != 0 {
-            return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
-        }
-    }
-    Ok(())
-}
 
 fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
     for &(a, l) in ranges {
@@ -78,7 +69,7 @@ fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
     }
 }
 
-impl LinuxHost {
+impl TitleHost {
     /// Records the backing (fd, offset, id) of every granule of `va..va+len` from the books, as `upload` does.
     fn record_backing(&self, va: u64, len: u64) -> Result<(), String> {
         let mut done = 0;
@@ -86,13 +77,7 @@ impl LinuxHost {
             let run = crate::phys::run_at(va + done).ok_or("not physical pages")?;
             let n = (run.va + run.len - (va + done)).min(len - done);
             let at = run.offset + (va + done - run.va);
-            // SAFETY: a dup of the books' fd, owned by us from here.
-            let fd = unsafe { libc::dup(run.fd) };
-            if fd < 0 {
-                return Err("dup".into());
-            }
-            // SAFETY: `fd` is a fresh descriptor nobody else owns.
-            let owned: std::sync::Arc<std::os::fd::OwnedFd> = std::sync::Arc::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+            let owned = super::backing::Held::of(&run)?;
             let mut b = self.backing.lock();
             for g in (va + done..va + done + n).step_by(GRANULE as usize) {
                 b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done)), run.backing));
@@ -108,7 +93,7 @@ impl LinuxHost {
             let g = (va + i as u64 * GRANULE) / GRANULE;
             let (fd, at, _) = self.backing.lock().get(&g).cloned().ok_or("no backing recorded for the granule")?;
             let page = at & !4095;
-            let view = crate::phys::map_view(std::os::fd::AsRawFd::as_raw_fd(&*fd), page, (at - page) + chunk.len() as u64, 4096).ok_or("map_view")?;
+            let view = crate::phys::map_view(fd.fd(), page, (at - page) + chunk.len() as u64, 4096).ok_or("map_view")?;
             // SAFETY: the view maps `(at - page) + len` bytes, shared and writable.
             let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), chunk.len()) };
             out.copy_from_slice(chunk);
@@ -117,7 +102,7 @@ impl LinuxHost {
     }
 }
 
-impl Host for LinuxHost {
+impl Host for TitleHost {
     fn prepare_texture(&self, va: u64, len: u64) -> Result<(), String> {
         self.record_backing(va, len)
     }
@@ -142,7 +127,7 @@ impl Host for LinuxHost {
         let trap = TRAP.get().ok_or("no trap")?;
         // The count goes up first: a fault right after the mprotect must find it.
         each_granule(r, |g| trap.protected(g));
-        let res = mprotect(r, libc::PROT_NONE);
+        let res = super::backing::protect(r, true);
         if res.is_err() {
             each_granule(r, |g| trap.unprotected(g));
         }
@@ -150,7 +135,7 @@ impl Host for LinuxHost {
     }
 
     fn unprotect(&self, r: &[(u64, u64)]) -> Result<(), String> {
-        let res = mprotect(r, libc::PROT_READ | libc::PROT_WRITE);
+        let res = super::backing::protect(r, false);
         if let Some(trap) = TRAP.get() {
             each_granule(r, |g| trap.unprotected(g));
         }
@@ -170,14 +155,7 @@ impl Host for LinuxHost {
             let at = run.offset + (va + done - run.va);
             let page = at & !4095;
             {
-                // SAFETY: a dup of the books' fd, owned by us from here (a remap evacuates first, but
-                // the fd must not depend on it).
-                let fd = unsafe { libc::dup(run.fd) };
-                if fd < 0 {
-                    return Err("dup".into());
-                }
-                // SAFETY: `fd` is a fresh descriptor nobody else owns.
-                let owned: std::sync::Arc<std::os::fd::OwnedFd> = std::sync::Arc::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+                let owned = super::backing::Held::of(&run)?;
                 let mut b = self.backing.lock();
                 for g in (va + done..va + done + n).step_by(GRANULE as usize) {
                     b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done)), run.backing));
@@ -204,7 +182,7 @@ impl Host for LinuxHost {
             let (fd, at, _) = self.backing.lock().remove(&g).ok_or("no backing recorded for the granule")?;
             let n = GRANULE.min(len - done);
             let page = at & !4095;
-            let view = crate::phys::map_view(std::os::fd::AsRawFd::as_raw_fd(&*fd), page, (at - page) + n, 4096).ok_or("map_view")?;
+            let view = crate::phys::map_view(fd.fd(), page, (at - page) + n, 4096).ok_or("map_view")?;
             // SAFETY: the view maps `(at - page) + n` bytes, shared and writable.
             let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), n as usize) };
             heap.read(dev, slot.offset + done, out)?;
@@ -257,11 +235,7 @@ impl Host for LinuxHost {
         let b = self.backing.lock();
         for g in (va..va + len).step_by(GRANULE as usize) {
             let (fd, at, _) = b.get(&(g / GRANULE)).ok_or("no backing recorded")?;
-            // SAFETY: a hole in the title's own backing memfd; KEEP_SIZE leaves the length alone.
-            let r = unsafe { libc::fallocate(std::os::fd::AsRawFd::as_raw_fd(&**fd), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, *at as i64, GRANULE as i64) };
-            if r != 0 {
-                return Err(format!("fallocate: {}", std::io::Error::last_os_error()));
-            }
+            super::backing::punch(fd, *at, GRANULE)?;
         }
         Ok(())
     }

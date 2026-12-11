@@ -248,6 +248,7 @@ mod tests {
     /// retired, and goes once the queue is past them.
     #[test]
     fn a_retired_thing_waits_for_the_queue() {
+        let _serial = crate::test_serial::lock();
         note_issued(100);
         let dropped_a = Arc::new(AtomicBool::new(false));
         let dropped_b = Arc::new(AtomicBool::new(false));
@@ -286,6 +287,7 @@ mod tests {
     /// (a) The range leaves the table at retire, before any free.
     #[test]
     fn the_range_leaves_the_table_before_the_memory_is_freed() {
+        let _serial = crate::test_serial::lock();
         let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         retire_unlisted(import(&log, &frees), 4096);
         assert_eq!(*log.lock(), ["unlist"], "unlisted at retire, nothing freed");
@@ -300,6 +302,7 @@ mod tests {
     /// the table without the range is published.
     #[test]
     fn a_free_waits_for_both_timelines_and_the_published_table() {
+        let _serial = crate::test_serial::lock();
         let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         note_issued(10);
         note_compute_issued(7);
@@ -317,6 +320,7 @@ mod tests {
     /// (c) Releasing again frees nothing twice; a shared owner is not unlisted.
     #[test]
     fn no_double_free() {
+        let _serial = crate::test_serial::lock();
         let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         retire_unlisted(import(&log, &frees), 1);
         release_when(u64::MAX, u64::MAX, true);
@@ -328,6 +332,7 @@ mod tests {
     /// (d) Shutdown frees everything, due or not.
     #[test]
     fn shutdown_frees_everything() {
+        let _serial = crate::test_serial::lock();
         let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         note_issued(1_000);
         for _ in 0..3 {

@@ -22,6 +22,8 @@ mod dump;
 pub mod hist;
 pub mod memory;
 mod smaps;
+#[cfg(windows)]
+mod winws;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

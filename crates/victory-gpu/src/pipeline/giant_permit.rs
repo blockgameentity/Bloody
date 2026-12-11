@@ -109,6 +109,15 @@ fn host_available_mib() -> Option<u64> {
 /// `scripts/heavy`'s 22 GiB `victory-heavy.slice` was OOM-killed at 21 GiB anon
 /// while the host still showed ~10 GiB available (2026-12-09 21:09).
 pub(crate) fn cgroup_headroom_mib() -> Option<u64> {
+    // Windows has no cgroup; the limit that kills is the commit limit.
+    #[cfg(windows)]
+    return crate::host_os::commit_headroom_mib();
+    #[cfg(not(windows))]
+    cgroup_headroom_linux()
+}
+
+#[cfg(not(windows))]
+fn cgroup_headroom_linux() -> Option<u64> {
     const ROOT: &str = "/sys/fs/cgroup";
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/').to_owned();
@@ -177,7 +186,8 @@ pub(crate) fn under_pressure() -> bool {
     let stalled = std::fs::read_to_string("/proc/pressure/memory")
         .ok()
         .and_then(|t| pressure_some_avg10(&t))
-        .is_some_and(|p| p > MAX_PRESSURE);
+        .is_some_and(|p| p > MAX_PRESSURE)
+        || crate::host_os::low_memory_signalled();
     // Near a cgroup limit the kernel kills instead of swapping.
     let capped = cgroup_headroom_mib().is_some_and(|h| h < env_limits().1);
     swapped || stalled || capped

@@ -169,3 +169,15 @@ pub fn set_title_memory_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
 pub fn devmem_fault(address: u64) -> bool {
     devmem::fault(address)
 }
+
+/// Tests that touch the crate's process-wide state (import table, retire queue, heap scan counters,
+/// root caches) take this lock: nextest gives each test its own process, but a single-process run
+/// (`scripts/wintest`, `cargo test`) runs them on threads of one.
+#[cfg(test)]
+pub(crate) mod test_serial {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    pub(crate) fn lock() -> parking_lot::MutexGuard<'static, ()> {
+        LOCK.lock()
+    }
+}

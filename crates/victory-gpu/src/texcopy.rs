@@ -298,6 +298,7 @@ mod tests {
     /// one again for any snapshot of about its size.
     #[test]
     fn snapshots_round_to_a_class_the_pool_reuses() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(class_of(1), 64 << 10);
         assert_eq!(class_of(64 << 10), 64 << 10);
         assert_eq!(class_of((64 << 10) + 1), 128 << 10);

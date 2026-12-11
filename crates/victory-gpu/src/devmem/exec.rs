@@ -12,10 +12,10 @@ use victory_devmem::exec::Executor;
 use victory_devmem::policy;
 use victory_devmem::{GRANULE, Mode};
 
-use super::host::{HEAP_BYTES, LinuxHost, TRAP, have_views};
+use super::host::{HEAP_BYTES, TitleHost, TRAP, have_views};
 use super::watch;
 
-type Exec = Executor<LinuxHost>;
+type Exec = Executor<TitleHost>;
 
 static EXEC: OnceLock<Mutex<Exec>> = OnceLock::new();
 /// `VICTORY_DEVMEM_RELEASE=1` took effect (the eviction guard asks this lock-free first).
@@ -46,11 +46,15 @@ pub(crate) fn start() {
         }
         let Ok(trap) = victory_devmem::park::Trap::new() else { return };
         let _ = TRAP.set(trap);
+        // Windows: the vectored handler asks this hook first (Linux: victory-hle registers
+        // `devmem_fault` with the loader's signal hook).
+        #[cfg(windows)]
+        victory_windows::devtrap::set(crate::devmem::fault);
         crate::devmem::set_active();
         let state = super::state().lock();
         let storm = std::env::var("VICTORY_DEVMEM_STORM").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let rel = victory_devmem::exec::RelCfg::parse(&|k| std::env::var(k).ok());
-        let exec = Executor::new(LinuxHost::new(), &state.policy, HEAP_BYTES, storm).with_release(rel);
+        let exec = Executor::new(TitleHost::new(), &state.policy, HEAP_BYTES, storm).with_release(rel);
         if rel.enabled {
             RELEASE_ON.store(true, Relaxed);
             TEX_ON.store(rel.tex, Relaxed);
@@ -81,7 +85,7 @@ fn service() {
 }
 
 fn tick() {
-    let views_host = LinuxHost::new();
+    let views_host = TitleHost::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         super::poll_bitmap();
@@ -153,6 +157,7 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     watch::fields(out);
     super::texrel::fields(out);
     out.push(("devmem.exec.fault_timeouts".into(), FAULT_TIMEOUTS.load(Relaxed)));
+    out.push(("devmem.exec.punch_kept_bytes".into(), super::backing::PUNCH_KEPT.load(Relaxed)));
     let Some(exec) = EXEC.get() else { return };
     let e = exec.lock();
     let s = &e.stats;

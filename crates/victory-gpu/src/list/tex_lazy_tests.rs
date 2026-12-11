@@ -15,6 +15,7 @@ fn want(addr: u64) -> Want {
 
 #[test]
 fn newest_is_made_first_and_a_made_want_is_gone() {
+    let _serial = crate::test_serial::lock();
     let mut w = Wants::new(8);
     let now = Instant::now();
     let mut dropped = vec![];
@@ -30,6 +31,7 @@ fn newest_is_made_first_and_a_made_want_is_gone() {
 
 #[test]
 fn asking_again_for_the_same_texture_queues_nothing() {
+    let _serial = crate::test_serial::lock();
     let mut w = Wants::new(8);
     let now = Instant::now();
     let mut dropped = vec![];
@@ -47,6 +49,7 @@ fn asking_again_for_the_same_texture_queues_nothing() {
 
 #[test]
 fn a_rewritten_descriptor_supersedes_the_want_being_made() {
+    let _serial = crate::test_serial::lock();
     let mut w = Wants::new(8);
     let now = Instant::now();
     let mut dropped = vec![];
@@ -69,6 +72,7 @@ fn a_rewritten_descriptor_supersedes_the_want_being_made() {
 
 #[test]
 fn past_the_cap_the_oldest_wants_are_dropped() {
+    let _serial = crate::test_serial::lock();
     let mut w = Wants::new(3);
     let now = Instant::now();
     let mut dropped = vec![];
@@ -88,6 +92,7 @@ fn past_the_cap_the_oldest_wants_are_dropped() {
 
 #[test]
 fn a_failed_want_waits_in_cooldown_before_it_is_asked_again() {
+    let _serial = crate::test_serial::lock();
     let mut w = Wants::new(8);
     let t0 = Instant::now();
     let mut dropped = vec![];
@@ -104,6 +109,7 @@ fn a_failed_want_waits_in_cooldown_before_it_is_asked_again() {
 
 #[test]
 fn a_descriptor_without_an_address_is_never_owed() {
+    let _serial = crate::test_serial::lock();
     let before = NO_ADDRESS.load(Relaxed);
     assert_eq!(owe(0x1000, want(1), 0), OweOutcome::Refused, "null address: refused");
     assert_eq!(NO_ADDRESS.load(Relaxed), before + 1);
@@ -115,6 +121,7 @@ fn a_descriptor_without_an_address_is_never_owed() {
 
 #[test]
 fn unmapped_host_address_with_zero_dev_addr_requests_retry() {
+    let _serial = crate::test_serial::lock();
     let before = NO_ADDRESS.load(Relaxed);
     // High unmapped address: valid non-null host VA, not yet mapped/committed.
     let unmapped = 0x0000_7e00_dead_0000u64;
@@ -124,6 +131,7 @@ fn unmapped_host_address_with_zero_dev_addr_requests_retry() {
 
 #[test]
 fn readable_host_address_with_zero_dev_addr_is_owed_not_refused() {
+    let _serial = crate::test_serial::lock();
     let tex_bytes = vec![0xABu8; 4096];
     let host_addr = tex_bytes.as_ptr() as u64;
     assert!(host_addr_readable(host_addr));
@@ -151,6 +159,7 @@ fn readable_host_address_with_zero_dev_addr_is_owed_not_refused() {
 
 #[test]
 fn storing_the_slot_touches_only_its_own_four_bytes() {
+    let _serial = crate::test_serial::lock();
     let mut slot = [0xAAu8; 40];
     let base = (slot.as_mut_ptr() as u64 + 7) & !7;
     let start = (base - slot.as_ptr() as u64) as usize;
@@ -165,6 +174,7 @@ fn storing_the_slot_touches_only_its_own_four_bytes() {
 
 #[test]
 fn retiring_a_heap_range_drops_only_slots_in_that_range() {
+    let _serial = crate::test_serial::lock();
     let mut w = Wants::new(8);
     let now = Instant::now();
     let mut dropped = vec![];

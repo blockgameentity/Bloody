@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn per_list_roots_are_isolated_and_cleared_on_reset_or_sig_change() {
+    let _serial = crate::test_serial::lock();
     let a = 0x1001 as super::super::This;
     let b = 0x1002 as super::super::This;
     set_for(a, false, 0, 0xAAAA_0000, false);
@@ -32,6 +33,7 @@ fn per_list_roots_are_isolated_and_cleared_on_reset_or_sig_change() {
 
 #[test]
 fn same_root_signature_preserves_slot4_constants_and_different_clears() {
+    let _serial = crate::test_serial::lock();
     let list = 0x2001 as super::super::This;
     let sig_a = 0xAA00 as super::super::This;
     let sig_b = 0xBB00 as super::super::This;
@@ -69,6 +71,7 @@ fn same_root_signature_preserves_slot4_constants_and_different_clears() {
 
 #[test]
 fn dirty_tracking_coalesces_root_sets_and_skips_unchanged_rebinds() {
+    let _serial = crate::test_serial::lock();
     let list = 0x3001 as super::super::This;
     clear_list(list);
     let buf_a = [0u32; 8];
@@ -112,6 +115,7 @@ fn dirty_tracking_coalesces_root_sets_and_skips_unchanged_rebinds() {
 
 #[test]
 fn table_stamp_cache_avoids_rescan_until_invalidated() {
+    let _serial = crate::test_serial::lock();
     let list = 0x3002 as super::super::This;
     clear_list(list);
     let mut buf = [[0u32; 8]; 2];

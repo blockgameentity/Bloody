@@ -12,6 +12,7 @@ fn owned_slot(mem: &mut [u8; 48], fill: u8) -> (u64, usize) {
 
 #[test]
 fn the_stamp_writes_the_size_address_and_slot_and_nothing_else() {
+    let _serial = crate::test_serial::lock();
     let mut mem = [0u8; 48];
     let (base, at) = owned_slot(&mut mem, 0xA5);
     write_words(base, 0x0123_4567_89ab_cdef, 0x40, 9);
@@ -25,6 +26,7 @@ fn the_stamp_writes_the_size_address_and_slot_and_nothing_else() {
 
 #[test]
 fn an_owed_slot_reads_the_stand_in_and_the_address_together() {
+    let _serial = crate::test_serial::lock();
     // What `stamp_slot` leaves for an owed texture: address, then slot 0.
     let mut mem = [0u8; 48];
     let (base, at) = owned_slot(&mut mem, 0xFF);
@@ -40,6 +42,7 @@ fn an_owed_slot_reads_the_stand_in_and_the_address_together() {
 /// stamp write may touch it: the texture slot used to land in `next`.
 #[test]
 fn a_slot_the_title_reused_for_a_list_node_is_left_alone() {
+    let _serial = crate::test_serial::lock();
     let mut mem = [0u8; 48];
     let (base, at) = owned_slot(&mut mem, 0x5A);
     mem[at + 24..at + 32].copy_from_slice(&0u64.to_le_bytes()); // node.next = NULL
@@ -56,6 +59,7 @@ fn a_slot_the_title_reused_for_a_list_node_is_left_alone() {
 
 #[test]
 fn a_slot_that_is_not_a_view_is_left_alone() {
+    let _serial = crate::test_serial::lock();
     let mem = [0x11u8; 48];
     let base = (mem.as_ptr() as u64 + 7) & !7;
     assert_eq!(stamp_slot(base), Stamp::Nothing);
@@ -64,6 +68,7 @@ fn a_slot_that_is_not_a_view_is_left_alone() {
 
 #[test]
 fn a_slot_whose_record_changed_before_stamp_is_left_alone() {
+    let _serial = crate::test_serial::lock();
     let mut slot = [0x5Au8; 40];
     let base = (slot.as_mut_ptr() as u64 + 7) & !7;
     let at = (base - slot.as_ptr() as u64) as usize;
@@ -78,6 +83,7 @@ fn a_slot_whose_record_changed_before_stamp_is_left_alone() {
 
 #[test]
 fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
+    let _serial = crate::test_serial::lock();
     use crate::target::Plane;
     let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
     let r32_uint = crate::resource::ResourceDesc::sampled(42, 240, 135);
@@ -131,6 +137,7 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
 
 #[test]
 fn stamp_slot_binds_unordered_placed_uav_and_typeless_srv_with_uint_bit() {
+    let _serial = crate::test_serial::lock();
     use crate::descriptor::View;
     use crate::resource::{ResourceDesc, create_committed, readback_test_descriptions};
     use crate::target::Plane;
@@ -214,6 +221,7 @@ fn stamp_slot_binds_unordered_placed_uav_and_typeless_srv_with_uint_bit() {
 
 #[test]
 fn placed_texture_with_zero_dev_addr_owes_if_readable_and_retries_if_unmapped() {
+    let _serial = crate::test_serial::lock();
     use crate::descriptor::View;
     use crate::resource::{ResourceDesc, hold_import, retire_imports};
 
@@ -253,6 +261,7 @@ fn placed_texture_with_zero_dev_addr_owes_if_readable_and_retries_if_unmapped() 
 
 #[test]
 fn encode_tex_slot_stamps_the_resolved_shape_and_resolved_shape_falls_back_without_layers() {
+    let _serial = crate::test_serial::lock();
     use victory_vulkan::pipeline::IMAGE_DIM_2D_ARRAY;
     use crate::target::Plane;
     // A 2D texture of 6 slices and an SRV with ViewDimension CUBE (9).
@@ -281,6 +290,7 @@ fn encode_tex_slot_stamps_the_resolved_shape_and_resolved_shape_falls_back_witho
 /// constant mark still matched and the stamp wrote over the node's `owner`.
 #[test]
 fn a_list_node_at_slot_plus_8_unseals_the_record() {
+    let _serial = crate::test_serial::lock();
     let mut mem = [0u8; 48];
     let (base, at) = owned_slot(&mut mem, 0x5A);
     assert!(owned(base));
@@ -301,6 +311,7 @@ fn seal_for_bytes(i: u32, generation: u32) -> [u8; 4] {
 
 #[test]
 fn a_copied_record_keeps_its_seal() {
+    let _serial = crate::test_serial::lock();
     // The seal depends on the record's words, not its address, so a
     // `CopyDescriptors` of the whole 32 bytes stays owned.
     let mut a = [0u8; 48];
@@ -319,6 +330,7 @@ fn a_copied_record_keeps_its_seal() {
 /// ours.
 #[test]
 fn stamping_never_clobbers_a_list_node_the_title_is_building() {
+    let _serial = crate::test_serial::lock();
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
     #[repr(align(32))]
     struct Slot([AtomicU64; 4]);
@@ -374,9 +386,17 @@ const VIEW_TAG_FOR_TEST: u32 = u32::from_le_bytes(*b"vVIE");
 /// guard; colour, stencil and the stand-in slot are not.
 #[test]
 fn depth_views_carry_the_depth_flag_only_with_the_sampler_switch() {
+    let _serial = crate::test_serial::lock();
     use crate::target::Plane;
-    // SAFETY: nextest gives this test its own process; read once, at first use.
-    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
+    super::SAMPLER_STATE_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Off again however the test ends (the lock is still held while this drops).
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            super::SAMPLER_STATE_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _off = Off;
     let bit = victory_vulkan::pipeline::DEPTH_IMAGE_BIT;
     let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);
     let rgba8 = crate::resource::ResourceDesc::sampled(28, 256, 256);
@@ -395,6 +415,7 @@ fn depth_views_carry_the_depth_flag_only_with_the_sampler_switch() {
 /// The lw5 census showed `view_dxgi=21 image_fmt=130 path=float`: that is the depth plane, correct.
 #[test]
 fn every_depth_stencil_view_format_takes_the_right_path() {
+    let _serial = crate::test_serial::lock();
     use crate::target::Plane;
     let bit = victory_vulkan::pipeline::UINT_IMAGE_BIT;
     let d32_s8 = crate::resource::ResourceDesc::sampled(19, 2560, 1440);

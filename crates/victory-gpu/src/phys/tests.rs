@@ -76,6 +76,7 @@ fn check_layout(runs: &[PhysRun], chunk: u64, align: u64, max: u64) {
 
 #[test]
 fn a_run_inside_one_chunk_is_one_linear_window() {
+    let _serial = crate::test_serial::lock();
     let r = run(0x7000_0000_0000, 1, 4 * PAGE, 8, 64);
     let p = plan(&r, 0x7000_0000_0000 + 3 * PAGE, 16 * PAGE, 4096, 1 << 30).unwrap();
     assert_eq!((p.chunk, p.start, p.len), (0, 0, 16 * PAGE));
@@ -84,6 +85,7 @@ fn a_run_inside_one_chunk_is_one_linear_window() {
 
 #[test]
 fn a_run_across_chunk_boundaries_gives_adjacent_windows_without_gap_or_overlap() {
+    let _serial = crate::test_serial::lock();
     // Chunks of 4 pages; the run starts 2 pages into the backing and is 9 long.
     let r = run(0x5000_0000_0000, 7, 2 * PAGE, 9, 40);
     let mut covered = Vec::new();
@@ -104,6 +106,7 @@ fn a_run_across_chunk_boundaries_gives_adjacent_windows_without_gap_or_overlap()
 
 #[test]
 fn scattered_runs_of_several_backings_resolve_like_the_old_path() {
+    let _serial = crate::test_serial::lock();
     // The same backing shown in two places (an alias), another backing, and
     // a run whose pages sit at the end of a backing with an odd tail.
     let runs = [
@@ -121,6 +124,7 @@ fn scattered_runs_of_several_backings_resolve_like_the_old_path() {
 
 #[test]
 fn the_tail_the_alignment_cannot_cover_and_addresses_outside_the_run_fall_back() {
+    let _serial = crate::test_serial::lock();
     // A 100 KiB backing with a 64 KiB import alignment: the last 36 KiB are
     // not served (old path), the first 64 KiB are.
     let r = PhysRun { va: 0x4000_0000, offset: 0, len: 100 << 10, backing: 9, fd: -1, size: 100 << 10, keep: Arc::new(()) };
@@ -134,6 +138,7 @@ fn the_tail_the_alignment_cannot_cover_and_addresses_outside_the_run_fall_back()
 
 #[test]
 fn an_adapter_that_allows_less_gets_smaller_chunks_not_wrong_ones() {
+    let _serial = crate::test_serial::lock();
     // A card with a 1 MiB allocation limit and 64 KiB alignment (the chunk
     // shrinks, every address is still served, each by a window inside it).
     let r = run(0x7100_0000_0000, 5, 0, 100, 100);
@@ -149,6 +154,7 @@ fn an_adapter_that_allows_less_gets_smaller_chunks_not_wrong_ones() {
     /// is given and how far the import reaches; a remap removes the window.
     #[test]
     fn a_chunk_window_in_the_import_table_answers_like_a_plain_import() {
+        let _serial = crate::test_serial::lock();
         use crate::resource::{device_address_of, device_place, hold_chunk, hold_import, import_covers, imported_base, retire_imports};
         // A plain import: buffer 0xA0, device address 0x9000_0000 for its base.
         let plain = 0x7a00_0000_0000_u64;
@@ -181,6 +187,7 @@ fn an_adapter_that_allows_less_gets_smaller_chunks_not_wrong_ones() {
 
     #[test]
     fn scattered_aliases_resolve_to_equal_phys_backing() {
+        let _serial = crate::test_serial::lock();
         fn mock_lookup(addr: u64) -> Option<PhysRun> {
             let runs = [
                 // VA1: two non-contiguous backing pages (page 5 of b=1, page 2 of b=1)
@@ -224,6 +231,7 @@ fn an_adapter_that_allows_less_gets_smaller_chunks_not_wrong_ones() {
 
     #[test]
     fn prewarm_physical_backing_skips_small_or_dead_or_invalid_fd_cleanly() {
+        let _serial = crate::test_serial::lock();
         let dead: Weak<dyn Any + Send + Sync> = Weak::<()>::new();
         // Below 16 MiB threshold, invalid fd, and already-dropped Weak must be
         // safe no-ops even without a Vulkan device.
