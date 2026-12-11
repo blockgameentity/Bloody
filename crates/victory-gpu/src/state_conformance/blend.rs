@@ -70,6 +70,7 @@ fn hardware(d3d: u32) -> u32 {
 /// or the target is left opaque).
 #[test]
 fn every_d3d12_blend_factor_is_the_same_vulkan_factor_by_both_tables() {
+    let _serial = crate::test_serial::lock();
     let mut seen = Vec::new();
     for d3d in 1..=21u32 {
         let direct = translate::blend_factor(d3d);
@@ -120,6 +121,7 @@ fn every_d3d12_blend_factor_is_the_same_vulkan_factor_by_both_tables() {
 /// colour at full strength over the scene instead of being refused.
 #[test]
 fn a_number_d3d12_does_not_have_is_refused() {
+    let _serial = crate::test_serial::lock();
     for bad in [0, 12, 13, 22, 32, 64] {
         assert!(translate::blend_factor(bad).is_err(), "D3D12 blend {bad}");
         assert_eq!(stream_state::factor(bad), None, "D3D12 blend {bad}");
@@ -137,6 +139,7 @@ fn a_number_d3d12_does_not_have_is_refused() {
 /// pass touches.
 #[test]
 fn every_d3d12_blend_op_is_the_hardware_function() {
+    let _serial = crate::test_serial::lock();
     let want = [
         (1u32, 0u32, vk::BlendOp::ADD),
         (2, 1, vk::BlendOp::SUBTRACT),
@@ -171,6 +174,7 @@ fn every_d3d12_blend_op_is_the_hardware_function() {
 /// alpha of every glyph it draws, which is the mask the next pass reads.
 #[test]
 fn separate_alpha_factors_are_their_own_and_the_rest_follows_the_colour() {
+    let _serial = crate::test_serial::lock();
     // Colour: SRC_ALPHA over ONE_MINUS_SRC_ALPHA (4, 5); alpha: ONE and ZERO
     // (1, 0), which is the premultiplied blit's own word.
     let word = 0x8000_0000 | 1 << 30 | 1 << 29 | 4 | 5 << 8 | 1 << 16;
@@ -204,6 +208,7 @@ fn separate_alpha_factors_are_their_own_and_the_rest_follows_the_colour() {
 /// as an error anywhere in the frame.
 #[test]
 fn a_pass_writes_each_target_with_its_own_mask() {
+    let _serial = crate::test_serial::lock();
     let state = State { writes: Arc::from([0x7u8, 0x8, 0xf]), ..bound() };
     let block = block_in(&state, 3, false).expect("a bound list");
     let masks = block
@@ -240,6 +245,7 @@ fn a_pass_writes_each_target_with_its_own_mask() {
 /// into green on every target of the frame.
 #[test]
 fn a_mask_byte_is_read_bit_by_bit() {
+    let _serial = crate::test_serial::lock();
     use ash::vk::ColorComponentFlags as F;
     let want = [
         (0x0u8, F::empty()),
@@ -267,6 +273,7 @@ fn a_mask_byte_is_read_bit_by_bit() {
 /// target's channels across the whole G-buffer.
 #[test]
 fn a_streams_masks_are_each_targets_own_byte() {
+    let _serial = crate::test_serial::lock();
     let mut desc = vec![0u8; 8 + 8 * 40];
     // IndependentBlendEnable, so the targets may differ.
     desc[4] = 1;
@@ -293,6 +300,7 @@ fn a_streams_masks_are_each_targets_own_byte() {
 /// per-target byte silently ignored (`COLOR_WRITE_MASK_EXT` dynamic).
 #[test]
 fn alpha_to_coverage_is_its_own_bit_and_not_a_factor() {
+    let _serial = crate::test_serial::lock();
     // `AlphaToCoverageEnable` is word 0 of a `D3D12_BLEND_DESC`, and setting it
     // leaves the targets' blend controls exactly as they were: it is coverage,
     // not a factor, and a table that read it as one would blend the target.

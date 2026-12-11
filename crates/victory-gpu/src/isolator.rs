@@ -162,6 +162,7 @@ mod tests {
 
     #[test]
     fn label_matches_hash_prefix_and_shader_name() {
+        let _serial = crate::test_serial::lock();
         let label = "vertex:1234abcd5678ef90(VS_Gbuffer)+pixel:fedcba9876543210(PS_DeferredTextured)";
         assert!(label_matches(label, &["fedcba98".into()]));
         assert!(label_matches(label, &["deferredtextured".into()]));
@@ -170,6 +171,7 @@ mod tests {
 
     #[test]
     fn filter_streams_skips_post_cutoff_draws_but_keeps_pass_lifecycle() {
+        let _serial = crate::test_serial::lock();
         let mut s = Stream::new();
         let extent = victory_vulkan::stream::handles::extent(128, 128);
         s.push(Command::BeginRendering {

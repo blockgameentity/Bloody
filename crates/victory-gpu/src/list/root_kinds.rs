@@ -33,6 +33,7 @@ mod tests {
 
     #[test]
     fn a_slot_is_a_uav_until_set_as_something_else() {
+        let _serial = crate::test_serial::lock();
         note(true, 40, true);
         assert!(is_uav(true, 40));
         assert!(!is_uav(false, 40));

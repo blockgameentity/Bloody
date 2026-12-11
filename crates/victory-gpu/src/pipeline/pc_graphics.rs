@@ -166,6 +166,7 @@ mod tests {
 
     #[test]
     fn vignette_twin_table_maps_all_six_shaders() {
+        let _serial = crate::test_serial::lock();
         for &(vig, clean) in &VIGNETTE_TWINS {
             assert_eq!(vignette_twin_hash(vig), Some(clean));
             assert_eq!(vignette_twin_hash(clean), None);
@@ -175,6 +176,7 @@ mod tests {
 
     #[test]
     fn effective_shaders_substitutes_twins_only_when_vignette_disabled() {
+        let _serial = crate::test_serial::lock();
         let vs = super::super::test_shader_with_hash("vertex", "0123456789abcdef");
 
         for &(vig, clean) in &VIGNETTE_TWINS {
@@ -210,6 +212,7 @@ mod tests {
 
     #[test]
     fn raytracing_toggle_and_shader_name_matching() {
+        let _serial = crate::test_serial::lock();
         assert!(is_raytracing_shader_name("CS_RaytracingResolve_Specular"));
         assert!(is_raytracing_shader_name("rtdirectionalshadows:CS_RTShadowTrace0"));
         assert!(is_raytracing_shader_name(

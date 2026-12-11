@@ -4,6 +4,7 @@ use super::*;
 
 #[test]
 fn a_retract_asked_not_to_wait_is_deferred_behind_a_reader_and_applied_on_its_release() {
+    let _serial = crate::test_serial::lock();
     // An address no other test uses.
     let (va, len) = (0x7a00_0000_0000u64, 1u64 << 16);
     devmem_publish(va, len, 1, 0x1000_0000, 0);
@@ -26,6 +27,7 @@ fn a_retract_asked_not_to_wait_is_deferred_behind_a_reader_and_applied_on_its_re
 
 #[test]
 fn a_retract_that_may_wait_applies_at_once() {
+    let _serial = crate::test_serial::lock();
     let (va, len) = (0x7a10_0000_0000u64, 1u64 << 16);
     devmem_publish(va, len, 1, 0x2000_0000, 0);
     devmem_retract(va, len, true);

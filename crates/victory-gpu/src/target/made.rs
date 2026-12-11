@@ -545,6 +545,7 @@ mod tests {
     /// memory changed (its content is the GPU's); a plain one still is.
     #[test]
     fn a_gpu_written_image_is_not_stale_because_memory_changed() {
+        let _serial = crate::test_serial::lock();
         use crate::hazard::{Side, note_bind, stale as hazard_stale};
         let desc = ResourceDesc::sampled(41, 64, 64);
         let (written, plain) = (0x7101usize, 0x7102usize);
@@ -563,6 +564,7 @@ mod tests {
     /// beside it does not; a retired key is forgotten.
     #[test]
     fn a_change_marks_the_images_made_from_it_once() {
+        let _serial = crate::test_serial::lock();
         let plain = ResourceDesc::sampled(41, 64, 64);
         uploaded(7, 0x1000, 0x1000, &plain);
         uploaded(8, 0x4000, 0x1000, &plain);
@@ -582,6 +584,7 @@ mod tests {
 
     #[test]
     fn writable_phys_targets_ignore_writes_and_retire_on_remap() {
+        let _serial = crate::test_serial::lock();
         let pk = PhysKey {
             backing: crate::phys::PhysBacking::Contiguous {
                 backing: 9,

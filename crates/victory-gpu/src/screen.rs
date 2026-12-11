@@ -195,6 +195,7 @@ mod tests {
 
     #[test]
     fn tables_are_sorted_for_binary_search() {
+        let _serial = crate::test_serial::lock();
         assert!(TITLE_TEXT_PIXEL.windows(2).all(|w| w[0] < w[1]));
         assert!(TITLE_ALLOWED_PIXEL.windows(2).all(|w| w[0] < w[1]));
         assert!(TITLE_TEXT_PIXEL.iter().all(|h| listed(TITLE_ALLOWED_PIXEL, h)));
@@ -203,6 +204,7 @@ mod tests {
 
     #[test]
     fn pause_outranks_title() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(decide(0), None);
         assert_eq!(decide(SEEN_TITLE), Some(Screen::Title));
         assert_eq!(decide(SEEN_TITLE | SEEN_PAUSE), Some(Screen::Pause));
@@ -211,6 +213,7 @@ mod tests {
 
     #[test]
     fn a_screen_is_held_across_quiet_frames_then_dropped() {
+        let _serial = crate::test_serial::lock();
         let mut missed = 0;
         let mut shown = step(None, &mut missed, SEEN_TITLE);
         assert_eq!(shown, Some(Screen::Title));
@@ -228,6 +231,7 @@ mod tests {
 
     #[test]
     fn start_screen_is_text_shaders_without_foreign_ones() {
+        let _serial = crate::test_serial::lock();
         let frame = |hashes: &[&str]| hashes.iter().fold(0, |b, h| b | bits_of(h));
         // Text + composite + blit: the start screen.
         let start = frame(&["331104cb50a9654b", "5983e7a1cb6cacb2", "697ba77d524272e7", "7ab8b6968e97cdd5"]);
@@ -240,6 +244,7 @@ mod tests {
 
     #[test]
     fn unlisted_hashes_are_foreign_and_not_text() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(bits_of("0000000000000000"), SEEN_FOREIGN);
     }
 }

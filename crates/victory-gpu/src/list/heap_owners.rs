@@ -41,6 +41,7 @@ mod tests {
 
     #[test]
     fn slots_are_remembered_per_texture_bounded_and_taken_once() {
+        let _serial = crate::test_serial::lock();
         let tex = 0x7000_0000_0001;
         for i in 0..40u64 {
             note(0x1000 + i * 32, tex);

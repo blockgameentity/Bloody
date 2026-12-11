@@ -18,6 +18,7 @@ fn small() -> Vec<u8> {
 
 #[test]
 fn a_whole_capture_describes_as_replayable() {
+    let _serial = crate::test_serial::lock();
     let open = Opened::open(Cursor::new(small())).unwrap();
     let text = describe(&open);
     assert!(text.contains("frame 7 (frame>=7)"), "{text}");
@@ -27,6 +28,7 @@ fn a_whole_capture_describes_as_replayable() {
 
 #[test]
 fn an_incomplete_capture_lists_its_gaps() {
+    let _serial = crate::test_serial::lock();
     let mut cap = Capture::default();
     cap.meta.not_captured.push("image contents".into());
     let mut out = Cursor::new(Vec::new());
@@ -37,6 +39,7 @@ fn an_incomplete_capture_lists_its_gaps() {
 
 #[test]
 fn inspect_names_the_file_it_could_not_read() {
+    let _serial = crate::test_serial::lock();
     let e = inspect(Path::new("/nonexistent/x.vcap")).unwrap_err();
     assert!(e.contains("/nonexistent/x.vcap"), "{e}");
 }

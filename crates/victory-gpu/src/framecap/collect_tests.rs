@@ -25,6 +25,7 @@ fn job(dir: &Path) -> Job {
 
 #[test]
 fn the_worker_writes_a_partial_and_renames_it_when_whole() {
+    let _serial = crate::test_serial::lock();
     let dir = tempfile::tempdir().unwrap();
     let report = job(dir.path()).run_with_limit(1 << 30).unwrap();
     assert!(report.contains("frame-9.vcap"), "{report}");
@@ -41,6 +42,7 @@ fn the_worker_writes_a_partial_and_renames_it_when_whole() {
 
 #[test]
 fn a_failed_write_leaves_no_vcap_and_no_partial() {
+    let _serial = crate::test_serial::lock();
     let dir = tempfile::tempdir().unwrap();
     let e = job(dir.path()).run_with_limit(1000).unwrap_err();
     assert!(e.contains("bound") || e.contains("MiB"), "{e}");
@@ -49,6 +51,7 @@ fn a_failed_write_leaves_no_vcap_and_no_partial() {
 
 #[test]
 fn a_killed_writer_leaves_only_a_partial_that_does_not_open() {
+    let _serial = crate::test_serial::lock();
     let dir = tempfile::tempdir().unwrap();
     let vcap = dir.path().join("frame-1.vcap");
     let partial = partial_path(&vcap);
@@ -60,12 +63,14 @@ fn a_killed_writer_leaves_only_a_partial_that_does_not_open() {
 
 #[test]
 fn spirv_names_tell_equal_hashes_with_different_bytes_apart() {
+    let _serial = crate::test_serial::lock();
     assert_ne!(spirv_name("rect", "", &[1]), spirv_name("rect", "", &[2]));
     assert_eq!(spirv_name("vertex", "ab", &[1]), spirv_name("vertex", "ab", &[1]));
 }
 
 #[test]
 fn images_and_root_data_stream_from_disk_into_the_vcap_and_read_back() {
+    let _serial = crate::test_serial::lock();
     let dir = tempfile::tempdir().unwrap();
     let spill = std::sync::Arc::new(Spill::create(dir.path()).unwrap());
     // 24 MiB of "image" in three pieces, more than one section_stream piece.
@@ -92,6 +97,7 @@ fn images_and_root_data_stream_from_disk_into_the_vcap_and_read_back() {
 
 #[test]
 fn root_data_over_the_bound_is_dropped_and_counted_not_fatal() {
+    let _serial = crate::test_serial::lock();
     let dir = tempfile::tempdir().unwrap();
     let mut j = job(dir.path());
     j.ring = None;

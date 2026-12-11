@@ -97,6 +97,20 @@ fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
 /// integer Vulkan format (`*_UINT`), or when `desc` itself does, and stamping
 /// the image dimension tag: the resolved `shape`'s (array, cube) or the
 /// plain one of `desc.dimension` (`IMAGE_DIM_1D` / `IMAGE_DIM_2D` / `IMAGE_DIM_3D`).
+/// `VICTORY_SAMPLER_STATE=1` is read once per process by `victory_vulkan::sampler_state`; a test
+/// flips this under `test_serial` instead of setting the variable (only the first reader in a
+/// process would honour that).
+#[cfg(test)]
+pub(super) static SAMPLER_STATE_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sampler_state_on() -> bool {
+    #[cfg(test)]
+    if SAMPLER_STATE_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    victory_vulkan::sampler_state::enabled()
+}
+
 pub(super) fn encode_tex_slot(
     slot: u32,
     desc: Option<&crate::resource::ResourceDesc>,
@@ -137,7 +151,7 @@ pub(super) fn encode_tex_slot(
         },
     );
     let mut encoded = slot | dim_bits;
-    if victory_vulkan::sampler_state::enabled() && is_depth_view(desc, plane, view_dxgi) {
+    if sampler_state_on() && is_depth_view(desc, plane, view_dxgi) {
         encoded |= victory_vulkan::pipeline::DEPTH_IMAGE_BIT;
     }
     if is_uint {

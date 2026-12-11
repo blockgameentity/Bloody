@@ -195,6 +195,7 @@ mod tests {
 
     #[test]
     fn a_store_reads_back_only_for_its_archive() {
+        let _serial = crate::test_serial::lock();
         let all: Vec<(u64, &[u8])> = vec![(0x40, b"first container"), (0x9000, b"second")];
         let bytes = encode((10, 20), &all);
         let by = parse(&bytes, (10, 20)).expect("its own stamp");
@@ -207,6 +208,7 @@ mod tests {
 
     #[test]
     fn a_truncated_store_is_refused_not_read_past() {
+        let _serial = crate::test_serial::lock();
         let all: Vec<(u64, &[u8])> = vec![(1, &[7u8; 100][..])];
         let bytes = encode((1, 2), &all);
         assert!(parse(&bytes[..bytes.len() - 1], (1, 2)).is_none());

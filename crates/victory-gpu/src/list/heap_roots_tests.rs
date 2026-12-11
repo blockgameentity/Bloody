@@ -17,6 +17,8 @@ fn heap_over(mem: &[[u32; 8]]) -> Heap {
 
 #[test]
 fn gather_queues_new_and_changed_descriptors_only() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
     let mem = vec![[0u32; 8]; 8];
     let mut heap = heap_over(&mem);
     let (jobs, looked) = heap.gather();
@@ -39,6 +41,8 @@ fn gather_queues_new_and_changed_descriptors_only() {
 
 #[test]
 fn a_scan_reports_the_highest_descriptor_that_holds_anything() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
     let mut mem = vec![[0u32; 8]; 16];
     mem[9][1] = 7;
     mem[3][0] = 1;
@@ -51,6 +55,8 @@ fn a_scan_reports_the_highest_descriptor_that_holds_anything() {
 
 #[test]
 fn a_rewritten_descriptor_is_queued_again() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
     let mut mem = vec![[0u32; 8]; 4];
     let mut heap = heap_over(&mem);
     let (jobs, _) = heap.gather();
@@ -65,6 +71,8 @@ fn a_rewritten_descriptor_is_queued_again() {
 
 #[test]
 fn a_descriptor_whose_texture_was_not_made_is_looked_at_again() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
     let mem = vec![[0u32; 8]; 4];
     let mut heap = heap_over(&mem);
     let (jobs, _) = heap.gather();
@@ -81,6 +89,8 @@ fn a_descriptor_whose_texture_was_not_made_is_looked_at_again() {
 
 #[test]
 fn bounded_retry_revisits_slot_on_delay_and_stops_after_max_retries() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
     // Large heap where slot 4000 is far outside the initial FAST_WINDOW (1024).
     let mut mem = vec![[0u32; 8]; 5000];
     let words = [0x4549_5676u32, 0xAAAA_0001, 0x0000_0001];
@@ -136,6 +146,8 @@ fn bounded_retry_revisits_slot_on_delay_and_stops_after_max_retries() {
 
 #[test]
 fn retiring_matching_heap_clears_range_and_resets_state() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
     let mem = vec![[0u32; 8]; 4];
     let start = mem.as_ptr() as u64;
     {

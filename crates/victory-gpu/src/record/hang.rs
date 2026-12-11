@@ -356,6 +356,7 @@ mod tests {
 
     #[test]
     fn graphics_mesh_and_compute_are_all_listed_with_counts() {
+        let _serial = crate::test_serial::lock();
         let mut a = Stream::new();
         a.push(Command::unbind(handles::graphics()));
         a.push(Command::Dispatch { x: 2, y: 1, z: 1 });
@@ -378,6 +379,7 @@ mod tests {
 
     #[test]
     fn indirect_args_are_named_and_huge_counts_are_culprits() {
+        let _serial = crate::test_serial::lock();
         let mut a = Stream::new();
         a.push(bind(0x20));
         a.push(Command::DrawMeshTasksIndirect {
@@ -393,6 +395,7 @@ mod tests {
 
     #[test]
     fn a_loop_under_many_dispatches_is_a_culprit_and_the_list_is_capped() {
+        let _serial = crate::test_serial::lock();
         let mut a = Stream::new();
         a.push(bind(0x10));
         for _ in 0..70 {

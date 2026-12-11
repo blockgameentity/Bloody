@@ -164,6 +164,7 @@ mod tests {
 
     #[test]
     fn title_pointers_are_told_from_device_addresses() {
+        let _serial = crate::test_serial::lock();
         assert!(title_pointer(0xf3_bad8_d518));
         assert!(title_pointer(0x200_4bd2_0ff0));
         assert!(!title_pointer(0x4_fd20_0000));

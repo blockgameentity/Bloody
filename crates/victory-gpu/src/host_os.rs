@@ -104,6 +104,53 @@ pub(crate) fn memory_mib() -> Option<(u64, u64)> {
     }
 }
 
+/// Commit headroom in MiB: what the system can still promise before an allocation fails
+/// (`ullAvailPageFile` of `GlobalMemoryStatusEx` = commit limit minus charge). The Windows analogue
+/// of a cgroup's `memory.max - memory.current`: pagefile-backed sections (the title's physical
+/// pages) are charged to it when created. `None` off Windows.
+pub(crate) fn commit_headroom_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: `dwLength` is set as the call requires; it fills the rest.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        s.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut s) } == 0 {
+            return None;
+        }
+        Some(s.ullAvailPageFile >> 20)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Whether the system's low-memory resource notification is signalled (Windows:
+/// `CreateMemoryResourceNotification(LowMemoryResourceNotification)`, the analogue of Linux's
+/// `/proc/pressure/memory` stalls). `false` where unknown.
+pub(crate) fn low_memory_signalled() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification, QueryMemoryResourceNotification};
+        // The handle lives for the process; stored as usize so the static is Send/Sync.
+        static HANDLE: OnceLock<usize> = OnceLock::new();
+        // SAFETY: creates a notification handle; 0 = failed.
+        let h = *HANDLE.get_or_init(|| unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) } as usize);
+        if h == 0 {
+            return false;
+        }
+        let mut state = 0i32;
+        // SAFETY: a valid notification handle and an out parameter.
+        unsafe { QueryMemoryResourceNotification(h as _, &mut state) != 0 && state != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// This process's resident and peak resident memory in MiB (`VmRSS`/`VmHWM` on
 /// Linux, the working set and its peak on Windows).
 pub(crate) fn own_resident_mib() -> Option<(u64, u64)> {
@@ -155,6 +202,7 @@ pub(crate) fn release_mapped_pages(map: &memmap2::Mmap) {
 mod tests {
     #[test]
     fn own_memory_reads_back_and_refuses_the_unmapped() {
+        let _serial = crate::test_serial::lock();
         let data = [7u8, 8, 9, 10];
         let mut out = [0u8; 4];
         assert!(super::read_own_memory(data.as_ptr() as u64, &mut out));
@@ -164,6 +212,7 @@ mod tests {
 
     #[test]
     fn priorities_can_be_lowered_on_a_throwaway_thread() {
+        let _serial = crate::test_serial::lock();
         std::thread::spawn(|| {
             super::lowest_priority();
             super::idle_priority();

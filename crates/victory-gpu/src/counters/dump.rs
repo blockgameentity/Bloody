@@ -41,6 +41,14 @@ fn sample_times() -> Vec<u64> {
 /// Seconds since the process started (`/proc/self/stat` start time against
 /// `/proc/uptime`; `USER_HZ` is 100 on Linux).
 fn process_age() -> Option<f64> {
+    #[cfg(windows)]
+    return super::winws::process_age();
+    #[cfg(not(windows))]
+    process_age_proc()
+}
+
+#[cfg(not(windows))]
+fn process_age_proc() -> Option<f64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     let after = &stat[stat.rfind(')')? + 1..];
     let started: f64 = after.split_whitespace().nth(19)?.parse().ok()?;
@@ -78,10 +86,16 @@ fn write(path: &std::path::Path, age: f64) {
 /// totals, and the device-local heap's usage.
 fn sample(t: u64, age: f64) {
     let began = std::time::Instant::now();
-    let Ok(text) = std::fs::read_to_string("/proc/self/smaps") else {
-        return;
+    // Windows: a `VirtualQuery` + `QueryWorkingSetEx` walk shaped like smaps (`winws`).
+    #[cfg(windows)]
+    let vmas = super::winws::vmas();
+    #[cfg(not(windows))]
+    let vmas = {
+        let Ok(text) = std::fs::read_to_string("/proc/self/smaps") else {
+            return;
+        };
+        smaps::parse(&text)
     };
-    let vmas = smaps::parse(&text);
     let by = smaps::attribute(&vmas, memory::overlap);
     let mut out: Vec<(String, u64)> = Vec::new();
     out.push((format!("smaps.t{t}.age_ms"), (age * 1000.0) as u64));
@@ -105,18 +119,21 @@ mod tests {
 
     #[test]
     fn the_sample_times_default_and_parse() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(sample_times(), vec![20, 40, 60, 90]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn the_process_has_an_age() {
+        let _serial = crate::test_serial::lock();
         let age = process_age().expect("/proc is there on linux");
         assert!((0.0..3600.0).contains(&age), "{age}");
     }
 
     #[test]
     fn the_file_is_a_flat_object_of_integers() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join(format!("victory-counters-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("c.json");

@@ -167,6 +167,7 @@ mod tests {
 
     #[test]
     fn a_busy_queue_is_never_settled() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::new(2.0, 10.0);
         for i in 0..20 {
             assert!(!t.observe(s(i as f64, 5, 0, 1000)));
@@ -175,6 +176,7 @@ mod tests {
 
     #[test]
     fn settles_after_the_hold_once_the_queue_drains() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::new(2.0, 10.0);
         assert!(!t.observe(s(0.0, 9, 0, 1000)));
         assert!(!t.observe(s(1.0, 0, 0, 1000))); // steady needs a previous frame, hold starts
@@ -184,6 +186,7 @@ mod tests {
 
     #[test]
     fn null_binds_over_the_rate_or_a_size_jump_reset_the_hold() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::new(1.0, 10.0);
         t.observe(s(0.0, 0, 0, 1000));
         t.observe(s(1.0, 0, 0, 1000));
@@ -194,6 +197,7 @@ mod tests {
 
     #[test]
     fn a_settled_loading_screen_is_not_dumped() {
+        let _serial = crate::test_serial::lock();
         assert!(!dump_ready(true, 40, 200), "a menu or loading screen settles too");
         assert!(!dump_ready(false, 5000, 200), "a busy world frame that is not settled");
         assert!(dump_ready(true, 5000, 200));

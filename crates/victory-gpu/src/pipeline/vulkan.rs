@@ -887,6 +887,7 @@ mod tests {
 
     #[test]
     fn a_key_names_the_pass_and_not_the_dynamic_state() {
+        let _serial = crate::test_serial::lock();
         let d = State::default();
         let key = |color: &[i32], depth, topology, d: &State| key_with_vertex(&[], color, depth, topology, d);
         // No shaders is still a pass: the formats are what make two pipelines
@@ -911,6 +912,7 @@ mod tests {
 
     #[test]
     fn a_pass_uses_the_bind_topology_not_a_later_dynamic_change() {
+        let _serial = crate::test_serial::lock();
         let draw = State {
             formats: Some(std::sync::Arc::new((vec![37], None))),
             topology: Some(17),
@@ -939,11 +941,13 @@ mod tests {
 
     #[test]
     fn a_bind_needs_a_shader() {
+        let _serial = crate::test_serial::lock();
         assert!(bind_command(&State::default(), &[]).is_none());
     }
 
     #[test]
     fn compute_refusals_do_not_increment_graphics_refusals_and_mesh_stages_are_rejected() {
+        let _serial = crate::test_serial::lock();
         let graphics_before = counts().1;
         let compute_before = compute_refused_count();
         compute_refused(&[], "synthetic compute failure");

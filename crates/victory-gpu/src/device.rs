@@ -531,6 +531,7 @@ mod tests {
 
     #[test]
     fn creation_hands_out_the_device() {
+        let _serial = crate::test_serial::lock();
         let (hr, device) = create_as(&IID);
         assert_eq!(hr, S_OK);
         assert_eq!(device, super::device());
@@ -548,6 +549,7 @@ mod tests {
 
     #[test]
     fn newer_device_levels_are_the_same_device() {
+        let _serial = crate::test_serial::lock();
         // ID3D12Device11, as the title asks for it.
         let (hr, device) = create_as(&LEVEL_IIDS[8]);
         assert_eq!((hr, device), (S_OK, super::device()));
@@ -563,6 +565,7 @@ mod tests {
     /// interface the device itself answers to.
     #[test]
     fn the_device_is_found_at_every_level_through_others() {
+        let _serial = crate::test_serial::lock();
         type Get = extern "win64" fn(This, *const Iid, *mut This) -> HRESULT;
         let fence_iid = &crate::fence::FENCE_IIDS[0];
         let mut fence = std::ptr::null();
@@ -591,6 +594,7 @@ mod tests {
 
     #[test]
     fn virtual_memory_configuration_reports_user_space() {
+        let _serial = crate::test_serial::lock();
         let mut config = VirtualMemory {
             flags: 0,
             page_table_pages: 7,
@@ -607,6 +611,7 @@ mod tests {
 
     #[test]
     fn feature_levels_pick_the_highest_supported() {
+        let _serial = crate::test_serial::lock();
         type Check = extern "win64" fn(This, u32, *mut c_void, u32) -> HRESULT;
         let device = device();
         let check = slot::<Check>(device, 0x68);

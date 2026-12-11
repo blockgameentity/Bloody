@@ -1230,6 +1230,7 @@ mod tests {
 
     #[test]
     fn queue_signals_complete_at_once() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,
@@ -1259,6 +1260,7 @@ mod tests {
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let desc = QueueDescX {
             kind: 2,
@@ -1275,6 +1277,7 @@ mod tests {
 
     #[test]
     fn newer_queues_have_their_methods_two_slots_later() {
+        let _serial = crate::test_serial::lock();
         let (old, new) = (queue_table(false), queue_table(true));
         assert_eq!(old[10], new[10]); // submission stays at 0x50
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
@@ -1284,6 +1287,7 @@ mod tests {
 
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
+        let _serial = crate::test_serial::lock();
         let (start, end) = (0x000d_0419_6698, 0x000d_0419_6690);
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
@@ -1292,6 +1296,7 @@ mod tests {
 
     #[test]
     fn a_copy_behind_the_list_takes_its_source() {
+        let _serial = crate::test_serial::lock();
         let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let mut dst = [0u8; 8];
         Written::From(src.as_ptr() as u64).write(dst.as_mut_ptr(), 8);
@@ -1300,6 +1305,7 @@ mod tests {
 
     #[test]
     fn timestamps_and_values_are_written() {
+        let _serial = crate::test_serial::lock();
         let mut at = [0u64; 2];
         Written::Value(0x1_0000_0002).write(at.as_mut_ptr().cast(), 4);
         assert_eq!(at[0], 2);
@@ -1313,6 +1319,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn retail_plane_color_space_tracks_hdr_and_sdr_on_linux() {
+        let _serial = crate::test_serial::lock();
         assert!(!PlaneColorSpace::Sdr709.is_hdr());
         assert!(PlaneColorSpace::Hdr10Pq2020.is_hdr());
         assert!(PlaneColorSpace::ScRgbLinear.is_hdr());

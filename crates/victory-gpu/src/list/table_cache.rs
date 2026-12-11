@@ -213,6 +213,7 @@ mod tests {
 
     #[test]
     fn table_stamp_cache_hits_same_gen_and_invalidates_on_bump_or_clear() {
+        let _serial = crate::test_serial::lock();
         let mut cache = TableStampCache::default();
         let g0 = generation();
         assert!(!cache.contains(0x5000_0000, g0));
@@ -235,6 +236,7 @@ mod tests {
 
     #[test]
     fn stamp_table_slots_stops_at_non_descriptor_data() {
+        let _serial = crate::test_serial::lock();
         // Slot 0: inline constant view; Slot 1: non-descriptor float data;
         // Slot 2: stale VIEW_TAG bytes behind the float data (must not be stamped).
         let mut buf = [[0x55u32; 8]; 4];

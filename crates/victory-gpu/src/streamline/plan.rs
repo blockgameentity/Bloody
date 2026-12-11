@@ -410,6 +410,7 @@ mod tests {
 
     #[test]
     fn the_title_render_sizes_pick_their_mode() {
+        let _serial = crate::test_serial::lock();
         let out = [2560, 1440];
         for (mode, sl) in [
             (Mode::Dlaa, abi::DLSS_DLAA),
@@ -438,6 +439,7 @@ mod tests {
 
     #[test]
     fn one_size_for_every_mode_is_told_with_its_mode() {
+        let _serial = crate::test_serial::lock();
         let out = [1920, 1080];
         // A driver override: 640x360 for every mode, so a 960x540 scene fits none.
         let fixed: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, Some([640, 360]))).collect();
@@ -463,6 +465,7 @@ mod tests {
 
     #[test]
     fn names_and_presets() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(Mode::from_name(" Quality "), Some(Mode::Quality));
         assert_eq!(Mode::from_name("ultra-performance"), Some(Mode::UltraPerformance));
         assert_eq!(Mode::from_name("fast"), None);
@@ -475,6 +478,7 @@ mod tests {
 
     #[test]
     fn states_read_as_the_pc_backend_reads_them() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(host_state(0xc), Some(0xc0));
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
@@ -504,6 +508,7 @@ mod tests {
 
     #[test]
     fn constants_follow_the_upscaling() {
+        let _serial = crate::test_serial::lock();
         let c = camera(FFX_HIGH_DYNAMIC_RANGE | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE).constants([1.0, 1.0], [1.0, 1.0]);
         // Motion vectors in UV space scaled to pixels: Streamline gets them
         // back to [-1, 1].
@@ -526,6 +531,7 @@ mod tests {
     /// says; the inverse maps clip space back.
     #[test]
     fn projections_place_near_and_far() {
+        let _serial = crate::test_serial::lock();
         let depth = |m: &abi::Float4x4, z: f32| {
             let (zc, wc) = (z * m[2][2] + m[3][2], z * m[2][3] + m[3][3]);
             zc / wc
@@ -557,6 +563,7 @@ mod tests {
     /// named, it took the farther for the near plane of an endless range.
     #[test]
     fn planes_named_far_first_are_put_in_order() {
+        let _serial = crate::test_serial::lock();
         let mut named = camera(FFX_DEPTH_INVERTED);
         (named.near, named.far) = (10_000.0, 0.15);
         let ordered = named.planes_in_order();
@@ -582,6 +589,7 @@ mod tests {
 
     #[test]
     fn multiplier_pairs() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(pair(None), [1.0, 1.0]);
         assert_eq!(pair(Some("-1, 1")), [-1.0, 1.0]);
         assert_eq!(pair(Some("1")), [1.0, 1.0]);

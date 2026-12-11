@@ -149,6 +149,7 @@ mod tests {
 
     #[test]
     fn concurrent_range_callers_share_one_leader_import() {
+        let _serial = crate::test_serial::lock();
         let sf = Arc::new(SingleFlight::<(u64, u64), u64>::new());
         let leaders = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(8));
@@ -178,6 +179,7 @@ mod tests {
 
     #[test]
     fn dropped_leader_guard_wakes_waiters_with_none_and_clears_slot() {
+        let _serial = crate::test_serial::lock();
         let sf = Arc::new(SingleFlight::<(u64, u64), u64>::new());
         let key = (0x2000_0000, 0x10_0000);
         let Flight::Leader(guard) = sf.acquire_key(key) else {

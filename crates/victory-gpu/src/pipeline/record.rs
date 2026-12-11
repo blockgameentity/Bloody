@@ -369,6 +369,7 @@ mod tests {
     /// pipeline — whose state begins with a zero flag — has none.
     #[test]
     fn a_state_is_read_from_its_offsets() {
+        let _serial = crate::test_serial::lock();
         // The header: present, two biases, then the numbers.
         let mut bytes = vec![1u8];
         bytes.extend(0f32.to_le_bytes());
@@ -413,6 +414,7 @@ mod tests {
     /// skipped rather than read past the end.
     #[test]
     fn an_entry_gives_its_key_shaders_and_state() {
+        let _serial = crate::test_serial::lock();
         let mut entry = Vec::new();
         entry.extend([0xABu8; 16]);
         entry.push(2);
@@ -438,6 +440,7 @@ mod tests {
     /// answering a container by hash.
     #[test]
     fn a_book_reads_what_was_written() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join("victory-record-book-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary folder");
@@ -491,6 +494,7 @@ mod tests {
     /// fresh cache folder has nothing recorded yet.
     #[test]
     fn an_empty_folder_is_an_empty_book() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join("victory-record-empty-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary folder");
@@ -508,6 +512,7 @@ mod tests {
     /// silently moving every reader of the file by one.
     #[test]
     fn the_offsets_are_the_recorders_sequence() {
+        let _serial = crate::test_serial::lock();
         // Two blend flags, then eight colour targets of ten numbers each.
         assert_eq!(offsets::BLEND, [2, 4, 5, 6], "target 0's four");
         let mut at = 2 + 8 * 10;
@@ -534,6 +539,7 @@ mod tests {
     /// prints.
     #[test]
     fn the_stage_order_is_the_files() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(STAGES[0], "vertex");
         assert_eq!(STAGES[1], "pixel");
         assert_eq!(STAGES[5], "compute");

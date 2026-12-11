@@ -44,6 +44,7 @@ mod tests {
 
     #[test]
     fn spec_keeps_known_lanes_with_sane_counts_only() {
+        let _serial = crate::test_serial::lock();
         let got = parse("Compute=4, bigcompute=2,bogus=3,warm=0,fast=x,giant=99,graphics");
         let mut v: Vec<_> = got.into_iter().collect();
         v.sort();

@@ -370,6 +370,7 @@ mod tests {
 
     #[test]
     fn detile_spirv_all_widths_and_retile_pass_spirv_val() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(
             std::mem::size_of::<PushParams>(),
             victory_vulkan::detile::PUSH_BYTES
@@ -401,6 +402,7 @@ mod tests {
 
     #[test]
     fn expanded_uncompressed_and_scattered_push_params_match_layout() {
+        let _serial = crate::test_serial::lock();
         // RGBA8 (4B), R16F (2B), R8 (1B), RGBA16F (8B), RGBA32F (16B) all have
         // matching `detile_view_format` <-> `layout.desc.element_bytes`.
         let cases = [

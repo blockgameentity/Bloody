@@ -1114,6 +1114,7 @@ mod tests {
 
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let desc = HeapDesc {
             kind: 0,
@@ -1144,6 +1145,7 @@ mod tests {
     /// are one record; a used word still tells them apart.
     #[test]
     fn placed_views_ignore_unused_view_words() {
+        let _serial = crate::test_serial::lock();
         let mut slot = [0u32; 8];
         let handle = slot.as_mut_ptr() as u64;
         let null = std::ptr::null();
@@ -1184,6 +1186,7 @@ mod tests {
 
     #[test]
     fn placed_views_share_resources_across_description_padding() {
+        let _serial = crate::test_serial::lock();
         let mut slot = [0u32; 8];
         let handle = slot.as_mut_ptr() as u64;
         let view_desc = [0u32; 16];
@@ -1213,6 +1216,7 @@ mod tests {
 
     #[test]
     fn views_survive_copies() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let mut heap = vec![0u64; 4 * 8]; // four 32-byte slots
         let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
@@ -1250,6 +1254,7 @@ mod tests {
     /// up to 4 MiB; what does not fit says so.
     #[test]
     fn constant_views_fit_their_records() {
+        let _serial = crate::test_serial::lock();
         let top = (1u64 << CONSTANT_ADDRESS_BITS) - 1;
         for address in [0u64, 0x100, 0x2602_0000, 0xd_6b60_0000, 0x7ffd_a34f_0000, top] {
             for size in [0u32, 1, 255, 256, 4000, (1 << 14) - 1, 1 << 14, 65536, (1 << 22) - 256] {
@@ -1272,6 +1277,7 @@ mod tests {
     /// reused rather than added, and views of resources are never dropped.
     #[test]
     fn ownerless_entries_are_capped() {
+        let _serial = crate::test_serial::lock();
         let mut views = Views {
             list: Vec::new(),
             index: std::collections::BTreeMap::new(),
@@ -1316,6 +1322,7 @@ mod tests {
     /// table; one shape stands for all the placed views alike.
     #[test]
     fn buffer_views_differing_in_padding_are_one_shape_and_offsets_stay_apart() {
+        let _serial = crate::test_serial::lock();
         if !inline() {
             return;
         }
@@ -1355,6 +1362,7 @@ mod tests {
 
     #[test]
     fn views_at_new_addresses_add_no_entries() {
+        let _serial = crate::test_serial::lock();
         if !inline() {
             return;
         }
@@ -1413,6 +1421,7 @@ mod tests {
     /// resource at the same address is a new record.
     #[test]
     fn views_die_with_their_resource() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
@@ -1432,6 +1441,7 @@ mod tests {
     /// and checks that the heap starts there.
     #[test]
     fn placed_heaps_start_at_the_title_memory() {
+        let _serial = crate::test_serial::lock();
         let mut memory = vec![0u8; 64 * 32];
         let address = memory.as_mut_ptr() as u64;
         let desc = HeapDesc {

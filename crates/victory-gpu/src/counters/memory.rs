@@ -391,6 +391,7 @@ mod tests {
 
     #[test]
     fn the_protection_bits_pick_the_class() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(class_of_protection(0x2404), Class::WriteCombined);
         assert_eq!(class_of_protection(0x204), Class::Uncached);
         assert_eq!(class_of_protection(0x804), Class::Cached);
@@ -399,6 +400,7 @@ mod tests {
 
     #[test]
     fn an_address_is_classified_by_its_reservation_and_freeing_forgets_it() {
+        let _serial = crate::test_serial::lock();
         let base = 0x7100_0000_0000u64;
         reserved(base, 0x10_0000, 0x404, 0x3);
         reserved(base + 0x10_0000, 0x10_0000, 0x4, 0);
@@ -415,6 +417,7 @@ mod tests {
 
     #[test]
     fn overlap_splits_a_range_by_class_and_counts_gaps_as_other() {
+        let _serial = crate::test_serial::lock();
         let base = 0x7200_0000_0000u64;
         reserved(base + 0x1000, 0x2000, 0x400, 0);
         reserved(base + 0x3000, 0x1000, 0x4, 0);
@@ -433,6 +436,7 @@ mod tests {
 
     #[test]
     fn a_new_reservation_replaces_one_freed_unseen() {
+        let _serial = crate::test_serial::lock();
         let base = 0x7300_0000_0000u64;
         reserved(base, 0x4000, 0x400, 0);
         reserved(base + 0x1000, 0x1000, 0x4, 0);
@@ -443,6 +447,7 @@ mod tests {
 
     #[test]
     fn reads_and_writes_land_in_the_class_of_their_address() {
+        let _serial = crate::test_serial::lock();
         let base = 0x7400_0000_0000u64;
         reserved(base, 0x1000, 0x400, 0);
         read(Reader::Descriptor, base + 8, 12);

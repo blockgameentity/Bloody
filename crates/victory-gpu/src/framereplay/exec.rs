@@ -224,6 +224,7 @@ mod tests {
     /// `wcap-2` submission 68's shape: an indexed draw whose memory was reused for floats.
     #[test]
     fn an_absurd_record_is_restored_from_submission_or_dropped_and_named() {
+        let _serial = crate::test_serial::lock();
         let garbage = rec(&[1_217_943_553, 1_097_859_072, 1_155_825_041, 1_124_702_082, 1_078_750_740]);
         let sane = rec(&[36, 2, 0, 0, 0]);
         let mut mem = Flat([garbage.clone(), garbage.clone(), sane.clone()].concat());
@@ -242,6 +243,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_never_finishes_is_stopped_at_the_bound() {
+        let _serial = crate::test_serial::lock();
         let mut stuck = || Ok(68u64);
         let e = wait_bounded(&mut stuck, 69, Duration::from_millis(20)).unwrap_err();
         assert!(e.contains("timeline at 68, wanted 69"), "{e}");
@@ -251,6 +253,7 @@ mod tests {
 
     #[test]
     fn a_stream_past_the_bound_is_drained_before_teardown() {
+        let _serial = crate::test_serial::lock();
         let mut calls = 0;
         let mut slow = || {
             calls += 1;
@@ -265,6 +268,7 @@ mod tests {
 
     #[test]
     fn stream_ranges_parse() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse_streams("0..68"), Ok((0, 68)));
         assert_eq!(parse_streams("3..=5"), Ok((3, 5)));
         assert_eq!(parse_streams("7"), Ok((7, 7)));
@@ -292,6 +296,7 @@ mod guard_tests {
 
     #[test]
     fn the_guard_header_follows_the_replay_only_when_the_capture_was_guarded() {
+        let _serial = crate::test_serial::lock();
         let mut r = ring(0x44c_0000, 5);
         assert_eq!(restamp_guard(&BTreeMap::new(), None, &mut r, Some(0x9_0000)), Ok(5), "default: guard on");
         assert_eq!(victory_vulkan::capture::slots::most_common(&r, POINTER_CHECK_SLOT), Some(0x9_0000));

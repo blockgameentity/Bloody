@@ -239,6 +239,7 @@ mod tests {
 
     #[test]
     fn a_pixel_comes_back_as_the_pixel_it_was() {
+        let _serial = crate::test_serial::lock();
         let png = rgba_png(1, 1, &[1, 2, 3, 4]).expect("a 1x1 image");
         // The bits a reader checks first, written out: the signature, then a
         // 13-byte IHDR of one texel, eight-bit RGBA.
@@ -255,6 +256,7 @@ mod tests {
 
     #[test]
     fn the_crc_is_the_png_check_value() {
+        let _serial = crate::test_serial::lock();
         // The standard check value of the reflected polynomial.
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         // One flipped byte in an IDAT is caught, not decoded.
@@ -266,6 +268,7 @@ mod tests {
 
     #[test]
     fn an_image_with_no_pixels_is_refused() {
+        let _serial = crate::test_serial::lock();
         // Not a header-only file: either side zero is the same wrong answer to
         // a reader.
         assert_eq!(rgba_png(0, 0, &[]), Err(Error::Empty));
@@ -279,6 +282,7 @@ mod tests {
 
     #[test]
     fn a_row_wider_than_the_inflate_stride_round_trips() {
+        let _serial = crate::test_serial::lock();
         // 4097 crosses the 4096 stride a frame is read back in, and three rows
         // are enough to show the row boundary is the filter byte's.
         let pixels = gradient(4097, 3);
@@ -290,6 +294,7 @@ mod tests {
 
     #[test]
     fn the_same_pixels_give_the_same_file() {
+        let _serial = crate::test_serial::lock();
         // A dump diffs: two encodes of one frame are one file.
         let pixels = gradient(512, 128);
         let once = rgba_png(512, 128, &pixels).expect("a gradient");

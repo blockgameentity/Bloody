@@ -48,6 +48,7 @@ mod tests {
 
     #[test]
     fn keys_are_sixteen_digits_and_stages_are_exact() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(key("0123456789abcdef0123456789abcdef"), "0123456789abcdef");
         assert_eq!(key("abc"), "abc");
         let s = vec!["pixel".to_owned(), "compute".to_owned()];
@@ -56,6 +57,7 @@ mod tests {
 
     #[test]
     fn without_an_archive_or_override_the_capture_is_kept() {
+        let _serial = crate::test_serial::lock();
         let mut swap = Swap::new(None, &["pixel".into()], &[]).unwrap();
         assert_eq!(swap.apply("pixel", "", &[1, 2]), [1, 2]);
         assert_eq!(swap.apply("pixel", "00112233445566778899", &[3; 8]), [3; 8]);
@@ -65,6 +67,7 @@ mod tests {
 
     #[test]
     fn a_missing_archive_is_a_named_error() {
+        let _serial = crate::test_serial::lock();
         let e = containers(Path::new("/nonexistent/shaders.rpf"), &HashSet::new()).unwrap_err();
         assert!(e.contains("--retranslate") && e.contains("shaders.rpf"));
     }

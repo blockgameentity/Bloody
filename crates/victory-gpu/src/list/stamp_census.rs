@@ -38,6 +38,7 @@ pub(crate) fn lines() -> String {
 mod tests {
     #[test]
     fn counts_by_view_format_and_path() {
+        let _serial = crate::test_serial::lock();
         super::enable();
         super::note(43, Some(99), "uint");
         super::note(43, Some(99), "uint");

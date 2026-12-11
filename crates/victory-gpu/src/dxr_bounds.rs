@@ -43,18 +43,21 @@ mod tests {
 
     #[test]
     fn an_element_over_another_is_refused() {
+        let _serial = crate::test_serial::lock();
         let spans = [(0x1000, Some(0x800)), (0x1400, Some(0x100)), (0x1800, Some(0x100)), (0x17ff, Some(0x10))];
         assert_eq!(refused(&spans), [1, 3]);
     }
 
     #[test]
     fn neighbours_and_rebuilds_pass() {
+        let _serial = crate::test_serial::lock();
         let spans = [(0x1000, Some(0x800)), (0x1800, Some(0x800)), (0x1000, Some(0x800)), (0x9000, None)];
         assert!(refused(&spans).is_empty());
     }
 
     #[test]
     fn a_refused_element_blocks_nothing_after_it() {
+        let _serial = crate::test_serial::lock();
         let spans = [(0x1000, Some(0x100)), (0x1080, Some(0x100)), (0x1100, Some(0x100))];
         assert_eq!(refused(&spans), [1]);
     }

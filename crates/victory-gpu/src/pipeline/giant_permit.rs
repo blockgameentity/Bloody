@@ -109,6 +109,15 @@ fn host_available_mib() -> Option<u64> {
 /// `scripts/heavy`'s 22 GiB `victory-heavy.slice` was OOM-killed at 21 GiB anon
 /// while the host still showed ~10 GiB available (2026-12-09 21:09).
 pub(crate) fn cgroup_headroom_mib() -> Option<u64> {
+    // Windows has no cgroup; the limit that kills is the commit limit.
+    #[cfg(windows)]
+    return crate::host_os::commit_headroom_mib();
+    #[cfg(not(windows))]
+    cgroup_headroom_linux()
+}
+
+#[cfg(not(windows))]
+fn cgroup_headroom_linux() -> Option<u64> {
     const ROOT: &str = "/sys/fs/cgroup";
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/').to_owned();
@@ -177,7 +186,8 @@ pub(crate) fn under_pressure() -> bool {
     let stalled = std::fs::read_to_string("/proc/pressure/memory")
         .ok()
         .and_then(|t| pressure_some_avg10(&t))
-        .is_some_and(|p| p > MAX_PRESSURE);
+        .is_some_and(|p| p > MAX_PRESSURE)
+        || crate::host_os::low_memory_signalled();
     // Near a cgroup limit the kernel kills instead of swapping.
     let capped = cgroup_headroom_mib().is_some_and(|h| h < env_limits().1);
     swapped || stalled || capped
@@ -218,6 +228,7 @@ mod tests {
 
     #[test]
     fn the_first_compile_always_starts_and_others_need_ram_and_a_slot() {
+        let _serial = crate::test_serial::lock();
         assert!(may_start(0, 3, Some(0), 6144));
         assert!(may_start(1, 3, Some(8000), 6144));
         assert!(!may_start(1, 3, Some(4000), 6144));
@@ -230,6 +241,7 @@ mod tests {
 
     #[test]
     fn cgroup_headroom_is_the_tightest_limited_level() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse_limit("max\n"), None);
         assert_eq!(parse_limit("23622320128\n"), Some(23_622_320_128));
         let gib = 1u64 << 30;
@@ -246,6 +258,7 @@ mod tests {
 
     #[test]
     fn mem_available_is_read_in_mib() {
+        let _serial = crate::test_serial::lock();
         let text = "MemTotal:       32768000 kB\nMemFree:         1000 kB\nMemAvailable:   25165824 kB\n";
         assert_eq!(mem_available_mib(text), Some(24576));
         assert_eq!(mem_available_mib("MemTotal: 1 kB\n"), None);
@@ -253,6 +266,7 @@ mod tests {
 
     #[test]
     fn swap_and_pressure_are_read() {
+        let _serial = crate::test_serial::lock();
         let status = "Name:\tvictory\nVmRSS:\t 2097152 kB\nVmSwap:\t  524288 kB\n";
         assert_eq!(status_mib(status, "VmRSS"), Some(2048));
         assert_eq!(status_mib(status, "VmSwap"), Some(512));
@@ -264,6 +278,7 @@ mod tests {
 
     #[test]
     fn permits_count_up_and_down() {
+        let _serial = crate::test_serial::lock();
         // The first compile always starts; a second would wait for free RAM, which
         // a loaded test machine may not have, so only the count of the first is checked.
         let a = acquire();

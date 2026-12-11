@@ -250,6 +250,7 @@ mod tests {
 
     #[test]
     fn enabled_policy_defaults_on_for_windowed_and_off_for_headless() {
+        let _serial = crate::test_serial::lock();
         assert!(enabled_with(None, true));
         assert!(!enabled_with(None, false));
         assert!(!enabled_with(Some("0"), true));

@@ -117,12 +117,14 @@ mod tests {
 
     #[test]
     fn one_compile_alone_is_poison_several_are_suspects() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(blame_lines(&["a".into()]), "poison a\n");
         assert_eq!(blame_lines(&["a".into(), "b".into()]), "suspect a\nsuspect b\n");
     }
 
     #[test]
     fn a_suspect_later_proven_is_only_poison() {
+        let _serial = crate::test_serial::lock();
         let l = parse("suspect a\nsuspect b\npoison a\njunk\n\npoison  c\n");
         assert!(l.poison.contains("a") && l.poison.contains("c"));
         assert_eq!(l.suspect, HashSet::from(["b".to_owned()]));
@@ -130,6 +132,7 @@ mod tests {
 
     #[test]
     fn a_flight_leaves_when_it_drops() {
+        let _serial = crate::test_serial::lock();
         let f = fly("feedface00000000");
         assert!(IN_FLIGHT.lock().iter().any(|h| h == "feedface00000000"));
         drop(f);

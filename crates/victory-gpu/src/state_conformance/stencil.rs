@@ -56,6 +56,7 @@ fn described(front: [u32; 4], back: [u32; 4]) -> DepthStencil {
 /// back that filled it swap, and a double-sided overlay erases what it drew.
 #[test]
 fn every_stencil_op_reaches_vulkan_on_the_face_that_stated_it() {
+    let _serial = crate::test_serial::lock();
     use vk::StencilOp as V;
     let table = [
         (1u32, V::KEEP),
@@ -99,6 +100,7 @@ fn every_stencil_op_reaches_vulkan_on_the_face_that_stated_it() {
 /// next to it draws over the wrong one.
 #[test]
 fn the_compare_function_and_the_masks_are_the_consoles_own_numbers() {
+    let _serial = crate::test_serial::lock();
     use vk::CompareOp as O;
     // The hardware's field, 0..7, as the two faces state it.
     let table = [O::NEVER, O::LESS, O::EQUAL, O::LESS_OR_EQUAL, O::GREATER, O::NOT_EQUAL, O::GREATER_OR_EQUAL, O::ALWAYS];
@@ -130,6 +132,7 @@ fn the_compare_function_and_the_masks_are_the_consoles_own_numbers() {
 /// — text visible through one overlay and missing from the next.
 #[test]
 fn the_stencil_reference_is_the_titles_dynamic_state() {
+    let _serial = crate::test_serial::lock();
     assert!(PIPELINE_STATES.contains(&vk::DynamicState::STENCIL_REFERENCE));
     let words = described([1, 1, 1, 3], [1, 1, 1, 3]);
     // `DB_STENCILREFMASK`: the test value's byte is zero (nothing compares
@@ -167,6 +170,7 @@ fn the_stencil_reference_is_the_titles_dynamic_state() {
 /// its inside once a cull mode is live.
 #[test]
 fn the_rasterizer_state_vulkan_cannot_hold_is_refused_by_name() {
+    let _serial = crate::test_serial::lock();
     assert_eq!(raster::polygon_mode(3), Ok(vk::PolygonMode::FILL));
     let refused = raster::polygon_mode(2).expect_err("WIREFRAME has no feature behind it here");
     assert!(refused.contains("fillModeNonSolid"), "the refusal names the feature: {refused}");

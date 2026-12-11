@@ -122,6 +122,7 @@ mod tests {
 
     #[test]
     fn parses_the_table_and_flags_an_unlit_g_buffer() {
+        let _serial = crate::test_serial::lock();
         let live = parse(MD);
         assert_eq!(live.len(), 2);
         assert_eq!((live[1].pct, live[1].shaders.clone()), (90.24, vec!["MS_VS_TransformD".to_owned(), "PS".to_owned()]));

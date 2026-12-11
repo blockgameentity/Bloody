@@ -49,6 +49,7 @@ mod tests {
 
     #[test]
     fn words_in_a_moved_range_follow_it_and_others_stay() {
+        let _serial = crate::test_serial::lock();
         let moves = moved(vec![(0x1000, 0x100, 0x9000), (0x5000, 0x10, 0x5000), (0x2000, 0x20, 0x7000)]);
         assert_eq!(moves.len(), 2, "a range that did not move is dropped");
         let mut data = Vec::new();
@@ -64,6 +65,7 @@ mod tests {
 
     #[test]
     fn no_moves_is_a_no_op() {
+        let _serial = crate::test_serial::lock();
         let mut d = vec![1u8; 16];
         assert_eq!(words(&mut d, &Vec::new()), 0);
     }

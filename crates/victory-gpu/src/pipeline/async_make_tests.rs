@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn a_panicking_job_does_not_stop_the_worker() {
+    let _serial = crate::test_serial::lock();
     let (tx, rx) = std::sync::mpsc::channel();
     submit(Box::new(|| panic!("synthetic pipeline build panic")));
     submit(Box::new(move || tx.send(()).expect("test receiver")));
@@ -13,6 +14,7 @@ fn a_panicking_job_does_not_stop_the_worker() {
 /// not share workers.
 #[test]
 fn graphics_does_not_wait_behind_compute() {
+    let _serial = crate::test_serial::lock();
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Arc::new(parking_lot::Mutex::new(held));
     for _ in 0..Lane::Compute.workers() + 1 {
@@ -32,6 +34,7 @@ fn graphics_does_not_wait_behind_compute() {
 
 #[test]
 fn queue_runs_smaller_priority_first_and_preserves_fifo_ties() {
+    let _serial = crate::test_serial::lock();
     let mut q = Queue::default();
     let order = std::sync::Arc::new(Mutex::new(Vec::new()));
     let push = |q: &mut Queue, priority: usize, binds: Option<Arc<AtomicU64>>, tag: &'static str| {
@@ -62,6 +65,7 @@ fn queue_runs_smaller_priority_first_and_preserves_fifo_ties() {
 
 #[test]
 fn big_graphics_compile_lock_does_not_block_on_giant_compute_lock() {
+    let _serial = crate::test_serial::lock();
     let _compute_guard = big_compile_lock();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -74,6 +78,7 @@ fn big_graphics_compile_lock_does_not_block_on_giant_compute_lock() {
 
 #[test]
 fn big_compute_has_concurrent_workers() {
+    let _serial = crate::test_serial::lock();
     assert_eq!(Lane::BigCompute.workers(), 3);
     assert_eq!(Lane::GiantCompute.workers(), 4);
     let (release, held) = std::sync::mpsc::channel::<()>();
@@ -99,6 +104,7 @@ fn big_compute_has_concurrent_workers() {
 
 #[test]
 fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
+    let _serial = crate::test_serial::lock();
     for _ in 0..8 {
         note_frame_ms(8.0);
     }
@@ -113,6 +119,7 @@ fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
 
 #[test]
 fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
+    let _serial = crate::test_serial::lock();
     assert_eq!(Lane::FastGraphics.workers(), 3);
     assert_eq!(Lane::Lighting.workers(), 2);
     assert_eq!(Lane::Graphics.workers(), 3);
@@ -186,6 +193,7 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
 
 #[test]
 fn critical_world_graphics_sort_by_size_ordered_tiers() {
+    let _serial = crate::test_serial::lock();
     for lighting in [
         "VS_TiledLighting",
         "TL_PS_PBR_MATERIAL_STANDARD",
@@ -276,6 +284,7 @@ fn critical_world_graphics_sort_by_size_ordered_tiers() {
 
 #[test]
 fn background_lane_defers_while_foreground_is_busy() {
+    let _serial = crate::test_serial::lock();
     let (fg_started_tx, fg_started_rx) = std::sync::mpsc::channel();
     let (fg_release_tx, fg_release_rx) = std::sync::mpsc::channel::<()>();
     submit_to(
@@ -307,6 +316,7 @@ fn background_lane_defers_while_foreground_is_busy() {
 
 #[test]
 fn giant_compute_pending_reflects_live_queue_depth() {
+    let _serial = crate::test_serial::lock();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = std::sync::Arc::new(Mutex::new(release_rx));
@@ -336,6 +346,7 @@ fn giant_compute_pending_reflects_live_queue_depth() {
 
 #[test]
 fn tiled_lighting_bypasses_giant_graphics_and_big_graphics_compile_lock() {
+    let _serial = crate::test_serial::lock();
     let tl_class = classify_world_graphics("TL_PS_PBR_MATERIAL_STANDARD");
     assert_eq!(tl_class, GraphicsClass::Lighting(0));
     let tl_bytes = 650 * 1024;
@@ -426,6 +437,7 @@ fn tiled_lighting_bypasses_giant_graphics_and_big_graphics_compile_lock() {
 /// the queued compute job runs once the hold is dropped.
 #[test]
 fn a_compute_hold_keeps_the_compute_lanes_from_popping() {
+    let _serial = crate::test_serial::lock();
     let hold = hold_compute();
     let (tx, rx) = std::sync::mpsc::channel();
     let tx2 = tx.clone();

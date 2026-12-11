@@ -179,16 +179,7 @@ fn pinned_by_retiring(backing: u64, at: u64, len: u64) -> bool {
     !r.iter().any(|&(b, s, l, _)| b == backing && s < at + len && at < s + l)
 }
 
-/// Pages of `[ptr, ptr+len)` already in the page cache (a mapping that nobody touched yet).
-pub(crate) fn resident_bytes(ptr: *const u8, len: usize) -> u64 {
-    let pages = len.div_ceil(4096);
-    let mut v = vec![0u8; pages];
-    // SAFETY: `ptr..ptr+len` is a mapping of ours; `v` has one byte per page.
-    if unsafe { libc::mincore(ptr as *mut _, len, v.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    v.iter().filter(|b| **b & 1 != 0).count() as u64 * 4096
-}
+pub(crate) use super::os::resident_bytes;
 
 pub(crate) fn fields() -> [(&'static str, u64); 6] {
     [
@@ -230,6 +221,7 @@ mod tests {
 
     #[test]
     fn nothing_excluded_is_the_plain_chunk_plan() {
+        let _serial = crate::test_serial::lock();
         let r = run(CHUNK);
         let p = plan_of(&r);
         assert_eq!(clip_with(&p, &r, BASE + 12345, A, 0, &|_| false), Some(p));
@@ -237,6 +229,7 @@ mod tests {
 
     #[test]
     fn a_chunk_is_cut_at_the_excluded_pages_around_the_address() {
+        let _serial = crate::test_serial::lock();
         let r = run(CHUNK);
         let p = plan_of(&r);
         // Pages 10 and 100 are excluded: an address at page 50 gets pages 11..100.
@@ -253,6 +246,7 @@ mod tests {
 
     #[test]
     fn an_excluded_address_is_refused_and_neighbours_survive() {
+        let _serial = crate::test_serial::lock();
         let r = run(CHUNK);
         let p = plan_of(&r);
         assert_eq!(clip_with(&p, &r, BASE + 10 * PAGE + 1, A, 0, &ex(&[10])), None);
@@ -262,6 +256,7 @@ mod tests {
 
     #[test]
     fn a_window_imports_only_the_aligned_neighbourhood() {
+        let _serial = crate::test_serial::lock();
         let r = run(CHUNK);
         let p = plan_of(&r);
         let w = 8 << 20;
@@ -277,6 +272,7 @@ mod tests {
 
     #[test]
     fn a_run_not_at_the_chunk_start_clips_in_backing_offsets() {
+        let _serial = crate::test_serial::lock();
         let mut r = run(CHUNK / 2);
         r.offset = 3 * PAGE;
         let p = plan_of(&r);
@@ -287,6 +283,7 @@ mod tests {
 
     #[test]
     fn retire_with_no_chunks_is_unpinned_and_exclusion_bookkeeping_works() {
+        let _serial = crate::test_serial::lock();
         assert!(retire_over(0xDEAD, 0, PAGE, CHUNK, A));
         exclude(0xBEEF, PAGE, 3 * PAGE);
         assert!(any_excluded(0xBEEF, 0, 2 * PAGE));
@@ -295,8 +292,10 @@ mod tests {
         assert!(!any_excluded(0xBEEF, 0, 10 * PAGE));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn mincore_counts_untouched_memfd_pages_as_not_resident() {
+        let _serial = crate::test_serial::lock();
         // SAFETY: a private memfd, sized and mapped; every call is checked.
         unsafe {
             let fd = libc::memfd_create(c"clip".as_ptr(), 0);
@@ -350,8 +349,8 @@ pub(crate) fn rt_backed(start: u64, len: u64) {
         let (at_lo, at_hi) = (at.next_multiple_of(PAGE), (at + n) & !(PAGE - 1));
         if at_hi > at_lo {
             exclude(run.backing, at_lo, at_hi - at_lo);
-            // SAFETY: a dup of the books' fd, closed in `maintain` once used.
-            let fd = if rt_mode() == 2 { unsafe { libc::dup(run.fd) } } else { -1 };
+            // A dup of the books' fd (-1 where backings cannot be punched), closed in `maintain`.
+            let fd = if rt_mode() == 2 { super::os::dup_backing(run.fd) } else { -1 };
             RT_PENDING.lock().push((run.backing, at_lo, at_hi - at_lo, fd));
         }
         va += n.max(1);
@@ -373,13 +372,10 @@ pub(crate) fn maintain() {
             continue;
         }
         if fd >= 0 {
-            // SAFETY: a hole in the title's own backing memfd; the pages were never CPU-meaningful.
-            let ok = unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, at as i64, len as i64) } == 0;
-            if ok {
+            if super::os::punch(fd, at, len) {
                 RT_PUNCHED.fetch_add(len, Relaxed);
             }
-            // SAFETY: our dup.
-            unsafe { libc::close(fd) };
+            super::os::close_backing(fd);
         }
     }
     RT_PENDING.lock().extend(keep);

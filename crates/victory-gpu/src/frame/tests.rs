@@ -4,6 +4,7 @@ use super::*;
 
     #[test]
     fn the_switch_reads_milliseconds() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse_ms("16.667"), Some(Duration::from_micros(16_667)));
         assert_eq!(parse_ms(" 8.333 "), Some(Duration::from_micros(8_333)));
         assert_eq!(parse_ms("0"), Some(Duration::ZERO));
@@ -15,6 +16,7 @@ use super::*;
 
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         // Default policy is uncapped (`Duration::ZERO`).
         assert_eq!(set_interval(null, null, 33_333, 3, 0), S_OK);

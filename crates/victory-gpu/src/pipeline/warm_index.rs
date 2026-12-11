@@ -208,6 +208,7 @@ mod tests {
 
     #[test]
     fn key_is_the_spirv_not_the_title_hash_or_translator_version() {
+        let _serial = crate::test_serial::lock();
         let c = containers();
         // Two different title shaders with equal output share a key; so does a
         // translator build that emits the same bytes.
@@ -229,6 +230,7 @@ mod tests {
 
     #[test]
     fn missing_container_is_unkeyed_and_a_failure_is_keyed_per_translator() {
+        let _serial = crate::test_serial::lock();
         let c = containers();
         assert!(entry_key(&Entry::Compute { hash: "eeeeeeeeeeeeeeee".into() }, &c, "t", tr(1)).is_none());
         let mut c2 = c.clone();
@@ -243,6 +245,7 @@ mod tests {
 
     #[test]
     fn plan_builds_what_is_unkeyed_or_new() {
+        let _serial = crate::test_serial::lock();
         let done: HashSet<String> = ["k1".to_owned(), "k2".to_owned()].into();
         let keys = [Some("k1".to_owned()), Some("k3".to_owned()), None, Some("k2".to_owned())];
         assert_eq!(plan(&keys, &done), (vec![1, 2], 2));
@@ -250,6 +253,7 @@ mod tests {
 
     #[test]
     fn identity_survives_growth_and_dies_on_a_new_header_or_shrink() {
+        let _serial = crate::test_serial::lock();
         assert!(identity_holds("ab:100 -", "ab:150 -"));
         assert!(!identity_holds("ab:100 -", "cd:150 -"));
         assert!(!identity_holds("ab:100 -", "ab:99 -"));
@@ -259,6 +263,7 @@ mod tests {
 
     #[test]
     fn index_round_trips_and_is_ignored_when_the_identity_moves() {
+        let _serial = crate::test_serial::lock();
         let done: HashSet<String> = ["k1".to_owned(), "k2".to_owned()].into();
         let dir = std::env::temp_dir().join(format!("warm-idx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

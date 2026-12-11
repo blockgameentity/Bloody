@@ -168,6 +168,7 @@ mod tests {
 
     #[test]
     fn a_cb_spec_parses_with_defaults() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse("189:42"), Ok((189, 42, 0, 0x600, vec![0x72c])));
         assert_eq!(parse("1:2:0x80:0x4b0,12"), Ok((1, 2, 0, 0x80, vec![0x4b0, 12])));
         assert_eq!(parse("1:2:s1+0:0"), Ok((1, 2, 1, 0, vec![0])));
@@ -177,6 +178,7 @@ mod tests {
 
     #[test]
     fn a_draw_takes_the_last_graphics_offset_before_it() {
+        let _serial = crate::test_serial::lock();
         let bind = |compute, o: u32| CmdRec::BindDescriptorSets { compute, layout: 1, first_set: 0, sets: vec![9], dynamic_offsets: vec![o] };
         let sub = vec![
             bind(false, 0x400),
@@ -192,6 +194,7 @@ mod tests {
 
     #[test]
     fn a_stamped_record_gives_its_stamped_address() {
+        let _serial = crate::test_serial::lock();
         let v = [VIEW_TAG, 0xfad4_a200, 0x8000_1700, 0x7fc, 0x5201_9000, 0x5, 0, 0];
         assert_eq!(descriptor(&v), (0x5_5201_9000, 0x7fc, "stamped view record"));
         assert_eq!(descriptor(&[0x1234_5000, 0x12, 0x800, 0, 0, 0]).0, 0x12_1234_5000);
@@ -199,6 +202,7 @@ mod tests {
 
     #[test]
     fn a_vsharp_gives_base_and_size() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(vsharp([0x1234_5000, 0x0008_0012, 0x800, 0]), (0x12_1234_5000, 0x800));
     }
 }

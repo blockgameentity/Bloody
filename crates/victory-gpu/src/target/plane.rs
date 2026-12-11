@@ -83,6 +83,7 @@ mod tests {
 
     #[test]
     fn from_dxgi_classifies_depth_and_stencil_srvs() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(Plane::from_dxgi(21), Plane::Depth); // R32_FLOAT_X8X24_TYPELESS
         assert_eq!(Plane::from_dxgi(46), Plane::Depth); // R24_UNORM_X8_TYPELESS
         assert_eq!(Plane::from_dxgi(20), Plane::Depth); // D32_FLOAT_S8X24_UINT

@@ -232,6 +232,7 @@ mod tests {
 
     #[test]
     fn report_lines_include_binaries_only_when_present() {
+        let _serial = crate::test_serial::lock();
         let bare = Report::default().lines();
         assert!(!bare.iter().any(|l| l.starts_with("binaries")));
         let with = Report {

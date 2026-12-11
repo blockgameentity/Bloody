@@ -35,6 +35,7 @@ pub fn presented() {
 mod tests {
     #[test]
     fn unset_timeline_is_a_noop() {
+        let _serial = crate::test_serial::lock();
         // This test does not set the process-wide variable: another test may
         // own it. Calling the public path with no setting must not panic.
         if std::env::var_os("VICTORY_TIMELINE").is_none() {

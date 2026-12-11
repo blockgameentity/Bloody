@@ -237,6 +237,7 @@ mod tests {
 
     #[test]
     fn masked_hash_ignores_view_address_words_only() {
+        let _serial = crate::test_serial::lock();
         let mut b = vec![0u8; 64];
         b[0..4].copy_from_slice(b"vVIE");
         b[16..24].copy_from_slice(&0x1234_5678u64.to_le_bytes());

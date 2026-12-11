@@ -627,6 +627,7 @@ mod tests {
     /// The offsets `sl.api/sl.cpp` asserts (they may only grow at the end).
     #[test]
     fn offsets_match_the_sdk_asserts() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(size_of::<BaseStructure>(), 32);
         assert_eq!(offset_of!(Preferences, render_api), 136);
         assert_eq!(offset_of!(ResourceTag, extent), 48);
@@ -641,6 +642,7 @@ mod tests {
     /// Fields the SDK does not assert, laid out as the headers' C++ would.
     #[test]
     fn feature_structures_lay_out_as_the_headers() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(offset_of!(Constants, jitter_offset), 352);
         assert_eq!(offset_of!(Constants, camera_near), 424);
         assert_eq!(offset_of!(Constants, depth_inverted), 444);
@@ -667,6 +669,7 @@ mod tests {
 
     #[test]
     fn the_sdk_version_is_2_14_16() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(SDK_VERSION >> 48, 2);
         assert_eq!((SDK_VERSION >> 32) & 0xffff, 14);
         assert_eq!((SDK_VERSION >> 16) & 0xffff, 16);

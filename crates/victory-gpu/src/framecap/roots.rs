@@ -200,6 +200,7 @@ mod tests {
 
     #[test]
     fn a_block_names_table_views_tables_and_plain_pointers() {
+        let _serial = crate::test_serial::lock();
         let mut block = vec![0u8; (SLOTS * 8) as usize];
         block[0..8].copy_from_slice(&(DEV + 0x100).to_le_bytes()); // a table
         block[8..16].copy_from_slice(&(DEV + 0x8000).to_le_bytes()); // a root SRV
@@ -210,6 +211,7 @@ mod tests {
 
     #[test]
     fn a_span_maps_to_its_buffer_offset_and_title_address() {
+        let _serial = crate::test_serial::lock();
         let r = ranges();
         let (imp, into) = import_of(&r, DEV + 0x4000).unwrap();
         assert_eq!((imp.buffer, imp.offset + into, imp.base + into), (7, 0x4200, BASE + 0x4000));

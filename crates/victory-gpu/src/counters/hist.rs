@@ -109,6 +109,7 @@ mod tests {
 
     #[test]
     fn buckets_are_monotone_and_floors_invert_them() {
+        let _serial = crate::test_serial::lock();
         let mut last = 0;
         for v in (0..5000u64).chain([1 << 20, (1 << 20) + 1, u64::MAX / 3, u64::MAX]) {
             let b = bucket_of(v);
@@ -127,6 +128,7 @@ mod tests {
 
     #[test]
     fn percentiles_of_a_known_set() {
+        let _serial = crate::test_serial::lock();
         let h = Hist::new();
         for v in 1..=1000u64 {
             h.record(v * 1000);
@@ -143,6 +145,7 @@ mod tests {
 
     #[test]
     fn an_empty_histogram_reads_zero() {
+        let _serial = crate::test_serial::lock();
         let s = Summary::new();
         assert_eq!((s.percentile(500), s.percentile(990)), (0, 0));
     }

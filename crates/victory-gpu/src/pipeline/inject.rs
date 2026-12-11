@@ -264,6 +264,7 @@ mod tests {
 
     #[test]
     fn an_unmade_pass_bind_does_not_reuse_another_pass_pipeline() {
+        let _serial = crate::test_serial::lock();
         use std::sync::Arc;
         use ash::vk::Handle as _;
         use victory_vulkan::stream::handles::{graphics, pipeline_raw};
@@ -288,6 +289,7 @@ mod tests {
 
     #[test]
     fn a_list_without_a_pipeline_counts_its_draws_and_an_empty_one_nothing() {
+        let _serial = crate::test_serial::lock();
         let before = edges::totals();
         edges::list_without_pipeline(&Stream::from_commands(Vec::new()));
         assert_eq!(edges::totals(), before);
@@ -299,6 +301,7 @@ mod tests {
 
     #[test]
     fn a_stream_without_state_is_left_as_it_is() {
+        let _serial = crate::test_serial::lock();
         let stream = Stream::from_commands(vec![draw()]);
         assert_eq!(passes(stream, &Draw::default(), &[]).len(), 1);
     }

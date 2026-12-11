@@ -110,6 +110,7 @@ mod tests {
 
     #[test]
     fn a_job_bound_for_the_giant_queue_probes_first() {
+        let _serial = crate::test_serial::lock();
         // Translated on Compute/BigCompute, would be handed to GiantCompute.
         assert!(wanted_at(Some(Lane::Compute), Some(Lane::GiantCompute), 600 * 1024, SER));
         assert!(wanted_at(Some(Lane::BigCompute), Some(Lane::GiantCompute), 3 << 20, SER));
@@ -117,17 +118,20 @@ mod tests {
 
     #[test]
     fn a_lighter_requeue_does_not_probe() {
+        let _serial = crate::test_serial::lock();
         assert!(!wanted_at(Some(Lane::Compute), Some(Lane::BigCompute), 200 * 1024, SER));
     }
 
     #[test]
     fn the_giant_lane_already_missed_and_goes_straight_to_its_permit() {
+        let _serial = crate::test_serial::lock();
         assert!(!wanted_at(Some(Lane::GiantCompute), None, 3 << 20, SER));
         assert!(!wanted_at(Some(Lane::GiantCompute), None, 700 * 1024, SER));
     }
 
     #[test]
     fn a_warm_or_blocking_build_probes_only_before_a_permit() {
+        let _serial = crate::test_serial::lock();
         assert!(wanted_at(None, None, SER + 1, SER));
         assert!(!wanted_at(None, None, SER, SER));
         assert!(!wanted_at(None, None, 600 * 1024, SER));
@@ -137,6 +141,7 @@ mod tests {
 
     #[test]
     fn a_miss_an_unsupported_device_and_an_error_all_fall_back_to_a_compile() {
+        let _serial = crate::test_serial::lock();
         let before = counts();
         assert!(try_cached(|| Ok(Probe::Miss), "a", 3 << 20).is_none());
         assert!(try_cached(|| Ok(Probe::Unsupported), "b", 3 << 20).is_none());

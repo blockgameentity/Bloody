@@ -292,6 +292,7 @@ mod translation_tests {
     /// backend's table, with no device involved.
     #[test]
     fn a_texture_description_translates() {
+        let _serial = crate::test_serial::lock();
         let description = ResourceDesc {
             dimension: 3,
             alignment: 0,
@@ -317,6 +318,7 @@ mod translation_tests {
     /// creating an image of the buffer's byte count.
     #[test]
     fn a_buffer_description_is_not_an_image() {
+        let _serial = crate::test_serial::lock();
         let description = ResourceDesc {
             dimension: 1,
             alignment: 0,
@@ -336,6 +338,7 @@ mod translation_tests {
 
     #[test]
     fn r32_typeless_resolves_from_resource_flags() {
+        let _serial = crate::test_serial::lock();
         let mut desc = ResourceDesc::sampled(39, 2560, 1440);
         assert_eq!(
             desc.vulkan_image().expect("colour r32").format,
@@ -350,6 +353,7 @@ mod translation_tests {
 
     #[test]
     fn three_d_and_one_d_resource_descs_translate_and_shift_depth() {
+        let _serial = crate::test_serial::lock();
         let lut = ResourceDesc {
             dimension: TEXTURE_3D,
             alignment: 0,
@@ -1204,10 +1208,6 @@ pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, in
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
 
-/// Registers a window of a chunk import ([`crate::phys`]): the title addresses
-/// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
-/// chunk outlives every remap, and a remap only removes this entry.
-#[cfg(target_os = "linux")]
 /// Removes every import window that names `buffer` (a retired chunk) and restamps descriptors
 /// that pointed into it; returns the title ranges dropped.
 pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
@@ -1226,6 +1226,9 @@ pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
     gone
 }
 
+/// Registers a window of a chunk import ([`crate::phys`]): the title addresses
+/// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
+/// chunk outlives every remap, and a remap only removes this entry.
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
     IMPORTS.write().insert(
         place.va_lo..place.va_hi,
@@ -1371,7 +1374,6 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
-    #[cfg(target_os = "linux")]
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -1383,7 +1385,6 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // window of the run that shows `address` is entered as a range of the
     // chunk's buffer. `None` -- off, no run, a card that cannot -- is the
     // per-mapping import below.
-    #[cfg(target_os = "linux")]
     if let Some(place) = crate::phys::place(address) {
         hold_chunk(&place);
         return Some(place.buffer);
@@ -1600,7 +1601,6 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
-    #[cfg(target_os = "linux")]
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -1648,7 +1648,6 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         }
     } else {
         // Common case 1: a single physical run already covers `target_end`.
-        #[cfg(target_os = "linux")]
         if let Some(place) = crate::phys::place(address)
             && place.va_hi >= target_end
         {
@@ -3206,6 +3205,7 @@ mod linux_tests {
 
     #[test]
     fn dropping_resource_on_linux_retires_target_tracking() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let desc = ResourceDesc::sampled(28, 64, 64);
         let addr = 0x7_F000_0000u64;
@@ -3239,6 +3239,7 @@ mod import_span_tests {
 
     #[test]
     fn overlapping_heap_and_material_pool_coalesce_without_ping_pong() {
+        let _serial = crate::test_serial::lock();
         // Exact GTA6 addresses: descriptor heap 0xf4700000..0xf6d00000 and
         // 174 MiB material pool 0xf5200000..0x100000000.
         let mat = 0xf520_0000u64..0x1_0000_0000u64;
@@ -3259,6 +3260,7 @@ mod import_span_tests {
 
     #[test]
     fn shared_boundary_page_chain_coalesces_transitively() {
+        let _serial = crate::test_serial::lock();
         // Exact GTA6 sub-allocated buffer chain sharing 4 KiB boundary pages.
         let b1 = 0xf3_9af9_0000u64..0xf3_9ba0_e000u64;
         let b2 = 0xf3_9ba0_d000u64..0xf3_9d1f_a000u64;
@@ -3275,6 +3277,7 @@ mod import_span_tests {
 
     #[test]
     fn non_coalesceable_overlap_refuses_to_displace_held_import() {
+        let _serial = crate::test_serial::lock();
         // If merging exceeds MAX_SPAN_IMPORT or hits a hole, coalesce returns
         // None so the caller never overwrites a live held range.
         let existing = 0x1_0000_0000u64..0x1_1800_0000u64; // 384 MiB

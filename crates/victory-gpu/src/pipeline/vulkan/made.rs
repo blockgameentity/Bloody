@@ -152,6 +152,7 @@ mod tests {
 
     #[test]
     fn an_unstarted_slot_never_waits() {
+        let _serial = crate::test_serial::lock();
         Slot::default().wait();
     }
 
@@ -159,6 +160,7 @@ mod tests {
     /// later ones nothing: the title's thread is never parked behind it.
     #[test]
     fn a_slow_compile_is_waited_for_once_and_boundedly() {
+        let _serial = crate::test_serial::lock();
         let slot = Slot::default();
         slot.started.store(true, Ordering::Release);
         let first = std::time::Instant::now();
@@ -173,6 +175,7 @@ mod tests {
 
     #[test]
     fn completion_releases_a_waiter_even_when_the_build_unwinds() {
+        let _serial = crate::test_serial::lock();
         let slot = Arc::new(Slot::default());
         slot.started.store(true, Ordering::Release);
         let waiting = Arc::clone(&slot);

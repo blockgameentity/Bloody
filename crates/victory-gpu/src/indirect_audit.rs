@@ -263,6 +263,7 @@ mod tests {
 
     #[test]
     fn steady_state_gate_opens_thirty_frames_after_world_active() {
+        let _serial = crate::test_serial::lock();
         let mut gate = SteadyStateGate::default();
         assert!(!gate.update(false, 10));
         assert!(!gate.update(true, 100));
@@ -273,6 +274,7 @@ mod tests {
 
     #[test]
     fn pass_audit_tracks_nonzero_rate_and_compute_producer_page_buckets() {
+        let _serial = crate::test_serial::lock();
         let mut tr = AuditTracker::default();
         tr.set_list_shader(1, "9c6a0916b376a83f", "9c6a0916b376a83f(CS_MaterialTilesInitial)", false);
         tr.note_compute_dispatch_addrs(1, 700, &[(0x2_0000_0000, 128 * 1024)]);

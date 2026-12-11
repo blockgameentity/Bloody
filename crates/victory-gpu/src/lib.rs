@@ -40,10 +40,6 @@ mod host_os;
 mod maps;
 pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
 mod phys_run;
-#[cfg(target_os = "linux")]
-mod phys;
-#[cfg(not(target_os = "linux"))]
-#[path = "phys_other.rs"]
 mod phys;
 pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_runs};
 pub mod alloc_probe;
@@ -172,4 +168,16 @@ pub fn set_title_memory_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
 /// `victory_loader::linux::devtrap::set`): `true` = the page is accessible again.
 pub fn devmem_fault(address: u64) -> bool {
     devmem::fault(address)
+}
+
+/// Every unit test takes this lock: the crate has process-wide state (import table, retire queue, heap scan counters,
+/// root caches) take this lock: nextest gives each test its own process, but a single-process run
+/// (`scripts/wintest`, `cargo test`) runs them on threads of one.
+#[cfg(test)]
+pub(crate) mod test_serial {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    pub(crate) fn lock() -> parking_lot::MutexGuard<'static, ()> {
+        LOCK.lock()
+    }
 }

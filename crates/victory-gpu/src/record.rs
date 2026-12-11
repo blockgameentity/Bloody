@@ -743,6 +743,7 @@ mod tests {
     /// A list records what the title recorded, in order, with no device.
     #[test]
     fn a_list_holds_its_commands_in_order() {
+        let _serial = crate::test_serial::lock();
         let mut list = List::new();
         assert!(list.is_empty());
         list.push(Command::Draw {
@@ -765,6 +766,7 @@ mod tests {
     /// A reset list is the same list with nothing in it.
     #[test]
     fn reset_forgets_the_commands_and_keeps_the_list() {
+        let _serial = crate::test_serial::lock();
         let mut list = List::new();
         list.push(Command::EndRendering);
         list.reset();
@@ -779,6 +781,7 @@ mod tests {
     /// the barrier is, in `victory-vulkan`; this crate has no `ash`.)
     #[test]
     fn an_empty_barrier_set_records_nothing() {
+        let _serial = crate::test_serial::lock();
         let mut list = List::new();
         list.barrier(Vec::new());
         assert!(list.is_empty());
@@ -788,6 +791,7 @@ mod tests {
     /// what a console command signature's concatenated arguments become.
     #[test]
     fn a_multi_draw_keeps_every_draw() {
+        let _serial = crate::test_serial::lock();
         let mut list = List::new();
         list.push(Command::MultiDraw {
             draws: vec![
@@ -811,6 +815,7 @@ mod tests {
     /// the submission, with its number, and comes out in order.
     #[test]
     fn a_handoff_queues_streams_in_order() {
+        let _serial = crate::test_serial::lock();
         let mut handoff = Handoff::new(2);
         let first = handoff.number();
         let second = handoff.number();
@@ -839,6 +844,7 @@ mod tests {
     /// failure, and a machine with one gets a queue whose fence starts at 0.
     #[test]
     fn a_queue_opens_or_skips_cleanly() {
+        let _serial = crate::test_serial::lock();
         static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _serial = LOCK.lock();
         let recorder = match Recorder::open(c"victory record test", &[], 2) {
@@ -852,6 +858,7 @@ mod tests {
 
     #[test]
     fn a_recorder_grows_its_slots_past_its_initial_ring() {
+        let _serial = crate::test_serial::lock();
         static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _serial = LOCK.lock();
         let mut recorder = match Recorder::open(c"victory grow test", &[], 2) {
@@ -876,6 +883,7 @@ mod tests {
 
     #[test]
     fn parallel_record_gate_checks_non_empty_streams_and_command_threshold() {
+        let _serial = crate::test_serial::lock();
         use victory_vulkan::stream::{Command, Stream};
         let mut big = Stream::new();
         for _ in 0..40 {

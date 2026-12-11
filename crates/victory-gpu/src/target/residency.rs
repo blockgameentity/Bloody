@@ -368,6 +368,7 @@ mod tests {
 
     #[test]
     fn victims_are_least_recently_used_first_and_stop_when_enough_is_freed() {
+        let _serial = crate::test_serial::lock();
         let c = vec![(50, 10, 3), (10, 10, 1), (30, 10, 2), (10, 10, 0), (90, 10, 4)];
         assert_eq!(pick_victims(c.clone(), 25, &|_| false), vec![(0, 10), (1, 10), (2, 10)]);
         assert_eq!(pick_victims(c.clone(), 1, &|_| false), vec![(0, 10)]);
@@ -380,6 +381,7 @@ mod tests {
 
     #[test]
     fn evict_limit_defaults_pct_and_target_wins() {
+        let _serial = crate::test_serial::lock();
         let d = parse_evict(None, None);
         assert_eq!(d, EvictSettings { pct: 55, target_bytes: None });
         assert_eq!(evict_limit(100 << 30, d), 55 << 30);
@@ -392,6 +394,7 @@ mod tests {
 
     #[test]
     fn residency_and_wanted_bitmaps_track_slots_cleanly() {
+        let _serial = crate::test_serial::lock();
         let s0 = 42u32;
         let s1 = 1_045_551u32;
         mark_evicted(s0);
@@ -418,6 +421,7 @@ mod tests {
 
     #[test]
     fn reclaim_dead_targets_clears_abandoned_dirty_after_age_limit() {
+        let _serial = crate::test_serial::lock();
         let key = 0xDEAD_1000usize;
         let start = 0x5_0000_0000u64;
         let desc = crate::resource::ResourceDesc::sampled(71, 64, 64);

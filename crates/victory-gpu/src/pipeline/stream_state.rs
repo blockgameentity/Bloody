@@ -124,6 +124,7 @@ mod tests {
     /// Straight alpha blending is the console's `0xe5010504` word.
     #[test]
     fn alpha_blending_is_scaleforms_word() {
+        let _serial = crate::test_serial::lock();
         let mut desc = [0u32; 82];
         desc[2..12].copy_from_slice(&[1, 0, 5, 6, 1, 2, 6, 1, 0, 0xf]);
         // SAFETY: a whole description.
@@ -137,6 +138,7 @@ mod tests {
     /// a stencil EQUAL increment is the mask writer's.
     #[test]
     fn depth_stencil_words() {
+        let _serial = crate::test_serial::lock();
         let mut bytes = [0u8; 52];
         let put = |b: &mut [u8; 52], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut bytes, 8, 8); // DepthFunc ALWAYS

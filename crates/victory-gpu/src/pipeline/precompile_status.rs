@@ -146,6 +146,7 @@ mod tests {
 
     #[test]
     fn format_label_handles_zero_mid_complete_and_overflow() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(format_label(0, 0), "Precompiling 0 of 0 shaders | 0%");
         assert_eq!(
             format_label(2, 24_291),
@@ -171,6 +172,7 @@ mod tests {
 
     #[test]
     fn status_transitions_show_while_incomplete_and_hide_on_completion_or_stop() {
+        let _serial = crate::test_serial::lock();
         let status = PrecompileStatus::new();
         assert!(!status.snapshot().is_visible());
         assert_eq!(status.current_label(), None);

@@ -6,6 +6,7 @@ use victory_vulkan::format::numbers;
 
 #[test]
 fn a_colour_target_is_the_picture_its_texels_are() {
+    let _serial = crate::test_serial::lock();
     let color = numbers::r8g8b8a8_unorm();
     assert_eq!(images(color, Effect::Other), Ok(vec![Kind::Color]));
     // The same for an sRGB view: the texels are display colour, and the
@@ -28,6 +29,7 @@ fn a_colour_target_is_the_picture_its_texels_are() {
 
 #[test]
 fn an_hdr_target_is_tonemapped_and_keeps_its_values() {
+    let _serial = crate::test_serial::lock();
     for format in [
         numbers::r16g16b16a16_sfloat(),
         numbers::r32g32b32a32_sfloat(),
@@ -43,6 +45,7 @@ fn an_hdr_target_is_tonemapped_and_keeps_its_values() {
 
 #[test]
 fn a_depth_is_linearised_either_way_round_and_a_shadow_is_named_as_one() {
+    let _serial = crate::test_serial::lock();
     let depth = numbers::d32_sfloat();
     // The console's viewports are reversed-Z, so that is the default: near is
     // 1.0 and far is 0.0, and the picture is linearised against that.
@@ -86,6 +89,7 @@ fn a_depth_is_linearised_either_way_round_and_a_shadow_is_named_as_one() {
 
 #[test]
 fn a_normal_is_remapped_and_a_g_buffer_is_one_file_a_channel() {
+    let _serial = crate::test_serial::lock();
     // A signed-normalised target is a normal whatever it is called.
     for format in [
         numbers::r8g8b8a8_snorm(),
@@ -119,6 +123,7 @@ fn a_normal_is_remapped_and_a_g_buffer_is_one_file_a_channel() {
 
 #[test]
 fn an_integer_is_a_false_colour_and_an_occlusion_buffer_its_own_kind() {
+    let _serial = crate::test_serial::lock();
     // Ids and counters: never a clamped 0..1, which would show every id as
     // white, and the raw fields are kept beside the picture.
     assert_eq!(
@@ -161,6 +166,7 @@ fn an_integer_is_a_false_colour_and_an_occlusion_buffer_its_own_kind() {
 
 #[test]
 fn a_format_with_no_picture_is_refused_by_name_not_filled_with_zeros() {
+    let _serial = crate::test_serial::lock();
     // 0 is VK_FORMAT_UNDEFINED and a block-compressed target has no texel a
     // readback can decode: both are refused, and the answer says which.
     for bits in [0, numbers::bc7_unorm()] {
@@ -189,6 +195,7 @@ fn a_format_with_no_picture_is_refused_by_name_not_filled_with_zeros() {
 
 #[test]
 fn every_format_these_rules_name_is_the_kind_its_name_says() {
+    let _serial = crate::test_serial::lock();
     // The numbers are `victory_vulkan::format::numbers`, which this crate's gate
     // cannot run: the rows are checked here against the rules that read them, so
     // a number that named the wrong format would fail at the reader, not at the
@@ -231,6 +238,7 @@ fn every_format_these_rules_name_is_the_kind_its_name_says() {
 
 #[test]
 fn a_shader_name_says_an_effect_only_where_the_format_cannot() {
+    let _serial = crate::test_serial::lock();
     let table = [
         ("PS_ShadowAtlas", Effect::Shadow),
         ("ps_shadow_cascades", Effect::Shadow),

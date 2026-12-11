@@ -122,6 +122,7 @@ mod tests {
 
     #[test]
     fn counts_a_structured_loop_and_no_machine() {
+        let _serial = crate::test_serial::lock();
         let m = module(&[
             &[OP_LABEL, 1],
             &[OP_BRANCH, 2],
@@ -136,6 +137,7 @@ mod tests {
 
     #[test]
     fn a_loop_header_falling_into_a_switch_is_the_machine() {
+        let _serial = crate::test_serial::lock();
         let m = module(&[
             &[OP_LABEL, 1],
             &[OP_BRANCH, 2],
@@ -150,6 +152,7 @@ mod tests {
 
     #[test]
     fn garbage_is_all_zero_and_labels_name_their_hashes() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(scan(&[1, 2, 3]), Traits::default());
         let hashes: Vec<_> = hashes_in_label("mesh:ab12(MS_x)+pixel:cd34").collect();
         assert_eq!(hashes, ["ab12", "cd34"]);

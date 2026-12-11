@@ -12,7 +12,7 @@ use victory_devmem::GRANULE;
 use victory_devmem::dirty::{Dirty, Watch};
 use victory_devmem::exec::Host;
 
-use super::host::LinuxHost;
+use super::host::TitleHost;
 
 struct Scanner {
     dirty: Dirty,
@@ -39,7 +39,7 @@ pub(crate) fn start() -> bool {
 }
 
 /// Scans `runs` (`(va, len)` of GPU-written granules) and returns the granules the CPU wrote.
-pub(crate) fn scan(host: &LinuxHost, runs: &[(u64, u64)]) -> BTreeSet<u64> {
+pub(crate) fn scan(host: &TitleHost, runs: &[(u64, u64)]) -> BTreeSet<u64> {
     let Some(s) = SCANNER.get() else { return BTreeSet::new() };
     let mut s = s.lock();
     let mut written = BTreeSet::new();

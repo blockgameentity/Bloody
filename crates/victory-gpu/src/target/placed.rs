@@ -341,6 +341,7 @@ mod tests {
     /// Full resolution by default: a 2048x2048 read-only BC7 with 12 mips and mip 0 resident keeps mip 0.
     #[test]
     fn the_o14_clamp_is_opt_in_and_a_default_load_keeps_mip_zero() {
+        let _serial = crate::test_serial::lock();
         let big = ResourceDesc::sampled(78, 2048, 2048).with_mips_and_flags(12, 0);
         assert!(big.mip_clamp_eligible());
         assert!(!clamp_enabled(None));
@@ -353,6 +354,7 @@ mod tests {
 
     #[test]
     fn mip_shift_for_drops_unmapped_high_mips_for_readonly_streamed_textures() {
+        let _serial = crate::test_serial::lock();
         let ro = ResourceDesc::sampled(71, 2048, 2048).with_mips_and_flags(12, 0);
         assert_eq!(mip_shift_for(&ro, true, 3), 3);
         assert_eq!(mip_shift_for(&ro, true, 0), 0);

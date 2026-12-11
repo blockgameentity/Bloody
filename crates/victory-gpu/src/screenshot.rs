@@ -295,6 +295,7 @@ mod tests {
 
     #[test]
     fn a_frame_is_wanted_by_number_all_and_every() {
+        let _serial = crate::test_serial::lock();
         // `all` is rate-limited by the clock, so it is not asserted here.
         assert!(wants("all", 1, false, false) || true);
         assert!(wants("900", 900, false, false));
@@ -308,6 +309,7 @@ mod tests {
 
     #[test]
     fn the_first_drawn_frame_is_the_first_one_with_a_draw() {
+        let _serial = crate::test_serial::lock();
         // Nothing drawn yet: every frame is skipped, however many pass.
         assert!(!wants("first-drawn", 1, false, false));
         assert!(!wants("first-drawn", 2, false, false));
@@ -319,6 +321,7 @@ mod tests {
 
     #[test]
     fn the_last_frame_is_written_once_a_second_by_the_present_path() {
+        let _serial = crate::test_serial::lock();
         // `last` behaves as `all`: the file is replaced as the run goes, so
         // whatever is there when the run ends is the last frame it presented --
         // including a run killed before its own teardown.
@@ -332,6 +335,7 @@ mod tests {
 
     #[test]
     fn format_passes_md_renders_expected_columns() {
+        let _serial = crate::test_serial::lock();
         let row = PassMdRow {
             pass_idx: 5,
             addr: 0x2004_cb82_800,

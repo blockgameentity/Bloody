@@ -31,6 +31,7 @@ fn reader(mem: &[u8]) -> impl Fn(usize, &mut [u8]) -> bool + '_ {
 
 #[test]
 fn vertex_pso_state_block_at_0x11c() {
+    let _serial = crate::test_serial::lock();
     let (mut mem, blocks) = make_state_block(0x4005_d808, 0x011c, 388);
     // DB_DEPTH_CONTROL / DB_STENCIL_CONTROL / DB_STENCILREFMASK at 184..196.
     put_u32(&mut mem, 184, 0x0020_02f1);
@@ -52,6 +53,7 @@ fn vertex_pso_state_block_at_0x11c() {
 
 #[test]
 fn mesh_pso_state_block_shifted_to_0x170() {
+    let _serial = crate::test_serial::lock();
     let (mut mem, blocks) = make_state_block(0x4005_d800, 0x0170, 480);
     // Populate the old hardcoded offsets 184 / 208 with the exact misread words
     // observed on mesh-shader PSOs (0x0000_0001 at 184, 0x00cc_0010 at 208).
@@ -77,6 +79,7 @@ fn mesh_pso_state_block_shifted_to_0x170() {
 
 #[test]
 fn rejects_bogus_stencil_never_and_invalid_tail_end() {
+    let _serial = crate::test_serial::lock();
     // Bogus 0x0000_0001 (stencil_test=true, depth_test=false, front_cmp=NEVER)
     // must be rejected even if it appears at tail_end - 100.
     let (mut mem, blocks) = make_state_block(0x4005_d800, 0x011c, 388);

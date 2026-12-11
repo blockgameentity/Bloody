@@ -252,6 +252,7 @@ mod tests {
 
     #[test]
     fn copy_from_wc_matches_bytes_for_aligned_and_unaligned_spans() {
+        let _serial = crate::test_serial::lock();
         let src: Vec<u8> = (0..10_000usize)
             .map(|i| (i.wrapping_mul(29) ^ (i >> 3) ^ 0x3C) as u8)
             .collect();
@@ -275,6 +276,7 @@ mod tests {
 
     #[test]
     fn pull_if_wc_copies_only_wc_and_preserves_tiled_detile_exactness() {
+        let _serial = crate::test_serial::lock();
         let desc = Desc {
             dimension: Dimension::Tex2d,
             width: 128,
@@ -324,6 +326,7 @@ mod tests {
 
     #[test]
     fn three_d_lut_detiles_all_depth_slices_tightly_for_tiled_and_linear() {
+        let _serial = crate::test_serial::lock();
         for swizzle in [Swizzle::SW_4KB_S, Swizzle::LINEAR] {
             let desc = Desc {
                 dimension: Dimension::Tex3d,

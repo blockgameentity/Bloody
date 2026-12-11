@@ -9,6 +9,7 @@ use super::*;
     /// address; it neither fails nor gives up.
     #[test]
     fn a_null_event_blocks_until_the_value_is_reached() {
+        let _serial = crate::test_serial::lock();
         type Wait = extern "win64" fn(This, u64, *mut c_void) -> HRESULT;
         type Signal = extern "win64" fn(This, u64) -> HRESULT;
         let mut f = std::ptr::null();
@@ -44,6 +45,7 @@ use super::*;
 
     #[test]
     fn fence1_interface_is_created_and_queried() {
+        let _serial = crate::test_serial::lock();
         const FENCE1_IID: Iid = guid(
             0x433685fe,
             0xe22b,
@@ -78,6 +80,7 @@ use super::*;
 
 #[test]
 fn a_blocking_fence_wait_wakes_in_microseconds_and_not_in_a_poll_tick() {
+    let _serial = crate::test_serial::lock();
     use std::time::{Duration, Instant};
     // SAFETY: nextest runs each test in its own process; set before the switch is first read.
     unsafe { std::env::set_var("VICTORY_WAIT_WAKE", "1") };

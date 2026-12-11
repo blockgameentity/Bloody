@@ -6,6 +6,7 @@ use crate::object::slot;
 
 #[test]
 fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
+    let _serial = crate::test_serial::lock();
     use victory_vulkan::command::{Barrier, enhanced_memory_barrier};
     // Exact `d3d12.h` bits:
     const SYNC_COMPUTE: u32 = 0x80;
@@ -89,6 +90,7 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     /// and after of each barrier; groups not understood count as ending one.
     #[test]
     fn barrier_groups_are_read_for_unordered_access() {
+        let _serial = crate::test_serial::lock();
         const UNORDERED: u32 = 0x10;
         // Global barriers: sync before, sync after, access before, access after.
         let global = |access: [[u32; 2]; 2]| access.map(|[before, after]| [0u32, 0, before, after]);
@@ -108,6 +110,7 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
@@ -152,6 +155,7 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     /// query destination buffer.
     #[test]
     fn resolve_queries_rejects_overflowing_offset() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
@@ -178,6 +182,7 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     /// into the list's stream, not just on Windows.
     #[test]
     fn enhanced_barriers_and_pipeline_syncs_record_memory_barriers() {
+        let _serial = crate::test_serial::lock();
         use victory_vulkan::command::{ALL_READS, ALL_WRITES, Barrier as VkBarrier};
         use victory_vulkan::stream::Command;
 

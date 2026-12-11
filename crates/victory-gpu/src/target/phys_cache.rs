@@ -408,6 +408,7 @@ mod tests {
 
     #[test]
     fn shares_alias_while_live_and_respects_base_and_invalidation() {
+        let _serial = crate::test_serial::lock();
         let mut cache = PhysCache::default();
         let img = Arc::new(42u32);
         let k = key(0x10000);
@@ -450,6 +451,7 @@ mod tests {
 
     #[test]
     fn canonical_desc_ignores_alignment_for_aliasing() {
+        let _serial = crate::test_serial::lock();
         let a = ResourceDesc::sampled(28, 512, 512);
         let b = a.with_alignment(65536);
         assert_eq!(PhysDescKey::from_desc(&a), PhysDescKey::from_desc(&b));

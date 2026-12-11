@@ -225,6 +225,7 @@ mod tests {
 
     #[test]
     fn a_job_line_lists_each_range_with_its_words_and_address() {
+        let _serial = crate::test_serial::lock();
         let b = handles::buffer(0x10);
         let mut bytes = Vec::new();
         for w in [720u32, 1, 0, 0, 5, 1, 0, 0, 9, 9] {
@@ -246,6 +247,7 @@ mod tests {
 
     #[test]
     fn insertions_land_before_their_commands_and_keep_indices_valid() {
+        let _serial = crate::test_serial::lock();
         let mut s = Stream::new();
         for n in 1..=3 {
             s.push(Command::Dispatch { x: n, y: 1, z: 1 });

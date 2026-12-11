@@ -45,6 +45,7 @@ mod tests {
 
     #[test]
     fn a_file_named_by_stage_and_hash_replaces_the_module() {
+        let _serial = crate::test_serial::lock();
         let d = std::env::temp_dir().join(format!("spirv-ovr-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let new = [3u8; 32];

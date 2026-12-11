@@ -407,6 +407,7 @@ mod tests {
     /// inline constants come out as such rather than as a view.
     #[test]
     fn a_serialized_signature_is_read_parameter_by_parameter() {
+        let _serial = crate::test_serial::lock();
         use victory_vulkan::signature::Parameter;
         let root = signature_from(blob(
             2,
@@ -456,6 +457,7 @@ mod tests {
     /// this is the only way to see which one.
     #[test]
     fn a_truncated_signature_names_the_byte_it_ran_out_at() {
+        let _serial = crate::test_serial::lock();
         let root = signature_from(blob(2, &[[2, 0, 0, 0]]));
         assert_eq!(root.parameters().unwrap().len(), 1);
 
@@ -476,6 +478,7 @@ mod tests {
     /// backend does not implement.
     #[test]
     fn an_unknown_parameter_kind_is_skipped() {
+        let _serial = crate::test_serial::lock();
         let root = signature_from(blob(2, &[[9, 0, 0, 0], [2, 0, 0, 0]]));
         let parameters = root.parameters().expect("the known one is read");
         assert_eq!(parameters.len(), 1);
@@ -510,6 +513,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn descriptions_keep_the_pc_layout() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(std::mem::size_of::<Desc>(), 40);
         assert_eq!(std::mem::offset_of!(Desc, parameter_count), 0);
         assert_eq!(std::mem::offset_of!(Desc, parameters), 8);
@@ -523,6 +527,7 @@ mod tests {
 
     #[test]
     fn console_flags_are_dropped_and_the_rest_kept() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(CONSOLE_FLAGS, 0xff00_0000);
         let desc = Desc {
             parameter_count: 2,
@@ -548,6 +553,7 @@ mod tests {
 
     #[test]
     fn serializers_reject_a_null_description() {
+        let _serial = crate::test_serial::lock();
         let mut blob = std::ptr::null_mut();
         let mut error = std::ptr::null_mut();
         assert_eq!(
@@ -565,6 +571,7 @@ mod tests {
     /// (an access violation in `d3d12.dll`); an empty blob is malformed.
     #[test]
     fn deserializer_creation_rejects_missing_arguments() {
+        let _serial = crate::test_serial::lock();
         let iid = ROOT_SIGNATURE_IIDS[0];
         let mut out = std::ptr::null_mut();
         assert_eq!(
@@ -588,6 +595,7 @@ mod tests {
 
     #[test]
     fn creating_a_root_signature_checks_its_arguments() {
+        let _serial = crate::test_serial::lock();
         let iid = ROOT_SIGNATURE_IIDS[0];
         let mut out = std::ptr::null();
         assert_eq!(
@@ -649,6 +657,7 @@ mod tests {
 
     #[test]
     fn every_known_interface_creates_a_working_object() {
+        let _serial = crate::test_serial::lock();
         let root = created(&ROOT_SIGNATURE_IIDS[0]);
         let query = slot::<extern "win64" fn(This, *const Iid, *mut This) -> HRESULT>(root, 0);
         for iid in &ROOT_SIGNATURE_IIDS {
@@ -670,6 +679,7 @@ mod tests {
 
     #[test]
     fn the_table_has_the_object_and_device_child_slots() {
+        let _serial = crate::test_serial::lock();
         let root = created(&ROOT_SIGNATURE_IIDS[1]);
         // SetPrivateDataInterface is the one object method left out.
         assert_eq!(

@@ -67,6 +67,7 @@ pub(crate) fn watch() {
 mod tests {
     #[test]
     fn reads_mem_available() {
+        let _serial = crate::test_serial::lock();
         let text = "MemTotal:       32768000 kB\nMemFree:  100 kB\nMemAvailable:   14680064 kB\n";
         assert_eq!(super::parse_available_mib(text), Some(14336));
         assert_eq!(super::parse_available_mib("MemTotal: 1 kB\n"), None);

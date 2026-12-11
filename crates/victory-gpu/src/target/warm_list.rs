@@ -131,6 +131,7 @@ mod tests {
 
     #[test]
     fn roundtrips_warm_texture_list() {
+        let _serial = crate::test_serial::lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("warm-textures.bin");
         let items = vec![

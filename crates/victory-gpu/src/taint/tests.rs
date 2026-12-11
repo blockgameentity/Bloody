@@ -6,6 +6,7 @@ fn producer(b: &mut Book, frame: u64, spans: &[(u64, u64)]) -> Option<String> {
 
 #[test]
 fn a_dropped_dispatch_taints_its_range_for_the_frame() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.set_pipeline(1, "cs:Init", Bound::Pending);
     assert_eq!(b.dropped(1).map(|d| d.1), Some(None));
@@ -18,6 +19,7 @@ fn a_dropped_dispatch_taints_its_range_for_the_frame() {
 
 #[test]
 fn a_policy_skip_says_why_and_is_not_a_pending_compile() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.set_pipeline(1, "2506e7c55e535e91", Bound::Policy("binary shaders off"));
     b.set_pipeline(2, "8961485a51d21f55", Bound::Pending);
@@ -35,6 +37,7 @@ fn a_policy_skip_says_why_and_is_not_a_pending_compile() {
 /// G-buffer read lay within 16 MiB of an input: tainting inputs skipped them.
 #[test]
 fn root_inputs_are_noted_but_never_skip() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     let args = 0xf3_2d50_4ea0;
     b.add(10, "bvh", &[(0xf3_4000_0000, 0x100_0000)]); // its UAV output
@@ -45,6 +48,7 @@ fn root_inputs_are_noted_but_never_skip() {
 
 #[test]
 fn a_policy_skip_under_free_taints_nothing_but_is_counted() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.add_extra(10, "bvh", Extra::Policy, &[(0x1000, 0x100)]);
     assert!(b.hit(10, &[(0x1000, 4)]).is_none());
@@ -55,6 +59,7 @@ fn a_policy_skip_under_free_taints_nothing_but_is_counted() {
 
 #[test]
 fn a_ready_write_clears_the_bytes_it_covers_and_keeps_the_rest() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.add(10, "p", &[(0x1000, 0x1000)]);
     assert!(b.any(10));
@@ -69,6 +74,7 @@ fn a_ready_write_clears_the_bytes_it_covers_and_keeps_the_rest() {
 
 #[test]
 fn reads_outside_the_range_are_kept() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.add(10, "p", &[(0x1000, 0x100)]);
     assert!(b.hit(10, &[(0x1100, 12)]).is_none());
@@ -77,6 +83,7 @@ fn reads_outside_the_range_are_kept() {
 
 #[test]
 fn a_frame_wide_taint_skips_mesh_and_dispatch_but_not_draws_and_ends_with_the_frame() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.add_wild(10, "cs:Cull");
     assert_eq!(b.wild_hit(10, 10).as_deref(), Some("cs:Cull"));
@@ -87,6 +94,7 @@ fn a_frame_wide_taint_skips_mesh_and_dispatch_but_not_draws_and_ends_with_the_fr
 
 #[test]
 fn the_most_dropped_producers_come_first() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     for _ in 0..3 {
         b.count_drop("b", None);
@@ -100,6 +108,7 @@ fn the_most_dropped_producers_come_first() {
 
 #[test]
 fn the_switch_is_off_only_for_zero() {
+    let _serial = crate::test_serial::lock();
     use std::ffi::OsStr;
     assert!(switch(None));
     assert!(switch(Some(OsStr::new("1"))));
@@ -108,6 +117,7 @@ fn the_switch_is_off_only_for_zero() {
 
 #[test]
 fn nothing_dropped_nothing_skipped() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.set_pipeline(1, "h", Bound::Ready);
     assert_eq!(b.dropped(1), None);
@@ -117,6 +127,7 @@ fn nothing_dropped_nothing_skipped() {
 
 #[test]
 fn the_taint_ends_with_the_frame() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.add(10, "p", &[(0x1000, 0x100)]);
     b.add_extra(10, "p", Extra::RootInputs, &[(0x1000, 0x100)]);
@@ -126,6 +137,7 @@ fn the_taint_ends_with_the_frame() {
 
 #[test]
 fn a_ready_pipeline_after_a_dropped_one_stops_tainting() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     b.set_pipeline(1, "p", Bound::Pending);
     b.set_pipeline(1, "p", Bound::Ready);
@@ -134,6 +146,7 @@ fn a_ready_pipeline_after_a_dropped_one_stops_tainting() {
 
 #[test]
 fn policy_skips_are_free_unless_taint_is_asked_for() {
+    let _serial = crate::test_serial::lock();
     assert!(free_switch(None));
     assert!(free_switch(Some("free")));
     assert!(!free_switch(Some("taint")));
@@ -141,6 +154,7 @@ fn policy_skips_are_free_unless_taint_is_asked_for() {
 
 #[test]
 fn draw_taint_switch_and_what_it_skips() {
+    let _serial = crate::test_serial::lock();
     use super::draws::{Mode, parse, skips};
     assert_eq!(parse(None), Mode::Off);
     assert_eq!(parse(Some("0")), Mode::Off);
@@ -156,6 +170,7 @@ fn draw_taint_switch_and_what_it_skips() {
 
 #[test]
 fn a_draw_sees_pending_taint_and_policy_writes_but_not_root_inputs() {
+    let _serial = crate::test_serial::lock();
     let mut b = Book::default();
     assert!(!b.any_for_draws(10));
     b.add_extra(10, "in", Extra::RootInputs, &[(0x9000, 0x100)]);

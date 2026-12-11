@@ -132,6 +132,7 @@ mod tests {
 
     #[test]
     fn regions_pack_aligned_and_never_cross_a_heap() {
+        let _serial = crate::test_serial::lock();
         let sizes = [HEAP, HEAP];
         let mut used = vec![0, 0];
         assert_eq!(pack(&mut used, &sizes, 100), Some((0, 0)));
@@ -146,6 +147,7 @@ mod tests {
     /// captured pointer anywhere in a region relocates to the same byte of that region's placement.
     #[test]
     fn packed_regions_relocate_pointers_into_their_own_bytes() {
+        let _serial = crate::test_serial::lock();
         let base = |h: usize| 0x10_0000_0000u64 + h as u64 * 0x1_0000_0000;
         let (mut used, mut sizes, mut placed, mut all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -185,6 +187,7 @@ mod tests {
 
     #[test]
     fn handed_out_ranges_merge_per_region() {
+        let _serial = crate::test_serial::lock();
         let v = vec![(1, 100, 10), (0, 0, 8), (1, 105, 20), (1, 125, 5), (1, 200, 4), (0, 4, 2)];
         assert_eq!(merge(v), vec![(0, 0, 8), (1, 100, 30), (1, 200, 4)]);
     }

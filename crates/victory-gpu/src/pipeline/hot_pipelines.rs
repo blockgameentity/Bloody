@@ -213,6 +213,7 @@ mod tests {
 
     #[test]
     fn entries_round_trip_through_their_line() {
+        let _serial = crate::test_serial::lock();
         let cases = [
             gfx(),
             Entry::Graphics {
@@ -231,6 +232,7 @@ mod tests {
 
     #[test]
     fn a_log_line_with_prefix_and_colour_codes_parses_and_garbage_does_not() {
+        let _serial = crate::test_serial::lock();
         let line = format!("2026-12-09T01:02:03Z  INFO victory_gpu::pipeline::hot_pipelines: {}\u{1b}[0m", gfx().format());
         assert_eq!(parse_line(&line), Some(gfx()));
         for bad in [
@@ -248,6 +250,7 @@ mod tests {
 
     #[test]
     fn missing_lines_name_each_absent_stage_and_hash() {
+        let _serial = crate::test_serial::lock();
         let a = Entry::Compute { hash: "aaaaaaaaaaaaaaaa".into() };
         let have: HashMap<String, Vec<u8>> =
             [("5fdfc8d9993a7b3b".to_owned(), vec![1u8])].into_iter().collect();
@@ -263,6 +266,7 @@ mod tests {
 
     #[test]
     fn text_keeps_first_seen_order_and_drops_duplicates() {
+        let _serial = crate::test_serial::lock();
         let a = Entry::Compute { hash: "aaaaaaaaaaaaaaaa".into() };
         let text = format!("{}\nnoise\n{}\n{}\n{}\n", a.format(), gfx().format(), a.format(), gfx().format());
         assert_eq!(parse_text(&text), vec![a.clone(), gfx()]);
