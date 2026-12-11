@@ -60,6 +60,7 @@ pub(super) fn cast_or_default_view(
 pub(crate) fn storage_view(
     device: &Device,
     resource: This,
+    first: u32,
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<u64> {
@@ -103,7 +104,8 @@ pub(crate) fn storage_view(
     let mut targets = TARGETS.lock();
     let target = targets.as_mut()?.get_mut(&key)?;
     target.last_used_frame.store(frame, Ordering::Relaxed);
-    cast_or_default_view(device, target, 0, view_dxgi, true, shape)
+    let rel = first.saturating_sub(target.mip_shift);
+    cast_or_default_view(device, target, rel, view_dxgi, true, shape)
 }
 
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for

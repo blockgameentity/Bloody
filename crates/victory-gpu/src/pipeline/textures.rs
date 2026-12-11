@@ -83,12 +83,13 @@ pub(crate) fn forget_texture_slots(key: usize) {
 /// Binds a real title texture (`resource`, `plane`, `view_dxgi`) into Descriptor
 /// Set 1 and returns its Set 1 slot index (`1..PLACED_BASE`), or `0` (stand-in
 /// white texture) if the resource cannot be bound.
-pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32, shape: ViewShape) -> u32 {
+pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, view_dxgi: u32, shape: ViewShape) -> u32 {
     if resource == 0 {
         return 0;
     }
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
-    let view_key = shape.key(cache_dxgi);
+    // The view's first mip (bits 28..31; DXGI formats are far below them).
+    let view_key = shape.key(cache_dxgi) | (u64::from(first.min(15)) << 28);
     let now = crate::resource::texture_memory(resource as crate::object::This)
         .map(|(ptr, desc)| (ptr as usize, desc));
     {
@@ -125,6 +126,7 @@ pub(crate) fn bind_sampled_texture(resource: usize, plane: Plane, view_dxgi: u32
     let Some((view_raw, shader_read_only)) = crate::target::sampled_view(
         recorder.device(),
         resource as crate::object::This,
+        first,
         plane,
         cache_dxgi,
         shape,

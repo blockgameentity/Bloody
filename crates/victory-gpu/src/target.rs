@@ -384,6 +384,7 @@ fn image_or_reuse(
 pub(crate) fn sampled_view(
     device: &Device,
     resource: This,
+    first: u32,
     plane: Plane,
     view_dxgi: u32,
     shape: victory_vulkan::view_shape::ViewShape,
@@ -399,10 +400,11 @@ pub(crate) fn sampled_view(
         && let Some(target) = targets.get_mut(&key)
     {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
+        let rel = first.saturating_sub(target.mip_shift);
         let raw = if !shape.is_plain() {
-            shaped::shaped_view(device, target, 0, plane, view_dxgi, false, shape)?
-        } else if plane == Plane::Default && view_dxgi != 0 {
-            storage::cast_or_default_view(device, target, 0, view_dxgi, false, shape)?
+            shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
+        } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
+            storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
         } else {
             target.view_for_plane(plane)
         };
@@ -419,10 +421,11 @@ pub(crate) fn sampled_view(
     let (img, raw, img_desc, tracked) = {
         let mut targets = TARGETS.lock();
         let target = targets.as_mut()?.get_mut(&key)?;
+        let rel = first.saturating_sub(target.mip_shift);
         let raw = if !shape.is_plain() {
-            shaped::shaped_view(device, target, 0, plane, view_dxgi, false, shape)?
-        } else if plane == Plane::Default && view_dxgi != 0 {
-            storage::cast_or_default_view(device, target, 0, view_dxgi, false, shape)?
+            shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
+        } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
+            storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
         } else {
             target.view_for_plane(plane)
         };

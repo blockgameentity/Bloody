@@ -77,11 +77,12 @@ pub(crate) fn forget_storage_slots(key: usize) {
 /// Binds a real title UAV texture (`resource`, `view_dxgi`) into Descriptor
 /// Set 2 (`STORAGE_IMAGE`) and returns its slot (`1..STORAGE_PLACED_BASE`),
 /// or `0` if the resource cannot be bound as a storage image.
-pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32, shape: ViewShape) -> u32 {
+pub(crate) fn bind_storage_texture(resource: usize, first: u32, view_dxgi: u32, shape: ViewShape) -> u32 {
     if resource == 0 {
         return 0;
     }
-    let view_key = shape.key(view_dxgi);
+    // The view's mip (bits 28..31; DXGI formats are far below them).
+    let view_key = shape.key(view_dxgi) | (u64::from(first.min(15)) << 28);
     let now = crate::resource::description_of(resource as crate::object::This);
     {
         let mut guard = STORAGE_SLOTS.lock();
@@ -108,7 +109,7 @@ pub(crate) fn bind_storage_texture(resource: usize, view_dxgi: u32, shape: ViewS
         return 0;
     };
     let Some(view_raw) =
-        crate::target::storage_view(recorder.device(), resource as crate::object::This, view_dxgi, shape)
+        crate::target::storage_view(recorder.device(), resource as crate::object::This, first, view_dxgi, shape)
     else {
         return 0;
     };
