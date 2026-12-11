@@ -79,14 +79,6 @@ impl HostPolicy {
             return None;
         }
         let address = imp::resolve(dll, symbol)?;
-        // The title's copies of memory look where they write.
-        #[cfg(windows)]
-        if let ImportSymbol::Name { name, .. } = symbol {
-            let ours = victory_gpu::titlewrite::import(name, address);
-            if ours != address {
-                return Some(ours);
-            }
-        }
         // With a timeline asked for, what threads wait with is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]
         if let ImportSymbol::Name { name, .. } = symbol {
@@ -110,7 +102,8 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::sync::{LazyLock, Mutex};
+    use parking_lot::Mutex;
+    use std::sync::LazyLock;
 
     use victory_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -191,7 +184,7 @@ mod imp {
             }
         }
 
-        unsafe extern "win64" fn idle(_: *mut c_void) -> u32 {
+        unsafe extern "system" fn idle(_: *mut c_void) -> u32 {
             0
         }
 

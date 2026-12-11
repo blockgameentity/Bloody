@@ -3,7 +3,8 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},

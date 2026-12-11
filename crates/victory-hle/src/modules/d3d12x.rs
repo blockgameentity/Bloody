@@ -18,25 +18,18 @@ extern "win64" fn create_device(
     out: *mut *const Object,
 ) -> HRESULT {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    #[cfg(windows)]
-    {
-        victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-        victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
-    }
-    // The same mapper on Linux (`xmem/portable_alias.rs`): without one the
-    // queue's `CopyPageMappingsBatchX` refused every call, and the textures
-    // the title streams into its tiled heap stayed zero.
+    // The page mapper (`xmem/portable_alias.rs`, the same on every host): without one the
+    // queue's `CopyPageMappingsBatchX` refused every call, and the textures the title
+    // streams into its tiled heap stayed zero.
+    victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+    victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(target_os = "linux")]
     {
-        victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-        victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
         // Events are ours here, not the OS's: a fence's
         // `SetEventOnCompletion` has to reach the runtime's own `SetEvent`,
         // or the waiter it registered is never woken.
         victory_gpu::fence::use_event_setter(set_host_event);
     }
-    #[cfg(windows)]
-    victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
 }
 
@@ -48,56 +41,24 @@ fn set_host_event(handle: usize) {
     crate::linux::w32_synch::SetEvent(handle);
 }
 
-/// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
-#[cfg(windows)]
-fn host_gpu_failed(what: &str) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
-    // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
-    unreachable!("the process has ended")
-}
-
 /// Translates `container` into the cache ([`use_shader_cache`]) ahead of
 /// any run: whether it was there already, or why it does not translate.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        victory_gpu::shader_cache::precompile(container)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no host".into())
-    }
+    let _ = container;
+    Err("no host".into())
 }
 
 /// The fork's offline warm-up (`victory translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        victory_gpu::shader_cache::precompile(container).map(|was_there| !was_there)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no shader cache on this host".into())
-    }
+    let _ = container;
+    Err("no shader cache on this host".into())
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
-    #[cfg(windows)]
-    {
-        victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        victory_gpu::shader_cache::use_shader_cache(dir);
-    }
-    #[cfg(not(windows))]
     let _ = dir;
 }
 

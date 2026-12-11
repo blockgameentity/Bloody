@@ -1591,8 +1591,8 @@ mod host {
                     GetProcAddress(module, c"XInputSetState".as_ptr().cast()),
                 ) {
                     (Some(get), Some(set)) => Some((
-                        std::mem::transmute::<unsafe extern "win64" fn() -> isize, GetState>(get),
-                        std::mem::transmute::<unsafe extern "win64" fn() -> isize, SetState>(set),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
                     )),
                     _ => {
                         FreeLibrary(module);

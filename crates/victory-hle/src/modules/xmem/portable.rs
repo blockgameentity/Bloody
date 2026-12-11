@@ -31,19 +31,31 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod alloc;
+#[cfg(not(windows))]
 mod mapping;
+#[cfg(windows)]
+#[path = "windows_virtual.rs"]
+mod mapping;
+#[cfg(target_os = "linux")]
+#[path = "host_linux.rs"]
+mod host;
+#[cfg(windows)]
+#[path = "host_windows.rs"]
+mod host;
 
 pub use alloc::Header;
 pub use mapping::*;
+#[cfg(not(windows))]
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+#[cfg(not(windows))]
 use std::sync::LazyLock;
 
+#[cfg(not(windows))]
 use parking_lot::RwLock;
 
 use crate::{HleModule, hle_export};
 
-#[cfg(target_os = "linux")]
 #[path = "portable_alias.rs"]
 mod alias;
 #[path = "portable_pages.rs"]
@@ -51,7 +63,13 @@ mod pages;
 #[cfg(target_os = "linux")]
 #[path = "portable_readable.rs"]
 mod readable;
-#[cfg(target_os = "linux")]
+/// Windows asks the host (`VirtualQuery`) which title memory is readable, so there is no
+/// probe to keep and the books have no holes to record: the GPU side falls back to the host.
+#[cfg(windows)]
+mod readable {
+    pub(super) fn none(_start: usize, _len: usize) {}
+    pub(super) fn backed(_start: usize, _len: usize) {}
+}
 pub use alias::{map_alias, map_aliases};
 #[cfg(target_os = "linux")]
 pub(crate) use readable::protected as host_protected;
@@ -85,6 +103,7 @@ pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_NOACCESS: u32 = 0x01;
 
 /// A mapping this module made, so a query can answer about it.
+#[cfg(not(windows))]
 struct Mapping {
     size: usize,
     protection: u32,
@@ -94,6 +113,7 @@ struct Mapping {
 ///
 /// A `BTreeMap` behind `RwLock` so concurrent `readable::probe` (1.16M+ calls/run)
 /// and `XMemVirtualQuery` lookups never serialize on a global mutex.
+#[cfg(not(windows))]
 static MAPPINGS: LazyLock<RwLock<BTreeMap<usize, Mapping>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
@@ -121,6 +141,21 @@ pub const MAX_RESERVATION: usize = 1 << 46;
 type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "win64" fn(*mut c_void, u64);
 
+#[cfg(not(windows))]
+fn proc_address(name: &std::ffi::CStr) -> usize {
+    crate::modules::kernel::GetProcAddress(std::ptr::null_mut(), name.as_ptr().cast()) as usize
+}
+
+#[cfg(windows)]
+fn proc_address(name: &std::ffi::CStr) -> usize {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let Some(base) = crate::runtime::main_image() else {
+        return 0;
+    };
+    // SAFETY: a mapped image and a NUL-terminated name.
+    unsafe { GetProcAddress(base as _, name.as_ptr().cast()) }.map_or(0, |f| f as usize)
+}
+
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__`: `XMemAlloc` and `XMemFree` call them when
 /// present; the `…Default` exports do not.
@@ -130,10 +165,7 @@ fn hooks() -> [usize; 2] {
         Some(&at) => at,
         None => match crate::runtime::main_image() {
             Some(_) => *AT.get_or_init(|| {
-                let p = crate::modules::kernel::GetProcAddress(
-                    std::ptr::null_mut(),
-                    c"__XMemAllocationHooks__".as_ptr().cast(),
-                ) as usize;
+                let p = proc_address(c"__XMemAllocationHooks__");
                 tracing::info!(found = p != 0, "xmem allocation hooks");
                 p
             }),
@@ -166,6 +198,7 @@ pub extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
 
 /// [`XMemAlloc`]'s body, which a title may call directly (and a hook may
 /// replace).
+#[cfg(not(windows))]
 pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if size == 0 || size > MOST {
         tracing::warn!(size, "XMemAlloc refused an impossible size");
@@ -236,6 +269,7 @@ pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// That costs the memory until the process ends, which for a title that
 /// allocates its heaps once is the same thing — and it cannot corrupt the heap,
 /// which is the failure that ends a bring-up run.
+#[cfg(not(windows))]
 pub unsafe extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
@@ -297,6 +331,7 @@ pub extern "win64" fn XMemIsToolsMemAvailable() -> i32 {
 /// There is no budget on a host — the process may use what the machine has —
 /// so the answers are the process's own numbers: `title_used` is its resident
 /// size and `title_limit` is what the host reports as available.
+#[cfg(not(windows))]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WorkingSet {
@@ -315,6 +350,7 @@ pub struct WorkingSet {
 }
 
 /// `XMemGetWorkingSetStatistics`.
+#[cfg(not(windows))]
 pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> i32 {
     if out.is_null() {
         return 0;
@@ -348,6 +384,7 @@ pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut 
 /// `XMemTransferMemory`: a console copies between the title's pool and a
 /// system pool; on a host there is one pool, so the bytes are copied where
 /// they are and the answer is the destination.
+#[cfg(not(windows))]
 pub unsafe extern "win64" fn XMemTransferMemory(
     destination: *mut c_void,
     source: *const c_void,
@@ -365,6 +402,7 @@ pub unsafe extern "win64" fn XMemTransferMemory(
 
 /// `VirtualAlloc`: the same memory as [`XMemVirtualAlloc`], with the
 /// Windows argument order (protection is the fourth word, not the fifth).
+#[cfg(not(windows))]
 pub unsafe extern "win64" fn title_virtual_alloc(
     address: *mut c_void,
     size: usize,
@@ -376,6 +414,7 @@ pub unsafe extern "win64" fn title_virtual_alloc(
 }
 
 /// `VirtualFree`: the same as [`XMemVirtualFree`].
+#[cfg(not(windows))]
 pub unsafe extern "win64" fn title_virtual_free(
     address: *mut c_void,
     size: usize,
@@ -386,6 +425,7 @@ pub unsafe extern "win64" fn title_virtual_free(
 }
 
 /// `VirtualQueryEx`: this process's own mappings.
+#[cfg(not(windows))]
 pub unsafe extern "win64" fn title_virtual_query(
     _process: *mut c_void,
     address: *const c_void,
@@ -398,6 +438,7 @@ pub unsafe extern "win64" fn title_virtual_query(
 }
 
 /// The module: `xmem.dll`'s console memory, over the host's.
+#[cfg(not(windows))]
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
@@ -442,6 +483,9 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 #[path = "portable_tests.rs"]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "windows_tests.rs"]
+mod windows_tests;

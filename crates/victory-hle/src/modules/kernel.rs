@@ -272,7 +272,7 @@ pub extern "win64" fn FreeLibrary(module: *mut c_void) -> i32 {
 }
 
 /// Title images hear of thread starts and ends from us, not from the
-/// Windows loader (`victory_loader::disable_thread_calls`).
+/// Windows loader (`victory_windows::disable_thread_calls`).
 pub extern "win64" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
     host::disable_thread_library_calls(module)
 }
@@ -708,7 +708,7 @@ mod host {
     }
 
     pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
-        match victory_loader::disable_thread_calls(module as usize) {
+        match victory_windows::disable_thread_calls(module as usize) {
             Some(done) => i32::from(done),
             // SAFETY: see above.
             None => unsafe { DisableThreadLibraryCalls(module) },
@@ -744,7 +744,7 @@ mod host {
 
     pub(super) fn report_unhandled(info: *const c_void) {
         // SAFETY: the system's exception pointers, passed to the filter.
-        unsafe { victory_loader::report_unhandled(info.cast()) };
+        unsafe { victory_windows::report_unhandled(info.cast()) };
     }
 
     pub(super) fn note_title_output(line: &str) {
@@ -765,7 +765,7 @@ mod host {
         };
         let names: Vec<_> = frames[..usize::from(n)]
             .iter()
-            .map(|&f| victory_loader::locate(f as usize))
+            .map(|&f| victory_windows::locate(f as usize))
             .collect();
         names.join(" < ")
     }

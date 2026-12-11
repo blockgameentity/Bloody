@@ -234,7 +234,7 @@ mod dialog {
         entry.typed
     }
 
-    extern "win64" fn procedure(
+    extern "system" fn procedure(
         dialog: HWND,
         message: u32,
         wparam: WPARAM,
