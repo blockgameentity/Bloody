@@ -36,6 +36,8 @@ pub fn fold(va: u64, views: &[(u64, u64)], dirty: impl IntoIterator<Item = (usiz
 
 #[cfg(target_os = "linux")]
 pub use linux::Dirty;
+#[cfg(windows)]
+pub use crate::dirty_win::Dirty;
 
 #[cfg(target_os = "linux")]
 mod linux {
