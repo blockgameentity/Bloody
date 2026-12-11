@@ -26,6 +26,7 @@ pub mod profile;
 #[cfg(feature = "diagnostics")]
 pub mod stacks;
 pub mod threads;
+pub mod tune;
 pub mod thunks;
 pub mod tls;
 pub mod windows;
