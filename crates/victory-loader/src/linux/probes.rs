@@ -11,10 +11,10 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::asm;
+use crate::probe_spec::parse_break_spec as parse_spec;
 
 const MAX_PROBES: usize = 16;
 const MAX_PENDING: usize = 32;
-const DEFAULT_HITS: u64 = 5;
 
 struct ProbeSlot {
     addr: AtomicUsize,
@@ -438,79 +438,3 @@ fn append_preview(out: &mut Buf, name: &str, addr: u64) {
     }
 }
 
-fn parse_deref(raw: &str) -> Option<(u64, u64)> {
-    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
-    let (reg_s, off_s) = match inner.split_once('+') {
-        Some((r, o)) => (r.trim(), Some(o.trim())),
-        None => (inner, None),
-    };
-    let idx = match reg_s.to_ascii_lowercase().as_str() {
-        "rax" => 0,
-        "rcx" => 1,
-        "rdx" => 2,
-        "rbx" => 3,
-        "rsp" => 4,
-        "rbp" => 5,
-        "rsi" => 6,
-        "rdi" => 7,
-        "r8" => 8,
-        "r9" => 9,
-        "r10" => 10,
-        "r11" => 11,
-        "r12" => 12,
-        "r13" => 13,
-        "r14" => 14,
-        "r15" => 15,
-        _ => return None,
-    };
-    let off = match off_s {
-        Some(o) => {
-            let h = o.trim_start_matches("0x").trim_start_matches("0X");
-            u64::from_str_radix(h, 16).ok()?
-        }
-        None => 0,
-    };
-    Some((idx, off))
-}
-
-fn parse_spec(raw: &str) -> Option<(u64, u64, Option<(u64, u64)>)> {
-    let mut parts = raw.split(':');
-    let rva_s = parts.next()?.trim();
-    let count_s = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let deref_s = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let hex = rva_s
-        .trim_start_matches('+')
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
-    let rva = u64::from_str_radix(hex, 16).ok()?;
-    let (hits, deref) = match (count_s, deref_s) {
-        (Some(c), Some(d)) => (c.parse::<u64>().ok()?.max(1), parse_deref(d)),
-        (Some(c), None) if c.starts_with('[') => (DEFAULT_HITS, parse_deref(c)),
-        (Some(c), None) => (c.parse::<u64>().ok()?.max(1), None),
-        (None, _) => (DEFAULT_HITS, None),
-    };
-    Some((rva, hits, deref))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_probe_specs() {
-        assert_eq!(
-            parse_spec("0x2236e6e"),
-            Some((0x2236e6e, DEFAULT_HITS, None))
-        );
-        assert_eq!(parse_spec("+0x1234:10"), Some((0x1234, 10, None)));
-        assert_eq!(
-            parse_spec("2236e6e:1:[r15+0x10]"),
-            Some((0x2236e6e, 1, Some((15, 0x10))))
-        );
-        assert_eq!(
-            parse_spec("0x292d610:[rsi]"),
-            Some((0x292d610, DEFAULT_HITS, Some((6, 0))))
-        );
-        assert_eq!(parse_spec("nothex"), None);
-    }
-}

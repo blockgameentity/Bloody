@@ -20,13 +20,16 @@
 
 pub mod console_insn;
 pub mod crash;
+pub(crate) mod hits;
 #[cfg(feature = "diagnostics")]
 pub mod profile;
 #[cfg(feature = "diagnostics")]
 pub mod stacks;
+pub mod probes;
 pub mod threads;
 pub mod tls;
 pub mod windows;
+pub mod watchpoints;
 pub mod write_sites;
 
 #[cfg(feature = "diagnostics")]

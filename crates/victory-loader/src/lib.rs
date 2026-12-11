@@ -27,6 +27,7 @@ pub mod frame_rate;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod prepare;
+pub mod probe_spec;
 pub mod resolve;
 pub mod symbol;
 pub mod thunks;

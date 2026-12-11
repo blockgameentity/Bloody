@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::{asm, probes};
+use crate::probe_spec::{
+    Base, MAX_WATCHES, Spec, parse_watch_spec as parse_spec,
+};
 
-const MAX_WATCHES: usize = 4;
 const MAX_FDS: usize = 1024;
-const DEFAULT_HITS: u64 = 20;
 const TRAP_PERF: i32 = 6;
 const PERF_TYPE_BREAKPOINT: u32 = 5;
 const HW_BREAKPOINT_W: u32 = 2;
@@ -74,21 +75,6 @@ const EXCLUDE_HV: u64 = 1 << 6;
 const INHERIT_THREAD: u64 = 1 << 35;
 const REMOVE_ON_EXEC: u64 = 1 << 36;
 const SIGTRAP: u64 = 1 << 37;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Base {
-    Va(u64),
-    Rva(u64),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Spec {
-    base: Base,
-    deref: bool,
-    off: u64,
-    len: u64,
-    hits: u64,
-}
 
 struct Watch {
     addr: AtomicU64,
@@ -375,52 +361,6 @@ fn log_hit(i: usize, n: u64, uc: &libc::ucontext_t) {
     }
     let _ = writeln!(line);
     probes::emit(&line);
-}
-
-fn parse_hex(text: &str) -> Option<u64> {
-    let t = text.trim();
-    let t = t
-        .strip_prefix("0x")
-        .or_else(|| t.strip_prefix("0X"))
-        .unwrap_or(t);
-    u64::from_str_radix(t, 16).ok()
-}
-
-fn parse_spec(raw: &str) -> Option<Spec> {
-    let mut parts = raw.split(':').map(str::trim);
-    let target = parts.next()?;
-    let len = match parts.next().filter(|s| !s.is_empty()) {
-        Some(l) => l
-            .parse::<u64>()
-            .ok()
-            .filter(|l| matches!(l, 1 | 2 | 4 | 8))?,
-        None => 8,
-    };
-    let hits = match parts.next().filter(|s| !s.is_empty()) {
-        Some(c) => c.parse::<u64>().ok()?.max(1),
-        None => DEFAULT_HITS,
-    };
-    let (deref, target) = match target.strip_prefix('*') {
-        Some(rest) => (true, rest),
-        None => (false, target),
-    };
-    let (rva, target) = match target.strip_prefix('+') {
-        Some(rest) => (true, rest),
-        None => (false, target),
-    };
-    let (num, off) = match target.split_once('+') {
-        Some((n, o)) => (n, parse_hex(o)?),
-        None => (target, 0),
-    };
-    let n = parse_hex(num)?;
-    let base = if rva { Base::Rva(n) } else { Base::Va(n) };
-    Some(Spec {
-        base,
-        deref,
-        off,
-        len,
-        hits,
-    })
 }
 
 #[cfg(test)]
