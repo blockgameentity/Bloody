@@ -295,7 +295,7 @@ pub fn plan_fused_clears(
         .collect();
     let depth_out = depth.map(|(_, _, fmt)| {
         let from = depth_from.unwrap_or(vk::ImageLayout::UNDEFINED);
-        let base_load = crate::target_layout::load_op(from);
+        let base_load = crate::target_layout::depth_load_op(from);
         let has_stencil = crate::format::aspect(fmt).contains(vk::ImageAspectFlags::STENCIL);
         (
             base_load,

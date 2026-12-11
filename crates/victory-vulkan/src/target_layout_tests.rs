@@ -183,3 +183,27 @@ fn open_pass_close_barriers_and_clear_pre_barrier_avoid_all_commands() {
         assert_eq!(dst_access, A::TRANSFER_WRITE);
     });
 }
+
+#[test]
+fn a_depth_target_left_in_its_attachment_layout_is_loaded() {
+    // A pass close moves only colour to GENERAL: the next pass on the same
+    // depth must keep it (the depth prepass and G-buffer depth were cleared
+    // to 0 at every later pass open).
+    assert_eq!(depth_load_op(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL), vk::AttachmentLoadOp::LOAD);
+    assert_eq!(depth_load_op(vk::ImageLayout::GENERAL), vk::AttachmentLoadOp::LOAD);
+    assert_eq!(depth_load_op(vk::ImageLayout::UNDEFINED), vk::AttachmentLoadOp::CLEAR);
+    let begin = [crate::stream::Command::EndRendering];
+    let plan = crate::stream_opt::plan_fused_clears(
+        &begin,
+        0,
+        &[],
+        Some((vk::Image::from_raw(0x5151_0003), vk::ImageView::null(), vk::Format::D32_SFLOAT_S8_UINT)),
+        &[],
+        Some(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        [0.0; 4],
+        0.0,
+        true,
+    );
+    let (d, s, _, _) = plan.depth.expect("depth plan");
+    assert_eq!((d, s), (vk::AttachmentLoadOp::LOAD, vk::AttachmentLoadOp::LOAD));
+}

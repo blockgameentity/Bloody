@@ -410,6 +410,8 @@ pub fn load_op(layout: vk::ImageLayout) -> vk::AttachmentLoadOp {
     }
 }
 
+pub use crate::depth_load::depth_load_op;
+
 /// What a title clear writes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClearValue {

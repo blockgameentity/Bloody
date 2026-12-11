@@ -91,6 +91,7 @@ pub mod submit2;
 pub mod surface;
 pub mod swapchain;
 pub mod sync;
+pub mod depth_load;
 pub mod target_layout;
 pub mod tex_cache;
 pub mod texture;
