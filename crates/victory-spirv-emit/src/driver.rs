@@ -117,7 +117,7 @@ fn translate_once(
     let st = structure::structure_with(&p, crate::emitter::lane_exact_wanted(program, &p));
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let mut io = io::raise(&p, program)?;
-    io.psv = psv;
+    io.set_psv(psv);
     let st = st?;
     let out = emit_with(program, &p, &st, &io, &res, force_machine);
     // One line per program: a title that shows no image is usually a shader

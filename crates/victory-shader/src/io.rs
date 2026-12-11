@@ -823,3 +823,6 @@ mod tests {
         );
     }
 }
+
+#[path = "io/targets.rs"]
+mod targets;
