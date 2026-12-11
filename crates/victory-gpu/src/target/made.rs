@@ -484,6 +484,8 @@ pub(crate) fn retire(key: usize) {
         .and_then(|targets| targets.remove(&key));
     if let Some(target) = target {
         crate::pipeline::vulkan::forget_texture_slots(key);
+        // Cached root tables may hold this texture's slots: stamp them again.
+        crate::list::table_cache::bump_generation();
         crate::remap::retire(Box::new(RetiredTarget(target)));
     }
 }

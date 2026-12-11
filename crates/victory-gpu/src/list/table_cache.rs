@@ -1,24 +1,46 @@
-//! Per-command-list cache for `stamp_table_slots` and global invalidation.
+//! Per-command-list cache for `stamp_table_slots` and its invalidation.
 //!
 //! A 3D frame binds the same static root descriptor tables thousands of times
 //! across draws and dispatches. Without caching, every `Set*RootDescriptorTable`
-//! call scans up to 256 slots (12-byte reads + `readable_end` + `dump_table`
-//! mutex + per-slot stamping). Caching settled table addresses per command list
-//! keyed by a global descriptor-write generation skips redundant scans while
-//! immediately invalidating whenever descriptors are created, copied, retired,
-//! or potentially overwritten by a copy/barrier on the list.
+//! call scans up to 256 slots (12-byte reads of write-combined heap memory +
+//! `readable_end` + per-slot stamping). A cached table is stale only when a
+//! descriptor write since it was stamped overlaps its 256 slots: every write is
+//! logged with its range ([`bump_range`]); an event that may change any stamp
+//! (an import moved, a heap retired) is logged as the whole address space
+//! ([`bump_generation`]). Before, any write anywhere emptied every cache, and a
+//! streaming title writes descriptors all the time (`bs1`: 50M stamp calls,
+//! 108M descriptor reads of WC memory in 133 s, 1.6 s of stamping per frame).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 
 use super::stamp::Stamp;
 
-/// Monotonic generation bumped on every descriptor creation, copy, or heap
-/// retirement. A single atomic increment (~3 ns) invalidates all per-list
-/// table-stamp caches without taking any lock.
+/// Monotonic generation: one step per logged write.
 static TABLE_STAMP_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// The latest writes, oldest first: `(generation after it, start, end)`. The
+/// generations are consecutive (a write takes the lock, then its number).
+static LOG: RwLock<VecDeque<(u64, u64, u64)>> = RwLock::new(VecDeque::new());
+
+/// Writes kept; a table last stamped before the oldest one is stamped again.
+const LOG_MOST: usize = 8192;
+
+/// Bytes a table can span: `stamp_table_slots` looks at 256 slots of 32.
+const TABLE_SPAN: u64 = 256 * 32;
+
+/// Distinct tables a list keeps before it starts over.
+const TABLES_MOST: usize = 1 << 16;
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES_NEW: AtomicU64 = AtomicU64::new(0);
+static MISSES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static MISSES_OLD: AtomicU64 = AtomicU64::new(0);
+static BUMPS_RANGE: AtomicU64 = AtomicU64::new(0);
+static BUMPS_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// Current global descriptor-table generation.
 #[inline]
@@ -26,42 +48,99 @@ pub(crate) fn generation() -> u64 {
     TABLE_STAMP_GEN.load(Ordering::Acquire)
 }
 
-/// Invalidates all per-list stamped-table caches (called when descriptors are
-/// created, copied, or a descriptor heap is retired).
+/// Invalidates every cached table: something any stamp may depend on changed
+/// (an import was displaced or retired, a descriptor heap was released).
 #[inline]
 pub(crate) fn bump_generation() {
-    TABLE_STAMP_GEN.fetch_add(1, Ordering::Release);
+    BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
+    log(0, u64::MAX);
 }
 
-/// Per-command-list set of root descriptor table addresses already stamped at
-/// [`epoch`](Self::epoch).
+/// Descriptors at `start..end` were written (a create or a copy): only the
+/// cached tables overlapping that range are stamped again.
+#[inline]
+pub(crate) fn bump_range(start: u64, end: u64) {
+    BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
+    log(start, end);
+}
+
+fn log(start: u64, end: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    let mut log = LOG.write();
+    let g = TABLE_STAMP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if log.len() >= LOG_MOST {
+        log.pop_front();
+    }
+    log.push_back((g, start, end));
+}
+
+/// Whether no write after generation `since` overlaps the table at `table`.
+fn untouched(table: u64, since: u64) -> Result<(), &'static AtomicU64> {
+    let log = LOG.read();
+    match log.front() {
+        Some(&(oldest, ..)) if oldest > since + 1 => return Err(&MISSES_OLD),
+        _ => {}
+    }
+    let end = table.saturating_add(TABLE_SPAN);
+    let hit = log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < end && e > table);
+    if hit { Err(&MISSES_WRITTEN) } else { Ok(()) }
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("hit", &HITS),
+        ("miss_new", &MISSES_NEW),
+        ("miss_written", &MISSES_WRITTEN),
+        ("miss_old", &MISSES_OLD),
+        ("bump_range", &BUMPS_RANGE),
+        ("bump_all", &BUMPS_ALL),
+    ] {
+        out.push((format!("table_cache.{name}"), v.load(Ordering::Relaxed)));
+    }
+}
+
+/// Per-command-list root descriptor tables already stamped, with the
+/// generation each was stamped (or last found untouched) at.
 #[derive(Default)]
 pub(crate) struct TableStampCache {
-    epoch: u64,
-    tables: FxHashSet<u64>,
+    tables: FxHashMap<u64, u64>,
 }
 
 impl TableStampCache {
-    /// Returns `true` if `table_host` was already settled at `cur_gen`.
-    /// Clears stale entries automatically when `cur_gen` advances.
+    /// Returns `true` if `table_host` was stamped and no write since overlaps it.
     #[inline]
     pub(crate) fn contains(&mut self, table_host: u64, cur_gen: u64) -> bool {
-        if self.epoch != cur_gen {
-            self.tables.clear();
-            self.epoch = cur_gen;
+        let Some(at) = self.tables.get_mut(&table_host) else {
+            MISSES_NEW.fetch_add(1, Ordering::Relaxed);
             return false;
+        };
+        if *at == cur_gen {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
-        self.tables.contains(&table_host)
+        match untouched(table_host, *at) {
+            Ok(()) => {
+                // Every write up to `cur_gen` was looked at (the log holds them all).
+                *at = cur_gen;
+                HITS.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(why) => {
+                self.tables.remove(&table_host);
+                why.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
     }
 
-    /// Records `table_host` as settled at `cur_gen`.
+    /// Records `table_host` as settled at `cur_gen` (read before it was stamped).
     #[inline]
     pub(crate) fn insert(&mut self, table_host: u64, cur_gen: u64) {
-        if self.epoch != cur_gen {
+        if self.tables.len() >= TABLES_MOST {
             self.tables.clear();
-            self.epoch = cur_gen;
         }
-        self.tables.insert(table_host);
+        self.tables.insert(table_host, cur_gen);
     }
 
     /// Drops cached entries for this list (e.g. after a barrier, sync, or copy
@@ -221,17 +300,37 @@ mod tests {
         assert!(cache.contains(0x5000_0000, g0));
         assert!(!cache.contains(0x5000_0020, g0));
 
-        // Bumping the global generation invalidates the cached table.
-        bump_generation();
+        // A write elsewhere leaves the table cached.
+        bump_range(0x6000_0000, 0x6000_0020);
+        bump_range(0x5000_0000 - 0x20, 0x5000_0000);
+        bump_range(0x5000_0000 + TABLE_SPAN, 0x5000_0000 + TABLE_SPAN + 0x20);
         let g1 = generation();
         assert!(g1 > g0);
-        assert!(!cache.contains(0x5000_0000, g1));
-        cache.insert(0x5000_0000, g1);
-        assert!(cache.contains(0x5000_0000, g1));
+        assert!(cache.contains(0x5000_0000, g1), "writes beside the table");
+
+        // A write into any of its 256 slots makes it stale.
+        bump_range(0x5000_0000 + 255 * 32, 0x5000_0000 + 256 * 32);
+        let g2 = generation();
+        assert!(!cache.contains(0x5000_0000, g2));
+        cache.insert(0x5000_0000, g2);
+        assert!(cache.contains(0x5000_0000, g2));
+
+        // An unbounded bump (import moved, heap retired) makes every table stale.
+        bump_generation();
+        let g3 = generation();
+        assert!(!cache.contains(0x5000_0000, g3));
+        cache.insert(0x5000_0000, g3);
+
+        // A table older than the log is stamped again.
+        for i in 0..LOG_MOST as u64 + 1 {
+            bump_range(0x7000_0000 + i * 32, 0x7000_0000 + i * 32 + 32);
+        }
+        assert!(!cache.contains(0x5000_0000, generation()));
+        cache.insert(0x5000_0000, generation());
 
         // Explicit per-list invalidation (barrier/copy) clears it immediately.
         cache.invalidate();
-        assert!(!cache.contains(0x5000_0000, g1));
+        assert!(!cache.contains(0x5000_0000, generation()));
     }
 
     #[test]

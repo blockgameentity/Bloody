@@ -44,7 +44,11 @@ fn slot_views() -> &'static [AtomicU64] {
 
 fn record_slot_view(slot: u32, view_raw: u64) {
     if let Some(cell) = slot_views().get(slot as usize) {
-        cell.store(view_raw, Ordering::Release);
+        let was = cell.swap(view_raw, Ordering::AcqRel);
+        // A ring slot handed to another texture: cached root tables naming it go stale.
+        if was != 0 && was != view_raw {
+            crate::list::table_cache::bump_generation();
+        }
     }
 }
 
@@ -193,7 +197,10 @@ pub(crate) fn placed_texture_cached(
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
     let view_key = shape.key(cache_dxgi);
     let mut map = PLACED_SLOTS.lock();
-    let entries = map.as_ref()?.get(&addr)?;
+    let Some(entries) = map.as_ref().and_then(|m| m.get(&addr)) else {
+        cache_miss(&MISS_ABSENT);
+        return None;
+    };
     let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
     // A small texture the CPU rewrote in place since its image was made (the CPU
     // occlusion buffer, `placed_volatile`) is stale too; one the GPU wrote never is.
@@ -202,7 +209,9 @@ pub(crate) fn placed_texture_cached(
             && !crate::hazard::gpu_written(addr as usize)
             && super::placed_volatile::rewritten(addr, desc)
     };
-    if !desc_matches || crate::hazard::stale(addr as usize) || rewritten() {
+    let stale = crate::hazard::stale(addr as usize);
+    if !desc_matches || stale || rewritten() {
+        cache_miss(if !desc_matches { &MISS_DESC } else if stale { &MISS_STALE } else { &MISS_REWRITTEN });
         super::placed_volatile::forget(addr);
         if let Some(m) = map.as_mut() {
             m.remove(&addr);
@@ -212,19 +221,22 @@ pub(crate) fn placed_texture_cached(
         crate::target::retire(addr as usize);
         return None;
     }
-    let &(_, _, _, slot, _) = entries
-        .iter()
-        .find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key)?;
+    let Some(&(_, _, _, slot, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) else {
+        cache_miss(&MISS_VIEW);
+        return None;
+    };
     drop(map);
     // A slot made through a GPU-written alias (`hazard::written_alias`) lives
     // as long as that image; its retire forgets the alias's slots, not these.
     let owner = crate::hazard::placed_owner(addr, desc);
     if !crate::target::touch(owner) && owner != addr as usize {
+        cache_miss(&MISS_EVICTED);
         if let Some(m) = PLACED_SLOTS.lock().as_mut() {
             m.remove(&addr);
         }
         return None;
     }
+    cache_miss(&HITS);
     victory_vulkan::stats::slot_named(slot);
     Some(slot)
 }
@@ -396,5 +408,35 @@ mod tests {
         }
         forget_texture_slots(res);
         assert!(SLOTS.lock().as_ref().is_none_or(|m| !m.contains_key(&res)));
+    }
+}
+
+// Why `placed_texture_cached` answered as it did (`placed_cache.*` in the counters):
+// a texture made again and again shows up as `desc`/`stale`/`rewritten`/`evicted`.
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISS_ABSENT: AtomicU64 = AtomicU64::new(0);
+static MISS_VIEW: AtomicU64 = AtomicU64::new(0);
+static MISS_DESC: AtomicU64 = AtomicU64::new(0);
+static MISS_STALE: AtomicU64 = AtomicU64::new(0);
+static MISS_REWRITTEN: AtomicU64 = AtomicU64::new(0);
+static MISS_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+fn cache_miss(which: &AtomicU64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(cache_fields));
+    which.fetch_add(1, Ordering::Relaxed);
+}
+
+fn cache_fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("hit", &HITS),
+        ("absent", &MISS_ABSENT),
+        ("view", &MISS_VIEW),
+        ("desc", &MISS_DESC),
+        ("stale", &MISS_STALE),
+        ("rewritten", &MISS_REWRITTEN),
+        ("evicted", &MISS_EVICTED),
+    ] {
+        out.push((format!("placed_cache.{name}"), v.load(Ordering::Relaxed)));
     }
 }

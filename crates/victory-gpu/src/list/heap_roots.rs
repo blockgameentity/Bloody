@@ -206,7 +206,8 @@ pub(crate) fn retire(start: u64, count: u32) {
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
-    super::table_cache::bump_generation();
+    // Only tables over this range go stale; 128 is the largest increment (`descriptor::increment`).
+    super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 128));
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
     }
