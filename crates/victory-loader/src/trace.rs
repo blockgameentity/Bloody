@@ -294,6 +294,7 @@ pub fn recent_full(limit: usize) -> Vec<Traced> {
 /// This is what a crash report may print: it runs on the faulting thread's
 /// alternate signal stack, and a full `locate` (export table, `.pdata`,
 /// demangler) is more allocation than that stack holds.
+#[cfg(target_os = "linux")]
 pub fn plain_location(address: usize) -> String {
     match crate::linux::seh::image_base(address) {
         Some(base) => {
@@ -302,6 +303,37 @@ pub fn plain_location(address: usize) -> String {
         }
         None => format!("{address:#x}"),
     }
+}
+
+/// `address` as `module+rva`: the Windows half. A prepared image is a real
+/// module there, so the loader's own tables name it; the only allocation is
+/// the returned string (the file name is read into a stack buffer).
+#[cfg(windows)]
+pub fn plain_location(address: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: `address` is only compared against loaded modules' ranges;
+    // `module` is a valid out slot.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return format!("{address:#x}");
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: the buffer is `path.len()` wide characters.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    let len = len.min(path.len());
+    let full = String::from_utf16_lossy(&path[..len]);
+    let name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    format!("{name}+{:#x}", address - module as usize)
 }
 
 /// The traced calls still in the ring, oldest first, at most `limit`.

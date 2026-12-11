@@ -327,10 +327,16 @@ impl ThunkBlock {
             bail!("import stub block is full");
         }
         let mut code = [0xCC_u8; THUNK_SIZE]; // int3 padding
-        // `mov rdi, imm64`: the first-argument register of the convention the
-        // handler is declared with (`extern "system"`), which on this host is
-        // the SysV one.
-        code[0..2].copy_from_slice(&[0x48, 0xBF]);
+        // `mov rdi, imm64` (SysV) or `mov rcx, imm64` (Win64): the first-argument
+        // register of the convention the handler is declared with
+        // (`extern "system"`). The SysV one on a Windows host put the site in a
+        // register the handler never reads, and the first call died.
+        let first_argument: [u8; 2] = if cfg!(windows) {
+            [0x48, 0xB9]
+        } else {
+            [0x48, 0xBF]
+        };
+        code[0..2].copy_from_slice(&first_argument);
         code[2..10].copy_from_slice(&(site as *const ImportSite as u64).to_le_bytes());
         code[10..12].copy_from_slice(&[0x48, 0xB8]);
         let handler = unimplemented_import as extern "system" fn(&'static ImportSite) -> u64;
@@ -551,7 +557,8 @@ mod tests {
         // SAFETY: `at` is inside the block's own mapping, and 22 bytes of the
         // stub were just written there.
         let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 22) };
-        assert_eq!(&bytes[0..2], &[0x48, 0xBF], "mov rdi, imm64");
+        let first: [u8; 2] = if cfg!(windows) { [0x48, 0xB9] } else { [0x48, 0xBF] };
+        assert_eq!(&bytes[0..2], &first, "mov rdi (SysV) or rcx (Win64), imm64");
         assert_eq!(
             u64::from_le_bytes(bytes[2..10].try_into().unwrap()),
             site as *const ImportSite as u64

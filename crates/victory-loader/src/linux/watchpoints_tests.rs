@@ -1,4 +1,5 @@
 use super::*;
+use crate::probe_spec::DEFAULT_WATCH_HITS as DEFAULT_HITS;
 
 #[test]
 fn parses_watch_specs() {

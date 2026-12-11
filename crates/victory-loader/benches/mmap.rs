@@ -6,11 +6,15 @@
 //!
 //! Run: `cargo bench -p victory-loader --bench mmap`.
 
+#[cfg(target_os = "linux")]
 use std::hint::black_box;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use rustix::mm::{MapFlags, MprotectFlags, ProtFlags};
 
+#[cfg(target_os = "linux")]
 fn main() {
     // 8 MiB: a plausible image, and a size the loader maps whole.
     let size = 8 << 20;
@@ -43,3 +47,7 @@ fn main() {
     println!("cost of the syscalls themselves would mean `rustix` is doing work");
     println!("of its own, which it must not.");
 }
+
+// rustix is the Linux half; the Windows loader maps through VirtualAlloc.
+#[cfg(not(target_os = "linux"))]
+fn main() {}

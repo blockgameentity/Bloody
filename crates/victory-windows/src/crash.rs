@@ -25,6 +25,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use victory_loader::crash_log::{append_to_log, title_output};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -40,84 +41,6 @@ static SAVE: std::sync::OnceLock<Vec<(usize, usize, std::path::PathBuf)>> =
 #[cfg(feature = "diagnostics")]
 pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
     let _ = SAVE.set(ranges);
-}
-
-/// The file crash reports are appended to, besides being printed.
-static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// Also appends every unhandled-exception report and panic to `file`, so a
-/// crash can be read after the console is gone.
-pub fn log_crashes_to(file: std::path::PathBuf) {
-    if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            append_to_log(&format!(
-                "VIctory: panic on thread {:?}: {info}\n{}",
-                std::thread::current().name().unwrap_or("?"),
-                title_output()
-            ));
-        }));
-    }
-}
-
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
-pub fn log_crash(text: &str) {
-    let text = format!(
-        "{text}
-{}",
-        title_output()
-    );
-    eprint!("{text}");
-    append_to_log(&text);
-}
-
-fn append_to_log(text: &str) {
-    use std::io::Write;
-    let Some(file) = LOG.get() else { return };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(
-            f,
-            "unix time {now}, process {}\n{text}\n",
-            std::process::id()
-        );
-    }
-}
-
-/// The title's last lines of debug output, kept for crash reports.
-static SAID: parking_lot::Mutex<std::collections::VecDeque<String>> =
-    parking_lot::Mutex::new(std::collections::VecDeque::new());
-const SAID_LINES: usize = 8;
-
-/// Keeps a line of the title's debug output for the next crash report.
-pub fn note_title_output(line: &str) {
-    if line.is_empty() {
-        return;
-    }
-    let mut said = SAID.lock();
-    if said.len() == SAID_LINES {
-        said.pop_front();
-    }
-    said.push_back(line.to_owned());
-}
-
-/// The kept lines, one per report line; nothing if another thread holds
-/// them (it may be the one that faulted).
-fn title_output() -> String {
-    let Ok(said) = SAID.try_lock() else {
-        return String::new();
-    };
-    said.iter()
-        .map(|l| format!("  title said: {l}\n"))
-        .collect()
 }
 
 /// Installs the handlers; call once before running title code.
@@ -952,9 +875,11 @@ mod tests {
         assert_eq!(memory_at(base + 8), "nothing mapped there");
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
-        // This test's own code: an image page, named by its module.
+        // This test's own code: an image page, named by its module. The
+        // console-instruction tests may have made the page writable, so the
+        // protection is only required to be executable.
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
-        let named = code.starts_with("read-execute, in victory_loader-");
+        let named = code.contains("execut") && code.contains(", in victory_windows-");
         assert!(named, "{code}");
     }
 
