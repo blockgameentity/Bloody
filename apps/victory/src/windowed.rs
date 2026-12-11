@@ -71,6 +71,7 @@ impl WindowSink {
 impl Sink for WindowSink {
     fn present(&self, device: &Arc<Device>, source: Source, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
+        crate::thread_roles::render();
         let mut slot = self.presenter.lock();
         if slot.is_none() {
             match WindowSink::open(device) {
@@ -252,6 +253,7 @@ pub fn prepare() {
 /// Runs the window's event loop on this (the main) thread until the title
 /// ends or the window is closed, with the title's frames going into it.
 pub fn host(main: Main) -> Hosted {
+    crate::thread_roles::present();
     let slot = Arc::new(Mutex::new(Some(main)));
     let taken = Arc::clone(&slot);
     let hosted = title::host(title::Options::default(), move || {

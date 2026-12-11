@@ -10,11 +10,42 @@ use std::path::{Path, PathBuf};
 
 use victory_vulkan::overlay::{DEFAULT_PIXEL_HEIGHT, GlyphAtlas, font_ttf};
 
+/// Our own folder for per-user files: `VICTORY_HOME` or `%LOCALAPPDATA%\victory` on Windows, the
+/// XDG or home cache's `victory` elsewhere (what `Config` puts its `cache`/`data` below).
+pub fn user_base() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        victory_core::config::home_override()
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("victory")))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .map(|b| b.join("victory"))
+    }
+}
+
 fn cache_base() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .map(|b| b.join("victory"))
+    user_base()
+}
+
+/// Fonts Windows ships (Segoe UI is the system UI face), searched after the user's own.
+#[cfg(windows)]
+fn system_fonts() -> Vec<PathBuf> {
+    let root = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    ["segoeui.ttf", "arial.ttf", "tahoma.ttf"]
+        .iter()
+        .map(|f| root.join("Fonts").join(f))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn system_fonts() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// Looks for `<store>/*<dir_part>*/<rel>` among the immediate children of `/nix/store`.
@@ -48,6 +79,9 @@ pub fn find_font() -> Option<PathBuf> {
         if Path::new(p).is_file() {
             return Some(p.into());
         }
+    }
+    if let Some(p) = system_fonts().into_iter().find(|p| p.is_file()) {
+        return Some(p);
     }
     nix_font("-inter-", "share/fonts/truetype/InterVariable.ttf")
         .or_else(|| nix_font("liberation-fonts-", "share/fonts/truetype/LiberationSans-Regular.ttf"))

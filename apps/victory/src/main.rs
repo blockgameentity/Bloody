@@ -33,6 +33,7 @@ mod settings_screen;
 mod shader;
 mod shader_find;
 mod shader_names;
+mod thread_roles;
 mod translate;
 mod sass_board;
 mod ux_context;
