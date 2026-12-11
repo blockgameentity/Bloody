@@ -13,7 +13,6 @@ static EPOCH: Mutex<u64> = Mutex::new(0);
 static CHANGED: Condvar = Condvar::new();
 static WAITERS: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(not(windows))]
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_WAIT_WAKE").is_ok_and(|v| v == "1"))
@@ -29,7 +28,6 @@ pub(super) fn notify() {
 }
 
 /// Parks until a fence notifies (or 2 ms pass; 1 ms of sleep when disabled).
-#[cfg(not(windows))]
 pub(super) fn park(fence: &super::Fence, value: u64) {
     if !enabled() {
         std::thread::sleep(Duration::from_millis(1));

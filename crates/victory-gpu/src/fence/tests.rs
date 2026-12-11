@@ -3,37 +3,6 @@
 use super::*;
     use crate::object::slot;
 
-    #[cfg(windows)]
-    #[test]
-    fn signals_set_waiting_events() {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-
-        let mut f = std::ptr::null();
-        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
-        assert_eq!(slot::<extern "win64" fn(This) -> u64>(f, 0x40)(f), 1);
-        // SAFETY: plain auto-reset event.
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        assert!(!event.is_null());
-        let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
-        let signal = slot::<extern "win64" fn(This, u64) -> HRESULT>(f, 0x50);
-        assert_eq!(wait(f, 5, event), S_OK);
-        // SAFETY: a valid event.
-        assert_ne!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(signal(f, 5), S_OK);
-        // SAFETY: as above.
-        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 5, event), S_OK, "already reached");
-        // SAFETY: as above.
-        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        // The title reads the value at the fence's address.
-        let at = slot::<extern "win64" fn(This) -> u64>(f, 0x60)(f);
-        // SAFETY: the fence's value.
-        assert_eq!(unsafe { *(at as *const u64) }, 5);
-        // SAFETY: ours.
-        unsafe { CloseHandle(event) };
-        assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
-    }
 
     /// A null event blocks until the value is reached, however long that
     /// takes, by a signal from another thread or by a write at the fence's
@@ -106,43 +75,7 @@ use super::*;
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
     }
 
-    /// A list's bottom-of-pipe write at the fence's GPU address sets the
-    /// events waiting for the value it writes, as a signal does.
-    #[cfg(windows)]
-    #[test]
-    fn a_write_at_the_fence_address_sets_waiting_events() {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-        let mut f = std::ptr::null();
-        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
-        let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
-        let at = slot::<extern "win64" fn(This) -> u64>(f, 0x60)(f) as *mut u8;
-        // SAFETY: plain auto-reset events.
-        let events = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
-        assert!(events.iter().all(|e| !e.is_null()));
-        assert_eq!(wait(f, 5, events[0]), S_OK);
-        assert_eq!(wait(f, 9, events[1]), S_OK);
-        // SAFETY (below): valid events.
-        let set = |e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0;
-
-        crate::queue::Written::Value(5).write(at, 8);
-        assert_eq!(completed(f), 5);
-        assert!(set(events[0]), "the event for 5 is set");
-        assert!(!set(events[1]), "the event for 9 is not");
-        // Four bytes, the low half of the value.
-        crate::queue::Written::Value(9).write(at, 4);
-        assert_eq!(completed(f), 9);
-        assert!(set(events[1]), "the event for 9 is set");
-
-        for e in events {
-            // SAFETY: ours.
-            unsafe { CloseHandle(e) };
-        }
-        assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
-    }
-
-#[cfg(not(windows))]
 #[test]
 fn a_blocking_fence_wait_wakes_in_microseconds_and_not_in_a_poll_tick() {
     use std::time::{Duration, Instant};

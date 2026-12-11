@@ -101,12 +101,7 @@ fn set_event(event: usize) {
     if event == 0 {
         return;
     }
-    #[cfg(windows)]
-    // SAFETY: the title passed an event handle.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
-    };
-    #[cfg(not(windows))]
+;
     match EVENT_SETTER.get().copied() {
         Some(set) => set(event),
         None => {
@@ -139,8 +134,6 @@ pub(crate) extern "win64" fn completed(this: This) -> u64 {
 /// The title's `GetCompletedValue`.
 extern "win64" fn completed_called(this: This) -> u64 {
     let value = completed(this);
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::polled(this as usize, value);
     value
 }
 extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
@@ -152,8 +145,6 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
         }
         return S_OK;
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
         drop(waiters);
         block_until(fence, value);
@@ -178,33 +169,14 @@ fn block_until(fence: &Fence, value: u64) {
     let start = std::time::Instant::now();
     let mut said = false;
     loop {
-        #[cfg(windows)]
-        if crate::host::late() {
-            crate::queue::before_sync();
-            crate::host::settle_for_fence();
-        }
         let current = fence.value.load(Ordering::Acquire);
         if current >= value {
             return;
         }
-        #[cfg(windows)]
-        // SAFETY: waits on the fence's value until a write wakes it
-        // (`WakeByAddressAll`) or 10 ms pass.
-        unsafe {
-            windows_sys::Win32::System::Threading::WaitOnAddress(
-                (&raw const fence.value).cast(),
-                (&raw const current).cast(),
-                size_of::<u64>(),
-                10,
-            );
-        }
-        #[cfg(not(windows))]
         wake::park(fence, value);
         if fence.value.load(Ordering::Acquire) >= value {
             return;
         }
-        #[cfg(windows)]
-        crate::queue::release_held(false);
         if !said && start.elapsed() >= BLOCKED_LONG {
             said = true;
             tracing::warn!(
@@ -212,16 +184,12 @@ fn block_until(fence: &Fence, value: u64) {
                 now = fence.value.load(Ordering::Acquire),
                 "a blocking fence wait has not been met for two seconds: what queues hold runs, and the wait goes on"
             );
-            #[cfg(windows)]
-            crate::queue::release_forced();
         }
     }
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock();
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
@@ -233,11 +201,6 @@ pub(crate) fn set(this: This, value: u64) {
     });
     drop(waiters);
     wake::notify();
-    #[cfg(windows)]
-    // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
-    unsafe {
-        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
-    }
 }
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
 /// (`crate::queue::Written::write`). If it went into a fence's value (the
@@ -270,8 +233,6 @@ pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
-    #[cfg(windows)]
-    crate::queue::release_held(false);
     S_OK
 }
 

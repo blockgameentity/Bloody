@@ -126,12 +126,6 @@ mod imp {
     pub fn install() {}
 
     pub fn exit(code: i32) -> ! {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-            // SAFETY: ends this process; no DLL detach (the driver's) runs.
-            unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
-        }
         std::process::exit(code)
     }
 }

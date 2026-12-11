@@ -102,7 +102,6 @@ pub(crate) use depth_twin::{
     note_compute_bound, note_twin_barrier,
 };
 mod keep;
-#[cfg(not(windows))]
 mod level;
 mod made;
 mod mapped;
@@ -120,7 +119,6 @@ mod storage;
 pub(crate) mod texsrc;
 pub(crate) use storage::{storage_placed_view, storage_view};
 pub(crate) mod warm_list;
-#[cfg(not(windows))]
 pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};
 pub(crate) use made::{
@@ -589,7 +587,6 @@ pub(crate) unsafe fn refresh(
 /// Whether the image kept for `resource` was made from title memory (a
 /// sampled bind did): its content is a copy of what the memory held, not what
 /// the GPU drew.
-#[cfg(not(windows))]
 pub(crate) fn made_from_memory(resource: This) -> bool {
     UPLOADED
         .lock()
