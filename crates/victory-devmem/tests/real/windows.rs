@@ -81,7 +81,8 @@ impl Real {
     fn resident(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for &(a, l) in ranges {
-            let view = if a >= self.alias { self.alias } else { self.base };
+            // By containment, not by order: VirtualAlloc2 may place the alias below the title's view.
+            let view = if (self.alias..self.alias + N * GRANULE).contains(&a) { self.alias } else { self.base };
             for g in (a - view) / GRANULE..(a - view + l).div_ceil(GRANULE) {
                 if self.mem.is_resident(g) {
                     out.push((view + g * GRANULE, GRANULE));

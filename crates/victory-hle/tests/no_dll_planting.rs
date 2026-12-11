@@ -14,6 +14,9 @@ fn ignores_dlls_in_current_folder() {
     );
     assert!(HostPolicy::default().allows("vcruntime140_1.dll"));
 
+    // Restore the folder we started in, not CARGO_MANIFEST_DIR: a cross-built test binary carries
+    // the build host's path, which the Windows host cannot enter.
+    let start = std::env::current_dir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     // Any loadable DLL will do.
     std::fs::copy(r"C:\Windows\System32\version.dll", dir.path().join(name)).unwrap();
@@ -24,6 +27,6 @@ fn ignores_dlls_in_current_folder() {
         name: "GetFileVersionInfoSizeW".into(),
     };
     let found = HleResolver::default().classify(name, &symbol);
-    std::env::set_current_dir(env!("CARGO_MANIFEST_DIR")).unwrap();
+    std::env::set_current_dir(&start).unwrap();
     assert_eq!(found, None, "DLL was loaded from the current folder");
 }
