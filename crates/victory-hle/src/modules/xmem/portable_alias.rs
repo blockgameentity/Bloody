@@ -95,7 +95,7 @@ fn views_lookup(va: u64, len: u64) -> Vec<(u64, u64)> {
 }
 
 /// The GPU side's question: which pages does this title address show?
-fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
+pub(super) fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
     books_read().run_at(address as usize)
 }
 
