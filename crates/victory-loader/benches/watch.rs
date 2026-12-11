@@ -8,6 +8,8 @@
 //!
 //! Run with `cargo bench -p victory-loader --bench watch`.
 
+#[cfg(target_os = "linux")]
+mod linux_bench {
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -39,7 +41,7 @@ fn region(blocks: usize) -> (usize, usize) {
     (at, at + size)
 }
 
-fn main() {
+pub fn main() {
     // The taken-fault measurement needs the real handler: without it a
     // write to a guarded block is a fatal `SIGSEGV`, which is also the
     // reason the guard can only ever be used with it installed.
@@ -99,3 +101,13 @@ fn main() {
         (batch / n as u64) as f64 * 16.0 / 1000.0
     );
 }
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux_bench::main();
+}
+
+// The write-watch machinery is the Linux half (`mprotect` + SIGSEGV).
+#[cfg(not(target_os = "linux"))]
+fn main() {}

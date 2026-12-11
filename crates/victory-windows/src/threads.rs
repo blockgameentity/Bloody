@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{DLL_PROCESS_DETACH, LoadedImage};
+use crate::LoadedImage;
+use victory_loader::DLL_PROCESS_DETACH;
 
 const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;

@@ -13,10 +13,9 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
-use crate::{
-    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
-    prepare,
+use victory_loader::{
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, ImportSite, PreparedImage, Provenance,
+    Resolution, ThunkBlock, UnimplementedPolicy, prepare,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
@@ -183,7 +182,7 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::publish::write_if_changed(path, bytes)
+    victory_core::publish::write_if_changed(path, bytes)
         .with_context(|| format!("publishing {}", path.display()))
 }
 
@@ -423,5 +422,43 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_pe::layout::{self, file_flags};
+    use victory_pe::ImageInfo;
+
+    #[test]
+    fn windows_assigns_static_tls_to_a_prepared_dll() {
+        // Model a title DLL using our own linked image. Loading a DLL leaves
+        // its assigned index intact; the executable-specific redirect resets it.
+        let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let flags =
+            layout::file_header_offset(&original).unwrap() + layout::FILE_HEADER_CHARACTERISTICS;
+        let characteristics =
+            ImageInfo::parse(&original).unwrap().characteristics | file_flags::DLL;
+        original[flags..flags + 2].copy_from_slice(&characteristics.to_le_bytes());
+        let prepared = prepare(&original).unwrap();
+        let info = &prepared.info;
+        let tls = info.tls.as_ref().expect("the test binary uses static TLS");
+        let directory = info.rva_to_file_offset(tls.directory_rva).unwrap() as usize;
+        let index_va = layout::read_u64(&original, directory + 16).unwrap();
+        let index_rva = index_va.checked_sub(info.image_base).unwrap();
+        assert!(index_rva + 4 <= u64::from(info.size_of_image));
+
+        let folder = tempfile::tempdir().unwrap();
+        let image = load(&prepared, folder.path()).unwrap();
+        // SAFETY: the mapped test image contains the checked DWORD above.
+        let assigned =
+            unsafe { ((image.base() + index_rva as usize) as *const u32).read_unaligned() };
+        // SAFETY: the prepared DLL has never been attached or given to a caller.
+        unsafe { image.unload() };
+        assert_ne!(
+            assigned, 0,
+            "the process executable already owns TLS slot zero"
+        );
     }
 }

@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use victory_loader::{
-    ImportResolver, Provenance, Resolution, UnimplementedPolicy, WithTitleDlls, prepare,
+    ImportResolver, Provenance, Resolution, UnimplementedPolicy, prepare,
     unimplemented_call_count,
 };
 use victory_pe::ImportSymbol;
+use victory_windows::WithTitleDlls;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, WaitForSingleObject};
@@ -23,7 +24,22 @@ fn workspace_root() -> PathBuf {
 /// lock on the main one while tests run), in the outer one's scratch folder
 /// for tests, so that it follows `CARGO_TARGET_DIR` like the rest of the
 /// build.
-fn build_probe() -> PathBuf {
+fn build_probe() -> Option<PathBuf> {
+    // A DLL built elsewhere wins: `VICTORY_HLE_PROBE_DLL`, or the cross-build
+    // (`scripts/wincheck build --manifest-path tests/fixtures/hle-probe/Cargo.toml
+    // --target-dir target/fixtures`). Under `scripts/wintest` the `cargo`
+    // compiled into the test binary is a Linux path the Windows host cannot
+    // start, so without either the test skips instead of failing.
+    if let Some(p) = std::env::var_os("VICTORY_HLE_PROBE_DLL") {
+        return Some(PathBuf::from(p));
+    }
+    let cross = workspace_root().join("target/fixtures/x86_64-pc-windows-msvc/debug/hle_probe.dll");
+    if cross.exists() {
+        return Some(cross);
+    }
+    if !Path::new(env!("CARGO")).exists() {
+        return None;
+    }
     let manifest = workspace_root().join("tests/fixtures/hle-probe/Cargo.toml");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hle-probe");
     let status = Command::new(env!("CARGO"))
@@ -34,7 +50,7 @@ fn build_probe() -> PathBuf {
         .status()
         .expect("running cargo");
     assert!(status.success(), "building hle-probe failed");
-    target.join("debug").join("hle_probe.dll")
+    Some(target.join("debug").join("hle_probe.dll"))
 }
 
 extern "system" fn fake_xgameruntime_initialize() -> i32 {
@@ -98,7 +114,10 @@ fn host(dll: &str, name: &str) -> Option<usize> {
 
 #[test]
 fn loads_binds_and_calls_probe() {
-    let dll = build_probe();
+    let Some(dll) = build_probe() else {
+        eprintln!("skipped: no hle_probe.dll (set VICTORY_HLE_PROBE_DLL)");
+        return;
+    };
     let original = std::fs::read(&dll).unwrap();
     let prepared = prepare(&original).unwrap();
 
@@ -126,7 +145,7 @@ fn loads_binds_and_calls_probe() {
     );
 
     let dir = tempfile::tempdir().unwrap();
-    let image = victory_loader::load(&prepared, dir.path()).unwrap();
+    let image = victory_windows::load(&prepared, dir.path()).unwrap();
 
     // The "title" ships victory-probe-title.dll: any real DLL will do.
     let title_dir = tempfile::tempdir().unwrap();
@@ -136,7 +155,7 @@ fn loads_binds_and_calls_probe() {
     )
     .unwrap();
     let dlls =
-        victory_loader::load_title_dlls(image.info(), title_dir.path(), dir.path(), &|_| true)
+        victory_windows::load_title_dlls(image.info(), title_dir.path(), dir.path(), &|_| true)
             .unwrap();
     let names: Vec<_> = dlls.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["victory-probe-title.dll"]);
@@ -232,10 +251,10 @@ fn loads_binds_and_calls_probe() {
         );
         // It has static TLS, so Windows would refuse too.
         assert_eq!(
-            victory_loader::disable_thread_calls(image.base()),
+            victory_windows::disable_thread_calls(image.base()),
             Some(false)
         );
-        assert_eq!(victory_loader::disable_thread_calls(1), None);
+        assert_eq!(victory_windows::disable_thread_calls(1), None);
 
         // `FreeLibrary`'s notice, as a failed late load sends it.
         let f: extern "system" fn() -> u32 = std::mem::transmute(call("probe_detaches"));
@@ -257,7 +276,7 @@ fn maps_a_title_dll_the_title_loads_itself() {
     )
     .unwrap();
     let load = |name: &str, wanted: &dyn Fn(&str) -> bool| {
-        victory_loader::load_title_dll(name, title_dir.path(), cache.path(), wanted).unwrap()
+        victory_windows::load_title_dll(name, title_dir.path(), cache.path(), wanted).unwrap()
     };
     let dlls = load("LATE.DLL", &|_| true);
     let names: Vec<_> = dlls.iter().map(|(n, _)| n.as_str()).collect();

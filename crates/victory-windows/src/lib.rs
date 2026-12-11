@@ -20,28 +20,27 @@
 
 pub mod console_insn;
 pub mod crash;
-pub mod crash_log;
 #[cfg(feature = "diagnostics")]
 pub mod profile;
 #[cfg(feature = "diagnostics")]
 pub mod stacks;
 pub mod threads;
-pub mod thunks;
 pub mod tls;
 pub mod windows;
 pub mod write_sites;
 
 #[cfg(feature = "diagnostics")]
 pub use crash::save_on_crash;
-pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+pub use crash::{locate, report_crashes, report_unhandled};
+pub use victory_loader::{
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, UnimplementedPolicy, log_crash, log_crashes_to,
+    note_title_output, unimplemented_call_count,
 };
 #[cfg(feature = "diagnostics")]
 pub use profile::profile_on_schedule;
 #[cfg(feature = "diagnostics")]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
-pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
