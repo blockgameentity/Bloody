@@ -174,3 +174,17 @@ fn the_texel_size_tag_scales_the_byte_offset() {
         assert_eq!(host.written[0].0, [2, 1], "log2 {log2}: texel 7 of a 5-wide image");
     }
 }
+
+#[test]
+fn a_plain_dword_access_through_a_table_keeps_the_memory_path() {
+    // `buffer_load_dword` / `buffer_store_dword` idxen through a table slot: no storage image is
+    // declared for them, so the switch must not branch them (it used to refuse the program with
+    // "buffer_load_dword has no SPIR-V form").
+    const LOAD_DWORD_IDXEN: [u32; 2] = [0xE030_2000, 0x8002_0400];
+    const STORE_DWORD_IDXEN: [u32; 2] = [0xE034_2000, 0x8002_0400];
+    for access in [LOAD_DWORD_IDXEN, STORE_DWORD_IDXEN] {
+        let m = with_switch(true, || compute_module_with(&program(2, access), 8, layout()));
+        assert_eq!(count(&m, Op::ImageRead), 0);
+        assert_eq!(count(&m, Op::ImageWrite), 0);
+    }
+}
