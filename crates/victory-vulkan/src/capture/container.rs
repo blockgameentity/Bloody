@@ -393,9 +393,23 @@ mod stream_tests {
     use std::io::Cursor;
 
     /// Peak resident set of this process (`VmHWM`), KiB.
+    #[cfg(not(windows))]
     fn hwm_kib() -> u64 {
         let s = std::fs::read_to_string("/proc/self/status").unwrap();
         s.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap()
+    }
+
+    /// The Windows spelling of `VmHWM`: `PeakWorkingSetSize` of this process.
+    #[cfg(windows)]
+    fn hwm_kib() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a zeroed plain-data struct with `cb` set, filled by the call for the current process.
+        let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        assert!(ok != 0, "GetProcessMemoryInfo failed");
+        c.PeakWorkingSetSize as u64 >> 10
     }
 
     /// Mostly-zero data with a counter every 64 KiB: compresses well, cannot be all one value.

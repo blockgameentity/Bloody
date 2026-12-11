@@ -153,10 +153,10 @@ impl Presenter {
                 height,
             },
             None,
-            options(&device, blit, None),
+            options(&device, blit, None, owned.as_ref().and_then(|s| s.hwnd())),
         )?;
         let pool = create_pool(&device)?;
-        let maintenance = options(&device, blit, None).maintenance;
+        let maintenance = options(&device, blit, None, owned.as_ref().and_then(|s| s.hwnd())).maintenance;
         let mut presenter = Presenter {
             device,
             surface_loader,
@@ -530,12 +530,25 @@ fn subresource_range() -> vk::ImageSubresourceRange {
 /// The swapchain settings for a presenter on `device`: a window's frames are
 /// blitted (`blit`), and present fences and per-present modes come with the
 /// device's swapchain_maintenance1.
-fn options(device: &Device, blit: bool, mode: Option<vk::PresentModeKHR>) -> Options {
+fn options(
+    device: &Device,
+    blit: bool,
+    mode: Option<vk::PresentModeKHR>,
+    hwnd: Option<isize>,
+) -> Options {
     Options {
         blit,
         maintenance: blit && device.extensions.extras.swapchain_maintenance1,
         present_ids: false,
         present_waits: false,
         mode,
+        full_screen: blit
+            .then(|| {
+                crate::swapchain::fullscreen::plan_from_env(
+                    device.extensions.full_screen_exclusive,
+                    hwnd,
+                )
+            })
+            .flatten(),
     }
 }

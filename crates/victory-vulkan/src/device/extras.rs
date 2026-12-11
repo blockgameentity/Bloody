@@ -89,6 +89,13 @@ fn instance_extensions_in(available: &[String]) -> Vec<&'static CStr> {
         out.push(vk::KHR_GET_SURFACE_CAPABILITIES2_NAME);
         out.push(vk::EXT_SURFACE_MAINTENANCE1_NAME);
     }
+    // `VK_EXT_full_screen_exclusive` (device, Windows) depends on this one.
+    if cfg!(windows)
+        && has(vk::KHR_GET_SURFACE_CAPABILITIES2_NAME)
+        && !out.contains(&vk::KHR_GET_SURFACE_CAPABILITIES2_NAME)
+    {
+        out.push(vk::KHR_GET_SURFACE_CAPABILITIES2_NAME);
+    }
     if binding_report_asked() && has(vk::EXT_DEBUG_UTILS_NAME) {
         out.push(vk::EXT_DEBUG_UTILS_NAME);
     }

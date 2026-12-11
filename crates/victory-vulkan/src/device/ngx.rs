@@ -15,8 +15,12 @@ use ash::vk;
 /// PCI vendor ID for NVIDIA GPUs.
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
-/// NGX Vulkan shared library loaded dynamically on Linux.
+/// NGX Vulkan shared library, loaded dynamically: `libnvidia-ngx.so.1` on Linux,
+/// `nvngx.dll` (in the driver store, found through the system search path) on Windows.
+#[cfg(not(windows))]
 pub const NGX_LIB_NAME: &str = "libnvidia-ngx.so.1";
+#[cfg(windows)]
+pub const NGX_LIB_NAME: &str = "nvngx.dll";
 
 /// Device extensions required/used by Linux NGX DLSS + DLSS-G + Reflex.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,13 +74,13 @@ pub fn library_present() -> bool {
 }
 
 pub(crate) fn probe_library_path(path: &str) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        // SAFETY: `dlopen` only loads the named shared object if present on the
+        // SAFETY: `dlopen` / `LoadLibrary` only loads the named shared object if present on the
         // host library path and drops the handle immediately after probing.
         unsafe { libloading::Library::new(path) }.is_ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = path;
         false
@@ -423,5 +427,17 @@ mod tests {
     #[test]
     fn probing_nonexistent_library_returns_false_cleanly() {
         assert!(!probe_library_path("libdefinitely-not-present-ngx-test.so.99"));
+    }
+
+    /// Windows takes the same NGX / Reflex / present-wait path as Linux, with its own
+    /// library name, so the gate "NVIDIA without the NGX library" is not always shut there.
+    #[cfg(windows)]
+    #[test]
+    fn windows_probes_nvngx_dll_and_loads_system_libraries() {
+        assert_eq!(NGX_LIB_NAME, "nvngx.dll");
+        assert!(probe_library_path("kernel32.dll"), "the probe really loads libraries on Windows");
+        let avail = all_ngx_names();
+        let offered = plan_from_support(NVIDIA_VENDOR_ID, true, &avail, true, true);
+        assert!(offered.low_latency2_enabled() && offered.present_id_wait_enabled());
     }
 }

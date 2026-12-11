@@ -64,6 +64,8 @@ pub struct Swapchain {
     ids: bool,
     /// `vkWaitForPresent2KHR`, when the swapchain was made for it.
     wait2: Option<ash::khr::present_wait2::Device>,
+    /// Application-controlled exclusive full screen was acquired on this swapchain.
+    fse_acquired: Option<ash::Instance>,
 }
 
 /// What a caller wants of a swapchain beyond the defaults.
@@ -82,6 +84,9 @@ pub struct Options {
     pub present_waits: bool,
     /// A present mode to prefer over `VICTORY_PRESENT`'s, if the surface has it.
     pub mode: Option<vk::PresentModeKHR>,
+    /// Exclusive full screen (Windows, `VK_EXT_full_screen_exclusive`), from
+    /// [`super::fullscreen::plan_from_env`]; `None` = say nothing.
+    pub full_screen: Option<super::fullscreen::Request>,
 }
 
 impl Swapchain {
@@ -251,11 +256,19 @@ impl Swapchain {
         if compatible.len() > 1 {
             create.p_next = std::ptr::from_ref(&modes_info).cast();
         }
+        let mut fse = options.full_screen.and_then(super::fullscreen::Chain::new);
+        if let Some(chain) = fse.as_mut() {
+            create.p_next = chain.link(create.p_next);
+        }
 
         let loader = ash::khr::swapchain::Device::load(instance, device);
         // SAFETY: every handle in `create` is valid for `device`.
         let handle = unsafe { loader.create_swapchain(&create, None) }
             .map_err(|e| format!("vkCreateSwapchainKHR: {e}"))?;
+        let fse_acquired = fse
+            .as_ref()
+            .filter(|chain| chain.mode == super::fullscreen::Mode::ApplicationControlled)
+            .and_then(|_| super::fullscreen::acquire(instance, device, handle).then(|| instance.clone()));
 
         // SAFETY: the swapchain was just created.
         let images = unsafe { loader.get_swapchain_images(handle) }
@@ -287,6 +300,7 @@ impl Swapchain {
             compatible,
             ids,
             wait2: waits.then(|| ash::khr::present_wait2::Device::load(instance, device)),
+            fse_acquired,
         })
     }
 
@@ -512,6 +526,9 @@ impl Drop for Swapchain {
         for view in self.views.drain(..) {
             // SAFETY: created by this object for this swapchain's images.
             unsafe { self.device.destroy_image_view(view, None) };
+        }
+        if let Some(instance) = self.fse_acquired.take() {
+            super::fullscreen::release(&instance, &self.device, self.handle);
         }
         // SAFETY: the swapchain was created by this object and the device
         // outlives it (we hold a clone, so it cannot have been dropped).

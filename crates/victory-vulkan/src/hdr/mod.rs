@@ -4,6 +4,7 @@
 //! HDR Static Metadata + read-only Wayland `wp_color_manager_v1` global check),
 //! and H3 (`VICTORY_HDR` setting / honest `"display has no HDR"` gating).
 
+pub mod dxgi;
 pub mod edid;
 pub mod pq;
 
@@ -210,11 +211,24 @@ pub fn record_surface_caps(caps: HdrCaps) {
     state.surface = Some(caps);
 }
 
+/// Real display luminance from the host: the DRM EDID on Linux, DXGI (the OS's own
+/// HDR state and calibration) on Windows, `None` elsewhere or when HDR is off.
+pub fn read_display_hdr_luminance() -> Option<HdrLuminance> {
+    #[cfg(windows)]
+    {
+        dxgi::read_dxgi_hdr_luminance()
+    }
+    #[cfg(not(windows))]
+    {
+        read_sysfs_hdr_luminance()
+    }
+}
+
 /// Probes and caches H0 + H1 host HDR capability, returning [`HdrCapability`].
 pub fn probe_host_capability() -> HdrCapability {
     let mut state = state_lock().write();
     if !state.edid_checked {
-        state.edid_luminance = read_sysfs_hdr_luminance();
+        state.edid_luminance = read_display_hdr_luminance();
         state.edid_checked = true;
     }
     if !state.wayland_checked {

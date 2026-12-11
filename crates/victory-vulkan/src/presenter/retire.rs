@@ -217,7 +217,12 @@ impl Presenter {
 
     /// The settings a swapchain of this presenter is made with.
     pub(super) fn swapchain_options(&self) -> crate::swapchain::Options {
-        options(&self.device, self.blit, self.mode_wanted)
+        options(
+            &self.device,
+            self.blit,
+            self.mode_wanted,
+            self.owned.as_ref().and_then(|s| s.hwnd()),
+        )
     }
 
     /// How long the retiring wait took the longest, for the report.

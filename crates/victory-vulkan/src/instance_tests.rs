@@ -50,6 +50,11 @@ fn the_loader_reports_a_vulkan_version() {
 #[test]
 fn instance_extensions_include_surface_when_a_driver_is_present() {
     let _serial = serial();
+    // A loader with no driver lists only its own extensions (the surface ones come
+    // from the drivers), so this is a statement about machines that have one.
+    if probe().map_or(true, |adapters| adapters.is_empty()) {
+        return;
+    }
     let Ok(extensions) = instance_extensions() else {
         return;
     };
