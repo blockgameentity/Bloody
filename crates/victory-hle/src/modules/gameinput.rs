@@ -32,10 +32,10 @@ mod pad_file;
 #[cfg(any(windows, test))]
 mod playstation;
 
-// The window's keys and the host's gamepads, for a Linux run with a window.
-#[cfg(not(windows))]
+// The window's keys and the host's gamepads, for a run with a window (the same front-end hook on
+// every host; on Windows the native XInput/HID/raw-input source is kept unless
+// `VICTORY_LIVE_INPUT=1`, which rumbles and reads PlayStation pads, and live input does not).
 mod live;
-#[cfg(not(windows))]
 pub use live::{HostPad, Live, install_live};
 
 /// Stops the motors of the PlayStation pads read over HID, before the
@@ -830,6 +830,11 @@ fn host() -> Box<dyn Source> {
     if let Some(recorded) = Recorded::from_environment() {
         return Box::new(recorded);
     }
+    if std::env::var_os("VICTORY_LIVE_INPUT").is_some_and(|v| v == "1")
+        && let Some(live) = live::source()
+    {
+        return live;
+    }
     Box::new(host::Host::default())
 }
 
@@ -1591,8 +1596,8 @@ mod host {
                     GetProcAddress(module, c"XInputSetState".as_ptr().cast()),
                 ) {
                     (Some(get), Some(set)) => Some((
-                        std::mem::transmute::<unsafe extern "win64" fn() -> isize, GetState>(get),
-                        std::mem::transmute::<unsafe extern "win64" fn() -> isize, SetState>(set),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
                     )),
                     _ => {
                         FreeLibrary(module);

@@ -48,6 +48,9 @@ fn books_lock() -> &'static parking_lot::RwLock<Books> {
         victory_gpu::counters::register_provider(census);
         victory_gpu::set_title_memory_runs(run_lookup);
         victory_gpu::set_title_memory_views(views_lookup);
+        // The fault hook of `VICTORY_DEVMEM`: Linux registers it here; Windows has its own
+        // (`victory_windows::devtrap`, owned with `victory-devmem`).
+        #[cfg(target_os = "linux")]
         victory_loader::linux::devtrap::set(victory_gpu::devmem_fault);
         parking_lot::RwLock::new(Books::default())
     })
@@ -92,7 +95,7 @@ fn views_lookup(va: u64, len: u64) -> Vec<(u64, u64)> {
 }
 
 /// The GPU side's question: which pages does this title address show?
-fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
+pub(super) fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
     books_read().run_at(address as usize)
 }
 
@@ -224,7 +227,7 @@ impl Books {
             offset: (first.index * PAGE) as u64,
             len: (pages * PAGE) as u64,
             backing: Arc::as_ptr(&first.backing) as u64,
-            fd: first.backing.fd,
+            fd: first.backing.id(),
             size: first.backing.size as u64,
             keep,
         })
@@ -254,7 +257,6 @@ pub(super) fn record(start: usize, first: &PageSlice, pages: usize) {
 
 /// Batched version of [`record`] for `XMemMapPhysicalPagesScatter`: takes the
 /// books lock once across all scattered pages.
-#[cfg(target_os = "linux")]
 pub(super) fn record_scatter(addrs: &[*mut c_void], slices: &[Option<PageSlice>]) {
     {
         let mut books = books();
@@ -366,19 +368,7 @@ fn alias(to: usize, from: usize, len: usize) -> bool {
             }
             run += 1;
         }
-        // SAFETY: a fixed shared mapping of an owned memfd over title
-        // address space this module's caller names as the destination.
-        let mapped = unsafe {
-            libc::mmap(
-                at as *mut c_void,
-                run * PAGE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                first.backing.fd,
-                (first.index * PAGE) as libc::off_t,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
+        if !super::host::map_shared(at, run * PAGE, &first.backing, first.index * PAGE) {
             ok = false;
         } else {
             books.insert(at, first, run);
@@ -396,18 +386,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 
 /// Fresh zero pages at `[at, at + len)`.
 fn zeros(at: usize, len: usize) -> bool {
-    // SAFETY: a fixed anonymous mapping over title address space.
-    let mapped = unsafe {
-        libc::mmap(
-            at as *mut c_void,
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
-            -1,
-            0,
-        )
-    };
-    mapped != libc::MAP_FAILED
+    super::host::map_zero(at, len)
 }
 
 /// The pages shown now, for the counters dump: distinct physical pages by the

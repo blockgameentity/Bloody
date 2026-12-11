@@ -28,10 +28,9 @@
 //! graphics stack is never behind this gate.
 
 mod host;
+mod roles;
 #[cfg(windows)]
 mod image_watch;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 /// The host's own implementations of the Windows and C-runtime surface a
@@ -56,20 +55,11 @@ pub use victory_gpu::console;
 /// its call (`VICTORY_BVH_SIZE_ANSWER`).
 #[cfg(any(windows, target_arch = "x86_64"))]
 pub use victory_gpu::dxr;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::replay;
-#[cfg(windows)]
-pub use victory_gpu::reserve_upload_space;
-#[cfg(windows)]
-pub use victory_gpu::save_share;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 ///
 /// Loaded only on Windows, but *named* everywhere: the app's 1440p patch
 /// writes a title's renderer from the mode table, which needs no library.
 pub use victory_gpu::streamline;
-
-#[cfg(windows)]
-pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -199,8 +189,13 @@ mod tests {
     fn shared_api_sets_pass_through_to_host() {
         let r = HleResolver::default();
         assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
+            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("WaitForSingleObject")),
             Some(Provenance::Host)
+        );
+        // `Sleep` is ours on Windows: a precise wait (`modules::sleep`).
+        assert_eq!(
+            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
+            Some(Provenance::Hle)
         );
         // Console-only DLLs never pass through.
         assert_eq!(

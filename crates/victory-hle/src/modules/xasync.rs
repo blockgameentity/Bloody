@@ -269,6 +269,7 @@ impl Queue {
 /// worker, `libHttpClient.GDK.dll+0x6ece7`). Windows threads are native, so
 /// only the Linux loader has anything to do.
 pub(crate) fn guest_thread() {
+    crate::roles::apply(crate::roles::Role::Worker);
     #[cfg(target_os = "linux")]
     victory_loader::linux::thread::attach_current();
 }

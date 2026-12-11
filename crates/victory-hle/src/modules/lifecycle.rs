@@ -753,9 +753,6 @@ pub fn wait_for_previous() {
 fn end() {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
-    // Compiled host pipelines kept for the next run.
-    #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -845,14 +842,14 @@ mod tests {
     static CALLS: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
 
     extern "win64" fn recording_routine(flag: u8, context: *mut c_void) {
-        CALLS.lock().unwrap().push((context as usize, flag));
+        CALLS.lock().push((context as usize, flag));
     }
 
     #[test]
     fn constrained_routines_run_before_suspend_routines() {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
-        assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+        assert_eq!(*CALLS.lock(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
     }
 
     #[test]

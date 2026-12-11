@@ -79,12 +79,11 @@ impl DStorageFile {
             use std::os::unix::fs::FileExt;
             self.file.read_at(buf, offset)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = &self.file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read(buf)
+            // Positioned (an explicit offset per call: workers share the handle).
+            use std::os::windows::fs::FileExt;
+            self.file.seek_read(buf, offset)
         }
     }
 }

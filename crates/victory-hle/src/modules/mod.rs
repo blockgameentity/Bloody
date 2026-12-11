@@ -15,11 +15,7 @@ pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
-pub mod dstorage;
-// The console's DirectStorage on a host that is not Windows: the factory, and
-// a synchronous path for what a queue would do.
-#[cfg(not(windows))]
+// The console's DirectStorage, one implementation on every host (see `dstorage/portable.rs`).
 #[path = "dstorage/portable.rs"]
 pub mod dstorage;
 pub mod fidelityfx;
@@ -33,6 +29,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod sleep;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
@@ -42,11 +40,9 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
-#[cfg(windows)]
-pub mod xmem;
-// The console's allocator on a host that is not Windows: the same exports over
-// `mmap`/`std::alloc`, and the same honesty about physical pages.
-#[cfg(not(windows))]
+// The console's allocator, one implementation on every host: the page books, the physical
+// page pool and `XMemAlloc` are shared; memfd + `mmap` (Linux) or sections + placeholders
+// (Windows) sit under them.
 #[path = "xmem/portable.rs"]
 pub mod xmem;
 pub mod xnetworking;
@@ -80,6 +76,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());
+    #[cfg(windows)]
+    all.push(sleep::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]
