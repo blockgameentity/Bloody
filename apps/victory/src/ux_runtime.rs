@@ -439,8 +439,9 @@ fn apply_audio_endpoint(value: &str, toasts: &mut ToastQueue, now: Instant) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_audio_endpoint(value: &str, toasts: &mut ToastQueue, now: Instant) {
-    toasts.push(format!("Audio output: {value}"), now);
+fn apply_audio_endpoint(_value: &str, toasts: &mut ToastQueue, now: Instant) {
+    crate::audio_ux::not_wired();
+    toasts.push("Audio output follows the system default device on this host".to_owned(), now);
 }
 
 /// Builds the frame's [`OverlayDrawList`]. Returns an empty list (Rule 2: zero

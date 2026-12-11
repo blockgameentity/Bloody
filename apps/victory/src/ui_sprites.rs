@@ -49,10 +49,7 @@ fn decode(name: &str, bytes: &[u8]) -> Option<Decoded> {
 }
 
 fn glyph_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("victory").join("ui-glyphs"))
+    Some(crate::ui_font::user_base()?.join("ui-glyphs"))
 }
 
 /// Decodes the embedded set, lets local files override it, packs and installs

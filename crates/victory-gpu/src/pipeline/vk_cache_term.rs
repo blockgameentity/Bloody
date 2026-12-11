@@ -164,7 +164,35 @@ mod imp {
             }
             // SAFETY: registers a function that lives for the process.
             unsafe { SetConsoleCtrlHandler(Some(on_stop), 1) };
+            watch_stop_event();
         });
+    }
+
+    /// `victory-soak` on Windows names a manual-reset event in `VICTORY_SOAK_STOP_EVENT`
+    /// and sets it for a graceful stop (the `SIGTERM` of Linux; its Ctrl-Break needs a
+    /// console). A thread waits on it and runs the same [`super::terminated`].
+    fn watch_stop_event() {
+        use windows_sys::Win32::System::Threading::{INFINITE, OpenEventW, WaitForSingleObject};
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let Some(name) = std::env::var_os("VICTORY_SOAK_STOP_EVENT") else { return };
+        let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(name.as_os_str()).chain(Some(0)).collect();
+        // SAFETY: NUL-terminated name; the handle is kept for the process's life.
+        let event = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+        if event.is_null() {
+            tracing::warn!("VICTORY_SOAK_STOP_EVENT is set but the event cannot be opened: only Ctrl-Break stops gracefully");
+            return;
+        }
+        let handle = event as usize;
+        let spawned = std::thread::Builder::new().name("soak-stop-event".into()).spawn(move || {
+            // SAFETY: `handle` is the event opened above, never closed.
+            if unsafe { WaitForSingleObject(handle as _, INFINITE) } == 0 {
+                tracing::info!("soak stop event signalled");
+                super::terminated();
+            }
+        });
+        if spawned.is_ok() {
+            tracing::info!("watching the soak's stop event (VICTORY_SOAK_STOP_EVENT)");
+        }
     }
 }
 

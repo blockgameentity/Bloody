@@ -18,7 +18,22 @@ pub fn apply_audio_snapshot(snap: &Settings) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn apply_audio_snapshot(_snap: &Settings) -> Option<String> {
+    not_wired();
     None
+}
+
+/// One log line per run: the mixer rows drive the Linux mixer (`victory_hle::linux::audio_out`);
+/// on Windows the title's audio leaves through the host's WASAPI default device and the Windows
+/// volume mixer, so the rows have no effect there yet.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn not_wired() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            "audio rows (volume, mute, device, latency, focus mute): not wired on this host; \
+             the default WASAPI device and the Windows mixer decide"
+        );
+    });
 }
 
 /// Re-enumerates output devices for the "Output Device" row on a worker thread

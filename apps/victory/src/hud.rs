@@ -20,10 +20,7 @@ pub fn select_status_label(precompile: PrecompileSnapshot, warm_line: &str) -> O
 /// Returns the current bottom-right status badge text for this frame.
 pub fn active_status_label() -> Option<String> {
     let precompile = precompile_status::snapshot();
-    #[cfg(not(windows))]
     let warm_line = victory_gpu::pipeline::warm_book::warm_status().format_line();
-    #[cfg(windows)]
-    let warm_line = String::new();
     select_status_label(precompile, &warm_line)
 }
 
