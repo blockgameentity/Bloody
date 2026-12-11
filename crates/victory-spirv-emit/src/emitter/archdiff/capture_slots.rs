@@ -216,6 +216,10 @@ fn capture_copies() {
         for (ci, c) in sub.iter().enumerate() {
             let line = match c {
                 CmdRec::CopyImage { from, to, extent } => format!("{} -> {} {extent:?}", name(*from), name(*to)),
+                CmdRec::CopyBuffer { src, src_offset, dst, dst_offset, size } => {
+                    let b = |h: u64| meta.buffers.iter().find(|x| x.handle == h).map_or_else(|| format!("{h:#x}[not captured]"), |x| format!("{h:#x}[{} {} B base {:x?}]", x.kind, x.size, x.guest_base));
+                    format!("{}+{src_offset:#x} -> {}+{dst_offset:#x} size {size:#x}", b(*src), b(*dst))
+                }
                 CmdRec::CopyImageRegion { .. } | CmdRec::CopyDepthFromImage { .. } | CmdRec::CopyBufferToImage { .. } | CmdRec::CopyImageToBuffer { .. } => {
                     let dbg = format!("{c:x?}");
                     let mut out = dbg.clone();
@@ -230,6 +234,27 @@ fn capture_copies() {
                 _ => continue,
             };
             println!("sub {si} #{ci} {}: {line}", c.name());
+        }
+    }
+}
+
+/// `ARCHDIFF_VIEWS=<WxH>`: every view of images of that size, with role and mip range.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_VIEWS"]
+fn capture_views() {
+    let (Ok(path), Ok(size)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_VIEWS")) else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let meta = &open.meta;
+    let mut roles: HashMap<String, usize> = HashMap::new();
+    for v in &meta.views {
+        *roles.entry(v.role.split(':').next().unwrap_or("").to_owned()).or_default() += 1;
+    }
+    println!("view roles: {roles:?}");
+    for i in meta.images.iter().filter(|i| format!("{}x{}", i.width, i.height) == size) {
+        for v in meta.views.iter().filter(|v| v.image == i.handle) {
+            let s1: Vec<u32> = meta.sampled_slots.iter().filter(|s| s.1 == v.handle).map(|s| s.0).collect();
+            let s2: Vec<u32> = meta.storage_slots.iter().filter(|s| s.1 == v.handle).map(|s| s.0).collect();
+            println!("image {:#x} fmt {} mips {}: view {:#x} role {} mips {}+{} set1 {s1:?} set2 {s2:?}", i.handle, i.format, i.mips, v.handle, v.role, v.base_mip, v.mips);
         }
     }
 }

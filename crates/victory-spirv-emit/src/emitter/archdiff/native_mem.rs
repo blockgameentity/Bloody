@@ -65,6 +65,17 @@ impl Native<'_> {
                 self.image_zero(f).map(|()| true)
             }
             Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
+            // Image atomics act on texels neither side simulates: one that returns the old value
+            // (`glc`) reads zero, like a load.
+            Fields::Image { data: Operand::Vector { reg, .. }, cache, .. } if name.starts_with("image_atomic_") => {
+                if cache.glc && self.wave.exec >> self.lane & 1 != 0 {
+                    let n: u8 = if name.contains("cmpswap") || name.ends_with("_x2") { 2 } else { 1 };
+                    for k in 0..n {
+                        self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, 0)?;
+                    }
+                }
+                Ok(true)
+            }
             Fields::Buffer { .. } if name.starts_with("buffer_atomic_") => self.buffer_atomic(name, f),
             Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }

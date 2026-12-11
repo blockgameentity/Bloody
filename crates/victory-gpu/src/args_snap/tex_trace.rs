@@ -72,13 +72,16 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
     let mut writes_size = None;
     for &(root, table) in params {
         let Some(end) = crate::resource::readable_end(table) else { continue };
-        for slot in 0..(end.saturating_sub(table) / 32).min(64) {
+        for slot in 0..(end.saturating_sub(table) / 32).min(160) {
             let at = table + slot * 32;
             let Some(view) = crate::descriptor::view(at) else { continue };
             if let View::Placed(uav, res, desc) = &view {
                 let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
                 let d = crate::resource::ResourceDesc::from_words(*res);
                 let (dim, fmt, w, h, mips, flags) = d.shape_summary();
+                if dim == 1 {
+                    continue;
+                }
                 if *uav && res[0] != 1 && cfg.uav_sizes.contains(&(w, h)) {
                     writes_size = Some((w, h, fmt));
                 }
