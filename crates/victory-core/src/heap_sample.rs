@@ -149,6 +149,9 @@ fn report() -> Vec<(usize, usize, String)> {
     v
 }
 
+#[cfg(windows)]
+use libmimalloc_sys as _;
+
 unsafe extern "C" {
     fn mi_process_info(
         elapsed: *mut usize, user: *mut usize, sys: *mut usize, cur_rss: *mut usize,
