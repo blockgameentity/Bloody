@@ -9,9 +9,14 @@ pub mod arena;
 pub mod bitmap;
 pub mod coherence;
 pub mod dirty;
+#[cfg(windows)]
+mod dirty_win;
 pub mod epoch;
 pub mod exec;
 pub mod park;
+mod park_sys;
+#[cfg(windows)]
+pub mod winmem;
 pub mod ledger;
 pub mod policy;
 pub mod uma;
