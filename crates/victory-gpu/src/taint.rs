@@ -113,6 +113,12 @@ fn say(n: u64) -> bool {
     n <= 8 || n.is_power_of_two()
 }
 
+/// `VICTORY_TAINT_LOG=all` (diagnostic): every cascaded skip is logged, not 8 and powers of two.
+fn log_all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("VICTORY_TAINT_LOG").is_ok_and(|v| v == "all"))
+}
+
 /// The compute pipeline `list` just bound, ready or why not.
 pub(crate) fn set_pipeline(list: usize, hash: &str, bound: Bound) {
     if !enabled() {
@@ -348,7 +354,16 @@ pub(crate) fn skip_indirect(
         let label = format!("{} (via skipped dispatch)", hit.producer);
         let own = book().lock().bound_name(list);
         let (how, ranges) = resolve(&r, own.as_deref().unwrap_or(""));
-        CASCADED.fetch_add(1, Relaxed);
+        let c = CASCADED.fetch_add(1, Relaxed) + 1;
+        if say(c) || log_all() {
+            tracing::warn!(
+                skipped_dispatch = own.as_deref().unwrap_or("?"),
+                producer = hit.producer,
+                how,
+                cascaded = c,
+                "taint: an indirect dispatch was skipped (its arguments are tainted); what it writes is tainted in turn"
+            );
+        }
         let mut b = book().lock();
         b.add_extra(frame, &label, Extra::RootInputs, &r.raw_inputs);
         if how == "frame-wide" {
