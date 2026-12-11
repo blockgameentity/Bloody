@@ -117,7 +117,12 @@ fn current_tid() -> u64 {
         // SYS_gettid = 186 on x86_64 Linux.
         unsafe { syscall(186) as u64 }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // SAFETY: no preconditions.
+        u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         0
     }

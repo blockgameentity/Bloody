@@ -346,13 +346,18 @@ mod tests {
         assert!(should_trim_thread_at(1, 2_001, 2_000));
     }
 
+    // One counter for every test: `HEAP_PURGE` is a process-wide `OnceLock`, so
+    // when the tests share a process (libtest, as under `wintest`; nextest runs
+    // one process per test) the first registration wins, and a test that
+    // counted with a private function saw 0 calls.
+    static PURGE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn count_purge() {
+        PURGE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[test]
     fn trim_thread_soon_runs_independently_per_thread() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn count_purge() {
-            PURGE_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        use std::sync::atomic::Ordering;
         register_heap_purge(count_purge);
         let before = PURGE_CALLS.load(Ordering::Relaxed);
         std::thread::spawn(|| {
@@ -378,11 +383,7 @@ mod tests {
 
     #[test]
     fn register_heap_purge_runs_on_trim() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn count_purge() {
-            PURGE_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        use std::sync::atomic::Ordering;
         register_heap_purge(count_purge);
         let before = PURGE_CALLS.load(Ordering::Relaxed);
         trim();

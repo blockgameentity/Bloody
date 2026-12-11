@@ -237,7 +237,26 @@ pub fn cores() -> Option<Vec<Core>> {
     saw_kind.then_some(cores)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows: `EfficiencyClass` from the CPU sets (highest = P-cores); `None` on a
+/// part with one class, like the Linux path.
+#[cfg(windows)]
+pub fn cores() -> Option<Vec<Core>> {
+    let sets = crate::winhost::cpu_sets();
+    let top = sets.iter().map(|c| c.class).max()?;
+    if sets.iter().all(|c| c.class == top) {
+        return None;
+    }
+    Some(
+        sets.iter()
+            .map(|c| Core {
+                cpu: c.index as u32,
+                kind: if c.class == top { CoreKind::Performance } else { CoreKind::Efficiency },
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn cores() -> Option<Vec<Core>> {
     None
 }
