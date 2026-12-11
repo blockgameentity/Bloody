@@ -330,11 +330,7 @@ fn run_warm(archive: PathBuf) {
         }
     });
 
-    #[cfg(unix)]
-    {
-        // SAFETY: read-only file mapping of `shaders.rpf`; drops linear-scan PTEs.
-        let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
-    }
+    crate::host_os::release_mapped_pages(&map);
     drop(map);
     victory_core::arena::trim();
     tracing::info!(

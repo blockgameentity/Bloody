@@ -74,10 +74,6 @@ impl Out {
 
 /// The capture thread niced to the lowest priority: the title comes first.
 pub(super) fn lower_priority() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: `who` 0 is the calling thread on Linux; this only lowers its priority.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-    }
+    crate::host_os::lowest_priority();
 }
 

@@ -22,10 +22,7 @@ pub(crate) fn parse_available_mib(meminfo: &str) -> Option<u64> {
 
 /// What the machine has available now, in MiB (`None` off Linux or unreadable).
 fn available_mib() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    parse_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    crate::host_os::memory_mib().map(|(available, _)| available)
 }
 
 /// Refuses a start under the floor.

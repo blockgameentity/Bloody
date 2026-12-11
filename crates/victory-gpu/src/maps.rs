@@ -70,14 +70,17 @@ fn mode() -> Mode {
 
 /// How long a snapshot answers "readable"; an unmap inside it is the same
 /// race the file read always had, only wider.
+#[cfg_attr(windows, allow(dead_code))]
 const TTL: Duration = Duration::from_millis(20);
 
 /// `(start, end, readable)` per mapping, in address order.
 type Rows = Vec<(u64, u64, bool)>;
 
+#[cfg_attr(windows, allow(dead_code))]
 static SNAP: Mutex<(Option<Instant>, Rows)> = Mutex::new((None, Vec::new()));
 
 /// Parses the text of `/proc/self/maps`; lines that do not parse are skipped.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn parse(text: &str) -> Rows {
     text.lines()
         .filter_map(|line| {
@@ -95,6 +98,7 @@ pub(crate) fn parse(text: &str) -> Rows {
 
 /// Where the readable memory at `address` ends: the end of its mapping,
 /// extended over adjacent readable ones. `None` when it is not readable.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn end_in(rows: &[(u64, u64, bool)], address: u64) -> Option<u64> {
     let at = rows.partition_point(|r| r.1 <= address);
     let &(lo, hi, readable) = rows.get(at)?;
@@ -140,7 +144,40 @@ pub(crate) fn readable_end(address: u64) -> Option<u64> {
     file
 }
 
+/// [`readable_end`] from `VirtualQuery`: the OS answers one address in a single
+/// call (no file, no snapshot, no parse), region by region; adjacent committed
+/// readable regions are walked until one is not.
+#[cfg(windows)]
+fn file_end(address: u64) -> Option<u64> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    const READABLE: u32 = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    ASKED[1].fetch_add(1, Relaxed);
+    let mut at = address;
+    let mut end = None;
+    // A bound on the walk: a fragmented range of tiny regions is not worth
+    // answering exactly; stopping early only reports less readable memory.
+    for _ in 0..4096 {
+        // SAFETY: `VirtualQuery` reads no memory of ours; it fills `info`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(at as usize as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_NOACCESS != 0 || info.Protect & PAGE_GUARD != 0 || info.Protect & READABLE == 0 {
+            break;
+        }
+        let next = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+        if next <= at {
+            break;
+        }
+        at = next;
+        end = Some(next);
+    }
+    end
+}
+
 /// [`readable_end`] from the file.
+#[cfg(unix)]
 fn file_end(address: u64) -> Option<u64> {
     ASKED[1].fetch_add(1, Relaxed);
     let mut snap = SNAP.lock();
@@ -157,6 +194,7 @@ fn file_end(address: u64) -> Option<u64> {
     found
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn refresh(snap: &mut (Option<Instant>, Rows)) {
     if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
         *snap = (Some(Instant::now()), parse(&text));

@@ -5,29 +5,19 @@
 //! implements the D3D12.X objects and methods a console title calls, and what
 //! it does with them is record Vulkan. The D3D12 names here are the title's
 //! API, not a host backend, which is why most of this crate is portable and
-//! why none of it should end up calling into host D3D12.
-//!
-//! That is what the `#[cfg(windows)]` still marks, and it is a statement about
-//! the *port's progress*, not about Windows: those modules call the host
-//! D3D12 that `victory-vulkan` has not replaced yet. They are Windows-gated
-//! only because a D3D12 call cannot be linked anywhere else — the target is for
-//! them to be deleted, not ported to Windows. A module that grows a
-//! `victory_vulkan` call in place of its `ID3D12*` one leaves the gate.
-//!
-//! **Vulkan is first.** The D3D12.X command stream itself (`descriptor`,
-//! `device`, `list`, `queue`, `resource`, `root`, `signature`, `pipeline`) is
-//! the console's model and stays; what goes away is *host D3D12* underneath it.
-//! The replacement is `victory-vulkan`, which takes the same stream and records
-//! it as Vulkan commands. So this crate is a reference for that port and the
-//! thing a Windows run uses meanwhile — not a second backend anyone has to
-//! maintain forever.
-//!
-//! D3D12.X on host D3D12.
+//! why none of it calls into host D3D12.
+//
+//! There is no host D3D12 anywhere in this crate: the old Windows backend (the
+//! `#[cfg(windows)]` modules that called `ID3D12*`) is gone, and Windows runs the
+//! same Vulkan path as Linux. What differs per host is small and lives in
+//! `host_os` (thread priority, own-memory reads), `maps` (readable ranges),
+//! `file_at` (positioned file I/O) and `phys` (chunked physical imports, Linux
+//! only; Windows takes the per-mapping import).
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
 //! calls the list's method otherwise. Our lists keep the limits at zero, so
-//! every command arrives here as a call, to be run on host D3D12. The
+//! every command arrives here as a call, to be recorded onto Vulkan. The
 //! title's GPU addresses are CPU addresses (console memory is unified).
 //!
 //! [`device`] is the device object titles create, [`dxgi`] its adapter side,
@@ -45,11 +35,16 @@ mod buffer_dump;
 mod gpu_time;
 mod import_dedup;
 mod isolator;
+mod file_at;
+mod host_os;
 mod maps;
 pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
+mod phys_run;
 #[cfg(target_os = "linux")]
 mod phys;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "linux"))]
+#[path = "phys_other.rs"]
+mod phys;
 pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_runs};
 pub mod alloc_probe;
 pub mod counters;
@@ -69,12 +64,8 @@ pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
 mod taint;
 mod devmem;
-// Not gated: this is bookkeeping about which round of the heaps' records a
-// submission needs — two atomics and a thread-local — and it does not call
-// the host at all. It was gated because its neighbours were.
-mod heap_marks;
-// The real host layer on Windows; anywhere else a stub that reports "no host
-// device", so the portable half of this crate compiles and its tests run.
+// There is no host D3D12 layer on any host (decision 0004): this is the stub
+// that reports "no host device" to the few callers that still ask.
 #[path = "host/absent.rs"]
 mod host;
 /// Whether the portable overlay settings menu is open: the title gets no
@@ -94,11 +85,6 @@ pub mod record;
 mod framecap;
 mod table_watch;
 pub mod framereplay;
-// Deliberately not `cfg(windows)`: this is byte arithmetic on the title's own
-// vertex data, with no host API in it, so it compiles and its tests run on
-// every target. It is the first module of this crate to leave the Windows
-// gate, and the shape the rest follow — pure work out, host work stays.
-mod primitive;
 pub mod query;
 pub mod queue;
 // The switch and the device seam of a NaN/Inf range probe

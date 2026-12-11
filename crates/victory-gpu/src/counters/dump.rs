@@ -108,6 +108,7 @@ mod tests {
         assert_eq!(sample_times(), vec![20, 40, 60, 90]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_process_has_an_age() {
         let age = process_age().expect("/proc is there on linux");

@@ -943,7 +943,6 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
     crate::list::heap_roots::wrote(dst, count);
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
-;
         // SAFETY: as above.
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)

@@ -1858,6 +1858,30 @@ fn procmap_query_range(address: u64) -> Result<Option<(u64, u64)>, ()> {
 /// The host mapping that holds `address`, from `/proc/self/maps`:
 /// `(start, end)` of the range the kernel has there.
 pub(crate) fn mapped_range(address: u64) -> Option<(u64, u64)> {
+    // Windows: the region `VirtualQuery` puts the address in (pages of one state and
+    // protection, as one VMA is on Linux); memory that is not committed is no mapping
+    // to import.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: `VirtualQuery` reads no memory of ours; it fills `info`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(address as usize as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.State != MEM_COMMIT {
+            return None;
+        }
+        let start = info.BaseAddress as u64;
+        Some((start, start + info.RegionSize as u64))
+    }
+    #[cfg(not(windows))]
+    {
+        mapped_range_proc(address)
+    }
+}
+
+/// `mapped_range` from `/proc/self/maps` (`PROCMAP_QUERY` first where the kernel has it).
+#[cfg(not(windows))]
+fn mapped_range_proc(address: u64) -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     if let Ok(res) = procmap_query_range(address) {
         return res;

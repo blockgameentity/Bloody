@@ -342,18 +342,22 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// process's own memory needs no more than that, and it keeps this file's
 /// diagnostics off the fault path.
 fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
-    use std::os::unix::fs::FileExt;
-    static MEM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    let Some(mem) = MEM.get_or_init(|| std::fs::File::open("/proc/self/mem").ok()) else {
-        return false;
+    #[cfg(unix)]
+    let read = {
+        static MEM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+        let Some(mem) = MEM.get_or_init(|| std::fs::File::open("/proc/self/mem").ok()) else {
+            return false;
+        };
+        crate::file_at::read_exact_at(mem, out, at as u64).is_ok()
     };
-    match mem.read_exact_at(out, at as u64) {
-        Ok(()) => true,
-        Err(_) => {
-            out.fill(0);
-            false
-        }
+    // `ReadProcessMemory` on our own process: a page that is not there is a failed
+    // call, not an exception, and a short read is a failure too.
+    #[cfg(windows)]
+    let read = crate::host_os::read_own_memory(at as u64, out);
+    if !read {
+        out.fill(0);
     }
+    read
 }
 
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both

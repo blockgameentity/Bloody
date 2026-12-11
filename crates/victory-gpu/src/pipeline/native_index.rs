@@ -84,15 +84,10 @@ fn open(path: &Path, saved: Option<&Path>) -> Option<Index> {
         None => {
             let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
             let entries = scan(&map, threads);
-            #[cfg(unix)]
-            {
-                // Release the archive pages touched by the full-file linear scan
-                // from resident `other.file`; cache hits never touch them again
-                // and cache misses fault back only the needed pages.
-                // SAFETY: `map` is an immutable read-only file mapping (`Mmap`), so
-                // `MADV_DONTNEED` cannot discard dirty writes; it only drops PTEs.
-                let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
-            }
+            // Release the archive pages touched by the full-file linear scan
+            // from resident `other.file`; cache hits never touch them again
+            // and cache misses fault back only the needed pages.
+            crate::host_os::release_mapped_pages(&map);
             if let Some(saved) = saved {
                 save(saved, stamp, &entries);
             }

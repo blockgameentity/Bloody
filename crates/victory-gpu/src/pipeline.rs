@@ -906,7 +906,7 @@ pub(crate) mod inject;
 /// Why a bind became a bind of no pipeline.
 pub(crate) mod unbound;
 mod integer_inputs;
-mod giant_permit;
+pub(crate) mod giant_permit;
 mod giant_probe;
 mod big_gate;
 mod compute_poison;

@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use parking_lot::Mutex;
@@ -47,8 +46,19 @@ impl Spill {
     pub(crate) fn create(dir: &Path) -> std::io::Result<Spill> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!(".spill-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        let file = File::options().read(true).write(true).create_new(true).open(&path)?;
-        let _ = std::fs::remove_file(&path);
+        #[cfg(unix)]
+        let file = {
+            let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+            let _ = std::fs::remove_file(&path);
+            file
+        };
+        // An open file cannot be unlinked on Windows: the system deletes it when the handle closes.
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            File::options().read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path)?
+        };
         Ok(Spill { file, index: Mutex::new(Index::default()) })
     }
 
@@ -56,7 +66,7 @@ impl Spill {
     pub(crate) fn append(&self, bytes: &[u8]) -> std::io::Result<u64> {
         let mut ix = self.index.lock();
         let off = ix.len;
-        self.file.write_all_at(bytes, off)?;
+        crate::file_at::write_all_at(&self.file, bytes, off)?;
         ix.len += bytes.len() as u64;
         Ok(off)
     }
@@ -67,7 +77,7 @@ impl Spill {
     }
 
     pub(crate) fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        self.file.read_exact_at(buf, off)
+        crate::file_at::read_exact_at(&self.file, buf, off)
     }
 
     /// Reads `len` bytes at `off` (small spans only).
