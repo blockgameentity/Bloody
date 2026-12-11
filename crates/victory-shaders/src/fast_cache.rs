@@ -21,6 +21,7 @@ const DEBUG_PROBES: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_VERTEX_TEST",
+    "VICTORY_VERTEX_TEST_ONLY",
     "VICTORY_SLICE_STAMP",
 ];
 
@@ -50,6 +51,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_VERTEX_TEST",
+    "VICTORY_VERTEX_TEST_ONLY",
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
     // The name the emitter reads (`victory_shader::emit::loop_limit`); the one
@@ -59,6 +61,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
+    "VICTORY_WAVE_REDUCE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
     "VICTORY_PTR_COUNT",

@@ -88,7 +88,14 @@ impl<'a> Emitter<'a> {
         // `(-1,3)` at `z=0.5, w=1.0`). Paired with `VICTORY_FRAGMENT_TEST`,
         // this separates "vertex positions miss the viewport" from "pass /
         // target / draw state drops the pixels".
+        // `VICTORY_VERTEX_TEST_ONLY=<hash>[,<hash>]` limits it to those programs.
+        let vertex_only = std::env::var("VICTORY_VERTEX_TEST_ONLY").ok().filter(|v| !v.is_empty());
+        let vertex_chosen = vertex_only.as_deref().is_none_or(|list| {
+            let program = victory_shader::emit::program();
+            !program.is_empty() && list.split(',').any(|h| program.starts_with(h.trim()))
+        });
         if matches!(export.target, victory_shader::io::Target::Position(0))
+            && vertex_chosen
             && std::env::var_os("VICTORY_VERTEX_TEST").is_some_and(|v| v == "triangle")
             && let Some(vi) = self
                 .interface

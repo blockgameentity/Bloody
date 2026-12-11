@@ -110,6 +110,9 @@ fn dynamic(c: &Ctx, d: &DynRec) -> R<DynamicState> {
         DynRec::PrimitiveRestart(v) => DynamicState::PrimitiveRestart(*v),
         DynRec::DepthTest(v) => DynamicState::DepthTest(*v),
         DynRec::DepthWrite(v) => DynamicState::DepthWrite(*v),
+        // `VICTORY_REPLAY_DEPTH_EQUAL=always`: an EQUAL depth test passes every
+        // fragment (the tiled-lighting draws test a material id stored as depth).
+        DynRec::DepthCompare(v) if *v == vk::CompareOp::EQUAL.as_raw() && equal_always() => DynamicState::DepthCompare(vk::CompareOp::ALWAYS),
         DynRec::DepthCompare(v) => DynamicState::DepthCompare(vk::CompareOp::from_raw(*v)),
         DynRec::DepthBoundsTest(v) => DynamicState::DepthBoundsTest(*v),
         DynRec::DepthBiasEnable(v) => DynamicState::DepthBiasEnable(*v),
@@ -455,4 +458,10 @@ pub fn stream_of(recs: &[CmdRec], map: &dyn RawMap) -> Result<crate::stream::Str
     let r = Raw(map);
     let commands = recs.iter().map(|c| decode(c, &r)).collect::<Result<Vec<_>, _>>()?;
     Ok(crate::stream::Stream::from_commands(commands))
+}
+
+/// `VICTORY_REPLAY_DEPTH_EQUAL=always` (replay probe).
+fn equal_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REPLAY_DEPTH_EQUAL").is_some_and(|v| v == "always"))
 }

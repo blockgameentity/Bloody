@@ -51,6 +51,13 @@ pub fn view(device: &Device, image: &Image, rec: &ViewRec) -> Result<ImageView, 
         "stencil" => ImageView::stencil_only(device, image),
         // Every mip and layer, read as the view's own format (a depth twin's `R16_UINT` read view of its `R16_UNORM` image).
         "cast" => ImageView::with_range(device, image, image.whole(), vk::Format::from_raw(rec.format)),
+        // A range the capture does not know (`validate` already called the
+        // capture not replayable): the whole image in the view's format, so an
+        // `--allow-incomplete` replay runs with this view approximated.
+        "other" => {
+            tracing::warn!(view = format_args!("{:#x}", rec.handle), "view of unknown range rebuilt as the whole image");
+            ImageView::with_range(device, image, image.whole(), vk::Format::from_raw(rec.format))
+        }
         other => {
             // "first:<mip>:<plane>": a streamed texture's view starting at its first resident mip.
             let mut parts = other.strip_prefix("first:").map(|r| r.split(':'));

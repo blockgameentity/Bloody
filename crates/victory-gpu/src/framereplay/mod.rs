@@ -265,6 +265,45 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
                 let _ = writeln!(s, "  #{ci} bind_pipeline compute={compute} {pipeline:#x} {label}");
                 continue;
             }
+            // Blend and write-mask state: which equation the draws after it ran under.
+            CmdRec::Dynamic(
+                d @ (victory_vulkan::capture::cmd::DynRec::BlendEnable { .. }
+                | victory_vulkan::capture::cmd::DynRec::BlendEquation { .. }
+                | victory_vulkan::capture::cmd::DynRec::WriteMask { .. }
+                | victory_vulkan::capture::cmd::DynRec::DepthTest(_)
+                | victory_vulkan::capture::cmd::DynRec::DepthWrite(_)
+                | victory_vulkan::capture::cmd::DynRec::DepthCompare(_)
+                | victory_vulkan::capture::cmd::DynRec::StencilTest(_)
+                | victory_vulkan::capture::cmd::DynRec::StencilOp { .. }
+                | victory_vulkan::capture::cmd::DynRec::StencilCompareMask(_)
+                | victory_vulkan::capture::cmd::DynRec::DepthBoundsTest(_)
+                | victory_vulkan::capture::cmd::DynRec::DepthBiasEnable(_)
+                | victory_vulkan::capture::cmd::DynRec::CullMode(_)),
+            ) => {
+                let _ = writeln!(s, "  #{ci} {d:?}");
+                continue;
+            }
+            CmdRec::BeginTarget { color, depth, extent, .. } => {
+                let atts: Vec<String> = color.iter().map(|(image, _, format)| format!("{image:#x} fmt {format}")).collect();
+                let _ = writeln!(s, "  #{ci} begin_target {extent:?} [{}] depth {depth:x?}", atts.join(", "));
+                continue;
+            }
+            CmdRec::SetViewport(v) => {
+                let _ = writeln!(s, "  #{ci} viewport {v:?}");
+                continue;
+            }
+            CmdRec::SetScissor(v) => {
+                let _ = writeln!(s, "  #{ci} scissor {v:?}");
+                continue;
+            }
+            CmdRec::SetStencilReference(r) => {
+                let _ = writeln!(s, "  #{ci} stencil_reference {r:#x}");
+                continue;
+            }
+            CmdRec::Draw { .. } | CmdRec::DrawIndexed { .. } => {
+                let _ = writeln!(s, "  #{ci} {}", c.name());
+                continue;
+            }
             _ => continue,
         };
         let Some(m) = open.meta.memory.iter().find(|m| m.buffer == buffer && offset >= m.buffer_offset && offset < m.buffer_offset + m.len).cloned() else {
