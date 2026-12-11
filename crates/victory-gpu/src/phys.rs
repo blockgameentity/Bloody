@@ -117,74 +117,6 @@ pub(crate) fn plan(run: &PhysRun, address: u64, chunk: u64, align: u64, max_size
     })
 }
 
-/// A private view of a backing's chunk.
-pub(crate) struct View {
-    pub(crate) ptr: *mut u8,
-    pub(crate) len: usize,
-}
-
-// SAFETY: a plain mapping owned by the chunk; nothing in it is aliased by Rust.
-unsafe impl Send for View {}
-// SAFETY: as above; the view is only read through its imported buffer.
-unsafe impl Sync for View {}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        // SAFETY: mapped by `map_view`, unmapped once.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
-    }
-}
-
-/// Maps `len` bytes of `fd` from `offset`, shared, with the address a multiple
-/// of `align`.
-pub(crate) fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
-    let slack = if align > 4096 { align } else { 0 };
-    // SAFETY: an anonymous reservation first, so the aligned part can be
-    // replaced by the file mapping without racing another mmap.
-    let raw = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            (len + slack) as usize,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-            -1,
-            0,
-        )
-    };
-    if raw == libc::MAP_FAILED {
-        return None;
-    }
-    let at = (raw as u64).next_multiple_of(align.max(4096));
-    // SAFETY: inside the reservation above.
-    let got = unsafe {
-        libc::mmap(
-            at as *mut _,
-            len as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED,
-            fd,
-            offset as libc::off_t,
-        )
-    };
-    if got == libc::MAP_FAILED {
-        // SAFETY: the reservation made above.
-        unsafe { libc::munmap(raw, (len + slack) as usize) };
-        return None;
-    }
-    // Give back the head and tail the alignment left.
-    // SAFETY: pieces of the reservation, outside the file mapping.
-    unsafe {
-        if at > raw as u64 {
-            libc::munmap(raw, (at - raw as u64) as usize);
-        }
-        let tail = raw as u64 + len + slack - (at + len);
-        if tail > 0 {
-            libc::munmap((at + len) as *mut _, tail as usize);
-        }
-    }
-    Some(View { ptr: at as *mut u8, len: len as usize })
-}
-
 /// What `place` answers: where title addresses `[va_lo, va_hi)` are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
@@ -270,18 +202,8 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
 }
 
 fn default_cap_mib() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:")
-                && let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-            {
-                let total_mib = kib / 1024;
-                return (total_mib / 2).clamp(6144, 16384);
-            }
-        }
-    }
-    6144
+    // Half the machine's RAM within [6 GiB, 16 GiB] (Linux MemTotal, Windows ullTotalPhys).
+    crate::host_os::memory_mib().map_or(6144, |(_, total_mib)| (total_mib / 2).clamp(6144, 16384))
 }
 
 fn cap() -> u64 {
@@ -377,6 +299,8 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 }
 
 mod backing;
+mod os;
+pub(crate) use os::{View, map_view};
 pub(crate) mod clip;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
@@ -467,3 +391,5 @@ fn compare(run: &PhysRun, plan: &Plan) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_os;

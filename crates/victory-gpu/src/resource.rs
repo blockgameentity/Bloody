@@ -1204,10 +1204,6 @@ pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, in
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
 }
 
-/// Registers a window of a chunk import ([`crate::phys`]): the title addresses
-/// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
-/// chunk outlives every remap, and a remap only removes this entry.
-#[cfg(target_os = "linux")]
 /// Removes every import window that names `buffer` (a retired chunk) and restamps descriptors
 /// that pointed into it; returns the title ranges dropped.
 pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
@@ -1226,6 +1222,9 @@ pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
     gone
 }
 
+/// Registers a window of a chunk import ([`crate::phys`]): the title addresses
+/// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
+/// chunk outlives every remap, and a remap only removes this entry.
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
     IMPORTS.write().insert(
         place.va_lo..place.va_hi,
@@ -1371,7 +1370,6 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
-    #[cfg(target_os = "linux")]
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -1383,7 +1381,6 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     // window of the run that shows `address` is entered as a range of the
     // chunk's buffer. `None` -- off, no run, a card that cannot -- is the
     // per-mapping import below.
-    #[cfg(target_os = "linux")]
     if let Some(place) = crate::phys::place(address) {
         hold_chunk(&place);
         return Some(place.buffer);
@@ -1600,7 +1597,6 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
-    #[cfg(target_os = "linux")]
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -1648,7 +1644,6 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         }
     } else {
         // Common case 1: a single physical run already covers `target_end`.
-        #[cfg(target_os = "linux")]
         if let Some(place) = crate::phys::place(address)
             && place.va_hi >= target_end
         {

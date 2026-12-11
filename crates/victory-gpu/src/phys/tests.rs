@@ -142,47 +142,6 @@ fn an_adapter_that_allows_less_gets_smaller_chunks_not_wrong_ones() {
     assert_eq!(p.len, 1 << 20);
 }
 
-#[test]
-fn a_view_of_a_real_memfd_reads_the_bytes_the_title_address_does() {
-    // Two real mappings of one memfd, as the XMem books show a texture pool
-    // mapped twice; the chunk translation compared on actual memory.
-    let page = 4096_u64;
-    let len = 64 * page;
-    // SAFETY: a memfd of our own.
-    let fd = unsafe { libc::memfd_create(c"phys-test".as_ptr(), 0) };
-    assert!(fd >= 0);
-    // SAFETY: as above.
-    assert_eq!(unsafe { libc::ftruncate(fd, len as libc::off_t) }, 0);
-    let a = map_view(fd, 0, len, 4096).expect("the title's view");
-    // SAFETY: inside the mapping.
-    unsafe {
-        for p in 0..64 {
-            std::ptr::write_bytes(a.ptr.add((p * page) as usize), (p + 1) as u8, page as usize);
-        }
-    }
-    // The title shows pages 8..24 of the backing at `b` (another mapping).
-    let b = map_view(fd, 8 * page, 16 * page, 4096).expect("the shown range");
-    let r = PhysRun {
-        va: b.ptr as u64,
-        offset: 8 * page,
-        len: 16 * page,
-        backing: 1,
-        fd,
-        size: len,
-        keep: Arc::new(()),
-    };
-    // Chunks of 4 pages cut the run in windows; every window compares equal.
-    for k in 0..16 {
-        let p = plan(&r, r.va + k * page, 4 * page, 4096, u64::MAX).unwrap();
-        assert!(compare(&r, &p), "window {k}");
-    }
-    // A wrong translation (one page off) is caught.
-    let wrong = PhysRun { offset: 9 * page, ..r.clone() };
-    let p = plan(&wrong, wrong.va, 4 * page, 4096, u64::MAX).unwrap();
-    assert!(!compare(&wrong, &p), "a run that names the wrong pages reads other bytes");
-    // SAFETY: an owned fd.
-    unsafe { libc::close(fd) };
-}
 
 /// The import table answers a chunk window exactly as it answers a plain
 /// import of the same bytes: the buffer, the offset into it (which every

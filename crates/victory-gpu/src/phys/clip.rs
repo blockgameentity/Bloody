@@ -179,16 +179,7 @@ fn pinned_by_retiring(backing: u64, at: u64, len: u64) -> bool {
     !r.iter().any(|&(b, s, l, _)| b == backing && s < at + len && at < s + l)
 }
 
-/// Pages of `[ptr, ptr+len)` already in the page cache (a mapping that nobody touched yet).
-pub(crate) fn resident_bytes(ptr: *const u8, len: usize) -> u64 {
-    let pages = len.div_ceil(4096);
-    let mut v = vec![0u8; pages];
-    // SAFETY: `ptr..ptr+len` is a mapping of ours; `v` has one byte per page.
-    if unsafe { libc::mincore(ptr as *mut _, len, v.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    v.iter().filter(|b| **b & 1 != 0).count() as u64 * 4096
-}
+pub(crate) use super::os::resident_bytes;
 
 pub(crate) fn fields() -> [(&'static str, u64); 6] {
     [
@@ -295,6 +286,7 @@ mod tests {
         assert!(!any_excluded(0xBEEF, 0, 10 * PAGE));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn mincore_counts_untouched_memfd_pages_as_not_resident() {
         // SAFETY: a private memfd, sized and mapped; every call is checked.
@@ -350,8 +342,8 @@ pub(crate) fn rt_backed(start: u64, len: u64) {
         let (at_lo, at_hi) = (at.next_multiple_of(PAGE), (at + n) & !(PAGE - 1));
         if at_hi > at_lo {
             exclude(run.backing, at_lo, at_hi - at_lo);
-            // SAFETY: a dup of the books' fd, closed in `maintain` once used.
-            let fd = if rt_mode() == 2 { unsafe { libc::dup(run.fd) } } else { -1 };
+            // A dup of the books' fd (-1 where backings cannot be punched), closed in `maintain`.
+            let fd = if rt_mode() == 2 { super::os::dup_backing(run.fd) } else { -1 };
             RT_PENDING.lock().push((run.backing, at_lo, at_hi - at_lo, fd));
         }
         va += n.max(1);
@@ -373,13 +365,10 @@ pub(crate) fn maintain() {
             continue;
         }
         if fd >= 0 {
-            // SAFETY: a hole in the title's own backing memfd; the pages were never CPU-meaningful.
-            let ok = unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, at as i64, len as i64) } == 0;
-            if ok {
+            if super::os::punch(fd, at, len) {
                 RT_PUNCHED.fetch_add(len, Relaxed);
             }
-            // SAFETY: our dup.
-            unsafe { libc::close(fd) };
+            super::os::close_backing(fd);
         }
     }
     RT_PENDING.lock().extend(keep);

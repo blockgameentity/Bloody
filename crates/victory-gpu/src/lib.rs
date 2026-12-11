@@ -40,10 +40,6 @@ mod host_os;
 mod maps;
 pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
 mod phys_run;
-#[cfg(target_os = "linux")]
-mod phys;
-#[cfg(not(target_os = "linux"))]
-#[path = "phys_other.rs"]
 mod phys;
 pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_runs};
 pub mod alloc_probe;
