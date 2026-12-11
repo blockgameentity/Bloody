@@ -249,6 +249,10 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
                 (None, Some(_)) => "extra",
                 _ => "value",
             };
+            // `ARCHDIFF_ALL_MEM=1`: every differing byte, not one example per class.
+            if std::env::var_os("ARCHDIFF_ALL_MEM").is_some() {
+                println!("    mem {kind} {tag} {addr:#x} native {x:x?} translated {y:x?}");
+            }
             out.add(format!("mem:{kind}:{tag}"), format!("{addr:#x} native {x:x?} translated {y:x?}"), 0);
         }
     }
