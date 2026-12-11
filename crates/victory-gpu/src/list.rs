@@ -1347,6 +1347,8 @@ extern "win64" fn execute_indirect(
         if *kind == 2 || *kind == 105 {
             crate::indirect_audit::note_compute_dispatch(this as usize);
             crate::taint::on_dispatch(this as usize);
+        } else {
+            crate::args_snap::tex_trace::draw(this);
         }
         if crate::taint::skip_indirect(this as usize, *kind, address, stride, max, counter) {
             return;
@@ -1689,9 +1691,7 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
 /// UAV writes just ended at a barrier.
 pub(super) fn sync_depth_uav_twins(this: This, resources: &[This], via: &'static str) {
     for &resource in resources {
-        let Some(copy) = crate::target::depth_uav_twin_copy(resource) else {
-            continue;
-        };
+        for copy in crate::target::depth_uav_twin_copy(resource) {
         {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1708,6 +1708,7 @@ pub(super) fn sync_depth_uav_twins(this: This, resources: &[This], via: &'static
             }
         }
         record(this, victory_vulkan::stream::Command::CopyDepthFromImage(copy));
+        }
     }
 }
 

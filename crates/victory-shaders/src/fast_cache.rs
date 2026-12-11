@@ -20,6 +20,7 @@ pub const TRANSLATOR_HASH: &str = env!("VICTORY_TRANSLATOR_HASH");
 const DEBUG_PROBES: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
+    "VICTORY_FRAGMENT_PROBE",
     "VICTORY_VERTEX_TEST",
     "VICTORY_VERTEX_TEST_ONLY",
     "VICTORY_SLICE_STAMP",
@@ -50,6 +51,7 @@ pub fn key_vars() -> &'static [&'static str] {
 const PROBE_VARS: &[&str] = &[
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
+    "VICTORY_FRAGMENT_PROBE",
     "VICTORY_VERTEX_TEST",
     "VICTORY_VERTEX_TEST_ONLY",
     "VICTORY_SLICE_STAMP",
@@ -176,7 +178,35 @@ fn probe_suffix(get: impl Fn(&str) -> Option<String>) -> String {
 }
 
 fn env_probe_suffix() -> String {
-    probe_suffix(|k| std::env::var(k).ok())
+    let scoped = scoped_probe().is_some();
+    probe_suffix(|k| if scoped && SCOPED_VARS.contains(&k) { None } else { std::env::var(k).ok() })
+}
+
+/// The fragment probes `VICTORY_FRAGMENT_TEST_ONLY` confines to the programs it names.
+const SCOPED_VARS: &[&str] = &["VICTORY_FRAGMENT_TEST", "VICTORY_FRAGMENT_TEST_ONLY", "VICTORY_FRAGMENT_PROBE"];
+
+/// The programs a fragment probe is confined to, when `VICTORY_FRAGMENT_TEST_ONLY` names some
+/// and no unscoped probe is set: only those bypass the cache, every other program is served
+/// from (and saved to) the plain folder, so a probe run loads the world at its warm speed
+/// instead of retranslating every program at first bind.
+fn scoped_probe() -> Option<&'static [String]> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let set = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let list: Vec<String> = set("VICTORY_FRAGMENT_TEST_ONLY")?
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let unscoped = DEBUG_PROBES.iter().any(|k| !SCOPED_VARS.contains(k) && set(k).is_some());
+        (!list.is_empty() && !unscoped).then_some(list)
+    })
+    .as_deref()
+}
+
+/// Whether `hash` is a program a scoped probe changes, so the cache must not serve or keep it.
+fn probed(hash: &str) -> bool {
+    scoped_probe().is_some_and(|l| l.iter().any(|h| hash.starts_with(h.as_str())))
 }
 
 /// Resolves the on-disk SPIR-V cache directory, or `None` when disabled/probed.
@@ -191,9 +221,10 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
         if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") {
             return Base::Disabled;
         }
-        if DEBUG_PROBES
-            .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        if scoped_probe().is_none()
+            && DEBUG_PROBES
+                .iter()
+                .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
         {
             return Base::Disabled;
         }
@@ -252,6 +283,9 @@ pub fn is_cached(hash: &str) -> bool {
 /// Checks the O8 single `mmap` packfile (`shaders.pack`) first, falling back
 /// to per-file `<prefix>/<hash>.zst`.
 pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
+    if probed(hash) {
+        return None;
+    }
     let dir = spirv_cache_dir()?;
     if let Some(bytes) = crate::packfile::load_bytes(&dir, hash)
         && let Ok(entry) = decode_zstd(&bytes)
@@ -264,6 +298,9 @@ pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
 
 /// Saves a translated SPIR-V entry atomically (`tmp` + rename).
 pub fn save_spirv(hash: &str, entry: &CachedSpirv) {
+    if probed(hash) {
+        return;
+    }
     let Some(dir) = spirv_cache_dir() else {
         return;
     };

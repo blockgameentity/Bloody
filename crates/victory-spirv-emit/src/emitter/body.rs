@@ -126,6 +126,7 @@ impl<'a> Emitter<'a> {
             | Fields::Ds { .. } => self.memory(b, inst),
             Fields::Vintrp { .. } => self.interp(b, inst),
         };
+        self.probe_after(b, inst);
         // Two nested `if`s rather than a let-chain: `self.gap.is_none()`
         // borrows immutably while the body assigns through it.
         #[allow(clippy::collapsible_if)]

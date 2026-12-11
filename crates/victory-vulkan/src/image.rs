@@ -287,6 +287,17 @@ impl Image {
 
     /// Description and depth-copy conversion mode for a companion colour
     /// storage-image twin mirroring this 2D depth image's depth plane.
+    /// The `R8_UINT` twin a stencil-plane UAV writes through ([`crate::stencil_copy`]),
+    /// or `None` for an image without a stencil aspect.
+    pub fn stencil_twin_spec(&self) -> Option<(Description, crate::depth_copy::DepthCopyMode)> {
+        if !crate::format::aspect(self.description.format).contains(vk::ImageAspectFlags::STENCIL) {
+            return None;
+        }
+        let (mut desc, _) = self.depth_twin_spec()?;
+        desc.format = vk::Format::R8_UINT;
+        Some((desc, crate::depth_copy::DepthCopyMode::Stencil8))
+    }
+
     pub fn depth_twin_spec(&self) -> Option<(Description, crate::depth_copy::DepthCopyMode)> {
         if !self.is_depth() || !self.description.is_2d() {
             return None;

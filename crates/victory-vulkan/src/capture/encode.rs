@@ -315,6 +315,7 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             mode: match r.mode {
                 crate::depth_copy::DepthCopyMode::Float => 0,
                 crate::depth_copy::DepthCopyMode::Steps16 => 1,
+                crate::depth_copy::DepthCopyMode::Stencil8 => 2,
             },
         },
         Command::ClearColorImage { image, layout, color } => {

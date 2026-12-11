@@ -92,6 +92,7 @@ pub mod surface;
 pub mod swapchain;
 pub mod sync;
 pub mod depth_load;
+pub mod stencil_copy;
 pub mod target_layout;
 pub mod tex_cache;
 pub mod texture;

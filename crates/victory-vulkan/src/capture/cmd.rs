@@ -111,7 +111,7 @@ pub enum CmdRec {
         image: u64, format: i32, sub: [u32; 2], offset: [u32; 2], extent: [u32; 2],
         buffer: u64, buffer_offset: u64, row_length: u32,
     },
-    /// The fullscreen depth-copy pass (`depth_copy::DepthCopy`); `mode` 0 = float, 1 = 16-bit steps.
+    /// The fullscreen depth-copy pass (`depth_copy::DepthCopy`); `mode` 0 = float, 1 = 16-bit steps, 2 = stencil (by buffer copies).
     CopyDepthFromImage {
         src_image: u64, src_view: u64, src_format: i32, dst_image: u64, dst_view: u64, dst_format: i32,
         src_offset: [u32; 2], dst_offset: [u32; 2], extent: [u32; 2], mode: u32,

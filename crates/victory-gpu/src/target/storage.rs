@@ -86,6 +86,10 @@ pub(crate) fn storage_view(
     };
     if !img.supports_storage() {
         if !shape.is_plain() {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(resource = format_args!("{key:#x}"), view_dxgi, ?shape, "a UAV of a depth image with a non-plain shape: no twin, no slot");
+            }
             return None;
         }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);

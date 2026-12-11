@@ -258,3 +258,91 @@ fn capture_views() {
         }
     }
 }
+
+/// `ARCHDIFF_TARGET=<image>`: the submissions whose passes render into the image (colour or depth),
+/// with each pass's command range and its draws by kind.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_TARGET"]
+fn capture_target_passes() {
+    let (Ok(path), Ok(img)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_TARGET")) else { return };
+    let want = u64::from_str_radix(img.trim_start_matches("0x"), 16).expect("hex");
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    for (si, sub) in open.submissions.iter().enumerate() {
+        let mut open_at: Option<usize> = None;
+        let mut kinds: HashMap<&'static str, usize> = HashMap::new();
+        for (ci, c) in sub.iter().enumerate() {
+            match c {
+                CmdRec::BeginTarget { color, depth, .. } => {
+                    let dbg = format!("{color:x?} {depth:x?}");
+                    open_at = dbg.contains(&format!("{want:x}")).then_some(ci);
+                    kinds.clear();
+                }
+                CmdRec::EndRendering if open_at.is_some() => {
+                    println!("sub {si} #{}..#{ci}: {kinds:?}", open_at.unwrap_or(0));
+                    open_at = None;
+                }
+                _ if open_at.is_some() => *kinds.entry(c.name()).or_default() += 1,
+                _ => {}
+            }
+        }
+        if let Some(at) = open_at {
+            println!("sub {si} #{at}..end: {kinds:?}");
+        }
+    }
+}
+
+/// `ARCHDIFF_TARGET=<image>`: every command naming the image (begin, clear, barrier, copy), in order.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_TARGET"]
+fn capture_image_users() {
+    let (Ok(path), Ok(img)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_TARGET")) else { return };
+    let want = format!("{:x}", u64::from_str_radix(img.trim_start_matches("0x"), 16).expect("hex"));
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    for (si, sub) in open.submissions.iter().enumerate() {
+        for (ci, c) in sub.iter().enumerate() {
+            let text = format!("{c:x?}");
+            if text.contains(&want) {
+                println!("sub {si} #{ci} {}: {}", c.name(), text.chars().take(220).collect::<String>());
+            }
+        }
+    }
+}
+
+/// `ARCHDIFF_EXTENT=<w>x<h>`: every captured image of that size (both phases), its label and its
+/// first mip's texels as 32-bit words (`ARCHDIFF_WORDS`, default 64 shown, plus a count of non-zero
+/// words). How a small table texture (a 20x12 tile mask) looked before and after the frame.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_EXTENT"]
+fn capture_image_texels() {
+    let (Ok(path), Ok(extent)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_EXTENT")) else { return };
+    let Some((w, h)) = extent.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) else {
+        return;
+    };
+    let shown = std::env::var("ARCHDIFF_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize);
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let images: Vec<_> = open.meta.images.iter().filter(|i| i.width == w && i.height == h).cloned().collect();
+    for i in images {
+        print!("image {:#x} fmt {} mips {} layers {} {} [{}]", i.handle, i.format, i.mips, i.layers, i.phase, i.label);
+        let Some(name) = i.content.as_deref() else {
+            println!(": no content");
+            continue;
+        };
+        let bytes = open.blob(name).expect("blob");
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let nonzero = words.iter().filter(|&&x| x != 0).count();
+        println!(": {} B, {nonzero} of {} words non-zero", bytes.len(), words.len());
+        println!("  {:08x?}", &words[..words.len().min(shown)]);
+        // `ARCHDIFF_HIST=8|16|32`: the 20 most frequent element values of that width.
+        if let Some(bits) = std::env::var("ARCHDIFF_HIST").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let mut hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+            let n = bits / 8;
+            for c in bytes.chunks_exact(n.max(1)) {
+                let v = c.iter().rev().fold(0u32, |a, &b| (a << 8) | u32::from(b));
+                *hist.entry(v).or_default() += 1;
+            }
+            let mut top: Vec<_> = hist.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("  {} distinct; top {:x?}", top.len(), &top[..top.len().min(20)]);
+        }
+    }
+}

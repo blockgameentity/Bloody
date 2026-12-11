@@ -28,7 +28,11 @@ const VIEW_GAP: &str = "view(s) the commands name are unknown";
 
 /// The mode a copy's raw `mode` field names.
 pub fn mode_of(raw: u32) -> DepthCopyMode {
-    if raw == 1 { DepthCopyMode::Steps16 } else { DepthCopyMode::Float }
+    match raw {
+        1 => DepthCopyMode::Steps16,
+        2 => DepthCopyMode::Stencil8,
+        _ => DepthCopyMode::Float,
+    }
 }
 
 /// Adds every twin a `CopyDepthFromImage` reads and the tables lack, with the

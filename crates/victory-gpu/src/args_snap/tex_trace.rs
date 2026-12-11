@@ -44,19 +44,40 @@ fn config() -> &'static Option<Config> {
 }
 
 /// One texture view of a table: `(kind, resource)`, or `None` for anything else.
-fn texture_of(view: &View) -> Option<(&'static str, usize)> {
-    let (kind, r) = match view {
-        View::Shader(r, _) => ("srv", *r),
-        View::Unordered(r, _, _) => ("uav", *r),
+fn texture_of(view: &View) -> Option<(&'static str, usize, u32)> {
+    let (kind, r, view_dxgi) = match view {
+        View::Shader(r, d) => ("srv", *r, d.map_or(0, |d| d[0])),
+        View::Unordered(r, _, d) => ("uav", *r, d.map_or(0, |d| d[0])),
         _ => return None,
     };
-    crate::resource::buffer_address(r as _).is_none().then_some((kind, r))
+    crate::resource::buffer_address(r as _).is_none().then_some((kind, r, view_dxgi))
 }
 
 fn record_words(at: u64) -> Option<[u32; 8]> {
     let end = crate::resource::readable_end(at)?;
     // SAFETY: 32 readable bytes, checked against the readable end.
     (at + 32 <= end).then(|| unsafe { (at as *const [u32; 8]).read_unaligned() })
+}
+
+/// Whether `VICTORY_TEX_TRACE` is set.
+pub(crate) fn active() -> bool {
+    config().is_some()
+}
+
+/// A graphics indirect draw of list `this`: its bound shaders' names are the label (so
+/// `VICTORY_TEX_TRACE=TL_PS_PBR_MATERIAL_STANDARD` names the tiled-lighting draws), the
+/// graphics root tables the tables walked.
+pub(crate) fn draw(this: crate::object::This) {
+    if !active() {
+        return;
+    }
+    let state = crate::pipeline::draw_state::snapshot(this);
+    let Some((_, shaders)) = state.bind.as_ref() else { return };
+    let label: Vec<String> = shaders
+        .iter()
+        .map(|s| format!("{}({})", s.hash(), victory_shaders::names::name_of(s.hash()).unwrap_or_default()))
+        .collect();
+    dispatch(&label.join("+"), &crate::list::roots::parameters(false));
 }
 
 /// Called at every compute dispatch with the dispatch's root tables (`(root, title address)`).
@@ -97,7 +118,7 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
                 }
                 continue;
             }
-            let Some((kind, r)) = texture_of(&view) else { continue };
+            let Some((kind, r, view_dxgi)) = texture_of(&view) else { continue };
             let Some((ptr, d)) = crate::resource::texture_memory(r as _) else { continue };
             let (dim, fmt, w, h, mips, flags) = d.shape_summary();
             if kind == "uav" && cfg.uav_sizes.contains(&(w, h)) {
@@ -107,7 +128,7 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
                 let w6 = record_words(at).map_or(0, |w| w[6]);
                 let _ = write!(
                     lines,
-                    "\n  root {root} table {table:#x} slot {slot} {kind} res={r:#x} dim={dim} fmt={fmt} {w}x{h} mips={mips} flags={flags:#x} mem={:#x} stamped_slot={} enc={w6:#x}",
+                    "\n  root {root} table {table:#x} slot {slot} {kind} res={r:#x} dim={dim} fmt={fmt} {w}x{h} mips={mips} flags={flags:#x} view_dxgi={view_dxgi} mem={:#x} stamped_slot={} enc={w6:#x}",
                     ptr as u64,
                     w6 & 0xffff,
                 );

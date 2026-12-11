@@ -94,6 +94,7 @@ fn insert_aliased_target(
         bound_slots: Vec::new(),
         bound_storage_slots: Vec::new(),
         depth_uav_twin: None,
+        stencil_uav_twin: None,
     };
     let loser = super::keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),

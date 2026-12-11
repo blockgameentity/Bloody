@@ -9,14 +9,6 @@
 //! [`ResourceDesc::vulkan_image`] translation the Windows path uses
 //! (`victory_vulkan::translate::Content`), against the device the recording
 //! already has.
-//!
-//! What this deliberately is not, yet: nothing binds a render target to a
-//! draw. `OMSetRenderTargets` reaches [`crate::list`] with a handle that names
-//! a resource ([`crate::descriptor::rtv_record`]), and the view a rendering
-//! pass needs is made from that resource's image — that wiring, and the
-//! pipeline that goes with it, is the next step. This module is what makes
-//! the image exist to wire up, so that step has something to point at
-//! instead of a second translation of the same description.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,8 +59,9 @@ pub(crate) struct Target {
     pub(crate) bound_slots: Vec<u32>,
     /// Set 2 (`STORAGE_IMAGE`) descriptor slots that point to views of this target.
     pub(crate) bound_storage_slots: Vec<u32>,
-    /// Lazily created companion colour storage twin when a depth target is bound as a UAV.
+    /// Colour storage twins of a depth target bound as a UAV: depth plane, stencil plane.
     pub(crate) depth_uav_twin: Option<depth_twin::DepthUavTwin>,
+    pub(crate) stencil_uav_twin: Option<depth_twin::DepthUavTwin>,
 }
 
 /// The images made so far, by the title resource they stand for.
@@ -194,6 +187,7 @@ fn insert_reused_target(
         bound_slots: Vec::new(),
         bound_storage_slots: Vec::new(),
         depth_uav_twin: None,
+        stencil_uav_twin: None,
     };
     if let Some(loser) = keep::keep_first(
         TARGETS.lock().get_or_insert_with(HashMap::new),
@@ -355,6 +349,7 @@ fn image_or_reuse(
             bound_slots: Vec::new(),
             bound_storage_slots: Vec::new(),
             depth_uav_twin: None,
+            stencil_uav_twin: None,
         },
     ) {
         drop(target);

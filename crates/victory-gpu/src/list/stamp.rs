@@ -187,12 +187,18 @@ pub(super) fn resolved_shape(
     shape
 }
 
-/// A committed resource's view mip (`MipSlice` / `MostDetailedMip`), or 0 under
-/// `VICTORY_VIEW_MIP=0` (the old rule: every committed view showed mip 0, so a
-/// depth pyramid's four UAVs of mips 0..3 all wrote mip 0).
-fn committed_mip(mip: u32) -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("VICTORY_VIEW_MIP").map_or(true, |v| v != "0")) { mip } else { 0 }
+/// A committed resource's view mip (`MipSlice` for a UAV, `MostDetailedMip` for an SRV), or 0
+/// where `VICTORY_VIEW_MIP` turns it off: `0` both (the old rule: every committed view showed mip
+/// 0, so a depth pyramid's four UAVs of mips 0..3 all wrote mip 0), `uav` / `srv` only that side.
+fn committed_mip(mip: u32, unordered: bool) -> u32 {
+    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (uav, srv) = *MODE.get_or_init(|| match std::env::var("VICTORY_VIEW_MIP").as_deref() {
+        Ok("0") => (false, false),
+        Ok("uav") => (true, false),
+        Ok("srv") => (false, true),
+        _ => (true, true),
+    });
+    if (unordered && uav) || (!unordered && srv) { mip } else { 0 }
 }
 
 /// Extracts `MipSlice` from a `D3D12_UNORDERED_ACCESS_VIEW_DESC` (`TEXTURE2D` = 4,
@@ -327,7 +333,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let plane = crate::target::Plane::from_dxgi(view_dxgi);
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(false, srv_desc.as_ref().map(|d| &d[..]), desc.as_ref());
-            let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d))) } else { 0 };
+            let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);
             encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
         }
@@ -335,7 +341,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let view_dxgi = uav_desc.map_or(0, |d| d[0]);
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
-            let first = uav_desc.map_or(0, |d| committed_mip(uav_first_mip(&d)));
+            let first = uav_desc.map_or(0, |d| committed_mip(uav_first_mip(&d), true));
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, first, view_dxgi, shape);
             let enc = encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape);
             let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi);

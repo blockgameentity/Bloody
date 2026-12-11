@@ -386,10 +386,10 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
             src_offset: (src_offset[0], src_offset[1]),
             dst_offset: (dst_offset[0], dst_offset[1]),
             extent: (extent[0], extent[1]),
-            mode: if *mode == 1 {
-                crate::depth_copy::DepthCopyMode::Steps16
-            } else {
-                crate::depth_copy::DepthCopyMode::Float
+            mode: match *mode {
+                1 => crate::depth_copy::DepthCopyMode::Steps16,
+                2 => crate::depth_copy::DepthCopyMode::Stencil8,
+                _ => crate::depth_copy::DepthCopyMode::Float,
             },
         }),
         CmdRec::ClearColorImage { image, layout, color } => Command::ClearColorImage {

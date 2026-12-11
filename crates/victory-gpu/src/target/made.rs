@@ -444,7 +444,7 @@ impl Drop for RetiredTarget {
                     crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
                 }
             }
-            if let Some(ref twin) = self.0.depth_uav_twin {
+            for twin in [&self.0.depth_uav_twin, &self.0.stencil_uav_twin].into_iter().flatten() {
                 crate::pipeline::vulkan::clear_storage_slot_if(slot, twin.storage_float_view.raw());
                 crate::pipeline::vulkan::clear_storage_slot_if(slot, twin.storage_uint_view.raw());
             }

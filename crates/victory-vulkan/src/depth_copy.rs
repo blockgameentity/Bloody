@@ -33,6 +33,9 @@ pub enum DepthCopyMode {
     /// Reads `utexture2D` (`R16_UINT`) `.r` as 16-bit steps: `65535 -> 1.0`,
     /// else `float(step) * uintBitsToFloat(0x37800080u)` (`1/65535`) matching `VS_TiledLighting`.
     Steps16,
+    /// A stencil-plane UAV twin (`R8_UINT`) into the stencil aspect, by buffer copies
+    /// ([`crate::stencil_copy`]); the depth plane is left alone.
+    Stencil8,
 }
 
 impl DepthCopyMode {
@@ -42,6 +45,7 @@ impl DepthCopyMode {
         match self {
             DepthCopyMode::Steps16 => (vk::Format::R16_UINT, vk::Format::R16_UNORM, vk::Format::R16_UINT),
             DepthCopyMode::Float => (vk::Format::R32_SFLOAT, vk::Format::R32_SFLOAT, vk::Format::R32_UINT),
+            DepthCopyMode::Stencil8 => (vk::Format::R8_UINT, vk::Format::R8_UINT, vk::Format::R8_UINT),
         }
     }
 }
@@ -129,6 +133,8 @@ fn build_pipeline(
     let frag = match mode {
         DepthCopyMode::Float => cache.frag_float,
         DepthCopyMode::Steps16 => cache.frag_steps16,
+        // Never asked for: `record` hands a stencil copy to `stencil_copy`.
+        DepthCopyMode::Stencil8 => cache.frag_float,
     };
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -217,6 +223,10 @@ fn pipeline_for(
 /// Records one fullscreen depth copy outside an active render pass.
 pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    if copy.mode == DepthCopyMode::Stencil8 {
+        crate::stencil_copy::record(commands, copy.src_image, copy.dst_image, copy.dst_format, copy.extent);
+        return;
+    }
     if commands.pass_is_open()
         || copy.extent.0 == 0
         || copy.extent.1 == 0

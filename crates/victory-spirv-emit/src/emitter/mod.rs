@@ -23,6 +23,7 @@
 mod bitops;
 pub(crate) mod inline_auto;
 mod body;
+mod frag_probe;
 mod buffer_atomic;
 mod texbuf;
 mod bvh;
@@ -441,6 +442,8 @@ pub(crate) struct Emitter<'a> {
     /// The program's own code as a constant array (and its length in dwords),
     /// made when an access reads the constant table the compiler appends to it.
     pub(crate) code_table: Option<code_table::CodeTable>,
+    /// `VICTORY_FRAGMENT_PROBE`'s kept registers (`frag_probe`), made on first use.
+    pub(crate) frag_probe: Option<Id>,
     /// Whether the module declares `Float16` (native packed half arithmetic).
     pub(crate) float16: bool,
     /// Whether the module declares `Float64` (a double was used).
@@ -642,6 +645,7 @@ impl<'a> Emitter<'a> {
             shared: None,
             lds_known: None,
             code_table: None,
+            frag_probe: None,
             float16: false,
             float64: false,
             image_query_cap: false,

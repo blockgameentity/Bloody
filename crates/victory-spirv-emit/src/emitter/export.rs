@@ -416,9 +416,20 @@ impl<'a> Emitter<'a> {
             }
             return Ok(());
         }
+        let probed = if row.builtin.is_none()
+            && matches!(export.target, victory_shader::io::Target::Color(0))
+        {
+            self.probe_export(b)
+        } else {
+            None
+        };
         for k in 0..n {
             if let Some(colour) = painted {
                 parts.push(b.constant_f32(colour[k as usize]));
+                continue;
+            }
+            if let Some(vec) = probed {
+                parts.push(b.composite_extract(f32_, vec, k));
                 continue;
             }
             if export.compressed {

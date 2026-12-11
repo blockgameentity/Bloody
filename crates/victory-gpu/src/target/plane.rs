@@ -74,6 +74,12 @@ impl super::Target {
             || self.firsts.iter().any(|(_, _, v)| v.raw() == view_raw)
             || self.shaped.iter().any(|(_, v)| v.raw() == view_raw)
             || self.format_views.iter().any(|(_, _, _, v)| v.raw() == view_raw)
+            // A depth or stencil plane UAV is a storage view of its twin, not of this image:
+            // without these a twin's bind was refused and its descriptor kept slot 0, so
+            // `CS_GenerateMaterialMasks` wrote the material mask into whatever slot 0 held.
+            || [&self.depth_uav_twin, &self.stencil_uav_twin].into_iter().flatten().any(|t| {
+                t.storage_float_view.raw() == view_raw || t.storage_uint_view.raw() == view_raw
+            })
     }
 }
 

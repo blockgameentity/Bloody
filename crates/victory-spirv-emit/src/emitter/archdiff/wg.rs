@@ -186,7 +186,9 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
         .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?;
     if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
-        let _ = std::fs::write(format!("{dir}/wg-{host}-{}.spv", program.code.len()), &module);
+        // The module size is in the name: the divergence search cuts the program, and a cut
+        // must not overwrite the whole program's module.
+        let _ = std::fs::write(format!("{dir}/wg-{host}-{}-{}.spv", program.code.len(), module.len()), &module);
     }
     let subgroup = host.min(width as u32);
     let invocations: Vec<Vec<(u32, Val)>> = (0..total as u32).map(|i| group::builtins(i, t, s.group, subgroup)).collect();

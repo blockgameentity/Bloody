@@ -100,6 +100,15 @@ fn is_stencil_uav(view_dxgi: u32) -> bool {
     matches!(view_dxgi, 22 | 47 | 62 | 120)
 }
 
+/// Whether a stencil-plane UAV of `img` gets an `R8_UINT` twin synced into its stencil
+/// (`VICTORY_STENCIL_TWIN=0`: the old drop, no slot). The title's `CS_GenerateMaterialMasks`
+/// writes its material flags there and the tiled-lighting draws stencil-test against them.
+fn stencil_twins_on(img: &Image) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STENCIL_TWIN").map_or(true, |v| v != "0"))
+        && img.stencil_twin_spec().is_some()
+}
+
 /// Whether `view_dxgi` requests an unsigned-integer UAV view (`R16_UINT` / `R32_UINT`).
 fn is_uint_uav(view_dxgi: u32) -> bool {
     matches!(view_dxgi, 42 | 57)
@@ -125,7 +134,8 @@ pub(super) fn storage_view_for_depth(
     if !img.is_depth() {
         return None;
     }
-    if is_stencil_uav(view_dxgi) {
+    let stencil = is_stencil_uav(view_dxgi);
+    if stencil && !stencil_twins_on(img) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         PENDING_STENCIL.set(Some((key, view_dxgi, frame)));
@@ -145,12 +155,12 @@ pub(super) fn storage_view_for_depth(
         if let Some(twin) = targets
             .as_ref()
             .and_then(|t| t.get(&key))
-            .and_then(|target| target.depth_uav_twin.as_ref())
+            .and_then(|target| if stencil { target.stencil_uav_twin.as_ref() } else { target.depth_uav_twin.as_ref() })
         {
             return Some(select_storage_view(twin, view_dxgi));
         }
     }
-    let (twin_desc, mode) = img.depth_twin_spec()?;
+    let (twin_desc, mode) = if stencil { img.stencil_twin_spec()? } else { img.depth_twin_spec()? };
     let twin_img = match Image::new(device, twin_desc) {
         Ok(i) => std::sync::Arc::new(i),
         Err(why) => {
@@ -199,8 +209,9 @@ pub(super) fn storage_view_for_depth(
     };
     let mut targets = TARGETS.lock();
     let target = targets.as_mut()?.get_mut(&key)?;
-    let installed = target.depth_uav_twin.is_none();
-    let twin = target.depth_uav_twin.get_or_insert(candidate);
+    let slot = if stencil { &mut target.stencil_uav_twin } else { &mut target.depth_uav_twin };
+    let installed = slot.is_none();
+    let twin = slot.get_or_insert(candidate);
     let raw = select_storage_view(twin, view_dxgi);
     drop(targets);
     if installed {
@@ -213,26 +224,25 @@ pub(super) fn storage_view_for_depth(
             twin_format = ?twin_desc.format,
             ?mode,
             view_dxgi,
-            "created depth-plane UAV twin for storage writes"
+            "created a depth or stencil plane UAV twin for storage writes"
         );
     }
     Some(raw)
 }
 
-/// If `resource` has a depth-plane UAV twin, builds the [`DepthCopy`] command
-/// that synchronizes the twin into `resource`'s depth plane.
-pub(crate) fn depth_uav_twin_copy(resource: This) -> Option<DepthCopy> {
+/// The [`DepthCopy`] commands that sync `resource`'s UAV twins into its planes: the depth
+/// twin (a fullscreen pass), then the stencil twin (buffer copies, [`DepthCopyMode::Stencil8`]).
+pub(crate) fn depth_uav_twin_copy(resource: This) -> Vec<DepthCopy> {
     if !has_depth_uav_twin(resource) {
-        return None;
+        return Vec::new();
     }
     let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&(resource as usize))?;
-    let twin = target.depth_uav_twin.as_ref()?;
+    let Some(target) = targets.as_ref().and_then(|t| t.get(&(resource as usize))) else { return Vec::new() };
     let d = target.image.description();
     if d.mip_levels() != 1 || d.array_layers() != 1 {
-        return None;
+        return Vec::new();
     }
-    Some(DepthCopy {
+    [target.depth_uav_twin.as_ref(), target.stencil_uav_twin.as_ref()].into_iter().flatten().map(|twin| DepthCopy {
         src_image: handles::image(twin.image.raw()),
         src_view: handles::image_view(twin.read_view.raw()),
         src_format: handles::format(twin.image.format_bits()),
@@ -243,7 +253,7 @@ pub(crate) fn depth_uav_twin_copy(resource: This) -> Option<DepthCopy> {
         dst_offset: (0, 0),
         extent: (d.width, d.height),
         mode: twin.mode,
-    })
+    }).collect()
 }
 
 /// Builds a [`DepthCopy`] for a cross-format depth-to-depth copy (e.g.
@@ -298,7 +308,8 @@ pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32;
     if n > 256 && !n.is_power_of_two() {
         return;
     }
-    let copy = depth_uav_twin_copy(resource);
+    let copies = depth_uav_twin_copy(resource);
+    let copy = copies.first();
     tracing::info!(
         n,
         what,
