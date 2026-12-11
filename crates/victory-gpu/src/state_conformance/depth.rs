@@ -44,6 +44,7 @@ use victory_vulkan::stream::handles;
 /// like a missing bias, not like a wrong number.
 #[test]
 fn a_titles_bias_is_one_float_unit_whatever_the_format() {
+    let _serial = crate::test_serial::lock();
     use vk::Format as F;
     let bias = DepthBias::from_d3d12(-3.0, 0.0, 1.25);
     let unorm = F::D24_UNORM_S8_UINT.as_raw() as i32;
@@ -67,6 +68,7 @@ fn a_titles_bias_is_one_float_unit_whatever_the_format() {
 /// all of them, and a scene with a perfect depth buffer presents its sky.
 #[test]
 fn a_titles_viewport_keeps_its_reversed_depth_range() {
+    let _serial = crate::test_serial::lock();
     // The rect the title states: 3840x2160 at the origin, near 1.0, far 0.0.
     let rectangle = [0.0, 0.0, 3840.0, 2160.0, 1.0, 0.0];
     let viewport = handles::viewport(rectangle);

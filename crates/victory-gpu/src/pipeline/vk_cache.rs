@@ -280,12 +280,14 @@ mod tests {
 
     #[test]
     fn the_first_write_and_an_overdue_one_wait_a_second() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(save_wait(None, GAP), Duration::from_secs(1));
         assert_eq!(save_wait(Some((Duration::from_secs(30), Duration::from_millis(50))), GAP), Duration::from_secs(1));
     }
 
     #[test]
     fn spacing_is_the_larger_of_the_gap_and_twenty_write_costs() {
+        let _serial = crate::test_serial::lock();
         // Cheap write 4 s ago: the 10 s floor leaves 6 s.
         assert_eq!(save_wait(Some((Duration::from_secs(4), Duration::from_millis(100))), GAP), Duration::from_secs(6));
         // A 2 s write: 40 s spacing, 4 s ago leaves 36 s.
@@ -297,6 +299,7 @@ mod tests {
     /// giant, 50 GB in 14 min), longer when one write is slow.
     #[test]
     fn the_compute_cache_is_written_at_most_every_two_minutes() {
+        let _serial = crate::test_serial::lock();
         let wait = |since: u64, cost_ms: u64| {
             save_wait(Some((Duration::from_secs(since), Duration::from_millis(cost_ms))), COMPUTE_SAVE_GAP)
         };
@@ -312,6 +315,7 @@ mod tests {
     /// scheduled) is not lost: the writer goes round again.
     #[test]
     fn a_made_during_a_write_earns_another_write() {
+        let _serial = crate::test_serial::lock();
         use std::sync::atomic::AtomicUsize;
         static DIRTY_T: AtomicBool = AtomicBool::new(false);
         static SCHED_T: AtomicBool = AtomicBool::new(false);

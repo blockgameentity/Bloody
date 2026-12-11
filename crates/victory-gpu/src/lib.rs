@@ -170,7 +170,7 @@ pub fn devmem_fault(address: u64) -> bool {
     devmem::fault(address)
 }
 
-/// Tests that touch the crate's process-wide state (import table, retire queue, heap scan counters,
+/// Every unit test takes this lock: the crate has process-wide state (import table, retire queue, heap scan counters,
 /// root caches) take this lock: nextest gives each test its own process, but a single-process run
 /// (`scripts/wintest`, `cargo test`) runs them on threads of one.
 #[cfg(test)]

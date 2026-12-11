@@ -203,11 +203,13 @@ mod tests {
 
     #[test]
     fn nothing_is_set_for_a_list_with_no_pipeline() {
+        let _serial = crate::test_serial::lock();
         assert!(block_in(&State::default(), 1, false).is_none());
     }
 
     #[test]
     fn a_block_is_fourteen_calls_in_a_fixed_order() {
+        let _serial = crate::test_serial::lock();
         let block = block_in(&with_bind(), 2, true).expect("a bound list");
         let names: Vec<_> = block.iter().map(DynamicState::name).collect();
         assert_eq!(
@@ -229,6 +231,7 @@ mod tests {
 
     #[test]
     fn a_target_without_depth_tests_nothing() {
+        let _serial = crate::test_serial::lock();
         let state = State { depth_stencil: Some([0x2f1, 0, 0x01ffff00]), ..with_bind() };
         let on = block_in(&state, 1, true).unwrap();
         let off = block_in(&state, 1, false).unwrap();
@@ -238,6 +241,7 @@ mod tests {
 
     #[test]
     fn blend_constants_default_to_ones_and_extra_targets_blend_on_their_own_words() {
+        let _serial = crate::test_serial::lock();
         let state = State { blend_rest: Arc::from([0xe5010504, 0x80000000]), ..with_bind() };
         let block = block_in(&state, 3, false).unwrap();
         assert_eq!(block[13], DynamicState::BlendConstants([1.0; 4]));
@@ -251,6 +255,7 @@ mod tests {
 
     #[test]
     fn a_change_of_stride_changes_only_the_vertex_input() {
+        let _serial = crate::test_serial::lock();
         let a = block_in(&State { stride: Some(16), ..with_bind() }, 1, false).unwrap();
         let b = block_in(&State { stride: Some(24), ..with_bind() }, 1, false).unwrap();
         // A sixteen byte vertex with no description blends: that is the title's

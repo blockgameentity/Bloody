@@ -443,6 +443,7 @@ mod tests {
 
     #[test]
     fn private_data_is_scoped_to_object_and_id() {
+        let _serial = crate::test_serial::lock();
         let first = new_test_object();
         let second = new_test_object();
         let set =
@@ -484,6 +485,7 @@ mod tests {
     #[test]
     #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
     fn benchmark_private_data_release() {
+        let _serial = crate::test_serial::lock();
         use std::hint::black_box;
         use std::time::Instant;
 
@@ -528,6 +530,7 @@ mod tests {
 
     #[test]
     fn final_release_clears_private_data_before_drop() {
+        let _serial = crate::test_serial::lock();
         #[repr(C)]
         struct OwnedObject(Object);
 
@@ -552,6 +555,7 @@ mod tests {
 
     #[test]
     fn guids_round_trip_through_text() {
+        let _serial = crate::test_serial::lock();
         let g = guid(
             0x189819f1,
             0x1db6,
@@ -566,6 +570,7 @@ mod tests {
     /// whichever of its interfaces is asked: the object's identity.
     #[test]
     fn every_object_answers_for_iunknown() {
+        let _serial = crate::test_serial::lock();
         type Query = extern "win64" fn(This, *const Iid, *mut This) -> HRESULT;
         let unknown = |object: This| {
             let mut found = std::ptr::null();

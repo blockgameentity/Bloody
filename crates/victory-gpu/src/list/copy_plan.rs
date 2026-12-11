@@ -117,6 +117,7 @@ mod tests {
     /// same rows, tail mips included, whatever the destination held.
     #[test]
     fn a_compressors_uint_texture_arrives_in_its_bc7_row_for_row() {
+        let _serial = crate::test_serial::lock();
         let src = layout(UINT4, 512, 10, Swizzle::SW_256B_D);
         let dst = layout(BC7, 2048, 12, Swizzle::SW_4KB_S);
         let mut written = vec![0u8; src.size as usize];
@@ -146,6 +147,7 @@ mod tests {
     /// between the console's other plain modes: the rows survive either way.
     #[test]
     fn rows_survive_any_pair_of_plain_modes() {
+        let _serial = crate::test_serial::lock();
         let modes = [Swizzle::SW_256B_D, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D, Swizzle::LINEAR];
         for from in modes {
             for to in modes {
@@ -176,6 +178,7 @@ mod tests {
     /// nearly the texture.
     #[test]
     fn a_snapshot_is_the_texture_up_to_the_mip() {
+        let _serial = crate::test_serial::lock();
         let src = layout(UINT4, 512, 10, Swizzle::SW_4KB_S);
         let dst = layout(BC7, 2048, 12, Swizzle::SW_4KB_S);
         let first = plan(&src, (0, 0), &dst, (0, 0)).unwrap().snapshot;
@@ -189,6 +192,7 @@ mod tests {
     /// outside the texture.
     #[test]
     fn what_is_not_the_same_rows_says_why() {
+        let _serial = crate::test_serial::lock();
         let src = layout(UINT4, 512, 10, Swizzle::SW_4KB_S);
         let bc1 = layout(BC1, 2048, 12, Swizzle::SW_4KB_S);
         assert_eq!(plan(&src, (0, 0), &bc1, (0, 0)), Err("elements of different sizes"));

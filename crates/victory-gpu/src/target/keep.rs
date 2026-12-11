@@ -47,6 +47,7 @@ mod tests {
 
     #[test]
     fn the_first_value_stays_and_the_second_comes_back() {
+        let _serial = crate::test_serial::lock();
         let mut map = HashMap::new();
         assert!(keep_first(&mut map, 7, "first").is_none());
         assert_eq!(keep_first(&mut map, 7, "second"), Some("second"));
@@ -57,6 +58,7 @@ mod tests {
 
     #[test]
     fn a_kept_value_is_never_dropped_by_a_later_insert() {
+        let _serial = crate::test_serial::lock();
         use std::rc::Rc;
         let first = Rc::new(());
         let mut map = HashMap::new();

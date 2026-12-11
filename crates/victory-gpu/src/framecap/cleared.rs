@@ -50,6 +50,7 @@ mod tests {
 
     #[test]
     fn a_target_cleared_before_its_first_draw_needs_no_history() {
+        let _serial = crate::test_serial::lock();
         let begin = |i| CmdRec::BeginTarget { color: vec![(i, i + 100, 37)], depth: None, extent: [4, 4], clear: [0.0; 4] };
         let clear = |i| CmdRec::ClearTarget { image: i, format: 37, value: victory_vulkan::capture::cmd::ClearRec::Color([0.0; 4]) };
         let draw = CmdRec::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 };

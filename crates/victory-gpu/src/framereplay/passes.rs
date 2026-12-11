@@ -124,6 +124,7 @@ mod tests {
 
     #[test]
     fn passes_follow_the_replay_numbering_and_mark_the_gbuffer() {
+        let _serial = crate::test_serial::lock();
         let begin = |raws: &[u64]| CmdRec::BeginTarget { color: raws.iter().map(|r| (*r, 0, 0)).collect(), depth: None, extent: [8, 8], clear: [0.0; 4] };
         let bind = |p| CmdRec::BindPipeline { compute: false, pipeline: p, layout: 1 };
         let mesh = CmdRec::DrawMeshTasks { x: 1, y: 1, z: 1 };

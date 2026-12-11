@@ -100,6 +100,7 @@ mod tests {
 
     #[test]
     fn classes_are_exclusive_and_writable_wins() {
+        let _serial = crate::test_serial::lock();
         let mut l = Ledger::default();
         add(&mut l, true, false, 100);
         add(&mut l, true, true, 40 << 20);

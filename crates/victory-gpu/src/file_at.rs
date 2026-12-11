@@ -54,6 +54,7 @@ mod tests {
 
     #[test]
     fn positioned_writes_and_reads_round_trip() {
+        let _serial = crate::test_serial::lock();
         let dir = tempfile::tempdir().unwrap();
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.path().join("f")).unwrap();
         write_all_at(&f, b"world", 6).unwrap();

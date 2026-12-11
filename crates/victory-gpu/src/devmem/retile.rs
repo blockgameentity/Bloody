@@ -122,6 +122,7 @@ mod tests {
 
     #[test]
     fn rgba8_bc1_bc7_one_and_two_mip_chains_retile_to_the_same_bytes() {
+        let _serial = crate::test_serial::lock();
         for (format, name) in [(RGBA8, "RGBA8"), (BC1, "BC1"), (BC7, "BC7")] {
             for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
                 for (size, mips) in [(256u32, 1u32), (256, 2), (512, 2), (512, 10)] {
@@ -143,6 +144,7 @@ mod tests {
 
     #[test]
     fn padding_that_is_not_zero_keeps_the_texture_on_the_host() {
+        let _serial = crate::test_serial::lock();
         let t = texture(BC7, 256, 2, Swizzle::SW_4KB_S);
         let plan = TexPlan { layout: &t.planes[0].layout };
         let mut memory = memory_of(&plan, 7);
@@ -172,6 +174,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_whole_granule_set_comes_back_through_real_memfd_pages() {
+        let _serial = crate::test_serial::lock();
         // The release in miniature: memfd pages hold the texture, are punched, and are rebuilt from the rows.
         let t = texture(BC7, 512, 2, Swizzle::SW_64KB_S);
         let plan = TexPlan { layout: &t.planes[0].layout };

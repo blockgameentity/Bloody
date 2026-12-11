@@ -257,6 +257,12 @@ pub fn heap_set(start: u64, count: u32) {
 pub fn heap_written(index_end: u64) {
     HEAP_WRITTEN.fetch_max(index_end, Relaxed);
 }
+/// Test isolation: the high-water marks are process-wide.
+#[cfg(test)]
+pub(crate) fn reset_heap_marks_for_test() {
+    HEAP_NONZERO.store(0, Relaxed);
+    HEAP_WRITTEN.store(0, Relaxed);
+}
 /// A scan found a descriptor with non-zero words at `index_end - 1`.
 pub fn heap_nonzero(index_end: u64) {
     HEAP_NONZERO.fetch_max(index_end, Relaxed);
@@ -343,6 +349,7 @@ mod tests {
 
     #[test]
     fn a_timed_stage_shows_up_under_its_thread_and_in_the_total() {
+        let _serial = crate::test_serial::lock();
         std::thread::Builder::new()
             .name("counter-test".into())
             .spawn(|| {
@@ -365,6 +372,7 @@ mod tests {
 
     #[test]
     fn live_counts_are_made_less_gone() {
+        let _serial = crate::test_serial::lock();
         image_made(100);
         image_made(50);
         image_gone(100);
@@ -375,6 +383,7 @@ mod tests {
 
     #[test]
     fn a_ring_counts_binds_past_its_size_as_overwrites() {
+        let _serial = crate::test_serial::lock();
         let r = Ring::new(3);
         for _ in 0..5 {
             r.bind();
@@ -386,6 +395,7 @@ mod tests {
 
     #[test]
     fn set_one_rings_partition_sampled_count_without_overlap() {
+        let _serial = crate::test_serial::lock();
         let total = u64::from(victory_vulkan::pipeline::SAMPLED_COUNT);
         let placed_base = u64::from(PLACED_BASE);
         let mut out = Vec::new();

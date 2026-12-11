@@ -43,6 +43,7 @@ fn console_compare(code: u32) -> DynamicState {
 /// function.
 #[test]
 fn a_comparison_function_is_read_in_the_numbering_its_own_table_uses() {
+    let _serial = crate::test_serial::lock();
     for code in 0..=7u32 {
         let mut words = [0u32; 4];
         // `SQ_IMG_SAMP_WORD0` bits 12-14: the hardware's function field.
@@ -80,6 +81,7 @@ fn a_comparison_function_is_read_in_the_numbering_its_own_table_uses() {
 /// border around every shadow.
 #[test]
 fn a_shadow_atlas_border_keeps_its_colour_and_its_clamp() {
+    let _serial = crate::test_serial::lock();
     // 0 transparent black, 1 opaque black, 2 opaque white, 3 custom; the last
     // has no D3D12 form and falls back to transparent black.
     for (colour, want) in [(0u32, 0u32), (1, 1), (2, 2), (3, 0)] {

@@ -98,6 +98,7 @@ mod tests {
 
     #[test]
     fn a_stream_splits_at_passes_and_commands_outside_them() {
+        let _serial = crate::test_serial::lock();
         let bind = |compute, p| CmdRec::BindPipeline { compute, pipeline: p, layout: 1 };
         let sets = |compute, o| CmdRec::BindDescriptorSets { compute, layout: 1, first_set: 0, sets: vec![9], dynamic_offsets: vec![o] };
         let mesh = CmdRec::DrawMeshTasks { x: 1, y: 1, z: 1 };

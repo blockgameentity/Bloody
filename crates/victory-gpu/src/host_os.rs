@@ -202,6 +202,7 @@ pub(crate) fn release_mapped_pages(map: &memmap2::Mmap) {
 mod tests {
     #[test]
     fn own_memory_reads_back_and_refuses_the_unmapped() {
+        let _serial = crate::test_serial::lock();
         let data = [7u8, 8, 9, 10];
         let mut out = [0u8; 4];
         assert!(super::read_own_memory(data.as_ptr() as u64, &mut out));
@@ -211,6 +212,7 @@ mod tests {
 
     #[test]
     fn priorities_can_be_lowered_on_a_throwaway_thread() {
+        let _serial = crate::test_serial::lock();
         std::thread::spawn(|| {
             super::lowest_priority();
             super::idle_priority();

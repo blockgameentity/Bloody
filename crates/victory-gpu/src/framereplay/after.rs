@@ -177,6 +177,7 @@ mod tests {
 
     #[test]
     fn counts_the_draws_the_gpu_gave_work_and_skips_dispatches() {
+        let _serial = crate::test_serial::lock();
         let mut mem = Buf([words(&[0, 1, 1]), words(&[623, 1, 1]), words(&[4, 2, 1])].concat());
         let sub = [
             CmdRec::DrawMeshTasksIndirect { buffer: 1, offset: 0, count: 1 },
@@ -194,6 +195,7 @@ mod tests {
 
     #[test]
     fn device_addresses_are_masked_and_data_kept() {
+        let _serial = crate::test_serial::lock();
         let mut b = [0x2_b351_900cu64, 0x3f80_0000_3f80_0000, 7, 0xe1e0_0001].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         assert_eq!(mask_addresses(&mut b), 2);
         let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
@@ -202,6 +204,7 @@ mod tests {
 
     #[test]
     fn the_multiset_hash_ignores_order_only() {
+        let _serial = crate::test_serial::lock();
         let a = words(&[1, 2, 3]);
         assert_eq!(multiset(&a), multiset(&words(&[3, 1, 2])));
         assert_ne!(multiset(&a), multiset(&words(&[1, 2, 4])));
@@ -210,6 +213,7 @@ mod tests {
 
     #[test]
     fn digests_name_the_first_stream_that_differs() {
+        let _serial = crate::test_serial::lock();
         let mine = vec!["stream 0 roots 1".to_owned(), "stream 1 roots 2".to_owned()];
         assert!(compare_digests(&mine, "stream 0 roots 1\nstream 1 roots 9\n").contains("FIRST DIFFERENCE at stream 1 roots 2"));
         assert!(compare_digests(&mine, "stream 0 roots 1\nstream 1 roots 2\n").contains("all 2 streams agree"));

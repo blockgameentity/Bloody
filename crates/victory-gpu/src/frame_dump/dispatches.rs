@@ -197,6 +197,7 @@ mod tests {
 
     #[test]
     fn dispatches_carry_the_compute_pipeline_bound_before_them() {
+        let _serial = crate::test_serial::lock();
         let commands = vec![
             bind(0x11),
             Command::Dispatch { x: 4, y: 5, z: 1 },
@@ -215,6 +216,7 @@ mod tests {
 
     #[test]
     fn lines_show_lane_value_label_and_counts() {
+        let _serial = crate::test_serial::lock();
         let rec = Record { seq: 7, lane: "direct", pipeline_raw: 9, what: What::Direct([160, 90, 1]) };
         assert_eq!(
             format_line(2, &rec, Some("compute:CS_X"), Some(1234), None),
@@ -226,6 +228,7 @@ mod tests {
 
     #[test]
     fn indirect_lines_show_the_address_and_the_words_read() {
+        let _serial = crate::test_serial::lock();
         let rec = Record {
             seq: 1,
             lane: "compute",

@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn slot4_map_retains_entries_across_presents_and_bounds_growth() {
+    let _serial = crate::test_serial::lock();
     let mut st = FrameState::new();
     // Simulate frame N+1 recording slot-4 constants & address before Present(N).
     st.insert_slot4(0x100, Slot4Value::Constants([0xdead_beef, 0x1234_5678]));

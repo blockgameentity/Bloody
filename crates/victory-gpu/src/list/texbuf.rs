@@ -113,6 +113,7 @@ mod tests {
 
     #[test]
     fn tags_a_linear_float4_texture() {
+        let _serial = crate::test_serial::lock();
         let enc = 7 | victory_vulkan::pipeline::IMAGE_DIM_2D;
         let (word, w) = tag(enc, 109, 3, 1, 5).unwrap();
         assert_eq!(w, 5);
@@ -124,6 +125,7 @@ mod tests {
 
     #[test]
     fn keeps_the_uint_bit_and_refuses_the_rest() {
+        let _serial = crate::test_serial::lock();
         let enc = 9 | victory_vulkan::pipeline::UINT_IMAGE_BIT;
         let (word, _) = tag(enc, 98, 3, 1, 4096).unwrap();
         assert_ne!(word & victory_vulkan::pipeline::UINT_IMAGE_BIT, 0);
@@ -140,6 +142,7 @@ mod tests {
 
     #[test]
     fn tag_bits_do_not_overlap_the_slot_or_dimension() {
+        let _serial = crate::test_serial::lock();
         use victory_vulkan::pipeline::{IMAGE_DIM_MASK, SAMPLED_COUNT, UINT_IMAGE_BIT};
         let used = (SAMPLED_COUNT - 1) | IMAGE_DIM_MASK | UINT_IMAGE_BIT;
         let mine = TEXBUF_BIT | (7 << TEXBUF_DWORDS_SHIFT);

@@ -188,6 +188,7 @@ mod tests {
 
     #[test]
     fn classifies_indirect_kinds_and_nonzero_args() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(classify_args(10, &[4, 1, 1], None), Some((KIND_MESH, true)));
         assert_eq!(classify_args(10, &[0, 1, 1], None), Some((KIND_MESH, false)));
         assert_eq!(

@@ -207,6 +207,7 @@ mod tests {
 
     #[test]
     fn adjacent_readable_mappings_extend_and_others_stop() {
+        let _serial = crate::test_serial::lock();
         let rows = parse(
             "1000-2000 r--p 0 00:00 0 \n2000-3000 rw-p 0 00:00 0 [heap]\n3000-4000 ---p 0 00:00 0 \n5000-6000 r--p 0 00:00 0 \n",
         );

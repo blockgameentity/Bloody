@@ -269,6 +269,7 @@ mod tests {
 
     #[test]
     fn select_lane_routes_eligible_compute_lists_and_falls_back_for_graphics() {
+        let _serial = crate::test_serial::lock();
         let mut compute_stream = Stream::new();
         compute_stream.push(Command::unbind(handles::compute()));
         compute_stream.push(Command::Dispatch { x: 4, y: 4, z: 1 });
@@ -301,6 +302,7 @@ mod tests {
 
     #[test]
     fn cross_queue_sync_bridges_direct_compute_fences_and_elides_duplicates() {
+        let _serial = crate::test_serial::lock();
         let sync = CrossQueueSync::new();
         let direct_q = 0x1000;
         let compute_q = 0x2000;

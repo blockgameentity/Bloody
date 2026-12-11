@@ -221,6 +221,7 @@ mod tests {
 
     #[test]
     fn a_passes_shader_is_the_pixel_stage_of_its_first_draw() {
+        let _serial = crate::test_serial::lock();
         let mut pipes = HashMap::new();
         pipes.insert(
             0x9a,
@@ -243,6 +244,7 @@ mod tests {
 
     #[test]
     fn a_frame_becomes_the_pass_lists_the_plan_draws_from() {
+        let _serial = crate::test_serial::lock();
         let pipes = HashMap::new();
         let passes = [pass(0, 2), pass(1, 0)];
         let inputs = pass_inputs(&passes, &pipes, Some(1));
@@ -274,6 +276,7 @@ mod tests {
 
     #[test]
     fn the_frame_asked_for_is_the_only_one_dumped() {
+        let _serial = crate::test_serial::lock();
         // An empty `VICTORY_PASS_DUMP` is off; a number is that frame; any word
         // is the first frame that drew. (The `OnceLock` is read once per
         // process, so the values are asserted on the parser, not the

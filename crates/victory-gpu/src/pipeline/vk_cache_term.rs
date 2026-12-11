@@ -246,6 +246,7 @@ mod tests {
 
     #[test]
     fn exit_now_leaves_past_a_hanging_exit_handler_and_std_exit_does_not() {
+        let _serial = crate::test_serial::lock();
         if let Ok(mode) = std::env::var(MODE) {
             child(&mode);
         }
@@ -258,6 +259,7 @@ mod tests {
 
     #[test]
     fn sigterm_leaves_at_once_whether_or_not_a_stream_hung() {
+        let _serial = crate::test_serial::lock();
         if let Ok(mode) = std::env::var(MODE) {
             child(&mode);
         }

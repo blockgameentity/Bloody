@@ -9,6 +9,7 @@ fn scratch() -> Scratch {
 
 #[test]
 fn the_areas_fit_do_not_overlap_and_are_aligned() {
+    let _serial = crate::test_serial::lock();
     for (v, p, params) in [(64, 126, 0), (128, 128, 3), (256, 256, 9), (1, 1, 0)] {
         let layout = SlotLayout::new(v, p, params);
         for scratch_bytes in [MIB, 64 * MIB, 256 * MIB] {
@@ -34,6 +35,7 @@ fn the_areas_fit_do_not_overlap_and_are_aligned() {
 /// land on the same bytes, all inside the plan.
 #[test]
 fn stores_and_reads_agree_on_every_address() {
+    let _serial = crate::test_serial::lock();
     let layout = SlotLayout::new(128, 96, 3);
     let plan = plan(layout, 1000, 64 * MIB).unwrap();
     let words = slot_words(0x1000_0000, &plan);
@@ -86,6 +88,7 @@ fn kinds(commands: &[Command]) -> Vec<&'static str> {
 
 #[test]
 fn a_direct_draw_is_dispatch_barrier_indirect_draw() {
+    let _serial = crate::test_serial::lock();
     let plan = plan(SlotLayout::new(64, 64, 2), 6, 64 * MIB).unwrap();
     let seq = sequence(&scratch(), &plan, Work::Direct { x: 2, y: 3, z: 1 }, dummy(1), dummy(2), dummy(3), vec![dummy(4)]);
     assert_eq!(kinds(&seq), ["barrier", "other", "other", "dispatch", "barrier", "other", "index", "draw", "other"].map(|k| if k == "other" { "sets" } else { k }));
@@ -99,6 +102,7 @@ fn a_direct_draw_is_dispatch_barrier_indirect_draw() {
 
 #[test]
 fn an_indirect_draw_zeroes_the_commands_first_and_draws_the_cap() {
+    let _serial = crate::test_serial::lock();
     let layout = SlotLayout::new(128, 128, 4);
     let plan = plan(layout, MAX_GROUPS, 64 * MIB).unwrap();
     let seq = sequence(&scratch(), &plan, Work::Indirect { buffer: 0x33, offset: 36 }, dummy(1), dummy(2), dummy(3), vec![]);

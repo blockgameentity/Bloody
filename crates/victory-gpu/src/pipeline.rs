@@ -356,6 +356,7 @@ mod binary_opt_in_tests {
 
     #[test]
     fn either_name_opts_in() {
+        let _serial = crate::test_serial::lock();
         assert!(!binary_opt_in(|_| None));
         assert!(binary_opt_in(|n| (n == "VICTORY_BVH_BUILDER").then(|| "1".to_owned())));
         assert!(binary_opt_in(|n| (n == "VICTORY_BINARY_SHADERS").then(|| "1".to_owned())));
@@ -961,6 +962,7 @@ mod tests {
 
     #[test]
     fn pipelines_keep_their_shaders() {
+        let _serial = crate::test_serial::lock();
         let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
         let none = || Bytecode {
             code: std::ptr::null(),
@@ -1007,6 +1009,7 @@ mod tests {
     /// topology, render target and depth formats: 0x2b0 bytes.
     #[test]
     fn streams_yield_their_shaders() {
+        let _serial = crate::test_serial::lock();
         let (ms, ps) = ([9u8; 7], [4u8; 5]);
         let mut stream = vec![0u8; 0x2b0];
         let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());

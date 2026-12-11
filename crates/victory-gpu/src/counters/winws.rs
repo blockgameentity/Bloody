@@ -113,6 +113,7 @@ pub fn process_age() -> Option<f64> {
 mod tests {
     #[test]
     fn the_walk_sees_a_touched_private_allocation_and_the_process_age_is_small() {
+        let _serial = crate::test_serial::lock();
         let mut v = vec![0u8; 8 << 20];
         for i in (0..v.len()).step_by(4096) {
             v[i] = 1;

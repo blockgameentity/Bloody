@@ -228,6 +228,7 @@ mod tests {
 
     #[test]
     fn the_first_compile_always_starts_and_others_need_ram_and_a_slot() {
+        let _serial = crate::test_serial::lock();
         assert!(may_start(0, 3, Some(0), 6144));
         assert!(may_start(1, 3, Some(8000), 6144));
         assert!(!may_start(1, 3, Some(4000), 6144));
@@ -240,6 +241,7 @@ mod tests {
 
     #[test]
     fn cgroup_headroom_is_the_tightest_limited_level() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse_limit("max\n"), None);
         assert_eq!(parse_limit("23622320128\n"), Some(23_622_320_128));
         let gib = 1u64 << 30;
@@ -256,6 +258,7 @@ mod tests {
 
     #[test]
     fn mem_available_is_read_in_mib() {
+        let _serial = crate::test_serial::lock();
         let text = "MemTotal:       32768000 kB\nMemFree:         1000 kB\nMemAvailable:   25165824 kB\n";
         assert_eq!(mem_available_mib(text), Some(24576));
         assert_eq!(mem_available_mib("MemTotal: 1 kB\n"), None);
@@ -263,6 +266,7 @@ mod tests {
 
     #[test]
     fn swap_and_pressure_are_read() {
+        let _serial = crate::test_serial::lock();
         let status = "Name:\tvictory\nVmRSS:\t 2097152 kB\nVmSwap:\t  524288 kB\n";
         assert_eq!(status_mib(status, "VmRSS"), Some(2048));
         assert_eq!(status_mib(status, "VmSwap"), Some(512));
@@ -274,6 +278,7 @@ mod tests {
 
     #[test]
     fn permits_count_up_and_down() {
+        let _serial = crate::test_serial::lock();
         // The first compile always starts; a second would wait for free RAM, which
         // a loaded test machine may not have, so only the count of the first is checked.
         let a = acquire();

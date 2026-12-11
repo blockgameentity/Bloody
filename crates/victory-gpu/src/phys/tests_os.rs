@@ -58,6 +58,7 @@ fn fill(view: &View, pages: u64) {
 
 #[test]
 fn a_view_of_a_real_backing_reads_the_bytes_the_title_address_does() {
+    let _serial = crate::test_serial::lock();
     // Two real mappings of one backing, as the XMem books show a texture pool
     // mapped twice; the chunk translation compared on actual memory.
     let len = 64 * PG;
@@ -90,6 +91,7 @@ fn a_view_of_a_real_backing_reads_the_bytes_the_title_address_does() {
 
 #[test]
 fn a_view_keeps_the_import_alignment_and_the_offset_for_any_start() {
+    let _serial = crate::test_serial::lock();
     let len = 512 * PG; // 2 MiB
     let b = TestBacking::new(len);
     let whole = map_view(b.0, 0, len, PG).unwrap();
@@ -110,6 +112,7 @@ fn a_view_keeps_the_import_alignment_and_the_offset_for_any_start() {
 
 #[test]
 fn an_odd_tail_is_not_served_and_the_served_part_compares_equal() {
+    let _serial = crate::test_serial::lock();
     // A 100 KiB backing seen at `t` with a 64 KiB import alignment: the first
     // 64 KiB are served by a window, the 36 KiB tail is left to the old path.
     let len = 100 << 10;
@@ -126,6 +129,7 @@ fn an_odd_tail_is_not_served_and_the_served_part_compares_equal() {
 
 #[test]
 fn aliases_of_one_real_backing_resolve_to_one_identity() {
+    let _serial = crate::test_serial::lock();
     // Two views of the same pages at two addresses: the lookup names the same
     // (backing, offset) for both, so the texture/chunk caches share one entry.
     static RUNS: parking_lot::Mutex<Vec<PhysRun>> = parking_lot::Mutex::new(Vec::new());
@@ -149,6 +153,7 @@ fn aliases_of_one_real_backing_resolve_to_one_identity() {
 
 #[test]
 fn resident_bytes_counts_what_was_touched() {
+    let _serial = crate::test_serial::lock();
     let len = 64 * PG;
     let b = TestBacking::new(len);
     let v = map_view(b.0, 0, len, PG).unwrap();

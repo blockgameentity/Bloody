@@ -76,6 +76,7 @@ mod tests {
 
     #[test]
     fn the_switch_parses_and_defaults_off() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse(None), None);
         assert_eq!(parse(Some("")), None);
         assert_eq!(parse(Some("x")), None);
@@ -85,6 +86,7 @@ mod tests {
 
     #[test]
     fn a_world_frame_is_a_frame_with_hundreds_of_commands() {
+        let _serial = crate::test_serial::lock();
         assert!(!is_world(0, 10_000));
         assert!(!is_world(1000, 5_000), "a loading screen: few commands per frame");
         assert!(is_world(1, 4_000));

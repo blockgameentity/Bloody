@@ -69,6 +69,7 @@ mod tests {
 
     #[test]
     fn layouts_map_to_a_handoff_or_a_named_refusal() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(handoff(&image(5, true)), Ok(Handoff::ReadOnly));
         for l in [0, 1, 2, 3, 4, 6, 7, 1_000_001_002, 1_000_241_000, 1_000_314_001] {
             assert_eq!(handoff(&image(l, true)), Ok(Handoff::General), "layout {l}");
@@ -82,6 +83,7 @@ mod tests {
 
     #[test]
     fn overlapping_device_ranges_are_refused() {
+        let _serial = crate::test_serial::lock();
         assert!(check_disjoint(&vec![(0x1000, 0x100, 1), (0x1100, 0x10, 2)]).is_ok(), "touching is fine");
         let e = check_disjoint(&vec![(0x1000, 0x101, 1), (0x1100, 0x10, 2)]).unwrap_err();
         assert!(e.contains("overlap"), "{e}");

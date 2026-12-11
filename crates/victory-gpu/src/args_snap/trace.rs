@@ -137,6 +137,7 @@ mod tests {
 
     #[test]
     fn watch_addresses_parse_and_match_by_range() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(parse_watch("0xf34dab40e0, f37768ffc0,zz"), vec![0xf3_4dab_40e0, 0xf3_7768_ffc0]);
         assert!(covers(0x1000, 0x40, 0x103f));
         assert!(!covers(0x1000, 0x40, 0x1040));
@@ -145,6 +146,7 @@ mod tests {
 
     #[test]
     fn a_slot_line_names_the_descriptor_and_where_it_maps() {
+        let _serial = crate::test_serial::lock();
         let line = format_slot(0xf000, 3, "uav", Some([1, 2, 3, 4]), Some(0x5_0000), Some((0x77, 0x40, 0x100)));
         assert_eq!(
             line,

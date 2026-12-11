@@ -9,6 +9,7 @@ fn paths(dump: &DumpPlan) -> Vec<&str> {
 
 #[test]
 fn each_kind_of_target_gets_the_file_its_values_need() {
+    let _serial = crate::test_serial::lock();
     let passes = [
         PassInput::color(0, "PS_DepthPass", 1920, 1080),
         PassInput::color(1, "PS_Tonemap", 1920, 1080).with_format(numbers::r16g16b16a16_sfloat()),
@@ -50,6 +51,7 @@ fn each_kind_of_target_gets_the_file_its_values_need() {
 
 #[test]
 fn a_depth_attachment_is_linearised_into_its_own_file() {
+    let _serial = crate::test_serial::lock();
     let passes = [
         PassInput::color(0, "PS_Main", 1920, 1080).with_depth(numbers::d32_sfloat()),
         // A depth-only pass: its colour format is the depth format.
@@ -80,6 +82,7 @@ fn a_depth_attachment_is_linearised_into_its_own_file() {
 
 #[test]
 fn a_pass_that_drew_nothing_gets_a_note_and_no_file() {
+    let _serial = crate::test_serial::lock();
     let passes = [
         PassInput::color(0, "PS_Sky", 1920, 1080).unwritten(),
         PassInput::color(1, "PS_Main", 0, 1080),
@@ -108,6 +111,7 @@ fn a_pass_that_drew_nothing_gets_a_note_and_no_file() {
 
 #[test]
 fn a_pass_with_no_attachment_is_not_a_panic() {
+    let _serial = crate::test_serial::lock();
     let mut pass = PassInput::color(0, "PS_Dispatch", 160, 160);
     pass.format = None;
     let dump = plan(&[pass]);
@@ -129,6 +133,7 @@ fn a_pass_with_no_attachment_is_not_a_panic() {
 
 #[test]
 fn two_passes_into_the_same_target_do_not_overwrite_each_other() {
+    let _serial = crate::test_serial::lock();
     let passes = [
         PassInput::color(0, "PS_Main", 64, 64),
         PassInput::color(0, "PS_Main", 64, 64),
@@ -158,6 +163,7 @@ fn two_passes_into_the_same_target_do_not_overwrite_each_other() {
 
 #[test]
 fn the_index_lists_every_pass_with_its_name_format_size_and_stats() {
+    let _serial = crate::test_serial::lock();
     let stats = Stats {
         nan: 3,
         infinite: 1,
@@ -201,6 +207,7 @@ fn the_index_lists_every_pass_with_its_name_format_size_and_stats() {
 
 #[test]
 fn a_name_cannot_break_the_page_or_the_file_name() {
+    let _serial = crate::test_serial::lock();
     let pass = PassInput::color(0, "PS_<script>alert(\"x\")</script>", 8, 8);
     let dump = plan(&[pass]);
     assert!(!dump.index_html.contains("<script>"));

@@ -71,6 +71,7 @@ fn sample_sr_inputs(render: [u32; 2], output: [u32; 2]) -> SrEvalInputs {
 
 #[test]
 fn honest_capability_reasons_for_sr_and_fg() {
+    let _serial = crate::test_serial::lock();
     // Non-NVIDIA GPU -> needs an NVIDIA RTX card
     assert_eq!(
         probe_capability(0x1002, false, None),
@@ -137,6 +138,7 @@ fn honest_capability_reasons_for_sr_and_fg() {
 
 #[test]
 fn mfg_multi_frame_counts_dynamic_hysteresis_and_subframe_pacing() {
+    let _serial = crate::test_serial::lock();
     assert_eq!(FrameGenMode::multi_frame_count(2), 1);
     assert_eq!(FrameGenMode::multi_frame_count(3), 2);
     assert_eq!(FrameGenMode::multi_frame_count(4), 3);
@@ -171,6 +173,7 @@ fn mfg_multi_frame_counts_dynamic_hysteresis_and_subframe_pacing() {
 
 #[test]
 fn dlss_ray_reconstruction_validates_inputs_and_requires_ray_tracing() {
+    let _serial = crate::test_serial::lock();
     let missing = LoadError::MissingLibrary("missing".to_owned());
     assert_eq!(
         probe_rr_capability(false, NVIDIA_VENDOR_ID, true, None, true),
@@ -235,6 +238,7 @@ fn dlss_ray_reconstruction_validates_inputs_and_requires_ray_tracing() {
 
 #[test]
 fn dlss_sr_validates_formats_storage_usage_and_extents() {
+    let _serial = crate::test_serial::lock();
     let cfg = DlssSrConfig {
         enabled: true,
         mode: Mode::Quality,
@@ -306,6 +310,7 @@ fn dlss_sr_validates_formats_storage_usage_and_extents() {
 
 #[test]
 fn dlss_sr_lazy_feature_creation_and_resize_recreation() {
+    let _serial = crate::test_serial::lock();
     let mut ctx = DlssSrContext::default();
     assert!(!ctx.has_feature());
     assert_eq!(ctx.active_spec(), None);
@@ -343,6 +348,7 @@ fn dlss_sr_lazy_feature_creation_and_resize_recreation() {
 
 #[test]
 fn dlss_fg_captures_pre_overlay_3d_plane_from_d2_dispatch() {
+    let _serial = crate::test_serial::lock();
     let mut fg = DlssFgContext::default();
     assert!(!fg.is_enabled());
     fg.set_enabled(true);
@@ -385,6 +391,7 @@ fn dlss_fg_captures_pre_overlay_3d_plane_from_d2_dispatch() {
 
 #[test]
 fn loader_gracefully_handles_missing_and_present_ngx_shared_object() {
+    let _serial = crate::test_serial::lock();
     assert!(!NgxLibrary::is_success(NGX_RESULT_FAIL));
     assert!(NgxLibrary::is_success(NGX_RESULT_SUCCESS));
 

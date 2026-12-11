@@ -74,6 +74,7 @@ mod tests {
 
     #[test]
     fn unset_empty_and_zero_are_inert() {
+        let _serial = crate::test_serial::lock();
         assert!(!is_on(None));
         assert!(!is_on(Some(OsStr::new(""))));
         assert!(!is_on(Some(OsStr::new("0"))));
@@ -81,6 +82,7 @@ mod tests {
 
     #[test]
     fn any_other_value_asks_for_the_report() {
+        let _serial = crate::test_serial::lock();
         for value in ["1", "true", "yes", "2"] {
             assert!(is_on(Some(OsStr::new(value))), "{value}");
         }
@@ -88,6 +90,7 @@ mod tests {
 
     #[test]
     fn the_device_half_is_a_seam_and_says_so() {
+        let _serial = crate::test_serial::lock();
         // Nothing makes a buffer: the constructor is the documented, unused
         // place where the device side would land.
         assert!(open().is_none());

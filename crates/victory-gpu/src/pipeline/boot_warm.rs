@@ -350,6 +350,7 @@ mod tests {
 
     #[test]
     fn parse_and_merge_hot_hashes_deduplicates_prioritizes_current_and_caps() {
+        let _serial = crate::test_serial::lock();
         let parsed = parse_hot_hashes("ABCD1234abcd1234 bad\n# comment\n1111222233334444 abcd1234abcd1234\n");
         assert_eq!(parsed, vec!["abcd1234abcd1234", "1111222233334444"]);
 
@@ -366,6 +367,7 @@ mod tests {
 
     #[test]
     fn flush_to_path_merges_and_persists_atomically() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join(format!("victory-boot-warm-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("hot-shaders.txt");
@@ -379,6 +381,7 @@ mod tests {
 
     #[test]
     fn stop_gate_is_a_clock_not_a_frame_count() {
+        let _serial = crate::test_serial::lock();
         let max = Duration::from_secs(90);
         assert!(!should_stop(Duration::ZERO, max));
         assert!(!should_stop(Duration::from_secs(89), max));

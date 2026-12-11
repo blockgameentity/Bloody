@@ -367,6 +367,7 @@ mod tests {
 
     #[test]
     fn warm_status_formats_thousands_eta_and_hides_when_complete() {
+        let _serial = crate::test_serial::lock();
         let mid = WarmStatus {
             active: true,
             done: 1240,
@@ -396,6 +397,7 @@ mod tests {
 
     #[test]
     fn book_writer_appends_unique_pipelines_and_reads_back_in_order() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join(format!(
             "victory-warm-book-{}",
             std::process::id()

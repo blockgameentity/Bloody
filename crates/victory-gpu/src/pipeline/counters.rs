@@ -202,6 +202,7 @@ mod tests {
 
     #[test]
     fn the_totals_are_a_flat_object_of_numbers() {
+        let _serial = crate::test_serial::lock();
         let text = json(&Seen::default());
         assert!(text.starts_with("{\"lookups\":") && text.ends_with('}'));
         assert!(text.contains("\"keys\":0,"));

@@ -221,6 +221,7 @@ mod tests {
     /// pair has none.
     #[test]
     fn the_changed_span_is_the_first_and_last_differing_byte() {
+        let _serial = crate::test_serial::lock();
         let then = vec![7u8; 10_000];
         assert_eq!(changed_span(&then, &then), None);
         let mut now = then.clone();

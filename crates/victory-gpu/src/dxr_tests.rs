@@ -50,6 +50,7 @@ use super::*;
 
     #[test]
     fn sizes_are_answered_unless_switched_off() {
+        let _serial = crate::test_serial::lock();
         assert!(parse_answers(None));
         assert!(parse_answers(Some("1")));
         assert!(!parse_answers(Some(" 0 ")));
@@ -57,6 +58,7 @@ use super::*;
 
     #[test]
     fn only_the_two_methods_are_wrapped() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(wrapper_of(BATCHED_SYMBOL).map(|w| w.0), Some(BATCHED));
         assert_eq!(wrapper_of(PREBUILD_SYMBOL).map(|w| w.0), Some(PREBUILD));
         assert_eq!(wrapper_of("?SomethingElse@XboxBvhBuilder@@QEAAXXZ"), None);
@@ -64,6 +66,7 @@ use super::*;
 
     #[test]
     fn a_batched_element_holds_its_postbuild_descs() {
+        let _serial = crate::test_serial::lock();
         let desc = desc_bytes(0xd_6000_8700, 0xa, 1, 0xd_1000_6ed0);
         let e = element_bytes(&desc, 1, 0x5f_f000_5d50);
         let got = Element::parse(&e).unwrap();
@@ -78,6 +81,7 @@ use super::*;
 
     #[test]
     fn sizes_follow_from_counts_not_from_addresses() {
+        let _serial = crate::test_serial::lock();
         let inputs = |flags, descs| Inputs {
             top: false,
             flags,
@@ -103,6 +107,7 @@ use super::*;
 
     #[test]
     fn told_sizes_are_bounded() {
+        let _serial = crate::test_serial::lock();
         let mut told = Told::default();
         for key in 0..TOLD as u64 + 10 {
             told.put(key, key + 1);
@@ -116,6 +121,7 @@ use super::*;
 
     #[test]
     fn a_late_store_stays_off_an_answered_slot() {
+        let _serial = crate::test_serial::lock();
         let _guard = TEST_LOCK.lock();
         reset_slots();
         let title = Box::new([0x11u8; 32]);
@@ -151,6 +157,7 @@ use super::*;
 
     #[test]
     fn a_compacted_size_is_answered_with_what_the_builder_said() {
+        let _serial = crate::test_serial::lock();
         let _guard = TEST_LOCK.lock();
         reset_slots();
         let post = |slot: u64, kind: u32| {
@@ -202,6 +209,7 @@ use super::*;
 
     #[test]
     fn a_build_over_another_is_left_out_of_the_call() {
+        let _serial = crate::test_serial::lock();
         let _guard = TEST_LOCK.lock();
         reset_slots();
         REAL[PREBUILD].store(told as *const () as usize, Ordering::Relaxed);
@@ -224,6 +232,7 @@ use super::*;
 
     #[test]
     fn sizes_are_answered_without_the_builder() {
+        let _serial = crate::test_serial::lock();
         // `answers()` reads only `VICTORY_BVH_SIZE_ANSWER`, never the builder opt-in.
         assert!(parse_answers(None));
         assert!(!parse_answers(Some("0")));

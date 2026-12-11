@@ -89,6 +89,7 @@ mod tests {
 
     #[test]
     fn the_flag_follows_guards_and_nests() {
+        let _serial = crate::test_serial::lock();
         static L: TrackedRw<u32> = TrackedRw::new(0, || {});
         assert!(!any());
         let a = L.read();
@@ -105,6 +106,7 @@ mod tests {
 
     #[test]
     fn try_write_fails_while_a_reader_holds_and_the_flag_is_per_thread() {
+        let _serial = crate::test_serial::lock();
         static L: TrackedRw<u32> = TrackedRw::new(0, || {});
         let r = L.read();
         assert!(L.try_write().is_none());

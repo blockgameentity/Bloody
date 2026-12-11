@@ -90,6 +90,7 @@ mod tests {
 
     #[test]
     fn hashes_and_ranges_parse() {
+        let _serial = crate::test_serial::lock();
         let s = Skip::parse("ABC, def", "66:10-20,67:5");
         assert_eq!(s.hashes, vec!["abc".to_owned(), "def".to_owned()]);
         assert_eq!(s.ranges, vec![(66, 10, 20), (67, 5, 5)]);
@@ -98,6 +99,7 @@ mod tests {
 
     #[test]
     fn only_draws_in_a_range_are_left_out() {
+        let _serial = crate::test_serial::lock();
         let sub = vec![CmdRec::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }, CmdRec::EndRendering, CmdRec::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }];
         let s = Skip::parse("", "4:0-1");
         assert_eq!(s.drawn_out(4, &sub, &Meta::default()), BTreeSet::from([0]));
@@ -111,6 +113,7 @@ mod stream_tests {
 
     #[test]
     fn streams_parse_singles_and_ranges() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(Skip::streams("56, 60..62,x"), vec![56, 60, 61, 62]);
         assert!(Skip::streams("").is_empty());
     }

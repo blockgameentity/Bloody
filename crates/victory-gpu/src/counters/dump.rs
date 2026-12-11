@@ -119,18 +119,21 @@ mod tests {
 
     #[test]
     fn the_sample_times_default_and_parse() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(sample_times(), vec![20, 40, 60, 90]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn the_process_has_an_age() {
+        let _serial = crate::test_serial::lock();
         let age = process_age().expect("/proc is there on linux");
         assert!((0.0..3600.0).contains(&age), "{age}");
     }
 
     #[test]
     fn the_file_is_a_flat_object_of_integers() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join(format!("victory-counters-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("c.json");

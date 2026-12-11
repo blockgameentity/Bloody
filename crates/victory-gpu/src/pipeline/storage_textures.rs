@@ -248,6 +248,7 @@ mod tests {
 
     #[test]
     fn clear_storage_slot_if_only_clears_matching_view_raw() {
+        let _serial = crate::test_serial::lock();
         let slot = STORAGE_PLACED_BASE + 9;
         record_storage_slot_view(slot, 0xAAAA_BBBB);
         clear_storage_slot_if(slot, 0x1234_5678);
@@ -258,6 +259,7 @@ mod tests {
 
     #[test]
     fn storage_slots_are_independent_of_sampled_slots_and_cleared_on_forget() {
+        let _serial = crate::test_serial::lock();
         let res = 0x7777_0000usize;
         let desc = ResourceDesc::sampled(39, 240, 135).with_mips_and_flags(1, 0x4);
         {

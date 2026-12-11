@@ -180,6 +180,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_does_not_see_later_changes() {
+        let _serial = crate::test_serial::lock();
         let a = list(0x1000);
         edit(a, |d| d.stride = Some(16));
         let before = snapshot(a);
@@ -192,6 +193,7 @@ mod tests {
 
     #[test]
     fn a_pass_keeps_the_state_it_opened_with() {
+        let _serial = crate::test_serial::lock();
         let a = list(0x2000);
         edit(a, |d| d.stride = Some(20));
         note_pass_open(a);
@@ -206,6 +208,7 @@ mod tests {
 
     #[test]
     fn null_bind_history_keeps_its_original_state_and_is_taken_once() {
+        let _serial = crate::test_serial::lock();
         let a = list(0x2800);
         edit(a, |d| d.topology = Some(4));
         note_null_bind(a);
@@ -219,6 +222,7 @@ mod tests {
 
     #[test]
     fn lists_do_not_share_state() {
+        let _serial = crate::test_serial::lock();
         let (a, b) = (list(0x3000), list(0x3008));
         edit(a, |d| d.topology = Some(17));
         assert_eq!(snapshot(b).topology, None);

@@ -99,6 +99,7 @@ mod tests {
 
     #[test]
     fn rectangles_are_triangles_with_a_stage() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(of(RECTANGLES), Topology { vulkan: 4, rects: true });
         assert_eq!(of(5), Topology { vulkan: 5, rects: false });
         assert_eq!(of(99), Topology { vulkan: 4, rects: false });
@@ -106,6 +107,7 @@ mod tests {
 
     #[test]
     fn unknown_topologies_are_one_class() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(normal(9), normal(4));
         assert_ne!(normal(RECTANGLES), normal(4));
     }

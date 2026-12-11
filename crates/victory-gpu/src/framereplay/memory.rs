@@ -187,6 +187,7 @@ mod tests {
 
     #[test]
     fn windows_that_continue_each_other_are_one_region() {
+        let _serial = crate::test_serial::lock();
         let recs = [
             rec(1, 0x3000, 0x1000, Some(0x9000_3000)),
             rec(1, 0x0000, 0x1000, Some(0x9000_0000)),
@@ -209,6 +210,7 @@ mod tests {
 
     #[test]
     fn an_aliased_window_is_taken_from_its_first_owner_only() {
+        let _serial = crate::test_serial::lock();
         let recs = [rec(1, 0, 0x3000, Some(0x9000_0000)), rec(1, 0x2000, 0x2000, Some(0x9000_2000))];
         let g = groups(&recs);
         assert_eq!(g.len(), 1, "{g:?}");
@@ -217,6 +219,7 @@ mod tests {
 
     #[test]
     fn a_device_address_that_does_not_continue_splits_the_region() {
+        let _serial = crate::test_serial::lock();
         let recs = [rec(1, 0, 0x1000, Some(0x1000_0000)), rec(1, 0x1000, 0x1000, Some(0x5000_0000))];
         assert_eq!(groups(&recs).len(), 2);
     }

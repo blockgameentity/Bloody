@@ -117,6 +117,7 @@ mod tests {
 
     #[test]
     fn bytes_come_back_from_the_unlinked_file() {
+        let _serial = crate::test_serial::lock();
         let dir = tempfile::tempdir().unwrap();
         let s = Spill::create(dir.path()).unwrap();
         s.put_image(7, 3, &[1, 2, 3, 4]);

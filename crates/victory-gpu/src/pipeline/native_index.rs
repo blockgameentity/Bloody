@@ -304,6 +304,7 @@ mod tests {
 
     #[test]
     fn a_saved_index_reads_back_only_for_its_archive() {
+        let _serial = crate::test_serial::lock();
         let dir = std::env::temp_dir().join(format!("vnix-{}", std::process::id()));
         let path = dir.join("shaders.rpf.bin");
         let entries = vec![

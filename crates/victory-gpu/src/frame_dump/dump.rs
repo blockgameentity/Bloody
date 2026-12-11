@@ -143,6 +143,7 @@ mod tests {
 
     #[test]
     fn a_pass_whose_target_decodes_gets_its_numbers() {
+        let _serial = crate::test_serial::lock();
         let mut bytes = float_texel([0.0, 0.0, 0.0, 1.0]);
         bytes.extend(float_texel([8.0, -2.0, 0.5, 1.0]));
         let source = One { image: 0xaa, bytes };
@@ -163,6 +164,7 @@ mod tests {
 
     #[test]
     fn a_nan_is_counted_and_does_not_become_a_range() {
+        let _serial = crate::test_serial::lock();
         let mut bytes = float_texel([f32::NAN, 0.0, 0.0, 1.0]);
         bytes.extend(float_texel([1.0, 0.0, 0.0, 1.0]));
         let source = One { image: 7, bytes };
@@ -182,6 +184,7 @@ mod tests {
     /// that reads like a measurement.
     #[test]
     fn an_unread_or_unreadable_target_is_not_probed() {
+        let _serial = crate::test_serial::lock();
         let source = One { image: 1, bytes: float_texel([0.0; 4]) };
         let unknown_image = pass(0, "PS_A", 2, numbers::r32g32b32a32_sfloat());
         let integer = pass(1, "CS_Opaque", 1, numbers::r32_uint());
@@ -197,6 +200,7 @@ mod tests {
     /// says so on every row.
     #[test]
     fn the_default_source_reads_nothing() {
+        let _serial = crate::test_serial::lock();
         let out = probe_inputs(
             vec![pass(0, "PS_A", 1, numbers::r32g32b32a32_sfloat())],
             &FLOAT,

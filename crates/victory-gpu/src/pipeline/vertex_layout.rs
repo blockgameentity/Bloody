@@ -107,6 +107,7 @@ mod tests {
 
     #[test]
     fn a_packed_vertex_shrinks_its_attributes_to_fit_the_stride() {
+        let _serial = crate::test_serial::lock();
         // pos:3, rgba8:4, uv:2 in 24 bytes.
         let got = described(&[(0, 3), (1, 4), (2, 2)], 24, &Arc::default());
         let offsets: Vec<u32> = got.iter().map(|a| a.3).collect();
@@ -116,6 +117,7 @@ mod tests {
 
     #[test]
     fn the_titles_elements_win_when_they_match_in_count() {
+        let _serial = crate::test_serial::lock();
         let elements: Arc<[(u32, u32, u32)]> = [(6, 0, 0), (16, 12, 0)].into();
         let got = described(&[(0, 4), (1, 4)], 20, &elements);
         assert_eq!(got.iter().map(|a| a.3).collect::<Vec<_>>(), [0, 12]);
@@ -123,6 +125,7 @@ mod tests {
 
     #[test]
     fn eight_byte_3d_vertex_uses_r16g16b16a16_sfloat_without_pso() {
+        let _serial = crate::test_serial::lock();
         let got = described(&[(8, 3)], 8, &Arc::default());
         assert_eq!(got, vec![(8, 4, 97, 0)]);
         // 2-component 8-byte vertex still stays R32G32_SFLOAT (103).
@@ -132,6 +135,7 @@ mod tests {
 
     #[test]
     fn integer_elements_set_their_bit() {
+        let _serial = crate::test_serial::lock();
         // DXGI 6 is R32G32B32_FLOAT, 30 R8G8B8A8_UINT, 31 R8G8B8A8_SNORM, 42 R32_UINT.
         assert_eq!(integer_inputs(&[(6, 0, 0), (30, 12, 0), (31, 16, 0), (42, 20, 0)]), 0b1010);
         assert_eq!(integer_inputs(&[]), 0);

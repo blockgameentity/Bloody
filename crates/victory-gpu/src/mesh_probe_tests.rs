@@ -4,6 +4,7 @@
 
 #[test]
 fn the_mesh_probe_agrees_on_its_slot_and_layout() {
+    let _serial = crate::test_serial::lock();
     use victory_spirv_emit::emitter::mesh_probe as emit;
     use victory_vulkan::mesh_probe as host;
     assert_eq!(emit::SLOT, host::SLOT);

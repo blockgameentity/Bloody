@@ -156,6 +156,7 @@ mod tests {
 
     #[test]
     fn the_most_blocked_small_job_goes_first_and_presented_binds_weigh_more() {
+        let _serial = crate::test_serial::lock();
         let order = Arc::new(Mutex::new(Vec::new()));
         let push = pusher(&order);
         let mut q = Queue::default();
@@ -184,6 +185,7 @@ mod tests {
 
     #[test]
     fn tier_beats_urgency_and_ties_keep_arrival_order() {
+        let _serial = crate::test_serial::lock();
         let order = Arc::new(Mutex::new(Vec::new()));
         let push = pusher(&order);
         let mut q = Queue::default();
@@ -197,6 +199,7 @@ mod tests {
 
     #[test]
     fn a_giant_is_served_after_aging_pops_even_under_a_stream_of_small_jobs() {
+        let _serial = crate::test_serial::lock();
         let order = Arc::new(Mutex::new(Vec::new()));
         let push = pusher(&order);
         let mut q = Queue::default();
@@ -216,6 +219,7 @@ mod tests {
 
     #[test]
     fn a_deep_aged_queue_still_serves_a_new_critical_job_first() {
+        let _serial = crate::test_serial::lock();
         let order = Arc::new(Mutex::new(Vec::new()));
         let push = pusher(&order);
         let mut q = Queue::default();
@@ -243,6 +247,7 @@ mod tests {
 
     #[test]
     fn a_bound_first_queue_serves_asked_for_jobs_before_primed_ones() {
+        let _serial = crate::test_serial::lock();
         let order = Arc::new(Mutex::new(Vec::new()));
         let push = pusher(&order);
         let mut q = Queue::bound_first();
@@ -272,6 +277,7 @@ mod tests {
 
     #[test]
     fn the_same_pushes_always_pop_in_the_same_order() {
+        let _serial = crate::test_serial::lock();
         let run = || {
             let order = Arc::new(Mutex::new(Vec::new()));
             let push = pusher(&order);

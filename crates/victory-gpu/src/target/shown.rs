@@ -427,6 +427,7 @@ mod tests {
 
     #[test]
     fn summarize_rgba_tracks_nonzero_rgb_and_channel_bounds() {
+        let _serial = crate::test_serial::lock();
         let cleared = [0, 0, 0, 255, 0, 0, 0, 255];
         let s0 = summarize_rgba(2, 1, &cleared);
         assert_eq!(s0.non_zero_px, 0);
@@ -455,6 +456,7 @@ mod tests {
 
     #[test]
     fn resolve_target_key_never_falls_back_for_explicit_pass_targets() {
+        let _serial = crate::test_serial::lock();
         let prev = *LAST_COLOR.lock();
         *LAST_COLOR.lock() = Some(0xDEAD_0001);
         let err = resolve_target_key(Some(0xBEEF_0002), false).unwrap_err();
@@ -465,6 +467,7 @@ mod tests {
 
     #[test]
     fn float_readback_stats_flow_into_rgba_summary() {
+        let _serial = crate::test_serial::lock();
         // 4 RGBA32F pixels: NaN, +Inf, negative, and valid positive.
         let mut f32_bytes = Vec::new();
         for px in [

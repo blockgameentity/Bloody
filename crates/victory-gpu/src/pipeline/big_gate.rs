@@ -67,6 +67,7 @@ mod tests {
 
     #[test]
     fn the_first_always_enters_others_need_a_slot_and_no_pressure() {
+        let _serial = crate::test_serial::lock();
         assert!(admits(0, 1, || true));
         assert!(!admits(1, 1, || false));
         assert!(admits(1, 4, || false));

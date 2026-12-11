@@ -5,6 +5,7 @@ use crate::pipeline::async_make::Lane;
 
 #[test]
 fn mid_sized_core_compute_shaders_avoid_big_compute_starvation() {
+    let _serial = crate::test_serial::lock();
     assert_eq!(lane_for_container(8_540), Lane::Compute);
     assert_eq!(lane_for_container(13_180), Lane::Compute);
     assert_eq!(lane_for_container(BIG_COMPUTE_CONTAINER), Lane::Compute);
@@ -25,6 +26,7 @@ fn mid_sized_core_compute_shaders_avoid_big_compute_starvation() {
 
 #[test]
 fn raytracing_compute_queues_behind_lighting_and_culling() {
+    let _serial = crate::test_serial::lock();
     let big = 545 * 1024;
     for critical in [
         "tiled_lighting:CS_ClusterLightsWorldSpace",
@@ -77,12 +79,14 @@ fn raytracing_compute_queues_behind_lighting_and_culling() {
 
 #[test]
 fn only_multi_mib_compiles_hold_the_serializing_lock() {
+    let _serial = crate::test_serial::lock();
     assert!(SERIALIZED_SPIRV > 512 * 1024);
     assert!(SERIALIZED_SPIRV > GIANT_SPIRV);
 }
 
 #[test]
 fn culling_kernels_are_args_producers() {
+    let _serial = crate::test_serial::lock();
     assert!(args_producer(Some("meshlet_culling:CS_BatchCullInitArgs")));
     assert!(args_producer(Some("InstanceCulling:CS_Tree_BatchCull")));
     assert!(!args_producer(Some("sky_scattering:CS_Foo")));
@@ -93,6 +97,7 @@ fn culling_kernels_are_args_producers() {
 /// or to create a compute pipeline: each appears once in this file.
 #[test]
 fn translation_and_creation_have_one_call_site() {
+    let _serial = crate::test_serial::lock();
     let src = include_str!("compute.rs");
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     assert_eq!(code.matches("translate_or_cached(").count(), 1);

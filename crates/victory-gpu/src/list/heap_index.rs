@@ -126,6 +126,7 @@ mod tests {
 
     #[test]
     fn index_is_the_descriptor_number() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(index_of(0x1000 + 96, 0x1000, 32, 1000), Some(3));
         assert_eq!(index_of(0x1000 + 100, 0x1000, 32, 1000), None);
         assert_eq!(index_of(0x0fff, 0x1000, 32, 1000), None);
@@ -134,6 +135,7 @@ mod tests {
 
     #[test]
     fn reach_past_the_cap_falls_back() {
+        let _serial = crate::test_serial::lock();
         assert!(fits(341_410, 4096));
         assert!(fits(HEAP_USER_SLOTS - 4, 4));
         assert!(!fits(HEAP_USER_SLOTS - 3, 4));
@@ -149,6 +151,7 @@ mod tests {
 
     #[test]
     fn a_signature_past_32_parameters_stays_legacy() {
+        let _serial = crate::test_serial::lock();
         let mut roots = [Root::None; 40];
         roots[0] = Root::Address(0x1000);
         roots[35] = Root::Constants;
@@ -159,6 +162,7 @@ mod tests {
 
     #[test]
     fn a_table_outside_the_heap_is_legacy_only_when_used() {
+        let _serial = crate::test_serial::lock();
         let mut roots = [Root::None; 3];
         roots[0] = Root::Address(0x10);
         let (_, v) = words(&roots, 0x1000, 32, 100, &[0, 0, 0]);

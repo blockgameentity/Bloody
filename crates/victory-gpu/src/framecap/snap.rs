@@ -186,6 +186,7 @@ mod tests {
 
     #[test]
     fn runs_cover_every_image_once_and_respect_both_limits() {
+        let _serial = crate::test_serial::lock();
         let sizes: Vec<u64> = (0..130).map(|i| if i == 5 { 900 } else { 10 }).collect();
         let r = runs(&sizes, 48, 100);
         let flat: Vec<usize> = r.iter().flat_map(|x| x.clone()).collect();

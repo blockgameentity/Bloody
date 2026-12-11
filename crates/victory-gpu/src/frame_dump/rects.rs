@@ -58,6 +58,7 @@ mod tests {
 
     #[test]
     fn rows_are_the_union_of_each_owners_scissors() {
+        let _serial = crate::test_serial::lock();
         let d = vec![
             ("aaa(PS_A)".to_owned(), Some([0, 96, 2560, 96])),
             ("bbb(PS_B)".to_owned(), Some([0, 0, 2560, 96])),

@@ -102,6 +102,7 @@ mod tests {
 
     #[test]
     fn the_first_dispatch_after_the_reset_and_the_first_tile_draw_are_the_points() {
+        let _serial = crate::test_serial::lock();
         let b = handles::buffer(0x55);
         let mut s0 = Stream::new();
         s0.push(bind(handles::compute(), 2));
@@ -125,6 +126,7 @@ mod tests {
 
     #[test]
     fn nothing_to_snapshot_without_the_kernels() {
+        let _serial = crate::test_serial::lock();
         let mut s = Stream::new();
         s.push(bind(handles::compute(), 9));
         s.push(Command::Dispatch { x: 1, y: 1, z: 1 });

@@ -263,6 +263,7 @@ mod epoch_tests {
 
     #[test]
     fn a_list_recorded_before_a_retract_holds_it_back_until_reset() {
+        let _serial = crate::test_serial::lock();
         set_active();
         let mut list = crate::record::List::new();
         list.push(victory_vulkan::stream::Command::Barrier(vec![]));

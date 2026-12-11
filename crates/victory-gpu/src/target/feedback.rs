@@ -121,6 +121,7 @@ mod tests {
     #[test]
     #[ignore = "microbenchmark"]
     fn host_marking_cost_against_the_shader_feedback_pump() {
+        let _serial = crate::test_serial::lock();
         use std::time::Instant;
         let bits: Vec<AtomicU64> = (0..SAMPLED_MARK_BITS / 64).map(|_| AtomicU64::new(0)).collect();
         let (draws, bound) = (200usize, 35_000u32);
@@ -166,6 +167,7 @@ mod tests {
 
     #[test]
     fn record_keeps_the_newest_mark_per_slot_and_ignores_out_of_range() {
+        let _serial = crate::test_serial::lock();
         record(&[10, 11, SAMPLED_MARK_BITS + 5], 100);
         record(&[10], 50);
         record(&[11], 150);
@@ -175,6 +177,7 @@ mod tests {
 
     #[test]
     fn a_pin_follows_an_eviction_and_doubles_when_it_comes_back_and_goes_again() {
+        let _serial = crate::test_serial::lock();
         let mut t = Thrash::default();
         assert!(!t.pinned(7, 0));
         t.record(7, 1000);
@@ -199,6 +202,7 @@ mod tests {
 mod contract {
     #[test]
     fn the_vulkan_side_and_the_emitter_agree_on_the_header_slot_and_bit_count() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(victory_vulkan::tex_feedback::HEADER_SAMPLED_AT, victory_shader::emit::HEADER_SAMPLED_AT);
         assert_eq!(victory_vulkan::tex_feedback::SAMPLED_MARK_BITS, victory_shader::emit::SAMPLED_MARK_BITS);
         assert_eq!(victory_shader::emit::SAMPLED_MARK_BITS, victory_vulkan::pipeline::SAMPLED_COUNT);
@@ -206,6 +210,7 @@ mod contract {
 
     #[test]
     fn guard_header_slots_never_overlap() {
+        let _serial = crate::test_serial::lock();
         let mut at = [
             victory_devmem::bitmap::HEADER_BITMAP_AT,
             victory_shader::emit::SPARSE_HEADER_BASE_AT,

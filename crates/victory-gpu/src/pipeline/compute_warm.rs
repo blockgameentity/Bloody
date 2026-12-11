@@ -301,6 +301,7 @@ mod tests {
 
     #[test]
     fn hashes_come_from_hot_shaders_pipelines_and_run_logs() {
+        let _serial = crate::test_serial::lock();
         let text = "\
 5fdfc8d9993a7b3b
 not a hash line
@@ -323,6 +324,7 @@ a title compute pipeline is being compiled hash=09df486f72209923 spirv_bytes=160
 
     #[test]
     fn jobs_run_biggest_first_with_a_stable_tie() {
+        let _serial = crate::test_serial::lock();
         let w = |h: &str, b| Wanted { hash: h.into(), spirv_bytes: b };
         let mut jobs = vec![
             Job::new(&w("bbbbbbbbbbbbbbbb", None), vec![0; 10]),

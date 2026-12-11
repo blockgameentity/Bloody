@@ -322,6 +322,7 @@ mod tests {
 
     #[test]
     fn an_srv_over_a_uav_written_range_of_another_key_is_found() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::default();
         assert!(t.bind(Side::Storage, 1, 0x10000, 0x4000, SH, 5).is_empty());
         let found = t.bind(Side::Sampled, 2, 0x10000, 0x4000, SH, 6);
@@ -333,6 +334,7 @@ mod tests {
 
     #[test]
     fn the_same_key_or_a_disjoint_range_is_not_a_hazard() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::default();
         t.bind(Side::Storage, 1, 0x10000, 0x4000, SH, 5);
         assert!(t.bind(Side::Sampled, 1, 0x10000, 0x4000, SH, 6).is_empty());
@@ -342,6 +344,7 @@ mod tests {
 
     #[test]
     fn a_sampled_image_nobody_wrote_is_no_hazard_for_an_srv() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::default();
         t.bind(Side::Sampled, 1, 0x10000, 0x4000, SH, 5);
         assert!(t.bind(Side::Sampled, 2, 0x10000, 0x4000, SH, 6).is_empty());
@@ -351,6 +354,7 @@ mod tests {
 
     #[test]
     fn forget_returns_the_written_flag_and_removes_the_range() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::default();
         t.bind(Side::Storage, 1, 0x10000, 0x4000, SH, 5);
         assert_eq!(t.forget(1), Some((true, 0x10000, 0x14000)));
@@ -360,6 +364,7 @@ mod tests {
 
     #[test]
     fn a_placed_view_of_uav_written_memory_aliases_the_writer() {
+        let _serial = crate::test_serial::lock();
         let mut t = Tracker::default();
         // The tile classifier's committed UAV (key = resource pointer) at 0xf38a200000.
         t.bind(Side::Storage, 0x2004_43fc_800, 0xf3_8a20_0000, 0xf0_0000, SH, 9);

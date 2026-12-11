@@ -76,6 +76,7 @@ mod tests {
 
     #[test]
     fn bytes_split_by_where_the_granule_lives() {
+        let _serial = crate::test_serial::lock();
         let mut l = Ledger::default();
         l.note_read_heat(0, 100, 1, 3); // granule 0: 300 B
         l.note_read_heat(GRANULE, 50, 1, 1); // granule 1: 50 B
@@ -90,6 +91,7 @@ mod tests {
 
     #[test]
     fn one_in_n_draws_is_sampled() {
+        let _serial = crate::test_serial::lock();
         let n = draw_sample();
         let hits = (0..n * 10).filter(|_| sample_draw()).count();
         assert_eq!(hits as u64, 10);

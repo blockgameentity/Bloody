@@ -156,12 +156,14 @@ mod tests {
 
     #[test]
     fn merge_ranges_collapses_overlaps_and_drops_empty() {
+        let _serial = crate::test_serial::lock();
         let merged = merge_ranges(vec![(10, 10), (20, 30), (5, 12), (12, 16), (25, 40)]);
         assert_eq!(merged, vec![(5, 16), (20, 40)]);
     }
 
     #[test]
     fn parallel_scan_matches_sequential_over_large_range() {
+        let _serial = crate::test_serial::lock();
         let mut mem = vec![[0u32; 8]; 5000];
         mem[0][0] = 1;
         mem[2048][1] = 22;
@@ -190,6 +192,7 @@ mod tests {
 
     #[test]
     fn map_jobs_runs_all_items_in_order_past_parallel_threshold() {
+        let _serial = crate::test_serial::lock();
         let jobs: Vec<usize> = (0..600).collect();
         let results = map_jobs(&jobs, |&i| i * 3 + 1);
         let expected: Vec<usize> = (0..600).map(|i| i * 3 + 1).collect();

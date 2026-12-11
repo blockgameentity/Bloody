@@ -132,6 +132,7 @@ Pss:                  10 kB
 
     #[test]
     fn the_text_parses_into_mappings_with_their_sizes() {
+        let _serial = crate::test_serial::lock();
         let v = parse(TEXT);
         assert_eq!(v.len(), 4);
         assert_eq!(v[0].path, "/memfd:victory-xmem (deleted)");
@@ -143,6 +144,7 @@ Pss:                  10 kB
 
     #[test]
     fn pss_goes_to_the_class_and_backing_split_by_bytes() {
+        let _serial = crate::test_serial::lock();
         let v = parse(TEXT);
         // The first mapping: three quarters write-combined, one quarter cached;
         // the second all cached; the rest outside every reservation.

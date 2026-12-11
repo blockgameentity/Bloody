@@ -10,6 +10,7 @@ fn label(p: u64) -> String {
 
 #[test]
 fn the_latches_pick_frames() {
+    let _serial = crate::test_serial::lock();
     let busy = frame(&[(1, false)], 250);
     assert!(Latch::Busy.matches(1, &busy).is_some());
     assert!(Latch::Busy.matches(1, &frame(&[], 199)).is_none());
@@ -24,6 +25,7 @@ fn the_latches_pick_frames() {
 /// is created, no pipeline kept, nothing allocated.
 #[test]
 fn the_hooks_do_nothing_when_off() {
+    let _serial = crate::test_serial::lock();
     assert!(!armed());
     let stages = vec![("vertex".to_owned(), "ab".to_owned(), vec![1u8; 1 << 20])];
     let t = std::time::Instant::now();
@@ -40,6 +42,7 @@ fn the_hooks_do_nothing_when_off() {
 
 #[test]
 fn the_ring_is_kept_for_every_way_a_draw_reads_it() {
+    let _serial = crate::test_serial::lock();
     use super::collect::reads_ring;
     use victory_vulkan::capture::CmdRec;
     let offsets = CmdRec::SetDescriptorOffsets { compute: false, layout: 1, first_set: 0, slots: vec![0], offsets: vec![4096] };
@@ -54,6 +57,7 @@ fn the_ring_is_kept_for_every_way_a_draw_reads_it() {
 
 #[test]
 fn ring_reads_name_each_slice_the_commands_use() {
+    let _serial = crate::test_serial::lock();
     use super::collect::ring_reads;
     use victory_vulkan::capture::CmdRec;
     let a = CmdRec::SetDescriptorOffsets { compute: false, layout: 1, first_set: 0, slots: vec![0], offsets: vec![4096, 4096, 8192] };
@@ -141,6 +145,7 @@ mod twins {
 
     #[test]
     fn a_twin_named_by_a_storage_slot_or_a_copy_is_described_with_its_three_views() {
+        let _serial = crate::test_serial::lock();
         let p = parts();
         assert!(p.records(&BTreeSet::new(), &BTreeSet::new()).is_none(), "nothing names it: not described");
         let (image, views) = p.records(&BTreeSet::new(), &BTreeSet::from([FLOAT])).expect("a storage slot's view names it");
@@ -163,6 +168,7 @@ mod twins {
     /// A capture that describes the twin replays its copy as is: nothing to repair, nothing missing.
     #[test]
     fn a_described_twin_makes_the_depth_copy_replayable() {
+        let _serial = crate::test_serial::lock();
         let mut meta = depth_meta();
         let (image, views) = parts().records(&BTreeSet::from([TWIN]), &BTreeSet::from([READ])).unwrap();
         meta.images.push(image);
@@ -179,6 +185,7 @@ mod twins {
     /// in-frame writes are not wired.
     #[test]
     fn an_older_capture_gets_its_twins_back_from_the_copies() {
+        let _serial = crate::test_serial::lock();
         let mut meta = depth_meta();
         meta.complete = false;
         meta.not_captured = vec![
@@ -202,6 +209,7 @@ mod twins {
     /// Other gaps keep a repaired capture incomplete.
     #[test]
     fn a_repair_keeps_unrelated_gaps() {
+        let _serial = crate::test_serial::lock();
         let mut meta = depth_meta();
         meta.complete = false;
         meta.not_captured = vec![
@@ -215,6 +223,7 @@ mod twins {
 
     #[test]
     fn staging_in_flight_is_bounded_by_the_ram_budget_not_the_frame() {
+        let _serial = crate::test_serial::lock();
         if std::env::var_os("VICTORY_CAPTURE_STAGING_MIB").is_none() && std::env::var_os("VICTORY_CAPTURE_RAM_MIB").is_none() {
             // A world frame's 2 GiB of targets stream through this window to disk.
             assert_eq!(super::super::snap::staging_budget(), 256 << 20);
@@ -227,6 +236,7 @@ mod twins {
 /// the later read says how many moved (`wcap-2`: the transient ring was reused before the capture read it).
 #[test]
 fn host_written_arguments_are_kept_at_submission_and_their_later_change_is_counted() {
+    let _serial = crate::test_serial::lock();
     use std::cell::RefCell;
     use std::collections::HashMap;
 

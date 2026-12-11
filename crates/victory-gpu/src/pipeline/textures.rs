@@ -327,6 +327,7 @@ mod tests {
 
     #[test]
     fn clear_sampled_slot_if_only_clears_matching_view_raw() {
+        let _serial = crate::test_serial::lock();
         let slot = PLACED_BASE + 7;
         record_slot_view(slot, 0x1111_2222);
         // Mismatched view must leave the slot untouched.
@@ -339,6 +340,7 @@ mod tests {
 
     #[test]
     fn placed_slots_hold_multiple_first_views_and_forget_clears_them() {
+        let _serial = crate::test_serial::lock();
         let addr = 0x4000_0000u64;
         let desc = crate::resource::ResourceDesc::sampled(71, 256, 256);
         {
@@ -363,6 +365,7 @@ mod tests {
 
     #[test]
     fn sampled_slots_separate_planes_and_view_formats_for_same_resource() {
+        let _serial = crate::test_serial::lock();
         let res = 0x5555_0000usize;
         {
             let mut guard = SLOTS.lock();

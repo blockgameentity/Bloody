@@ -178,6 +178,7 @@ mod tests {
 
     #[test]
     fn parses_specs_and_flags_nan_inf_f32() {
+        let _serial = crate::test_serial::lock();
         let specs = parse_specs("0x10002000:4:f32,deadbeef:8:u32,bad:x");
         assert_eq!(specs.len(), 2);
         assert_eq!(

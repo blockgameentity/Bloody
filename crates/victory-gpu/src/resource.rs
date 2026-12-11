@@ -292,6 +292,7 @@ mod translation_tests {
     /// backend's table, with no device involved.
     #[test]
     fn a_texture_description_translates() {
+        let _serial = crate::test_serial::lock();
         let description = ResourceDesc {
             dimension: 3,
             alignment: 0,
@@ -317,6 +318,7 @@ mod translation_tests {
     /// creating an image of the buffer's byte count.
     #[test]
     fn a_buffer_description_is_not_an_image() {
+        let _serial = crate::test_serial::lock();
         let description = ResourceDesc {
             dimension: 1,
             alignment: 0,
@@ -336,6 +338,7 @@ mod translation_tests {
 
     #[test]
     fn r32_typeless_resolves_from_resource_flags() {
+        let _serial = crate::test_serial::lock();
         let mut desc = ResourceDesc::sampled(39, 2560, 1440);
         assert_eq!(
             desc.vulkan_image().expect("colour r32").format,
@@ -350,6 +353,7 @@ mod translation_tests {
 
     #[test]
     fn three_d_and_one_d_resource_descs_translate_and_shift_depth() {
+        let _serial = crate::test_serial::lock();
         let lut = ResourceDesc {
             dimension: TEXTURE_3D,
             alignment: 0,
@@ -3201,6 +3205,7 @@ mod linux_tests {
 
     #[test]
     fn dropping_resource_on_linux_retires_target_tracking() {
+        let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
         let desc = ResourceDesc::sampled(28, 64, 64);
         let addr = 0x7_F000_0000u64;
@@ -3234,6 +3239,7 @@ mod import_span_tests {
 
     #[test]
     fn overlapping_heap_and_material_pool_coalesce_without_ping_pong() {
+        let _serial = crate::test_serial::lock();
         // Exact GTA6 addresses: descriptor heap 0xf4700000..0xf6d00000 and
         // 174 MiB material pool 0xf5200000..0x100000000.
         let mat = 0xf520_0000u64..0x1_0000_0000u64;
@@ -3254,6 +3260,7 @@ mod import_span_tests {
 
     #[test]
     fn shared_boundary_page_chain_coalesces_transitively() {
+        let _serial = crate::test_serial::lock();
         // Exact GTA6 sub-allocated buffer chain sharing 4 KiB boundary pages.
         let b1 = 0xf3_9af9_0000u64..0xf3_9ba0_e000u64;
         let b2 = 0xf3_9ba0_d000u64..0xf3_9d1f_a000u64;
@@ -3270,6 +3277,7 @@ mod import_span_tests {
 
     #[test]
     fn non_coalesceable_overlap_refuses_to_displace_held_import() {
+        let _serial = crate::test_serial::lock();
         // If merging exceeds MAX_SPAN_IMPORT or hits a hole, coalesce returns
         // None so the caller never overwrites a live held range.
         let existing = 0x1_0000_0000u64..0x1_1800_0000u64; // 384 MiB

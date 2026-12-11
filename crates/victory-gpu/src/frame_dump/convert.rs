@@ -189,6 +189,7 @@ mod tests {
 
     #[test]
     fn an_hdr_pixel_goes_through_reinhard_and_then_srgb() {
+        let _serial = crate::test_serial::lock();
         // Black stays black and white is the white point, both ways round.
         assert_eq!(hdr([0.0, 0.0, 0.0, 1.0], WHITE), [0, 0, 0]);
         assert_eq!(hdr([WHITE, WHITE, WHITE, 1.0], WHITE), [255, 255, 255]);
@@ -214,6 +215,7 @@ mod tests {
 
     #[test]
     fn linear_to_srgb_is_the_transfer_function() {
+        let _serial = crate::test_serial::lock();
         assert_eq!(srgb8([0.0, 0.0, 0.0]), [0, 0, 0]);
         // 1.0 exactly is the top of the range: 255, not 254 or 0.
         assert_eq!(srgb8([1.0, 1.0, 1.0]), [255, 255, 255]);
@@ -229,6 +231,7 @@ mod tests {
 
     #[test]
     fn a_reversed_z_depth_is_linearised_against_near_and_far() {
+        let _serial = crate::test_serial::lock();
         // 1.0 is the near plane and 0.0 the far one.
         assert_eq!(linear_depth(1.0, NEAR, FAR), NEAR);
         assert_eq!(linear_depth(0.0, NEAR, FAR), FAR);
@@ -249,6 +252,7 @@ mod tests {
 
     #[test]
     fn a_normal_is_remapped_from_minus_one_to_one() {
+        let _serial = crate::test_serial::lock();
         // -1..1 across the range lands on black and white exactly.
         assert_eq!(normal([-1.0, -1.0, -1.0, 1.0]), [0, 0, 0]);
         assert_eq!(normal([1.0, 1.0, 1.0, 1.0]), [255, 255, 255]);
@@ -261,6 +265,7 @@ mod tests {
 
     #[test]
     fn an_integer_is_a_false_colour_and_zero_is_empty() {
+        let _serial = crate::test_serial::lock();
         // Nothing written reads as black, whatever the width of the field.
         assert_eq!(false_colour(&[0, 0]), [0, 0, 0]);
         assert_eq!(false_colour(&[]), [0, 0, 0]);
@@ -280,6 +285,7 @@ mod tests {
 
     #[test]
     fn a_value_that_is_not_a_number_gets_a_colour_of_its_own() {
+        let _serial = crate::test_serial::lock();
         // NaN and Inf are colours of their own, never black: a pass with a bad
         // value is seen rather than mistaken for an empty one.
         assert_eq!(hdr([f32::NAN, 0.0, 0.0, 1.0], WHITE), NAN_COLOUR);
@@ -306,6 +312,7 @@ mod tests {
 
     #[test]
     fn a_range_that_is_not_a_range_is_visible_and_empty_targets_are_not_panics() {
+        let _serial = crate::test_serial::lock();
         // A depth pass with no usable projection is marked, not drawn black.
         assert_eq!(depth(0.5, 0.0, FAR), NAN_COLOUR);
         assert_eq!(depth(0.5, NEAR, NEAR), NAN_COLOUR);

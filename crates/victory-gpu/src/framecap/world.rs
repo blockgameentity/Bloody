@@ -130,6 +130,7 @@ pass #8: target=unknown 1024x4096 fmts=[] depth=Some(124) draws=7
 
     #[test]
     fn a_world_dump_latches_and_a_loading_dump_does_not() {
+        let _serial = crate::test_serial::lock();
         let w = from_dump(WARM2);
         assert_eq!((w.gbuffer.direct, w.gbuffer.indirect), (42, 27), "only the 6-colour pass counts; pass #8 has 3 colours");
         assert!(world_why(&w, 40, false).is_some());
@@ -142,6 +143,7 @@ pass #8: target=unknown 1024x4096 fmts=[] depth=Some(124) draws=7
 
     #[test]
     fn at_waits_for_the_time_and_for_work() {
+        let _serial = crate::test_serial::lock();
         let busy = Frame { work: 10, ..Default::default() };
         assert!(at_why(&busy, 30.0, 29.9).is_none());
         assert!(at_why(&busy, 30.0, 30.0).is_some());
@@ -150,6 +152,7 @@ pass #8: target=unknown 1024x4096 fmts=[] depth=Some(124) draws=7
 
     #[test]
     fn draws_outside_a_gbuffer_pass_are_ignored() {
+        let _serial = crate::test_serial::lock();
         let mut g = Gbuffer::default();
         g.draw(false);
         g.pass(6);

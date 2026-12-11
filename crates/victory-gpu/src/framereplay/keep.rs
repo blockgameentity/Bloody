@@ -138,6 +138,7 @@ mod tests {
 
     #[test]
     fn untouched_leaves_a_span_the_gpu_wrote_and_restores_the_rest() {
+        let _serial = crate::test_serial::lock();
         // Span A (bytes 0..2) is kept at streams 1 and 2; span B (4..6) at stream 3.
         let kept = [span(1, 0, 0x100, 2, 0), span(2, 0, 0x100, 2, 2), span(3, 4, 0x200, 2, 4)];
         let section = [1u8, 2, 8, 9, 5, 6];
@@ -162,6 +163,7 @@ mod tests {
 
     #[test]
     fn a_kept_device_address_is_moved_like_the_mapped_memory() {
+        let _serial = crate::test_serial::lock();
         let kept = [span(1, 0, 0x100, 8, 0)];
         let section = 0x1000_0010u64.to_le_bytes();
         let mut mem = Buf(vec![0; 8]);
