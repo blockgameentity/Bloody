@@ -125,8 +125,48 @@ fn dump_ready(settled: bool, frame_work: u64, min_work: u64) -> bool {
     settled && frame_work >= min_work
 }
 
+/// `VICTORY_DUMP_AT=t:60,90,120`: pass targets at these seconds after the first present, each into
+/// `<VICTORY_SCREENSHOT_DIR>/at-<s>/` (the run goes on; `--dump-at 60,90` in the soak). One load
+/// then shows how the passes evolve, without a capture or a needle that latches an early frame.
+fn timed() -> &'static [f64] {
+    static AT: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    AT.get_or_init(|| {
+        let v = std::env::var("VICTORY_DUMP_AT").unwrap_or_default();
+        let mut at: Vec<f64> = v.strip_prefix("t:").map_or_else(Vec::new, |l| l.split(',').filter_map(|s| s.trim().parse().ok()).collect());
+        at.sort_by(f64::total_cmp);
+        at
+    })
+}
+
+fn on_present_timed(frame: u64, shown: Option<usize>) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let at = timed();
+    let i = NEXT.load(Ordering::Relaxed);
+    let now = start().elapsed().as_secs_f64();
+    let Some(&due) = at.get(i) else { return };
+    if now < due {
+        return;
+    }
+    // Every time already passed is one dump: the next present is not 30 s late.
+    let next = at.iter().position(|&t| t > now).unwrap_or(at.len());
+    if NEXT.compare_exchange(i, next, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let Some(queue) = crate::record::shared() else { return };
+    let base = std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+    let dir = base.join(format!("at-{due:.0}"));
+    let _ = std::fs::create_dir_all(&dir);
+    crate::screenshot::dump_pass_targets(queue.device(), &dir, frame, shown);
+    tracing::info!(frame, at_s = format_args!("{now:.1}"), dir = %dir.display(), "VICTORY_DUMP_AT: pass targets written");
+    pending_line("dump", frame);
+}
+
 /// Called at every present, before the capture latch. Cheap when nothing asked for "settled".
 pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
+    let _ = start();
+    if !timed().is_empty() {
+        on_present_timed(frame, shown);
+    }
     let (capture, dump) = wanted();
     if !capture && !dump {
         return;

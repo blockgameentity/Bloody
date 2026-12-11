@@ -207,9 +207,12 @@ impl Setup {
                 .draw_limit
                 .map(|n| ("VICTORY_DRAW_LIMIT", n.to_string())),
         )
-        .envs((options.dump_passes || options.dump_at_settled).then_some(("VICTORY_PASS_TARGETS", "1")))
-        .envs(options.dump_at_settled.then_some(("VICTORY_DUMP_AT", "settled")))
-        .envs((options.dump_at_settled && options.screenshot.is_none()).then(|| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))))
+        .envs((options.dump_passes || options.dump_at_settled || !options.dump_at_times.is_empty()).then_some(("VICTORY_PASS_TARGETS", "1")))
+        .envs(dump_at_env(options).map(|v| ("VICTORY_DUMP_AT", v)))
+        .envs(
+            ((options.dump_at_settled || !options.dump_at_times.is_empty()) && options.screenshot.is_none())
+                .then(|| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
+        )
         .envs(extra_env.iter().copied());
     cmd
     }
@@ -288,4 +291,15 @@ pub fn load(options: &Options, paths: &crate::soak_paths::RunPaths, log_file: &O
     let hazards = crate::report_hazards::Hazards::load(counters.as_ref(), log);
     let vuids = crate::report_progress::VuidSummary::load(log);
     Loaded { pipelines, gpu_stats, counters, triage, zero_pass, hazards, vuids }
+}
+
+/// `VICTORY_DUMP_AT` for `--dump-at`: `settled`, or `t:60,90` for timed dumps.
+fn dump_at_env(options: &Options) -> Option<String> {
+    if options.dump_at_settled {
+        return Some("settled".to_owned());
+    }
+    (!options.dump_at_times.is_empty()).then(|| {
+        let at: Vec<String> = options.dump_at_times.iter().map(f64::to_string).collect();
+        format!("t:{}", at.join(","))
+    })
 }

@@ -193,6 +193,8 @@ pub struct Options {
     pub dump_passes: bool,
     /// `--dump-at settled`: dump the pass targets on the first settled frame (`VICTORY_DUMP_AT`).
     pub dump_at_settled: bool,
+    /// `--dump-at 60,90`: pass targets at these seconds into the run (`VICTORY_DUMP_AT=t:..`), into `at-<s>/`.
+    pub dump_at_times: Vec<f64>,
     /// Pre-warm shader cache before launching the title from a `hot-shaders.txt`
     /// file or previous soak `--out` directory (`--warm-from <path>`).
     pub warm_from: Option<PathBuf>,
@@ -300,6 +302,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         draw_limit: None,
         dump_passes: false,
         dump_at_settled: false,
+        dump_at_times: Vec::new(),
         warm_from: None,
         warm_all_used: false,
         warm_auto: false,
@@ -456,7 +459,13 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--dump-passes" => options.dump_passes = true,
             "--dump-at" => match value("--dump-at")?.trim() {
                 "settled" => options.dump_at_settled = true,
-                other => anyhow::bail!("--dump-at wants `settled`, not `{other}`"),
+                other => {
+                    options.dump_at_times = other
+                        .split(',')
+                        .map(|s| s.trim().parse::<f64>())
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--dump-at wants `settled` or seconds like `60,90`, not `{other}`"))?;
+                }
             },
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--warm-all-used" => options.warm_all_used = true,

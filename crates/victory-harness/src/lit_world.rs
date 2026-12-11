@@ -29,6 +29,8 @@ pub struct LitWorld {
     pub frame: Option<u64>,
     pub scores: Vec<Score>,
     pub first_empty: Option<String>,
+    /// `--dump-at 60,90`: `(at-60, its score line)` per timed dump folder.
+    pub at: Vec<(String, String)>,
 }
 
 fn has(row: &Row, needles: &[&str]) -> bool {
@@ -93,7 +95,7 @@ pub fn from_rows(frame: Option<u64>, rows: &[Row]) -> Option<LitWorld> {
             Score { name, pct, filled: mine.iter().filter(|r| r.nonzero >= EMPTY_PCT).count(), total: mine.len() }
         })
         .collect();
-    Some(LitWorld { frame, scores, first_empty: first_empty(rows) })
+    Some(LitWorld { frame, scores, first_empty: first_empty(rows), at: Vec::new() })
 }
 
 /// The first big pass with nothing in it after some pass had content.
@@ -117,8 +119,15 @@ fn pct(v: f64) -> String {
 
 impl LitWorld {
     pub fn load(out: &Path) -> Option<LitWorld> {
-        let text = ["passes.md", "capture/passes.md"].iter().find_map(|p| std::fs::read_to_string(out.join(p)).ok())?;
-        Self::parse(&text)
+        let at = timed(out);
+        let text = ["passes.md", "capture/passes.md"].iter().find_map(|p| std::fs::read_to_string(out.join(p)).ok());
+        // Only timed dumps: the latest stands for the run.
+        let mut lit = match text {
+            Some(t) => Self::parse(&t)?,
+            None => Self::parse(&std::fs::read_to_string(out.join(&at.last()?.0).join("passes.md")).ok()?)?,
+        };
+        lit.at = at.into_iter().filter_map(|(dir, l)| Some((dir, format!("{}{}", l.score_line(), l.frame.map_or(String::new(), |f| format!(" (frame {f})")))))).collect();
+        Some(lit)
     }
 
     pub fn parse(text: &str) -> Option<LitWorld> {
@@ -147,7 +156,9 @@ impl LitWorld {
     pub fn lines(&self) -> Vec<String> {
         let frame = self.frame.map_or(String::new(), |f| format!(" (frame {f})"));
         let empty = self.first_empty.as_deref().map_or("none".to_owned(), str::to_owned);
-        vec![format!("{}{frame}", self.score_line()), format!("lit-world     first empty pass after content: {empty}")]
+        let mut v = vec![format!("{}{frame}", self.score_line()), format!("lit-world     first empty pass after content: {empty}")];
+        v.extend(self.at.iter().map(|(dir, line)| format!("lit-world     {dir}: {line}")));
+        v
     }
 
     pub fn json(&self) -> String {
@@ -233,4 +244,19 @@ mod tests {
         assert!(vs_line("{}", &now).is_none());
         assert!(LitWorld::parse("# nothing").is_none());
     }
+}
+
+/// The `at-<s>/passes.md` folders of a `--dump-at 60,90` run, by time.
+fn timed(out: &Path) -> Vec<(String, LitWorld)> {
+    let Ok(dir) = std::fs::read_dir(out) else { return Vec::new() };
+    let mut at: Vec<(f64, String, LitWorld)> = dir
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            let secs: f64 = name.strip_prefix("at-")?.parse().ok()?;
+            let lit = LitWorld::parse(&std::fs::read_to_string(out.join(&name).join("passes.md")).ok()?)?;
+            Some((secs, name, lit))
+        })
+        .collect();
+    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    at.into_iter().map(|(_, n, l)| (n, l)).collect()
 }
