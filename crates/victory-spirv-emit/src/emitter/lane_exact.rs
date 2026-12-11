@@ -16,7 +16,7 @@
 //!   judged on that graph. Anywhere else the old answer stands.
 //!
 //! `VICTORY_LANE_EXACT=0` turns the plan off, `=all` gives it to every program of the shape
-//! (default: only one the old plan refuses); `VICTORY_LANE_XCHG=1|rendezvous`
+//! (default: one the old plan refuses, or with no loop; `=refused` only the former); `VICTORY_LANE_XCHG=1|rendezvous`
 //! keeps the barrier-at-uniform-points and the bounded poll respectively.
 
 use victory_shader::ir::Program;
@@ -47,9 +47,22 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     };
     let shape = cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
         && ir.blocks.iter().any(|blk| blk.insts.iter().any(is_collective_kind));
-    // Default: only a program the old plan refuses (`retrying` sets FORCED for
-    // its second try); `VICTORY_LANE_EXACT=all` gives it to every such program.
-    shape && (FORCED.with(|f| f.get()) || std::env::var("VICTORY_LANE_EXACT").is_ok_and(|v| v == "all"))
+    // Default: a program the old plan refuses (`retrying` sets FORCED for its
+    // second try), and a loop-free one: its exchanges cost a few barriers per
+    // dispatch, while `readlane 32` read as 0 halves a wave64 sum and the
+    // compaction after it (`tiled_lighting:CS_MaterialTilesInitial`: each half
+    // added its own tile count, so the lighting pass's indirect draws were
+    // wrong). `VICTORY_LANE_EXACT=all` gives it to every such program (a loop
+    // in a skip-free region runs for all lanes: the BatchCull kernels took
+    // 250-390 ms a dispatch), `=refused` keeps the old default.
+    let mode = std::env::var("VICTORY_LANE_EXACT").unwrap_or_default();
+    shape && (FORCED.with(|f| f.get()) || mode == "all" || (mode != "refused" && loop_free(ir)))
+}
+
+/// Whether no block of `ir` is on a cycle.
+fn loop_free(ir: &Program) -> bool {
+    let succ: Vec<Vec<usize>> = ir.blocks.iter().map(|b| b.exit.successors()).collect();
+    !blocks_in_cycles(succ.len(), &succ).iter().any(|&c| c)
 }
 
 thread_local! {

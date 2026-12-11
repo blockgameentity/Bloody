@@ -104,6 +104,9 @@ impl<'a> Emitter<'a> {
         inst: &Inst,
         v: &Valu,
     ) -> Result<Id, Error> {
+        if let Some(word) = self.take_wave_reduce(b) {
+            return Ok(word);
+        }
         let i32_ = self.types.i32_;
         let group = b.constant_u32(3);
         let value = self.bits_of(b, inst, v.src[0]);

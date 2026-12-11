@@ -236,6 +236,16 @@ pub enum Op {
     GroupNonUniformBallotBitCount = 342,
     /// `OpGroupNonUniformShuffle`: one lane's value, chosen per lane (345).
     GroupNonUniformShuffle = 345,
+    /// `OpGroupNonUniform<op>` arithmetic (349-361): a group operation over
+    /// the active invocations (`wave_reduce.rs`).
+    GroupNonUniformIAdd = 349,
+    GroupNonUniformSMin = 353,
+    GroupNonUniformUMin = 354,
+    GroupNonUniformSMax = 356,
+    GroupNonUniformUMax = 357,
+    GroupNonUniformBitwiseAnd = 359,
+    GroupNonUniformBitwiseOr = 360,
+    GroupNonUniformBitwiseXor = 361,
     ControlBarrier = 224,
     MemoryBarrier = 225,
     /// `SPV_EXT_mesh_shader`: `OpSetMeshOutputsEXT` (spirv-as: 5295).
@@ -276,6 +286,8 @@ pub enum Capability {
     GroupNonUniformBallot = 64,
     /// What `OpGroupNonUniformShuffle` needs: a lane-selected read.
     GroupNonUniformShuffle = 65,
+    /// What `OpGroupNonUniformIAdd`/`UMin`/`BitwiseOr`... need.
+    GroupNonUniformArithmetic = 63,
     SubgroupBallotKHR = 4423,
     SubgroupVoteKHR = 4431,
     PhysicalStorageBufferAddresses = 5347,

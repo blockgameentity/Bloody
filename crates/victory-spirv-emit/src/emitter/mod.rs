@@ -77,6 +77,7 @@ mod lane_exact;
 pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
+mod wave_reduce;
 pub mod split_hazard;
 mod split_uniform;
 mod legacy;
@@ -150,6 +151,8 @@ mod tests_split_hazard;
 mod tests_lane_rendezvous;
 #[cfg(test)]
 mod tests_lane_xchg;
+#[cfg(test)]
+mod tests_wave_reduce;
 #[cfg(test)]
 mod tests_mesh_alloc;
 #[cfg(test)]
@@ -508,6 +511,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) hi_lane_spills: HashMap<(u8, u32), Id>,
     /// `v_readlane_b32` across the two host subgroups ([`lane_xchg`]).
     pub(crate) lane_xchg: lane_xchg::LaneXchg,
+    /// Whole-wave reductions as one group operation ([`wave_reduce`]).
+    pub(crate) wave_reduce: wave_reduce::WaveReduce,
 }
 
 impl<'a> Emitter<'a> {
@@ -674,6 +679,7 @@ impl<'a> Emitter<'a> {
             hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
+            wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
         }
     }
 
@@ -1115,6 +1121,9 @@ impl<'a> Emitter<'a> {
             self.compute_sync = Some(module.global(arr, StorageClass::Workgroup).id);
         }
         self.lane_xchg.declare(module);
+        if !self.wave_reduce.is_empty() {
+            module.builder().capability(victory_spirv::ops::Capability::GroupNonUniformArithmetic);
+        }
         if !self.heap_plan.is_empty() {
             let img = heap_image::HeapImg::declare(module.builder(), &self.heap_plan, self.types.u32_array);
             self.samplers.clone_from(&self.heap_plan.immediate);

@@ -492,9 +492,13 @@ impl<'a> Emitter<'a> {
             // is masked to the wave's own width, which is what makes it a
             // lane of this wave rather than of a 32-lane host subgroup.
             "v_readlane_b32" => {
-                // A uniform point on a split wave exchanged it through
-                // workgroup memory already (`lane_xchg.rs`).
-                if let Some(word) = self.take_lane_xchg(b, inst) {
+                // A whole-wave reduction is one group operation
+                // (`wave_reduce.rs`); a uniform point on a split wave
+                // exchanged it through workgroup memory already
+                // (`lane_xchg.rs`).
+                if let Some(word) = self.take_wave_reduce(b) {
+                    word
+                } else if let Some(word) = self.take_lane_xchg(b, inst) {
                     word
                 } else {
                     if let Some(past) = self.lane_past_host_wave(inst, v.src.get(1).copied()) {

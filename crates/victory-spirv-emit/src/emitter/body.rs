@@ -69,6 +69,7 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             self.guarded(b, i, at, inst);
+            self.wave_reduce_start(b, (i, at));
             self.capture_atoms(b, &inst.writes);
             self.capture_addr_terms(b, &inst.writes);
             terminated = self.returned;

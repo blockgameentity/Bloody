@@ -134,7 +134,8 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             OpInfo::res(false, AllIdsFrom(2))
         }
         _ if x == Op::GroupNonUniform as u32
-            || x == Op::GroupNonUniformBallotBitCount as u32 =>
+            || x == Op::GroupNonUniformBallotBitCount as u32
+            || (Op::GroupNonUniformIAdd as u32..=Op::GroupNonUniformBitwiseXor as u32).contains(&x) =>
         {
             OpInfo::res(false, GroupOpWithLit)
         }

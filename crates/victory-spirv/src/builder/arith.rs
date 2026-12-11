@@ -212,6 +212,15 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniform<op>` with group operation Reduce (0): `op` over the
+    /// active invocations of `group`, every lane. `op` is one of the integer
+    /// arithmetic or bitwise group opcodes.
+    pub fn group_reduce(&mut self, ty: Id, op: Op, group: Id, value: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(op, Some(ty), Some(id), &[group.0, 0, value.0]);
+        id
+    }
+
     /// `OpGroupNonUniformBroadcastFirst`: one lane's value, every lane.
     pub fn group_broadcast_first(&mut self, ty: Id, group: Id, value: Id) -> Id {
         let id = self.module.id();
