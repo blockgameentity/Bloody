@@ -81,9 +81,6 @@ struct Shared {
 }
 
 fn translate(bytes: &[u8]) -> Result<bool, ()> {
-    #[cfg(windows)]
-    return victory_hle::modules::d3d12x::warm_shader(bytes).map_err(|_| ());
-    #[cfg(not(windows))]
     victory_shaders::fast_cache::precompile_container(bytes)
         .map(|was_there| !was_there)
         .map_err(|_| ())

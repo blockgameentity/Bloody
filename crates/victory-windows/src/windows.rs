@@ -396,6 +396,10 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                // Above-normal on a P-core, EcoQoS off (docs/windows-tuning.md); held
+                // for the thread's life (it owns nothing MMCSS for this role).
+                let role = crate::tune::apply_role(crate::tune::Role::TitleMain, None);
+                tracing::info!("{}", role.status);
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
