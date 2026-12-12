@@ -31,7 +31,7 @@ fn cut(program: &NativeProgram, list: &[Instruction], k: usize, block: &[u64], g
             native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
         }
         let runs = wg::native_group(&l, prog.wave64, waves, &mut native_mem, &s.pointers, &mut BTreeMap::new())?;
-        wg::compare_translated(&prog, &p, &s, 0, host, Some(&live), t, total, width, &runs, &native_mem)
+        wg::compare_translated(&prog, &s, 0, host, Some(&live), t, total, width, &runs, &native_mem, &Default::default())
     };
     run().unwrap_or_else(WgVerdict::Skip)
 }

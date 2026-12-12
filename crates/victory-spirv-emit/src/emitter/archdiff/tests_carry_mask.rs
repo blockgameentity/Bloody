@@ -85,6 +85,7 @@ fn program(wave64: bool, lanes: u32, mask: u32, carry: &[u32]) -> NativeProgram 
         used: vec![],
         io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [threads, 1, 1] }),
         code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        float_mode: None,
     }
 }
 

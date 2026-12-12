@@ -49,6 +49,7 @@ fn program(words: &[u32], wave64: bool) -> NativeProgram {
         used: vec![],
         io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [if wave64 { 64 } else { 32 }, 1, 1] }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        float_mode: None,
     }
 }
 

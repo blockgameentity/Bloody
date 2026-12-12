@@ -258,7 +258,7 @@ pub(super) fn run_group(
         // dead (the translator drops stores nobody reads). `ARCHDIFF_REF_REGS=1`: every register too.
         let none = std::collections::BTreeSet::new();
         let live = if std::env::var_os("ARCHDIFF_REF_REGS").is_some() { None } else { Some(&none) };
-        let v = wg::compare_translated(program, p, &s, 0, host, live, t, total, width, &runs, &native_mem);
+        let v = wg::compare_translated(program, &s, 0, host, live, t, total, width, &runs, &native_mem, &Default::default());
         if feed_trans {
             fed = wg::LAST_STORES.with(|l| l.borrow().clone());
         }

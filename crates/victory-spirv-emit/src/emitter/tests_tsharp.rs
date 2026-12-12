@@ -45,6 +45,7 @@ fn program(dim: u32) -> NativeProgram {
         used: vec![],
         io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
         code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+        float_mode: None,
     }
 }
 
