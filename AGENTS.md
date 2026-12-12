@@ -198,8 +198,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
-  Root-parameter slices are stamped by the submission that carries them (`slice_carry`). Read `xqueue.*` and
-  `slice_carry.*` in `counters-*.json` and the third `perf queue` line (compute lane ms, ms beside graphics, cross-lane
+  Root-parameter slices are stamped by the submission that carries them (`slice_carry`). Read `xqueue.*` in
+  `counters-*.json`, `slice_skips_pending`/`slice_abandoned`/`slice_forced_pending` beside `slice_overwrites_inflight` in
+  the GPU stats (`VICTORY_GPU_STATS`), and the third `perf queue` line (compute lane ms, ms beside graphics, cross-lane
   waits). On the bs3 capture the 20 leading compute submissions are all needed by direct sub 21 (image hazards): expect
   little overlap on that frame.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
