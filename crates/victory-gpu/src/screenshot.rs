@@ -14,6 +14,12 @@
 //!
 //! `VICTORY_SCREENSHOT` is the harness's `--screenshot`, in the forms it takes:
 //! `all`, one frame number, `every:N`, or empty for none.
+//!
+//! The periodic forms are also held to a share of wall time ([`duty`],
+//! `VICTORY_SCREENSHOT_DUTY`), because a capture waits for the queue and
+//! reads back on the title's present thread.
+
+mod duty;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -168,6 +174,11 @@ pub(crate) fn dump_pass_targets(device: &victory_vulkan::device::Device, dir: &s
     }
 }
 
+/// The forms that write again and again on a clock (`all`, `last`, `after:N`).
+fn is_periodic(which: &str) -> bool {
+    which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") || which.starts_with("after:")
+}
+
 /// Gives `all` / `last`'s one-a-second budget back after a write that failed.
 fn give_back(which: &str) {
     if which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") {
@@ -193,12 +204,17 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
     // whether or not this frame is written: the last frame's picture is read
     // after the run, and only the present knows which target that was.
     let (drawn, drawn_any) = victory_vulkan::command::issued::draws();
+    let periodic = is_periodic(&which);
+    if periodic && !duty::allows_now() {
+        return;
+    }
     if !wants(&which, number, drawn > 0, drawn_any > 0) {
         return;
     }
     let Some(queue) = crate::record::shared() else {
         return;
     };
+    let _cost = periodic.then(duty::Cost::start);
     let result = {
         let res = crate::target::write_png_of(queue.device(), &path, shown);
         if res.is_ok()

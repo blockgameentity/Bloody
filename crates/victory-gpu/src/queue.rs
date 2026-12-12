@@ -387,6 +387,7 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
 
 fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let _budget = crate::counters::time(crate::counters::Stage::Submit);
+    let enter_us = crate::queue_timeline::on().then(crate::queue_timeline::unix_us);
     if lists.is_empty() {
         return;
     }
@@ -484,9 +485,11 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     } else {
         shared.lock().slot_wait(streams.len())
     };
+    let waited_at = std::time::Instant::now();
     let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
     let slot_result = pending.map(|p| p.wait());
     slot_wait.done();
+    let wait_us = waited_at.elapsed().as_micros() as u64;
     if let Some(Err(e)) = slot_result
     {
         tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
@@ -514,9 +517,11 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;
+    let exec_at = std::time::Instant::now();
     let executing = crate::counters::time(crate::counters::Stage::Execute);
     let executed = recorder_guard.execute_streams_with_waits(&streams, &waits);
     executing.done();
+    let exec_us = exec_at.elapsed().as_micros() as u64;
     match executed {
         Ok(value) => {
             shared.bridge().on_submit(queue_id, lane, value);
@@ -554,6 +559,10 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
                 };
                 crate::remap::release_with_compute(gfx_done, comp_done);
                 completed = Some(done);
+                if let Some(enter_us) = enter_us {
+                    let behind = value.saturating_sub(1).saturating_sub(done);
+                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind);
+                }
             }
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -739,6 +748,9 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     if crate::fence_serial::on() {
         crate::fence_serial::drain();
+    } else if crate::fence_async::on() && crate::fence_async::defer(fence, value) {
+        // Told by `fence-async` once the GPU has passed what came before.
+        return S_OK;
     }
     crate::fence::signal(fence, value)
 }
@@ -982,6 +994,7 @@ extern "win64" fn present(
         shared.sync_present_compute(this as usize);
     }
     crate::isolator::on_present();
+    crate::queue_timeline::presented(frame);
     crate::frame_dump::on_present(frame, shown_resource);
     crate::settled::on_present(frame, shown_resource);
     crate::framecap::on_present(frame, shown_resource);

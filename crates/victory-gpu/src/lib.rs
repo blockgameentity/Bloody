@@ -31,6 +31,7 @@
 
 mod held;
 mod fence_serial;
+mod fence_async;
 mod buffer_dump;
 mod gpu_time;
 mod import_dedup;
@@ -125,6 +126,7 @@ pub mod remap;
 mod args_snap;
 mod texcopy;
 pub mod present_timeline;
+pub mod queue_timeline;
 pub mod screen;
 pub mod timeline;
 

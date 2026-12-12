@@ -115,14 +115,23 @@ impl TimestampPool {
     /// per interval, or `None` while any is not available (a buffer whose
     /// recording failed part way, or one not yet run). Never waits.
     pub fn resolve(&self) -> Option<Vec<(u64, f64)>> {
+        self.resolve_span().map(|(v, _)| v)
+    }
+
+    /// [`resolve`](Self::resolve), plus the buffer's first and last mark in
+    /// GPU nanoseconds (`None` with fewer than two marks): what the queue
+    /// timeline (`victory-gpu::queue_timeline`) compares across submissions.
+    pub fn resolve_span(&self) -> Option<(Vec<(u64, f64)>, Option<(u64, u64)>)> {
         let n = self.labels.len();
         if n < 2 {
-            return Some(Vec::new());
+            return Some((Vec::new(), None));
         }
         let mut raw = vec![0u64; n];
         // SAFETY: `raw` holds `n` u64s and `n <= POOL_SLOTS`.
         unsafe { self.device.get_query_pool_results(self.pool, 0, &mut raw, vk::QueryResultFlags::TYPE_64) }.ok()?;
-        Some(intervals(&self.labels[..n - 1], &raw, self.period_ns))
+        let ns = |t: u64| (t as f64 * f64::from(self.period_ns)) as u64;
+        let span = Some((ns(raw[0]), ns(raw[n - 1])));
+        Some((intervals(&self.labels[..n - 1], &raw, self.period_ns), span))
     }
 }
 

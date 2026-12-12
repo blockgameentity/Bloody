@@ -48,6 +48,7 @@ mod rereport;
 mod perf;
 mod perf_frame;
 mod perf_log;
+mod queue_timeline;
 mod thread_cpu;
 mod picture;
 mod picture_diff;

@@ -173,6 +173,18 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   308 ms (74 %), ~2.3 fps steady. With `--capture` + `VICTORY_PASS_TARGETS` (`bs1`/`bs3`) the same scene reads
   0.8 fps and GPU 31 % busy: the tooling, not the title. Top GPU costs: `smh_sim_*` hair solver (~60 ms/frame),
   `CS_Gather_Classified_0` 34-40 ms/bind, `CS_UpdateParticles` 15-25 ms, `CS_ScreenProbes_TraceRays*` 10-15 ms.
+  **`--dump-at` is not plain either**: it sets `VICTORY_PASS_TARGETS=1`, so every `--screenshot last` capture also
+  read back ~16 pass targets; at ~1 fps that was every frame, 550-630 ms of `dl1`'s 941 ms frame on the present
+  thread with the GPU idle (its "GPU idle 646 ms"). Periodic captures are now held to 10 % of wall time
+  (`VICTORY_SCREENSHOT_DUTY`, `63dccd9c`). Counter rows past the 64th thread name were all charged to that name
+  (`guest-32` in `dl1`): fixed (`f7ee9822`, `other-threads` row).
+- **Queue path** (`1756a49d`, `8f68ae53`): every submission waits for the previous one to finish on the GPU before
+  recording (one in flight), and a queue `Signal` sets the title's fence at the call, so that slot wait is the title's
+  only throttle against rewriting in-flight memory. `perf queue` lines (from `queue-timeline-*.txt`, needs
+  `VICTORY_GPU_TIMESTAMPS=1` for the second line) split GPU gaps into *serial* (after a slot wait: what ring depth
+  recovers) and *starved* (nothing handed over). Opt-in A/B: `VICTORY_RING_DEPTH=2` (banks, submission k waits for
+  k-2) together with `VICTORY_FENCE_ASYNC=1` (Signal told when the GPU passed it); depth without async fences risks
+  the title overwriting in-flight data (the likely end of the 2026-12-11 rotating-ring run).
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining

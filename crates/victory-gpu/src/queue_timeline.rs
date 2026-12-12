@@ -1,0 +1,142 @@
+//! The queue's per-submission timeline, for the soak's `perf queue` line.
+//!
+//! `perf frame` says how long the submitting thread waited in total; it cannot
+//! say whether the GPU was idle *because* of that wait (one submission in
+//! flight: the card finishes, the CPU wakes, records the next, the card waits
+//! for it) or because the CPU was elsewhere (the title's own work, a capture
+//! on the present thread) and simply had nothing to hand over. This file holds
+//! what tells them apart, one line per event:
+//!
+//! - `S <lane> <value> <enter_us> <wait_us> <exec_us> <lists> <behind>`: a
+//!   submission, at its `ExecuteCommandLists` (`enter_us`, Unix us), how long
+//!   it waited for a free ring slot, how long recording and `vkQueueSubmit`
+//!   took, how many lists, and how many earlier values were still unfinished
+//!   on the GPU when it was handed over (`0` = the queue had run dry);
+//! - `G <lane> <value> <slot> <first_ns> <last_ns> <timed_us>`: one command
+//!   buffer of a submission on the GPU's clock (`VICTORY_GPU_TIMESTAMPS=1`):
+//!   its first and last mark, and the sum of its timed intervals;
+//! - `P <unix_us> <frame>`: a present.
+//!
+//! GPU ticks are only compared with GPU ticks (the gap between one
+//! submission's last mark and the next one's first is the queue's idle time);
+//! a `G` line is joined to its `S` line by lane and value, so no clock
+//! calibration is needed.
+//!
+//! The file is `queue-timeline-<suffix>.txt` beside `VICTORY_COUNTERS`
+//! (`counters-<suffix>.json`), or `VICTORY_QUEUE_TIMELINE=<file>`;
+//! `VICTORY_QUEUE_TIMELINE=0` turns it off. Lines are kept in memory and
+//! appended once a second by a thread of their own; a submission costs one
+//! short lock and a `write!` into a `Vec` (~120 submissions/s on a world
+//! load, ~20 KB/s). The file stops growing at 256 MiB.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+
+/// Bytes written at most.
+const MAX_BYTES: u64 = 256 << 20;
+
+static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// The file for a `VICTORY_COUNTERS` path: `counters-1-1.json` ->
+/// `queue-timeline-1-1.txt` in the same directory.
+pub fn beside_counters(counters: &std::path::Path) -> PathBuf {
+    let name = counters.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    let suffix = stem.strip_prefix("counters").unwrap_or("");
+    counters.with_file_name(format!("queue-timeline{suffix}.txt"))
+}
+
+/// Where the lines go, or `None` when off; starts the writer once.
+fn target() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = match std::env::var_os("VICTORY_QUEUE_TIMELINE") {
+            Some(v) if v == "0" || v.is_empty() => return None,
+            Some(v) => PathBuf::from(v),
+            None => beside_counters(&PathBuf::from(std::env::var_os("VICTORY_COUNTERS")?)),
+        };
+        let file = std::fs::File::create(&path).ok()?;
+        let spawned = std::thread::Builder::new().name("queue-timeline".into()).spawn(move || writer(file));
+        spawned.ok().map(|_| path)
+    })
+    .as_ref()
+}
+
+fn writer(mut file: std::fs::File) {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let chunk = std::mem::take(&mut *BUF.lock());
+        if chunk.is_empty() {
+            continue;
+        }
+        let total = WRITTEN.fetch_add(chunk.len() as u64, Relaxed) + chunk.len() as u64;
+        if total > MAX_BYTES {
+            return;
+        }
+        let _ = file.write_all(&chunk);
+    }
+}
+
+/// Unix time now in us.
+pub fn unix_us() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Whether lines are being kept (one load once the path is known).
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| target().is_some())
+}
+
+fn push(line: std::fmt::Arguments<'_>) {
+    if WRITTEN.load(Relaxed) > MAX_BYTES {
+        return;
+    }
+    let mut buf = BUF.lock();
+    let _ = buf.write_fmt(line);
+}
+
+/// One submission (see the module doc for the fields).
+#[allow(clippy::too_many_arguments)]
+pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us: u64, lists: usize, behind: u64) {
+    if !on() {
+        return;
+    }
+    let lane = if compute { 'c' } else { 'g' };
+    push(format_args!("S {lane} {value} {enter_us} {wait_us} {exec_us} {lists} {behind}\n"));
+}
+
+/// One command buffer's marks, on the GPU's clock.
+pub fn gpu_span(compute: bool, value: u64, slot: usize, first_ns: u64, last_ns: u64, timed_us: u64) {
+    if !on() {
+        return;
+    }
+    let lane = if compute { 'c' } else { 'g' };
+    push(format_args!("G {lane} {value} {slot} {first_ns} {last_ns} {timed_us}\n"));
+}
+
+/// A present.
+pub fn presented(frame: u64) {
+    if !on() {
+        return;
+    }
+    push(format_args!("P {} {frame}\n", unix_us()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beside_counters;
+    use std::path::Path;
+
+    #[test]
+    fn the_file_sits_beside_the_counters_with_their_suffix() {
+        assert_eq!(beside_counters(Path::new("/o/counters-1-1.json")), Path::new("/o/queue-timeline-1-1.txt"));
+        assert_eq!(beside_counters(Path::new("/o/c.json")), Path::new("/o/queue-timeline.txt"));
+    }
+}

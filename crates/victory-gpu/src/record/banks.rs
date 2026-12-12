@@ -1,0 +1,149 @@
+//! `VICTORY_RING_DEPTH=<n>` (1..=4, default 1): banks of ring slots, so the
+//! next submission records while the previous one still runs on the GPU.
+//!
+//! Every submission recorded its `n` lists into slots `0..n` and so waited,
+//! before recording, for the submission before it to *finish on the GPU*
+//! (slot 0 is in every submission): one submission in flight, and between two
+//! of them the card idles while the CPU wakes, records and submits. On the
+//! plain world load `rr1` that was 27 submissions and 85 ms of recording per
+//! frame on the critical path (`perf frame ... execute 85.3`), the GPU 26 %
+//! idle by its own timestamps.
+//!
+//! With `depth` banks the ring holds `depth * width` slots; submission `k`
+//! uses bank `k % depth` (slots `bank * width .. bank * width + n`) and waits
+//! only for the submission `depth` back. `depth = 1` is the old layout, slot
+//! for slot. A submission wider than `width` widens every bank, which moves
+//! the banks: with `depth > 1` it first waits for everything in flight.
+//!
+//! What else assumes one submission in flight was checked on the CPU side:
+//! timestamp pools are per slot and only read once their submission is done
+//! (`gpu_time::Slots`, never waits); the root-parameter ring waits on the
+//! values that named its slices; the staging ring has its own waits; the
+//! indirect clamp's 8 MiB landing ring wraps without a wait but takes ~30 KB/s
+//! on a world load (a wrap needs minutes, a submission in flight milliseconds);
+//! the mesh fallback's one scratch region is fenced by barriers, which order
+//! across submissions on one queue. The rotating-slot experiment of
+//! 2026-12-11 (`rr1` side 1, uncommitted) ran unbounded depth and ended in a
+//! `GPU TIMELINE FROZEN` whose cause was not found: keep this off by default
+//! until an A/B (`VICTORY_RING_DEPTH=2` against plain) has run clean.
+
+use super::Recorder;
+
+/// Banks wanted (`VICTORY_RING_DEPTH`), clamped to 1..=4.
+pub(super) fn depth_from_env() -> usize {
+    std::env::var("VICTORY_RING_DEPTH").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |d| d.clamp(1, 4))
+}
+
+/// The first slot of `bank` for banks `width` wide.
+pub(super) fn base_of(bank: usize, width: usize) -> usize {
+    bank * width
+}
+
+/// The slots a submission of `lists` lists records into, in `bank` of banks
+/// `width` wide (a widening starts over at bank 0).
+fn range_of(width: usize, bank: usize, lists: usize) -> std::ops::Range<usize> {
+    let base = if lists <= width { base_of(bank, width) } else { 0 };
+    base..base + lists
+}
+
+/// The value such a submission waits for: the last one its slots ran
+/// (`values`), or everything issued (`next`) before a widening of several banks.
+fn wait_value(values: &[u64], width: usize, depth: usize, bank: usize, next: u64, lists: usize) -> u64 {
+    if depth > 1 && lists > width {
+        return next;
+    }
+    let r = range_of(width, bank, lists);
+    let end = r.end.min(values.len());
+    values.get(r.start.min(end)..end).map_or(0, |v| v.iter().copied().max().unwrap_or(0))
+}
+
+impl Recorder {
+    /// The slots the next submission of `lists` lists records into.
+    pub(super) fn next_range(&self, lists: usize) -> std::ops::Range<usize> {
+        range_of(self.slots, self.bank, lists)
+    }
+
+    /// The timeline value the next submission of `lists` lists must see
+    /// reached before it records (0 = none).
+    pub(super) fn next_wait_value(&self, lists: usize) -> u64 {
+        wait_value(&self.slot_values, self.slots, self.depth, self.bank, self.next, lists)
+    }
+
+    /// Makes every bank at least `needed` slots wide. With more than one bank
+    /// the caller has waited for [`next_wait_value`](Self::next_wait_value),
+    /// which for a widening is everything in flight, so the new layout starts
+    /// with every slot free.
+    pub(super) fn ensure_slots(&mut self, needed: usize) -> Result<(), String> {
+        if needed <= self.slots {
+            return Ok(());
+        }
+        let total = needed * self.depth;
+        self.ring.ensure(total)?;
+        if self.depth > 1 {
+            self.slot_values.iter_mut().for_each(|v| *v = 0);
+            self.bank = 0;
+        }
+        self.slot_values.resize(total, 0);
+        self.slots_scratch = (0..total).collect();
+        self.slots = needed;
+        Ok(())
+    }
+
+    /// After a submission: its slots carry `value`, and the next bank is next.
+    pub(super) fn mark_submitted(&mut self, range: std::ops::Range<usize>, value: u64) {
+        for v in self.slot_values.iter_mut().take(range.end).skip(range.start) {
+            *v = value;
+        }
+        self.timing.submitted(range, value);
+        self.bank = (self.bank + 1) % self.depth;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base_of, range_of, wait_value};
+
+    /// Replays the bookkeeping of `subs` submissions (lists each) and returns
+    /// the value each one waited for before recording.
+    fn waits(depth: usize, width: usize, subs: &[usize]) -> Vec<u64> {
+        let mut values = vec![0u64; width * depth];
+        let (mut bank, mut next) = (0usize, 0u64);
+        let mut out = Vec::new();
+        for &n in subs {
+            out.push(wait_value(&values, width, depth, bank, next, n));
+            next += 1;
+            for v in &mut values[range_of(width, bank, n)] {
+                *v = next;
+            }
+            bank = (bank + 1) % depth;
+        }
+        out
+    }
+
+    #[test]
+    fn one_bank_waits_for_the_submission_before_two_banks_for_the_one_before_that() {
+        // The old layout: every submission waits for its predecessor.
+        assert_eq!(waits(1, 4, &[1, 2, 1, 3]), vec![0, 1, 2, 3]);
+        // Two banks: submission k waits for k - 2, so one is always in flight.
+        assert_eq!(waits(2, 4, &[1, 2, 1, 3, 1]), vec![0, 0, 1, 2, 3]);
+        // A wider submission only waits for what its own slots last ran.
+        assert_eq!(waits(2, 4, &[1, 1, 4]), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn a_widening_of_several_banks_waits_for_everything_issued() {
+        let values = vec![3, 0, 4, 0];
+        assert_eq!(wait_value(&values, 2, 2, 1, 4, 3), 4);
+        // One bank keeps the old rule: the slots it covers.
+        assert_eq!(wait_value(&[3, 2], 2, 1, 0, 9, 3), 3);
+    }
+
+    #[test]
+    fn banks_are_disjoint_and_one_bank_is_the_old_layout() {
+        assert_eq!(base_of(0, 64), 0);
+        assert_eq!(base_of(1, 64), 64);
+        // depth 1: bank is always 0, so slots 0..n as before.
+        let r: Vec<_> = (0..3).map(|b| base_of(b, 8)..base_of(b, 8) + 8).collect();
+        assert!(r.windows(2).all(|w| w[0].end <= w[1].start));
+    }
+}
