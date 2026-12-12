@@ -127,6 +127,39 @@ pub fn to_f16_bits(x: f32, canonical: bool) -> u16 {
     sign | k
 }
 
+/// The half of `x` rounded toward zero (`v_cvt_pkrtz_f16_f32`): a finite value
+/// past the largest half answers the largest half (toward zero never reaches
+/// an infinity), a value under `2^-14` is truncated onto the `2^-24` grid, an
+/// infinity stays one. An `f32` subnormal input reads as a zero of its sign
+/// (the reset denormal mode flushes `f32` inputs). A NaN answers the form
+/// `canonical` picks, as [`to_f16_bits`].
+pub fn to_f16_bits_rtz(x: f32, canonical: bool) -> u16 {
+    if x.is_nan() {
+        return to_f16_bits(x, canonical);
+    }
+    let bits = x.to_bits();
+    let sign = (bits >> 16) as u16 & 0x8000;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    if exp == 0xff {
+        return sign | INFINITY;
+    }
+    if exp == 0 {
+        return sign;
+    }
+    let power = exp - 127;
+    let mant = bits & 0x7f_ffff;
+    if power > 15 {
+        return sign | MAX;
+    }
+    if power >= -14 {
+        return sign | (((power + 15) as u16) << 10) | (mant >> 13) as u16;
+    }
+    // `1.m * 2^power` on the `2^-24` grid: the 24-bit significand times `2^(power + 1)`.
+    let shift = (-(power + 1)) as u32;
+    let k = if shift >= 32 { 0 } else { (0x80_0000 | mant) >> shift };
+    sign | k as u16
+}
+
 /// A subnormal half's magnitude, below `2^-14`.
 fn is_denormal(x: f32) -> bool {
     x != 0.0 && x.abs() < 6.103_515_6e-5

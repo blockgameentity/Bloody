@@ -160,6 +160,11 @@ impl Native<'_> {
             return Ok(false);
         }
         let Some(dst @ Operand::Vector { .. }) = &v.dst else { return Err(format!("ref: destination of {name}")) };
+        // The conversions `native_half.rs` computes exactly; a modifier it refuses leaves the
+        // old opaque answer (a tainted zero) rather than stopping the run.
+        if let Ok(true) = self.half_lane(name, v) {
+            return Ok(true);
+        }
         if let Some(word) = self.unfused_mad(name, v, dst)? {
             self.write32(dst, word)?;
             return Ok(true);

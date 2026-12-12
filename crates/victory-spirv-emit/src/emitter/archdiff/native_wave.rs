@@ -82,7 +82,7 @@ impl Native<'_> {
     /// Cross-lane instructions no per-lane rule covers.
     pub(super) fn wave_op(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
         if !self.full {
-            return Ok(false);
+            return self.one_lane_cross(name, f);
         }
         match (name, f) {
             ("v_writelane_b32", Fields::Valu(v)) => {

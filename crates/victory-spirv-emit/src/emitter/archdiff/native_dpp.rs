@@ -2,9 +2,9 @@
 //! modifiers, from the manual (`victory_isa_ref::lane::dpp16_read`/`dpp8_read`
 //! hold the lane rules).
 
-use victory_isa_ref::lane::{DppRead, dpp8_read, dpp16_read};
+use victory_isa_ref::lane::{DppRead, dpp8_read, dpp16_read, swizzle};
 use victory_isa_ref::{Source, WAVE_LANES};
-use victory_shader::gfx10::{Dpp, Valu};
+use victory_shader::gfx10::{Dpp, Fields, Operand, Valu};
 
 use super::native::Native;
 
@@ -74,6 +74,78 @@ impl Native<'_> {
             s.lanes = s.lanes.map(f);
         }
         Ok(())
+    }
+}
+
+impl Native<'_> {
+    /// The lane a cross-lane read of the one-lane model takes its word from: the lane itself
+    /// (its own register), or a disabled lane, which `ds_swizzle`/`ds_bpermute` read as zero.
+    /// Another enabled lane's register is one the model never computed: refused.
+    fn one_lane_read(&self, from: usize, own: u32, what: &str) -> Result<u32, String> {
+        if from == self.lane {
+            Ok(own)
+        } else if self.wave.exec >> from & 1 == 0 {
+            Ok(0)
+        } else {
+            Err(format!("ref: {what} reads lane {from} the one-lane model does not run"))
+        }
+    }
+
+    /// The cross-lane instructions in the one-lane model, where the manual's answer for the
+    /// modelled lane does not depend on a lane it does not run: `v_writelane_b32` (writes one
+    /// lane, whatever EXEC says: this one or none of the modelled state), `v_readlane_b32` of
+    /// its own lane, `ds_swizzle_b32`/`ds_bpermute_b32` (a disabled source reads zero) and
+    /// `ds_permute_b32` (a lane nobody pushes to reads zero). `Ok(false)`: not one of them.
+    pub(super) fn one_lane_cross(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
+        let width = if self.wave64 { 63 } else { 31 };
+        match (name, f) {
+            ("v_writelane_b32" | "v_readlane_b32", Fields::Valu(v)) => {
+                let (Some(d), [src, sel, ..]) = (v.dst, v.src.as_slice()) else {
+                    return Err(format!("ref: operands of {name}"));
+                };
+                let lane = self.read(sel)? as usize & width;
+                self.tainting = self.tainted(src);
+                if name == "v_writelane_b32" {
+                    if lane == self.lane {
+                        let value = self.read(src)?;
+                        self.write32(&d, value)?;
+                    }
+                } else if lane == self.lane {
+                    let value = self.read(src)?;
+                    self.write32(&d, value)?;
+                } else {
+                    return Err(format!("ref: v_readlane_b32 reads lane {lane} the one-lane model does not run"));
+                }
+                Ok(true)
+            }
+            ("ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32", Fields::Ds { dst, addr, data, offset0, offset1, .. }) => {
+                let (Some(d @ Operand::Vector { .. }), Some(a @ Operand::Vector { .. })) = (dst, addr) else {
+                    return Err(format!("ref: operands of {name}"));
+                };
+                if self.wave.exec >> self.lane & 1 == 0 {
+                    return Ok(true);
+                }
+                let offset = u32::from(*offset1) << 8 | u32::from(*offset0);
+                let src = if name == "ds_swizzle_b32" { *a } else { *data.first().ok_or_else(|| format!("ref: operands of {name}"))? };
+                self.tainting = self.tainted(&src) || (name == "ds_swizzle_b32" && self.tainted(a));
+                let own = self.read(&src)?;
+                // Both permutes stay in the lane's half of 32 (as the whole-wave rule in `native_wave.rs`).
+                let at = (self.lane & 32) | (self.read(a)?.wrapping_add(offset) >> 2) as usize & 31;
+                let value = match name {
+                    "ds_swizzle_b32" => self.one_lane_read(swizzle(offset as u16, self.lane), own, name)?,
+                    "ds_bpermute_b32" => self.one_lane_read(at, own, name)?,
+                    _ => {
+                        if self.wave.exec & self.mask_all() != 1 << self.lane {
+                            return Err("ref: ds_permute_b32 with lanes the one-lane model does not run".into());
+                        }
+                        if at == self.lane { own } else { 0 }
+                    }
+                };
+                self.write32(d, value)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 

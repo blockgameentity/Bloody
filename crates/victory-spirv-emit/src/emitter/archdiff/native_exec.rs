@@ -10,6 +10,12 @@ impl Native<'_> {
     /// `v_ffbl_b32` (the lowest set bit's index, -1 for none).
     pub(super) fn special(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
         if let Fields::Valu(v) = f {
+            // The 16-bit float ALU (`native_half.rs`); the conversions among them that used to be
+            // opaque are reached through `opaque` first, which falls back to a tainted zero.
+            if super::native_half::HALF.contains(&name) {
+                self.per_lane(|n| n.half_lane(name, v).map(|_| ()))?;
+                return Ok(true);
+            }
             return self.ffbl(name, v);
         }
         let Fields::Sop { dst, src, imm } = f else { return Ok(false) };
