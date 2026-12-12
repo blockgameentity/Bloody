@@ -77,6 +77,7 @@ pub mod sanitize;
 pub mod mesh_probe;
 pub mod mesh_scratch;
 pub mod sanitize_publish;
+pub mod ptr_pagedir;
 pub mod shader_stats;
 pub mod sparse_window;
 pub mod view_kind;
