@@ -748,6 +748,9 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     if crate::fence_serial::on() {
         crate::fence_serial::drain();
+    } else if crate::fence_async::on() && crate::fence_async::defer(fence, value) {
+        // Told by `fence-async` once the GPU has passed what came before.
+        return S_OK;
     }
     crate::fence::signal(fence, value)
 }

@@ -309,6 +309,9 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("heap.count".into(), HEAP_COUNT.load(Relaxed)));
     out.push(("heap.written_high".into(), HEAP_WRITTEN.load(Relaxed)));
     out.push(("heap.nonzero_high".into(), HEAP_NONZERO.load(Relaxed)));
+    let (deferred, at_once) = crate::fence_async::counts();
+    out.push(("fence_async.deferred".into(), deferred));
+    out.push(("fence_async.at_once".into(), at_once));
     if let Some(n) = victory_vulkan::sanitize::refused_evidence() {
         out.push(("ptr_guard.refused".into(), n));
     }

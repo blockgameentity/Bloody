@@ -202,6 +202,23 @@ pub(crate) fn set(this: This, value: u64) {
     drop(waiters);
     wake::notify();
 }
+/// [`set`] for a fence that may have been released since it was named
+/// (`crate::fence_async` tells a value once the GPU is past it): nothing when
+/// the fence is gone, and never a value lower than the one it holds.
+pub(crate) fn set_if_live(fence_ptr: usize, value: u64) -> bool {
+    let live = LIVE.lock();
+    if !live.values().any(|&f| f == fence_ptr) {
+        return false;
+    }
+    // SAFETY: live under the lock held here (a dropping fence leaves `LIVE`
+    // under it first).
+    let fence = unsafe { &*(fence_ptr as *const Fence) };
+    if fence.value.load(Ordering::Acquire) < value {
+        set(fence_ptr as This, value);
+    }
+    true
+}
+
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
 /// (`crate::queue::Written::write`). If it went into a fence's value (the
 /// console hands out its address), the events waiting for what the fence
