@@ -101,11 +101,22 @@ pub fn run(
     n.full = std::env::var_os("ARCHDIFF_FULL").is_some();
     let mut pc = 0usize;
     let mut steps = 0;
+    let mut hits = vec![0u32; list.len()];
     loop {
         steps += 1;
         if steps > max_steps {
+            // The hottest backward branch names the loop that did not end.
+            let (k, _) = (0..list.len())
+                .filter(|&k| list[k].name().is_some_and(|x| x.starts_with("s_cbranch") || x == "s_branch"))
+                .map(|k| (k, hits[k]))
+                .max_by_key(|x| x.1)
+                .unwrap_or((pc, 0));
+            if std::env::var_os("ARCHDIFF_BOUND_WHERE").is_some() {
+                eprintln!("bound: hottest branch at {:#x} ({}x)", list[k].offset, hits[k]);
+            }
             return Err("bound: the native program does not stop".into());
         }
+        hits[pc] += 1;
         pc = match n.step(list, &at, pc)? {
             Flow::Next(p) | Flow::Barrier(p) => p,
             Flow::End => {

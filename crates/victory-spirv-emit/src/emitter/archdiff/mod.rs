@@ -28,6 +28,7 @@ mod tests_rotate;
 mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_ref_cover;
+mod tests_ref_cover_cmp;
 mod tests_ref_modifiers;
 mod tests_ref_more;
 mod tests_hazard;

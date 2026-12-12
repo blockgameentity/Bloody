@@ -12,6 +12,8 @@
 //! RAYON_NUM_THREADS=8 nice -n 19 scripts/shell cargo nextest run -p victory-spirv-emit
 //! ref_cover --no-capture` (archive-wide: run it through `HEAVY_EXCLUSIVE=1 scripts/heavy`).
 //! The file gets one line per program and mode: `stage hash name mode verdict reason`.
+//! `ARCHDIFF_COVER_COMPARE=<an earlier run's file>` then compares the programs newly run to the
+//! end with their translations (`tests_ref_cover_cmp.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
@@ -116,7 +118,10 @@ fn class(reason: &str) -> String {
 
 #[test]
 fn ref_cover() {
-    let (Some(data), Some(_)) = (archive::open(), std::env::var_os("ARCHDIFF_COVER")) else { return };
+    if std::env::var_os("ARCHDIFF_COVER").is_none() {
+        return;
+    }
+    let Some(data) = archive::open() else { return };
     // SAFETY: nextest runs each test in its own process; set before the workers start.
     unsafe { std::env::set_var("ARCHDIFF_STEPS", std::env::var("ARCHDIFF_STEPS").unwrap_or_else(|_| "200000".into())) };
     super::run::silence_panics();
@@ -151,10 +156,13 @@ fn ref_cover() {
             programs.push((hash, name, p));
         }
     }
+    if let Ok(only) = std::env::var("ARCHDIFF_HASH") {
+        programs.retain(|(hash, ..)| only.split(',').any(|h| h == hash));
+    }
     programs.truncate(limit);
     println!("{} distinct programs", programs.len());
     let seed = 7;
-    let rows: Vec<(&'static str, String, String, Outcome, Outcome)> = programs
+    let rows: Vec<super::tests_ref_cover_cmp::Row> = programs
         .par_iter()
         .map(|(hash, name, p)| {
             let tag = match p.stage {
@@ -212,4 +220,6 @@ fn ref_cover() {
             println!("  {n:6} {tags:?}  {r}   e.g. {ex}");
         }
     }
+    drop(out);
+    super::tests_ref_cover_cmp::compare_new(&programs, &rows, seed);
 }
