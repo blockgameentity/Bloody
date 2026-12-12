@@ -260,6 +260,7 @@ impl<'a> Emitter<'a> {
             LaneExit::Branch { when, .. } => {
                 let taken = succs[0];
                 let not_taken = succs[1];
+                self.wave_none_at(b, i);
                 let condition = self.branch_condition(b, i, when)?;
                 self.flush_and_clear_ssa(b);
                 self.zero_loop_counter(b, node_idx, taken);
@@ -304,6 +305,7 @@ impl<'a> Emitter<'a> {
                 taken,
                 not_taken,
             } => {
+                self.wave_none_at(b, i);
                 let condition = self.branch_condition(b, i, when)?;
                 let taken = b.constant_i32(taken as i32);
                 let not_taken = b.constant_i32(not_taken as i32);

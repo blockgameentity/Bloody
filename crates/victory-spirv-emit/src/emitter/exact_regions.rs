@@ -105,11 +105,18 @@ fn exchange_sites(p: &Program, io: &Io) -> Vec<(usize, usize)> {
 /// one when the plan does not apply.
 pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> Result<Structured, ShaderError> {
     if !super::lane_exact::exact_wanted(program, p) {
-        return structure::structure_with(p, false);
+        // A region switching to whole-wave mode is skipped by the wave, not per lane (`whole_wave.rs`).
+        let wave_skip = super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip;
+        if !wave_skip.contains(&true) {
+            return structure::structure_with(p, false);
+        }
+        // Lane conditions too large with the wave's tests: the per-lane skip, as before.
+        return structure::structure_plan(p, Vec::new(), wave_skip).or_else(|_| structure::structure_with(p, false));
     }
+    let all = vec![true; p.blocks.len()];
     let full = structure::structure_with(p, true);
     if std::env::var("VICTORY_EXACT_REGIONS").map_or(true, |v| v != "1") {
-        return full;
+        return full.map(|st| exact_wave_skips(program, p, st, &all));
     }
     let Ok(full) = full else { return full };
     let sites = exchange_sites(p, io);
@@ -122,9 +129,30 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> 
             }
         })
         .collect();
-    let Ok(partial) = structure::structure_keeping(p, no_skip) else { return Ok(full) };
+    let Ok(partial) = structure::structure_keeping(p, no_skip.clone()) else { return Ok(exact_wave_skips(program, p, full, &all)) };
     let was = LaneXchg::analyze_exact(program, p, &full, 0, false).uniform;
     let now = LaneXchg::analyze_exact(program, p, &partial, 0, false).uniform;
     let kept = sites.iter().all(|&(b, _)| !was.get(b).copied().unwrap_or(false) || now.get(b).copied().unwrap_or(false));
-    Ok(if kept { partial } else { full })
+    Ok(if kept { exact_wave_skips(program, p, partial, &no_skip) } else { exact_wave_skips(program, p, full, &all) })
+}
+
+/// The exact plan's entered regions that switch to whole-wave mode (`whole_wave.rs`), skipped
+/// by the wave instead where the branch is a uniform point: the wave's EXEC test is then an
+/// exchange of the two halves' counts there, the same in every invocation, so the region is as
+/// uniform as when every invocation entered it (`analyze_exact` reads such a branch as uniform),
+/// and a wave with no lane in EXEC no longer runs the whole-wave section. `no_skip`: the
+/// regions `st` enters.
+fn exact_wave_skips(program: &NativeProgram, p: &Program, st: Structured, no_skip: &[bool]) -> Structured {
+    let plan = super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip;
+    if !plan.iter().any(|&w| w) {
+        return st;
+    }
+    let uniform = LaneXchg::analyze_exact(program, p, &st, 0, false).uniform;
+    let at = |v: &[bool], b: usize| v.get(b).copied().unwrap_or(false);
+    let wave: Vec<bool> = (0..p.blocks.len()).map(|b| at(&plan, b) && at(no_skip, b) && at(&uniform, b)).collect();
+    if !wave.iter().any(|&w| w) {
+        return st;
+    }
+    let keep: Vec<bool> = (0..p.blocks.len()).map(|b| at(no_skip, b) && !wave[b]).collect();
+    structure::structure_plan(p, keep, wave).unwrap_or(st)
 }

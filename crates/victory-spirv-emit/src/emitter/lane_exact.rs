@@ -119,7 +119,10 @@ impl LaneXchg {
                     } else if when == Bool::TRUE {
                         vec![taken]
                     } else {
-                        divergent[b] = !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
+                        // A whole-wave skip (`whole_wave.rs`) is the wave's: in this plan the
+                        // wave is the workgroup, and its test an exchange at a uniform point.
+                        divergent[b] = !st.wave_skips.contains_key(&b)
+                            && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
                         vec![taken, not_taken]
                     }
                 }

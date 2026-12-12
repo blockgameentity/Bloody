@@ -89,6 +89,7 @@ pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
 mod wave_reduce;
+pub mod whole_wave;
 pub mod split_hazard;
 mod split_uniform;
 mod scalar_uniform;
@@ -565,6 +566,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lane_xchg: lane_xchg::LaneXchg,
     /// Whole-wave reductions as one group operation ([`wave_reduce`]).
     pub(crate) wave_reduce: wave_reduce::WaveReduce,
+    /// `Atom::WaveNone` of each block, once its branch made it ([`whole_wave`]).
+    pub(crate) wave_none: HashMap<usize, Id>,
     /// Constant-shape cross-lane reads as their own subgroup operation ([`lane_native`]).
     pub(crate) lane_native_on: bool,
     /// Lane reads into SGPRs run outside their lane guard ([`scalar_uniform`]).
@@ -745,6 +748,7 @@ impl<'a> Emitter<'a> {
             hi_lane_spills: HashMap::default(),
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
             wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
+            wave_none: HashMap::default(),
             lane_native_on: lane_native::enabled(),
             sgpr_uniform: scalar_uniform::enabled(),
             quad_cap: false,
@@ -1389,15 +1393,20 @@ impl<'a> Emitter<'a> {
     /// as "all OpVariable instructions in a function must be the first
     /// instructions in the first block".
     fn new_variable(&mut self, b: &mut Builder, ty: Id) -> Id {
+        self.new_variable_init(b, ty, None)
+    }
+
+    /// [`Self::new_variable`] starting as `init` when given.
+    pub(crate) fn new_variable_init(&mut self, b: &mut Builder, ty: Id, init: Option<Id>) -> Id {
         let ptr = b.pointer(StorageClass::Function, ty);
         let id = b.id();
         // `VICTORY_ZERO_REGS=1`: a register starts as zero, never as whatever the
         // GPU register held (a read before any store is otherwise undefined).
-        let init = match zero_regs() {
+        let init = init.or_else(|| match zero_regs() {
             true if ty == self.types.i32_ => Some(b.constant_i32(0)),
             true if ty == self.types.bool_ => Some(b.constant_bool(false)),
             _ => None,
-        };
+        });
         match (self.decls_at, init) {
             (Some(at), Some(init)) => {
                 let words = b.variable_words_init(ptr, id, StorageClass::Function, init);

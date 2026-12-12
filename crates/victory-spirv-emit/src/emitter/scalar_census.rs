@@ -9,8 +9,8 @@
 //! on a stale word before the fix; a sink in a block on a cycle is a loop condition. A scalar
 //! memory read whose address is tainted is counted too (a stale address in those invocations).
 
-use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{EXEC, Program, Reg, Value};
+use victory_shader::gfx10::Fields;
+use victory_shader::ir::{Program, Reg, Value};
 use victory_shader::native::NativeProgram;
 use victory_shader::structure::{self, Atom, Bool, LaneExit, Structured};
 use victory_spirv::det::HashSet;
@@ -137,25 +137,10 @@ fn smem_reads(p: &Program, tainted: &HashSet<Value>) -> usize {
         .count()
 }
 
-/// `s_cbranch_execz` regions (`structure::mask_skip`, entered per lane: lanes outside EXEC never
-/// reach them) that switch to whole-wave mode (`EXEC = -1`, `s_or_saveexec sX, -1`): the
-/// console runs those instructions in every lane of the wave, the translation only in the
-/// invocations that entered, so a cross-lane read there may name an invocation that is not there.
+/// `s_cbranch_execz` regions (`structure::mask_skip`) that switch to whole-wave mode (`EXEC =
+/// -1`, `s_or_saveexec sX, -1`): the console runs those instructions in every lane of the wave.
+/// The shape only (`structure::whole_wave`); what a translation does with each is
+/// `emitter::whole_wave::census`.
 fn whole_wave_in_skips(p: &Program) -> usize {
-    let mut n = 0;
-    for b in 0..p.blocks.len() {
-        if !structure::mask_skip(p, b) {
-            continue;
-        }
-        let victory_shader::ir::Exit::Branch { taken, .. } = p.blocks[b].exit else { continue };
-        let (from, to) = (p.blocks[b].offset, p.blocks[taken].offset);
-        let wide = p.blocks.iter().filter(|k| k.offset > from && k.offset < to).flat_map(|k| &k.insts).any(|i| {
-            let Fields::Sop { src, .. } = &i.fields else { return false };
-            i.writes.iter().any(|(r, _)| *r == Reg::S(EXEC))
-                && matches!(i.name(), "s_or_saveexec_b32" | "s_or_saveexec_b64" | "s_mov_b32" | "s_mov_b64")
-                && matches!(src.first(), Some(Operand::Const(193)))
-        });
-        n += usize::from(wide);
-    }
-    n
+    structure::whole_wave::whole_wave_skips(p).iter().filter(|&&w| w).count()
 }

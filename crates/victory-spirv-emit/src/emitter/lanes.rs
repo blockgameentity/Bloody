@@ -74,6 +74,11 @@ impl<'a> Emitter<'a> {
             // treating it as its source is right per lane and wrong only at
             // a quad's boundary, so it is refused rather than approximated.
             Atom::Quad(_) => None,
+            // The whole wave outside EXEC at a block's branch, made there (`whole_wave.rs`).
+            Atom::WaveNone(block) => {
+                let var = self.wave_none_var(b, block as usize);
+                Some(b.load(self.types.bool_, var))
+            }
             // A constant lane set (`s_mov_b32 exec_lo, 0xffff0000`): the
             // console lane's own bit of it.
             Atom::Constant(mask) => {

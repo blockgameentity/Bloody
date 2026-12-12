@@ -41,6 +41,8 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::default(),
             skip_free: Vec::new(),
+            wave_skip: Vec::new(),
+            wave_execs: vec![None; blocks.len()],
         })
     }
 
@@ -53,6 +55,7 @@ impl<'a> Lanes<'a> {
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
         self.active.clear();
+        self.wave_execs.fill(None);
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -104,7 +107,19 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let when = if self.skip_free.get(b).copied().unwrap_or(false) && super::mask_skip(p, b) { Bool::FALSE } else { self.branch(last) };
+                let skip = super::mask_skip(p, b);
+                let when = if self.skip_free.get(b).copied().unwrap_or(false) && skip {
+                    Bool::FALSE
+                } else if self.wave_skip.get(b).copied().unwrap_or(false) && skip {
+                    // Taken by every lane when the whole wave is outside EXEC, by none otherwise:
+                    // every lane enters and each instruction keeps its guard. (`!exec & none` says
+                    // more, and made the lane conditions of the big ray-tracing resolves too large.)
+                    let exec = self.exec(last);
+                    self.wave_execs[b] = Some(exec);
+                    self.b.atom(Atom::WaveNone(b as u32), self.index[b])
+                } else {
+                    self.branch(last)
+                };
                 self.when[b] = Some(when);
             }
         }
@@ -204,6 +219,7 @@ impl<'a> Lanes<'a> {
                 Map::default()
             },
             active: self.active,
+            wave_skips: self.wave_execs.iter().enumerate().filter_map(|(b, e)| Some((b, (*e)?))).collect(),
             bools: self.b,
             exits,
             guards,

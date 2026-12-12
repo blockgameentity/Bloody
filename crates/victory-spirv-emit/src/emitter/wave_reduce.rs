@@ -106,6 +106,8 @@ pub(crate) struct WaveReduce {
     pub(crate) starts: HashMap<(usize, usize), (ReduceOp, u8, usize)>,
     /// The lane reads that take a reduction's result.
     pub(crate) reads: HashMap<(usize, usize), usize>,
+    /// The `s_or_saveexec` of each replaced reduction (`whole_wave.rs` leaves its region per lane).
+    pub(crate) saves: Vec<(usize, usize)>,
     /// One function variable per reduction, made at its start.
     vars: Vec<Option<Id>>,
 }
@@ -279,6 +281,7 @@ impl WaveReduce {
                 let index = plan.vars.len();
                 plan.vars.push(None);
                 plan.starts.insert((bi, start), (op, reg, index));
+                plan.saves.push((bi, at));
                 for r in reads {
                     plan.reads.insert((bi, r), index);
                 }
