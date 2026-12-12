@@ -753,8 +753,20 @@ pub struct Bound {
 /// every address a shader converts from the block is zero, which is a vertex
 /// with no position and no fragment at all.
 ///
-/// The lock is taken for one u64 read/write and never held across a call.
-static PARAMETERS: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
+/// Set once when the ring is mapped (0 = not yet); read on every slice write by every recording
+/// thread, so an atomic load rather than the mutex it was (a contended lock per draw).
+static PARAMETERS: ParametersBase = ParametersBase(std::sync::atomic::AtomicUsize::new(0));
+
+struct ParametersBase(std::sync::atomic::AtomicUsize);
+
+impl ParametersBase {
+    fn get(&self) -> Option<usize> {
+        Some(self.0.load(std::sync::atomic::Ordering::Acquire)).filter(|&p| p != 0)
+    }
+    fn set(&self, pointer: usize) {
+        self.0.store(pointer, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Whether the parameters block's memory is `HOST_COHERENT`. `Class::Upload`
 /// asks for it; the memory type the driver picks is the answer, and a host write
@@ -867,7 +879,7 @@ pub fn write_compute_parameters(words: &[(u32, u64)]) -> u32 {
 /// capture keeps of the slices its draws read. `None` before the block exists
 /// or past its end.
 pub fn read_parameters(offset: u64, len: u64) -> Option<Vec<u8>> {
-    let base = (*PARAMETERS.lock())?;
+    let base = PARAMETERS.get()?;
     if offset.checked_add(len)? > PARAMETERS_BYTES {
         return None;
     }
@@ -885,7 +897,7 @@ pub fn read_parameters(offset: u64, len: u64) -> Option<Vec<u8>> {
 /// `len` bytes of the parameters ring from `offset` (clamped to the ring), copied now: a capture
 /// reading one block's root slots at submission, without copying the whole ring.
 pub fn read_parameter_span(offset: u64, len: u64) -> Option<Vec<u8>> {
-    let base = (*PARAMETERS.lock())?;
+    let base = PARAMETERS.get()?;
     let end = offset.saturating_add(len).min(PARAMETERS_BYTES);
     if offset >= end {
         return None;
@@ -897,7 +909,7 @@ pub fn read_parameter_span(offset: u64, len: u64) -> Option<Vec<u8>> {
 }
 
 pub fn read_parameter_slices(offsets: impl IntoIterator<Item = (u64, u64)>) -> Option<Vec<u8>> {
-    let base = (*PARAMETERS.lock())?;
+    let base = PARAMETERS.get()?;
     let mut out = vec![0u8; PARAMETERS_BYTES as usize];
     let mut slices = std::collections::BTreeSet::new();
     for (off, span) in offsets {
@@ -917,7 +929,7 @@ pub fn read_parameter_slices(offsets: impl IntoIterator<Item = (u64, u64)>) -> O
 /// restoring the slices a capture kept. `false` when the block does not exist
 /// or `bytes` is longer than it.
 pub fn restore_parameters(bytes: &[u8]) -> bool {
-    let Some(base) = *PARAMETERS.lock() else { return false };
+    let Some(base) = PARAMETERS.get() else { return false };
     if bytes.len() as u64 > PARAMETERS_BYTES {
         return false;
     }
@@ -936,9 +948,12 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
     // different slice (these disagree) or the same one (they agree, and the
     // fault is elsewhere).
     {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        // Counted per thread: a shared counter was a contended line on every publish.
+        thread_local! { static SAID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+        let n = SAID.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
         if n <= 8 || n.is_power_of_two() {
             tracing::info!(
                 serial = PUBLISH_SERIAL.load(std::sync::atomic::Ordering::Relaxed),
@@ -963,7 +978,7 @@ static PUBLISH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 fn write_slice(words: &[(u32, u64)]) -> u32 {
     let serial = PUBLISH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let Some(base) = *PARAMETERS.lock() else {
+    let Some(base) = PARAMETERS.get() else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
@@ -1016,7 +1031,10 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         // when the switch is on — unset, the slot keeps whatever the title
         // wrote there and the guard's null test refuses every access, so an
         // unchecked run is unaffected.
-        if crate::command::pointer_check_enabled()
+        static PTR_CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Read once: the switch reads the environment (its lock and an allocation) and this runs
+        // for every slice of every recording thread.
+        if *PTR_CHECK.get_or_init(crate::command::pointer_check_enabled)
             && !words.iter().any(|(slot, _)| *slot == POINTER_CHECK_SLOT)
             && let Some(address) = crate::sanitize::table_address()
         {
@@ -1057,7 +1075,8 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
 fn trace_words(words: &[(u32, u64)]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
-    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+    // Read first: past the first four this is a load of a line nobody writes any more.
+    if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
         tracing::info!(
             words = ?words.iter().take(4).collect::<Vec<_>>(),
             "root arguments written into the block"
@@ -1165,7 +1184,7 @@ impl Bound {
             // reads or writes them.
             Ok(pointer) => {
                 unsafe { std::ptr::write_bytes(pointer.cast::<u8>(), 0, needs.size as usize) };
-                *PARAMETERS.lock() = Some(pointer as usize);
+                PARAMETERS.set(pointer as usize);
             }
             Err(e) => {
                 // SAFETY: as above, in the reverse order of creation.

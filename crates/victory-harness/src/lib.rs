@@ -34,6 +34,7 @@ pub mod profiler;
 pub mod vram_watch;
 pub mod ab_misses;
 pub mod milestones;
+pub mod null_binds;
 pub mod milestones_report;
 pub mod kernel_events;
 pub mod kernel_fault;

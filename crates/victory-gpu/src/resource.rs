@@ -298,7 +298,9 @@ pub(crate) struct AllocationInfo {
 mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
-pub(crate) use import_cache::{stamp_device_address, tables_generation};
+pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
+#[cfg(test)]
+pub(crate) use import_cache::ROOT_FAST;
 mod overlay;
 pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror};
 
@@ -1406,9 +1408,17 @@ pub(crate) fn import_covers(address: u64, size: u64) -> Option<(u64, u64)> {
 pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
     use std::collections::HashSet;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Root slots are below 128: a bit each, read without a lock (this is asked for every slot of
+    // every publish on every recording thread, and says something once per slot).
+    static SAID_BITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     static SAID: OnceLock<parking_lot::Mutex<HashSet<u32>>> = OnceLock::new();
-    let seen = SAID.get_or_init(|| parking_lot::Mutex::new(HashSet::new()));
-    if !seen.lock().insert(slot) {
+    if let Some(word) = SAID_BITS.get(slot as usize / 64) {
+        let bit = 1u64 << (slot % 64);
+        if word.load(Ordering::Relaxed) & bit != 0 || word.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return;
+        }
+    } else if !SAID.get_or_init(|| parking_lot::Mutex::new(HashSet::new())).lock().insert(slot) {
         return;
     }
     let mirrored = MIRRORS.read().contains_key(&host);

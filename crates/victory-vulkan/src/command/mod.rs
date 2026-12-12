@@ -71,6 +71,7 @@ mod compute;
 mod dynamic;
 mod indirect;
 pub mod issued;
+pub mod null_bind;
 mod owned;
 mod record;
 mod render;

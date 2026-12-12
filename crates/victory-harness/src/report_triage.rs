@@ -37,7 +37,7 @@ impl PipelineTriage {
         let mut last_window_s = None;
         let mut last_gpu_ms = None;
         let mut last_busy_pct = None;
-        let mut null_by_point: BTreeMap<String, u64> = BTreeMap::new();
+        let mut nulls = crate::null_binds::Tally::default();
         let mut compiling_compute: BTreeSet<String> = BTreeSet::new();
         let mut async_compiling_binds = 0u64;
         let mut in_gpu_block = false;
@@ -64,10 +64,7 @@ impl PipelineTriage {
                 in_gpu_block = false;
             }
 
-            if line.contains("a null host pipeline was bound") {
-                let point = extract_kv(&line, "bind_point=").unwrap_or("UNKNOWN").to_owned();
-                *null_by_point.entry(point).or_insert(0) += 1;
-            }
+            nulls.add(&line);
             if line.contains("why=\"still being made on a worker") {
                 async_compiling_binds += 1;
             }
@@ -93,6 +90,7 @@ impl PipelineTriage {
         });
         top_shaders.truncate(10);
 
+        let null_by_point = nulls.by_point;
         if top_shaders.is_empty()
             && null_by_point.is_empty()
             && compiling_compute.is_empty()

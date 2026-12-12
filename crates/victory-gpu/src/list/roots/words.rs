@@ -1,0 +1,102 @@
+//! The words a slice holds: each root argument as the device address a shader reads, the packed
+//! inline constants and the heap words.
+
+use smallvec::SmallVec;
+
+use super::store::{ConstantSnapshot, MAX_CONSTANTS, Root, SLOTS, collect_roots};
+
+/// First `u64` slot in the 1024-byte parameter slice that holds packed 32-bit
+/// root constants (slots `0..64` are root parameter addresses/indices).
+const CONSTANTS_BASE_SLOT: u32 = 64;
+
+/// Total `u64` slots in one 1024-byte parameter slice.
+const SLICE_U64_SLOTS: u32 = 128;
+
+pub(super) fn content_of(address: u64) -> u64 {
+    // A render target or depth view: the resource's bytes rather than the
+    // record's.
+    if let Some(record) = crate::descriptor::rtv_record(address)
+        .or_else(|| crate::descriptor::dsv_record(address))
+    {
+        if let Some(at) = crate::resource::buffer_address(record.resource) {
+            return at;
+        }
+    }
+    // Descriptor tables keep their table base address and get their slots'
+    // resolved device addresses stamped at +16 per 32-byte slot.
+    address
+}
+
+/// The root arguments in force as the device addresses (and packed 32-bit root
+/// constants in slots `64..128`) a shader reads, plus the bindless heap device
+/// address (or `0` if none).
+pub(super) fn device_words(
+    roots: &[Root; SLOTS],
+    consts: &ConstantSnapshot,
+    precomputed_heap: Option<Option<(u32, u64)>>,
+) -> (SmallVec<[(u32, u64); 16]>, u64) {
+    let mut words: SmallVec<[(u32, u64); 16]> = collect_roots(roots)
+        .into_iter()
+        .map(|(slot, address)| {
+            let at = content_of(address);
+            // `import_at` then `device_address_of`, from this thread's import ranges when it can.
+            let (imported, device) = crate::resource::root_device_address(at);
+            crate::resource::note_published(slot, at, imported.then_some(0));
+            (slot, device)
+        })
+        .collect();
+    finish(&mut words, roots, consts, precomputed_heap)
+}
+
+/// [`device_words`] the way it was before the per-thread ranges: both table lookups per slot.
+#[cfg(test)]
+pub(super) fn device_words_uncached(
+    roots: &[Root; SLOTS],
+    consts: &ConstantSnapshot,
+    precomputed_heap: Option<Option<(u32, u64)>>,
+) -> (SmallVec<[(u32, u64); 16]>, u64) {
+    let mut words: SmallVec<[(u32, u64); 16]> = collect_roots(roots)
+        .into_iter()
+        .map(|(slot, address)| (slot, content_of(address)))
+        .map(|(slot, at)| {
+            let imported = crate::resource::import_at(at);
+            crate::resource::note_published(slot, at, imported);
+            (slot, crate::resource::device_address_of(at))
+        })
+        .collect();
+    finish(&mut words, roots, consts, precomputed_heap)
+}
+
+fn finish(
+    words: &mut SmallVec<[(u32, u64); 16]>,
+    roots: &[Root; SLOTS],
+    consts: &ConstantSnapshot,
+    precomputed_heap: Option<Option<(u32, u64)>>,
+) -> (SmallVec<[(u32, u64); 16]>, u64) {
+    pack_constants(consts, words);
+    let heap = precomputed_heap.unwrap_or_else(super::super::heap_roots::word);
+    let heap_dev = heap.map_or(0, |(_, dev)| dev);
+    words.extend(heap);
+    words.extend(super::super::heap_index::for_publish(roots));
+    (std::mem::take(words), heap_dev)
+}
+
+/// Packs inline 32-bit root constants into `u64` slots `64..128` of the
+/// parameter slice and writes each slot's starting `u64` index at `block[slot]`.
+fn pack_constants(consts: &ConstantSnapshot, out: &mut SmallVec<[(u32, u64); 16]>) {
+    let mut cursor = CONSTANTS_BASE_SLOT;
+    for &(slot, ref words, len) in consts {
+        let len = usize::from(len).min(MAX_CONSTANTS);
+        let pairs = (len as u32).div_ceil(2);
+        if pairs == 0 || cursor + pairs > SLICE_U64_SLOTS {
+            continue;
+        }
+        out.push((slot, u64::from(cursor)));
+        for p in 0..pairs as usize {
+            let lo = words[p * 2];
+            let hi = if p * 2 + 1 < len { words[p * 2 + 1] } else { 0 };
+            out.push((cursor + p as u32, u64::from(lo) | (u64::from(hi) << 32)));
+        }
+        cursor += pairs;
+    }
+}

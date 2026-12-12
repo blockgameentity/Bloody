@@ -106,7 +106,7 @@ impl BoundDescriptorBuffers {
         let Some(array) = &self.sampler_array else {
             return 0;
         };
-        if crate::desc_heap::asked() {
+        if crate::desc_heap::asked_once() {
             crate::desc_heap::sampler_slots::learn_bucket(words);
         }
         array.registry.learn(words, literal, |at, s| {

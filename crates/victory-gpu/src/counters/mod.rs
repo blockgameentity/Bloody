@@ -213,6 +213,10 @@ pub fn import_gone(bytes: u64) {
 pub fn import_hit() {
     IMPORT_HITS.fetch_add(1, Relaxed);
 }
+/// `n` import hits counted elsewhere (a thread's batch).
+pub fn import_hits(n: u64) {
+    IMPORT_HITS.fetch_add(n, Relaxed);
+}
 /// An image of `bytes` (mip 0) was made.
 pub fn image_made(bytes: u64) {
     IMAGES.made.fetch_add(1, Relaxed);
@@ -304,6 +308,9 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     IMPORTS.fields("import", &mut out);
     out.push(("import.hits".into(), IMPORT_HITS.load(Relaxed)));
+    let null = victory_vulkan::command::null_bind::counts();
+    out.push(("null_binds.graphics".into(), null[0]));
+    out.push(("null_binds.compute".into(), null[1]));
     out.push(("stamp.calls".into(), STAMP_CALLS.iter().map(|c| c.0.load(Relaxed)).sum()));
     IMAGES.fields("image", &mut out);
     PLACED_RING.fields("placed", &mut out);

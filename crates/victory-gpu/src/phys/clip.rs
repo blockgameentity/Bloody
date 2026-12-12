@@ -12,7 +12,7 @@
 //! driver really let go (the chunk is freed only after the GPU is past it).
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
@@ -23,6 +23,9 @@ use super::{CHUNKS, CHUNK, Chunk, PhysRun, Plan, Slot};
 pub(crate) const PAGE: u64 = 64 << 10;
 
 static EXCLUDED: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+/// Whether [`EXCLUDED`] holds anything, kept under its lock: [`excluded_va`] answers the common
+/// "nothing is excluded" without the lock (every root publish and import asks, on every recording thread).
+static ANY_EXCLUDED: AtomicBool = AtomicBool::new(false);
 /// Chunks retired by [`retire_over`]: `(backing, start, len, the chunk)`; dead = the pin is gone.
 static RETIRING: Mutex<Vec<(u64, u64, u64, Weak<Chunk>)>> = Mutex::new(Vec::new());
 pub(super) static CLIPPED: AtomicU64 = AtomicU64::new(0);
@@ -36,6 +39,7 @@ pub(crate) fn exclude(backing: u64, at: u64, len: u64) {
     for p in at / PAGE..(at + len).div_ceil(PAGE) {
         s.insert((backing, p));
     }
+    ANY_EXCLUDED.store(!s.is_empty(), Ordering::Release);
 }
 
 pub(crate) fn include(backing: u64, at: u64, len: u64) {
@@ -43,6 +47,7 @@ pub(crate) fn include(backing: u64, at: u64, len: u64) {
     for p in at / PAGE..(at + len).div_ceil(PAGE) {
         s.remove(&(backing, p));
     }
+    ANY_EXCLUDED.store(!s.is_empty(), Ordering::Release);
 }
 
 pub(crate) fn excluded_bytes() -> u64 {
@@ -194,7 +199,7 @@ pub(crate) fn fields() -> [(&'static str, u64); 6] {
 
 /// Whether the pages behind title address `address` are excluded from imports.
 pub(crate) fn excluded_va(address: u64) -> bool {
-    if EXCLUDED.lock().is_empty() {
+    if !ANY_EXCLUDED.load(Ordering::Acquire) || EXCLUDED.lock().is_empty() {
         return false;
     }
     super::run_at(address).is_some_and(|r| excluded_at(r.backing, r.offset + (address - r.va)))

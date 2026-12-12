@@ -404,8 +404,13 @@ pub fn is_dirty() -> bool {
 /// direction, and the one that made `VICTORY_PTR_CHECK=1` harmless before this
 /// existed.
 pub fn table_address() -> Option<u64> {
-    TABLE_BUFFER.lock().as_ref().map(|held| held.address())
+    // Every slice write asks (every publish of every recording thread): an atomic load, not the
+    // table mutex. The address is fixed once [`open`] made the table (it is never replaced).
+    Some(TABLE_ADDRESS.load(std::sync::atomic::Ordering::Acquire)).filter(|&a| a != 0)
 }
+
+/// The device address of [`TABLE_BUFFER`], 0 until [`open`] made it.
+static TABLE_ADDRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The table's device-side home: the mapping the host writes and the address
 /// a shader reads.
@@ -474,6 +479,7 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     if let Err(e) = crate::tex_feedback::open(device, table.header_ptr()) {
         tracing::warn!(%e, "VICTORY_TEX_FEEDBACK: no bitmap");
     }
+    TABLE_ADDRESS.store(address, std::sync::atomic::Ordering::Release);
     *held = Some(table);
     crate::stats::pointer_table_published(built.len());
     tracing::info!(
