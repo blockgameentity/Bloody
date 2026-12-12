@@ -5,31 +5,43 @@
 //! subobject (`stream_state`); the console's own description carries the same
 //! thing as `CB_TARGET_MASK` (GFX10 `0x28238`: four bits per target, bit 0 red
 //! .. bit 3 alpha, target n in bits `4n..4n+3`) somewhere in its graphics-state
-//! block (`0x4005d8xx`, [`super::state_words`]). Until this module, every
+//! block (`0x4005d8xx`, [`super::state_words`]). Before this module every
 //! archive-built pipeline wrote every channel of every target: the G-buffer's
 //! blended overlays (`PS_DeferredTextured_*` over mesh `e78e530c`, `cfc2858c`,
 //! `1205574c`) then overwrite RT0 alpha, which `CS_GenerateMaterialMasks`
-//! reads as the material id.
+//! reads as the material id (`gb0.w & 31`).
 //!
-//! **Where in the block the mask sits is not measured yet** (no description
-//! dump survives; the title's PSO cache is in an encrypted archive), so
-//! [`write_masks`] reads it only at the byte offset `VICTORY_NATIVE_WRITE_MASK`
-//! names (bytes before `tail_end`, like the depth word at 100 and the blend
-//! words at 76..48); unset or `0`, every channel is written, as before. The
-//! offset comes out of [`census`]: on every run it compares the block's words
-//! with the `CB_SHADER_MASK` the pixel program's own exports imply (one `0xf`
-//! nibble per exported target, `0x00ff_ffff` for the six-target G-buffer
-//! programs) and logs, once enough descriptions were seen, where that value
-//! sits and what the neighbouring words hold (`CB_TARGET_MASK` is the register
-//! before `CB_SHADER_MASK`). `VICTORY_DESCRIPTION_LOG=<hash,...>` logs the whole
-//! block of every description using one of those shaders.
+//! **Where in the block the mask sits is not known offline** (no description
+//! dump survives; the state blocks are made at run time, not found in
+//! `shaders.rpf`, its unpacked containers or the exe), so a run finds it
+//! ([`census`]): every description is compared with the `CB_SHADER_MASK` its
+//! own pixel program carries (native header `0x13c`), and the word of the
+//! block that behaves like a write mask over those programs is taken
+//! (`census::Layout::decide`, one decision per block layout). Until a layout
+//! is decided its pipelines keep their block ([`Pending`]) and write every
+//! channel; the first bind after the decision reads the mask from it.
+//!
+//! `VICTORY_TARGET_MASK`: unset or `auto` = the census decides (default; a
+//! layout it cannot prove keeps every channel); `0` / `off` = every channel,
+//! the old behaviour; `<n>` = read the word `n` bytes before `tail_end` (the
+//! numbering of the depth word at 100 and the blend words at 76..48), no
+//! census needed. `VICTORY_NATIVE_WRITE_MASK=<n>` is the old name of `<n>`.
+//!
+//! Target n of the mask is colour attachment n of the pass: the pass's
+//! attachments are the title's `OMSetRenderTargets` slots, and the emitter
+//! sends `exp mrt<k>` to the `SV_Target` (CB slot) the hardware routes it to
+//! (`victory_shader::io::targets`), so no renumbering sits between them. The
+//! masks are dynamic state (`vkCmdSetColorWriteMaskEXT` per attachment,
+//! `pipeline::dynamic`): no Vulkan pipeline key and no translation changes.
 
-use std::sync::Arc;
-
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::{Arc, OnceLock};
 
 use super::{Block, state_words};
 use crate::pipeline::Shader;
+
+#[path = "description_masks_census.rs"]
+mod census_impl;
+pub(crate) use census_impl::census;
 
 /// `CB_TARGET_MASK` as eight per-target masks (`RenderTargetWriteMask` bits:
 /// 1 red, 2 green, 4 blue, 8 alpha).
@@ -37,195 +49,236 @@ pub(crate) fn split(word: u32) -> [u8; 8] {
     std::array::from_fn(|target| (word >> (4 * target) & 0xf) as u8)
 }
 
-/// Bytes before `tail_end` the mask is read at, from `value` (the switch's
-/// text): `None` = not read. A position must be word-aligned and inside the
-/// block's fixed section (`4..=tail_end`).
-fn parse_from_end(value: Option<&str>) -> Option<usize> {
-    let value = value?.trim();
+/// What `VICTORY_TARGET_MASK` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Every channel of every target (the old behaviour).
+    Off,
+    /// The census decides where the mask is, per block layout.
+    Auto,
+    /// The word this many bytes before `tail_end`.
+    At(usize),
+}
+
+/// A byte count before `tail_end`: word-aligned and not zero.
+fn parse_from_end(value: &str) -> Option<usize> {
+    let value = value.trim();
     let n: usize = value.strip_prefix("0x").map_or_else(|| value.parse().ok(), |h| usize::from_str_radix(h, 16).ok())?;
     (n != 0 && n % 4 == 0).then_some(n)
 }
 
-/// The position [`parse_from_end`] makes of `VICTORY_NATIVE_WRITE_MASK`, read once.
-fn from_end() -> Option<usize> {
-    static AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| {
-        let at = parse_from_end(std::env::var("VICTORY_NATIVE_WRITE_MASK").ok().as_deref());
-        if let Some(at) = at {
-            tracing::info!(at, "archive-built pipelines read CB_TARGET_MASK at tail_end - at (VICTORY_NATIVE_WRITE_MASK)");
-        }
-        at
+/// The mode of `target` (`VICTORY_TARGET_MASK`) and `legacy`
+/// (`VICTORY_NATIVE_WRITE_MASK`, a position only). Text that is neither a
+/// mode nor a usable position turns the masks off: a typo must not make
+/// pipelines read a word nobody chose.
+pub(crate) fn parse_mode(target: Option<&str>, legacy: Option<&str>) -> Mode {
+    match target.map(str::trim) {
+        Some("0" | "off") => Mode::Off,
+        Some("auto" | "") => Mode::Auto,
+        Some(other) => parse_from_end(other).map_or(Mode::Off, Mode::At),
+        None => match legacy.map(str::trim) {
+            None | Some("" | "0" | "off") => Mode::Auto,
+            Some(other) => parse_from_end(other).map_or(Mode::Off, Mode::At),
+        },
+    }
+}
+
+/// The mode of this process, read once.
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_mode(
+            std::env::var("VICTORY_TARGET_MASK").ok().as_deref(),
+            std::env::var("VICTORY_NATIVE_WRITE_MASK").ok().as_deref(),
+        );
+        tracing::info!(?mode, "archive-built pipelines' colour write masks (VICTORY_TARGET_MASK: auto, 0 = every channel, <bytes before tail_end>)");
+        mode
     })
 }
 
 /// The masks of `words` (a state block) with `CB_TARGET_MASK` `at` bytes
 /// before `tail_end`; `None` when that is outside the block.
+#[cfg(test)]
 pub(crate) fn masks_at(words: &[u32], tail_end: usize, at: usize) -> Option<[u8; 8]> {
+    word_at(words, tail_end, at).map(split)
+}
+
+fn word_at(words: &[u32], tail_end: usize, at: usize) -> Option<u32> {
     let byte = tail_end.checked_sub(at)?;
     (byte % 4 == 0).then_some(())?;
-    words.get(byte / 4).map(|&w| split(w))
+    words.get(byte / 4).copied()
 }
 
-/// Every target's write mask of a native description, where the switch says
-/// where it is; `None` keeps the old answer (all channels).
-pub(crate) fn write_masks(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<[u8; 8]> {
-    let at = from_end()?;
-    let (words, tail_end) = state_words(blocks, read)?;
-    masks_at(&words, tail_end, at)
+/// Where the census put `CB_TARGET_MASK`, per layout: `(tail_end, at)`; `at`
+/// `None` = the census gave up on that layout (every channel, nothing kept).
+static DECIDED: parking_lot::RwLock<Vec<(usize, Option<usize>)>> = parking_lot::RwLock::new(Vec::new());
+
+/// Records the census's answer for the layout ending at `tail_end`.
+pub(crate) fn decide(tail_end: usize, at: Option<usize>) {
+    let mut decided = DECIDED.write();
+    if !decided.iter().any(|&(end, _)| end == tail_end) {
+        decided.push((tail_end, at));
+    }
 }
 
-/// The `CB_SHADER_MASK` a pixel program's exports imply: `0xf` for every
-/// render target it has an export for. `None` for a container that is not a
-/// native pixel program or exports no colour.
-pub(crate) fn shader_mask(container: &[u8]) -> Option<u32> {
-    let parsed = victory_shader::Container::parse(container).ok()?;
-    let part = parsed.part(victory_shader::FourCC::DXIL)?;
-    let programs = victory_shader::native::native_programs(part.data).ok()?;
-    programs.iter().find_map(|p| match &p.io {
-        victory_shader::native::StageIo::Ps { patches, .. } => {
-            let mask = patches.iter().filter(|e| e.mrt < 8).fold(0u32, |m, e| m | 0xf << (4 * u32::from(e.mrt)));
-            (mask != 0).then_some(mask)
+/// The census's answer for the layout ending at `tail_end`, if it has one.
+pub(crate) fn verdict(tail_end: usize) -> Option<Option<usize>> {
+    DECIDED.read().iter().find(|&&(end, _)| end == tail_end).map(|&(_, at)| at)
+}
+
+/// Where `CB_TARGET_MASK` is in the layout ending at `tail_end`, once proven.
+pub(crate) fn decided(tail_end: usize) -> Option<usize> {
+    verdict(tail_end).flatten()
+}
+
+/// A pipeline's state block, kept until the census decides its layout.
+pub(crate) struct Pending {
+    words: Box<[u32]>,
+    tail_end: usize,
+    pixel: Option<Arc<Shader>>,
+    resolved: OnceLock<[u8; 8]>,
+}
+
+impl Pending {
+    /// The masks once the layout is decided (cached from then on); `None`
+    /// before.
+    fn resolve(&self) -> Option<[u8; 8]> {
+        if let Some(&masks) = self.resolved.get() {
+            return Some(masks);
         }
-        _ => None,
-    })
-}
-
-/// Distinct (block, pixel program) pairs the census looks at, at most: the
-/// cost (one pixel program unpacked per pair) stays at boot.
-const MOST: usize = 1024;
-
-/// Values listed per offset at most.
-const MOST_VALUES: usize = 12;
-
-#[derive(Default)]
-pub(crate) struct Census {
-    seen: FxHashSet<u64>,
-    /// Shader masks by container address (a container is unpacked once).
-    masks: FxHashMap<usize, Option<u32>>,
-    /// Blocks with a pixel program that exports colour.
-    counted: u32,
-    /// `tail_end - offset` (bytes; negative = past `tail_end`) where a word
-    /// equals the pixel program's shader mask, and how often.
-    hits: FxHashMap<i64, u32>,
-    /// The values each offset (same numbering) held, with counts.
-    values: FxHashMap<i64, FxHashMap<u32, u32>>,
-    /// Raw blocks logged so far (G-buffer-shaped ones).
-    shown: u32,
-}
-
-impl Census {
-    /// Counts one block with its pixel program's shader mask `mask`.
-    pub(crate) fn add(&mut self, words: &[u32], tail_end: usize, mask: u32) {
-        self.counted += 1;
-        for (i, &w) in words.iter().enumerate() {
-            let at = tail_end as i64 - (i as i64 * 4);
-            if w == mask {
-                *self.hits.entry(at).or_default() += 1;
-            }
-            let values = self.values.entry(at).or_default();
-            if values.len() < MOST_VALUES || values.contains_key(&w) {
-                *values.entry(w).or_default() += 1;
-            }
-        }
-    }
-
-    /// Offsets where the shader mask was found, most often first.
-    pub(crate) fn best(&self) -> Vec<(i64, u32)> {
-        let mut best: Vec<_> = self.hits.iter().map(|(&at, &n)| (at, n)).collect();
-        best.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        best
-    }
-
-    /// The census as log lines: the shader mask's best offsets and, for each
-    /// of the three best, the values of the words around it.
-    pub(crate) fn summary(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        let best = self.best();
-        let top: Vec<String> = best.iter().take(6).map(|(at, n)| format!("{at}:{n}/{}", self.counted)).collect();
-        lines.push(format!("CB_SHADER_MASK found at tail_end - [{}]", top.join(" ")));
-        for &(at, _) in best.iter().take(3) {
-            for near in [at + 8, at + 4, at - 4, at - 8] {
-                let Some(values) = self.values.get(&near) else { continue };
-                let mut list: Vec<_> = values.iter().collect();
-                list.sort_by(|a, b| b.1.cmp(a.1));
-                let shown: Vec<String> = list.iter().take(8).map(|(v, n)| format!("{v:#x}x{n}")).collect();
-                lines.push(format!("  next to {at}: tail_end - {near} holds {}", shown.join(" ")));
-            }
-        }
-        lines
+        let word = word_at(&self.words, self.tail_end, decided(self.tail_end)?)?;
+        Some(*self.resolved.get_or_init(|| {
+            report::note(word, self.pixel.as_deref());
+            split(word)
+        }))
     }
 }
 
-static CENSUS: parking_lot::Mutex<Option<Census>> = parking_lot::Mutex::new(None);
-
-/// Whether the census runs (`VICTORY_WRITE_MASK_CENSUS=0` turns it off).
-fn census_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WRITE_MASK_CENSUS").map_or(true, |v| v != "0"))
+/// What a pipeline writes: the masks known at creation, and the block they
+/// may still come from.
+pub(crate) struct Writes {
+    pub(crate) now: [u8; 8],
+    pub(crate) pending: Option<Box<Pending>>,
 }
 
-/// `VICTORY_DESCRIPTION_LOG`: shader hashes whose descriptions are logged whole.
-fn logged_hashes() -> &'static [String] {
-    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    HASHES.get_or_init(|| {
-        std::env::var("VICTORY_DESCRIPTION_LOG")
-            .map(|v| v.split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect())
-            .unwrap_or_default()
-    })
+impl From<[u8; 8]> for Writes {
+    fn from(now: [u8; 8]) -> Self {
+        Writes { now, pending: None }
+    }
 }
 
-fn hex(words: &[u32]) -> String {
-    words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")
+impl Writes {
+    /// The masks a bind uses now.
+    pub(crate) fn current(&self) -> [u8; 8] {
+        self.pending.as_ref().and_then(|p| p.resolve()).unwrap_or(self.now)
+    }
 }
 
-/// Looks at one archive-built description with `shaders` (see the module notes).
-pub(crate) fn census(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool, shaders: &[Arc<Shader>]) {
-    let named = logged_hashes();
-    if !census_on() && named.is_empty() {
-        return;
+/// Every target's write mask of a native description under [`mode`].
+pub(crate) fn write_masks(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool, shaders: &[Arc<Shader>]) -> Writes {
+    let mode = mode();
+    if mode == Mode::Off {
+        return [0xf; 8].into();
     }
-    let Some(pixel) = shaders.iter().find(|s| s.stage == "pixel") else { return };
-    let Some((words, tail_end)) = state_words(blocks, read) else { return };
-    let stages = || shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash())).collect::<Vec<_>>().join(",");
-    if !named.is_empty() && shaders.iter().any(|s| named.iter().any(|h| s.hash().starts_with(h.as_str()))) {
-        tracing::info!(shaders = %stages(), tail_end, words = %hex(&words), "a logged description's state block (VICTORY_DESCRIPTION_LOG)");
-    }
-    if !census_on() {
-        return;
-    }
-    let mut key = xxhash_rust::xxh3::Xxh3::new();
-    for w in &words {
-        key.update(&w.to_le_bytes());
-    }
-    key.update(&(pixel.container().as_ptr() as usize).to_le_bytes());
-    let key = key.digest();
-    let ptr = pixel.container().as_ptr() as usize;
-    let known = {
-        let mut guard = CENSUS.lock();
-        let census = guard.get_or_insert_with(Census::default);
-        if census.seen.len() >= MOST || !census.seen.insert(key) {
-            return;
-        }
-        census.masks.get(&ptr).copied()
+    let Some((words, tail_end)) = state_words(blocks, read) else {
+        return [0xf; 8].into();
     };
-    // A pixel program is unpacked outside the lock: other threads describing
-    // pipelines at the same time do not wait for it.
-    let mask = known.unwrap_or_else(|| shader_mask(pixel.container()));
-    let mut guard = CENSUS.lock();
-    let census = guard.get_or_insert_with(Census::default);
-    census.masks.insert(ptr, mask);
-    let Some(mask) = mask else { return };
-    census.add(&words, tail_end, mask);
-    // A few G-buffer-shaped blocks whole (four targets or more): what a reader
-    // checks the census against.
-    if mask.count_ones() >= 16 && census.shown < 6 {
-        census.shown += 1;
-        tracing::info!(shaders = %stages(), tail_end, shader_mask = format_args!("{mask:#x}"), words = %hex(&words), "a multi-target description's state block");
+    let pixel = shaders.iter().find(|s| s.stage == "pixel");
+    let at = match mode {
+        Mode::At(at) => Some(Some(at)),
+        _ => verdict(tail_end),
+    };
+    match at {
+        Some(None) => [0xf; 8].into(),
+        Some(Some(at)) => match word_at(&words, tail_end, at) {
+            Some(word) => {
+                report::note(word, pixel.map(|p| &**p));
+                split(word).into()
+            }
+            None => [0xf; 8].into(),
+        },
+        // A pipeline with no pixel program writes no colour: nothing to keep.
+        None if pixel.is_some() => Writes {
+            now: [0xf; 8],
+            pending: Some(Box::new(Pending { words: words.into(), tail_end, pixel: pixel.cloned(), resolved: OnceLock::new() })),
+        },
+        None => [0xf; 8].into(),
     }
-    let n = census.counted;
-    if n >= 16 && (n.is_power_of_two() || n as usize == MOST) {
-        for line in census.summary() {
-            tracing::info!(blocks = n, "write-mask census: {line}");
+}
+
+/// What the masks did to multi-target (G-buffer-shaped) pipelines: the
+/// answer to "does an overlay keep RT0's alpha", in the log.
+pub(crate) mod report {
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    use crate::pipeline::Shader;
+
+    /// Targets a mask must write to count as G-buffer-shaped.
+    const GBUFFER_TARGETS: usize = 4;
+    /// Distinct pipelines listed by name at most.
+    const LISTED: usize = 48;
+
+    #[derive(Default)]
+    pub(crate) struct Report {
+        pub(crate) masks: u32,
+        pub(crate) gbuffer: u32,
+        /// RT0's nibble over the G-buffer-shaped masks.
+        pub(crate) rt0: FxHashMap<u8, u32>,
+        pub(crate) words: FxHashMap<u32, u32>,
+        listed: FxHashSet<(String, u32)>,
+    }
+
+    impl Report {
+        /// Counts one applied mask; `Some(line)` when it is a G-buffer-shaped
+        /// mask that keeps RT0 channels and was not listed before.
+        pub(crate) fn add(&mut self, word: u32, pixel: Option<&str>) -> Option<String> {
+            self.masks += 1;
+            *self.words.entry(word).or_default() += 1;
+            let targets = super::split(word).iter().filter(|&&m| m != 0).count();
+            if targets < GBUFFER_TARGETS {
+                return None;
+            }
+            self.gbuffer += 1;
+            let rt0 = (word & 0xf) as u8;
+            *self.rt0.entry(rt0).or_default() += 1;
+            let pixel = pixel.unwrap_or("-").to_owned();
+            if rt0 == 0xf || self.listed.len() >= LISTED || !self.listed.insert((pixel.clone(), word)) {
+                return None;
+            }
+            Some(format!("pixel {pixel} mask {word:#010x}: RT0 writes {rt0:#x}"))
+        }
+
+        /// The tallies as one line.
+        pub(crate) fn summary(&self) -> String {
+            let mut rt0: Vec<_> = self.rt0.iter().collect();
+            rt0.sort_by(|a, b| b.1.cmp(a.1));
+            let mut words: Vec<_> = self.words.iter().collect();
+            words.sort_by(|a, b| b.1.cmp(a.1));
+            let rt0: Vec<String> = rt0.iter().map(|(m, n)| format!("{m:#x}x{n}")).collect();
+            let words: Vec<String> = words.iter().take(10).map(|(w, n)| format!("{w:#x}x{n}")).collect();
+            format!(
+                "{} masks applied; {} G-buffer-shaped (>= {GBUFFER_TARGETS} targets), RT0 [{}]; most common [{}]",
+                self.masks,
+                self.gbuffer,
+                rt0.join(" "),
+                words.join(" ")
+            )
+        }
+    }
+
+    static REPORT: parking_lot::Mutex<Option<Report>> = parking_lot::Mutex::new(None);
+
+    /// Counts one mask a pipeline was given, and logs what is worth a line.
+    pub(crate) fn note(word: u32, pixel: Option<&Shader>) {
+        let label = pixel.map(|p| victory_shaders::names::label(p.hash()));
+        let mut guard = REPORT.lock();
+        let report = guard.get_or_insert_with(Report::default);
+        if let Some(line) = report.add(word, label.as_deref()) {
+            tracing::info!("write mask: a multi-target pipeline keeps RT0 channels: {line}");
+        }
+        let n = report.masks;
+        if n >= 16 && n.is_power_of_two() {
+            tracing::info!("write masks: {}", report.summary());
         }
     }
 }

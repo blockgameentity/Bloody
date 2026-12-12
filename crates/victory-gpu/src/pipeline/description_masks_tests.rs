@@ -17,13 +17,20 @@ fn cb_target_mask_splits_into_one_nibble_per_target() {
 }
 
 #[test]
-fn the_switch_names_a_word_before_tail_end_or_nothing() {
-    assert_eq!(parse_from_end(None), None);
-    assert_eq!(parse_from_end(Some("0")), None);
-    assert_eq!(parse_from_end(Some("off")), None);
-    assert_eq!(parse_from_end(Some("42")), None, "not word-aligned");
-    assert_eq!(parse_from_end(Some("44")), Some(44));
-    assert_eq!(parse_from_end(Some(" 0x2c ")), Some(44));
+fn the_switch_is_auto_unless_told_otherwise() {
+    assert_eq!(parse_mode(None, None), Mode::Auto);
+    assert_eq!(parse_mode(Some("auto"), None), Mode::Auto);
+    assert_eq!(parse_mode(Some("0"), None), Mode::Off);
+    assert_eq!(parse_mode(Some("off"), Some("44")), Mode::Off, "the new name wins");
+    assert_eq!(parse_mode(Some("44"), None), Mode::At(44));
+    assert_eq!(parse_mode(Some(" 0x2c "), None), Mode::At(44));
+    // A typo or an unaligned position reads nothing rather than a guess.
+    assert_eq!(parse_mode(Some("42"), None), Mode::Off);
+    assert_eq!(parse_mode(Some("atuo"), None), Mode::Off);
+    // The old name only names a position.
+    assert_eq!(parse_mode(None, Some("44")), Mode::At(44));
+    assert_eq!(parse_mode(None, Some("0")), Mode::Auto);
+    assert_eq!(parse_mode(None, Some("42")), Mode::Off);
 }
 
 #[test]
@@ -38,17 +45,54 @@ fn masks_are_read_at_the_named_word_of_the_block() {
 }
 
 #[test]
-fn write_masks_stay_off_without_the_switch() {
+fn a_pending_pipeline_takes_its_mask_once_its_layout_is_decided() {
     let _serial = crate::test_serial::lock();
-    // The switch is read once per process; nextest gives every test its own.
-    if std::env::var_os("VICTORY_NATIVE_WRITE_MASK").is_some() {
-        return;
-    }
-    let mut mem = vec![0u8; 388];
-    mem[0..4].copy_from_slice(&0x4005_d808u32.to_le_bytes());
-    mem[40..42].copy_from_slice(&0x011cu16.to_le_bytes());
+    // A layout no other test decides (tail_end 0x1f0).
+    let mut words = vec![0x8000_0000u32; 140];
+    words[(0x1f0 - 36) / 4] = 0x00ff_fff7;
+    let writes = Writes {
+        now: [0xf; 8],
+        pending: Some(Box::new(Pending { words: words.into(), tail_end: 0x1f0, pixel: None, resolved: OnceLock::new() })),
+    };
+    assert_eq!(writes.current(), [0xf; 8], "every channel before the census decides");
+    decide(0x200, Some(8)); // another layout: no effect here
+    assert_eq!(writes.current(), [0xf; 8]);
+    decide(0x1f0, Some(36));
+    assert_eq!(writes.current(), [0x7, 0xf, 0xf, 0xf, 0xf, 0xf, 0, 0]);
+    // The first answer stands.
+    decide(0x1f0, Some(40));
+    assert_eq!(decided(0x1f0), Some(36));
+    assert_eq!(writes.current(), [0x7, 0xf, 0xf, 0xf, 0xf, 0xf, 0, 0]);
+}
+
+#[test]
+fn a_stream_s_masks_are_kept_as_they_are() {
+    let writes: Writes = [0x7, 0x8, 0xf, 0, 0, 0, 0, 0].into();
+    assert_eq!(writes.current(), [0x7, 0x8, 0xf, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn the_report_lists_g_buffer_masks_that_keep_rt0_channels() {
+    let mut report = report::Report::default();
+    // Six targets, every channel: counted, not listed.
+    assert_eq!(report.add(0x00ff_ffff, Some("a")), None);
+    // RT0 alpha kept: listed once per (pixel, mask).
+    let line = report.add(0x00ff_fff7, Some("01da722b7d53aea2(PS_DeferredTextured_c5fd36bb)")).expect("listed");
+    assert!(line.contains("RT0 writes 0x7"), "{line}");
+    assert_eq!(report.add(0x00ff_fff7, Some("01da722b7d53aea2(PS_DeferredTextured_c5fd36bb)")), None);
+    // A single-target pipeline is not G-buffer-shaped.
+    assert_eq!(report.add(0x7, Some("b")), None);
+    assert_eq!((report.masks, report.gbuffer), (4, 3));
+    let summary = report.summary();
+    assert!(summary.contains("RT0 [0x7x2 0xfx1]"), "{summary}");
+}
+
+#[test]
+fn write_masks_stay_every_channel_without_a_block() {
+    let _serial = crate::test_serial::lock();
+    let mem = vec![0u8; 64];
     let head: [u8; 32] = mem[..32].try_into().unwrap();
-    let blocks = vec![Block { at: 0, len: mem.len(), head, kind: super::super::Kind::Key }];
+    let blocks = vec![Block { at: 0, len: mem.len(), head, kind: super::super::Kind::Other }];
     let read = |at: usize, out: &mut [u8]| match mem.get(at..at + out.len()) {
         Some(s) => {
             out.copy_from_slice(s);
@@ -56,46 +100,55 @@ fn write_masks_stay_off_without_the_switch() {
         }
         None => false,
     };
-    assert!(state_words(&blocks, &read).is_some_and(|(w, end)| w.len() == 97 && end == 0x11c));
-    assert_eq!(write_masks(&blocks, &read), None);
+    let writes = write_masks(&blocks, &read, &[]);
+    assert_eq!(writes.current(), [0xf; 8]);
+    assert!(writes.pending.is_none());
 }
 
+/// A described pipeline over a real `0x4005d808` block (vertex layout,
+/// `tail_end` `0x11c`) under the default mode: kept while the census has not
+/// decided, the mask once it has, every channel and nothing kept once the
+/// census gave up on the layout.
 #[test]
-fn the_census_finds_the_shader_mask_and_shows_its_neighbours() {
-    let mut census = Census::default();
-    // Two layouts that agree on where the shader mask sits relative to
-    // tail_end (vertex 0x11c, mesh 0x170) and differ in absolute offset.
-    for (tail_end, len, target) in [(0x11c, 97, 0x00ff_ffffu32), (0x170, 120, 0x00ff_fff7), (0x11c, 97, 0x00ff_fff7)] {
-        let mut words = vec![0x8000_0000u32; len];
-        words[(tail_end - 40) / 4] = 0x00ff_ffff; // CB_SHADER_MASK
-        words[(tail_end - 44) / 4] = target; // CB_TARGET_MASK
-        census.add(&words, tail_end, 0x00ff_ffff);
+fn write_masks_follow_the_census_in_auto_mode() {
+    let _serial = crate::test_serial::lock();
+    // The switch is read once per process; nextest gives every test its own.
+    if std::env::var_os("VICTORY_TARGET_MASK").is_some() || std::env::var_os("VICTORY_NATIVE_WRITE_MASK").is_some() {
+        return;
     }
-    let best = census.best();
-    assert_eq!(best[0], (40, 3), "{best:?}");
-    let summary = census.summary().join("\n");
-    assert!(summary.contains("tail_end - [40:3/3"), "{summary}");
-    assert!(summary.contains("tail_end - 44 holds 0xfffff7x2 0xffffffx1"), "{summary}");
-}
-
-#[test]
-fn a_pixel_program_s_exports_give_its_shader_mask() {
-    assert_eq!(shader_mask(b"not a container"), None);
-}
-
-/// The title's own G-buffer program (`PS_DeferredTextured_c5fd36bb`,
-/// `01da722b7d53aea2`, drawn over mesh `e78e530c`) exports `mrt0..mrt5`, so its
-/// shader mask is six full nibbles. Skipped where the archive is not installed.
-#[test]
-fn the_g_buffer_program_s_shader_mask_is_six_targets() {
-    let path = std::env::var_os("VICTORY_SHADERS_RPF")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/home/desu/gta6/GTA6.Xbox.v1.0.2.1-CYBERLEEK/shaders.rpf".into());
-    let Ok(file) = std::fs::File::open(&path) else { return };
-    // SAFETY: a read-only title asset nothing writes during the test.
-    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return };
-    let record = victory_game::sgd5::record_at(&map, 0x885_d653).expect("PS_DeferredTextured_c5fd36bb at its record");
-    let container = record.unpack().expect("the record unpacks");
-    assert_eq!(victory_core::hash::hash(&container).to_hex()[..16].to_owned(), "01da722b7d53aea2");
-    assert_eq!(shader_mask(&container), Some(0x00ff_ffff));
+    let block = |tail_end: u16, target: u32| {
+        let mut mem = vec![0u8; 388];
+        mem[0..4].copy_from_slice(&0x4005_d808u32.to_le_bytes());
+        mem[40..42].copy_from_slice(&tail_end.to_le_bytes());
+        let at = usize::from(tail_end) - 44;
+        mem[at..at + 4].copy_from_slice(&target.to_le_bytes());
+        mem
+    };
+    let pixel = crate::pipeline::archived_shader("pixel", b"a pixel program's bytes");
+    let masks_of = |mem: &[u8]| {
+        let head: [u8; 32] = mem[..32].try_into().unwrap();
+        let blocks = vec![Block { at: 0, len: mem.len(), head, kind: super::super::Kind::Key }];
+        let read = |at: usize, out: &mut [u8]| match mem.get(at..at + out.len()) {
+            Some(s) => {
+                out.copy_from_slice(s);
+                true
+            }
+            None => false,
+        };
+        assert!(state_words(&blocks, &read).is_some());
+        write_masks(&blocks, &read, std::slice::from_ref(&pixel))
+    };
+    let undecided = masks_of(&block(0x11c, 0x00ff_fff7));
+    assert!(undecided.pending.is_some(), "kept until the census decides");
+    assert_eq!(undecided.current(), [0xf; 8]);
+    decide(0x11c, Some(44));
+    assert_eq!(undecided.current(), [0x7, 0xf, 0xf, 0xf, 0xf, 0xf, 0, 0], "resolved at its next bind");
+    let decided_now = masks_of(&block(0x11c, 0x0000_00ff));
+    assert!(decided_now.pending.is_none());
+    assert_eq!(decided_now.current(), [0xf, 0xf, 0, 0, 0, 0, 0, 0]);
+    // A layout the census gave up on: every channel, no block kept.
+    decide(0x118, None);
+    let given_up = masks_of(&block(0x118, 0x0000_00f7));
+    assert!(given_up.pending.is_none());
+    assert_eq!(given_up.current(), [0xf; 8]);
 }
