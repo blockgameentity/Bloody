@@ -58,6 +58,33 @@ thread_local! {
     pub static ALIAS_GRANULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Data words a test lays over the seeded (or [`PATTERN`]) ones, by word address, keyed as
+    /// the data is ([`ALIAS_GRANULES`] drops the granule bits), so both sides read them whatever
+    /// descriptor index their base came from: a structure placed in the garbage
+    /// (`tests_rt_header`). Windows keep their descriptors. [`OVERLAY_READS`] counts the reads.
+    pub static OVERLAY: std::cell::RefCell<BTreeMap<u64, u32>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    pub static OVERLAY_READS: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// A data word address as the data is keyed ([`ALIAS_GRANULES`]).
+pub fn data_key(word_addr: u64) -> u64 {
+    if ALIAS_GRANULES.with(std::cell::Cell::get) { word_addr & !(0x3f << 32) } else { word_addr }
+}
+
+fn overlay_word(word_addr: u64) -> Option<u32> {
+    OVERLAY.with(|o| {
+        let o = o.borrow();
+        if o.is_empty() {
+            return None;
+        }
+        let key = data_key(word_addr);
+        let w = o.get(&key).copied()?;
+        OVERLAY_READS.with(|r| *r.borrow_mut().entry(key).or_default() += 1);
+        Some(w)
+    })
+}
+
 /// SplitMix64: a seeded, address-keyed hash.
 pub fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -166,6 +193,9 @@ impl Mem {
         }
         if in_fake_dir(address) {
             return 0x55;
+        }
+        if let Some(w) = overlay_word(address & !3).filter(|_| !self.in_window(address)) {
+            return (w >> (8 * (address & 3))) as u8;
         }
         if !self.shifted || self.in_window(address) {
             return (self.base_word(address & !3) >> (8 * (address & 3))) as u8;

@@ -43,7 +43,9 @@
 //! * What the miss does not end: kind-6 (instance) pointers. The program follows an instance
 //!   node by the pointer's low bits (`v_cmpx_eq_u32 6, v58 & 6`) and reads the BLAS root and
 //!   base from the node's dwords 12-15 (`0x537c`, `0x54d0` in `0x50c0`'s loop) whatever the node
-//!   test answered, so such a chain is bounded only by `s67 = cb[0x1ac]`.
+//!   test answered, so such a chain is bounded only by `s67 = cb[0x1ac]`. `tests_rt_header` lays
+//!   one over the garbage (both sides walk it to their step limits) and shows that a zeroed
+//!   top-level header (`VICTORY_AS_ZERO`, `victory-gpu/src/dxr_zero.rs`) ends the walk at once.
 //!
 //! The traversal only starts on lanes whose visibility-buffer texel says so: drive it with
 //! `ARCHDIFF_TEXEL=0x80001234,0x3f000000,0x3f000000,0x3f800000` (bit 31 set, bit 29 clear).
@@ -71,7 +73,7 @@ use crate::emitter::sim::mem::Hooks;
 use crate::emitter::sim::{Val, group};
 
 /// The emitter's bound on every loop (`VICTORY_LOOP_LIMIT`'s default).
-const LOOP_LIMIT: u64 = 65_535;
+pub(super) const LOOP_LIMIT: u64 = 65_535;
 
 /// `sr_tracing:CS_RayMiss`, `CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`,
 /// `CS_DeferredFallbacksAlpha_SkyProbe`: new in the b6/b7 stuck submissions, never made in pl1.
@@ -280,8 +282,19 @@ fn translated_trips(program: &NativeProgram, seed: u64) -> Result<(Vec<(u32, Str
     Ok((out, ended))
 }
 
-fn run(mode: &str) {
-    let Some(data) = archive::open() else { return };
+/// One program and seed of a [`run`]: the reference's most back edges of one loop and how it
+/// stopped, the translation's most entries of one entry-point loop header and how it ended.
+pub(super) struct Outcome {
+    pub hash: String,
+    pub seed: u64,
+    pub reference: u64,
+    pub reference_stop: Option<String>,
+    pub translation: u64,
+    pub ended: String,
+}
+
+pub(super) fn run(mode: &str) -> Vec<Outcome> {
+    let Some(data) = archive::open() else { return Vec::new() };
     silence_panics();
     let hashes = std::env::var("RT_LOOPS").unwrap_or_else(|_| DEFAULT.to_owned());
     let seeds = std::env::var("ARCHDIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64);
@@ -308,7 +321,7 @@ fn run(mode: &str) {
     let alias = std::env::var("RT_LOOPS_ALIAS").map_or(true, |v| v != "0");
     ALIAS_GRANULES.with(|a| a.set(alias));
     let node_test = if crate::emitter::bvh::miss_on() { "miss" } else { "real" };
-    let mut flagged = Vec::new();
+    let (mut flagged, mut out) = (Vec::new(), Vec::new());
     for e in archive::compute(&data, "", 16) {
         println!(
             "== {} {} ({} B, wave64 {}) memory {mode}, translated node test {node_test}, granules aliased {alias}",
@@ -342,6 +355,7 @@ fn run(mode: &str) {
                         println!("    translated loop %{label} in {function}: entered {n} times (invocation {inv})");
                     }
                     let top = loops.iter().filter(|l| l.1 == "entry").map(|l| l.2).max().unwrap_or(0);
+                    out.push(Outcome { hash: e.hash.clone(), seed, reference: worst, reference_stop: stop.clone(), translation: top, ended: ended.clone() });
                     if top >= LOOP_LIMIT || worst >= LOOP_LIMIT || ended.starts_with("STOPPED") || stop.is_some() {
                         flagged.push(format!("{} {} seed {seed}: reference {worst}, translation {top} ({ended})", e.hash, e.name));
                     }
@@ -351,6 +365,7 @@ fn run(mode: &str) {
         }
     }
     println!("memory {mode}: flagged {}: {flagged:#?}", flagged.len());
+    out
 }
 
 

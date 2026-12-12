@@ -36,6 +36,7 @@ mod tests_vodka_table;
 mod dump_table;
 mod tests_hang_ab;
 mod tests_rt_loops;
+mod tests_rt_header;
 mod tests_first_lane_loop;
 mod tests_sgpr_uniform;
 mod undef_census;

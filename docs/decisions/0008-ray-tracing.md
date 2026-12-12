@@ -287,3 +287,16 @@ every node test is translated as the miss. `VICTORY_BVH_MISS=1` forces the miss,
 (`archdiff::tests_rt_loops`): the real test's box half never entered a child (`FOrdNotEqual(x, x)` as
 "is a number"; fixed), so GPU runs before this already answered every box node as a miss, and the
 instance-node (kind 6) chains the program follows by pointer bits are not ended by any node-test answer.
+
+## 2026-12-12: an unbuilt structure is an empty one (`VICTORY_AS_ZERO`)
+
+The miss does not end instance (kind 6) chains: `0f82c70098f4c4df` reads its root node pointer from the
+top level's header (dword 12, `+0x30`) and follows instance dwords 12-15 by pointer bits. With nothing
+building structures, the destination of every build, rehydrate and copy kept the pool's stale bytes, and a
+stale chain is bounded only by `cb[0x1ac]` or the emitter's loop bound. `victory-gpu/src/dxr_zero.rs` now
+zeroes each destination's 64-byte header on the host right after the DLL's method returns, whenever the
+builder programs are off (the wrappers are not reached when host RT answers the calls); `=0` keeps the old
+bytes. `archdiff::tests_rt_header`: a stale instance chain laid over the garbage runs both sides to their
+step limits (reference 27,320 trips in 5M steps, translation 16,034 loop entries in 20M); with the header
+zeroed, 0-1 trips and 1-2 entries. Counters `dxr.zeroed`, `dxr.zeroed_bytes`, `dxr.zero_unwritable`,
+`dxr.zero_skipped`.
