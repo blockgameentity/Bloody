@@ -78,3 +78,32 @@ fn the_plain_shuffle_reads_stale_registers() {
     let differs = (1..4).any(|seed| matches!(wg::compare(&program(), seed, 32, None), WgVerdict::Mismatch(_)));
     assert!(differs, "without the rule the inactive sources' registers show through");
 }
+
+/// Every lane names lane `l + 40` (the other half for lanes 0..23 and 32..55):
+/// GFX10 wave64 `ds_bpermute_b32` permutes within each half of 32 lanes, so it
+/// reads lane `(l & 32) | (l + 8) & 31`, in the native model and in the
+/// translation alike, on both host widths.
+#[test]
+fn bpermute_stays_in_its_half_of_the_wave() {
+    set(true);
+    let words: [u32; 9] = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xD746_0001, // v_lshl_add_u32 v1, v0, 4, 7
+        0x021D_0900,
+        0x4A08_00A8, // v_add_nc_u32 v4, 40, v0
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0xDACC_0000, // ds_bpermute_b32 v3, v4, v1
+        0x0300_0104,
+        0xBF81_0000, // s_endpgm
+        0xBF81_0000,
+    ];
+    let p = NativeProgram { code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), ..program() };
+    for host in [32, 64] {
+        for seed in 1..3 {
+            match wg::compare(&p, seed, host, None) {
+                WgVerdict::Match { .. } => {}
+                other => panic!("host {host} seed {seed}: {other:?}"),
+            }
+        }
+    }
+}

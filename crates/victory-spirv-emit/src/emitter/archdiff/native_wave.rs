@@ -147,7 +147,9 @@ impl Native<'_> {
                     }
                     "ds_bpermute_b32" => {
                         for l in (0..WAVE_LANES).filter(|l| exec >> l & 1 != 0) {
-                            let from = (self.wave.vgpr[*a as usize][l].wrapping_add(offset) >> 2) as usize & 63;
+                            // GFX10 wave64 permutes within each half of 32 lanes (ACO emulates a
+                            // whole-wave bpermute for that reason); the emitter does the same.
+                            let from = l & 32 | (self.wave.vgpr[*a as usize][l].wrapping_add(offset) >> 2) as usize & 31;
                             result[l] = if exec >> from & 1 != 0 { src[from] } else { 0 };
                         }
                     }
@@ -155,7 +157,7 @@ impl Native<'_> {
                         // Push: lane l's data lands at lane `addr[l] / 4`; unwritten active lanes read 0.
                         let mut pushed = [0u32; WAVE_LANES];
                         for l in (0..WAVE_LANES).filter(|l| exec >> l & 1 != 0) {
-                            let to = (self.wave.vgpr[*a as usize][l].wrapping_add(offset) >> 2) as usize & 63;
+                            let to = l & 32 | (self.wave.vgpr[*a as usize][l].wrapping_add(offset) >> 2) as usize & 31;
                             pushed[to] = src[l];
                         }
                         for l in (0..WAVE_LANES).filter(|l| exec >> l & 1 != 0) {
