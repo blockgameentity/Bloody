@@ -49,7 +49,9 @@ impl<'a> Emitter<'a> {
     /// Declares the `Private` copy of the header's directory word (initialised to 0, so
     /// an access before `main` fills it takes the scan).
     pub(crate) fn declare_pagedir(&mut self, module: &mut Module) {
-        if self.ptr_check.is_none() || !enabled() || self.sparse_direct() {
+        // No parameter block: no header can be published, every access is refused by the scan
+        // anyway (`table_address` is a constant 0), so no snapshot.
+        if self.ptr_check.is_none() || !enabled() || self.sparse_direct() || self.parameters.is_none() {
             return;
         }
         let b = module.builder();
