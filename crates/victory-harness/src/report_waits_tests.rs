@@ -94,3 +94,12 @@ x INFO w: pipeline-wait|made|500|1|1|PS_Old|hot-pipeline|g|pixel:00000000000000a
     assert!(!lines.iter().find(|l| l.contains("PS_Old")).expect("old family").contains("queue"));
     assert!(w.json().contains("\"queue_p50_s\":2.900,\"work_p50_s\":0.800"), "{}", w.json());
 }
+
+/// A report line names a pipeline by its stages, and a dual-source variant says so.
+#[test]
+fn short_names_stages_and_the_dual_source_variant() {
+    assert_eq!(short("hot-pipeline|c|40e9956a6e4ab26a"), "compute:40e9956a6e4ab26a");
+    let g = "hot-pipeline|g|97|-|3|-|vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353";
+    assert_eq!(short(g), "vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353");
+    assert_eq!(short(&format!("{g}|dual")), "vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353 dual");
+}

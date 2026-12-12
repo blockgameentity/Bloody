@@ -578,6 +578,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         pipeline_binary: offered.pipeline_binary && enabled.contains(&vk::KHR_PIPELINE_BINARY_NAME),
         mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME), shader_float16: offered.shader_float16,
         ray_tracing: offered.ray_tracing,
+        dual_src_blend: offered.dual_src_blend,
         ..Extensions::default()
     }
     .with_dynamic(&dynamic_offered)

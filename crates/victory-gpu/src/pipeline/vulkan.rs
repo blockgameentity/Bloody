@@ -242,6 +242,8 @@ pub(crate) fn bind_for(
         topology,
         draw,
     );
+    // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed above.
+    let dual = super::dual_source::wanted(draw);
     super::counters::lookup();
     let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
     if super::async_make::enabled() {
@@ -262,7 +264,7 @@ pub(crate) fn bind_for(
                 // composite, so its dropped draws weigh like a present pass.
                 super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
                 if !slot.started.swap(true, Ordering::AcqRel) {
-                    super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements);
+                    super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     let slot_job = slot.clone();
@@ -276,7 +278,7 @@ pub(crate) fn bind_for(
                     let shaders_bytes: usize = shaders.iter().map(|s| s.container().len()).sum();
                     let job = Box::new(move || {
                         let complete = slot_job.completion();
-                        build_async(slot_job, shaders, color, depth, topology, elements, initial_lane, complete);
+                        build_async(slot_job, shaders, color, depth, topology, elements, dual, initial_lane, complete);
                     });
                     if post_or_present || lighting_or_sky || (non_mesh && critical) {
                         super::async_make::submit_front(job);
@@ -305,7 +307,7 @@ pub(crate) fn bind_for(
                     }
                 }
                 let _ = super::waits::blocked(super::waits::id_of(&slot), || {
-                    let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements);
+                    let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements, dual);
                     (entry.format(), super::waits::name_order(shaders))
                 });
                 None
@@ -316,7 +318,7 @@ pub(crate) fn bind_for(
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
         let spirv_bytes = combined_spirv_len(shaders);
-        let made = settle(&slot, topology, make(shaders, color, depth, topology, &draw.elements, spirv_bytes));
+        let made = settle(&slot, topology, make(shaders, color, depth, topology, &draw.elements, spirv_bytes, dual));
         super::counters::publish();
         made
     });
@@ -360,6 +362,7 @@ fn build_async(
     depth: Option<i32>,
     topology: u32,
     elements: Arc<[(u32, u32, u32)]>,
+    dual: bool,
     lane: super::async_make::Lane,
     complete: made::Complete,
 ) {
@@ -376,14 +379,14 @@ fn build_async(
             priority,
             blocked,
             Box::new(move || {
-                build_async(slot, shaders, color, depth, topology, elements, next_lane, complete);
+                build_async(slot, shaders, color, depth, topology, elements, dual, next_lane, complete);
             }),
         );
         return;
     }
     let _complete = complete;
     let began = std::time::Instant::now();
-    let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes));
+    let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
     super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let ok = made.is_some();
     let _ = slot.cell.set(made);
@@ -586,13 +589,16 @@ pub(super) fn warm(
     depth: Option<i32>,
     topology: u32,
     elements: &[(u32, u32, u32)],
+    dual: bool,
 ) -> bool {
-    make(shaders, color, depth, topology, elements, combined_spirv_len(shaders)).is_some()
+    make(shaders, color, depth, topology, elements, combined_spirv_len(shaders), dual).is_some()
 }
 
 /// The pipeline a title pipeline's containers make, or `None`.
 /// `elements` is the title's input layout, for the vertex attributes it fetches
 /// as integers ([`super::integer_inputs`]).
+/// `dual`: the dual-source variant, its pixel module rewritten ([`super::dual_source`]).
+#[allow(clippy::too_many_arguments)]
 fn make(
     shaders: &[Arc<Shader>],
     color: &[i32],
@@ -600,6 +606,7 @@ fn make(
     topology: u32,
     elements: &[(u32, u32, u32)],
     spirv_bytes: usize,
+    dual: bool,
 ) -> Option<Built> {
     let queue = crate::record::shared()?;
     let device = queue.device();
@@ -631,7 +638,7 @@ fn make(
     if super::linked::enabled() {
         let began = std::time::Instant::now();
         if let Some((pipeline, linked)) =
-            super::linked::make(device, layout, shaders, color, depth, &shape, elements)
+            super::linked::make(device, layout, shaders, color, depth, &shape, elements, dual)
         {
             let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, spirv_bytes, began);
             return Some((pipeline, Some(linked)));
@@ -717,6 +724,11 @@ fn make(
                 std::borrow::Cow::Owned(spirv)
             }
             None => std::borrow::Cow::Borrowed(&translation.spirv),
+        };
+        // The dual-source variant: `mrt1` is the second input of target 0's blend.
+        let spirv = match (dual && stage == 1).then(|| super::dual_source::pixel(hash, &spirv)).flatten() {
+            Some(dual_spirv) => std::borrow::Cow::Owned(dual_spirv),
+            None => spirv,
         };
         // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
         // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
@@ -832,7 +844,7 @@ fn make(
 /// A 128-bit XXH3 digest of those, streamed: this is asked on every pipeline
 /// bind and every pass a list injects one into, and the string it used to be
 /// (a dozen `format!`s, hashed with SipHash) was most of what a bind cost.
-fn key_with_vertex(
+pub(super) fn key_with_vertex(
     shaders: &[Arc<Shader>],
     color: &[i32],
     depth: Option<i32>,
@@ -864,6 +876,11 @@ fn key_with_vertex(
     // shader has inputs, so with integers in it the count is part of it too.
     word(&mut h, draw.int_inputs);
     word(&mut h, if draw.int_inputs == 0 { 0 } else { draw.elements.len() as u32 });
+    // The dual-source variant (`super::dual_source`) is another pixel module. Only it streams
+    // a word, so every other key is the digest it was before.
+    if super::dual_source::wanted(draw) {
+        h.update(b"dual-source");
+    }
     h.digest128()
 }
 
