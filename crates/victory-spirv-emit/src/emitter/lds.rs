@@ -56,6 +56,14 @@ impl<'a> Emitter<'a> {
             let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(source_reg))) else {
                 return Err(unsupported(inst));
             };
+            let table = super::lane_native::swizzle_table(pattern);
+            if let Some(read) = self.swizzle_native_ok(&table).then_some(()).and_then(|()| self.lane_native(b, value, &table)) {
+                let Some(Operand::Vector { reg: dst_reg, .. }) = *dst else {
+                    return Err(unsupported(inst));
+                };
+                self.store_i32(b, Reg::V(dst_reg), read);
+                return Ok(());
+            }
             let Some(lane) = self.lane_index(b).ok() else {
                 return Err(unsupported(inst));
             };
@@ -160,11 +168,23 @@ impl<'a> Emitter<'a> {
     /// A lane whose source is outside EXEC shuffles from itself (`own`, its
     /// subgroup lane) and takes 0, so no invocation reads an inactive one.
     pub(super) fn shuffle_from_exec(&mut self, b: &mut Builder, value: Id, index: Id, own: Id) -> Id {
-        let (u32_, i32_, bool_) = (self.types.u32_, self.types.i32_, self.types.bool_);
+        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
         let group = b.constant_u32(super::dpp::SUBGROUP);
         if !swizzle_exec() {
             return b.group_shuffle(i32_, group, value, index);
         }
+        let on = self.source_in_exec(b, index);
+        let from = b.select(u32_, on, index, own);
+        let shuffled = b.group_shuffle(i32_, group, value, from);
+        let zero = b.constant_i32(0);
+        b.select(i32_, on, shuffled, zero)
+    }
+
+    /// True where subgroup lane `index` (a `u32`) is in EXEC: inside a guarded
+    /// instruction a ballot of `true` is EXEC ([`Self::shuffle_from_exec`]).
+    fn source_in_exec(&mut self, b: &mut Builder, index: Id) -> Id {
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let group = b.constant_u32(super::dpp::SUBGROUP);
         let uvec4 = b.vector(u32_, 4);
         let yes = b.constant_bool(true);
         let ballot = b.group_ballot(uvec4, group, yes);
@@ -180,11 +200,17 @@ impl<'a> Emitter<'a> {
         let one = b.constant_u32(1);
         let bit = b.bitwise_and(u32_, moved, one);
         let zero_u = b.constant_u32(0);
-        let on = b.inotequal(bool_, bit, zero_u);
-        let from = b.select(u32_, on, index, own);
-        let shuffled = b.group_shuffle(i32_, group, value, from);
-        let zero = b.constant_i32(0);
-        b.select(i32_, on, shuffled, zero)
+        b.inotequal(bool_, bit, zero_u)
+    }
+
+    /// Whether a `ds_swizzle_b32` of pattern table `t` may take `lane_native`'s
+    /// xor / quad-broadcast form: only when no source can be outside EXEC
+    /// (`Identity`) or the EXEC rule is off. Under the rule the general path
+    /// picks the source lane first ([`Self::shuffle_from_exec`]), so no
+    /// invocation reads an inactive one (a shuffle of it is undefined).
+    fn swizzle_native_ok(&self, t: &super::lane_native::Table) -> bool {
+        use super::lane_native::{Shape, classify};
+        !swizzle_exec() || matches!(classify(t), Some(Shape::Identity))
     }
 }
 

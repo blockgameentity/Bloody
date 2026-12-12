@@ -180,8 +180,15 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// [`structure`], optionally with every [`mask_skip`] branch never taken: the
 /// region it jumps over is entered by all lanes and guarded per instruction.
 pub fn structure_with(program: &Program, skip_free: bool) -> Result<Structured, ShaderError> {
+    structure_keeping(program, if skip_free { vec![true; program.blocks.len()] } else { Vec::new() })
+}
+
+/// [`structure`] with the [`mask_skip`] branch of block `b` never taken where
+/// `no_skip[b]` (a block past the end of `no_skip` keeps its branch): only the
+/// regions that hold a cross-half exchange need every invocation inside.
+pub fn structure_keeping(program: &Program, no_skip: Vec<bool>) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
-    l.skip_free = skip_free;
+    l.skip_free = no_skip;
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -232,7 +239,7 @@ struct Lanes<'a> {
     /// See [`Structured::active`].
     active: HashSet<Value>,
     /// Branches of [`mask_skip`] are never taken.
-    skip_free: bool,
+    skip_free: Vec<bool>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each

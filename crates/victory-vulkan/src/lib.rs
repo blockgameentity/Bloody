@@ -50,6 +50,7 @@ pub mod dynamic;
 pub mod footprint;
 pub mod format;
 pub mod frame;
+pub mod frame_graph;
 pub mod hdr;
 pub mod heap;
 pub mod host_copy;

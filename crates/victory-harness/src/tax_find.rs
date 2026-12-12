@@ -1,0 +1,181 @@
+//! What a `tax` report reads from a run besides its perf table: the run's log
+//! (the SPIR-V cache folder it loaded, the host wave, the archive, its last
+//! timestamp, the driver's `shader stats`), and the cached SPIR-V itself.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use victory_shaders::fast_cache::{CachedSpirv, decode_zstd};
+
+use crate::tax_spirv::{self, SpirvCost};
+
+/// The driver's statistics of one pipeline (`VICTORY_SHADER_STATS=1`), over its executables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sass {
+    /// Highest register count of any executable.
+    pub regs: u32,
+    /// Local-memory (spill) bytes, summed.
+    pub spill: u64,
+    /// Binary size, summed.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LogFacts {
+    /// `the SPIR-V cache of this translator build dir=...` (runs since this tool).
+    pub spirv_dir: Option<PathBuf>,
+    pub wave: Option<u32>,
+    pub rpf: Option<PathBuf>,
+    /// Seconds since the epoch of the log's last timestamped line.
+    pub end: Option<f64>,
+    /// `hash+hash` of a pipeline -> its driver statistics.
+    pub sass: HashMap<String, Sass>,
+}
+
+/// `Local Memory Size` carries this offset on NVIDIA when nothing spilled.
+const LOCAL_BASE: u64 = 1 << 36;
+
+fn field(text: &str, key: &str) -> Option<u64> {
+    let rest = &text[text.find(key)? + key.len()..];
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn value_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &line[line.find(key)? + key.len()..];
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    Some(&rest[..rest.find(['"', ' ']).unwrap_or(rest.len())])
+}
+
+/// One `shader stats pipeline="..." executable=CS stats=...` line.
+pub fn parse_sass(line: &str) -> Option<(String, Sass)> {
+    let at = line.find("shader stats pipeline=\"")? + "shader stats pipeline=\"".len();
+    let rest = &line[at..];
+    let label = &rest[..rest.find('"')?];
+    let stats = &rest[rest.find("stats=")?..];
+    let local = field(stats, "Local Memory Size=").unwrap_or(LOCAL_BASE);
+    let s = Sass {
+        regs: field(stats, "Register Count=")? as u32,
+        spill: local.saturating_sub(LOCAL_BASE),
+        bytes: field(stats, "Binary Size=")?,
+    };
+    Some((crate::pipe_key::hash_key(label), s))
+}
+
+impl LogFacts {
+    pub fn read(log: &str) -> LogFacts {
+        let mut f = LogFacts::default();
+        for line in log.lines() {
+            if let Some((key, s)) = parse_sass(line) {
+                let e = f.sass.entry(key).or_default();
+                e.regs = e.regs.max(s.regs);
+                e.spill += s.spill;
+                e.bytes += s.bytes;
+            } else if line.contains("the SPIR-V cache of this translator build") {
+                f.spirv_dir = value_after(line, "dir=").map(PathBuf::from);
+            } else if f.wave.is_none() && line.contains("host_max_wave=") {
+                f.wave = field(line, "host_max_wave=").map(|w| w as u32);
+            } else if f.rpf.is_none() && line.contains("indexed by native program archive=") {
+                f.rpf = value_after(line, "archive=").map(PathBuf::from);
+            }
+        }
+        f.end = log.lines().rev().find_map(crate::perf_log::parse_ts);
+        f
+    }
+}
+
+fn mtime(p: &Path) -> Option<f64> {
+    Some(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
+}
+
+/// Where a run's cached SPIR-V of `hash` is: in the folder the log names; for an
+/// older log, the newest `<cache>/spirv-<build>[-w<wave>]/<xx>/<hash>.zst` written
+/// before the run ended (a later build's entry is not what the run loaded).
+pub fn spirv_file(facts: &LogFacts, cache_dir: &Path, hash: &str) -> Option<PathBuf> {
+    let rel = Path::new(hash.get(..2)?).join(format!("{hash}.zst"));
+    if let Some(dir) = &facts.spirv_dir {
+        let p = dir.join(&rel);
+        return p.exists().then_some(p);
+    }
+    let suffix = match facts.wave.unwrap_or(32) {
+        w if w < 64 => format!("-w{w}"),
+        _ => String::new(),
+    };
+    let mut best: Option<(f64, PathBuf)> = None;
+    for e in std::fs::read_dir(cache_dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(build) = name.strip_prefix("spirv-") else { continue };
+        // `spirv-<16 hex><suffix>` exactly: probe (`-p..`) and form (`-mf`, `-f16`) folders are other runs'.
+        if build.len() != 16 + suffix.len() || !build.ends_with(&suffix) {
+            continue;
+        }
+        let p = e.path().join(&rel);
+        let Some(t) = mtime(&p) else { continue };
+        if facts.end.is_some_and(|end| t > end + 1.0) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| t > b.0) {
+            best = Some((t, p));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The static cost of the module in a cache entry.
+pub fn spirv_cost(path: &Path) -> Option<SpirvCost> {
+    let entry: CachedSpirv = decode_zstd(&std::fs::read(path).ok()?).ok()?;
+    tax_spirv::analyse(&tax_spirv::words(&entry.spirv)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: &str = r#"2026-12-12T06:13:36.785865Z  INFO victory_gpu::pipeline::native_index: the shader archive is indexed by native program archive=/g/shaders.rpf programs=25321
+2026-12-12T06:13:37.128627Z  INFO victory_gpu::record: host subgroup size reported to shader translator subgroup_size=32 host_max_wave=32
+2026-12-12T06:13:37.200000Z  INFO victory_shaders::fast_cache: the SPIR-V cache of this translator build dir=/c/spirv-10ab2da09b199b7d-w32
+2026-12-12T06:14:00.000000Z  INFO victory_vulkan::shader_stats: shader stats pipeline="compute:3476ab1802095759(smh_sim_1:CS_X)" executable=CS stats=Register Count=96, Binary Size=43008, Stack Size=0, Local Memory Size=68719476736, Shared Memory Size=16
+2026-12-12T06:14:01.000000Z  INFO victory_vulkan::shader_stats: shader stats pipeline="mesh:0eef6c957b18b114(MS_A)+pixel:7638ef47ca974229(PS_B)" executable=MS stats=Register Count=40, Binary Size=1000, Local Memory Size=68719476992
+2026-12-12T06:14:01.000000Z  INFO victory_vulkan::shader_stats: shader stats pipeline="mesh:0eef6c957b18b114(MS_A)+pixel:7638ef47ca974229(PS_B)" executable=FS stats=Register Count=64, Binary Size=2000, Local Memory Size=68719476736
+2026-12-12T06:15:26.500000Z  INFO x: last line"#;
+
+    #[test]
+    fn reads_the_logs_facts() {
+        let f = LogFacts::read(LOG);
+        assert_eq!(f.wave, Some(32));
+        assert_eq!(f.rpf.as_deref(), Some(Path::new("/g/shaders.rpf")));
+        assert_eq!(f.spirv_dir.as_deref(), Some(Path::new("/c/spirv-10ab2da09b199b7d-w32")));
+        assert_eq!(f.sass["3476ab1802095759"], Sass { regs: 96, spill: 0, bytes: 43008 });
+        assert_eq!(f.sass["0eef6c957b18b114+7638ef47ca974229"], Sass { regs: 64, spill: 256, bytes: 3000 });
+        let end = f.end.unwrap();
+        assert!((end - crate::perf_log::parse_ts("2026-12-12T06:15:26.500000Z").unwrap()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn picks_the_entry_written_before_the_run_ended() {
+        let root = std::env::temp_dir().join(format!("tax-find-{}", std::process::id()));
+        let hash = "3476ab1802095759";
+        for build in ["aaaaaaaaaaaaaaaa-w32", "bbbbbbbbbbbbbbbb-w32", "cccccccccccccccc-w32-p0123456789abcdef", "dddddddddddddddd"] {
+            let d = root.join(format!("spirv-{build}")).join("34");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{hash}.zst")), b"x").unwrap();
+        }
+        let now = mtime(&root.join("spirv-aaaaaaaaaaaaaaaa-w32/34").join(format!("{hash}.zst"))).unwrap();
+        // Both plain w32 entries are older than a run ending now + 10 s: either is a candidate.
+        let facts = LogFacts { wave: Some(32), end: Some(now + 10.0), ..LogFacts::default() };
+        let got = spirv_file(&facts, &root, hash).unwrap();
+        assert!(got.to_string_lossy().contains("-w32/") && !got.to_string_lossy().contains("-p"), "{got:?}");
+        // A run that ended an hour before any entry was written loaded none of them.
+        let early = LogFacts { wave: Some(32), end: Some(now - 3600.0), ..LogFacts::default() };
+        assert!(spirv_file(&early, &root, hash).is_none());
+        // Wave 64: the folder without a suffix.
+        let w64 = LogFacts { wave: Some(64), ..LogFacts::default() };
+        assert!(spirv_file(&w64, &root, hash).unwrap().to_string_lossy().contains("spirv-dddddddddddddddd/"));
+        // A named folder wins, and a missing entry there is none.
+        let named = LogFacts { spirv_dir: Some(root.join("spirv-bbbbbbbbbbbbbbbb-w32")), ..LogFacts::default() };
+        assert!(spirv_file(&named, &root, hash).unwrap().starts_with(root.join("spirv-bbbbbbbbbbbbbbbb-w32")));
+        assert!(spirv_file(&named, &root, "ffff000000000000").is_none());
+        assert!(spirv_cost(&got).is_none(), "not a cache entry");
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

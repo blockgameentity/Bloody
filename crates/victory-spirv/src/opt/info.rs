@@ -129,7 +129,9 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             || (Op::AtomicIIncrement as u32..=Op::AtomicXor as u32).contains(&x)
             || x == Op::GroupNonUniformBroadcastFirst as u32
             || x == Op::GroupNonUniformBallot as u32
-            || x == Op::GroupNonUniformShuffle as u32 =>
+            || x == Op::GroupNonUniformShuffle as u32
+            || x == Op::GroupNonUniformShuffleXor as u32
+            || x == Op::GroupNonUniformQuadBroadcast as u32 =>
         {
             OpInfo::res(false, AllIdsFrom(2))
         }

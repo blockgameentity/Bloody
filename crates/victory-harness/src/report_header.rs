@@ -6,7 +6,9 @@ use crate::report::{Report, strip_ansi};
 
 impl Report {
     pub fn header_lines(&self, compact_threads: bool) -> Vec<String> {
-        let mut lines = self.vs_lines.clone();
+        // The FPS race first: what a reader of any report wants before anything else.
+        let mut lines = self.score.as_ref().map(crate::scoreboard::Scoreboard::lines).unwrap_or_default();
+        lines.extend(self.vs_lines.iter().cloned());
         if let Some(m) = &self.milestones {
             lines.extend(m.lines());
         }
@@ -125,6 +127,9 @@ impl Report {
         }
         if let Some(perf) = &self.perf {
             lines.extend(perf.lines());
+        }
+        if let Some(tax) = &self.tax {
+            lines.extend(tax.lines());
         }
         if let Some(fp) = &self.footprint {
             lines.extend(fp.lines());

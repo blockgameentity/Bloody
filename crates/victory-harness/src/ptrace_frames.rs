@@ -118,6 +118,10 @@ impl Namer {
         let offset = address - exec.base;
         let file = PathBuf::from(&exec.path);
         let short = file.file_name().map_or(exec.path.clone(), |n| n.to_string_lossy().into_owned());
+        if crate::guest_images::is_guest(&exec.path) {
+            // A title image: no host debug info; the RVA is what `victory inspect` takes.
+            return format!("{short}+{offset:#x}");
+        }
         let loader = self
             .loaders
             .entry(exec.path.clone())

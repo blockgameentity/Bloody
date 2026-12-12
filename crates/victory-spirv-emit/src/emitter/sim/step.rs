@@ -295,9 +295,10 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         86..=98 | 100..=107 => {
             let mut v = zero_of(&p.types, o[0]);
             if (87..=95).contains(&i.op) {
+                let coord = words_of(&inv.get(o[3]));
                 if let Val::Comp(parts) = &mut v {
                     for (c, part) in parts.iter_mut().enumerate() {
-                        if let Some(x) = hooks.texel(i.op, c as u32) {
+                        if let Some(x) = hooks.texel_at(i.op, c as u32, &coord) {
                             *part = match part { Val::Int(_) => Val::Int(x.to_bits()), _ => Val::Float(x) };
                         }
                     }
@@ -361,6 +362,20 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
 }
 
 /// A 2D integer image coordinate (`x`, `y`) as raw words.
+/// Every word of `v`, flattened (an image coordinate for [`Hooks::texel_at`]).
+fn words_of(v: &Val) -> Vec<u32> {
+    match v {
+        Val::Comp(p) => p.iter().flat_map(words_of).collect(),
+        Val::Bool(b) => vec![u32::from(*b)],
+        Val::Int(x) => vec![*x],
+        Val::Half(h) => vec![u32::from(*h)],
+        Val::Float(f) => vec![f.to_bits()],
+        Val::Long(l) | Val::Phys(l) => vec![*l as u32, (*l >> 32) as u32],
+        Val::Double(d) => vec![d.to_bits() as u32, (d.to_bits() >> 32) as u32],
+        Val::Ptr(..) => Vec::new(),
+    }
+}
+
 fn coord_of(v: &Val) -> [u32; 2] {
     match v {
         Val::Comp(p) if p.len() >= 2 => [p[0].u(), p[1].u()],

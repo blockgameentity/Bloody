@@ -521,8 +521,7 @@ pub fn soak_with_env(
         lost.first = device_fault[0].chars().take(160).collect();
     }
 
-    let frame_dump =
-        frame_dump_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|text| text.lines().map(str::to_owned).collect()).unwrap_or_default();
+    let frame_dump = frame_dump_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|text| text.lines().map(str::to_owned).collect()).unwrap_or_default();
 
     let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
     crate::footprint::attach(&mut footprint, &idle_probe.done, &vram_watch);
@@ -557,9 +556,7 @@ pub fn soak_with_env(
         picture,
         capture,
         overrides: {
-            // The trace's path is decided here, not by an option, so the
-            // banner's entry is added where the file is: a reader of the
-            // report can then find the one the child was told to write.
+            // The trace's path is decided here (not by an option), so its banner entry is added here.
             let mut overrides = crate::env_banner::collect(options);
             overrides.extend(crate::env_banner::trace_dt_entry(trace_dt_path.as_deref()));
             overrides.sort();
@@ -595,9 +592,12 @@ pub fn soak_with_env(
         lit_world: crate::lit_world::LitWorld::load(&options.out),
         srv_mapping: crate::srv_mapping::SrvMapping::load(std::path::Path::new(&log_file)),
         perf: Some(perf),
+        score: None,
+        tax: None,
         revision: crate::revision::current(),
         host_notes: crate::host_notes::lines(options),
     };
+    crate::report_score::attach(&mut report, std::path::Path::new(&log_file));
     report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);
     Ok(report)
 }

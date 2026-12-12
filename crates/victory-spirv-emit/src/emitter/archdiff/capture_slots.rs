@@ -116,7 +116,7 @@ fn capture_slots() {
         };
         let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let enc = w[6];
-        let tex = enc & 0xffff;
+        let tex = enc % crate::emitter::SAMPLED_COUNT; // placed ring slots are 131072 and up
         let view = if uav { storage.get(&tex).map(|v| (*v, -1)) } else { sampled.get(&tex).copied() };
         let what = view.map_or_else(
             || "no view in that slot".to_owned(),
@@ -152,6 +152,7 @@ fn capture_rt_writers() {
     let open = Opened::open(File::open(&path).expect("capture")).expect("open");
     for (s, sub) in open.submissions.iter().enumerate() {
         let (mut at, mut pipeline, mut masks, mut blend) = (None, 0u64, Vec::new(), Vec::new());
+        let (mut eqs, mut constants) = (Vec::<[i32; 6]>::new(), [0f32; 4]);
         for (i, c) in sub.iter().enumerate() {
             match c {
                 CmdRec::BeginTarget { color, .. } => {
@@ -165,6 +166,8 @@ fn capture_rt_writers() {
                 CmdRec::BindPipeline { compute: false, pipeline: p, .. } => pipeline = *p,
                 CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::WriteMask { masks: m, .. }) => masks.clone_from(m),
                 CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendEnable { enable, .. }) => blend.clone_from(enable),
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendEquation { equations, .. }) => eqs.clone_from(equations),
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendConstants(c)) => constants = *c,
                 CmdRec::Draw { .. }
                 | CmdRec::DrawIndexed { .. }
                 | CmdRec::DrawIndirect { .. }
@@ -176,7 +179,8 @@ fn capture_rt_writers() {
                 | CmdRec::MultiDrawIndexed { .. } => {
                     if let Some(k) = at {
                         let shaders = open.meta.pipelines.iter().find(|p| p.handle == pipeline).map(|p| p.label.clone()).unwrap_or_default();
-                        println!("  #{i} {} pipeline {pipeline:#x} {shaders} mask {:x?} blend {:?}", c.name(), masks.get(k), blend.get(k));
+                        // Equation: `[src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op]` (Vk enums).
+                        println!("  #{i} {} pipeline {pipeline:#x} {shaders} mask {:x?} blend {:?} eq {:?} constants {constants:?}", c.name(), masks.get(k), blend.get(k), eqs.get(k));
                     }
                 }
                 _ => {}
@@ -398,7 +402,16 @@ fn capture_image_texels() {
     };
     let shown = std::env::var("ARCHDIFF_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize);
     let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
-    let images: Vec<_> = open.meta.images.iter().filter(|i| i.width == w && i.height == h).cloned().collect();
+    // `ARCHDIFF_LABEL=<text>`: only images whose label holds it (a target key, `0xf158ba`);
+    // `ARCHDIFF_EXTENT=0x0` then takes any size.
+    let label = std::env::var("ARCHDIFF_LABEL").ok();
+    let images: Vec<_> = open
+        .meta
+        .images
+        .iter()
+        .filter(|i| (w == 0 || (i.width == w && i.height == h)) && label.as_ref().is_none_or(|l| i.label.contains(l.as_str())))
+        .cloned()
+        .collect();
     for i in images {
         print!("image {:#x} fmt {} mips {} layers {} {} [{}]", i.handle, i.format, i.mips, i.layers, i.phase, i.label);
         let Some(name) = i.content.as_deref() else {

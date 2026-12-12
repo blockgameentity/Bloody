@@ -26,6 +26,11 @@ pub(crate) mod roots;
 pub(crate) mod root_kinds;
 mod stamp;
 mod stamp_cas;
+mod stamp_memo;
+mod table_fill;
+/// The host side of `victory_loader::table_fill` (`VICTORY_TABLE_FILL_HOOK=1`).
+pub use table_fill::note as table_fill_note;
+mod stamp_view;
 pub(crate) mod stamp_census;
 pub(crate) mod stamp_index;
 mod texbuf;

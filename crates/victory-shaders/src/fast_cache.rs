@@ -66,6 +66,10 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
     "VICTORY_WAVE_REDUCE",
+    // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
+    "VICTORY_LANE_NATIVE",
+    // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
+    "VICTORY_EXACT_REGIONS",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
@@ -321,7 +325,11 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
             let dir = cfg.cache_subdir(&sub).ok()?;
             let _ = std::fs::create_dir_all(&dir);
             static PRUNE: std::sync::Once = std::sync::Once::new();
-            PRUNE.call_once(|| crate::cache_prune::spawn(cfg.cache_dir.clone(), env!("VICTORY_TRANSLATOR_HASH")));
+            PRUNE.call_once(|| {
+                // Once per process: which folder this run's modules come from (`victory-soak --tax`).
+                tracing::info!(dir = %dir.display(), "the SPIR-V cache of this translator build");
+                crate::cache_prune::spawn(cfg.cache_dir.clone(), env!("VICTORY_TRANSLATOR_HASH"));
+            });
             Some(dir)
         }
     }

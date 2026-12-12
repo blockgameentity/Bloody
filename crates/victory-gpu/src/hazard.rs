@@ -134,13 +134,52 @@ impl Tracker {
     /// The GPU-written image of another key that starts exactly at `addr` with
     /// the same dimension and mip-0 size: the image a placed view of that
     /// memory must show (the title's texels are the GPU's, not memory's).
+    ///
+    /// The title packs transient textures into shared heap memory, so several
+    /// images of one start and size can be GPU-written. Only one whose texel
+    /// has the view's byte size holds the view's texels (`R32_UINT` under an
+    /// `R32_FLOAT` view, yes; an `R32_UINT` pick list under an RGBA16F colour
+    /// view, no: sampled as colour it is `(bits, 0, 0, 1)`, the red-only lit
+    /// target); of those, the last one written, then the view's own format.
+    /// `VICTORY_ALIAS_FORMAT=0`: the first of any format, as before.
     pub(crate) fn written_alias(&self, addr: u64, shape: Shape) -> Option<usize> {
-        self.by_start
-            .get(&addr)?
-            .iter()
-            .find(|e| e.written && e.key != addr as usize && (e.shape.0, e.shape.2, e.shape.3) == (shape.0, shape.2, shape.3))
+        let same_size = |e: &&Entry| e.written && e.key != addr as usize && (e.shape.0, e.shape.2, e.shape.3) == (shape.0, shape.2, shape.3);
+        let list = self.by_start.get(&addr)?;
+        if !alias_format() {
+            return list.iter().find(same_size).map(|e| e.key);
+        }
+        list.iter()
+            .filter(same_size)
+            .filter(|e| texels_alike(e.shape.1, shape.1))
+            .max_by_key(|e| (e.last_storage_frame, e.shape.1 == shape.1))
             .map(|e| e.key)
     }
+}
+
+/// Whether texels of DXGI formats `a` and `b` can be one memory's: the same
+/// format, or the same bytes per element (a typeless family, `R32_UINT` and
+/// `R32_FLOAT`). A format of unknown size is taken as alike (as before).
+fn texels_alike(a: u32, b: u32) -> bool {
+    a == b
+        || match (crate::resource::element(a), crate::resource::element(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => true,
+        }
+}
+
+/// `VICTORY_ALIAS_FORMAT=0` takes a written alias of any texel size (the old pick).
+fn alias_format() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ALIAS_FORMAT_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_FORMAT").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALIAS_FORMAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
@@ -148,6 +187,7 @@ static STALE_READ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static ALIASED: AtomicU64 = AtomicU64::new(0);
+static ALIAS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -220,8 +260,35 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
 /// `addr` must show instead of an image made from title memory; counted once
 /// per placed view made through it (`hazard.placed_view_aliased`).
 pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
-    let key = TRACKER.lock().as_ref()?.written_alias(addr, desc.shape_summary())?;
+    let shape = desc.shape_summary();
+    let (key, refused) = {
+        let tracker = TRACKER.lock();
+        let t = tracker.as_ref()?;
+        let key = t.written_alias(addr, shape);
+        // A writer of another texel size the old pick would have shown (`VICTORY_ALIAS_FORMAT`).
+        let refused = t.by_start.get(&addr).filter(|_| alias_format()).and_then(|list| {
+            list.iter().find(|e| {
+                e.written && e.key != addr as usize && (e.shape.0, e.shape.2, e.shape.3) == (shape.0, shape.2, shape.3) && !texels_alike(e.shape.1, shape.1)
+            })
+        });
+        (key, refused.map(|e| (e.key, e.shape.1)))
+    };
     ONCE.call_once(|| crate::counters::register_provider(fields));
+    if let Some((other, format)) = refused {
+        let n = ALIAS_REFUSED.fetch_add(1, Relaxed) + 1;
+        if n <= LOG_FIRST || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                addr = format_args!("{addr:#x}"),
+                view = ?shape,
+                refused = format_args!("{other:#x}"),
+                refused_format = format,
+                shown = ?key.map(|k| format_args!("{k:#x}").to_string()),
+                "hazard: a placed view's GPU-written alias has another texel size; not shown (VICTORY_ALIAS_FORMAT=0 shows it)"
+            );
+        }
+    }
+    let key = key?;
     ALIASED.fetch_add(1, Relaxed);
     Some(key)
 }
@@ -314,6 +381,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
     out.push(("hazard.gpu_written_stale_kept".into(), KEPT.load(Relaxed)));
     out.push(("hazard.placed_view_aliased".into(), ALIASED.load(Relaxed)));
+    out.push(("hazard.placed_alias_other_texel_refused".into(), ALIAS_REFUSED.load(Relaxed)));
     out.push(("hazard.placed_image_superseded".into(), SUPERSEDED.load(Relaxed)));
     out.push(("hazard.binds.sampled".into(), BINDS[0].load(Relaxed)));
     out.push(("hazard.binds.storage".into(), BINDS[1].load(Relaxed)));
@@ -389,5 +457,33 @@ mod tests {
         // A placed key never aliases itself.
         t.bind(Side::Storage, 0xf3_a000_0000, 0xf3_a000_0000, 0x4000, SH, 9);
         assert_eq!(t.written_alias(0xf3_a000_0000, SH), None);
+    }
+
+    /// `bs3`'s capture: the downsample before depth of field samples an RGBA16F 1280x720 placed
+    /// view at 0xf158ba0000, where the title also keeps an `R32_UINT` 1280x720 UAV (image key
+    /// 0x20054cc2000, 5,095 non-zero words of packed flags). The old pick handed it that
+    /// image: `(bits as float, 0, 0, 1)`, 4,591 pixels at f16 max in red and G = B = 0 in
+    /// every image after it.
+    #[test]
+    fn a_colour_view_never_aliases_a_writer_of_another_texel_size() {
+        let _serial = crate::test_serial::lock();
+        const R32_UINT: u32 = 42;
+        const RGBA16_FLOAT: u32 = 10;
+        let addr = 0xf1_58ba_0000;
+        let view = (3, RGBA16_FLOAT, 1280, 720, 1, 0x1);
+        let mut t = Tracker::default();
+        t.bind(Side::Storage, 0x2005_4cc2_000, addr, 0x38_4000, (3, R32_UINT, 1280, 720, 1, 0x4), 7);
+        assert_eq!(t.written_alias(addr, view), None, "an 8-byte view over a 4-byte writer");
+        ALIAS_FORMAT_TEST.with(|c| c.set(Some(false)));
+        assert_eq!(t.written_alias(addr, view), Some(0x2005_4cc2_000), "VICTORY_ALIAS_FORMAT=0 keeps the old pick");
+        ALIAS_FORMAT_TEST.with(|c| c.set(None));
+        // An RGBA16 writer of the same memory (typeless or float) is the one.
+        t.bind(Side::Storage, 0x2005_4cc4_800, addr, 0x70_8000, (3, 9, 1280, 720, 1, 0x4), 6);
+        assert_eq!(t.written_alias(addr, view), Some(0x2005_4cc4_800));
+        // Of two alike writers, the later one owns the memory; on a tie, the view's own format.
+        t.bind(Side::Storage, 0x2005_4cc8_000, addr, 0x70_8000, (3, RGBA16_FLOAT, 1280, 720, 1, 0x4), 6);
+        assert_eq!(t.written_alias(addr, view), Some(0x2005_4cc8_000));
+        t.bind(Side::Storage, 0x2005_4cc4_800, addr, 0x70_8000, (3, 9, 1280, 720, 1, 0x4), 8);
+        assert_eq!(t.written_alias(addr, view), Some(0x2005_4cc4_800));
     }
 }

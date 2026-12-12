@@ -812,6 +812,10 @@ impl Stream {
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
+        // `VICTORY_BARRIER_ELIDE=1`: title barriers an earlier one already provides.
+        let elide = crate::frame_graph::elide::enabled()
+            .then(|| crate::frame_graph::elide::plan_with(&self.commands, crate::bisect::enabled));
+        let mut elided: Vec<crate::command::Barrier>;
 
         let flush_copies = |commands: &CommandBuffer<'_>,
                             run: &mut Vec<&crate::copy_memory::MemoryCopy>,
@@ -929,6 +933,14 @@ impl Stream {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
             }
             if let Command::Barrier(barriers) = command {
+                let barriers = match elide.as_ref() {
+                    Some(plan) if !plan.dropped.is_empty() => {
+                        elided = plan.filter(command_index, barriers);
+                        crate::frame_graph::elide::note_dropped(barriers.len() - elided.len());
+                        &elided[..]
+                    }
+                    _ => &barriers[..],
+                };
                 if barriers.is_empty() {
                     continue;
                 }

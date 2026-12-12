@@ -260,9 +260,9 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
                 Val::Int(if op == 343 { bits.trailing_zeros() } else { 63u32.wrapping_sub(bits.leading_zeros()) })
             })
             .collect(),
-        // Shuffle, ShuffleXor, ShuffleUp, ShuffleDown; QuadBroadcast (366), QuadSwap (367).
-        345..=348 | 366 | 367 => {
-            let values = by_lane(invs, if op >= 366 { 3 } else { 3 });
+        // Shuffle, ShuffleXor, ShuffleUp, ShuffleDown; QuadBroadcast (365), QuadSwap (366).
+        345..=348 | 365 | 366 => {
+            let values = by_lane(invs, 3);
             tangle
                 .iter()
                 .map(|&k| {
@@ -273,7 +273,7 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
                         346 => own ^ x,
                         347 => own.wrapping_sub(x),
                         348 => own.wrapping_add(x),
-                        366 => own & !3 | x,
+                        365 => own & !3 | x,
                         _ => own ^ (x + 1),
                     };
                     values.get(&from).cloned().unwrap_or_else(|| {
