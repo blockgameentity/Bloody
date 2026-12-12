@@ -116,6 +116,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VIEW_HEAP_LIMIT",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
     "VICTORY_SPILL_LANES",
+    // `1`: the pointer guard admits through the page directory (`emitter/ptr_pagedir.rs`).
+    "VICTORY_PTR_PAGEDIR",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

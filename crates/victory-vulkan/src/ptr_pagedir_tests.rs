@@ -1,0 +1,144 @@
+//! The page directory: never looser than the guard's table, incremental updates equal a
+//! rebuild, and the header word's flags.
+
+use super::*;
+use crate::sanitize::ImportTable;
+
+/// A small deterministic generator (no `rand` dependency).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 11
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Imports shaped like a run's: 4 KiB-aligned host imports of 4 KiB..1 MiB, 256 MiB
+/// chunks, a few odd-sized heaps, clustered so they touch and overlap.
+fn imports(r: &mut Lcg, n: usize) -> Vec<(u64, u64)> {
+    (0..n)
+        .map(|_| {
+            let base = 0x5_0000_0000 + r.below(1 << 14) * 0x1000;
+            let span = match r.below(10) {
+                0 => 256 << 20,
+                1 => 1 + r.below(0x30000),
+                _ => (1 + r.below(256)) * 0x1000,
+            };
+            (base, span)
+        })
+        .collect()
+}
+
+/// An access the guard sees: near an import edge, inside one, or wild.
+fn access(r: &mut Lcg, imports: &[(u64, u64)]) -> (u64, u64) {
+    let span = [1u64, 2, 4, 8, 12, 16, 32, 64][r.below(8) as usize];
+    let (b, s) = imports[r.below(imports.len() as u64) as usize];
+    let addr = match r.below(6) {
+        0 => b.wrapping_sub(r.below(128)),
+        1 => (b + s).wrapping_sub(r.below(128)),
+        2 => b + r.below(s.max(1)),
+        3 => (b & !0xffff) + 0x10000 - r.below(64),
+        4 => r.next() << r.below(24),
+        _ => 0x5_0000_0000 + r.below(1 << 27),
+    };
+    (addr, span)
+}
+
+#[test]
+fn the_directory_never_admits_what_the_table_refuses_nor_refuses_what_it_admits() {
+    let mut r = Lcg(0x1234_5678);
+    let (mut admit, mut refuse, mut scan) = (0u64, 0u64, 0u64);
+    for round in 0..40 {
+        let imps = imports(&mut r, 5 + round * 3);
+        let table = ImportTable::of(imps.iter().copied());
+        assert_eq!(table.dropped(), 0, "keep under the table's bound so both see every import");
+        let ext = merged(imps.iter().copied());
+        let words = build(&ext);
+        let hw = header_word(0x1_0000_0000, &ext);
+        for _ in 0..4000 {
+            let (addr, span) = access(&mut r, &imps);
+            let truth = table.contains(addr, span);
+            match decide(&words, hw, addr, span) {
+                Decision::Admit => {
+                    admit += 1;
+                    assert!(truth, "admitted {addr:#x}+{span} the table refuses");
+                }
+                Decision::Refuse => {
+                    refuse += 1;
+                    assert!(!truth, "refused {addr:#x}+{span} the table admits");
+                }
+                Decision::Scan => scan += 1,
+            }
+        }
+    }
+    // The directory decides most accesses alone; the scan is for edges and straddles.
+    assert!(admit + refuse > 4 * scan, "admit {admit} refuse {refuse} scan {scan}");
+}
+
+#[test]
+fn an_incremental_update_equals_a_rebuild() {
+    let mut r = Lcg(99);
+    let mut words = vec![0u32; PAGEDIR_WORDS];
+    let mut header = [0u64; 32];
+    // SAFETY: both buffers are live for the test and large enough.
+    let mut dir = unsafe { PageDir::new(words.as_mut_ptr() as usize, 0x7_0000_0000, header.as_mut_ptr() as usize) };
+    let mut live: Vec<(u64, u64)> = Vec::new();
+    for step in 0..200 {
+        if live.is_empty() || r.below(3) != 0 {
+            let n = 1 + r.below(3) as usize;
+            live.extend(imports(&mut r, n));
+        } else {
+            let at = r.below(live.len() as u64) as usize;
+            live.swap_remove(at);
+        }
+        if step == 150 {
+            live.push((SPAN - 0x2000, 0x10000)); // reaches past the coverage
+        }
+        if step == 170 {
+            live.retain(|&(b, _)| b < SPAN - 0x2000);
+        }
+        dir.update(live.iter().copied());
+        let ext = merged(live.iter().copied());
+        assert!(words == build(&ext), "step {step}: the in-place words differ from a rebuild");
+        let hw = u64::from_le(header[PAGEDIR_HEADER_AT as usize / 8]);
+        assert_eq!(hw, header_word(0x7_0000_0000, &ext), "step {step}");
+        assert_eq!(hw & PAGEDIR_COMPLETE != 0, !(150..170).contains(&step), "step {step}");
+    }
+}
+
+#[test]
+fn page_states_at_the_edges() {
+    let p = 1u64 << PAGEDIR_PAGE_BITS;
+    let ext = merged([(10 * p, 2 * p), (12 * p, p / 2), (20 * p + 4096, p)]);
+    assert_eq!(ext, vec![(10 * p, 12 * p + p / 2), (20 * p + 4096, 21 * p + 4096)]);
+    assert_eq!(page_state(&ext, 9), PAGE_NONE);
+    assert_eq!(page_state(&ext, 10), PAGE_FULL);
+    assert_eq!(page_state(&ext, 11), PAGE_FULL);
+    assert_eq!(page_state(&ext, 12), PAGE_PARTIAL, "half a page");
+    assert_eq!(page_state(&ext, 13), PAGE_NONE);
+    assert_eq!(page_state(&ext, 20), PAGE_PARTIAL);
+    assert_eq!(page_state(&ext, 21), PAGE_PARTIAL);
+    assert_eq!(page_state(&ext, 22), PAGE_NONE);
+    let hw = header_word(0x100, &ext);
+    let words = build(&ext);
+    assert_eq!(decide(&words, hw, 11 * p + 8, 4), Decision::Admit);
+    assert_eq!(decide(&words, hw, 11 * p - 2, 4), Decision::Scan, "straddles pages 10 and 11");
+    assert_eq!(decide(&words, hw, 13 * p, 4), Decision::Refuse);
+    assert_eq!(decide(&words, hw, 12 * p, 4), Decision::Scan);
+    assert_eq!(decide(&words, hw, u64::MAX - 1, 4), Decision::Refuse, "wraps: past the coverage, complete");
+    assert_eq!(decide(&words, hw, 11 * p + p - 4, 4), Decision::Admit, "the last dword of a page");
+    assert_eq!(decide(&words, hw, 11 * p + p - 3, 4), Decision::Scan, "one byte into the next page");
+    assert_eq!(decide(&words, hw, 1 << 41, 4), Decision::Refuse, "complete: past the coverage");
+    assert_eq!(decide(&words, hw & !PAGEDIR_COMPLETE, 1 << 41, 4), Decision::Scan);
+    assert_eq!(decide(&words, 0, 11 * p, 4), Decision::Scan, "no directory published");
+}
+
+#[test]
+fn the_directory_is_four_mib_and_its_header_word_fits_the_guard_header() {
+    assert_eq!(BYTES, 4 << 20);
+    assert!(PAGEDIR_HEADER_AT as usize + 8 <= crate::sanitize_publish::HEADER_BYTES);
+}
