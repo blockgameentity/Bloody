@@ -60,7 +60,7 @@ impl Native<'_> {
         };
         let in_range = super::native_mem::range_mask([w(0), w(1), w(2), w(3)], index, voff + u64::from(*offset), lane, 1, 0, true) != 0;
         // The translation indexes dwords from the base (`offset >> 2`); an unaligned atomic is undefined on the console.
-        let at = base + ((index * stride + voff + u64::from(*offset) + soff) & !3);
+        let at = super::native_mem::buffer_at(base, (index * stride + voff + u64::from(*offset) + soff) & !3);
         self.tainting = self.mem.in_window(at);
         if self.wave.exec >> lane & 1 == 0 {
             return Ok(true);

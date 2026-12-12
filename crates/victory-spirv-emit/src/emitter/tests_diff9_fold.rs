@@ -42,8 +42,20 @@ fn operand(dst: u32, tmp: u32, bits: u32, computed: bool) -> (Vec<Vec<u32>>, f32
     }
 }
 
+/// A zero after the legacy ops' input flush: a denormal counts (`victory_isa_ref::float::mul_legacy`).
+fn flushed_zero(x: f32) -> bool {
+    x.abs() < f32::MIN_POSITIVE
+}
+
 fn legacy_mul(a: f32, b: f32) -> f32 {
-    if a == 0.0 || b == 0.0 { 0.0 } else { a * b }
+    if flushed_zero(a) || flushed_zero(b) { 0.0 } else { a * b }
+}
+
+/// The emitted bits against the rule, a denormal and a zero result taken as one: the console
+/// flushes a denormal result too, the translation leaves that to the host (only a denormal
+/// *operand* facing an infinity or a NaN changes the class of the answer).
+fn legacy_eq(got: u32, want: u32) -> bool {
+    float_bits_eq(got, want) || (flushed_zero(f32::from_bits(got)) && flushed_zero(f32::from_bits(want)))
 }
 
 #[test]
@@ -58,7 +70,7 @@ fn legacy_multiply_with_constant_and_computed_operands() {
                 prog.push(vop3(0x107, DST, [V4, V5, 0]));
                 let want = legacy_mul(fa, fb);
                 let got = run_emitted(&prog);
-                if !float_bits_eq(got, want.to_bits()) {
+                if !legacy_eq(got, want.to_bits()) {
                     bad.push(format!("mul({a:#x},{b:#x}) computed=({ca},{cb}): got {got:#x} want {:#x}", want.to_bits()));
                 }
             }
@@ -79,9 +91,9 @@ fn legacy_mad_with_constant_and_computed_operands() {
                 prog.extend(more);
                 prog.push(mov(2, c.to_bits()));
                 prog.push(vop3(0x140, DST, [V4, V5, V2]));
-                let want = if fa == 0.0 || fb == 0.0 { 0.0 + c } else { fa.mul_add(fb, c) };
+                let want = if flushed_zero(fa) || flushed_zero(fb) { 0.0 + c } else { fa.mul_add(fb, c) };
                 let got = run_emitted(&prog);
-                if !float_bits_eq(got, want.to_bits()) {
+                if !legacy_eq(got, want.to_bits()) {
                     bad.push(format!("mad({a:#x},{b:#x}) computed=({ca},{cb}): got {got:#x} want {:#x}", want.to_bits()));
                 }
             }
@@ -100,4 +112,22 @@ fn legacy_multiply_modifiers_follow_the_zero_rule() {
     ]);
     assert_eq!(got, 0);
     let _ = (V0, V1);
+}
+
+/// A computed denormal facing a computed infinity: the console flushes the denormal and answers
+/// `+0.0` (`mul`) or `0 + d` (`mad`); the old `x == 0.0` test answered `inf`. The archive case is
+/// `MSNC_VS_Cable` (c5826526b62595ae): `rsq(0) * 0x0001bf8a`, positions NaN in 909 mesh programs.
+#[test]
+fn legacy_ops_flush_a_denormal_facing_an_infinity() {
+    for (x, y) in [(0x7f80_0000, 0x0001_bf8a), (0x8000_0001, 0xff80_0000), (0x007f_ffff, 0x7fc0_0000)] {
+        let (mut prog, _) = operand(4, 6, x, true);
+        prog.extend(operand(5, 7, y, true).0);
+        prog.push(vop3(0x107, DST, [V4, V5, 0]));
+        assert_eq!(run_emitted(&prog), 0, "mul({x:#x}, {y:#x})");
+        let (mut prog, _) = operand(4, 6, x, true);
+        prog.extend(operand(5, 7, y, true).0);
+        prog.push(mov(2, 1.5f32.to_bits()));
+        prog.push(vop3(0x140, DST, [V4, V5, V2]));
+        assert_eq!(run_emitted(&prog), 1.5f32.to_bits(), "mad({x:#x}, {y:#x}, 1.5)");
+    }
 }

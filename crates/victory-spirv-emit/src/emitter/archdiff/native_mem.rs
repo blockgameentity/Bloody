@@ -22,6 +22,16 @@ pub(super) fn range_mask(words: [u32; 4], index: u64, offset: u64, lane: usize, 
     in_range(&Vsharp::from_words(words), &access)
 }
 
+/// The address of a buffer access: `base` plus the byte offset `index * stride + voffset +
+/// inst_offset + soffset` taken mod 2^32. The translation holds a view's byte offset as a `u32`
+/// (`memory.rs::byte_offset`: no view the title makes reaches 4 GiB), and the fake memory's random
+/// words used as indices (a float's bits, `0x40xx_xxxx`) reach past it often: wrapped on both
+/// sides, those runs compare the program, not that design limit. `ARCHDIFF_WIDE_OFFSETS=1`:
+/// the 64-bit sum (the limit shows up as `mem:extra`/`missing` 4 GiB apart).
+pub(super) fn buffer_at(base: u64, offset: u64) -> u64 {
+    if std::env::var_os("ARCHDIFF_WIDE_OFFSETS").is_some() { base + offset } else { base + (offset & 0xffff_ffff) }
+}
+
 /// `(bytes, signed)` of a sub-dword buffer load.
 fn sub_load(name: &str) -> Option<(u32, bool)> {
     Some(match name.strip_prefix("buffer_load_")? {
@@ -152,7 +162,7 @@ impl Native<'_> {
                 let words = [w(0), w(1), w(2), w(3)];
                 let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
                 let mask = range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole);
-                let at = base + index * stride + voff + u64::from(*offset) + soff;
+                let at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
                 self.tainting = (0..n).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
                 if self.lane_on() {
                     let storing = name.starts_with("buffer_store");
