@@ -24,6 +24,7 @@ mod bitops;
 pub(crate) mod inline_auto;
 mod body;
 mod frag_probe;
+mod gather;
 mod buffer_atomic;
 mod texbuf;
 mod bvh;
@@ -140,6 +141,8 @@ mod tests_heap;
 mod tests_heap_image;
 #[cfg(test)]
 mod tests_image_sample;
+#[cfg(test)]
+mod tests_gather;
 #[cfg(test)]
 mod tests_sampler_state;
 #[cfg(test)]
@@ -450,6 +453,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) float64: bool,
     /// Whether the module declares `ImageQuery` (`image_get_resinfo` was used).
     pub(crate) image_query_cap: bool,
+    /// The gather the next `emit_sample_call` makes in place of a sample ([`gather`]).
+    pub(crate) pending_gather: Option<gather::Gather>,
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
     pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
@@ -649,6 +654,7 @@ impl<'a> Emitter<'a> {
             float16: false,
             float64: false,
             image_query_cap: false,
+            pending_gather: None,
             host_lanes,
             subgroup_lane: None,
             guards: guard::Guards::new(st),

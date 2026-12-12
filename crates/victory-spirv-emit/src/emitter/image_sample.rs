@@ -151,10 +151,17 @@ impl<'a> Emitter<'a> {
         // Walk RDNA2 MIMG address dwords in hardware order:
         // [offset] -> [bias] -> [z_compare] -> [ddx, ddy] -> [coords, lod/cl].
         let mut cursor: usize = 0;
+        // A gather is four texels of one component (`gather`), not a sample.
+        let gather = mods.gather && !heap && super::gather::on() && super::gather::fits(img_dim);
+        let mut gather_offset = None;
+        let mut gather_dref = None;
 
         // 1. `_o`: 1 dword packed signed 6-bit offsets (never `a16`-packed).
         //    Advance past it so `(u, v[, w])` are read from the right VGPRs.
         if mods.offset {
+            if gather {
+                gather_offset = self.image_addr_word(b, inst, addr, cursor);
+            }
             cursor += 1;
         }
 
@@ -180,6 +187,9 @@ impl<'a> Emitter<'a> {
             Some(v)
         } else {
             if mods.compare {
+                if gather {
+                    gather_dref = Some(self.image_addr_f32(b, inst, addr, cursor));
+                }
                 cursor += 1;
             }
             None
@@ -239,6 +249,14 @@ impl<'a> Emitter<'a> {
             Some(_) => self.dref_guard(b, inst, *rsrc, *sampler),
             None => None,
         };
+        if gather {
+            let compare = match gather_dref {
+                Some(dref) => Some((dref, self.gather_compare_func(b, inst, *sampler))),
+                None => None,
+            };
+            let component = super::gather::component(*dmask);
+            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare });
+        }
         let zero_i = b.constant_i32(0);
         let texel = if heap {
             let sampled = self.heap_sampled(b, img_dim, hslot)?;
@@ -274,6 +292,7 @@ impl<'a> Emitter<'a> {
         };
 
         self.heap_leftover_sampler = None;
+        self.pending_gather = None;
 
         // `dmask` picks the components, and they land in consecutive registers
         // from `data` (packed 2x `f16` per register when `d16` is set). A
@@ -349,6 +368,9 @@ impl<'a> Emitter<'a> {
             Some(si) => self.with_sampler(b, binding.image, binding.sampled, sampled, si),
             None => sampled,
         };
+        if let Some(g) = self.pending_gather.take() {
+            return self.gather_with(b, binding.image, sampled, img_dim, coordinate, g);
+        }
         if let Some(dref) = dref {
             return self.sample_dref(b, sampled, coordinate, dref, grad, explicit_lod, bias);
         }
