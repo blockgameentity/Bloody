@@ -70,6 +70,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_NATIVE",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
     "VICTORY_EXACT_REGIONS",
+    // `0`: every exact exchange keeps its trailing barrier (`emitter/lane_exact.rs`, two banks).
+    "VICTORY_XCHG_BANKS",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).

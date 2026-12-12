@@ -175,13 +175,36 @@ impl LaneXchg {
                     && (0..n).all(|x| !divergent[x] || x == blk || !reaches(x, blk) || !escapes(x, blk))
             })
             .collect();
-        Self { size: Some(wave::CONSOLE_WAVE), uniform, exact: true, ..Self::default() }
+        Self { size: Some(wave::CONSOLE_WAVE), uniform, exact: true, banks: banks_enabled(), ..Self::default() }
     }
 }
 
+/// `VICTORY_XCHG_BANKS` (keyed): `0` gives every exact exchange its trailing barrier back.
+pub fn banks_enabled() -> bool {
+    !std::env::var_os("VICTORY_XCHG_BANKS").is_some_and(|v| v == "0")
+}
+
 impl super::Emitter<'_> {
-    /// `mine` stored, a barrier, the words of invocation `from`, a barrier
-    /// (see the module comment); only at a uniform site ([`Self::can_exchange`]).
+    /// Entry of an exact plan with banks: this invocation has made no exchange yet.
+    pub(crate) fn init_exact_banks(&mut self, b: &mut victory_spirv::builder::Builder) {
+        if !(self.lane_xchg.exact && self.lane_xchg.banks && self.lane_xchg.var.is_some()) {
+            return;
+        }
+        let u32_ = self.types.u32_;
+        let phase = self.new_variable(b, u32_);
+        let zero = b.constant_u32(0);
+        b.store(phase, zero);
+        self.lane_xchg.xphase = Some(phase);
+    }
+
+    /// `mine` stored, a barrier, the words of invocation `from`, and (without banks) a
+    /// second barrier (see the module comment); only at a uniform site ([`Self::can_exchange`]).
+    ///
+    /// With banks ([`banks_enabled`]) exchange `k` uses bank `k & 1` and has no trailing
+    /// barrier: every invocation reads bank `k & 1` before it arrives at exchange `k + 1`'s
+    /// barrier, and exchange `k + 2` writes that bank only after passing that barrier, so
+    /// the read happens before the overwrite. Every invocation makes the same exchanges in
+    /// the same order (uniform sites only), so its own count names the same bank.
     pub(crate) fn wave_exchange_exact(
         &mut self,
         b: &mut victory_spirv::builder::Builder,
@@ -196,6 +219,26 @@ impl super::Emitter<'_> {
         let ptr = b.pointer(StorageClass::Workgroup, u32_);
         let index_var = self.interface.builtin(BuiltIn::LocalInvocationIndex).copied()?.variable.id;
         let index = b.load(u32_, index_var);
+        if let (true, Some(phase)) = (self.lane_xchg.banks, self.lane_xchg.xphase) {
+            let n = b.load(u32_, phase);
+            let one = b.constant_u32(1);
+            let next = b.iadd(u32_, n, one);
+            b.store(phase, next);
+            let parity = b.bitwise_and(u32_, n, one);            let words = b.constant_u32(self.lane_xchg.size.unwrap_or(wave::CONSOLE_WAVE));
+            let bank = b.imul(u32_, parity, words);
+            let slot = b.iadd(u32_, bank, index);
+            for (array, word) in [(xchg, mine[0]), (aux, mine[1])] {
+                let at = b.access_chain(ptr, array, &[slot]);
+                b.store(at, word);
+            }
+            self.emit_workgroup_lds_barrier(b);
+            let theirs = b.iadd(u32_, bank, from);
+            let got = [xchg, aux].map(|array| {
+                let at = b.access_chain(ptr, array, &[theirs]);
+                b.load(u32_, at)
+            });
+            return Some(got);
+        }
         for (array, word) in [(xchg, mine[0]), (aux, mine[1])] {
             let slot = b.access_chain(ptr, array, &[index]);
             b.store(slot, word);
