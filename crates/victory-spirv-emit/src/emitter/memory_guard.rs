@@ -62,6 +62,7 @@ pub(crate) struct HelperFns {
     pub resolve_table: Option<Id>,
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
+    pub resolve_write: Option<Id>,
     pub texbuf: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
@@ -471,6 +472,7 @@ impl<'a> Emitter<'a> {
         if let Some(id) = self.helpers.resolve_load_stride {
             self.emit_resolve_load_stride_fn(b, id);
         }
+        self.emit_resolve_write_fn(b);
         if let Some(id) = self.helpers.texbuf {
             self.emit_texbuf_fn(b, id);
         }

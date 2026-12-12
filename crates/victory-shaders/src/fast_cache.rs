@@ -99,6 +99,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BARRIER_SCALAR_CMP",
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
+    "VICTORY_RESOLVE_WRITE",
+    "VICTORY_LICM_SMEM",
     "VICTORY_SPARSE_DIRECT",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
     "VICTORY_SPIRV_OPT",

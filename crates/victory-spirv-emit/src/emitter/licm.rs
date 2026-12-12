@@ -15,6 +15,16 @@
 //! dominates every latch (it runs each iteration) moves, to the loop's single
 //! non-latch predecessor when that block ends in a plain `OpBranch`. Nested
 //! loops hoist one level per round.
+//!
+//! `VICTORY_LICM_SMEM=1` (off; needs `VICTORY_GVN_SMEM=1`, which records which calls are
+//! SMEM reads): an SMEM read (`s_load_*` / `s_buffer_load_*` as a `guarded_load_*` call)
+//! with invariant operands moves too, as a table call does. On the console such a read
+//! inside a loop is a scalar-cache hit of the same value every iteration: the compiler
+//! makes a load scalar only when no store of the program reaches it, and the program's
+//! vector stores do not update the scalar cache (`gvn::smem_enabled` leaves programs with
+//! `s_dcache_inv` out). The console's compiler rematerialises such reads inside a loop to
+//! save SGPRs (`CS_Gather_Classified_0` reloads ~160 descriptors and constants per
+//! iteration); here each is a per-lane guarded load, so it is hoisted instead.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +36,18 @@ use super::gvn::Roles;
 
 const STORAGE_BUFFER: u32 = 12;
 const FUNCTION: u32 = 7;
+
+/// `VICTORY_LICM_SMEM=1`: SMEM reads hoist too (see the module docs). Keyed in both caches.
+fn smem_hoist() -> bool {
+    std::env::var_os("VICTORY_LICM_SMEM").is_some_and(|v| v == "1")
+}
+
+/// Whether call `i` (an `OpFunctionCall`) is one this pass may move: a table helper, or an
+/// SMEM read under `VICTORY_LICM_SMEM=1`.
+fn movable_call(i: &Instruction<'_>, roles: &Roles, smem: bool) -> bool {
+    let o = i.operands();
+    roles.table.contains(&o[2]) || (smem && roles.loads.contains(&o[2]) && roles.is_smem(o[1]))
+}
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "1" || v == "spec")
@@ -216,13 +238,14 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     }
     loops.sort_by_key(|l| l.2.len());
 
+    let smem = smem_hoist();
     let mut moved: HashSet<usize> = HashSet::new();
     let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
     for (h, latches, members) in &loops {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
         let trace = std::env::var_os("VICTORY_LICM_TRACE").is_some();
-        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && roles.table.contains(&body[k].operands()[2])).count();
+        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, smem)).count();
         if trace {
             let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
             let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
@@ -248,7 +271,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             }
             for k in blocks[bk].first..blocks[bk].end {
                 let i = &body[k];
-                if i.op != Op::FunctionCall as u32 || !roles.table.contains(&i.operands()[2]) || moved.contains(&k) {
+                if i.op != Op::FunctionCall as u32 || !movable_call(i, roles, smem) || moved.contains(&k) {
                     continue;
                 }
                 let mut chain: Vec<usize> = Vec::new();
@@ -355,7 +378,7 @@ fn invariant(
                 false
             }
         }
-        x if x == Op::FunctionCall as u32 => roles.table.contains(&o[2]) && rec(&o[3..], chain, memo),
+        x if x == Op::FunctionCall as u32 => movable_call(i, roles, smem_hoist()) && rec(&o[3..], chain, memo),
         x if pure(x) => {
             let chain_ok = if x == Op::AccessChain as u32 || x == Op::InBoundsAccessChain as u32 { class_of(o[1]) == Some(STORAGE_BUFFER) } else { true };
             chain_ok && rec(&o[2..], chain, memo)

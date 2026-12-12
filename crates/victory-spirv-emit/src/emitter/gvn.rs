@@ -305,7 +305,7 @@ impl Roles {
         let mut loads = ids(&h.guarded_load);
         loads.extend(ids(&[h.guarded_load_8, h.guarded_load_16]));
         Roles {
-            table: ids(&[h.resolve_table, h.resolve_stride, h.resolve_load_stride]),
+            table: ids(&[h.resolve_table, h.resolve_stride, h.resolve_load_stride, h.resolve_write]),
             loads,
             neutral: ids(&[h.admits, h.refused]),
             stores: ids(&h.guarded_store),
@@ -324,7 +324,7 @@ pub(crate) fn root_block_read_only() -> bool {
 
 impl Roles {
     /// Whether call result `id` is an SMEM load's guarded read.
-    fn is_smem(&self, id: u32) -> bool {
+    pub(crate) fn is_smem(&self, id: u32) -> bool {
         self.smem.iter().any(|&(lo, hi)| (lo..hi).contains(&id))
     }
 }

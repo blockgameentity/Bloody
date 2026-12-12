@@ -97,6 +97,9 @@ mod masks;
 mod memory;
 mod memory_guard;
 mod memory_guard_fns;
+mod resolve_write;
+#[cfg(test)]
+mod tests_resolve_write;
 mod names;
 mod operands;
 mod pixel_inputs;
