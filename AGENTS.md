@@ -195,6 +195,13 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   recovers) and *starved* (nothing handed over). Opt-in A/B: `VICTORY_RING_DEPTH=2` (banks, submission k waits for
   k-2) together with `VICTORY_FENCE_ASYNC=1` (Signal told when the GPU passed it); depth without async fences risks
   the title overwriting in-flight data (the likely end of the 2026-12-11 rotating-ring run).
+- **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
+  through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
+  backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
+  Root-parameter slices are stamped by the submission that carries them (`slice_carry`). Read `xqueue.*` and
+  `slice_carry.*` in `counters-*.json` and the third `perf queue` line (compute lane ms, ms beside graphics, cross-lane
+  waits). On the bs3 capture the 20 leading compute submissions are all needed by direct sub 21 (image hazards): expect
+  little overlap on that frame.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining
