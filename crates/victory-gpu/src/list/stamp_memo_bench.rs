@@ -5,7 +5,9 @@
 //! records out of its (stamped) heap into a transient page, one table after another, and binds each;
 //! the scan reads on past the table into the page's older tables. Heap: 70 % constant buffer views
 //! into one import, 30 % placed texture views of 512 textures whose images exist; tables of 2..10
-//! records, 80 % of them from a hot set of 2,000. Prints ms per frame and ns per slot.
+//! records, 80 % of them from a hot set of 2,000. Prints ms per frame and ns per slot, and the same
+//! with each table's count told as the hook on the title's fill tells it (`table_fill`).
+//! (The page sits below 2^40 as the title's does.)
 //!
 //! `cargo nextest run -p victory-gpu --release --run-ignored only bench_table_frames --no-capture`
 
@@ -21,14 +23,25 @@ const SCAN: u64 = 54;
 const TEXTURES: u64 = 512;
 const FRAMES: usize = 4;
 
-struct Slots(Vec<[u64; 4]>);
+struct Slots(Vec<[u64; 4]>, u64);
 
 impl Slots {
     fn new(n: usize) -> Self {
-        Slots(vec![[0u64; 4]; n + 1])
+        let v = vec![[0u64; 4]; n + 1];
+        let base = (v.as_ptr() as u64 + 31) & !31;
+        Slots(v, base)
+    }
+    /// At a fixed address below 2^40, as the title's transient page is (`table_fill` notes only those).
+    fn low(n: usize, at: u64) -> Self {
+        // SAFETY: a fresh anonymous mapping at an address nothing else holds.
+        let p = unsafe {
+            libc::mmap(at as *mut libc::c_void, n * 32, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0)
+        };
+        assert_eq!(p as u64, at);
+        Slots(Vec::new(), at)
     }
     fn at(&self, i: usize) -> u64 {
-        ((self.0.as_ptr() as u64 + 31) & !31) + i as u64 * 32
+        self.1 + i as u64 * 32
     }
 }
 
@@ -46,7 +59,7 @@ impl Rng {
 }
 
 /// ms per frame of the frames after the first, and the slots stamped per frame.
-fn frames(memo: bool, heap: &Slots, page: &Slots) -> (f64, u64) {
+fn frames(memo: bool, counted: bool, heap: &Slots, page: &Slots) -> (f64, u64) {
     TEST_ON.with(|t| t.set(Some(memo)));
     clear();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -68,11 +81,14 @@ fn frames(memo: bool, heap: &Slots, page: &Slots) -> (f64, u64) {
                 unsafe { std::ptr::copy_nonoverlapping(heap.at(from as usize) as *const u8, page.at(cursor + k) as *mut u8, 32) };
             }
             cursor += len;
-            // SAFETY: the page's own slots.
-            slots += u64::from(frame > 0) * (0..SCAN).filter(|&k| unsafe { (page.at(cursor - len + k as usize) as *const u32).read() } == 0x4549_5676).count() as u64;
             let t = std::time::Instant::now();
-            std::hint::black_box(stamp_table(table, SCAN));
+            if counted {
+                // What the hook on the title's fill tells, just before the bind.
+                super::super::table_fill::note_count(table, len as u64);
+            }
+            let scanned = std::hint::black_box(stamp_table(table, SCAN));
             spent += t.elapsed();
+            slots += u64::from(frame > 0) * scanned.len;
         }
         if frame > 0 {
             total += spent;
@@ -118,17 +134,24 @@ fn bench_table_frames() {
     for i in 0..HEAP {
         super::super::stamp::stamp_slot(heap.at(i));
     }
-    let page = Slots::new(PAGE);
-    let (off_ms, off_calls) = frames(false, &heap, &page);
+    let page = Slots::low(PAGE + 1, 0x7a_0000_0000);
+    let (off_ms, off_calls) = frames(false, false, &heap, &page);
     let before = totals();
-    let (on_ms, on_calls) = frames(true, &heap, &page);
+    let (on_ms, on_calls) = frames(true, false, &heap, &page);
     let after = totals();
+    let (fill_ms, fill_calls) = frames(true, true, &heap, &page);
+    let (fill_off_ms, _) = frames(false, true, &heap, &page);
     let d = |c: C| after[c as usize] - before[c as usize];
     println!(
         "table frames: memo off {off_ms:.2} ms/frame ({:.0} ns/slot, {off_calls} slots) | memo on {on_ms:.2} ms/frame ({:.0} ns/slot, {on_calls} slots) | x{:.1}",
         off_ms * 1e6 / off_calls as f64,
         on_ms * 1e6 / on_calls as f64,
         off_ms / on_ms
+    );
+    println!(
+        "with fill counts: memo off {fill_off_ms:.2} ms/frame | memo on {fill_ms:.2} ms/frame ({:.0} ns/slot, {fill_calls} slots) | x{:.0} against memo off, no counts",
+        fill_ms * 1e6 / fill_calls as f64,
+        off_ms / fill_ms
     );
     println!(
         "memo: hit {} (unwritten {}) fill {} miss_absent {} miss_frame {} miss_key {} readdress {}",

@@ -12,7 +12,7 @@
 //! 108M descriptor reads of WC memory in 133 s, 1.6 s of stamping per frame).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -234,6 +234,12 @@ pub(crate) fn max_slots_at(table_host: u64) -> Option<u64> {
 /// Stamps the table at `table_host` (`max_slots` from [`max_slots_at`]).
 pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     let _t = crate::counters::time(crate::counters::Stage::TableStamp);
+    // The title's own fill said how many slots the table has (`table_fill`).
+    let max_slots = if super::table_fill::hooked() {
+        super::table_fill::count_at(table_host).map_or(max_slots, |n| n.min(max_slots))
+    } else {
+        max_slots
+    };
     // Check if slot 0..3 looks like a descriptor table before scanning.
     let is_table = (0..max_slots.min(4))
         .any(|i| crate::descriptor::view(table_host + i * 32).is_some());
@@ -276,9 +282,17 @@ fn dump_table(table_host: u64, readable_end: u64) {
     // never written. The first three publishes of a table and every sixtieth
     // after that are worth a line; the rest are the same fact again.
     static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    // Once 24 tables are listed, the list is fixed: a table not in it (nearly every
+    // publish of a frame, on every recording thread) is told so without the lock.
+    static LISTED: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+    static FULL: AtomicBool = AtomicBool::new(false);
+    if FULL.load(Ordering::Acquire) && !LISTED.iter().any(|a| a.load(Ordering::Relaxed) == table_host) {
+        return;
+    }
     let times = {
         let mut seen = SEEN.lock();
         if seen.len() >= 24 && !seen.iter().any(|(at, _)| *at == table_host) {
+            FULL.store(true, Ordering::Release);
             return;
         }
         match seen.iter_mut().find(|(at, _)| *at == table_host) {
@@ -287,6 +301,7 @@ fn dump_table(table_host: u64, readable_end: u64) {
                 *n
             }
             None => {
+                LISTED[seen.len()].store(table_host, Ordering::Relaxed);
                 seen.push((table_host, 1));
                 1
             }
