@@ -146,6 +146,23 @@ struct Job {
     groups: Groups,
 }
 
+/// `ARCHDIFF_CS=list`: every compute dispatch of the capture, `submission command hash`.
+fn list_dispatches(open: &Opened<File>) {
+    for (si, sub) in open.submissions.iter().enumerate() {
+        let mut bound = None::<u64>;
+        for (ci, c) in sub.iter().enumerate() {
+            if let CmdRec::BindPipeline { compute: true, pipeline, .. } = c {
+                bound = Some(*pipeline);
+            }
+            if matches!(c, CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. }) {
+                let p = open.meta.pipelines.iter().find(|p| Some(p.handle) == bound);
+                let hash = p.and_then(|p| p.stages.first()).map_or("-", |s| s.hash.as_str());
+                println!("dispatch {si} {ci} {hash}");
+            }
+        }
+    }
+}
+
 /// The submission holding the `want`-th dispatch of `first`.
 fn submission_of(open: &Opened<File>, first: &str, want: usize) -> usize {
     let meta = &open.meta;
@@ -251,6 +268,9 @@ fn capture_cs() {
     let (Ok(path), Ok(list)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_CS")) else { return };
     let (first, last) = list.split_once(',').unwrap_or((&list, &list));
     let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    if list == "list" {
+        return list_dispatches(&open);
+    }
     let (si, mut jobs, draws) = plan(&mut open, first, last, env("ARCHDIFF_DISPATCH", 0) as usize);
     if env("ARCHDIFF_RETRANSLATE", 0) != 0 {
         retranslate(&mut jobs);
@@ -310,8 +330,10 @@ fn capture_cs() {
             Groups::Indirect(Some(a)) => [0, 4, 8].map(|o| rec.load(a + o, 4) as u32),
             Groups::Indirect(None) => [0, 0, 0],
         };
-        if std::env::var("ARCHDIFF_SKIP_CS").is_ok_and(|v| v.split(',').any(|h| !h.is_empty() && job.hash.starts_with(h))) {
-            println!("  cmd {:4} {} skipped (ARCHDIFF_SKIP_CS)", job.command, &job.hash[..8]);
+        let listed = |var: &str| std::env::var(var).is_ok_and(|v| v.split(',').any(|h| !h.is_empty() && job.hash.starts_with(h)));
+        // `ARCHDIFF_RUN_ONLY=<hash,...>`: every other job of the chain is skipped (its groups still printed).
+        if listed("ARCHDIFF_SKIP_CS") || (std::env::var_os("ARCHDIFF_RUN_ONLY").is_some() && !listed("ARCHDIFF_RUN_ONLY")) {
+            println!("  cmd {:4} {} skipped groups {groups:?}", job.command, &job.hash[..8]);
             continue;
         }
         let local = local_size(&job.module);
@@ -328,11 +350,24 @@ fn capture_cs() {
             println!("    block[0..16] {:x?}", &rec.cap.block[..rec.cap.block.len().min(16)]);
         }
         let mut panics = 0;
+        // `ARCHDIFF_HOST=32`: host subgroups of 32 (NVIDIA), scheduled per `ARCHDIFF_UNIT` (default the host width).
+        let host = host_wave();
+        let unit = super::wg_ab::sched_unit(host as usize);
+        let mut why: Option<(u32, String)> = None;
         for n in 0..total {
             let g = [n % groups[0].max(1), n / groups[0].max(1) % groups[1].max(1), n / (groups[0] * groups[1]).max(1)];
-            let invs: Vec<Vec<(u32, Val)>> = (0..threads).map(|i| group::builtins(i, local, g, 64)).collect();
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| group::run_prepared(&prepared, &invs, 64, 64, &mut rec)));
+            let invs: Vec<Vec<(u32, Val)>> = (0..threads).map(|i| group::builtins(i, local, g, host)).collect();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| group::run_prepared(&prepared, &invs, host, unit, &mut rec)));
+            if let Err(e) = &r
+                && why.is_none()
+            {
+                let text = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+                why = Some((n, text.unwrap_or_default()));
+            }
             panics += usize::from(r.is_err());
+        }
+        if let Some((n, text)) = why {
+            println!("    first panic: group {n}: {}", text.chars().take(160).collect::<String>());
         }
         println!(
             "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {} skewed loads, {panics} panics, {:.1} s; guard dir/partial/alone {:?}",
@@ -411,6 +446,11 @@ fn capture_who_writes() {
     }
 }
 
+/// `ARCHDIFF_HOST=<lanes>` (default 64): the host subgroup width the retranslation and the run assume.
+fn host_wave() -> u32 {
+    env("ARCHDIFF_HOST", 64)
+}
+
 /// `ARCHDIFF_RETRANSLATE=1`: every job's program from `shaders.rpf`, translated by this build's
 /// emitter (with the run's switches) in place of the module the capture kept: whether a
 /// translator change alters what the chain computes.
@@ -444,7 +484,9 @@ pub(super) fn retranslate_hashes(
         let Some(dxil) = container.part(victory_shader::FourCC::DXIL) else { continue };
         let Ok(programs) = victory_shader::native::native_programs(dxil.data) else { continue };
         let Some(program) = programs.into_iter().find(|p| p.stage == stage) else { continue };
-        match victory_shader::emit::with_program(&hash, || crate::driver::translate_with_registers(&program)) {
+        match victory_shader::emit::with_host_max_wave(host_wave(), || {
+            victory_shader::emit::with_program(&hash, || crate::driver::translate_with_registers(&program))
+        }) {
             Ok((module, _)) => drop(made.insert(hash, module)),
             Err(e) => println!("  retranslate {hash}: {e}"),
         }
