@@ -1,7 +1,9 @@
 # Ray-traced effects on Vulkan: plan
 
-Status 2026-12-12. Step 1 of the list at the end is done (`crates/victory-gpu/src/dxr_vk.rs`, 17 unit tests).
-Nothing here has run on a GPU.
+Status 2026-12-12. Steps 1-4 of the list at the end are done, plus the CPU halves of 6, 7 and 8 (each step says
+what). Everything is behind `VICTORY_HOST_RT=1` (default off) and nothing changes translation yet (no cache-key
+change). Nothing here has run on a GPU.
+
 
 **What we have today.** The title's ray-tracing consumer programs are skipped
 (`pipeline/pc_graphics.rs` `is_rt_shader_skipped`, behind `VICTORY_RAYTRACING`). The title's builder
@@ -265,7 +267,7 @@ vodka changes these programs in two ways:
 
 CPU-provable first; device steps go to the GPU owner as requests.
 
-1. **Done (this commit): build descriptions to Vulkan build plans.** `crates/victory-gpu/src/dxr_vk.rs` +
+1. **Done: build descriptions to Vulkan build plans.** `crates/victory-gpu/src/dxr_vk.rs` +
    `dxr_vk_tests.rs`, 17 tests (`scripts/shell cargo nextest run -p victory-gpu dxr`). It covers:
    - DXGI vertex formats to `VkFormat` (with the mandatory-list check), and index formats 0/57/42/53 to
      `VkIndexType`;
@@ -276,25 +278,79 @@ CPU-provable first; device steps go to the GPU owner as requests.
    - the instance record patch, with the D3D12 ≡ Vulkan instance layout proved against ash;
    - CPU references of the packed-index and quantised-position decoders, and the packed buffer's byte size;
    - one title-shaped 80-byte element through `dxr.rs`'s parser to a plan.
-2. CPU: rehydrate (48 B elements) and copy arguments parsed in `dxr.rs`; the four-symbol hook table, all or
-   none, behind `VICTORY_HOST_RT`; refusal counters (`dxr.*` in `counters-*.json`). Unit tests on title-shaped bytes.
-3. CPU: the decode and instance passes in GLSL → SPIR-V (`victory-shaders`), checked with spirv-val. A tiny CPU
-   interpreter test is not needed: their GPU outputs are compared with the `dxr_vk` references in step 5.
-4. CPU: RTAS view recognition in descriptor recording (dimension 11, address dwords 4-5) to a slot value;
-   unit-tested with recorded view bytes. Also ask the device for `VK_KHR_ray_tracing_position_fetch`
-   (`rayTracingPositionFetch`) in `victory-vulkan/src/device/ray_tracing.rs` next to the others, hidden by
-   `VICTORY_CAPS_MASK` like them; it feeds `dxr_vk::Options::position_fetch`.
+2. **Done (`6baf2c8f`): the four-call hook.** `crates/victory-gpu/src/dxr_host.rs` (7 tests):
+   - the prebuild, batched build, batched rehydrate (48 B elements: dest, inputs, dehydrated source) and copy
+     (0 clone, 1 compact, other modes cloned and counted) imports are bound all or none behind
+     `VICTORY_HOST_RT=1`, decided at the first call: host mode needs all four imports and a device with
+     acceleration structures and ray query, otherwise each wrapper calls what the import was bound to before
+     (the DLL, or `dxr.rs`'s compacted-size wrapper), and a log line says which;
+   - prebuilds are answered with `vkGetAccelerationStructureBuildSizesKHR` (scratch at least 256 B);
+   - refusals and calls are the `dxr.*` counters in `counters-*.json`.
+3. **Done (`3e1afc30`): the decode and instance passes**, GLSL in `crates/victory-vulkan/src/accel_passes/*.comp`,
+   embedded as words (`accel_passes.rs`; `packed_index`, `quantised`, `instances`; 32-byte push constants of
+   device addresses). CPU tests: spirv-val, the words equal a fresh glslang compile of the source, push-constant
+   layouts. Their GPU output against `dxr_vk` is G7's.
+4. **Done (`2a9dfce5`, `180bf690`).** The device asks for `VK_KHR_ray_tracing_position_fetch` (hidden with ray
+   query by `VICTORY_CAPS_MASK`). `crates/victory-gpu/src/dxr_view.rs`: a shader view of dimension 11 names its
+   top level in description words 4-5; under `VICTORY_HOST_RT=1` its stamped slot (+16) holds the host top
+   level's device address (`dxr_record::Store::top_level`, `Structure::device`) or 0, and the slots are noted
+   per title address for `dxr_view::restamp`. The walk takes address 0 as a miss (`rt_walk::trace`), so the
+   empty TLAS of 2.4 is not needed.
 5. **Device gate G7 (GPU owner):** build a BLAS from a title-shaped plan (formats 6/16/53, a transform), a TLAS
    from patched instances, and one ray query per lane against known triangles, compared with a CPU intersect.
    Also check the decode passes against `dxr_vk`. Feature-detected; skipped without ray query.
 6. Recording: the stream commands, barriers, compacted-size query, `Structure` map (phase A), lifetime by
-   timeline. Unit tests for the map and lifetime rules (CPU), then one `--for 60` load with `VICTORY_HOST_RT=1`
-   on the GPU owner's queue. Measure: builds/updates/refusals counters, VRAM ledger, no Xid.
+   timeline. **CPU half done (`2a9dfce5`, `6baf2c8f`):** `victory_vulkan::accel` (`AccelCommand::{Build, Copy,
+   CompactedSizes}` as `stream::Command::Accel`, outside a pass, AS-build barriers, sizes query) and
+   `crates/victory-gpu/src/dxr_record.rs` (the phase-A `Store`: 256 B placement in 4 MiB slabs, update in place
+   only when `update_compatible`, compaction only of an `ALLOW_COMPACTION` structure whose size was read back,
+   storage freed after the timeline retires; compacted-size slots answered with the host result size, an upper
+   bound). **Left:** the slab buffers and `vkCreateAccelerationStructureKHR` at each `Place` (then
+   `Structure::device` and `dxr_view::restamp`), a scratch ring, transforms into the upload ring, dispatching
+   the step-3 passes, the compacted-size query pool, and recording on the title's list; until then builds are
+   counted `dxr.not_recorded`. Then one `--for 60` load with `VICTORY_HOST_RT=1` on the GPU owner's queue.
+   Measure: builds/updates/refusals counters, VRAM ledger, no Xid.
 7. Translator: port `sites.rs` and `table.rs` (7 entries) onto our IR, emit ray queries behind `bvh_ray_query()`.
    CPU proof: spirv-val, the archdiff of the non-walk code against the original translation, and the site checks'
    unit tests on the real containers (`#[ignore]`d when `shaders.rpf` is absent, as `vodka_map.rs` is).
-8. The walk census tool (`xtask shaders --rt-walks`); fill tables for the shadow family first, then GI.
+   **Done so far (`bfae5117`, `95f471d1`):** `SPV_KHR_ray_query` in `victory-spirv` (builder `ray_query.rs`,
+   spirv-val at 1.4); the walk lowering `victory-spirv-emit/src/rt_walk.rs` (a structured
+   Initialize/Proceed/Confirm loop with the 0xFFFF pass cap and accept-first, committed getters, vodka's output
+   meanings: Hit/Instance 1|0, t or the value at E, barycentrics, HitKind 0xFE/0xFF, count; spirv-val tests);
+   the site model and the shadow table `victory_shader::rt_sites` (`SHADOW32`: the 20 `CS_RTShadowTrace32*`,
+   256 sites, from vodka's replacement headers: vodka's `table.rs` does not hold this family) and
+   `rt_sites::check_site`, which passes 256 of 256 sites on our decode of `shaders.rpf`
+   (`victory-shaders/tests/rt_sites.rs`). **Left:** the substitution itself in the emitter: cut the IR blocks of
+   E..X, read the ray from the node test's 11 address VGPRs at E, the top level from the stamped slot (root
+   parameter 1's table + the view's dword * 4 + 16), emit `rt_walk::trace` and set each output by its meaning,
+   continue at X; then put `VICTORY_BVH_RAY_QUERY` in `emitter.rs` KEYED and `fast_cache.rs` PROBE_VARS.
+8. The walk census tool; fill tables for the shadow family first, then GI. **Census done (`18e5c2e2`,
+   `cargo run -p victory-shaders --example rt_walks -- <shaders.rpf>`):** 64 programs with a node test, 288 walk
+   caps; every tabled program has as many caps as sites. Next tables: the 5 `CS_RTDistant*` (18 caps),
+   `shadowmask:CS_TraceShadowRays_*` (11), `sr_tracing:CS_RaytraceShadows_Shared` (3); the 36 GI / VBuffer
+   programs have no 0xFFFF cap (another walk shape, vodka's `table.rs` entries).
 9. Lift `is_rt_shader_skipped` for every program with a substitution when T0 and `VICTORY_HOST_RT` are on.
    Live A/B (GPU owner): lit-world `lit` % and the shadow passes' pictures, and GPU ms/frame of the RT families.
 10. Phase B allocator detour, only if step 6's footprint shows the arena pinned.
 11. T1 policy in `pc_graphics` (RT off plus `VICTORY_AMBIENT` on devices without ray query) and `VICTORY_RT_FAMILIES`.
+
+### The first live run with `VICTORY_HOST_RT=1` (GPU owner): what to check
+
+With steps 2-4 in and recording not yet (builds counted `not_recorded`), a `--for 60` saved-profile load with
+`VICTORY_HOST_RT=1` (and no `VICTORY_BVH_BUILDER`, so the builder's own compute programs stay off) should show:
+
+1. The log line `host ray tracing: the builder's prebuild, build, rehydrate and copy are answered by the host
+   device`, not the warning with `Mode::MissingSymbol` / `NoDevice` (which would mean an import was not seen or
+   the device lacks acceleration structures or ray query).
+2. `dxr.*` in `counters-*.json`: `prebuild_top` / `prebuild_bottom` non-zero and `prebuild_refused` small;
+   `build_calls` / `build_elements`, `rehydrate_calls` / `rehydrate_elements`, `copy_calls`; `refused` and
+   `unreadable` near 0 (each refusal is a title shape `dxr_vk` does not plan); `not_recorded` = every build;
+   `views_stamped` > 0 once a shadow program's view is stamped, `views_no_top` = all of them for now.
+3. No `D3D12 XDXR Error` line and no C++ throw from `XboxBvhBuilder.dll`: our prebuild sizes and scratch are
+   what the title then allocates and passes back.
+4. No watchdog `+0x23cf683` and no guest crash after the first builds: the compacted-size slots are answered
+   with the host result size, and the title then copies into storage of that size.
+5. No kernel Xid; `footprint` / VRAM as without the switch (no acceleration-structure memory exists yet).
+6. The title's own RT arena (its `XMemVirtualAlloc` graphics reservations) against the host sizes the prebuilds
+   answered: the input to phase B (step 10).
+7. With `VICTORY_CAPS_MASK=ray_query` as well: the `NoDevice` warning, and the run as without the switch.

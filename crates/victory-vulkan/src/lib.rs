@@ -16,6 +16,8 @@
 //! an error naming what is missing, so the tests skip cleanly on a machine
 //! with no Vulkan at all.
 
+pub mod accel;
+pub mod accel_passes;
 pub mod allocator;
 pub mod bisect;
 pub mod blocks;

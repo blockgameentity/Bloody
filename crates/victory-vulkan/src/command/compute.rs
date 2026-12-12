@@ -96,6 +96,7 @@ fn command_is_compute_eligible(command: &Command) -> bool {
         | Command::CopyImage { .. }
         | Command::CopyImageRegion(_)
         | Command::CopyMemory(_)
+        | Command::Accel(_)
         | Command::CopyImageToBuffer(_)
         | Command::ClearColorImage { .. }
         | Command::BeginConditional { .. }

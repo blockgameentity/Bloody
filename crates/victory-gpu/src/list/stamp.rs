@@ -349,6 +349,10 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         }
         _ => 0,
     };
+    // A structure view under `VICTORY_HOST_RT=1`: the host top level's device
+    // address, or 0 while there is none (`dxr_view`).
+    #[cfg(target_arch = "x86_64")]
+    let dev_addr = crate::dxr_view::slot_value(slot_addr, &view).unwrap_or(dev_addr);
     let mut owed = None;
     let mut retry_placed = false;
     let mut placed_owner = None;

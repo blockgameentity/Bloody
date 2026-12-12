@@ -43,9 +43,24 @@ pub struct Device {
     pub(super) transfer_sync: queue::TransferSync,
     pub(super) device_cache: queue::DeviceCache,
     ngx: ngx::Offered,
+    /// `VK_KHR_acceleration_structure`'s functions, loaded at the first ask
+    /// (`accel.rs`); `None` without the extension.
+    accel: std::sync::OnceLock<Option<ash::khr::acceleration_structure::Device>>,
 }
 
 impl Device {
+    /// `VK_KHR_acceleration_structure`'s device functions, when the
+    /// extension was enabled (`accel.rs`); `None` on a card without it.
+    pub fn accel(&self) -> Option<&ash::khr::acceleration_structure::Device> {
+        self.accel
+            .get_or_init(|| {
+                self.extensions.ray_tracing.acceleration_structure.then(|| {
+                    ash::khr::acceleration_structure::Device::load(&self.instance, &self.device)
+                })
+            })
+            .as_ref()
+    }
+
     /// The logical device, for everything that creates or submits.
     pub fn device(&self) -> &ash::Device {
         &self.device
@@ -262,6 +277,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         transfer_sync: queue::TransferSync::default(),
         device_cache,
         ngx,
+        accel: std::sync::OnceLock::new(),
     }))
 }
 

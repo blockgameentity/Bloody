@@ -17,6 +17,7 @@ pub mod ir;
 pub mod native;
 pub mod psv;
 pub mod resource;
+pub mod rt_sites;
 pub mod sampler_spec;
 pub mod sampler_state;
 pub mod signature;
