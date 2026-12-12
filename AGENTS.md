@@ -174,7 +174,13 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   A/B live: `VICTORY_BG_PRECOMPILE_HOT=1` (bg-precompile + warm lane translate wanted computes first),
   `VICTORY_DEFERRED_LAST=1` (deferred tier after primed lit-world jobs), `VICTORY_PRIME_WAITED_FIRST=1` (boot
   primes the waited book first), `VICTORY_PRODUCER_WAIT_MS=<=50` (culling producer waits once for a *running* compile),
-  or more translators: `VICTORY_LANE_WORKERS=bigcompute=6`.
+  or more translators: `VICTORY_LANE_WORKERS=bigcompute=6`. Driver time in `dl1` was 3.3 s for 732 computes (136 giants
+  28-44 ms, cache hits): the compute lanes' time is **translation on the lane thread** (a big container translates in
+  `BigCompute`, then moves by SPIR-V size). `waits` lines split each p50 into `(queue X s, work Y s)` (work = a worker on
+  it: translation, probe, compile); the compile's own `ms=` includes the probe and permit wait.
+  `VICTORY_GIANT_PERMIT_SIZED=1` (off): permits charged by SPIR-V size (1.5 GiB up to 1.4 MiB, then 1 GiB + 1.4 GiB/MiB,
+  max 6 GiB) instead of a flat 3 GiB each, so three ~1.3 MiB resolves run at 6 GiB free and two 3.8 MiB culling modules
+  need 12 GiB. The offline compute warm builds the deferred tier (`CS_RaytracingResolve*`, ~200 of ~245 cold giants) last.
 
 ## The GPU is the user's desktop: never take it down
 
