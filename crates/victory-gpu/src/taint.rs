@@ -15,7 +15,10 @@
 //! buffers), else its root UAVs (`Set*RootUnorderedAccessView`, up to
 //! [`RAW_SPAN`] each); root SRVs and CBVs are inputs and are not tainted
 //! (`VICTORY_TAINT_RAW=all` = the old rule, every root address). A ready
-//! dispatch that writes a tainted buffer through a table UAV clears it.
+//! dispatch that writes a tainted buffer through a table UAV clears it, unless
+//! its program updates memory with atomics ([`accumulates`]: an add onto a
+//! counter the dropped reset never zeroed is still garbage;
+//! `VICTORY_TAINT_RMW_CLEARS=1` = the old rule).
 //!
 //! A dispatch skipped by *policy* (`binary shaders off`: the BVH builder's
 //! programs, `ray tracing off`, `VICTORY_SKIP_PIPELINES`) is no compile that
@@ -81,6 +84,7 @@ static WILD: AtomicU64 = AtomicU64::new(0);
 static WILD_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static TABLES: AtomicU64 = AtomicU64::new(0);
 static CLEARED: AtomicU64 = AtomicU64::new(0);
+static KEPT_RMW: AtomicU64 = AtomicU64::new(0);
 static WOULD_INPUT: AtomicU64 = AtomicU64::new(0);
 static WOULD_POLICY: AtomicU64 = AtomicU64::new(0);
 
@@ -97,6 +101,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("taint.skipped_frame_wide", &WILD_SKIPPED),
         ("taint.resolved_tables", &TABLES),
         ("taint.cleared_by_ready_writes", &CLEARED),
+        ("taint.kept_by_atomic_writes", &KEPT_RMW),
         ("taint.would_skip_root_inputs", &WOULD_INPUT),
         ("taint.would_skip_policy", &WOULD_POLICY),
     ] {
@@ -120,12 +125,63 @@ fn log_all() -> bool {
 }
 
 /// The compute pipeline `list` just bound, ready or why not.
-pub(crate) fn set_pipeline(list: usize, hash: &str, bound: Bound) {
+pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8], bound: Bound) {
     if !enabled() {
         return;
     }
     register();
-    book().lock().set_pipeline(list, hash, bound);
+    let rmw = bound == Bound::Ready && !rmw_clears() && accumulates_cached(hash, container);
+    let mut b = book().lock();
+    b.set_pipeline(list, hash, bound);
+    if rmw {
+        b.set_accumulating(list);
+    }
+}
+
+/// `VICTORY_TAINT_RMW_CLEARS=1`: a ready dispatch clears what it writes even when its program
+/// only adds to it with atomics (the old rule).
+fn rmw_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TAINT_RMW_CLEARS").is_ok_and(|v| v == "1"))
+}
+
+fn accumulates_cached(hash: &str, container: &[u8]) -> bool {
+    static SEEN: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+    if let Some(&known) = SEEN.lock().get_or_insert_with(Default::default).get(hash) {
+        return known;
+    }
+    let found = accumulates(container);
+    SEEN.lock().get_or_insert_with(Default::default).insert(hash.to_owned(), found);
+    found
+}
+
+/// Whether a compute container's program updates buffer or image memory with atomics
+/// (`buffer_atomic_*`, `image_atomic_*`, `global/flat_atomic_*`; LDS atomics are its own).
+/// Such a write adds to what is there, so it does not make a tainted range whole again:
+/// `DepthOfField:CS_TileClassificationNeighborhood3x3` adds its tile count to the heat-haze
+/// dispatch record that `CS_ResetIndirectArgsBuffer` zeroes; with the reset dropped, the
+/// record is last frame's count plus this frame's, and the ready adder used to clear the taint.
+pub(crate) fn accumulates(container: &[u8]) -> bool {
+    use victory_shader::gfx10::Encoding;
+    let Ok(c) = victory_shader::Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(victory_shader::FourCC::DXIL) else {
+        return false;
+    };
+    let Ok(programs) = victory_shader::native::native_programs(part.data) else {
+        return false;
+    };
+    programs.iter().filter(|p| p.stage == victory_shader::native::HwStage::Cs).any(|p| {
+        victory_shader::gfx10::decode(&p.code).is_ok_and(|insts| {
+            insts.iter().any(|i| {
+                matches!(
+                    i.encoding,
+                    Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg | Encoding::Flat | Encoding::Global
+                ) && i.name().is_some_and(|n| n.contains("atomic"))
+            })
+        })
+    })
 }
 
 /// What the current compute roots name, as (host address, bytes) ranges.
@@ -226,15 +282,27 @@ pub(crate) fn on_dispatch(list: usize) {
         return;
     }
     let frame = crate::frame::current();
-    let (dropped, any) = {
+    let (dropped, any, clears) = {
         let mut b = book().lock();
-        (b.dropped(list), b.any(frame))
+        (b.dropped(list), b.any(frame), b.clears(list))
     };
     let Some((label, policy)) = dropped else {
         if any {
             let uav = roots().uav;
-            if !uav.is_empty() {
+            if uav.is_empty() {
+                // Nothing written through a table: nothing to clear.
+            } else if clears {
                 CLEARED.fetch_add(book().lock().clear(frame, &uav), Relaxed);
+            } else if book().lock().hit(frame, &uav).is_some() {
+                let n = KEPT_RMW.fetch_add(1, Relaxed) + 1;
+                if say(n) {
+                    tracing::warn!(
+                        writer = book().lock().bound_name(list).unwrap_or_default(),
+                        ranges = ?hex(&uav),
+                        kept = n,
+                        "taint: a ready dispatch adds to a tainted buffer with atomics; it stays tainted"
+                    );
+                }
             }
         }
         return;

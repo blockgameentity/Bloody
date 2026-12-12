@@ -184,3 +184,36 @@ fn a_draw_sees_pending_taint_and_policy_writes_but_not_root_inputs() {
     assert_eq!(producer(&mut b, 10, &[(0x10ff, 1)]), Some("cull".into()));
     assert!(!b.any_for_draws(11), "all of it ends with the frame");
 }
+
+/// b10's frozen submission: `CS_ResetIndirectArgsBuffer` zeroes the heat-haze dispatch record,
+/// `CS_TileClassificationNeighborhood3x3` adds its tile count to it with `buffer_atomic_add`.
+/// With the reset dropped the adder must not make the record clean again.
+#[test]
+fn a_ready_atomic_adder_does_not_clear_the_taint_of_a_dropped_reset() {
+    let _serial = crate::test_serial::lock();
+    let mut b = Book::default();
+    b.set_pipeline(1, "cc155dd9f54e09fe", Bound::Pending);
+    b.add(10, "reset", &[(0x1b0fd10, 0x80)]);
+    b.set_pipeline(1, "3ae8718a13806677", Bound::Ready);
+    b.set_accumulating(1);
+    assert!(!b.clears(1));
+    assert!(b.hit(10, &[(0x1b0fd70, 12)]).is_some(), "the consumer's record stays tainted");
+    // A plain writer bound next on the same list clears as before.
+    b.set_pipeline(1, "22a5ce2b2a57dd88", Bound::Ready);
+    assert!(b.clears(1));
+    assert_eq!(b.clear(10, &[(0x1b0fd10, 0x80)]), 1);
+    assert!(b.hit(10, &[(0x1b0fd70, 12)]).is_none());
+}
+
+/// `TAINT_CONTAINERS=<dir of <hash>.bin>` (`VICTORY_SHADER_SAVE` of `victory shader-info`):
+/// the reset writes plainly, the tile classifiers add with atomics.
+#[test]
+#[ignore = "needs TAINT_CONTAINERS=<dir> with 3ae8718a13806677.bin and cc155dd9f54e09fe.bin"]
+fn atomic_writers_are_found_in_the_native_program() {
+    let Ok(dir) = std::env::var("TAINT_CONTAINERS") else { return };
+    let read = |h: &str| std::fs::read(format!("{dir}/{h}.bin")).expect("container");
+    assert!(super::accumulates(&read("3ae8718a13806677")));
+    assert!(super::accumulates(&read("ac4497d1b092fcb4")));
+    assert!(!super::accumulates(&read("cc155dd9f54e09fe")));
+    assert!(!super::accumulates(&read("994d219facaf0ec0")));
+}

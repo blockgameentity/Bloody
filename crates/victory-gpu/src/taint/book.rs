@@ -45,6 +45,8 @@ pub(crate) struct Book {
     extra: Vec<(Tainted, Extra)>,
     /// Per list: the compute shader hash it bound and whether it is ready.
     pipelines: HashMap<usize, (String, Bound)>,
+    /// Lists whose bound compute program updates buffers or images with atomics.
+    accumulating: std::collections::HashSet<usize>,
     /// This frame: an args-producing kernel was dropped and its writes could not
     /// be resolved, so every indirect mesh/dispatch is suspect.
     wild: Option<String>,
@@ -78,6 +80,18 @@ impl Book {
 
     pub(crate) fn set_pipeline(&mut self, list: usize, hash: &str, bound: Bound) {
         self.pipelines.insert(list, (hash.to_owned(), bound));
+        self.accumulating.remove(&list);
+    }
+
+    /// The program `list` bound updates memory with atomics (see [`super::accumulates`]).
+    pub(crate) fn set_accumulating(&mut self, list: usize) {
+        self.accumulating.insert(list);
+    }
+
+    /// Whether a ready dispatch of `list` would clear what it writes: not when its program
+    /// adds to what is there, since an add onto foreign words is still foreign words.
+    pub(crate) fn clears(&self, list: usize) -> bool {
+        !self.accumulating.contains(&list)
     }
 
     /// The label of the producer `list` would dispatch and the policy that
