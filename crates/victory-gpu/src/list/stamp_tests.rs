@@ -53,8 +53,9 @@ fn a_slot_the_title_reused_for_a_list_node_is_left_alone() {
     mem[at + 16..at + 24].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes());
     mem[at + 24..at + 32].copy_from_slice(&0x0000_00f3_bad8_cdf8u64.to_le_bytes()); // node over +16
     let before = mem;
-    write_words(base, 0x7000_0000_1000, 0x40, 4);
+    assert!(!write_words(base, 0x7000_0000_1000, 0x40, 4), "refused, and says so");
     assert_eq!(mem, before, "a pointer's high half is not the mark");
+    assert!(!owned(base), "note_stamped stays quiet on the title's data (b13: 34,615 false warnings)");
 }
 
 #[test]

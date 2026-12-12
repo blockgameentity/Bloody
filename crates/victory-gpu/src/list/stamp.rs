@@ -84,17 +84,24 @@ fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) -> bool {
 }
 
 /// Writes the buffer byte size at `+12`, buffer address at `+16`, and texture
-/// slot at `+24` of the slot at `slot_addr`.
-pub(super) fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
+/// slot at `+24` of the slot at `slot_addr`. `false` when the slot is not ours
+/// (no seal: the title reused the page for its own data) and nothing was
+/// written: the caller must not treat the slot as stamped.
+pub(super) fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) -> bool {
     // Already there (a copy of a stamped record, or stamped before): nothing to write.
     if stamp_cas::holds(slot_addr, dev_addr, byte_size, tex_slot) {
-        return;
+        return true;
     }
     if !write_addr(slot_addr, dev_addr, byte_size) {
-        return;
+        return false;
     }
     tex_lazy::store_slot(slot_addr, tex_slot);
+    true
 }
+
+/// Stamps refused because the slot no longer carries its seal (the title's
+/// data over a stale record that still reads as a view).
+pub(crate) static REFUSED_UNSEALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Encodes a Set 1 / Set 2 texture slot for word `+24` (`s[rsrc + 6]`), setting
 /// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `plane == Plane::Stencil`,
@@ -439,7 +446,12 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         }
     } else {
         let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
-        write_words(slot_addr, dev_addr, byte_size, word6);
+        if !write_words(slot_addr, dev_addr, byte_size, word6) {
+            // The seal is gone: the title's data lies over `+12..+32`. b13's
+            // 34,615 "did not survive" warnings were these refused writes read back.
+            REFUSED_UNSEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Stamp::Nothing;
+        }
         if !retry_placed {
             memo.keep(word6, tex_slot, placed_owner);
         }
@@ -493,7 +505,10 @@ pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u6
         ((slot_addr as *const u32).read_unaligned(), ((slot_addr + 16) as *const u64).read_unaligned())
     };
     let tagged = tag == 0x4549_5676;
-    if !tagged || read != dev_addr {
+    // A slot without our seal is the title's (its page allocator reuses freed
+    // descriptor pages; a stale record keeps the tag at `+0`): `+16` is its
+    // data, not a lost stamp.
+    if (!tagged || read != dev_addr) && owned(slot_addr) {
         tracing::warn!(
             slot = format_args!("{slot_addr:#x}"),
             tag = format_args!("{tag:#x}"),

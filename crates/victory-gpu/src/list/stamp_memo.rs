@@ -304,7 +304,10 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         }
         count(C::Unwritten);
     } else {
-        super::stamp::write_words(slot, dev, size, m.word6);
+        if !super::stamp::write_words(slot, dev, size, m.word6) {
+            super::stamp::REFUSED_UNSEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(Stamp::Nothing);
+        }
         super::stamp::note_stamped(slot, dev, m.has_target.then_some(m.target), since);
     }
     count(C::Hit);
