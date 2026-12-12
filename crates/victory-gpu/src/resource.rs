@@ -282,6 +282,9 @@ pub(crate) struct AllocationInfo {
 }
 
 mod snapshot;
+#[path = "resource/import_cache.rs"]
+mod import_cache;
+pub(crate) use import_cache::stamp_device_address;
 mod overlay;
 pub(crate) use snapshot::{ImportRange, import_ranges, read_mirror};
 
@@ -965,6 +968,16 @@ fn place<'a>(
 /// table that answers the second from the first.
 static MIRRORS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64)>>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
+
+/// One step per write guard of [`MIRRORS`], taken as it is acquired (see
+/// `crate::held::TrackedRw::generation`; `import_cache` keys on both).
+static MIRRORS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mirrors_write() -> parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>> {
+    let guard = MIRRORS.write();
+    MIRRORS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    guard
+}
 
 /// Counts a view whose address is in no mirrored heap, and names the first
 /// few: a bind dropped here is a draw that reads nothing, so the address is
@@ -2126,7 +2139,7 @@ impl Memory {
         };
         let base = ptr.as_ptr() as u64;
         if placement.size > 0 {
-            MIRRORS.write().insert(
+            mirrors_write().insert(
                 base..base.saturating_add(placement.size),
                 (placement.buffer, placement.device_address),
             );
@@ -2210,7 +2223,7 @@ impl Memory {
             // CPU pointer a title holds and does arithmetic on -- because that
             // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
             let base = ptr.as_ptr() as u64;
-            MIRRORS.write().insert(
+            mirrors_write().insert(
                 base..base.saturating_add(info.size),
                 (device.buffer, device.device_address),
             );
@@ -2229,7 +2242,7 @@ impl Drop for Memory {
             // (a new allocation the allocator put at the same address) named the destroyed
             // buffer, and a frame capture read unmapped memory (cap7: 15 ranges unreadable).
             let base = self.ptr.as_ptr() as u64;
-            MIRRORS.write().remove(base..base.saturating_add(self.layout.size() as u64));
+            mirrors_write().remove(base..base.saturating_add(self.layout.size() as u64));
             return;
         }
         match (self.attributes, ALLOCATOR.get()) {

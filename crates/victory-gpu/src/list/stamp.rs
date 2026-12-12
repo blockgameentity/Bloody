@@ -343,10 +343,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     // and the index note reopens the slot (`stamp_index`).
     let since = super::stamp_index::epoch();
     let dev_addr = match target_host {
-        Some(buf) if buf >= 0x10000 => {
-            let _ = crate::resource::import_span(buf, u64::from(byte_size));
-            crate::resource::device_address_of(buf)
-        }
+        Some(buf) if buf >= 0x10000 => crate::resource::stamp_device_address(buf, u64::from(byte_size)),
         _ => 0,
     };
     let mut owed = None;
@@ -504,13 +501,20 @@ fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: 
     const SHARDS: usize = 64;
     static SAID: [Mutex<Option<HashSet<(u64, u64)>>>; SHARDS] =
         [const { Mutex::new(None) }; SHARDS];
+    // Bounded: one entry per (slot, address) ever stamped grew without end (39M
+    // stamps a run); a shard that fills starts over, so a pair is looked at again.
+    const PER_SHARD: usize = 1 << 14;
     let shard = &SAID[((slot_addr >> 5) as usize) & (SHARDS - 1)];
-    if !shard
-        .lock()
-        .get_or_insert_with(HashSet::default)
-        .insert((slot_addr, dev_addr))
     {
-        return;
+        let mut guard = shard.lock();
+        let set = guard.get_or_insert_with(HashSet::default);
+        if set.contains(&(slot_addr, dev_addr)) {
+            return;
+        }
+        if set.len() >= PER_SHARD {
+            set.clear();
+        }
+        set.insert((slot_addr, dev_addr));
     }
     // SAFETY: the slot is the 32-byte descriptor slot just written, in title
     // memory.
@@ -533,6 +537,10 @@ fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: 
 #[cfg(test)]
 #[path = "stamp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stamp_bench.rs"]
+mod bench;
 
 /// Whether the view a slot is stamped for samples a depth format, the one a
 /// comparison sampler may read (`DEPTH_IMAGE_BIT`).
