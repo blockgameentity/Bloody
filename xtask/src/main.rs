@@ -147,6 +147,8 @@ fn main() -> Result<()> {
                 victory_shader::emit::set_host_max_wave(wave_lanes);
             }
             println!("host wave: {} lanes", if wave_lanes == 0 { 64 } else { wave_lanes });
+            let float_controls = victory_vulkan::device::float_controls::state_from_adapter();
+            println!("float controls: {float_controls:#x}{}", victory_shader::float_mode::key_suffix());
             let cfg = victory_core::Config::load()?;
             let roots = if paths.is_empty() {
                 victory_shaders::roots(&cfg)

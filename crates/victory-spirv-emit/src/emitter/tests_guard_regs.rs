@@ -93,6 +93,7 @@ fn load_at(lane0: u32, snapshot: bool) -> bool {
     ];
     let words: Vec<u32> = parts.iter().flatten().copied().collect();
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

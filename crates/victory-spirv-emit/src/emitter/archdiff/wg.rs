@@ -141,7 +141,7 @@ fn threads(program: &NativeProgram) -> Option<[u32; 3]> {
 /// Runs `program`'s workgroup for `seed` on a host of `host`-lane subgroups (32 or 64).
 pub fn compare(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<Reg>>) -> WgVerdict {
     silence_panics();
-    match inner(program, seed, host, live) {
+    match super::float_env::scoped(program, || inner(program, seed, host, live)) {
         Ok(v) => v,
         Err(e) => WgVerdict::Skip(e),
     }

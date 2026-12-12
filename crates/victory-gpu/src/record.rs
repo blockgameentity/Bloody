@@ -221,6 +221,15 @@ impl Recorder {
             victory_shader::emit::set_f16_f32_forced(true);
         }
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
+        // The denormal execution modes this device takes (`VK_KHR_shader_float_controls`): stated
+        // before the host wave, which background translation waits for.
+        let float_controls = victory_vulkan::device::float_controls::query(device.instance(), device.physical());
+        victory_shader::float_mode::set_float_controls(float_controls);
+        tracing::info!(
+            bits = format_args!("{float_controls:#x}"),
+            key = %victory_shader::float_mode::key_suffix(),
+            "float controls reported to shader translator"
+        );
         let subgroup_size = device.subgroup_size();
         if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
             let override_wave = std::env::var("VICTORY_HOST_MAX_WAVE")

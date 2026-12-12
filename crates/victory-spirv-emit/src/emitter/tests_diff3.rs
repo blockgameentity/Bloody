@@ -43,6 +43,7 @@ fn run_emitted(parts: &[Vec<u32>]) -> (u32, u32, u32) {
     let mut words: Vec<u32> = parts.iter().flatten().copied().collect();
     words.push(0xBF81_0000);
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

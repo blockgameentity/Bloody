@@ -27,6 +27,7 @@ fn program(op: u32, glc: bool) -> NativeProgram {
         0xBF81_0000, // s_endpgm
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,

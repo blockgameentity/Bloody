@@ -108,6 +108,7 @@ pub fn run_tail(parts: &[Vec<u32>], tail: &[u32]) -> Regs {
     words.push(0xBF81_0000);
     words.extend_from_slice(tail);
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

@@ -472,6 +472,7 @@ fn one_program_emits_the_same_words_twice() {
         0xBF81_0000, // s_endpgm
     ];
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,

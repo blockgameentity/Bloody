@@ -13,6 +13,7 @@ pub mod bvh_miss;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod float_mode;
 pub mod gfx10;
 pub mod io;
 pub mod ir;

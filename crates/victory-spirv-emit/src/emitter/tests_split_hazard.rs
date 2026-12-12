@@ -18,6 +18,7 @@ fn program(words: &[u32]) -> NativeProgram {
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("VICTORY_LANE_EXACT", "0") };
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,

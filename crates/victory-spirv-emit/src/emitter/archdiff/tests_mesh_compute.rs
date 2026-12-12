@@ -228,6 +228,7 @@ fn the_compute_form_of_a_minimal_mesh_program_validates() {
     use victory_spirv::ops::Op;
     let code = [0xBEFC_0380u32, 0xBF90_0009, 0xBF8A_0000, 0xBF81_0000];
     let prog = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 8,

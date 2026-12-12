@@ -621,6 +621,7 @@ mod tests {
 
     fn pixel(inputs: Vec<PsInput>, input_addr: u32) -> NativeProgram {
         NativeProgram {
+            float_mode: None,
             stage: HwStage::Ps,
             wave64: false,
             vgprs: 256,
@@ -711,6 +712,7 @@ mod tests {
             let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let p = crate::ir::build(&code, true, 256).unwrap();
             let native = NativeProgram {
+                float_mode: None,
                 stage: HwStage::Ms,
                 wave64: true,
                 vgprs: 256,

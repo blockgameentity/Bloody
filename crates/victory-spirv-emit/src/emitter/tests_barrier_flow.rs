@@ -20,6 +20,7 @@ const S_CMP_EQ_S2_0: u32 = 0xBF06_8002;
 
 fn program(words: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

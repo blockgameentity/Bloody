@@ -12,6 +12,7 @@ const LIT: u32 = 255;
 fn compr_outputs(words: &[u32]) -> Vec<Vec<f32>> {
     let mut found = Vec::new();
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 16,
@@ -71,6 +72,7 @@ mod integer {
 
     fn run(words: &[u32], target: PsvComponent) -> Vec<Vec<u32>> {
         let program = NativeProgram {
+            float_mode: None,
             stage: HwStage::Ps,
             wave64: false,
             vgprs: 16,

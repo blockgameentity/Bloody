@@ -26,6 +26,7 @@ fn program(pos: [f32; 4], with_block: bool) -> NativeProgram {
         vec![]
     };
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 8,

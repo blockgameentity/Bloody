@@ -14,7 +14,7 @@ use victory_isa_ref::{Dest, WAVE_LANES};
 use victory_shader::gfx10::{Fields, Instruction, NULL, Operand, Valu};
 
 use super::fake::Mem;
-use super::native_src::{is_wide, omod, sdwa_pick, sdwa_put};
+use super::native_src::{is_wide, sdwa_pick, sdwa_put};
 
 /// Which register a write lands in, for triage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -507,7 +507,8 @@ impl Native<'_> {
             .vcc(mask_in)
             .scc(self.wave.scc)
             .literal(imm)
-            .lane(self.lane);
+            .lane(self.lane)
+            .denorm32(super::float_env::denorm32_here());
         if let Some(v) = valu {
             operands = operands.with_clamp(v.clamp);
         }
@@ -552,7 +553,7 @@ impl Native<'_> {
                     self.lane = l;
                     let mut r = out.vector[l];
                     if let Some(v) = valu {
-                        r = omod(name, v.omod, r);
+                        r = self.omod_flushed(name, v.omod, r);
                         if let Some(sd) = v.sdwa {
                             r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
                         }
@@ -573,7 +574,7 @@ impl Native<'_> {
                     }
                     let mut r = out.vector[self.lane];
                     if let Some(v) = valu {
-                        r = omod(name, v.omod, r);
+                        r = self.omod_flushed(name, v.omod, r);
                         if let Some(sd) = v.sdwa {
                             r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
                         }

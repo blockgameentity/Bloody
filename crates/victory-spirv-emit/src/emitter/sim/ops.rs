@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::ftz::ftz;
 use super::{Ty, Val, f16_to_f32, f32_to_f16};
 
 type Result2 = Option<(u32, Val)>;
@@ -57,8 +58,8 @@ fn glsl(which: u32, a: &[Val]) -> Val {
     if let Val::Double(_) = a[0] {
         return glsl_double(which, a);
     }
-    let f = |k: usize| a[k].f();
-    let float = |v: f32| Val::Float(v);
+    let f = |k: usize| ftz(a[k].f());
+    let float = |v: f32| Val::Float(ftz(v));
     match which {
         1 => float(f(0).round()),
         2 => float(f(0).round_ties_even()),
@@ -383,7 +384,7 @@ pub(super) fn exec(
                 bool_(if unordered { is_unord } else { ordered_result })
             }
             (va, vb) => {
-                let (a, b) = (va.f(), vb.f());
+                let (a, b) = (ftz(va.f()), ftz(vb.f()));
                 let unordered = a.is_nan() || b.is_nan();
                 let (ordered_result, is_unord) = match op {
                     180 | 181 => (a == b, op == 181),
@@ -514,12 +515,15 @@ fn fbinop_val(op: u32, a: Val, b: Val) -> Val {
             133 => a * b,
             _ => a / b,
         }),
-        (a, b) => Val::Float(match op {
-            129 => a.f() + b.f(),
-            131 => a.f() - b.f(),
-            133 => a.f() * b.f(),
-            _ => a.f() / b.f(),
-        }),
+        (a, b) => {
+            let (a, b) = (ftz(a.f()), ftz(b.f()));
+            Val::Float(ftz(match op {
+                129 => a + b,
+                131 => a - b,
+                133 => a * b,
+                _ => a / b,
+            }))
+        }
     }
 }
 

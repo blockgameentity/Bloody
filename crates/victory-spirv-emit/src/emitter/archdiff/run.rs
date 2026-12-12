@@ -236,7 +236,7 @@ pub fn compare(program: &NativeProgram, seed: u64, lane: usize) -> Verdict {
 /// the final value of a dead register is not a difference.
 pub fn compare_live(program: &NativeProgram, seed: u64, lane: usize, live: Option<&BTreeSet<Reg>>) -> Verdict {
     silence_panics();
-    match compare_inner(program, seed, lane, live) {
+    match super::float_env::scoped(program, || compare_inner(program, seed, lane, live)) {
         Ok(v) => v,
         Err(reason) => Verdict::Skip(reason),
     }

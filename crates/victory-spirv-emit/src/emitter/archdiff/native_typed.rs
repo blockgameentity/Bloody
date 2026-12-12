@@ -209,9 +209,14 @@ impl Native<'_> {
             if v.neg >> k & 1 != 0 {
                 w ^= 0x8000_0000;
             }
-            *slot = f32::from_bits(w);
+            // The program's `f32` denormal mode reads a denormal source as zero (the legacy forms
+            // always do: `v_mad_legacy_f32` flushes whatever the mode).
+            let field = if legacy { 0 } else { super::float_env::denorm32_here() };
+            *slot = f32::from_bits(super::float_env::flush_if(field, 1, w));
         }
+        let mode = if legacy { 0 } else { super::float_env::denorm32_here() };
         let product = if legacy && (f[0] == 0.0 || f[1] == 0.0) { 0.0 } else { f[0] * f[1] };
+        let product = f32::from_bits(super::float_env::flush_if(mode, 2, product.to_bits()));
         let mut r = product + f[2];
         r *= match v.omod {
             1 => 2.0,
@@ -222,7 +227,7 @@ impl Native<'_> {
         if v.clamp {
             r = if r.is_nan() { 0.0 } else { r.clamp(0.0, 1.0) };
         }
-        Ok(Some(r.to_bits()))
+        Ok(Some(super::float_env::flush_if(mode, 2, r.to_bits())))
     }
 
     /// `exp pos0..pos3` and `exp mrt0..mrt7`: the enabled channels of the lane, if the lane is

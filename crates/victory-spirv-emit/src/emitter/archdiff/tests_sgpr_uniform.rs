@@ -53,6 +53,7 @@ fn wave64_loop(lanes: u32) -> NativeProgram {
         0xBF81_0000,                         // s_endpgm
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,
@@ -81,6 +82,7 @@ fn readlane_count() -> NativeProgram {
         0xBF81_0000,                         // s_endpgm
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 8,

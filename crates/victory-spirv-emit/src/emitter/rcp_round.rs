@@ -253,6 +253,7 @@ mod tests {
         let size = |ceil: bool| {
             let words: Vec<u32> = program(3.0, ceil).into_iter().flatten().chain([0xBF81_0000]).collect();
             let p = victory_shader::native::NativeProgram {
+                float_mode: None,
                 stage: victory_shader::native::HwStage::Cs,
                 wave64: true,
                 vgprs: 16,

@@ -452,3 +452,44 @@ fn class_selects_one_of_ten_classes_by_mask_bit() {
         }
     }
 }
+
+// --- The program's `f32` denormal mode (`FLOAT_MODE[5:4]`) ------------------
+
+/// `op` at lane 0 under the D3D12 mode (`denorm32` 0: flush inputs and results).
+fn flushed(op: Op, args: &[f32]) -> u32 {
+    let srcs: Vec<Source> = args.iter().map(|x| Source::of(x.to_bits())).collect();
+    run_one(op, &Operands::with(&srcs).denorm32(0)).vector[0]
+}
+
+#[test]
+fn the_d3d_mode_flushes_f32_inputs_and_results() {
+    // A denormal result is the zero of its sign: 2^-126 * 0.5 = 2^-127.
+    assert_eq!(bits(Op::VMulF32, &[f32::MIN_POSITIVE, 0.5]), HALF_MIN_NORMAL.to_bits());
+    assert_eq!(flushed(Op::VMulF32, &[f32::MIN_POSITIVE, 0.5]), 0);
+    assert_eq!(flushed(Op::VMulF32, &[-f32::MIN_POSITIVE, 0.5]), 0x8000_0000);
+    // A denormal input reads as zero: 2^-127 * 2 is 2^-126 when kept, 0 when flushed.
+    assert_eq!(flushed(Op::VMulF32, &[HALF_MIN_NORMAL, 2.0]), 0);
+    assert_eq!(flushed(Op::VAddF32, &[D_MIN, 0.0]), 0);
+    assert_eq!(flushed(Op::VFmaF32, &[HALF_MIN_NORMAL, 4.0, 0.0]), 0);
+    // A compare sees the flushed operand: a denormal equals zero.
+    let srcs = [Source::of(D_MIN.to_bits()), Source::of(0)];
+    assert_eq!(run_one(Op::VCmpEqF32, &Operands::with(&srcs)).vcc & 1, 0);
+    assert_eq!(run_one(Op::VCmpEqF32, &Operands::with(&srcs).denorm32(0)).vcc & 1, 1);
+    // A move keeps the bits; normals are untouched.
+    assert_eq!(flushed(Op::VMovB32, &[D_MIN]), 1);
+    assert_eq!(flushed(Op::VMulF32, &[3.0, 0.5]), 1.5f32.to_bits());
+}
+
+#[test]
+fn a_mode_can_flush_inputs_or_results_alone() {
+    let run = |field: u8, args: [f32; 2]| {
+        let srcs = args.map(|x| Source::of(x.to_bits()));
+        run_one(Op::VMulF32, &Operands::with(&srcs).denorm32(field)).vector[0]
+    };
+    // 1: inputs kept, results flushed.
+    assert_eq!(run(1, [HALF_MIN_NORMAL, 2.0]), f32::MIN_POSITIVE.to_bits());
+    assert_eq!(run(1, [f32::MIN_POSITIVE, 0.5]), 0);
+    // 2: inputs flushed, results kept.
+    assert_eq!(run(2, [HALF_MIN_NORMAL, 2.0]), 0);
+    assert_eq!(run(2, [f32::MIN_POSITIVE, 0.5]), HALF_MIN_NORMAL.to_bits());
+}

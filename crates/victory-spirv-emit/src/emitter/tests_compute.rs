@@ -22,6 +22,7 @@ const RSRC2: u32 = 6 << 1 | 1 << 7 | 1 << 8 | 1 << 11;
 /// names).
 fn run(words: &[u32], thread: [u32; 3], group: [u32; 3], regs: &[Reg]) -> Vec<u32> {
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

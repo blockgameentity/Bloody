@@ -124,6 +124,7 @@ pub fn run(
     if lanes != 0 && victory_shader::emit::host_max_wave() == 0 {
         victory_shader::emit::set_host_max_wave(lanes);
     }
+    victory_vulkan::device::float_controls::state_from_adapter();
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     if giants {
         let (kept, refused) = compute_warm::keep_giants(std::mem::take(&mut list), cores);

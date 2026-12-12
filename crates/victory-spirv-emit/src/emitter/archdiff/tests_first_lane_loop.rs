@@ -70,6 +70,7 @@ pub(super) fn program() -> NativeProgram {
         0xBF81_0000,                     // s_endpgm
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 8,

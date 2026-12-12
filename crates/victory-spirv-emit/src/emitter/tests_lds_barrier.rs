@@ -46,6 +46,7 @@ const RSRC2: u32 = 1 << 11;
 
 fn make_cs(words: &[u32], threads: [u32; 3], wave64: bool) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64,
         vgprs: 16,

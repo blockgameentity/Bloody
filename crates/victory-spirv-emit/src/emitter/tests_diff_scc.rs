@@ -43,6 +43,7 @@ fn run_all(parts: &[Vec<u32>]) -> (u32, u32, u32) {
     let mut code: Vec<u32> = parts.iter().flatten().copied().collect();
     code.push(0xBF81_0000);
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,

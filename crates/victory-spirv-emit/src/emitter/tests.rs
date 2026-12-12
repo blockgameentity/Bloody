@@ -234,6 +234,7 @@ fn exec_narrowed_in_a_block_guards_each_half() {
         0xBF81_0000, // s_endpgm
     ];
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,
@@ -262,6 +263,7 @@ fn exec_narrowed_in_a_block_guards_each_half() {
 fn translate_and_validate(words: &[u32]) {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,
@@ -343,6 +345,7 @@ fn s_cmpk_eq_i32_compares_with_its_immediate() {
     translate_and_validate(&words);
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,
@@ -382,6 +385,7 @@ pub(super) fn compute_module_with(
 ) -> Vec<u8> {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs,

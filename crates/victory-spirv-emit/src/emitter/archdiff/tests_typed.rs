@@ -38,6 +38,7 @@ fn program(format: u32, op: u32) -> NativeProgram {
         0xBF81_0000, // s_endpgm
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,

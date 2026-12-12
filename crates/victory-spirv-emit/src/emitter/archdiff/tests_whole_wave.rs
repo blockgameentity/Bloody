@@ -55,6 +55,7 @@ pub(super) fn program(wave64: bool, lanes: u32, threads: u32) -> NativeProgram {
         0xBF81_0000,                   // s_endpgm
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64,
         vgprs: 8,

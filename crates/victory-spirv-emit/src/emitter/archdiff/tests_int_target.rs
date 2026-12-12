@@ -76,6 +76,7 @@ fn program(colour: [u32; 4], bits: u32, mrt0: [u32; 2], mrt1: [u32; 2]) -> Nativ
     words.extend(mrt1);
     words.push(S_ENDPGM);
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 24,

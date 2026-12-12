@@ -424,6 +424,7 @@ mod tests {
             slot: 0,
         }];
         let program = NativeProgram {
+            float_mode: None,
             stage: HwStage::Cs,
             wave64: true,
             vgprs: 16,

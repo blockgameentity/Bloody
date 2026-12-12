@@ -416,6 +416,7 @@ fn table_dynamic_offset_survives_in_place_s_load_clobber() {
         0xBF81_0000, // s_endpgm
     ];
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 4,

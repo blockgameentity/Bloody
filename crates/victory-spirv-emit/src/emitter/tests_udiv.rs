@@ -139,6 +139,7 @@ fn module_ops(body: &[Vec<u32>], set_d: Vec<u32>, lift: bool) -> (usize, usize, 
     let mut words: Vec<u32> = [set_d, mov(0, 7)].into_iter().chain(body.iter().cloned()).flatten().collect();
     words.push(0xBF81_0000);
     let program = victory_shader::native::NativeProgram {
+        float_mode: None,
         stage: victory_shader::native::HwStage::Cs,
         wave64: true,
         vgprs: 16,

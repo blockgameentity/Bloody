@@ -305,6 +305,7 @@ mod tests {
     /// them.
     fn native(words: &[u32], registers: u32, layout: Vec<RootParam>) -> NativeProgram {
         NativeProgram {
+            float_mode: None,
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 256,

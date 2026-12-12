@@ -87,7 +87,8 @@ pub fn stop() {
 
 fn wait_for_wave_width(status: &PrecompileStatus) -> bool {
     let deadline = Instant::now() + WAVE_WAIT_LIMIT;
-    while victory_shader::emit::host_max_wave() == 0 {
+    // The device's float controls key the translations too (`victory_shader::float_mode`).
+    while victory_shader::emit::host_max_wave() == 0 || !victory_shader::float_mode::float_controls_stated() {
         if status.stop_requested() || Instant::now() >= deadline {
             return false;
         }
