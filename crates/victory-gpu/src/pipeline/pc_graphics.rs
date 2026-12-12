@@ -66,7 +66,9 @@ pub fn vignette_twin_hash(hash: &str) -> Option<&'static str> {
 /// Whether `name` (from `shaders.names`) is a ray-tracing resolve, shadow-trace, or
 /// raymarched local-lights compute shader gated behind `VICTORY_RAYTRACING`.
 pub fn is_raytracing_shader_name(name: &str) -> bool {
-    name.contains("CS_RaytracingResolve_")
+    // `names::name_of` gives the short form (`standard_vehicle:CS_RaytracingResolve`, suffix
+    // `_<hex>_Wrapped` dropped): match the stem, not `CS_RaytracingResolve_`.
+    name.contains("CS_RaytracingResolve")
         || name.contains("CS_RTShadowTrace")
         || name.to_ascii_lowercase().contains("cs_gatherraymarchedlocallights")
 }
@@ -218,6 +220,10 @@ mod tests {
         assert!(is_raytracing_shader_name(
             "scattering_transmittance_system:CS_GatherRaymarchedLocalLightsClassified_abc_Wrapped"
         ));
+        // The short form `names::name_of` hands out (archive: `..._b1139868_Wrapped`).
+        let full = "standard_vehicle_2lyr:CS_RaytracingResolve_f1ab080b_Wrapped";
+        assert!(is_raytracing_shader_name(full));
+        assert!(is_raytracing_shader_name(victory_shaders::names::short(full)));
         assert!(!is_raytracing_shader_name("CS_Lighting_Tiled"));
 
         set_raytracing_enabled(false);
