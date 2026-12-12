@@ -23,6 +23,8 @@ pub(super) struct Captured {
     pub(super) misses: u64,
     pub(super) reads: u64,
     pub(super) first_miss: Option<u64>,
+    /// Missed 4 KiB pages and how often each was missed (`capture_miss::explain`).
+    pub(super) miss_pages: std::collections::BTreeMap<u64, u64>,
     /// The workgroup's output counts (lane 0 makes the allocation; see `run.rs`).
     pub(super) sync: Option<Vec<u32>>,
     /// Bytes served before the capture's memory: the pointer guard's table ([`Captured::install_guard`]).
@@ -38,7 +40,7 @@ pub(super) struct Captured {
 impl Captured {
     /// Captured memory `ranges` of `open`, with the root parameter `block`.
     pub(super) fn new(open: Opened<File>, ranges: Vec<(u64, u64, String)>, block: Vec<u64>) -> Self {
-        Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0 }
+        Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, miss_pages: Default::default(), sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0 }
     }
 
     /// A guard table at `header` that admits every address from 0x1_0000 up (as `fake::Mem::install_guard`):
@@ -111,6 +113,7 @@ impl Hooks for Captured {
             None => {
                 self.misses += 1;
                 self.first_miss.get_or_insert(address);
+                *self.miss_pages.entry(address & !0xfff).or_default() += 1;
                 0
             }
         }
