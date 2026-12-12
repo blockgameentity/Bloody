@@ -34,8 +34,9 @@ use victory_vulkan::sync::Timeline;
 
 mod banks;
 mod hang;
+mod hang_list;
 mod shared;
-use hang::describe;
+use hang_list::{Stuck, snapshot};
 pub mod submit2;
 pub mod xqueue;
 pub use shared::{
@@ -162,9 +163,9 @@ pub struct Recorder {
     /// A wait that runs past `SAMPLE` is a wait on *this* submission (a value
     /// is reached in order), and "what is in it" is the difference between a
     /// GPU that is slow and a GPU that will never finish the command it is in.
-    /// The composition is built once per submission, off the same streams the
-    /// submission already walks.
-    last_submit: Option<(u64, String)>,
+    /// Each submission keeps its counts only; the names and the text are made
+    /// on the warning path, once (`hang_list`).
+    last_submit: Option<(u64, std::sync::Arc<Stuck>)>,
     /// Whether the device was lost: set by the first submission that answers
     /// `ERROR_DEVICE_LOST`, after which nothing is sent and the fence values
     /// advance in the harness instead (see [`Recorder::execute_streams`]).
@@ -587,7 +588,7 @@ impl Recorder {
         // failed record or submit left a value nothing will signal, and the
         // next submission waited on it forever, holding the queue.
         self.mark_submitted(range, value);
-        self.last_submit = Some((value, describe(base_streams)));
+        self.last_submit = Some((value, std::sync::Arc::new(snapshot(base_streams))));
         crate::devmem::note_issued(is_compute, value);
         self.next = value;
         if !is_compute {

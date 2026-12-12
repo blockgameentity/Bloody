@@ -118,6 +118,14 @@ impl<'a> Emitter<'a> {
             {
                 return Ok(word);
             }
+            if self.lane_xchg.collective
+                && let Some(active) = self.lane_xchg.active
+                && !self.can_exchange()
+            {
+                let uniform = self.wave_uniform(inst, &v.src[0]);
+                self.split_hazard("readfirstlane", uniform);
+                return Ok(self.first_active_lane(b, inst, value, active));
+            }
             let uniform = self.wave_uniform(inst, &v.src[0]);
             self.split_hazard("readfirstlane", uniform);
             // A value the same in every lane the read runs in (`split_uniform`) is each

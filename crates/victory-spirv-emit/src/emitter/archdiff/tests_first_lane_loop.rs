@@ -18,7 +18,7 @@
 //! (65,535 iterations) while the EXEC lanes leave after a few. Measured 2026-12-12: the same with
 //! `VICTORY_LANE_NATIVE` on and off (the modules are identical), so not the b4 regression; a
 //! per-warp cost wherever a scalar loop condition comes from a lane read under a partial EXEC.
-//! `#[ignore]`d until the read hands every invocation the EXEC lanes' word (then it must pass).
+//! Fixed by `scalar_uniform.rs` (the read runs outside the guard; `VICTORY_SGPR_UNIFORM=0` = old).
 
 use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 
@@ -51,7 +51,7 @@ fn vop2(op: u32, dst: u32, src0: u32, vsrc1: u32) -> u32 {
 
 /// The loop above, wave32: lanes 0-15 in EXEC with the mask `0b1011`, lanes 16-31 out of it
 /// holding `lane | 3` (two or more bits) in v1.
-fn program() -> NativeProgram {
+pub(super) fn program() -> NativeProgram {
     let words = [
         0x7C00_0000 | 0xC4 << 17 | (V0 - 256) << 9 | int(16), // v_cmp_gt_u32 vcc, 16, v0
         vop2(0x1C, 1, int(3), 0),                             // v_or_b32 v1, 3, v0
@@ -93,7 +93,6 @@ fn set(on: bool) {
 }
 
 #[test]
-#[ignore = "known: lanes outside EXEC run a first-lane loop to the loop limit (module docs)"]
 fn a_first_lane_bit_loop_ends_for_lanes_outside_exec() {
     if let Ok(dir) = std::env::var("FIRST_LANE_DUMP") {
         for on in [false, true] {

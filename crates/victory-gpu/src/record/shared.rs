@@ -240,7 +240,7 @@ pub fn contention_line() {
 pub struct SlotWait {
     timeline: Arc<Timeline>,
     value: u64,
-    submission: Option<(u64, String)>,
+    submission: Option<(u64, Arc<super::hang_list::Stuck>)>,
 }
 
 impl SlotWait {
@@ -275,7 +275,7 @@ impl Recorder {
 pub(super) fn wait_on(
     timeline: &Timeline,
     value: u64,
-    last_submit: Option<&(u64, String)>,
+    last_submit: Option<&(u64, Arc<super::hang_list::Stuck>)>,
 ) -> Result<(), String> {
     let _budget = crate::counters::time(crate::counters::Stage::TimelineWait);
     let started = Instant::now();
@@ -297,15 +297,15 @@ pub(super) fn wait_on(
         let stuck = match last_submit {
             Some((v, what)) if *v == value && !said => {
                 said = true;
-                what.as_str()
+                what.report(value)
             }
-            _ => "",
+            _ => String::new(),
         };
         tracing::warn!(
             wanted = value,
             at = timeline.value().unwrap_or(u64::MAX),
             waited_ms = started.elapsed().as_millis() as u64,
-            submission = stuck,
+            submission = stuck.as_str(),
             "still waiting for a timeline value"
         );
     }

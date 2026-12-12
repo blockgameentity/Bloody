@@ -212,4 +212,9 @@ impl Uniform {
     pub(crate) fn is_uniform(&self, inst: &Inst, op: &Operand) -> bool {
         self.operand_scope(inst, op).is_some()
     }
+
+    /// Whether operand `op` of `inst` is the same in every live lane, whatever EXEC is.
+    pub(crate) fn is_outright(&self, inst: &Inst, op: &Operand) -> bool {
+        self.operand_scope(inst, op) == Some(None)
+    }
 }

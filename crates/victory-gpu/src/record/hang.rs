@@ -1,4 +1,5 @@
-//! The words a hung submission is named by (`describe`): what was in flight
+//! The words a hung submission is named by (`collect` per submission, `format` on the
+//! warning path, `hang_list`): what was in flight
 //! when the queue's timeline stopped, so a `still waiting for a timeline
 //! value` line says which shaders ran, how often, and how big.
 //!
@@ -119,21 +120,21 @@ pub(super) fn collect(streams: &[Stream]) -> Summary {
             }
             work(&mut s, current, command);
         }
-        if !commands.is_empty() {
-            let mut tail = String::new();
-            for (i, c) in commands[commands.len().saturating_sub(4)..].iter().enumerate() {
-                if i > 0 {
-                    tail.push(' ');
-                }
-                write_word(&mut tail, c);
+    }
+    // The last [`TAILS`] non-empty lists only (this runs for every submission).
+    for (at, stream) in streams.iter().enumerate().rev().filter(|(_, s)| !s.commands().is_empty()).take(TAILS) {
+        let commands = stream.commands();
+        let mut tail = String::new();
+        for (i, c) in commands[commands.len().saturating_sub(4)..].iter().enumerate() {
+            if i > 0 {
+                tail.push(' ');
             }
-            s.tails.push((at, tail));
+            write_word(&mut tail, c);
         }
+        s.tails.push((at, tail));
     }
+    s.tails.reverse();
     s.kinds.sort_unstable_by_key(|(k, _)| *k);
-    if s.tails.len() > TAILS {
-        s.tails.drain(..s.tails.len() - TAILS);
-    }
     s
 }
 
@@ -309,19 +310,6 @@ pub(super) fn format(
     }
     out.push(']');
     out
-}
-
-/// The submission's description for the timeline-wait warning.
-pub(super) fn describe(streams: &[Stream]) -> String {
-    format(
-        &collect(streams),
-        &|raw| {
-            let mut name = String::new();
-            crate::frame_dump::write_label(&mut name, raw);
-            name
-        },
-        &crate::shader_traits::of_label,
-    )
 }
 
 #[cfg(test)]
