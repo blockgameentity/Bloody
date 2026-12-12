@@ -70,13 +70,15 @@ impl Hooks for SimHooks {
     }
 }
 
-/// `ARCHDIFF_TEXEL_MASK=<hex u64>`: whether wave lane `lane` (0..64) reads the texel at all;
-/// a lane outside the mask reads zero on both sides (a per-lane branch on a sampled value
-/// then goes both ways in one wave). Unset: every lane.
+/// `ARCHDIFF_TEXEL_MASK=<hex u64>` (also `ARCHDIFF_TEXEL_LANES`: two branches added this apart):
+/// whether wave lane `lane` (0..64, invocation index mod 64 in a whole-workgroup run) reads the
+/// texel at all; a lane outside the mask reads zero on both sides (a per-lane branch or a ballot
+/// on a sampled value then has a shape). Unset: every lane.
 pub(super) fn texel_lane_on(lane: usize) -> bool {
     let mask = std::env::var("ARCHDIFF_TEXEL_MASK")
+        .or_else(|_| std::env::var("ARCHDIFF_TEXEL_LANES"))
         .ok()
-        .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+        .and_then(|v| u64::from_str_radix(&v.trim().trim_start_matches("0x").replace('_', ""), 16).ok())
         .unwrap_or(u64::MAX);
     mask >> (lane % 64) & 1 != 0
 }
@@ -94,15 +96,6 @@ pub(super) fn texel_constant() -> Option<[f32; 4]> {
         };
     }
     Some(out)
-}
-
-/// `ARCHDIFF_TEXEL_LANES=<hex u64>`: only the console lanes whose bit is set (lane = invocation
-/// index mod 64 in a whole-workgroup run) read [`texel`]; the others read zero, on both sides
-/// (unset: every lane reads it). A ballot over a texel test then has a shape.
-pub(super) fn texel_lane_on(lane: usize) -> bool {
-    let Ok(v) = std::env::var("ARCHDIFF_TEXEL_LANES") else { return true };
-    let v = v.trim().trim_start_matches("0x").replace('_', "");
-    u64::from_str_radix(&v, 16).map_or(true, |m| m >> (lane % 64) & 1 != 0)
 }
 
 pub(super) fn silence_panics() {
