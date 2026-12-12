@@ -53,11 +53,20 @@ fn half(wave: &Wave, lanes: std::ops::Range<usize>, iterations: u32, slow: u32) 
     seen
 }
 
+/// Waits for `target` arrivals. The GPU's bound is a spin count ([`SPIN_LIMIT`] per wait); a
+/// CPU thread can be preempted for longer than any spin count lasts (the slow half sleeps,
+/// and on a loaded machine `SPIN_LIMIT * 64` spins ran out in ~30 ms while the partner was
+/// off its core), so this model's deadlock check is wall time, after the spins.
 fn poll(wave: &Wave, target: u32) {
     let mut spins = 0;
+    let mut since: Option<std::time::Instant> = None;
     while wave.count.load(Ordering::Acquire) < target {
         spins += 1;
-        assert!(spins < SPIN_LIMIT * 64, "the rendezvous never completed");
+        if spins >= SPIN_LIMIT * 64 {
+            let t = *since.get_or_insert_with(std::time::Instant::now);
+            assert!(t.elapsed() < Duration::from_secs(20), "the rendezvous never completed");
+            thread::yield_now();
+        }
         std::hint::spin_loop();
     }
 }
