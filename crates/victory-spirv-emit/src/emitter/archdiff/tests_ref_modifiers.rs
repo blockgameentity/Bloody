@@ -11,7 +11,7 @@ use super::native::{Flow, Native};
 const END: u32 = 0xBF81_0000;
 
 /// Runs `words` + `s_endpgm` from `wave`, the one-lane model at `lane` or the whole wave.
-fn run(words: &[u32], wave64: bool, wave: Wave, lane: usize, full: bool) -> Result<Wave, String> {
+pub(super) fn run(words: &[u32], wave64: bool, wave: Wave, lane: usize, full: bool) -> Result<Wave, String> {
     let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     code.extend_from_slice(&END.to_le_bytes());
     let list = victory_shader::gfx10::decode(&code).map_err(|e| e.to_string())?;
@@ -28,7 +28,7 @@ fn run(words: &[u32], wave64: bool, wave: Wave, lane: usize, full: bool) -> Resu
     }
 }
 
-fn name_of(words: &[u32]) -> String {
+pub(super) fn name_of(words: &[u32]) -> String {
     let code: Vec<u8> = words.iter().chain([&END]).flat_map(|w| w.to_le_bytes()).collect();
     let list = victory_shader::gfx10::decode(&code).unwrap();
     assert_eq!(list[1].offset, 4 * words.len(), "{} is not {} words", list[0].name().unwrap_or("?"), words.len());
@@ -36,7 +36,7 @@ fn name_of(words: &[u32]) -> String {
 }
 
 /// v0 = 0x100 + lane, v1 = 100 + lane, v3 (the old destination) = 0xdead_0000 + lane.
-fn seeded(exec: u64) -> Wave {
+pub(super) fn seeded(exec: u64) -> Wave {
     let mut w = Wave::new();
     for l in 0..64 {
         w.vgpr[0][l] = 0x100 + l as u32;

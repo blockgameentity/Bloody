@@ -29,6 +29,7 @@ mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_ref_cover;
 mod tests_ref_modifiers;
+mod tests_ref_more;
 mod tests_hazard;
 mod tests_wave_split;
 mod tests_xchg_banks;

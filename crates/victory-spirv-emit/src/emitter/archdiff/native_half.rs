@@ -20,8 +20,33 @@ use super::native_src::sdwa_pick;
 pub(super) const HALF: &[&str] = &[
     "v_add_f16", "v_sub_f16", "v_subrev_f16", "v_mul_f16", "v_min_f16", "v_max_f16", "v_fma_f16",
     "v_fmac_f16", "v_med3_f16", "v_min3_f16", "v_max3_f16", "v_cvt_f16_f32", "v_cvt_f32_f16",
-    "v_cvt_pkrtz_f16_f32", "v_pack_b32_f16",
+    "v_cvt_pkrtz_f16_f32", "v_pack_b32_f16", "v_rcp_f16", "v_sqrt_f16", "v_rsq_f16", "v_floor_f16",
+    "v_ceil_f16", "v_trunc_f16", "v_rndne_f16", "v_fract_f16",
 ];
+
+/// The one-source ops among [`HALF`] (`unary_half`).
+const UNARY: &[&str] =
+    &["v_rcp_f16", "v_sqrt_f16", "v_rsq_f16", "v_floor_f16", "v_ceil_f16", "v_trunc_f16", "v_rndne_f16", "v_fract_f16"];
+
+/// The one-source 16-bit ops, computed on the half's exact `f64` value and rounded once onto the
+/// half grid through `f32` (`rcp`/`sqrt`/`rsq` are exact or far from a half tie in `f32`, so the
+/// two roundings agree with one; the hardware's own `rcp`/`rsq` are specified to about 1 ulp).
+fn unary_half(name: &str, x: f32) -> f32 {
+    let d = f64::from(x);
+    let r = match name {
+        "v_rcp_f16" => 1.0 / d,
+        "v_sqrt_f16" => d.sqrt(),
+        "v_rsq_f16" => 1.0 / d.sqrt(),
+        "v_floor_f16" => d.floor(),
+        "v_ceil_f16" => d.ceil(),
+        "v_trunc_f16" => d.trunc(),
+        "v_rndne_f16" => d.round_ties_even(),
+        // `x - floor(x)`, kept below 1.0 (the largest half under it) and NaN/inf to NaN.
+        _ if x.is_infinite() => f64::NAN,
+        _ => (d - d.floor()).min(f64::from(half::to_f32(0x3bff))),
+    };
+    r as f32
+}
 
 impl Native<'_> {
     /// Source `k` of a 16-bit op: its half by `op_sel`, then `abs`, then `neg`.
@@ -73,8 +98,10 @@ impl Native<'_> {
             srcs.truncate(2);
             srcs.push(dst);
         }
+        let unary = UNARY.contains(&name);
         let need = match name {
             "v_cvt_f16_f32" | "v_cvt_f32_f16" => 1,
+            _ if unary => 1,
             "v_fma_f16" | "v_fmac_f16" | "v_med3_f16" | "v_min3_f16" | "v_max3_f16" => 3,
             _ => 2,
         };
@@ -110,6 +137,7 @@ impl Native<'_> {
             _ => {
                 let r = match name {
                     "v_cvt_f16_f32" => half::store(self.f32_src(v, 0, &srcs[0])?, mode),
+                    _ if unary => half::store(unary_half(name, half::read(h(self, 0)?, mode)), mode),
                     "v_add_f16" => half::add(h(self, 0)?, h(self, 1)?, mode),
                     "v_sub_f16" => half::add(h(self, 0)?, h(self, 1)? ^ 0x8000, mode),
                     "v_subrev_f16" => half::add(h(self, 1)?, h(self, 0)? ^ 0x8000, mode),
@@ -136,4 +164,91 @@ impl Native<'_> {
         self.write32(&dst, word)?;
         Ok(true)
     }
+
+    /// `v_cmp[x]_<cond>_f16` and `v_cmp[x]_class_f16`, every lane the model runs: the mask goes to
+    /// the destination (VCC or an SGPR pair) or, for `v_cmpx`, to EXEC. `Ok(false)` for other names.
+    pub(super) fn half_cmp(&mut self, name: &str, v: &Valu) -> Result<bool, String> {
+        let Some(cond) = name.strip_prefix("v_cmpx_").or(name.strip_prefix("v_cmp_")).and_then(|n| n.strip_suffix("_f16")) else {
+            return Ok(false);
+        };
+        if v.dpp.is_some() || v.clamp || v.omod != 0 {
+            return Err(format!("ref: dpp/clamp/omod on {name}"));
+        }
+        let (Some(dst), [s0, s1, ..]) = (v.dst, v.src.as_slice()) else { return Err(format!("ref: operands of {name}")) };
+        let class = cond == "class";
+        if !class && cmp_half(cond, 0.0, 0.0).is_none() {
+            return Err(format!("ref: no semantics for {name}"));
+        }
+        let lanes: Vec<usize> = if self.full { (0..victory_isa_ref::WAVE_LANES).collect() } else { vec![self.lane] };
+        let (lane, exec) = (self.lane, self.wave.exec & self.mask_all());
+        let tainted = self.tainted(s0) || self.tainted(s1);
+        let mut m = 0u64;
+        for l in lanes.into_iter().filter(|l| exec >> l & 1 != 0) {
+            self.lane = l;
+            let a = self.half_src(v, 0, s0);
+            let hit = match a {
+                // The class mask is a plain 32-bit operand (no half select, no modifiers).
+                Ok(a) if class => self.read(s1).map(|mask| class_half(a, mask)),
+                Ok(a) => self.half_src(v, 1, s1).map(|b| cmp_half(cond, half::to_f32(a), half::to_f32(b)) == Some(true)),
+                Err(e) => Err(e),
+            };
+            let hit = match hit {
+                Ok(h) => h,
+                Err(e) => {
+                    self.lane = lane;
+                    return Err(e);
+                }
+            };
+            m |= u64::from(hit) << l;
+        }
+        self.lane = lane;
+        if name.starts_with("v_cmpx_") {
+            self.wave.exec = m & exec;
+        } else {
+            self.write_mask(&dst, m & exec)?;
+        }
+        if tainted && !self.full {
+            self.tainting = true;
+        }
+        Ok(true)
+    }
+}
+
+/// `v_cmp_<cond>_f16` at one lane: IEEE comparisons of the two halves (`-0 == +0`); the `n*`
+/// forms are the negations, so they hold for an unordered (NaN) pair.
+fn cmp_half(cond: &str, a: f32, b: f32) -> Option<bool> {
+    let unordered = a.is_nan() || b.is_nan();
+    Some(match cond {
+        "f" => false,
+        "lt" => a < b,
+        "eq" => a == b,
+        "le" => a <= b,
+        "gt" => a > b,
+        "lg" => a < b || a > b,
+        "ge" => a >= b,
+        "o" => !unordered,
+        "u" => unordered,
+        "nge" => !(a >= b),
+        "nlg" => !(a < b || a > b),
+        "ngt" => !(a > b),
+        "nle" => !(a <= b),
+        "neq" => a != b,
+        "nlt" => !(a < b),
+        "tru" => true,
+        _ => return None,
+    })
+}
+
+/// `v_cmp_class_f16`: whether the half is in a class `mask` names (bit 0 signalling NaN, 1 quiet
+/// NaN, 2 -inf, 3 -normal, 4 -subnormal, 5 -0, 6 +0, 7 +subnormal, 8 +normal, 9 +inf).
+pub(super) fn class_half(h: u16, mask: u32) -> bool {
+    let (neg, exp, mant) = (h >> 15 != 0, h >> 10 & 0x1f, h & 0x3ff);
+    let bit = match (exp, mant) {
+        (0x1f, 0) => if neg { 2 } else { 9 },
+        (0x1f, m) => if m & 0x200 != 0 { 1 } else { 0 },
+        (0, 0) => if neg { 5 } else { 6 },
+        (0, _) => if neg { 4 } else { 7 },
+        _ => if neg { 3 } else { 8 },
+    };
+    mask >> bit & 1 != 0
 }

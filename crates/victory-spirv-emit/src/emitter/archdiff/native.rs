@@ -154,11 +154,10 @@ impl<'a> Native<'a> {
             return Ok(Flow::Barrier(pc + 1));
         } else if name == "s_sendmsg" && n.full {
             n.message(&fields);
-        } else if name == "s_getpc_b64" {
-            // The address of the next instruction, with the code at `CODE_BASE` (`wg.rs`
-            // pokes it there), so the constant table the compiler appends is readable.
-            let Fields::Sop { dst: Some(d), .. } = &fields else { return Err("ref: s_getpc_b64 form".into()) };
-            n.write64(d, CODE_BASE + next as u64)?;
+        } else if matches!(name, "s_getpc_b64" | "s_setpc_b64" | "s_swappc_b64") {
+            // Addresses with the code at `CODE_BASE` (`wg.rs` pokes it there), so the constant
+            // table the compiler appends is readable and a computed jump lands (`native_exec.rs`).
+            target = n.pc_op(name, &fields, next)?;
         } else if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
             // VOP3 64-bit shifts (`victory-isa-ref` has none): src1 shifted by src0 & 63.
             let Fields::Valu(v) = &fields else { return Err(format!("ref: {name} form")) };
@@ -353,7 +352,7 @@ impl Native<'_> {
     }
 
     /// A lane-mask destination: one dword in wave32, a pair in wave64.
-    fn write_mask(&mut self, op: &Operand, m: u64) -> Result<(), String> {
+    pub(super) fn write_mask(&mut self, op: &Operand, m: u64) -> Result<(), String> {
         self.tainting = true;
         if self.full {
             (self.tainting, self.masking) = (false, true);
@@ -398,9 +397,8 @@ impl Native<'_> {
                 if v.dpp.is_some() && info.dest != Dest::Vgpr {
                     return Err(format!("ref: dpp on {name}, which writes a mask"));
                 }
-                if v.sdwa.is_some() && matches!(info.dest, Dest::Vcc | Dest::Exec) {
-                    return Err(format!("ref: sdwa compare {name}"));
-                }
+                // An SDWA compare: the selects below pick the sources, the decoder names the
+                // mask (VCC unless `sd` gives an SGPR pair; `v_cmpx` writes EXEC only on GFX10).
                 if !self.full && (name.contains("readlane") || name.starts_with("v_permlane")) && name != "v_readfirstlane_b32" {
                     return Err("ref: single-lane model has no readlane".into());
                 }
