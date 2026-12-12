@@ -138,7 +138,8 @@ pub(crate) fn sampled_placed_view(
         if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&owner)) {
             target.last_used_frame.store(frame, Ordering::Relaxed);
             let sro = !target.image.is_general();
-            return view_from(device, target, first, plane, view_dxgi, shape).map(|raw| (raw, sro));
+            let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
+            return view_from(device, target, first, plane, dxgi, shape).map(|raw| (raw, sro));
         }
     }
     crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
@@ -284,6 +285,22 @@ pub(crate) fn sampled_placed_view(
     Some((raw, sro))
 }
 
+/// The view format to ask of a GPU-written alias image for a placed SRV whose view format is
+/// `view_dxgi` (`0` = the SRV's own resource format, `resource_dxgi`). "Inherit" means the placed
+/// resource's format, not the alias owner's: a null-desc SRV of a placed `R9G9B9E5_SHAREDEXP` texture
+/// over memory an `R32_UINT` UAV writes must be a cast view (`MUTABLE_FORMAT`, 0e46f07d), or the float
+/// sample of the `R32_UINT` view gives the packed bits in red and 0 in green and blue (red-only lit
+/// target, b13 at-120). `VICTORY_ALIAS_INHERIT=0` = old (the owner's own format).
+fn alias_view_dxgi(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0"));
+    alias_view_dxgi_with(on, view_dxgi, resource_dxgi, plane)
+}
+
+fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
+    if on && view_dxgi == 0 && plane == Plane::Default { resource_dxgi } else { view_dxgi }
+}
+
 /// The view of `target` that starts at mip `base` for `(plane, view_dxgi)`.
 fn view_from(
     device: &Device,
@@ -365,5 +382,19 @@ mod tests {
         // GPU-writable textures stay capped at O14's <= 1 shift (0 for writable).
         let rw = ro.with_mips_and_flags(12, 0x4); // ALLOW_UNORDERED_ACCESS
         assert_eq!(mip_shift_for(&rw, true, 4), 0);
+    }
+
+    /// A null-desc SRV (view format 0) of a placed R9G9B9E5 texture over an R32_UINT UAV's memory asks
+    /// the alias owner for DXGI 67, so `cast_or_default_view` casts; it used to fall to the owner's
+    /// R32_UINT view with no "cast was refused" line (b13). Explicit formats and other planes stay.
+    #[test]
+    fn an_inherited_view_of_a_written_alias_is_the_placed_resources_format() {
+        assert_eq!(alias_view_dxgi_with(true, 0, 67, Plane::Default), 67);
+        assert_eq!(alias_view_dxgi_with(true, 26, 67, Plane::Default), 26, "explicit SRV format kept");
+        assert_eq!(alias_view_dxgi_with(false, 0, 67, Plane::Default), 0, "VICTORY_ALIAS_INHERIT=0 = old");
+        assert_eq!(alias_view_dxgi_with(true, 0, 67, Plane::Stencil), 0, "planes keep their own view");
+        let e5 = victory_vulkan::format::from_console(67).expect("DXGI 67");
+        let r32 = victory_vulkan::format::from_console(42).expect("DXGI 42");
+        assert!(victory_vulkan::format::view_format_compatible(r32, e5), "castable on a MUTABLE R32_UINT UAV");
     }
 }
