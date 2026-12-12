@@ -63,6 +63,7 @@ mod census;
 mod tests;
 mod tests_atomic;
 mod tests_typed;
+mod tests_int_target;
 mod tests_bounds;
 mod tests_bounded;
 mod tests_cascade_oob;
