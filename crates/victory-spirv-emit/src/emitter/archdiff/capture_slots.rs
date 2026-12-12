@@ -116,7 +116,7 @@ fn capture_slots() {
         };
         let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let enc = w[6];
-        let tex = enc & 0xffff;
+        let tex = enc % crate::emitter::SAMPLED_COUNT; // placed ring slots are 131072 and up
         let view = if uav { storage.get(&tex).map(|v| (*v, -1)) } else { sampled.get(&tex).copied() };
         let what = view.map_or_else(
             || "no view in that slot".to_owned(),
@@ -402,7 +402,16 @@ fn capture_image_texels() {
     };
     let shown = std::env::var("ARCHDIFF_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize);
     let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
-    let images: Vec<_> = open.meta.images.iter().filter(|i| i.width == w && i.height == h).cloned().collect();
+    // `ARCHDIFF_LABEL=<text>`: only images whose label holds it (a target key, `0xf158ba`);
+    // `ARCHDIFF_EXTENT=0x0` then takes any size.
+    let label = std::env::var("ARCHDIFF_LABEL").ok();
+    let images: Vec<_> = open
+        .meta
+        .images
+        .iter()
+        .filter(|i| (w == 0 || (i.width == w && i.height == h)) && label.as_ref().is_none_or(|l| i.label.contains(l.as_str())))
+        .cloned()
+        .collect();
     for i in images {
         print!("image {:#x} fmt {} mips {} layers {} {} [{}]", i.handle, i.format, i.mips, i.layers, i.phase, i.label);
         let Some(name) = i.content.as_deref() else {
