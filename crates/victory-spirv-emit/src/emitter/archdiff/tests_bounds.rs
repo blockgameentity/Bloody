@@ -9,6 +9,7 @@
 use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 
 use super::fake::{PATTERN, VIEW0, View0};
+use crate::emitter::smem_bounds::SmemMode;
 use super::run::{self, Verdict};
 
 /// Non-zero data, so a zero in a register can only come from the range check.
@@ -99,9 +100,11 @@ fn raw(byte_len: u32) -> View0 {
     View0 { stride: 4, byte_len, raw: true }
 }
 
-/// All the cases, with the switch as given: `(agreed, failures)`.
-fn sweep(on: bool) -> (usize, Vec<String>) {
+/// All the cases, with `VICTORY_LOAD_BOUNDS` as given and `VICTORY_SMEM_BOUNDS` as `smem`:
+/// `(agreed, failures)`.
+fn sweep_with(on: bool, smem: SmemMode) -> (usize, Vec<String>) {
     crate::emitter::load_bounds::force(Some(on));
+    crate::emitter::smem_bounds::force(Some(smem));
     PATTERN.with(|p| p.set(Some(&DATA)));
     let lanes = [0usize, 3, 7, 8, 9, 15, 24, 25, 26, 40, 63];
     let mut failures = Vec::new();
@@ -140,7 +143,49 @@ fn sweep(on: bool) -> (usize, Vec<String>) {
     }
     PATTERN.with(|p| p.set(None));
     crate::emitter::load_bounds::force(None);
+    crate::emitter::smem_bounds::force(None);
     (agreed, failures)
+}
+
+fn sweep(on: bool) -> (usize, Vec<String>) {
+    sweep_with(on, if on { SmemMode::Exact } else { SmemMode::Off })
+}
+
+/// The scalar cases of [`sweep_with`] whose load straddles the 64-byte view's end: some
+/// dwords in, some out.
+fn straddling() -> Vec<String> {
+    let mut out = Vec::new();
+    for (op, n) in (8..=12).zip([1u32, 2, 4, 8, 16]) {
+        for (imm, soff) in [(0u32, None), (36, None), (60, None), (64, None), (0, Some(52u32)), (8, Some(0x7fff_fff0))] {
+            let o = imm.wrapping_add(soff.unwrap_or(0));
+            if o < 64 && o + 4 * n > 64 {
+                out.push(format!("s_buffer op {op} imm {imm} soff {soff:?} "));
+            }
+        }
+    }
+    out
+}
+
+/// `VICTORY_SMEM_BOUNDS` alone: `exact` agrees with the reference on every scalar case;
+/// `whole` (the default) on every one but the loads that straddle the view's end, whose
+/// in-range dwords it reads as 0 too; vector loads past the view still read data.
+#[test]
+fn the_smem_check_alone_bounds_every_scalar_buffer_load() {
+    let (_, unchecked) = sweep_with(false, SmemMode::Off);
+    let teeth = unchecked.iter().filter(|f| f.starts_with("s_buffer")).count();
+    assert!(teeth > 0, "the scalar cases have teeth");
+    let (agreed, failures) = sweep_with(false, SmemMode::Exact);
+    let scalar: Vec<&String> = failures.iter().filter(|f| f.starts_with("s_buffer")).collect();
+    println!("exact: {agreed} agreed, {} differ, {} of them scalar (unchecked: {teeth})", failures.len(), scalar.len());
+    assert!(scalar.is_empty(), "{scalar:#?}");
+    assert!(failures.len() > 100, "vector loads are not checked by the SMEM switch");
+    let (agreed, failures) = sweep_with(false, SmemMode::Whole);
+    let scalar: Vec<&String> = failures.iter().filter(|f| f.starts_with("s_buffer")).collect();
+    let straddle = straddling();
+    println!("whole: {agreed} agreed, {} scalar differ, {} straddle", scalar.len(), straddle.len());
+    let other: Vec<&&String> = scalar.iter().filter(|f| !straddle.iter().any(|s| f.starts_with(s.as_str()))).collect();
+    assert!(other.is_empty(), "only straddling loads may differ: {other:#?}");
+    assert!(!scalar.is_empty() && scalar.len() <= straddle.len(), "{scalar:#?}");
 }
 
 #[test]

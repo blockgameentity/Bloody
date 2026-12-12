@@ -45,8 +45,9 @@ fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
             std::env::remove_var("VICTORY_VIEW_BOUNDED_LOADS");
         }
     }
-    // The per-dword check (`VICTORY_LOAD_BOUNDS`) would bound the off side too.
+    // The per-dword checks (`VICTORY_LOAD_BOUNDS`, `VICTORY_SMEM_BOUNDS`) would bound the off side too.
     super::load_bounds::force(Some(false));
+    super::smem_bounds::force(Some(super::smem_bounds::SmemMode::Off));
     let out = super::tests_ptr::with_ptr_check(false, body);
     // SAFETY: as above.
     unsafe {

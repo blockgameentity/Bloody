@@ -126,8 +126,8 @@ impl<'a> Emitter<'a> {
                 }
                 (base_u64, offset)
             }
-            // `VICTORY_LOAD_BOUNDS`: the hardware's per-dword rule (`load_bounds.rs`).
-            AccessBase::Table(table_addr) if self.load_bounds_on() => {
+            // `VICTORY_SMEM_BOUNDS` / `VICTORY_LOAD_BOUNDS`: the hardware's per-dword rule (`load_bounds.rs`).
+            AccessBase::Table(table_addr) if self.smem_bounds() != super::smem_bounds::SmemMode::Off => {
                 let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
                 let no_soff = matches!(soffset, Operand::Scalar { code: 125, .. } | Operand::Const(128));
                 let imm = *smem_off as u32;

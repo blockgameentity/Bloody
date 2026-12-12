@@ -27,8 +27,13 @@ const B4_ENV: &str = "VICTORY_PTR_PAGEDIR=1;VICTORY_GUARD_TABLE_REGS=1;VICTORY_R
 VICTORY_GVN_SMEM=1;VICTORY_LICM_SMEM=1;VICTORY_RESOLVE_WRITE=1;VICTORY_LIFT_LEGACY_WIDE=1;VICTORY_EXACT_REGIONS=1";
 
 /// Defaults that are on since the last clean live run, and the value that turns each off.
-const NEW_DEFAULTS: [(&str, &str); 4] =
-    [("VICTORY_LANE_NATIVE", "0"), ("VICTORY_XCHG_BANKS", "0"), ("VICTORY_BCNT_SITE", "0"), ("VICTORY_COUNTED_VIEWS", "0")];
+const NEW_DEFAULTS: [(&str, &str); 5] = [
+    ("VICTORY_LANE_NATIVE", "0"),
+    ("VICTORY_XCHG_BANKS", "0"),
+    ("VICTORY_BCNT_SITE", "0"),
+    ("VICTORY_COUNTED_VIEWS", "0"),
+    ("VICTORY_SMEM_BOUNDS", "0"),
+];
 
 fn pairs(text: &str) -> Vec<(String, String)> {
     text.split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).collect()

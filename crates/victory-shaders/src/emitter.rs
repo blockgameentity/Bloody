@@ -125,6 +125,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SAMPLER_STATE",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
+    // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
+    "VICTORY_SMEM_BOUNDS",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
     "VICTORY_SPILL_LANES",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).

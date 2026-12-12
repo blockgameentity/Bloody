@@ -96,6 +96,7 @@ pub mod scalar_census;
 mod legacy;
 mod lanes;
 mod load_bounds;
+mod smem_bounds;
 mod lds;
 mod lds_access;
 mod lds_size;

@@ -56,6 +56,7 @@ use victory_spirv::enums::StorageClass;
 
 use super::Emitter;
 use super::memory::AccessBase;
+use super::smem_bounds::SmemMode;
 use super::memory_guard::{
     DWORD, MIN_DEVICE_ADDRESS, SLOT_BYTE_LEN_OFFSET, SLOT_DEV_ADDR_OFFSET, SLOT_STRIDE_OFFSET, VIEW_TAG,
 };
@@ -98,7 +99,7 @@ pub(super) struct TableView {
 const FIELD_STRIDE: u32 = 1;
 const FIELD_LEN: u32 = 2;
 const FIELD_LIM: u32 = 3;
-const FIELD_LIM4: u32 = 4;
+pub(super) const FIELD_LIM4: u32 = 4;
 const FIELD_ELEMS: u32 = 5;
 
 /// Where a raw bound's byte length comes from.
@@ -114,6 +115,8 @@ enum Len {
 #[derive(Debug, Default)]
 pub(crate) struct BoundsCache {
     on: bool,
+    /// `VICTORY_SMEM_BOUNDS`: how scalar buffer loads through table views are checked.
+    smem: SmemMode,
     block: Option<Id>,
     /// `(table address, default stride) -> view`.
     views: Vec<((Address, Id), TableView)>,
@@ -123,7 +126,7 @@ pub(crate) struct BoundsCache {
 
 impl BoundsCache {
     pub(crate) fn new() -> BoundsCache {
-        BoundsCache { on: enabled(), ..BoundsCache::default() }
+        BoundsCache { on: enabled(), smem: super::smem_bounds::mode(), ..BoundsCache::default() }
     }
 
     fn sync(&mut self, block: Option<Id>) {
@@ -170,6 +173,12 @@ impl<'a> Emitter<'a> {
         self.bounds.on
     }
 
+    /// How this module checks `s_buffer_load_*` ranges: `VICTORY_LOAD_BOUNDS` is the exact
+    /// per-dword rule, else `VICTORY_SMEM_BOUNDS` says.
+    pub(super) fn smem_bounds(&self) -> SmemMode {
+        if self.bounds.on { SmemMode::Exact } else { self.bounds.smem }
+    }
+
     /// The view the table slot at `table_addr` holds: one helper call per
     /// block. `default_stride` is the stride when the slot stamps none; `None`
     /// when the access does not use the stride (any call for the slot will do).
@@ -204,7 +213,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Field `k` of the view's helper result, extracted once per block.
-    fn view_field(&mut self, b: &mut Builder, view: TableView, k: u32) -> Id {
+    pub(super) fn view_field(&mut self, b: &mut Builder, view: TableView, k: u32) -> Id {
         if let Some(&(_, v)) = self.bounds.fields.iter().find(|(key, _)| *key == (view.call, k)) {
             return v;
         }
@@ -426,6 +435,11 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), Error> {
         let (offset, offset_const) = at;
         let view = self.table_view(b, inst, table_addr, None)?;
+        if self.smem_bounds() == SmemMode::Whole {
+            let ok = self.smem_whole_ok(b, view, at, n);
+            let base = self.bound_base(b, view.addr, Some(ok));
+            return self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)));
+        }
         // The hardware reads whole dwords: the offset's low two bits do not
         // count. Dynamic offsets are compared with `len & !3` instead of being
         // masked: `(o & !3) + 4 <= len` exactly when `o < len & !3`.

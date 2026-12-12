@@ -32,8 +32,9 @@ fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
             std::env::remove_var("VICTORY_VIEW_BOUNDED_LOADS");
         }
     }
-    // The per-dword check (`VICTORY_LOAD_BOUNDS`) would replace the helper this counts.
+    // The per-dword checks (`VICTORY_LOAD_BOUNDS`, `VICTORY_SMEM_BOUNDS`) would replace the helper this counts.
     crate::emitter::load_bounds::force(Some(false));
+    crate::emitter::smem_bounds::force(Some(crate::emitter::smem_bounds::SmemMode::Off));
     body()
 }
 
