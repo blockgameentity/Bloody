@@ -133,6 +133,19 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   64 MiB as zero (found on the CPU with `archdiff::capture_cs`). Unclamped under the pointer guard
   (`VICTORY_OFFSET_CLAMP=1` = old): indirect mesh draws with non-zero args 6.3 % -> 12.9 %, palm tree and street
   detail in G-buffer RT0. Building walls are still black in RT0.
+- **Update 2026-12-12 (`dl1`, `bs3` capture; supersedes "tile classification" below as the first thing to fix).**
+  (1) **The lit HDR target holds only red**: pass `VS_TiledLighting`/`TL_PS_*` (`#72`) has channel maxima R 1, G 0, B 0
+  in every plain run since at least 2026-12-11 15:50 (and `#88..#92` copy it); with `VICTORY_FRAGMENT_TEST=id` all
+  channels show, and other FP16 targets dump all channels, so the TL shaders output G = B = 0 (cause being looked for).
+  (2) **Pass PNGs keep alpha: `magick x.png -alpha off` before judging coverage** (a transparent RT0 looks like a full
+  white scene in a viewer). With alpha off, `dl1` RT0 at 105 s shows road, palms, awnings and the building's floors
+  (47.9 % non-black); `bs3`'s capture at 3675 had scene depth 0.0 on ~94 % of pixels and the material twin 93.4 % sky,
+  so the TL band there is downstream of missing geometry, not of the mask shader. (3) A pass close now moves depth
+  to GENERAL too (`7fa5e1cb`; was left in DEPTH_STENCIL_ATTACHMENT_OPTIMAL while compute read it as GENERAL): lit
+  5.4-7.0 %, unchanged. (4) `archdiff::capture_cs` on `bs3` is starved: the cull kernels read 4k-671k addresses the
+  capture does not hold since the clamp fix, so its "620 of 4597 draws visible" is not evidence yet.
+  (5) **Test-only edits no longer re-warm**: the translator fingerprint skips `#[cfg(test)]` modules (`b6770cd9`;
+  before it, an `archdiff` edit started `dl1` on an empty SPIR-V cache with 372 big computes never compiled).
 - **Lighting blocker: tile classification, not the TL shader math.** With every `TL_PS_*` painted red (`tl1`,
   `--dump-at 75,105`), the lit target is 4.7-9.9 % non-zero while the G-buffer is 42-54 %: the `VS_TiledLighting`
   draws cover only one horizontal band of 16x16 tiles. `VS_TiledLighting` draws a tile only when
