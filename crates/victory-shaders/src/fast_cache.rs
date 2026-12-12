@@ -95,6 +95,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_SPARSE_DIRECT",
+    // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
+    "VICTORY_SPIRV_OPT",
+    "VICTORY_SPIRV_OPT_MIN_KIB",
     // Translator switches that only the old `victory-gpu` `shader_cache` keyed: it went with the
     // host D3D12 path (9a27ef70) and these keyed nothing since, so a side setting one was served
     // the plain module and shared the plain warm (`key_audit_tests` now fails on such a gap).

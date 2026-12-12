@@ -107,6 +107,9 @@ const KEYED: &[&str] = &[
     "VICTORY_WAVE_REDUCE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
+    "VICTORY_SPIRV_OPT",
+    "VICTORY_SPIRV_OPT_MIN_KIB",
 ];
 
 /// The console's shaders, translated to SPIR-V.

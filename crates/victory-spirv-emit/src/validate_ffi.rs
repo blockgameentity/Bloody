@@ -64,7 +64,7 @@ struct Api {
     _library: libloading::Library,
 }
 
-fn candidates() -> Vec<std::path::PathBuf> {
+pub(crate) fn candidates() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("VICTORY_SPIRV_TOOLS_LIB") {
         paths.push(path.into());
