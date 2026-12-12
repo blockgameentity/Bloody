@@ -89,3 +89,32 @@ Common tail: `taskset -c 0-15 scripts/gpu ./target/release/victory-soak --window
 - **R3**: `env VICTORY_ARENA_MAX=2 ...`; compare `other.anon` and `cpu`.
 - **R4 probe**: `env VICTORY_PIPELINE_CACHE_DIR=<empty dir outside repo> --cold-cache ...` just to read `other.anon`; do not use for speed.
 Judge by PSS (report `smaps` lines), VRAM peak, fps, and a pixel diff; one switch per run, 2 runs each (spread was ~50 % in frames).
+
+## 6. Update 2026-12-12 (`target/loop/b8..b11`, world loads, PSS 16.5-17.2 GiB at 20-40 s, peak 19.6 GiB)
+
+Footprint rows (b11 at 40 s): title memfd 5.73, title anon 3.16, other anon 5.28, mimalloc 2.04, files 0.85 GiB;
+VRAM 6.64 GiB (3.10 textures duplicated in host memfd, 3.54 GPU-written). Ours, ranked by bytes:
+
+| # | Item | GB | Evidence | Status |
+|---|---|---|---|---|
+| 1 | Driver copy of the two `VkPipelineCache` files, held all run (in `other anon`) | **EST 3-4.9** | files 2.13 + 2.77 GB loaded at boot (b11 log); `other.anon` 2.7 GB with the 0.85 GB file (crawl-3) -> 5.3-5.8 GB with 4.9 GB (b8-b11). The files only grow (merge-on-save keeps every old translator generation's entries). | not cut: needs per-pipeline storage (`VK_KHR_pipeline_binary`) or a pruned cache; size it with the R4 probe |
+| 2 | Cache I/O transients: boot Vecs 4.9 GB; each save a 2.1 / 2.8 GB Vec (x3 on a merge) + as much dirty page cache | **2.1-8.4 per save, 4.9 at boot** | b11 `cache_saves` 2 in 57 s; PSS 17.96 GB at 40 s -> 19.63 GB peak at the stop's flush | **cut** (`facd442f`, `VICTORY_CACHE_IO=vec` = old): mapped I/O, 0 anon, page cache dropped (CPU test, 256 MiB) |
+| 3 | mimalloc retained free memory | EST 0.5-1.5 | mg-4 `mi_rss` vs sampled live (section 1) | R2 env A/B still open |
+| 4 | Texture images duplicating title memfd bytes (VRAM) | 3.1-3.5 | `footprint.vram.textures_bytes` | R1 (`VICTORY_EVICT_TARGET_MB`) off by default |
+| 5 | glibc arenas | now its own row | `smaps.tN.other.arena`, `arena_heaps` (`c49f88ea`) | capped at 4 arenas since `c33da91e` |
+
+**Row 1, built (CPU-proved only): `VICTORY_PIPELINE_STORE=binary`** (default `cache`; `VICTORY_PIPELINE_BINARIES=1` is the
+old spelling). With `VK_KHR_pipeline_binary` no `VkPipelineCache` is created or loaded: each pipeline is one file
+`<cache dir>/binaries/<driver id>/<xx>/<driver pipeline key>.bin` (the driver's own `vkGetPipelineKeyKHR` key, which
+covers SPIR-V, state, layout and flags; XXH3-128 checksum, atomic rename). A create looks its key up: a hit is made from
+the binary (bytes freed after the call), a miss compiles with `CAPTURE_DATA`, exports, stores, releases. Compute, GPL
+pre-raster/fragment parts and LTO relinks go through it; vertex-input/output parts (no shader) and fast links do not.
+The driver id hashes driver UUID, `pipelineCacheUUID`, vendor/device/driver version and the enabled extensions; a new
+driver sweeps the old directory. Not on NVIDIA: the extension's global key (`vkGetPipelineKeyKHR(NULL)`) corrupts the
+heap on 620.73.04 (device test, 3/3 crashes; `VICTORY_PIPELINE_BINARY_GLOBAL_KEY=1` asks anyway). Warm indexes are
+`warm-built.binary.idx` / `warm-spirv.binary.idx`, keyed to `binaries/store.id`; a private cache dir gets the shared
+store hard-linked. Counters `pipeline_binary.*` (hits, misses, published, corrupt, import/capture/export failures,
+bytes, us) and a `footprint` line. Expected: row 1's 3-4.9 GB of driver-held cache gone; resident cost is only the
+live pipelines. **Fallback** (no extension, e.g. older Pascal drivers): the cache path; an opaque cache cannot be
+pruned entry by entry, so `VICTORY_PIPELINE_CACHE_ROTATE_MIB=<n>` (off) retires a file past n MiB at the next open
+(`*.cache.retired`), which also invalidates the warm index, so the next warm rebuilds only the hot set.

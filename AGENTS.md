@@ -203,10 +203,29 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   the GPU stats (`VICTORY_GPU_STATS`), and the third `perf queue` line (compute lane ms, ms beside graphics, cross-lane
   waits). On the bs3 capture the 20 leading compute submissions are all needed by direct sub 21 (image hazards): expect
   little overlap on that frame.
+- **Committed textures made ahead, never shown unfinished** (2026-12-12, CPU-proved only; `target/prep.rs`). b10:
+  `heap-scan-N` made committed textures inline while stamping (`t.texture.heap-scan-*` ~22 s, `t.detile` 20-28 ms per
+  3.2 MB, p99 117 ms; the same detile is ~1 ms in `benches/detile.rs`, so most of it is not the detile arithmetic: look at
+  `t.texture` vs `t.detile` vs `t.upload` per thread). Now a descriptor written into the shader-visible heap queues its
+  slot for `tex-prep-N` workers (2, E-cores), which make the image with the stamp's own code (`sampled::make`) after
+  hashing its memory (xxh3); the first stamp re-hashes under a claim: equal = `tex_prep.hit`, else retired and made
+  inline (`tex_prep.stale`). Every maker of a committed texture's image holds a claim until its upload is issued and
+  `sampled_view` waits for another thread's claim (`VICTORY_TEX_PREP_WAIT_MS`, 2000; past it `tex_prep.wait_expired`
+  and the old behaviour), so a stamp never gets an image still uploading (that race existed between stamp threads).
+  A resource release waits for a worker's claim (`prep::dying`). `VICTORY_TEX_PREP=0` no workers, `VICTORY_TEX_CLAIM=0`
+  no claims. Check `tex_prep.{made,hit,stale,waits,wait_us,wait_expired}` and `t.texture.{heap-scan,tex-prep}-*`.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining
   misses are `miss_new` (the cache is per list and cleared on barriers; a shared cache is the next step).
+  **b10 (2026-12-12), CPU-proved only:** the cost was not the table cache. (1) `readable_end` (739k calls, 19.9 s,
+  p50 20-30 us on the job/tex-make threads, also under `tex_lazy`'s queue lock) walked every 2 MiB bucket of the
+  fault trap across the title's adjacent 24 GiB arenas once a VRAM chunk was live, with `victory-devmem` at
+  opt-level 0: now one count per GiB group (`1203840a`, bench 9.6 us -> 40 ns; `VICTORY_READABLE_SCAN=1` = old).
+  (2) 942k of 1.25M whole stamps were kind-0 records (views of resource objects), which the stamp memo refused:
+  now remembered while their table entry is not freed (`337a4ca1`, `VICTORY_STAMP_MEMO_KIND0=0` = old). Read
+  `frame readable` (new) and `frame stamp` in `perf frame`, `t.readable.*.p50_us` (expect ~0), and
+  `stamp_memo.{kind0_hit,miss_entry,refused,kind0}` in `counters-*.json`. `VICTORY_TABLE_SHARED=1` stays off.
 - **Tried and reverted: rotating ring slots** (submissions always record into slots `0..n` and wait for the
   previous submission). A live A/B (`rr1`): steady fps 2.2 -> 2.3 (noise) and the rotating side ended
   `GPU TIMELINE FROZEN` (8 s, no Xid). The frame is GPU-bound, so overlap buys nothing yet; don't retry it
@@ -234,6 +253,25 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `VICTORY_GIANT_PERMIT_SIZED=1` (off): permits charged by SPIR-V size (1.5 GiB up to 1.4 MiB, then 1 GiB + 1.4 GiB/MiB,
   max 6 GiB) instead of a flat 3 GiB each, so three ~1.3 MiB resolves run at 6 GiB free and two 3.8 MiB culling modules
   need 12 GiB. The offline compute warm builds the deferred tier (`CS_RaytracingResolve*`, ~200 of ~245 cold giants) last.
+- **Unmade pipelines after a full warm are the driver, not the warm (`b11` vs `b10`, 2026-12-12).** `b11` made 410 of 619
+  keys (`b10` 683/691) after `scripts/warmd` built 3166 of 3167. Audit: (a) not in the book: **0** (all 1305 `b11`
+  `hot-pipelines.txt` tokens, `|dual` variants included, were in `<cache>/hot-pipelines.txt` before the run); (b) warm/run
+  key mismatch: **0** (same `spirv-67cc...-w32` dir; `gpl_pre_raster` 274/274 and `gpl_fragment` 304/304 were cache hits, no
+  `not in the pipeline cache` line); (d) refused by the driver: **43**, every one `vkCreateGraphicsPipelines: unknown error`
+  after 0.4-7 s, from 18:01:01.8 (the world's first seconds; NVRM `can't update VA space` at :03), the same keys made in
+  6-26 ms in `b10`; (c) still queued at device loss: **~166**, 159 of them `TL_PS_*` on `Lane::Lighting` (169 queued): its 2
+  workers sat 3 + 3 s in refused creates, then 5-6 s in two creates that returned only when the device was lost (01:14.94),
+  after which the queue drained at ~25 ms each. `b10` had the same refusal burst (18 lines, 47:03-05) but its `TL_PS_*`
+  were bound and made (179) at 47:00.8, before it. The ~3.5k null **compute** binds in one second are taint policy drops
+  (`taint.dropped_by_policy` 4673; `b10` 9697), not pipelines. Next: the driver's failure (VA space / the
+  `draw_indirect args=[4293655596,...]` hang), not warm coverage.
+- **Warm memory (2026-12-12):** `warmd --jobs 20` under `WARMD_MAX=12G` was OOM-killed 5 min into compiling, 5 s after its
+  first checkpoint was due (inferred, not measured: the caches it opens are 2.1 GB graphics + 2.8 GB compute on disk, and
+  a save holds one more copy);
+  `--jobs 10` finished. `scripts/warmd` now clamps `--jobs` to `(cap - cache files - 2 GiB) / WARMD_JOB_MIB` (512), and
+  `translate --warm-pipelines` sizes its compile workers to the cgroup headroom it measures once the caches are open, less
+  one cache copy and 1 GiB, at `VICTORY_WARM_JOB_MIB` each, and starts a compile only while that much is free
+  (`pipeline/warm_memory.rs`; `warm-up      N compile workers of M asked: ...`).
 
 ## The GPU is the user's desktop: never take it down
 

@@ -86,6 +86,21 @@ pub fn must_write_through_backing(start: u64, len: u64) -> bool {
     crate::phys::vram::owns(start, len)
 }
 
+/// Title range `[start, start + len)` is being decommitted (`MEM_DECOMMIT`: it must read zero
+/// from now on). Brings a device-local placement of it home (`VICTORY_DEVMEM`) and answers the
+/// parts an import holds, as `(address, len)`. Those the caller zeroes in place (then
+/// [`memory_written`]): an import pinned the pages it was made over, so replacing or dropping them
+/// would leave the GPU reading the old bytes while the CPU reads fresh zeros. The rest it may give
+/// back to the kernel (then [`memory_remapped`], which also retires an import made in between).
+pub fn pinned_for_decommit(start: u64, len: u64) -> Vec<(u64, u64)> {
+    let end = start.saturating_add(len);
+    if end <= start {
+        return Vec::new();
+    }
+    crate::devmem::on_remap(start, end);
+    crate::resource::imported_spans(start, end)
+}
+
 /// The bytes at `[start, start + len)` changed without a GPU command doing it
 /// (a DirectStorage read into mapped pages).
 pub fn memory_written(start: u64, len: u64) {

@@ -27,23 +27,15 @@
 //! end in a working cache that is simply empty, never in a failure.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use ash::vk;
 
+use crate::cache_io::{self as io, Body, Fill, VERSION};
+#[cfg(test)]
+use crate::cache_io::MAGIC;
 use crate::cache_merge::{self as merge, Stamp};
 use crate::device::Device;
-
-/// The file's magic, so a file that is not ours is not read as one.
-const MAGIC: &[u8; 8] = b"VICTORIA";
-
-/// This module's format version. Bumped when the layout below changes, which
-/// is what makes an old file a miss rather than a misread.
-const VERSION: u32 = 1;
-
-/// The header's length in bytes: magic, version, fingerprint, data length.
-const HEADER: usize = 8 + 4 + 8 + 8;
 
 /// A pipeline cache, its file, and what it takes to trust the file.
 pub struct Cache {
@@ -96,11 +88,36 @@ fn mix(hash: u64, value: u64) -> u64 {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Bytes handed to the driver from files (every cache opened from disk): what
+/// the driver then holds in its own memory (`other.anon` of the footprint).
+static LOADED: AtomicU64 = AtomicU64::new(0);
+static SAVES: AtomicU64 = AtomicU64::new(0);
+static MERGES: AtomicU64 = AtomicU64::new(0);
+static SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static SAVE_MS_MAX: AtomicU64 = AtomicU64::new(0);
+/// The largest payload held as a heap copy of ours by a load or a save
+/// (`VICTORY_CACHE_IO=vec`; 0 when mapped).
+static HEAP_COPY_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// `pipeline_cache.*` counters for `counters-*.json`.
+pub fn counts() -> [(&'static str, u64); 6] {
+    [
+        ("loaded_bytes", LOADED.load(Relaxed)),
+        ("saves", SAVES.load(Relaxed)),
+        ("merges", MERGES.load(Relaxed)),
+        ("saved_bytes", SAVED_BYTES.load(Relaxed)),
+        ("save_ms_max", SAVE_MS_MAX.load(Relaxed)),
+        ("heap_copy_max_bytes", HEAP_COPY_MAX.load(Relaxed)),
+    ]
+}
+
 /// Background disk read of `<directory>/pipeline.cache`, overlapped with
 /// device creation and title loading, then consumed by [`Cache::open_with_prefetch`].
 pub struct Prefetch {
     path: PathBuf,
-    handle: std::thread::JoinHandle<Result<(u64, Vec<u8>, Stamp), String>>,
+    handle: std::thread::JoinHandle<Result<(u64, Body, Stamp), String>>,
 }
 
 /// Starts reading `<directory>/pipeline.cache` on a background thread so its
@@ -110,7 +127,7 @@ pub fn prefetch_async(directory: &Path) -> Prefetch {
     let thread_path = path.clone();
     let handle = std::thread::Builder::new()
         .name("vk-cache-prefetch".into())
-        .spawn(move || read_checked(&thread_path, None))
+        .spawn(move || io::read_checked(&thread_path, None, io::mapped()))
         .unwrap_or_else(|e| {
             // Fall back cleanly inside `open_with_prefetch` if thread spawn fails.
             std::thread::spawn(move || Err(format!("spawn prefetch: {e}")))
@@ -177,7 +194,7 @@ impl Cache {
         let data = match prefetched {
             Some(Ok(body)) => Some(body),
             Some(Err(())) => None,
-            None => match read_checked(&path, Some(want)) {
+            None => match io::read_checked(&path, Some(want), io::mapped()) {
                 Ok((_, body, stamp)) => Some((body, stamp)),
                 Err(why) => {
                     tracing::debug!(?path, %why, "pipeline cache not reused");
@@ -186,9 +203,10 @@ impl Cache {
             },
         };
         let (data, stamp) = data.map_or((None, None), |(body, stamp)| (Some(body), Some(stamp)));
-        let loaded = data.as_ref().map_or(0, Vec::len);
+        let loaded = data.as_ref().map_or(0, Body::len);
+        let mapped = data.as_ref().is_some_and(Body::is_mapped);
         let creating = match data {
-            Some(ref bytes) => vk::PipelineCacheCreateInfo::default().initial_data(bytes),
+            Some(ref body) => vk::PipelineCacheCreateInfo::default().initial_data(body.bytes()),
             None => vk::PipelineCacheCreateInfo::default(),
         };
         // SAFETY: `creating` borrows `data`, which lives until after the
@@ -198,9 +216,17 @@ impl Cache {
         // round.
         let cache = unsafe { device.device().create_pipeline_cache(&creating, None) }
             .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
+        // A mapping is unmapped and its pages dropped from the page cache; a heap copy is freed.
         drop(data);
-        if loaded > 0 {
+        if loaded > 0 && !mapped {
             victory_core::arena::trim();
+        }
+        if loaded > 0 {
+            LOADED.fetch_add(loaded as u64, Relaxed);
+            if !mapped {
+                HEAP_COPY_MAX.fetch_max(loaded as u64, Relaxed);
+            }
+            tracing::info!(?path, bytes = loaded, mapped, "pipeline cache handed to the driver");
         }
         if let Err(e) = fs::create_dir_all(directory) {
             tracing::warn!(?directory, %e, "the pipeline cache directory could not be made");
@@ -269,60 +295,68 @@ impl Cache {
         // has only handles, and a cache file has to match the adapter that
         // will read it back.
         let fingerprint = self.fingerprint;
+        let mapped = io::mapped();
+        let began = std::time::Instant::now();
         let known = *self.disk.lock();
         let on_disk = Stamp::at(path);
         let mut merged_from = 0usize;
-        let data = if merge::must_merge(on_disk, known) {
-            match read_checked(path, Some(fingerprint)) {
+        let temporary = path.with_extension(format!("cache.{}.new", std::process::id()));
+        // The driver writes its bytes straight into the file (mapped) or into
+        // a heap buffer (`VICTORY_CACHE_IO=vec`), from our cache or from a
+        // scratch cache that holds the file on disk with ours merged in.
+        let write = |source: vk::PipelineCache| {
+            io::write_file(&temporary, fingerprint, mapped, || merge::data_len(&self.device, source), |buf| {
+                driver_fill(&self.device, source, buf)
+            })
+        };
+        let written = if merge::must_merge(on_disk, known) {
+            match io::read_checked(path, Some(fingerprint), mapped) {
                 Ok((_, disk, _)) => {
                     merged_from = disk.len();
-                    let out = merge::merged(&self.device, self.cache, &disk);
+                    let scratch = merge::merged(&self.device, self.cache, disk.bytes());
+                    // The driver holds its copy now: the file's bytes go.
                     drop(disk);
-                    out?
+                    let scratch = scratch?;
+                    let out = write(scratch);
+                    // SAFETY: made by `merged`, used by nothing else.
+                    unsafe { self.device.destroy_pipeline_cache(scratch, None) };
+                    out
                 }
                 Err(why) => {
                     tracing::debug!(?path, %why, "the pipeline cache on disk is not merged, only replaced");
-                    self.data()?
+                    write(self.cache)
                 }
             }
         } else {
-            self.data()?
+            write(self.cache)
         };
-        if data.is_empty() {
-            return Ok(false);
-        }
-        let temporary = path.with_extension(format!("cache.{}.new", std::process::id()));
-        let written = (|| {
-            let file =
-                fs::File::create(&temporary).map_err(|e| format!("creating {temporary:?}: {e}"))?;
-            let mut file = std::io::BufWriter::new(file);
-            file.write_all(MAGIC)
-                .and_then(|()| file.write_all(&VERSION.to_ne_bytes()))
-                .and_then(|()| file.write_all(&fingerprint.to_ne_bytes()))
-                .and_then(|()| file.write_all(&(data.len() as u64).to_ne_bytes()))
-                .and_then(|()| file.write_all(&data))
-                .map_err(|e| format!("writing {temporary:?}: {e}"))?;
-            // The rename below is what makes the write atomic; the flush is
-            // what makes the bytes reach the file before it happens.
-            file.flush()
-                .map_err(|e| format!("flushing {temporary:?}: {e}"))?;
-            file.get_ref().metadata().map(|m| Stamp::of(&m)).map_err(|e| format!("stat {temporary:?}: {e}"))
-        })();
-        let renamed = written.and_then(|stamp| {
-            fs::rename(&temporary, path).map_err(|e| format!("renaming into {path:?}: {e}"))?;
-            Ok(stamp)
-        });
-        let stamp = match renamed {
-            Ok(stamp) => stamp,
+        let (stamp, bytes) = match written {
+            Ok(Some(done)) => done,
+            Ok(None) => return Ok(false),
             Err(e) => {
                 // A temporary left behind is a whole cache's worth of disk.
                 let _ = fs::remove_file(&temporary);
                 return Err(e);
             }
         };
+        if let Err(e) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("renaming into {path:?}: {e}"));
+        }
         *self.disk.lock() = Some(stamp);
         self.saved_len.store(own, std::sync::atomic::Ordering::Relaxed);
-        tracing::debug!(?path, bytes = data.len(), own, merged_from, "pipeline cache written");
+        let ms = began.elapsed().as_millis() as u64;
+        SAVES.fetch_add(1, Relaxed);
+        SAVED_BYTES.fetch_add(bytes as u64, Relaxed);
+        SAVE_MS_MAX.fetch_max(ms, Relaxed);
+        if merged_from > 0 {
+            MERGES.fetch_add(1, Relaxed);
+        }
+        if !mapped {
+            // The heap way held our bytes, and the file's too when it merged.
+            HEAP_COPY_MAX.fetch_max((bytes + merged_from) as u64, Relaxed);
+        }
+        tracing::info!(?path, bytes, own, merged_from, mapped, ms, "pipeline cache written");
         Ok(true)
     }
 
@@ -365,56 +399,29 @@ fn remove_orphans(directory: &Path) {
     }
 }
 
-/// Reads the header first and then exact `length` bytes in a single buffer,
-/// checking `want` when supplied before allocating a ~277 MiB payload buffer.
-fn read_checked(path: &Path, want: Option<u64>) -> Result<(u64, Vec<u8>, Stamp), String> {
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err("no file yet".to_owned());
-        }
-        Err(e) => return Err(format!("{e}")),
-    };
-    let meta = file.metadata().map_err(|e| format!("stat {path:?}: {e}"))?;
-    let stamp = Stamp::of(&meta);
-    let file_len = meta.len();
-    if file_len < HEADER as u64 {
-        return Err(format!("{file_len} bytes is shorter than a header"));
+/// One `vkGetPipelineCacheData` into `buf`: the bytes written, or [`Fill::Grew`]
+/// when the cache outgrew the size asked a moment before (`VK_INCOMPLETE`).
+fn driver_fill(device: &ash::Device, cache: vk::PipelineCache, buf: &mut [u8]) -> Result<Fill, String> {
+    let mut size = buf.len();
+    // SAFETY: `buf` is writable for `size` bytes for the whole call; the cache is live.
+    let r = unsafe { (device.fp_v1_0().get_pipeline_cache_data)(device.handle(), cache, &mut size, buf.as_mut_ptr().cast()) };
+    match r {
+        vk::Result::SUCCESS => Ok(Fill::Done(size)),
+        vk::Result::INCOMPLETE => Ok(Fill::Grew),
+        e => Err(format!("vkGetPipelineCacheData: {e}")),
     }
-    let mut hdr = [0u8; HEADER];
-    file.read_exact(&mut hdr).map_err(|e| format!("{e}"))?;
-    if &hdr[..8] != MAGIC {
-        return Err("not a cache file of ours".to_owned());
-    }
-    let version = u32::from_ne_bytes(hdr[8..12].try_into().unwrap_or([0; 4]));
-    if version != VERSION {
-        return Err(format!("version {version}, not {VERSION}"));
-    }
-    let found = u64::from_ne_bytes(hdr[12..20].try_into().unwrap_or([0; 8]));
-    if let Some(expected) = want
-        && found != expected
-    {
-        return Err(format!(
-            "written for fingerprint {found:#x}, not {expected:#x}"
-        ));
-    }
-    let length = u64::from_ne_bytes(hdr[20..28].try_into().unwrap_or([0; 8]));
-    let available = file_len - HEADER as u64;
-    if length > available {
-        return Err(format!(
-            "the header says {length} bytes, the file has {available}"
-        ));
-    }
-    let len = usize::try_from(length).map_err(|_| "pipeline cache exceeds usize".to_owned())?;
-    let mut body = vec![0u8; len];
-    file.read_exact(&mut body).map_err(|e| format!("{e}"))?;
-    Ok((found, body, stamp))
 }
 
-/// The bytes of a cache file written for `want`, or why it is not used.
+/// The bytes of a cache file written for `want`, or why it is not used; read
+/// both ways (mapped and heap), which must agree.
 #[cfg(test)]
 fn read(path: &Path, want: u64) -> Result<Option<Vec<u8>>, String> {
-    read_checked(path, Some(want)).map(|(_, body, _)| Some(body))
+    let mapped = io::read_checked(path, Some(want), true).map(|(_, body, _)| body.bytes().to_vec());
+    let heap = io::read_checked(path, Some(want), false).map(|(_, body, _)| body.bytes().to_vec());
+    assert_eq!(mapped.is_ok(), heap.is_ok(), "mapped and heap reads disagree on {path:?}");
+    let (mapped, heap) = (mapped?, heap?);
+    assert_eq!(mapped, heap);
+    Ok(Some(mapped))
 }
 
 #[cfg(test)]
@@ -528,7 +535,7 @@ mod tests {
         let pre = prefetch_async(&directory);
         let (fp, body, _) = pre.handle.join().expect("join").expect("read");
         assert_eq!(fp, 42);
-        assert_eq!(body, b"hello");
+        assert_eq!(body.bytes(), b"hello");
         let _ = fs::remove_dir_all(&directory);
     }
 }

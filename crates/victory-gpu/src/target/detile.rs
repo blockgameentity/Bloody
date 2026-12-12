@@ -187,7 +187,10 @@ pub(super) fn detile_placed_cpu(
             .map(|()| ((mip, layer), rows))
     };
 
-    let detiled_all: Result<Vec<_>, _> = if specs.len() > 1 && total_bytes >= 256 * 1024 {
+    // Not from inside a rayon pool (`heap-scan-N`): its busy workers would run other
+    // stamp jobs while waiting for these (`victory_formats` `worth_splitting`).
+    let split = specs.len() > 1 && total_bytes >= 256 * 1024 && rayon::current_thread_index().is_none();
+    let detiled_all: Result<Vec<_>, _> = if split {
         use rayon::prelude::*;
         specs.into_par_iter().map(detile_one).collect()
     } else {
@@ -195,6 +198,7 @@ pub(super) fn detile_placed_cpu(
     };
 
     let Ok(all) = detiled_all else {
+        super::tex_modes::detile_failed(desc);
         log_fail("detile refused");
         return CpuDetiledLevels {
             mip0: (base == 0).then_some(None),

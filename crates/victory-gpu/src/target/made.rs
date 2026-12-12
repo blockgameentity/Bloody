@@ -53,6 +53,7 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     let mut linear = vec![0u8; total];
     layout
         .detile(tiled.as_ref(), 0, 0, &mut linear, row, depth_pitch)
+        .inspect_err(|_| super::tex_modes::detile_failed(desc))
         .ok()?;
     Some(linear)
 }

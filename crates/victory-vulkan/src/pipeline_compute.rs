@@ -22,14 +22,15 @@ pub enum Probe {
     Hit(Pipeline),
     /// `VK_PIPELINE_COMPILE_REQUIRED`: not in any cache the driver reads.
     Miss,
-    /// The device cannot ask (no `pipelineCreationCacheControl`, or pipeline
-    /// binaries are in use and own the create): compile as before.
+    /// The device cannot ask (no `pipelineCreationCacheControl` and no
+    /// pipeline binary store): compile as before. With the binary store
+    /// (`VICTORY_PIPELINE_STORE=binary`) the probe asks the store alone.
     Unsupported,
 }
 
 /// Whether [`Pipeline::compute_cached`] can ask the driver at all.
 pub fn probe_supported(device: &Device) -> bool {
-    device.extensions.pipeline_creation_cache_control && !crate::pipeline_binary::active(device)
+    device.extensions.pipeline_creation_cache_control || crate::pipeline_binary::active(device)
 }
 
 /// A create's failure: the text callers log, and the driver's code when the
@@ -128,18 +129,39 @@ fn create(
         why: format!("vkCreateComputePipelines: {e}"),
         code: Some(e),
     };
-    let created = if extra.is_empty() && crate::pipeline_binary::active(device) {
-        let description = crate::pipeline_binary::Description::compute(layout, module);
+    let binaries = crate::pipeline_binary::active(device);
+    let probe = extra.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+    let created = if binaries {
+        // The pipeline store (`crate::pipeline_binary`). The cache-only probe
+        // asks the store alone: a binary there is a create without a compile,
+        // and no binary may be combined with FAIL_ON_PIPELINE_COMPILE_REQUIRED
+        // (VUID-vkCreateComputePipelines-binaryCount-09622).
+        info.flags &= !vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+        let flags = info.flags;
         let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
-        crate::pipeline_binary::create(device, &description, &pipeline_create, original_p_next, |p_next| {
-            info.p_next = p_next;
+        pipeline_create.p_next = std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut();
+        let mut chained = info;
+        let make = |p_next: *const std::ffi::c_void, cached: bool| {
+            chained.p_next = p_next;
+            let cache = if cached { cache } else { vk::PipelineCache::null() };
             // SAFETY: the stage borrows a live module, the layout was
             // made by this device, and the cache belongs to it.
-            unsafe { raw.create_compute_pipelines(cache, &[info], None) }
+            unsafe { raw.create_compute_pipelines(cache, &[chained], None) }
                 .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
-        })
-        .map_err(|why| Failed { why, code: None })
+        };
+        if probe {
+            match crate::pipeline_binary::from_store_only(device, &pipeline_create, original_p_next, make) {
+                Ok(Some(pipelines)) => Ok(pipelines),
+                Ok(None) => Err(Failed {
+                    why: "not in the pipeline binary store".to_owned(),
+                    code: Some(vk::Result::PIPELINE_COMPILE_REQUIRED),
+                }),
+                Err(why) => Err(Failed { why, code: None }),
+            }
+        } else {
+            crate::pipeline_binary::create(device, &pipeline_create, flags, original_p_next, make)
+                .map_err(|why| Failed { why, code: None })
+        }
     } else {
         // SAFETY: the stage borrows a live module, the layout was
         // made by this device, and the cache belongs to it. A

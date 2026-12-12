@@ -27,6 +27,7 @@ pub mod buffer;
 pub mod capture;
 pub mod cache;
 pub mod cache_identity;
+mod cache_io;
 mod cache_merge;
 pub mod checkpoints;
 pub mod command;
@@ -45,6 +46,7 @@ pub mod tex_feedback;
 pub mod descriptor;
 pub mod detile;
 pub mod device;
+pub mod driver_error;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
 pub mod dynamic;

@@ -46,6 +46,12 @@ fn wg_explain() {
     let seed = env_usize("ARCHDIFF_SEED", 7) as u64;
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("ARCHDIFF_HASH", &hashes) };
+    // `ARCHDIFF_PATTERN=0x3f000000,...`: every data word of memory, cycled (`fake::PATTERN`), in
+    // place of the seeded mix (a pixel program's constants as plausible floats).
+    if let Ok(p) = std::env::var("ARCHDIFF_PATTERN") {
+        let words: Vec<u32> = p.split(',').filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()).collect();
+        super::fake::PATTERN.with(|c| c.set(Some(Box::leak(words.into_boxed_slice()))));
+    }
     for e in archive::compute(&data, "", 16) {
         let list = victory_shader::gfx10::decode(&e.program.code).unwrap();
         println!("== {} {} ({} B, wave64 {})", e.hash, e.name, e.program.code.len(), e.program.wave64);

@@ -1,430 +1,376 @@
-//! Opt-in `VK_KHR_pipeline_binary` reuse and export for pipelines.
+//! Where a pipeline's compiled code is kept between runs:
+//! `VICTORY_PIPELINE_STORE=cache|binary` (default `cache`).
 //!
-//! When `VICTORY_PIPELINE_BINARIES=1` is set and the device enables
-//! `VK_KHR_pipeline_binary`, `victory precompile` exports driver binaries into
-//! `BinaryStore` (`export.rs`) and runtime creates look up stored entries
-//! before compiling. Every miss or refusal repeats the ordinary create: no
-//! pipeline depends on a binary being present. Keys contain final SPIR-V and
-//! fixed state, never process-local handles.
+//! - `cache`: the two `VkPipelineCache` files (`crate::cache`), handed to the
+//!   driver at boot. The driver then holds a copy of both for the whole run
+//!   (2.1 + 2.8 GB measured, `docs/design/memfoot.md` section 6), and they
+//!   only grow.
+//! - `binary`: `VK_KHR_pipeline_binary`, one file per pipeline
+//!   (`victory_pipeline::BinaryStore`), keyed by the driver's own pipeline key
+//!   (`vkGetPipelineKeyKHR`: final SPIR-V, specialization, state, layout,
+//!   flags) under a directory named by driver UUID + `pipelineCacheUUID` +
+//!   global key. A create asks the store first and imports the binaries it
+//!   finds (no compile); a miss compiles with
+//!   `VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR`, exports the binaries,
+//!   writes them, and releases the captured data. No `VkPipelineCache` is
+//!   opened (the run's cache handle is null: capture and import both require
+//!   it, VUID-vkCreate*Pipelines-pNext-09616/09617), so nothing is loaded at
+//!   boot and nothing is held after a create.
+//!
+//! `binary` on a device without the extension falls back to `cache`.
+//! `VICTORY_PIPELINE_BINARIES=1` is the old name of `binary`.
+//! GPL library parts and optimised links go through the store too (the
+//! extension allows binaries for libraries); fast links compile nothing and
+//! do not. Every failure (no key, corrupt file, refused import, refused
+//! capture, refused export) ends in the ordinary create: no pipeline depends
+//! on a binary.
 
 mod export;
+mod import;
 #[cfg(test)]
 mod tests;
-
-pub use export::{capture_flags, publish, publish_compute};
+#[cfg(test)]
+mod device_tests;
 
 use std::ffi::c_void;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
-use victory_pipeline::{BinaryStore, Driver};
+use victory_pipeline::{BinaryStore, Driver, Entry, Lookup};
 
 use crate::device::Device;
-use crate::pipeline::{Layout, Stage};
 
-/// Only `VICTORY_PIPELINE_BINARIES=1` opts in. The store is read-only here.
-pub(crate) fn enabled(value: Option<&str>) -> bool {
-    value == Some("1")
+/// Whether `VICTORY_PIPELINE_STORE` / `VICTORY_PIPELINE_BINARIES` ask for the
+/// binary store, from any environment (an A/B side's, the process's).
+pub fn binary_wanted_in(get: impl Fn(&str) -> Option<String>) -> bool {
+    match get("VICTORY_PIPELINE_STORE").as_deref().map(str::trim) {
+        Some("binary") => true,
+        Some("cache") => false,
+        _ => get("VICTORY_PIPELINE_BINARIES").as_deref() == Some("1"),
+    }
 }
 
-fn requested() -> bool {
+/// [`binary_wanted_in`] of this process: whether a run *asks* for binaries
+/// (it gets them only when the device has the extension: [`active`]).
+pub fn binary_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled(std::env::var("VICTORY_PIPELINE_BINARIES").ok().as_deref()))
+    *ON.get_or_init(|| binary_wanted_in(|name| std::env::var(name).ok()))
 }
 
-fn directory() -> Option<PathBuf> {
+/// The store's root: `VICTORY_PIPELINE_BINARY_DIR`, else `binaries/` in the
+/// pipeline cache directory (`VICTORY_PIPELINE_CACHE_DIR`, else
+/// `<cache>/vulkan-pipelines`), so a private cache dir is a private store too.
+pub fn directory() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("VICTORY_PIPELINE_BINARY_DIR") {
         return Some(PathBuf::from(custom));
     }
-    victory_core::Config::load()
-        .ok()?
-        .cache_subdir("pipeline-binaries")
-        .ok()
+    let base = match std::env::var_os("VICTORY_PIPELINE_CACHE_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => victory_core::Config::load().ok()?.cache_subdir("vulkan-pipelines").ok()?,
+    };
+    Some(store_dir(&base))
 }
 
-struct Shared {
+/// The binary store under a pipeline cache directory.
+pub fn store_dir(pipeline_cache_dir: &Path) -> PathBuf {
+    pipeline_cache_dir.join("binaries")
+}
+
+/// What one store did in this process (`pipeline_binary.*` counters).
+#[derive(Default)]
+pub(crate) struct Stats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    published: AtomicU64,
+    corrupt: AtomicU64,
+    import_failed: AtomicU64,
+    capture_failed: AtomicU64,
+    export_failed: AtomicU64,
+    key_failed: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+    import_us: AtomicU64,
+    capture_us: AtomicU64,
+}
+
+/// One device's store.
+pub(crate) struct Shared {
     store: BinaryStore,
     driver: Driver,
     api: ash::khr::pipeline_binary::Device,
+    stats: Stats,
 }
 
-static SHARED: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+impl Shared {
+    /// The store at `root` for `device`'s driver (requires the extension).
+    pub(crate) fn open(device: &Device, root: &Path) -> Result<Shared, String> {
+        if !device.extensions.pipeline_binary {
+            return Err("no VK_KHR_pipeline_binary on this device".to_owned());
+        }
+        let store = BinaryStore::open(root).map_err(|e| format!("{e:#}"))?;
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default();
+        props.p_next = std::ptr::from_mut(&mut ids).cast::<c_void>();
+        // SAFETY: the physical device belongs to this live instance, and both
+        // property structs outlive the query.
+        unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut props) };
+        let p = props.properties;
+        let api = ash::khr::pipeline_binary::Device::load(device.instance(), device.device());
+        // What the global key stands for, from what this process knows: the
+        // driver build and the device's enabled extensions/features (the
+        // spec's examples of global-key state). Always part of the identity.
+        let mut state = format!("{:x}:{:x}:{:x} {:?}", p.vendor_id, p.device_id, p.driver_version, device.extensions)
+            .into_bytes();
+        if global_key_wanted(p.vendor_id) {
+            state.extend_from_slice(b" global=");
+            state.extend_from_slice(&import::global_key(device, &api)?);
+        }
+        let driver = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &state);
+        let dropped = store.activate(&driver).map_err(|e| format!("activating {}: {e}", root.display()))?;
+        let (files, bytes) = store.size(&driver);
+        tracing::info!(
+            root = %store.root().display(), driver = %driver.to_hex(), files, mib = bytes >> 20, dropped,
+            "pipeline binary store (VICTORY_PIPELINE_STORE=binary): no VkPipelineCache is loaded"
+        );
+        Ok(Shared { store, driver, api, stats: Stats::default() })
+    }
+}
 
-/// Whether `VICTORY_PIPELINE_BINARIES=1` is set, the device enabled
-/// `VK_KHR_pipeline_binary`, and the `BinaryStore` opened cleanly.
+/// Whether to ask the driver for the extension's global key
+/// (`VICTORY_PIPELINE_BINARY_GLOBAL_KEY=0|1`; default: everywhere but NVIDIA).
+///
+/// NVIDIA 620.73.04 (RTX 4090, 2026-12-12) corrupts the process heap on
+/// `vkGetPipelineKeyKHR(device, NULL, &key)`: the device test then dies in
+/// `malloc` asserts or jumps to address 0 within a few calls, 3 of 3 runs,
+/// while with the validation layer loaded (which forwards the same call) or
+/// without the global-key call it passes 4 of 4. Per-pipeline keys are fine.
+/// The identity then rests on driver UUID, `pipelineCacheUUID`, driver
+/// version and the enabled features, and a binary the driver refuses is
+/// dropped and recompiled anyway.
+fn global_key_wanted(vendor: u32) -> bool {
+    match std::env::var("VICTORY_PIPELINE_BINARY_GLOBAL_KEY").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => vendor != 0x10de,
+    }
+}
+
+static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
+
+/// Whether this run keeps pipelines as binaries: asked for, the device has
+/// `VK_KHR_pipeline_binary`, and the store opened. When false the run uses
+/// its `VkPipelineCache` as before.
 pub fn active(device: &Device) -> bool {
     shared(device).is_some()
 }
 
-/// Whether `description` already has a stored binary for this driver.
-pub fn contains(device: &Device, description: &Description) -> bool {
-    let Some(shared) = shared(device) else {
-        return false;
-    };
-    let translation = description.translation();
-    let desc_bytes = description.bytes();
-    let name = key_for(&translation, &desc_bytes);
-    shared.store.contains(&shared.driver, &name, &desc_bytes)
-}
-
-fn shared(device: &Device) -> Option<&'static Arc<Shared>> {
+fn shared(device: &Device) -> Option<&'static Shared> {
     SHARED
         .get_or_init(|| {
-            if !requested() || !device.extensions.pipeline_binary {
+            if !binary_wanted() {
+                return None;
+            }
+            if !device.extensions.pipeline_binary {
+                tracing::warn!("VICTORY_PIPELINE_STORE=binary: no VK_KHR_pipeline_binary here, the VkPipelineCache stays");
                 return None;
             }
             let root = directory()?;
-            let store = match BinaryStore::open(&root) {
-                Ok(store) => store,
-                Err(why) => {
-                    tracing::warn!(%why, ?root, "pipeline binaries disabled: store unavailable");
-                    return None;
-                }
-            };
-            let mut ids = vk::PhysicalDeviceIDProperties::default();
-            let mut props = vk::PhysicalDeviceProperties2::default();
-            props.p_next = std::ptr::from_mut(&mut ids).cast::<c_void>();
-            // SAFETY: the physical device belongs to this live instance, and
-            // both property structs outlive the query.
-            unsafe {
-                device
-                    .instance()
-                    .get_physical_device_properties2(device.physical(), &mut props)
-            };
-            let driver = Driver::from_bytes(ids.driver_uuid);
-            let api = ash::khr::pipeline_binary::Device::load(device.instance(), device.device());
-            tracing::info!(root = ?store.root(), driver = %driver.to_hex(), "pipeline binaries enabled");
-            Some(Arc::new(Shared { store, driver, api }))
+            Shared::open(device, &root)
+                .map_err(|why| tracing::warn!(%why, ?root, "pipeline binaries off: the store did not open"))
+                .ok()
         })
         .as_ref()
 }
 
-/// The inputs of a whole pipeline or one library part. `kind` distinguishes
-/// otherwise identical inputs used for different Vulkan pipeline shapes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PartDescription {
-    pub kind: &'static str,
-    pub stages: Vec<StageDescription>,
-    pub color: Vec<i32>,
-    pub depth: Option<i32>,
-    pub topology: Option<i32>,
-    pub integer_inputs: Vec<(u32, u8)>,
-    pub rectangles: bool,
+/// `pipeline_binary.*` counters for `counters-*.json` (zeros when off).
+pub fn counts() -> [(&'static str, u64); 13] {
+    let s = SHARED.get().and_then(Option::as_ref).map(|s| &s.stats);
+    let n = |f: fn(&Stats) -> &AtomicU64| s.map_or(0, |s| f(s).load(Relaxed));
+    [
+        ("active", u64::from(s.is_some())),
+        ("hits", n(|s| &s.hits)),
+        ("misses", n(|s| &s.misses)),
+        ("published", n(|s| &s.published)),
+        ("corrupt", n(|s| &s.corrupt)),
+        ("import_failed", n(|s| &s.import_failed)),
+        ("capture_failed", n(|s| &s.capture_failed)),
+        ("export_failed", n(|s| &s.export_failed)),
+        ("key_failed", n(|s| &s.key_failed)),
+        ("bytes_read", n(|s| &s.bytes_read)),
+        ("bytes_written", n(|s| &s.bytes_written)),
+        ("import_us", n(|s| &s.import_us)),
+        ("capture_us", n(|s| &s.capture_us)),
+    ]
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StageDescription {
-    pub stage: u32,
-    pub spirv: Vec<u8>,
-    /// `(constant id, value)` pairs of the module's specialization (literal
-    /// S# dense indices differ per process): same SPIR-V, other values, other
-    /// pipeline.
-    pub spec: Vec<u32>,
+/// Adds `VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR` to `flags`. With a flags2
+/// struct in the chain the create info's own `flags` are ignored, so every
+/// one of them is carried over.
+pub fn capture_flags(flags: vk::PipelineCreateFlags) -> vk::PipelineCreateFlags2 {
+    vk::PipelineCreateFlags2::from_raw(u64::from(flags.as_raw())) | vk::PipelineCreateFlags2::CAPTURE_DATA_KHR
 }
 
-pub fn format_topology(topology: vk::PrimitiveTopology) -> i32 {
-    topology.as_raw()
+/// What a create through the store came to (for the counters and the tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Imported from the store: nothing compiled.
+    Hit,
+    /// Compiled with capture, binaries written.
+    Published,
+    /// Compiled with capture; the export or the write failed.
+    CapturedOnly,
+    /// Compiled the ordinary way (the capture create was refused).
+    Plain,
 }
 
-impl StageDescription {
-    pub fn new(stage: &Stage<'_>) -> Self {
-        Self {
-            stage: stage.stage.as_raw(),
-            spirv: bytemuck::cast_slice(stage.module.code()).to_vec(),
-            spec: stage.module.spec_values(),
-        }
-    }
-}
-
-/// A stable pipeline identity, including each library's creation inputs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Description {
-    layout: Vec<u8>,
-    parts: Vec<PartDescription>,
-    optimized: Option<bool>,
-}
-
-impl Description {
-    pub fn graphics(
-        layout: &Layout,
-        stages: &[Stage<'_>],
-        color: &[vk::Format],
-        depth: Option<vk::Format>,
-        state: &crate::pipeline::Graphics,
-    ) -> Self {
-        Self {
-            layout: layout.binary_key().to_vec(),
-            parts: vec![PartDescription {
-                kind: "graphics",
-                stages: stages.iter().map(StageDescription::new).collect(),
-                color: color.iter().map(|f| f.as_raw()).collect(),
-                depth: depth.map(|f| f.as_raw()),
-                topology: Some(state.topology().as_raw()),
-                ..PartDescription::default()
-            }],
-            optimized: None,
-        }
-    }
-
-    pub fn compute(layout: &Layout, module: &crate::device::ShaderModule) -> Self {
-        Self {
-            layout: layout.binary_key().to_vec(),
-            parts: vec![PartDescription {
-                kind: "compute",
-                stages: vec![StageDescription {
-                    stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
-                    spirv: bytemuck::cast_slice(module.code()).to_vec(),
-                    spec: module.spec_values(),
-                }],
-                ..PartDescription::default()
-            }],
-            optimized: None,
-        }
-    }
-
-    pub fn linked(
-        layout: &Layout,
-        part_count: usize,
-        parts: Vec<PartDescription>,
-        optimized: bool,
-    ) -> Self {
-        debug_assert_eq!(part_count, parts.len());
-        Self {
-            layout: layout.binary_key().to_vec(),
-            parts,
-            optimized: Some(optimized),
-        }
-    }
-
-    pub fn part(layout: &Layout, part: PartDescription) -> Self {
-        Self {
-            layout: layout.binary_key().to_vec(),
-            parts: vec![part],
-            optimized: None,
-        }
-    }
-
-    pub fn bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_bytes(&mut out, b"victory-pipeline-binary-v1\0");
-        put_bytes(&mut out, &self.layout);
-        put_u32(&mut out, self.parts.len() as u32);
-        for part in &self.parts {
-            put_bytes(&mut out, part.kind.as_bytes());
-            put_u32(&mut out, part.stages.len() as u32);
-            for stage in &part.stages {
-                put_u32(&mut out, stage.stage);
-                put_bytes(&mut out, &stage.spirv);
-                // Only a specialized stage adds to the key, so every other key stays.
-                if !stage.spec.is_empty() {
-                    put_bytes(&mut out, b"spec");
-                    put_u32(&mut out, stage.spec.len() as u32);
-                    for v in &stage.spec {
-                        put_u32(&mut out, *v);
-                    }
-                }
-            }
-            put_u32(&mut out, part.color.len() as u32);
-            for format in &part.color {
-                put_u32(&mut out, *format as u32);
-            }
-            put_option_u32(&mut out, part.depth);
-            put_option_u32(&mut out, part.topology);
-            put_u32(&mut out, part.integer_inputs.len() as u32);
-            for &(location, components) in &part.integer_inputs {
-                put_u32(&mut out, location);
-                put_u32(&mut out, u32::from(components));
-            }
-            put_u32(&mut out, u32::from(part.rectangles));
-        }
-        put_u32(&mut out, u32::from(self.optimized.is_some()));
-        if let Some(optimized) = self.optimized {
-            put_u32(&mut out, u32::from(optimized));
-        }
-        out
-    }
-
-    /// One stage is named by its final SPIR-V (16 hex); a group by the digest
-    /// of its ordered stage/SPIR-V hashes (32 hex). Both are valid store keys.
-    pub fn translation(&self) -> String {
-        let mut stages = self.parts.iter().flat_map(|part| &part.stages);
-        let Some(first) = stages.next() else {
-            return victory_core::hash::hash(b"no-shader").to_hex();
-        };
-        if stages.next().is_none() {
-            return victory_core::hash::hash(&first.spirv).to_hex()[..16].to_owned();
-        }
-        let mut hash = victory_core::hash::Hasher::new();
-        for part in &self.parts {
-            for stage in &part.stages {
-                hash.update(&stage.stage.to_le_bytes());
-                hash.update(victory_core::hash::hash(&stage.spirv).as_bytes());
-            }
-        }
-        hash.finalize().to_hex()
-    }
-}
-
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u32(out, bytes.len() as u32);
-    out.extend_from_slice(bytes);
-}
-
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_option_u32(out: &mut Vec<u8>, value: Option<i32>) {
-    put_u32(out, u32::from(value.is_some()));
-    if let Some(value) = value {
-        put_u32(out, value as u32);
-    }
-}
-
-fn key_for(translation: &str, description: &[u8]) -> String {
-    let mut hash = victory_core::hash::Hasher::new();
-    hash.update(b"victory-pipeline-binary-translation-v1\0");
-    hash.update(&(translation.len() as u64).to_le_bytes());
-    hash.update(translation.as_bytes());
-    hash.update(&(description.len() as u64).to_le_bytes());
-    hash.update(description);
-    hash.finalize().to_hex()
-}
-
-/// A miss calls `create` exactly once with the original chain. An imported
-/// entry gets one attempt; any failure retries the original chain.
-pub(crate) fn create<T>(
+/// Creates one pipeline through the store when it is active, else exactly as
+/// `make(p_next, true)` would. `make(chain, cache_allowed)` runs the
+/// `vkCreate*Pipelines` call with `chain` as the create info's `pNext` and
+/// the run's cache only when `cache_allowed` (binaries forbid one).
+/// `create_info.p_next` points at that create info with its original chain
+/// (`p_next`), which is what the pipeline key is asked for.
+pub(crate) fn create(
     device: &Device,
-    description: &Description,
+    create_info: &vk::PipelineCreateInfoKHR<'_>,
+    flags: vk::PipelineCreateFlags,
+    p_next: *const c_void,
+    make: impl FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
+) -> Result<Vec<vk::Pipeline>, String> {
+    let mut make = make;
+    match shared(device) {
+        Some(shared) => create_in(device, shared, create_info, flags, p_next, &mut make).map(|(p, _)| p),
+        None => make(p_next, true),
+    }
+}
+
+/// The pipeline only if the store holds it (the giant-compute probe's
+/// binary form): `Ok(None)` = it would have to be compiled.
+pub(crate) fn from_store_only(
+    device: &Device,
     create_info: &vk::PipelineCreateInfoKHR<'_>,
     p_next: *const c_void,
-    mut create: impl FnMut(*const c_void) -> Result<T, String>,
-) -> Result<T, String> {
-    let Some(shared) = shared(device) else {
-        return create(p_next);
-    };
-    let translation = description.translation();
-    let description = description.bytes();
-    let name = key_for(&translation, &description);
-    let bytes = shared.store.read(&shared.driver, &name, &description);
-    let result = create_with_bytes(bytes.as_deref(), p_next, &mut create, |bytes, create| {
-        import_with(device, shared, create_info, bytes, p_next, create)
-    });
-    if let Err(why) = &result {
-        tracing::debug!(translation, %why, "pipeline binary not used; compiled normally");
-    }
-    result
-}
-
-/// Device-independent portion of the fallback: a miss and an empty entry go
-/// straight to the ordinary create. `import` is supplied by the Vulkan path
-/// and by the CPU test, which must not need a real driver.
-fn create_with_bytes<T>(
-    bytes: Option<&[u8]>,
-    p_next: *const c_void,
-    create: &mut impl FnMut(*const c_void) -> Result<T, String>,
-    import: impl FnOnce(&[u8], &mut dyn FnMut(*const c_void) -> Result<T, String>) -> Result<T, String>,
-) -> Result<T, String> {
-    match bytes {
-        Some(bytes) if !bytes.is_empty() => match import(bytes, create) {
-            Ok(pipeline) => Ok(pipeline),
-            Err(_) => create(p_next),
-        },
-        _ => create(p_next),
+    mut make: impl FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
+) -> Result<Option<Vec<vk::Pipeline>>, String> {
+    let Some(shared) = shared(device) else { return Ok(None) };
+    let key = import::pipeline_key(device, &shared.api, create_info)?;
+    let Lookup::Hit(entry) = shared.store.read(&shared.driver, &key) else { return Ok(None) };
+    match import::create_from(device, shared, entry, p_next, &mut make) {
+        Ok(pipelines) => {
+            shared.stats.hits.fetch_add(1, Relaxed);
+            Ok(Some(pipelines))
+        }
+        Err(why) => {
+            shared.stats.import_failed.fetch_add(1, Relaxed);
+            shared.store.remove(&shared.driver, &key);
+            tracing::debug!(%why, "a stored pipeline binary was refused");
+            Ok(None)
+        }
     }
 }
 
-fn import_with<T>(
+pub(crate) fn create_in(
     device: &Device,
     shared: &Shared,
     create_info: &vk::PipelineCreateInfoKHR<'_>,
-    bytes: &[u8],
+    flags: vk::PipelineCreateFlags,
     p_next: *const c_void,
-    create: &mut (impl FnMut(*const c_void) -> Result<T, String> + ?Sized),
-) -> Result<T, String> {
-    let mut pipeline_key = vk::PipelineBinaryKeyKHR::default();
-    // SAFETY: this is the same chain as the ordinary create, and the key
-    // outlives the query.
-    let result = unsafe {
-        (shared.api.fp().get_pipeline_key_khr)(
-            device.device().handle(),
-            create_info,
-            &mut pipeline_key,
-        )
+    make: &mut dyn FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
+) -> Result<(Vec<vk::Pipeline>, Outcome), String> {
+    let key = match import::pipeline_key(device, &shared.api, create_info) {
+        Ok(key) => key,
+        Err(why) => {
+            shared.stats.key_failed.fetch_add(1, Relaxed);
+            tracing::debug!(%why, "no pipeline key; compiled without the store");
+            return make(p_next, true).map(|p| (p, Outcome::Plain));
+        }
     };
-    if result != vk::Result::SUCCESS {
-        return Err(format!("vkGetPipelineKeyKHR: {result}"));
-    }
-    if pipeline_key.key_size == 0
-        || pipeline_key.key_size as usize > vk::MAX_PIPELINE_BINARY_KEY_SIZE_KHR
-    {
-        return Err(format!(
-            "vkGetPipelineKeyKHR returned invalid key size {}",
-            pipeline_key.key_size
-        ));
-    }
-    // Import takes a mutable pointer in the extension: give the driver its own
-    // copy, not the store's shared byte vector.
-    let mut owned = bytes.to_vec();
-    let data = [vk::PipelineBinaryDataKHR::default().data(&mut owned)];
-    let keys = [pipeline_key];
-    let keys_and_data = vk::PipelineBinaryKeysAndDataKHR::default()
-        .pipeline_binary_keys(&keys)
-        .pipeline_binary_data(&data);
-    let making = vk::PipelineBinaryCreateInfoKHR::default().keys_and_data_info(&keys_and_data);
-    let mut handles = [vk::PipelineBinaryKHR::null()];
-    let mut output = vk::PipelineBinaryHandlesInfoKHR::default().pipeline_binaries(&mut handles);
-    // SAFETY: all arrays and create structs live across the call, and the key
-    // was returned by this driver for this exact chain.
-    let result = unsafe {
-        (shared.api.fp().create_pipeline_binaries_khr)(
-            device.device().handle(),
-            &making,
-            std::ptr::null(),
-            &mut output,
-        )
-    };
-    if result != vk::Result::SUCCESS {
-        // Vulkan specifies output handles only on success; do not inspect a
-        // possibly unwritten driver output array on an error return.
-        return Err(format!("vkCreatePipelineBinariesKHR: {result}"));
-    }
-    let binary = unsafe { *output.p_pipeline_binaries };
-    if output.pipeline_binary_count != 1 || binary == vk::PipelineBinaryKHR::null() {
-        destroy_partial(device, shared, binary, output.pipeline_binary_count);
-        return Err(format!(
-            "vkCreatePipelineBinariesKHR returned {} binaries",
-            output.pipeline_binary_count
-        ));
-    }
-    let binaries = [binary];
-    let mut info = vk::PipelineBinaryInfoKHR::default().pipeline_binaries(&binaries);
-    info.p_next = p_next;
-    let created = create(std::ptr::from_ref(&info).cast::<c_void>());
-    // SAFETY: this call owns the imported binary, and the create no longer
-    // borrows it. It is destroyed on success and every failure path.
-    unsafe {
-        (shared.api.fp().destroy_pipeline_binary_khr)(
-            device.device().handle(),
-            binary,
-            std::ptr::null(),
-        )
-    };
-    created
+    let lookup = shared.store.read(&shared.driver, &key);
+    let flags2 = vk::PipelineCreateFlags2CreateInfo { p_next, ..Default::default() }.flags(capture_flags(flags));
+    let flags2_ptr = std::ptr::from_ref(&flags2).cast::<c_void>();
+    flow(
+        lookup,
+        &shared.stats,
+        |entry, make| import::create_from(device, shared, entry, p_next, make),
+        || shared.store.remove(&shared.driver, &key),
+        |make_capture| {
+            let began = std::time::Instant::now();
+            let made = make_capture(flags2_ptr);
+            shared.stats.capture_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            made
+        },
+        |pipeline| export::entry(device, shared, pipeline, &key),
+        |entry| shared.store.publish(&shared.driver, entry).map_err(|e| format!("{e:#}")),
+        |pipeline| export::release(device, shared, pipeline),
+        make,
+        p_next,
+    )
 }
 
-fn destroy_partial(device: &Device, shared: &Shared, handle: vk::PipelineBinaryKHR, count: u32) {
-    if count == 0 || handle == vk::PipelineBinaryKHR::null() {
-        return;
+/// The store's decision, device-independent (the CPU tests drive it):
+/// a hit is imported (a refused import drops the entry and compiles); a miss
+/// or a corrupt entry compiles with capture, exports, publishes and always
+/// releases the captured data; a refused capture compiles plainly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flow(
+    lookup: Lookup,
+    stats: &Stats,
+    import: impl FnOnce(Entry, &mut dyn FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
+    forget: impl FnOnce(),
+    capture: impl FnOnce(&mut dyn FnMut(*const c_void) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
+    export: impl FnOnce(vk::Pipeline) -> Result<Entry, String>,
+    publish: impl FnOnce(&Entry) -> Result<bool, String>,
+    release: impl FnOnce(vk::Pipeline),
+    make: &mut dyn FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
+    p_next: *const c_void,
+) -> Result<(Vec<vk::Pipeline>, Outcome), String> {
+    match lookup {
+        Lookup::Hit(entry) => {
+            let bytes = entry.data_bytes();
+            match import(entry, make) {
+                Ok(pipelines) => {
+                    stats.hits.fetch_add(1, Relaxed);
+                    stats.bytes_read.fetch_add(bytes, Relaxed);
+                    return Ok((pipelines, Outcome::Hit));
+                }
+                Err(why) => {
+                    stats.import_failed.fetch_add(1, Relaxed);
+                    tracing::debug!(%why, "a stored pipeline binary was refused; compiling");
+                    forget();
+                }
+            }
+        }
+        Lookup::Corrupt(_) => _ = stats.corrupt.fetch_add(1, Relaxed),
+        Lookup::Miss => {}
     }
-    // SAFETY: the driver reported success, but an invalid/null result is
-    // cleaned up defensively before the caller compiles normally.
-    unsafe {
-        (shared.api.fp().destroy_pipeline_binary_khr)(
-            device.device().handle(),
-            handle,
-            std::ptr::null(),
-        )
+    stats.misses.fetch_add(1, Relaxed);
+    let captured = capture(&mut |chain| make(chain, false));
+    let pipelines = match captured {
+        Ok(pipelines) => pipelines,
+        Err(why) => {
+            stats.capture_failed.fetch_add(1, Relaxed);
+            tracing::debug!(%why, "a capture create was refused; compiling plainly");
+            return make(p_next, true).map(|p| (p, Outcome::Plain));
+        }
     };
+    let Some(&pipeline) = pipelines.first().filter(|p| **p != vk::Pipeline::null()) else {
+        return Ok((pipelines, Outcome::CapturedOnly));
+    };
+    let exported = export(pipeline);
+    release(pipeline);
+    let outcome = match exported.and_then(|entry| publish(&entry).map(|new| (new, entry.data_bytes()))) {
+        Ok((true, bytes)) => {
+            stats.published.fetch_add(1, Relaxed);
+            stats.bytes_written.fetch_add(bytes, Relaxed);
+            Outcome::Published
+        }
+        Ok((false, _)) => Outcome::Published,
+        Err(why) => {
+            stats.export_failed.fetch_add(1, Relaxed);
+            tracing::debug!(%why, "a pipeline binary was not stored");
+            Outcome::CapturedOnly
+        }
+    };
+    Ok((pipelines, outcome))
 }

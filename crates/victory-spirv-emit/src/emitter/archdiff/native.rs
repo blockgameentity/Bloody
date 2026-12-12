@@ -218,7 +218,7 @@ impl Native<'_> {
         if self.wave64 { u64::MAX } else { u64::from(u32::MAX) }
     }
 
-    fn taint_key(&mut self, key: Key) {
+    pub(super) fn taint_key(&mut self, key: Key) {
         if self.masking {
             self.mask_keys.insert(key);
         } else {
@@ -417,7 +417,7 @@ impl Native<'_> {
         if wide { self.write64(d, saved)? } else { self.write32(d, saved as u32)? }
         self.wave.exec = r & self.mask_all();
         self.wave.scc = self.wave.exec != 0;
-        self.set_writer(Key::Scc);
+        self.scc_written();
         Ok(true)
     }
 
@@ -525,13 +525,16 @@ impl Native<'_> {
             Dest::Sgpr => {
                 let d = dst.ok_or("ref: no destination")?;
                 if info.pair {
-                    self.write64(&d, out.scalar as u64 | (out.pair & 0xffff_ffff) << 32)?;
+                    // `pair` is the whole 64-bit result (`alu::scalar::pair_value`); its low word is
+                    // `scalar`. (It was `scalar | (pair & 0xffff_ffff) << 32`: the low word written
+                    // into both halves, so every mask op whose halves differ was wrong here.)
+                    self.write64(&d, out.pair)?;
                 } else {
                     self.write32(&d, out.scalar)?;
                 }
                 if info.writes_scc {
                     self.wave.scc = out.scc;
-                    self.set_writer(Key::Scc);
+                    self.scc_written();
                 }
             }
             Dest::Scc => {

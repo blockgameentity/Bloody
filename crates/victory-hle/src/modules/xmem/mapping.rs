@@ -10,6 +10,8 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+pub(super) mod decommit;
 mod range;
 
 /// The allocation granularity: Windows places every reservation on a 64 KiB
@@ -106,6 +108,15 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                 protection,
             )
         };
+    }
+    // A commit inside a reservation of ours (the pages are mapped already: a new mapping there
+    // would fail `MAP_FIXED_NOREPLACE` and answer null).
+    #[cfg(target_os = "linux")]
+    if !address.is_null()
+        && allocation & MEM_RESERVE == 0
+        && let Some(at) = decommit::commit_in_place(address as usize, size, protection)
+    {
+        return at as *mut c_void;
     }
     // A *reservation* is address space, not memory: the title's own start-up
     // reserves tens of GiB of it (a 24 GiB heap arena is normal on the
@@ -317,8 +328,10 @@ const MEM_RELEASE: u32 = 0x8000;
 
 /// `XMemVirtualFree`: release or decommit a mapping this module made.
 ///
-/// - `MEM_DECOMMIT` (`0x4000`, without `MEM_RELEASE`): keeps backing pages
-///   intact (see comment below) and triggers a rate-limited host heap trim.
+/// - `MEM_DECOMMIT` (`0x4000`, without `MEM_RELEASE`): the pages the range
+///   touches read zero from now on and the reservation stays
+///   ([`decommit::decommit`]: physical views unmapped, pinned pages zeroed in
+///   place, the rest given back), then a rate-limited host heap trim.
 /// - `MEM_RELEASE` (`0x8000`) or unspecified: unmaps the reservation.
 pub unsafe extern "win64" fn XMemVirtualFree(
     address: *mut c_void,
@@ -330,12 +343,16 @@ pub unsafe extern "win64" fn XMemVirtualFree(
     }
     let addr = address as usize;
     if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
-        // Keep the backing pages intact on sub-range `MEM_DECOMMIT`: calling
-        // `madvise(MADV_DONTNEED)` saved 0 MiB in smaps (`world-rel-19` vs
-        // `world-rel-31`) while zeroing live title heap pages mid-streaming
-        // (`+0x55ae14c`, `+0x4e53887`, `+0x500a15c`).
+        // `ca45c242` made this a no-op, blaming `MADV_DONTNEED` for crashes at
+        // `+0x55ae14c` (seen before the decommit existed, `fix-deep-3`) and
+        // `+0x4e53887`, `+0x500a15c`; the title never passes `MEM_DECOMMIT`
+        // (see `decommit`), so they were not this.
         #[cfg(target_os = "linux")]
-        victory_core::arena::trim_soon();
+        {
+            decommit::decommit(addr, size);
+            victory_core::arena::trim_soon();
+        }
+        let _ = size;
         return 1;
     }
     let removed = MAPPINGS.write().remove(&addr);

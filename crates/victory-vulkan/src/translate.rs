@@ -29,6 +29,8 @@ use crate::buffer::Usage;
 use crate::format;
 use crate::image::Description;
 
+mod uav_cast;
+
 /// The console's resource dimension numbers (`D3D12_RESOURCE_DIMENSION`):
 /// 1 buffer, 2 texture 1D, 3 texture 2D, 4 texture 3D.
 pub const DIMENSION_BUFFER: u32 = 1;
@@ -120,8 +122,13 @@ impl Content {
 
     /// [`image`](Self::image), resolving typeless formats (`R32_TYPELESS`)
     /// using the console resource `flags` (`ALLOW_DEPTH_STENCIL = 0x2`).
+    /// An integer UAV texture (`ALLOW_UNORDERED_ACCESS = 0x4`) is `MUTABLE_FORMAT` (`uav_cast`).
     pub fn image_with_flags(&self, flags: u32) -> Result<Description, String> {
-        self.image_with(|f| format::from_console_for_flags(f, flags))
+        let mut description = self.image_with(|f| format::from_console_for_flags(f, flags))?;
+        if flags & 0x4 != 0 && uav_cast::packs_through_uav(description.format) {
+            description.mutable_format = true;
+        }
+        Ok(description)
     }
 
     fn image_with(

@@ -550,6 +550,7 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        note_freed(i);
         self.free.push(i);
     }
 
@@ -695,10 +696,27 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        note_freed(i);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
+}
+
+/// Times each table entry (folded by `i`) was freed: a stamp remembered for a
+/// record of entry `i` (`list::stamp_memo`) holds while this is unchanged, so
+/// the memo needs no lock of [`VIEWS`] to know the entry still names the view
+/// (a fold only makes it look again).
+static FREES: [std::sync::atomic::AtomicU32; 1 << 18] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 18];
+
+fn note_freed(i: u32) {
+    FREES[i as usize & ((1 << 18) - 1)].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// How often table entry `i` (or one folded onto it) was freed; read before
+/// the view of a record of kind 0 is looked up.
+pub(crate) fn entry_frees(i: u32) -> u32 {
+    FREES[i as usize & ((1 << 18) - 1)].load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

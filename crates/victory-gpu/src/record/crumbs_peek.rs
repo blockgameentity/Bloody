@@ -32,6 +32,9 @@ pub(super) fn record_words(kind: &str) -> usize {
 pub(super) struct Peek<'a> {
     pub(super) args: &'a dyn Fn(u64, u64, usize) -> Result<Vec<u32>, &'static str>,
     pub(super) root: &'a dyn Fn(u64, usize) -> Option<Vec<u32>>,
+    /// Where the argument words live when that changes what the host read means
+    /// (` in=vram-chunk`: the GPU reads a VRAM copy, the host words may differ), else empty.
+    pub(super) place: &'a dyn Fn(u64, u64) -> &'static str,
 }
 
 impl Peek<'_> {
@@ -39,15 +42,16 @@ impl Peek<'_> {
     /// command; empty otherwise.
     pub(super) fn args_of(&self, c: &Crumb) -> String {
         let Detail::Indirect(buffer, offset, _) = c.detail else { return String::new() };
+        let place = (self.place)(buffer, offset);
         match (self.args)(buffer, offset, record_words(c.kind)) {
             Ok(w) => {
-                let mut out = format!(" args={}", list(&w, false));
+                let mut out = format!(" args={}{place}", list(&w, false));
                 if let Some(groups) = total(c.kind, &w) {
                     out.push_str(&format!(" groups={groups}"));
                 }
                 out
             }
-            Err(why) => format!(" args=unreadable({why})"),
+            Err(why) => format!(" args=unreadable({why}){place}"),
         }
     }
 
@@ -61,7 +65,7 @@ impl Peek<'_> {
     /// Nothing read: the lines as they were.
     #[cfg(test)]
     pub(super) fn none() -> Peek<'static> {
-        Peek { args: &|_, _, _| Err("off"), root: &|_, _| None }
+        Peek { args: &|_, _, _| Err("off"), root: &|_, _| None, place: &|_, _| "" }
     }
 }
 
@@ -99,5 +103,21 @@ pub(super) fn with_live<T>(f: impl FnOnce(&Peek<'_>) -> T) -> T {
         let bytes = victory_vulkan::pipeline::read_parameter_span(offset, (dwords * 4) as u64)?;
         Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes"))).collect())
     };
-    f(&Peek { args: &args, root: &root })
+    let place = |buffer: u64, offset: u64| {
+        title_of(ranges.get_or_init(crate::resource::import_ranges), buffer, offset).map_or("", pool_place)
+    };
+    f(&Peek { args: &args, root: &root, place: &place })
+}
+
+/// ` in=vram-chunk` when title address `at` is a protected view of a VRAM pool chunk (the GPU
+/// reads the VRAM copy; the host page is stale or unreadable), ` in=pool-host` for alias-pool
+/// memory still served by a host import, empty otherwise.
+fn pool_place(at: u64) -> &'static str {
+    if crate::phys::vram::owns(at, 4) {
+        " in=vram-chunk"
+    } else if crate::phys::vram::claims(at) {
+        " in=pool-host"
+    } else {
+        ""
+    }
 }

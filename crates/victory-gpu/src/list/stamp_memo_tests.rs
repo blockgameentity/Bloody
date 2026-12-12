@@ -146,9 +146,45 @@ impl Rng {
     }
 }
 
+/// Resource objects the workload's kind-0 records name (made once: both runs name the same ones).
+struct Objects {
+    /// Buffers, with the title address of each one's bytes.
+    buffers: [(usize, u64); 2],
+    /// Textures, with what their sampled-slot cache is keyed by.
+    textures: [(usize, Option<(usize, ResourceDesc)>); 2],
+}
+
+impl Objects {
+    fn new() -> Self {
+        let buffer = || {
+            let b = crate::resource::test_buffer(4096);
+            (b as usize, crate::resource::buffer_bytes(b).expect("a buffer").0 as u64)
+        };
+        let texture = || {
+            let t = crate::resource::test_committed(ResourceDesc::sampled(28, 64, 64));
+            (t as usize, crate::resource::texture_memory(t).map(|(p, d)| (p as usize, d)))
+        };
+        Objects { buffers: [buffer(), buffer()], textures: [texture(), texture()] }
+    }
+
+    fn seed(&self, k: usize, slot: u32) {
+        let (key, mem) = self.textures[k];
+        crate::pipeline::vulkan::test_seed_sampled_slot_with(key, crate::target::Plane::Default, 0, slot, mem);
+    }
+
+    /// A view of one of them (kind 0).
+    fn view(&self, rng: &mut Rng) -> View {
+        match rng.below(4) as usize {
+            k @ 0..=1 => View::Shader(self.buffers[k].0, None),
+            k => View::Shader(self.textures[k - 2].0, None),
+        }
+    }
+}
+
 /// One round of a random workload: records written, copied and stamped, imports moved and
-/// texture slots seeded and retired between rounds. Answers every slot's bytes after each step.
-fn workload(memo: bool, tex_base: u64) -> Vec<[u8; 32]> {
+/// texture slots seeded and retired between rounds, resources released (their entries freed).
+/// Answers every slot's bytes after each step.
+fn workload(memo: bool, tex_base: u64, objects: &Objects) -> Vec<[u8; 32]> {
     let _on = On::new(memo);
     let base = 0x6500_0000_0000u64;
     let desc = ResourceDesc::sampled(28, 512, 512);
@@ -157,6 +193,9 @@ fn workload(memo: bool, tex_base: u64) -> Vec<[u8; 32]> {
     for k in 0..4u64 {
         let slot_no = victory_vulkan::pipeline::SAMPLED_COUNT / 2 + 100 + k as u32;
         crate::pipeline::vulkan::test_seed_placed_slot(tex_base + (k << 16), &desc, 0, 28, slot_no);
+    }
+    for k in 0..2 {
+        objects.seed(k, 40 + k as u32);
     }
     let s = Slots::new(64);
     let mut rng = Rng(0x1234_5678_9abc_def1);
@@ -187,6 +226,21 @@ fn workload(memo: bool, tex_base: u64) -> Vec<[u8; 32]> {
                 crate::pipeline::vulkan::test_seed_placed_slot(tex_base + (k << 16), &desc, 0, 28, slot_no);
             }
             10 if step % 211 == 0 => crate::frame::test_advance(),
+            11 => crate::descriptor::test_record(s.at(i), objects.view(&mut rng)),
+            12 if step % 89 == 0 => {
+                // The title releases a resource: records of its views name nothing now (a view
+                // of it written later takes a new entry).
+                let k = rng.below(4) as usize;
+                crate::descriptor::forget(if k < 2 { objects.buffers[k].0 } else { objects.textures[k - 2].0 });
+            }
+            13 if step % 67 == 0 => {
+                // A resource texture's image retired (its slot forgotten, its key bumped as
+                // `made::retire` does) and bound again in another slot.
+                let k = rng.below(2) as usize;
+                crate::pipeline::vulkan::forget_texture_slots(objects.textures[k].0);
+                super::super::table_shared::bump_key(objects.textures[k].0);
+                objects.seed(k, 300 + step as u32 % 64);
+            }
             _ => {
                 stamp_slot(s.at(i));
             }
@@ -207,6 +261,13 @@ fn workload(memo: bool, tex_base: u64) -> Vec<[u8; 32]> {
     for k in 0..4u64 {
         crate::pipeline::vulkan::forget_texture_slots((tex_base + (k << 16)) as usize);
     }
+    for &(key, _) in &objects.buffers {
+        crate::descriptor::forget(key);
+    }
+    for &(key, _) in &objects.textures {
+        crate::pipeline::vulkan::forget_texture_slots(key);
+        crate::descriptor::forget(key);
+    }
     // Slot addresses differ between the two runs: compare what the slots hold.
     out
 }
@@ -217,13 +278,25 @@ fn a_random_workload_stamps_the_same_bytes_with_and_without_the_memo() {
     // The same texture addresses in both runs (they are in the record words), below 1 TiB as
     // title memory is, so a placed record names its view whole (nothing reads the memory).
     let tex_base = 0x71_0000_0000u64;
+    let objects = Objects::new();
     let before = totals();
-    let with = workload(true, tex_base);
+    let with = workload(true, tex_base, &objects);
     let after = totals();
     let d = |c: C| after[c as usize] - before[c as usize];
-    eprintln!("memo: hit {} unwritten {} fill {} miss_frame {} miss_key {} readdress {}", d(C::Hit), d(C::Unwritten), d(C::Fill), d(C::MissFrame), d(C::MissKey), d(C::Readdress));
+    eprintln!(
+        "memo: hit {} (kind 0: {}) unwritten {} fill {} miss_frame {} miss_key {} miss_entry {} readdress {}",
+        d(C::Hit),
+        d(C::Kind0Hit),
+        d(C::Unwritten),
+        d(C::Fill),
+        d(C::MissFrame),
+        d(C::MissKey),
+        d(C::MissEntry),
+        d(C::Readdress)
+    );
     assert!(d(C::Hit) > 500 && d(C::Unwritten) > 50 && d(C::MissKey) > 0 && d(C::Readdress) > 0, "the workload reaches every memo path");
-    let without = workload(false, tex_base);
+    assert!(d(C::Kind0Hit) > 50 && d(C::MissEntry) > 0, "and the kind-0 ones");
+    let without = workload(false, tex_base, &objects);
     assert_eq!(with.len(), without.len());
     let differ = with.iter().zip(&without).filter(|(a, b)| a != b).count();
     if let Some((k, (a, b))) = with.iter().zip(&without).enumerate().find(|(_, (a, b))| a != b) {

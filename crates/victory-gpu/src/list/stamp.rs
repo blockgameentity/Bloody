@@ -320,9 +320,11 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
             super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);
+            memo.resource_texture(res, slot);
             encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
         }
         View::Unordered(res, _, uav_desc) if res != 0 && target_host.is_none() => {
+            memo.refuse();
             let view_dxgi = uav_desc.map_or(0, |d| d[0]);
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());

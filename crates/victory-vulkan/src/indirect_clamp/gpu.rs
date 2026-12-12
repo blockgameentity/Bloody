@@ -1,4 +1,4 @@
-//! The clamp's device side: the compute pipeline, the scratch ring, the
+//! The clamp's device side: the compute pipelines, the scratch ring, the
 //! statistics slots, and the replay that records a [`Batch`] and redirects
 //! the commands it covers.
 
@@ -10,6 +10,8 @@ use ash::vk;
 use ash::vk::Handle as _;
 use parking_lot::Mutex;
 
+use super::log::{BATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, SKIPPED, account};
+pub use super::log::{Namer, set_namer};
 use super::shader::{PUSH_BYTES, SPIRV};
 use super::{Batch, Kind, Limits, Plan};
 use crate::command::{Barrier, CommandBuffer};
@@ -26,60 +28,11 @@ const SLOTS: usize = 1024;
 /// Bytes of one slot: four counter words (`clamped`/absurd, zeroed, count
 /// clamped, samples taken), then four sample records of `x, y, z, index`.
 pub(crate) const SLOT_BYTES: u64 = 80;
-/// Samples kept per slot.
-const SAMPLES: u32 = 4;
 /// Default `VICTORY_INDIRECT_MESH_MAX`: most mesh groups one record may name.
 /// The largest legitimate record measured in the title is 37x1x1.
 pub const DEFAULT_MESH_MAX: u64 = 65_536;
 /// The statistics are read from the host at most this often.
 const SCAN_EVERY: Duration = Duration::from_secs(2);
-/// Batches whose findings are logged in full.
-const LOG_FIRST: u64 = 24;
-
-static ZEROED_MESH: AtomicU64 = AtomicU64::new(0);
-static ZEROED_DISPATCH: AtomicU64 = AtomicU64::new(0);
-static ABSURD: AtomicU64 = AtomicU64::new(0);
-static ZEROED: AtomicU64 = AtomicU64::new(0);
-static COUNT_CLAMPED: AtomicU64 = AtomicU64::new(0);
-static BATCHES: AtomicU64 = AtomicU64::new(0);
-static GROUPS: AtomicU64 = AtomicU64::new(0);
-static RECORDS: AtomicU64 = AtomicU64::new(0);
-static SKIPPED: AtomicU64 = AtomicU64::new(0);
-static LOGGED: AtomicU64 = AtomicU64::new(0);
-
-/// The counters, as `(name, value)` for the stats file.
-pub fn fields() -> Vec<(&'static str, u64)> {
-    scan();
-    vec![
-        ("indirect.zeroed_mesh", ZEROED_MESH.load(Relaxed)),
-        ("indirect.zeroed_dispatch", ZEROED_DISPATCH.load(Relaxed)),
-        ("indirect.absurd", ABSURD.load(Relaxed)),
-        ("indirect.zeroed", ZEROED.load(Relaxed)),
-        ("indirect.count_clamped", COUNT_CLAMPED.load(Relaxed)),
-        ("indirect.clamp_batches", BATCHES.load(Relaxed)),
-        ("indirect.clamp_groups", GROUPS.load(Relaxed)),
-        ("indirect.clamp_records", RECORDS.load(Relaxed)),
-        ("indirect.clamp_skipped", SKIPPED.load(Relaxed)),
-    ]
-}
-
-/// Maps a Vulkan pipeline handle to its shader names (`stage:name+...`).
-pub type Namer = fn(u64) -> Option<String>;
-
-static NAMER: Mutex<Option<Namer>> = Mutex::new(None);
-
-/// Registers the name lookup used in the log (victory-gpu owns the labels).
-pub fn set_namer(namer: Namer) {
-    *NAMER.lock() = Some(namer);
-}
-
-fn name_of(raw: u64) -> String {
-    let namer = *NAMER.lock();
-    match namer.and_then(|n| n(raw)) {
-        Some(label) => format!("{label} ({raw:#x})"),
-        None => format!("{raw:#x}"),
-    }
-}
 
 /// The mesh sanity cap (`VICTORY_INDIRECT_MESH_MAX`, 0 = none).
 fn mesh_max() -> u64 {
@@ -108,19 +61,14 @@ pub(crate) fn dispatch_limits(axis: [u32; 3], cap: u64) -> Limits {
     Limits { axis, total: if cap == 0 { u64::MAX } else { cap } }
 }
 
-struct Note {
-    kind: Kind,
-    writers: Vec<u64>,
-    seen: [u32; 4],
-    /// `device address + records` of the first copies' sources: the args
-    /// buffers the batch read, to match against the title's own buffers.
-    args: String,
-}
-
 struct Resources {
     device_raw: u64,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// The vertex-draw shader (`draw::SPIRV`); `None` leaves vertex draws unclamped.
+    draw_pipeline: Option<vk::Pipeline>,
+    /// `VICTORY_INDIRECT_DRAW_MAX` as the shader's total.
+    draw_total: u64,
     ring: Heap,
     stats: Heap,
     cursor: Mutex<u64>,
@@ -171,15 +119,32 @@ fn limits(device: &Device) -> (Limits, Limits) {
     (mesh_limits, dispatch)
 }
 
+/// A compute pipeline of `spirv` on `layout`.
+fn pipeline(device: &Device, spirv: &[u32], layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
+    let raw = device.device();
+    let info = vk::ShaderModuleCreateInfo::default().code(spirv);
+    // SAFETY: both clamp modules are spirv-val checked (tests).
+    let module = unsafe { raw.create_shader_module(&info, None) }
+        .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let pipe_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: the module and layout were made on this device.
+    let made = unsafe { raw.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None) };
+    // SAFETY: a module is not needed once the pipeline exists (or failed).
+    unsafe { raw.destroy_shader_module(module, None) };
+    made.map(|p| p[0]).map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
+}
+
 fn build(device: &Device) -> Result<Resources, String> {
     if !device.extensions.buffer_device_address {
         return Err("no buffer device address".to_owned());
     }
     let raw = device.device();
-    let info = vk::ShaderModuleCreateInfo::default().code(SPIRV);
-    // SAFETY: `SPIRV` is a spirv-val checked module.
-    let module = unsafe { raw.create_shader_module(&info, None) }
-        .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
     let range = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .offset(0)
@@ -188,18 +153,14 @@ fn build(device: &Device) -> Result<Resources, String> {
     // SAFETY: `range` outlives the call.
     let layout = unsafe { raw.create_pipeline_layout(&layout_info, None) }
         .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
-    let stage = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::COMPUTE)
-        .module(module)
-        .name(c"main");
-    let pipe_info = vk::ComputePipelineCreateInfo::default()
-        .stage(stage)
-        .layout(layout);
-    // SAFETY: the module and layout were made above on this device.
-    let pipeline = unsafe {
-        raw.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
-    }
-    .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
+    let main = pipeline(device, SPIRV, layout)?;
+    let draw_pipeline = if super::draws_enabled() {
+        pipeline(device, super::draw::SPIRV, layout)
+            .inspect_err(|why| tracing::warn!(%why, "indirect clamp: no draw shader, indirect vertex draws are not checked"))
+            .ok()
+    } else {
+        None
+    };
     // SAFETY: the heaps live in `Resources`, which is never dropped.
     let ring = unsafe { device.heap(Class::Device, RING_BYTES)? };
     let stats = unsafe { device.heap(Class::Upload, SLOTS as u64 * SLOT_BYTES)? };
@@ -209,11 +170,14 @@ fn build(device: &Device) -> Result<Resources, String> {
     // SAFETY: the statistics heap is mapped and at least `SLOTS * SLOT_BYTES` bytes.
     unsafe { std::ptr::write_bytes(p.as_ptr(), 0, SLOTS * SLOT_BYTES as usize) };
     let (mesh, dispatch) = limits(device);
-    tracing::info!(?mesh, ?dispatch, "indirect clamp ready");
+    let draw_total = super::draw::total(super::draw::draw_max());
+    tracing::info!(?mesh, ?dispatch, draw_total, draws = draw_pipeline.is_some(), "indirect clamp ready");
     Ok(Resources {
         device_raw: raw.handle().as_raw(),
         layout,
-        pipeline,
+        pipeline: main,
+        draw_pipeline,
+        draw_total,
         ring,
         stats,
         cursor: Mutex::new(0),
@@ -260,9 +224,9 @@ impl Resources {
     }
 }
 
-/// Reads the statistics slots and turns growth into counters and a log line
-/// naming the compute pipelines that ran before the batch.
-fn scan() {
+/// Reads the statistics slots and turns growth into counters and log lines
+/// (`log::account`), at most every [`SCAN_EVERY`].
+pub(super) fn scan() {
     let Some(r) = RES.try_lock().and_then(|g| g.as_ref().and_then(|r| r.clone())) else {
         return;
     };
@@ -285,47 +249,7 @@ fn scan() {
             // adding to it, which a volatile word read tolerates.
             *w = unsafe { base.as_ptr().cast::<u32>().add(slot * words + k).read_volatile() };
         }
-        let d = [
-            now[0].wrapping_sub(note.seen[0]),
-            now[1].wrapping_sub(note.seen[1]),
-            now[2].wrapping_sub(note.seen[2]),
-        ];
-        if d == [0; 3] {
-            continue;
-        }
-        let first_sample = note.seen[3].min(SAMPLES) as usize;
-        let last_sample = now[3].min(SAMPLES) as usize;
-        note.seen = [now[0], now[1], now[2], now[3]];
-        match note.kind {
-            Kind::Mesh => ZEROED_MESH.fetch_add(u64::from(d[1]), Relaxed),
-            Kind::Dispatch => ZEROED_DISPATCH.fetch_add(u64::from(d[1]), Relaxed),
-        };
-        ABSURD.fetch_add(u64::from(d[0]), Relaxed);
-        ZEROED.fetch_add(u64::from(d[1]), Relaxed);
-        COUNT_CLAMPED.fetch_add(u64::from(d[2]), Relaxed);
-        if LOGGED.fetch_add(1, Relaxed) < LOG_FIRST {
-            let writers: Vec<String> = note.writers.iter().map(|w| name_of(*w)).collect();
-            // Raw words of the first records zeroed in this slot: all-ones
-            // or a small negative is an underflow, a high-bit pattern with
-            // no structure is uninitialised memory, a plausible big number
-            // is a stale buffer.
-            let samples: Vec<String> = (first_sample..last_sample)
-                .map(|k| {
-                    let r = &now[4 + 4 * k..8 + 4 * k];
-                    format!("[{:#x}, {:#x}, {:#x}]@{}", r[0], r[1], r[2], r[3])
-                })
-                .collect();
-            tracing::warn!(
-                kind = ?note.kind,
-                zeroed = d[1],
-                absurd_high_bit = d[0],
-                count_clamped = d[2],
-                zeroed_records = %samples.join(" "),
-                args_read = %note.args,
-                compute_pipelines_before = %writers.join(", "),
-                "indirect clamp zeroed invalid GPU-written group counts"
-            );
-        }
+        account(note, &now);
     }
 }
 
@@ -405,6 +329,10 @@ impl<'p> Replay<'p> {
             SKIPPED.fetch_add(1, Relaxed);
             return false;
         };
+        if batch.kind == Kind::Draw && res.draw_pipeline.is_none() {
+            SKIPPED.fetch_add(1, Relaxed);
+            return false;
+        }
         let Some(base) = res.alloc(batch.bytes) else {
             SKIPPED.fetch_add(1, Relaxed);
             return false;
@@ -444,6 +372,24 @@ impl<'p> Replay<'p> {
                 buffer: ring,
                 offset: at,
             },
+            Command::DrawIndirect { count, .. } => Command::DrawIndirect { buffer: ring, offset: at, count: *count },
+            Command::DrawIndexedIndirect { count, .. } => {
+                Command::DrawIndexedIndirect { buffer: ring, offset: at, count: *count }
+            }
+            Command::DrawIndirectCount { max_count, .. } => Command::DrawIndirectCount {
+                buffer: ring,
+                offset: at,
+                count_buffer: ring,
+                count_offset: count_at?,
+                max_count: *max_count,
+            },
+            Command::DrawIndexedIndirectCount { max_count, .. } => Command::DrawIndexedIndirectCount {
+                buffer: ring,
+                offset: at,
+                count_buffer: ring,
+                count_offset: count_at?,
+                max_count: *max_count,
+            },
             _ => return None,
         })
     }
@@ -465,9 +411,11 @@ fn record(
     writers: &[u64],
 ) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-    let limits = match batch.kind {
-        Kind::Mesh => res.mesh,
-        Kind::Dispatch => res.dispatch,
+    let (limits, pipeline) = match batch.kind {
+        Kind::Mesh => (res.mesh, res.pipeline),
+        Kind::Dispatch => (res.dispatch, res.pipeline),
+        // `run` refused a draw batch without the draw shader.
+        Kind::Draw => (res.dispatch, res.draw_pipeline.unwrap_or(res.pipeline)),
     };
     let slot = res.slot.fetch_add(1, Relaxed) as usize % SLOTS;
     // The slot may be reused: remember what it already holds.
@@ -483,6 +431,7 @@ fn record(
     res.notes.lock()[slot] = Some(Note {
         kind: batch.kind,
         writers: writers.to_vec(),
+        consumers: batch.consumers.clone(),
         seen,
         args: batch
             .groups
@@ -505,21 +454,18 @@ fn record(
     let raw = device.device();
     let cb = commands.raw();
     // SAFETY: recording is open outside a pass; the pipeline and layout match.
-    unsafe { raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, res.pipeline) };
+    unsafe { raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
     for g in &batch.groups {
         let (count_src, count_dst) = match g.count {
             Some((buf, off)) => (address(device, buf) + off, ring_addr + g.count_dst),
             None => (0, 0),
         };
-        let bytes = push_bytes(
-            address(device, g.src) + g.src_offset,
-            ring_addr + g.dst,
-            count_src,
-            count_dst,
-            stats_addr,
-            g.records,
-            &limits,
-        );
+        let (src, dst) = (address(device, g.src) + g.src_offset, ring_addr + g.dst);
+        let bytes = if batch.kind == Kind::Draw {
+            super::draw::push_bytes(src, dst, count_src, count_dst, stats_addr, g.records, g.words, res.draw_total)
+        } else {
+            push_bytes(src, dst, count_src, count_dst, stats_addr, g.records, &limits)
+        };
         // SAFETY: as above; the push block is exactly the layout's range.
         unsafe {
             raw.cmd_push_constants(cb, res.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
@@ -533,6 +479,9 @@ fn record(
         dst_access: A::INDIRECT_COMMAND_READ,
     }]);
     BATCHES.fetch_add(1, Relaxed);
+    if batch.kind == Kind::Draw {
+        DRAW_BATCHES.fetch_add(1, Relaxed);
+    }
     GROUPS.fetch_add(batch.groups.len() as u64, Relaxed);
     RECORDS.fetch_add(
         batch.groups.iter().map(|g| u64::from(g.records)).sum::<u64>(),

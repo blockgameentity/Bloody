@@ -2,11 +2,10 @@
 //! relink of a linked one, and the counters and frame-dump entry every made
 //! pipeline gets.
 
-use std::sync::atomic::Ordering;
-// `std::sync::Mutex`: `finished` is a `std::sync::Condvar`, whose `wait`
-// hands this guard back (AGENTS.md's exception).
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::{Condvar, Mutex};
 use victory_vulkan::pipeline::Pipeline;
 
 use super::super::Shader;
@@ -20,7 +19,7 @@ pub(super) struct Slot {
     pub(super) started: std::sync::atomic::AtomicBool,
     /// Weighted count of binds that found this pipeline not made
     /// (`async_queue::note_blocked`): what its compile job is scored by.
-    pub(super) blocked: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) blocked: Arc<AtomicU64>,
     done: Mutex<bool>,
     finished: Condvar,
     /// A submission already waited [`wait_limit`] for this compile and it
@@ -30,12 +29,54 @@ pub(super) struct Slot {
     /// bound instead once it is made. The fast one stays in `cell`: lists
     /// already recorded name it.
     better: OnceLock<Arc<Pipeline>>,
+    /// Builds refused with `VK_ERROR_UNKNOWN` and asked again
+    /// (`super::super::driver_retry`).
+    attempts: AtomicU32,
+    /// No new build before this ([`now_ms`]); 0 = none waiting.
+    retry_at_ms: AtomicU64,
+}
+
+/// Milliseconds since the first call, plus one (0 stays "never").
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 impl Slot {
     /// The pipeline a bind gets now, `None` while there is none or it was refused.
     pub(super) fn current(&self) -> Option<&Arc<Pipeline>> {
         self.better.get().or_else(|| self.cell.get()?.as_ref())
+    }
+
+    /// Claims the compile for the caller: `true` once per build, and never
+    /// while a retry waits out its backoff ([`Self::retry_later`]). A restart
+    /// makes submissions wait for the new build again.
+    pub(super) fn begin(&self) -> bool {
+        if self.retry_at_ms.load(Ordering::Acquire) > now_ms() || self.started.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if self.retry_at_ms.load(Ordering::Acquire) > now_ms() {
+            // `retry_later` ran between the two looks: not yet.
+            self.started.store(false, Ordering::Release);
+            return false;
+        }
+        if self.attempts.load(Ordering::Acquire) > 0 {
+            *self.done.lock() = false;
+        }
+        true
+    }
+
+    /// Back to "asked for, not started" until `wait` has passed: the next bind
+    /// after it starts the build again. The caller has released the waiters.
+    pub(super) fn retry_later(&self, wait: std::time::Duration) {
+        self.attempts.fetch_add(1, Ordering::AcqRel);
+        self.retry_at_ms.store(now_ms() + wait.as_millis() as u64, Ordering::Release);
+        self.started.store(false, Ordering::Release);
+    }
+
+    /// Retries so far.
+    pub(super) fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::Acquire)
     }
 
     /// Waits only for a compile that was actually started, and at most
@@ -59,12 +100,9 @@ impl Slot {
         }
         let _budget = crate::counters::time(crate::counters::Stage::PipeWait);
         let deadline = std::time::Instant::now() + limit;
-        // Poison is recovered; a pipeline worker's panic must not strand
-        // every later submission.
-        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.done.lock();
         while !*done {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
+            if self.finished.wait_until(&mut done, deadline).timed_out() && !*done {
                 self.gave_up.store(true, Ordering::Release);
                 let n = GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 4 || n.is_power_of_two() {
@@ -76,7 +114,6 @@ impl Slot {
                 }
                 return;
             }
-            done = self.finished.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -92,11 +129,46 @@ pub(super) struct Complete(Arc<Slot>);
 
 impl Drop for Complete {
     fn drop(&mut self) {
-        let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+        let mut done = self.0.done.lock();
         *done = true;
         self.0.finished.notify_all();
     }
 }
+
+/// After a build of `slot` made nothing: when the refusal was transient
+/// (`VK_ERROR_UNKNOWN`, `super::super::driver_retry`) and attempts are left,
+/// releases the waiters (`release` drops the build's [`Complete`]), puts the
+/// slot back to "not started" for the backoff and answers `true`: the caller
+/// sets nothing. `false` = the refusal is final (the caller records it).
+pub(super) fn retry_after_refusal(slot: &Slot, shaders: &[Arc<Shader>], release: impl FnOnce()) -> bool {
+    use super::super::driver_retry as retry;
+    let transient = retry::take();
+    let attempts = slot.attempts();
+    let Some(wait) = retry::decide(transient, attempts, retry::max_attempts()) else {
+        if transient {
+            retry::exhausted();
+            tracing::warn!(stages = ?shaders, attempts, "a pipeline refused with VK_ERROR_UNKNOWN on every attempt: refused for the run");
+        }
+        return false;
+    };
+    release();
+    slot.retry_later(wait);
+    // `refused` counted this build; the key is not refused yet.
+    let _ = COUNTS[1].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    retry::scheduled();
+    let n = retry::SCHEDULED.load(Ordering::Relaxed);
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            stages = ?shaders,
+            attempt = attempts + 1,
+            wait_ms = wait.as_millis() as u64,
+            retries = n,
+            "a pipeline refused with VK_ERROR_UNKNOWN is asked again after a backoff"
+        );
+    }
+    true
+}
+
 
 /// Submission-time waits that gave up on a compile ([`Slot::wait`]).
 pub(crate) static GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -124,6 +196,7 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
             let Some(queue) = crate::record::shared() else { return };
             let device = queue.device();
             let Some(layout) = layout_with_sets(device, &[]) else { return };
+            let _gate = super::super::driver_gate::enter();
             match linked.optimized(device, layout) {
                 Ok(better) => {
                     crate::frame_dump::register_pipeline(
@@ -188,6 +261,68 @@ mod tests {
         });
         assert!(worker.join().is_err());
         waiter.join().expect("panic completion releases the submission");
+    }
+
+    const UNKNOWN: &str =
+        "vkCreateGraphicsPipelines: An unknown error has occurred, due to an implementation or application bug";
+
+    /// A transient refusal puts the slot back to "not started" for the
+    /// backoff: no bind restarts it before, the first one after does, and the
+    /// restart makes a submission wait for the new build.
+    #[test]
+    fn a_transient_refusal_is_restarted_by_the_first_bind_after_its_backoff() {
+        let _serial = crate::test_serial::lock();
+        if super::super::super::driver_retry::max_attempts() == 0 {
+            return;
+        }
+        let slot = Arc::new(Slot::default());
+        assert!(slot.begin(), "the first bind starts the build");
+        assert!(!slot.begin(), "and only the first");
+        let complete = slot.completion();
+        super::super::super::driver_retry::clear();
+        assert!(super::super::super::driver_retry::note(UNKNOWN));
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        let refused_before = COUNTS[1].load(Ordering::Relaxed);
+        let mut released = false;
+        assert!(retry_after_refusal(&slot, &[], || {
+            drop(complete);
+            released = true;
+        }));
+        assert!(released, "waiters are released before the slot reopens");
+        assert_eq!(COUNTS[1].load(Ordering::Relaxed), refused_before - 1, "a retried key is not refused");
+        assert_eq!(slot.attempts(), 1);
+        assert!(!slot.started.load(Ordering::Acquire));
+        assert!(!slot.begin(), "no restart inside the 1 s backoff");
+        slot.retry_at_ms.store(1, Ordering::Release);
+        assert!(slot.begin(), "the first bind after the backoff restarts it");
+        assert!(!*slot.done.lock(), "a submission waits for the restarted build");
+        super::super::super::driver_gate::reset_for_tests();
+    }
+
+    #[test]
+    fn a_refusal_that_is_not_transient_is_final() {
+        let _serial = crate::test_serial::lock();
+        let slot = Slot::default();
+        assert!(slot.begin());
+        super::super::super::driver_retry::clear();
+        assert!(!super::super::super::driver_retry::note("pixel 0123 is not a module: bad"));
+        assert!(!retry_after_refusal(&slot, &[], || panic!("not released here")));
+        assert!(slot.started.load(Ordering::Acquire), "stays started: the caller records the refusal");
+        assert_eq!(slot.attempts(), 0);
+    }
+
+    #[test]
+    fn the_last_attempt_is_final() {
+        let _serial = crate::test_serial::lock();
+        let max = super::super::super::driver_retry::max_attempts();
+        let slot = Slot::default();
+        slot.attempts.store(max, Ordering::Release);
+        assert!(slot.begin());
+        super::super::super::driver_retry::clear();
+        super::super::super::driver_retry::note(UNKNOWN);
+        assert!(!retry_after_refusal(&slot, &[], || panic!("no retry left")));
+        assert!(!super::super::super::driver_retry::pending(), "the flag is consumed");
+        super::super::super::driver_gate::reset_for_tests();
     }
 }
 
@@ -254,7 +389,7 @@ pub(crate) fn stranded() -> (usize, usize) {
     let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
     let open = slots.iter().filter(|s| s.started.load(Ordering::Acquire) && s.cell.get().is_none());
     open.fold((0, 0), |(run, fin), s| {
-        if *s.done.lock().unwrap_or_else(|e| e.into_inner()) { (run, fin + 1) } else { (run + 1, fin) }
+        if *s.done.lock() { (run, fin + 1) } else { (run + 1, fin) }
     })
 }
 

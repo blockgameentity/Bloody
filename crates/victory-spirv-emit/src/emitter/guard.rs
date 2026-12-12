@@ -72,6 +72,15 @@ pub(crate) fn cross_lane(inst: &Inst) -> bool {
         && inst.writes.iter().all(|(r, _)| matches!(r, Reg::V(_)))
 }
 
+/// A `v_cmp_*` / `v_cmpx_*` that writes a scalar lane mask (VCC, an SGPR pair or EXEC).
+/// `VICTORY_CMP_MASK_ZERO=0` keeps the old guarded form (inactive lanes keep the old bit).
+pub(crate) fn mask_compare(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Valu(_))
+        && super::compare::is_compare(inst.name())
+        && inst.writes.iter().any(|(r, _)| matches!(r, Reg::S(_)))
+        && std::env::var("VICTORY_CMP_MASK_ZERO").map_or(true, |v| v != "0")
+}
+
 impl Guards {
     pub(crate) fn new(st: &Structured) -> Self {
         let atoms = st
@@ -164,7 +173,16 @@ impl<'a> Emitter<'a> {
         // lane still takes part. It runs unguarded, and keeps its lane's old
         // vector result where the guard says the lane is off
         // (`lane_rendezvous.rs`).
-        if guard.is_some() && (self.is_collective(inst) || self.uniform_sgpr_write(inst)) {
+        //
+        // A compare into a scalar lane mask runs the same way: the console writes
+        // its *whole* mask, 0 in the lanes EXEC leaves out. Under an `if (guard)`
+        // a skipped lane kept the register's old bit, so the VCC of an earlier
+        // compare survived into `s_and_saveexec_b64 s[2:3], vcc` and switched
+        // lanes on that the console has off (3ae8718a13806677: an out-of-bounds
+        // lane joined the wave sum with an unwritten VGPR and won the election).
+        if guard.is_some()
+            && (self.is_collective(inst) || self.uniform_sgpr_write(inst) || mask_compare(inst))
+        {
             self.close_guard(b);
             self.lds_barrier_before_inst(b, i, inst);
             self.lane_xchg.active = guard.and_then(|g| self.lane_bit(b, g));

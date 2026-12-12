@@ -19,6 +19,9 @@ use crate::park_sys as sys;
 const SLOTS: usize = 64;
 const BUCKETS: usize = 1 << 20;
 const BUCKET_SHIFT: u32 = 21;
+/// Buckets per summary group (1 GiB): [`Trap::any_watched`] skips a group whose count is 0.
+const GROUP_SHIFT: u32 = 9;
+const GROUP: usize = 1 << GROUP_SHIFT;
 
 const FREE: u32 = 0;
 const FILLING: u32 = 1;
@@ -49,6 +52,10 @@ pub struct Fault {
 
 pub struct Trap {
     counts: Box<[AtomicU16]>,
+    /// Protected granules per group of [`GROUP`] buckets. A span question over many GiB of title
+    /// memory (`readable_cap`, `host_may_read`) looked at every 2 MiB bucket: ~24k loads for the
+    /// title's adjacent 24 GiB arenas, 20-50 us per `readable_end` (`b10`: 739k of them, 19.9 s).
+    groups: Box<[AtomicU32]>,
     slots: [Slot; SLOTS],
     bell: sys::Bell,
     parked: AtomicU64,
@@ -60,6 +67,7 @@ impl Trap {
         let bell = sys::Bell::new()?;
         Ok(Trap {
             counts: (0..BUCKETS).map(|_| AtomicU16::new(0)).collect(),
+            groups: (0..BUCKETS / GROUP).map(|_| AtomicU32::new(0)).collect(),
             slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0), ctx: std::array::from_fn(|_| AtomicU64::new(0)) }),
             bell,
             parked: AtomicU64::new(0),
@@ -67,20 +75,55 @@ impl Trap {
         })
     }
 
+    #[inline]
     fn bucket(addr: u64) -> usize {
         (addr >> BUCKET_SHIFT) as usize & (BUCKETS - 1)
     }
 
     /// A granule at `addr` is now protected (call before the protection takes effect).
     pub fn protected(&self, addr: u64) {
-        self.counts[Self::bucket(addr)].fetch_add(1, SeqCst);
+        // The group first: a bucket counted is always inside a counted group.
+        let b = Self::bucket(addr);
+        self.groups[b >> GROUP_SHIFT].fetch_add(1, SeqCst);
+        self.counts[b].fetch_add(1, SeqCst);
     }
 
     /// A granule at `addr` is accessible again (call after).
     pub fn unprotected(&self, addr: u64) {
-        let _ = self.counts[Self::bucket(addr)].fetch_update(SeqCst, SeqCst, |c| c.checked_sub(1));
+        let b = Self::bucket(addr);
+        if self.counts[b].try_update(SeqCst, SeqCst, |c| c.checked_sub(1)).is_ok() {
+            let _ = self.groups[b >> GROUP_SHIFT].try_update(SeqCst, SeqCst, |c| c.checked_sub(1));
+        }
     }
 
+    /// Whether any 2 MiB bucket that `start..end` touches holds a protected granule (the same
+    /// answer as asking [`Trap::is_watched`] of every bucket, folding included), in at most one
+    /// load per GiB of the span plus one per bucket of a group that holds any.
+    #[inline]
+    pub fn any_watched(&self, start: u64, end: u64) -> bool {
+        let (first, last) = (start >> BUCKET_SHIFT, end.saturating_sub(1) >> BUCKET_SHIFT);
+        if end <= start {
+            return false;
+        }
+        if last - first >= BUCKETS as u64 - 1 {
+            return self.groups.iter().any(|g| g.load(Relaxed) != 0);
+        }
+        let mut b = first;
+        while b <= last {
+            let i = b as usize & (BUCKETS - 1);
+            if self.groups[i >> GROUP_SHIFT].load(Relaxed) == 0 {
+                b += (GROUP - (i & (GROUP - 1))) as u64;
+                continue;
+            }
+            if self.counts[i].load(Relaxed) != 0 {
+                return true;
+            }
+            b += 1;
+        }
+        false
+    }
+
+    #[inline]
     pub fn is_watched(&self, addr: u64) -> bool {
         self.counts[Self::bucket(addr)].load(Relaxed) != 0
     }
@@ -233,6 +276,81 @@ mod tests {
         };
         assert!(t.on_fault(0x5000_0080));
         assert_eq!(svc.join().unwrap(), Some(Fault::default()));
+    }
+
+    /// [`Trap::any_watched`] against asking every bucket, over spans from a page to the whole
+    /// folded range, while granules are protected and unprotected.
+    #[test]
+    fn a_span_question_answers_as_every_bucket_would() {
+        let t = Trap::new().unwrap();
+        let brute = |s: u64, e: u64| (s >> BUCKET_SHIFT..e.div_ceil(1 << BUCKET_SHIFT)).any(|b| t.is_watched(b << BUCKET_SHIFT));
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut held = Vec::new();
+        for round in 0..400 {
+            if round % 3 == 0 || held.is_empty() {
+                let g = (rnd() % (1 << 46)) & !0xffff;
+                t.protected(g);
+                held.push(g);
+            } else if round % 3 == 1 {
+                let g = held.swap_remove((rnd() % held.len() as u64) as usize);
+                t.unprotected(g);
+            }
+            for _ in 0..20 {
+                let s = rnd() % (1 << 46);
+                let len = match rnd() % 4 {
+                    0 => rnd() % 4096 + 1,
+                    1 => rnd() % (64 << 30) + 1,
+                    2 => rnd() % (4 << 40) + 1,
+                    _ => 3 << 40,
+                };
+                assert_eq!(t.any_watched(s, s + len), brute(s, s + len), "{s:#x}+{len:#x}");
+            }
+            if let Some(&g) = held.last() {
+                assert!(t.any_watched(g, g + 1) && t.any_watched(g.saturating_sub(40 << 30), g + (40 << 30)));
+            }
+        }
+        for g in held.drain(..) {
+            t.unprotected(g);
+        }
+        assert!(!t.any_watched(0, u64::MAX), "every count back to 0");
+        // An unprotect of a granule never protected leaves the summary alone.
+        t.protected(0x4000_0000);
+        t.unprotected(0x9000_0000);
+        assert!(t.any_watched(0x3000_0000, 0x5000_0000));
+    }
+
+    /// `readable_cap`'s question as `b10` asked it: an address inside the title's adjacent 24 GiB
+    /// arenas, readable to their end, with a few VRAM pool granules protected elsewhere.
+    /// `cargo nextest run -p victory-devmem --release --run-ignored only bench_span --no-capture`
+    #[test]
+    #[ignore = "timing: prints ns per span question, every bucket against the group summary"]
+    fn bench_span_question() {
+        let t = Trap::new().unwrap();
+        let arena = 0x7f00_0000_0000u64 & ((1 << 40) - 1);
+        for k in 0..64u64 {
+            t.protected(0x30_0000_0000 + k * (8 << 20));
+        }
+        let every = |s: u64, e: u64| (s >> BUCKET_SHIFT..e.div_ceil(1 << BUCKET_SHIFT)).any(|b| t.is_watched(b << BUCKET_SHIFT));
+        let n = 2000u64;
+        let time = |f: &dyn Fn(u64, u64) -> bool| {
+            let start = std::time::Instant::now();
+            let mut hits = 0;
+            for i in 0..n {
+                let at = arena + (i * 0x1357_9000) % (24 << 30);
+                hits += u64::from(f(at, arena + (48 << 30)));
+            }
+            (start.elapsed().as_nanos() as f64 / n as f64, hits)
+        };
+        let (old, h_old) = time(&every);
+        let (new, h_new) = time(&|s, e| t.any_watched(s, e));
+        assert_eq!(h_old, h_new);
+        println!("span question (24-48 GiB readable): every bucket {old:.0} ns | group summary {new:.0} ns | x{:.0}", old / new);
     }
 
     #[test]

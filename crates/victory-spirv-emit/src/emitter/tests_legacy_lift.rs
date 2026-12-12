@@ -84,9 +84,10 @@ fn mul_program(a: Kind, c: Kind) -> (Vec<Vec<u32>>, f32, f32) {
     (prog, fa, fc)
 }
 
-/// The exact DX9 expansion the emitter keeps (`+0.0` when an operand is zero).
+/// The exact DX9 expansion the emitter keeps (`+0.0` when an operand is zero once the console
+/// has flushed it: a denormal counts).
 fn expansion(a: f32, c: f32) -> f32 {
-    if a == 0.0 || c == 0.0 { 0.0 } else { a * c }
+    if a.abs() < f32::MIN_POSITIVE || c.abs() < f32::MIN_POSITIVE { 0.0 } else { a * c }
 }
 
 /// Runs one multiply; returns the bits and whether it was emitted plain.

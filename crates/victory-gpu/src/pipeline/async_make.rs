@@ -16,18 +16,13 @@
 //! for over 10 s, and every world pass drew nothing: `draws=4864 drawn=0`,
 //! 95 % of null binds "still being made on a worker" (`target/loop/mips-4`).
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 
-use super::async_queue::{Job, Queue};
-
-struct Pool {
-    queue: Mutex<Queue>,
-    ready: Condvar,
-}
+use super::async_pool::{existing, pool};
+use super::async_queue::Job;
 
 /// Which workers a job runs on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,9 +64,9 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    fn index(self) -> usize { self as usize }
+    pub(super) fn index(self) -> usize { self as usize }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Lane::FastGraphics => "pipeline-fast",
             Lane::Lighting => "pipeline-light",
@@ -86,7 +81,7 @@ impl Lane {
     }
 
     /// Workers per lane (foreground total = 20 == `COMPILE_WORKER_CAP`).
-    fn workers(self) -> usize {
+    pub(super) fn workers(self) -> usize {
         let key = match self {
             Lane::FastGraphics => "fast",
             Lane::Lighting => "lighting",
@@ -308,7 +303,7 @@ pub(crate) fn graphics_compile_lock(
 }
 
 /// While non-zero the compute lanes take nothing from their queues.
-static COMPUTE_HOLD: AtomicUsize = AtomicUsize::new(0);
+pub(super) static COMPUTE_HOLD: AtomicUsize = AtomicUsize::new(0);
 
 /// Holds the compute lanes' workers back until dropped. The boot warmer
 /// queues ~1000 compute pipelines in rpf order; a worker that popped the first
@@ -327,14 +322,12 @@ impl Drop for ComputeHold {
     fn drop(&mut self) {
         COMPUTE_HOLD.fetch_sub(1, Ordering::AcqRel);
         for lane in [Lane::Compute, Lane::BigCompute, Lane::GiantCompute] {
-            if let Some(pool) = POOLS[lane.index()].get() {
+            if let Some(pool) = existing(lane) {
                 pool.ready.notify_all();
             }
         }
     }
 }
-
-static POOLS: [OnceLock<&'static Pool>; 9] = [const { OnceLock::new() }; 9];
 
 /// Whether compiles run on workers: the default; `VICTORY_ASYNC_PIPELINES=0`
 /// makes the binding thread wait for the compiler, the old way.
@@ -352,7 +345,7 @@ pub(crate) fn submit(job: Job) {
 /// tonemap, and present composite passes never wait behind world-geometry or
 /// mesh shader compiles.
 pub(crate) fn submit_front(job: Job) {
-    let pool = POOLS[Lane::FastGraphics.index()].get_or_init(|| start(Lane::FastGraphics));
+    let pool = pool(Lane::FastGraphics);
     pool.queue.lock().push_front(job);
     pool.ready.notify_one();
 }
@@ -364,12 +357,12 @@ pub(crate) fn active() -> usize {
 
 /// Current queued job count for `lane` (excluding jobs currently running on workers).
 pub(crate) fn pending(lane: Lane) -> u64 {
-    POOLS[lane.index()].get().map_or(0, |pool| pool.queue.lock().len() as u64)
+    existing(lane).map_or(0, |pool| pool.queue.lock().len() as u64)
 }
 
 /// `(wanted, deferred)` queued on the foreground lanes (`Queue::split`).
 pub(crate) fn pending_split() -> (u64, u64) {
-    let each = FOREGROUND.map(|l| POOLS[l.index()].get().map_or((0, 0), |p| p.queue.lock().split()));
+    let each = FOREGROUND.map(|l| existing(l).map_or((0, 0), |p| p.queue.lock().split()));
     each.iter().fold((0, 0), |(w, d), &(a, b)| (w + a as u64, d + b as u64))
 }
 
@@ -381,7 +374,7 @@ pub(crate) fn submit_to(lane: Lane, job: Job) {
 /// Runs `job` on a worker of `lane`, scheduling smaller `priority` values first
 /// (with FIFO tie-breaking) so short compiles are not starved behind giant ones.
 pub(crate) fn submit_prioritized(lane: Lane, priority: usize, job: Job) {
-    let pool = POOLS[lane.index()].get_or_init(|| start(lane));
+    let pool = pool(lane);
     pool.queue.lock().push(priority, None, job);
     pool.ready.notify_one();
 }
@@ -392,10 +385,19 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
     submit_permit_job(lane, priority, binds, false, job);
 }
 
+/// [`submit_with_binds`] for a graphics build; `cheap` = its pipeline is in
+/// the warm book (`super::known_hot`), so an idle worker of another lane may
+/// take it while this lane's workers are stuck (`super::lane_borrow`).
+pub(crate) fn submit_graphics(lane: Lane, priority: usize, binds: Arc<AtomicU64>, cheap: bool, job: Job) {
+    let pool = pool(lane);
+    pool.queue.lock().push_graphics(priority, Some(binds), cheap, job);
+    pool.ready.notify_one();
+}
+
 /// [`submit_with_binds`]; `needs_permit` = the job compiles under a
 /// `giant_permit` (its worker takes one with the job, `Queue::pop_reserving`).
 pub(crate) fn submit_permit_job(lane: Lane, priority: usize, binds: Arc<AtomicU64>, needs_permit: bool, job: Job) {
-    let pool = POOLS[lane.index()].get_or_init(|| start(lane));
+    let pool = pool(lane);
     pool.queue.lock().push_job(priority, Some(binds), needs_permit, job);
     pool.ready.notify_one();
 }
@@ -406,8 +408,8 @@ const P99_BUDGET_US: u64 = 16_600;
 const COMPILE_WORKER_CAP: usize = 20;
 
 static P99_US: AtomicU64 = AtomicU64::new(0);
-static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static ACTIVE_COMPILERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static ACTIVE_COMPILERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct FrameWindow {
     hist: hdrhistogram::Histogram<u64>,
@@ -432,7 +434,7 @@ const FOREGROUND: [Lane; 7] = [
     Lane::FastGraphics, Lane::Lighting, Lane::Graphics, Lane::GiantGraphics, Lane::Compute, Lane::BigCompute, Lane::GiantCompute,
 ];
 
-fn is_foreground(lane: Lane) -> bool {
+pub(super) fn is_foreground(lane: Lane) -> bool {
     FOREGROUND.contains(&lane)
 }
 
@@ -479,120 +481,6 @@ pub(crate) fn p99_exceeds_budget() -> bool {
 
 pub(crate) fn set_idle_priority() { crate::host_os::idle_priority() }
 
-fn low_latency_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0"))
-}
-
-fn background_should_wait(low_latency: bool) -> bool {
-    foreground_busy() || (low_latency && p99_exceeds_budget())
-}
-
-fn maybe_pace_compile(lane: Lane) {
-    let low_latency = low_latency_enabled();
-    if lane == Lane::Background {
-        // Always defer GPL LTO relinks whenever any foreground graphics or
-        // compute lane has active or queued work so background LTO never
-        // steals CPU, `big_compile_lock()`, or compiler IR RAM from unbuilt
-        // foreground pipelines.
-        while background_should_wait(low_latency) {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    } else if lane == Lane::Warm {
-        // SCHED_IDLE already keeps it off busy cores; waiting on the compute
-        // queue or the frame-time p99 (both stay high for minutes in a world
-        // load) stalled the warm entirely. `warm_book_blocking` paces per item.
-        while graphics_busy() {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    }
-}
-
-struct ActiveGuard {
-    fg: bool,
-    counted: bool,
-}
-
-impl ActiveGuard {
-    fn enter(fg: bool) -> Self {
-        if fg {
-            FOREGROUND_ACTIVE.fetch_add(1, Ordering::Relaxed);
-        }
-        ACTIVE_COMPILERS.fetch_add(1, Ordering::Relaxed);
-        Self { fg, counted: true }
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        if self.fg {
-            FOREGROUND_ACTIVE.fetch_sub(1, Ordering::Relaxed);
-        }
-        if self.counted {
-            ACTIVE_COMPILERS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-}
-
-fn start(lane: Lane) -> &'static Pool {
-    let compute_lane = matches!(lane, Lane::Compute | Lane::BigCompute | Lane::GiantCompute);
-    // Compute lanes hold ~1000 primed pipelines nobody has bound yet: a bind
-    // waiting goes first (`Queue::bound_first`).
-    let queue = if compute_lane { Queue::compute(super::async_queue::deferred_last()) } else { Queue::default() };
-    let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(queue), ready: Condvar::new() }));
-    let track_fg = is_foreground(lane);
-    let permits = lane == Lane::GiantCompute && super::giant_permit::pop_reserving();
-    for n in 0..lane.workers() {
-        let _ = std::thread::Builder::new().name(format!("{}-{n}", lane.name())).spawn(move || {
-            victory_core::topology::pin_compile_worker();
-            if matches!(lane, Lane::Warm | Lane::Background) {
-                set_idle_priority();
-            }
-            loop {
-                let job = {
-                    let mut queue = pool.queue.lock();
-                    loop {
-                        if compute_lane && COMPUTE_HOLD.load(Ordering::Acquire) > 0 {
-                            pool.ready.wait_for(&mut queue, std::time::Duration::from_millis(50));
-                            continue;
-                        }
-                        if permits {
-                            match queue.pop_reserving(super::giant_permit::try_acquire_for) {
-                                Some((job, permit)) => break (job, permit),
-                                // Only permit jobs queued and none free: look again soon.
-                                None if queue.len() > 0 => {
-                                    pool.ready.wait_for(&mut queue, std::time::Duration::from_millis(250));
-                                    continue;
-                                }
-                                None => {}
-                            }
-                        } else if let Some(job) = queue.pop() {
-                            break (job, None);
-                        }
-                        pool.ready.wait(&mut queue);
-                    }
-                };
-                let (job, permit) = job;
-                if let Some(permit) = permit {
-                    super::giant_permit::reserve(permit);
-                }
-                maybe_pace_compile(lane);
-                let _active = ActiveGuard::enter(track_fg);
-                // A pipeline build must finish its own slot even when it panics.
-                // Run the completion outside the unwind so a worker survives and
-                // queued pipelines are not stranded behind a permanently empty slot.
-                let mut job = Some(job);
-                let complete = AssertUnwindSafe(|| job.take().expect("pipeline job")());
-                let _ = catch_unwind(complete).inspect_err(|_| {
-                    tracing::warn!("an asynchronous pipeline build panicked");
-                });
-                debug_assert!(job.is_none());
-                super::giant_permit::release_reserved();
-            }
-        });
-    }
-    pool
-}
 #[cfg(test)]
 #[path = "async_make_tests.rs"]
 mod tests;

@@ -29,6 +29,17 @@ impl<'a> Emitter<'a> {
         b.fadd(self.types.f32_, x, zero)
     }
 
+    /// Whether `x` is a zero once the legacy ops' input flush has run: `|x| < 2^-126`, so a
+    /// denormal counts. `x == 0.0` left a denormal facing an infinity as `inf * tiny = inf` (or
+    /// NaN) where the console's `v_mul_legacy_f32` flushes it and answers `+0.0`; whether the host
+    /// itself flushes denormals is the driver's choice, so the test does not lean on it. Found by
+    /// the whole-workgroup archdiff (`MSNC_VS_Cable` c5826526b62595ae: `rsq(0) * 1.6e-40`).
+    fn flushed_zero(&mut self, b: &mut Builder, x: Id) -> Id {
+        let magnitude = self.glsl(b, self.types.f32_, Glsl::FAbs, &[x]);
+        let smallest = b.constant_f32(f32::MIN_POSITIVE);
+        b.ford_less_than(self.types.bool_, magnitude, smallest)
+    }
+
     /// `v_mul_legacy_f32` with the VOP3 output modifier and clamp.
     pub(super) fn legacy_mul(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
@@ -39,8 +50,8 @@ impl<'a> Emitter<'a> {
         let lift = self.lift_for(inst, v);
         let out = if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            let a_zero = b.ford_equal(bool_, a, zero);
-            let c_zero = b.ford_equal(bool_, c, zero);
+            let a_zero = self.flushed_zero(b, a);
+            let c_zero = self.flushed_zero(b, c);
             let zero_prod = b.logical_or(bool_, a_zero, c_zero);
             let product = b.fmul(f32_, a, c);
             b.select(f32_, zero_prod, zero, product)
@@ -68,8 +79,8 @@ impl<'a> Emitter<'a> {
         let lift = self.lift_for(inst, v);
         let out = if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            let a_zero = b.ford_equal(bool_, a, zero);
-            let c_zero = b.ford_equal(bool_, c, zero);
+            let a_zero = self.flushed_zero(b, a);
+            let c_zero = self.flushed_zero(b, c);
             let zero_prod = b.logical_or(bool_, a_zero, c_zero);
             let mad = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
             let zero_sum = b.fadd(f32_, zero, d);

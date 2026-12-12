@@ -1,4 +1,6 @@
 use super::*;
+use super::super::async_pool::background_should_wait;
+use super::super::async_queue::Queue;
 
 #[test]
 fn a_panicking_job_does_not_stop_the_worker() {

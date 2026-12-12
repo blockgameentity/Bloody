@@ -882,8 +882,10 @@ pub(crate) mod topology;
 pub(crate) mod dynamic;
 pub(crate) mod dual_source;
 mod dual_source_spirv;
+mod output_kinds;
 pub(crate) mod vertex_layout;
 pub mod vk_cache;
+mod vk_cache_rotate;
 pub(crate) mod vk_cache_term;
 /// The pipeline cache a run makes its pipelines against, kept on disk: what
 /// `victory precompile` fills for it.
@@ -892,6 +894,9 @@ mod linked;
 /// `victory precompile`'s pipeline-library step.
 pub use linked::precompile as library_precompile;
 pub mod async_make;
+mod async_pool;
+mod known_hot;
+mod lane_borrow;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;
 pub mod bg_precompile;
@@ -902,6 +907,7 @@ pub mod warm_book;
 pub mod hot_pipelines;
 pub mod warm_index;
 mod warm_build;
+mod warm_memory;
 pub mod compute_warm;
 pub(crate) mod draw_state;
 /// What the pipeline key costs: distinct values per key field, per run.
@@ -921,6 +927,8 @@ mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;
 mod big_gate;
+mod driver_gate;
+mod driver_retry;
 mod compute_poison;
 mod storage_textures;
 mod textures;

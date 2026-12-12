@@ -24,9 +24,18 @@
 //!
 //! A hit checks the slot still holds the record, writes the stamp words only if the slot does not
 //! hold them already (the same CAS writes), and notes the slot in `stamp_index` / `heap_owners`
-//! exactly as a full stamp does. Views of resources (kind 0, `View::Shader`/`Unordered`, whose
-//! entry may be freed), storage textures, structure views and owed or retried stamps are never
-//! remembered. Counters: `stamp_memo.*` in `counters-*.json`.
+//! exactly as a full stamp does. Storage textures, structure views, textures the title `Map`s
+//! and owed or retried stamps are never remembered. Counters: `stamp_memo.*` in `counters-*.json`.
+//!
+//! Views of resource objects (kind 0, `View::Shader`/`Unordered`: a table entry that the title's
+//! release of the resource frees) were left out too, and were 942k of `b10`'s 1.25M full stamps.
+//! A resource's memory and description never change while it lives, so their stamp is a function
+//! of the entry, which holds while the entry was not freed since
+//! ([`crate::descriptor::entry_frees`], read before the view is looked up; checked on every hit
+//! without a lock): a buffer view as a constant view, a sampled texture as a placed one (its
+//! resource is the key: retire count, dirty mark, the frame rule that keeps the residency touch,
+//! the stale check and the mapped-glyph refresh once a frame). `VICTORY_STAMP_MEMO_KIND0=0`
+//! leaves them out again (counted as `kind0`).
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -61,6 +70,8 @@ struct Memo {
     frame: u64,
     /// `heap_owners` note of a placed view (its address), `0` for a constant view.
     owner_note: u64,
+    /// A record of a table entry (kind 0): the entry's free count when it was looked up.
+    frees: u32,
 }
 
 const EMPTY: Memo = Memo {
@@ -78,6 +89,7 @@ const EMPTY: Memo = Memo {
     epochs: [0; 2],
     frame: 0,
     owner_note: 0,
+    frees: 0,
 };
 
 thread_local! {
@@ -105,9 +117,35 @@ pub(super) fn clear() {
     MEMO.with(|m| *m.borrow_mut() = None);
 }
 
-/// Whether record `words` names its view whole (constant or placed).
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(on)` overrides `VICTORY_STAMP_MEMO_KIND0` on this thread.
+    pub(super) static TEST_KIND0: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether records of table entries (kind 0) are remembered (`VICTORY_STAMP_MEMO_KIND0`, on).
+fn kind0_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KIND0.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_KIND0").is_some_and(|v| v == "0"))
+}
+
+/// Whether record `words` names its view whole (constant or placed), or names a table entry
+/// whose frees are watched (kind 0).
 fn memoable(words: [u32; 3]) -> bool {
-    matches!(words[2] >> 30, 1 | 2)
+    match words[2] >> 30 {
+        1 | 2 => true,
+        0 => kind0_enabled(),
+        _ => false,
+    }
+}
+
+/// The entry free count a kind-0 record's stamp is checked against (`0` for other kinds).
+fn frees_of(words: [u32; 3]) -> u32 {
+    if words[2] >> 30 == 0 { crate::descriptor::entry_frees(words[1]) } else { 0 }
 }
 
 fn set(words: [u32; 3]) -> usize {
@@ -130,12 +168,16 @@ enum C {
     MissKey,
     Readdress,
     Kind0,
+    MissEntry,
+    Refused,
+    Kind0Hit,
 }
-const NAMES: [&str; 8] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0"];
-static TOTALS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const N: usize = 11;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit"];
+static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {
-    static HERE: [Cell<u32>; 8] = const { [const { Cell::new(0) }; 8] };
+    static HERE: [Cell<u32>; N] = const { [const { Cell::new(0) }; N] };
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -163,10 +205,10 @@ fn count(c: C) {
 
 /// The counters so far, this thread's unflushed counts included (tests, bench).
 #[cfg(test)]
-pub(super) fn totals() -> [u64; 8] {
-    let mut out = [0; 8];
+pub(super) fn totals() -> [u64; N] {
+    let mut out = [0; N];
     HERE.with(|h| {
-        for i in 0..8 {
+        for i in 0..N {
             out[i] = TOTALS[i].load(Relaxed) + u64::from(h[i].get());
         }
     });
@@ -190,6 +232,13 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         count(C::MissAbsent);
         return None;
     };
+    // A table entry freed since (its resource released): the record names no view now, or
+    // another one; the whole stamp says which.
+    let kind0 = words[2] >> 30 == 0;
+    if kind0 && crate::descriptor::entry_frees(words[1]) != m.frees {
+        count(C::MissEntry);
+        return None;
+    }
     if m.keys[0] != 0 {
         if m.frame != crate::frame::current() {
             count(C::MissFrame);
@@ -259,6 +308,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         super::stamp::note_stamped(slot, dev, m.has_target.then_some(m.target), since);
     }
     count(C::Hit);
+    if kind0 {
+        count(C::Kind0Hit);
+    }
     Some(if dev != 0 || m.tex != 0 || !m.has_target { Stamp::Done } else { Stamp::Nothing })
 }
 
@@ -311,6 +363,9 @@ pub(super) struct Fill {
     dev: u64,
     keys: [usize; 2],
     volatile: bool,
+    /// A kind-0 record: its entry's free count, read before the view was looked up.
+    frees: u32,
+    refused: bool,
 }
 
 impl Fill {
@@ -329,6 +384,8 @@ impl Fill {
             dev: 0,
             keys: [0; 2],
             volatile: false,
+            frees: if on { frees_of(words) } else { 0 },
+            refused: false,
         }
     }
 
@@ -357,14 +414,37 @@ impl Fill {
         self.keys = [addr as usize, crate::hazard::placed_owner(addr, desc)];
     }
 
+    /// The sampled texture of a resource object (kind 0) and the slot it was bound in: kept with
+    /// the resource as its key, under the frame rule (once a frame the whole stamp touches it,
+    /// takes a stale mark and refreshes a mapped glyph cache). Refused for no slot (the bind may
+    /// succeed at the next stamp) and for a texture the title `Map`s (the CPU writes it any time;
+    /// the whole stamp compares it every 4 ms).
+    pub(super) fn resource_texture(&mut self, res: usize, slot: u32) {
+        if !self.on {
+            return;
+        }
+        if slot == 0 || crate::target::is_mapped(res) {
+            self.refuse();
+            return;
+        }
+        self.volatile = true;
+        self.keys = [res, 0];
+    }
+
     /// Something not a function of the words decided this stamp.
     pub(super) fn refuse(&mut self) {
+        if self.on {
+            self.refused = true;
+        }
         self.on = false;
     }
 
     /// The stamp wrote `word6` (`tex`: its texture slot part) and noted `owner_note` in
     /// `heap_owners`: remembered for the next stamp of the same record on this thread.
     pub(super) fn keep(self, word6: u32, tex: u32, owner_note: Option<u64>) {
+        if self.refused {
+            count(C::Refused);
+        }
         if !self.on || super::table_shared::keys_generation() != self.keys_gen {
             return;
         }
@@ -389,6 +469,7 @@ impl Fill {
             epochs,
             frame: crate::frame::current(),
             owner_note: owner_note.unwrap_or(0),
+            frees: self.frees,
         };
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
@@ -407,6 +488,14 @@ impl Fill {
 #[cfg(test)]
 #[path = "stamp_memo_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stamp_memo_kind0_tests.rs"]
+mod kind0_tests;
+
+#[cfg(test)]
+#[path = "stamp_kind0_bench.rs"]
+mod kind0_bench;
 
 #[cfg(test)]
 #[path = "stamp_memo_bench.rs"]

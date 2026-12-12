@@ -157,3 +157,39 @@ fn index_survives_a_save_that_moves_the_header_data_length() {
     assert!(load_index(&dir, Some("t1")).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_binary_store_side_gets_its_own_index_and_a_linked_store() {
+    let side = |v: &str| vec![("VICTORY_PIPELINE_STORE".to_owned(), v.to_owned())];
+    // The soak's own env may say either; a side's word wins.
+    assert!(index_name(&side("binary")).ends_with(".binary.idx"));
+    assert!(!index_name(&side("cache")).ends_with(".binary.idx"));
+    assert_ne!(index_name(&side("binary")), index_name(&side("cache")));
+
+    let base = tmp("seed-binaries");
+    let (shared, private) = (base.join("shared"), base.join("private"));
+    let store = shared.join("binaries");
+    let entry = store.join("aa".repeat(16)).join("cc").join("cc895b8b25afc054.bin");
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    std::fs::write(&entry, b"an entry").unwrap();
+    std::fs::write(entry.with_file_name(".tmp-1-0"), b"half").unwrap();
+    std::fs::write(store.join("store.id"), "aa".repeat(16) + "\n").unwrap();
+    // A binary index keyed to that store.
+    let done: HashSet<String> = [C1.to_owned()].into();
+    save_index_named(&shared, &done, "t1", "warm-built.binary.idx").unwrap();
+    std::fs::write(shared.join("pipeline.cache"), vec![3u8; 4096]).unwrap();
+
+    let said = seed_binaries(&shared, &private).unwrap().unwrap();
+    assert!(said.contains("2 files"), "{said}");
+    let linked = private.join("binaries").join(entry.strip_prefix(&store).unwrap());
+    assert_eq!(std::fs::read(&linked).unwrap(), b"an entry");
+    assert!(!linked.with_file_name(".tmp-1-0").exists(), "staging files stay behind");
+    assert!(!private.join("pipeline.cache").exists(), "the cache files are not needed");
+    assert_eq!(load_index_named(&private, Some("t1"), "warm-built.binary.idx"), done, "the index holds over the link");
+    // Already seeded: left alone.
+    assert_eq!(seed_binaries(&shared, &private).unwrap(), None);
+    // The binary index does not hold for the cache files.
+    std::fs::copy(shared.join("warm-built.binary.idx"), shared.join("warm-built.idx")).unwrap();
+    assert!(load_index_named(&shared, Some("t1"), "warm-built.idx").is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}

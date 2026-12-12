@@ -1,0 +1,142 @@
+//! What the clamp found: the `indirect.*` counters and the WARN lines, read from the statistics
+//! slots the batches wrote (`gpu::scan` decides when).
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::Mutex;
+
+use super::Kind;
+
+/// Samples kept per slot.
+pub(super) const SAMPLES: u32 = 4;
+/// Batches whose findings are logged in full (mesh tasks and dispatches).
+const LOG_FIRST: u64 = 24;
+/// Vertex-draw batches whose findings are logged in full.
+const LOG_FIRST_DRAW: u64 = 8;
+
+static ZEROED_MESH: AtomicU64 = AtomicU64::new(0);
+static ZEROED_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static ZEROED_DRAW: AtomicU64 = AtomicU64::new(0);
+static ABSURD: AtomicU64 = AtomicU64::new(0);
+static ZEROED: AtomicU64 = AtomicU64::new(0);
+static COUNT_CLAMPED: AtomicU64 = AtomicU64::new(0);
+pub(super) static BATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) static DRAW_BATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) static GROUPS: AtomicU64 = AtomicU64::new(0);
+pub(super) static RECORDS: AtomicU64 = AtomicU64::new(0);
+pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static LOGGED: AtomicU64 = AtomicU64::new(0);
+static LOGGED_DRAW: AtomicU64 = AtomicU64::new(0);
+
+/// The counters, as `(name, value)` for the stats file.
+pub fn fields() -> Vec<(&'static str, u64)> {
+    super::gpu::scan();
+    vec![
+        ("indirect.zeroed_mesh", ZEROED_MESH.load(Relaxed)),
+        ("indirect.zeroed_dispatch", ZEROED_DISPATCH.load(Relaxed)),
+        ("indirect.zeroed_draw", ZEROED_DRAW.load(Relaxed)),
+        ("indirect.absurd", ABSURD.load(Relaxed)),
+        ("indirect.zeroed", ZEROED.load(Relaxed)),
+        ("indirect.count_clamped", COUNT_CLAMPED.load(Relaxed)),
+        ("indirect.clamp_batches", BATCHES.load(Relaxed)),
+        ("indirect.clamp_draw_batches", DRAW_BATCHES.load(Relaxed)),
+        ("indirect.clamp_groups", GROUPS.load(Relaxed)),
+        ("indirect.clamp_records", RECORDS.load(Relaxed)),
+        ("indirect.clamp_skipped", SKIPPED.load(Relaxed)),
+    ]
+}
+
+/// Maps a Vulkan pipeline handle to its shader names (`stage:name+...`).
+pub type Namer = fn(u64) -> Option<String>;
+
+static NAMER: Mutex<Option<Namer>> = Mutex::new(None);
+
+/// Registers the name lookup used in the log (victory-gpu owns the labels).
+pub fn set_namer(namer: Namer) {
+    *NAMER.lock() = Some(namer);
+}
+
+fn name_of(raw: u64) -> String {
+    let namer = *NAMER.lock();
+    match namer.and_then(|n| n(raw)) {
+        Some(label) => format!("{label} ({raw:#x})"),
+        None => format!("{raw:#x}"),
+    }
+}
+
+/// What a statistics slot was used for.
+pub(super) struct Note {
+    pub(super) kind: Kind,
+    /// The last compute pipelines bound before the batch (the likely writers of the records).
+    pub(super) writers: Vec<u64>,
+    /// Graphics pipelines bound at the batch's draws (the consumers).
+    pub(super) consumers: Vec<u64>,
+    pub(super) seen: [u32; 4],
+    /// `device address + records` of the first copies' sources: the args
+    /// buffers the batch read, to match against the title's own buffers.
+    pub(super) args: String,
+}
+
+/// Turns the growth of one slot (`now`: its counter words and samples) into counters and, the
+/// first few times, a WARN.
+pub(super) fn account(note: &mut Note, now: &[u32; 4 + 4 * SAMPLES as usize]) {
+    let d = [
+        now[0].wrapping_sub(note.seen[0]),
+        now[1].wrapping_sub(note.seen[1]),
+        now[2].wrapping_sub(note.seen[2]),
+    ];
+    if d == [0; 3] {
+        return;
+    }
+    let first_sample = note.seen[3].min(SAMPLES) as usize;
+    let last_sample = now[3].min(SAMPLES) as usize;
+    note.seen = [now[0], now[1], now[2], now[3]];
+    match note.kind {
+        Kind::Mesh => ZEROED_MESH.fetch_add(u64::from(d[1]), Relaxed),
+        Kind::Dispatch => ZEROED_DISPATCH.fetch_add(u64::from(d[1]), Relaxed),
+        Kind::Draw => ZEROED_DRAW.fetch_add(u64::from(d[1]), Relaxed),
+    };
+    ABSURD.fetch_add(u64::from(d[0]), Relaxed);
+    ZEROED.fetch_add(u64::from(d[1]), Relaxed);
+    COUNT_CLAMPED.fetch_add(u64::from(d[2]), Relaxed);
+    let names = |list: &[u64]| list.iter().map(|w| name_of(*w)).collect::<Vec<_>>().join(", ");
+    // Raw words of the first records zeroed in this slot: all-ones or a small negative is an
+    // underflow, a high-bit pattern with no structure is uninitialised memory, a plausible big
+    // number is a stale buffer.
+    let samples = |first: usize, last: usize| {
+        (first..last)
+            .map(|k| {
+                let r = &now[4 + 4 * k..8 + 4 * k];
+                format!("[{:#x}, {:#x}, {:#x}]@{}", r[0], r[1], r[2], r[3])
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if note.kind == Kind::Draw {
+        if LOGGED_DRAW.fetch_add(1, Relaxed) < LOG_FIRST_DRAW {
+            tracing::warn!(
+                zeroed = d[1],
+                absurd_high_bit = d[0],
+                count_clamped = d[2],
+                zeroed_records = %samples(first_sample, last_sample),
+                args_read = %note.args,
+                draw_pipelines = %names(&note.consumers),
+                compute_pipelines_before = %names(&note.writers),
+                "indirect clamp zeroed an indirect draw's vertex/index or instance count \
+                 ([count, instances, first]@record)"
+            );
+        }
+    } else if LOGGED.fetch_add(1, Relaxed) < LOG_FIRST {
+        tracing::warn!(
+            kind = ?note.kind,
+            zeroed = d[1],
+            absurd_high_bit = d[0],
+            count_clamped = d[2],
+            zeroed_records = %samples(first_sample, last_sample),
+            args_read = %note.args,
+            draw_pipelines = %names(&note.consumers),
+            compute_pipelines_before = %names(&note.writers),
+            "indirect clamp zeroed invalid GPU-written group counts"
+        );
+    }
+}

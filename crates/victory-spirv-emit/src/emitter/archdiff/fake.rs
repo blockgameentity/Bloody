@@ -177,10 +177,16 @@ impl Mem {
                     (Side::Stamped, 1) => (base >> 32) as u32,
                     (Side::Stamped, 2) => 4,
                     (Side::Native, 2) => u32::MAX,
-                    // `OOB_SELECT` 1 with `NUM_RECORDS` all ones: never out of range,
-                    // as the stamp's length 0 (not bounded) says.
+                    // `OOB_SELECT` 1 with `NUM_RECORDS` all ones: never out of range, as
+                    // the stamp's length of 4 GiB - 1 says. Not 0: a program that reads
+                    // `NUM_RECORDS` as a number (`GetDimensions`, `v_cmpx_gt_u32 exec, s2,
+                    // v0` before a store: `grass_batch:CS_BatchReadback` 4af2ea470b24d1b9)
+                    // gets the stamp's `size / stride` (`counted_views.rs`), and 0 made the
+                    // translation skip every store the console made.
+                    // `ARCHDIFF_STAMP_LEN0=1`: the old length 0.
                     (Side::Native, _) => 0x1002_4fac,
-                    (Side::Stamped, _) => 0,
+                    (Side::Stamped, _) if std::env::var_os("ARCHDIFF_STAMP_LEN0").is_some() => 0,
+                    (Side::Stamped, _) => u32::MAX,
                 };
             }
         }

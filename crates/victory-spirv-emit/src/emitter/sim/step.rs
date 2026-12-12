@@ -305,6 +305,18 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
                     }
                 }
             }
+            // `OpImageGather`: the four texels' channel `component`, each the host's texel channel
+            // (what the reference's `image_gather4*` answers).
+            if i.op == 96 {
+                let (coord, component) = (words_of(&inv.get(o[3])), inv.get(o[4]).u());
+                if let Val::Comp(parts) = &mut v {
+                    for part in parts.iter_mut() {
+                        if let Some(x) = hooks.texel_at(i.op, component, &coord) {
+                            *part = match part { Val::Int(_) => Val::Int(x.to_bits()), _ => Val::Float(x) };
+                        }
+                    }
+                }
+            }
             inv.vals.insert(o[1], v);
         }
         99 => {

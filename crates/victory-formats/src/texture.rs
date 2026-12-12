@@ -32,6 +32,9 @@
 
 use std::sync::OnceLock;
 
+#[path = "texture_xor_walk.rs"]
+mod xor_walk;
+
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);
@@ -936,6 +939,9 @@ impl Layout {
     /// arithmetic takes. The pattern tables it reads are
     /// [`Layout::pattern_tables`]. `None` where `detile` would fail, and for
     /// layouts whose offsets do not fit 32 bits (the shader's arithmetic).
+    /// `None` for the XOR modes too: their address bits mix x, y and z, which
+    /// the shader's separable column/row tables cannot express (the CPU walks
+    /// them, `texture_xor_walk`).
     pub fn detile_params(&self, mip: u32, slice: u32) -> Option<DetileParams> {
         let m = self.mips.get(mip as usize)?;
         let first = if self.desc.dimension == Dimension::Tex3d {
@@ -946,7 +952,11 @@ impl Layout {
         } else {
             slice
         };
-        if first >= self.slices || !self.addressable() || self.size > u64::from(u32::MAX >> 1) {
+        if first >= self.slices
+            || !self.addressable()
+            || self.xor.is_some()
+            || self.size > u64::from(u32::MAX >> 1)
+        {
             return None;
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -1130,7 +1140,7 @@ impl Layout {
         let work_bytes = bytes
             .saturating_mul(m.height as usize)
             .saturating_mul(depth as usize);
-        if DETILE && work_bytes >= crate::detile_parallel::PARALLEL_MIN_BYTES {
+        if DETILE && crate::detile_parallel::worth_splitting(work_bytes) {
             let copy_row = |dst_band: &mut [u8], base: u64, inner: u32, y: u32, linear_row: usize| {
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
@@ -1204,98 +1214,6 @@ impl Layout {
             }
         }
         Ok(())
-    }
-
-    /// [`Layout::walk`] for an XOR mode: runs of elements whose x bits land
-    /// on consecutive address bits, the rest one element at a time.
-    #[allow(clippy::too_many_arguments)]
-    fn walk_xor<const DETILE: bool>(
-        &self,
-        pattern: &XorPattern,
-        src: &[u8],
-        dst: &mut [u8],
-        m: &Mip,
-        first: u32,
-        row_pitch: usize,
-        depth_pitch: usize,
-    ) {
-        let n = self.desc.element_bytes as usize;
-        let element_log2 = n.trailing_zeros();
-        let bits = self.alignment.trailing_zeros() as usize;
-        // x bit i is plain when it alone gives address bit element_log2 + i
-        // and appears in no other address bit.
-        let plain = |i: u32| {
-            let at = (element_log2 + i) as usize;
-            at < bits
-                && pattern[..bits]
-                    .iter()
-                    .enumerate()
-                    .all(|(b, &[px, py, pz])| {
-                        let mine = (px >> i) & 1 != 0;
-                        if b == at {
-                            mine && px == 1 << i && py == 0 && pz == 0
-                        } else {
-                            !mine
-                        }
-                    })
-        };
-        let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
-        let tail_x = m.tail.map_or(0, |t| t.x);
-        let work_bytes = (m.width as usize)
-            .saturating_mul(n)
-            .saturating_mul(m.height as usize)
-            .saturating_mul(m.depth as usize);
-        let copy_xor_row = |dst_band: &mut [u8], y: u32, z: u32, linear_row: usize| {
-            let mut x = 0;
-            while x < m.width {
-                let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
-                    run
-                } else {
-                    1
-                };
-                let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
-                let at = linear_row + x as usize * n;
-                copy_run::<DETILE>(src, dst_band, tiled, at, len as usize * n);
-                x += len;
-            }
-        };
-        if DETILE && work_bytes >= crate::detile_parallel::PARALLEL_MIN_BYTES {
-            if m.depth == 1 && m.height >= 16 {
-                crate::detile_parallel::split_rows(m.height, row_pitch, dst, |y0, y1, band_dst| {
-                    for y in y0..y1 {
-                        copy_xor_row(band_dst, y, 0, (y - y0) as usize * row_pitch);
-                    }
-                });
-                return;
-            } else if m.depth >= 2 {
-                crate::detile_parallel::split_depth(m.depth, depth_pitch, dst, |z0, z1, band_dst| {
-                    for z in z0..z1 {
-                        let slice_off = (z - z0) as usize * depth_pitch;
-                        for y in 0..m.height {
-                            copy_xor_row(band_dst, y, z, slice_off + y as usize * row_pitch);
-                        }
-                    }
-                });
-                return;
-            }
-        }
-        for z in 0..m.depth {
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                let mut x = 0;
-                while x < m.width {
-                    let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
-                        run
-                    } else {
-                        1
-                    };
-                    let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
-                    let at = linear_row + x as usize * n;
-                    copy_run::<DETILE>(src, dst, tiled, at, len as usize * n);
-                    x += len;
-                }
-            }
-        }
     }
 }
 
