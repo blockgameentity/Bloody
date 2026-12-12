@@ -44,6 +44,7 @@ pub(super) fn cast_or_default_view(
             target.format_views.push((rel_mip, storage, view_dxgi, view));
             return Some(raw);
         }
+        refused_cast(&target.image, view_dxgi, storage);
     }
     if rel_mip == 0 {
         return Some(if storage {
@@ -53,6 +54,25 @@ pub(super) fn cast_or_default_view(
         });
     }
     super::placed::view_from_rel(device, target, rel_mip, Plane::Default)
+}
+
+/// Logs (first 16, then powers of two) a view asking for another format than its image's that
+/// [`ImageView::cast_for_dxgi`] refused: the view handed out is the image's own format, so a float
+/// sample of an integer image reads raw bits (the tiled-lighting red-only target, 2026-12-12).
+fn refused_cast(image: &victory_vulkan::image::Image, view_dxgi: u32, storage: bool) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let d = image.description();
+    let Some(want) = victory_vulkan::format::from_console(view_dxgi) else { return };
+    if want == d.format {
+        return;
+    }
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            n, view_dxgi, ?want, image_format = ?d.format, mutable = d.mutable_format, storage,
+            "a view's format cast was refused: the image's own format is viewed instead"
+        );
+    }
 }
 
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
