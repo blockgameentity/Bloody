@@ -36,6 +36,11 @@ fn cost_dump() {
             }
         }
         let native = victory_shader::gfx10::decode(&e.program.code).map(|l| l.len()).unwrap_or(0);
+        // `ARCHDIFF_ASM=<dir>`: the native listing as `<hash>.s`.
+        if let (Ok(dir), Ok(list)) = (std::env::var("ARCHDIFF_ASM"), victory_shader::gfx10::decode(&e.program.code)) {
+            let text: String = list.iter().map(|i| format!("{:5x}  {}\n", i.offset, i.text(e.program.wave64))).collect();
+            std::fs::write(format!("{dir}/{}.s", e.hash), text).unwrap();
+        }
         let t = victory_shader::emit::with_host_max_wave(host, || {
             victory_shader::emit::with_program(&e.hash, || crate::driver::translate_program(&e.program))
         });

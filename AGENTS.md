@@ -143,6 +143,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `write mask: a multi-target pipeline keeps RT0 channels: ...` (G-buffer pipelines with RT0 != 0xf), `write masks:`
   summary (RT0 histogram). `VICTORY_TARGET_MASK=0` = old (every channel), `=<N>` = fixed position; frame dumps show
   each pass's `writes=[...]`.
+- **Dual-source blending, 2026-12-12, CPU-proved only.** Transparent draws into the lit HDR target (`PS_Textured_Eight`,
+  `PS_Textured`, `PS_AlphaTransmission`, ptfx, glass; `bs3` capture) blend `[ONE, SRC1_COLOR, ADD, ONE, SRC1_ALPHA, ADD]`:
+  the CB takes `mrt1` as source 1 of target 0, and our `mrt1` was `Location 1`, so source 1 was undefined. Now
+  (`victory-gpu/src/pipeline/dual_source.rs`): a bind whose RT0 blend reads `SRC1_*` on a device with `dualSrcBlend` is
+  its own pipeline key, GPL fragment part (`<hash>|dual`) and warm entry (`hot-pipeline|g|...|dual`); its pixel module is
+  rewritten at pipeline creation (`dual_source_spirv.rs`, word-level: `Location 1` -> `Location 0 Index 1`, outputs at 2+
+  become `Private`), targets 1..7 get write mask 0. Translations, the translator hash and every other pipeline key are
+  unchanged (no re-warm). No `dualSrcBlend` or `VICTORY_DUAL_SOURCE=0`: `SRC1_*` read as `SRC_*` (`dual_source.fallback`).
+  Log: `dual-source blending: SRC1_* factors ...` (once), `dual-source variant: pixel shader mrt1 is Location 0 Index 1`;
+  counters `dual_source.{rewritten,unchanged,refused,fallback}`.
 - **Update 2026-12-12 (`dl1`, `bs3` capture; supersedes "tile classification" below as the first thing to fix).**
   (1) **The lit HDR target holds only red**: pass `VS_TiledLighting`/`TL_PS_*` (`#72`) has channel maxima R 1, G 0, B 0
   in every plain run since at least 2026-12-11 15:50 (and `#88..#92` copy it); with `VICTORY_FRAGMENT_TEST=id` all
@@ -185,6 +195,14 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   recovers) and *starved* (nothing handed over). Opt-in A/B: `VICTORY_RING_DEPTH=2` (banks, submission k waits for
   k-2) together with `VICTORY_FENCE_ASYNC=1` (Signal told when the GPU passed it); depth without async fences risks
   the title overwriting in-flight data (the likely end of the 2026-12-11 rotating-ring run).
+- **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
+  through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
+  backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
+  Root-parameter slices are stamped by the submission that carries them (`slice_carry`). Read `xqueue.*` in
+  `counters-*.json`, `slice_skips_pending`/`slice_abandoned`/`slice_forced_pending` beside `slice_overwrites_inflight` in
+  the GPU stats (`VICTORY_GPU_STATS`), and the third `perf queue` line (compute lane ms, ms beside graphics, cross-lane
+  waits). On the bs3 capture the 20 leading compute submissions are all needed by direct sub 21 (image hazards): expect
+  little overlap on that frame.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining

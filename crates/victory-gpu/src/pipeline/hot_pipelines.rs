@@ -14,7 +14,8 @@
 //! ```
 //!
 //! `g|<colour formats>|<depth format or ->|<topology class>|<input elements as
-//! format:offset:slot>|<stage:hash,...>`. Rect-list variants are a topology
+//! format:offset:slot>|<stage:hash,...>`, then `|dual` for the
+//! dual-source variant only (`dual_source`). Rect-list variants are a topology
 //! class and need no field of their own. [`build`] runs the same `make` a
 //! bind runs (same device, layout and caches), so what it compiles is what
 //! the run's async compile would have, and the driver's cache is hit.
@@ -38,6 +39,9 @@ pub enum Entry {
         elements: Vec<(u32, u32, u32)>,
         /// `(stage, shader hash)`.
         shaders: Vec<(String, String)>,
+        /// The dual-source variant (`super::dual_source`): a trailing `|dual` field, absent
+        /// otherwise, so every other line reads as it did.
+        dual: bool,
     },
     Compute {
         hash: String,
@@ -49,10 +53,10 @@ impl Entry {
     pub fn format(&self) -> String {
         match self {
             Entry::Compute { hash } => format!("{MARK}c|{hash}"),
-            Entry::Graphics { color, depth, topology, elements, shaders } => {
+            Entry::Graphics { color, depth, topology, elements, shaders, dual } => {
                 let join = |it: Vec<String>, sep: &str| it.join(sep);
                 format!(
-                    "{MARK}g|{}|{}|{topology}|{}|{}",
+                    "{MARK}g|{}|{}|{topology}|{}|{}{}",
                     join(color.iter().map(i32::to_string).collect(), ","),
                     depth.map_or("-".to_owned(), |d| d.to_string()),
                     if elements.is_empty() {
@@ -61,6 +65,7 @@ impl Entry {
                         join(elements.iter().map(|(f, o, s)| format!("{f}:{o}:{s}")).collect(), ";")
                     },
                     join(shaders.iter().map(|(s, h)| format!("{s}:{h}")).collect(), ","),
+                    if *dual { "|dual" } else { "" },
                 )
             }
         }
@@ -121,12 +126,18 @@ pub fn parse_line(line: &str) -> Option<Entry> {
                         .then(|| (stage.to_owned(), hash.to_ascii_lowercase()))
                 })
                 .collect::<Option<Vec<_>>>()?;
+            let dual = match f.next() {
+                None => false,
+                Some("dual") => true,
+                Some(_) => return None,
+            };
             (!shaders.is_empty() && f.next().is_none()).then_some(Entry::Graphics {
                 color,
                 depth,
                 topology,
                 elements,
                 shaders,
+                dual,
             })
         }
         _ => None,
@@ -176,8 +187,9 @@ pub(crate) fn note_graphics(
     depth: Option<i32>,
     topology: u32,
     elements: &[(u32, u32, u32)],
+    dual: bool,
 ) {
-    tracing::info!("{}", Entry::graphics(shaders, color, depth, topology, elements).format());
+    tracing::info!("{}", Entry::graphics(shaders, color, depth, topology, elements, dual).format());
 }
 
 impl Entry {
@@ -188,6 +200,7 @@ impl Entry {
         depth: Option<i32>,
         topology: u32,
         elements: &[(u32, u32, u32)],
+        dual: bool,
     ) -> Entry {
         Entry::Graphics {
             color: color.to_vec(),
@@ -195,6 +208,7 @@ impl Entry {
             topology,
             elements: elements.to_vec(),
             shaders: shaders.iter().map(|s| (s.stage.to_owned(), s.hash().to_owned())).collect(),
+            dual,
         }
     }
 }
@@ -220,6 +234,7 @@ mod tests {
                 ("vertex".into(), "5fdfc8d9993a7b3b".into()),
                 ("pixel".into(), "a65d3d1c7388e353".into()),
             ],
+            dual: false,
         }
     }
 
@@ -234,6 +249,15 @@ mod tests {
                 topology: 0,
                 elements: vec![],
                 shaders: vec![("pixel".into(), "a65d3d1c7388e353".into())],
+                dual: false,
+            },
+            {
+                let mut e = gfx();
+                if let Entry::Graphics { dual, .. } = &mut e {
+                    *dual = true;
+                }
+                assert!(e.format().ends_with("|dual"), "{}", e.format());
+                e
             },
             Entry::Compute { hash: "40e9956a6e4ab26a".into() },
         ];

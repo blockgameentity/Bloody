@@ -88,6 +88,8 @@ pub struct Extensions {
     pub mesh_shader: bool,
     /// `shaderFloat16` (1/64 rate on Pascal; `VICTORY_F16=f32` lowers packed f16 ALU to singles).
     pub shader_float16: bool,
+    /// `dualSrcBlend` enabled: `SRC1_*` blend factors read a pixel shader's `Location 0 Index 1`.
+    pub dual_src_blend: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,
@@ -225,6 +227,7 @@ impl Extensions {
             maintenance6 = self.maintenance6,
             pipeline_binary = self.pipeline_binary,
             mesh_shader = self.mesh_shader,
+            dual_src_blend = self.dual_src_blend,
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());

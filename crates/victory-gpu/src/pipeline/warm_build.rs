@@ -193,10 +193,10 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                                 Some(sh) => usize::from(!super::compute::warm(vec![sh])),
                                 None => 2,
                             },
-                            Entry::Graphics { color, depth, topology, elements, shaders } => {
+                            Entry::Graphics { color, depth, topology, elements, shaders, dual } => {
                                 let all: Option<Vec<_>> = shaders.iter().map(|(st, h)| shader_of(st, h)).collect();
                                 match all {
-                                    Some(all) => usize::from(!super::vulkan::warm(&all, color, *depth, *topology, elements)),
+                                    Some(all) => usize::from(!super::vulkan::warm(&all, color, *depth, *topology, elements, *dual)),
                                     None => 2,
                                 }
                             }

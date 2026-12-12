@@ -14,7 +14,7 @@ mod boot_patch_run;
 mod native_1440p;
 #[path = "pc_graphics.rs"]
 #[allow(dead_code)]
-mod pc_graphics;
+pub(crate) mod pc_graphics;
 #[path = "run_dlls.rs"]
 mod run_dlls;
 #[cfg(all(windows, feature = "diagnostics"))]

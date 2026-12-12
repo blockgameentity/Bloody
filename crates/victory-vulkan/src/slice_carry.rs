@@ -1,0 +1,142 @@
+//! Which submission carries a root-parameter slice, on which lane, and when a
+//! writer coming round the ring may reuse it.
+//!
+//! A slice used to be stamped, when written, with "the graphics queue's next
+//! value". That is the carrier only if the list is submitted next on the
+//! graphics queue. A list recorded early and submitted later, a list on the
+//! async compute lane, or one held behind a title `Wait` (`victory-gpu`'s
+//! `record::xqueue`) is carried by another value, possibly of another
+//! timeline, so the ring's wait could come back while the GPU still read it.
+//!
+//! Now a write stamps the slice *pending* (with its ring lap), and the
+//! submission that carries it stamps it when it is issued, with its own lane
+//! and value ([`carried`]; per lane, the highest). A writer that laps onto a
+//! slice ([`claim`]):
+//! - pending from the previous lap: skips it (its submission is not issued, so
+//!   nothing could be waited for; the writer may be the very thread that
+//!   would issue it), and takes the next slice;
+//! - pending from an older lap: abandoned (a list recorded and never
+//!   submitted, or one held for a whole lap), reused and counted;
+//! - carried: waits until both lanes have reached their stamps.
+//!
+//! [`claim`] is pure: `record::xqueue`'s simulator runs the same rule.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The bit of a graphics stamp that marks a slice written and not carried yet.
+pub const PENDING: u64 = 1 << 63;
+
+/// The graphics stamp of a slice written in ring lap `lap`, not carried yet.
+pub const fn pending(lap: u64) -> u64 {
+    PENDING | (lap & !PENDING)
+}
+
+/// What a writer in ring lap `lap` does with a slice stamped `stamps`
+/// (`[graphics, compute]`), the lanes having completed `done`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Never used, or every carrier is complete.
+    Free,
+    /// Written by an older lap and never carried: reused.
+    Abandoned,
+    /// Written by the previous lap and not carried yet: take another slice.
+    Skip,
+    /// Carried by work the GPU has not finished: wait for these values (0 =
+    /// nothing on that lane), then reuse.
+    Wait([u64; 2]),
+}
+
+/// See [`Claim`].
+pub fn claim(stamps: [u64; 2], lap: u64, done: [u64; 2]) -> Claim {
+    let [g, c] = stamps;
+    if g & PENDING != 0 {
+        let then = g & !PENDING;
+        return if then + 1 >= lap { Claim::Skip } else { Claim::Abandoned };
+    }
+    let need = [if g > done[0] { g } else { 0 }, if c > done[1] { c } else { 0 }];
+    if need == [0, 0] { Claim::Free } else { Claim::Wait(need) }
+}
+
+/// The stamps a slice gets when carried by `value` on `lane` (0 graphics, 1
+/// compute): per lane the highest; a pending graphics stamp is replaced.
+pub fn carry(stamps: [u64; 2], lane: usize, value: u64) -> [u64; 2] {
+    let [g, c] = stamps;
+    let g = if g & PENDING != 0 { 0 } else { g };
+    if lane == 0 { [g.max(value), c] } else { [g, c.max(value)] }
+}
+
+const SLICES: usize = crate::pipeline::PARAMETERS_SLICES as usize;
+
+/// Per slice: graphics stamp (or pending), compute stamp, lap last written.
+static GRAPHICS: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
+static COMPUTE: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
+static LAP: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
+
+pub(crate) static SKIPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ABANDONED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CARRIED_STALE: AtomicU64 = AtomicU64::new(0);
+/// Writers that skipped 64 pending slices in a row and took the last anyway.
+pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
+
+/// The stamps of slice `idx`.
+pub(crate) fn stamps(idx: usize) -> [u64; 2] {
+    [GRAPHICS[idx].load(Relaxed), COMPUTE[idx].load(Relaxed)]
+}
+
+/// Slice `idx` was written in lap `lap`: pending until a submission carries it.
+pub(crate) fn written(idx: usize, lap: u64) {
+    LAP[idx].store(lap, Relaxed);
+    COMPUTE[idx].store(0, Relaxed);
+    GRAPHICS[idx].store(pending(lap), Relaxed);
+}
+
+/// The lap slice `idx` was last written in: what a list notes beside the index.
+pub fn lap_of(idx: usize) -> u64 {
+    LAP.get(idx).map_or(0, |l| l.load(Relaxed))
+}
+
+/// The slices `(idx, lap)` were carried by `value` on `lane` (0 graphics, 1
+/// compute). A slice rewritten since (another lap) is left alone.
+pub fn carried(slices: &[(u32, u64)], lane: usize, value: u64) {
+    for &(idx, lap) in slices {
+        let idx = idx as usize;
+        if idx >= SLICES || value == 0 {
+            continue;
+        }
+        if LAP[idx].load(Relaxed) != lap {
+            CARRIED_STALE.fetch_add(1, Relaxed);
+            continue;
+        }
+        let [g, c] = carry(stamps(idx), lane, value);
+        COMPUTE[idx].store(c, Relaxed);
+        GRAPHICS[idx].store(g, Relaxed);
+    }
+}
+
+/// `(skips, abandoned, carried after a rewrite)` so far.
+pub fn counts() -> (u64, u64, u64, u64) {
+    (SKIPS.load(Relaxed), ABANDONED.load(Relaxed), CARRIED_STALE.load(Relaxed), FORCED.load(Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_slice_is_skipped_for_one_lap_then_abandoned() {
+        assert_eq!(claim([pending(3), 0], 4, [0, 0]), Claim::Skip);
+        assert_eq!(claim([pending(3), 0], 5, [0, 0]), Claim::Abandoned);
+        assert_eq!(claim([0, 0], 1, [0, 0]), Claim::Free);
+    }
+
+    #[test]
+    fn a_carried_slice_waits_for_both_lanes() {
+        let s = carry(carry([pending(1), 0], 1, 7), 0, 9);
+        assert_eq!(s, [9, 7]);
+        assert_eq!(claim(s, 2, [9, 6]), Claim::Wait([0, 7]));
+        assert_eq!(claim(s, 2, [8, 7]), Claim::Wait([9, 0]));
+        assert_eq!(claim(s, 2, [9, 7]), Claim::Free);
+        // Carried on compute only: graphics owes nothing.
+        assert_eq!(carry([pending(1), 0], 1, 4), [0, 4]);
+    }
+}

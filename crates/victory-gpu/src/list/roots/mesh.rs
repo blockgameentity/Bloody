@@ -17,5 +17,7 @@ pub(crate) fn publish_with(list: crate::list::This, extra: &[(u32, u64)]) -> Opt
     let (words, _) = device_words(&roots, &consts, None);
     let mut words: Vec<(u32, u64)> = words.into_iter().filter(|(s, _)| !extra.iter().any(|(e, _)| e == s)).collect();
     words.extend_from_slice(extra);
-    Some(victory_vulkan::pipeline::write_parameters(&words))
+    let at = victory_vulkan::pipeline::write_parameters(&words);
+    super::carry::note(list as usize, at);
+    Some(at)
 }

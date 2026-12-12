@@ -21,6 +21,7 @@ pub mod ledger;
 pub mod policy;
 pub mod title;
 pub mod uma;
+pub mod vram;
 
 /// The unit everything is tracked in: the console's 64 KiB page.
 pub const GRANULE: u64 = 64 << 10;

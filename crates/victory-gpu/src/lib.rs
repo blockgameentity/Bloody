@@ -92,6 +92,7 @@ mod table_watch;
 pub mod framereplay;
 pub mod query;
 pub mod queue;
+mod queue_issue;
 // The switch and the device seam of a NaN/Inf range probe
 // (`VICTORY_RANGE_PROBE`); the classification and the report it feeds are
 // portable and live in `victory_formats::range_probe`. Nothing calls it.
@@ -172,6 +173,13 @@ pub fn world_drawn() -> bool {
 /// pages of `va..va+len`" (`VICTORY_DEVMEM`, which must protect every view).
 pub fn set_title_memory_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
     devmem::set_views(f);
+}
+
+/// Registers the title memory manager's answer to "every address that shows bytes
+/// `offset..offset+len` of backing `backing`" (`PhysRun::backing`; `VICTORY_VRAM_POOL` protects
+/// every view of a chunk it serves from VRAM).
+pub fn set_title_memory_backing_views(f: fn(u64, u64, u64) -> Vec<(u64, u64)>) {
+    phys::vram::set_backing_views(f);
 }
 
 /// The SIGSEGV hook for `VICTORY_DEVMEM` (register with

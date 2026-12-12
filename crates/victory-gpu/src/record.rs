@@ -37,10 +37,11 @@ mod hang;
 mod shared;
 use hang::describe;
 pub mod submit2;
+pub mod xqueue;
 pub use shared::{
     COMPUTE_SUBMITTING, SUBMITTING, Shared, SlotWait, contention, contention_line,
 };
-pub use submit2::{CrossQueueSync, QueueLane, async_compute_enabled};
+pub use submit2::{QueueLane, async_compute_enabled};
 
 /// One command list: what a console title records into.
 ///

@@ -315,6 +315,9 @@ pub fn fields() -> Vec<(String, u64)> {
     let (deferred, at_once) = crate::fence_async::counts();
     out.push(("fence_async.deferred".into(), deferred));
     out.push(("fence_async.at_once".into(), at_once));
+    for (name, n) in crate::record::xqueue::counts() {
+        out.push((format!("xqueue.{name}"), n));
+    }
     if let Some(n) = victory_vulkan::sanitize::refused_evidence() {
         out.push(("ptr_guard.refused".into(), n));
     }
@@ -323,6 +326,10 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     #[cfg(target_os = "linux")]
     for (name, n) in crate::phys::counts() {
+        out.push((format!("phys.{name}"), n));
+    }
+    #[cfg(target_os = "linux")]
+    for (name, n) in crate::phys::vram::counts() {
         out.push((format!("phys.{name}"), n));
     }
     out.push(("ucrt_heap_mib".into(), victory_core::arena::ucrt_live_bytes() >> 20));

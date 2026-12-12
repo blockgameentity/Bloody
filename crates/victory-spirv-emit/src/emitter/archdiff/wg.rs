@@ -204,8 +204,8 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     // `ARCHDIFF_POISON=<seed>`: variables read before any store hold random bits per host subgroup.
     let poison: Option<u64> = std::env::var("ARCHDIFF_POISON").ok().and_then(|v| v.parse().ok());
     let g = catch_unwind(AssertUnwindSafe(|| match poison {
-        Some(s) => crate::emitter::sim::with_poison(s, || group::run_group(&module, &invocations, subgroup, width, &mut hooks)),
-        None => group::run_group(&module, &invocations, subgroup, width, &mut hooks),
+        Some(s) => crate::emitter::sim::with_poison(s, || group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width), &mut hooks)),
+        None => group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width), &mut hooks),
     }))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
 

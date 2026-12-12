@@ -97,9 +97,12 @@ pub fn key(salt: &str, state: &str, stages: &[Stage<'_>]) -> String {
 pub fn state_text(entry: &Entry) -> String {
     match entry {
         Entry::Compute { .. } => "c".to_owned(),
-        Entry::Graphics { color, depth, topology, elements, shaders } => {
+        Entry::Graphics { color, depth, topology, elements, shaders, dual } => {
             let stages: Vec<&str> = shaders.iter().map(|(s, _)| s.as_str()).collect();
-            format!("g {color:?} {depth:?} {topology} {elements:?} {stages:?}")
+            // The dual-source variant builds a rewritten pixel module (`dual_source`, version 1 of the
+            // rewrite); every other entry keeps the text, and so the key, it had.
+            let dual = if *dual { " dual-source-v1" } else { "" };
+            format!("g {color:?} {depth:?} {topology} {elements:?} {stages:?}{dual}")
         }
     }
 }
@@ -204,6 +207,7 @@ mod tests {
             topology: 3,
             elements: vec![(34, 0, 0)],
             shaders: vec![("vertex".into(), h.into()), ("pixel".into(), "bbbbbbbbbbbbbbbb".into())],
+            dual: false,
         }
     }
 
@@ -239,6 +243,14 @@ mod tests {
         }
         let state = entry_key(&other, &c, "t1", |_, c| Some((vec![c[0]], vec![7]))).unwrap().unwrap();
         assert_ne!(a, state);
+        // The dual-source variant is another key; the plain entry keeps the text it always had.
+        assert_eq!(state_text(&gfx("aaaaaaaaaaaaaaaa")), "g [97] None 3 [(34, 0, 0)] [\"vertex\", \"pixel\"]");
+        let mut dual = gfx("aaaaaaaaaaaaaaaa");
+        if let Entry::Graphics { dual: d, .. } = &mut dual {
+            *d = true;
+        }
+        let dual = entry_key(&dual, &c, "t1", |_, c| Some((vec![c[0]], vec![7]))).unwrap().unwrap();
+        assert_ne!(a, dual);
     }
 
     #[test]

@@ -13,10 +13,14 @@
 //! - **starved**: it had not waited: the CPU was elsewhere (the title's own
 //!   work, a capture on the present thread) and handed nothing over.
 //!
-//! Plus how often the queue had run dry when a submission arrived (`behind` 0).
+//! Plus how often the queue had run dry when a submission arrived (`behind` 0),
+//! and on async compute runs the compute lane's GPU time, how much of it ran
+//! beside graphics marks, and the cross-lane waits (`overlap`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+mod overlap;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueCost {
@@ -35,6 +39,8 @@ pub struct QueueCost {
     pub dry: usize,
     pub wait_ms: f64,
     pub exec_ms: Vec<f64>,
+    /// The compute lane (async compute runs; `submits` 0 otherwise).
+    pub compute: overlap::Overlap,
     /// Submissions with GPU marks.
     pub with_gpu: usize,
 }
@@ -66,9 +72,41 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
     let mut subs: Vec<(u64, Sub)> = Vec::new();
     let mut gpu: HashMap<u64, (u64, u64, u64)> = HashMap::new();
     let mut presents = 0usize;
+    // Both lanes, for the compute lane's overlap (`overlap`).
+    let mut lane_subs: [HashSet<u64>; 2] = Default::default();
+    let mut lane_gpu: [HashMap<u64, (u64, u64)>; 2] = Default::default();
+    let mut waits: Vec<(usize, u64)> = Vec::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split_ascii_whitespace().collect();
         let num = |i: usize| f.get(i).and_then(|s| s.parse::<u64>().ok());
+        let lane = match f.get(1).copied() {
+            Some("g") => Some(0),
+            Some("c") => Some(1),
+            _ => None,
+        };
+        match (f.first().copied(), lane) {
+            (Some("S"), Some(l)) if f.len() >= 8 => {
+                if let (Some(value), Some(enter_us)) = (num(2), num(3))
+                    && enter_us >= a
+                    && enter_us <= b
+                {
+                    lane_subs[l].insert(value);
+                }
+            }
+            (Some("G"), Some(l)) if f.len() >= 7 => {
+                if let (Some(value), Some(first), Some(last)) = (num(2), num(4), num(5)) {
+                    let e = lane_gpu[l].entry(value).or_insert((u64::MAX, 0));
+                    e.0 = e.0.min(first);
+                    e.1 = e.1.max(last);
+                }
+            }
+            (Some("W"), Some(l)) => {
+                if let Some(value) = num(2) {
+                    waits.push((l, value));
+                }
+            }
+            _ => {}
+        }
         match f.first().copied() {
             Some("S") if f.get(1) == Some(&"g") && f.len() >= 8 => {
                 let (Some(value), Some(enter_us)) = (num(2), num(3)) else { continue };
@@ -103,7 +141,8 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
     }
     subs.sort_by_key(|(v, _)| *v);
     let frames = if presents > 0 { presents as f64 } else { frames.unwrap_or(0.0) };
-    let mut q = QueueCost { frames, submits: subs.len(), ..QueueCost::default() };
+    let compute = overlap::measure([&lane_subs[0], &lane_subs[1]], [&lane_gpu[0], &lane_gpu[1]], &waits);
+    let mut q = QueueCost { frames, submits: subs.len(), compute, ..QueueCost::default() };
     for (i, (value, s)) in subs.iter().enumerate() {
         q.lists += s.lists;
         q.wait_ms += s.wait_us as f64 / 1e3;
@@ -166,13 +205,24 @@ impl QueueCost {
             self.starved_gaps,
             100.0 * self.with_gpu as f64 / n,
         ));
+        let c = &self.compute;
+        if c.submits > 0 {
+            out.push(format!(
+                "perf queue    compute lane {} submits/frame, GPU {} ms/frame, {} ms/frame beside graphics ({:.0}% overlapped) | {} cross-lane waits/frame",
+                self.per_frame(c.submits as f64),
+                self.per_frame(c.span_ms),
+                self.per_frame(c.beside_ms),
+                if c.span_ms > 0.0 { 100.0 * c.beside_ms / c.span_ms } else { 0.0 },
+                self.per_frame(c.cross_waits as f64),
+            ));
+        }
         out
     }
 
     pub fn json(&self) -> String {
         let pf = |v: f64| if self.frames >= 1.0 { format!("{:.3}", v / self.frames) } else { "null".to_owned() };
         format!(
-            "{{\"frames\":{:.1},\"submits\":{},\"lists\":{},\"span_ms_frame\":{},\"timed_ms_frame\":{},\"serial_gap_ms_frame\":{},\"starved_gap_ms_frame\":{},\"serial_gaps\":{},\"starved_gaps\":{},\"dry\":{},\"wait_ms_frame\":{},\"exec_p50_ms\":{:.3},\"with_gpu\":{}}}",
+            "{{\"frames\":{:.1},\"submits\":{},\"lists\":{},\"span_ms_frame\":{},\"timed_ms_frame\":{},\"serial_gap_ms_frame\":{},\"starved_gap_ms_frame\":{},\"serial_gaps\":{},\"starved_gaps\":{},\"dry\":{},\"wait_ms_frame\":{},\"exec_p50_ms\":{:.3},\"with_gpu\":{},\"compute_submits\":{},\"compute_span_ms_frame\":{},\"compute_beside_ms_frame\":{},\"cross_waits\":{}}}",
             self.frames,
             self.submits,
             self.lists,
@@ -185,7 +235,11 @@ impl QueueCost {
             self.dry,
             pf(self.wait_ms),
             median(&self.exec_ms),
-            self.with_gpu
+            self.with_gpu,
+            self.compute.submits,
+            pf(self.compute.span_ms),
+            pf(self.compute.beside_ms),
+            self.compute.cross_waits
         )
     }
 }
@@ -229,6 +283,19 @@ S c 9 1003000 0 1 1 0
         assert!(lines.contains("2.0 submits/frame"), "{lines}");
         assert!(lines.contains("0.5 ms/frame serial"), "{lines}");
         assert!(lines.contains("4.0 ms/frame starved"), "{lines}");
+        assert!(lines.contains("compute lane 0.5 submits/frame, GPU 0.0 ms/frame"), "compute 9 has no marks: {lines}");
+    }
+
+    #[test]
+    fn the_compute_lane_line_measures_time_beside_graphics() {
+        let t = format!("{T}G c 9 0 5000000 7000000 2000\nW c 9 2 0\n");
+        let q = compute(&t, 1.0, 2.0, None).unwrap();
+        assert_eq!(q.submits, 4);
+        // Compute 5..7 ms beside graphics 4..6.5 ms: 1.5 ms of 2.
+        assert!((q.compute.beside_ms - 1.5).abs() < 1e-9, "{q:?}");
+        let lines = q.lines().join("\n");
+        assert!(lines.contains("compute lane 0.5 submits/frame, GPU 1.0 ms/frame, 0.8 ms/frame beside graphics (75% overlapped) | 0.5 cross-lane waits/frame"), "{lines}");
+        assert!(q.json().contains("\"compute_submits\":1,"), "{}", q.json());
     }
 
     #[test]

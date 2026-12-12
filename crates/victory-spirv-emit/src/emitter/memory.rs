@@ -9,10 +9,7 @@ use victory_shader::resource::{Address, CODE, REGISTER, Site, Source};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::buffer_atomic::Rmw;
-use super::d16::d16_channels;
-use super::names::{ReadValue, WHOLE_DWORD, dwords, typed_dwords};
-use super::typed::Packed;
+use super::names::dwords;
 use super::{Emitter, unsupported};
 use crate::Error;
 
@@ -131,6 +128,19 @@ impl<'a> Emitter<'a> {
                 }
                 (base_u64, offset)
             }
+            // `VICTORY_LOAD_BOUNDS`: the hardware's per-dword rule (`load_bounds.rs`); it keeps
+            // its own (guarded) path when `VICTORY_VIEW_DIRECT` is on too.
+            AccessBase::Table(table_addr) if self.load_bounds_on() => {
+                let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
+                let no_soff = matches!(soffset, Operand::Scalar { code: 125, .. } | Operand::Const(128));
+                let imm = *smem_off as u32;
+                let imm = if self.offsets_unclamped() { imm } else { imm.min(IMPORT_SPAN as u32) };
+                let at = (offset, no_soff.then_some(imm));
+                let lo = b.module().bound();
+                let out = self.smem_table_bounded(b, inst, table_addr, at, n, code);
+                self.smem_ids.push((lo, b.module().bound()));
+                return out;
+            }
             // `VICTORY_VIEW_DIRECT`: one resolve, then the access under the view's bound.
             AccessBase::Table(table_addr) if self.view_direct() => {
                 let stride = b.constant_u32(u32::from(n) * DWORD);
@@ -158,282 +168,6 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    /// MUBUF/MTBUF: a typed buffer access through a descriptor's address.
-    ///
-    /// The console's descriptors hold the base address of the memory they
-    /// describe, and the tracer resolves which root parameter that came
-    /// from, so the access is the same `OpLoad`/`OpStore` through a physical
-    /// pointer a flat access is. `buffer_load_dwordx3` reads three dwords
-    /// the way `global_load_dwordx3` does, which is why only the field
-    /// shape differs.
-    fn buffer(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
-        let Fields::Buffer {
-            data,
-            addr,
-            soffset,
-            offset: constant,
-            offen,
-            idxen,
-            format,
-            cache,
-            ..
-        } = &inst.fields
-        else {
-            return Err(unsupported(inst));
-        };
-        let name = inst.name();
-        let storing = name.starts_with("buffer_store_");
-        let d16 = if format.is_none() {
-            d16_channels(name)
-        } else {
-            None
-        };
-        let rmw = if name.starts_with("buffer_atomic_") {
-            Some(Rmw::of(name).ok_or_else(|| unsupported(inst))?)
-        } else {
-            None
-        };
-        // A typed access reads its channels through the descriptor's data
-        // format, which the instruction names by number. A format whose
-        // channels share one dword is converted channel by channel out of that
-        // dword ([`super::typed`]); one whose channels are whole dwords needs
-        // no conversion and is the plain dword access; anything else is
-        // refused naming the format, so the tally says what is left.
-        // A `d16` form returns half pairs, which the conversion below does not make.
-        let packed = format
-            .and_then(Packed::of)
-            .filter(|_| !storing && !name.contains("_d16"));
-        let n = match (packed, *format) {
-            _ if rmw.is_some() => 1,
-            _ if d16.is_some() => d16.unwrap_or(1),
-            // A packed format's value is `words()` dwords wide, and every
-            // channel comes out of them.
-            (Some(packed), _) => packed.words(),
-            (None, Some(format)) => match typed_dwords(name, format) {
-                Some(n) => n,
-                None => {
-                    return Err(Error::Unsupported {
-                        offset: inst.machine.offset,
-                        what: super::body::static_name(&format!("{name}, format {format}")),
-                    });
-                }
-            },
-            // MUBUF's typed loads carry no format at all: the descriptor's
-            // data format converts them, and every `Buffer<T>` this title
-            // declares is a buffer of 32-bit elements, so the register holds
-            // the buffer's own dword and the access is the dword one. A
-            // `T` that is not a dword would need the conversion the MTBUF
-            // forms are refused for, and this path cannot tell the two apart.
-            (None, None) if name.contains("format_") => {
-                typed_dwords(name, WHOLE_DWORD).ok_or_else(|| unsupported(inst))?
-            }
-            (None, None) => dwords(name).ok_or_else(|| unsupported(inst))?,
-        };
-        let is_mubuf_format = format.is_none() && d16.is_none() && name.contains("format_");
-        let mut in_code = false;
-        let access_base = self.access_base(inst)?;
-        let default_stride = b.constant_u32(u32::from(n) * DWORD);
-        let allow_fallback = !storing && rmw.is_none();
-        // `VICTORY_VIEW_DIRECT`: base, bound and stride from one resolve (`view_direct`).
-        let view = match access_base {
-            AccessBase::Table(t) if self.view_direct() => Some(self.resolve_table_view(b, inst, t, allow_fallback, default_stride)?),
-            _ => None,
-        };
-        let bounded_load = view.is_none() && allow_fallback && super::view_bounds::enabled();
-        // Resolve the view's element stride once when `idxen` or MUBUF
-        // `buffer_{load,store}_format_*` needs it (e.g. `buffer_store_format_xyzw`
-        // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
-        // For loads, combine address + stride into one `ptr_check_admits` call.
-        let mut resolved_table_base: Option<Id> = view.map(|v| v.base);
-        let table_stride = if (*idxen || is_mubuf_format)
-            && let AccessBase::Table(table_addr) = access_base
-        {
-            if let Some(v) = view {
-                Some(v.stride)
-            } else if allow_fallback && !bounded_load {
-                let (base, stride) =
-                    self.resolve_table_load_and_stride(b, inst, table_addr, default_stride)?;
-                resolved_table_base = Some(base);
-                Some(stride)
-            } else {
-                Some(self.resolve_table_stride(b, inst, table_addr, default_stride)?)
-            }
-        } else {
-            None
-        };
-        let format_span = if is_mubuf_format
-            && let Some(stride) = table_stride
-        {
-            let narrower = b.ult(self.types.bool_, stride, default_stride);
-            Some(b.select(self.types.u32_, narrower, stride, default_stride))
-        } else {
-            None
-        };
-        let mut offset = match access_base {
-            AccessBase::Direct(address) => {
-                in_code = address.param == CODE;
-                self.byte_offset(b, address)?
-            }
-            AccessBase::Table(_) => b.constant_u32(0),
-        };
-        if *constant != 0 {
-            let add = b.constant_u32(u32::from(*constant));
-            offset = b.iadd(self.types.u32_, offset, add);
-        }
-        if !matches!(
-            soffset,
-            Operand::Scalar { code: 125, .. } | Operand::Const(128)
-        ) {
-            let bits = self.bits_of(b, inst, *soffset);
-            let add = b.bitcast(self.types.u32_, bits);
-            offset = b.iadd(self.types.u32_, offset, add);
-        }
-        if *idxen {
-            let Operand::Vector { reg, .. } = *addr else {
-                return Err(unsupported(inst));
-            };
-            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(reg))) else {
-                return Err(unsupported(inst));
-            };
-            let idx = b.bitcast(self.types.u32_, value);
-            // Indexed MUBUF (`idxen=true`): `vaddr` is an element index, scaled
-            // by the descriptor's `StructureByteStride` / typed element size
-            // (stamped at `+24` for table views, falling back to `n * 4`).
-            let stride = table_stride.unwrap_or(default_stride);
-            let scaled = b.imul(self.types.u32_, idx, stride);
-            offset = b.iadd(self.types.u32_, offset, scaled);
-        }
-        if *offen {
-            let Operand::Vector { reg, .. } = *addr else {
-                return Err(unsupported(inst));
-            };
-            let off_reg = if *idxen { reg.wrapping_add(1) } else { reg };
-            let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(off_reg))) else {
-                return Err(unsupported(inst));
-            };
-            let bits = b.bitcast(self.types.u32_, value);
-            offset = b.iadd(self.types.u32_, offset, bits);
-        }
-        let base_u64 = match access_base {
-            AccessBase::Direct(address) => {
-                if in_code {
-                    b.constant_u64(0)
-                } else {
-                    self.base_address(b, inst, address)?
-                }
-            }
-            AccessBase::Table(table_addr) => {
-                if let Some(base) = resolved_table_base {
-                    base
-                } else if bounded_load {
-                    let span = match super::subdword::sub_kind(name) {
-                        Some(sub) => b.constant_u32(sub.bits / 8),
-                        None => format_span.unwrap_or(default_stride),
-                    };
-                    let end = self.access_end(b, offset, span);
-                    self.resolve_table_bounded(b, inst, table_addr, end)?
-                } else {
-                    let access_end = if allow_fallback {
-                        b.constant_u32(0)
-                    } else {
-                        let span = format_span.unwrap_or(default_stride);
-                        let end = b.iadd(self.types.u32_, offset, span);
-                        // Guard against 32-bit wraparound: if `end < offset`, pass 0 so
-                        // `resolve_table_address` discards the write.
-                        let wrapped = b.ult(self.types.bool_, end, offset);
-                        let zero32 = b.constant_u32(0);
-                        b.select(self.types.u32_, wrapped, zero32, end)
-                    };
-                    self.resolve_store_base(b, inst, table_addr, allow_fallback, access_end)?
-                }
-            }
-        };
-        if self.view_direct() && !in_code {
-            let root = match access_base {
-                AccessBase::Direct(address) => Some(address),
-                AccessBase::Table(_) => None,
-            };
-            self.bind_view(b, view, root, base_u64);
-        }
-        let Some(Operand::Vector { reg, .. }) = *data else {
-            return Err(unsupported(inst));
-        };
-        if in_code {
-            if storing || rmw.is_some() || d16.is_some() || packed.is_some() {
-                return Err(Error::Unsupported {
-                    offset: inst.machine.offset,
-                    what: "a typed or atomic access to the program's own code",
-                });
-            }
-            return self.code_read(b, offset, n, |k| Reg::V(reg.wrapping_add(k)));
-        }
-        if let Some(sub) = super::subdword::sub_kind(name) {
-            return if storing {
-                self.sub_store(b, inst, sub, (base_u64, offset), reg)
-            } else {
-                self.sub_load(b, sub, (base_u64, offset), reg)
-            };
-        }
-        if let Some(channels) = d16 {
-            return self.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing);
-        }
-        if let Some(rmw) = rmw {
-            return self.buffer_atomic(b, inst, rmw, (base_u64, offset), reg, cache.glc.then_some(reg));
-        }
-        // A packed format: the dword is read once and each channel converted
-        // out of it, which is the console's per-channel conversion.
-        if let Some(packed) = packed {
-            // An element narrower than a dword sits at a byte address: read the
-            // dword that holds it and shift it down.
-            let (offset, shift) = if packed.narrow() {
-                let (aligned, shift) = self.dword_field(b, offset);
-                (aligned, Some(shift))
-            } else {
-                (offset, None)
-            };
-            // The hardware writes only the channels the opcode names
-            // (`_x` .. `_xyzw`): neither the staged dwords nor a channel the
-            // format has beyond them may land in the registers after those.
-            let named = name.rsplit_once("format_").map_or(0, |(_, c)| c.len() as u8);
-            let words = packed.words_for(named);
-            self.guarded_load_u64(b, base_u64, offset, words, |k| Reg::V(reg.wrapping_add(k)))?;
-            let mut raw = Vec::with_capacity(usize::from(words));
-            for k in 0..words {
-                let value = self.read_value(inst, Reg::V(reg.wrapping_add(k)));
-                let bits = self.load_i32(b, value).ok_or_else(|| unsupported(inst))?;
-                let mut bits = b.bitcast(self.types.u32_, bits);
-                if let (0, Some(shift)) = (k, shift) {
-                    bits = b.shift_right_logical(self.types.u32_, bits, shift);
-                }
-                raw.push(bits);
-            }
-            for k in 0..packed.count().min(named) {
-                let channel = self.packed_channel(b, &raw, &packed, k);
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), channel);
-            }
-            // The channels the instruction names and the format lacks.
-            for k in packed.count()..named.min(4) {
-                let value = self.missing_channel(b, &packed, k);
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), value);
-            }
-            return Ok(());
-        }
-        let tail = super::texbuf::Tail {
-            storing,
-            n,
-            reg,
-            format_span,
-            base_u64,
-            offset,
-        };
-        match access_base {
-            AccessBase::Table(table_addr) if super::texbuf::enabled(self.stage()) && super::texbuf::applies_to(name) => {
-                self.buffer_tail_texbuf(b, inst, table_addr, &tail)
-            }
-            _ => self.buffer_plain_tail(b, inst, &tail),
-        }
-    }
-
     /// The address the tracer found for the instruction being emitted.
     pub(super) fn address(&self, inst: &Inst) -> Result<Address, Error> {
         match self.access_base(inst)? {
@@ -443,7 +177,7 @@ impl<'a> Emitter<'a> {
 
     /// Whether this access reads directly from a root parameter or indirectly
     /// through a descriptor loaded out of a descriptor table.
-    fn access_base(&self, inst: &Inst) -> Result<AccessBase, Error> {
+    pub(super) fn access_base(&self, inst: &Inst) -> Result<AccessBase, Error> {
         let site = self.site;
         if let Some((_, address)) = self.res.scalar.iter().find(|(at, _)| *at == site) {
             return Ok(AccessBase::Direct(*address));
@@ -562,7 +296,8 @@ impl<'a> Emitter<'a> {
 
 /// Whether a buffer access uses a root parameter directly or through a
 /// descriptor table slot.
-enum AccessBase {
+#[derive(Clone, Copy)]
+pub(super) enum AccessBase {
     Direct(Address),
     Table(Address),
 }

@@ -32,8 +32,8 @@ fn addr_of(slot: u64) -> u64 {
 
 /// Copies slot `from` over slot `to` whole, as the title's table fill does.
 fn copy(from: u64, to: u64) {
-    // SAFETY: two 32-byte slots.
-    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, 32) };
+    // SAFETY: two 32-byte slots, possibly the same one (`copy`, not `copy_nonoverlapping`).
+    unsafe { std::ptr::copy(from as *const u8, to as *mut u8, 32) };
 }
 
 struct On;

@@ -115,8 +115,14 @@ pub(crate) fn end_in(rows: &[(u64, u64, bool)], address: u64) -> Option<u64> {
     Some(end)
 }
 
-/// [`end_in`] over the live mappings, from a snapshot at most [`TTL`] old.
+/// [`end_in`] over the live mappings, from a snapshot at most [`TTL`] old, ending where a protected
+/// view of a VRAM pool chunk's window ends (`phys::vram::readable_cap`: a span import must not reach
+/// into memory whose bytes are in VRAM).
 pub(crate) fn readable_end(address: u64) -> Option<u64> {
+    crate::phys::vram::readable_cap(address, readable_end_raw(address))
+}
+
+fn readable_end_raw(address: u64) -> Option<u64> {
     let probe = match (mode(), PROBE.get()) {
         (Mode::Off, _) | (_, None) => Probe::Unknown,
         (_, Some(ask)) => ask(address),

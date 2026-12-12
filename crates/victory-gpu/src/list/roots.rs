@@ -250,6 +250,7 @@ pub(crate) fn clear_list(list: super::This) {
     let id = list as usize;
     with_tables(|t| {
         t.lists.remove(&id);
+        carry::forget(id);
     });
 }
 
@@ -286,10 +287,8 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
     });
 }
 
-/// Drops per-list root state when `list` is released.
-pub(crate) fn drop_list(list: super::This) {
-    clear_list(list);
-}
+// Drops per-list root state when `list` is released.
+pub(crate) use clear_list as drop_list;
 
 /// Every set root argument, as `(slot, address)` pairs.
 pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
@@ -444,6 +443,7 @@ fn write_and_record(
     } else {
         publish_graphics_words(roots, consts, &words)
     };
+    carry::note(id, at);
     with_tables(|t| {
         let entry = t.lists.entry(id).or_default();
         entry.offsets[w] = Some(at);
@@ -595,5 +595,6 @@ fn pack_constants(consts: &ConstantSnapshot, out: &mut SmallVec<[(u32, u64); 16]
 #[path = "roots_tests.rs"]
 mod tests;
 
+pub(crate) mod carry;
 mod mesh;
 pub(crate) use mesh::publish_with;

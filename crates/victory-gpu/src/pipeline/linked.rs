@@ -135,6 +135,8 @@ fn made(what: &str, shader: &str, part: Result<Part, String>) -> Option<Arc<Part
 /// The pipeline for `shaders` (one vertex and one pixel shader) in a pass with
 /// these formats, linked from its parts; `None` where a part cannot be made or
 /// the shaders are not that shape (the caller then makes it whole).
+/// `dual`: the dual-source variant, its own fragment-shader part (`<hash>|dual`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn make(
     device: &Device,
     layout: &Layout,
@@ -143,6 +145,7 @@ pub(super) fn make(
     depth: Option<i32>,
     shape: &super::topology::Topology,
     elements: &[(u32, u32, u32)],
+    dual: bool,
 ) -> Option<(Pipeline, Linked)> {
     if !library::missing(device).is_empty() {
         return None;
@@ -223,9 +226,15 @@ pub(super) fn make(
         }
         (Some(vertex_input), pre)
     };
-    let fragment = slot(&FRAGMENT, ps.hash().to_owned())
+    // The dual-source variant is another module (`super::dual_source`), so another part;
+    // every other pixel shader keeps the plain hash as its key.
+    let fragment_key = if dual { format!("{}|dual", ps.hash()) } else { ps.hash().to_owned() };
+    let fragment = slot(&FRAGMENT, fragment_key)
         .get_or_init(|| {
-            let translation = translation(ps, &[])?;
+            let mut translation = translation(ps, &[])?;
+            if let Some(spirv) = dual.then(|| super::dual_source::pixel(ps.hash(), &translation.spirv)).flatten() {
+                translation.spirv = spirv;
+            }
             made(
                 "fragment-shader",
                 ps.hash(),

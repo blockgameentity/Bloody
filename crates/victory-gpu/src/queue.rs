@@ -135,7 +135,7 @@ extern "win64" fn release(this: This) -> u32 {
     let left = object::release_boxed::<Queue>(this);
     if left == 0 {
         if let Some(shared) = crate::record::shared_if_open() {
-            shared.bridge().forget_queue(this as usize);
+            shared.xq().forget_queue(this as usize);
         }
     }
     left
@@ -453,265 +453,19 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let Some(shared) = crate::record::shared() else {
         return;
     };
-    let streams = crate::args_snap::inject(shared.device(), streams);
     crate::list::views::capture_draw_bind();
     crate::record::contention_line();
-    let lane = crate::record::submit2::select_lane(
-        queue_kind,
-        shared.has_async_compute(),
-        &streams,
-    );
-    let dump_seq = crate::frame_dump::record_submission(
-        &streams,
-        if lane == crate::record::QueueLane::Compute { "compute" } else { "direct" },
-    );
-    let has_value_wait = crate::list::take_value_waits_any(lists);
-    let is_compute = lane == crate::record::QueueLane::Compute;
-    crate::framecap::on_submission(queue_kind, is_compute, &streams);
-    let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
-    // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
-    // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
-    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
-    let _submitting = if is_compute {
-        crate::record::COMPUTE_SUBMITTING.lock()
-    } else {
-        crate::record::SUBMITTING.lock()
-    };
-    locking.done();
-    let pending = if is_compute {
-        shared
-            .lock_compute()
-            .and_then(|comp| comp.slot_wait(streams.len()))
-    } else {
-        shared.lock().slot_wait(streams.len())
-    };
-    let waited_at = std::time::Instant::now();
-    let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
-    let slot_result = pending.map(|p| p.wait());
-    slot_wait.done();
-    let wait_us = waited_at.elapsed().as_micros() as u64;
-    if let Some(Err(e)) = slot_result
-    {
-        tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
-    }
-    let cross_wait = shared
-        .bridge()
-        .take_wait_for_submit(queue_id, lane, has_value_wait);
-    let mut waits = smallvec::SmallVec::<[victory_vulkan::command::Sem; 1]>::new();
-    if let Some((other_lane, other_val)) = cross_wait
-        && let Some(sem) = shared.wait_sem(other_lane, other_val)
-    {
-        waits.push(sem);
-    }
-    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
-    let mut recorder_guard = if is_compute {
-        match shared.lock_compute() {
-            Some(g) => g,
-            None => shared.lock(),
-        }
-    } else {
-        shared.lock()
-    };
-    locking.done();
-    victory_vulkan::sanitize::flush_if_dirty();
-    // The queue value the card has completed, for what waits on it after the
-    // locks are let go (`crate::texcopy`).
-    let mut completed = None;
-    let exec_at = std::time::Instant::now();
-    let executing = crate::counters::time(crate::counters::Stage::Execute);
-    let executed = recorder_guard.execute_streams_with_waits(&streams, &waits);
-    executing.done();
-    let exec_us = exec_at.elapsed().as_micros() as u64;
-    match executed {
-        Ok(value) => {
-            shared.bridge().on_submit(queue_id, lane, value);
-            if let Some(w) = table_watch {
-                crate::table_watch::issued(w, value);
-            }
-            if let Some((_, other_val)) = cross_wait {
-                shared.bridge().note_waited(lane, other_val);
-            }
-            // What a remap retired is freed once both queues are past it
-            // (`crate::remap`).
-            if is_compute {
-                crate::remap::note_compute_issued(value);
-            } else {
-                crate::remap::note_issued(value);
-            }
-            crate::texcopy::issued_on(is_compute, value, &streams);
-            crate::frame_dump::dispatches::note_value(dump_seq, value);
-            crate::args_snap::issued_on(is_compute, value, &streams);
-            if let Ok(done) = recorder_guard.completed() {
-                let (gfx_done, comp_done) = if is_compute {
-                    (
-                        shared
-                            .completed_for(crate::record::QueueLane::Graphics)
-                            .unwrap_or(0),
-                        done,
-                    )
-                } else {
-                    (
-                        done,
-                        shared
-                            .completed_for(crate::record::QueueLane::Compute)
-                            .unwrap_or(u64::MAX),
-                    )
-                };
-                crate::remap::release_with_compute(gfx_done, comp_done);
-                completed = Some(done);
-                if let Some(enter_us) = enter_us {
-                    let behind = value.saturating_sub(1).saturating_sub(done);
-                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind);
-                }
-            }
-            static SEEN: AtomicU64 = AtomicU64::new(0);
-            let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 4 || n.is_multiple_of(4096) {
-                let commands: usize = streams.iter().map(|s| s.len()).sum();
-                // What the frame is *made of*, not only how long it is: a
-                // submission of 630 draws with no pipeline bound and no render
-                // pass open records 630 draws and shows nothing, and the count
-                // alone cannot tell that apart from a frame that works.
-                let mut kinds: std::collections::BTreeMap<&'static str, usize> =
-                    std::collections::BTreeMap::new();
-                for stream in &streams {
-                    for (kind, n) in stream.counts() {
-                        *kinds.entry(kind).or_insert(0) += n;
-                    }
-                }
-                let kinds: Vec<String> = kinds
-                    .into_iter()
-                    .map(|(kind, n)| format!("{kind}={n}"))
-                    .collect();
-                tracing::info!(
-                    lists = lists.len(),
-                    commands,
-                    value,
-                    ?lane,
-                    composition = %kinds.join(","),
-                    "frame submitted on Vulkan"
-                );
-            }
-        }
-        Err(e) => {
-            // What the card was asked to run when it went away is the only
-            // thing that says which command did it: the error names the call,
-            // not the work, and the counts are what a reader needs to find the
-            // kernel that faulted (`draw`/`dispatch` and their sizes).
-            let commands: usize = streams.iter().map(|s| s.len()).sum();
-            // What the card was asked to run, in order, for the lists of this
-            // submission: the stream's own words, so the compile-time trace the
-            // console's imports get has a Vulkan counterpart. The error names
-            // the call that failed, never the command that made the GPU fault,
-            // and a lost device then hides every later submission -- so this
-            // tail is the only record of which work was in flight.
-            {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                // An empty submission is a poll, not work: the first failures
-                // after a lost device are the frame's own empty lists, and
-                // logging those says nothing about which commands were in
-                // flight. Only a submission with commands is worth a tail.
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if commands > 0 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                    let mut tail: Vec<String> = Vec::new();
-                    for (list, stream) in streams.iter().enumerate() {
-                        let mut words: Vec<String> = stream
-                            .commands()
-                            .iter()
-                            .map(|c| match c {
-                                victory_vulkan::stream::Command::Draw {
-                                    vertex_count,
-                                    instance_count,
-                                    ..
-                                } => format!("draw({vertex_count}x{instance_count})"),
-                                victory_vulkan::stream::Command::DrawIndexed {
-                                    index_count,
-                                    instance_count,
-                                    ..
-                                } => format!("draw_indexed({index_count}x{instance_count})"),
-                                victory_vulkan::stream::Command::Dispatch { x, y, z } => {
-                                    format!("dispatch({x}x{y}x{z})")
-                                }
-                                // The handles a draw reads through, so the tail
-                                // says *which* memory was in flight and not
-                                // only which call: a fault is an address, and
-                                // the address is one of these.
-                                victory_vulkan::stream::Command::BindVertexBuffers {
-                                    first,
-                                    buffers,
-                                } => {
-                                    let each: Vec<String> = buffers
-                                        .iter()
-                                        .map(|(buffer, offset)| {
-                                            format!("{buffer:?}@{offset:#x}")
-                                        })
-                                        .collect();
-                                    format!("bind_vertex_buffers({first}: {})", each.join(","))
-                                }
-                                victory_vulkan::stream::Command::BindIndexBuffer {
-                                    buffer,
-                                    offset,
-                                    ..
-                                } => format!("bind_index_buffer({buffer:?}@{offset:#x})"),
-                                victory_vulkan::stream::Command::BindPipeline {
-                                    pipeline,
-                                    layout,
-                                    ..
-                                } => format!("bind_pipeline({pipeline:?} layout {layout:?})"),
-                                victory_vulkan::stream::Command::BeginTarget {
-                                    color, depth, ..
-                                } => {
-                                    let each: Vec<String> = color
-                                        .iter()
-                                        .map(|(image, view, format)| {
-                                            format!("{image:?}/{view:?}/{format:?}")
-                                        })
-                                        .collect();
-                                    let deep = depth.map_or_else(String::new, |(i, v, f)| {
-                                        format!(" depth {i:?}/{v:?}/{f:?}")
-                                    });
-                                    format!("begin_target({}{deep})", each.join(","))
-                                }
-                                // What a draw is asked to do, so a
-                                // submission that paints nothing says so:
-                                // a count of `draw(3x1)` says a draw happened,
-                                // not that it covered a pixel.
-                                victory_vulkan::stream::Command::Draw {
-                                    vertex_count,
-                                    instance_count,
-                                    first_vertex,
-                                    ..
-                                } => format!(
-                                    "draw({vertex_count}x{instance_count} first {first_vertex})"
-                                ),
-                                other => other.name().to_owned(),
-                            })
-                            .collect();
-                        // The end of the list is where a fault is: the last 24
-                        // commands of each list, in order.
-                        if words.len() > 24 {
-                            words.drain(..words.len() - 24);
-                        }
-                        tail.push(format!("list {list}: {}", words.join(" ")));
-                    }
-                    tracing::warn!(commands, tail = ?tail, "the commands in flight when the card went away");
-                }
-            }
-            tracing::warn!(
-                %e,
-                lists = lists.len(),
-                commands,
-                "the frame's Vulkan submission failed"
-            );
-        }
-    }
-    // Levels the card finished writing are read into their images with the
-    // queue and the submission lock let go: a walk of a texture's memory.
-    drop(recorder_guard);
-    drop(_submitting);
-    if let Some(done) = completed {
-        crate::texcopy::completed_on(is_compute, done);
-        crate::args_snap::completed_on(is_compute, done);
+    let lane = crate::record::submit2::select_lane(queue_kind, shared.has_async_compute(), &streams);
+    let value_wait = crate::list::take_value_waits_any(lists);
+    // The slices the lists wrote (and the one published here) are stamped with
+    // whatever submission carries them, when it is issued.
+    let mut slices = crate::list::roots::carry::of(lists);
+    slices.push(crate::list::roots::carry::slice_at(published));
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us };
+    // Issued now, or held behind a `Wait` whose `Signal` has not come
+    // (`crate::record::xqueue`): then the release worker issues it, in order.
+    if let Some(ticket) = shared.xq().submit(queue_id, lane, value_wait, pending) {
+        crate::queue_issue::issue(shared, ticket);
     }
 }
 
@@ -738,42 +492,44 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
-    // A queue that waits signals after what it holds.
-    // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
-    if !this.is_null()
-        && let Some(shared) = crate::record::shared_if_open()
-    {
-        shared.bridge().on_signal(this as usize, fence as usize, value);
-    }
+    // The fence is told after the work the queue was given before it: at once
+    // (one lane), once the GPU has passed that work (the compute lane,
+    // `VICTORY_FENCE_ASYNC`), or, for a queue held behind a `Wait`, when its
+    // backlog reaches this signal (`crate::record::xqueue`).
+    let point = match crate::record::shared_if_open() {
+        Some(shared) if !this.is_null() => match shared.xq().signal(this as usize, fence as usize, value) {
+            crate::record::xqueue::model::Told::Held => return S_OK,
+            crate::record::xqueue::model::Told::Now { point } => point,
+        },
+        _ => [0, 0],
+    };
     if crate::fence_serial::on() {
         crate::fence_serial::drain();
-    } else if crate::fence_async::on() && crate::fence_async::defer(fence, value) {
-        // Told by `fence-async` once the GPU has passed what came before.
+    } else if crate::fence_async::wanted() && crate::fence_async::defer_point(fence as usize, value, point) {
+        // Told by `fence-async` once the GPU has passed the signal's work.
         return S_OK;
     }
     crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
-/// compute queue waits for the depth the graphics queue draws). Our
-/// submissions run when they are made, so a wait for a value already
-/// reached is nothing; otherwise what the queue is given next is held
-/// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
-/// fence there.
+/// compute queue waits for the depth the graphics queue draws). A wait for a
+/// value a recorded `Signal` reaches becomes a GPU timeline wait on the lane
+/// that runs the signalled work; a wait for a value nothing has reached yet
+/// holds what the queue is given next until the `Signal` or a CPU set comes
+/// (`crate::record::xqueue`), without blocking the caller.
 extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
+    let now = crate::fence::completed(fence);
+    let shared = if now >= value { crate::record::shared_if_open() } else { crate::record::shared() };
     if !this.is_null()
-        && let Some(shared) = crate::record::shared_if_open()
+        && let Some(shared) = shared
     {
-        shared
-            .bridge()
-            .on_wait(this as usize, queue(this).kind, fence as usize, value);
+        shared.xq().wait(this as usize, fence as usize, value, now);
     }
-    let _ = (this, value);
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).

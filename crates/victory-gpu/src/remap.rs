@@ -67,6 +67,8 @@ pub fn memory_remapped(start: u64, len: u64) {
             tracing::info!(imports = n, "imports retired by remaps so far");
         }
     }
+    // A view of a VRAM pool chunk mapped here is protected; one that left is forgotten.
+    crate::phys::vram::on_remapped(start, len);
     images(start, len, false);
 }
 
@@ -74,6 +76,8 @@ pub fn memory_remapped(start: u64, len: u64) {
 /// (a DirectStorage read into mapped pages).
 pub fn memory_written(start: u64, len: u64) {
     reported(4);
+    // Bytes written into the backing of a VRAM pool chunk go to its VRAM copy.
+    crate::phys::vram::on_written(start, len);
     crate::target::invalidate_written_phys(start, start.saturating_add(len));
     images(start, len, true);
 }
@@ -97,6 +101,9 @@ struct Entry {
     due_compute: u64,
     unlisted: bool,
     bytes: u64,
+    /// `crate::record::xqueue::gate()` when retired: submissions held behind a
+    /// queue `Wait` at that moment may still name it (0 = none were held).
+    gate: u64,
     thing: Box<dyn Send>,
 }
 
@@ -152,7 +159,8 @@ fn push(thing: Box<dyn Send>, unlisted: bool, bytes: u64) {
     let due_gfx = ISSUED.load(Relaxed) + MARGIN;
     let due_compute = COMPUTE_ISSUED.load(Relaxed);
     let mut retired = RETIRED.lock();
-    retired.push(Entry { due_gfx, due_compute, unlisted, bytes, thing });
+    let gate = crate::record::xqueue::gate();
+    retired.push(Entry { due_gfx, due_compute, unlisted, bytes, gate, thing });
     if retired.len() == DEFERRED_WARN {
         tracing::warn!(waiting = retired.len(), "retired imports are piling up: the GPU is not completing submissions");
     }
@@ -209,8 +217,18 @@ fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
         if retired.is_empty() {
             return;
         }
+        // A thing retired while submissions were held behind a queue `Wait`
+        // waits until they are issued, then for what they were issued as.
+        for e in retired.iter_mut().filter(|e| e.gate != 0 && crate::record::xqueue::passed(e.gate)) {
+            e.gate = 0;
+            e.due_gfx = e.due_gfx.max(ISSUED.load(Relaxed) + MARGIN);
+            e.due_compute = e.due_compute.max(COMPUTE_ISSUED.load(Relaxed));
+        }
         let (due, kept): (Vec<_>, Vec<_>) = retired.drain(..).partition(|e| {
-            e.due_gfx <= graphics_done && e.due_compute <= compute_done && (!e.unlisted || published)
+            e.gate == 0
+                && e.due_gfx <= graphics_done
+                && e.due_compute <= compute_done
+                && (!e.unlisted || published)
         });
         *retired = kept;
         due
