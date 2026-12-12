@@ -45,7 +45,7 @@ impl Row {
     pub fn ratio(&self) -> Option<f64> {
         let (n, _) = self.native?;
         let s = self.spirv.as_ref()?;
-        (n > 0).then(|| s.insts as f64 / n as f64)
+        (n > 0).then_some(s.insts as f64 / n as f64)
     }
 }
 

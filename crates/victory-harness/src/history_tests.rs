@@ -47,7 +47,7 @@ fn appends_and_renders_the_trend_against_the_same_switches() {
     assert!(bs3_line.contains("   - "), "bs3 has other switches (--capture, pass targets): no previous: {bs3_line}");
     let slow_line = lines.iter().find(|l| l.contains(" slow ")).unwrap();
     assert!(slow_line.contains("-53% REGRESSED"), "{slow_line}");
-    assert!(joined.contains("best          1.07 fps (dl1, a7dae9f20c+, 2026-12-12 06:15): 300 fps is x282 to go"), "{joined}");
+    assert!(joined.contains("best          1.07 fps (dl1, a7dae9f20c+, 2026-12-12 06:15) with the last run's switches: 300 fps is x282 to go"), "{joined}");
     let last1 = render(&text, &path, 1);
     assert_eq!(last1.len(), 4, "title, header, one row, best: {last1:?}");
     std::fs::remove_dir_all(&dir).ok();

@@ -24,7 +24,7 @@ const REGRESSION: f64 = 0.85;
 
 /// Overrides that say where or how long, not what ran: left out of a row's switches.
 fn noise(entry: &str) -> bool {
-    ["VICTORY_GPU_LOCK_", "VICTORY_CACHE_DIR=", "--seed-data=", "VICTORY_DATA_DIR="].iter().any(|p| entry.starts_with(p))
+    ["VICTORY_GPU_LOCK_", "VICTORY_CACHE_DIR=", "--seed-data=", "VICTORY_DATA_DIR=", "--vs="].iter().any(|p| entry.starts_with(p))
 }
 
 /// Where the history of runs written to `out` lives (`None`: `SOAK_HISTORY=0`).
@@ -176,10 +176,17 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
             col(r, 17)
         ));
     }
-    if let Some(best) = rows.iter().filter(|r| fps(r).is_some()).max_by(|a, b| fps(a).unwrap().total_cmp(&fps(b).unwrap())) {
+    // Best among runs with the last run's switches: a frame-dump or legal-screen run with other
+    // switches is not the world load being raced.
+    let last_switches = rows.last().map(|r| col(r, 17));
+    let best = rows
+        .iter()
+        .filter(|r| fps(r).is_some() && Some(col(r, 17)) == last_switches)
+        .max_by(|a, b| fps(a).unwrap().total_cmp(&fps(b).unwrap()));
+    if let Some(best) = best {
         let f = fps(best).unwrap();
         out.push(format!(
-            "best          {} fps ({}, {}, {}): {TARGET_FPS:.0} fps is x{:.0} to go",
+            "best          {} fps ({}, {}, {}) with the last run's switches: {TARGET_FPS:.0} fps is x{:.0} to go",
             fmt_fps(f),
             Path::new(col(best, 1)).file_name().map_or("?".into(), |x| x.to_string_lossy()),
             col(best, 2),
