@@ -79,6 +79,11 @@ pub(crate) struct LaneXchg {
     pub(crate) exact: bool,
     /// The block being emitted is a uniform point of the exact plan.
     pub(crate) site_ok: bool,
+    /// The exact plan's arrays have two banks used in turn: one barrier per
+    /// exchange ([`super::lane_exact::banks_enabled`]).
+    pub(crate) banks: bool,
+    /// This invocation's count of exact exchanges made (picks the bank).
+    pub(crate) xphase: Option<Id>,
 }
 
 impl LaneXchg {
@@ -164,6 +169,8 @@ impl LaneXchg {
             active: None,
             exact: false,
             site_ok: false,
+            banks: false,
+            xphase: None,
         }
     }
 
@@ -171,10 +178,12 @@ impl LaneXchg {
     pub(crate) fn declare(&mut self, module: &mut Module) {
         if let Some(size) = self.size {
             let u32_ty = module.u32_ty;
-            let arr = module.builder().array(u32_ty, size);
+            // Two banks of the exact plan's arrays when they take turns.
+            let words = if self.exact && self.banks { size * 2 } else { size };
+            let arr = module.builder().array(u32_ty, words);
             self.var = Some(module.global(arr, StorageClass::Workgroup).id);
             if self.exact {
-                let arr = module.builder().array(u32_ty, size);
+                let arr = module.builder().array(u32_ty, words);
                 self.aux = Some(module.global(arr, StorageClass::Workgroup).id);
             }
             if self.spin {

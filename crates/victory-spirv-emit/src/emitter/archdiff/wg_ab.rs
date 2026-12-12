@@ -51,7 +51,7 @@ fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> R
     hooks.mem.shifted = program.stage == HwStage::Ms;
     hooks.mem.install_guard(GUARD_HEADER);
     let mut hooks = AbHooks { inner: hooks, seed, writes: BTreeMap::new() };
-    let g = catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, width, &mut hooks)))
+    let g = catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width), &mut hooks)))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
     let bits = |v: &Val| match v {
         Val::Int(v) => Some(*v),
@@ -73,6 +73,14 @@ fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> R
         })
         .collect();
     Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes })
+}
+
+/// The simulator's scheduling unit: the console wave (`width`), or `ARCHDIFF_UNIT=<n>`
+/// invocations. `ARCHDIFF_UNIT=32` on a 32-lane host runs each host subgroup alone up to
+/// its next workgroup barrier, so the lower half runs ahead of the upper one: a race the
+/// lockstep wave hides (a word overwritten before the other half has read it) shows.
+pub fn sched_unit(width: usize) -> usize {
+    std::env::var("ARCHDIFF_UNIT").ok().and_then(|v| v.parse().ok()).unwrap_or(width)
 }
 
 /// Side `a` (`set(false)` before translating) against side `b` (`set(true)`).
@@ -121,11 +129,30 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
     // stores and image writes above would differ; which lanes make such a read (lanes a side runs
     // guarded and the other skips) and in what order is the shape of the module, not its result.
     let strict = |n: &String| !n.starts_with("undefined: %");
-    let plain = |n: &String| n.split(" (invocation").next().unwrap_or(n).to_owned();
+    // Result ids differ between the two modules (`race: %3134[128]` and `%3140[128]` name one
+    // workgroup array): a note is compared with its ids left out.
+    let plain = |n: &String| {
+        let n = n.split(" (invocation").next().unwrap_or(n);
+        let mut out = String::with_capacity(n.len());
+        let mut id = false;
+        for c in n.chars() {
+            if id && c.is_ascii_digit() {
+                continue;
+            }
+            id = c == '%';
+            out.push(c);
+        }
+        out
+    };
     let before: BTreeSet<String> = a.notes.iter().filter(|n| strict(n)).map(plain).collect();
-    if b.notes.iter().filter(|n| strict(n)).any(|n| !before.contains(&plain(n))) {
+    // `ARCHDIFF_NOTES=1`: every such note of both sides.
+    if std::env::var_os("ARCHDIFF_NOTES").is_some() {
+        a.notes.iter().filter(|n| strict(n)).for_each(|n| println!("    off note: {n}"));
+        b.notes.iter().filter(|n| strict(n)).for_each(|n| println!("    on note: {n}"));
+    }
+    if let Some(new) = b.notes.iter().filter(|n| strict(n)).find(|n| !before.contains(&plain(n))) {
         let first = |n: &[String]| n.iter().take(2).map(|s| s.chars().take(90).collect::<String>()).collect::<Vec<_>>().join(" | ");
-        diffs.push(("ub".into(), format!("notes off {} on {} (off: {}; on: {})", a.notes.len(), b.notes.len(), first(&a.notes), first(&b.notes))));
+        diffs.push(("ub".into(), format!("notes off {} on {}, new on: {new} (off: {}; on: {})", a.notes.len(), b.notes.len(), first(&a.notes), first(&b.notes))));
     }
     if diffs.is_empty() {
         WgVerdict::Match { invocations: a.regs.len(), registers: compared, stores: a.stored.len() + a.images.len() }

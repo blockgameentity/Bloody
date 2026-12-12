@@ -530,6 +530,8 @@ impl<'a> Emitter<'a> {
                     let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
                     let count = self.wave_count_total(b, count);
                     b.bitcast(i32_, count)
+                } else if let Some(count) = self.bcnt_at_site(b) {
+                    count
                 } else {
                     let c = self.high_dword(b, inst, a_reg);
                     let low = b.bit_count(i32_, a);
