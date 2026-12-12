@@ -300,7 +300,7 @@ mod snapshot;
 mod import_cache;
 pub(crate) use import_cache::{stamp_device_address, tables_generation};
 mod overlay;
-pub(crate) use snapshot::{ImportRange, import_ranges, read_mirror};
+pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror};
 
 #[cfg(test)]
 mod translation_tests {
