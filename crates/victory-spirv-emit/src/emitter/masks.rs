@@ -55,24 +55,6 @@ impl WaveMaskBcnt {
         "s_cselect_b64",
     ];
 
-    /// The `_b64` name of a lane-width mask move/op: the name itself in a wave64 program, the
-    /// `_b32` form's `_b64` twin in a wave32 one (a wave32 lane mask is one dword).
-    pub(crate) fn lane_op(name: &str, wave64: bool) -> Option<&'static str> {
-        let wide = match name.strip_suffix("_b32") {
-            Some(stem) if !wave64 => format!("{stem}_b64"),
-            _ if wave64 => name.to_owned(),
-            _ => return None,
-        };
-        Self::MASK_PROP_OPS.iter().copied().find(|op| *op == wide)
-    }
-
-    /// Whether `name` counts a lane mask of the program's width: `s_bcnt1_i32_b64` in a wave64
-    /// program, `s_bcnt1_i32_b32` in a wave32 one (`IrradianceCache_Schedule` 9ca8a3e75e4cb80e
-    /// counted a saved `exec_lo` inside its one-lane branch as 1, not as the wave's lanes).
-    pub(crate) fn lane_count(name: &str, wave64: bool) -> bool {
-        if wave64 { name == "s_bcnt1_i32_b64" } else { name == "s_bcnt1_i32_b32" && super::mask_bits::wave32_counts() }
-    }
-
     pub(crate) fn from_program(ir: &Program) -> Self {
         Self::from_program_except(ir, &Default::default())
     }
@@ -88,7 +70,7 @@ impl WaveMaskBcnt {
         let mut tracked = HashSet::default();
         for (bi, block) in ir.blocks.iter().enumerate() {
             for (ii, inst) in block.insts.iter().enumerate() {
-                if Self::lane_count(inst.name(), ir.wave64)
+                if inst.name() == "s_bcnt1_i32_b64"
                     && !sites.contains(&(bi, ii))
                     && let Fields::Sop { src, .. } = &inst.fields
                     && let Some(Operand::Scalar { code, .. }) = src.first()
@@ -106,7 +88,7 @@ impl WaveMaskBcnt {
             let mut added = false;
             for block in &ir.blocks {
                 for inst in &block.insts {
-                    if Self::lane_op(inst.name(), ir.wave64).is_none() {
+                    if !Self::MASK_PROP_OPS.contains(&inst.name()) {
                         continue;
                     }
                     let Fields::Sop { dst, src, .. } = &inst.fields else {
@@ -389,13 +371,14 @@ impl<'a> Emitter<'a> {
         let Reg::S(code) = dst else {
             return None;
         };
-        let op = WaveMaskBcnt::lane_op(name, self.ir.wave64);
-        if op.is_none() || !self.wave_mask_bcnt.vars.contains_key(&code) {
+        if !WaveMaskBcnt::MASK_PROP_OPS.contains(&name)
+            || !self.wave_mask_bcnt.vars.contains_key(&code)
+        {
             return None;
         }
         // Direct copy from another tracked SGPR pair preserves its pre-narrowed
         // ballot count even if the copy runs inside a narrowed branch.
-        if op == Some("s_mov_b64")
+        if name == "s_mov_b64"
             && let Operand::Scalar { code: src_code, .. } = first
             && src_code != victory_shader::ir::EXEC
             && src_code != victory_shader::ir::VCC

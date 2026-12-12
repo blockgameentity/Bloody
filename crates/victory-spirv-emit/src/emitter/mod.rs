@@ -114,7 +114,6 @@ mod tests_counted_views;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
-mod mask_bits;
 mod masks;
 mod memory;
 mod addr_cache;

@@ -364,8 +364,6 @@ impl<'a> Emitter<'a> {
             }
             // `s_ff1_i32_b32`: the index of the least significant set bit, or
             // -1 when there is none, which is `FindILsb` exactly.
-            // A wave32 program's EXEC is the lane's bit here: its first lane is the ballot's (`mask_bits.rs`).
-            "s_ff1_i32_b32" if !self.ir.wave64 && super::mask_bits::wave32_counts() && matches!(a_reg, victory_shader::gfx10::Operand::Scalar { code: 126, .. }) => self.lane_ff1_b32(b, a),
             "s_ff1_i32_b32" => self.glsl(b, i32_, super::trans::Glsl::FindILsb, &[a]),
             // `s_ff1_i32_b64`: the pair's lowest set bit, and -1 when neither
             // dword has one. For `EXEC` (a per-lane active boolean in the
@@ -523,9 +521,6 @@ impl<'a> Emitter<'a> {
             // `s_bcnt1_i32_b32` / `s_bcnt1_i32_b64`: the number of set bits.
             // The 64-bit form counts the pair, and `OpBitCount` of the two
             // dwords summed is the same number.
-            // In a wave32 program a lane mask is one dword, held as the lane's bit: its count is
-            // the wave's (`lane_count_b32`), like the `_b64` arm's in a wave64 program.
-            "s_bcnt1_i32_b32" if !self.ir.wave64 && super::mask_bits::wave32_counts() => self.lane_count_b32(b, a, a_reg),
             "s_bcnt1_i32_b32" => b.bit_count(i32_, a),
             "s_bcnt1_i32_b64" => {
                 if matches!(a_reg, victory_shader::gfx10::Operand::Scalar { code: 126, .. }) {
@@ -688,8 +683,6 @@ impl<'a> Emitter<'a> {
             }
             _ => return Err(unsupported(inst)),
         };
-        // A lane mask's operation is on the lanes' bits, not on the dwords as data (`mask_bits.rs`).
-        let result = self.lane_mask_scalar(b, inst, name, dst, src).unwrap_or(result);
         // `s_cmp_*` writes SCC and no register: its destination is the SCC
         // bit, which is why the trace's `writes` names `Reg::Scc` for it and
         // no register at all. Storing the comparison into `dst` therefore put

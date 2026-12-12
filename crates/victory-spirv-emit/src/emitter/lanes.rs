@@ -81,31 +81,28 @@ impl<'a> Emitter<'a> {
             }
             // A constant lane set (`s_mov_b32 exec_lo, 0xffff0000`): the
             // console lane's own bit of it.
-            Atom::Constant(mask) => self.constant_lane_bit(b, mask),
+            Atom::Constant(mask) => {
+                let mask = if self.ir.wave64 { mask } else { mask & 0xFFFF_FFFF };
+                if mask == 0 || mask == if self.ir.wave64 { u64::MAX } else { 0xFFFF_FFFF } {
+                    return Some(b.constant_bool(mask != 0));
+                }
+                let u32_ = self.types.u32_;
+                let lane = self.console_lane(b)?;
+                let c32 = b.constant_u32(32);
+                let c31 = b.constant_u32(31);
+                let one = b.constant_u32(1);
+                let zero = b.constant_u32(0);
+                let bool_ = self.types.bool_;
+                let lo = b.constant_u32(mask as u32);
+                let hi = b.constant_u32((mask >> 32) as u32);
+                let in_lo = b.ult(bool_, lane, c32);
+                let word = b.select(u32_, in_lo, lo, hi);
+                let at = b.bitwise_and(u32_, lane, c31);
+                let bit = b.shift_right_logical(u32_, word, at);
+                let bit = b.bitwise_and(u32_, bit, one);
+                Some(b.inotequal(bool_, bit, zero))
+            }
         }
-    }
-
-    /// The console lane's own bit of a constant lane set, as a `bool`.
-    pub(crate) fn constant_lane_bit(&mut self, b: &mut Builder, mask: u64) -> Option<Id> {
-        let mask = if self.ir.wave64 { mask } else { mask & 0xFFFF_FFFF };
-        if mask == 0 || mask == if self.ir.wave64 { u64::MAX } else { 0xFFFF_FFFF } {
-            return Some(b.constant_bool(mask != 0));
-        }
-        let u32_ = self.types.u32_;
-        let lane = self.console_lane(b)?;
-        let c32 = b.constant_u32(32);
-        let c31 = b.constant_u32(31);
-        let one = b.constant_u32(1);
-        let zero = b.constant_u32(0);
-        let bool_ = self.types.bool_;
-        let lo = b.constant_u32(mask as u32);
-        let hi = b.constant_u32((mask >> 32) as u32);
-        let in_lo = b.ult(bool_, lane, c32);
-        let word = b.select(u32_, in_lo, lo, hi);
-        let at = b.bitwise_and(u32_, lane, c31);
-        let bit = b.shift_right_logical(u32_, word, at);
-        let bit = b.bitwise_and(u32_, bit, one);
-        Some(b.inotequal(bool_, bit, zero))
     }
 
     /// The invocation's lane in its console wave (`u32`, 0-63 for a wave64
