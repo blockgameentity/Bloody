@@ -30,8 +30,9 @@ pub(super) const PIXEL: [f32; 4] = [100.5, 200.5, 0.5, 1.0];
 
 /// What every image load and sample answers on both sides: `ARCHDIFF_TEXEL=r,g,b,a` (default zero).
 pub(super) fn texel() -> [f32; 4] {
-    let v: Vec<f32> = std::env::var("ARCHDIFF_TEXEL").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    if v.len() == 4 { [v[0], v[1], v[2], v[3]] } else { [0.0; 4] }
+    // The `0x` bit-pattern form too, as the reference reads it (`texel_constant`): a float parse
+    // alone answered 0 here for `0x80001234` while the reference loaded the bits.
+    texel_constant().unwrap_or([0.0; 4])
 }
 
 /// Where the harness puts the pointer-check header.

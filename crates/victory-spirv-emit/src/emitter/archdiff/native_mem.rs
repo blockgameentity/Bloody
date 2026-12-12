@@ -93,6 +93,8 @@ impl Native<'_> {
                 }
                 Ok(true)
             }
+            // The ray-tracing node test reads its node from memory (`native_bvh.rs`).
+            Fields::Image { .. } if crate::emitter::bvh::is_node_test(name) => self.bvh(name, f).map(|()| true),
             // Textures are not simulated on either side: loads and samples read zero, stores vanish.
             Fields::Image { .. } if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") => {
                 self.image_zero(f, name.starts_with("image_gather")).map(|()| true)

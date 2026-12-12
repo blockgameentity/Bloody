@@ -39,6 +39,9 @@ pub trait Hooks {
     fn image_read(&mut self, _coord: [u32; 2]) -> Option<[u32; 4]> {
         None
     }
+    /// The invocation now running (see [`Self::invocation`]) entered block `label` (`OpLabel`):
+    /// how often a loop header is entered is the loop's trip count (`tests_rt_loops.rs`).
+    fn label(&mut self, _label: u32) {}
     /// Instructions a run may take before it is called endless.
     fn step_limit(&self) -> u64 {
         50_000_000

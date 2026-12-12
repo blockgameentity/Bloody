@@ -169,6 +169,7 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         248 => {
             inv.prev = inv.current;
             inv.current = o[0];
+            hooks.label(o[0]);
         }
         // Variables inside the function: declared where they are.
         59 => {

@@ -90,6 +90,7 @@ impl Native<'_> {
                     "and_b32" => old & v,
                     "or_b32" => old | v,
                     "xor_b32" => old ^ v,
+                    "wrxchg_b32" => v,
                     _ => return Err(format!("ref: {name}")),
                 };
                 self.lds_put(one, 4, new);

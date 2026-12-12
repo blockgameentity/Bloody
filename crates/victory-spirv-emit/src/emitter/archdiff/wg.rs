@@ -36,7 +36,7 @@ pub enum WgVerdict {
 }
 
 /// One console wave of the reference, between barriers.
-struct WaveRun {
+pub(super) struct WaveRun {
     wave: Wave,
     pc: usize,
     writer: BTreeMap<Key, &'static str>,
@@ -53,7 +53,15 @@ const BARRIER: u8 = 1;
 const DONE: u8 = 2;
 
 /// Runs every wave of the workgroup to its end, waves taking turns between `s_barrier`s.
-fn native_group(list: &[Instruction], wave64: bool, waves: Vec<Wave>, mem: &mut Mem, pointers: &BTreeSet<Key>) -> Result<Vec<WaveRun>, String> {
+/// `edges` counts the back edges each wave takes, by `(wave, loop head offset)`: a loop's trips.
+pub(super) fn native_group(
+    list: &[Instruction],
+    wave64: bool,
+    waves: Vec<Wave>,
+    mem: &mut Mem,
+    pointers: &BTreeSet<Key>,
+    edges: &mut BTreeMap<(usize, usize), u64>,
+) -> Result<Vec<WaveRun>, String> {
     let at: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
     let mut runs: Vec<WaveRun> = waves
         .into_iter()
@@ -62,8 +70,10 @@ fn native_group(list: &[Instruction], wave64: bool, waves: Vec<Wave>, mem: &mut 
     let mut n = Native::new(Wave::new(), wave64, 0, mem, BTreeSet::new());
     n.full = true;
     let limit = std::env::var("ARCHDIFF_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60_000usize);
+    // `ARCHDIFF_PCS=1`: every instruction each wave runs, with its exec mask.
+    let pcs = std::env::var_os("ARCHDIFF_PCS").is_some();
     loop {
-        for r in runs.iter_mut().filter(|r| r.state == READY) {
+        for (w, r) in runs.iter_mut().enumerate().filter(|(_, r)| r.state == READY) {
             std::mem::swap(&mut n.wave, &mut r.wave);
             std::mem::swap(&mut n.writer, &mut r.writer);
             std::mem::swap(&mut n.taint, &mut r.taint);
@@ -77,8 +87,16 @@ fn native_group(list: &[Instruction], wave64: bool, waves: Vec<Wave>, mem: &mut 
                 if steps > limit {
                     break Err("bound: the native program does not stop".to_owned());
                 }
+                if pcs {
+                    println!("    pc w{w} {:#06x} {} exec {:#x}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec);
+                }
                 match n.step(list, &at, r.pc) {
-                    Ok(Flow::Next(p)) => r.pc = p,
+                    Ok(Flow::Next(p)) => {
+                        if p <= r.pc {
+                            *edges.entry((w, list[p].offset)).or_default() += 1;
+                        }
+                        r.pc = p
+                    }
                     Ok(Flow::Barrier(p)) => {
                         r.pc = p;
                         r.state = BARRIER;
@@ -146,8 +164,29 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     let io = io::raise(&p, program).map_err(|e| format!("translate: io {e}"))?;
     let s = setup(program, &p, &io, seed, 0)?;
     let mesh = program.stage == HwStage::Ms;
+    let waves = console_waves(program, &p, &io, &s, t, total, width)?;
+    let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
+    native_mem.shifted = mesh;
+    // The code itself, for `s_getpc_b64`-relative constant tables (the translation reads
+    // them from its own copy, `code_table.rs`).
+    for (k, &byte) in program.code.iter().enumerate() {
+        native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
+    }
+    let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers, &mut BTreeMap::new())?;
+    compare_translated(program, &p, &s, seed, host, live, t, total, width, &runs, &native_mem)
+}
 
-    // The reference: one console wave per `width` threads.
+/// The reference's waves: one console wave per `width` threads, inputs from `setup`.
+pub(super) fn console_waves(
+    program: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    s: &super::run::Setup,
+    t: [u32; 3],
+    total: usize,
+    width: usize,
+) -> Result<Vec<Wave>, String> {
+    let mesh = program.stage == HwStage::Ms;
     let mut waves = Vec::new();
     for w in 0..total.div_ceil(width) {
         let mut wave = s.wave.clone();
@@ -174,15 +213,26 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
         wave.exec = if lanes >= 64 { u64::MAX } else { (1u64 << lanes) - 1 };
         waves.push(wave);
     }
-    let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
-    native_mem.shifted = mesh;
-    // The code itself, for `s_getpc_b64`-relative constant tables (the translation reads
-    // them from its own copy, `code_table.rs`).
-    for (k, &byte) in program.code.iter().enumerate() {
-        native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
-    }
-    let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers)?;
+    Ok(waves)
+}
 
+/// The translation of `program`, as one workgroup of host subgroups, against the reference's
+/// `runs` and `native_mem`.
+#[allow(clippy::too_many_arguments)]
+fn compare_translated(
+    program: &NativeProgram,
+    p: &ir::Program,
+    s: &super::run::Setup,
+    seed: u64,
+    host: u32,
+    live: Option<&BTreeSet<Reg>>,
+    t: [u32; 3],
+    total: usize,
+    width: usize,
+    runs: &[WaveRun],
+    native_mem: &Mem,
+) -> Result<WgVerdict, String> {
+    let mesh = program.stage == HwStage::Ms;
     // The translation, as one workgroup of host subgroups.
     let translated = victory_shader::emit::with_host_max_wave(host, || {
         catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))

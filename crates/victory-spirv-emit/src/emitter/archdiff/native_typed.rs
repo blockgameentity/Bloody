@@ -239,6 +239,24 @@ impl Native<'_> {
         self.exports.push((self.lane, *target, channels));
         Ok(())
     }
+
+    /// `v_ffbl_b32`: the index of the lowest set bit, -1 for none (`victory_isa_ref` has no op
+    /// for it). `Ok(false)` for any other instruction.
+    pub(super) fn ffbl(&mut self, name: &str, v: &victory_shader::gfx10::Valu) -> Result<bool, String> {
+        let (true, Some(d), [s]) = (name == "v_ffbl_b32", v.dst, v.src.as_slice()) else { return Ok(false) };
+        if v.dpp.is_some() || v.sdwa.is_some() {
+            return Err(format!("ref: modifier on {name}"));
+        }
+        let s = *s;
+        self.per_lane(|n| {
+            if n.wave.exec >> n.lane & 1 != 0 {
+                let x = n.read(&s)?;
+                n.write32(&d, if x == 0 { u32::MAX } else { x.trailing_zeros() })?;
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
 }
 
 /// IEEE half to float, exactly (denormals, infinities and NaNs included).

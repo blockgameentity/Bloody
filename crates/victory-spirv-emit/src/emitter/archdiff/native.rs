@@ -369,15 +369,25 @@ impl Native<'_> {
         if self.wave64 { self.read64(op) } else { Ok(u64::from(self.read(op)?)) }
     }
 
-    /// Rules `run_one` has no op for: SOPK moves and the `saveexec` family.
+    /// Rules `run_one` has no op for: SOPK moves, the `saveexec` and `wrexec` families and
+    /// `v_ffbl_b32` (the lowest set bit's index, -1 for none).
     fn special(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
+        if let Fields::Valu(v) = f {
+            return self.ffbl(name, v);
+        }
         let Fields::Sop { dst, src, imm } = f else { return Ok(false) };
         if name == "s_movk_i32" {
             let (Some(d), Some(i)) = (dst, imm) else { return Ok(false) };
             self.write32(d, i32::from(*i as i16) as u32)?;
             return Ok(true);
         }
-        let Some(base) = name.strip_suffix("_saveexec_b64").or(name.strip_suffix("_saveexec_b32"))
+        // `wrexec`: EXEC and the destination both take the new mask.
+        let wrexec = name.contains("_wrexec_");
+        let Some(base) = name
+            .strip_suffix("_saveexec_b64")
+            .or(name.strip_suffix("_saveexec_b32"))
+            .or(name.strip_suffix("_wrexec_b64"))
+            .or(name.strip_suffix("_wrexec_b32"))
         else {
             return Ok(false);
         };
@@ -395,13 +405,16 @@ impl Native<'_> {
             "s_xor" => a ^ e,
             "s_andn2" => a & !e,
             "s_orn2" => a | !e,
+            "s_andn1" => !a & e,
+            "s_orn1" => !a | e,
             "s_nand" => !(a & e),
             "s_nor" => !(a | e),
             "s_xnor" => !(a ^ e),
             other => return Err(format!("ref: {other}_saveexec")),
         };
         let r = if wide { r } else { r & 0xffff_ffff };
-        if wide { self.write64(d, e)? } else { self.write32(d, e as u32)? }
+        let saved = if wrexec { r & self.mask_all() } else { e };
+        if wide { self.write64(d, saved)? } else { self.write32(d, saved as u32)? }
         self.wave.exec = r & self.mask_all();
         self.wave.scc = self.wave.exec != 0;
         self.set_writer(Key::Scc);
