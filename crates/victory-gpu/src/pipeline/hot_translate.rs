@@ -53,9 +53,17 @@ impl List {
         self.wanted.push(Wanted { shader, priority, urgency, seq });
     }
 
-    /// The wanted container the lanes would reach last.
+    /// The wanted container the lanes would reach last, the deferred tier
+    /// (ray-tracing resolves, ~200 of ~245 cold giants) only when nothing
+    /// else is wanted: helpers translate what the picture waits on.
     fn take_last(&mut self) -> Option<Arc<Shader>> {
-        let idx = self.wanted.iter().enumerate().max_by_key(|(_, w)| w.score()).map(|(i, _)| i)?;
+        let deferred = |w: &Wanted| (w.priority >> 24) >= super::async_queue::DEFERRED_TIER;
+        let idx = self
+            .wanted
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| (!deferred(w), w.score()))
+            .map(|(i, _)| i)?;
         Some(self.wanted.swap_remove(idx).shader)
     }
 }
@@ -117,7 +125,8 @@ mod tests {
         list.push(shader("rt"), (64 << 24) + 30_000, Arc::clone(&hot));
         let order: Vec<Vec<u8>> = std::iter::from_fn(|| list.take_last()).map(|s| s.container().to_vec()).collect();
         let order: Vec<&str> = order.iter().map(|b| std::str::from_utf8(b).unwrap()).collect();
-        // The reverse of the lanes' order: tier, then size / (1 + urgency).
-        assert_eq!(order, ["rt", "normal-cold", "normal-hot", "critical"]);
+        // The reverse of the lanes' order (tier, then size / (1 + urgency)),
+        // with the deferred ray-tracing tier last of all.
+        assert_eq!(order, ["normal-cold", "normal-hot", "critical", "rt"]);
     }
 }

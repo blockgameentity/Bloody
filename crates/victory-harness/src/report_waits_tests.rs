@@ -47,7 +47,7 @@ fn no_wait_lines_means_no_section() {
 
 #[test]
 fn families_keep_names_without_a_variant_number() {
-    let mk = |name: &str| Wait { ms: 0, dropped: 0, frames: 0, name: name.into(), token: "hot-pipeline|c|x".into(), open: false, refused: false };
+    let mk = |name: &str| Wait { ms: 0, dropped: 0, frames: 0, name: name.into(), token: "hot-pipeline|c|x".into(), open: false, refused: false, queue_ms: None, work_ms: None };
     assert_eq!(mk("CS_Gather_Classified_12").family(), "CS_Gather_Classified");
     assert_eq!(mk("PS_LinearDepthOpaque").family(), "PS_LinearDepthOpaque");
     assert_eq!(mk("TL_PS_PBR_MATERIAL_STANDARD2").family(), "TL_PS_PBR_MATERIAL_STANDARD2");
@@ -72,4 +72,25 @@ fn tokens_go_most_dropped_first_and_the_book_keeps_this_run_ahead() {
     assert_eq!(text.lines().next(), Some("hot-pipeline|c|00000000000000aa"));
     assert_eq!(std::fs::read_to_string(&book).expect("book"), text);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queue_and_work_are_split_where_the_log_has_them() {
+    let log = "\
+x INFO w: pipeline-wait|made|3000|10|5|2900|100|CS_RaytracingResolve_3|hot-pipeline|c|00000000000000a1
+x INFO w: pipeline-wait|made|1000|4|2|200|800|CS_RaytracingResolve_4|hot-pipeline|c|00000000000000a2
+x INFO w: pipeline-wait|made|500|1|1|PS_Old|hot-pipeline|g|pixel:00000000000000a3
+";
+    let w = Waits::parse(log).expect("waits");
+    assert_eq!(w.waits.len(), 3);
+    assert_eq!((w.waits[0].queue_ms, w.waits[0].work_ms), (Some(2900), Some(100)));
+    assert_eq!((w.waits[2].queue_ms, w.waits[2].name.as_str()), (None, "PS_Old"));
+    assert_eq!(w.waits[2].token, "hot-pipeline|g|pixel:00000000000000a3");
+    let lines = w.lines();
+    // Median of two = the upper one (`pct` rounds the index .5 up).
+    assert!(lines[0].contains("bind->made p50 1.00 s (queue 2.90 s, work 0.80 s) p99"), "{}", lines[0]);
+    let fam = lines.iter().find(|l| l.contains("CS_RaytracingResolve")).expect("family");
+    assert!(fam.contains("(queue 2.90 s, work 0.80 s)"), "{fam}");
+    assert!(!lines.iter().find(|l| l.contains("PS_Old")).expect("old family").contains("queue"));
+    assert!(w.json().contains("\"queue_p50_s\":2.900,\"work_p50_s\":0.800"), "{}", w.json());
 }

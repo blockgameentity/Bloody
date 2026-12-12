@@ -2,7 +2,9 @@
 //! any run (the bind->compile figure `--ab-live` gives per side, here from the
 //! child's own records). Read from `victory_gpu::pipeline::waits`' log lines:
 //!
-//! - `pipeline-wait|<made|refused>|<waited ms>|<dropped binds>|<frames>|<name>|<token>`
+//! - `pipeline-wait|<made|refused>|<waited ms>|<dropped binds>|<frames>|<queue ms>|<work ms>|<name>|<token>`
+//!   (older logs lack `<queue ms>|<work ms>`: queue = in a lane queue, work = a
+//!   worker on it, translation and cache probe included)
 //! - the last `pipeline-wait-open-batch|open=<n>|dropped=<sum>` and the
 //!   `pipeline-wait-open|<age ms>|<dropped>|<frames>|<name>|<token>` lines after it.
 //!
@@ -28,6 +30,10 @@ pub struct Wait {
     /// Still not made at the last open batch.
     pub open: bool,
     pub refused: bool,
+    /// Of `ms`: time in a lane queue and time a worker spent on it
+    /// (translation, cache probe, compile). `None` in older logs.
+    pub queue_ms: Option<u64>,
+    pub work_ms: Option<u64>,
 }
 
 impl Wait {
@@ -81,16 +87,31 @@ impl Waits {
                 let f: Vec<&str> = rest.splitn(5, '|').collect();
                 if let [ms, dropped, frames, name, token] = f[..] {
                     let num = |s: &str| s.parse().unwrap_or(0);
-                    open.push(Wait { ms: num(ms), dropped: num(dropped), frames: num(frames), name: name.into(), token: token.into(), open: true, refused: false });
+                    open.push(Wait { ms: num(ms), dropped: num(dropped), frames: num(frames), name: name.into(), token: token.into(), open: true, refused: false, queue_ms: None, work_ms: None });
                 }
             } else if let Some(rest) = rest_after(line, "pipeline-wait|") {
-                let f: Vec<&str> = rest.splitn(6, '|').collect();
-                if let [what, ms, dropped, frames, name, token] = f[..] {
-                    let num = |s: &str| s.parse().unwrap_or(0);
-                    let refused = what == "refused";
-                    done.push(Wait { ms: num(ms), dropped: num(dropped), frames: num(frames), name: name.into(), token: token.into(), open: false, refused });
-                    any = true;
-                }
+                // Fields up to the token; `<queue ms>|<work ms>` only in newer logs.
+                let Some(at) = rest.find("|hot-pipeline|") else { continue };
+                let (head, token) = (&rest[..at], &rest[at + 1..]);
+                let f: Vec<&str> = head.split('|').collect();
+                let num = |s: &str| s.parse().unwrap_or(0);
+                let (what, ms, dropped, frames, split, name) = match f[..] {
+                    [what, ms, dropped, frames, q, w, name] => (what, ms, dropped, frames, Some((num(q), num(w))), name),
+                    [what, ms, dropped, frames, name] => (what, ms, dropped, frames, None, name),
+                    _ => continue,
+                };
+                done.push(Wait {
+                    ms: num(ms),
+                    dropped: num(dropped),
+                    frames: num(frames),
+                    name: name.into(),
+                    token: token.into(),
+                    open: false,
+                    refused: what == "refused",
+                    queue_ms: split.map(|s| s.0),
+                    work_ms: split.map(|s| s.1),
+                });
+                any = true;
             }
         }
         // A pipeline made after the last batch is not open any more.
@@ -112,6 +133,28 @@ impl Waits {
         let mut v: Vec<u64> = self.waits.iter().filter(|w| !w.open).map(|w| w.ms).collect();
         v.sort_unstable();
         v
+    }
+
+    /// Median queue and work ms of the made waits that carry the split.
+    fn split_p50<'a>(ws: impl Iterator<Item = &'a Wait>) -> Option<(u64, u64)> {
+        let (mut q, mut w): (Vec<u64>, Vec<u64>) = ws.filter(|w| !w.open).filter_map(|w| Some((w.queue_ms?, w.work_ms?))).unzip();
+        q.sort_unstable();
+        w.sort_unstable();
+        Some((Self::pct(&q, 0.5)?, Self::pct(&w, 0.5)?))
+    }
+
+    /// `" (queue p50 X s, work p50 Y s)"` or nothing.
+    fn split_text(split: Option<(u64, u64)>) -> String {
+        split.map_or(String::new(), |(q, w)| format!(" (queue {:.2} s, work {:.2} s)", q as f64 / 1e3, w as f64 / 1e3))
+    }
+
+    /// Queue/work p50 per family, by family name.
+    pub fn family_splits(&self) -> HashMap<String, (u64, u64)> {
+        let mut by: HashMap<String, Vec<&Wait>> = HashMap::new();
+        for w in &self.waits {
+            by.entry(w.family()).or_default().push(w);
+        }
+        by.into_iter().filter_map(|(f, ws)| Some((f, Self::split_p50(ws.into_iter())?))).collect()
     }
 
     /// Families by dropped binds: `(family, pipelines, dropped, p50 ms, p99 ms, open)`.
@@ -142,10 +185,11 @@ impl Waits {
         let oldest = self.waits.iter().filter(|w| w.open).map(|w| w.ms).max();
         let refused = self.waits.iter().filter(|w| w.refused).count();
         let mut lines = vec![format!(
-            "waits         {} pipelines a frame waited on ({c} compute, {g} graphics): {} made after a wait, {dropped} binds dropped meanwhile, bind->made p50 {} s p99 {} s max {} s{}; open at the end: {} ({} binds dropped{})",
+            "waits         {} pipelines a frame waited on ({c} compute, {g} graphics): {} made after a wait, {dropped} binds dropped meanwhile, bind->made p50 {} s{} p99 {} s max {} s{}; open at the end: {} ({} binds dropped{})",
             self.waits.len(),
             made.len(),
             s(Self::pct(&made, 0.5)),
+            Self::split_text(Self::split_p50(self.waits.iter())),
             s(Self::pct(&made, 0.99)),
             s(made.last().copied()),
             if refused > 0 { format!(", {refused} refused") } else { String::new() },
@@ -153,10 +197,12 @@ impl Waits {
             self.open_dropped,
             oldest.map_or(String::new(), |ms| format!(", oldest {:.0} s", ms as f64 / 1e3)),
         )];
+        let splits = self.family_splits();
         for (fam, n, dropped, p50, p99, open) in self.families().into_iter().take(10) {
             lines.push(format!(
-                "waits family  {fam:<40} {n:>4} pipelines {dropped:>7} dropped  p50 {:>7.2} s  p99 {:>7.2} s{}",
+                "waits family  {fam:<40} {n:>4} pipelines {dropped:>7} dropped  p50 {:>7.2} s{}  p99 {:>7.2} s{}",
                 p50 as f64 / 1e3,
+                Self::split_text(splits.get(&fam).copied()),
                 p99 as f64 / 1e3,
                 if open > 0 { format!("  ({open} still open)") } else { String::new() }
             ));
@@ -172,19 +218,23 @@ impl Waits {
     pub fn json(&self) -> String {
         let made = self.made_ms();
         let n = |v: Option<u64>| v.map_or("null".to_owned(), |v| format!("{:.3}", v as f64 / 1e3));
+        let splits = self.family_splits();
+        let qw = |s: Option<(u64, u64)>| format!("\"queue_p50_s\":{},\"work_p50_s\":{}", n(s.map(|s| s.0)), n(s.map(|s| s.1)));
         let fams: Vec<String> = self
             .families()
             .into_iter()
             .take(20)
             .map(|(f, k, d, p50, p99, o)| {
-                format!("{{\"family\":{:?},\"pipelines\":{k},\"dropped\":{d},\"p50_s\":{:.3},\"p99_s\":{:.3},\"open\":{o}}}", f, p50 as f64 / 1e3, p99 as f64 / 1e3)
+                let split = qw(splits.get(&f).copied());
+                format!("{{\"family\":{:?},\"pipelines\":{k},\"dropped\":{d},\"p50_s\":{:.3},\"p99_s\":{:.3},{split},\"open\":{o}}}", f, p50 as f64 / 1e3, p99 as f64 / 1e3)
             })
             .collect();
         format!(
-            "{{\"waited\":{},\"made_after_wait\":{},\"p50_s\":{},\"p99_s\":{},\"max_s\":{},\"open\":{},\"open_dropped\":{},\"families\":[{}]}}",
+            "{{\"waited\":{},\"made_after_wait\":{},\"p50_s\":{},{},\"p99_s\":{},\"max_s\":{},\"open\":{},\"open_dropped\":{},\"families\":[{}]}}",
             self.waits.len(),
             made.len(),
             n(Self::pct(&made, 0.5)),
+            qw(Self::split_p50(self.waits.iter())),
             n(Self::pct(&made, 0.99)),
             n(made.last().copied()),
             self.open_total,

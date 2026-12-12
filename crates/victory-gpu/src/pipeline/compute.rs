@@ -237,8 +237,10 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
         return;
     };
     slot.running.store(true, Ordering::Release);
+    let began = std::time::Instant::now();
     let built = make(&shaders, shader, lane);
     slot.running.store(false, Ordering::Release);
+    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     match built {
         Built::Done(made) => {
             let ok = made.is_some();

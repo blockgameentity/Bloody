@@ -7,8 +7,12 @@
 //! (`target/loop/dl1`: 372 big computes still queued at 111 s, 43,385 binds had
 //! waited on a worker). This keeps one record per pipeline slot and logs:
 //!
-//! - `pipeline-wait|<made|refused>|<waited ms>|<dropped binds>|<frames>|<name>|<token>`
-//!   once, when a pipeline some bind waited for is done;
+//! - `pipeline-wait|<made|refused>|<waited ms>|<dropped binds>|<frames>|<queue ms>|<work ms>|<name>|<token>`
+//!   once, when a pipeline some bind waited for is done. `<work ms>` is the time
+//!   workers spent on it (translation, cache probe, compile; every lane hop
+//!   summed, `worked`), `<queue ms>` the rest of the wait (in a lane queue).
+//!   The compile's own `ms=` line is not that split: its clock starts before
+//!   the giant probe and permit (`compute::make`).
 //! - every [`OPEN_EVERY`] a batch of the ones still not made:
 //!   `pipeline-wait-open-batch|open=<n>|dropped=<sum>` then up to [`OPEN_TOP`]
 //!   `pipeline-wait-open|<age ms>|<dropped binds>|<frames>|<name>|<token>`,
@@ -37,6 +41,8 @@ pub(crate) struct Wait {
     pub(crate) frame: u64,
     /// Binds that found it not made (each one a dropped draw/dispatch).
     pub(crate) dropped: u64,
+    /// Time workers spent on it since the wait began.
+    pub(crate) work: Duration,
     /// `hot-pipeline|...` token.
     pub(crate) token: String,
     /// Shader hashes the name is looked up from (pixel/mesh/compute first).
@@ -64,8 +70,16 @@ impl Book {
             return false;
         }
         let (token, hashes) = make();
-        self.open.insert(id, Wait { since: now, frame, dropped: 1, token, hashes });
+        self.open.insert(id, Wait { since: now, frame, dropped: 1, work: Duration::ZERO, token, hashes });
         true
+    }
+
+    /// A worker spent `took` on pipeline `id`, ending at `now` (only the part
+    /// after the wait began counts).
+    pub(crate) fn worked(&mut self, id: usize, took: Duration, now: Instant) {
+        if let Some(w) = self.open.get_mut(&id) {
+            w.work += took.min(now.saturating_duration_since(w.since));
+        }
     }
 
     /// Pipeline `id` is done; the wait it ended, if a bind waited for it.
@@ -97,12 +111,16 @@ fn name_of(hashes: &[String]) -> String {
 
 /// The line logged when a waited-for pipeline is done.
 pub(crate) fn done_line(w: &Wait, made: bool, now: Instant, frame: u64, name: &str) -> String {
+    let total = now.saturating_duration_since(w.since);
+    let work = w.work.min(total);
     format!(
-        "pipeline-wait|{}|{}|{}|{}|{name}|{}",
+        "pipeline-wait|{}|{}|{}|{}|{}|{}|{name}|{}",
         if made { "made" } else { "refused" },
-        now.duration_since(w.since).as_millis(),
+        total.as_millis(),
         w.dropped,
         frame.saturating_sub(w.frame),
+        (total - work).as_millis(),
+        work.as_millis(),
         w.token
     )
 }
@@ -153,6 +171,13 @@ pub(crate) fn finished(id: usize, made: bool) {
     tracing::info!("{}", done_line(&w, made, now, crate::queue::frame_count(), &name_of(&w.hashes)));
 }
 
+/// A worker spent `took` (just ended) on the pipeline in slot `id`.
+pub(crate) fn worked(id: usize, took: Duration) {
+    if let Some(b) = BOOK.lock().as_mut() {
+        b.worked(id, took, Instant::now());
+    }
+}
+
 /// The id [`blocked`] / [`finished`] key a slot by.
 pub(crate) fn id_of<T>(slot: &std::sync::Arc<T>) -> usize {
     std::sync::Arc::as_ptr(slot) as *const () as usize
@@ -186,10 +211,14 @@ mod tests {
         assert!(book.blocked(1, t0, 100, tok(1)));
         assert!(!book.blocked(1, t0 + Duration::from_millis(5), 101, || unreachable!("token made once")));
         assert!(!book.blocked(1, t0 + Duration::from_millis(9), 102, || unreachable!()));
+        // A job that began before the wait counts only from the wait on;
+        // two lane hops add up.
+        book.worked(1, Duration::from_millis(400), t0 + Duration::from_millis(200));
+        book.worked(1, Duration::from_millis(300), t0 + Duration::from_millis(1400));
         let w = book.finished(1).expect("waited");
         assert_eq!((w.dropped, w.frame), (3, 100));
         let line = done_line(&w, true, t0 + Duration::from_millis(1500), 130, "CS_Foo");
-        assert_eq!(line, "pipeline-wait|made|1500|3|30|CS_Foo|hot-pipeline|c|0000000000000001");
+        assert_eq!(line, "pipeline-wait|made|1500|3|30|1000|500|CS_Foo|hot-pipeline|c|0000000000000001");
         // A pipeline nobody waited for logs nothing.
         assert!(book.finished(1).is_none());
         assert!(book.finished(2).is_none());

@@ -382,7 +382,9 @@ fn build_async(
         return;
     }
     let _complete = complete;
+    let began = std::time::Instant::now();
     let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes));
+    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let ok = made.is_some();
     let _ = slot.cell.set(made);
     super::waits::finished(super::waits::id_of(&slot), ok);
