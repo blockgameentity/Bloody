@@ -12,6 +12,10 @@ pub struct PendingAt {
     pub queued: u64,
     pub pending_binds: u64,
     pub null_binds: u64,
+    /// Of `queued`: jobs a bind waits for, and deferred-tier ones (ray tracing,
+    /// screen probes); `None` from a child older than the split.
+    pub wanted: Option<u64>,
+    pub deferred: Option<u64>,
 }
 
 impl PendingAt {
@@ -27,6 +31,8 @@ impl PendingAt {
             queued: num("queued=")?,
             pending_binds: num("pending_binds=")?,
             null_binds: num("null_binds=")?,
+            wanted: num("wanted="),
+            deferred: num("deferred="),
         })
     }
 
@@ -42,23 +48,35 @@ impl PendingAt {
     /// `pipe0`: dispatches of the dumped frame bound to no host pipeline (blocker), when known.
     pub fn line(&self, pipe0: Option<u64>) -> String {
         let p0 = pipe0.map_or(String::new(), |n| format!(", {n} dispatches pipe:0x0"));
+        let split = match (self.wanted, self.deferred) {
+            (Some(w), Some(d)) => format!(" ({w} wanted by a bind, {d} deferred ray-tracing/probe tier)"),
+            _ => String::new(),
+        };
+        let verdict = if self.complete() && pipe0.unwrap_or(0) == 0 {
+            "picture complete"
+        } else if self.queued > 0 && self.deferred == Some(self.queued) && pipe0.unwrap_or(0) == 0 {
+            "PICTURE INCOMPLETE (only deferred-tier work pending)"
+        } else {
+            "PICTURE INCOMPLETE (work was pending)"
+        };
         format!(
-            "pending at {}  frame {}: {} queued, {} binds waited on a worker, {} null binds so far{p0} -> {}",
+            "pending at {}  frame {}: {} queued{split}, {} binds waited on a worker, {} null binds so far{p0} -> {verdict}",
             self.what,
             self.frame,
             self.queued,
             self.pending_binds,
             self.null_binds,
-            if self.complete() && pipe0.unwrap_or(0) == 0 { "picture complete" } else { "PICTURE INCOMPLETE (work was pending)" }
         )
     }
 
     pub fn json(&self, pipe0: Option<u64>) -> String {
         format!(
-            "{{\"what\":\"{}\",\"frame\":{},\"queued\":{},\"pending_binds\":{},\"null_binds\":{},\"pipe_0x0\":{},\"complete\":{}}}",
+            "{{\"what\":\"{}\",\"frame\":{},\"queued\":{},\"wanted\":{},\"deferred\":{},\"pending_binds\":{},\"null_binds\":{},\"pipe_0x0\":{},\"complete\":{}}}",
             self.what,
             self.frame,
             self.queued,
+            self.wanted.map_or("null".to_owned(), |n| n.to_string()),
+            self.deferred.map_or("null".to_owned(), |n| n.to_string()),
             self.pending_binds,
             self.null_binds,
             pipe0.map_or("null".to_owned(), |n| n.to_string()),
@@ -81,6 +99,19 @@ mod tests {
         assert!(p.line(Some(5657)).contains("INCOMPLETE"));
         assert!(p.json(Some(3)).contains("\"complete\":false"));
         assert!(PendingAt::parse("nothing here").is_none());
+        assert_eq!((p.wanted, p.deferred), (None, None), "an older child has no split");
+    }
+
+    #[test]
+    fn the_split_says_what_the_queue_holds() {
+        let log = "2026 INFO pending at dump: frame=5593 queued=366 pending_binds=43393 null_binds=15940 wanted=300 deferred=366\n";
+        let p = PendingAt::parse(log).unwrap();
+        assert_eq!((p.wanted, p.deferred), (Some(300), Some(366)));
+        let line = p.line(Some(0));
+        assert!(line.contains("366 queued (300 wanted by a bind, 366 deferred ray-tracing/probe tier)"), "{line}");
+        assert!(line.ends_with("only deferred-tier work pending)"), "{line}");
+        let mixed = PendingAt { deferred: Some(10), ..p };
+        assert!(mixed.line(None).ends_with("(work was pending)"));
     }
 }
 

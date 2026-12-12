@@ -906,6 +906,10 @@ pub(crate) use vulkan::pending as pending_binds;
 pub(crate) mod inject;
 /// Why a bind became a bind of no pipeline.
 pub(crate) mod unbound;
+pub(crate) mod waits;
+mod waited_book;
+mod hot_translate;
+mod producer_wait;
 mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;

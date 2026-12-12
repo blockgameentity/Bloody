@@ -190,10 +190,15 @@ fn record_built(keys: &[String]) {
 /// Biggest first (the long compiles start while every core is free and the
 /// small ones fill the tail); ties by hash so the order is stable.
 pub fn order_biggest_first(jobs: &mut [Job]) {
-    // Suspects of a memory blow-up (`compute_poison`) last, then biggest first.
-    jobs.sort_by(|a, b| {
-        let (sa, sb) = (super::compute_poison::suspect(&a.hash), super::compute_poison::suspect(&b.hash));
-        sa.cmp(&sb).then_with(|| b.size.cmp(&a.size)).then_with(|| a.hash.cmp(&b.hash))
+    order_with(jobs, super::compute::is_deferred_hash);
+}
+
+/// Suspects of a memory blow-up (`compute_poison`) last; before them the
+/// deferred tier (`deferred`: ray-tracing resolves, ~200 of ~245 cold giants,
+/// skipped live with `VICTORY_RAYTRACING=off`), then biggest first.
+fn order_with(jobs: &mut [Job], deferred: impl Fn(&str) -> bool) {
+    jobs.sort_by_cached_key(|j| {
+        (super::compute_poison::suspect(&j.hash), deferred(&j.hash), std::cmp::Reverse(j.size), j.hash.clone())
     });
 }
 
@@ -438,5 +443,10 @@ a title compute pipeline is being compiled hash=09df486f72209923 spirv_bytes=160
             order,
             ["aaaaaaaaaaaaaaaa", "dddddddddddddddd", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"]
         );
+        // A ray-tracing resolve goes after every other job, however big.
+        order_with(&mut jobs, |h| h == "aaaaaaaaaaaaaaaa");
+        let order: Vec<_> = jobs.iter().map(|j| j.hash.as_str()).collect();
+        assert_eq!(order[3], "aaaaaaaaaaaaaaaa");
+        assert_eq!(order[0], "dddddddddddddddd");
     }
 }

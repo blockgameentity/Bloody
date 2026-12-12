@@ -40,6 +40,10 @@ struct Slot {
     /// the buffers a later indirect call reads, `crate::taint`), so each
     /// blocked bind weighs like a presented one.
     producer: OnceLock<bool>,
+    /// A worker is in `make` for it now (`producer_wait`).
+    running: AtomicBool,
+    /// A bind already waited for it (`producer_wait`: once per pipeline).
+    waited: AtomicBool,
 }
 
 /// Whether `shaders` is a compute pipeline.
@@ -86,11 +90,21 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
             let producer = *slot.producer.get_or_init(|| args_producer(shader_name(shader).as_deref()));
             if bound {
                 super::async_queue::note_blocked(&slot.binds, producer);
+                let hash = shader.hash();
+                let first = super::waits::blocked(super::waits::id_of(&slot), || {
+                    (super::hot_pipelines::Entry::Compute { hash: hash.to_owned() }.format(), vec![hash.to_owned()])
+                });
+                if first {
+                    let priority = queue_priority(shader, shader.container().len());
+                    super::hot_translate::note(shader, priority, &slot.binds);
+                }
             }
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
                 let container_bytes = shader.container().len();
                 let priority = queue_priority(shader, container_bytes);
+                // Primed (no bind yet): an earlier run's waited-on pipeline goes first.
+                let priority = if bound { priority } else { super::waited_book::primed_priority(shader.hash(), priority) };
                 let shaders = shaders.to_vec();
                 let lane = lane_for_container(container_bytes);
                 let binds = Arc::clone(&slot.binds);
@@ -100,6 +114,17 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
                     binds,
                     Box::new(move || build(slot, shaders, Some(lane))),
                 );
+            } else if bound {
+                let limit = super::producer_wait::limit();
+                let running = slot.running.load(Ordering::Acquire);
+                if super::producer_wait::should_wait(limit, producer, running, &slot.waited) {
+                    let began = std::time::Instant::now();
+                    let ready = super::producer_wait::wait_until(limit, || slot.cell.get().is_some());
+                    super::producer_wait::note(shader.hash(), ready, began.elapsed());
+                    if ready {
+                        return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
+                    }
+                }
             }
             return None;
         }
@@ -211,20 +236,26 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return;
     };
-    match make(&shaders, shader, lane) {
+    slot.running.store(true, Ordering::Release);
+    let began = std::time::Instant::now();
+    let built = make(&shaders, shader, lane);
+    slot.running.store(false, Ordering::Release);
+    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
+    match built {
         Built::Done(made) => {
+            let ok = made.is_some();
             let _ = slot.cell.set(made);
+            // After the set: a bind in between would open a wait nothing ends.
+            super::waits::finished(super::waits::id_of(&slot), ok);
             super::counters::publish_queues();
         }
         Built::Requeue(next, spirv_bytes) => {
             let binds = Arc::clone(&slot.binds);
             let priority = rt_adjusted(shader_name(shader).as_deref(), spirv_bytes);
-            super::async_make::submit_with_binds(
-                next,
-                priority,
-                binds,
-                Box::new(move || build(slot, shaders, Some(next))),
-            );
+            // `make` takes a `giant_permit` for these on `GiantCompute`: its worker reserves one first.
+            let permit = next == super::async_make::Lane::GiantCompute && spirv_bytes > SERIALIZED_SPIRV;
+            let job = Box::new(move || build(slot, shaders, Some(next)));
+            super::async_make::submit_permit_job(next, priority, binds, permit, job);
         }
     }
 }
@@ -260,17 +291,7 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
         return NORMAL_TIER.saturating_add(bytes);
     };
     let n = name.to_ascii_lowercase();
-    let deferred = n.contains("raytracing")
-        || n.contains("cs_raytrace")
-        || n.contains("rtshadow")
-        || n.contains("sr_tracing")
-        || n.contains("sr_denoising")
-        || n.contains("cs_raymiss")
-        || n.contains("cs_screenprobes_")
-        || n.contains("gpuparticle")
-        || n.contains("bvh_skinning")
-        || n.contains("hair_bvh_resolve");
-    if deferred {
+    if is_deferred_lower(&n) {
         return bytes.saturating_add(RAYTRACING_PENALTY);
     }
     let critical = n.contains("tiled_lighting")
@@ -305,6 +326,27 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
     } else {
         NORMAL_TIER.saturating_add(bytes)
     }
+}
+
+/// Ray tracing, screen probes, GPU particles, BVH skinning: the deferred tier
+/// (`RAYTRACING_PENALTY` here, last in the offline warm, `compute_warm`).
+/// ~200 of ~245 cold giants are `CS_RaytracingResolve_*`.
+fn is_deferred_lower(n: &str) -> bool {
+    n.contains("raytracing")
+        || n.contains("cs_raytrace")
+        || n.contains("rtshadow")
+        || n.contains("sr_tracing")
+        || n.contains("sr_denoising")
+        || n.contains("cs_raymiss")
+        || n.contains("cs_screenprobes_")
+        || n.contains("gpuparticle")
+        || n.contains("bvh_skinning")
+        || n.contains("hair_bvh_resolve")
+}
+
+/// Whether the compute shader `hash` is in the deferred tier (by its title name).
+pub(crate) fn is_deferred_hash(hash: &str) -> bool {
+    victory_shaders::names::full_name_of(hash).is_some_and(|n| is_deferred_lower(&n.to_ascii_lowercase()))
 }
 
 /// Whether a compute shader named `name` writes indirect arguments or counts:
@@ -445,7 +487,7 @@ fn make(
     // in RAM at once, without stalling medium/big shaders on `Lane::Compute`/`BigCompute`.
     // Up to 3 at once while RAM allows (`giant_permit`); the old single lock
     // queued 200+ of these 20-70 s compiles behind each other.
-    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
+    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::giant_permit::acquire_for(spirv_bytes));
     // The "now a Vulkan pipeline" line counts from `began`: the probe and the wait for a giant
     // permit are in it, and in a warm with 20 jobs that wait is most of it (warmd-b677: 1509 s
     // logged for a ~20-40 s compile). This is the driver's own time, logged apart below.

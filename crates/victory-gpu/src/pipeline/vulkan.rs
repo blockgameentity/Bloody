@@ -300,8 +300,14 @@ pub(crate) fn bind_for(
                     // very first 3D frame. Wait up to 500 ms on FastGraphics so the
                     // presented frame is never dropped as pipe:0x0.
                     slot.wait_for(std::time::Duration::from_millis(500));
-                    return slot.current().map(|pipeline| pipeline.bind_command());
+                    if let Some(p) = slot.current() {
+                        return Some(p.bind_command());
+                    }
                 }
+                let _ = super::waits::blocked(super::waits::id_of(&slot), || {
+                    let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements);
+                    (entry.format(), super::waits::name_order(shaders))
+                });
                 None
             }
         };
@@ -376,8 +382,12 @@ fn build_async(
         return;
     }
     let _complete = complete;
+    let began = std::time::Instant::now();
     let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes));
+    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
+    let ok = made.is_some();
     let _ = slot.cell.set(made);
+    super::waits::finished(super::waits::id_of(&slot), ok);
     super::counters::publish();
 }
 

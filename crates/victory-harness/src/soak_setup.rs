@@ -240,6 +240,12 @@ pub fn artefacts(
     } else if let Err(why) = crate::warm_auto::update_book_from_run(&options.out) {
         tracing::debug!(%why, "could not update the hot-pipelines book");
     }
+    // What the frames waited on goes first in the next warm (`warm_auto::merged_tokens`).
+    if let Some(waits) = crate::report_waits::Waits::load(std::path::Path::new(&log_file))
+        && let Err(why) = crate::report_waits::persist(&waits, &options.out, crate::report_waits::book_path().as_deref())
+    {
+        tracing::debug!(%why, "could not write waited-pipelines.txt");
+    }
     let shown_path = picture
         .as_ref()
         .and_then(|p| match crate::picture_diff::write_shown(&p.path) {
