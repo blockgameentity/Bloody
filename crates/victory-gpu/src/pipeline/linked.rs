@@ -133,6 +133,9 @@ fn translation(
     let (mut translation, _) =
         victory_shaders::fast_cache::translate_or_cached(shader.hash(), shader.container()).ok()?;
     crate::shader_traits::note(shader.hash(), &translation.spirv);
+    if shader.stage == "pixel" {
+        super::output_kinds::note(shader.hash(), &translation.spirv);
+    }
     if shader.stage == "vertex" {
         shader.set_inputs(&translation.vertex_inputs);
         if let Some((_, spirv)) =
@@ -275,6 +278,11 @@ pub(super) fn make(
             parts::fragment(device, layout, ps.hash(), &translation),
         )
     })?;
+    // Its outputs against this pipeline's attachment formats (`super::output_kinds`); the
+    // dual-source variant's `mrt1` blends into target 0, not target 1.
+    if !dual {
+        super::output_kinds::check(ps.hash(), color);
+    }
     let formats: Vec<_> = color
         .iter()
         .map(|&bits| victory_vulkan::stream::handles::format(bits))
