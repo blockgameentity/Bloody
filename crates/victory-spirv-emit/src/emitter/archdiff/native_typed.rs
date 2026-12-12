@@ -146,7 +146,7 @@ pub(super) const OPAQUE: &[&str] = &[
     // Value ops the reference has no rule for (`v_mac`/`v_mad_legacy` are unfused): a
     // tainted zero keeps them out of the comparison and the rest of the program in it.
     "v_cvt_f32_f16", "v_mac_f32", "v_madak_f32", "v_madmk_f32", "v_mad_legacy_f32", "v_mac_legacy_f32",
-    "v_fma_mix_f32", "v_subrev_co_ci_u32", "v_cubema_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubeid_f32",
+    "v_fma_mix_f32", "v_cubema_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubeid_f32",
     "v_cvt_pk_u8_f32", "v_lshrrev_b16",
 ];
 

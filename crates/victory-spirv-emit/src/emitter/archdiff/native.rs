@@ -206,7 +206,7 @@ impl<'a> Native<'a> {
                 target = Some((next as i64 + 4 * i64::from(imm as i16)) as usize);
             }
         } else if !n.opaque_any(name, &fields)?
-            && !n.counts(name, &fields)?
+            && !n.counts(name, &fields)? && !n.mad64(name, &fields)?
             && !n.special(name, &fields)?
             && !n.wave_op(name, &fields)?
             && !n.memory_any(name, &fields)?
@@ -384,7 +384,7 @@ impl Native<'_> {
         let alias = match name {
             "v_fmac_f32" | "v_fmaak_f32" | "v_fmamk_f32" => Some(Op::VFmaF32),
             "v_add_co_ci_u32" => Some(Op::VAddcU32),
-            "v_sub_co_ci_u32" => Some(Op::VSubbU32),
+            "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => Some(Op::VSubbU32),
             _ => None,
         };
         let op = if alias.is_some() { alias } else { Op::from_name(name) }
@@ -462,11 +462,15 @@ impl Native<'_> {
             }
             sources.push(one);
         }
+<<<<<<< HEAD
         if let (true, Some(v)) = (packed, valu) {
             self.packed_halves(&mut sources, v, name)?;
         }
         // The VOP3 output stage is omod, then clamp: the oracle's clamp runs only when no omod follows.
         let late_clamp = valu.is_some_and(|v| v.clamp && v.omod != 0 && name.contains("f32"));
+=======
+        if name == "v_subrev_co_ci_u32" { sources.swap(0, 1) } // `S1 - S0 - carry`, modifiers kept
+>>>>>>> worktree-agent-a3b159687262a8f27
         let mask_in = match (valu, srcs.get(used)) {
             (Some(_), Some(m)) => self.read_mask(m)?,
             _ => self.wave.vcc,
@@ -534,7 +538,7 @@ impl Native<'_> {
                 self.lane = lane;
                 if info.writes_vcc {
                     let c = valu.and_then(|v| v.carry).unwrap_or(Operand::Scalar { code: 106, dwords: 2 });
-                    self.write_mask(&c, out.vcc)?;
+                    self.write_mask(&c, out.vcc & self.carry_lanes())?;
                 }
             }
             Dest::Vgpr => {
@@ -554,7 +558,7 @@ impl Native<'_> {
                 }
                 if info.writes_vcc {
                     let c = valu.and_then(|v| v.carry).unwrap_or(Operand::Scalar { code: 106, dwords: 2 });
-                    self.write_mask(&c, out.vcc)?;
+                    self.write_mask(&c, out.vcc & self.carry_lanes())?;
                 }
             }
             Dest::Vcc => {
