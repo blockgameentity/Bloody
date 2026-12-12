@@ -188,7 +188,13 @@ impl Native<'_> {
                 };
                 let lane = self.lane;
                 let lo = u64::from(self.wave.vgpr[*va as usize][lane]);
+                // `saddr` NULL (125) is "off" on GFX10: the address is the 64-bit VGPR pair. It
+                // was read as a zero SGPR base plus the low VGPR, dropping the high dword (found by
+                // `tests_rt_loops`: 0f82's BVH root pointer read at 0x45495630, not 0x49_45495630).
                 let mut at = match saddr {
+                    Some(Operand::Scalar { code: victory_shader::gfx10::NULL, .. }) | None => {
+                        lo | u64::from(self.wave.vgpr[*va as usize + 1][lane]) << 32
+                    }
                     Some(s @ Operand::Scalar { .. }) => self.read64(&Operand::Scalar {
                         code: match s { Operand::Scalar { code, .. } => *code, _ => 0 },
                         dwords: 2,

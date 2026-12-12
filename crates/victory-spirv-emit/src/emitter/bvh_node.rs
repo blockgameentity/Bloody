@@ -4,9 +4,10 @@
 //! watertight ray/triangle test for a triangle node, and the same four
 //! dwords out.
 //!
-//! Off unless `VICTORY_BVH_NODE_TEST=1`; without it the instruction is refused
-//! (or, with `VICTORY_BVH_MISS=1`, lowered to the miss `bvh.rs` describes), so
-//! no default run changes because of this module.
+//! Used only when the node test is not the miss `bvh.rs` describes
+//! (`victory_shader::bvh_miss`: the miss is the default while we build no BVH;
+//! `VICTORY_BVH_MISS=0` or the builder on selects this), and `VICTORY_BVH_NODE_TEST=0`
+//! refuses it.
 //!
 //! # What is assumed, and why it is written down
 //!
@@ -336,7 +337,11 @@ impl<'a> Emitter<'a> {
             let there = b.inotequal(bool_, child, none);
             // A box whose minimum x is NaN is switched off.
             let minimum = self.bound(b, node, wide, 6 * u32::from(n));
-            let number = b.ford_not_equal(bool_, minimum, minimum);
+            // `x == x` (ordered): false only for a NaN. This was `FOrdNotEqual(x, x)`, false for
+            // every `x`, so every box of every node was switched off and the real test never
+            // entered a child (found by `archdiff::tests_rt_loops` once the reference read the
+            // same root as the translation).
+            let number = b.ford_equal(bool_, minimum, minimum);
             let known = b.logical_and(bool_, there, number);
             let reached = b.logical_and(bool_, leaves, within);
             let hit = b.logical_and(bool_, known, reached);
@@ -433,6 +438,22 @@ mod tests {
         crate::driver::translate_with_registers(&program).map(|(module, _)| module)
     }
 
+    /// The real node test, not the default miss (`victory_shader::bvh_miss`).
+    fn translate_node_test() -> Result<Vec<u8>, crate::Error> {
+        // SAFETY: `nextest` gives each test its own process.
+        unsafe { std::env::set_var("VICTORY_BVH_MISS", "0") };
+        translate()
+    }
+
+    /// Whether `module` holds the slab test (`NMin` of `GLSL.std.450`): the real node test,
+    /// which reads the node's dwords.
+    fn reads_a_node(module: &[u8]) -> bool {
+        parse(module)
+            .expect("it parses")
+            .iter()
+            .any(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&super::GLSL_NMIN))
+    }
+
     /// Without the switch the instruction is refused, which is what every
     /// run before this module expected: nothing changes by default.
     #[test]
@@ -440,9 +461,39 @@ mod tests {
         assert!(node_test_on(), "on by default");
         // SAFETY: `nextest` gives each test its own process.
         unsafe { std::env::set_var("VICTORY_BVH_NODE_TEST", "0") };
-        let refused = translate().is_err();
+        let refused = translate_node_test().is_err();
+        let missed = {
+            unsafe { std::env::remove_var("VICTORY_BVH_MISS") };
+            translate()
+        };
         unsafe { std::env::remove_var("VICTORY_BVH_NODE_TEST") };
-        assert!(refused, "refused with VICTORY_BVH_NODE_TEST=0");
+        assert!(refused, "refused with VICTORY_BVH_NODE_TEST=0 VICTORY_BVH_MISS=0");
+        assert!(missed.is_ok(), "the default miss needs no node test");
+    }
+
+    /// With no BVH built by us (the builder's programs off, the default) the node test is the
+    /// miss: no node is read. The builder on, or `VICTORY_BVH_MISS=0`, reads it again.
+    #[test]
+    fn the_default_is_the_miss_while_no_bvh_is_built() {
+        // SAFETY: `nextest` gives each test its own process.
+        unsafe {
+            std::env::remove_var("VICTORY_BVH_MISS");
+            std::env::remove_var("VICTORY_BVH_BUILDER");
+            std::env::remove_var("VICTORY_BINARY_SHADERS");
+        }
+        let default = translate().expect("the miss translates");
+        assert!(!reads_a_node(&default), "the default miss reads no node");
+        if let Some(error) = super::super::tests::validate(&default) {
+            panic!("the miss is not valid SPIR-V: {error}");
+        }
+        unsafe { std::env::set_var("VICTORY_BVH_BUILDER", "1") };
+        let built = translate().expect("the node test translates");
+        unsafe { std::env::remove_var("VICTORY_BVH_BUILDER") };
+        assert!(reads_a_node(&built), "with the builder on the node is read");
+        unsafe { std::env::set_var("VICTORY_BVH_MISS", "1") };
+        assert!(!reads_a_node(&translate().unwrap()), "=1 is the miss");
+        unsafe { std::env::set_var("VICTORY_BVH_MISS", "0") };
+        assert!(reads_a_node(&translate().unwrap()), "=0 is the node test");
     }
 
     /// With the switch on the module is built and `spirv-val` accepts it: the
@@ -452,7 +503,7 @@ mod tests {
     fn the_node_test_is_a_valid_module() {
         // SAFETY: `nextest` gives each test its own process, so nothing else
         // reads this variable while it is set.
-        let module = translate().expect("it translates by default");
+        let module = translate_node_test().expect("it translates with VICTORY_BVH_MISS=0");
         if let Some(error) = super::super::tests::validate(&module) {
             panic!("the node test is not valid SPIR-V: {error}");
         }
@@ -467,7 +518,7 @@ mod tests {
     #[test]
     fn every_node_dword_the_test_reads_is_in_the_node_array() {
         use std::collections::HashMap;
-        let module = translate().expect("it translates by default");
+        let module = translate_node_test().expect("it translates with VICTORY_BVH_MISS=0");
         let ops = parse(&module).expect("it parses");
         let constants: HashMap<u32, u32> =
             ops.iter().filter(|i| i.op == Op::Constant as u32).map(|i| (i.operands[1], i.operands[2])).collect();

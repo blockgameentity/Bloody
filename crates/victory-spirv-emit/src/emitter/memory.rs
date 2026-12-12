@@ -47,13 +47,14 @@ impl<'a> Emitter<'a> {
             // An image access needs a descriptor, a sampler and a format,
             // none of which this emitter can state yet; refusing is the only
             // honest answer.
-            Fields::Image { .. }
-                if super::bvh_node::node_test_on() && super::bvh::is_node_test(inst.name()) =>
-            {
-                self.node_test(b, inst)
-            }
+            // The miss first: with no BVH built by us the node bytes are not a structure
+            // (`victory_shader::bvh_miss`); else the real test, which refuses when it is off.
             Fields::Image { .. } if super::bvh::is_node_test(inst.name()) => {
-                self.image_bvh(b, inst)
+                if super::bvh::miss_on() {
+                    self.image_bvh(b, inst)
+                } else {
+                    self.node_test(b, inst)
+                }
             }
             Fields::Image { .. } if inst.name().starts_with("image_store") => {
                 self.image_store(b, inst)

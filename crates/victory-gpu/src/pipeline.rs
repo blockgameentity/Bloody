@@ -345,10 +345,10 @@ fn binary_shaders_enabled() -> bool {
 }
 
 /// `VICTORY_BINARY_SHADERS=1` or `VICTORY_BVH_BUILDER=1` (the builder's Windows name) opts in.
+/// The translator reads the same rule (`victory_shader::bvh_miss`): with the builder off no BVH
+/// is ours, so every node test is translated as a miss.
 fn binary_opt_in(get: impl Fn(&str) -> Option<String>) -> bool {
-    ["VICTORY_BINARY_SHADERS", "VICTORY_BVH_BUILDER"]
-        .iter()
-        .any(|name| get(name).is_some_and(|v| v == "1"))
+    victory_shader::bvh_miss::builder_on_in(get)
 }
 
 #[cfg(test)]

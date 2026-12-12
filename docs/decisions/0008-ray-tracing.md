@@ -277,3 +277,13 @@ comparison run still needs.
 Checkpoint: `perf-loop.checkpoint` has the exact next step. The perf-loop
 ledger hit its size quota at this point, so the last two measurements are
 recorded here rather than in it.
+
+## 2026-12-12: the miss is the default while we build no BVH
+
+`victory_shader::bvh_miss`: with the `XboxBvhBuilder.dll` programs off (no `VICTORY_BVH_BUILDER=1` /
+`VICTORY_BINARY_SHADERS=1`, the default) the bytes a traversal walks are not a structure we made, so
+every node test is translated as the miss. `VICTORY_BVH_MISS=1` forces the miss, `=0` the real test
+(`bvh_node.rs`); both cache keys name the answer, not the switches. Found on the way
+(`archdiff::tests_rt_loops`): the real test's box half never entered a child (`FOrdNotEqual(x, x)` as
+"is a number"; fixed), so GPU runs before this already answered every box node as a miss, and the
+instance-node (kind 6) chains the program follows by pointer bits are not ended by any node-test answer.
