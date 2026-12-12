@@ -1,0 +1,176 @@
+//! The second half of `ExecuteCommandLists`: a submission the cross-queue
+//! model (`crate::record::xqueue`) let go, recorded and handed to its lane.
+//!
+//! The first half (`crate::queue::submit_to_vulkan`) runs at the title's call:
+//! its lists' streams, the root arguments, the lane. This half runs then too,
+//! unless the title queue is held behind a `Wait` whose `Signal` has not come:
+//! then it runs later, on the `xqueue-release` thread, in the queue's order.
+//! Everything that reads title memory for the GPU's sake at submission
+//! (indirect arguments, the capture, the frame dump) is done here, so a held
+//! submission sees what the title wrote before releasing it.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use victory_vulkan::stream::Stream;
+
+use crate::record::QueueLane;
+use crate::record::xqueue::model::{Point, Ticket};
+
+mod failed;
+
+/// A title submission between its call and its issue.
+pub(crate) struct Pending {
+    pub streams: Vec<Stream>,
+    pub queue_kind: u32,
+    pub lists: usize,
+    /// Root-parameter slices its lists wrote: stamped with the carrier at issue.
+    pub slices: Vec<(u32, u64)>,
+    /// `ExecuteCommandLists` time (Unix us) when the queue timeline is kept.
+    pub enter_us: Option<u64>,
+}
+
+/// The lane of index `l` (0 graphics, 1 compute).
+fn lane_of(l: usize) -> QueueLane {
+    if l == 0 { QueueLane::Graphics } else { QueueLane::Compute }
+}
+
+/// The release worker's entry: issues a ticket on the process's queue.
+pub(crate) fn issue_released(t: Ticket<Pending>) {
+    match crate::record::shared() {
+        Some(shared) => issue(shared, t),
+        None => tracing::warn!("xqueue: a released submission found no queue"),
+    }
+}
+
+/// Records and submits `t` on its lane, after its cross-lane waits.
+pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
+    let Ticket { queue, lane, waits, payload, epoch } = t;
+    let Pending { streams, queue_kind, lists, slices, enter_us } = payload;
+    let xq = shared.xq();
+    let streams = crate::args_snap::inject(shared.device(), streams);
+    let is_compute = lane == QueueLane::Compute;
+    let dump_seq = crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" });
+    crate::framecap::on_submission(queue_kind, is_compute, &streams);
+    let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
+    // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
+    // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
+    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
+    let _submitting = if is_compute { crate::record::COMPUTE_SUBMITTING.lock() } else { crate::record::SUBMITTING.lock() };
+    locking.done();
+    let pending = if is_compute {
+        shared.lock_compute().and_then(|comp| comp.slot_wait(streams.len()))
+    } else {
+        shared.lock().slot_wait(streams.len())
+    };
+    let waited_at = std::time::Instant::now();
+    let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
+    let slot_result = pending.map(|p| p.wait());
+    slot_wait.done();
+    let wait_us = waited_at.elapsed().as_micros() as u64;
+    if let Some(Err(e)) = slot_result {
+        tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
+    }
+    let mut sems = smallvec::SmallVec::<[victory_vulkan::command::Sem; 1]>::new();
+    for (l, &v) in waits.iter().enumerate() {
+        if let Some(sem) = shared.wait_sem(lane_of(l), v) {
+            sems.push(sem);
+        }
+    }
+    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
+    let mut recorder = if is_compute {
+        match shared.lock_compute() {
+            Some(g) => g,
+            None => shared.lock(),
+        }
+    } else {
+        shared.lock()
+    };
+    locking.done();
+    victory_vulkan::sanitize::flush_if_dirty();
+    // The queue value the card has completed, for what waits on it after the
+    // locks are let go (`crate::texcopy`).
+    let mut completed = None;
+    let exec_at = std::time::Instant::now();
+    let executing = crate::counters::time(crate::counters::Stage::Execute);
+    let executed = recorder.execute_streams_with_waits(&streams, &sems);
+    executing.done();
+    let exec_us = exec_at.elapsed().as_micros() as u64;
+    match executed {
+        Ok(value) => {
+            // What a remap retired is freed once both queues are past it
+            // (`crate::remap`); noted before the model lets a remap gate pass.
+            if is_compute {
+                crate::remap::note_compute_issued(value);
+            } else {
+                crate::remap::note_issued(value);
+            }
+            victory_vulkan::slice_carry::carried(&slices, lane.index(), value);
+            xq.issued(queue, lane, epoch, waits, Some(value));
+            if let Some(w) = table_watch {
+                crate::table_watch::issued(w, value);
+            }
+            crate::texcopy::issued_on(is_compute, value, &streams);
+            crate::frame_dump::dispatches::note_value(dump_seq, value);
+            crate::args_snap::issued_on(is_compute, value, &streams);
+            if let Ok(done) = recorder.completed() {
+                let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
+                let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });
+                let (gfx_done, comp_done) = if is_compute { (other_done, done) } else { (done, other_done) };
+                crate::remap::release_with_compute(gfx_done, comp_done);
+                completed = Some(done);
+                if let Some(enter_us) = enter_us {
+                    let behind = value.saturating_sub(1).saturating_sub(done);
+                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind);
+                    crate::queue_timeline::waited(is_compute, value, waits);
+                }
+            }
+            say_submitted(&streams, lists, value, lane);
+        }
+        Err(e) => {
+            xq.issued(queue, lane, epoch, waits, None);
+            failed::log_failure(&streams, lists, &e);
+        }
+    }
+    // Levels the card finished writing are read into their images with the
+    // queue and the submission lock let go: a walk of a texture's memory.
+    drop(recorder);
+    drop(_submitting);
+    if let Some(done) = completed {
+        crate::texcopy::completed_on(is_compute, done);
+        crate::args_snap::completed_on(is_compute, done);
+    }
+}
+
+/// The first few submissions and every 4096th, with what they are made of.
+fn say_submitted(streams: &[Stream], lists: usize, value: u64, lane: QueueLane) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 4 && !n.is_multiple_of(4096) {
+        return;
+    }
+    let commands: usize = streams.iter().map(|s| s.len()).sum();
+    // What the frame is *made of*, not only how long it is: a submission of
+    // 630 draws with no pipeline bound and no render pass open records 630
+    // draws and shows nothing, and the count alone cannot tell that apart from
+    // a frame that works.
+    let mut kinds: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+    for stream in streams {
+        for (kind, n) in stream.counts() {
+            *kinds.entry(kind).or_insert(0) += n;
+        }
+    }
+    let kinds: Vec<String> = kinds.into_iter().map(|(kind, n)| format!("{kind}={n}")).collect();
+    tracing::info!(lists, commands, value, ?lane, composition = %kinds.join(","), "frame submitted on Vulkan");
+}
+
+/// Tells `fence := value` for a queue `Signal` whose work is `point`: at once,
+/// or once the GPU has passed `point` (`crate::fence_async`), or after a drain
+/// (`VICTORY_FENCE_SERIALIZE`).
+pub(crate) fn tell_fence(fence: usize, value: u64, point: Point) {
+    if crate::fence_serial::on() {
+        crate::fence_serial::drain();
+    } else if crate::fence_async::wanted() && crate::fence_async::defer_point(fence, value, point) {
+        return;
+    }
+    crate::fence::set_if_live(fence, value);
+}

@@ -30,6 +30,9 @@ use crate::sync::Timeline;
 static ISSUED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 static TIMELINE: Mutex<Option<Arc<Timeline>>> = Mutex::new(None);
+/// The async compute lane's timeline and its cached completed value.
+static COMPUTE_TIMELINE: Mutex<Option<Arc<Timeline>>> = Mutex::new(None);
+static COMPUTE_DONE: AtomicU64 = AtomicU64::new(0);
 
 static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -64,8 +67,6 @@ static BARRIERS: Gauge = Gauge::new();
 static PASSES: Gauge = Gauge::new();
 
 static SLICE_OVERWRITES_INFLIGHT: AtomicU64 = AtomicU64::new(0);
-static SLICE_STAMPS: [AtomicU64; PARAMETERS_SLICES as usize] =
-    [const { AtomicU64::new(0) }; PARAMETERS_SLICES as usize];
 
 static SLOT_REBINDS: AtomicU64 = AtomicU64::new(0);
 static SLOT_REUSE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +83,12 @@ static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn watch(timeline: Arc<Timeline>) {
     *TIMELINE.lock() = Some(timeline);
     STARTED.lock().get_or_insert_with(Instant::now);
+}
+
+/// Registers the async compute lane's timeline (the root-parameter ring waits
+/// on it for slices a compute-lane submission carried).
+pub fn watch_compute(timeline: Arc<Timeline>) {
+    *COMPUTE_TIMELINE.lock() = Some(timeline);
 }
 
 /// The value a draw recorded now is carried by.
@@ -113,39 +120,74 @@ pub fn issued(value: u64) {
     publish();
 }
 
-/// Blocks until the GPU has run everything that named root-parameter slice
-/// `idx`, when `lap` says the ring has come round to it at least once.
+/// Whether a writer in ring lap `lap` may reuse root-parameter slice `idx`
+/// (`false`: skip it and take the next one), after waiting, when it must, for
+/// the GPU to finish what carried it ([`crate::slice_carry`]).
 ///
-/// A slice is reused only after the GPU has executed the submission that last
+/// A slice is reused only after the GPU has executed every submission that
 /// carried a draw reading it. Rewriting it earlier hands that draw another
 /// draw's root arguments -- wrong device addresses and wrong descriptors, which
 /// on this driver is a hang rather than a validation message (the 60 s run:
 /// 39,547 slices overwritten in flight, then Xid 109 CTX SWITCH TIMEOUT). The
-/// first lap is free: every slice is still untouched.
-pub fn await_slice(idx: u64, lap: u64) {
+/// first lap is free: every slice is still untouched. Carriers are stamped at
+/// issue with their own lane and value, so a list on the async compute lane or
+/// held behind a title `Wait` is waited for on the timeline that runs it.
+pub fn claim_slice(idx: u64, lap: u64) -> bool {
+    use crate::slice_carry::{ABANDONED, Claim, SKIPS, claim, stamps};
     if lap == 0 {
-        return;
+        return true;
     }
-    let then = SLICE_STAMPS[idx as usize].load(Relaxed);
-    if then == 0 || reached(then) {
-        return;
+    let stamps = stamps(idx as usize);
+    match claim(stamps, lap, [done_on(0, stamps[0]), done_on(1, stamps[1])]) {
+        Claim::Free => true,
+        Claim::Abandoned => {
+            ABANDONED.fetch_add(1, Relaxed);
+            true
+        }
+        Claim::Skip => {
+            SKIPS.fetch_add(1, Relaxed);
+            false
+        }
+        Claim::Wait(need) => {
+            let deadline = Instant::now() + SLICE_WAIT;
+            for (lane, &value) in need.iter().enumerate() {
+                if value != 0 {
+                    wait_lane(lane, value, deadline);
+                }
+            }
+            true
+        }
     }
-    let deadline = Instant::now() + SLICE_WAIT;
-    let Some(timeline) = TIMELINE.lock().as_ref().cloned() else {
+}
+
+/// The value `lane` (0 graphics, 1 compute) has completed, read from its
+/// timeline only when the cached answer is below `want`.
+fn done_on(lane: usize, want: u64) -> u64 {
+    let cache = if lane == 0 { &DONE } else { &COMPUTE_DONE };
+    let cached = cache.load(Relaxed);
+    if want <= cached || want & crate::slice_carry::PENDING != 0 {
+        return cached;
+    }
+    let source = if lane == 0 { &TIMELINE } else { &COMPUTE_TIMELINE };
+    if let Some(now) = source.lock().as_ref().and_then(|t| t.value().ok()) {
+        cache.fetch_max(now, Relaxed);
+    }
+    cache.load(Relaxed)
+}
+
+/// Waits (bounded by `deadline`) until `lane` reaches `then`.
+fn wait_lane(lane: usize, then: u64, deadline: Instant) {
+    let source = if lane == 0 { &TIMELINE } else { &COMPUTE_TIMELINE };
+    let Some(timeline) = source.lock().as_ref().cloned() else {
         return;
     };
+    let cache = if lane == 0 { &DONE } else { &COMPUTE_DONE };
     loop {
         SLICE_WAITS.fetch_add(1, Relaxed);
-        match timeline.wait_up_to(
-            then,
-            SLICE_WAIT.min(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(1)),
-            ),
-        ) {
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        match timeline.wait_up_to(then, SLICE_WAIT.min(left)) {
             Ok(true) => {
-                DONE.fetch_max(then, Relaxed);
+                cache.fetch_max(then, Relaxed);
                 return;
             }
             Ok(false) if Instant::now() >= deadline => return,
@@ -155,20 +197,23 @@ pub fn await_slice(idx: u64, lap: u64) {
     }
 }
 
-/// How long [`await_slice`] lets the GPU take before giving up and writing
+/// How long [`claim_slice`] lets the GPU take before giving up and writing
 /// anyway. A hung device must not stall the title forever.
 const SLICE_WAIT: Duration = Duration::from_millis(2000);
 
 static SLICE_WAITS: AtomicU64 = AtomicU64::new(0);
 
-/// A root-parameter slice `idx` was written for a draw: counts it, and notes
-/// when it overwrites a slice a submission that has not run still reads.
-pub fn slice_written(idx: u64) {
+/// A root-parameter slice `idx` was written for a draw in ring lap `lap`:
+/// counts it, notes when it overwrites a slice whose carrier has not run, and
+/// stamps it pending until a submission carries it.
+pub fn slice_written(idx: u64, lap: u64) {
     SLICES.add(1);
-    let then = SLICE_STAMPS[idx as usize].swap(carrier(), Relaxed);
-    if then != 0 && !reached(then) {
+    let [g, c] = crate::slice_carry::stamps(idx as usize);
+    let carried = g & crate::slice_carry::PENDING == 0;
+    if carried && ((g != 0 && done_on(0, g) < g) || (c != 0 && done_on(1, c) < c)) {
         SLICE_OVERWRITES_INFLIGHT.fetch_add(1, Relaxed);
     }
+    crate::slice_carry::written(idx as usize, lap);
 }
 
 /// A draw names Set 1 `slot` (a bind or a cache hit). Lock-free: every
@@ -256,6 +301,9 @@ fn json() -> String {
             SLICE_OVERWRITES_INFLIGHT.load(Relaxed),
         ),
         ("slice_waits", SLICE_WAITS.load(Relaxed)),
+        ("slice_skips_pending", crate::slice_carry::counts().0),
+        ("slice_abandoned", crate::slice_carry::counts().1),
+        ("slice_carried_stale", crate::slice_carry::counts().2),
         ("texture_binds", BINDS.total.load(Relaxed)),
         ("texture_binds_max_per_submission", BINDS.max.load(Relaxed)),
         ("slot_rebinds", SLOT_REBINDS.load(Relaxed)),

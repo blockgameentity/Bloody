@@ -50,7 +50,7 @@ impl Drop for Fence {
     fn drop(&mut self) {
         LIVE.lock().remove(&((&raw const self.value) as usize));
         if let Some(shared) = crate::record::shared_if_open() {
-            shared.bridge().forget_fence((&raw const *self) as usize);
+            shared.xq().forget_fence((&raw const *self) as usize);
         }
     }
 }
@@ -201,6 +201,25 @@ pub(crate) fn set(this: This, value: u64) {
     });
     drop(waiters);
     wake::notify();
+    reached_on_cpu(this as usize, value);
+}
+
+/// A title queue held behind a `Wait` on this fence may go on
+/// (`crate::record::xqueue`; free when nothing is held).
+fn reached_on_cpu(fence: usize, value: u64) {
+    if let Some(shared) = crate::record::shared_if_open() {
+        shared.xq().cpu_reached(fence, value);
+    }
+}
+
+/// The value of the fence at `fence_ptr`, or `None` when it has been released.
+pub(crate) fn value_if_live(fence_ptr: usize) -> Option<u64> {
+    let live = LIVE.lock();
+    if !live.values().any(|&f| f == fence_ptr) {
+        return None;
+    }
+    // SAFETY: live under the lock held here (see `set_if_live`).
+    Some(unsafe { &*(fence_ptr as *const Fence) }.value.load(Ordering::Acquire))
 }
 /// [`set`] for a fence that may have been released since it was named
 /// (`crate::fence_async` tells a value once the GPU is past it): nothing when
@@ -231,6 +250,7 @@ pub(crate) fn written(at: usize, bytes: usize) {
     if start + size_of::<u64>() <= at {
         return;
     }
+    let fence_ptr = fence;
     // SAFETY: a live fence: one being dropped is taken off the list first,
     // under the lock held here.
     let fence = unsafe { &*(fence as *const Fence) };
@@ -245,6 +265,7 @@ pub(crate) fn written(at: usize, bytes: usize) {
     });
     drop(waiters);
     wake::notify();
+    reached_on_cpu(fence_ptr, value);
 }
 pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");

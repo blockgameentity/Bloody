@@ -32,7 +32,11 @@ use victory_vulkan::device::Device;
 use victory_vulkan::sync::Timeline;
 
 use super::Recorder;
-use super::submit2::{CrossQueueSync, QueueLane, async_compute_enabled};
+use super::submit2::{QueueLane, async_compute_enabled};
+use super::xqueue::Live;
+
+/// The cross-queue model for the title's submissions (`super::xqueue`).
+pub(crate) type Xq = Live<crate::queue_issue::Pending>;
 
 /// How long one sample of a timeline wait runs before the counter is looked
 /// at again.
@@ -48,13 +52,13 @@ pub static COMPUTE_SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(
 
 /// The process's Vulkan submission state: primary graphics [`Recorder`],
 /// optional async compute [`Recorder`] on `Device::compute_family()`, lock-free
-/// timeline handles, and the cross-queue synchronization bridge.
+/// timeline handles, and the cross-queue model (`super::xqueue`).
 pub struct Shared {
     recorder: parking_lot::Mutex<Recorder>,
     compute: Option<parking_lot::Mutex<Recorder>>,
     graphics_timeline: Arc<Timeline>,
     compute_timeline: Option<Arc<Timeline>>,
-    bridge: CrossQueueSync,
+    xq: Xq,
     device: Arc<Device>,
 }
 
@@ -90,12 +94,19 @@ impl Shared {
             } else {
                 (None, None)
             };
+        if let Some(tl) = &compute_timeline {
+            victory_vulkan::stats::watch_compute(Arc::clone(tl));
+        }
+        let holds = super::xqueue::holds_wanted(compute.is_some());
+        if holds {
+            tracing::info!(compute_lane = compute.is_some(), "xqueue: a queue Wait before its Signal holds the queue's later work");
+        }
         Shared {
             recorder: parking_lot::Mutex::new(recorder),
             compute,
             graphics_timeline,
             compute_timeline,
-            bridge: CrossQueueSync::new(),
+            xq: Live::new(holds, crate::queue_issue::issue_released, crate::queue_issue::tell_fence),
             device,
         }
     }
@@ -105,9 +116,9 @@ impl Shared {
         self.compute.is_some()
     }
 
-    /// The cross-queue `DIRECT <-> COMPUTE` fence/timeline synchronization bridge.
-    pub fn bridge(&self) -> &CrossQueueSync {
-        &self.bridge
+    /// The cross-queue model of the title's queues (`super::xqueue`).
+    pub(crate) fn xq(&self) -> &Xq {
+        &self.xq
     }
 
     /// Builds a [`Sem`] waiting on `lane`'s timeline at `value` without taking
@@ -153,19 +164,21 @@ impl Shared {
         self.compute.as_ref().map(|m| m.lock())
     }
 
-    /// Orders subsequent graphics/present operations on `queue_id` after any
-    /// pending async compute dependency without blocking the CPU.
+    /// Before a present on `queue_id`: waits (bounded) for a backlog held
+    /// behind a `Wait`, then orders the graphics queue after the compute work
+    /// the queue follows, without blocking the CPU on the GPU.
     pub fn sync_present_compute(&self, queue_id: usize) {
+        let val = self.xq.present(queue_id);
         let Some(compute_tl) = self.compute_timeline.as_ref() else {
             return;
         };
-        let Some(val) = self.bridge.take_present_compute_wait(queue_id) else {
+        if val == 0 {
             return;
-        };
+        }
         if let Err(e) = compute_tl.queue_wait_on_graphics(&self.device, val) {
             tracing::warn!(%e, val, "present async compute sync wait failed");
         } else {
-            self.bridge.note_waited(QueueLane::Graphics, val);
+            self.xq.note_lane_waited(QueueLane::Graphics, val);
         }
     }
 

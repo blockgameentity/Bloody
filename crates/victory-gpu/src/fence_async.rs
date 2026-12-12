@@ -1,5 +1,8 @@
-//! `VICTORY_FENCE_ASYNC=1` (off by default): a queue's `Signal` is told to the
+//! `VICTORY_FENCE_ASYNC=1` (off by default on one lane, on by default with the
+//! async compute lane; `=0` forces it off): a queue's `Signal` is told to the
 //! title when the GPU has passed the work before it, without blocking the call.
+//! "The work before it" is the signal's point (`crate::record::xqueue`): the
+//! queue's own submissions and what it waited for, on each lane.
 //!
 //! Without a host D3D12 a queue `Signal` sets the fence when the title calls it
 //! (`queue::signal`), before the GPU has run what was submitted. The title paces
@@ -28,7 +31,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::object::This;
 use crate::record::QueueLane;
 
 /// Whether the switch is on.
@@ -57,19 +59,36 @@ static READY: Condvar = Condvar::new();
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static AT_ONCE: AtomicU64 = AtomicU64::new(0);
 
-/// Queues `fence := value` behind what both lanes issued; `false` when that is
-/// already complete (the caller sets the fence now).
-pub(crate) fn defer(fence: This, value: u64) -> bool {
+/// Whether queue `Signal`s are told late: `VICTORY_FENCE_ASYNC=1`, or, unless
+/// it is `0`, whenever the async compute lane is running (two lanes in flight:
+/// the one-in-flight slot wait no longer keeps the title off memory the other
+/// lane still reads).
+pub(crate) fn wanted() -> bool {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| match std::env::var("VICTORY_FENCE_ASYNC").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    if env == Some(true) {
+        let _ = on();
+    }
+    env.unwrap_or_else(|| crate::record::shared_if_open().is_some_and(|s| s.has_async_compute()))
+}
+
+/// Queues `fence := value` until the GPU has passed `point` (the signal's work
+/// on each lane, `crate::record::xqueue`); `false` when that is already
+/// complete (the caller sets the fence now).
+pub(crate) fn defer_point(fence: usize, value: u64, point: [u64; 2]) -> bool {
     let Some(shared) = crate::record::shared_if_open() else { return false };
-    let graphics = shared.lock().last_issued();
-    let compute = shared.lock_compute().map_or(0, |c| c.last_issued());
+    let [graphics, compute] = point;
     let done = |lane, v: u64| v == 0 || shared.completed_for(lane).is_none_or(|c| c >= v);
     if done(QueueLane::Graphics, graphics) && done(QueueLane::Compute, compute) {
         AT_ONCE.fetch_add(1, Relaxed);
         return false;
     }
     start_worker();
-    QUEUE.lock().push_back(Due { fence: fence as usize, value, graphics, compute });
+    QUEUE.lock().push_back(Due { fence, value, graphics, compute });
     READY.notify_one();
     let n = DEFERRED.fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() && n >= 64 {

@@ -15,6 +15,8 @@
 //! - `G <lane> <value> <slot> <first_ns> <last_ns> <timed_us>`: one command
 //!   buffer of a submission on the GPU's clock (`VICTORY_GPU_TIMESTAMPS=1`):
 //!   its first and last mark, and the sum of its timed intervals;
+//! - `W <lane> <value> <graphics> <compute>`: the timeline values a submission
+//!   waited for on the lanes (`crate::record::xqueue`; only when non-zero);
 //! - `P <unix_us> <frame>`: a present.
 //!
 //! GPU ticks are only compared with GPU ticks (the gap between one
@@ -110,6 +112,16 @@ pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us
     }
     let lane = if compute { 'c' } else { 'g' };
     push(format_args!("S {lane} {value} {enter_us} {wait_us} {exec_us} {lists} {behind}\n"));
+}
+
+/// A submission's cross-lane waits (`crate::record::xqueue`), only when it
+/// has one: `W <lane> <value> <graphics wait> <compute wait>`.
+pub fn waited(compute: bool, value: u64, waits: [u64; 2]) {
+    if !on() || waits == [0, 0] {
+        return;
+    }
+    let lane = if compute { 'c' } else { 'g' };
+    push(format_args!("W {lane} {value} {} {}\n", waits[0], waits[1]));
 }
 
 /// One command buffer's marks, on the GPU's clock.

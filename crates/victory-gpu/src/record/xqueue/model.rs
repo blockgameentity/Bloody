@@ -1,0 +1,477 @@
+//! The cross-queue model: the title's queues and fences, and the two Vulkan
+//! lanes, as one state machine with no device in it.
+//!
+//! Every position is a [`Point`]: one timeline value per lane (graphics,
+//! compute). A title queue's `pos` is the point its next work must follow: its
+//! own submissions on either lane, and every fence point it has waited for.
+//! A `Signal(fence, v)` records `fence: v -> pos`; a `Wait(fence, v)` joins
+//! the recorded point into `pos`. A submission on lane `L` waits on the other
+//! lane only for `pos[other]`, and only when an earlier submission of `L` has
+//! not already waited that far (the lane runs in order, so that wait covers
+//! it). A point only ever holds values that were *issued*, so every GPU wait
+//! names work already submitted: the wait graph is acyclic and the GPU always
+//! makes progress.
+//!
+//! **Wait before Signal.** A `Wait` on a value no recorded `Signal` reaches
+//! and the fence's CPU value has not reached either *holds* the queue: what it
+//! is given next (submissions, signals, waits) goes into its backlog, in
+//! order, and nothing blocks. The hold ends when a `Signal` of that fence to a
+//! value at least as high is recorded on another queue (its point is joined),
+//! or when the fence reaches the value on the CPU ([`Model::cpu_reached`]: a
+//! CPU `Signal`, a bottom-of-pipe write, a poll); then the backlog is handed
+//! out by [`Model::next`] in order (a later `Wait` in it may hold again). A
+//! held queue holds no other queue: its pending `Signal`s are simply not
+//! recorded yet, as on the console, where they have not executed yet.
+//!
+//! Backlog submissions get an *epoch*; [`Model::gate`] and [`Model::passed`]
+//! say when everything queued up to a moment has been issued (what
+//! `crate::remap` needs before it frees a buffer a held list names).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use super::super::submit2::QueueLane;
+
+/// One timeline value per lane: `[graphics, compute]`.
+pub type Point = [u64; 2];
+/// A title queue (its object address).
+pub type QueueId = usize;
+/// A title fence (its object address).
+pub type FenceId = usize;
+
+/// Signal points kept per fence; older ones fold into the fence's floor.
+const POINTS_PER_FENCE: usize = 64;
+
+/// The later of two points, lane by lane.
+pub fn join(a: Point, b: Point) -> Point {
+    [a[0].max(b[0]), a[1].max(b[1])]
+}
+
+/// What a title queue was given while it was held.
+#[derive(Debug)]
+pub enum Item<P> {
+    Submit { lane: QueueLane, value_wait: bool, payload: P, epoch: u64 },
+    Signal { fence: FenceId, value: u64 },
+    Wait { fence: FenceId, value: u64 },
+}
+
+/// A submission to issue now: on `lane`, after `waits` (0 = none for a lane).
+#[derive(Debug)]
+pub struct Ticket<P> {
+    pub queue: QueueId,
+    pub lane: QueueLane,
+    pub waits: Point,
+    pub payload: P,
+    /// 0 for a submission issued at its call, else its backlog epoch.
+    pub epoch: u64,
+}
+
+/// The answer to a submission.
+#[derive(Debug)]
+pub enum Admit<P> {
+    /// Issue it now, then call [`Model::issued`].
+    Now(Ticket<P>),
+    /// The queue is held: it went into the backlog.
+    Held,
+}
+
+/// The answer to a `Signal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// The queue is held: the fence is told when the backlog reaches it.
+    Held,
+    /// Recorded: the fence may be told once the GPU has passed `point`.
+    Now { point: Point },
+}
+
+/// What the release worker does next.
+#[derive(Debug)]
+pub enum Next<P> {
+    Issue(Ticket<P>),
+    /// A held `Signal` was recorded: tell the fence once the GPU passes `point`.
+    Tell { fence: FenceId, value: u64, point: Point },
+}
+
+/// What happened so far, for the counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub signals: u64,
+    pub waits: u64,
+    /// Waits on a value nothing had signalled yet (held, or skipped when holds are off).
+    pub wait_before_signal: u64,
+    pub holds: u64,
+    pub held_items: u64,
+    pub resolved_by_signal: u64,
+    pub resolved_by_cpu: u64,
+    pub resolved_by_force: u64,
+    /// Waits that were not held because holds are off (single-lane default).
+    pub unheld_waits: u64,
+    pub cross_waits: u64,
+    pub waits_elided: u64,
+    pub value_waits: u64,
+    pub dropped_items: u64,
+}
+
+#[derive(Default)]
+struct Lane {
+    issued: u64,
+    /// The other lane's value this lane has already waited for.
+    after: u64,
+}
+
+struct Queue<P> {
+    pos: Point,
+    hold: Option<(FenceId, u64)>,
+    backlog: VecDeque<Item<P>>,
+    issuing: bool,
+    ready: bool,
+}
+
+impl<P> Default for Queue<P> {
+    fn default() -> Self {
+        Queue { pos: [0, 0], hold: None, backlog: VecDeque::new(), issuing: false, ready: false }
+    }
+}
+
+impl<P> Queue<P> {
+    fn busy(&self) -> bool {
+        self.hold.is_some() || self.issuing || !self.backlog.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct Fence {
+    points: BTreeMap<u64, Point>,
+    floor: Point,
+    cpu: u64,
+}
+
+/// See the module doc.
+pub struct Model<P> {
+    lanes: [Lane; 2],
+    queues: HashMap<QueueId, Queue<P>>,
+    fences: HashMap<FenceId, Fence>,
+    ready: VecDeque<QueueId>,
+    outstanding: BTreeSet<u64>,
+    next_epoch: u64,
+    pub stats: Stats,
+}
+
+impl<P> Default for Model<P> {
+    fn default() -> Self {
+        Model {
+            lanes: [Lane::default(), Lane::default()],
+            queues: HashMap::new(),
+            fences: HashMap::new(),
+            ready: VecDeque::new(),
+            outstanding: BTreeSet::new(),
+            next_epoch: 0,
+            stats: Stats::default(),
+        }
+    }
+}
+
+impl<P> Model<P> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A submission of `queue` for `lane`. `value_wait`: the lists carry a
+    /// console `WaitOnValue`, which orders after everything the other lane issued.
+    pub fn submit(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P) -> Admit<P> {
+        let q = self.queues.entry(queue).or_default();
+        if q.busy() {
+            self.next_epoch += 1;
+            let epoch = self.next_epoch;
+            self.outstanding.insert(epoch);
+            q.backlog.push_back(Item::Submit { lane, value_wait, payload, epoch });
+            self.stats.held_items += 1;
+            return Admit::Held;
+        }
+        q.issuing = true;
+        Admit::Now(self.ticket(queue, lane, value_wait, payload, 0))
+    }
+
+    fn ticket(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P, epoch: u64) -> Ticket<P> {
+        let pos = self.queues.get(&queue).map_or([0, 0], |q| q.pos);
+        let o = lane.other().index();
+        let mut need = pos[o];
+        if value_wait {
+            self.stats.value_waits += 1;
+            need = need.max(self.lanes[o].issued);
+        }
+        let mut waits = [0, 0];
+        if need > self.lanes[lane.index()].after {
+            waits[o] = need;
+            self.stats.cross_waits += 1;
+        } else if need > 0 {
+            self.stats.waits_elided += 1;
+        }
+        Ticket { queue, lane, waits, payload, epoch }
+    }
+
+    /// The ticket's submission went to `lane` as `value` (`None`: it failed and
+    /// nothing will run, so the queue's position stays).
+    pub fn issued(&mut self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
+        let (l, o) = (lane.index(), lane.other().index());
+        if let Some(v) = value {
+            self.lanes[l].issued = self.lanes[l].issued.max(v);
+            self.lanes[l].after = self.lanes[l].after.max(waits[o]);
+        }
+        if epoch != 0 {
+            self.outstanding.remove(&epoch);
+        }
+        let q = self.queues.entry(queue).or_default();
+        if let Some(v) = value {
+            q.pos[l] = q.pos[l].max(v);
+        }
+        q.issuing = false;
+        self.requeue(queue);
+    }
+
+    /// `Signal(fence, value)` on `queue`.
+    pub fn signal(&mut self, queue: QueueId, fence: FenceId, value: u64) -> Told {
+        self.stats.signals += 1;
+        let q = self.queues.entry(queue).or_default();
+        if q.busy() {
+            q.backlog.push_back(Item::Signal { fence, value });
+            self.stats.held_items += 1;
+            return Told::Held;
+        }
+        let point = q.pos;
+        self.record_point(fence, value, point);
+        Told::Now { point }
+    }
+
+    /// `Wait(fence, value)` on `queue`, `cpu` being the fence's value now.
+    /// `may_hold` false (holds off): an unresolved wait is counted and skipped.
+    /// Answers whether the queue is held (or was already).
+    pub fn wait(&mut self, queue: QueueId, fence: FenceId, value: u64, cpu: u64, may_hold: bool) -> bool {
+        self.stats.waits += 1;
+        if let Some(f) = self.fences.get_mut(&fence) {
+            f.cpu = f.cpu.max(cpu);
+        } else if cpu > 0 {
+            self.fences.entry(fence).or_default().cpu = cpu;
+        }
+        if self.queues.get(&queue).is_some_and(Queue::busy) {
+            let q = self.queues.get_mut(&queue).expect("busy queue exists");
+            q.backlog.push_back(Item::Wait { fence, value });
+            self.stats.held_items += 1;
+            return true;
+        }
+        match self.resolve(fence, value) {
+            Some(point) => {
+                let q = self.queues.entry(queue).or_default();
+                q.pos = join(q.pos, point);
+                false
+            }
+            None => {
+                self.stats.wait_before_signal += 1;
+                if !may_hold {
+                    self.stats.unheld_waits += 1;
+                    return false;
+                }
+                self.stats.holds += 1;
+                self.queues.entry(queue).or_default().hold = Some((fence, value));
+                true
+            }
+        }
+    }
+
+    /// The point a wait for `fence >= value` must follow, or `None` when
+    /// nothing has reached it yet.
+    fn resolve(&self, fence: FenceId, value: u64) -> Option<Point> {
+        let f = self.fences.get(&fence)?;
+        if let Some((_, p)) = f.points.range(value..).next() {
+            return Some(*p);
+        }
+        // Reached on the CPU with no signal point kept: a CPU set needs no GPU
+        // wait, a signal whose point was folded away is under the floor.
+        (f.cpu >= value).then_some(f.floor)
+    }
+
+    fn record_point(&mut self, fence: FenceId, value: u64, point: Point) {
+        let f = self.fences.entry(fence).or_default();
+        let at = f.points.entry(value).or_insert([0, 0]);
+        *at = join(*at, point);
+        while f.points.len() > POINTS_PER_FENCE {
+            if let Some((_, p)) = f.points.pop_first() {
+                f.floor = join(f.floor, p);
+            }
+        }
+        let released = self.release_where(|h| h.0 == fence && h.1 <= value, Some(point));
+        self.stats.resolved_by_signal += released;
+    }
+
+    /// The fence reached `value` on the CPU (a CPU signal, a bottom-of-pipe
+    /// write, a told fence, a poll). Answers how many holds it ended.
+    pub fn cpu_reached(&mut self, fence: FenceId, value: u64) -> u64 {
+        let f = self.fences.entry(fence).or_default();
+        f.cpu = f.cpu.max(value);
+        let released = self.release_where(|h| h.0 == fence && h.1 <= value, None);
+        self.stats.resolved_by_cpu += released;
+        released
+    }
+
+    /// Ends `queue`'s hold without a point (the fence is gone, or a hold
+    /// outlived its limit). Answers whether there was one.
+    pub fn force_release(&mut self, queue: QueueId) -> bool {
+        let released = self.release_where_queue(queue);
+        self.stats.resolved_by_force += u64::from(released);
+        released
+    }
+
+    fn release_where_queue(&mut self, queue: QueueId) -> bool {
+        let Some(q) = self.queues.get_mut(&queue) else { return false };
+        if q.hold.take().is_none() {
+            return false;
+        }
+        self.requeue(queue);
+        true
+    }
+
+    fn release_where(&mut self, held: impl Fn((FenceId, u64)) -> bool, point: Option<Point>) -> u64 {
+        let ids: Vec<QueueId> = self.queues.iter().filter(|(_, q)| q.hold.is_some_and(&held)).map(|(id, _)| *id).collect();
+        for &id in &ids {
+            let q = self.queues.get_mut(&id).expect("listed queue");
+            q.hold = None;
+            if let Some(p) = point {
+                q.pos = join(q.pos, p);
+            }
+            self.requeue(id);
+        }
+        ids.len() as u64
+    }
+
+    fn requeue(&mut self, id: QueueId) {
+        let Some(q) = self.queues.get_mut(&id) else { return };
+        if !q.ready && q.hold.is_none() && !q.issuing && !q.backlog.is_empty() {
+            q.ready = true;
+            self.ready.push_back(id);
+        }
+    }
+
+    /// The next thing a released backlog asks for. Waits are settled here (a
+    /// wait that cannot be met holds its queue again); `None` = nothing ready.
+    pub fn next(&mut self) -> Option<Next<P>> {
+        while let Some(&id) = self.ready.front() {
+            let Some(q) = self.queues.get_mut(&id) else {
+                self.ready.pop_front();
+                continue;
+            };
+            if q.hold.is_some() || q.issuing {
+                q.ready = false;
+                self.ready.pop_front();
+                continue;
+            }
+            let Some(item) = q.backlog.pop_front() else {
+                q.ready = false;
+                self.ready.pop_front();
+                continue;
+            };
+            match item {
+                Item::Wait { fence, value } => match self.resolve(fence, value) {
+                    Some(p) => {
+                        let q = self.queues.get_mut(&id).expect("ready queue");
+                        q.pos = join(q.pos, p);
+                    }
+                    None => {
+                        self.stats.wait_before_signal += 1;
+                        self.stats.holds += 1;
+                        let q = self.queues.get_mut(&id).expect("ready queue");
+                        q.hold = Some((fence, value));
+                        q.ready = false;
+                        self.ready.pop_front();
+                    }
+                },
+                Item::Signal { fence, value } => {
+                    let point = q.pos;
+                    self.record_point(fence, value, point);
+                    return Some(Next::Tell { fence, value, point });
+                }
+                Item::Submit { lane, value_wait, payload, epoch } => {
+                    q.issuing = true;
+                    q.ready = false;
+                    self.ready.pop_front();
+                    return Some(Next::Issue(self.ticket(id, lane, value_wait, payload, epoch)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `queue` has a hold, a backlog or a submission being issued.
+    pub fn busy(&self, queue: QueueId) -> bool {
+        self.queues.get(&queue).is_some_and(Queue::busy)
+    }
+
+    /// Whether any queue holds or has a backlog.
+    pub fn any_backlog(&self) -> bool {
+        self.queues.values().any(|q| q.hold.is_some() || !q.backlog.is_empty())
+    }
+
+    /// The point `queue`'s next work follows.
+    pub fn pos(&self, queue: QueueId) -> Point {
+        self.queues.get(&queue).map_or([0, 0], |q| q.pos)
+    }
+
+    /// Every hold: `(queue, fence, value)`.
+    pub fn holds(&self) -> Vec<(QueueId, FenceId, u64)> {
+        self.queues.iter().filter_map(|(id, q)| q.hold.map(|(f, v)| (*id, f, v))).collect()
+    }
+
+    /// The highest value issued on `lane`.
+    pub fn lane_issued(&self, lane: QueueLane) -> u64 {
+        self.lanes[lane.index()].issued
+    }
+
+    /// A wait of `lane` on the other lane up to `value` was submitted outside a
+    /// ticket (the present's).
+    pub fn note_lane_waited(&mut self, lane: QueueLane, value: u64) {
+        let l = &mut self.lanes[lane.index()];
+        l.after = l.after.max(value);
+    }
+
+    /// The value `lane` would still have to wait on the other lane for, to
+    /// follow `point` (0 = nothing).
+    pub fn wait_needed(&self, lane: QueueLane, point: Point) -> u64 {
+        let need = point[lane.other().index()];
+        if need > self.lanes[lane.index()].after { need } else { 0 }
+    }
+
+    /// The newest backlog epoch, 0 when nothing is queued: what something
+    /// retired now must see [`passed`](Self::passed) before it is freed.
+    pub fn gate(&self) -> u64 {
+        if self.outstanding.is_empty() { 0 } else { self.next_epoch }
+    }
+
+    /// Whether every backlog submission up to `gate` has been issued.
+    pub fn passed(&self, gate: u64) -> bool {
+        self.outstanding.first().is_none_or(|&e| e > gate)
+    }
+
+    /// The oldest backlog epoch not yet issued (`u64::MAX` = none).
+    pub fn oldest_outstanding(&self) -> u64 {
+        self.outstanding.first().copied().unwrap_or(u64::MAX)
+    }
+
+    /// A title queue is gone: its backlog is dropped (nothing of it will run).
+    /// Answers how many items went.
+    pub fn forget_queue(&mut self, queue: QueueId) -> usize {
+        let Some(q) = self.queues.remove(&queue) else { return 0 };
+        for item in &q.backlog {
+            if let Item::Submit { epoch, .. } = item {
+                self.outstanding.remove(epoch);
+            }
+        }
+        self.ready.retain(|id| *id != queue);
+        self.stats.dropped_items += q.backlog.len() as u64;
+        q.backlog.len()
+    }
+
+    /// A title fence is gone: holds on it are ended without a point.
+    pub fn forget_fence(&mut self, fence: FenceId) {
+        self.fences.remove(&fence);
+        let released = self.release_where(|h| h.0 == fence, None);
+        self.stats.resolved_by_force += released;
+    }
+}

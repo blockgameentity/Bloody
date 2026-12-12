@@ -88,6 +88,7 @@ pub mod sparse_window;
 pub mod view_kind;
 pub mod view_shape;
 pub mod signature;
+pub mod slice_carry;
 pub mod staging;
 pub mod stats;
 pub mod stream;

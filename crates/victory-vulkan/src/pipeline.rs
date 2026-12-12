@@ -1017,17 +1017,25 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         return 0;
     };
     trace_words(words);
-    let turn = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let idx = turn % PARAMETERS_SLICES;
-    // The GPU must have run everything that named this slice before it is
+    // The GPU must have run everything that carried this slice before it is
     // rewritten: a draw whose root arguments are replaced under it reads
     // another draw's addresses. Only after a full lap is any wait possible, so
     // the steady state is one `vkGetSemaphoreCounterValue` per slice and a
-    // wait only when the ring actually laps the GPU.
-    crate::stats::await_slice(idx, turn / PARAMETERS_SLICES);
+    // wait only when the ring actually laps the GPU. A slice whose carrier is
+    // not issued yet (a list held behind a title `Wait`) is skipped, a bounded
+    // number of times (`crate::slice_carry`).
+    let mut tries = 0;
+    let turn = loop {
+        let turn = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tries += 1;
+        if crate::stats::claim_slice(turn % PARAMETERS_SLICES, turn / PARAMETERS_SLICES) || tries >= 64 {
+            break turn;
+        }
+    };
+    let idx = turn % PARAMETERS_SLICES;
     let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
     let seq_index = u64::from(idx);
-    crate::stats::slice_written(seq_index);
+    crate::stats::slice_written(seq_index, turn / PARAMETERS_SLICES);
     // SAFETY: the ring buffer is mapped for the process's life with size
     // `PARAMETERS_BYTES`; `byte_offset + PARAMETERS_SLICE_BYTES <= PARAMETERS_BYTES`.
     unsafe {
