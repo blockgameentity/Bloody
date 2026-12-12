@@ -1,0 +1,135 @@
+use super::*;
+use victory_shaders::fast_cache::{CachedSpirv, encode_zstd};
+
+/// main with one loop holding two calls to a `DontInline` guard helper.
+fn module() -> Vec<u8> {
+    let mut m = vec![0x0723_0203u32, 0x0001_0600, 0, 100, 0];
+    let mut op = |code: u32, operands: &[u32]| {
+        m.push(((operands.len() as u32 + 1) << 16) | code);
+        m.extend_from_slice(operands);
+    };
+    op(15, &[5, 2, 0x6e69_616d, 0]);
+    op(5, &[3, u32::from_le_bytes(*b"guar"), u32::from_le_bytes(*b"ded_"), u32::from_le_bytes(*b"load"), u32::from_le_bytes(*b"_1\0\0")]);
+    op(54, &[20, 3, 2, 21]);
+    op(248, &[30]);
+    op(253, &[]);
+    op(56, &[]);
+    op(54, &[20, 2, 0, 21]);
+    op(248, &[9]);
+    op(249, &[10]);
+    op(248, &[10]);
+    op(246, &[12, 11, 0]);
+    op(57, &[20, 40, 3]);
+    op(57, &[20, 41, 3]);
+    op(249, &[11]);
+    op(248, &[11]);
+    op(249, &[10]);
+    op(248, &[12]);
+    op(253, &[]);
+    op(56, &[]);
+    m.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+struct Fixture {
+    root: PathBuf,
+    facts: LogFacts,
+    rpf: PathBuf,
+}
+
+fn fixture(tag: &str) -> Fixture {
+    let root = std::env::temp_dir().join(format!("tax-{tag}-{}", std::process::id()));
+    let spirv = root.join("spirv-aaaaaaaaaaaaaaaa-w32");
+    std::fs::create_dir_all(spirv.join("34")).unwrap();
+    let entry = CachedSpirv {
+        spirv: module(),
+        vertex_inputs: Vec::new(),
+        vertex_outputs: Vec::new(),
+        mesh_pull: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+    };
+    std::fs::write(spirv.join("34/3476ab1802095759.zst"), encode_zstd(&entry).unwrap()).unwrap();
+    let rpf = root.join("shaders.rpf");
+    std::fs::write(&rpf, b"archive").unwrap();
+    let mut t = crate::tax_native::Table::new();
+    t.insert("3476ab1802095759".into(), vec![("cs".into(), 400, 5)]);
+    let cache = crate::tax_native::cache_file(&root);
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, crate::tax_native::render_cache(&t, crate::tax_native::stamp(&rpf).unwrap())).unwrap();
+    let mut facts = LogFacts { spirv_dir: Some(spirv), ..LogFacts::default() };
+    facts.sass.insert("3476ab1802095759".into(), Sass { regs: 96, spill: 0, bytes: 43008 });
+    Fixture { root, facts, rpf }
+}
+
+fn pipes() -> Vec<Pipe> {
+    vec![
+        Pipe { key: "(no pipeline bound)".into(), label: "(no pipeline bound)".into(), ms_frame: 50.0 },
+        Pipe {
+            key: "compute:3476ab1802095759".into(),
+            label: "compute:3476ab1802095759(smh_sim_1:CS_SolvePerSplineConstraint)".into(),
+            ms_frame: 37.736,
+        },
+        Pipe {
+            key: "mesh:0eef6c957b18b114+pixel:7638ef47ca974229".into(),
+            label: "mesh:0eef6c957b18b114(MSNC_VS_BakeDecorations)+pixel:7638ef47ca974229(PS_BakeDecorations_0000)".into(),
+            ms_frame: 33.6,
+        },
+    ]
+}
+
+#[test]
+fn joins_native_spirv_sass_and_the_frame_cost() {
+    let f = fixture("join");
+    let tax = compute(&pipes(), &f.facts, Some(&f.root), Some(&f.rpf), TOP);
+    assert_eq!(tax.rows.len(), 2, "the row with no shader is skipped");
+    let r = &tax.rows[0];
+    assert_eq!(r.native, Some((5, 400)));
+    let s = r.spirv.as_ref().unwrap();
+    // helper: return; main: branch, 2 calls, branch, branch, return.
+    assert_eq!((s.insts, s.loop_calls, s.loop_dont_inline, s.guard), (7, 2, 2, 2), "{s:?}");
+    assert!((r.ratio().unwrap() - 1.4).abs() < 1e-9);
+    let text = tax.lines().join("\n");
+    assert!(
+        text.contains("tax  #1  3476ab18 smh_sim_1:CS_SolvePerSplineConstraint  native 5 | spirv 7 (1.4x) | loop calls 2 (2 DontInline) | sass 96 regs 0 spill 42 KB | 37.7 ms/frame"),
+        "{text}"
+    );
+    assert!(text.contains("tax  #2  0eef6c95+7638ef47 MSNC_VS_BakeDecorations+PS_BakeDecorations_0000  native ? | spirv ? (?)"), "{text}");
+    assert!(text.contains("missing native 0eef6c95, spirv 0eef6c95, native 7638ef47, spirv 7638ef47"), "{text}");
+    assert!(text.starts_with("tax           top 2 GPU pipelines, console RDNA2 vs our SPIR-V: native 5 | spirv 7 (1.4x) | loop calls max 2 | 71.3 ms/frame"), "{text}");
+    let v: Value = serde_json::from_str(&tax.json()).unwrap();
+    assert_eq!(v["rows"][0]["spirv_insts"], 7);
+    assert_eq!(v["rows"][1]["native_insts"], Value::Null);
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn vs_compares_the_pipelines_both_measured() {
+    let f = fixture("vs");
+    let now = compute(&pipes(), &f.facts, Some(&f.root), Some(&f.rpf), TOP);
+    let mut before: Value = serde_json::from_str(&format!("{{\"tax\":{}}}", now.json())).unwrap();
+    before["tax"]["rows"][0]["spirv_insts"] = 18.into();
+    before["tax"]["rows"][0]["loop_calls"] = 5.into();
+    let line = vs_line(&before, &now).unwrap();
+    assert_eq!(line, "delta tax    : spirv/native 3.60x -> 1.40x | loop calls 5 -> 2 (shared pipelines) | 3476ab18 spirv 18 -> 7 loop 5 -> 2");
+    assert!(vs_line(&serde_json::json!({}), &now).is_none());
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn no_archive_is_a_note_not_a_failure() {
+    let f = fixture("norpf");
+    let tax = compute(&pipes(), &f.facts, Some(&f.root), None, 1);
+    assert_eq!(tax.rows.len(), 1);
+    assert!(tax.rows[0].native.is_none() && tax.rows[0].spirv.is_some());
+    assert!(tax.lines().join("\n").contains("native sizes left out"));
+    let empty = compute(&[], &f.facts, None, None, TOP);
+    assert!(empty.lines()[0].contains("no pipeline with a shader"));
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn reads_the_perf_table_of_a_report() {
+    let root: Value = serde_json::json!({"perf": {"pipelines": [{"key": "compute:aa", "label": "compute:aa(X)", "ms_frame": 1.5}]}});
+    let p = pipes_from_json(&root);
+    assert_eq!(p, vec![Pipe { key: "compute:aa".into(), label: "compute:aa(X)".into(), ms_frame: 1.5 }]);
+}

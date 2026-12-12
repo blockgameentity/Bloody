@@ -135,7 +135,10 @@ impl FrameBudget {
         let st: Vec<String> = self
             .stages
             .iter()
-            .map(|s| format!("{{\"stage\":\"{}\",\"ms_frame\":{},\"calls_frame\":{}}}", s.stage, n(s.ms_frame), n(s.calls_frame)))
+            .map(|s| {
+                let top = s.top.as_ref().map_or(String::new(), |(t, ms)| format!(",\"top\":{},\"top_ms\":{}", crate::report::json_quoted(t), n(*ms)));
+                format!("{{\"stage\":\"{}\",\"ms_frame\":{},\"calls_frame\":{}{top}}}", s.stage, n(s.ms_frame), n(s.calls_frame))
+            })
             .collect();
         format!(
             "{{\"frames\":{},\"wall_ms\":{},\"gpu_ms\":{},\"submit_other_ms\":{},\"stages\":[{}]}}",
