@@ -361,8 +361,10 @@ impl Emitter<'_> {
             && matches!(v.dst, Some(Operand::Scalar { code, .. }) if self.wave_mask_tracks(code))
     }
 
-    /// A collective instruction's vector (or compare) result for the lanes
-    /// that are active, and the destination's old word for the others.
+    /// A collective instruction's vector result for the lanes that are active,
+    /// and the destination's old word for the others. A compare's lane mask
+    /// (`v_cmp_*` into VCC or an SGPR pair, `v_cmpx_*` into EXEC) is 0 for the
+    /// others: the console writes the whole mask, inactive lanes' bits clear.
     pub(crate) fn collective_keep(
         &mut self,
         b: &mut Builder,
@@ -373,11 +375,12 @@ impl Emitter<'_> {
         let Some(active) = self.lane_xchg.active.filter(|_| self.lane_xchg.collective) else {
             return result;
         };
-        if matches!(dst, victory_shader::ir::Reg::S(_)) && !name.starts_with("v_cmp_") {
-            return result;
-        }
-        let old = self.load_reg_i32(b, dst);
-        b.select(self.types.i32_, active, result, old)
+        let other = match dst {
+            victory_shader::ir::Reg::S(_) if !super::compare::is_compare(name) => return result,
+            victory_shader::ir::Reg::S(_) => b.constant_i32(0),
+            _ => self.load_reg_i32(b, dst),
+        };
+        b.select(self.types.i32_, active, result, other)
     }
 
     /// `pred` for the active lanes only (a collective compare ran in all).

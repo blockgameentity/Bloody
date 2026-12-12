@@ -58,8 +58,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VERTEX_TEST_ONLY",
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
-    // The name the emitter reads (`victory_shader::emit::loop_limit`); the one
-    // above is read by nothing, so a limit was served the cached 65,535 bound.
+    // What `emit::loop_limit` reads; the one above is read by nothing (a limit got the cached 65,535 bound).
     "VICTORY_LOOP_LIMIT",
     "VICTORY_PTR_CHECK",
     "VICTORY_LIFT_UDIV",
@@ -78,8 +77,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
+    // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare keeps stale mask bits (`guard`).
     "VICTORY_GATHER",
+    "VICTORY_CMP_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",

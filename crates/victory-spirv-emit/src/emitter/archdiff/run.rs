@@ -70,6 +70,17 @@ impl Hooks for SimHooks {
     }
 }
 
+/// `ARCHDIFF_TEXEL_MASK=<hex u64>`: whether wave lane `lane` (0..64) reads the texel at all;
+/// a lane outside the mask reads zero on both sides (a per-lane branch on a sampled value
+/// then goes both ways in one wave). Unset: every lane.
+pub(super) fn texel_lane_on(lane: usize) -> bool {
+    let mask = std::env::var("ARCHDIFF_TEXEL_MASK")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+        .unwrap_or(u64::MAX);
+    mask >> (lane % 64) & 1 != 0
+}
+
 /// `ARCHDIFF_TEXEL=r,g,b,a` (floats, or `0x` bit patterns): what every texture load or sample returns on both sides,
 /// channel by channel, in place of zero (a pixel program whose depth reads 0 takes its sky path).
 pub(super) fn texel_constant() -> Option<[f32; 4]> {

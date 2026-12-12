@@ -39,6 +39,7 @@ mod tests_rt_loops;
 mod tests_rt_header;
 mod tests_heat_haze;
 mod tests_hair_blur;
+mod tests_heat_haze_exec;
 mod tests_first_lane_loop;
 mod tests_sgpr_uniform;
 mod undef_census;
