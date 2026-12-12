@@ -206,6 +206,23 @@ mod tests {
         assert!(keyed_env(&sides[2].env, Some(&keyed)).is_empty());
     }
 
+    /// The A/B switches of 2026-12-12 against the `--key-vars` list of that tree (the
+    /// translator side is pinned by `victory-shaders`' `key_audit_tests`): every translator
+    /// switch warms on its own, the view swizzle shares the plain warm.
+    #[test]
+    fn todays_switches_split_or_share_warms_by_their_key() {
+        let keyed: Vec<String> = ["VICTORY_GVN_ROOT", "VICTORY_GVN_SMEM", "VICTORY_LIFT_LEGACY_WIDE", "VICTORY_BARRIER_SCALAR_CMP", "VICTORY_ROTATED_LOOPS", "VICTORY_GPL"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let sides = parse_sides(
+            "plain,VICTORY_SRV_SWIZZLE=1,VICTORY_GVN_ROOT=1,VICTORY_GVN_SMEM=1,VICTORY_LIFT_LEGACY_WIDE=1,VICTORY_BARRIER_SCALAR_CMP=1,VICTORY_ROTATED_LOOPS=1,VICTORY_GVN_ROOT=1;VICTORY_SRV_SWIZZLE=1,VICTORY_PTR_PAGEDIR=1",
+        )
+        .unwrap();
+        assert_eq!(warm_owners(&sides, Some(&keyed)), vec![0, 0, 2, 3, 4, 5, 6, 2, 0]);
+        assert_eq!(keyed_env(&sides[7].env, Some(&keyed)), vec![("VICTORY_GVN_ROOT".to_owned(), "1".to_owned())]);
+    }
+
     #[test]
     fn meminfo_and_the_wait() {
         assert_eq!(mem_available_kib("MemTotal: 1 kB\nMemAvailable:   20971520 kB\n"), Some(20_971_520));

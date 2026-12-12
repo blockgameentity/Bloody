@@ -107,6 +107,10 @@ pub(crate) struct RgbaSummary {
     pub(crate) max: [u8; 4],
     pub(crate) min_luma: f32,
     pub(crate) max_luma: f32,
+    /// Per-channel sums of the 8-bit values (R, G, B, A): the means of `passes.md`.
+    pub(crate) sum: [u64; 4],
+    /// Pixels whose alpha is non-zero (`non_zero_px` counts RGB only).
+    pub(crate) alpha_px: u64,
 }
 
 impl RgbaSummary {
@@ -117,6 +121,18 @@ impl RgbaSummary {
         } else {
             (self.non_zero_px as f64 * 100.0) / total as f64
         }
+    }
+
+    /// Mean of each 8-bit channel (R, G, B, A).
+    pub(crate) fn mean(&self) -> [f64; 4] {
+        let total = u64::from(self.width).saturating_mul(u64::from(self.height)).max(1) as f64;
+        self.sum.map(|s| s as f64 / total)
+    }
+
+    /// Share of pixels with a non-zero alpha, in percent.
+    pub(crate) fn alpha_pct(&self) -> f64 {
+        let total = u64::from(self.width).saturating_mul(u64::from(self.height));
+        if total == 0 { 0.0 } else { (self.alpha_px as f64 * 100.0) / total as f64 }
     }
 
     pub(crate) fn is_float_format(&self) -> bool {
@@ -203,6 +219,8 @@ pub(crate) fn summarize_rgba_with_format(
             max: [0; 4],
             min_luma: 0.0,
             max_luma: 0.0,
+            sum: [0; 4],
+            alpha_px: 0,
         };
     };
     let luma_of = |px: &[u8]| -> f32 {
@@ -215,11 +233,15 @@ pub(crate) fn summarize_rgba_with_format(
     let mut min_luma = first_luma;
     let mut max_luma = first_luma;
     let mut non_zero_px = u64::from((first[0] | first[1] | first[2]) != 0);
+    let mut sum = [first[0], first[1], first[2], first[3]].map(u64::from);
+    let mut alpha_px = u64::from(first[3] != 0);
     for px in chunks {
         for c in 0..4 {
             min[c] = min[c].min(px[c]);
             max[c] = max[c].max(px[c]);
+            sum[c] += u64::from(px[c]);
         }
+        alpha_px += u64::from(px[3] != 0);
         if (px[0] | px[1] | px[2]) != 0 {
             non_zero_px += 1;
         }
@@ -239,6 +261,8 @@ pub(crate) fn summarize_rgba_with_format(
         max,
         min_luma,
         max_luma,
+        sum,
+        alpha_px,
     }
 }
 
@@ -338,6 +362,8 @@ fn write_png_summary_inner(
             max: [0; 4],
             min_luma: 0.0,
             max_luma: 0.0,
+            sum: [0; 4],
+            alpha_px: 0,
         });
     }
     // Serialize layout lookup and readback submission against `execute_streams`
@@ -441,6 +467,11 @@ mod tests {
         assert_eq!(s1.min, [0, 0, 0, 0]);
         assert_eq!(s1.max, [255, 40, 200, 255]);
         assert!((s1.non_zero_pct() - 50.0).abs() < 1e-6);
+        // Alpha-blind: the 4th pixel is opaque black and counts for alpha only.
+        assert_eq!(s1.alpha_px, 3);
+        assert!((s1.alpha_pct() - 75.0).abs() < 1e-6);
+        assert_eq!(s1.sum, [267, 50, 200, 638]);
+        assert!((s1.mean()[0] - 66.75).abs() < 1e-9);
         assert!(s1.max_luma > 0.2 && s1.min_luma == 0.0);
 
         let f32s = [

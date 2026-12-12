@@ -214,6 +214,8 @@ pub struct Options {
     pub max_wall: Duration,
     /// Print the blocker analysis of a previous `--out` and exit (`--blocker-of DIR`).
     pub blocker_of: Option<PathBuf>,
+    /// Re-run the picture/lit-world/SRV report code on a previous `--out` and exit (`--rereport DIR`).
+    pub rereport: Option<PathBuf>,
     /// Copy `<dir>` into a fresh temp `VICTORY_DATA_DIR` outside the repo (`--seed-data <dir>`).
     pub seed_data: Option<PathBuf>,
     /// Diff the run's captured `shown.png` against `<ref.png>` (`--golden <ref.png>`).
@@ -312,6 +314,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         cold_cache: false,
         max_wall: Duration::ZERO,
         blocker_of: None,
+        rereport: None,
         seed_data: None,
         golden: None,
         vs: None,
@@ -483,6 +486,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--cold-cache" => options.cold_cache = true,
             "--max-wall" => options.max_wall = seconds("--max-wall")?,
             "--blocker-of" => options.blocker_of = Some(PathBuf::from(value("--blocker-of")?)),
+            "--rereport" => options.rereport = Some(PathBuf::from(value("--rereport")?)),
             "--seed-data" => options.seed_data = Some(PathBuf::from(value("--seed-data")?)),
             "--golden" => options.golden = Some(PathBuf::from(value("--golden")?)),
             "--vs" => options.vs = Some(PathBuf::from(value("--vs")?)),
@@ -526,7 +530,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
-                     [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
+                     [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--rereport DIR] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;... | --bisect-world] \
                      -- COMMAND [ARGS...]"
                 );
@@ -558,7 +562,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
     if options.golden.is_some() && options.screenshot.is_none() {
         options.screenshot = Some("last".to_owned());
     }
-    if options.command.is_empty() {
+    if options.command.is_empty() && options.rereport.is_none() && options.blocker_of.is_none() {
         anyhow::bail!("no command: pass `-- COMMAND [ARGS...]`");
     }
     if let Some(total) = crate::budget::total_ram() {

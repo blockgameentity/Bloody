@@ -190,6 +190,8 @@ pub struct Report {
     pub perf: Option<crate::perf::Perf>,
     /// Non-zero % of the priority passes, by shader-family name (`passes.md`).
     pub lit_world: Option<crate::lit_world::LitWorld>,
+    /// SRVs asking for a component mapping, counted from the log (`srv_mapping`).
+    pub srv_mapping: Option<crate::srv_mapping::SrvMapping>,
     /// Host PSS by owner and the VRAM ledger against the budgets.
     pub footprint: Option<crate::footprint::Footprint>,
     pub revision: crate::revision::Revision,
@@ -257,6 +259,7 @@ impl Report {
             warm: None,
             perf: None,
             lit_world: None,
+            srv_mapping: None,
             footprint: None,
             revision: crate::revision::Revision::default(),
             host_notes: Vec::new(),
