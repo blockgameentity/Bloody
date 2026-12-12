@@ -117,6 +117,9 @@ impl Report {
         if let Some(counters) = &self.counters {
             lines.extend(counters.lines());
         }
+        if let Some(srv) = &self.srv_mapping {
+            lines.extend(srv.lines());
+        }
         if let Some(lit) = &self.lit_world {
             lines.extend(lit.lines());
         }

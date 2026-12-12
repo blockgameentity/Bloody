@@ -95,6 +95,25 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_SPARSE_DIRECT",
+    // Translator switches that only the old `victory-gpu` `shader_cache` keyed: it went with the
+    // host D3D12 path (9a27ef70) and these keyed nothing since, so a side setting one was served
+    // the plain module and shared the plain warm (`key_audit_tests` now fails on such a gap).
+    // Keyed here only while set, so the plain folder and its warm stay as they are.
+    "VICTORY_ADDRESS_PHI",
+    "VICTORY_REGISTER_ADDRESS",
+    "VICTORY_BRANCH_UNDEFINED",
+    "VICTORY_BVH_NODE_TEST",
+    "VICTORY_BVH_NO_HIT",
+    "VICTORY_BVH_RAY_QUERY",
+    "VICTORY_F16",
+    "VICTORY_GROUP_SYNC",
+    "VICTORY_MACHINE_BUDGET",
+    "VICTORY_MESH_BUDGET",
+    "VICTORY_MESH_FALLBACK",
+    "VICTORY_NESTED_ONLY",
+    "VICTORY_RAW_VIEWS",
+    "VICTORY_SHADER_OPT",
+    "VICTORY_VIEW_HEAP_LIMIT",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
