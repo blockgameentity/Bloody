@@ -36,6 +36,11 @@ struct Recording {
     /// `ARCHDIFF_MISS_TRACE=<n>`: the loads before a miss, printed for the first `n` missed pages.
     recent: std::collections::VecDeque<(usize, u64, u32, u64)>,
     miss_said: std::collections::HashSet<u64>,
+    /// Device ranges of the captured windows that hold a span kept at submission, sorted, and the
+    /// loads of bytes in them that were *not* kept: read after the frame, when the title may have
+    /// refilled the buffer for the next one (a time-skewed input).
+    kept_wins: Vec<(u64, u64)>,
+    skewed: u64,
     written: HashMap<u64, u8>,
     stores: Vec<(usize, u64, u32, u64)>,
 }
@@ -60,15 +65,20 @@ impl Hooks for Recording {
             let after = if over && v != base { format!(" (after the frame {base:#x})") } else { String::new() };
             println!("    load inv {} {address:#x} x{bytes} = {v:#x}{after}", self.cap.current);
         }
+        if !over {
+            let i = self.kept_wins.partition_point(|w| w.0 <= address);
+            self.skewed += u64::from(i > 0 && address < self.kept_wins[i - 1].1);
+        }
         let missed = self.cap.miss_pages.contains_key(&(address & !0xfff)) && !over;
         if missed && self.miss_said.len() < env("ARCHDIFF_MISS_TRACE", 0) as usize && self.miss_said.insert(address & !0xfff) {
             println!("    miss {address:#x} x{bytes} by inv {}; its loads before:", self.cap.current);
-            for &(inv, a, n, x) in self.recent.iter().skip(self.recent.len().saturating_sub(24)) {
-                println!("      inv {inv} {a:#x} x{n} = {x:#x}");
+            let own: Vec<_> = self.recent.iter().filter(|r| r.0 == self.cap.current).collect();
+            for (_, a, n, x) in &own[own.len().saturating_sub(40)..] {
+                println!("      {a:#x} x{n} = {x:#x}");
             }
         }
         if !(0x7000_0000..0x7002_0000).contains(&address) {
-            if self.recent.len() >= 48 {
+            if self.recent.len() >= 4096 {
                 self.recent.pop_front();
             }
             self.recent.push_back((self.cap.current, address, bytes, v));
@@ -248,7 +258,7 @@ fn capture_cs() {
         open.meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
     ranges.sort();
     println!("submission {si}: {} dispatches in the chain, {} indirect mesh draws after it", jobs.len(), draws.len());
-    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), written: HashMap::new(), stores: Vec::new() };
+    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), kept_wins: Vec::new(), skewed: 0, written: HashMap::new(), stores: Vec::new() };
     // Root targets as they were at submission (`Meta::host_data`, what a replay writes back): the
     // memory sections were read after the frame, when the title may have rewritten them.
     let meta = rec.cap.open.meta.clone();
@@ -257,6 +267,7 @@ fn capture_cs() {
     for h in meta.host_data.iter().filter(|h| h.submission as usize <= si) {
         let Some(m) = meta.memory.iter().find(|m| (m.base..m.base + m.len).contains(&h.title)) else { continue };
         let Some(dev) = m.device_address.map(|d| d + h.title - m.base) else { continue };
+        rec.kept_wins.push((m.device_address.unwrap(), m.device_address.unwrap() + m.len));
         let Some(src) = kept.get(h.at as usize..(h.at + h.len) as usize) else { continue };
         for (k, &byte) in src.iter().enumerate() {
             let at = dev + k as u64;
@@ -266,6 +277,8 @@ fn capture_cs() {
         spans += 1;
         bytes += src.len();
     }
+    rec.kept_wins.sort_unstable();
+    rec.kept_wins.dedup();
     println!("kept at submission: {spans} spans, {bytes} bytes written back ({differ} differ from the memory read after the frame)");
     let header = 0x7000_0000;
     rec.cap.install_guard(header);
@@ -292,7 +305,7 @@ fn capture_cs() {
             println!("  cmd {:4} {} {} groups {groups:?} x {local:?}", job.command, &job.hash[..8], job.label);
             continue;
         }
-        let (s0, m0, t0) = (rec.stores.len(), rec.cap.misses, Instant::now());
+        let (s0, m0, t0, k0) = (rec.stores.len(), rec.cap.misses, Instant::now(), rec.skewed);
         let prepared = crate::emitter::sim::prep::prepare(&job.module, &mut rec);
         rec.trace_left = if std::env::var("ARCHDIFF_TRACE").is_ok_and(|h| !h.is_empty() && job.hash.starts_with(&h)) { env("ARCHDIFF_TRACE_N", 64) as usize } else { 0 };
         if rec.trace_left > 0 {
@@ -306,13 +319,14 @@ fn capture_cs() {
             panics += usize::from(r.is_err());
         }
         println!(
-            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {panics} panics, {:.1} s",
+            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {} skewed loads, {panics} panics, {:.1} s",
             job.command,
             &job.hash[..8],
             job.label.chars().take(56).collect::<String>(),
             rec.stores.len() - s0,
             rec.cap.misses - m0,
             rec.cap.first_miss.take(),
+            rec.skewed - k0,
             t0.elapsed().as_secs_f32()
         );
         super::capture_miss::explain(&mut rec.cap, env("ARCHDIFF_MISSES", 6) as usize);
