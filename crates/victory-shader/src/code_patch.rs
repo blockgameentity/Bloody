@@ -11,7 +11,8 @@
 //!
 //! Ported from vodka (GPL-3.0, `larp-shader/src/emit/by_hash.rs` `CODE` and
 //! `by_hash/code.rs`), entry by entry with its reason. `VICTORY_CODE_PATCH=0`
-//! decodes every program as stored (keyed in the shader caches).
+//! decodes every program as stored, `=all` adds the opt-in rules (keyed in the
+//! shader caches). The water programs' rules are in `code_patch/water.rs`.
 
 /// A stretch of one program's code replaced by other code.
 pub struct Code {
@@ -28,6 +29,9 @@ pub struct Code {
     /// Whether the rule holds on every host, or only on one of 32-lane waves (code
     /// with no form there; a host with the console's waves runs the title's code).
     pub every_host: bool,
+    /// Applied only with `VICTORY_CODE_PATCH=all`: a rule for a fault vodka's lowering
+    /// had that ours is not shown to have (the result is the same either way).
+    pub opt_in: bool,
 }
 
 const S_NOP: u32 = 0xBF80_0000;
@@ -59,6 +63,7 @@ pub const CODE: &[Code] = &[
             0x7E0C_0281, // 1c8 v_mov_b32 v6, 1
         ],
         every_host: true,
+        opt_in: false,
         was: &[
             0x7E0A_0280, // v_mov_b32 v5, 0
             0x7E0C_0280, // v_mov_b32 v6, 0
@@ -96,6 +101,7 @@ pub const CODE: &[Code] = &[
         to: 0x5dc,
         words: DEFRAG_SCAN,
         every_host: false,
+        opt_in: false,
         was: &[
             0x7DA8_00C0, // 0cc v_cmpx_gt_u32 exec, 64, v0
         ],
@@ -111,6 +117,7 @@ pub const CODE: &[Code] = &[
         to: 0x5dc,
         words: DEFRAG_SCAN,
         every_host: false,
+        opt_in: false,
         was: &[
             0x7DA8_00C0, // 0cc v_cmpx_gt_u32 exec, 64, v0
         ],
@@ -120,26 +127,40 @@ pub const CODE: &[Code] = &[
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc).
 const DEFRAG_SCAN: &[u32] = include!("code_patch/defrag_scan.rs");
 
+mod water;
+
+/// Every rule: [`CODE`], then the water programs' ([`water::WATER`]).
+pub fn all() -> impl Iterator<Item = &'static Code> {
+    CODE.iter().chain(water::WATER)
+}
+
 /// The FNV-1a (64-bit) of a program's code as stored.
 pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// `VICTORY_CODE_PATCH` (on unless `0`).
+/// `VICTORY_CODE_PATCH` (on unless `0`; `all` adds the [`Code::opt_in`] rules).
 pub fn enabled() -> bool {
     std::env::var_os("VICTORY_CODE_PATCH").is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_CODE_PATCH=all`.
+pub fn opt_in() -> bool {
+    std::env::var_os("VICTORY_CODE_PATCH").is_some_and(|v| v == "all")
 }
 
 fn word_at(code: &[u8], at: usize) -> Option<u32> {
     code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")))
 }
 
-/// The rules of [`CODE`] for `code` (as stored) whose replaced words are the
-/// title's own.
+/// The rules for `code` (as stored) whose replaced words are the title's own,
+/// on this host and with this switch.
 pub fn rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + '_ {
     let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter().filter(move |r| {
-        (r.every_host || crate::emit::host_max_wave() == 32)
+    let (wave32, opt_in) = (crate::emit::host_max_wave() == 32, opt_in());
+    all().filter(move |r| {
+        (r.every_host || wave32)
+            && (!r.opt_in || opt_in)
             && r.len == len
             && r.fnv == fnv
             && r.to <= len
@@ -167,7 +188,7 @@ mod tests {
 
     #[test]
     fn every_rule_replaces_inside_the_code_and_keeps_its_length() {
-        for r in CODE {
+        for r in all() {
             assert!(r.from < r.to && r.to <= r.len, "{:#x}..{:#x} of {}", r.from, r.to, r.len);
             assert_eq!(r.from % 4, 0);
             assert!(r.words.len() * 4 <= r.to - r.from);

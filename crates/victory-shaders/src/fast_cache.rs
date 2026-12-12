@@ -95,7 +95,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_MRT_RULE",
     // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
     "VICTORY_SWIZZLE_EXEC",
-    // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`).
+    // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",

@@ -1,8 +1,8 @@
-//! Every `victory_shader::code_patch::CODE` rule matches its program in the
-//! title's `shaders.rpf`, word for word, changes nothing outside its stretch,
-//! and the patched program translates to valid SPIR-V on the host it is for
-//! (skipped without the archive). Only the named records are unpacked.
-use victory_shader::code_patch::{CODE, rules};
+//! Every `victory_shader::code_patch` rule matches its program in the title's
+//! `shaders.rpf`, word for word, changes nothing outside its stretches, and the
+//! patched program translates to valid SPIR-V on the host it is for (skipped
+//! without the archive). Only the named records are unpacked.
+use victory_shader::code_patch::{Code, all, code_key, rules};
 use victory_shader::native::NativeProgram;
 use victory_shader::{Container, FourCC, native_programs};
 use victory_shaders::names::hash16;
@@ -11,11 +11,17 @@ use victory_spirv_emit::validate::{Validity, validate};
 
 const RPF: &str = "/home/desu/gta6/GTA6.Xbox.v1.0.2.1-CYBERLEEK/shaders.rpf";
 
-/// (our hash, a record-name fragment) for each rule of `CODE`, in order.
-const PROGRAMS: &[(&str, &str)] = &[
-    ("9881dad7309f821a", "CS_CalcChunkOffsets"),
-    ("ff50dc44dd404070", "CS_DefragHeap_ComputeRelocations"),
-    ("207f9f0000cfb4b0", "CS_DefragHeap_ComputeRelocations"),
+/// (our hash, a record-name fragment, the host wave its rules are for) of every
+/// program with a rule.
+const PROGRAMS: &[(&str, &str, u32)] = &[
+    ("9881dad7309f821a", "CS_CalcChunkOffsets", 64),
+    ("ff50dc44dd404070", "CS_DefragHeap_ComputeRelocations", 32),
+    ("207f9f0000cfb4b0", "CS_DefragHeap_ComputeRelocations", 32),
+    ("9c1b9eba2ed60a8d", "CS_TransmissionVolumetrics_Tiled", 64),
+    ("75e5d4a9ba704312", "CS_TransmissionVolumetrics_Tiled_LocalLights", 32),
+    ("eafaa1e48defad03", "CS_TransmissionVolumetrics", 64),
+    ("78a1547e5327a659", "CS_TransmissionVolumetrics_VolumePortalsOnly", 64),
+    ("1104342644cb7aa0", "CS_TransmissionVolumetrics_GenerateTiles", 32),
 ];
 
 fn programs_of(bytes: &[u8]) -> Vec<NativeProgram> {
@@ -24,16 +30,30 @@ fn programs_of(bytes: &[u8]) -> Vec<NativeProgram> {
     native_programs(dxil.data).unwrap_or_default()
 }
 
+fn words(code: &[u8], from: usize, to: usize) -> Vec<String> {
+    (from..to.min(code.len()))
+        .step_by(4)
+        .map(|a| format!("{:#010x}", u32::from_le_bytes(code[a..a + 4].try_into().expect("4 bytes"))))
+        .collect()
+}
+
+fn translates(p: &NativeProgram, hash: &str, host: u32) {
+    let t = victory_spirv_emit::driver::translate_program(p).unwrap_or_else(|e| panic!("{hash} at wave {host}: {e}"));
+    if let Validity::Invalid(e) = validate(&t.spirv) {
+        panic!("{hash} at wave {host}: invalid SPIR-V: {e}");
+    }
+}
+
 #[test]
 fn every_rule_matches_its_program_in_the_archive() {
-    assert_eq!(PROGRAMS.len(), CODE.len());
     let Ok(data) = std::fs::read(RPF) else { return };
-    let all = sources(&data);
-    for (k, &(hash, name)) in PROGRAMS.iter().enumerate() {
-        let rule = &CODE[k];
-        let host = if rule.every_host { 64 } else { 32 };
+    // Opt-in rules too (nextest runs each test in a process of its own).
+    unsafe { std::env::set_var("VICTORY_CODE_PATCH", "all") };
+    let all_sources = sources(&data);
+    let mut seen = 0;
+    for &(hash, name, host) in PROGRAMS {
         let mut hits = 0;
-        for s in &all {
+        for s in &all_sources {
             let Source::Packed(r) = s else { continue };
             if !r.name.is_some_and(|n| n.contains(name)) {
                 continue;
@@ -43,35 +63,69 @@ fn every_rule_matches_its_program_in_the_archive() {
                 continue;
             }
             for p in programs_of(&bytes) {
+                let key = (p.code.len(), code_key(&p.code));
+                let mine: Vec<&Code> = all().filter(|r| (r.len, r.fnv) == key).collect();
+                if mine.is_empty() {
+                    continue;
+                }
                 victory_shader::emit::with_host_max_wave(host, || {
-                    let matched: Vec<_> = rules(&p.code).collect();
-                    assert_eq!(matched.len(), 1, "{hash} {name}: the rule matches its program");
-                    assert_eq!((matched[0].fnv, matched[0].from), (rule.fnv, rule.from));
+                    let matched: Vec<&Code> = rules(&p.code).collect();
+                    for r in &mine {
+                        let hit = matched.iter().any(|m| m.from == r.from);
+                        assert_eq!(
+                            hit,
+                            r.every_host || host == 32,
+                            "{hash} {name} rule at {:#x}: title words {:?}, rule expects {:x?}",
+                            r.from,
+                            words(&p.code, r.from, r.to),
+                            r.was
+                        );
+                    }
                     let patched = p.patched_code();
                     let changed: Vec<usize> =
                         (0..p.code.len()).step_by(4).filter(|&at| patched[at..at + 4] != p.code[at..at + 4]).collect();
-                    assert!(!changed.is_empty(), "{hash}: the rule changes something");
-                    assert!(changed.iter().all(|&at| (rule.from..rule.to).contains(&at)), "{hash}: {changed:x?}");
-                    let t = victory_spirv_emit::driver::translate_program(&p);
-                    let t = t.unwrap_or_else(|e| panic!("{hash} at wave {host}: {e}"));
-                    if let Validity::Invalid(e) = validate(&t.spirv) {
-                        panic!("{hash} at wave {host}: invalid SPIR-V: {e}");
-                    }
-                    if !rule.every_host {
-                        // A host with the console's waves keeps the title's code.
-                        victory_shader::emit::with_host_max_wave(64, || assert_eq!(rules(&p.code).count(), 0));
-                        // And the title's code is what this host refuses (nextest runs each
-                        // test in a process of its own; the switch is put back at once).
-                        unsafe { std::env::set_var("VICTORY_CODE_PATCH", "0") };
-                        let plain = victory_spirv_emit::driver::translate_program(&p);
-                        unsafe { std::env::remove_var("VICTORY_CODE_PATCH") };
-                        let refused = plain.err().map(|e| e.to_string()).unwrap_or_default();
-                        assert!(refused.contains("lane 63"), "{hash}: unpatched at wave 32: {refused:?}");
-                    }
+                    assert!(!changed.is_empty(), "{hash}: the rules change something");
+                    let inside = |at: &usize| matched.iter().any(|r| (r.from..r.to).contains(at));
+                    assert!(changed.iter().all(inside), "{hash}: {changed:x?}");
+                    translates(&p, hash, host);
+                    seen += matched.len();
                 });
+                if mine.iter().any(|r| !r.every_host) {
+                    // A host with the console's waves keeps the title's code there.
+                    victory_shader::emit::with_host_max_wave(64, || {
+                        assert!(rules(&p.code).all(|r| r.every_host), "{hash}: a 32-lane rule at wave 64");
+                    });
+                }
                 hits += 1;
             }
         }
         assert_eq!(hits, 1, "{hash} {name} found once");
     }
+    assert_eq!(seen, all().count(), "every rule was checked on its program");
+}
+
+/// The DefragHeap programs are what a 32-lane host refuses without their rule.
+#[test]
+fn the_defrag_scan_is_refused_at_wave_32_without_its_rule() {
+    let Ok(data) = std::fs::read(RPF) else { return };
+    unsafe { std::env::set_var("VICTORY_CODE_PATCH", "0") };
+    let mut refused = 0;
+    for s in sources(&data) {
+        let Source::Packed(r) = &s else { continue };
+        if !r.name.is_some_and(|n| n.contains("CS_DefragHeap_ComputeRelocations")) {
+            continue;
+        }
+        let Some(bytes) = s.bytes() else { continue };
+        if !["ff50dc44dd404070", "207f9f0000cfb4b0"].contains(&hash16(&bytes).as_str()) {
+            continue;
+        }
+        for p in programs_of(&bytes) {
+            victory_shader::emit::with_host_max_wave(32, || {
+                let e = victory_spirv_emit::driver::translate_program(&p).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains("lane 63"), "unpatched at wave 32: {e:?}");
+            });
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 2);
 }
