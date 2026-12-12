@@ -149,6 +149,14 @@ pub(crate) fn on_import_retired(start: u64, end: u64) {
     super::stamp_index::retired(start, end);
 }
 
+/// Title addresses `start..end`, which no import covered, are imported now:
+/// every slot stamped from them holds the title's own pointer
+/// (`device_address_of`'s answer while nothing covered them) and is stamped
+/// again ([`super::stamp_index::covered`]).
+pub(crate) fn on_import_covered(start: u64, end: u64) {
+    super::stamp_index::covered(start, end);
+}
+
 /// `SetDescriptorHeaps`: remembers the view heap among `heaps`.
 pub(crate) fn set(heaps: &[crate::object::This]) {
     let Some((start, count, step)) = heaps.iter().find_map(|h| crate::descriptor::view_heap_of(*h)) else {

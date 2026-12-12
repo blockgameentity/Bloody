@@ -121,13 +121,31 @@ fn capture_stale_stamps() {
     };
     let show = super::capture_wg::env("ARCHDIFF_STALE", 20) as usize;
     let mut n = [0u64; 4];
+    // Title ranges, for "the stamped address is a title pointer" (a stamp made
+    // while no import covered its buffer: `device_address_of` answers the pointer).
+    let mut titles: Vec<(u64, u64, Option<u64>)> = meta.memory.iter().map(|m| (m.base, m.len, m.device_address)).collect();
+    titles.sort();
+    let title_of = |d: u64| -> Option<bool> {
+        let i = titles.partition_point(|t| t.0 <= d);
+        (i > 0 && d < titles[i - 1].0 + titles[i - 1].1).then(|| titles[i - 1].2.is_some())
+    };
+    // `ARCHDIFF_HEAP=<start>:<count>` (bs3: `0xf4700000:1245184`): heap slots apart from table/root data.
+    let heap = std::env::var("ARCHDIFF_HEAP")
+        .ok()
+        .and_then(|v| {
+            let (a, c) = v.split_once(':')?;
+            let a = u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?;
+            Some(a..a + c.parse::<u64>().ok()? * 32)
+        })
+        .unwrap_or(0..0);
+    let mut kinds = StaleKinds::default();
     let addrs: Vec<u64> = std::env::var("ARCHDIFF_ADDRS")
         .unwrap_or_default()
         .split(',')
         .filter(|s| !s.is_empty())
         .map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex"))
         .collect();
-    let scan = |n: &mut [u64; 4], what: &str, title: u64, bytes: &[u8]| {
+    let mut scan = |n: &mut [u64; 4], what: &str, title: u64, bytes: &[u8]| {
         for (k, s) in bytes.chunks_exact(32).enumerate() {
             if u32::from_le_bytes(s[0..4].try_into().unwrap()) != crate::emitter::memory_guard::VIEW_TAG {
                 continue;
@@ -153,6 +171,7 @@ fn capture_stale_stamps() {
             } else {
                 n[2] += 1
             }
+            kinds.add(what, heap.contains(&(title + 32 * k as u64)), imp.is_some(), title_of(dev));
             if (n[3] as usize) < show && (len != 0 || std::env::var_os("ARCHDIFF_STALE_TEX").is_some()) {
                 n[3] += 1;
                 println!("  {what} slot at title {:#x}: device {dev:#x} len {len:#x} import {imp:x?} head held {}", title + 32 * k as u64, held(dev));
@@ -171,4 +190,38 @@ fn capture_stale_stamps() {
         scan(&mut n, "memory", m.base, &b);
     }
     println!("with the memory read after the frame: {} stamped slots, {} inside an import but outside the windows, {} outside every import", n[0], n[1], n[2]);
+    kinds.print();
+}
+
+/// Stale stamps by where they are (`kept` root data / `memory`, heap or not)
+/// and what their address is: inside a live import but no captured window (a
+/// moved window, or bytes not captured), a title pointer (stamped while nothing
+/// was imported there; "live" = the capture has a device window for it now), or
+/// none of these (a retired import's device address).
+#[derive(Default)]
+struct StaleKinds(std::collections::BTreeMap<(String, bool), [u64; 4]>);
+
+impl StaleKinds {
+    fn add(&mut self, what: &str, heap: bool, in_import: bool, title: Option<bool>) {
+        let c = self.0.entry((what.to_string(), heap)).or_default();
+        c[match (in_import, title) {
+            (true, _) => 0,
+            (false, Some(true)) => 1,
+            (false, Some(false)) => 2,
+            (false, None) => 3,
+        }] += 1;
+    }
+
+    fn print(&self) {
+        for ((what, heap), c) in &self.0 {
+            println!(
+                "stale {what:>6} {}: {} in a live import outside every window, {} title pointer (live window now), {} title pointer (no window), {} retired import",
+                if *heap { "heap " } else { "other" },
+                c[0],
+                c[1],
+                c[2],
+                c[3]
+            );
+        }
+    }
 }

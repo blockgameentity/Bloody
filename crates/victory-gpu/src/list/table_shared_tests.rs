@@ -207,3 +207,36 @@ fn bench_table_binds() {
         old / new
     );
 }
+
+/// `VICTORY_TABLE_SHARED`: a table slot stamped while its buffer had no import
+/// holds the title's pointer; the content hash covers those stamped bytes, so
+/// only the stamp index can say it went stale. A window over the buffer
+/// (`hold_chunk`) reopens it (meaning log), and the next `ensure` stamps the
+/// window's device address; a second window elsewhere leaves the table cached.
+#[test]
+fn a_table_slot_stamped_with_a_title_pointer_is_stamped_again_once_imported() {
+    let _serial = crate::test_serial::lock();
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
+    use crate::resource::{hold_chunk, retire_imports};
+    let t = Tables::new(1, 4);
+    let table = t.table(0);
+    let buf = vec![0u8; 3 * 4096];
+    let a = (buf.as_ptr() as u64 + 4095) & !4095;
+    crate::descriptor::test_record(t.slot(0, 1), View::Constant(a + 0x40, 0x100));
+    let addr = |w: &[u32; 8]| u64::from(w[4]) | u64::from(w[5]) << 32;
+    ensure(table);
+    assert_eq!(addr(t.word(0, 1)), a + 0x40, "no import: the title's pointer");
+    let c0 = counts();
+    ensure(table);
+    assert_eq!(delta(c0, counts()), [1, 0, 0, 0], "cached");
+    hold_chunk(&crate::phys::Place { va_lo: a + 4096, va_hi: a + 8192, buffer: 0xD0, device: 0x9100_0000, into: 0 });
+    let c1 = counts();
+    ensure(table);
+    assert_eq!(delta(c1, counts()), [1, 0, 0, 0], "a window over other bytes changes nothing");
+    hold_chunk(&crate::phys::Place { va_lo: a, va_hi: a + 4096, buffer: 0xD1, device: 0x9000_0000, into: 0 });
+    let c2 = counts();
+    ensure(table);
+    assert_eq!(delta(c2, counts()), [0, 0, 0, 1], "stale by meaning, not by bytes");
+    assert_eq!(addr(t.word(0, 1)), 0x9000_0040, "the window's device address");
+    retire_imports(a, a + 8192);
+}
