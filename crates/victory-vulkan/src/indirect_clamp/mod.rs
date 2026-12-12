@@ -19,11 +19,18 @@
 //! of workgroups and would itself time the GPU out. A `*Count` variant also
 //! gets its count word copied, cut to `max_count`.
 //!
+//! Vertex draws (`vkCmdDraw[Indexed]Indirect[Count]`) go through the same
+//! pass with their own shader ([`draw`]): a record whose vertex/index count or
+//! instance count has the high bit set, or whose `count * instances` passes
+//! `VICTORY_INDIRECT_DRAW_MAX` (2^26 by default), is zeroed (b11: the hair blur
+//! draw read a vertex count of `0xffebfc2c` and timed the GPU out).
+//! `VICTORY_INDIRECT_CLAMP_DRAWS=0` leaves vertex draws out.
+//!
 //! * [`plan`] is pure: it reads a command list and says where batches go and
 //!   which commands are redirected. [`crate::Stream::record`] and its layout
 //!   trace both use it, so they agree on where a pass is closed.
-//! * [`gpu`] owns the pipeline, the ring and the statistics.
-//! * [`shader`] is the SPIR-V; `sim` (tests) runs it on the CPU.
+//! * [`gpu`] owns the pipelines, the ring and the statistics; `log` reads them.
+//! * [`shader`] and [`draw`] are the SPIR-V; `sim` (tests) runs them on the CPU.
 
 use std::collections::HashMap;
 
@@ -31,17 +38,25 @@ use ash::vk;
 
 use crate::stream::Command;
 
+pub mod draw;
 pub mod gpu;
+mod log;
 pub mod shader;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_draw;
 
-pub use gpu::fields;
+pub use log::fields;
 
-/// Bytes of one indirect argument record (three `u32`).
+/// Bytes of one mesh-task or dispatch argument record (three `u32`).
 pub const RECORD: u64 = 12;
+/// Words of one `VkDrawIndirectCommand`.
+pub const DRAW_WORDS: u32 = 4;
+/// Words of one `VkDrawIndexedIndirectCommand`.
+pub const INDEXED_WORDS: u32 = 5;
 /// The most records one item may name (a larger one is passed through).
 pub const MAX_RECORDS: u32 = 1 << 22;
 /// Two ranges of one buffer further apart than this are separate copies. Zero:
@@ -56,6 +71,12 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CLAMP").is_none_or(|v| v != "0"))
 }
 
+/// Whether vertex draws are clamped too (`VICTORY_INDIRECT_CLAMP_DRAWS=0` leaves them out).
+pub fn draws_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CLAMP_DRAWS").is_none_or(|v| v != "0"))
+}
+
 /// What kind of record a group holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -63,6 +84,9 @@ pub enum Kind {
     Mesh,
     /// `VkDispatchIndirectCommand`.
     Dispatch,
+    /// `VkDrawIndirectCommand` or `VkDrawIndexedIndirectCommand` (each group says which by its
+    /// record size, [`Group::words`]).
+    Draw,
 }
 
 /// The limits one kind of record is held to.
@@ -116,6 +140,8 @@ pub struct Group {
     pub src: vk::Buffer,
     pub src_offset: u64,
     pub records: u32,
+    /// Words of one record: 3 (mesh tasks, dispatch), [`DRAW_WORDS`] or [`INDEXED_WORDS`].
+    pub words: u32,
     /// The count word's buffer and offset, for a `*Count` draw.
     pub count: Option<(vk::Buffer, u64)>,
     pub dst: u64,
@@ -132,6 +158,9 @@ pub struct Batch {
     pub groups: Vec<Group>,
     /// Ring bytes the batch needs.
     pub bytes: u64,
+    /// Raw handles of the graphics pipelines bound at the batch's draws (first three, for the
+    /// log: the consumer of a zeroed record).
+    pub consumers: Vec<u64>,
 }
 
 /// Where one command's arguments went.
@@ -175,6 +204,8 @@ struct Item {
     src: vk::Buffer,
     src_offset: u64,
     records: u32,
+    /// Words of one record (3, 4 or 5).
+    words: u32,
     count: Option<(vk::Buffer, u64)>,
 }
 
@@ -196,21 +227,75 @@ fn continues_run(command: &Command) -> bool {
         )
 }
 
+/// One open run: its mesh-task items, its vertex-draw items and the graphics pipelines bound at
+/// them.
+#[derive(Default)]
+struct Run {
+    mesh: Vec<Item>,
+    mesh_consumers: Vec<u64>,
+    draw: Vec<Item>,
+    draw_consumers: Vec<u64>,
+}
+
+fn note_consumer(list: &mut Vec<u64>, bound: u64) {
+    if bound != 0 && list.len() < 3 && !list.contains(&bound) {
+        list.push(bound);
+    }
+}
+
+/// The indirect draw `command` as a run item: `(item, is a vertex draw)`.
+fn draw_item(index: usize, command: &Command) -> Option<(Item, bool)> {
+    let item = |buffer: &vk::Buffer, offset: &u64, records: u32, words: u32, count: Option<(vk::Buffer, u64)>| Item {
+        index,
+        src: *buffer,
+        src_offset: *offset,
+        records,
+        words,
+        count,
+    };
+    let (it, vertex) = match command {
+        Command::DrawMeshTasksIndirect { buffer, offset, count } => (item(buffer, offset, *count, 3, None), false),
+        Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+            (item(buffer, offset, *max_count, 3, Some((*count_buffer, *count_offset))), false)
+        }
+        Command::DrawIndirect { buffer, offset, count } => (item(buffer, offset, *count, DRAW_WORDS, None), true),
+        Command::DrawIndexedIndirect { buffer, offset, count } => {
+            (item(buffer, offset, *count, INDEXED_WORDS, None), true)
+        }
+        Command::DrawIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+            (item(buffer, offset, *max_count, DRAW_WORDS, Some((*count_buffer, *count_offset))), true)
+        }
+        Command::DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+            (item(buffer, offset, *max_count, INDEXED_WORDS, Some((*count_buffer, *count_offset))), true)
+        }
+        _ => return None,
+    };
+    (1..=MAX_RECORDS).contains(&it.records).then_some((it, vertex))
+}
+
 /// Plans the clamp for `commands`.
 ///
-/// A run is the commands from one indirect mesh draw to the next command
-/// that can write memory (a dispatch, a copy, a barrier, a pass boundary ...)
-/// or a conditional-rendering edge. Draws inside an active conditional block
-/// are left alone: a predicated batch would be skipped with their draws, but
-/// one hoisted over the block's edge would not be.
+/// A run is the commands from one indirect draw to the next command that can
+/// write memory (a dispatch, a copy, a barrier, a pass boundary ...) or a
+/// conditional-rendering edge; its mesh-task draws are one batch (in front of
+/// the first of them) and its vertex draws another (in front of the first of
+/// those). Draws inside an active conditional block are left alone: a
+/// predicated batch would be skipped with their draws, but one hoisted over
+/// the block's edge would not be.
 pub fn plan(commands: &[Command]) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
     }
-    let mut run: Vec<Item> = Vec::new();
+    let draws = draws_enabled();
+    let mut run = Run::default();
     let mut in_conditional = false;
+    let mut bound = 0u64;
     for (index, command) in commands.iter().enumerate() {
+        if let Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } = command {
+            bound = vk::Handle::as_raw(*pipeline);
+        }
+        let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
             Command::DispatchIndirect { buffer, offset } if !in_conditional => {
                 flush(&mut plan, &mut run);
@@ -219,34 +304,21 @@ pub fn plan(commands: &[Command]) -> Plan {
                     src: *buffer,
                     src_offset: *offset,
                     records: 1,
+                    words: 3,
                     count: None,
                 };
-                emit(&mut plan, Kind::Dispatch, vec![item]);
+                emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
             }
-            Command::DrawMeshTasksIndirect {
-                buffer,
-                offset,
-                count,
-            } if !in_conditional && (1..=MAX_RECORDS).contains(count) => run.push(Item {
-                index,
-                src: *buffer,
-                src_offset: *offset,
-                records: *count,
-                count: None,
-            }),
-            Command::DrawMeshTasksIndirectCount {
-                buffer,
-                offset,
-                count_buffer,
-                count_offset,
-                max_count,
-            } if !in_conditional && (1..=MAX_RECORDS).contains(max_count) => run.push(Item {
-                index,
-                src: *buffer,
-                src_offset: *offset,
-                records: *max_count,
-                count: Some((*count_buffer, *count_offset)),
-            }),
+            _ if drawn.is_some() => {
+                let Some((item, vertex)) = drawn else { continue };
+                if !vertex {
+                    run.mesh.push(item);
+                    note_consumer(&mut run.mesh_consumers, bound);
+                } else if draws {
+                    run.draw.push(item);
+                    note_consumer(&mut run.draw_consumers, bound);
+                }
+            }
             Command::BeginConditional { .. } => {
                 flush(&mut plan, &mut run);
                 in_conditional = true;
@@ -274,15 +346,25 @@ fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
     );
 }
 
-fn flush(plan: &mut Plan, run: &mut Vec<Item>) {
-    if !run.is_empty() {
-        emit(plan, Kind::Mesh, std::mem::take(run));
+fn flush(plan: &mut Plan, run: &mut Run) {
+    let run = std::mem::take(run);
+    if !run.mesh.is_empty() {
+        emit(plan, Kind::Mesh, run.mesh, run.mesh_consumers);
+    }
+    if !run.draw.is_empty() {
+        emit(plan, Kind::Draw, run.draw, run.draw_consumers);
     }
 }
 
-/// Turns one run into a batch: items of one buffer with no count word merge
-/// into shared copies when their ranges touch or lie close together.
-fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>) {
+/// Bytes of `records` records of `words` words.
+fn span(records: u32, words: u32) -> u64 {
+    u64::from(records) * u64::from(words) * 4
+}
+
+/// Turns one run into a batch: items of one buffer and record size with no
+/// count word merge into shared copies when their ranges touch and their
+/// records line up.
+fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec<u64>) {
     let start = items.iter().map(|i| i.index).min().unwrap_or(0);
     let batch = plan.batches.len();
     let mut groups: Vec<Group> = Vec::new();
@@ -290,13 +372,14 @@ fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>) {
     let (counted, plain): (Vec<&Item>, Vec<&Item>) = items.iter().partition(|i| i.count.is_some());
     for item in counted {
         let dst = bytes;
-        bytes = align16(bytes + u64::from(item.records) * RECORD);
+        bytes = align16(bytes + span(item.records, item.words));
         let count_dst = bytes;
         bytes += 16;
         groups.push(Group {
             src: item.src,
             src_offset: item.src_offset,
             records: item.records,
+            words: item.words,
             count: item.count,
             dst,
             count_dst,
@@ -304,18 +387,23 @@ fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>) {
         place(plan, batch, item, &groups[groups.len() - 1], 0);
     }
     let mut plain = plain;
-    plain.sort_by_key(|i| (vk::Handle::as_raw(i.src), i.src_offset));
+    plain.sort_by_key(|i| (vk::Handle::as_raw(i.src), i.words, i.src_offset));
     let mut members: Vec<(usize, &Item)> = Vec::new();
     let mut open: Option<usize> = None;
     for item in plain {
-        let end = item.src_offset + u64::from(item.records) * RECORD;
+        let rec = u64::from(item.words) * 4;
+        let end = item.src_offset + span(item.records, item.words);
         match open.map(|g| (g, &groups[g])) {
+            // A record of one draw read from the middle of another's would be judged at the
+            // wrong word: only records that line up merge.
             Some((g, cur))
                 if cur.src == item.src
-                    && item.src_offset <= cur.src_offset + u64::from(cur.records) * RECORD + MERGE_GAP =>
+                    && cur.words == item.words
+                    && (item.src_offset - cur.src_offset) % rec == 0
+                    && item.src_offset <= cur.src_offset + span(cur.records, cur.words) + MERGE_GAP =>
             {
-                let new_end = end.max(cur.src_offset + u64::from(cur.records) * RECORD);
-                groups[g].records = ((new_end - cur.src_offset) / RECORD) as u32;
+                let new_end = end.max(cur.src_offset + span(cur.records, cur.words));
+                groups[g].records = ((new_end - cur.src_offset) / rec) as u32;
                 members.push((g, item));
             }
             _ => {
@@ -323,6 +411,7 @@ fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>) {
                     src: item.src,
                     src_offset: item.src_offset,
                     records: item.records,
+                    words: item.words,
                     count: None,
                     dst: 0,
                     count_dst: 0,
@@ -336,7 +425,7 @@ fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>) {
     // offsets yet: lay them out now that their sizes are final.
     for g in groups.iter_mut().filter(|g| g.count.is_none()) {
         g.dst = bytes;
-        bytes = align16(bytes + u64::from(g.records) * RECORD);
+        bytes = align16(bytes + span(g.records, g.words));
     }
     for (g, item) in members {
         let rel = item.src_offset - groups[g].src_offset;
@@ -348,5 +437,6 @@ fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>) {
         kind,
         groups,
         bytes,
+        consumers,
     });
 }
