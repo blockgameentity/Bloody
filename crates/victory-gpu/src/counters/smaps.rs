@@ -17,6 +17,10 @@ pub struct Vma {
     pub path: String,
     pub rss: u64,
     pub pss: u64,
+    /// `rw` permissions (a glibc heap's used part).
+    pub writable: bool,
+    /// `---` permissions (the reserved rest of a glibc heap).
+    pub inaccessible: bool,
 }
 
 /// Parses the text of `smaps`; unreadable lines are skipped.
@@ -27,11 +31,13 @@ pub fn parse(text: &str) -> Vec<Vma> {
         let Some(first) = fields.next() else { continue };
         if let Some((lo, hi)) = first.split_once('-')
             && let (Ok(start), Ok(end)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16))
-            && fields.next().is_some_and(|perms| perms.len() == 4)
+            && let Some(perms) = fields.next().filter(|perms| perms.len() == 4)
         {
+            let writable = perms.starts_with("rw");
+            let inaccessible = perms.starts_with("---");
             // offset, device, inode, then the path (which may be absent).
             let path = fields.skip(3).collect::<Vec<_>>().join(" ");
-            out.push(Vma { start, end, path, rss: 0, pss: 0 });
+            out.push(Vma { start, end, path, rss: 0, pss: 0, writable, inaccessible });
         } else if let Some(vma) = out.last_mut() {
             let kb = |f: &mut std::str::SplitWhitespace| f.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             match first {
@@ -63,18 +69,67 @@ fn backing(path: &str) -> &'static str {
     }
 }
 
+/// glibc's non-main heaps are `HEAP_MAX_SIZE` (64 MiB) aligned and at most that big.
+const ARENA: u64 = 64 << 20;
+
+/// Bytes of `v` that are a glibc heap's used part: a writable anonymous
+/// mapping holding the start of a 64 MiB-aligned heap whose end is either its
+/// own end (a full heap) or the end of the `---` anonymous reservation right
+/// after it (a heap not grown to 64 MiB yet). A mapping that merged with an
+/// anonymous neighbour below the heap gives only the heap's part.
+pub fn arena_part(v: &Vma, next: Option<&Vma>) -> u64 {
+    if !v.writable || backing(&v.path) != "anon" {
+        return 0;
+    }
+    let heap_end = if v.end.is_multiple_of(ARENA) && v.end - v.start >= ARENA {
+        v.end
+    } else if let Some(n) = next
+        && n.start == v.end
+        && n.inaccessible
+        && n.path.is_empty()
+        && n.end.is_multiple_of(ARENA)
+        && n.end - n.start < ARENA
+    {
+        n.end
+    } else {
+        return 0;
+    };
+    let base = heap_end - ARENA;
+    if base < v.start || base >= v.end {
+        return 0;
+    }
+    v.end - base
+}
+
+/// How many glibc heaps (`arena_part` > 0) the mappings hold.
+pub fn arena_heaps(vmas: &[Vma]) -> u64 {
+    vmas.iter().enumerate().filter(|&(i, v)| arena_part(v, vmas.get(i + 1)) > 0).count() as u64
+}
+
 /// `(rss_kb, pss_kb)` by `"<class>.<backing>"`. `overlap` says how many bytes
 /// of a range lie in each class (the registry's, injected so a test can stand
 /// in for it).
 pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> BTreeMap<String, (u64, u64)> {
     let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for v in vmas {
+    for (i, v) in vmas.iter().enumerate() {
         if v.rss == 0 && v.pss == 0 {
             continue;
         }
         let bytes = overlap(v.start, v.end);
         let total: u64 = bytes.iter().sum::<u64>().max(1);
         let back = backing(&v.path);
+        // A glibc heap outside every title reservation: its part goes to `other.arena`.
+        let arena = if bytes[3] == total { arena_part(v, vmas.get(i + 1)) } else { 0 };
+        if arena > 0 {
+            let len = (v.end - v.start).max(1);
+            let e = out.entry("other.arena".to_owned()).or_default();
+            e.0 += v.rss * arena / len;
+            e.1 += v.pss * arena / len;
+            let e = out.entry("other.anon".to_owned()).or_default();
+            e.0 += v.rss - v.rss * arena / len;
+            e.1 += v.pss - v.pss * arena / len;
+            continue;
+        }
         for (c, &b) in bytes.iter().enumerate() {
             if b == 0 {
                 continue;
@@ -159,5 +214,40 @@ Pss:                  10 kB
         assert_eq!(got["cached.anon"], (100, 100));
         assert_eq!(got["other.heap"], (40, 40));
         assert_eq!(got["other.file"], (10, 10));
+    }
+
+    /// The shapes of `b11`'s largest `other.anon` mappings: a full 64 MiB heap
+    /// merged with 3.6 MiB of anonymous memory below it, a heap grown to 16 MiB
+    /// with its `---` reservation after it, and a plain 100 MiB mapping that
+    /// happens to cross a 64 MiB boundary (not a heap).
+    #[test]
+    fn glibc_heaps_are_told_apart_from_other_anonymous_memory() {
+        let _serial = crate::test_serial::lock();
+        let text = "\
+7c1b47c5b000-7c1b4c000000 rw-p 00000000 00:00 0
+Rss:               68192 kB
+Pss:               68192 kB
+7c1b50000000-7c1b51000000 rw-p 00000000 00:00 0
+Rss:               16384 kB
+Pss:               16384 kB
+7c1b51000000-7c1b54000000 ---p 00000000 00:00 0
+Rss:                   0 kB
+Pss:                   0 kB
+7c1b60800000-7c1b66c00000 rw-p 00000000 00:00 0
+Rss:              102400 kB
+Pss:              102400 kB
+";
+        let v = parse(text);
+        assert!(v[0].writable && v[2].inaccessible && !v[2].writable);
+        assert_eq!(arena_part(&v[0], v.get(1)), 64 << 20);
+        assert_eq!(arena_part(&v[1], v.get(2)), 16 << 20);
+        assert_eq!(arena_part(&v[2], v.get(3)), 0);
+        assert_eq!(arena_part(&v[3], None), 0, "a big mapping across a boundary is not a heap");
+        assert_eq!(arena_heaps(&v), 2);
+        let got = attribute(&v, |_, _| [0, 0, 0, 1]);
+        // 64 MiB of the first mapping's 68192 kB, all of the second.
+        let first = 68192 * (64 << 20) / (0x7c1b4c000000u64 - 0x7c1b47c5b000);
+        assert_eq!(got["other.arena"], (first + 16384, first + 16384));
+        assert_eq!(got["other.anon"], (68192 - first + 102400, 68192 - first + 102400));
     }
 }

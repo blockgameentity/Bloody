@@ -102,6 +102,7 @@ fn sample(t: u64, age: f64) {
     out.push((format!("smaps.t{t}.mappings"), vmas.len() as u64));
     out.push((format!("smaps.t{t}.rss_kb"), vmas.iter().map(|v| v.rss).sum()));
     out.push((format!("smaps.t{t}.pss_kb"), vmas.iter().map(|v| v.pss).sum()));
+    out.push((format!("smaps.t{t}.arena_heaps"), smaps::arena_heaps(&vmas)));
     for (key, (rss, pss)) in by {
         out.push((format!("smaps.t{t}.{key}.rss_kb"), rss));
         out.push((format!("smaps.t{t}.{key}.pss_kb"), pss));
