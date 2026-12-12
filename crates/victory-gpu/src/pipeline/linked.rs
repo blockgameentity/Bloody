@@ -60,6 +60,34 @@ fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
         .clone()
 }
 
+/// The part under `key`, made by `init` when nobody has made it yet. A part
+/// the driver refused with `VK_ERROR_UNKNOWN` is forgotten, so the next link
+/// that needs it asks the driver again (`super::driver_retry`); any other
+/// refusal stays for the run.
+fn part(
+    parts: &'static OnceLock<Parts>,
+    key: String,
+    init: impl FnOnce() -> Option<Arc<Part>>,
+) -> Option<Arc<Part>> {
+    let held = slot(parts, key.clone());
+    let mut transient = false;
+    let got = held
+        .get_or_init(|| {
+            let (made, noted) = super::driver_retry::scoped(init);
+            transient = noted;
+            made
+        })
+        .clone();
+    if got.is_none() && transient && super::driver_retry::enabled() {
+        let mut map = parts.get_or_init(Default::default).lock();
+        if map.get(&key).is_some_and(|now| Arc::ptr_eq(now, &held)) {
+            map.remove(&key);
+            super::driver_retry::part_forgotten();
+        }
+    }
+    got
+}
+
 /// What a linked pipeline was made from: its parts, kept for an optimised
 /// relink of the same parts, and their stages for the frame dump.
 pub(super) struct Linked {
@@ -127,9 +155,12 @@ fn made(what: &str, shader: &str, part: Result<Part, String>) -> Option<Arc<Part
             "a {what} part was compiled: it was not in the pipeline cache"
         );
     }
-    part.map_err(|e| tracing::warn!(%e, shader, "a {what} library was refused"))
-        .ok()
-        .map(Arc::new)
+    part.map_err(|e| {
+        super::driver_retry::note(&e);
+        tracing::warn!(%e, shader, "a {what} library was refused")
+    })
+    .ok()
+    .map(Arc::new)
 }
 
 /// The pipeline for `shaders` (one vertex and one pixel shader) in a pass with
@@ -162,16 +193,14 @@ pub(super) fn make(
     let (vertex_input, pre) = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
         // Mesh graphics pipelines have no vertex-input library (3-part GPL:
         // pre-rasterization mesh + fragment shader + fragment output).
-        let pre = slot(&PRE, format!("mesh|{}", ms.hash()))
-            .get_or_init(|| {
-                let translation = translation(ms, &[])?;
-                made(
-                    "pre-rasterization",
-                    ms.hash(),
-                    parts::pre_raster_mesh(device, layout, ms.hash(), &translation),
-                )
-            })
-            .clone()?;
+        let pre = part(&PRE, format!("mesh|{}", ms.hash()), || {
+            let translation = translation(ms, &[])?;
+            made(
+                "pre-rasterization",
+                ms.hash(),
+                parts::pre_raster_mesh(device, layout, ms.hash(), &translation),
+            )
+        })?;
         (None, pre)
     } else {
         let vs = shaders.iter().find(|s| s.stage == "vertex")?;
@@ -179,26 +208,25 @@ pub(super) fn make(
         // The topology's class, as the whole pipeline names it (`vulkan::make`):
         // a rectangle list is a triangle list into the stage that completes it.
         let class = victory_vulkan::translate::topology(shape.vulkan).ok();
-        let vertex_input = slot(&VERTEX_INPUT, format!("{class:?}"))
-            .get_or_init(|| {
-                made(
-                    "vertex-input",
-                    "",
-                    library::vertex_input(device, class, cache!(device)).map(|pipeline| {
-                        Part::bare(device, pipeline, "vertex-input", |desc| {
-                            desc.topology =
-                                class.map(victory_vulkan::pipeline_binary::format_topology);
-                        })
-                    }),
-                )
-            })
-            .clone()?;
+        let vertex_input = part(&VERTEX_INPUT, format!("{class:?}"), || {
+            made(
+                "vertex-input",
+                "",
+                library::vertex_input(device, class, cache!(device)).map(|pipeline| {
+                    Part::bare(device, pipeline, "vertex-input", |desc| {
+                        desc.topology = class.map(victory_vulkan::pipeline_binary::format_topology);
+                    })
+                }),
+            )
+        })?;
         // Keyed like the whole pipeline on the integer attributes
         // (`vulkan::key_with_vertex`): a retyped module is another part.
         let ints = super::vertex_layout::integer_inputs(elements);
         let count = if ints == 0 { 0 } else { elements.len() };
-        let mut pre = slot(&PRE, format!("{}|{rects}|{ints:x}|{count}", vs.hash()))
-            .get_or_init(|| {
+        let mut pre = part(
+            &PRE,
+            format!("{}|{rects}|{ints:x}|{count}", vs.hash()),
+            || {
                 let translation = translation(vs, elements)?;
                 let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
                 made(
@@ -206,8 +234,8 @@ pub(super) fn make(
                     &named,
                     parts::pre_raster(device, layout, vs.hash(), &translation, rects),
                 )
-            })
-            .clone()?;
+            },
+        )?;
         // The vertex input a list states is read off the shader (`dynamic`).
         vs.set_inputs(&pre.inputs);
         // All attributes that differ in integer class participate in the part's
@@ -228,40 +256,43 @@ pub(super) fn make(
     };
     // The dual-source variant is another module (`super::dual_source`), so another part;
     // every other pixel shader keeps the plain hash as its key.
-    let fragment_key = if dual { format!("{}|dual", ps.hash()) } else { ps.hash().to_owned() };
-    let fragment = slot(&FRAGMENT, fragment_key)
-        .get_or_init(|| {
-            let mut translation = translation(ps, &[])?;
-            if let Some(spirv) = dual.then(|| super::dual_source::pixel(ps.hash(), &translation.spirv)).flatten() {
-                translation.spirv = spirv;
-            }
-            made(
-                "fragment-shader",
-                ps.hash(),
-                parts::fragment(device, layout, ps.hash(), &translation),
-            )
-        })
-        .clone()?;
+    let fragment_key = if dual {
+        format!("{}|dual", ps.hash())
+    } else {
+        ps.hash().to_owned()
+    };
+    let fragment = part(&FRAGMENT, fragment_key, || {
+        let mut translation = translation(ps, &[])?;
+        if let Some(spirv) = dual
+            .then(|| super::dual_source::pixel(ps.hash(), &translation.spirv))
+            .flatten()
+        {
+            translation.spirv = spirv;
+        }
+        made(
+            "fragment-shader",
+            ps.hash(),
+            parts::fragment(device, layout, ps.hash(), &translation),
+        )
+    })?;
     let formats: Vec<_> = color
         .iter()
         .map(|&bits| victory_vulkan::stream::handles::format(bits))
         .collect();
     let depth_format = depth.map(victory_vulkan::stream::handles::format);
-    let output = slot(&OUTPUT, format!("{color:?}|{depth:?}"))
-        .get_or_init(|| {
-            let part = library::fragment_output(device, &formats, depth_format, cache!(device));
-            made(
-                "fragment-output",
-                "",
-                part.map(|pipeline| {
-                    Part::bare(device, pipeline, "fragment-output", |desc| {
-                        desc.color = color.to_vec();
-                        desc.depth = depth;
-                    })
-                }),
-            )
-        })
-        .clone()?;
+    let output = part(&OUTPUT, format!("{color:?}|{depth:?}"), || {
+        let part = library::fragment_output(device, &formats, depth_format, cache!(device));
+        made(
+            "fragment-output",
+            "",
+            part.map(|pipeline| {
+                Part::bare(device, pipeline, "fragment-output", |desc| {
+                    desc.color = color.to_vec();
+                    desc.depth = depth;
+                })
+            }),
+        )
+    })?;
     let mut parts = Vec::with_capacity(4);
     if let Some(vi) = vertex_input {
         parts.push(vi);
@@ -314,7 +345,10 @@ pub(super) fn make(
         }
     }
     let pipeline = pipeline
-        .map_err(|e| tracing::warn!(%e, "linking a pipeline's libraries failed"))
+        .map_err(|e| {
+            super::driver_retry::note(&e);
+            tracing::warn!(%e, "linking a pipeline's libraries failed")
+        })
         .ok()?;
     let stages = parts[pre_idx]
         .stages

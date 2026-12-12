@@ -922,6 +922,8 @@ mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;
 mod big_gate;
+mod driver_gate;
+mod driver_retry;
 mod compute_poison;
 mod storage_textures;
 mod textures;

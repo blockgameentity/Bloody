@@ -45,6 +45,7 @@ pub mod tex_feedback;
 pub mod descriptor;
 pub mod detile;
 pub mod device;
+pub mod driver_error;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
 pub mod dynamic;

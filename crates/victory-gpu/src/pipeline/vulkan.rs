@@ -141,6 +141,8 @@ pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, co
 /// have does so every frame.
 pub(super) fn refused(shaders: &[Arc<Shader>], why: &str) {
     super::compute::dump_refused(shaders);
+    // `VK_ERROR_UNKNOWN` is asked again (`made::retry_after_refusal`).
+    super::driver_retry::note(why);
     let n = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::warn!(stages = ?shaders, why, "no Vulkan pipeline for a title pipeline");
@@ -263,7 +265,7 @@ pub(crate) fn bind_for(
                 // HDR scene lighting reaches the presented frame through the
                 // composite, so its dropped draws weigh like a present pass.
                 super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
-                if !slot.started.swap(true, Ordering::AcqRel) {
+                if slot.begin() {
                     super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
@@ -318,7 +320,10 @@ pub(crate) fn bind_for(
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
         let spirv_bytes = combined_spirv_len(shaders);
+        super::driver_retry::clear();
         let made = settle(&slot, topology, make(shaders, color, depth, topology, &draw.elements, spirv_bytes, dual));
+        // The binding thread's build is not retried (`VICTORY_ASYNC_PIPELINES=0`).
+        super::driver_retry::clear();
         super::counters::publish();
         made
     });
@@ -384,11 +389,23 @@ fn build_async(
         );
         return;
     }
-    let _complete = complete;
     let began = std::time::Instant::now();
+    // One build at a time while the driver answers `VK_ERROR_UNKNOWN` (`driver_gate`).
+    let gate = super::driver_gate::enter();
+    super::driver_retry::clear();
     let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
+    drop(gate);
     super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let ok = made.is_some();
+    let mut complete = Some(complete);
+    if !ok && made::retry_after_refusal(&slot, &shaders, || drop(complete.take())) {
+        // Asked again by the first bind after the backoff (`Slot::begin`).
+        super::counters::publish();
+        return;
+    }
+    if ok && slot.attempts() > 0 {
+        super::driver_retry::made_on_retry();
+    }
     let _ = slot.cell.set(made);
     super::waits::finished(super::waits::id_of(&slot), ok);
     super::counters::publish();
@@ -637,11 +654,18 @@ fn make(
     // part) falls through to the whole pipeline below.
     if super::linked::enabled() {
         let began = std::time::Instant::now();
-        if let Some((pipeline, linked)) =
+        let (linked, transient) = super::driver_retry::scoped(|| {
             super::linked::make(device, layout, shaders, color, depth, &shape, elements, dual)
-        {
+        });
+        if let Some((pipeline, linked)) = linked {
             let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, spirv_bytes, began);
             return Some((pipeline, Some(linked)));
+        }
+        if transient && super::driver_retry::enabled() {
+            // The driver refused a part or the link with VK_ERROR_UNKNOWN: the
+            // whole pipeline would meet the same driver now. Asked again later.
+            refused(shaders, "a GPL part or the link was refused with ERROR_UNKNOWN");
+            return None;
         }
     }
     for shader in shaders {
@@ -905,6 +929,7 @@ pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>]) -> &'static str 
     };
     match slot.cell.get() {
         None if slot.started.load(Ordering::Acquire) => "still being made on a worker (async compiling)",
+        None if slot.attempts() > 0 => "refused with VK_ERROR_UNKNOWN, asked again after a backoff",
         None => "asked for, compile not started",
         Some(_) if slot.current().is_none() => "refused: translation or pipeline creation failed",
         Some(_) => "made now (the bind that dropped it was earlier)",
