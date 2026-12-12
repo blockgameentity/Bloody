@@ -304,7 +304,7 @@ pub(crate) fn bind_for(
                         return Some(p.bind_command());
                     }
                 }
-                super::waits::blocked(super::waits::id_of(&slot), || {
+                let _ = super::waits::blocked(super::waits::id_of(&slot), || {
                     let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements);
                     (entry.format(), super::waits::name_order(shaders))
                 });

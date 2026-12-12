@@ -167,6 +167,10 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
                         if !super::bg_world::park_in_world(worker_idx, &|| status.stop_requested()) {
                             break;
                         }
+                        // `VICTORY_BG_PRECOMPILE_HOT=1`: a container a bind waits for first.
+                        if super::hot_translate::serve_one() {
+                            continue;
+                        }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         let Some(job) = jobs.get(idx) else {
                             break;

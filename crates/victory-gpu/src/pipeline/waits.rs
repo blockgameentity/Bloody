@@ -128,18 +128,20 @@ fn log_batch(open: &[Wait], now: Instant, frame: u64) {
 
 /// A bind of the pipeline in slot `id` (the slot's address) found it not made.
 /// `make` gives its token and shader hashes; it runs on the first such bind only.
-pub(crate) fn blocked(id: usize, make: impl FnOnce() -> (String, Vec<String>)) {
+/// Returns whether this was its first such bind.
+pub(crate) fn blocked(id: usize, make: impl FnOnce() -> (String, Vec<String>)) -> bool {
     let now = Instant::now();
     let frame = crate::queue::frame_count();
-    let batch = {
+    let (first, batch) = {
         let mut guard = BOOK.lock();
         let book = guard.get_or_insert_with(Book::default);
-        book.blocked(id, now, frame, make);
-        book.due_batch(now)
+        let first = book.blocked(id, now, frame, make);
+        (first, book.due_batch(now))
     };
     if let Some(open) = batch {
         log_batch(&open, now, frame);
     }
+    first
 }
 
 /// The pipeline in slot `id` was made (`made`) or refused.

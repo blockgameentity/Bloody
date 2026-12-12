@@ -87,14 +87,20 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
             if bound {
                 super::async_queue::note_blocked(&slot.binds, producer);
                 let hash = shader.hash();
-                super::waits::blocked(super::waits::id_of(&slot), || {
+                let first = super::waits::blocked(super::waits::id_of(&slot), || {
                     (super::hot_pipelines::Entry::Compute { hash: hash.to_owned() }.format(), vec![hash.to_owned()])
                 });
+                if first {
+                    let priority = queue_priority(shader, shader.container().len());
+                    super::hot_translate::note(shader, priority, &slot.binds);
+                }
             }
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
                 let container_bytes = shader.container().len();
                 let priority = queue_priority(shader, container_bytes);
+                // Primed (no bind yet): an earlier run's waited-on pipeline goes first.
+                let priority = if bound { priority } else { super::waited_book::primed_priority(shader.hash(), priority) };
                 let shaders = shaders.to_vec();
                 let lane = lane_for_container(container_bytes);
                 let binds = Arc::clone(&slot.binds);
