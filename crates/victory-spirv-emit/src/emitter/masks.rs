@@ -198,6 +198,17 @@ impl<'a> Emitter<'a> {
         Some(self.combine_high(b, inst, first, second, op))
     }
 
+    /// EXEC at the program's entry: the invocation runs, so its lane is on (a lane mask is the
+    /// lane's own bool, 1 = on). Without this the register variable started undefined, and a
+    /// program that reads EXEC as data before writing it (`s_cselect_b32 s80, exec_lo, 0`, or
+    /// `s_mov_b32 s2, exec_lo` ... `s_mov_b32 exec_lo, s2` around a `v_cmpx`) saved and later
+    /// restored garbage (0 on the CPU model): the title's tiled-lighting pixel shaders
+    /// (`TL_PS_*`) then ran their material and light branches with the wrong masks.
+    pub(crate) fn seed_exec(&mut self, b: &mut Builder) {
+        let one = b.constant_i32(1);
+        self.store_i32(b, Reg::S(victory_shader::ir::EXEC), one);
+    }
+
     /// Writes the high dword of EXEC, for the arms that return early.
     pub(crate) fn store_exec_high(&mut self, b: &mut Builder, value: Id) {
         self.store_i32(b, Reg::S(victory_shader::ir::EXEC + 1), value);

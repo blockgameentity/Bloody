@@ -182,6 +182,22 @@ impl<'a> Emitter<'a> {
     /// SDWA narrows each source separately, so the selection only means
     /// anything for the source's own index — which is why this takes one and
     /// [`Self::bits_of`] does not.
+    /// `bits` (an `i32` source) with VOP3 `abs`/`neg` of source `at` applied as a float sign
+    /// bit: clear it, then flip it. Bit-exact, so it is right for a select (`v_cndmask_b32`)
+    /// whose sources are not otherwise read as floats.
+    pub(crate) fn sign_modified(&mut self, b: &mut Builder, bits: Id, v: &Valu, at: usize) -> Id {
+        let mut bits = bits;
+        if v.abs >> at & 1 != 0 {
+            let mask = b.constant_i32(0x7fff_ffff);
+            bits = b.bitwise_and(self.types.i32_, bits, mask);
+        }
+        if v.neg >> at & 1 != 0 {
+            let sign = b.constant_i32(i32::MIN);
+            bits = b.bitwise_xor(self.types.i32_, bits, sign);
+        }
+        bits
+    }
+
     pub(crate) fn src_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
         let raw = self.bits_of(b, inst, v.src[at]);
         // DPP permutes source 0 across the lanes of the wave, so every lane's

@@ -143,8 +143,13 @@ impl<'a> Emitter<'a> {
             let bits = self.src_bits(b, inst, &v, 2);
             let zero = b.constant_i32(0);
             let condition = b.inotequal(self.types.bool_, bits, zero);
+            // VOP3 `abs`/`neg` apply to the two sources as float sign bits
+            // (`v_cndmask_b32 v13, v12, -v12, vcc`: the octahedral normal
+            // decode of the title's tiled lighting). Dropping them picked `v12`.
             let a = self.src_bits(b, inst, &v, 0);
+            let a = self.sign_modified(b, a, &v, 0);
             let c = self.src_bits(b, inst, &v, 1);
+            let c = self.sign_modified(b, c, &v, 1);
             let picked = b.select(i32_, condition, c, a);
             self.store_i32(b, dst, picked);
             return Ok(());
