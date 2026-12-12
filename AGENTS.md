@@ -161,6 +161,20 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Warm after an emitter change**: `scripts/warmd` took ~80 min on 24 jobs; ~15 giant computes (InstanceCulling,
   lighting) take 15-21 min each to compile, one 33 min. Any translator source edit (even a comment) changes the
   translator hash and needs this again: batch emitter changes.
+- **Compile queue while a load runs (`dl1`, read from its log, 2026-12-12).** `queued=372` at 111 s was the
+  `BigCompute` lane *translating* (translator changed; driver compiles were cache hits, p50 0.37 ms, p90 9.6 ms):
+  3 workers at 80-94 % drained ~8 jobs/s. Not CPU competition: `bg-precompile-*` are `SCHED_IDLE` on E-cores and
+  the run used ~10 of 28 CPUs; they did speculative archive work while wanted jobs queued. Of 894 bound computes,
+  254 were never made; **195 of those were `CS_RaytracingResolve`** (deferred tier, by design last), the rest screen
+  probes / temporal resolves / emitters. New report lines: `waits` (bind->made p50/p99 per family, open waits, from
+  `pipeline::waits`' `pipeline-wait|` lines; `<out>/waited-pipelines.txt` + `<cache>/waited-pipelines.txt`, put first
+  in the next `--warm-auto` list) and `pending at ... (W wanted by a bind, D deferred ray-tracing/probe tier)`.
+  Default fix: a `GiantCompute` worker takes its giant permit *with* the job and passes permit jobs over while none is
+  free (`VICTORY_GIANT_PERMIT_POP=0` = old: up to 4 workers parked in the permit wait). Off-by-default switches to
+  A/B live: `VICTORY_BG_PRECOMPILE_HOT=1` (bg-precompile + warm lane translate wanted computes first),
+  `VICTORY_DEFERRED_LAST=1` (deferred tier after primed lit-world jobs), `VICTORY_PRIME_WAITED_FIRST=1` (boot
+  primes the waited book first), `VICTORY_PRODUCER_WAIT_MS=<=50` (culling producer waits once for a *running* compile),
+  or more translators: `VICTORY_LANE_WORKERS=bigcompute=6`.
 
 ## The GPU is the user's desktop: never take it down
 
