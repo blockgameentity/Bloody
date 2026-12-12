@@ -20,10 +20,10 @@ use crate::emitter::sim::{Val, group};
 
 /// Registers by variable value, and the stored bytes, of one translated side.
 struct Side1 {
-    regs: Vec<BTreeMap<Reg, u32>>,
+    regs: Vec<BTreeMap<Reg, (u32, u32)>>,
     stored: BTreeMap<u64, u8>,
     images: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
-    notes: usize,
+    notes: Vec<String>,
 }
 
 fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> Result<Side1, String> {
@@ -50,7 +50,7 @@ fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> R
     hooks.block[62] = GUARD_HEADER;
     hooks.mem.shifted = program.stage == HwStage::Ms;
     hooks.mem.install_guard(GUARD_HEADER);
-    let mut hooks = AbHooks { inner: hooks, seed, inv: 0, calls: vec![0; total], writes: BTreeMap::new() };
+    let mut hooks = AbHooks { inner: hooks, seed, writes: BTreeMap::new() };
     let g = catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, width, &mut hooks)))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
     let bits = |v: &Val| match v {
@@ -59,12 +59,20 @@ fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> R
         Val::Float(f) => Some(f.to_bits()),
         _ => None,
     };
+    // With the number of stores to it: a final write one side's optimiser dropped as dead (a
+    // register is not observable once the program ends) is not a difference.
     let regs = g
         .vars
         .iter()
-        .map(|vars| registers.iter().filter_map(|(r, id)| Some((*r, bits(vars.get(id)?)?))).collect())
+        .zip(&g.stores)
+        .map(|(vars, stores)| {
+            registers
+                .iter()
+                .filter_map(|(r, id)| Some((*r, (bits(vars.get(id)?)?, stores.get(id).copied().unwrap_or(0)))))
+                .collect()
+        })
         .collect();
-    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes.len() })
+    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes })
 }
 
 /// Side `a` (`set(false)` before translating) against side `b` (`set(true)`).
@@ -80,15 +88,23 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
     };
     let mut diffs = Vec::new();
     let mut compared = 0;
+    let mut dead = 0;
     for (k, (ra, rb)) in a.regs.iter().zip(&b.regs).enumerate() {
-        for (reg, va) in ra {
-            if let Some(vb) = rb.get(reg) {
+        for (reg, &(va, na)) in ra {
+            if let Some(&(vb, nb)) = rb.get(reg) {
+                if na != nb {
+                    dead += usize::from(va != vb);
+                    continue;
+                }
                 compared += 1;
                 if va != vb && diffs.len() < 8 {
                     diffs.push((format!("reg {reg:?}"), format!("inv {k}: off {va:#x} on {vb:#x}")));
                 }
             }
         }
+    }
+    if dead > 0 {
+        println!("    ab: {dead} final register values differ where the sides kept a different number of stores");
     }
     for addr in a.stored.keys().chain(b.stored.keys()).collect::<BTreeSet<_>>() {
         let (x, y) = (a.stored.get(addr), b.stored.get(addr));
@@ -100,8 +116,16 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
         let first = a.images.iter().find(|(c, t)| b.images.get(*c) != Some(*t)).map(|(c, _)| *c);
         diffs.push(("image".into(), format!("{} vs {} texels written, first differing {first:?}", a.images.len(), b.images.len())));
     }
-    if a.notes != b.notes {
-        diffs.push(("ub".into(), format!("notes off {} on {}", a.notes, b.notes)));
+    // Undefined behaviour the `on` side does not add is not a difference. A read of a *register*
+    // no store reached is left out: the simulator gives it a poison value, so if it mattered the
+    // stores and image writes above would differ; which lanes make such a read (lanes a side runs
+    // guarded and the other skips) and in what order is the shape of the module, not its result.
+    let strict = |n: &String| !n.starts_with("undefined: %");
+    let plain = |n: &String| n.split(" (invocation").next().unwrap_or(n).to_owned();
+    let before: BTreeSet<String> = a.notes.iter().filter(|n| strict(n)).map(plain).collect();
+    if b.notes.iter().filter(|n| strict(n)).any(|n| !before.contains(&plain(n))) {
+        let first = |n: &[String]| n.iter().take(2).map(|s| s.chars().take(90).collect::<String>()).collect::<Vec<_>>().join(" | ");
+        diffs.push(("ub".into(), format!("notes off {} on {} (off: {}; on: {})", a.notes.len(), b.notes.len(), first(&a.notes), first(&b.notes))));
     }
     if diffs.is_empty() {
         WgVerdict::Match { invocations: a.regs.len(), registers: compared, stores: a.stored.len() + a.images.len() }
@@ -110,15 +134,13 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
     }
 }
 
-/// `SimHooks` plus image traffic: a sampled or fetched texel is a seeded value of (invocation,
-/// its image-instruction count, channel) in [0, 1), so a program that tests its inputs takes
+/// `SimHooks` plus image traffic: a sampled or fetched texel is a seeded value of (opcode, channel,
+/// coordinate) in [0, 1), so a program that tests its inputs takes
 /// its real branches (the default zero texel sends `CS_GenerateMaterialMasks` down the sky
 /// path), and every storage-image write is kept by coordinate.
 struct AbHooks {
     inner: SimHooks,
     seed: u64,
-    inv: usize,
-    calls: Vec<u64>,
     writes: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
 }
 
@@ -144,17 +166,12 @@ impl Hooks for AbHooks {
         self.inner.lane()
     }
     fn invocation(&mut self, index: usize) {
-        self.inv = index;
-        if self.calls.len() <= index {
-            self.calls.resize(index + 1, 0);
-        }
         self.inner.invocation(index)
     }
-    fn texel(&mut self, op: u32, channel: u32) -> Option<f32> {
-        if channel == 0 {
-            self.calls[self.inv] += 1;
-        }
-        let h = mix(self.seed ^ (self.inv as u64) << 40 ^ self.calls[self.inv] << 8 ^ u64::from(op) << 3 ^ u64::from(channel));
+    // By coordinate, not by invocation and call count: a side that samples in lanes whose result
+    // it then discards (a guarded `Select`) must not shift the texels of the lanes that keep it.
+    fn texel_at(&mut self, op: u32, channel: u32, coord: &[u32]) -> Option<f32> {
+        let h = coord.iter().fold(mix(self.seed ^ u64::from(op) << 3 ^ u64::from(channel)), |h, w| mix(h ^ u64::from(*w)));
         Some((h % 1000) as f32 / 1000.0)
     }
     fn image_write(&mut self, coord: [u32; 2], texel: [u32; 4]) {

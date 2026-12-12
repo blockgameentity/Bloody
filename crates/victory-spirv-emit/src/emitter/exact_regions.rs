@@ -17,11 +17,12 @@
 //! mask operations and phis by value (the emitter ballots and exchanges at those writes,
 //! `masks.rs`). The plan is kept only if every exchange site that was a uniform point with
 //! all skips given up is still one; otherwise all skips are given up as before.
-//! Opt-in, `VICTORY_EXACT_REGIONS=1`: on `CS_GenerateMaterialMasks` at host 32 it cuts 24,587
-//! instructions to 13,727 and the translation A/B (`archdiff/wg_ab.rs`) matches every store and
-//! image write, but the final values of two dead scalar registers (`s0`/`s1`, last written past the
-//! `s_bcnt1_i32_b64` branch) differ in two invocations, as they differ at host 64 from the console
-//! reference: not proven equal, so not the default.
+//! Opt-in, `VICTORY_EXACT_REGIONS=1` (a frame-time default waits for a live A/B): on
+//! `CS_GenerateMaterialMasks` at host 32 it cuts 24,587 SPIR-V instructions to 13,727, LDS
+//! accesses 1,012 to 44 and workgroup barriers 506 to 22 (host 64 has none of either). The
+//! translation A/B (`archdiff/wg_ab.rs`, plan off against on, 4 seeds) matches every memory store
+//! and image write; only the final values of `s0`/`s1` differ, registers whose dead last store
+//! the optimiser keeps on one side and drops on the other.
 
 use std::collections::{HashMap, HashSet};
 

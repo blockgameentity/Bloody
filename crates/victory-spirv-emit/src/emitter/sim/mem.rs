@@ -29,6 +29,10 @@ pub trait Hooks {
     fn texel(&mut self, _op: u32, _channel: u32) -> Option<f32> {
         None
     }
+    /// [`Self::texel`] with the coordinate operand's words (`OpImageSample*` / `OpImageFetch`).
+    fn texel_at(&mut self, op: u32, channel: u32, _coord: &[u32]) -> Option<f32> {
+        self.texel(op, channel)
+    }
     /// `OpImageWrite` of a storage image: texel bits `texel` at `coord` (ignored by default).
     fn image_write(&mut self, _coord: [u32; 2], _texel: [u32; 4]) {}
     /// `OpImageRead` of a storage image at `coord`, as raw texel bits; `None` answers zero.

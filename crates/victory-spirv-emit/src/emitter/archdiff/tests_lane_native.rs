@@ -30,7 +30,14 @@ fn census(spirv: &[u8]) -> [usize; 6] {
 fn with_switch<T>(on: bool, host: u32, f: impl FnOnce() -> T) -> T {
     // SAFETY: nextest runs each test in its own process; this test is single-threaded.
     unsafe {
-        if on {
+        // `ARCHDIFF_LN_SWITCH=<VAR>`: the side is that variable unset (off) or `1` (on) instead.
+        if let Ok(var) = std::env::var("ARCHDIFF_LN_SWITCH") {
+            if on {
+                std::env::set_var(&var, "1");
+            } else {
+                std::env::remove_var(&var);
+            }
+        } else if on {
             std::env::remove_var("VICTORY_LANE_NATIVE");
         } else {
             std::env::set_var("VICTORY_LANE_NATIVE", "0");
@@ -45,7 +52,17 @@ fn with_switch<T>(on: bool, host: u32, f: impl FnOnce() -> T) -> T {
 
 fn verdict(v: &WgVerdict) -> String {
     match v {
-        WgVerdict::Mismatch(m) => format!("MISMATCH {}", m.iter().take(3).map(|c| format!("{} {}", c.0, c.1)).collect::<Vec<_>>().join("; ")),
+        WgVerdict::Mismatch(m) => {
+            let kinds = |k: &str| m.iter().filter(|c| c.0.starts_with(k)).count();
+            format!(
+                "MISMATCH (reg {} mem {} image {} ub {}) {}",
+                kinds("reg"),
+                kinds("mem"),
+                kinds("image"),
+                kinds("ub"),
+                m.iter().filter(|c| !c.0.starts_with("reg")).chain(m.iter()).take(3).map(|c| format!("{} {}", c.0, c.1)).collect::<Vec<_>>().join("; ")
+            )
+        }
         other => format!("{other:?}").chars().take(160).collect(),
     }
 }

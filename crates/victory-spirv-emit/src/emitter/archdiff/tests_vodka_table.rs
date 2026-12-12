@@ -136,3 +136,43 @@ fn census_table() {
     }
     println!("programs found: {} of {}", seen.len(), wanted.len());
 }
+
+/// `ARCHDIFF_EXACT=1`: every compute program of the archive the exact plan takes at host 32
+/// (`lane_exact::exact_wanted`), translated with and without `VICTORY_EXACT_REGIONS=1`; where
+/// the module differs, its census both ways and the translation A/B (`wg_ab.rs`, `ARCHDIFF_SEEDS`
+/// seeds, default 2) at hosts 32 and 64.
+#[test]
+fn exact_regions_sweep() {
+    let (Some(data), Some(_)) = (archive::open(), std::env::var_os("ARCHDIFF_EXACT")) else { return };
+    let seeds = std::env::var("ARCHDIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2u64);
+    let (mut planned, mut changed, mut bad) = (0, 0, Vec::new());
+    let name = |on: bool| if on { "regions" } else { "default" };
+    for e in archive::compute(&data, "", usize::MAX) {
+        let wanted = side("default", 32, || {
+            victory_shader::spill::build(&e.program).is_ok_and(|p| crate::emitter::lane_exact_wanted(&e.program, &p))
+        });
+        if !wanted {
+            continue;
+        }
+        planned += 1;
+        let translate = |on: bool| side(name(on), 32, || crate::driver::translate_program(&e.program));
+        let (Ok(off), Ok(on)) = (translate(false), translate(true)) else { continue };
+        if off.spirv == on.spirv {
+            continue;
+        }
+        changed += 1;
+        let (a, b) = (census(&off.spirv), census(&on.spirv));
+        let ok = crate::validate::validate(&on.spirv).reason().is_none();
+        println!("{} {} insts {}->{} lds {}->{} barriers {}->{} valid {ok}", e.hash, e.name, a[0], b[0], a[6], b[6], a[7], b[7]);
+        for host in [32u32, 64] {
+            for seed in 7..7 + seeds {
+                let v = super::wg_ab::translated_ab(&e.program, seed, host, &|on| side(name(on), host, || ()));
+                println!("  ab host {host} seed {seed}: {}", format!("{v:?}").chars().take(200).collect::<String>());
+                if matches!(v, super::wg::WgVerdict::Mismatch(_)) || !ok {
+                    bad.push(format!("{} host {host} seed {seed}", e.hash));
+                }
+            }
+        }
+    }
+    println!("exact plan: {planned} programs, {changed} changed by VICTORY_EXACT_REGIONS; mismatches {bad:?}");
+}
