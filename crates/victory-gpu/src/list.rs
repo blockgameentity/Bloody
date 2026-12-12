@@ -31,6 +31,7 @@ pub(crate) mod stamp_index;
 mod texbuf;
 pub(crate) use stamp::{seal_of, SLOT_MARK};
 pub(crate) mod table_cache;
+pub(crate) mod table_shared;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 

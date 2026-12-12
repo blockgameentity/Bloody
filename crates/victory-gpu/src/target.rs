@@ -116,7 +116,7 @@ pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};
 pub(crate) use made::{
     memory_changed, memory_changed_kind, missed, missed_count, note_bound_slot,
-    note_bound_storage_slot, retire, retire_resource, stale, touch,
+    is_dirty, note_bound_storage_slot, retire, retire_resource, stale, touch,
 };
 pub(crate) use phys_cache::invalidate_written_range as invalidate_written_phys;
 pub(crate) use mapped::{note_mapped, refresh_mapped};

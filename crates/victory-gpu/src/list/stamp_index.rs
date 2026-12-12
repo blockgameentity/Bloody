@@ -256,7 +256,7 @@ fn reopen(mut slots: Vec<u64>) {
         super::table_cache::bump_generation();
     } else {
         for (s, e) in ranges {
-            super::table_cache::bump_range(s, e);
+            super::table_cache::bump_meaning_range(s, e);
         }
     }
 }
