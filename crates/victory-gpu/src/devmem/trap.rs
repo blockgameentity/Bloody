@@ -35,7 +35,7 @@ pub(crate) fn ensure() -> Option<&'static Trap> {
 fn service() {
     let trap = TRAP.get().expect("trap set before the thread");
     loop {
-        trap.serve_once(true, |addr, held| match crate::phys::vram::on_fault(addr, held) {
+        trap.serve_once_ctx(true, |addr, held, f| match crate::phys::vram::on_fault(addr, held, f) {
             Some(answer) => answer,
             None => super::exec::serve(addr, held),
         });

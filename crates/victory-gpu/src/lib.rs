@@ -178,14 +178,27 @@ pub fn set_title_memory_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
 /// Registers the title memory manager's answer to "every address that shows bytes
 /// `offset..offset+len` of backing `backing`" (`PhysRun::backing`; `VICTORY_VRAM_POOL` protects
 /// every view of a chunk it serves from VRAM).
-pub fn set_title_memory_backing_views(f: fn(u64, u64, u64) -> Vec<(u64, u64)>) {
+pub fn set_title_memory_backing_views(f: fn(u64, u64, u64) -> Vec<(u64, u64, u64)>) {
     phys::vram::set_backing_views(f);
+}
+
+/// Registers "which title image holds this instruction" (`(image base, name)`): a fault on pool
+/// memory is logged as `name+0xRVA` and counted as the title's, not ours.
+pub fn set_title_image_lookup(f: fn(u64) -> Option<(u64, String)>) {
+    phys::vram::set_title_image_lookup(f);
 }
 
 /// The SIGSEGV hook for `VICTORY_DEVMEM` (register with
 /// `victory_loader::linux::devtrap::set`): `true` = the page is accessible again.
 pub fn devmem_fault(address: u64) -> bool {
     devmem::fault(address)
+}
+
+/// [`devmem_fault`] with the faulting instruction, stack pointer and access kind (register with
+/// `victory_loader::linux::devtrap::set_ctx`): the service names who touched the memory and serves
+/// a read by our own code without sending the memory home.
+pub fn devmem_fault_ctx(address: u64, rip: u64, rsp: u64, write: bool) -> bool {
+    devmem::fault_ctx(address, rip, rsp, write)
 }
 
 /// Every unit test takes this lock: the crate has process-wide state (import table, retire queue, heap scan counters,

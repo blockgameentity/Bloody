@@ -217,6 +217,17 @@ pub(crate) fn fault(address: u64) -> bool {
     }
 }
 
+/// [`fault`] with the handler's context (async-signal-safe: `gettid` is a plain syscall).
+pub(crate) fn fault_ctx(address: u64, rip: u64, rsp: u64, write: bool) -> bool {
+    let Some(t) = host::TRAP.get() else { return false };
+    #[cfg(target_os = "linux")]
+    // SAFETY: `gettid` takes no arguments and cannot fail.
+    let tid = unsafe { libc::gettid() } as u64;
+    #[cfg(not(target_os = "linux"))]
+    let tid = 0;
+    t.on_fault_ctx(address, crate::held::any(), victory_devmem::park::Fault { rip, rsp, write, tid })
+}
+
 /// The title remaps `start..end`: granules of it in VRAM come home first.
 pub(crate) fn on_remap(start: u64, end: u64) {
     exec::on_remap(start, end);

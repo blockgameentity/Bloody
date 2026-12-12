@@ -318,9 +318,28 @@ it is **born in VRAM**.
   holes: nothing is copied and no host page is ever committed.
 - **Views that appear later** (`memory_remapped`): protected if they show a VRAM chunk's page; views that
   leave are forgotten (the trap counts only: the address shows other memory now).
-  **DirectStorage** writes through the backing (`memory_written`) are uploaded into the VRAM copy; a write
-  through a protected title address faults and demotes.
-- **CPU touch** (SIGSEGV on a protected view, served by the one `devmem-svc` thread, pool first, then the
+  **DirectStorage** never writes a protected view by address: a page-list read writes the backing, and a
+  plain-destination read whose destination is a protected view (`remap::must_write_through_backing`)
+  decodes into scratch and goes in through the backing (`xmem::write_virtual`, by the alias books). Either
+  way `remap::backing_written(backing, offset, len)` uploads each written backing range into the VRAM copy
+  once (`phys.vram.dstorage_upload_bytes`), whatever the number of aliases. The first live run (`b4`) lost
+  all three chunks within 0.6 s of placing them, most likely to plain DirectStorage reads (64 KiB-aligned
+  faults, 88k plain reads in the run).
+- **Who touched it:** the SIGSEGV handler hands the trap the faulting `rip`, `rsp`, the write bit and the
+  tid (`devtrap::set_ctx`, `park::Fault`). The first 32 faults are logged as `VICTORY_VRAM_POOL: the CPU
+  touched pool memory` with `thread` (`/proc/self/task/<tid>/comm`), `at` = `title <image>+0xRVA` or
+  `<object>+0xoffset` of our binary / a shared library (`addr2line -e target/<profile>/victory 0x...`),
+  `write`, `answer` and `stack` (up to 12 code addresses found on the stack, read with
+  `process_vm_readv`). All are counted: `phys.vram.faults_by_title` / `faults_by_us`.
+- **Answer** (`victory_devmem::vram::answer`): a **read by our own code** is served from a **snapshot**:
+  the work issued so far is waited for, the contiguous stretch of that view (up to 32 granules, 2 MiB)
+  is read back from VRAM into the backing and the view becomes `PROT_READ`; `vram-tick` puts snapshots
+  back to `PROT_NONE` once a second, so the next read takes a fresh copy, and a write to one faults and
+  demotes. A **write**, a fault with no context, or a **title read** demotes
+  (`VICTORY_VRAM_POOL_TITLE_READS=snapshot` serves title reads from snapshots too: they may then see a copy
+  up to 1 s old of bytes the GPU keeps writing). Counters `phys.vram.{snapshots,snapshot_bytes,
+  snapshots_rearmed,snapshot_failed}`.
+- **CPU touch that demotes** (served by the one `devmem-svc` thread, pool first, then the
   executor): demote the chunk: book entry out and marked host, import windows retracted (never waiting
   for `IMPORTS`; deferred if the parked thread holds it), wait for the timeline values already issued,
   read back on the transfer lane, write only blocks that are non-zero or not holes (an all-zero block over
@@ -340,17 +359,23 @@ it is **born in VRAM**.
 - **Counters** (`counters-*.json`): `phys.vram.{enabled,off_reason,budget_bytes,chunks_live,bytes_live,
   bytes_peak,chunks_made,places,initial_data_bytes,dstorage_upload_bytes,refused.*,alloc_failed,
   protect_failed,demoted.{cpu,pressure,dead},faults_served,faults_held,faults_retried,lost,
-  readback_bytes,views_protected,readable_capped}`. Read beside them: `phys.pinned_bytes` and
+  readback_bytes,views_protected,readable_capped,snapshots,snapshot_bytes,snapshots_rearmed,
+  snapshot_failed,faults_by_title,faults_by_us}`. Read beside them: `phys.pinned_bytes` and
   `phys.chunk_forced_commit_bytes` (should fall by about `bytes_live`), smaps memfd PSS (`footprint`), and
   the driver's VRAM figure (`footprint.vram`).
 - **Proof (CPU only):** `victory-devmem` `vram_tests.rs` (defaults per GPU kind, switches, decision order,
   budget and freeing, ordered demotion with aliases, lost copies, dead backings, aborted chunks, breaker,
   remaps, coldest under pressure, readback hole rule, upload segments, readable edges);
   `phys/vram_host.rs` (`SEEK_DATA` on a real memfd); `xmem/portable_alias.rs` (every alias found by
-  backing offset); `phys/tests.rs` (import table + guard).
-- **Known limits:** never run on a GPU. Our own readers that make an image from title memory by title
-  address (a texture placed in the pool with no GPU-written image) demote its chunk (correct, costly:
-  watch `demoted.cpu` and the first 16 `the CPU touched pool memory` lines). A list recorded before a
+  backing offset); `phys/tests.rs` (import table + guard); `vram_snap_tests.rs` (answer matrix, snapshot
+  stretch over aliases, re-arm, writes through the backing reach each chunk once); `park.rs` (the service
+  sees the faulting access); `phys/vram_fault.rs` (our code vs unknown code, a stack scan never faults);
+  `xmem/portable_pages.rs` `write_tests` (a write by title address lands in the backing pages).
+- **Known limits:** the snapshot and DirectStorage paths are CPU-proved only. Each snapshot read waits
+  for all issued GPU work and reads up to 2 MiB back (a reader of ours that walks a pool range every
+  frame costs that every second; watch `snapshots` against `faults_by_us`). Windows has no read-only
+  snapshot (its read faults demote). A redirected DirectStorage read is counted twice in
+  `write.dstorage.*`. A list recorded before a
   demotion and submitted after it writes the VRAM copy, which is freed only after the usual retire margin;
   its writes after the demotion are lost (the executor's retract epochs are not used here yet). Windows
   keeps the backing alive through the chunk's section handle, so dead chunks are freed only at pressure.

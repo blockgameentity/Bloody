@@ -22,13 +22,16 @@ use victory_devmem::vram::{Ask, Book, Cause, Config, Off, Outcome, Refuse, confi
 use super::vram_host::{Chunk, Mover, protect};
 use super::{Place, Plan, PhysRun};
 
-static BACKING_VIEWS: OnceLock<fn(u64, u64, u64) -> Vec<(u64, u64)>> = OnceLock::new();
+type Views = Vec<(u64, u64, u64)>;
+static BACKING_VIEWS: OnceLock<fn(u64, u64, u64) -> Views> = OnceLock::new();
 static CFG: OnceLock<Result<Config, Off>> = OnceLock::new();
-static BOOK: LazyLock<Mutex<Book<Arc<Chunk>>>> = LazyLock::new(|| Mutex::new(Book::default()));
+pub(super) static BOOK: LazyLock<Mutex<Book<Arc<Chunk>>>> = LazyLock::new(|| Mutex::new(Book::default()));
 /// Live chunks: the lock-free "nothing to do" test of every hook.
-static LIVE: AtomicU64 = AtomicU64::new(0);
+pub(super) static LIVE: AtomicU64 = AtomicU64::new(0);
 
-const NAMES: [&str; 25] = [
+pub(crate) use super::vram_fault::{on_fault, set_title_image_lookup};
+
+const NAMES: [&str; 31] = [
     "places",
     "chunks_made",
     "bytes_live",
@@ -54,15 +57,21 @@ const NAMES: [&str; 25] = [
     "views_protected",
     "readable_capped",
     "refused_no_views_lookup",
+    "snapshots",
+    "snapshot_bytes",
+    "snapshots_rearmed",
+    "snapshot_failed",
+    "faults_by_title",
+    "faults_by_us",
 ];
-static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+static COUNTS: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
 
-fn bump(i: usize, n: u64) {
+pub(super) fn bump(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Relaxed);
 }
 
 /// Registers the title books' "every view of these backing bytes" (`victory-hle`).
-pub(crate) fn set_backing_views(f: fn(u64, u64, u64) -> Vec<(u64, u64)>) {
+pub(crate) fn set_backing_views(f: fn(u64, u64, u64) -> Views) {
     let _ = BACKING_VIEWS.set(f);
 }
 
@@ -139,10 +148,16 @@ pub(crate) fn place(run: &PhysRun, plan: &Plan, address: u64) -> Served {
         host_chunk: super::host_chunk(run.backing, plan.chunk),
         driver_fits: victory_vulkan::budget::admits(victory_vulkan::budget::current(), plan.len),
     };
-    let views = match decide(&cfg, &book, run.backing, plan.start, &ask, &|| views_of(run.backing, plan.start, plan.len), &|va, len| {
-        crate::devmem::pool::contains_range(va, len)
-    }) {
-        Ok(v) => v,
+    // The views with their backing offsets (a snapshot of a read needs them); `decide` sees ranges.
+    let at = std::cell::RefCell::new(Views::new());
+    let views_plain = || {
+        let v = views_of(run.backing, plan.start, plan.len);
+        let plain = v.iter().map(|&(va, len, _)| (va, len)).collect();
+        *at.borrow_mut() = v;
+        plain
+    };
+    match decide(&cfg, &book, run.backing, plan.start, &ask, &views_plain, &|va, len| crate::devmem::pool::contains_range(va, len)) {
+        Ok(_) => {}
         Err(why) => {
             let i = match why {
                 Refuse::SharedView => 5,
@@ -160,14 +175,15 @@ pub(crate) fn place(run: &PhysRun, plan: &Plan, address: u64) -> Served {
             }
             return Served::Host;
         }
-    };
+    }
+    let views = at.into_inner();
     make(&mut book, run, plan, &views)
 }
 
 /// A new VRAM chunk for `plan` (the book's lock held: a fault on its views waits for the end).
 /// Order: zeroed VRAM, views protected, *then* the backing's data pages copied in, so no CPU
 /// write can land behind the copy.
-fn make(book: &mut Book<Arc<Chunk>>, run: &PhysRun, plan: &Plan, views: &[(u64, u64)]) -> Served {
+fn make(book: &mut Book<Arc<Chunk>>, run: &PhysRun, plan: &Plan, views: &[(u64, u64, u64)]) -> Served {
     let key = (run.backing, plan.start);
     let chunk = match Chunk::make(run, plan.len) {
         Ok(c) => c,
@@ -179,7 +195,7 @@ fn make(book: &mut Book<Arc<Chunk>>, run: &PhysRun, plan: &Plan, views: &[(u64, 
         }
     };
     book.insert(key, Arc::new(chunk), plan.len);
-    let fresh = book.add_views(key, views);
+    let fresh = book.add_views_at(key, views);
     let copied = match protect(&fresh) {
         Ok(()) => book.get(key).expect("inserted above").chunk.upload_data(plan.start),
         Err(why) => Err(why),
@@ -220,45 +236,6 @@ fn make(book: &mut Book<Arc<Chunk>>, run: &PhysRun, plan: &Plan, views: &[(u64, 
     }
 }
 
-/// The parked fault at `addr` (`devmem::trap`). `None`: not pool memory, ask the executor.
-pub(crate) fn on_fault(addr: u64, held: bool) -> Option<bool> {
-    let mut book = BOOK.lock();
-    if let Some(key) = book.owner(addr) {
-        if held {
-            bump(18, 1);
-        }
-        let out = demote(&mut book, key, Cause::Cpu, held, &Mover);
-        LIVE.store(book.len() as u64, Relaxed);
-        return Some(match out {
-            Outcome::Moved { written } => {
-                bump(14, 1);
-                bump(17, 1);
-                bump(21, written);
-                if COUNTS[14].load(Relaxed) <= 16 {
-                    tracing::warn!(
-                        address = format_args!("{addr:#x}"),
-                        backing = key.0,
-                        start = key.1,
-                        "VICTORY_VRAM_POOL: the CPU touched pool memory; that chunk is back on the host for the run"
-                    );
-                }
-                true
-            }
-            Outcome::Lost => {
-                bump(20, 1);
-                tracing::error!(address = format_args!("{addr:#x}"), "VICTORY_VRAM_POOL: a VRAM chunk could not be read back; its views stay unreadable");
-                false
-            }
-            Outcome::Missing => true,
-        });
-    }
-    if book.was_freed(addr) {
-        bump(19, 1);
-        return Some(true);
-    }
-    book.is_lost(addr).then_some(false)
-}
-
 /// The title mapped other pages (or nothing) at `start..start+len`.
 pub(crate) fn on_remapped(start: u64, len: u64) {
     if LIVE.load(Relaxed) == 0 {
@@ -284,7 +261,7 @@ pub(crate) fn on_remapped(start: u64, len: u64) {
             };
             let len = book.get(key).map_or(0, |e| e.len);
             let stop = piece_end.min(run.va + (key.1 + len - run.offset));
-            let fresh = book.add_views(key, &[(va, stop - va)]);
+            let fresh = book.add_views_at(key, &[(va, stop - va, off)]);
             if protect(&fresh).is_err() {
                 // An unprotectable view of VRAM pages: the chunk goes home rather than show two memories.
                 bump(12, 1);
@@ -297,28 +274,27 @@ pub(crate) fn on_remapped(start: u64, len: u64) {
     }
 }
 
-/// DirectStorage wrote `start..start+len` (a title address showing the written pages).
-pub(crate) fn on_written(start: u64, len: u64) {
+/// Bytes `offset..offset+len` of `backing` were written through the backing (DirectStorage: a
+/// page-list read, or a plain read redirected away from protected pool views): the VRAM copy of
+/// every chunk they overlap gets them, once per chunk whatever the number of aliases.
+pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) {
     if LIVE.load(Relaxed) == 0 {
         return;
     }
-    let Some(run) = super::run_at(start) else { return };
-    let end = start.saturating_add(len).min(run.va + run.len);
     let book = BOOK.lock();
-    let mut va = start;
-    while va < end {
-        let off = run.offset + (va - run.va);
-        let Some(key) = book.chunk_for(run.backing, off) else {
-            va = (va / GRANULE + 1) * GRANULE;
-            continue;
-        };
-        let Some(e) = book.get(key) else { break };
-        let n = (end - va).min(key.1 + e.len - off);
-        if e.chunk.upload_range(key.1, off - key.1, n).is_ok() {
+    for (key, off, n) in book.overlapping(backing, offset, len) {
+        if let Some(e) = book.get(key)
+            && e.chunk.upload_range(key.1, off, n).is_ok()
+        {
             bump(13, n);
         }
-        va += n;
     }
+}
+
+/// Whether a writer of ours must not write title range `start..start+len` by address (a granule
+/// of it is a protected VRAM pool view: write through the backing instead).
+pub(crate) fn owns(start: u64, len: u64) -> bool {
+    LIVE.load(Relaxed) != 0 && BOOK.lock().owns_any(start, len)
 }
 
 /// `maps::readable_end` for `address`: a span never crosses an edge of a protected pool view (the
@@ -359,6 +335,15 @@ fn tick() {
     for key in book.dead(&|c| c.keep.strong_count() == 0) {
         let _ = demote(&mut book, key, Cause::Dead, false, &Mover);
         bump(16, 1);
+    }
+    // Snapshots served to readers go back to `PROT_NONE`: the next read takes a fresh copy.
+    let snaps = book.take_snaps();
+    if !snaps.is_empty() {
+        bump(27, snaps.len() as u64);
+        if super::vram_host::rearm(&snaps).is_err() {
+            // Left readable: a later read sees the old copy, a write still faults (read-only).
+            bump(28, 1);
+        }
     }
     victory_vulkan::budget::refresh();
     let pressed = victory_vulkan::budget::current().is_some_and(|s| s.exact && under_pressure(s.budget, s.usage, cfg.pressure_margin_pct));

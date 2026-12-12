@@ -466,7 +466,12 @@ extern "C" fn on_signal(signal: i32, info: *mut libc::siginfo_t, raw: *mut libc:
     // `VICTORY_DEVMEM`: title memory whose bytes live in VRAM (any access).
     if signal == libc::SIGSEGV
         && trap == 14
-        && super::devtrap::take(g[libc::REG_CR2 as usize] as usize)
+        && super::devtrap::take_ctx(
+            g[libc::REG_CR2 as usize] as usize,
+            rip,
+            g[libc::REG_RSP as usize] as u64,
+            g[libc::REG_ERR as usize] & 2 != 0,
+        )
     {
         return;
     }

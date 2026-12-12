@@ -400,6 +400,24 @@ fn note_write(slices: &[PageSlice], within: usize, len: usize) {
     for (at, span) in ranges {
         victory_gpu::remap::memory_written(at as u64, span as u64);
     }
+    // A VRAM pool chunk over these backing bytes gets them, once whatever the number of views.
+    for (backing, offset, n) in backing_ranges(touched, within, len) {
+        victory_gpu::remap::backing_written(backing, offset, n);
+    }
+}
+
+/// `(backing id, byte offset, len)` of `len` bytes from `within` into `slices`, one per run of
+/// consecutive pages of one backing (the id is `PhysRun::backing`).
+pub(super) fn backing_ranges(slices: &[PageSlice], within: usize, len: usize) -> Vec<(u64, u64, u64)> {
+    let (mut out, mut at, mut left, mut i) = (Vec::new(), within, len, 0);
+    while i < slices.len() && left > 0 {
+        let run = run_len(&slices[i..]);
+        let n = (run * PAGE - at).min(left);
+        let b = &slices[i];
+        out.push((Arc::as_ptr(&b.backing) as u64, (b.index * PAGE + at) as u64, n as u64));
+        (at, left, i) = (0, left - n, i + run);
+    }
+    out
 }
 
 /// Copies `data` into physical pages `pages` (64 KiB page numbers, as
@@ -412,7 +430,23 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(slices) = physical_slices(pages, offset, data.len()) else {
         return false;
     };
-    let (mut within, mut done, mut i) = (offset % PAGE, 0usize, 0usize);
+    write_slices(&slices, offset % PAGE, data)
+}
+
+/// Writes `data` at title address `start` through the backing of the physical pages shown there,
+/// never touching the title address itself: a protected view of a VRAM pool chunk
+/// (`VICTORY_VRAM_POOL`) stays protected and its chunk gets the bytes. False if a page there is
+/// not physical (the caller writes by address as before).
+pub(crate) fn write_virtual(start: usize, data: &[u8]) -> bool {
+    match super::alias::slices_for(start, data.len()) {
+        Some(slices) if !data.is_empty() => write_slices(&slices, start % PAGE, data),
+        _ => false,
+    }
+}
+
+fn write_slices(slices: &[PageSlice], within: usize, data: &[u8]) -> bool {
+    let (start_within, mut done, mut i) = (within, 0usize, 0usize);
+    let mut within = within;
     while i < slices.len() && done < data.len() {
         let first = &slices[i];
         let run = run_len(&slices[i..]);
@@ -426,7 +460,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         }
         (within, done, i) = (0, done + k, i + run);
     }
-    note_write(&slices, offset % PAGE, data.len());
+    note_write(slices, start_within, data.len());
     true
 }
 
@@ -456,4 +490,42 @@ fn note_map(what: &'static str, address: usize, numbers: &[usize], slices: &[Opt
 #[cfg(test)]
 pub(super) fn test_backing() -> Arc<Backing> {
     Backing::create(PAGE * 16).expect("a memfd")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod write_tests {
+    use super::*;
+
+    fn slice(index: usize, backing: &Arc<Backing>) -> PageSlice {
+        PageSlice { backing: Arc::clone(backing), index }
+    }
+
+    /// A DirectStorage read into a protected VRAM pool view goes through the backing: the bytes land
+    /// at the pages' backing offsets (across a run boundary), the title address is never touched (it
+    /// is a made-up one here), and the pool is told one range per run of consecutive pages.
+    #[test]
+    fn a_write_by_title_address_lands_in_the_backing_pages() {
+        let backing = test_backing();
+        let at = 0x7f3c_5a00_0000usize;
+        super::super::alias::record(at, &slice(3, &backing), 2);
+        super::super::alias::record(at + 2 * PAGE, &slice(9, &backing), 1);
+        let data: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8).collect();
+        assert!(write_virtual(at + 8, &data));
+        let read = |off: usize, n: usize| {
+            let mut out = vec![0u8; n];
+            // SAFETY: a read of our own memfd into `out`.
+            let got = unsafe { libc::pread(backing.id(), out.as_mut_ptr().cast(), n, off as libc::off_t) };
+            assert_eq!(got, n as isize);
+            out
+        };
+        assert_eq!(read(3 * PAGE + 8, 2 * PAGE - 8), data[..2 * PAGE - 8]);
+        assert_eq!(read(9 * PAGE, 8), data[2 * PAGE - 8..]);
+        assert_eq!(read(9 * PAGE + 8, 4), [0; 4], "nothing past the write");
+        let slices = super::super::alias::slices_for(at + 8, data.len()).unwrap();
+        let id = Arc::as_ptr(&backing) as u64;
+        let ranges = backing_ranges(&slices, 8, data.len());
+        assert_eq!(ranges, vec![(id, (3 * PAGE + 8) as u64, (2 * PAGE - 8) as u64), (id, 9 * PAGE as u64, 8)]);
+        assert!(!write_virtual(at + 3 * PAGE, &[1]), "not a physical page");
+        super::super::alias::forget(at, 3 * PAGE);
+    }
 }

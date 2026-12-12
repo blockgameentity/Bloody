@@ -202,6 +202,10 @@ pub struct Book<C> {
     freed: BTreeSet<u64>,
     /// Granules whose VRAM copy could not be read back: they stay `PROT_NONE` (never zeros).
     lost: BTreeSet<u64>,
+    /// Backing offset of each protected granule entered with one ([`Book::add_views_at`]).
+    at: BTreeMap<u64, u64>,
+    /// Granules readable (`PROT_READ`) for now, holding a snapshot of their VRAM bytes (`vram_snap`).
+    snaps: BTreeSet<u64>,
     pub placed_bytes: u64,
     pub cpu_demotions: u32,
     pub tick: u64,
@@ -215,6 +219,8 @@ impl<C> Default for Book<C> {
             host: BTreeMap::new(),
             freed: BTreeSet::new(),
             lost: BTreeSet::new(),
+            at: BTreeMap::new(),
+            snaps: BTreeSet::new(),
             placed_bytes: 0,
             cpu_demotions: 0,
             tick: 0,
@@ -301,6 +307,8 @@ impl<C> Book<C> {
     pub fn drop_views_in(&mut self, start: u64, end: u64) -> Vec<u64> {
         let gone: Vec<u64> = self.owner.range(start / GRANULE * GRANULE..end).map(|(&g, _)| g).collect();
         for g in &gone {
+            self.at.remove(g);
+            self.snaps.remove(g);
             if let Some(k) = self.owner.remove(g)
                 && let Some(e) = self.chunks.get_mut(&k)
             {
@@ -318,7 +326,6 @@ impl<C> Book<C> {
         self.owner.get(&(va / GRANULE * GRANULE)).copied()
     }
 
-    /// A demotion already brought this granule home (the access may be retried).
     /// Where a host read or import of `[va, end)` must stop: a protected view's bytes are in VRAM.
     /// From a protected granule: the end of its protected stretch (reading it demotes the chunk,
     /// and no span may reach past it into other memory). From anywhere else: the first protected
@@ -338,6 +345,7 @@ impl<C> Book<C> {
         self.owner.range(g0..end).next().map_or(end, |(&g, _)| g.max(va))
     }
 
+    /// A demotion already brought this granule home (the access may be retried).
     pub fn was_freed(&self, va: u64) -> bool {
         self.freed.contains(&(va / GRANULE * GRANULE))
     }
@@ -364,6 +372,8 @@ impl<C> Book<C> {
         let e = self.chunks.remove(&key)?;
         for g in &e.granules {
             self.owner.remove(g);
+            self.at.remove(g);
+            self.snaps.remove(g);
         }
         self.placed_bytes = self.placed_bytes.saturating_sub(e.len);
         self.host.insert(key, e.len);
@@ -486,6 +496,10 @@ pub fn upload_segments(data: &[(u64, u64)], start: u64, len: u64) -> Vec<(u64, u
     }
     out
 }
+
+#[path = "vram_snap.rs"]
+mod snap;
+pub use snap::{Answer, Snap, TitleReads, answer, parse_title_reads};
 
 #[cfg(test)]
 #[path = "vram_tests.rs"]

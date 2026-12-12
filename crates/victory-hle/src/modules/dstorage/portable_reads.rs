@@ -60,6 +60,47 @@ pub(super) fn bytes(source: usize, destination: usize) {
     victory_gpu::screen::note_title_io(destination as u64);
     BYTES_IN.0.fetch_add(source as u64, Ordering::Relaxed);
     BYTES_OUT.0.fetch_add(destination as u64, Ordering::Relaxed);
+    LAST_OUT.set(destination);
+}
+
+thread_local! {
+    /// The bytes this thread's last read gave its destination ([`through_backing`]).
+    static LAST_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Plain-destination reads redirected through the backing of a VRAM pool chunk's views.
+static REDIRECTED: AlignedU64 = AlignedU64::new(0);
+
+/// A plain-destination read whose destination is (partly) a protected view of a VRAM pool chunk
+/// (`VICTORY_VRAM_POOL`): written by address it would fault and send the chunk home (the first
+/// live run, `target/loop/b4`, lost all three chunks within 0.6 s, very likely so). `run` decodes
+/// into a scratch buffer instead; the bytes go in through the pages' backing
+/// (`xmem::write_virtual`), which hands them to the chunk's VRAM copy. Provenance is recorded at
+/// the real destination.
+pub(super) fn through_backing(
+    req: &super::queue::Request,
+    len: usize,
+    run: impl FnOnce(&super::queue::Request) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let mut buf = vec![0u8; len];
+    let mut scratch = *req;
+    scratch.destination = buf.as_mut_ptr().cast();
+    LAST_OUT.set(0);
+    run(&scratch)?;
+    let n = LAST_OUT.get().min(len);
+    if let Some(p) = super::provenance::lookup(scratch.destination as u64) {
+        super::provenance::record(req.destination as u64, p.file_id, p.file_offset, p.dst_size, p.bc_fmt);
+    }
+    if !crate::modules::xmem::write_virtual(req.destination as usize, &buf[..n]) {
+        // Not physical pages after all: by address, as before (a fault there demotes the chunk).
+        // SAFETY: the title's destination holds `destination_size >= n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), req.destination.cast::<u8>(), n) };
+    }
+    let k = REDIRECTED.0.fetch_add(1, Ordering::Relaxed) + 1;
+    if k <= 4 || k.is_power_of_two() {
+        let at = format!("{:#x}", req.destination as usize);
+        tracing::info!(redirected = k, at, bytes = n, "dstorage(portable): a read into VRAM pool memory went through its backing");
+    }
+    Ok(())
 }
 
 /// Adds one `Submit`'s wall time, as the title's thread saw it.

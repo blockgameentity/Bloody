@@ -31,6 +31,20 @@ struct Slot {
     addr: AtomicU64,
     /// The faulting thread holds a lock the service must not wait for.
     held: AtomicU32,
+    /// [`Fault`] of the access, as the handler saw it.
+    ctx: [AtomicU64; 4],
+}
+
+/// What the handler knows about a faulting access (all 0 when the platform hook gives no context).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fault {
+    /// Instruction and stack pointer of the faulting thread.
+    pub rip: u64,
+    pub rsp: u64,
+    /// The access wrote (x86 page-fault error code bit 1).
+    pub write: bool,
+    /// The faulting thread's kernel id (0 = unknown).
+    pub tid: u64,
 }
 
 pub struct Trap {
@@ -46,7 +60,7 @@ impl Trap {
         let bell = sys::Bell::new()?;
         Ok(Trap {
             counts: (0..BUCKETS).map(|_| AtomicU16::new(0)).collect(),
-            slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0) }),
+            slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0), ctx: std::array::from_fn(|_| AtomicU64::new(0)) }),
             bell,
             parked: AtomicU64::new(0),
             passed: AtomicU64::new(0),
@@ -79,6 +93,12 @@ impl Trap {
     /// As [`Trap::on_fault`]; `held`: this thread holds a lock the service thread could need
     /// (the service answers without waiting for it).
     pub fn on_fault_held(&self, addr: u64, held: bool) -> bool {
+        self.on_fault_ctx(addr, held, Fault::default())
+    }
+
+    /// As [`Trap::on_fault_held`], with what the handler knows about the access (async-signal-safe:
+    /// four relaxed stores).
+    pub fn on_fault_ctx(&self, addr: u64, held: bool, f: Fault) -> bool {
         if !self.is_watched(addr) {
             return false;
         }
@@ -93,6 +113,9 @@ impl Trap {
         };
         slot.addr.store(addr, Relaxed);
         slot.held.store(u32::from(held), Relaxed);
+        for (c, v) in slot.ctx.iter().zip([f.rip, f.rsp, u64::from(f.write), f.tid]) {
+            c.store(v, Relaxed);
+        }
         slot.state.store(ASKED, Release);
         self.parked.fetch_add(1, Relaxed);
         self.bell.ring();
@@ -111,13 +134,20 @@ impl Trap {
 
     /// One round of service: answers every asked slot. Blocks until woken when `wait`.
     pub fn serve_once(&self, wait: bool, mut answer: impl FnMut(u64, bool) -> bool) -> usize {
+        self.serve_once_ctx(wait, |a, h, _| answer(a, h))
+    }
+
+    /// As [`Trap::serve_once`], with each access's [`Fault`].
+    pub fn serve_once_ctx(&self, wait: bool, mut answer: impl FnMut(u64, bool, Fault) -> bool) -> usize {
         if wait {
             self.bell.wait();
         }
         let mut done = 0;
         for s in &self.slots {
             if s.state.load(Acquire) == ASKED {
-                let ok = answer(s.addr.load(Relaxed), s.held.load(Relaxed) != 0);
+                let c = |i: usize| s.ctx[i].load(Relaxed);
+                let f = Fault { rip: c(0), rsp: c(1), write: c(2) != 0, tid: c(3) };
+                let ok = answer(s.addr.load(Relaxed), s.held.load(Relaxed) != 0, f);
                 s.state.store(if ok { RESUME } else { PASS }, Release);
                 sys::wake(&s.state);
                 done += 1;
@@ -167,6 +197,42 @@ mod tests {
         svc.join().unwrap();
         assert_eq!(served.load(SeqCst), 0x4000_0123);
         assert_eq!(t.counts(), (1, 0));
+    }
+
+    /// The service learns who faulted and how (`VICTORY_VRAM_POOL` serves a read by our own code
+    /// from a snapshot and demotes only for a write).
+    #[test]
+    fn the_service_sees_the_faulting_access() {
+        let t = Arc::new(Trap::new().unwrap());
+        t.protected(0x5000_0000);
+        let f = Fault { rip: 0x7f00_1234, rsp: 0x7ffe_0000, write: true, tid: 4242 };
+        let svc = {
+            let t = t.clone();
+            std::thread::spawn(move || {
+                let mut seen = None;
+                t.serve_once_ctx(true, |a, _, got| {
+                    seen = Some((a, got));
+                    true
+                });
+                seen
+            })
+        };
+        assert!(t.on_fault_ctx(0x5000_0040, false, f));
+        assert_eq!(svc.join().unwrap(), Some((0x5000_0040, f)));
+        // A plain `on_fault` reports no context.
+        let svc = {
+            let t = t.clone();
+            std::thread::spawn(move || {
+                let mut seen = None;
+                t.serve_once_ctx(true, |_, _, got| {
+                    seen = Some(got);
+                    true
+                });
+                seen
+            })
+        };
+        assert!(t.on_fault(0x5000_0080));
+        assert_eq!(svc.join().unwrap(), Some(Fault::default()));
     }
 
     #[test]

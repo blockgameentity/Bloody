@@ -315,6 +315,7 @@ mod os;
 pub(crate) use os::{View, map_view};
 pub(crate) mod clip;
 pub(crate) mod vram;
+mod vram_fault;
 mod vram_host;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};

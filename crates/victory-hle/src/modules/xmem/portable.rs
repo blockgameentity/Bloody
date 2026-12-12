@@ -74,7 +74,7 @@ pub use alias::{map_alias, map_aliases};
 #[cfg(target_os = "linux")]
 pub(crate) use readable::protected as host_protected;
 
-pub(crate) use pages::{PageWindow, page_window, write_physical};
+pub(crate) use pages::{PageWindow, page_window, write_physical, write_virtual};
 pub use pages::{
     XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages,
     XMemMapPhysicalPagesScatter,

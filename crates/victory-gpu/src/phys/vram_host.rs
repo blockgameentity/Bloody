@@ -173,6 +173,58 @@ pub(super) fn forget(ranges: &[(u64, u64)]) {
     }
 }
 
+/// `PROT_READ` (`read`) or `PROT_NONE` on title ranges whose trap counts stay as they are.
+fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let prot = if read { libc::PROT_READ } else { libc::PROT_NONE };
+        for &(a, l) in ranges {
+            // SAFETY: protected title views of a VRAM chunk (the book's lock is held: no remap
+            // races it); a protection change only.
+            if unsafe { libc::mprotect(a as *mut _, l as usize, prot) } != 0 {
+                return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ranges, read);
+        Err("no read-only snapshots on this host".into())
+    }
+}
+
+/// Snapshots back to `PROT_NONE` (the next read takes a fresh copy).
+pub(super) fn rearm(ranges: &[(u64, u64)]) -> Result<(), String> {
+    reprotect(ranges, false)
+}
+
+impl Chunk {
+    /// A read of `s` (a stretch of one protected view): the work issued so far is waited for, the
+    /// stretch's VRAM bytes go into the backing (through our own mapping) and the view becomes
+    /// `PROT_READ`. A write still faults and demotes. Answers the bytes written to the backing.
+    pub(super) fn snapshot(&self, key_start: u64, s: &victory_devmem::vram::Snap) -> Result<u64, String> {
+        use victory_devmem::vram::Mover as _;
+        Mover.wait_gpu();
+        let mut buf = vec![0u8; s.len as usize];
+        self.heap.read_on(device()?, Lane::Transfer, s.off, &mut buf)?;
+        let fd = self.fd.fd();
+        let base = key_start + s.off;
+        let mut written = 0;
+        for (b, l) in blocks_to_write(&buf, s.off, GRANULE as usize, &|o, l| is_hole(fd, key_start + o, l)) {
+            let at = base + b as u64;
+            let page = at & !4095;
+            let view = crate::phys::map_view(fd, page, (at - page) + l as u64, 4096).ok_or("map_view")?;
+            // SAFETY: the view maps `(at - page) + l` bytes, shared and writable.
+            let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), l) };
+            out.copy_from_slice(&buf[b..b + l]);
+            written += l as u64;
+        }
+        reprotect(&[(s.va, s.len)], true)?;
+        Ok(written)
+    }
+}
+
 /// Staged readback piece.
 const PIECE: u64 = 64 << 20;
 

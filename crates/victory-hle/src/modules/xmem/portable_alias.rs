@@ -35,7 +35,7 @@ struct Books {
     /// Every mapped run of physical pages, by the address it starts at.
     views: BTreeMap<usize, Run>,
     /// Every address a page is shown at, by `(backing, index)`: what a
-    /// DirectStorage write into a page asks ([`shown_at`]).
+    /// DirectStorage write into a page asks ([`shown_ranges`]).
     shown: AHashMap<(usize, usize), Vec<usize>>,
 }
 
@@ -52,7 +52,12 @@ fn books_lock() -> &'static parking_lot::RwLock<Books> {
         // The fault hook of `VICTORY_DEVMEM`: Linux registers it here; Windows has its own
         // (`victory_windows::devtrap`, owned with `victory-devmem`).
         #[cfg(target_os = "linux")]
-        victory_loader::linux::devtrap::set(victory_gpu::devmem_fault);
+        victory_loader::linux::devtrap::set_ctx(victory_gpu::devmem_fault_ctx);
+        #[cfg(target_os = "linux")]
+        victory_gpu::set_title_image_lookup(|pc| {
+            let base = victory_loader::linux::seh::image_base(pc as usize)?;
+            Some((base as u64, victory_loader::linux::seh::image_name(base).unwrap_or_default()))
+        });
         parking_lot::RwLock::new(Books::default())
     })
 }
@@ -87,10 +92,27 @@ fn views_lookup(va: u64, len: u64) -> Vec<(u64, u64)> {
 }
 
 /// `VICTORY_VRAM_POOL`: every address that shows a page of `backing` (its `PhysRun::backing`) in
-/// bytes `[offset, offset + len)` of it, as ranges.
-fn backing_views_lookup(backing: u64, offset: u64, len: u64) -> Vec<(u64, u64)> {
-    let addrs = books_read().backing_views(backing, offset, len);
-    page_ranges(addrs)
+/// bytes `[offset, offset + len)` of it, as `(address, len, backing offset)` ranges (joined only
+/// where both the address and the backing offset continue).
+fn backing_views_lookup(backing: u64, offset: u64, len: u64) -> Vec<(u64, u64, u64)> {
+    let views = books_read().backing_views(backing, offset, len);
+    view_ranges(views)
+}
+
+/// `(address, page index)` pairs, sorted and joined into `(address, len, backing offset)` ranges.
+fn view_ranges(mut views: Vec<(usize, usize)>) -> Vec<(u64, u64, u64)> {
+    views.sort_unstable();
+    views.dedup();
+    let mut out: Vec<(u64, u64, u64)> = Vec::new();
+    let page = PAGE as u64;
+    for (a, i) in views {
+        let (a, off) = (a as u64, (i * PAGE) as u64);
+        match out.last_mut() {
+            Some((s, l, o)) if *s + *l == a && *o + *l == off => *l += page,
+            _ => out.push((a, page, off)),
+        }
+    }
+    out
 }
 
 /// Page addresses, sorted, deduplicated and joined into ranges.
@@ -117,15 +139,16 @@ fn key(slice: &PageSlice) -> (usize, usize) {
 }
 
 impl Books {
-    /// Every address a page of `backing` in bytes `[offset, offset + len)` is shown at.
-    fn backing_views(&self, backing: u64, offset: u64, len: u64) -> Vec<usize> {
-        let mut addrs: Vec<usize> = Vec::new();
+    /// Every address a page of `backing` in bytes `[offset, offset + len)` is shown at, with the
+    /// page's index in the backing.
+    fn backing_views(&self, backing: u64, offset: u64, len: u64) -> Vec<(usize, usize)> {
+        let mut views: Vec<(usize, usize)> = Vec::new();
         for index in offset as usize / PAGE..(offset + len).div_ceil(PAGE as u64) as usize {
             if let Some(list) = self.shown.get(&(backing as usize, index)) {
-                addrs.extend_from_slice(list);
+                views.extend(list.iter().map(|&a| (a, index)));
             }
         }
-        addrs
+        views
     }
 
     /// Adds a run, both ways.
@@ -308,9 +331,11 @@ pub(super) fn forget(start: usize, len: usize) {
     victory_gpu::remap::memory_remapped(start as u64, len as u64);
 }
 
-/// Every address `slice` is shown at.
-pub(super) fn shown_at(slice: &PageSlice) -> Vec<usize> {
-    books_read().shown.get(&key(slice)).cloned().unwrap_or_default()
+/// The physical pages shown at title range `[start, start + len)`, one per 64 KiB page; `None`
+/// when any page there is not physical.
+pub(super) fn slices_for(start: usize, len: usize) -> Option<Vec<PageSlice>> {
+    let b = books_read();
+    (start / PAGE..(start + len).div_ceil(PAGE)).map(|p| b.slice_at(p * PAGE)).collect()
 }
 
 /// Collects every virtual address where `slices` are shown under a single
@@ -463,12 +488,16 @@ mod tests {
         books.insert(0x10_0000, &slice(4, &backing), 8);
         books.insert(0x80_0000, &slice(9, &backing), 1);
         let page = PAGE as u64;
-        let views = page_ranges(books.backing_views(id, 9 * page, page));
-        assert_eq!(views, vec![(0x10_0000 + 5 * page, page), (0x80_0000, page)]);
+        let views = view_ranges(books.backing_views(id, 9 * page, page));
+        assert_eq!(views, vec![(0x10_0000 + 5 * page, page, 9 * page), (0x80_0000, page, 9 * page)]);
         // Pages 4..=6: one range of the first run; a page shown nowhere adds nothing.
-        assert_eq!(page_ranges(books.backing_views(id, 2 * page, 5 * page)), vec![(0x10_0000, 3 * page)]);
+        assert_eq!(view_ranges(books.backing_views(id, 2 * page, 5 * page)), vec![(0x10_0000, 3 * page, 4 * page)]);
+        // Adjacent addresses whose backing offsets do not continue stay two ranges.
+        books.insert(0x80_0000 + PAGE, &slice(2, &backing), 1);
+        let split = view_ranges(books.backing_views(id, 0, 16 * page));
+        assert!(split.contains(&(0x80_0000, page, 9 * page)) && split.contains(&(0x80_0000 + page, page, 2 * page)), "{split:x?}");
         books.forget(0x80_0000, PAGE);
-        assert_eq!(page_ranges(books.backing_views(id, 9 * page, page)), vec![(0x10_0000 + 5 * page, page)]);
+        assert_eq!(view_ranges(books.backing_views(id, 9 * page, page)), vec![(0x10_0000 + 5 * page, page, 9 * page)]);
     }
 
     /// Cutting a hole in a run keeps both sides, each with the right pages,

@@ -72,12 +72,24 @@ pub fn memory_remapped(start: u64, len: u64) {
     images(start, len, false);
 }
 
+/// Bytes `offset..offset+len` of title physical backing `backing` (`PhysRun::backing`) were written
+/// through the backing: a VRAM pool chunk over them gets them (`VICTORY_VRAM_POOL`). Call once per
+/// backing range, not per view; [`memory_written`] for the views still marks images.
+pub fn backing_written(backing: u64, offset: u64, len: u64) {
+    crate::phys::vram::on_backing_written(backing, offset, len);
+}
+
+/// Whether a writer of ours must write title range `start..start+len` through its backing rather
+/// than by address: part of it is a protected view of a VRAM pool chunk (a write there would send
+/// the chunk home).
+pub fn must_write_through_backing(start: u64, len: u64) -> bool {
+    crate::phys::vram::owns(start, len)
+}
+
 /// The bytes at `[start, start + len)` changed without a GPU command doing it
 /// (a DirectStorage read into mapped pages).
 pub fn memory_written(start: u64, len: u64) {
     reported(4);
-    // Bytes written into the backing of a VRAM pool chunk go to its VRAM copy.
-    crate::phys::vram::on_written(start, len);
     crate::target::invalidate_written_phys(start, start.saturating_add(len));
     images(start, len, true);
 }

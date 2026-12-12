@@ -307,6 +307,9 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
     let use_zlib = req.options & ZLIB != 0;
     let bc_fmt = ((req.options & BCPACK) >> 1) as u8;
     let pages = req.options & PAGE_DESTINATION != 0;
+    if !pages && victory_gpu::remap::must_write_through_backing(req.destination as u64, dst_len as u64) {
+        return super::portable_reads::through_backing(req, dst_len, |r| execute_read_inner(r, prefetched));
+    }
     let started = Instant::now();
 
     // A plain copy into plain memory: the source is read where it goes.
