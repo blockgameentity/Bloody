@@ -51,6 +51,9 @@ pub mod finite;
 mod flat;
 mod flow;
 mod guard;
+pub(crate) mod dead_calls;
+#[cfg(test)]
+mod tests_dead_calls;
 pub(crate) mod gvn;
 pub(crate) mod licm;
 mod licm_budget;

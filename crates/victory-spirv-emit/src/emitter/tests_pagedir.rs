@@ -96,9 +96,15 @@ impl Hooks for Mem {
 fn with_pagedir<T>(on: bool, body: impl FnOnce() -> T) -> T {
     // SAFETY: nextest runs each test in a process of its own.
     unsafe { std::env::set_var("VICTORY_PTR_PAGEDIR", if on { "1" } else { "0" }) };
+    // The fixture's load result is never read, and the test watches the load itself:
+    // keep the unread call (`emitter/dead_calls.rs` would drop it).
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_DEAD_CALLS", "0") };
     let out = body();
     // SAFETY: as above.
     unsafe { std::env::remove_var("VICTORY_PTR_PAGEDIR") };
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("VICTORY_DEAD_CALLS") };
     out
 }
 
