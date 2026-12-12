@@ -29,6 +29,7 @@ fn everything() -> Caps {
             descriptor_binding_acceleration_structure_update_after_bind: true,
             ray_query: true,
             ray_tracing_pipeline: true,
+            position_fetch: true,
         },
         ..Default::default()
     }

@@ -35,6 +35,11 @@ pub struct RayTracing {
     /// `VK_KHR_ray_tracing_pipeline` with `rayTracingPipeline`: ray generation,
     /// intersection, any-hit and the rest as pipeline stages.
     pub ray_tracing_pipeline: bool,
+    /// `VK_KHR_ray_tracing_position_fetch` with `rayTracingPositionFetch`: a
+    /// ray query reads the hit triangle's three vertices from a bottom level
+    /// built with `ALLOW_DATA_ACCESS` (`docs/rt-plan.md` 2.4: no copy of the
+    /// positions beside the structures). Only with `ray_query`.
+    pub position_fetch: bool,
 }
 
 impl RayTracing {
@@ -56,6 +61,9 @@ impl RayTracing {
         if self.ray_query {
             names.push(vk::KHR_RAY_QUERY_NAME);
         }
+        if self.position_fetch {
+            names.push(vk::KHR_RAY_TRACING_POSITION_FETCH_NAME);
+        }
         names
     }
 
@@ -64,12 +72,13 @@ impl RayTracing {
         let f = |on: bool| if on { "yes" } else { "NO" };
         format!(
             "acceleration_structure={} (capture_replay={}, indirect_build={}, host_commands={}, \
-             descriptor_update_after_bind={}) ray_query={} ray_tracing_pipeline={}",
+             descriptor_update_after_bind={}, position_fetch={}) ray_query={} ray_tracing_pipeline={}",
             f(self.acceleration_structure),
             f(self.acceleration_structure_capture_replay),
             f(self.acceleration_structure_indirect_build),
             f(self.acceleration_structure_host_commands),
             f(self.descriptor_binding_acceleration_structure_update_after_bind),
+            f(self.position_fetch),
             f(self.ray_query),
             f(self.ray_tracing_pipeline),
         )
@@ -79,12 +88,15 @@ impl RayTracing {
     pub(super) fn hide(self, mask: CapsMask) -> Self {
         let tracing = !mask.hides(Feature::RayTracing);
         let structure = self.acceleration_structure && tracing;
+        let query = self.ray_query && tracing && !mask.hides(Feature::RayQuery) && structure;
         Self {
             acceleration_structure: structure,
             ray_tracing_pipeline: self.ray_tracing_pipeline && tracing && structure,
             // A ray query traverses an acceleration structure, so it goes
             // with it: `ray_query` alone cannot survive a hidden structure.
-            ray_query: self.ray_query && tracing && !mask.hides(Feature::RayQuery) && structure,
+            ray_query: query,
+            // Position fetch is a ray query's op here: it goes with the query.
+            position_fetch: self.position_fetch && query,
             ..self
         }
     }
@@ -110,10 +122,16 @@ pub(super) fn query(
     }
     let pipeline_ok = has(vk::KHR_RAY_TRACING_PIPELINE_NAME);
     let query_ok = has(vk::KHR_RAY_QUERY_NAME);
+    let fetch_ok = query_ok && has(vk::KHR_RAY_TRACING_POSITION_FETCH_NAME);
+    let mut fetch = vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default();
     let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
     let mut pipeline = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
     let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
+    if fetch_ok {
+        fetch.p_next = tail;
+        tail = std::ptr::from_mut(&mut fetch).cast::<c_void>();
+    }
     if query_ok {
         ray_query.p_next = tail;
         tail = std::ptr::from_mut(&mut ray_query).cast::<c_void>();
@@ -139,6 +157,9 @@ pub(super) fn query(
             && on(accel.descriptor_binding_acceleration_structure_update_after_bind),
         ray_query: query_ok && on(ray_query.ray_query),
         ray_tracing_pipeline: pipeline_ok && on(pipeline.ray_tracing_pipeline),
+        position_fetch: fetch_ok
+            && on(ray_query.ray_query)
+            && on(fetch.ray_tracing_position_fetch),
     }
 }
 
@@ -149,6 +170,7 @@ pub(super) struct Chain {
     acceleration: vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
     pipeline: vk::PhysicalDeviceRayTracingPipelineFeaturesKHR<'static>,
     query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
+    fetch: vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR<'static>,
 }
 
 impl Chain {
@@ -174,9 +196,11 @@ impl Chain {
             vk::Bool32::from(r.descriptor_binding_acceleration_structure_update_after_bind);
         self.pipeline.ray_tracing_pipeline = vk::Bool32::from(r.ray_tracing_pipeline);
         self.query.ray_query = vk::Bool32::from(r.ray_query);
+        self.fetch.ray_tracing_position_fetch = vk::Bool32::from(r.position_fetch);
         link!(r.acceleration_structure, acceleration);
         link!(r.ray_tracing_pipeline, pipeline);
         link!(r.ray_query, query);
+        link!(r.position_fetch, fetch);
         tail
     }
 }
@@ -278,11 +302,12 @@ mod tests {
             descriptor_binding_acceleration_structure_update_after_bind: true,
             ray_query: true,
             ray_tracing_pipeline: true,
+            position_fetch: true,
         };
         let mask = |text| CapsMask::parse(text).expect("a valid mask");
         // No mask: the whole group survives.
         assert_eq!(all.hide(CapsMask::none()), all);
-        assert_eq!(all.extensions().len(), 4);
+        assert_eq!(all.extensions().len(), 5);
         // `ray_tracing` takes the pipeline and the query with it.
         let hidden = all.hide(mask("ray_tracing"));
         assert!(!hidden.acceleration_structure);
@@ -292,6 +317,7 @@ mod tests {
         // `ray_query` alone: the structure and its pipeline stay.
         let hidden = all.hide(mask("RAY_QUERY"));
         assert!(!hidden.ray_query);
+        assert!(!hidden.position_fetch, "position fetch goes with the query");
         assert!(hidden.acceleration_structure);
         assert!(hidden.ray_tracing_pipeline);
         assert_eq!(hidden.extensions().len(), 3);
