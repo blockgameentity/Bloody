@@ -31,6 +31,7 @@ mod capture_slots;
 mod capture_wg;
 mod capture_cs;
 mod capture_miss;
+mod capture_draws;
 mod census;
 mod tests;
 mod tests_atomic;
