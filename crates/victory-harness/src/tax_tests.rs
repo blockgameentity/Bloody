@@ -133,3 +133,45 @@ fn reads_the_perf_table_of_a_report() {
     let p = pipes_from_json(&root);
     assert_eq!(p, vec![Pipe { key: "compute:aa".into(), label: "compute:aa(X)".into(), ms_frame: 1.5 }]);
 }
+
+/// `TAX_SPV_DIR=<dir>`: the static cost of every `<hash>.spv` there (e.g. `archdiff`'s
+/// `ARCHDIFF_DUMP`), one line each and the totals: how an emitter change moves the `tax`
+/// columns without a run (`cargo nextest run -p victory-harness spv_dir_cost --no-capture`).
+#[test]
+fn spv_dir_cost() {
+    let Some(dir) = std::env::var_os("TAX_SPV_DIR") else { return };
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+    files.retain(|p| p.extension().is_some_and(|e| e == "spv"));
+    files.sort();
+    let mut total = crate::tax_spirv::SpirvCost::default();
+    for p in &files {
+        let Some(c) = std::fs::read(p).ok().as_deref().and_then(crate::tax_spirv::words).as_deref().and_then(crate::tax_spirv::analyse) else {
+            continue;
+        };
+        println!(
+            "{} insts {} calls {} (guard {} resolve {}) loop calls {} ({} DontInline) loop insts {}",
+            p.file_stem().unwrap_or_default().to_string_lossy(),
+            c.insts,
+            c.calls,
+            c.guard,
+            c.resolve,
+            c.loop_calls,
+            c.loop_dont_inline,
+            c.loop_insts
+        );
+        total.insts += c.insts;
+        total.calls += c.calls;
+        total.guard += c.guard;
+        total.resolve += c.resolve;
+        total.loop_calls += c.loop_calls;
+    }
+    println!(
+        "total {} modules: insts {} calls {} (guard {} resolve {}) hottest-loop calls {}",
+        files.len(),
+        total.insts,
+        total.calls,
+        total.guard,
+        total.resolve,
+        total.loop_calls
+    );
+}

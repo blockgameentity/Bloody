@@ -102,6 +102,7 @@ mod lds_rmw;
 mod machine;
 mod masks;
 mod memory;
+mod addr_cache;
 mod memory_guard;
 mod memory_guard_fns;
 mod resolve_write;
