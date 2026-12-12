@@ -108,6 +108,7 @@ mod scalar_scc;
 mod sdwa;
 pub(crate) mod structure;
 mod trans;
+mod rcp_round;
 mod mad64;
 mod subdword;
 mod typed;

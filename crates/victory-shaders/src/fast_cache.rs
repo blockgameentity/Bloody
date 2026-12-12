@@ -97,6 +97,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SWIZZLE_EXEC",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`).
     "VICTORY_CODE_PATCH",
+    // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
+    "VICTORY_RCP_ROUND",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

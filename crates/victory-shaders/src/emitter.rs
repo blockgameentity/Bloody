@@ -109,6 +109,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SWIZZLE_EXEC",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`).
     "VICTORY_CODE_PATCH",
+    // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
+    "VICTORY_RCP_ROUND",
 ];
 
 /// The console's shaders, translated to SPIR-V.

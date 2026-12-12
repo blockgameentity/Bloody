@@ -315,6 +315,8 @@ impl<'a> Emitter<'a> {
                 let one = b.constant_f32(1.0);
                 let c = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let out = b.fdiv(f32_, one, c);
+                // Rounded to nearest where a whole-number rounding reads it (`rcp_round`).
+                let out = if self.rcp_quantized(inst) { self.rcp_rounded(b, c, out) } else { out };
                 self.output_modifier(b, out, &v)?
             }
             // The no-carry integer add (VOP3's `v_add_nc_u32`): the same

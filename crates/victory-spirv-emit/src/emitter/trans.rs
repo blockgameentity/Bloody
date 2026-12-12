@@ -200,7 +200,9 @@ impl<'a> Emitter<'a> {
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let one = b.constant_f32(1.0);
-                b.fdiv(f32_, one, a)
+                let r = b.fdiv(f32_, one, a);
+                // Rounded to nearest where a whole-number rounding reads it (`rcp_round`).
+                if self.rcp_quantized(inst) { self.rcp_rounded(b, a, r) } else { r }
             }
             "v_sin_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
