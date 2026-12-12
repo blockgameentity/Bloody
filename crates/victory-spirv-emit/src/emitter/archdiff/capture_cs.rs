@@ -350,6 +350,7 @@ fn capture_cs() {
         }
     }
     println!("indirect mesh draws after the chain: {nonzero} of {} with x != 0", draws.len());
+    draws_by_submission(&mut rec, si, &draws);
     let mut pages: BTreeMap<u64, (usize, Vec<(u64, u64)>)> = BTreeMap::new();
     for &(_, a, _, v) in &rec.stores {
         let e = pages.entry(a & !0xfff).or_default();
@@ -430,4 +431,38 @@ fn retranslate(jobs: &mut [Job]) {
         }
     }
     println!("retranslated {} of {} programs", made.len(), wanted.len());
+}
+
+/// The indirect mesh draws per submission: how many have `x != 0`, how many of their argument
+/// addresses a *later* submission's draws use too (several views share one argument array, each
+/// view's cull chain rewriting it: the capture, read after the frame, holds the last view's
+/// counts there, not this one's), and how many this run stored. A view's own result is only in
+/// the addresses no later view reuses, or in what this run computed.
+fn draws_by_submission(rec: &mut Recording, si: usize, draws: &[(usize, Option<u64>)]) {
+    let sub = |ci: usize| if ci >= 100_000 { ci / 100_000 } else { si };
+    let mut last: HashMap<u64, usize> = HashMap::new();
+    for &(ci, a) in draws {
+        if let Some(a) = a {
+            let s = last.entry(a).or_insert(0);
+            *s = (*s).max(sub(ci));
+        }
+    }
+    let stored: std::collections::HashSet<u64> = rec.stores.iter().map(|s| s.1).collect();
+    // [draws, x != 0, args reused later, x != 0 among the ones not reused, stored by this run]
+    let mut per: BTreeMap<usize, [usize; 5]> = BTreeMap::new();
+    for &(ci, a) in draws {
+        let e = per.entry(sub(ci)).or_default();
+        e[0] += 1;
+        let Some(a) = a else { continue };
+        let x = rec.load(a, 4) as u32;
+        let reused = last.get(&a).is_some_and(|&s| s > sub(ci));
+        e[1] += usize::from(x != 0);
+        e[2] += usize::from(reused);
+        e[3] += usize::from(!reused && x != 0);
+        e[4] += usize::from(stored.contains(&a));
+    }
+    println!("per submission: draws, x != 0, args reused by a later submission, x != 0 of the rest, stored by this run");
+    for (s, [n, nz, reused, own_nz, st]) in per {
+        println!("  sub {s:3}: {n:4} draws, {nz:4} x != 0, {reused:4} reused later, {own_nz:4} of {} own x != 0, {st:4} stored", n - reused);
+    }
 }
