@@ -16,14 +16,15 @@ use victory_vulkan::capture::{CmdRec, Opened};
 /// The compute ring offset in force at `(sub, cmd)` (`ARCHDIFF_GRAPHICS=1`: the graphics one).
 fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
     let meta = &open.meta;
+    let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     let (mut ring, mut off, mut dynamic) = (None, None, None);
     for c in open.submissions.get(sub)?.iter().take(cmd) {
         match c {
-            CmdRec::PushDescriptorBuffer { buffer, offset, compute: true, .. } if meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
+            CmdRec::PushDescriptorBuffer { buffer, offset, compute, .. } if *compute == want && meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
                 ring = Some(*offset);
             }
-            CmdRec::SetDescriptorOffsets { offsets, compute: true, .. } => off = offsets.first().copied(),
-            CmdRec::BindDescriptorSets { dynamic_offsets, compute: true, .. } if !dynamic_offsets.is_empty() => {
+            CmdRec::SetDescriptorOffsets { offsets, compute, .. } if *compute == want => off = offsets.first().copied(),
+            CmdRec::BindDescriptorSets { dynamic_offsets, compute, .. } if *compute == want && !dynamic_offsets.is_empty() => {
                 dynamic = dynamic_offsets.first().map(|v| u64::from(*v));
             }
             _ => {}
