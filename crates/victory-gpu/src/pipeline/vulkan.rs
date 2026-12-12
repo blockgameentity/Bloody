@@ -761,6 +761,10 @@ fn make(
         // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
         // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
         let spirv = super::spirv_override::apply(shader.stage, &hash.to_string(), &spirv);
+        if stage == 1 {
+            // Its outputs against the attachment formats (`super::output_kinds`).
+            super::output_kinds::check_module(hash, &spirv, color);
+        }
         max_spirv_bytes = max_spirv_bytes.max(spirv.len());
         let module = match device.shader_module(&spirv) {
             Ok(module) => module,
