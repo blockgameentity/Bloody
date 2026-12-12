@@ -56,10 +56,22 @@ impl WaveMaskBcnt {
     ];
 
     pub(crate) fn from_program(ir: &Program) -> Self {
+        Self::from_program_except(ir, &Default::default())
+    }
+
+    /// Whether SGPR pair `code` keeps write-time counts.
+    pub(crate) fn tracks(&self, code: u8) -> bool {
+        self.tracked.contains(&code)
+    }
+
+    /// [`Self::from_program`] with the counts at `sites` (`(block, instruction)`) left out:
+    /// those are counted where they stand ([`super::bcnt_site`]).
+    pub(crate) fn from_program_except(ir: &Program, sites: &HashSet<(usize, usize)>) -> Self {
         let mut tracked = HashSet::default();
-        for block in &ir.blocks {
-            for inst in &block.insts {
+        for (bi, block) in ir.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
                 if inst.name() == "s_bcnt1_i32_b64"
+                    && !sites.contains(&(bi, ii))
                     && let Fields::Sop { src, .. } = &inst.fields
                     && let Some(Operand::Scalar { code, .. }) = src.first()
                     && *code != victory_shader::ir::EXEC

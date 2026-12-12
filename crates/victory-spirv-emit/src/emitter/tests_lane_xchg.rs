@@ -261,8 +261,8 @@ fn the_rendezvous_polls_share_a_total_budget() {
 }
 
 /// With `VICTORY_LANE_XCHG` unset a console wave64 that is the whole workgroup
-/// (64 invocations) gets the exact exchange (`lane_exact.rs`): two workgroup
-/// barriers at a point every invocation reaches, no atomics and no poll.
+/// (64 invocations) gets the exact exchange (`lane_exact.rs`): one workgroup
+/// barrier per exchange (two banks) at a point every invocation reaches, no atomics and no poll.
 #[test]
 fn the_default_is_the_exact_barrier_exchange_not_the_rendezvous() {
     let _guard = WAVE.lock();
@@ -273,7 +273,8 @@ fn the_default_is_the_exact_barrier_exchange_not_the_rendezvous() {
     words.push(0xBF81_0000);
     let module = compute_module(&words, 16);
     victory_shader::emit::set_host_max_wave(0);
-    assert_eq!(count(&module, Op::ControlBarrier), 2, "store, meet, read, meet");
+    // Two banks in turn (`VICTORY_XCHG_BANKS`, default): store, meet, read.
+    assert_eq!(count(&module, Op::ControlBarrier), 1, "store, meet, read");
     assert_eq!(count(&module, Op::AtomicIAdd), 0, "no arrival counters");
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
 }
@@ -293,7 +294,7 @@ fn readlane_31_is_exchanged_for_the_upper_half() {
     words.push(0xBF81_0000);
     let module = compute_module(&words, 16);
     victory_shader::emit::set_host_max_wave(0);
-    assert_eq!(count(&module, Op::ControlBarrier), 2);
+    assert_eq!(count(&module, Op::ControlBarrier), 1);
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0, "not the own half's lane 31");
 }
 

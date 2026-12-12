@@ -5,20 +5,25 @@
 //! translation A/B as whole workgroups (`wg_ab.rs`, `ARCHDIFF_SEEDS` seeds, default 2) and,
 //! with `ARCHDIFF_NATIVE=1`, the banked module against the console reference (`wg.rs`).
 //!
+//! `ARCHDIFF_SWITCH=<VAR>` A/Bs another default-on switch of the exact plan the same way
+//! (`<VAR>=0` against unset), e.g. `VICTORY_BCNT_SITE`.
+//!
 //! `ARCHDIFF_BANKS=1 cargo nextest run -p victory-spirv-emit xchg_banks_sweep --no-capture`
 
 use super::archive;
 use super::tests_wave_split::shape;
 use super::wg::WgVerdict;
 
-/// Runs `f` with `VICTORY_XCHG_BANKS` set for the side (`on` = banks) at host `host`.
+/// Runs `f` with the switch (`VICTORY_XCHG_BANKS` or `ARCHDIFF_SWITCH`) set for the side
+/// (`on` = unset, its default) at host `host`.
 fn side<T>(on: bool, host: u32, f: impl FnOnce() -> T) -> T {
+    let var = std::env::var("ARCHDIFF_SWITCH").unwrap_or_else(|_| "VICTORY_XCHG_BANKS".to_owned());
     // SAFETY: nextest runs each test in its own process; this test is single-threaded.
     unsafe {
         if on {
-            std::env::remove_var("VICTORY_XCHG_BANKS");
+            std::env::remove_var(&var);
         } else {
-            std::env::set_var("VICTORY_XCHG_BANKS", "0");
+            std::env::set_var(&var, "0");
         }
     }
     victory_shader::emit::with_host_max_wave(host, f)
