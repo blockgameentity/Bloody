@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::lit_world::{self, LitWorld};
 
 /// The newest `run-*.log` in `dir`.
-fn newest_log(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn newest_log(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .flatten()

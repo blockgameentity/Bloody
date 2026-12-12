@@ -190,6 +190,10 @@ pub struct Report {
     pub warm: Option<crate::warm_auto::Summary>,
     /// fps, GPU ms/frame, CPU ms/frame per thread, top pipelines (steady window).
     pub perf: Option<crate::perf::Perf>,
+    /// The FPS race in two lines (`scoreboard`), from `perf`.
+    pub score: Option<crate::scoreboard::Scoreboard>,
+    /// Translation tax of the top GPU pipelines (`tax`), read after the run.
+    pub tax: Option<crate::tax::Tax>,
     /// Non-zero % of the priority passes, by shader-family name (`passes.md`).
     pub lit_world: Option<crate::lit_world::LitWorld>,
     /// SRVs asking for a component mapping, counted from the log (`srv_mapping`).
@@ -261,6 +265,8 @@ impl Report {
             gpu_lock: None,
             warm: None,
             perf: None,
+            score: None,
+            tax: None,
             lit_world: None,
             srv_mapping: None,
             footprint: None,
@@ -409,6 +415,11 @@ pub fn write_report(
     }
     text.flush()?;
     std::fs::write(out.join("report.json"), report.json(&lines, disasm, calls))?;
+    // One row per run in the repository's `history.tsv` (a run without a steady fps adds none).
+    #[cfg(not(test))]
+    if let Err(why) = crate::history::record(out) {
+        tracing::debug!(%why, "no history row");
+    }
     Ok(())
 }
 

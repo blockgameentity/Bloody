@@ -45,6 +45,14 @@ mod lit_world;
 mod pass_channels;
 mod srv_mapping;
 mod rereport;
+mod history;
+mod pipe_key;
+mod report_score;
+mod scoreboard;
+mod tax;
+mod tax_find;
+mod tax_native;
+mod tax_spirv;
 mod perf;
 mod perf_frame;
 mod perf_log;
@@ -144,9 +152,17 @@ fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("gpu-check") {
         return gpu_guard::preflight();
     }
+    // Offline report modes (`--tax DIR`, `--history [N]`, `--history-add DIR...`): no run.
+    if let Some(done) = report_score::dispatch() {
+        return done;
+    }
     let options = cli::parse(std::env::args_os().skip(1))?;
     if let Some(dir) = &options.rereport {
-        for line in rereport::lines(dir, options.vs.as_deref()) {
+        let score = report_score::rereport_lines(dir, options.vs.as_deref());
+        for line in score.iter().take_while(|l| !l.starts_with("tax ")).chain(&rereport::lines(dir, options.vs.as_deref())) {
+            println!("{line}");
+        }
+        for line in score.iter().skip_while(|l| !l.starts_with("tax ")) {
             println!("{line}");
         }
         return Ok(());
