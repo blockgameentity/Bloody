@@ -37,9 +37,11 @@ use crate::Error;
 
 /// Alignment of a dword access.
 const DWORD: u32 = 4;
-/// The node's dwords the test reads: the first 104 bytes of a 64- or 128-byte
-/// node.
-const NODE_DWORDS: u8 = 26;
+/// The node's dwords the test reads: the first 112 bytes of a 64- or 128-byte
+/// node. A 32-bit box node's bounds are dwords 4..28 (`bvh::boxes32`); this was
+/// 26, so box 3's maximum y and z read dwords 26 and 27 of a 26-element local
+/// array (undefined; found by `archdiff::tests_rt_loops` on the simulator).
+const NODE_DWORDS: u8 = 28;
 /// A child pointer that names no child.
 const NONE: u32 = 0xffff_ffff;
 /// `GLSL.std.450`'s `NMin` and `NMax`: `min`/`max` that answer the other
@@ -457,5 +459,39 @@ mod tests {
         // The four dwords the test writes are the instruction's data range.
         let ops = parse(&module).expect("it parses");
         assert!(ops.iter().any(|i| i.op == Op::ConvertUToPtr as u32));
+    }
+
+    /// Every constant index into a local array is inside it: the node's 32-bit box bounds end
+    /// at dword 27 (`bvh::boxes32`), and the node array was 26 dwords, so box 3's maximum y
+    /// and z were read past its end (`spirv-val` does not check this).
+    #[test]
+    fn every_node_dword_the_test_reads_is_in_the_node_array() {
+        use std::collections::HashMap;
+        let module = translate().expect("it translates by default");
+        let ops = parse(&module).expect("it parses");
+        let constants: HashMap<u32, u32> =
+            ops.iter().filter(|i| i.op == Op::Constant as u32).map(|i| (i.operands[1], i.operands[2])).collect();
+        let lengths: HashMap<u32, u32> = ops
+            .iter()
+            .filter(|i| i.op == Op::TypeArray as u32)
+            .filter_map(|i| Some((i.operands[0], *constants.get(&i.operands[2])?)))
+            .collect();
+        let pointees: HashMap<u32, u32> =
+            ops.iter().filter(|i| i.op == Op::TypePointer as u32).map(|i| (i.operands[0], i.operands[2])).collect();
+        // Function variables of an array type, with the array's length.
+        let arrays: HashMap<u32, u32> = ops
+            .iter()
+            .filter(|i| i.op == Op::Variable as u32 && i.operands[2] == 7)
+            .filter_map(|i| Some((i.operands[1], *lengths.get(pointees.get(&i.operands[0])?)?)))
+            .collect();
+        let mut checked = 0;
+        for i in ops.iter().filter(|i| i.op == Op::AccessChain as u32) {
+            let (Some(&length), Some(&index)) = (arrays.get(&i.operands[2]), i.operands.get(3).and_then(|k| constants.get(k))) else {
+                continue;
+            };
+            assert!(index < length, "%{} reads element {index} of a {length}-element local array", i.operands[1]);
+            checked += 1;
+        }
+        assert!(checked >= 28, "the node's dwords are read through constant indices ({checked})");
     }
 }
