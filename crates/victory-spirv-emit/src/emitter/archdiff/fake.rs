@@ -117,6 +117,9 @@ impl Mem {
         if let Some(b) = self.written.get(&address) {
             return *b;
         }
+        if in_fake_dir(address) {
+            return 0x55;
+        }
         if !self.shifted || self.in_window(address) {
             return (self.base_word(address & !3) >> (8 * (address & 3))) as u8;
         }
@@ -168,7 +171,20 @@ impl Mem {
         self.poke(table + 4096, 4, 0);
         self.poke(table + 4104, 8, 0x1_0000);
         self.poke(table + 4112, 8, u64::MAX);
+        // `VICTORY_PTR_PAGEDIR`: an admit-all directory (every page FULL, [`FAKE_DIR`]),
+        // not complete, so an address past 2^40 takes the admit-all scan.
+        self.poke(header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT), 8, FAKE_DIR | victory_shader::emit::PAGEDIR_PRESENT);
     }
+}
+
+/// Where the archdiff memories serve the guard's page directory: every word reads
+/// `0x5555_5555` (all sixteen pages FULL), matching the admit-all table. Below 2^40,
+/// above every address the fakes and captures hand out.
+pub const FAKE_DIR: u64 = 0xF0_0000_0000;
+
+/// Whether `address` is inside [`FAKE_DIR`]'s directory.
+pub fn in_fake_dir(address: u64) -> bool {
+    (FAKE_DIR..FAKE_DIR + victory_shader::emit::PAGEDIR_WORDS as u64 * 4).contains(&address)
 }
 
 impl Mem {

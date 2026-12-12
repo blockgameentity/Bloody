@@ -129,7 +129,9 @@ fn page_states_at_the_edges() {
     assert_eq!(decide(&words, hw, 11 * p - 2, 4), Decision::Scan, "straddles pages 10 and 11");
     assert_eq!(decide(&words, hw, 13 * p, 4), Decision::Refuse);
     assert_eq!(decide(&words, hw, 12 * p, 4), Decision::Scan);
-    assert_eq!(decide(&words, hw, u64::MAX - 1, 4), Decision::Refuse, "wraps");
+    assert_eq!(decide(&words, hw, u64::MAX - 1, 4), Decision::Refuse, "wraps: past the coverage, complete");
+    assert_eq!(decide(&words, hw, 11 * p + p - 4, 4), Decision::Admit, "the last dword of a page");
+    assert_eq!(decide(&words, hw, 11 * p + p - 3, 4), Decision::Scan, "one byte into the next page");
     assert_eq!(decide(&words, hw, 1 << 41, 4), Decision::Refuse, "complete: past the coverage");
     assert_eq!(decide(&words, hw & !PAGEDIR_COMPLETE, 1 << 41, 4), Decision::Scan);
     assert_eq!(decide(&words, 0, 11 * p, 4), Decision::Scan, "no directory published");

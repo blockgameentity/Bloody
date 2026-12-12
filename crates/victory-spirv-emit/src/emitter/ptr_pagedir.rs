@@ -9,12 +9,11 @@
 //! filled in `main`'s entry block), and each access then costs ALU plus **one** load:
 //!
 //! ```text
-//! a = base + offset; e = a + width; page = a >> 16
-//! e <= a                                   -> refuse (empty or wrapping)
+//! a = base + offset; lo, hi = its dwords (all tests 32-bit)
 //! no directory                             -> scan
-//! a >= 2^40                                -> COMPLETE ? refuse : scan
-//! page != (e - 1) >> 16                    -> scan    (straddles two pages)
-//! state = dir[a >> 20] >> ((page & 15) * 2) & 3
+//! hi >= 2^8 (a >= 2^40)                    -> COMPLETE ? refuse : scan  (wrapping accesses too)
+//! (lo & 0xffff) > 0x10000 - width          -> scan    (straddles two pages)
+//! state = dir[(hi << 12) | (lo >> 20)] >> ((lo >> 15) & 30) & 3
 //!   FULL -> admit, NONE -> refuse, PARTIAL -> scan
 //! ```
 //!
@@ -31,7 +30,7 @@
 
 use victory_shader::emit::{
     PAGE_FULL, PAGE_NONE, PAGEDIR_COMPLETE, PAGEDIR_FLAGS, PAGEDIR_HEADER_AT, PAGEDIR_PAGE_BITS,
-    PAGEDIR_PRESENT, PAGEDIR_SPAN_BITS, PAGEDIR_STATE_BITS,
+    PAGEDIR_PAGES_PER_WORD, PAGEDIR_PRESENT, PAGEDIR_SPAN_BITS, PAGEDIR_STATE_BITS,
 };
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
@@ -104,44 +103,48 @@ impl<'a> Emitter<'a> {
         let u64_ = b.int(64, false);
         let c64 = |b: &mut Builder, v: u64| b.constant_u64(v);
         let c32 = |b: &mut Builder, v: u32| b.constant_u32(v);
-        let zero64 = c64(b, 0);
 
+        // 32-bit halves: the address's dwords are separate registers on the GPU, so
+        // `lo`/`hi` cost nothing and every test below is one 32-bit op (no 64-bit
+        // shifts or compares, which are two or more SASS instructions each).
         let hw = b.load(u64_, var);
-        let flags = c64(b, PAGEDIR_FLAGS);
-        let not_flags = c64(b, !PAGEDIR_FLAGS);
-        let dir = b.bitwise_and(u64_, hw, not_flags);
-        let low = b.bitwise_and(u64_, hw, flags);
-        let present_bit = c64(b, PAGEDIR_PRESENT);
-        let present = b.bitwise_and(u64_, low, present_bit);
-        let have = b.inotequal(bool_, present, zero64);
-        let complete_bit = c64(b, PAGEDIR_COMPLETE);
-        let complete = b.bitwise_and(u64_, low, complete_bit);
-        let complete = b.inotequal(bool_, complete, zero64);
+        let flags = b.uconvert(u32_, hw);
+        let present_bit = c32(b, PAGEDIR_PRESENT as u32);
+        let present = b.bitwise_and(u32_, flags, present_bit);
+        let zero32 = c32(b, 0);
+        let have = b.inotequal(bool_, present, zero32);
+        let complete_bit = c32(b, PAGEDIR_COMPLETE as u32);
+        let complete = b.bitwise_and(u32_, flags, complete_bit);
+        let complete = b.inotequal(bool_, complete, zero32);
 
         let off64 = b.uconvert(u64_, offset);
         let addr = b.iadd(u64_, base, off64);
-        let width = c64(b, span);
-        let end = b.iadd(u64_, addr, width);
-        let finite = b.ugt(bool_, end, addr);
-        let one64 = c64(b, 1);
-        let last = b.isub(u64_, end, one64);
-        let page_shift = c64(b, u64::from(PAGEDIR_PAGE_BITS));
-        let page = b.shift_right_logical(u64_, addr, page_shift);
-        let last_page = b.shift_right_logical(u64_, last, page_shift);
-        let same = b.iequal(bool_, page, last_page);
-        let span_shift = c64(b, u64::from(PAGEDIR_SPAN_BITS));
-        let high = b.shift_right_logical(u64_, addr, span_shift);
-        let cover = b.iequal(bool_, high, zero64);
+        let lo = b.uconvert(u32_, addr);
+        let thirty_two = c64(b, 32);
+        let hi = b.shift_right_logical(u64_, addr, thirty_two);
+        let hi = b.uconvert(u32_, hi);
+        // Below 2^40: the high dword below 2^8.
+        let cover_top = c32(b, 1 << (PAGEDIR_SPAN_BITS - 32));
+        let cover = b.ult(bool_, hi, cover_top);
+        // Wholly inside one 64 KiB page: `(a & 0xffff) + span <= 0x10000`. Below 2^40
+        // an access of at most 64 KiB cannot wrap, so this is also the finite test.
+        let page_mask = c32(b, (1 << PAGEDIR_PAGE_BITS) - 1);
+        let in_page_off = b.bitwise_and(u32_, lo, page_mask);
+        let in_page = match (1u64 << PAGEDIR_PAGE_BITS).checked_sub(span) {
+            Some(room) if span >= 1 => {
+                let room = c32(b, room as u32);
+                b.ule(bool_, in_page_off, room)
+            }
+            _ => b.constant_bool(false),
+        };
 
-        // The directory decides alone: present, inside the coverage, one page, finite.
+        // The directory decides alone: present, inside the coverage, one page.
         let d = b.logical_and(bool_, have, cover);
-        let d = b.logical_and(bool_, d, same);
-        let decides = b.logical_and(bool_, d, finite);
+        let decides = b.logical_and(bool_, d, in_page);
 
         // `dir[a >> 20]`, loaded only when the directory decides (a null or absent
         // directory is never dereferenced).
         let word_var = self.new_variable(b, u32_);
-        let zero32 = c32(b, 0);
         b.store(word_var, zero32);
         let load_label = b.reserve_label().label;
         let loaded_label = b.reserve_label().label;
@@ -150,9 +153,14 @@ impl<'a> Emitter<'a> {
         b.branch_conditional(decides, load_block, loaded_block);
         b.label(load_label);
         self.block = load_label;
-        let word_shift = c64(b, u64::from(PAGEDIR_PAGE_BITS + 4));
-        let index = b.shift_right_logical(u64_, addr, word_shift);
-        let index = b.uconvert(u32_, index);
+        let not_flags = c64(b, !PAGEDIR_FLAGS);
+        let dir = b.bitwise_and(u64_, hw, not_flags);
+        let word_bits = PAGEDIR_PAGE_BITS + 4;
+        let up = c32(b, 32 - word_bits);
+        let down = c32(b, word_bits);
+        let index_hi = b.shift_left(u32_, hi, up);
+        let index_lo = b.shift_right_logical(u32_, lo, down);
+        let index = b.bitwise_or(u32_, index_hi, index_lo);
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let words = b.convert_u_to_ptr(ptr_ty, dir);
@@ -164,13 +172,13 @@ impl<'a> Emitter<'a> {
         self.block = loaded_label;
         let word = b.load(u32_, word_var);
 
-        let page32 = b.uconvert(u32_, page);
-        let fifteen = c32(b, 15);
-        let slot = b.bitwise_and(u32_, page32, fifteen);
-        let bits = c32(b, PAGEDIR_STATE_BITS.trailing_zeros());
-        let shift = b.shift_left(u32_, slot, bits);
+        // The page's two bits: shift `(page & 15) * 2` = `(a >> 15) & 30`.
+        let fifteen = c32(b, PAGEDIR_PAGE_BITS - PAGEDIR_STATE_BITS.trailing_zeros());
+        let slot = b.shift_right_logical(u32_, lo, fifteen);
+        let thirty = c32(b, (PAGEDIR_PAGES_PER_WORD - 1) * PAGEDIR_STATE_BITS);
+        let shift = b.bitwise_and(u32_, slot, thirty);
         let state = b.shift_right_logical(u32_, word, shift);
-        let three = c32(b, 3);
+        let three = c32(b, (1 << PAGEDIR_STATE_BITS) - 1);
         let state = b.bitwise_and(u32_, state, three);
         let full = c32(b, PAGE_FULL);
         let none = c32(b, PAGE_NONE);
@@ -182,9 +190,7 @@ impl<'a> Emitter<'a> {
         let outside = b.logical_not(bool_, cover);
         let refuse_far = b.logical_and(bool_, have, outside);
         let refuse_far = b.logical_and(bool_, refuse_far, complete);
-        let empty = b.logical_not(bool_, finite);
         let refuse = b.logical_or(bool_, refuse_page, refuse_far);
-        let refuse = b.logical_or(bool_, refuse, empty);
         let settled = b.logical_or(bool_, admit, refuse);
         let scan = b.logical_not(bool_, settled);
 

@@ -166,20 +166,19 @@ pub enum Decision {
 
 /// The shader's decision given the directory `words` and the header word `hw`.
 pub fn decide(words: &[u32], hw: u64, addr: u64, span: u64) -> Decision {
-    let end = addr.wrapping_add(span);
-    if end <= addr {
-        return Decision::Refuse;
-    }
     if hw & PAGEDIR_PRESENT == 0 {
         return Decision::Scan;
     }
+    // Past the coverage (a wrapping access is too): refused only when nothing is there.
     if addr >> PAGEDIR_SPAN_BITS != 0 {
         return if hw & PAGEDIR_COMPLETE != 0 { Decision::Refuse } else { Decision::Scan };
     }
-    let page = addr >> PAGEDIR_PAGE_BITS;
-    if page != (end - 1) >> PAGEDIR_PAGE_BITS {
+    // Wholly inside one page (below 2^40 a <= 64 KiB access cannot wrap).
+    let page_bytes = 1u64 << PAGEDIR_PAGE_BITS;
+    if span == 0 || span > page_bytes || (addr & (page_bytes - 1)) > page_bytes - span {
         return Decision::Scan;
     }
+    let page = addr >> PAGEDIR_PAGE_BITS;
     let w = words[(page / u64::from(PAGEDIR_PAGES_PER_WORD)) as usize];
     match (w >> ((page as u32 & (PAGEDIR_PAGES_PER_WORD - 1)) * PAGEDIR_STATE_BITS)) & 3 {
         PAGE_FULL => Decision::Admit,
