@@ -256,7 +256,11 @@ impl Waits {
 fn short(token: &str) -> String {
     match token.strip_prefix("hot-pipeline|c|") {
         Some(h) => format!("compute:{h}"),
-        None => token.rsplit('|').next().unwrap_or(token).to_owned(),
+        // A dual-source variant's token ends `|dual` after its stages.
+        None => match token.strip_suffix("|dual") {
+            Some(t) => format!("{} dual", t.rsplit('|').next().unwrap_or(t)),
+            None => token.rsplit('|').next().unwrap_or(token).to_owned(),
+        },
     }
 }
 

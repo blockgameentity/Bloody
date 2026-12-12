@@ -41,7 +41,7 @@ pub(crate) fn uses_depth(state: &State) -> bool {
 /// a 16-byte vertex that described none (Scaleform's text and fills). Only a pipeline with a
 /// vertex stage has a vertex stride: a mesh pipeline inherits the list's last one, and the
 /// fallback alpha-blended the G-buffer's mesh draws (RT0 x the exported alpha: black walls).
-fn blend_of(state: &State) -> Option<victory_vulkan::pipeline::Blend> {
+pub(super) fn blend_of(state: &State) -> Option<victory_vulkan::pipeline::Blend> {
     let has_vertex = state.bind.as_ref().is_some_and(|(_, shaders)| shaders.iter().any(|s| s.stage == "vertex"));
     match state.blend {
         Some(control) => victory_vulkan::translate::gfx10_blend(control),
@@ -128,20 +128,26 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
     calls.push(DynamicState::topology_of(super::topology::of(state.topology.unwrap_or(super::topology::DEFAULT)).vulkan));
     calls.push(vertex_input(state, shaders));
     calls.push(DynamicState::ColorBlendEnable { first: 0, enable: (0..colors).map(|at| blend_at(at).is_some()).collect() });
+    // `SRC1_*` stays only on target 0 of a device with `dualSrcBlend`, where the bound
+    // pipeline is the dual-source variant (`super::dual_source`).
     calls.push(DynamicState::ColorBlendEquation {
         first: 0,
         equations: (0..colors)
-            .map(|at| blend_at(at).map_or_else(BlendEquation::opaque, |b| b.equation()))
+            .map(|at| super::dual_source::equation(at, blend_at(at).map_or_else(BlendEquation::opaque, |b| b.equation())))
             .collect(),
     });
     // Every target's own `RenderTargetWriteMask`, not target 0's repeated: a
     // pass that writes RGB to target 0 and only alpha to target 1 has two
     // different masks, and a mask off by one bit paints a channel of a whole
     // G-buffer. No description, every channel of every target.
+    // A dual-source draw's `mrt1` is target 0's second blend input, not target 1: the
+    // variant's module has no output for targets 1..7, so they are not written.
+    let dual = super::dual_source::wanted(state);
     calls.push(DynamicState::ColorWriteMask {
         first: 0,
         masks: (0..colors)
-            .map(|at| victory_vulkan::dynamic::color_write_mask(state.writes.get(at).copied().unwrap_or(0xf)))
+            .map(|at| if dual && at > 0 { 0 } else { state.writes.get(at).copied().unwrap_or(0xf) })
+            .map(victory_vulkan::dynamic::color_write_mask)
             .collect(),
     });
     let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
