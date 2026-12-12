@@ -85,10 +85,21 @@ impl Native<'_> {
                 } else {
                     return Err(format!("ref: {name}"));
                 };
-                address = address.wrapping_add(i64::from(*offset) as u64);
+                // The hardware ignores the address's two low bits: a dword load reads whole dwords.
+                // The fake views' bases are not dword aligned (they carry the `VIEW` tag), and the
+                // translation reads `base + (offset & !3)` (a dword index into the view), which is
+                // the hardware's address for every real (aligned) base; so is this. Reading at the
+                // exact byte (before) shifted an `s_buffer_load` whose SGPR offset came from data
+                // by up to 3 bytes (meshlet_culling:CS_BatchCullMeshlets 05a5cd9cf95884a8, s15 =
+                // 0x36c08b). `ARCHDIFF_SMEM_EXACT=1` = old.
+                let mut rel = i64::from(*offset) as u64;
                 if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-                    address = address.wrapping_add(u64::from(self.read(soffset)?));
+                    rel = rel.wrapping_add(u64::from(self.read(soffset)?));
                 }
+                if std::env::var_os("ARCHDIFF_SMEM_EXACT").is_none() {
+                    rel &= !3;
+                }
+                address = address.wrapping_add(rel);
                 self.tainting = (0..n).any(|k| self.mem.in_window(address + 4 * u64::from(k)));
                 // `s_buffer_load` reads zero past `NUM_RECORDS` (bytes, dword by dword).
                 let mask = if name.starts_with("s_buffer_") {
