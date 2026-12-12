@@ -44,7 +44,7 @@ impl Native<'_> {
         let want = width(name).ok_or_else(|| format!("ref: {name}"))?;
         let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
         let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;
-        let (stride, records) = (u64::from(w(1) >> 16 & 0x3fff), u64::from(w(2)));
+        let stride = u64::from(w(1) >> 16 & 0x3fff);
         let vaddr = match addr {
             Operand::Vector { reg, .. } => *reg,
             _ => 0,
@@ -61,7 +61,10 @@ impl Native<'_> {
         } else {
             u64::from(self.read(soffset)?)
         };
-        let in_range = if stride == 0 { voff + u64::from(*offset) <= records } else { index < records };
+        let payload = if bits == 10 { 32 } else { bits * channels };
+        let words = [w(0), w(1), w(2), w(3)];
+        let (dwords, bytes) = if payload < 32 { (1, payload / 8) } else { (payload / 32, 0) };
+        let in_range = super::native_mem::range_mask(words, index, voff + u64::from(*offset), self.lane, dwords, bytes, true) != 0;
         let at = base + index * stride + voff + u64::from(*offset) + soff;
         self.tainting = (0..bits * channels / 32).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
         if self.wave.exec >> self.lane & 1 == 0 {

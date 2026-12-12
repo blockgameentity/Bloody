@@ -3,9 +3,35 @@
 //! accesses (`native_atomic.rs` has the buffer atomics), sub-dword accesses, LDS and images are not here, and
 //! refuse by name so the histogram says what is missing.
 
+use victory_isa_ref::buffer::{Access, Vsharp, in_range, s_buffer_in_range};
 use victory_shader::gfx10::{Fields, NULL, Operand};
 
 use super::native::Native;
+
+/// The dwords of a buffer access the hardware moves (`victory_isa_ref::buffer`):
+/// bit `k` for dword `k`. `offset` is `inst_offset + vgpr_offset` (no `soffset`).
+pub(super) fn range_mask(words: [u32; 4], index: u64, offset: u64, lane: usize, dwords: u32, bytes: u32, whole: bool) -> u16 {
+    let access = Access {
+        index: index as u32,
+        offset: offset as u32,
+        lane: lane as u32,
+        dwords: dwords.max(1) as u8,
+        bytes: bytes as u8,
+        whole,
+    };
+    in_range(&Vsharp::from_words(words), &access)
+}
+
+/// `(bytes, signed)` of a sub-dword buffer load.
+fn sub_load(name: &str) -> Option<(u32, bool)> {
+    Some(match name.strip_prefix("buffer_load_")? {
+        "ubyte" => (1, false),
+        "sbyte" => (1, true),
+        "ushort" => (2, false),
+        "sshort" => (2, true),
+        _ => return None,
+    })
+}
 
 /// Dwords a `..._dword[xN]` access moves; `None` for any other width.
 pub fn width(name: &str) -> Option<u32> {
@@ -54,8 +80,15 @@ impl Native<'_> {
                     address = address.wrapping_add(u64::from(self.read(soffset)?));
                 }
                 self.tainting = (0..n).any(|k| self.mem.in_window(address + 4 * u64::from(k)));
+                // `s_buffer_load` reads zero past `NUM_RECORDS` (bytes, dword by dword).
+                let mask = if name.starts_with("s_buffer_") {
+                    let rel = address.wrapping_sub(u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32);
+                    s_buffer_in_range(w(2), rel as u32, n as u8)
+                } else {
+                    u16::MAX
+                };
                 for k in 0..n {
-                    let v = self.mem.read(address + 4 * u64::from(k), 4) as u32;
+                    let v = if mask >> k & 1 != 0 { self.mem.read(address + 4 * u64::from(k), 4) as u32 } else { 0 };
                     self.write32(&Operand::Scalar { code: *d + k as u8, dwords: 1 }, v)?;
                 }
                 Ok(true)
@@ -79,7 +112,7 @@ impl Native<'_> {
             Fields::Buffer { .. } if name.starts_with("buffer_atomic_") => self.buffer_atomic(name, f),
             Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
-                if name.starts_with("buffer_load_dword") || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>
+                if name.starts_with("buffer_load_dword") || sub_load(name).is_some() || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>
             {
                 if format.is_some() || *lds || *tfe {
                     return Err(format!("ref: typed or lds buffer access {name}"));
@@ -89,10 +122,11 @@ impl Native<'_> {
                 else {
                     return Err(format!("ref: operands of {name}"));
                 };
-                let n = width(name).ok_or_else(|| format!("ref: {name}"))?;
+                let sub = sub_load(name);
+                let n = if sub.is_some() { 1 } else { width(name).ok_or_else(|| format!("ref: {name}"))? };
                 let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
                 let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;
-                let (stride, records) = (u64::from(w(1) >> 16 & 0x3fff), u64::from(w(2)));
+                let stride = u64::from(w(1) >> 16 & 0x3fff);
                 let vaddr = match addr {
                     Operand::Vector { reg, .. } => *reg,
                     _ => 0,
@@ -113,12 +147,9 @@ impl Native<'_> {
                 // A format access moves the descriptor's channels: with a 4-byte element
                 // (stride 4, `R32`) that is one, whatever the mnemonic names.
                 let n = if name.contains("format_") && stride != 0 { n.min((stride / 4).max(1) as u32) } else { n };
-                let size = 4 * u64::from(n);
-                let in_range = if stride == 0 {
-                    voff + u64::from(*offset) + size <= records
-                } else {
-                    index < records
-                };
+                let words = [w(0), w(1), w(2), w(3)];
+                let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
+                let mask = range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole);
                 let at = base + index * stride + voff + u64::from(*offset) + soff;
                 self.tainting = (0..n).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
                 if self.lane_on() {
@@ -126,12 +157,17 @@ impl Native<'_> {
                     for k in 0..n {
                         let reg = Operand::Vector { reg: d + k as u8, dwords: 1 };
                         if storing {
-                            if in_range {
+                            if mask >> k & 1 != 0 {
                                 let v = u64::from(self.read(&reg)?);
                                 self.mem.write(at + 4 * u64::from(k), 4, v);
                             }
+                        } else if let Some((bytes, signed)) = sub {
+                            let raw = if mask & 1 != 0 { self.mem.read(at, bytes) as u32 } else { 0 };
+                            let shift = 32 - 8 * bytes;
+                            let v = if signed { ((raw << shift) as i32 >> shift) as u32 } else { raw };
+                            self.write32(&reg, v)?;
                         } else {
-                            let v = if in_range { self.mem.read(at + 4 * u64::from(k), 4) as u32 } else { 0 };
+                            let v = if mask >> k & 1 != 0 { self.mem.read(at + 4 * u64::from(k), 4) as u32 } else { 0 };
                             self.write32(&reg, v)?;
                         }
                     }

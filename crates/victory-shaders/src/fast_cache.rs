@@ -110,6 +110,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RESOLVE_WRITE",
     "VICTORY_LICM_SMEM",
     "VICTORY_SPARSE_DIRECT",
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    "VICTORY_LOAD_BOUNDS",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
     "VICTORY_SPIRV_OPT",
     "VICTORY_SPIRV_OPT_MIN_KIB",
