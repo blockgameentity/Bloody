@@ -21,6 +21,20 @@ static HUNG: AtomicBool = AtomicBool::new(false);
 /// The longest a `SIGTERM` waits for the cache flush before leaving anyway.
 const FLUSH_BOUND: Duration = Duration::from_secs(2);
 
+/// [`FLUSH_BOUND`], or `VICTORY_TERM_FLUSH_MS` (at most 120 s). The offline warm
+/// (`scripts/warmd`) sets a longer one: its compute cache was 2 GB, a 2 s flush
+/// gave up (`warmd-arr`, 2026-12-11) and every giant compiled since the last
+/// checkpoint (1-9 min each) was compiled again by the next warm.
+fn flush_bound() -> Duration {
+    flush_bound_of(std::env::var("VICTORY_TERM_FLUSH_MS").ok().as_deref())
+}
+
+fn flush_bound_of(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(FLUSH_BOUND, |ms| Duration::from_millis(ms.min(120_000)))
+}
+
 /// Marks the device as running work that will not finish: a later `SIGTERM`
 /// leaves at once, without asking the driver for cache data.
 pub(crate) fn gpu_hung() {
@@ -54,11 +68,12 @@ fn terminated() -> ! {
         DONE.store(true, Ordering::Release);
     });
     let began = std::time::Instant::now();
-    while flusher.is_ok() && !DONE.load(Ordering::Acquire) && began.elapsed() < FLUSH_BOUND {
+    let bound = flush_bound();
+    while flusher.is_ok() && !DONE.load(Ordering::Acquire) && began.elapsed() < bound {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     if !DONE.load(Ordering::Acquire) {
-        eprintln!("SIGTERM: the cache flush did not finish in {} ms: leaving without it", FLUSH_BOUND.as_millis());
+        eprintln!("SIGTERM: the cache flush did not finish in {} ms: leaving without it", bound.as_millis());
     }
     // Leaves without running destructors on live GPU state, as the
     // SIGKILL this replaces did.
@@ -218,6 +233,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const MODE: &str = "VICTORY_TEST_TERM_MODE";
+
+    #[test]
+    fn the_flush_bound_is_two_seconds_unless_asked_and_capped() {
+        assert_eq!(super::flush_bound_of(None), Duration::from_secs(2));
+        assert_eq!(super::flush_bound_of(Some("junk")), Duration::from_secs(2));
+        assert_eq!(super::flush_bound_of(Some("30000")), Duration::from_secs(30));
+        assert_eq!(super::flush_bound_of(Some("9999999")), Duration::from_secs(120));
+    }
 
     extern "C" fn hang() {
         loop {

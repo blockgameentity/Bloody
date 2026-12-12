@@ -106,12 +106,84 @@ pub struct Job {
     pub hash: String,
     pub container: Vec<u8>,
     pub size: usize,
+    /// The pipeline's key in the built index (`warm_index::compute_key`:
+    /// SPIR-V + state, whatever translator made it), set by [`skip_built`].
+    pub key: Option<String>,
 }
 
 impl Job {
     pub fn new(wanted: &Wanted, container: Vec<u8>) -> Job {
         let size = wanted.spirv_bytes.unwrap_or(container.len());
-        Job { hash: wanted.hash.clone(), container, size }
+        Job { hash: wanted.hash.clone(), container, size, key: None }
+    }
+}
+
+/// The built-index key of `container`'s compute pipeline, from its
+/// translation (cached per translator build); `None` when it does not translate.
+fn key_of(container: &[u8]) -> Option<String> {
+    let shader = super::shader("compute", container);
+    let (t, _) = victory_shaders::fast_cache::translate_or_cached(shader.hash(), shader.container()).ok()?;
+    Some(super::warm_index::compute_key(&t.spirv, super::warm_build::interface_bytes(&t)))
+}
+
+/// Drops the jobs whose final SPIR-V + state is already in the built index
+/// (`<pipeline cache dir>/warm-spirv.idx`, shared with `translate
+/// --warm-pipelines`), so a giant whose module a translator change left
+/// byte-identical costs no driver call at all; keys the rest so [`build`]
+/// records them. `VICTORY_WARM_FORCE=1` keeps every job. Answers the jobs
+/// left and how many were dropped.
+pub fn skip_built(jobs: Vec<Job>, threads: usize) -> (Vec<Job>, usize) {
+    let Some(dir) = super::warm_index::dir() else { return (jobs, 0) };
+    let force = std::env::var_os("VICTORY_WARM_FORCE").is_some_and(|v| v != "0");
+    let done = if force { Default::default() } else { super::warm_index::load(&dir) };
+    let next = AtomicUsize::new(0);
+    let keys: Vec<parking_lot::Mutex<Option<String>>> = jobs.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, jobs.len().max(1)) {
+            s.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(at) else { break };
+                    *keys[at].lock() = key_of(&job.container);
+                }
+            });
+        }
+    });
+    let keys: Vec<Option<String>> = keys.into_iter().map(parking_lot::Mutex::into_inner).collect();
+    split_built(jobs, keys, &done)
+}
+
+/// [`skip_built`]'s decision: the jobs whose key `done` lacks (or that have
+/// none: they did not translate, the build reports why), each given its key.
+fn split_built(
+    jobs: Vec<Job>,
+    mut keys: Vec<Option<String>>,
+    done: &std::collections::HashSet<String>,
+) -> (Vec<Job>, usize) {
+    let (todo, skipped) = super::warm_index::plan(&keys, done);
+    let mut jobs: Vec<Option<Job>> = jobs.into_iter().map(Some).collect();
+    let kept = todo
+        .into_iter()
+        .filter_map(|i| {
+            let mut job = jobs[i].take()?;
+            job.key = keys[i].take();
+            Some(job)
+        })
+        .collect();
+    (kept, skipped)
+}
+
+/// Adds `keys` (pipelines built since the caches were last saved, saved now)
+/// to the built index.
+fn record_built(keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let Some(dir) = super::warm_index::dir() else { return };
+    let mut done = super::warm_index::load(&dir);
+    done.extend(keys.iter().cloned());
+    if let Err(why) = super::warm_index::save(&dir, &done) {
+        tracing::warn!(%why, "the warm index was not written");
     }
 }
 
@@ -225,12 +297,20 @@ pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> R
     let made = AtomicUsize::new(0);
     let stop = parking_lot::Mutex::new(false);
     let wake = parking_lot::Condvar::new();
+    // Index keys of the pipelines made since the last save: recorded only
+    // after a save, so the index never names a pipeline the file lacks.
+    let built: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
     let save = || {
         let Some(queue) = crate::record::shared() else { return };
-        if let Some(cache) = super::vk_cache::compute_cache(queue.device())
-            && let Err(why) = cache.save()
-        {
-            tracing::warn!(%why, "the warmed compute cache was not written");
+        let made = std::mem::take(&mut *built.lock());
+        if let Some(cache) = super::vk_cache::compute_cache(queue.device()) {
+            match cache.save() {
+                Ok(_) => record_built(&made),
+                Err(why) => {
+                    tracing::warn!(%why, "the warmed compute cache was not written");
+                    built.lock().extend(made);
+                }
+            }
         }
     };
     let cap = memory_cap_mib();
@@ -274,6 +354,9 @@ pub fn build(jobs: &[Job], threads: usize, progress: impl Fn(&Done) + Sync) -> R
                         let shader = super::shader("compute", &job.container);
                         let ok = super::compute::warm(vec![shader]);
                         made.fetch_add(usize::from(ok), Ordering::Relaxed);
+                        if let (true, Some(key)) = (ok, job.key.as_ref()) {
+                            built.lock().push(key.clone());
+                        }
                         let n = finished.fetch_add(1, Ordering::Relaxed) + 1;
                         progress(&Done {
                             hash: &job.hash,
@@ -320,6 +403,23 @@ a title compute pipeline is being compiled hash=09df486f72209923 spirv_bytes=160
         assert_eq!(by["09df486f72209923"], Some(1_600_000), "the largest size seen");
         assert_eq!(by["02765e480405d562"], Some(2_400_000), "through colour codes");
         assert!(!by.contains_key("1111111111111111"), "a finished line is not a request");
+    }
+
+    #[test]
+    fn a_job_already_in_the_built_index_is_dropped_and_the_rest_keep_their_keys() {
+        let _serial = crate::test_serial::lock();
+        let w = |h: &str| Wanted { hash: h.into(), spirv_bytes: None };
+        let jobs = vec![
+            Job::new(&w("aaaaaaaaaaaaaaaa"), vec![1]),
+            Job::new(&w("bbbbbbbbbbbbbbbb"), vec![2]),
+            Job::new(&w("cccccccccccccccc"), vec![3]),
+        ];
+        let keys = vec![Some("k-built".to_owned()), Some("k-new".to_owned()), None];
+        let done: std::collections::HashSet<String> = ["k-built".to_owned()].into();
+        let (kept, skipped) = split_built(jobs, keys, &done);
+        assert_eq!(skipped, 1);
+        let got: Vec<_> = kept.iter().map(|j| (j.hash.as_str(), j.key.as_deref())).collect();
+        assert_eq!(got, [("bbbbbbbbbbbbbbbb", Some("k-new")), ("cccccccccccccccc", None)], "untranslatable jobs still run");
     }
 
     #[test]
