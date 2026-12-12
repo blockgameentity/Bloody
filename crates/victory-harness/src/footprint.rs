@@ -20,6 +20,12 @@ pub struct Footprint {
     pub title_memfd: u64,
     pub title_anon: u64,
     pub other_anon: u64,
+    /// glibc heaps outside the title (`other.arena`, a 64 MiB-alignment rule; 0 in runs before it).
+    pub arenas: u64,
+    pub arena_heaps: u64,
+    /// `pipeline_cache.*`: bytes handed to the driver from the cache files (held in `other_anon`),
+    /// saves, merges, the largest heap copy a load or save held, the slowest save in ms.
+    pub pipeline_cache: [u64; 5],
     pub mimalloc: u64,
     pub files: u64,
     pub heap: u64,
@@ -66,6 +72,7 @@ impl Footprint {
             f.mappings = get(fields, &format!("{p}mappings")).unwrap_or(0);
             f.host_pss = get(fields, &format!("{p}pss_kb")).unwrap_or(0) << 10;
             f.vram_usage = get(fields, &format!("{p}usage_device_bytes")).unwrap_or(0);
+            f.arena_heaps = get(fields, &format!("{p}arena_heaps")).unwrap_or(0);
             for (n, v) in fields {
                 let Some(rest) = n.strip_prefix(&p).and_then(|r| r.strip_suffix(".pss_kb")) else { continue };
                 let Some((class, backing)) = rest.split_once('.') else { continue };
@@ -74,6 +81,7 @@ impl Footprint {
                     (_, "memfd_xmem") => f.title_memfd += bytes,
                     ("wc" | "uc" | "cached", "anon") => f.title_anon += bytes,
                     (_, "anon") => f.other_anon += bytes,
+                    (_, "arena") => f.arenas += bytes,
                     (_, "mimalloc") => f.mimalloc += bytes,
                     (_, "file") => f.files += bytes,
                     (_, "heap") => f.heap += bytes,
@@ -87,6 +95,8 @@ impl Footprint {
             f.vram_ledger = true;
             f.vram_big = l("big_bytes").unwrap_or(0);
         }
+        let c = |k: &str| get(fields, &format!("pipeline_cache.{k}")).unwrap_or(0);
+        f.pipeline_cache = [c("loaded_bytes"), c("saves"), c("merges"), c("heap_copy_max_bytes"), c("save_ms_max")];
         let v = |k: &str| get(fields, &format!("phys.vram.{k}")).unwrap_or(0);
         f.vram_pool = [v("bytes_live"), v("chunks_live"), v("demoted.cpu"), v("demoted.pressure")];
         (at_s.is_some() || f.vram_ledger).then_some(f)
@@ -111,15 +121,29 @@ impl Footprint {
                 self.at_s,
                 self.mappings
             ));
+            // Runs before the arena split have no `other.arena`: their glibc heaps are in other anon.
+            let split = self.arenas > 0 || self.arena_heaps > 0;
+            let arenas = format!("glibc arenas ({} heaps of <= 64 MiB: driver and compiler threads)", self.arena_heaps);
             for (what, b) in [
                 ("title memfd (XMem physical pages)", self.title_memfd),
                 ("title anon (VirtualAlloc/commit heaps)", self.title_anon),
-                ("other anon (title heaps + glibc arenas + driver)", self.other_anon),
+                (if split { "other anon (title .data + driver host allocations, pipeline caches)" } else { "other anon (title heaps + glibc arenas + driver)" }, self.other_anon),
+                (if split { arenas.as_str() } else { "" }, self.arenas),
                 ("mimalloc (our Rust heap)", self.mimalloc),
                 ("files (shaders.rpf containers, driver libs, caches)", self.files),
                 ("glibc main heap + other", self.heap + self.rest),
             ] {
-                out.push(format!("  {} {what}", g(b)));
+                if !what.is_empty() {
+                    out.push(format!("  {} {what}", g(b)));
+                }
+            }
+            let [loaded, saves, merges, heap_copy, save_ms] = self.pipeline_cache;
+            if loaded > 0 || saves > 0 {
+                out.push(format!(
+                    "  {} pipeline caches handed to the driver (of other anon: the driver keeps them); {saves} saves ({merges} merged, slowest {save_ms} ms), largest heap copy {}",
+                    g(loaded),
+                    if heap_copy > 0 { g(heap_copy).trim().to_owned() } else { "none (mapped files)".to_owned() }
+                ));
             }
         }
         for i in &self.idle {
@@ -181,12 +205,19 @@ impl Footprint {
             })
             .collect();
         format!(
-            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
+            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"arenas\":{},\"arena_heaps\":{},\"pipeline_cache\":[{},{},{},{},{}],\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
             self.at_s,
             self.host_pss,
             self.title_memfd,
             self.title_anon,
             self.other_anon,
+            self.arenas,
+            self.arena_heaps,
+            self.pipeline_cache[0],
+            self.pipeline_cache[1],
+            self.pipeline_cache[2],
+            self.pipeline_cache[3],
+            self.pipeline_cache[4],
             self.mimalloc,
             self.files,
             self.heap,
@@ -200,7 +231,7 @@ impl Footprint {
             self.vram_peak_card,
             self.vram_peak_own,
             idle.join(","),
-            json_quoted("PSS bytes; other_anon mixes title heaps, glibc arenas and driver host memory (not separable)")
+            json_quoted("PSS bytes; other_anon = title .data + driver host memory (+ glibc arenas in runs before the arena split); pipeline_cache = [loaded, saves, merges, heap_copy_max, save_ms_max]")
         )
     }
 }
@@ -220,7 +251,7 @@ mod tests {
         assert!(f.host_pss > (10u64 << 30) && f.host_pss < (20u64 << 30));
         assert!(f.title_memfd > 0 && f.title_anon > 0 && f.mimalloc > 0 && f.files > 0);
         // Every class is accounted for, to within the mappings with no pss line.
-        let sum = f.title_memfd + f.title_anon + f.other_anon + f.mimalloc + f.files + f.heap + f.rest;
+        let sum = f.title_memfd + f.title_anon + f.other_anon + f.arenas + f.mimalloc + f.files + f.heap + f.rest;
         assert!(sum <= f.host_pss + (64 << 20) && sum + (1 << 30) >= f.host_pss, "{sum} vs {}", f.host_pss);
         assert!(f.vram_ledger);
         assert_eq!(f.vram_textures, 4_663_525_376);
@@ -255,6 +286,33 @@ mod vram_peak_tests {
         assert!(f.json().contains("\"vram_peak_card_mib\":21000"));
         let g = Footprint { vram_peak_card: 5, ..Footprint::default() };
         assert!(g.lines()[0].contains("not listed"));
+    }
+
+    #[test]
+    fn arenas_and_pipeline_caches_get_their_own_lines() {
+        let gib = 1u64 << 30;
+        let fields: Vec<(String, u64)> = [
+            ("smaps.t40.pss_kb", 16 * gib >> 10),
+            ("smaps.t40.arena_heaps", 9),
+            ("smaps.t40.other.anon.pss_kb", 5 * gib >> 10),
+            ("smaps.t40.other.arena.pss_kb", 576 << 10),
+            ("pipeline_cache.loaded_bytes", 4_899_859_206),
+            ("pipeline_cache.saves", 3),
+            ("pipeline_cache.merges", 1),
+            ("pipeline_cache.save_ms_max", 2100),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let f = Footprint::from_fields(&fields).unwrap();
+        assert_eq!((f.arenas, f.arena_heaps), (576 << 20, 9));
+        let text = f.lines().join("\n");
+        assert!(text.contains(" 0.56 GiB glibc arenas (9 heaps"), "{text}");
+        assert!(text.contains(" 4.56 GiB pipeline caches handed to the driver") && text.contains("3 saves (1 merged, slowest 2100 ms), largest heap copy none (mapped files)"), "{text}");
+        assert!(f.json().contains("\"pipeline_cache\":[4899859206,3,1,0,2100]"));
+        // A run from before the split keeps the old label and no arena line.
+        let old = Footprint::from_fields(&fields[..1]).unwrap().lines().join("\n");
+        assert!(!old.contains("glibc arenas (") && !old.contains("pipeline caches"), "{old}");
     }
 
     #[test]
