@@ -55,3 +55,28 @@ pub fn report_missing(entries: &[Entry], kept: &HashMap<String, Vec<u8>>) {
 pub fn hashes_of(entry: &Entry) -> Vec<String> {
     entry.hashes().into_iter().map(str::to_owned).collect()
 }
+
+/// `entries` less the computes a run would skip as ray tracing (by the title's shader name),
+/// when `raytracing` is off; unchanged when it is on or no name is known.
+pub fn without_rt_when_off(
+    entries: Vec<victory_gpu::pipeline::hot_pipelines::Entry>,
+    raytracing: bool,
+) -> Vec<victory_gpu::pipeline::hot_pipelines::Entry> {
+    use victory_gpu::pipeline::hot_pipelines::Entry;
+    if raytracing {
+        return entries;
+    }
+    let before = entries.len();
+    let kept: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| match e {
+            Entry::Compute { hash } => !victory_shaders::names::name_of(hash)
+                .is_some_and(|n| victory_gpu::pipeline::pc_graphics::is_raytracing_shader_name(&n)),
+            _ => true,
+        })
+        .collect();
+    if kept.len() < before {
+        println!("warm-up      {} ray-tracing pipelines left out: ray tracing is off (VICTORY_RAYTRACING)", before - kept.len());
+    }
+    kept
+}
