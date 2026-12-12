@@ -40,6 +40,10 @@ struct Slot {
     /// the buffers a later indirect call reads, `crate::taint`), so each
     /// blocked bind weighs like a presented one.
     producer: OnceLock<bool>,
+    /// A worker is in `make` for it now (`producer_wait`).
+    running: AtomicBool,
+    /// A bind already waited for it (`producer_wait`: once per pipeline).
+    waited: AtomicBool,
 }
 
 /// Whether `shaders` is a compute pipeline.
@@ -110,6 +114,17 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
                     binds,
                     Box::new(move || build(slot, shaders, Some(lane))),
                 );
+            } else if bound {
+                let limit = super::producer_wait::limit();
+                let running = slot.running.load(Ordering::Acquire);
+                if super::producer_wait::should_wait(limit, producer, running, &slot.waited) {
+                    let began = std::time::Instant::now();
+                    let ready = super::producer_wait::wait_until(limit, || slot.cell.get().is_some());
+                    super::producer_wait::note(shader.hash(), ready, began.elapsed());
+                    if ready {
+                        return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
+                    }
+                }
             }
             return None;
         }
@@ -221,7 +236,10 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return;
     };
-    match make(&shaders, shader, lane) {
+    slot.running.store(true, Ordering::Release);
+    let built = make(&shaders, shader, lane);
+    slot.running.store(false, Ordering::Release);
+    match built {
         Built::Done(made) => {
             let ok = made.is_some();
             let _ = slot.cell.set(made);

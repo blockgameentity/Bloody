@@ -909,6 +909,7 @@ pub(crate) mod unbound;
 pub(crate) mod waits;
 mod waited_book;
 mod hot_translate;
+mod producer_wait;
 mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;
