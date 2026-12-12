@@ -195,7 +195,8 @@ fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize
                 };
                 let module = open.blob(&stage.spirv).expect("module");
                 jobs.push(Job { command: ci, hash: stage.hash.clone(), label: p.label.clone(), module, block, groups });
-                done = stage.hash == *last;
+                // `ARCHDIFF_LAST_CMD=<n>`: `last` ends the chain only at or after command n (a chain through a second dispatch of `first`).
+                done = stage.hash == *last && ci >= env("ARCHDIFF_LAST_CMD", 0) as usize;
             }
             _ => {}
         }
@@ -244,6 +245,15 @@ fn capture_cs() {
         bytes += src.len();
     }
     println!("kept at submission: {spans} spans, {bytes} bytes written back ({differ} differ from the memory read after the frame)");
+    // `ARCHDIFF_POKE=<device address>:<u32>,...`: words to serve in place of the captured ones (a
+    // descriptor's stamp corrected, to see what the chain does with it).
+    for poke in std::env::var("ARCHDIFF_POKE").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {
+        let (at, v) = poke.split_once(':').expect("ARCHDIFF_POKE=<address>:<value>");
+        let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).expect("hex");
+        let (at, v) = (hex(at), hex(v) as u32);
+        println!("poke {at:#x}: {:#x} -> {v:#x}", rec.cap.load(at, 4) as u32);
+        (0..4u64).for_each(|k| drop(rec.written.insert(at + k, (v >> (8 * k)) as u8)));
+    }
     let header = 0x7000_0000;
     rec.cap.install_guard(header);
     let cap_groups = env("ARCHDIFF_GROUPS", 1 << 20);

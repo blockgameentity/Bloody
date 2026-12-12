@@ -66,8 +66,12 @@ fn capture_slots() {
     }
     let ring = ring_at(&open, sub, cmd).expect("no ring offset before the command");
     let whole = open.blob(&meta.ring.first().expect("a ring in the capture").section).expect("ring blob");
-    let block: Vec<u64> = whole[ring as usize..(ring as usize + 512).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let block: Vec<u64> = whole[ring as usize..(ring as usize + 1024).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     println!("submission {sub} command {cmd}: {}; ring offset {ring:#x}; block 0..8 {:x?}", open.submissions[sub][cmd].name(), &block[..8.min(block.len())]);
+    // `ARCHDIFF_BLOCK=<i>,<j>,...`: more block slots (60 = the resource heap base, 64.. = packed root constants).
+    for i in std::env::var("ARCHDIFF_BLOCK").unwrap_or_default().split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+        println!("  block[{i}] = {:#x}", block.get(i).copied().unwrap_or(0));
+    }
     let mut ranges: Vec<(u64, u64, String, u64)> = meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base), m.base))).collect();
     ranges.sort();
     let host = open.blob(&meta.host_data_section).unwrap_or_default();
