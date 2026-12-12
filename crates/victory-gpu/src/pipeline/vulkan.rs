@@ -269,6 +269,8 @@ pub(crate) fn bind_for(
                     super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
                     super::counters::miss(draw, shaders, color, depth, topology);
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
+                    // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
+                    let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
                     let slot_job = slot.clone();
                     let initial_lane = if non_mesh {
                         super::async_make::Lane::FastGraphics
@@ -294,7 +296,7 @@ pub(crate) fn bind_for(
                             super::async_make::Lane::Graphics
                         };
                         let priority = super::async_make::graphics_priority(class, bytes);
-                        super::async_make::submit_with_binds(lane, priority, Arc::clone(&slot.blocked), job);
+                        super::async_make::submit_graphics(lane, priority, Arc::clone(&slot.blocked), cheap, job);
                     }
                 }
                 if post_or_present {
@@ -379,10 +381,12 @@ fn build_async(
     if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class) {
         let priority = super::async_make::graphics_priority(class, spirv_bytes);
         let blocked = Arc::clone(&slot.blocked);
-        super::async_make::submit_with_binds(
+        let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
+        super::async_make::submit_graphics(
             next_lane,
             priority,
             blocked,
+            cheap,
             Box::new(move || {
                 build_async(slot, shaders, color, depth, topology, elements, dual, next_lane, complete);
             }),

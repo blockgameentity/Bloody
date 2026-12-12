@@ -52,6 +52,9 @@ struct QueuedJob {
     /// Runs only under a giant-compile permit (`giant_permit`): skipped while
     /// none is free, so it never holds a worker the smaller jobs could use.
     needs_permit: bool,
+    /// A cache-hit graphics build (`super::known_hot`): an idle worker of
+    /// another lane may take it while this lane's are stuck (`super::lane_borrow`).
+    cheap: bool,
     job: Job,
 }
 
@@ -141,7 +144,28 @@ impl Queue {
     pub(super) fn push_job(&mut self, priority: usize, urgency: Option<Arc<AtomicU64>>, needs_permit: bool, job: Job) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.jobs.push(QueuedJob { priority, seq, born: self.pops, urgency, needs_permit, job });
+        self.jobs.push(QueuedJob { priority, seq, born: self.pops, urgency, needs_permit, cheap: false, job });
+    }
+
+    /// [`Self::push`] for a graphics build; `cheap` = a cache hit another lane may borrow.
+    pub(super) fn push_graphics(&mut self, priority: usize, urgency: Option<Arc<AtomicU64>>, cheap: bool, job: Job) {
+        self.push_job(priority, urgency, false, job);
+        if let Some(last) = self.jobs.last_mut() {
+            last.cheap = cheap;
+        }
+    }
+
+    /// The best-scored cheap job (no permit job), for a worker of another lane.
+    pub(super) fn pop_cheap(&mut self) -> Option<Job> {
+        let best = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.cheap && !e.needs_permit)
+            .min_by_key(|(_, e)| e.score(self.bound_first, self.deferred_last))
+            .map(|(idx, _)| idx)?;
+        // Not counted in `pops`: aging measures this lane's own service.
+        Some(self.jobs.remove(best).job)
     }
 
     pub(super) fn pop(&mut self) -> Option<Job> {
