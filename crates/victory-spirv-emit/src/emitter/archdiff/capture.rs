@@ -33,12 +33,14 @@ pub(super) struct Captured {
     pub(super) trace: Option<Vec<(usize, u64, u32)>>,
     pub(super) refused: HashMap<usize, u64>,
     pub(super) header: u64,
+    /// `VICTORY_PTR_PAGEDIR` proof: the real directory, decision counters and digests (`pagedir_proof`).
+    pub(super) pd: super::pagedir_proof::Probe,
 }
 
 impl Captured {
     /// Captured memory `ranges` of `open`, with the root parameter `block`.
     pub(super) fn new(open: Opened<File>, ranges: Vec<(u64, u64, String)>, block: Vec<u64>) -> Self {
-        Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0 }
+        Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0, pd: Default::default() }
     }
 
     /// A guard table at `header` that admits every address from 0x1_0000 up (as `fake::Mem::install_guard`):
@@ -105,6 +107,10 @@ impl Hooks for Captured {
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
         self.reads += 1;
+        let data = !self.pokes.contains_key(&address) && !super::fake::in_fake_dir(address);
+        if let Some(v) = self.pd.load(self.current, self.header, address, bytes, data) {
+            return v;
+        }
         if self.pokes.contains_key(&address) {
             return (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.pokes.get(&(address + k)).copied().unwrap_or(0)) << (8 * k));
         }
@@ -123,9 +129,11 @@ impl Hooks for Captured {
             }
         }
     }
-    fn store(&mut self, address: u64, _bytes: u32, _value: u64) {
+    fn store(&mut self, address: u64, bytes: u32, value: u64) {
         if self.header != 0 && address == self.header + 8 {
             *self.refused.entry(self.current).or_default() += 1;
+        } else if !self.pokes.contains_key(&address) {
+            self.pd.store(self.current, address, bytes, value);
         }
     }
     fn invocation(&mut self, index: usize) {

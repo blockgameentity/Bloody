@@ -137,6 +137,92 @@ fn page_states_at_the_edges() {
     assert_eq!(decide(&words, 0, 11 * p, 4), Decision::Scan, "no directory published");
 }
 
+/// Applies `ranges` (words) mirror -> device, as the GPU runs a prologue's copy.
+fn apply(device: &mut [u32], mirror: &[u32], ranges: &[std::ops::Range<usize>]) -> usize {
+    ranges.iter().map(|r| {
+        device[r.clone()].copy_from_slice(&mirror[r.clone()]);
+        r.len()
+    }).sum()
+}
+
+#[test]
+fn staged_copies_bring_each_queue_up_to_the_last_publish_with_only_changed_words() {
+    let mut r = Lcg(0xD1);
+    let mut mirror = vec![0u32; PAGEDIR_WORDS];
+    let mut header = [0u64; 32];
+    // SAFETY: both buffers are live for the test and large enough.
+    let mut dir = unsafe { PageDir::new(mirror.as_mut_ptr() as usize, 0x9_0000_0000, header.as_mut_ptr() as usize) };
+    let mut pending = Pending::default();
+    pending.add(0..PAGEDIR_WORDS);
+    dir.stage = Some(Stage { mirror: ash::vk::Buffer::null(), device: ash::vk::Buffer::null(), pending });
+    // The device buffer starts as garbage: no queue may read it before its first copy.
+    let mut device = vec![0x5555_5555u32; PAGEDIR_WORDS];
+    let mut live: Vec<(u64, u64)> = Vec::new();
+    // A queue-0 copy recorded now whose execution the GPU puts after queue 1's newer copy.
+    let mut late: Option<Vec<std::ops::Range<usize>>> = None;
+    let mut since = [PAGEDIR_WORDS, PAGEDIR_WORDS];
+    let (mut copied_total, mut written_total) = (0usize, 0usize);
+    for step in 0..300 {
+        if live.is_empty() || r.below(3) != 0 {
+            let n = 1 + r.below(3) as usize;
+            live.extend(imports(&mut r, n));
+        } else {
+            let at = r.below(live.len() as u64) as usize;
+            live.swap_remove(at);
+        }
+        let written = dir.update(live.iter().copied());
+        written_total += written;
+        since.iter_mut().for_each(|s| *s += written);
+        let want = build(&merged(live.iter().copied()));
+        let q = r.below(2) as usize;
+        if q == 0 {
+            if let Some(old) = late.take() {
+                // One queue runs its own copies in order: the late one lands first.
+                apply(&mut device, &mirror, &old);
+            }
+        }
+        let ranges = dir.stage.as_mut().unwrap().pending.take(q);
+        let n: usize = ranges.iter().map(std::ops::Range::len).sum();
+        // Only words some publish since this queue's last copy wrote (the first: all of them).
+        assert!(n <= since[q], "step {step}: queue {q} copies {n} words, {} written since its last copy", since[q]);
+        since[q] = 0;
+        if q == 0 && step % 7 == 3 {
+            late = Some(ranges);
+            continue;
+        }
+        copied_total += apply(&mut device, &mirror, &ranges);
+        if q == 1 {
+            if let Some(old) = late.take() {
+                // Across queues the old copy may run after the new one: it reads the mirror as
+                // it is when it runs, so it writes the newest words, never older ones.
+                apply(&mut device, &mirror, &old);
+            }
+        }
+        assert!(device == want, "step {step}: queue {q} reads a directory other than the last publish");
+    }
+    // Two whole first copies, then a small fraction of the directory per publish.
+    assert!(copied_total < 2 * PAGEDIR_WORDS + 4 * written_total, "copied {copied_total}, written {written_total}");
+}
+
+#[test]
+fn a_staged_update_queues_exactly_the_written_words() {
+    let mut mirror = vec![0u32; PAGEDIR_WORDS];
+    let mut header = [0u64; 32];
+    // SAFETY: both buffers are live for the test and large enough.
+    let mut dir = unsafe { PageDir::new(mirror.as_mut_ptr() as usize, 0x9_0000_0000, header.as_mut_ptr() as usize) };
+    dir.stage = Some(Stage { mirror: ash::vk::Buffer::null(), device: ash::vk::Buffer::null(), pending: Pending::default() });
+    let p = 1u64 << PAGEDIR_PAGE_BITS;
+    let written = dir.update([(0x5_0000_0000, 40 * p), (0x6_0000_0000 + 4096, p)]);
+    let ranges = dir.stage.as_mut().unwrap().pending.take(0);
+    assert_eq!(ranges.iter().map(std::ops::Range::len).sum::<usize>(), written);
+    assert_eq!(written, 3 + 1, "40 pages = 3 words (16 pages each), the odd range one word");
+    // Retiring the second import queues its word again (pages go NONE), nothing else.
+    let written = dir.update([(0x5_0000_0000, 40 * p)]);
+    assert_eq!(written, 1);
+    assert_eq!(dir.stage.as_mut().unwrap().pending.take(1).len(), 2, "queue 1 still has both publishes, merged per range");
+    assert_eq!(dir.stage.as_mut().unwrap().pending.take(0), vec![((0x6_0000_0000u64 >> 20) as usize)..((0x6_0000_0000u64 >> 20) as usize + 1)]);
+}
+
 #[test]
 fn the_directory_is_four_mib_and_its_header_word_fits_the_guard_header() {
     assert_eq!(BYTES, 4 << 20);

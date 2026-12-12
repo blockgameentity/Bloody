@@ -41,8 +41,24 @@ pub(super) fn positions(g: &group::Group) -> Vec<Option<[u32; 4]>> {
 #[ignore = "needs ARCHDIFF_CAPTURE=<frame.vcap> and ARCHDIFF_MESH=<hash>"]
 fn capture_wg() {
     let (Ok(path), Ok(mesh)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_MESH")) else { return };
-    let (mut cap, module, groups) = open_draw(&path, &mesh, env("ARCHDIFF_DRAW", 0) as usize);
-    if env("ARCHDIFF_GUARD", 0) != 0 {
+    let (mut cap, mut module, groups) = open_draw(&path, &mesh, env("ARCHDIFF_DRAW", 0) as usize);
+    // `ARCHDIFF_RETRANSLATE=1`: this build's translation (this process's switches) of the mesh program.
+    if env("ARCHDIFF_RETRANSLATE", 0) != 0 {
+        let wanted = std::iter::once(mesh.clone()).collect();
+        match super::capture_cs::retranslate_hashes(&wanted, victory_shader::native::HwStage::Ms).remove(&mesh) {
+            Some(m) => module = m,
+            None => panic!("{mesh}: no mesh program in shaders.rpf to retranslate"),
+        }
+        println!("retranslated {mesh}: {} bytes", module.len());
+    }
+    let real = std::env::var("ARCHDIFF_GUARD").is_ok_and(|v| v == "real");
+    if real {
+        let header = 0x7000_0000;
+        if cap.block.len() > 62 {
+            cap.block[62] = header;
+        }
+        cap.install_real(header);
+    } else if env("ARCHDIFF_GUARD", 0) != 0 {
         let header = 0x7000_0000;
         if cap.block.len() > 62 {
             cap.block[62] = header;
@@ -54,7 +70,7 @@ fn capture_wg() {
     }
     let threads = env("ARCHDIFF_THREADS", 128);
     println!("ranges {:x?} .. {:x?}; block[56..64] {:x?}", &cap.ranges[..3], &cap.ranges[cap.ranges.len() - 3..], cap.block.get(56..64));
-    let mut differ = 0;
+    let (mut differ, mut outputs) = (0, 0u64);
     // An indirect draw kept no counts (the GPU wrote them): try the first ARCHDIFF_GROUPS ids.
     let count = if groups[0] == 0 { env("ARCHDIFF_GROUPS", 4) } else { groups[0].min(env("ARCHDIFF_GROUPS", 4)) };
     for gx in 0..count {
@@ -83,6 +99,12 @@ fn capture_wg() {
             for n in &g.notes {
                 println!("    {n}");
             }
+            outputs = outputs.wrapping_mul(31).wrapping_add({
+                use std::hash::{Hash, Hasher};
+                let mut h = std::hash::DefaultHasher::new();
+                (gx, sub, &g.mesh, positions(&g)).hash(&mut h);
+                h.finish()
+            });
             runs.push((g.mesh.clone(), positions(&g)));
         }
         if let [(m32, p32), (m64, p64)] = &runs[..] {
@@ -97,6 +119,10 @@ fn capture_wg() {
         }
     }
     println!("groups where 32-lane and 64-lane subgroups differ: {differ}");
+    if real {
+        println!("digest outputs {mesh}: {outputs:016x}");
+        cap.pd.report(&mesh);
+    }
 }
 
 /// Merges byte accesses into at most 256 ranges, widening the allowed gap until they fit.

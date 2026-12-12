@@ -245,7 +245,12 @@ fn capture_cs() {
     }
     println!("kept at submission: {spans} spans, {bytes} bytes written back ({differ} differ from the memory read after the frame)");
     let header = 0x7000_0000;
-    rec.cap.install_guard(header);
+    // `ARCHDIFF_GUARD=real`: the capture's own guard table (+ the page directory with the switch on).
+    if std::env::var("ARCHDIFF_GUARD").is_ok_and(|v| v == "real") {
+        rec.cap.install_real(header);
+    } else {
+        rec.cap.install_guard(header);
+    }
     let cap_groups = env("ARCHDIFF_GROUPS", 1 << 20);
     for job in &jobs {
         let mut block = job.block.clone();
@@ -269,7 +274,7 @@ fn capture_cs() {
             println!("  cmd {:4} {} {} groups {groups:?} x {local:?}", job.command, &job.hash[..8], job.label);
             continue;
         }
-        let (s0, m0, t0) = (rec.stores.len(), rec.cap.misses, Instant::now());
+        let (s0, m0, t0, d0) = (rec.stores.len(), rec.cap.misses, Instant::now(), rec.cap.pd.brief());
         let prepared = crate::emitter::sim::prep::prepare(&job.module, &mut rec);
         rec.trace_left = if std::env::var("ARCHDIFF_TRACE").is_ok_and(|h| !h.is_empty() && job.hash.starts_with(&h)) { env("ARCHDIFF_TRACE_N", 64) as usize } else { 0 };
         if rec.trace_left > 0 {
@@ -283,16 +288,18 @@ fn capture_cs() {
             panics += usize::from(r.is_err());
         }
         println!(
-            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {panics} panics, {:.1} s",
+            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {panics} panics, {:.1} s; guard dir/partial/alone {:?}",
             job.command,
             &job.hash[..8],
             job.label.chars().take(56).collect::<String>(),
             rec.stores.len() - s0,
             rec.cap.misses - m0,
             rec.cap.first_miss.take(),
-            t0.elapsed().as_secs_f32()
+            t0.elapsed().as_secs_f32(),
+            rec.cap.pd.brief().iter().zip(d0).map(|(a, b)| a - b).collect::<Vec<_>>()
         );
     }
+    rec.cap.pd.report("chain");
     let mut nonzero = 0;
     for (k, (ci, a)) in draws.iter().enumerate() {
         let args = a.map(|a| [0, 4, 8].map(|o| rec.load(a + o, 4) as u32));
@@ -357,8 +364,24 @@ fn capture_who_writes() {
 /// emitter (with the run's switches) in place of the module the capture kept: whether a
 /// translator change alters what the chain computes.
 fn retranslate(jobs: &mut [Job]) {
-    let Some(data) = super::archive::open() else { panic!("no shaders.rpf (ARCHDIFF_ARCHIVE)") };
     let wanted: std::collections::HashSet<String> = jobs.iter().map(|j| j.hash.clone()).collect();
+    let made = retranslate_hashes(&wanted, victory_shader::native::HwStage::Cs);
+    for job in jobs.iter_mut() {
+        match made.get(&job.hash) {
+            Some(m) => job.module = m.clone(),
+            None => println!("  {} kept the captured module (not retranslated)", job.hash),
+        }
+    }
+    println!("retranslated {} of {} programs", made.len(), wanted.len());
+}
+
+/// The `stage` programs of the containers `wanted` (content hashes) in `shaders.rpf`, translated
+/// by this build's emitter with this process's switches.
+pub(super) fn retranslate_hashes(
+    wanted: &std::collections::HashSet<String>,
+    stage: victory_shader::native::HwStage,
+) -> HashMap<String, Vec<u8>> {
+    let Some(data) = super::archive::open() else { panic!("no shaders.rpf (ARCHDIFF_ARCHIVE)") };
     let mut made: HashMap<String, Vec<u8>> = HashMap::new();
     for record in victory_game::sgd5::records(&data) {
         let Some(bytes) = record.unpack() else { continue };
@@ -369,17 +392,11 @@ fn retranslate(jobs: &mut [Job]) {
         let Ok(container) = victory_shader::Container::parse(&bytes) else { continue };
         let Some(dxil) = container.part(victory_shader::FourCC::DXIL) else { continue };
         let Ok(programs) = victory_shader::native::native_programs(dxil.data) else { continue };
-        let Some(program) = programs.into_iter().find(|p| p.stage == victory_shader::native::HwStage::Cs) else { continue };
+        let Some(program) = programs.into_iter().find(|p| p.stage == stage) else { continue };
         match victory_shader::emit::with_program(&hash, || crate::driver::translate_with_registers(&program)) {
             Ok((module, _)) => drop(made.insert(hash, module)),
             Err(e) => println!("  retranslate {hash}: {e}"),
         }
     }
-    for job in jobs.iter_mut() {
-        match made.get(&job.hash) {
-            Some(m) => job.module = m.clone(),
-            None => println!("  {} kept the captured module (not retranslated)", job.hash),
-        }
-    }
-    println!("retranslated {} of {} programs", made.len(), wanted.len());
+    made
 }

@@ -33,6 +33,7 @@ mod capture_slots;
 mod capture_ps;
 mod capture_wg;
 mod capture_cs;
+mod pagedir_proof;
 mod census;
 mod tests;
 mod tests_atomic;
