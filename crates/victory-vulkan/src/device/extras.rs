@@ -51,6 +51,9 @@ pub struct Extras {
     /// `VK_KHR_pipeline_executable_properties` (only with `VICTORY_SHADER_STATS=1`):
     /// the driver's compiled-code statistics per pipeline (`crate::shader_stats`).
     pub shader_stats: bool,
+    /// `VK_AMD_buffer_marker` (unless `VICTORY_BREADCRUMBS=0`): the started/finished markers
+    /// that name the command a stuck submission is in (`crate::breadcrumbs`).
+    pub buffer_marker: bool,
 }
 
 impl Extras {
@@ -60,7 +63,7 @@ impl Extras {
         format!(
             "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={}{} \
              address_binding_report={} swapchain_maintenance1={} robust_image_access2={} present_id2={} \
-             present_wait2={} fifo_latest_ready={}",
+             present_wait2={} fifo_latest_ready={} buffer_marker={}",
             f(self.memory_budget),
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
@@ -76,6 +79,7 @@ impl Extras {
             f(self.present_id2),
             f(self.present_wait2),
             f(self.fifo_latest_ready),
+            f(self.buffer_marker),
         )
     }
 }
@@ -236,6 +240,7 @@ pub(super) fn query(
             && on(latest.present_mode_fifo_latest_ready),
         robust_image_access2: false,
         shader_stats: stats_asked && on(exec.pipeline_executable_info),
+        buffer_marker: has(vk::AMD_BUFFER_MARKER_NAME) && crate::breadcrumbs::enabled(),
     }
 }
 
@@ -277,6 +282,7 @@ impl Extras {
             vk::KHR_PRESENT_MODE_FIFO_LATEST_READY_NAME,
         );
         add(self.shader_stats, vk::KHR_PIPELINE_EXECUTABLE_PROPERTIES_NAME);
+        add(self.buffer_marker, vk::AMD_BUFFER_MARKER_NAME);
         names
     }
 }

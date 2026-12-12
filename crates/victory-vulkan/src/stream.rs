@@ -769,6 +769,12 @@ impl Stream {
         if let Some(t) = timing.as_deref_mut() {
             t.reset(commands.raw());
         }
+        // `VICTORY_BREADCRUMBS`: started/finished markers per tracked command (`breadcrumbs`).
+        let crumbs = crate::breadcrumbs::current();
+        let mut crumb_open: Option<usize> = None;
+        if let Some(w) = crumbs {
+            w.entered(commands.raw());
+        }
         // A graphics bind is issued *after* the pass opens, not before it.
         //
         // The console records `SetPipelineState` and `OMSetRenderTargets` in
@@ -846,6 +852,9 @@ impl Stream {
             }
             if !crate::bisect::enabled(command, command_index) {
                 continue;
+            }
+            if let Some(w) = crumbs {
+                w.step(commands.raw(), &mut crumb_open, command_index, command);
             }
             if let (Some(t), Command::BindPipeline { pipeline, .. }) =
                 (timing.as_deref_mut(), command)
@@ -1225,6 +1234,9 @@ impl Stream {
             flush_copies(commands, &mut run, &mut pending, &mut dirty);
         }
         pending.flush(commands);
+        if let Some(w) = crumbs {
+            w.close(commands.raw(), crumb_open);
+        }
         if let Some(t) = timing {
             t.finish(commands.raw());
         }

@@ -20,6 +20,7 @@ pub mod accel;
 pub mod accel_passes;
 pub mod allocator;
 pub mod bisect;
+pub mod breadcrumbs;
 pub mod blocks;
 pub mod budget;
 pub mod buffer;

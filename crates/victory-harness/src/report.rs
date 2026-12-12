@@ -321,6 +321,7 @@ impl Report {
         if let Some(submission) = self.stuck_submission() {
             lines.extend(crate::report_stuck::section(&submission));
         }
+        lines.extend(crate::report_stuck::crumbs_in(self.tail.iter().map(String::as_str)));
         if !self.tail.is_empty() {
             let clean: Vec<String> = self
                 .tail

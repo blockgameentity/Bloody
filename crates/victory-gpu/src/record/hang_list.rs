@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use victory_vulkan::stream::Stream;
 
+use super::crumbs::CrumbSet;
 use super::hang::{Entry, Summary, collect, format};
 use crate::shader_traits::Traits;
 
@@ -22,16 +23,18 @@ pub(super) const CHUNK: usize = 50;
 pub(super) const MAX_LINES: usize = 8192;
 
 /// One submission's composition, kept until the next one replaces it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Stuck {
     summary: Summary,
+    /// The submission's breadcrumb table (`VICTORY_BREADCRUMBS`, `crumbs`), when it has markers.
+    pub(super) crumbs: Option<CrumbSet>,
     /// Whether the full list was written (once per submission, whichever wait saw it).
     reported: AtomicBool,
 }
 
-/// The composition of `streams`, counts only.
-pub(super) fn snapshot(streams: &[Stream]) -> Stuck {
-    Stuck { summary: collect(streams), reported: AtomicBool::new(false) }
+/// The composition of `streams`, counts only, and its breadcrumb table.
+pub(super) fn snapshot(streams: &[Stream], crumbs: Option<CrumbSet>) -> Stuck {
+    Stuck { summary: collect(streams), crumbs, reported: AtomicBool::new(false) }
 }
 
 /// One pipeline as the list words it.
@@ -94,6 +97,16 @@ fn folder() -> Option<PathBuf> {
 }
 
 impl Stuck {
+    /// The breadcrumb lines of this submission and, for a graphics submission, of the async
+    /// compute lane's last one when that has not finished either (each also logged once).
+    fn crumb_lines(&self, value: u64, label: &dyn Fn(u64) -> String) -> Vec<String> {
+        let mut out = self.crumbs.as_ref().map(|c| c.report(value, label)).unwrap_or_default();
+        if self.crumbs.as_ref().is_none_or(|c| c.lane != "compute") {
+            out.extend(super::crumbs::compute_lane(label));
+        }
+        out
+    }
+
     /// The warning's one-line description of the submission at `value`; the first call also
     /// writes the full list (`dir`, else warning lines). Later calls answer the short form.
     pub(super) fn report_with(
@@ -108,9 +121,15 @@ impl Stuck {
             return one;
         }
         let all = lines(&self.summary, label, traits);
+        let crumbs = self.crumb_lines(value, label);
         if let Some(dir) = dir {
             let path = dir.join(format!("hung-submission-{value}.txt"));
-            match std::fs::write(&path, file_text(value, &self.summary, &all)) {
+            let mut text = file_text(value, &self.summary, &all);
+            for l in &crumbs {
+                text.push_str(l);
+                text.push('\n');
+            }
+            match std::fs::write(&path, text) {
                 Ok(()) => {
                     tracing::warn!(wanted = value, pipelines = all.len(), path = %path.display(), "stuck submission: every pipeline written");
                     return one;
@@ -121,6 +140,9 @@ impl Stuck {
         let parts = all.len().div_ceil(CHUNK);
         for (k, chunk) in all.chunks(CHUNK).enumerate() {
             tracing::warn!(wanted = value, part = k + 1, of = parts, pipelines = chunk.join(" | "), "stuck submission pipelines");
+        }
+        for l in &crumbs {
+            tracing::warn!(wanted = value, line = l.as_str(), "stuck submission breadcrumbs");
         }
         one
     }
@@ -158,7 +180,7 @@ mod tests {
                 a.push(Command::Dispatch { x: 1, y: 1, z: 1 });
             }
         }
-        snapshot(&[a])
+        snapshot(&[a], None)
     }
 
     fn label(raw: u64) -> String {

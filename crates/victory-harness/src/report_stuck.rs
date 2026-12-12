@@ -62,6 +62,45 @@ pub fn section(submission: &str) -> Vec<String> {
     out
 }
 
+/// `key="value"` or `key=value` of a log line.
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let at = line.find(&format!(" {key}="))? + key.len() + 2;
+    let rest = &line[at..];
+    match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => rest.split_whitespace().next(),
+    }
+}
+
+/// The `breadcrumbs` lines (`VICTORY_BREADCRUMBS`, `victory_gpu::record::crumbs`) of each lane's
+/// first `breadcrumbs: the GPU is stuck in` warning in `lines`: the commands started and not
+/// finished, the last finished, the next not started. Empty when there is none.
+pub fn crumbs_in<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lanes: Vec<String> = Vec::new();
+    for raw in lines.filter(|l| l.contains("breadcrumbs: the GPU is stuck in")) {
+        let line = strip_ansi(raw);
+        let lane = field(&line, "lane").unwrap_or("?").to_owned();
+        if lanes.contains(&lane) {
+            continue;
+        }
+        let get = |k: &str| field(&line, k).unwrap_or("?").to_owned();
+        out.push(format!(
+            "  breadcrumbs   lane {lane} value {}: {} in flight, {} never started (hung-submission-<value>.txt has every list)",
+            get("wanted"),
+            get("in_flight_total"),
+            get("never_started")
+        ));
+        for c in get("in_flight").split(" | ").filter(|c| !c.is_empty()) {
+            out.push(format!("    in flight     {c}"));
+        }
+        out.push(format!("    last finished {}", get("last_finished")));
+        out.push(format!("    next          {}", get("next")));
+        lanes.push(lane);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +127,21 @@ mod tests {
         assert!(text.contains("    #1 mesh:bb(MS_x)+pixel:cc(PS_y) draws=1"), "{text}");
         assert!(text.contains("indirect count 100000"), "{text}");
         assert!(text.contains("last commands list0=[dispatch(2x1x1)] list1=[draw]"), "{text}");
+    }
+
+    #[test]
+    fn breadcrumbs_name_the_command_in_flight_once_per_lane() {
+        let lines = [
+            "\x1b[33mWARN\x1b[0m victory_gpu::record::crumbs: breadcrumbs: the GPU is stuck in wanted=9263 lane=\"graphics\" in_flight=\"list #10 cmd 515 dispatch 8x8x1 compute:aa(CS_X) | list #10 cmd 517 dispatch 1x1x1 compute:bb(CS_Y)\" in_flight_total=2 last_finished=\"list #10 cmd 512 dispatch 4x4x1 compute:cc(CS_Z)\" next=\"list #11 cmd 3 begin_target\" never_started=1500",
+            "WARN breadcrumbs: the GPU is stuck in wanted=9263 lane=\"graphics\" in_flight=\"\" in_flight_total=0 last_finished=\"none\" next=\"none\" never_started=0",
+        ];
+        let text = crumbs_in(lines.into_iter()).join("\n");
+        assert!(text.contains("lane graphics value 9263: 2 in flight, 1500 never started"), "{text}");
+        assert!(text.contains("    in flight     list #10 cmd 515 dispatch 8x8x1 compute:aa(CS_X)\n    in flight     list #10 cmd 517"), "{text}");
+        assert!(text.contains("last finished list #10 cmd 512"), "{text}");
+        assert!(text.contains("next          list #11 cmd 3 begin_target"), "{text}");
+        assert_eq!(text.matches("breadcrumbs   lane").count(), 1, "{text}");
+        assert!(crumbs_in(["nothing"].into_iter()).is_empty());
     }
 
     #[test]

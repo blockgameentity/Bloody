@@ -33,6 +33,7 @@ use victory_vulkan::stream::{Command, Stream};
 use victory_vulkan::sync::Timeline;
 
 mod banks;
+mod crumbs;
 mod hang;
 mod hang_list;
 mod shared;
@@ -166,6 +167,8 @@ pub struct Recorder {
     /// Each submission keeps its counts only; the names and the text are made
     /// on the warning path, once (`hang_list`).
     last_submit: Option<(u64, std::sync::Arc<Stuck>)>,
+    /// `VICTORY_BREADCRUMBS`: this queue's marker buffer, one slot per ring slot (`crumbs`).
+    crumbs: Option<std::sync::Arc<victory_vulkan::breadcrumbs::Crumbs>>,
     /// Whether the device was lost: set by the first submission that answers
     /// `ERROR_DEVICE_LOST`, after which nothing is sent and the fence values
     /// advance in the harness instead (see [`Recorder::execute_streams`]).
@@ -276,6 +279,7 @@ impl Recorder {
         }
         let mut timing = crate::gpu_time::Slots::default();
         timing.compute = compute;
+        let crumbs = victory_vulkan::breadcrumbs::Crumbs::open(ring.shared_device(), if compute { "compute" } else { "graphics" });
         Ok(Recorder {
             timeline,
             ring,
@@ -287,6 +291,7 @@ impl Recorder {
             bank: 0,
             timing,
             last_submit: None,
+            crumbs,
             lost: false,
         })
     }
@@ -492,6 +497,10 @@ impl Recorder {
         self.ensure_slots(n)?;
         let range = self.next_range(n);
         let base = range.start;
+        // `VICTORY_BREADCRUMBS`: each list's marker slot, armed for this value (the slot wait
+        // above made the GPU done with them).
+        let writers: Vec<Option<victory_vulkan::breadcrumbs::Writer>> =
+            (0..n).map(|i| self.crumbs.as_ref().and_then(|c| c.arm(base + i, value))).collect();
         if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
                 stream: &'a victory_vulkan::stream::Stream,
@@ -542,9 +551,10 @@ impl Recorder {
                 if slot == 0 {
                     victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
                 }
+                let writer = writers.get(slot).copied().flatten();
                 let (res, final_layouts) = victory_vulkan::target_layout::with_local_layouts(
                     std::mem::take(&mut task.seed),
-                    || task.stream.record_with(commands, task.timing.take()),
+                    || victory_vulkan::breadcrumbs::with(writer, || task.stream.record_with(commands, task.timing.take())),
                 );
                 task.final_layouts = final_layouts;
                 res
@@ -565,7 +575,8 @@ impl Recorder {
                         if slot == 0 {
                             victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
                         }
-                        stream.record_with(commands, timing)
+                        let writer = writers.get(i).copied().flatten();
+                        victory_vulkan::breadcrumbs::with(writer, || stream.record_with(commands, timing))
                     })?;
             }
         }
@@ -588,7 +599,13 @@ impl Recorder {
         // failed record or submit left a value nothing will signal, and the
         // next submission waited on it forever, holding the queue.
         self.mark_submitted(range, value);
-        self.last_submit = Some((value, std::sync::Arc::new(snapshot(base_streams))));
+        let lane = if is_compute { "compute" } else { "graphics" };
+        let table = crumbs::set(self.crumbs.as_ref(), lane, &active_streams, base);
+        let stuck = std::sync::Arc::new(snapshot(base_streams, table));
+        if is_compute {
+            crumbs::note_compute(value, &stuck, &self.timeline);
+        }
+        self.last_submit = Some((value, stuck));
         crate::devmem::note_issued(is_compute, value);
         self.next = value;
         if !is_compute {
