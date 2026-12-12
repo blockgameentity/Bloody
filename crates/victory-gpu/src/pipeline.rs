@@ -637,13 +637,17 @@ pub(crate) extern "win64" fn create_described(
                     }
                     let blend = description::blend(&blocks, read);
                     let depth = description::depth_stencil(&blocks, read);
+                    description::masks::census(&blocks, read, &shaders);
+                    // `CB_TARGET_MASK` where `VICTORY_NATIVE_WRITE_MASK` says it is
+                    // (`description::masks`); every channel otherwise, as before.
+                    let writes = description::masks::write_masks(&blocks, read).unwrap_or([0xf; 8]);
                     return hand_out_with_elements(
                         shaders,
                         Vec::new(),
                         blend,
                         depth,
                         description::blend_rest(&blocks, read),
-                        [0xf; 8],
+                        writes,
                         iid,
                         out,
                     );
