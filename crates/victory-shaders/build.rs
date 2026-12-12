@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// A file that only exists under `#[cfg(test)]` (`tests*.rs`, `*_tests.rs`): editing a
 /// test must not retranslate the archive (every hot pipeline cold again).
-fn test_only(p: &Path) -> bool {
+fn test_file(p: &Path) -> bool {
     let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     name.starts_with("tests") || name.ends_with("_tests") || name.ends_with("_test")
 }
@@ -22,11 +22,14 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") && !test_only(&p) {
+        } else if p.extension().is_some_and(|x| x == "rs") && !test_file(&p) {
             out.push(p);
         }
     }
 }
+
+// `test_only(path, out)`: modules declared `#[cfg(test)]`, shared with victory-gpu.
+include!("build_test_only.rs");
 
 /// FNV-1a, 64 bits: a collision only costs a stale cache, never memory
 /// safety, and a fix that changes source changes the hash.
@@ -48,6 +51,13 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
         let mut list = vec![manifest];
         files(&src, &mut list);
+        let mut skip = Vec::new();
+        for p in &list {
+            if p.extension().is_some_and(|x| x == "rs") {
+                test_only(p, &mut skip);
+            }
+        }
+        list.retain(|p| !skip.iter().any(|s| p.starts_with(s)));
         list.sort();
         for p in &list {
             println!("cargo:rerun-if-changed={}", p.display());
