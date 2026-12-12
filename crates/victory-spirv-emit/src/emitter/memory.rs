@@ -121,6 +121,11 @@ impl<'a> Emitter<'a> {
                 let mut offset = self.byte_offset(b, address)?;
                 if inst.name().starts_with("s_buffer_") {
                     offset = self.add_smem_offset(b, inst, offset, *smem_off, *soffset);
+                } else if self.reads_counted_view(n, address) {
+                    let lo = b.module().bound();
+                    let out = self.load_counted_view(b, inst, base_u64, offset, code);
+                    self.smem_ids.push((lo, b.module().bound()));
+                    return out;
                 }
                 (base_u64, offset)
             }
