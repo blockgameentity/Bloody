@@ -10,6 +10,21 @@ use rayon::prelude::*;
 /// Minimum linear output size (256 KiB) to engage multi-threaded detiling.
 pub(crate) const PARALLEL_MIN_BYTES: usize = 256 * 1024;
 
+/// Whether a detile of `work_bytes` is split into bands: big enough, and the
+/// caller is not itself a rayon worker.
+///
+/// A worker of a busy pool (`victory-gpu`'s `heap-scan-N`, stamping hundreds
+/// of descriptors as one `par_iter`) that splits its detile cannot hand the
+/// bands to anyone (every worker is busy) and, while it waits for a stolen
+/// one, runs other jobs of its pool, so its detile returns after them and the
+/// stamp timers count each other. Measured (`nested::split_inside_a_busy_pool`,
+/// 64 jobs of a 4 MiB copy + 3 ms wait on 8 threads): copy time sum 43 ms vs
+/// 27 ms unsplit, worst copy 1.85 vs 0.77 ms. Outside a pool (`tex-make-N`,
+/// the prep workers, tools) the bands still go to the global pool.
+pub(crate) fn worth_splitting(work_bytes: usize) -> bool {
+    work_bytes >= PARALLEL_MIN_BYTES && rayon::current_thread_index().is_none()
+}
+
 /// Splits `0..height` into disjoint mutable row bands of `dst` and executes
 /// `f(y_start, y_end, band_dst)` across rayon workers.
 pub(crate) fn split_rows<F>(height: u32, row_pitch: usize, dst: &mut [u8], f: F)
@@ -163,6 +178,48 @@ mod tests {
         for y in 0..height {
             let off = y as usize * row_pitch;
             assert!(dst[off..off + row_bytes].iter().all(|&b| b == (y & 0xff) as u8));
+        }
+    }
+}
+
+#[cfg(test)]
+mod nested {
+    use rayon::prelude::*;
+    use std::time::{Duration, Instant};
+
+    /// Why a pool worker does not split (`worth_splitting`): 64 "stamp" jobs on
+    /// an 8-thread pool, each a 4 MiB band copy and a 3 ms wait (an upload).
+    /// Splitting inside the pool makes a job's copy return only after other
+    /// jobs it ran while waiting for its bands. Prints both sums; `--ignored`.
+    #[test]
+    #[ignore = "a measurement, prints timings"]
+    fn split_inside_a_busy_pool_holds_other_jobs() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let src = vec![7u8; 4 << 20];
+        for split in [true, false] {
+            let start = Instant::now();
+            let copies: Vec<Duration> = pool.install(|| {
+                (0..64)
+                    .into_par_iter()
+                    .map(|_| {
+                        let mut dst = vec![0u8; src.len()];
+                        let t = Instant::now();
+                        if split {
+                            super::split_rows(1024, 4096, &mut dst, |y0, y1, band| {
+                                band.copy_from_slice(&src[y0 as usize * 4096..y1 as usize * 4096]);
+                            });
+                        } else {
+                            dst.copy_from_slice(&src);
+                        }
+                        let took = t.elapsed();
+                        std::thread::sleep(Duration::from_millis(3));
+                        took
+                    })
+                    .collect()
+            });
+            let sum: Duration = copies.iter().sum();
+            let max = copies.iter().max().unwrap();
+            eprintln!("split={split}: copy sum {sum:?} max {max:?} wall {:?}", start.elapsed());
         }
     }
 }

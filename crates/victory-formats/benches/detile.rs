@@ -42,3 +42,30 @@ fn rgba8_1024_4kb_s(b: divan::Bencher) {
 fn rgba8_128_small(b: divan::Bencher) {
     run(b, desc(128, 128, 8, 4, 1, Swizzle::SW_64KB_D), false);
 }
+
+// The committed-texture mix of a game load (b10: heap-scan detiles, 3.2 MB mean,
+// title layouts `0x100 | swizzle`): XOR modes as the console streams them.
+#[divan::bench]
+fn bc7_2048_64kb_s_xor(b: divan::Bencher) {
+    run(b, desc(2048, 2048, 12, 16, 4, Swizzle::SW_64KB_S_X), true);
+}
+#[divan::bench]
+fn bc7_2048_64kb_r_xor(b: divan::Bencher) {
+    run(b, desc(2048, 2048, 12, 16, 4, Swizzle::SW_64KB_R_X), true);
+}
+#[divan::bench]
+fn bc1_2048_4kb_s(b: divan::Bencher) {
+    run(b, desc(2048, 2048, 12, 8, 4, Swizzle::SW_4KB_S), false);
+}
+#[divan::bench]
+fn bc1_2048_4kb_s_xor(b: divan::Bencher) {
+    run(b, desc(2048, 2048, 12, 8, 4, Swizzle::SW_4KB_S_X), true);
+}
+#[divan::bench]
+fn rgba8_1024_64kb_r_xor(b: divan::Bencher) {
+    run(b, desc(1024, 1024, 11, 4, 1, Swizzle::SW_64KB_R_X), true);
+}
+#[divan::bench]
+fn rgba16f_512_64kb_s_xor(b: divan::Bencher) {
+    run(b, desc(512, 512, 10, 8, 1, Swizzle::SW_64KB_S_X), true);
+}

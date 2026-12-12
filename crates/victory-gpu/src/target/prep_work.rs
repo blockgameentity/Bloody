@@ -1,0 +1,229 @@
+//! The `tex-prep-N` workers of `prep`: the queue of descriptor slots written
+//! into the shader-visible heap, and making their committed textures' images.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Once;
+use std::time::Instant;
+
+use parking_lot::{Condvar, Mutex};
+use victory_vulkan::view_shape::ViewShape;
+
+use super::{CLAIMS, PREPARED, PREPARED_N, enabled, fingerprint};
+use crate::descriptor::View;
+use crate::object::This;
+use crate::target::Plane;
+
+/// `tex_prep.*` in `counters-*.json`.
+pub(in crate::target) struct Counters {
+    pub(in crate::target) queued: AtomicU64,
+    pub(in crate::target) dropped: AtomicU64,
+    pub(in crate::target) looked: AtomicU64,
+    pub(in crate::target) skipped_made: AtomicU64,
+    pub(in crate::target) skipped_claimed: AtomicU64,
+    pub(in crate::target) skipped_other: AtomicU64,
+    pub(in crate::target) made: AtomicU64,
+    pub(in crate::target) made_us: AtomicU64,
+    pub(in crate::target) failed: AtomicU64,
+    pub(in crate::target) hit: AtomicU64,
+    pub(in crate::target) stale: AtomicU64,
+    pub(in crate::target) checks: AtomicU64,
+    pub(in crate::target) check_us: AtomicU64,
+    pub(in crate::target) waits: AtomicU64,
+    pub(in crate::target) wait_us: AtomicU64,
+    pub(in crate::target) wait_expired: AtomicU64,
+}
+
+const ZERO: AtomicU64 = AtomicU64::new(0);
+pub(in crate::target) static C: Counters = Counters {
+    queued: ZERO,
+    dropped: ZERO,
+    looked: ZERO,
+    skipped_made: ZERO,
+    skipped_claimed: ZERO,
+    skipped_other: ZERO,
+    made: ZERO,
+    made_us: ZERO,
+    failed: ZERO,
+    hit: ZERO,
+    stale: ZERO,
+    checks: ZERO,
+    check_us: ZERO,
+    waits: ZERO,
+    wait_us: ZERO,
+    wait_expired: ZERO,
+};
+
+/// One more `n`, and the microseconds since `since` into `us`.
+pub(in crate::target) fn count(n: &AtomicU64, us: &AtomicU64, since: Instant) {
+    n.fetch_add(1, Relaxed);
+    us.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    let c = &C;
+    for (name, v) in [
+        ("queued", &c.queued),
+        ("dropped", &c.dropped),
+        ("looked", &c.looked),
+        ("skipped_made", &c.skipped_made),
+        ("skipped_claimed", &c.skipped_claimed),
+        ("skipped_other", &c.skipped_other),
+        ("made", &c.made),
+        ("made_us", &c.made_us),
+        ("failed", &c.failed),
+        ("hit", &c.hit),
+        ("stale", &c.stale),
+        ("checks", &c.checks),
+        ("check_us", &c.check_us),
+        ("waits", &c.waits),
+        ("wait_us", &c.wait_us),
+        ("wait_expired", &c.wait_expired),
+    ] {
+        out.push((format!("tex_prep.{name}"), v.load(Relaxed)));
+    }
+    out.push(("tex_prep.queue_now".to_owned(), QUEUE.lock().as_ref().map_or(0, |q| q.order.len() as u64)));
+}
+
+/// Descriptor slots to look at, newest last, at most `cap` (the oldest go).
+#[derive(Default)]
+pub(super) struct Slots {
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl Slots {
+    pub(super) fn new(cap: usize) -> Slots {
+        Slots { order: VecDeque::new(), cap }
+    }
+
+    /// Queues `slot`; answers how many old ones were dropped for it.
+    pub(super) fn push(&mut self, slot: u64) -> u64 {
+        if self.order.back() == Some(&slot) {
+            return 0;
+        }
+        self.order.push_back(slot);
+        let mut dropped = 0;
+        while self.order.len() > self.cap {
+            self.order.pop_front();
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// The newest slot: the descriptor most likely to be stamped next.
+    pub(super) fn pop(&mut self) -> Option<u64> {
+        self.order.pop_back()
+    }
+}
+
+/// Slots kept: a publish stamps what was written since the last one, a few
+/// thousand at a burst; older ones are stamped (inline) before a worker could
+/// help.
+const CAP: usize = 8192;
+static QUEUE: Mutex<Option<Slots>> = Mutex::new(None);
+static WAKE: Condvar = Condvar::new();
+
+/// `count` descriptors were written at `at` (`step` bytes apart) in the
+/// shader-visible heap: their committed textures are made ahead if they need
+/// an image.
+pub(crate) fn wrote(at: u64, count: u32, step: u64) {
+    if !enabled() || step == 0 || count == 0 {
+        return;
+    }
+    start();
+    let n = (count as usize).min(CAP) as u64;
+    let mut dropped = 0;
+    {
+        let mut queue = QUEUE.lock();
+        let q = queue.get_or_insert_with(|| Slots::new(CAP));
+        for i in 0..n {
+            dropped += q.push(at + i * step);
+        }
+    }
+    C.queued.fetch_add(n, Relaxed);
+    C.dropped.fetch_add(dropped, Relaxed);
+    WAKE.notify_one();
+}
+
+fn workers() -> usize {
+    std::env::var("VICTORY_TEX_PREP_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 8)
+}
+
+fn start() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        crate::counters::register_provider(fields);
+        let n = workers();
+        for i in 0..n {
+            let spawned = std::thread::Builder::new().name(format!("tex-prep-{i}")).spawn(run);
+            if let Err(why) = spawned {
+                tracing::warn!(%why, "tex-prep worker not started");
+            }
+        }
+        tracing::info!(workers = n, "committed textures are made ahead of their first stamp (VICTORY_TEX_PREP=0: at the stamp)");
+    });
+}
+
+fn run() {
+    victory_core::topology::pin_background_worker();
+    loop {
+        let slot = {
+            let mut queue = QUEUE.lock();
+            loop {
+                if let Some(slot) = queue.as_mut().and_then(Slots::pop) {
+                    break slot;
+                }
+                WAKE.wait(&mut queue);
+            }
+        };
+        look(slot);
+    }
+}
+
+fn names(slot: u64) -> Option<usize> {
+    match crate::descriptor::view(slot) {
+        Some(View::Shader(res, _)) if res != 0 => Some(res),
+        _ => None,
+    }
+}
+
+fn look(slot: u64) {
+    let Some(res) = names(slot) else { return };
+    C.looked.fetch_add(1, Relaxed);
+    if crate::target::has(res as This) {
+        C.skipped_made.fetch_add(1, Relaxed);
+        return;
+    }
+    let Some(_held) = CLAIMS.try_claim(res) else {
+        C.skipped_claimed.fetch_add(1, Relaxed);
+        return;
+    };
+    // Claimed: a release of `res` now waits for this make (`prep::dying`), so
+    // if the slot still names it, it is alive until the claim ends.
+    if names(slot) != Some(res) || crate::target::has(res as This) {
+        C.skipped_other.fetch_add(1, Relaxed);
+        return;
+    }
+    let readable_only = crate::resource::texture_memory(res as This).is_some_and(|(_, d)| !d.gpu_writable());
+    let Some(recorder) = crate::record::shared().filter(|_| readable_only) else {
+        C.skipped_other.fetch_add(1, Relaxed);
+        return;
+    };
+    let Some(before) = fingerprint(res as This) else {
+        C.skipped_other.fetch_add(1, Relaxed);
+        return;
+    };
+    let started = Instant::now();
+    let made = super::super::sampled::make(recorder.device(), res as This, 0, Plane::Default, 0, ViewShape::PLAIN);
+    if made.is_some() && crate::target::made_from_memory(res as This) {
+        let mut book = PREPARED.lock();
+        let map = book.get_or_insert_with(Default::default);
+        map.insert(res, before);
+        PREPARED_N.store(map.len(), Relaxed);
+        drop(book);
+        count(&C.made, &C.made_us, started);
+    } else {
+        C.failed.fetch_add(1, Relaxed);
+    }
+}

@@ -240,6 +240,10 @@ pub(crate) fn wrote(at: u64, count: u32) {
         heap.dirty.push((at, count));
     }
     FAST_NEEDS_WORK.store(true, Ordering::Release);
+    let step = heap.step;
+    drop(heap);
+    // Stamped at the next publish: its committed texture can be made now.
+    crate::target::prep::wrote(at, count, step);
 }
 
 /// Descriptor slots whose texture the `tex-make-N` threads dropped or could
