@@ -20,6 +20,13 @@ impl Builder {
         self.scalar32.get(&id.0).copied()
     }
 
+    /// The value of a 32-bit integer constant this builder made (signed or not).
+    pub fn int32_value(&self, id: Id) -> Option<u32> {
+        let (ty, word) = self.scalar32_of(id)?;
+        let ints = [self.declared.ints.get(&(32, true)), self.declared.ints.get(&(32, false))];
+        ints.iter().any(|t| t.is_some_and(|t| t.0 == ty)).then_some(word)
+    }
+
     /// The value of a boolean constant.
     fn bool_of(&self, id: Id) -> Option<bool> {
         if self.declared.bool_true == Some(id) {

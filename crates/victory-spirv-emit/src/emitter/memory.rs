@@ -129,6 +129,27 @@ impl<'a> Emitter<'a> {
                 }
                 (base_u64, offset)
             }
+            // `VICTORY_VIEW_DIRECT` under `VICTORY_SMEM_BOUNDS=whole`: one resolve bounds the view
+            // by `min(stamped length, reach)` and the whole access `(o & !3) + 4n` must fit under
+            // it (`smem_whole_ok`'s rule, `view_fits` at the load), no guard call.
+            AccessBase::Table(table_addr)
+                if self.view_direct() && self.smem_bounds() == super::smem_bounds::SmemMode::Whole =>
+            {
+                let stride = b.constant_u32(DWORD);
+                let view = self.resolve_table_view_with(b, inst, table_addr, true, true, stride)?;
+                self.bind_view(b, Some(view), None, view.base);
+                let no_soff = matches!(soffset, Operand::Scalar { code: 125, .. } | Operand::Const(128));
+                let offset = if no_soff {
+                    let imm = *smem_off as u32;
+                    let imm = if self.offsets_unclamped() { imm } else { imm.min(IMPORT_SPAN as u32) };
+                    b.constant_u32(imm & !3)
+                } else {
+                    let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
+                    let mask = b.constant_u32(!3);
+                    b.bitwise_and(self.types.u32_, offset, mask)
+                };
+                (view.base, offset)
+            }
             // `VICTORY_SMEM_BOUNDS` / `VICTORY_LOAD_BOUNDS`: the hardware's per-dword rule (`load_bounds.rs`).
             AccessBase::Table(table_addr) if self.smem_bounds() != super::smem_bounds::SmemMode::Off => {
                 let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);

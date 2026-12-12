@@ -23,6 +23,7 @@ mod tests_wg;
 mod tests_cost;
 #[cfg(test)]
 mod tests_view_census;
+mod tests_view_sweep;
 mod tests_rotate;
 mod tests_mesh_compute;
 mod tests_sweep;

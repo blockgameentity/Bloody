@@ -1,5 +1,8 @@
-//! `VICTORY_VIEW_DIRECT=1` (off by default): accesses through a stamped buffer view or a
-//! root parameter check one bound, inline, instead of calling the pointer guard per access.
+//! `VICTORY_VIEW_DIRECT` (on by default, `=0` the old guard call per access): accesses
+//! through a stamped buffer view or a root parameter check one bound, inline, instead of
+//! calling the pointer guard per access. `s_buffer_load` through a table view under
+//! `VICTORY_SMEM_BOUNDS=whole` (the default) takes the bound too: `min(stamped length, reach)`,
+//! the whole access `(o & !3) + 4n` under it (`memory.rs`).
 //!
 //! # What it replaces
 //!
@@ -50,10 +53,11 @@
 //! window runs past its import keeps its in-range part. The two forms differ only where an
 //! access starts in the base's range and ends in another one past a gap (the scan admits it,
 //! this does not): imports are not device-contiguous unless the table merged them, so such an
-//! access read a neighbour's bytes. Refused accesses under the bound are not counted
-//! (`VICTORY_PTR_COUNT`, a diagnostic).
+//! access read a neighbour's bytes. `VICTORY_PTR_COUNT=1` (the refusal count, a diagnostic)
+//! keeps the guard call so that every refusal is counted.
 //!
-//! Off, and under `VICTORY_SPARSE_DIRECT` / `VICTORY_PTR_FORM=stub` / no guard, nothing changes.
+//! Off, and under `VICTORY_SPARSE_DIRECT` / `VICTORY_PTR_FORM=stub` / `VICTORY_PTR_COUNT=1` / no
+//! guard, nothing changes.
 
 use victory_shader::ir::{Inst, Reg};
 use victory_shader::resource::Address;
@@ -66,9 +70,22 @@ use super::memory_guard::{DWORD, MIN_DEVICE_ADDRESS, SLOT_BYTE_LEN_OFFSET, SLOT_
 use super::ptr_check::PtrCheck;
 use crate::Error;
 
-/// Whether the switch is on. Keyed in both shader caches (`victory-shaders`).
+thread_local! {
+    /// A sweep's side (`Some(on)`) in place of the environment, so a parallel A/B translates
+    /// both sides at once (`archdiff/tests_view_sweep.rs`).
+    static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces the switch on this thread (`None`: the environment again). Tests and sweeps.
+#[cfg(test)]
+pub(crate) fn force(on: Option<bool>) {
+    FORCE.with(|c| c.set(on));
+}
+
+/// Whether the switch is on: by default, `VICTORY_VIEW_DIRECT=0` turns it off (the guard call per
+/// access). Keyed in both shader caches (`victory-shaders`).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_VIEW_DIRECT").is_some_and(|v| v == "1")
+    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_some_and(|v| v == "1"))
 }
 
 /// The base of the access being emitted and its bound in bytes from it.
@@ -94,6 +111,8 @@ impl Emitter<'_> {
             && self.ptr_check.is_some()
             && !self.sparse_direct()
             && !std::env::var("VICTORY_PTR_FORM").is_ok_and(|v| v == "stub")
+            // The refusal count is a diagnostic of every guarded access: it keeps the guard call.
+            && !super::ptr_check::count_enabled()
     }
 
     /// Runs one memory instruction's emission and forgets its bound afterwards.
@@ -114,6 +133,21 @@ impl Emitter<'_> {
         fallback: bool,
         default_stride: Id,
     ) -> Result<View, Error> {
+        let by_len = !fallback || super::view_bounds::enabled();
+        self.resolve_table_view_with(b, inst, table_addr, fallback, by_len, default_stride)
+    }
+
+    /// [`Self::resolve_table_view`] with the stamped length's use said by the caller: `by_len`
+    /// bounds the view by it (an `s_buffer_load` under `VICTORY_SMEM_BOUNDS`, a store).
+    pub(crate) fn resolve_table_view_with(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        table_addr: Address,
+        fallback: bool,
+        by_len: bool,
+        default_stride: Id,
+    ) -> Result<View, Error> {
         // A table that is a root parameter is named by its block slot, so the call's operands
         // are constants (`ptr_check_root_reach`'s argument); a register-built one by its value.
         let (fn_slot, table) = match self.parameter_slot(table_addr.param) {
@@ -125,7 +159,7 @@ impl Emitter<'_> {
         };
         let fn_id = *fn_slot.get_or_insert_with(|| b.id());
         let table_off = self.byte_offset(b, table_addr)?;
-        let by_len = b.constant_bool(!fallback || super::view_bounds::enabled());
+        let by_len = b.constant_bool(by_len);
         let fallback = b.constant_bool(fallback);
         let (u64_, u32_) = (b.int(64, false), self.types.u32_);
         let ret_ty = b.struct_of(&[u64_, u32_, u32_]);
@@ -168,6 +202,16 @@ impl Emitter<'_> {
     /// `span` bytes at `offset` fit under `len`: `offset <= len && len - offset >= span`.
     pub(crate) fn view_fits(&mut self, b: &mut Builder, len: Id, offset: Id, span: u32) -> Id {
         let (bool_, u32_) = (self.types.bool_, self.types.u32_);
+        // A constant offset: `len >= offset + span`, one compare (never, when the end wraps).
+        if let Some(c) = b.int32_value(offset) {
+            return match c.checked_add(span) {
+                Some(end) => {
+                    let end = b.constant_u32(end);
+                    b.uge(bool_, len, end)
+                }
+                None => b.constant_bool(false),
+            };
+        }
         let start_ok = b.ule(bool_, offset, len);
         let room = b.isub(u32_, len, offset);
         let span = b.constant_u32(span);
@@ -197,8 +241,23 @@ impl Emitter<'_> {
             let fn_id = *slot.get_or_insert_with(|| b.id());
             return b.call(ret_ty, fn_id, &[base, offset]);
         };
+        let chunks = self.load_chunks(b, base, len, offset, n);
+        if n <= 4 {
+            return chunks[0];
+        }
+        let words: Vec<Id> =
+            chunks.iter().flat_map(|&c| (0..4).map(move |k| (c, k))).map(|(c, k)| b.composite_extract(self.types.i32_, c, k)).collect();
+        b.composite_construct(ret_ty, &words)
+    }
+
+    /// `n` dwords at `base + offset` under the bound `len` (whole access: all or zeros), as
+    /// one value of up to four dwords (`i32` / `v{n}i32`) or, past four, `v4i32` chunks: one
+    /// compare, one branch, one vector load per 16 bytes and one `OpPhi` per chunk.
+    fn load_chunks(&mut self, b: &mut Builder, base: Id, len: Id, offset: Id, n: u8) -> Vec<Id> {
+        let width = n.min(4);
+        let ty = self.guarded_load_ret_ty(b, width);
         let zero = b.constant_i32(0);
-        let zero_ret = if n == 1 { zero } else { b.constant_composite(ret_ty, &[zero; 16][..usize::from(n)]) };
+        let zero_ty = if width == 1 { zero } else { b.constant_composite(ty, &[zero; 4][..usize::from(width)]) };
         let ok = self.view_fits(b, len, offset, u32::from(n) * DWORD);
         let before = b.at(b.current_label().expect("inside a block"));
         let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
@@ -207,48 +266,61 @@ impl Emitter<'_> {
         b.branch_conditional(ok, then_block, merge_block);
         b.label(then_label);
         self.block = then_label;
-        let value = if n <= 4 {
-            // One load of the whole value (`i32` / `v{n}i32`) at `base + offset`.
-            let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ret_ty);
-            let at = self.byte_pointer(b, ptr_ty, base, offset);
-            b.load_aligned(ret_ty, at, DWORD)
-        } else {
-            let array = self.physical_array(b);
-            let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-            let at = self.direct_ptr(b, ptr_ty, base);
-            let index = self.dword_index(b, offset);
-            let words: Vec<Id> = (0..n)
-                .map(|k| {
-                    let ptr = self.dword_pointer_at(b, at, index, k);
-                    let value = b.load_aligned(self.types.u32_, ptr, DWORD);
-                    b.bitcast(self.types.i32_, value)
-                })
-                .collect();
-            b.composite_construct(ret_ty, &words)
-        };
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ty);
+        let values: Vec<Id> = (0..u32::from(n / width))
+            .map(|k| {
+                let at = match (k, b.int32_value(offset)) {
+                    (0, _) => offset,
+                    (_, Some(c)) => b.constant_u32(c.wrapping_add(16 * k)),
+                    (_, None) => {
+                        let step = b.constant_u32(16 * k);
+                        b.iadd(self.types.u32_, offset, step)
+                    }
+                };
+                let at = self.byte_pointer(b, ptr_ty, base, at);
+                b.load_aligned(ty, at, DWORD)
+            })
+            .collect();
         b.branch(merge_block);
         b.label(merge_label);
         self.block = merge_label;
-        b.phi(ret_ty, &[(value, then_block), (zero_ret, before)])
+        values.into_iter().map(|v| b.phi(ty, &[(v, then_block), (zero_ty, before)])).collect()
     }
 
     /// A physical pointer of type `ptr_ty` to `base + (offset & !3)`: the dword the helpers'
     /// `offset >> 2` index names (a dword access ignores the offset's low bits).
     fn byte_pointer(&mut self, b: &mut Builder, ptr_ty: Id, base: Id, offset: Id) -> Id {
         let u64_ = b.int(64, false);
-        let mask = b.constant_u32(!3);
-        let offset = b.bitwise_and(self.types.u32_, offset, mask);
-        let wide = b.uconvert(u64_, offset);
+        let wide = match b.int32_value(offset) {
+            // A constant offset is aligned here; at 0 the base is the address.
+            Some(c) if c & !3 == 0 => return self.direct_ptr(b, ptr_ty, base),
+            Some(c) => b.constant_u64(u64::from(c & !3)),
+            None => {
+                let mask = b.constant_u32(!3);
+                let offset = b.bitwise_and(self.types.u32_, offset, mask);
+                b.uconvert(u64_, offset)
+            }
+        };
         let address = b.iadd(u64_, base, wide);
         self.direct_ptr(b, ptr_ty, address)
     }
 
     /// [`Self::load_dwords`] into `dst(0..n)`, under the bound (whole access: all `n` or zeros).
     pub(crate) fn view_load(&mut self, b: &mut Builder, base: Id, offset: Id, n: u8, dst: impl Fn(u8) -> Reg) {
-        let value = self.load_dwords(b, base, offset, n);
-        for k in 0..n {
-            let elem = if n == 1 { value } else { b.composite_extract(self.types.i32_, value, u32::from(k)) };
-            self.store_i32(b, dst(k), elem);
+        let Some(len) = self.bound_for(base) else {
+            let value = self.load_dwords(b, base, offset, n);
+            for k in 0..n {
+                let elem = if n == 1 { value } else { b.composite_extract(self.types.i32_, value, u32::from(k)) };
+                self.store_i32(b, dst(k), elem);
+            }
+            return;
+        };
+        let width = n.min(4);
+        for (c, value) in self.load_chunks(b, base, len, offset, n).into_iter().enumerate() {
+            for k in 0..width {
+                let elem = if width == 1 { value } else { b.composite_extract(self.types.i32_, value, u32::from(k)) };
+                self.store_i32(b, dst(c as u8 * width + k), elem);
+            }
         }
     }
 

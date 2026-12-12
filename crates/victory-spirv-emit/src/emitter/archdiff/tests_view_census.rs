@@ -11,15 +11,17 @@ use victory_spirv::parse::{parse, read_string};
 
 use super::archive;
 
-#[derive(Default, Clone, Copy)]
-struct Cost {
-    insts: usize,
-    guarded: usize,
-    checks: usize,
-    resolves: usize,
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct Cost {
+    pub insts: usize,
+    pub guarded: usize,
+    pub checks: usize,
+    pub resolves: usize,
+    /// Every `OpFunctionCall`.
+    pub calls: usize,
 }
 
-fn cost(module: &[u8]) -> Option<Cost> {
+pub(super) fn cost(module: &[u8]) -> Option<Cost> {
     let list = parse(module)?;
     let mut names = std::collections::HashMap::new();
     for i in &list {
@@ -40,6 +42,7 @@ fn cost(module: &[u8]) -> Option<Cost> {
             x => {
                 c.insts += 1;
                 if x == Op::FunctionCall as u32 {
+                    c.calls += 1;
                     let name = names.get(&i.operands()[2]).map_or("", String::as_str);
                     if name.starts_with("guarded_") {
                         c.guarded += 1;

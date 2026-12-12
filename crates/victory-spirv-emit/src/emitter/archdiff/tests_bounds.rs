@@ -188,6 +188,42 @@ fn the_smem_check_alone_bounds_every_scalar_buffer_load() {
     assert!(!scalar.is_empty() && scalar.len() <= straddle.len(), "{scalar:#?}");
 }
 
+/// `VICTORY_VIEW_DIRECT` keeps every answer of the default (`VICTORY_SMEM_BOUNDS=whole`, loads
+/// unbounded by length) and of `VICTORY_LOAD_BOUNDS=1`: the same cases differ from the
+/// reference, scalar and vector, with no guarded load left in the scalar path.
+#[test]
+fn view_direct_keeps_every_bounded_answer() {
+    for (on, smem) in [(false, SmemMode::Whole), (true, SmemMode::Exact), (false, SmemMode::Off)] {
+        crate::emitter::view_direct::force(Some(false));
+        let (agreed_off, failures_off) = sweep_with(on, smem);
+        crate::emitter::view_direct::force(Some(true));
+        let (agreed_on, failures_on) = sweep_with(on, smem);
+        crate::emitter::view_direct::force(None);
+        println!("load bounds {on} smem {smem:?}: off {agreed_off} agreed, on {agreed_on}");
+        assert_eq!(failures_off, failures_on, "load bounds {on} smem {smem:?}");
+        assert_eq!(agreed_off, agreed_on);
+    }
+    // The default scalar path takes the bound: no guarded call left.
+    let cases = [
+        ("s_buffer_load_dwordx4", false, true),
+        ("s_buffer_load_dwordx4", true, false),
+        ("s_buffer_load_dwordx16", true, false),
+        ("buffer_load_dwordx4", true, false),
+    ];
+    for (op, side, want) in cases {
+        crate::emitter::view_direct::force(Some(side));
+        let p = match op {
+            "s_buffer_load_dwordx4" => sbuf(10, 36, Some(5)),
+            "s_buffer_load_dwordx16" => sbuf(12, 36, Some(5)),
+            _ => mubuf(14, 2, false, 0, 0x80),
+        };
+        let t = victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_program(&p)).expect("translates");
+        crate::emitter::view_direct::force(None);
+        let c = super::tests_view_census::cost(&t.spirv).expect("parses");
+        assert_eq!(c.guarded > 0, want, "op {op} view direct {side}: {c:?}");
+    }
+}
+
 #[test]
 fn out_of_range_loads_agree_with_the_reference() {
     let listing = victory_shader::gfx10::decode(&mubuf(14, 2, false, 6, 0x84).code).unwrap();
