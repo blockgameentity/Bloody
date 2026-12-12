@@ -892,6 +892,9 @@ mod linked;
 /// `victory precompile`'s pipeline-library step.
 pub use linked::precompile as library_precompile;
 pub mod async_make;
+mod async_pool;
+mod known_hot;
+mod lane_borrow;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;
 pub mod bg_precompile;
@@ -922,6 +925,8 @@ mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;
 mod big_gate;
+mod driver_gate;
+mod driver_retry;
 mod compute_poison;
 mod storage_textures;
 mod textures;
