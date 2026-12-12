@@ -339,6 +339,9 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     };
     // The address first and always: it is valid for the GPU whatever happens
     // to the texture (H1: a deferred descriptor with no address froze the GPU).
+    // The retire epoch is read first: a retire of `buf`'s import between here
+    // and the index note reopens the slot (`stamp_index`).
+    let since = super::stamp_index::epoch();
     let dev_addr = match target_host {
         Some(buf) if buf >= 0x10000 => {
             let _ = crate::resource::import_span(buf, u64::from(byte_size));
@@ -444,12 +447,15 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             return Stamp::Nothing;
         }
         match tex_lazy::owe(slot_addr, want, dev_addr) {
-            tex_lazy::OweOutcome::Owed => return Stamp::Owed,
+            tex_lazy::OweOutcome::Owed => {
+                note_stamped(slot_addr, dev_addr, target_host, since);
+                return Stamp::Owed;
+            }
             tex_lazy::OweOutcome::Retry => {
                 if crate::descriptor::record_at(slot_addr) == Some(words) {
                     tex_lazy::store_slot(slot_addr, 0);
                 }
-                note_stamped(slot_addr, dev_addr);
+                note_stamped(slot_addr, dev_addr, target_host, since);
                 return Stamp::Retry;
             }
             tex_lazy::OweOutcome::Refused => {
@@ -462,7 +468,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
         write_words(slot_addr, dev_addr, byte_size, word6);
     }
-    note_stamped(slot_addr, dev_addr);
+    note_stamped(slot_addr, dev_addr, target_host, since);
     if retry_placed {
         Stamp::Retry
     } else if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {
@@ -478,7 +484,11 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
 /// same address) is invisible otherwise. Only a stamp that did *not* survive is
 /// a warning: a correct one is every slot of every frame, and 2000 of those
 /// lines pushed a run's real error out of `report.txt`'s `last output`.
-fn note_stamped(slot_addr: u64, dev_addr: u64) {
+fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: u64) {
+    // Indexed by the title address the device address was resolved from, so a
+    // retire of that import stamps the slot again (`stamp_index`).
+    let target = if dev_addr != 0 { target_host.filter(|&t| t >= 0x10000).unwrap_or(0) } else { 0 };
+    super::stamp_index::note(slot_addr, target, since);
     if dev_addr == 0 {
         return;
     }

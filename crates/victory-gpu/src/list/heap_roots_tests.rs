@@ -163,3 +163,61 @@ fn retiring_matching_heap_clears_range_and_resets_state() {
     assert_eq!(RANGE.1.load(Ordering::Relaxed), 0);
     assert_eq!(HEAP.lock().start, 0);
 }
+
+/// `bs3`: a buffer descriptor stamped `Done` kept the device address of an
+/// import that was retired later (the instance buffer's slot `0xf4700220` held
+/// `0x13420000`, a hole in the guard table), because a `Done` slot is looked at
+/// again only when its title words change. A retire now reopens exactly the
+/// slots stamped from it, and the next publish gives them the new address.
+#[test]
+fn a_retired_import_gets_its_heap_slots_stamped_again_and_no_others() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
+    use crate::descriptor::View;
+    use crate::resource::{hold_import, retire_imports};
+    let mut mem = vec![[0u32; 8]; 4];
+    let start = mem.as_mut_ptr() as u64;
+    let (buf_a, buf_b) = (vec![0u8; 8192], vec![0u8; 8192]);
+    let a = (buf_a.as_ptr() as u64 + 4095) & !4095;
+    let b = (buf_b.as_ptr() as u64 + 4095) & !4095;
+    hold_import(a, 4096, 0xA1, 0x1000_0000);
+    hold_import(b, 4096, 0xB1, 0x2000_0000);
+    crate::descriptor::test_record(start, View::Constant(a + 0x40, 256));
+    crate::descriptor::test_record(start + 32, View::Constant(b + 0x80, 256));
+    RANGE.0.store(start, Ordering::Relaxed);
+    RANGE.1.store(start + 4 * 32, Ordering::Relaxed);
+    RETRY.lock().clear();
+    // SAFETY: slot `i` of `mem`, alive for the test; the stamp writes `+16` through `start`.
+    let addr_at = |i: u64| unsafe { ((start + i * 32 + 16) as *const u64).read_unaligned() };
+
+    let mut heap = heap_over(&mem);
+    let stamp_all = |heap: &mut Heap| -> Vec<usize> {
+        let (jobs, _) = heap.gather();
+        for j in &jobs {
+            let state = match stamp_slot_with(heap.start + j.i as u64 * 32, Some(j.words)) {
+                Stamp::Done => State::Done,
+                Stamp::Owed => State::Deferred,
+                Stamp::Nothing | Stamp::Retry => State::Open,
+            };
+            heap.seen[j.i] = (j.words, state);
+        }
+        jobs.iter().map(|j| j.i).filter(|&i| i < 2).collect()
+    };
+    assert_eq!(stamp_all(&mut heap), [0, 1]);
+    assert_eq!((addr_at(0), addr_at(1)), (0x1000_0040, 0x2000_0080));
+    assert!(stamp_all(&mut heap).is_empty(), "stamped slots are left alone");
+
+    // The import behind slot 0 is retired and made again elsewhere.
+    assert_eq!(retire_imports(a, a + 4096), 1);
+    hold_import(a, 4096, 0xA2, 0x3000_0000);
+    assert_eq!(stamp_all(&mut heap), [0], "only the slot stamped from the retired import");
+    assert_eq!(addr_at(0), 0x3000_0040, "the live import's address");
+    assert_eq!(addr_at(1), 0x2000_0080, "the other import's slot is untouched");
+    assert!(stamp_all(&mut heap).is_empty());
+
+    retire_imports(a, a + 4096);
+    retire_imports(b, b + 4096);
+    RANGE.0.store(0, Ordering::Relaxed);
+    RANGE.1.store(0, Ordering::Relaxed);
+    RETRY.lock().clear();
+}
