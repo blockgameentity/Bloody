@@ -268,6 +268,9 @@ pub fn warm(
     {
         victory_shaders::names::install(victory_shaders::names::index_path(&cfg).ok(), &archive);
     }
+    // A run with ray tracing off never binds these (`pc_graphics::is_rt_shader_skipped`), and a
+    // `CS_RaytracingResolve` giant costs a warm 20-25 min of compiling (warmd-b4, 2026-12-12).
+    let entries = crate::warm_pipelines::without_rt_when_off(entries, crate::run::pc_graphics::PcGraphicsConfig::load().raytracing);
     crate::warm_pipelines::build(&entries, kept.into_inner(), threads)?;
     Ok(())
 }
