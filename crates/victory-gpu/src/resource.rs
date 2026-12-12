@@ -282,6 +282,7 @@ pub(crate) struct AllocationInfo {
 }
 
 mod snapshot;
+mod overlay;
 pub(crate) use snapshot::{ImportRange, import_ranges, read_mirror};
 
 #[cfg(test)]
@@ -1011,8 +1012,13 @@ pub(crate) fn apply_deferred_retracts() {
         DEFERRED_COUNT.store(0, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *q)
     };
+    for &(va, len) in &list {
+        overlay::remove(&mut all, va, va + len);
+    }
+    drop(all);
+    // A slot restamped between the retract and now took the old window's address.
     for (va, len) in list {
-        all.remove(va..va + len);
+        crate::list::heap_roots::on_import_retired(va, va + len);
     }
 }
 
@@ -1114,7 +1120,11 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     if retired_held > 0 || retire_start < start || retire_end > end {
         crate::list::table_cache::bump_generation();
     }
-    crate::list::heap_roots::on_import_retired(retire_start, retire_end);
+    // Each removed import's whole range changed its device address, not only the
+    // remapped pages: a slot stamped from anywhere in it is stale (`stamp_index`).
+    for r in &ranges {
+        crate::list::heap_roots::on_import_retired(r.start, r.end);
+    }
     ranges.len() as u64
 }
 
@@ -1150,6 +1160,14 @@ fn register_import(
                 suffix = Some((end..r.end, (old_buf, old_dev + delta, old_into + delta)));
             }
             if r.start == base {
+                // The old import at `base` is replaced below (`held.insert(base, ..)`), but a
+                // tail of it past `end` stays in the table as the suffix: it keeps the memory
+                // alive, or that suffix names freed memory once the old one is released.
+                if r.end > end
+                    && let Some(old_h) = held.get(&base).cloned()
+                {
+                    held.insert(end, old_h);
+                }
                 continue;
             }
             if r.start > base {
@@ -1230,12 +1248,22 @@ pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
 /// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
 /// chunk outlives every remap, and a remap only removes this entry.
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
-    IMPORTS.write().insert(
-        place.va_lo..place.va_hi,
-        (place.buffer, place.device, place.into),
-    );
+    // A window over part of another import keeps that import's tail right and its
+    // memory held; slots stamped from what the window moved are stamped again.
+    let (moved, orphans) = {
+        let mut all = IMPORTS.write();
+        let mut held = IMPORT_HELD.write();
+        let value = (place.buffer, place.device, place.into);
+        overlay::insert(&mut all, Some(&mut *held), place.va_lo, place.va_hi, value)
+    };
     IMPORT_MIN.fetch_min(place.va_lo, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(place.va_hi, std::sync::atomic::Ordering::Release);
+    for h in orphans {
+        crate::remap::retire_unlisted(h, 0);
+    }
+    for (lo, hi) in moved {
+        crate::list::heap_roots::on_import_retired(lo, hi);
+    }
 }
 
 /// The base of the imported range `address` sits in, for its offset.
@@ -3320,7 +3348,7 @@ pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
 /// heap (`buffer`, `device` address of `va`, `into` = offset of `va` in the
 /// buffer). Descriptors stamped from the old window are restamped.
 pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
-    IMPORTS.write().insert(va..va + len, (buffer, device, into));
+    let _ = overlay::insert(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
     crate::list::heap_roots::on_import_retired(va, va + len);
 }
 
@@ -3330,9 +3358,9 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
 /// the lock's next release when the lock is busy; the cached heap address is dropped at once.
 pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
     if may_wait {
-        IMPORTS.write().remove(va..va + len);
+        overlay::remove(&mut IMPORTS.write(), va, va + len);
     } else if let Some(mut all) = IMPORTS.try_write() {
-        all.remove(va..va + len);
+        overlay::remove(&mut all, va, va + len);
     } else {
         let mut q = DEFERRED_RETRACTS.lock();
         q.push((va, len));
