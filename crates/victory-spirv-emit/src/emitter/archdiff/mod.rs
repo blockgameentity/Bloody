@@ -34,6 +34,7 @@ mod capture_ps;
 mod capture_wg;
 mod capture_cs;
 mod capture_gbuf;
+mod capture_draws;
 mod census;
 mod tests;
 mod tests_atomic;

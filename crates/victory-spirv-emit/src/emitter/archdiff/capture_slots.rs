@@ -16,6 +16,7 @@ use victory_vulkan::capture::{CmdRec, Opened};
 /// The compute ring offset in force at `(sub, cmd)` (`ARCHDIFF_GRAPHICS=1`: the graphics one).
 fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
     let meta = &open.meta;
+    let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     let (mut ring, mut off, mut dynamic) = (None, None, None);
     let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     for c in open.submissions.get(sub)?.iter().take(cmd) {
