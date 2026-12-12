@@ -479,9 +479,10 @@ fn ds_swizzle_is_a_shuffle_in_quad_and_bitmask_mode() {
         ],
         4,
     );
-    // The rotation is a general permutation; the xor is its own operation (`lane_native`).
-    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
-    assert_eq!(count(&module, Op::GroupNonUniformShuffleXor), 1);
+    // Both are shuffles from a source lane picked inside EXEC (`shuffle_from_exec`): the xor
+    // keeps `lane_native`'s ShuffleXor only with `VICTORY_SWIZZLE_EXEC=0`.
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 2);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffleXor), 0);
     let instructions = parse(&module).expect("it parses");
     let declared = instructions
         .iter()
@@ -509,11 +510,10 @@ fn constant_lane_shapes_are_their_own_subgroup_ops() {
     if let Some(err) = validate(&module) {
         panic!("spirv-val: {err}");
     }
-    assert_eq!(count(&module, Op::GroupNonUniformQuadBroadcast), 2);
+    // The DPP is a ShuffleXor; the two swizzles read 0 from a source outside EXEC, so they
+    // take `shuffle_from_exec` (QuadBroadcast only with `VICTORY_SWIZZLE_EXEC=0`).
     assert_eq!(count(&module, Op::GroupNonUniformShuffleXor), 1);
-    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
-    let instructions = parse(&module).expect("it parses");
-    assert!(instructions.iter().any(|i| i.op == Op::Capability as u32 && i.operands[0] == 68));
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 2);
 }
 
 /// `ds_cmpst_rtn_b32 v3, v0, v1, v2` is one compare-exchange on LDS.
