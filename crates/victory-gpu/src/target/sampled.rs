@@ -197,6 +197,7 @@ pub(super) fn make(
     }
     let span_bytes = span(&desc, needed);
     crate::counters::memory::texture_made(ptr as u64, span_bytes);
+    super::tex_modes::made(&desc);
     if !desc.gpu_writable() {
         uploaded_with_phys(
             key,

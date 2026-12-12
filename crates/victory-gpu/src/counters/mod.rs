@@ -345,6 +345,7 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in victory_vulkan::component_mapping::counts() {
         out.push((format!("srv_swizzle.{name}"), n));
     }
+    out.extend(crate::target::tex_modes::counts());
     memory::fields(&mut out);
     // Called with no lock held: a provider may take locks of its own.
     let providers = PROVIDERS.lock().clone();

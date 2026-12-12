@@ -939,6 +939,9 @@ impl Layout {
     /// arithmetic takes. The pattern tables it reads are
     /// [`Layout::pattern_tables`]. `None` where `detile` would fail, and for
     /// layouts whose offsets do not fit 32 bits (the shader's arithmetic).
+    /// `None` for the XOR modes too: their address bits mix x, y and z, which
+    /// the shader's separable column/row tables cannot express (the CPU walks
+    /// them, `texture_xor_walk`).
     pub fn detile_params(&self, mip: u32, slice: u32) -> Option<DetileParams> {
         let m = self.mips.get(mip as usize)?;
         let first = if self.desc.dimension == Dimension::Tex3d {
@@ -949,7 +952,11 @@ impl Layout {
         } else {
             slice
         };
-        if first >= self.slices || !self.addressable() || self.size > u64::from(u32::MAX >> 1) {
+        if first >= self.slices
+            || !self.addressable()
+            || self.xor.is_some()
+            || self.size > u64::from(u32::MAX >> 1)
+        {
             return None;
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;

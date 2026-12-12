@@ -176,6 +176,12 @@ pub(crate) fn try_detile_gpu(
         FALLBACK_NO_LAYOUT.fetch_add(1, Relaxed);
         return false;
     }
+    // XOR modes have no separable column/row tables: the CPU walks them
+    // (`Layout::detile_params` refuses them too). Before any source import.
+    if layout.desc.swizzle.xor() {
+        FALLBACK_PARAMS.fetch_add(1, Relaxed);
+        return false;
+    }
     let reads = if base > 0 {
         layout.bytes_from(base)
     } else {
