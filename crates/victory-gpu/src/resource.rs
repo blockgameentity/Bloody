@@ -123,6 +123,20 @@ impl ResourceDesc {
         }
     }
 
+    /// The description with layout field `layout` (`0x100 | swizzle mode`).
+    #[cfg(test)]
+    pub(crate) fn with_layout(mut self, layout: u32) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// The description with `n` array slices (3D: depth).
+    #[cfg(test)]
+    pub(crate) fn with_depth_or_array(mut self, n: u16) -> Self {
+        self.depth_or_array_size = n;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_mips_and_flags(mut self, mips: u16, flags: u32) -> Self {
         self.mip_levels = mips;
@@ -449,11 +463,12 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// A texture's layout in console memory, as the console's layout library
-/// gives it (`victory-hle`'s `xg` serves the same): the description's
+/// A texture's dimension and swizzle mode as the console's layout library
+/// reads its description (`victory-hle`'s `xg` serves the same): the
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    use texture::{Dimension, Swizzle, TextureDesc};
+/// `None` for a buffer or a layout field of another shape.
+pub(crate) fn texture_mode(desc: &ResourceDesc) -> Option<(texture::Dimension, texture::Swizzle)> {
+    use texture::{Dimension, Swizzle};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
     const RENDER_TARGET: u32 = 1;
@@ -473,7 +488,14 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some((dimension, swizzle))
+}
+
+/// A texture's layout in console memory, as the console's layout library
+/// gives it, in the mode of [`texture_mode`].
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    let (dimension, swizzle) = texture_mode(desc)?;
+    let mut t = texture::Texture::new(&texture::TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -483,7 +505,18 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+    .ok()?;
+    // The pipe/bank XOR modes (`_X`, `_T`) are addressed with the console's
+    // pipes and packers, exactly as `victory-hle`'s `xg` texture computer
+    // lays them out for the title (its CPU tiling and the sizes it streams
+    // by): offsets from the texture's start, no per-surface pipe-bank XOR.
+    // Without it every XOR texture was refused by the detile and uploaded as
+    // its raw tiled bytes. Other modes are left as they are.
+    let pipes = crate::console::current().pipes();
+    for plane in &mut t.planes {
+        plane.layout.configure_xor(pipes);
+    }
+    Some(t)
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB

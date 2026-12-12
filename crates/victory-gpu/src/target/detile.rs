@@ -198,6 +198,7 @@ pub(super) fn detile_placed_cpu(
     };
 
     let Ok(all) = detiled_all else {
+        super::tex_modes::detile_failed(desc);
         log_fail("detile refused");
         return CpuDetiledLevels {
             mip0: (base == 0).then_some(None),

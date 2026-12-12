@@ -114,6 +114,9 @@ pub(crate) mod residency;
 pub(crate) mod shown;
 mod storage;
 pub(crate) mod texsrc;
+pub(crate) mod tex_modes;
+#[cfg(test)]
+mod xor_tests;
 pub(crate) use storage::{storage_placed_view, storage_view};
 pub(crate) mod warm_list;
 pub(crate) use level::{Level, refresh as refresh_level};

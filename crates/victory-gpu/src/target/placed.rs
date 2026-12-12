@@ -271,6 +271,7 @@ pub(crate) fn sampled_placed_view(
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
     }
     crate::counters::memory::texture_made(addr, span);
+    super::tex_modes::made(desc);
     super::warm_list::record(super::warm_list::WarmEntry {
         addr,
         width: img_desc.width,
