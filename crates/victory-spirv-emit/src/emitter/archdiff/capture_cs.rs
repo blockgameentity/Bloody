@@ -258,6 +258,7 @@ fn capture_cs() {
             block[62] = header;
         }
         rec.cap.block = block;
+        rec.cap.pd.job = job.hash[..8].to_owned();
         let groups = match job.groups {
             Groups::Direct(g) => g,
             Groups::Indirect(Some(a)) => [0, 4, 8].map(|o| rec.load(a + o, 4) as u32),
@@ -300,6 +301,7 @@ fn capture_cs() {
         );
     }
     rec.cap.pd.report("chain");
+    rec.cap.pd.report_views("chain");
     let mut nonzero = 0;
     for (k, (ci, a)) in draws.iter().enumerate() {
         let args = a.map(|a| [0, 4, 8].map(|o| rec.load(a + o, 4) as u32));

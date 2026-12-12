@@ -58,6 +58,7 @@ fn capture_wg() {
             cap.block[62] = header;
         }
         cap.install_real(header);
+        cap.pd.job = mesh[..8].to_owned();
     } else if env("ARCHDIFF_GUARD", 0) != 0 {
         let header = 0x7000_0000;
         if cap.block.len() > 62 {
@@ -122,6 +123,7 @@ fn capture_wg() {
     if real {
         println!("digest outputs {mesh}: {outputs:016x}");
         cap.pd.report(&mesh);
+        cap.pd.report_views(&mesh);
     }
 }
 

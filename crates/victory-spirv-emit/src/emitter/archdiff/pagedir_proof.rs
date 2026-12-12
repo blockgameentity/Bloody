@@ -57,7 +57,20 @@ pub(super) struct Probe {
     pub(super) loads: HashMap<usize, u64>,
     pub(super) stores: HashMap<usize, u64>,
     pub(super) refusals: HashMap<usize, u64>,
+    /// `VICTORY_VIEW_BOUNDED_LOADS` census ([`Probe::loaded`]): the job running now, each
+    /// invocation's view slot being read `(slot, len, dev lo)` and its last resolved view
+    /// `(slot, dev, len)`.
+    pub(super) job: String,
+    view_read: HashMap<usize, (u64, u32, u64)>,
+    last_view: HashMap<usize, (u64, u64, u32)>,
+    /// Loads past a view's stamped length, by `(job, dev, len)`: `(loads, furthest end, slot)`.
+    pub(super) past_len: BTreeMap<(String, u64, u32), (u64, u64, u64)>,
+    /// Data loads attributed to a resolved view (inside or past it).
+    pub(super) view_loads: u64,
 }
+
+/// How far past a view's base a load is still taken as that view's (an import window).
+const VIEW_REACH: u64 = 64 << 20;
 
 fn mix(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15
@@ -148,6 +161,56 @@ impl Probe {
             *h = mix(mix(*h, address), u64::from(bytes));
         }
         None
+    }
+
+    /// A data load and the value it read: follows the view resolve (`resolve_table_address`
+    /// reads the slot's tag at `+0`, length at `+12`, address at `+16`/`+20`) and attributes
+    /// the invocation's next loads near that address to the view; one ending past a non-zero
+    /// length is what `VICTORY_VIEW_BOUNDED_LOADS=1` turns into zero.
+    pub(super) fn loaded(&mut self, inv: usize, address: u64, bytes: u32, value: u64) {
+        if bytes == 4 && value == u64::from(super::super::memory_guard::VIEW_TAG) {
+            self.view_read.insert(inv, (address, 0, 0));
+            return;
+        }
+        if let Some(r) = self.view_read.get_mut(&inv) {
+            match address.wrapping_sub(r.0) {
+                12 => return r.1 = value as u32,
+                16 => return r.2 = value & 0xffff_ffff,
+                20 => {
+                    let (slot, len, lo) = *r;
+                    self.view_read.remove(&inv);
+                    self.last_view.insert(inv, (slot, lo | (value << 32), len));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(&(slot, dev, len)) = self.last_view.get(&inv) else { return };
+        if address < dev || address - dev >= VIEW_REACH {
+            return;
+        }
+        self.view_loads += 1;
+        let end = address - dev + u64::from(bytes);
+        if len != 0 && end > u64::from(len) {
+            let e = self.past_len.entry((self.job.clone(), dev, len)).or_insert((0, 0, slot));
+            e.0 += 1;
+            e.1 = e.1.max(end);
+        }
+    }
+
+    /// The census of [`Probe::loaded`].
+    pub(super) fn report_views(&self, what: &str) {
+        let past: u64 = self.past_len.values().map(|v| v.0).sum();
+        println!(
+            "views {what}: {} loads through resolved views, {past} past the stamped length in {} views",
+            self.view_loads,
+            self.past_len.len()
+        );
+        let mut v: Vec<_> = self.past_len.iter().collect();
+        v.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
+        for ((job, dev, len), (n, end, slot)) in v.iter().take(30) {
+            println!("  {job} view {dev:#x} len {len:#x} (slot {slot:#x}): {n} loads past it, reading up to byte {end:#x}");
+        }
     }
 
     /// A store the hooks saw (not the refusal counter's).

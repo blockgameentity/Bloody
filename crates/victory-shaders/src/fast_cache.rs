@@ -116,6 +116,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VIEW_HEAP_LIMIT",
     // `1`: the pointer guard admits through the page directory (`emitter/ptr_pagedir.rs`).
     "VICTORY_PTR_PAGEDIR",
+    // `1`: a load through a table view past its stamped byte length reads 0 (`emitter/memory_guard.rs`).
+    "VICTORY_VIEW_BOUNDED_LOADS",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

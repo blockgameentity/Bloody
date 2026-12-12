@@ -120,14 +120,16 @@ impl Hooks for Captured {
         if let Some(t) = self.trace.as_mut() {
             t.push((self.current, address, bytes));
         }
-        match self.bytes_at(address, bytes as usize) {
+        let v = match self.bytes_at(address, bytes as usize) {
             Some(b) => b.iter().enumerate().fold(0, |v, (k, x)| v | u64::from(*x) << (8 * k)),
             None => {
                 self.misses += 1;
                 self.first_miss.get_or_insert(address);
                 0
             }
-        }
+        };
+        self.pd.loaded(self.current, address, bytes, v);
+        v
     }
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
         if self.header != 0 && address == self.header + 8 {

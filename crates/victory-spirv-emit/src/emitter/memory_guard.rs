@@ -60,6 +60,7 @@ pub(crate) struct HelperFns {
     pub refused: Option<Id>,
     pub search: Option<Id>,
     pub resolve_table: Option<Id>,
+    pub resolve_bounded: Option<Id>,
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
     pub texbuf: Option<Id>,
@@ -192,10 +193,8 @@ impl<'a> Emitter<'a> {
         let zero = b.constant_u32(0);
         self.add_smem_offset(b, inst, zero, imm, soffset)
     }
-    /// Reads the 64-bit buffer device address stored at `table_addr + 16`,
-    /// returning `0` if the table's root parameter is null, via the per-module
-    /// `resolve_table_address` helper function.
-    ///
+    /// Reads the 64-bit buffer device address stored at `table_addr + 16` (`0` for a
+    /// null table root) through the per-module `resolve_table_address` helper.
     /// When `allow_raw_fallback` is `false` (used for stores and atomics), a
     /// slot that does not carry the `"vVIE"` view tag resolves to `0`, and any
     /// write past the stamped buffer byte length at `+12` (`access_end > byte_len`)
@@ -359,11 +358,11 @@ impl<'a> Emitter<'a> {
     }
 
     /// Emits the body of the per-module `resolve_table_address` helper `OpFunction`.
-    fn emit_resolve_table_fn(&mut self, b: &mut Builder, fn_id: Id) {
+    pub(super) fn emit_resolve_table_fn(&mut self, b: &mut Builder, fn_id: Id, bounded: bool) {
         let u64_ = b.int(64, false);
         let (function, params) = b.function_with_params_at(
             fn_id,
-            "resolve_table_address",
+            if bounded { "resolve_table_bounded" } else { "resolve_table_address" },
             u64_,
             &[u64_, self.types.u32_, self.types.bool_, self.types.u32_],
             self.helper_control(),
@@ -426,7 +425,7 @@ impl<'a> Emitter<'a> {
         let within = b.ule(self.types.bool_, access_end, byte_len);
         let len_ok = b.logical_or(self.types.bool_, no_len, within);
         let store_in_bounds = b.logical_and(self.types.bool_, end_nz, len_ok);
-        let bounds_ok = b.logical_or(self.types.bool_, allow_fallback, store_in_bounds);
+        let bounds_ok = if bounded { store_in_bounds } else { b.logical_or(self.types.bool_, allow_fallback, store_in_bounds) };
         let bounded_dev = b.select(u64_, bounds_ok, dev_addr, zero64);
         let fallback_addr = b.select(u64_, allow_fallback, table_u64, zero64);
         let chosen = b.select(u64_, is_view, bounded_dev, fallback_addr);
@@ -463,7 +462,10 @@ impl<'a> Emitter<'a> {
             }
         }
         if let Some(id) = self.helpers.resolve_table {
-            self.emit_resolve_table_fn(b, id);
+            self.emit_resolve_table_fn(b, id, false);
+        }
+        if let Some(id) = self.helpers.resolve_bounded {
+            self.emit_resolve_table_fn(b, id, true);
         }
         if let Some(id) = self.helpers.resolve_stride {
             self.emit_resolve_stride_fn(b, id);

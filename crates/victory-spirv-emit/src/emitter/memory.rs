@@ -114,6 +114,13 @@ impl<'a> Emitter<'a> {
                 }
                 (base_u64, offset)
             }
+            // `VICTORY_VIEW_BOUNDED_LOADS`: zero past the view's stamped byte length.
+            AccessBase::Table(table_addr) if super::view_bounds::enabled() => {
+                let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
+                let span = b.constant_u32(u32::from(n) * DWORD);
+                let end = self.access_end(b, offset, span);
+                (self.resolve_table_bounded(b, inst, table_addr, end)?, offset)
+            }
             AccessBase::Table(table_addr) => {
                 let zero = b.constant_u32(0);
                 let base_u64 = self.resolve_table_address(b, inst, table_addr, true, zero)?;
@@ -203,6 +210,7 @@ impl<'a> Emitter<'a> {
         let access_base = self.access_base(inst)?;
         let default_stride = b.constant_u32(u32::from(n) * DWORD);
         let allow_fallback = !storing && rmw.is_none();
+        let bounded_load = allow_fallback && super::view_bounds::enabled();
         // Resolve the view's element stride once when `idxen` or MUBUF
         // `buffer_{load,store}_format_*` needs it (e.g. `buffer_store_format_xyzw`
         // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
@@ -211,7 +219,7 @@ impl<'a> Emitter<'a> {
         let table_stride = if (*idxen || is_mubuf_format)
             && let AccessBase::Table(table_addr) = access_base
         {
-            if allow_fallback {
+            if allow_fallback && !bounded_load {
                 let (base, stride) =
                     self.resolve_table_load_and_stride(b, inst, table_addr, default_stride)?;
                 resolved_table_base = Some(base);
@@ -286,6 +294,13 @@ impl<'a> Emitter<'a> {
             AccessBase::Table(table_addr) => {
                 if let Some(base) = resolved_table_base {
                     base
+                } else if bounded_load {
+                    let span = match super::subdword::sub_kind(name) {
+                        Some(sub) => b.constant_u32(sub.bits / 8),
+                        None => format_span.unwrap_or(default_stride),
+                    };
+                    let end = self.access_end(b, offset, span);
+                    self.resolve_table_bounded(b, inst, table_addr, end)?
                 } else {
                     let access_end = if allow_fallback {
                         b.constant_u32(0)
