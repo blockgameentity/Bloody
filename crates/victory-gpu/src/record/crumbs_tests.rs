@@ -137,7 +137,8 @@ fn in_flight_indirect_commands_show_their_argument_words_and_root_block() {
         }
     };
     let root = |offset: u64, dwords: usize| -> Option<Vec<u32>> { (offset == 0x400).then(|| (0..dwords as u32).map(|w| w + 0x10).collect()) };
-    let peek = Peek { args: &args, root: &root };
+    let place = |buffer: u64, offset: u64| if (buffer, offset) == (0xb0, 0x10) { " in=vram-chunk" } else { "" };
+    let peek = Peek { args: &args, root: &root, place: &place };
     let d = decode_all(V, "graphics", &lists, &read, &label, &peek);
     assert_eq!(d.in_flight.len(), 3, "{:?}", d.in_flight);
     assert_eq!(
@@ -146,7 +147,7 @@ fn in_flight_indirect_commands_show_their_argument_words_and_root_block() {
     );
     assert_eq!(ROOT_WORDS, 8);
     // Five words per indexed record, no group total; the ring did not answer for 0x800.
-    assert_eq!(d.in_flight[1], "list #0 cmd 5 draw_indexed_indirect args=0xb0@0x10*2 args=[1,2,3,4,5] p90");
+    assert_eq!(d.in_flight[1], "list #0 cmd 5 draw_indexed_indirect args=0xb0@0x10*2 args=[1,2,3,4,5] in=vram-chunk p90");
     assert!(d.in_flight[2].contains("args=0xee@0x0*1 args=unreadable(no import holds the buffer) pc0 root@0x400="), "{}", d.in_flight[2]);
     assert!(d.lines.iter().any(|l| l.starts_with("breadcrumbs in flight: list #0 cmd 2 dispatch_indirect") && l.contains("args=[2684471200,1,1]")));
 }
