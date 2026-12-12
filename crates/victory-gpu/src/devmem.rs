@@ -204,9 +204,7 @@ pub(crate) fn bitmap_fields(out: &mut Vec<(String, u64)>) {
 /// 2 MiB bucket the range touches holds a protected granule (bucket collisions included).
 pub(crate) fn host_may_read(addr: u64, len: u64) -> bool {
     let Some(trap) = host::TRAP.get() else { return true };
-    const BUCKET: u64 = 2 << 20;
-    let end = addr.saturating_add(len.max(1));
-    (addr / BUCKET..end.div_ceil(BUCKET)).all(|b| !trap.is_watched(b * BUCKET))
+    !crate::phys::vram::span_watched(trap, addr, addr.saturating_add(len.max(1)))
 }
 
 /// The signal hook's answer; false while the executor is off.

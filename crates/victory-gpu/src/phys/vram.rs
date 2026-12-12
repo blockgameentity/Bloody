@@ -306,9 +306,9 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
         return Some(end);
     }
     let Some(trap) = crate::devmem::host::TRAP.get() else { return Some(end) };
-    // Lock-free first: no watched 2 MiB bucket in the span, nothing to cap.
-    const BUCKET: u64 = 2 << 20;
-    if !(address / BUCKET..end.div_ceil(BUCKET)).any(|b| trap.is_watched((b * BUCKET).max(address))) {
+    // Lock-free first: no watched 2 MiB bucket in the span, nothing to cap (a GiB of span per
+    // load; `VICTORY_READABLE_SCAN=1`: every bucket, as before).
+    if !span_watched(trap, address, end) {
         return Some(end);
     }
     let capped = BOOK.lock().readable_end(address, end);
@@ -316,6 +316,16 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
         bump(23, 1);
     }
     Some(capped)
+}
+
+/// Whether any 2 MiB bucket of `start..end` holds a protected granule.
+pub(crate) fn span_watched(trap: &victory_devmem::park::Trap, start: u64, end: u64) -> bool {
+    static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SCAN.get_or_init(|| std::env::var_os("VICTORY_READABLE_SCAN").is_some_and(|v| v == "1")) {
+        const BUCKET: u64 = 2 << 20;
+        return (start / BUCKET..end.div_ceil(BUCKET)).any(|b| trap.is_watched((b * BUCKET).max(start)));
+    }
+    trap.any_watched(start, end)
 }
 
 fn start_tick() {
