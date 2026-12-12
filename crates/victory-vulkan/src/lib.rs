@@ -27,6 +27,7 @@ mod cache_merge;
 pub mod checkpoints;
 pub mod command;
 pub mod copy_memory;
+pub mod component_mapping;
 pub mod copy_region;
 pub mod defrag;
 pub mod depth_copy;
