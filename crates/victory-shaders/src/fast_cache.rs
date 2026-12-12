@@ -91,6 +91,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GVN_ROOT",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_SPARSE_DIRECT",
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    "VICTORY_LOAD_BOUNDS",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

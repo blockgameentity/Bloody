@@ -28,6 +28,20 @@ pub enum Side {
     Stamped,
 }
 
+/// A bounded view in descriptor 0 of every table window (`tests_bounds.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct View0 {
+    /// Element stride (structured) or 4 (raw: the stamp's word, the V# has 0).
+    pub stride: u32,
+    pub byte_len: u32,
+    /// Raw (`OOB_SELECT` 3, `NUM_RECORDS` in bytes) or structured (1, elements).
+    pub raw: bool,
+}
+
+thread_local! {
+    pub static VIEW0: std::cell::Cell<Option<View0>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     /// A test's data words in place of the seeded ones, repeating by word
     /// address: edge values (`-32768`, a full 10-bit field) that random data
@@ -99,13 +113,28 @@ impl Mem {
                 // at `g` reads its address from the next granule, so that
                 // granule holds `D(g)`.
                 let base = Mem::data_base(p, if self.side == Side::Native { g + 1 } else { g });
+                if let Some(v) = VIEW0.with(std::cell::Cell::get) {
+                    // Descriptor 0 is a bounded view: the native V# D3D12 builds for
+                    // it, and the host's stamp (length at +12, stride at +24).
+                    let hi = (base >> 32) as u32;
+                    match (self.side, g, pos) {
+                        (Side::Native, 0, 1) => return hi | if v.raw { 0 } else { v.stride << 16 },
+                        (Side::Native, 0, 2) => return if v.raw { v.byte_len } else { v.byte_len / v.stride.max(1) },
+                        (Side::Native, 0, 3) => return victory_isa_ref::buffer::Vsharp::with_oob(0x0002_4fac, if v.raw { 3 } else { 1 }),
+                        (Side::Stamped, 0, 3) => return v.byte_len,
+                        (Side::Stamped, 1, 2) => return v.stride,
+                        _ => {}
+                    }
+                }
                 return match (self.side, pos) {
                     (_, 0) => base as u32,
                     (Side::Native, 1) => (base >> 32) as u32 | 4 << 16,
                     (Side::Stamped, 1) => (base >> 32) as u32,
                     (Side::Stamped, 2) => 4,
                     (Side::Native, 2) => u32::MAX,
-                    (Side::Native, _) => 0x0002_4fac,
+                    // `OOB_SELECT` 1 with `NUM_RECORDS` all ones: never out of range,
+                    // as the stamp's length 0 (not bounded) says.
+                    (Side::Native, _) => 0x1002_4fac,
                     (Side::Stamped, _) => 0,
                 };
             }

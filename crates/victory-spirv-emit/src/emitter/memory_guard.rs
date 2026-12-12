@@ -62,6 +62,7 @@ pub(crate) struct HelperFns {
     pub resolve_table: Option<Id>,
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
+    pub resolve_bounds: Option<Id>,
     pub texbuf: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
@@ -298,66 +299,6 @@ impl<'a> Emitter<'a> {
         Ok((addr, stride))
     }
 
-    /// Emits the body of the per-module `resolve_table_stride` helper `OpFunction`.
-    fn emit_resolve_stride_fn(&mut self, b: &mut Builder, fn_id: Id) {
-        let u64_ = b.int(64, false);
-        let (function, params) = b.function_with_params_at(
-            fn_id,
-            "resolve_table_stride",
-            self.types.u32_,
-            &[u64_, self.types.u32_, self.types.u32_],
-            self.helper_control(),
-        );
-        self.block = function.entry.label;
-        self.decls_at = Some(b.function_len());
-        let [table_u64, table_off, default_stride] = [params[0], params[1], params[2]];
-        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
-        let zero32 = b.constant_u32(0);
-        let out_var = self.new_variable(b, self.types.u32_);
-        b.store(out_var, default_stride);
-
-        let live = b.uge(self.types.bool_, table_u64, min_addr);
-        let ok = match self.ptr_check {
-            None => live,
-            Some(check) => {
-                // Reads tag at +0 and stamped stride at +24 (28 bytes total).
-                let inside = self.ptr_check_admits(b, check, table_u64, table_off, 28);
-                b.logical_and(self.types.bool_, live, inside)
-            }
-        };
-        let then_label = b.reserve_label().label;
-        let merge_label = b.reserve_label().label;
-        let then_block = b.at(then_label);
-        let merge_block = b.at(merge_label);
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(ok, then_block, merge_block);
-
-        b.label(then_label);
-        self.block = then_label;
-        let array = self.physical_array(b);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = self.direct_ptr(b, ptr_ty, table_u64);
-        let tag_ptr = self.dword_pointer(b, base, table_off, 0);
-        let tag = b.load_aligned(self.types.u32_, tag_ptr, DWORD);
-        let want_tag = b.constant_u32(VIEW_TAG);
-        let is_view = b.iequal(self.types.bool_, tag, want_tag);
-        let off24 = b.constant_u32(SLOT_STRIDE_OFFSET);
-        let at24 = b.iadd(self.types.u32_, table_off, off24);
-        let stride_ptr = self.dword_pointer(b, base, at24, 0);
-        let stride = b.load_aligned(self.types.u32_, stride_ptr, DWORD);
-        let nonzero = b.inotequal(self.types.bool_, stride, zero32);
-        let use_stamped = b.logical_and(self.types.bool_, is_view, nonzero);
-        let chosen = b.select(self.types.u32_, use_stamped, stride, default_stride);
-        b.store(out_var, chosen);
-        b.branch(merge_block);
-
-        b.label(merge_label);
-        self.block = merge_label;
-        let result = b.load(self.types.u32_, out_var);
-        b.return_value(result);
-        b.end_function(function);
-    }
-
     /// Emits the body of the per-module `resolve_table_address` helper `OpFunction`.
     fn emit_resolve_table_fn(&mut self, b: &mut Builder, fn_id: Id) {
         let u64_ = b.int(64, false);
@@ -467,6 +408,9 @@ impl<'a> Emitter<'a> {
         }
         if let Some(id) = self.helpers.resolve_stride {
             self.emit_resolve_stride_fn(b, id);
+        }
+        if let Some(id) = self.helpers.resolve_bounds {
+            self.emit_resolve_bounds_fn(b, id);
         }
         if let Some(id) = self.helpers.resolve_load_stride {
             self.emit_resolve_load_stride_fn(b, id);

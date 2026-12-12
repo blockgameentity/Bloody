@@ -1,0 +1,240 @@
+//! Out-of-range buffer loads (`VICTORY_LOAD_BOUNDS`), translated and run on
+//! the simulator against the reference (`victory_isa_ref::buffer`): raw
+//! `dword{,x2,x3,x4}` loads per dword, sub-dword and format loads all or
+//! nothing, structured (`idxen`) loads by index, `soffset` outside the check,
+//! and `s_buffer_load_*` against the view's byte length. Descriptor 0 of the
+//! table is the bounded view ([`super::fake::VIEW0`]): the native side reads
+//! the V# D3D12 builds for it, the translated side the host's stamp.
+
+use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+
+use super::fake::{PATTERN, VIEW0, View0};
+use super::run::{self, Verdict};
+
+/// Non-zero data, so a zero in a register can only come from the range check.
+const DATA: [u32; 8] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888];
+
+fn program(body: &[u32]) -> NativeProgram {
+    let mut words = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0   (the bounded view)
+        0xFA00_0000,
+        0xF408_0302, // s_load_dwordx4 s[12:15], s[4:5], 0x20  (where results go)
+        0xFA00_0020,
+        0x3406_0084, // v_lshlrev_b32 v3, 4, v0
+        0x7E08_0280, // v_mov_b32 v4..v7, 0
+        0x7E0A_0280,
+        0x7E0C_0280,
+        0x7E0E_0280,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    words.extend_from_slice(body);
+    words.extend_from_slice(&[
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_1000, // buffer_store_dwordx4 v[4:7], v3, s[12:15], 0 offen
+        0x8003_0403,
+        0xBF81_0000, // s_endpgm
+    ]);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7 | 2 << 1, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// `v2 = tid << shift`, then the MUBUF `op` into `v[4:]` at `v2` (offen, or
+/// idxen when `idx`), constant `offset`, `soffset` an inline constant (0x80 = 0).
+fn mubuf(op: u32, shift: u32, idx: bool, offset: u32, soffset: u32) -> NativeProgram {
+    let mode = if idx { 1 << 13 } else { 1 << 12 };
+    program(&[
+        0x3404_0080 | shift, // v_lshlrev_b32 v2, shift, v0
+        0xE000_0000 | op << 18 | mode | offset,
+        soffset << 24 | 2 << 16 | 4 << 8 | 2,
+    ])
+}
+
+/// `s_buffer_load_<op>` into `s[16:]` at `imm` (+ `s6 = soff` when given),
+/// copied to `v[4:7]`.
+fn sbuf(op: u32, imm: u32, soff: Option<u32>) -> NativeProgram {
+    let mut body = Vec::new();
+    let soffset = match soff {
+        Some(v) => {
+            body.extend_from_slice(&[0xBE86_03FF, v]); // s_mov_b32 s6, v
+            6
+        }
+        None => 125,
+    };
+    body.extend_from_slice(&[
+        0xF400_0404 | op << 18, // s_buffer_load s[16:..], s[8:11]
+        soffset << 25 | imm,
+        0xBF8C_C07F,
+        0x7E08_0210, // v_mov_b32 v4..v7, s16..s19
+        0x7E0A_0211,
+        0x7E0C_0212,
+        0x7E0E_0213,
+    ]);
+    program(&body)
+}
+
+/// Every lane given, one view: `(cases agreed, failures)`.
+fn check(name: &str, p: &NativeProgram, view: View0, lanes: &[usize], failures: &mut Vec<String>) -> usize {
+    VIEW0.with(|v| v.set(Some(view)));
+    let mut agreed = 0;
+    for &lane in lanes {
+        match run::compare(p, 7, lane) {
+            Verdict::Match { stores, .. } if stores > 0 => agreed += 1,
+            other => failures.push(format!("{name} {view:?} lane {lane}: {other:?}")),
+        }
+    }
+    VIEW0.with(|v| v.set(None));
+    agreed
+}
+
+fn raw(byte_len: u32) -> View0 {
+    View0 { stride: 4, byte_len, raw: true }
+}
+
+/// All the cases, with the switch as given: `(agreed, failures)`.
+fn sweep(on: bool) -> (usize, Vec<String>) {
+    crate::emitter::load_bounds::force(Some(on));
+    PATTERN.with(|p| p.set(Some(&DATA)));
+    let lanes = [0usize, 3, 7, 8, 9, 15, 24, 25, 26, 40, 63];
+    let mut failures = Vec::new();
+    let mut agreed = 0;
+    // Raw loads: dword (12), x2 (13), x3 (15), x4 (14), ubyte (8), ushort (10).
+    // Dword offsets stay dword aligned and a short stays inside its dword: the
+    // translation reads aligned dwords, which is not what is compared here.
+    let dword_offsets = [(2, 0, 0x80), (2, 8, 0x80), (3, 0, 0x84), (4, 4, 0xc0)];
+    let byte_offsets = [(0, 0, 0x80), (0, 1, 0x84), (1, 3, 0xc0)];
+    let short_offsets = [(1, 0, 0x80), (1, 2, 0x84), (2, 2, 0xc0)];
+    for (op, what) in [(12, "dword"), (13, "x2"), (15, "x3"), (14, "x4"), (8, "ubyte"), (10, "ushort")] {
+        let offsets: &[(u32, u32, u32)] = match op {
+            8 => &byte_offsets,
+            10 => &short_offsets,
+            _ => &dword_offsets,
+        };
+        for len in [37, 100, 104, 0x7fff_ffff] {
+            for &(shift, offset, soffset) in offsets {
+                let p = mubuf(op, shift, false, offset, soffset);
+                agreed += check(&format!("raw {what} shift {shift} offset {offset} soffset {soffset:#x}"), &p, raw(len), &lanes, &mut failures);
+            }
+        }
+    }
+    // Structured loads by index: 10 elements of 16 bytes (x4 within, x4 at +8 crossing the element).
+    for (op, offset) in [(12, 0), (14, 0), (14, 8), (3, 0)] {
+        let view = View0 { stride: 16, byte_len: 160, raw: false };
+        let p = mubuf(op, 0, true, offset, 0x80);
+        agreed += check(&format!("structured op {op} offset {offset}"), &p, view, &lanes, &mut failures);
+    }
+    // Scalar buffer loads: dword (8), x2 (9), x4 (10), x8 (11), x16 (12).
+    for op in 8..=12 {
+        for (imm, soff) in [(0, None), (36, None), (60, None), (64, None), (0, Some(52)), (8, Some(0x7fff_fff0))] {
+            let p = sbuf(op, imm, soff);
+            agreed += check(&format!("s_buffer op {op} imm {imm} soff {soff:?}"), &p, raw(64), &[0], &mut failures);
+        }
+    }
+    PATTERN.with(|p| p.set(None));
+    crate::emitter::load_bounds::force(None);
+    (agreed, failures)
+}
+
+#[test]
+fn out_of_range_loads_agree_with_the_reference() {
+    let listing = victory_shader::gfx10::decode(&mubuf(14, 2, false, 6, 0x84).code).unwrap();
+    let text: Vec<String> = listing.iter().map(|i| i.text(true)).collect();
+    assert!(text.iter().any(|t| t.starts_with("buffer_load_dwordx4") && t.contains("offen")), "{text:#?}");
+    let listing = victory_shader::gfx10::decode(&sbuf(11, 36, Some(5)).code).unwrap();
+    let text: Vec<String> = listing.iter().map(|i| i.text(true)).collect();
+    assert!(text.iter().any(|t| t.starts_with("s_buffer_load_dwordx8")), "{text:#?}");
+    let (agreed, failures) = sweep(true);
+    for f in failures.iter().take(40) {
+        println!("{f}");
+    }
+    println!("{agreed} agreed, {} differ", failures.len());
+    assert!(failures.is_empty(), "{agreed} agreed, {} differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The sweep has teeth: without the check, loads past the view read data.
+#[test]
+fn without_the_check_out_of_range_loads_read_data() {
+    let (agreed, failures) = sweep(false);
+    println!("{agreed} agreed, {} differ (switch off)", failures.len());
+    assert!(failures.len() > 100, "only {} cases differ with the check off", failures.len());
+}
+
+/// `(words, instructions)` of a SPIR-V module.
+fn size_of(spirv: &[u8]) -> (usize, usize) {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (mut at, mut insts) = (5, 0);
+    while at < words.len() {
+        at += (words[at] >> 16).max(1) as usize;
+        insts += 1;
+    }
+    (words.len(), insts)
+}
+
+/// Instruction count by opcode.
+fn opcodes(spirv: &[u8], into: &mut std::collections::BTreeMap<u32, usize>) {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut at = 5;
+    while at < words.len() {
+        *into.entry(words[at] & 0xffff).or_default() += 1;
+        at += (words[at] >> 16).max(1) as usize;
+    }
+}
+
+/// The cost of the check: `ARCHDIFF_COST=<name filter>` (`:` = every named
+/// compute program) translates the `ARCHDIFF_COST_TOP` (15) largest programs and
+/// a sample of `ARCHDIFF_COST_SAMPLE` (200) others with the switch on and off
+/// and prints their SPIR-V instruction counts.
+#[test]
+fn load_bounds_cost() {
+    let (Some(data), Ok(filter)) = (super::archive::open(), std::env::var("ARCHDIFF_COST")) else { return };
+    let top: usize = std::env::var("ARCHDIFF_COST_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+    let sample: usize = std::env::var("ARCHDIFF_COST_SAMPLE").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let mut entries = super::archive::compute(&data, &filter, usize::MAX);
+    entries.sort_by_key(|e| std::cmp::Reverse(e.program.code.len()));
+    let step = (entries.len().saturating_sub(top) / sample.max(1)).max(1);
+    let picked: Vec<_> = entries.iter().take(top).chain(entries.iter().skip(top).step_by(step).take(sample)).collect();
+    let mut totals = [[0usize; 2]; 2];
+    for (k, e) in picked.iter().enumerate() {
+        let mut sizes = [(0, 0); 2];
+        let mut hist = [std::collections::BTreeMap::new(), std::collections::BTreeMap::new()];
+        for (side, on) in [(0, false), (1, true)] {
+            crate::emitter::load_bounds::force(Some(on));
+            let t = victory_shader::emit::with_program(&e.hash, || crate::driver::translate_with_registers(&e.program));
+            if let Ok((m, _)) = &t {
+                opcodes(m, &mut hist[side]);
+            }
+            sizes[side] = t.map(|(m, _)| size_of(&m)).unwrap_or((0, 0));
+        }
+        if k < top && std::env::var("ARCHDIFF_COST_HIST").is_ok() {
+            let mut delta: Vec<(i64, u32)> =
+                hist[1].iter().map(|(op, n)| (*n as i64 - hist[0].get(op).copied().unwrap_or(0) as i64, *op)).filter(|d| d.0 != 0).collect();
+            delta.sort();
+            println!("  opcode deltas (op: n): {:?}", delta.iter().rev().take(14).map(|(d, op)| format!("{op}:{d:+}")).collect::<Vec<_>>());
+        }
+        crate::emitter::load_bounds::force(None);
+        let (off, on) = (sizes[0].1, sizes[1].1);
+        if off == 0 || on == 0 {
+            continue;
+        }
+        let group = usize::from(k >= top);
+        totals[group][0] += off;
+        totals[group][1] += on;
+        if k < top {
+            let pct = 100.0 * (on as f64 - off as f64) / off as f64;
+            println!("{} {:<60} code {:>6} B  insts off {off:>7} on {on:>7}  {pct:+.2}%", e.hash, e.name, e.program.code.len());
+        }
+    }
+    for (group, name) in [(0, "largest"), (1, "sample")] {
+        let [off, on] = totals[group];
+        let pct = if off == 0 { 0.0 } else { 100.0 * (on as f64 - off as f64) / off as f64 };
+        println!("{name}: instructions off {off} on {on} ({pct:+.2}%)");
+    }
+}

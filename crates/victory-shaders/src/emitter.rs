@@ -103,6 +103,8 @@ const KEYED: &[&str] = &[
     "VICTORY_WAVE_REDUCE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    "VICTORY_LOAD_BOUNDS",
 ];
 
 /// The console's shaders, translated to SPIR-V.

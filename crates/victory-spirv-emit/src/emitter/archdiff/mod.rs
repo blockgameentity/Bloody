@@ -34,3 +34,4 @@ mod census;
 mod tests;
 mod tests_atomic;
 mod tests_typed;
+mod tests_bounds;
