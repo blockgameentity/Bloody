@@ -23,6 +23,7 @@ mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_hazard;
 mod tests_lane_native;
+mod tests_vodka_table;
 mod undef_census;
 mod wave_info;
 mod report;
