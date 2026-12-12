@@ -95,6 +95,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_SPARSE_DIRECT",
+    // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
+    "VICTORY_SPIRV_OPT",
+    "VICTORY_SPIRV_OPT_MIN_KIB",
     // Translator switches that only the old `victory-gpu` `shader_cache` keyed: it went with the
     // host D3D12 path (9a27ef70) and these keyed nothing since, so a side setting one was served
     // the plain module and shared the plain warm (`key_audit_tests` now fails on such a gap).
@@ -122,24 +125,11 @@ const PROBE_VARS: &[&str] = &[
     // `bvh_node.rs`) and change what it emits, but were not keyed: a process with one set wrote
     // its modules into the plain folder, and every later run and warm loaded them.
     "VICTORY_EARLY_DEPTH",
-    "VICTORY_GROUP_SYNC",
-    "VICTORY_SHADER_OPT",
-    "VICTORY_VIEW_HEAP_LIMIT",
     // `victory translate`'s `set_view_heap_limit` / `set_host_rdna` come from these.
     "VICTORY_VIEW_LIMIT",
     "VICTORY_HOST_RDNA",
-    "VICTORY_RAW_VIEWS",
     "VICTORY_SAMPLED_MARKS",
-    "VICTORY_REGISTER_ADDRESS",
-    "VICTORY_ADDRESS_PHI",
-    "VICTORY_BVH_NO_HIT",
-    "VICTORY_BVH_RAY_QUERY",
     "VICTORY_BVH_MISS",
-    "VICTORY_BVH_NODE_TEST",
-    "VICTORY_MACHINE_BUDGET",
-    "VICTORY_MESH_BUDGET",
-    "VICTORY_NESTED_ONLY",
-    "VICTORY_BRANCH_UNDEFINED",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

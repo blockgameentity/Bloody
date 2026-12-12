@@ -104,7 +104,10 @@ pub fn translate_full(
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
-    crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone()))
+    let mut t = crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone()))?;
+    // `VICTORY_SPIRV_OPT` (off): `spirv-opt -O` over the giant compute modules (`crate::opt`).
+    crate::opt::apply(program.stage, &mut t.spirv);
+    Ok(t)
 }
 
 fn translate_once(
@@ -469,6 +472,9 @@ fn registers_once(
         return Err(gap_error(gap));
     }
     let registers = emitter.vars.iter().map(|(reg, id)| (*reg, id.0)).collect();
+    // As a run: the optimized module when `VICTORY_SPIRV_OPT` asks (its registers are SSA
+    // values then, so only memory effects stay comparable).
+    crate::opt::apply(program.stage, &mut spirv);
     Ok((spirv, registers))
 }
 

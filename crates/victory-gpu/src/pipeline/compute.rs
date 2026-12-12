@@ -446,6 +446,10 @@ fn make(
     // Up to 3 at once while RAM allows (`giant_permit`); the old single lock
     // queued 200+ of these 20-70 s compiles behind each other.
     let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
+    // The "now a Vulkan pipeline" line counts from `began`: the probe and the wait for a giant
+    // permit are in it, and in a warm with 20 jobs that wait is most of it (warmd-b677: 1509 s
+    // logged for a ~20-40 s compile). This is the driver's own time, logged apart below.
+    let compiling = std::time::Instant::now();
     let _flight = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::compute_poison::fly(&hash.to_string()));
     let result = if heap_form {
         let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -459,6 +463,16 @@ fn make(
     };
     drop(_flight);
     drop(_big_guard);
+    if spirv_bytes > SERIALIZED_SPIRV {
+        tracing::info!(
+            hash = %hash,
+            spirv_bytes,
+            queued_ms = compiling.duration_since(began).as_secs_f64() * 1e3,
+            compile_ms = compiling.elapsed().as_secs_f64() * 1e3,
+            ok = result.is_ok(),
+            "giant compute: driver compile time"
+        );
+    }
     if spirv_bytes > 64 * 1024 {
         victory_core::arena::trim();
     } else {
