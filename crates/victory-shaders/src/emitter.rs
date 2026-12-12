@@ -103,6 +103,12 @@ const KEYED: &[&str] = &[
     "VICTORY_WAVE_REDUCE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
+    "VICTORY_MRT_RULE",
+    // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
+    "VICTORY_SWIZZLE_EXEC",
+    // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`).
+    "VICTORY_CODE_PATCH",
 ];
 
 /// The console's shaders, translated to SPIR-V.

@@ -12,6 +12,7 @@
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::Builder;
+use victory_spirv::module::Id;
 
 use super::names::ReadValue;
 use super::{Emitter, unsupported};
@@ -95,8 +96,8 @@ impl<'a> Emitter<'a> {
                 let group_base = b.bitwise_and(u32_, lane, group);
                 b.bitwise_or(u32_, group_base, flipped)
             };
-            let group = b.constant_u32(super::dpp::SUBGROUP);
-            let shuffled = b.group_shuffle(self.types.i32_, group, value, index);
+            let own = b.bitcast(u32_, lane);
+            let shuffled = self.shuffle_from_exec(b, value, index, own);
             let Some(Operand::Vector { reg: dst_reg, .. }) = *dst else {
                 return Err(unsupported(inst));
             };
@@ -138,11 +139,57 @@ impl<'a> Emitter<'a> {
             let group = b.constant_u32(!0x1F);
             let group_base = b.bitwise_and(u32_, lane, group);
             let index = b.bitwise_or(u32_, group_base, index);
-            let scope = b.constant_u32(super::dpp::SUBGROUP);
-            let shuffled = b.group_shuffle(i32_, scope, value, index);
+            let shuffled = self.shuffle_from_exec(b, value, index, lane);
             self.store_i32(b, Reg::V(dst_reg), shuffled);
             return Ok(());
         }
         self.ds_memory(b, inst)
     }
+
+    /// The `ds_swizzle_b32` / `ds_bpermute_b32` read of `value` from subgroup
+    /// lane `index`: 0 when that lane is outside EXEC, as the ISA has both
+    /// (`thread_valid[j] ? data[j] : 0`; bpermute: "EXEC is applied to the
+    /// source VGPR reads"). A guarded instruction runs inside `if (lane in
+    /// EXEC)`, so the invocations running it are the lanes in EXEC: a ballot of
+    /// `true` there is EXEC, and a shuffle from a lane outside it is undefined
+    /// in SPIR-V (the register's stale contents on NVIDIA; a thread index in
+    /// `CS_AlphTransmissionPrefilterMip` at the image's edge). Ported from vodka
+    /// (GPL-3.0, `larp-shader` `Rules::swizzle_exec`, there per program), here
+    /// for every program; `VICTORY_SWIZZLE_EXEC=0` = the plain shuffle.
+    ///
+    /// A lane whose source is outside EXEC shuffles from itself (`own`, its
+    /// subgroup lane) and takes 0, so no invocation reads an inactive one.
+    pub(super) fn shuffle_from_exec(&mut self, b: &mut Builder, value: Id, index: Id, own: Id) -> Id {
+        let (u32_, i32_, bool_) = (self.types.u32_, self.types.i32_, self.types.bool_);
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        if !swizzle_exec() {
+            return b.group_shuffle(i32_, group, value, index);
+        }
+        let uvec4 = b.vector(u32_, 4);
+        let yes = b.constant_bool(true);
+        let ballot = b.group_ballot(uvec4, group, yes);
+        // A subgroup has at most 64 invocations: the bit is in `.x` or `.y`.
+        let x = b.composite_extract(u32_, ballot, 0);
+        let y = b.composite_extract(u32_, ballot, 1);
+        let thirty_two = b.constant_u32(32);
+        let low_word = b.ult(bool_, index, thirty_two);
+        let word = b.select(u32_, low_word, x, y);
+        let low = b.constant_u32(31);
+        let bit_at = b.bitwise_and(u32_, index, low);
+        let moved = b.shift_right_logical(u32_, word, bit_at);
+        let one = b.constant_u32(1);
+        let bit = b.bitwise_and(u32_, moved, one);
+        let zero_u = b.constant_u32(0);
+        let on = b.inotequal(bool_, bit, zero_u);
+        let from = b.select(u32_, on, index, own);
+        let shuffled = b.group_shuffle(i32_, group, value, from);
+        let zero = b.constant_i32(0);
+        b.select(i32_, on, shuffled, zero)
+    }
+}
+
+/// `VICTORY_SWIZZLE_EXEC` (on unless `0`): cross-lane LDS reads from a lane
+/// outside EXEC give 0 ([`Emitter::shuffle_from_exec`]).
+pub(crate) fn swizzle_exec() -> bool {
+    std::env::var_os("VICTORY_SWIZZLE_EXEC").is_none_or(|v| v != "0")
 }

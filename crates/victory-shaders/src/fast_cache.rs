@@ -91,6 +91,12 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GVN_ROOT",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_SPARSE_DIRECT",
+    // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
+    "VICTORY_MRT_RULE",
+    // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
+    "VICTORY_SWIZZLE_EXEC",
+    // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`).
+    "VICTORY_CODE_PATCH",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
