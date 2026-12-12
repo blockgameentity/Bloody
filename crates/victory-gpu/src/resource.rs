@@ -1158,6 +1158,7 @@ fn register_import(
     let end = base.saturating_add(bytes);
     let mut retired = Vec::new();
     let displaced;
+    let (gaps, hit): (Vec<(u64, u64)>, Vec<(u64, u64)>);
     {
         let mut all = IMPORTS.write();
         let mut held = IMPORT_HELD.write();
@@ -1166,6 +1167,8 @@ fn register_import(
             .map(|(r, &v)| (r.clone(), v))
             .collect();
         displaced = !overlaps.is_empty();
+        gaps = overlay::uncovered(overlaps.iter().map(|(r, _)| r.clone()), base, end);
+        hit = overlaps.iter().map(|(r, _)| (r.start.max(base), r.end.min(end))).collect();
         let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
         for (r, (old_buf, old_dev, old_into)) in overlaps {
             if r.end > end {
@@ -1209,8 +1212,14 @@ fn register_import(
     for old in retired {
         crate::remap::retire_unlisted(old, 0);
     }
-    if displaced {
-        crate::list::heap_roots::on_import_retired(base, end);
+    for (lo, hi) in hit {
+        crate::list::heap_roots::on_import_retired(lo, hi);
+    }
+    // Where no import was, a stamp wrote the title's own pointer
+    // (`device_address_of`'s answer then), which the guard refuses: those slots
+    // are stamped again too (`bs3`: 38 slots held such a pointer).
+    for (lo, hi) in gaps {
+        crate::list::heap_roots::on_import_covered(lo, hi);
     }
     displaced
 }
@@ -1218,25 +1227,21 @@ fn register_import(
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
 /// `VkDeviceMemory` and buffer alive for the run.
 pub(crate) fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
-    if bytes == 0 {
-        return;
-    }
-    let end = base.saturating_add(bytes);
-    IMPORTS.write().insert(base..end, (buffer, device, 0));
-    IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
-    IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+    hold_import_at(base, bytes, buffer, device, 0);
 }
 
 /// Registers `bytes` at `base` as `into` bytes into `buffer`, whose device address there is
-/// `device` (a replay's device-local copy of captured memory).
+/// `device` (a replay's device-local copy of captured memory). Slots stamped from what
+/// changed device address (an import displaced, or no import at all) are stamped again.
 pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, into: u64) {
     if bytes == 0 {
         return;
     }
     let end = base.saturating_add(bytes);
-    IMPORTS.write().insert(base..end, (buffer, device, into));
+    let (moved, _) = overlay::insert(&mut IMPORTS.write(), None, base, end, (buffer, device, into));
     IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+    overlay::report(moved);
 }
 
 /// Removes every import window that names `buffer` (a retired chunk) and restamps descriptors
@@ -1274,9 +1279,7 @@ pub(crate) fn hold_chunk(place: &crate::phys::Place) {
     for h in orphans {
         crate::remap::retire_unlisted(h, 0);
     }
-    for (lo, hi) in moved {
-        crate::list::heap_roots::on_import_retired(lo, hi);
-    }
+    overlay::report(moved);
 }
 
 /// The base of the imported range `address` sits in, for its offset.
@@ -1406,6 +1409,13 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
         .map(|(range, &(buffer, _, into))| (buffer, address - range.start + into))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: no import is made on this thread (what a stamp sees when nothing
+    /// can be imported), and no Vulkan device is opened for one.
+    pub(crate) static NO_IMPORT_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Imports the page range starting at `address` -- the title's own memory --
 /// and answers the buffer a bind can name.
 ///
@@ -1415,6 +1425,10 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
+    #[cfg(test)]
+    if NO_IMPORT_TEST.with(std::cell::Cell::get) {
+        return None;
+    }
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -1642,6 +1656,10 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    #[cfg(test)]
+    if NO_IMPORT_TEST.with(std::cell::Cell::get) {
+        return None;
+    }
     if crate::phys::clip::excluded_va(address) {
         return None;
     }

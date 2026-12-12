@@ -76,6 +76,8 @@ static SLOTS: AtomicU64 = AtomicU64::new(0);
 static RETIRES: AtomicU64 = AtomicU64::new(0);
 static REOPENED: AtomicU64 = AtomicU64::new(0);
 static RACED: AtomicU64 = AtomicU64::new(0);
+/// Of `REOPENED`: slots holding a title pointer whose bytes were imported later.
+static COVERED: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static VISITED: AtomicU64 = AtomicU64::new(0);
 static US_MAX: AtomicU64 = AtomicU64::new(0);
@@ -102,6 +104,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("retires", &RETIRES),
         ("reopened", &REOPENED),
         ("raced", &RACED),
+        ("covered", &COVERED),
         ("dropped", &DROPPED),
         ("visited", &VISITED),
         ("us_max", &US_MAX),
@@ -121,11 +124,18 @@ pub(super) fn epoch() -> u64 {
     EPOCH.load(Ordering::SeqCst)
 }
 
-/// Slot `slot` now holds the device address of the title address `target`
-/// (`0`: no device address, the slot is forgotten). `since` is [`epoch`] read
-/// before that address was resolved: a retire of `target` in between reopens
-/// the slot here.
+/// [`note_dev`] for tests: an address no import answers, so a race always reopens.
+#[cfg(test)]
 pub(super) fn note(slot: u64, target: u64, since: u64) {
+    note_dev(slot, target, u64::MAX, since);
+}
+
+/// Slot `slot` now holds `dev`, the device address of the title address
+/// `target` (`0`: no device address, the slot is forgotten). `since` is
+/// [`epoch`] read before that address was resolved: a retire of `target` in
+/// between reopens the slot here, unless `dev` is still what `target` resolves
+/// to (the stamp whose own `import_span` made the import that was reported).
+pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
     if !enabled() {
         return;
     }
@@ -160,7 +170,7 @@ pub(super) fn note(slot: u64, target: u64, since: u64) {
             }
         }
     }
-    if retired_since(since, target) {
+    if retired_since(since, target) && crate::resource::device_address_of(target) != dev {
         RACED.fetch_add(1, Ordering::Relaxed);
         reopen(vec![slot]);
     }
@@ -183,6 +193,18 @@ fn retired_since(since: u64, target: u64) -> bool {
 /// every slot stamped from an address in it is stamped again at the next
 /// publish. Answers how many slots were reopened.
 pub(crate) fn retired(start: u64, end: u64) -> usize {
+    take_and_reopen(start, end, false)
+}
+
+/// Title addresses `start..end`, which no import covered, are imported now:
+/// every slot stamped from them holds the title's pointer (what
+/// `device_address_of` answers with no import) and is stamped again. Counted
+/// apart (`stamp_index.covered`). Answers how many slots were reopened.
+pub(crate) fn covered(start: u64, end: u64) -> usize {
+    take_and_reopen(start, end, true)
+}
+
+fn take_and_reopen(start: u64, end: u64, gap: bool) -> usize {
     if end <= start || !enabled() {
         return 0;
     }
@@ -200,6 +222,9 @@ pub(crate) fn retired(start: u64, end: u64) -> usize {
     if n > 0 {
         register();
         RETIRES.fetch_add(1, Ordering::Relaxed);
+        if gap {
+            COVERED.fetch_add(n as u64, Ordering::Relaxed);
+        }
         let total = REOPENED.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
         reopen(slots);
         if total == n as u64 || total.is_power_of_two() || n >= 1024 {
@@ -208,6 +233,7 @@ pub(crate) fn retired(start: u64, end: u64) -> usize {
                 total,
                 start = format_args!("{start:#x}"),
                 end = format_args!("{end:#x}"),
+                gap,
                 "descriptor slots stamped from a retired import are stamped again"
             );
         }
@@ -295,3 +321,9 @@ pub(super) fn visited() -> u64 {
 #[cfg(test)]
 #[path = "stamp_index_tests.rs"]
 mod tests;
+
+/// The `stamp_index.*` counters (tests).
+#[cfg(test)]
+pub(crate) fn fields_for_test(out: &mut Vec<(String, u64)>) {
+    fields(out);
+}

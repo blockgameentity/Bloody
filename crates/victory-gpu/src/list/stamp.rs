@@ -497,7 +497,7 @@ fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: 
     // Indexed by the title address the device address was resolved from, so a
     // retire of that import stamps the slot again (`stamp_index`).
     let target = if dev_addr != 0 { target_host.filter(|&t| t >= 0x10000).unwrap_or(0) } else { 0 };
-    super::stamp_index::note(slot_addr, target, since);
+    super::stamp_index::note_dev(slot_addr, target, dev_addr, since);
     if dev_addr == 0 {
         return;
     }

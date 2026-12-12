@@ -146,3 +146,22 @@ fn a_chunk_window_over_another_mapping_reopens_its_slots_and_an_identical_one_do
     retire_imports(va, va + 8 * PAGE);
     assert_eq!(target_of(S + 0x4020), None);
 }
+
+/// A stamp whose own `import_span` made the import that was then reported
+/// (`register_import` reports a new import's range too) read the new address:
+/// it is not reopened. One that read the old address is.
+#[test]
+fn a_racing_stamp_that_already_holds_the_live_address_is_not_reopened() {
+    let _serial = crate::test_serial::lock();
+    let target = T + 0x70_0040;
+    let since = epoch();
+    covered(T + 0x70_0000, T + 0x71_0000);
+    let raced = RACED.load(Ordering::Relaxed);
+    // No import covers `target` in this test: its live address is the pointer itself.
+    note_dev(S + 0x5000, target, crate::resource::device_address_of(target), since);
+    assert_eq!(RACED.load(Ordering::Relaxed), raced, "the address it wrote is the live one");
+    assert_eq!(target_of(S + 0x5000), Some(target), "still indexed for the next retire");
+    note_dev(S + 0x5020, target, 0x1234_0000, since);
+    assert_eq!(RACED.load(Ordering::Relaxed), raced + 1, "an address the import no longer gives");
+    retired(T + 0x70_0000, T + 0x71_0000);
+}

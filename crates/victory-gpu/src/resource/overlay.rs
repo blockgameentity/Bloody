@@ -27,16 +27,66 @@ fn suffix_at(all: &Map, hi: u64) -> Option<(Range<u64>, (u64, u64, u64))> {
     })
 }
 
-/// The parts of `lo..hi` already mapped whose device address changes when
-/// `lo..hi` maps to `device` at `lo` (`None`: removed, all of them change).
-fn moved(all: &Map, lo: u64, hi: u64, device: Option<u64>) -> Vec<(u64, u64)> {
-    all.overlapping(&(lo..hi))
-        .filter_map(|(r, &(_, old, _))| {
-            let (a, b) = (r.start.max(lo), r.end.min(hi));
-            let same = device.is_some_and(|d| old + (a - r.start) == d + (a - lo));
-            (!same).then_some((a, b))
-        })
-        .collect()
+/// The parts of `lo..hi` whose device address changes when `lo..hi` maps to
+/// `device` at `lo` (`None`: removed, every mapped part changes), adjacent
+/// parts of one kind merged: `(start, end, gap)`. A part mapped to nothing
+/// before (`gap`) changes too when it is mapped now: a slot stamped while
+/// nothing covered its buffer holds the title's own pointer
+/// (`device_address_of`'s answer then), which the pointer guard refuses once
+/// the bytes have a device address.
+fn moved(all: &Map, lo: u64, hi: u64, device: Option<u64>) -> Vec<Moved> {
+    let mut out: Vec<Moved> = Vec::new();
+    let mut push = |a: u64, b: u64, gap: bool| match out.last_mut() {
+        Some(last) if last.1 == a && last.2 == gap => last.1 = b,
+        _ => out.push((a, b, gap)),
+    };
+    let mut at = lo;
+    for (r, &(_, old, _)) in all.overlapping(&(lo..hi)) {
+        let (a, b) = (r.start.max(lo), r.end.min(hi));
+        if device.is_some() && at < a {
+            push(at, a, true);
+        }
+        if !device.is_some_and(|d| old + (a - r.start) == d + (a - lo)) {
+            push(a, b, false);
+        }
+        at = b;
+    }
+    if device.is_some() && at < hi {
+        push(at, hi, true);
+    }
+    out
+}
+
+/// The parts of `lo..hi` none of `ranges` (sorted, as `overlapping` gives
+/// them) covers.
+pub(super) fn uncovered(ranges: impl Iterator<Item = Range<u64>>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = lo;
+    for r in ranges {
+        if r.start > at {
+            out.push((at, r.start.min(hi)));
+        }
+        at = at.max(r.end);
+    }
+    if at < hi {
+        out.push((at, hi));
+    }
+    out
+}
+
+/// A range whose device address changed: `(start, end, gap)`, `gap` = no
+/// import covered it before.
+pub(super) type Moved = (u64, u64, bool);
+
+/// Tells the stamp index about each of `moved` (outside every table lock).
+pub(super) fn report(moved: Vec<Moved>) {
+    for (lo, hi, gap) in moved {
+        if gap {
+            crate::list::heap_roots::on_import_covered(lo, hi);
+        } else {
+            crate::list::heap_roots::on_import_retired(lo, hi);
+        }
+    }
 }
 
 /// Maps `lo..hi` to `value`. With `held`, memory held for a range the window
@@ -50,7 +100,7 @@ pub(super) fn insert(
     lo: u64,
     hi: u64,
     value: (u64, u64, u64),
-) -> (Vec<(u64, u64)>, Vec<Arc<Held>>) {
+) -> (Vec<Moved>, Vec<Arc<Held>>) {
     if hi <= lo {
         return (Vec::new(), Vec::new());
     }
@@ -84,7 +134,7 @@ pub(super) fn insert(
 
 /// Unmaps `lo..hi`, keeping the tail of a range it cuts right. Answers the
 /// ranges that went.
-pub(super) fn remove(all: &mut Map, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+pub(super) fn remove(all: &mut Map, lo: u64, hi: u64) -> Vec<Moved> {
     if hi <= lo {
         return Vec::new();
     }
@@ -110,7 +160,7 @@ mod tests {
         let mut all = Map::new();
         all.insert(0x1000..0x9000, (1, 0x10_0000, 0x500));
         let (moved, orphans) = insert(&mut all, None, 0, 0x4000, (2, 0x90_0000, 0));
-        assert_eq!(moved, vec![(0x1000, 0x4000)]);
+        assert_eq!(moved, vec![(0, 0x1000, true), (0x1000, 0x4000, false)], "the unmapped head, then the swallowed part");
         assert!(orphans.is_empty());
         assert_eq!(dev(&all, 0x2000), Some(0x90_2000), "inside the window: the window's");
         assert_eq!(dev(&all, 0x6000), Some(0x10_5000), "the tail still names its own bytes");
@@ -126,11 +176,35 @@ mod tests {
         let (moved, _) = insert(&mut all, None, 0x2000, 0x3000, (1, 0x10_1000, 0x1000));
         assert!(moved.is_empty(), "{moved:x?}");
         let (moved, _) = insert(&mut all, None, 0x2000, 0x3000, (3, 0x70_0000, 0));
-        assert_eq!(moved, vec![(0x2000, 0x3000)]);
+        assert_eq!(moved, vec![(0x2000, 0x3000, false)]);
         assert_eq!(dev(&all, 0x1800), Some(0x10_0800), "prefix unchanged");
         assert_eq!(dev(&all, 0x8000), Some(0x10_7000), "suffix unchanged");
-        assert_eq!(remove(&mut all, 0x5000, 0x6000), vec![(0x5000, 0x6000)]);
+        assert_eq!(remove(&mut all, 0x5000, 0x6000), vec![(0x5000, 0x6000, false)]);
         assert_eq!(dev(&all, 0x5800), None);
         assert_eq!(dev(&all, 0x6800), Some(0x10_5800), "a removal keeps the tail right too");
+    }
+
+    /// A window over bytes nothing mapped changes their device address from
+    /// the title's pointer to the window's: the gaps are answered, the parts
+    /// already at the same address are not; a removal answers only mapped parts.
+    #[test]
+    fn a_window_over_unmapped_bytes_answers_the_gaps() {
+        let mut all = Map::new();
+        all.insert(0x3000..0x5000, (1, 0x10_3000, 0));
+        let (moved, _) = insert(&mut all, None, 0x1000, 0x8000, (1, 0x10_1000, 0));
+        assert_eq!(moved, vec![(0x1000, 0x3000, true), (0x5000, 0x8000, true)], "{moved:x?}");
+        let (moved, _) = insert(&mut all, None, 0x9000, 0xa000, (4, 0x40_0000, 0));
+        assert_eq!(moved, vec![(0x9000, 0xa000, true)], "nothing mapped there before");
+        assert_eq!(remove(&mut all, 0x7000, 0xc000), vec![(0x7000, 0x8000, false), (0x9000, 0xa000, false)]);
+        assert!(remove(&mut all, 0xb000, 0xc000).is_empty(), "nothing mapped, nothing moved");
+    }
+
+    #[test]
+    fn uncovered_answers_the_gaps_of_a_new_import() {
+        assert_eq!(uncovered(std::iter::empty(), 0x1000, 0x3000), vec![(0x1000, 0x3000)]);
+        // Overlaps as `register_import` sees them: they may start before and end past it.
+        let r = [0x0800..0x1800, 0x2000..0x2800, 0x2c00..0x4000];
+        assert_eq!(uncovered(r.into_iter(), 0x1000, 0x3000), vec![(0x1800, 0x2000), (0x2800, 0x2c00)]);
+        assert!(uncovered([0..0x9000].into_iter(), 0x1000, 0x3000).is_empty());
     }
 }
