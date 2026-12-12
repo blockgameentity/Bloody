@@ -24,7 +24,8 @@
 //! vector stores do not update the scalar cache (`gvn::smem_enabled` leaves programs with
 //! `s_dcache_inv` out). The console's compiler rematerialises such reads inside a loop to
 //! save SGPRs (`CS_Gather_Classified_0` reloads ~160 descriptors and constants per
-//! iteration); here each is a per-lane guarded load, so it is hoisted instead.
+//! iteration); here each is a per-lane guarded load, so it is hoisted instead, within a
+//! per-loop budget of live dwords ([`super::licm_budget`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,16 +38,16 @@ use super::gvn::Roles;
 const STORAGE_BUFFER: u32 = 12;
 const FUNCTION: u32 = 7;
 
-/// `VICTORY_LICM_SMEM=1`: SMEM reads hoist too (see the module docs). Keyed in both caches.
-fn smem_hoist() -> bool {
-    std::env::var_os("VICTORY_LICM_SMEM").is_some_and(|v| v == "1")
+/// Whether call `i` is an SMEM read (`VICTORY_GVN_SMEM` recorded it).
+fn smem_call(i: &Instruction<'_>, roles: &Roles) -> bool {
+    let o = i.operands();
+    roles.loads.contains(&o[2]) && roles.is_smem(o[1])
 }
 
 /// Whether call `i` (an `OpFunctionCall`) is one this pass may move: a table helper, or an
-/// SMEM read under `VICTORY_LICM_SMEM=1`.
-fn movable_call(i: &Instruction<'_>, roles: &Roles, smem: bool) -> bool {
-    let o = i.operands();
-    roles.table.contains(&o[2]) || (smem && roles.loads.contains(&o[2]) && roles.is_smem(o[1]))
+/// SMEM read the loop's budget admits (`smem_ok`, `VICTORY_LICM_SMEM`).
+fn movable_call(i: &Instruction<'_>, roles: &Roles, smem_ok: bool) -> bool {
+    roles.table.contains(&i.operands()[2]) || (smem_ok && smem_call(i, roles))
 }
 
 pub(crate) fn enabled() -> bool {
@@ -238,14 +239,15 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     }
     loops.sort_by_key(|l| l.2.len());
 
-    let smem = smem_hoist();
+    let smem = super::licm_budget::budget();
+    let uses = smem.map(|_| super::licm_budget::Uses::of(body));
     let mut moved: HashSet<usize> = HashSet::new();
     let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
     for (h, latches, members) in &loops {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
         let trace = std::env::var_os("VICTORY_LICM_TRACE").is_some();
-        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, smem)).count();
+        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, smem.is_some())).count();
         if trace {
             let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
             let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
@@ -264,20 +266,48 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             ins -= 1;
         }
         let stored_in_loop = |var: u32| stores_at.get(&var).is_some_and(|v| v.iter().any(|&k| in_loop.contains(&block_of[k])));
+        let eligible = |bk: usize| speculative() || latches.iter().all(|&l| dominates(&dom, bk, l));
+        // The SMEM reads this loop may move: every invariant one evaluated with all SMEM reads
+        // movable, then the budget picks (`licm_budget::pick`).
+        let allowed: HashSet<usize> = match (smem, &uses) {
+            (Some(budget), Some(uses)) => {
+                let all = |_: usize| true;
+                let mut candidates = Vec::new();
+                for &bk in members.iter().filter(|&&bk| eligible(bk)) {
+                    for k in blocks[bk].first..blocks[bk].end {
+                        let i = &body[k];
+                        if i.op != Op::FunctionCall as u32 || !smem_call(i, roles) || moved.contains(&k) {
+                            continue;
+                        }
+                        let (mut chain, mut scratch) = (Vec::new(), HashMap::new());
+                        if i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &all, &mut scratch, &mut chain)) {
+                            chain.push(k);
+                            chain.retain(|&c| body[c].op == Op::FunctionCall as u32 && smem_call(&body[c], roles));
+                            chain.sort_unstable();
+                            chain.dedup();
+                            candidates.push((k, chain));
+                        }
+                    }
+                }
+                super::licm_budget::pick(candidates, |k| uses.words(body, body[k].operands()[1]), budget)
+            }
+            _ => HashSet::new(),
+        };
+        let smem_ok = |k: usize| allowed.contains(&k);
         let mut memo: HashMap<u32, bool> = HashMap::new();
         for &bk in members {
-            if !speculative() && !latches.iter().all(|&l| dominates(&dom, bk, l)) {
+            if !eligible(bk) {
                 continue;
             }
             for k in blocks[bk].first..blocks[bk].end {
                 let i = &body[k];
-                if i.op != Op::FunctionCall as u32 || !movable_call(i, roles, smem) || moved.contains(&k) {
+                if i.op != Op::FunctionCall as u32 || !movable_call(i, roles, smem_ok(k)) || moved.contains(&k) {
                     continue;
                 }
                 let mut chain: Vec<usize> = Vec::new();
-                let ok = i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &mut memo, &mut chain));
+                let ok = i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &smem_ok, &mut memo, &mut chain));
                 if !ok && trace {
-                    let bad = i.operands()[3..].iter().find(|w| { let (mut c, mut m) = (Vec::new(), HashMap::new()); !invariant(**w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &mut m, &mut c) });
+                    let bad = i.operands()[3..].iter().find(|w| { let (mut c, mut m) = (Vec::new(), HashMap::new()); !invariant(**w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &smem_ok, &mut m, &mut c) });
                     let what = bad.map(|w| def.get(w).map_or("no def".to_owned(), |&d| format!("%{w} = op {}{}", body[d].op, if body[d].op == Op::Load as u32 { format!(" of %{} (fvar {}, escaped {}, stored in loop {})", body[d].operands()[2], fvars.contains(&body[d].operands()[2]), escaped.contains(&body[d].operands()[2]), stored_in_loop(body[d].operands()[2])) } else { String::new() })));
                     eprintln!("LICM   stays: call %{} operand {:?}", i.operands()[1], what);
                 }
@@ -346,6 +376,7 @@ fn invariant(
     class_of: &dyn Fn(u32) -> Option<u32>,
     writes_sb: bool,
     roles: &Roles,
+    smem_ok: &dyn Fn(usize) -> bool,
     memo: &mut HashMap<u32, bool>,
     chain: &mut Vec<usize>,
 ) -> bool {
@@ -365,7 +396,7 @@ fn invariant(
     let i = &body[k];
     let o = i.operands();
     let mut rec = |ids: &[u32], chain: &mut Vec<usize>, memo: &mut HashMap<u32, bool>| {
-        ids.iter().all(|w| invariant(*w, body, def, in_loop, block_of, moved, fvars, escaped, stored_in_loop, class_of, writes_sb, roles, memo, chain))
+        ids.iter().all(|w| invariant(*w, body, def, in_loop, block_of, moved, fvars, escaped, stored_in_loop, class_of, writes_sb, roles, smem_ok, memo, chain))
     };
     let ok = match i.op {
         x if x == Op::Load as u32 => {
@@ -378,7 +409,7 @@ fn invariant(
                 false
             }
         }
-        x if x == Op::FunctionCall as u32 => movable_call(i, roles, smem_hoist()) && rec(&o[3..], chain, memo),
+        x if x == Op::FunctionCall as u32 => movable_call(i, roles, smem_ok(k)) && rec(&o[3..], chain, memo),
         x if pure(x) => {
             let chain_ok = if x == Op::AccessChain as u32 || x == Op::InBoundsAccessChain as u32 { class_of(o[1]) == Some(STORAGE_BUFFER) } else { true };
             chain_ok && rec(&o[2..], chain, memo)

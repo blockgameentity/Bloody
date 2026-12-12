@@ -112,3 +112,20 @@ fn an_invariant_smem_read_moves_only_when_asked() {
 fn a_vector_load_never_moves() {
     assert!(!hoisted_as_load(false, true));
 }
+
+#[test]
+fn the_budget_takes_the_cheapest_reads_first_and_shares_what_they_need() {
+    use super::licm_budget::pick;
+    let words = |k: usize| [0, 8, 1, 2, 4][k];
+    // Read 1 (8 words) alone; read 3 needs read 2; read 4 alone.
+    let cands = vec![(1, vec![1]), (3, vec![2, 3]), (4, vec![4])];
+    let got = |budget| {
+        let mut v: Vec<usize> = pick(cands.clone(), words, budget).into_iter().collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(got(3), vec![2, 3], "1 + 2 words fit, then nothing else");
+    assert_eq!(got(7), vec![2, 3, 4]);
+    assert_eq!(got(15), vec![1, 2, 3, 4]);
+    assert_eq!(got(0), Vec::<usize>::new());
+}

@@ -51,6 +51,7 @@ mod flow;
 mod guard;
 pub(crate) mod gvn;
 pub(crate) mod licm;
+mod licm_budget;
 #[cfg(test)]
 mod tests_licm;
 #[cfg(test)]
