@@ -86,6 +86,10 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
             let producer = *slot.producer.get_or_init(|| args_producer(shader_name(shader).as_deref()));
             if bound {
                 super::async_queue::note_blocked(&slot.binds, producer);
+                let hash = shader.hash();
+                super::waits::blocked(super::waits::id_of(&slot), || {
+                    (super::hot_pipelines::Entry::Compute { hash: hash.to_owned() }.format(), vec![hash.to_owned()])
+                });
             }
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
@@ -213,18 +217,19 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     };
     match make(&shaders, shader, lane) {
         Built::Done(made) => {
+            let ok = made.is_some();
             let _ = slot.cell.set(made);
+            // After the set: a bind in between would open a wait nothing ends.
+            super::waits::finished(super::waits::id_of(&slot), ok);
             super::counters::publish_queues();
         }
         Built::Requeue(next, spirv_bytes) => {
             let binds = Arc::clone(&slot.binds);
             let priority = rt_adjusted(shader_name(shader).as_deref(), spirv_bytes);
-            super::async_make::submit_with_binds(
-                next,
-                priority,
-                binds,
-                Box::new(move || build(slot, shaders, Some(next))),
-            );
+            // `make` takes a `giant_permit` for these on `GiantCompute`: its worker reserves one first.
+            let permit = next == super::async_make::Lane::GiantCompute && spirv_bytes > SERIALIZED_SPIRV;
+            let job = Box::new(move || build(slot, shaders, Some(next)));
+            super::async_make::submit_permit_job(next, priority, binds, permit, job);
         }
     }
 }

@@ -202,24 +202,63 @@ pub(crate) fn may_start(running: usize, max: usize, available_mib: Option<u64>, 
             && available_mib.is_none_or(|a| a >= min_free_mib + RAMP_MIB * (running as u64 - 1)))
 }
 
-/// Waits until a giant compile may start and returns its permit.
+/// Waits until a giant compile may start and returns its permit (the one
+/// [`reserve`]d for this thread, when its worker took one with the job).
 pub(crate) fn acquire() -> Permit {
-    let (max, min_free) = limits();
+    if let Some(p) = RESERVED.with(|r| r.borrow_mut().take()) {
+        return p;
+    }
     let mut n = RUNNING.lock();
     loop {
-        let available = if *n == 0 {
-            None
-        } else if under_pressure() {
-            Some(0)
-        } else {
-            host_available_mib()
-        };
-        if may_start(*n, max, available, min_free) {
-            *n += 1;
-            return Permit(());
+        if let Some(p) = start_one(&mut n) {
+            return p;
         }
         DONE.wait_for(&mut n, RECHECK);
     }
+}
+
+/// A permit if one may start now, without waiting.
+pub(crate) fn try_acquire() -> Option<Permit> {
+    start_one(&mut RUNNING.lock())
+}
+
+fn start_one(n: &mut usize) -> Option<Permit> {
+    let (max, min_free) = limits();
+    let available = if *n == 0 {
+        None
+    } else if under_pressure() {
+        Some(0)
+    } else {
+        host_available_mib()
+    };
+    may_start(*n, max, available, min_free).then(|| {
+        *n += 1;
+        Permit(())
+    })
+}
+
+thread_local! {
+    /// A permit the lane worker took together with its job (`async_queue::Queue::pop_reserving`).
+    static RESERVED: std::cell::RefCell<Option<Permit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hands `permit` to the next [`acquire`] on this thread.
+pub(crate) fn reserve(permit: Permit) {
+    RESERVED.with(|r| *r.borrow_mut() = Some(permit));
+}
+
+/// Drops a reservation the job did not use (it was requeued, or made from a cache).
+pub(crate) fn release_reserved() {
+    drop(RESERVED.with(|r| r.borrow_mut().take()));
+}
+
+/// Whether lane workers take the permit with the job (default) instead of
+/// waiting for it inside the job (`VICTORY_GIANT_PERMIT_POP=0`, the old way:
+/// up to 4 `GiantCompute` workers could sit in [`acquire`] behind one running
+/// giant while 0.5-1 MiB compiles waited in the queue).
+pub(crate) fn pop_reserving() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_GIANT_PERMIT_POP").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -284,5 +323,24 @@ mod tests {
         let a = acquire();
         assert!(*RUNNING.lock() >= 1);
         drop(a);
+    }
+
+    #[test]
+    fn a_reserved_permit_is_what_acquire_returns_and_is_released_once() {
+        let _serial = crate::test_serial::lock();
+        let before = *RUNNING.lock();
+        // With nothing running the first permit always starts.
+        let p = if before == 0 { try_acquire().expect("the first permit") } else { return };
+        assert_eq!(*RUNNING.lock(), 1);
+        reserve(p);
+        let got = acquire();
+        assert_eq!(*RUNNING.lock(), 1, "acquire took the reservation, not a second permit");
+        release_reserved();
+        assert_eq!(*RUNNING.lock(), 1, "nothing left to release");
+        drop(got);
+        assert_eq!(*RUNNING.lock(), 0);
+        reserve(try_acquire().expect("free again"));
+        release_reserved();
+        assert_eq!(*RUNNING.lock(), 0, "an unused reservation is given back");
     }
 }
