@@ -305,7 +305,7 @@ impl Roles {
         let mut loads = ids(&h.guarded_load);
         loads.extend(ids(&[h.guarded_load_8, h.guarded_load_16]));
         Roles {
-            table: ids(&[h.resolve_table, h.resolve_stride, h.resolve_load_stride, h.resolve_write]),
+            table: ids(&[h.resolve_table, h.resolve_stride, h.resolve_load_stride, h.resolve_write, h.resolve_view, h.resolve_view_root, h.reach, h.root_reach]),
             loads,
             neutral: ids(&[h.admits, h.refused]),
             stores: ids(&h.guarded_store),

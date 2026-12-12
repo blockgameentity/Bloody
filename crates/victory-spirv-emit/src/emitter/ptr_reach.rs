@@ -1,0 +1,203 @@
+//! `ptr_check_reach(addr) -> u32`: how many bytes from `addr` stay inside the one
+//! guard range that holds it (`VICTORY_VIEW_DIRECT`, [`super::view_direct`]).
+//!
+//! The per-access guard (`ptr_check_admits`) answers "is `base + offset .. + span`
+//! inside one range" at every access. A base that many accesses share (a stamped
+//! view's device address, a root parameter) can ask once instead: the range that
+//! holds the base ends at `end`, so an access at `base + offset` of `span` bytes is
+//! admitted iff `offset + span <= end - base` -- one compare at the access. The ranges
+//! are disjoint and touching ones are merged (`victory_vulkan::sanitize::ImportTable`),
+//! so an access that starts at the base's range and ends inside it is exactly an
+//! access the scan admits; the only accesses the two disagree on reach from the base's
+//! range into a *different* one past a gap, which the scan admits and this refuses
+//! (two imports are not device-contiguous unless the table merged them).
+//!
+//! Same table, same snapshot, same header as the scan: the hot pair first, then the
+//! binary search over `min(count, MAX_RANGES)` entries. 0 for a null table, an
+//! address below 64 KiB or one outside every range; saturated at `u32::MAX`.
+
+use victory_spirv::Id;
+use victory_spirv::builder::Builder;
+use victory_spirv::enums::StorageClass;
+
+use super::Emitter;
+use super::memory_guard::MIN_DEVICE_ADDRESS;
+use super::ptr_check::{COUNT_AT, HEADER_TABLE_AT, HOT0_AT, HOT1_AT, MAX_RANGES, PtrCheck};
+
+/// Bytes of one table entry: `(base, span)`, both `u64`.
+const ENTRY_BYTES: u32 = 16;
+
+impl Emitter<'_> {
+    /// The call `ptr_check_reach(addr)` (a `u32`).
+    pub(crate) fn ptr_check_reach(&mut self, b: &mut Builder, addr: Id) -> Id {
+        let fn_id = *self.helpers.reach.get_or_insert_with(|| b.id());
+        b.call(self.types.u32_, fn_id, &[addr])
+    }
+
+    /// The call `ptr_check_root_reach(slot)`: the reach of parameter-block slot `slot`'s value.
+    /// Keyed by the slot, not by the loaded value, so `gvn` merges every root access's reach
+    /// wherever one dominates the next, even in a program that stores (the block is the host's,
+    /// read-only to every dispatch: no admitted range holds it), and `licm` can hoist it.
+    pub(crate) fn root_reach(&mut self, b: &mut Builder, slot: u32) -> Id {
+        let fn_id = *self.helpers.root_reach.get_or_insert_with(|| b.id());
+        let slot = b.constant_u32(slot);
+        b.call(self.types.u32_, fn_id, &[slot])
+    }
+
+    /// Emits `ptr_check_root_reach(slot) -> u32` if anything called it.
+    pub(crate) fn emit_root_reach_fn(&mut self, b: &mut Builder) {
+        let Some(fn_id) = self.helpers.root_reach else { return };
+        let Some(block) = self.parameters else { return };
+        let (u32_, u64_) = (self.types.u32_, b.int(64, false));
+        let (function, params) = b.function_with_params_at(fn_id, "ptr_check_root_reach", u32_, &[u32_], self.helper_control());
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
+        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
+        let member = b.constant_u32(0);
+        let array = b.access_chain(array_ty, block, &[member]);
+        let at = b.access_chain(ptr_ty, array, &[params[0]]);
+        let value = b.load(u64_, at);
+        let reach = self.ptr_check_reach(b, value);
+        b.return_value(reach);
+        b.end_function(function);
+    }
+
+    /// Emits the body of `ptr_check_reach` if anything called it.
+    pub(crate) fn emit_ptr_check_reach_fn(&mut self, b: &mut Builder) {
+        let Some(fn_id) = self.helpers.reach else { return };
+        let bool_ = self.types.bool_;
+        let u32_ = self.types.u32_;
+        let u64_ = b.int(64, false);
+        let (function, params) = b.function_with_params_at(fn_id, "ptr_check_reach", u32_, &[u64_], self.helper_control());
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let addr = params[0];
+        let zero64 = b.constant_u64(0);
+        // The end of the range holding `addr`, 0 while none is found.
+        let end_var = self.new_variable(b, u64_);
+        b.store(end_var, zero64);
+        let table = self.table_address(b, PtrCheck);
+        let has_table = b.inotequal(bool_, table, zero64);
+        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
+        let live = b.uge(bool_, addr, min_addr);
+        let live = b.logical_and(bool_, has_table, live);
+        let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(live, then_block, merge_block);
+
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let header = b.convert_u_to_ptr(dwords_ptr, table);
+        let at = b.constant_u32(HEADER_TABLE_AT);
+        let current = self.word_at(b, header, at);
+        let dwords = b.convert_u_to_ptr(dwords_ptr, current);
+        // The two widest ranges' `(base, end)` pairs: an empty `(0, 0)` pair holds nothing.
+        let mut fast = zero64;
+        for hot in [HOT1_AT, HOT0_AT] {
+            let (b_at, e_at) = (b.constant_u32(hot), b.constant_u32(hot + 8));
+            let lo = self.word_at(b, dwords, b_at);
+            let hi = self.word_at(b, dwords, e_at);
+            let ge = b.uge(bool_, addr, lo);
+            let lt = b.ult(bool_, addr, hi);
+            let hit = b.logical_and(bool_, ge, lt);
+            fast = b.select(u64_, hit, hi, fast);
+        }
+        b.store(end_var, fast);
+        let missed = b.iequal(bool_, fast, zero64);
+        let (slow_label, slow_done) = (b.reserve_label().label, b.reserve_label().label);
+        let (slow_block, slow_done_block) = (b.at(slow_label), b.at(slow_done));
+        b.selection_merge(slow_done_block, 0);
+        b.branch_conditional(missed, slow_block, slow_done_block);
+
+        b.label(slow_label);
+        self.block = slow_label;
+        self.reach_search(b, dwords, addr, end_var);
+        b.branch(slow_done_block);
+
+        b.label(slow_done);
+        self.block = slow_done;
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+        let end = b.load(u64_, end_var);
+        // `end > addr` whenever a range was found (half-open, `addr < end`).
+        let room = b.isub(u64_, end, addr);
+        let most = b.constant_u64(u64::from(u32::MAX));
+        let over = b.ugt(bool_, room, most);
+        let room = b.select(u64_, over, most, room);
+        let found = b.inotequal(bool_, end, zero64);
+        let room = b.select(u64_, found, room, zero64);
+        let room = b.uconvert(u32_, room);
+        b.return_value(room);
+        b.end_function(function);
+    }
+
+    /// The binary search: the last entry with `base <= addr` holds `addr` iff `addr < base + span`.
+    fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id) {
+        let bool_ = self.types.bool_;
+        let u32_ = self.types.u32_;
+        let u64_ = b.int(64, false);
+        let zero64 = b.constant_u64(0);
+        let count_at = b.constant_u32(COUNT_AT);
+        let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
+        let count = b.load_aligned(u32_, count_ptr, 4);
+        let most = b.constant_u32(MAX_RANGES);
+        let over = b.ugt(bool_, count, most);
+        let used = b.select(u32_, over, most, count);
+        let (zero, one, eight) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(8));
+        let lo_var = self.new_variable(b, u32_);
+        let hi_var = self.new_variable(b, u32_);
+        b.store(lo_var, zero);
+        b.store(hi_var, used);
+        let [header, body, next, done] = [(); 4].map(|()| b.reserve_label().label);
+        let (header_block, body_block, next_block, done_block) = (b.at(header), b.at(body), b.at(next), b.at(done));
+        b.branch(header_block);
+
+        b.label(header);
+        self.block = header;
+        let lo = b.load(u32_, lo_var);
+        let hi = b.load(u32_, hi_var);
+        let more = b.ult(bool_, lo, hi);
+        let end = b.load(u64_, end_var);
+        let searching = b.iequal(bool_, end, zero64);
+        let go = b.logical_and(bool_, more, searching);
+        b.loop_merge(done_block, next_block, 0);
+        b.branch_conditional(go, body_block, done_block);
+
+        b.label(body);
+        self.block = body;
+        let sum = b.iadd(u32_, lo, hi);
+        let mid = b.shift_right_logical(u32_, sum, one);
+        let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
+        let at = b.shift_left(u32_, mid, shift);
+        let base = self.word_at(b, dwords, at);
+        let left = b.ult(bool_, addr, base);
+        let span_at = b.iadd(u32_, at, eight);
+        let span = self.word_at(b, dwords, span_at);
+        let ceil = b.iadd(u64_, base, span);
+        let inside = b.ult(bool_, addr, ceil);
+        let right = b.logical_not(bool_, left);
+        let found = b.logical_and(bool_, right, inside);
+        let new_end = b.select(u64_, found, ceil, zero64);
+        b.store(end_var, new_end);
+        let mid1 = b.iadd(u32_, mid, one);
+        let new_lo = b.select(u32_, left, lo, mid1);
+        let new_hi = b.select(u32_, left, mid, hi);
+        b.store(lo_var, new_lo);
+        b.store(hi_var, new_hi);
+        b.branch(next_block);
+
+        b.label(next);
+        self.block = next;
+        b.branch(header_block);
+
+        b.label(done);
+        self.block = done;
+    }
+}

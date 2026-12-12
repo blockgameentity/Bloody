@@ -70,6 +70,11 @@ pub(crate) struct HelperFns {
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,
     pub guarded_store: [Option<Id>; 4],
+    /// `VICTORY_VIEW_DIRECT`: `resolve_table_view` and `ptr_check_reach` ([`super::view_direct`]).
+    pub resolve_view: Option<Id>,
+    pub resolve_view_root: Option<Id>,
+    pub reach: Option<Id>,
+    pub root_reach: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -414,6 +419,9 @@ impl<'a> Emitter<'a> {
             self.emit_resolve_load_stride_fn(b, id);
         }
         self.emit_resolve_write_fn(b);
+        self.emit_resolve_view_fn(b);
+        self.emit_root_reach_fn(b);
+        self.emit_ptr_check_reach_fn(b);
         if let Some(id) = self.helpers.texbuf {
             self.emit_texbuf_fn(b, id);
         }
@@ -440,6 +448,10 @@ impl<'a> Emitter<'a> {
         n: u8,
         dst: impl Fn(u8) -> Reg,
     ) -> Result<(), Error> {
+        if self.bound_for(base_u64).is_some() {
+            self.view_load(b, base_u64, offset, n, dst);
+            return Ok(());
+        }
         if matches!(n, 8 | 16) {
             let ret_ty = self.guarded_load_ret_ty(b, n);
             let slot = if n == 8 {
@@ -504,6 +516,10 @@ impl<'a> Emitter<'a> {
         offset: Id,
         values: &[Id],
     ) -> Result<(), Error> {
+        if let Some(len) = self.bound_for(base_u64) {
+            self.view_store(b, base_u64, len, offset, values);
+            return Ok(());
+        }
         let mut chunk = 0usize;
         while chunk < values.len() {
             let take = (values.len() - chunk).min(4);

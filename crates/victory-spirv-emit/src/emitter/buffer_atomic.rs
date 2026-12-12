@@ -146,7 +146,7 @@ impl<'a> Emitter<'a> {
         let ok = match self.ptr_check {
             None => live,
             Some(check) => {
-                let inside = self.ptr_check_admits(b, check, base_u64, offset, u64::from(DWORD));
+                let inside = self.access_admits(b, check, base_u64, offset, u64::from(DWORD));
                 b.logical_and(self.types.bool_, live, inside)
             }
         };
