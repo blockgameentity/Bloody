@@ -496,6 +496,7 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
 mod copies;
 mod copy_images;
 mod copy_memory;
+mod copy_placed;
 pub(crate) mod copy_plan;
 mod copy_readback;
 mod copy_vulkan;

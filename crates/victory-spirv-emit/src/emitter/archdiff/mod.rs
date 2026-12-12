@@ -25,6 +25,7 @@ mod tests_sweep;
 mod tests_hazard;
 mod tests_spill;
 mod tests_swizzle;
+mod tests_gather_sweep;
 mod undef_census;
 mod wave_info;
 mod report;

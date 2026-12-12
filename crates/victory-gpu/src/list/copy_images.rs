@@ -34,12 +34,26 @@ pub(super) fn texture_to_texture(
     let (dst_index, src_index) = (dst.footprint.offset as u32, src.footprint.offset as u32);
     let (_, dst_desc) = crate::resource::texture_memory(dst.resource).ok_or("the destination is no texture")?;
     let (_, src_desc) = crate::resource::texture_memory(src.resource).ok_or("the source is no texture")?;
-    let (d_mip, d_layer, ..) = dst_desc.subresource(dst_index).ok_or("a destination subresource out of range")?;
+    let (d_mip, d_layer, d_w, d_h) =
+        dst_desc.subresource(dst_index).ok_or("a destination subresource out of range")?;
     let (s_mip, s_layer, s_w, s_h) =
         src_desc.subresource(src_index).ok_or("a source subresource out of range")?;
     let [left, top, _, right, bottom, _] = source_box.copied().unwrap_or([0, 0, 0, s_w, s_h, 1]);
     if right <= left || bottom <= top || right > s_w || bottom > s_h {
         return Err("an empty or outside source box");
+    }
+    if !crate::target::has(src.resource) && super::copy_placed::on() {
+        // Its texels may be in the image of a placed view of its memory (the
+        // compressor's UAV): then the card copies image to image.
+        use super::copy_placed::Sub;
+        let subs = (
+            Sub { mip: s_mip, layer: s_layer, width: s_w, height: s_h },
+            Sub { mip: d_mip, layer: d_layer, width: d_w, height: d_h },
+        );
+        let boxed = [left, top, right, bottom];
+        if let Some(done) = super::copy_placed::record(list, dst, (x, y), src, subs, boxed, &src_desc, &dst_desc)? {
+            return Ok(done);
+        }
     }
     if !crate::target::has(src.resource) {
         // Its texels are in console memory (a compute pass wrote them by

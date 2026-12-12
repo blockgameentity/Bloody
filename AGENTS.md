@@ -834,6 +834,20 @@ pure black frame, 0 of 6 with it off (`VICTORY_COPY_MEMORY` unset); `VICTORY_DIS
 not found (suspects: the host half on the submitting thread, imports of source memory). Watchdog crash
 (+0x23cf683) time with it on/off: 52.3/66.3 s vs 48.5/63.5 s, no difference outside noise.
 
+**Correction (2026-12-12, CPU-proved, no GPU run yet):** the premise above was wrong twice. (1) `image_store` *is*
+`OpImageWrite` (`tests_guard`); the sample was **`image_gather4*`**: the compressors
+(`texturecompression:CS_Compress{BC1Mip0,BC1Mip0Fast,BC3Mip0,BC5Mip0,BC7Mip0}`, e.g. 586bfc5ab2fef008,
+521df83f655726e1) read each 4x4 block with 12 `image_gather4_lz[_o]` of the R/G/B planes, which were emitted as one
+filtered sample, offsets ignored -> flat blocks. Fixed (`emitter/gather.rs`, `OpImageGather`, `_o` as a coordinate
+offset, `_c` compared per texel; `VICTORY_GATHER=0` = old, keyed; needs a warm). (2) The compressor's UAV is a
+*placed* view, so its writes are in the image keyed by the scratch texture's **address**
+(`target::storage_placed_view`); `CopyTextureRegion` names the resource **object** over that memory, and
+`target::has(object)` said "no image". The texels never were in console memory, so a memory snapshot can only read
+zeros. `VICTORY_COPY_PLACED=1` (off by default, `list/copy_placed.rs`, `target/copied.rs`) finds the source by its
+address and records one `CopyImageRegion` (GPU only, rectangles inside the 5808x5808 atlas included); check
+`copy_placed.recorded[.<vkfmt>-><vkfmt>]` (107->145 RGBA32UI->BC7, 95->133 RGBA16UI->BC1), the tally path
+`texture to texture (placed image)` and that "a texture copy left out" drops. `VICTORY_COPY_MEMORY` is superseded.
+
 ## GPU freeze on the first meshlet-culling submission: RESOLVED (resource-heap root slot)
 
 (`target/loop/frz-*`, saved-profile copies, default pad, `--max-rss 16384`.) The "Next blocker" of the watchdog row

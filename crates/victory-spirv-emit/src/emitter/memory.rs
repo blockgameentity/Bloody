@@ -67,6 +67,16 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if inst.name().starts_with("image_load") => {
                 self.image_load(b, inst)
             }
+            Fields::Image { .. }
+                if inst.name().starts_with("image_atomic_") && super::image_atomic::on() =>
+            {
+                self.image_atomic(b, inst)
+            }
+            Fields::Image { .. }
+                if inst.name() == "image_get_lod" && super::image_lod::on() =>
+            {
+                self.image_get_lod(b, inst)
+            }
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }

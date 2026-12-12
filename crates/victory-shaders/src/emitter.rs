@@ -121,6 +121,11 @@ const KEYED: &[&str] = &[
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
+    // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
+    "VICTORY_GATHER",
+    // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
+    "VICTORY_IMAGE_ATOMIC",
+    "VICTORY_IMAGE_LOD",
 ];
 
 /// The console's shaders, translated to SPIR-V.

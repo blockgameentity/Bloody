@@ -83,6 +83,7 @@ static UNSUPPORTED: Mutex<Option<std::collections::HashSet<ResourceDesc>>> = Mut
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+pub(crate) mod copied;
 mod describe;
 pub(crate) use describe::{Candidate, candidates, describe, image_of_key};
 #[cfg(test)]

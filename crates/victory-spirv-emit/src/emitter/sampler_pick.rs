@@ -392,7 +392,7 @@ impl Emitter<'_> {
 
     /// `dref <func> texel` for the S# compare function `func` (0 never, 1 less,
     /// 2 equal, 3 less-equal, 4 greater, 5 not-equal, 6 greater-equal, 7 always).
-    fn compare_by_func(&mut self, b: &mut Builder, dref: Id, texel: Id, func: Id) -> Id {
+    pub(super) fn compare_by_func(&mut self, b: &mut Builder, dref: Id, texel: Id, func: Id) -> Id {
         let bool_ = self.types.bool_;
         let tests = [
             b.constant_bool(false),
