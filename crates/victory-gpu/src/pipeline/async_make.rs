@@ -557,7 +557,7 @@ fn start(lane: Lane) -> &'static Pool {
                             continue;
                         }
                         if permits {
-                            match queue.pop_reserving(super::giant_permit::try_acquire) {
+                            match queue.pop_reserving(super::giant_permit::try_acquire_for) {
                                 Some((job, permit)) => break (job, permit),
                                 // Only permit jobs queued and none free: look again soon.
                                 None if queue.len() > 0 => {

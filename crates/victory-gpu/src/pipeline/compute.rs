@@ -289,17 +289,7 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
         return NORMAL_TIER.saturating_add(bytes);
     };
     let n = name.to_ascii_lowercase();
-    let deferred = n.contains("raytracing")
-        || n.contains("cs_raytrace")
-        || n.contains("rtshadow")
-        || n.contains("sr_tracing")
-        || n.contains("sr_denoising")
-        || n.contains("cs_raymiss")
-        || n.contains("cs_screenprobes_")
-        || n.contains("gpuparticle")
-        || n.contains("bvh_skinning")
-        || n.contains("hair_bvh_resolve");
-    if deferred {
+    if is_deferred_lower(&n) {
         return bytes.saturating_add(RAYTRACING_PENALTY);
     }
     let critical = n.contains("tiled_lighting")
@@ -334,6 +324,27 @@ fn rt_adjusted(name: Option<&str>, bytes: usize) -> usize {
     } else {
         NORMAL_TIER.saturating_add(bytes)
     }
+}
+
+/// Ray tracing, screen probes, GPU particles, BVH skinning: the deferred tier
+/// (`RAYTRACING_PENALTY` here, last in the offline warm, `compute_warm`).
+/// ~200 of ~245 cold giants are `CS_RaytracingResolve_*`.
+fn is_deferred_lower(n: &str) -> bool {
+    n.contains("raytracing")
+        || n.contains("cs_raytrace")
+        || n.contains("rtshadow")
+        || n.contains("sr_tracing")
+        || n.contains("sr_denoising")
+        || n.contains("cs_raymiss")
+        || n.contains("cs_screenprobes_")
+        || n.contains("gpuparticle")
+        || n.contains("bvh_skinning")
+        || n.contains("hair_bvh_resolve")
+}
+
+/// Whether the compute shader `hash` is in the deferred tier (by its title name).
+pub(crate) fn is_deferred_hash(hash: &str) -> bool {
+    victory_shaders::names::full_name_of(hash).is_some_and(|n| is_deferred_lower(&n.to_ascii_lowercase()))
 }
 
 /// Whether a compute shader named `name` writes indirect arguments or counts:
@@ -474,7 +485,7 @@ fn make(
     // in RAM at once, without stalling medium/big shaders on `Lane::Compute`/`BigCompute`.
     // Up to 3 at once while RAM allows (`giant_permit`); the old single lock
     // queued 200+ of these 20-70 s compiles behind each other.
-    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(super::giant_permit::acquire);
+    let _big_guard = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::giant_permit::acquire_for(spirv_bytes));
     let _flight = (spirv_bytes > SERIALIZED_SPIRV).then(|| super::compute_poison::fly(&hash.to_string()));
     let result = if heap_form {
         let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();

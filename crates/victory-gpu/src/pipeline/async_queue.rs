@@ -152,14 +152,23 @@ impl Queue {
     /// is asked only while a permit job is queued, and permit jobs are passed
     /// over while it answers `None`, so a worker never sits in a permit wait
     /// while a smaller job is queued behind it. `None` with jobs left = every
-    /// one needs a permit and none is free: wait and ask again.
-    pub(super) fn pop_reserving<P>(&mut self, try_reserve: impl FnOnce() -> Option<P>) -> Option<(Job, Option<P>)> {
+    /// one needs a permit and none is free: wait and ask again. `try_reserve`
+    /// gets the size (`priority`'s low 24 bits: the SPIR-V bytes of a requeued
+    /// compute job) of the permit job that would be served.
+    pub(super) fn pop_reserving<P>(&mut self, try_reserve: impl FnOnce(usize) -> Option<P>) -> Option<(Job, Option<P>)> {
         if let Some(job) = self.front.pop_front() {
             return Some((job, None));
         }
-        let permit = if self.jobs.iter().any(|e| e.needs_permit) { try_reserve() } else { None };
-        let (job, needs) = self.pop_where(permit.is_some())?;
-        Some((job, if needs { permit } else { None }))
+        // The job served with a permit free; ask for one only if it needs one.
+        let best = self.select(true)?;
+        if !self.jobs[best].needs_permit {
+            return self.take(best).map(|(job, _)| (job, None));
+        }
+        let size = self.jobs[best].priority & ((1 << 24) - 1);
+        match try_reserve(size) {
+            Some(permit) => self.take(best).map(|(job, _)| (job, Some(permit))),
+            None => self.pop_where(false).map(|(job, _)| (job, None)),
+        }
     }
 
     /// The next job and whether it needs a permit; permit jobs are eligible
@@ -168,6 +177,20 @@ impl Queue {
         if let Some(job) = self.front.pop_front() {
             return Some((job, false));
         }
+        let best = self.select(permit_free)?;
+        self.take(best)
+    }
+
+    fn take(&mut self, best: usize) -> Option<(Job, bool)> {
+        self.pops += 1;
+        // `remove`, not `swap_remove`: equal scores never tie (seq is unique),
+        // so order in the vec does not matter, but keep it stable to read.
+        let e = self.jobs.remove(best);
+        Some((e.job, e.needs_permit))
+    }
+
+    /// The index [`Self::pop_where`] would serve (front jobs aside).
+    fn select(&self, permit_free: bool) -> Option<usize> {
         let pops = self.pops;
         let permitted = |e: &QueuedJob| permit_free || !e.needs_permit;
         // `deferred_last`: aging never lifts a deferred job over another one.
@@ -186,21 +209,16 @@ impl Queue {
                     .map(|(idx, _)| idx)
             })
             .flatten();
-        let best = match oldest_aged {
-            Some(idx) => idx,
+        match oldest_aged {
+            Some(idx) => Some(idx),
             None => self
                 .jobs
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| permitted(e))
                 .min_by_key(|(_, entry)| entry.score(self.bound_first, self.deferred_last))
-                .map(|(idx, _)| idx)?,
-        };
-        self.pops += 1;
-        // `remove`, not `swap_remove`: equal scores never tie (seq is unique),
-        // so order in the vec does not matter, but keep it stable to read.
-        let e = self.jobs.remove(best);
-        Some((e.job, e.needs_permit))
+                .map(|(idx, _)| idx),
+        }
     }
 }
 
@@ -396,25 +414,25 @@ mod tests {
         push(&mut q, 1_600_000, true, "giant-b");
         push(&mut q, 700_000, false, "mid");
         // No permit: the mid job is served, the giants are not taken.
-        let (job, permit) = q.pop_reserving(|| None::<u8>).expect("the mid job");
+        let (job, permit) = q.pop_reserving(|_| None::<u8>).expect("the mid job");
         job();
         assert_eq!(permit, None);
-        assert!(q.pop_reserving(|| None::<u8>).is_none(), "only permit jobs left and none free");
+        assert!(q.pop_reserving(|_| None::<u8>).is_none(), "only permit jobs left and none free");
         assert_eq!(q.len(), 2);
         // A permit frees: the best giant gets it, the reservation travels with it.
-        let (job, permit) = q.pop_reserving(|| Some(7u8)).expect("a giant");
+        let (job, permit) = q.pop_reserving(|size| (size == 1_500_000).then_some(7u8)).expect("a giant");
         job();
         assert_eq!(permit, Some(7));
         // A job that needs none never keeps a reservation.
         push(&mut q, 10, false, "small");
-        let (job, permit) = q.pop_reserving(|| Some(9u8)).expect("the small job");
+        let (job, permit) = q.pop_reserving(|_| Some(9u8)).expect("the small job");
         job();
         assert_eq!(permit, None);
         assert_eq!(*order.lock(), ["mid", "giant-a", "small"]);
         // Without a permit asked for (no permit job queued) `try_reserve` is not called.
         let mut q = Queue::default();
         q.push(5, None, Box::new(|| {}));
-        assert!(q.pop_reserving(|| -> Option<u8> { panic!("asked for a permit") }).is_some());
+        assert!(q.pop_reserving(|_| -> Option<u8> { panic!("asked for a permit") }).is_some());
     }
 
     #[test]
