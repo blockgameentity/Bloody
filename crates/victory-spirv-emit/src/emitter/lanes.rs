@@ -74,17 +74,48 @@ impl<'a> Emitter<'a> {
             // treating it as its source is right per lane and wrong only at
             // a quad's boundary, so it is refused rather than approximated.
             Atom::Quad(_) => None,
-            // A constant lane set: true when it holds every lane, which is
-            // the only case a diagram over it reduces to a constant anyway.
+            // A constant lane set (`s_mov_b32 exec_lo, 0xffff0000`): the
+            // console lane's own bit of it.
             Atom::Constant(mask) => {
-                let all = if self.ir.wave64 {
-                    u64::MAX
-                } else {
-                    0xFFFF_FFFF
-                };
-                Some(b.constant_bool(mask & !all == 0))
+                let mask = if self.ir.wave64 { mask } else { mask & 0xFFFF_FFFF };
+                if mask == 0 || mask == if self.ir.wave64 { u64::MAX } else { 0xFFFF_FFFF } {
+                    return Some(b.constant_bool(mask != 0));
+                }
+                let u32_ = self.types.u32_;
+                let lane = self.console_lane(b)?;
+                let c32 = b.constant_u32(32);
+                let c31 = b.constant_u32(31);
+                let one = b.constant_u32(1);
+                let zero = b.constant_u32(0);
+                let bool_ = self.types.bool_;
+                let lo = b.constant_u32(mask as u32);
+                let hi = b.constant_u32((mask >> 32) as u32);
+                let in_lo = b.ult(bool_, lane, c32);
+                let word = b.select(u32_, in_lo, lo, hi);
+                let at = b.bitwise_and(u32_, lane, c31);
+                let bit = b.shift_right_logical(u32_, word, at);
+                let bit = b.bitwise_and(u32_, bit, one);
+                Some(b.inotequal(bool_, bit, zero))
             }
         }
+    }
+
+    /// The invocation's lane in its console wave (`u32`, 0-63 for a wave64
+    /// program): `LocalInvocationIndex & 63` where a compute or mesh wave64
+    /// may be two host subgroups (as `v_mbcnt_*(-1)` counts it), the subgroup
+    /// lane otherwise.
+    pub(crate) fn console_lane(&mut self, b: &mut Builder) -> Option<Id> {
+        let u32_ = self.types.u32_;
+        if self.ir.wave64
+            && let Some(row) =
+                self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied()
+        {
+            let idx = b.load(u32_, row.variable.id);
+            let mask63 = b.constant_u32(63);
+            return Some(b.bitwise_and(u32_, idx, mask63));
+        }
+        let id = self.lane_index(b).ok()?;
+        Some(b.bitcast(u32_, id))
     }
 }
 

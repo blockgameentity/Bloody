@@ -153,3 +153,46 @@ fn irreducible_loops_are_split() {
     assert_eq!(p.blocks[1].preds, [2]);
     assert!(structure(&p).is_ok());
 }
+
+/// `s_mov_b32 exec_lo, 0xffff0000` + `s_mov_b32 exec_hi, 0xffff0000`, the second half
+/// of a wave64 scan (`DepthOfField:CS_TileClassificationNeighborhood3x3`): the guard is
+/// the constant lane set, not an opaque "exec_lo is not zero". Then `exec_lo = 0`,
+/// `exec_hi = -1` (lanes 32-63), then both -1 (no guard), then a compare's mask with
+/// its low dword cleared (lanes 32-63 where the compare holds).
+#[test]
+fn exec_dwords_written_apart_are_their_lane_sets() {
+    let p = build(
+        &[
+            0xBE84_25C1, // s_or_saveexec_b64 s[4:5], -1
+            0xBEFE_03FF, 0xFFFF_0000, // s_mov_b32 exec_lo, 0xffff0000
+            0xBEFF_03FF, 0xFFFF_0000, // s_mov_b32 exec_hi, 0xffff0000
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0xBEFE_0380, // s_mov_b32 exec_lo, 0
+            0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBEFE_0380, // s_mov_b32 exec_lo, 0
+            0x7E06_0302, // v_mov_b32 v3, v2
+            S_ENDPGM,
+        ],
+        true,
+    );
+    let s = structure(&p).unwrap();
+    let movs: Vec<Option<Bool>> = p.blocks[0]
+        .insts
+        .iter()
+        .zip(&s.guards[0])
+        .filter(|(i, _)| i.name() == "v_mov_b32")
+        .map(|(_, g)| *g)
+        .collect();
+    let support = |g: Option<Bool>| s.bools.support(g.expect("guard"));
+    assert_eq!(support(movs[0]), [Atom::Constant(0xFFFF_0000_FFFF_0000)]);
+    assert_eq!(support(movs[1]), [Atom::Constant(0xFFFF_FFFF_0000_0000)]);
+    assert_eq!(movs[2], None, "exec is -1 again");
+    let upper = support(movs[3]);
+    assert!(upper.contains(&Atom::Constant(0xFFFF_FFFF_0000_0000)), "{upper:?}");
+    assert!(upper.iter().any(|a| matches!(a, Atom::Lane(_))), "{upper:?}");
+}

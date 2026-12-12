@@ -264,6 +264,7 @@ impl<'a> Lanes<'a> {
                     })
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
+                let m = m.or_else(|| self.split_pair(k));
                 let m = m.unwrap_or_else(|| {
                     let born = self.born(k.0);
                     self.b.atom(Atom::Opaque(k.0), born)
@@ -279,4 +280,64 @@ impl<'a> Lanes<'a> {
         cache.insert(k, m);
         (m, derived)
     }
+
+    /// A wave64 mask whose two dwords were written apart: `s_mov_b32 exec_lo, 0xffff0000`
+    /// then `s_mov_b32 exec_hi, 0xffff0000` (the second half of a wave64 scan,
+    /// `DepthOfField:CS_TileClassificationNeighborhood3x3`), or one dword rewritten beside a
+    /// mask that is still whole. Each dword is a constant or the matching dword of a mask the
+    /// pass knows; lanes 0-31 take the low dword's, lanes 32-63 the high one's. Before this the
+    /// pair was an opaque atom, which the emitter reads as "the low dword is not zero", so every
+    /// lane of both halves ran under `exec_lo = 0xffff0000` and none under `exec_lo = 0`.
+    fn split_pair(&mut self, k: Key) -> Option<Bool> {
+        if !self.p.wave64 || k.0 == k.1 {
+            return None;
+        }
+        let (lo, hi) = (self.dword(k.0, false)?, self.dword(k.1, true)?);
+        if let (Dword::Bits(l), Dword::Bits(h)) = (lo, hi) {
+            let v = u64::from(l) | u64::from(h) << 32;
+            return Some(match v {
+                0 => Bool::FALSE,
+                u64::MAX => Bool::TRUE,
+                _ => self.b.atom(Atom::Constant(v), 0),
+            });
+        }
+        let mut half = |d: Dword, shift: u32, b: &mut Bools| match d {
+            Dword::Mask(m) => m,
+            Dword::Bits(0) => Bool::FALSE,
+            Dword::Bits(u32::MAX) => Bool::TRUE,
+            Dword::Bits(x) => b.atom(Atom::Constant(u64::from(x) << shift), 0),
+        };
+        let (l, h) = (half(lo, 0, &mut self.b), half(hi, 32, &mut self.b));
+        let upper = self.b.atom(Atom::Constant(0xFFFF_FFFF_0000_0000), 0);
+        Some(self.b.ite(upper, h, l))
+    }
+
+    /// What one dword of a lane mask says about the lanes of its half: a constant's bits
+    /// (`s_mov_b32` of an inline constant or literal), or the mask whose same dword it is.
+    fn dword(&mut self, v: Value, high: bool) -> Option<Dword> {
+        let p = self.p;
+        if let Some(&(b, i)) = self.defs.get(&v) {
+            let inst = &p.blocks[b].insts[i];
+            if inst.name() == "s_mov_b32"
+                && let Fields::Sop { src, .. } = &inst.fields
+            {
+                return match src.first()? {
+                    Operand::Literal(x) => Some(Dword::Bits(*x)),
+                    Operand::Const(c @ 128..=208) => {
+                        Some(Dword::Bits(if *c <= 192 { u32::from(*c) - 128 } else { (192 - i32::from(*c)) as u32 }))
+                    }
+                    _ => None,
+                };
+            }
+        }
+        let known = |m: &Map<Key, Bool>| m.iter().find(|(key, _)| if high { key.1 == v } else { key.0 == v }).map(|(_, &m)| m);
+        known(&self.masks).or_else(|| known(&self.other)).map(Dword::Mask)
+    }
+}
+
+/// One dword of a wave64 lane mask ([`Lanes::dword`]).
+#[derive(Clone, Copy)]
+enum Dword {
+    Bits(u32),
+    Mask(Bool),
 }

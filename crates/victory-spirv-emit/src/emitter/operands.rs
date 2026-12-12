@@ -200,8 +200,36 @@ impl<'a> Emitter<'a> {
 
     pub(crate) fn src_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
         let raw = self.bits_of(b, inst, v.src[at]);
+        if at == 0
+            && let Some(read) = self.dpp_read(b, v, raw)
+        {
+            // Under a lane guard the instruction runs in every lane (`guard.rs`, cross-lane
+            // shape); a source lane outside the guard reads 0 unless `fi` (fetch inactive) is set.
+            let fi = match v.dpp {
+                Some(victory_shader::gfx10::Dpp::Row { fi, .. } | victory_shader::gfx10::Dpp::Lanes { fi, .. }) => fi,
+                None => true,
+            };
+            let Some(on) = self.guards.cross_condition.filter(|_| !fi) else {
+                return read;
+            };
+            let i32_ = self.types.i32_;
+            let (one, zero) = (b.constant_i32(1), b.constant_i32(0));
+            let word = b.select(i32_, on, one, zero);
+            let Some(theirs) = self.dpp_read(b, v, word) else {
+                return read;
+            };
+            let src_on = b.inotequal(self.types.bool_, theirs, zero);
+            return b.select(i32_, src_on, read, zero);
+        }
+        self.sdwa_bits(b, v, at, raw)
+    }
+
+    /// `raw` (source 0) permuted as the instruction's DPP control reads it, or `None`
+    /// without DPP.
+    fn dpp_read(&mut self, b: &mut Builder, v: &Valu, raw: Id) -> Option<Id> {
+        v.dpp?;
         // A permutation of a constant shape is its own subgroup operation (`lane_native`).
-        if at == 0 {
+        {
             let shape = match v.dpp {
                 Some(victory_shader::gfx10::Dpp::Row { ctrl, .. }) if super::dpp::known(ctrl) => {
                     super::lane_native::dpp16_table(ctrl)
@@ -212,39 +240,32 @@ impl<'a> Emitter<'a> {
             if let Some(t) = shape
                 && let Some(read) = self.lane_native(b, raw, &t)
             {
-                return read;
+                return Some(read);
             }
         }
         // DPP permutes source 0 across the lanes of the wave, so every lane's
         // copy is the value the lane it reads from holds.
-        if at == 0
-            && let Ok(lane) = self.lane_index(b)
-        {
-            let index = match v.dpp {
-                Some(victory_shader::gfx10::Dpp::Row {
-                    ctrl, bound_ctrl, ..
-                }) if super::dpp::known(ctrl) => self.dpp_index(b, ctrl, bound_ctrl, lane),
-                Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => {
-                    Some(self.dpp8_index(b, sel, lane))
-                }
-                _ => None,
-            };
-            if let Some(index) = index {
-                let group = b.constant_u32(super::dpp::SUBGROUP);
-                let shuffled = b.group_shuffle(self.types.i32_, group, raw, index);
-                if let Some(victory_shader::gfx10::Dpp::Row {
-                    ctrl,
-                    bound_ctrl: true,
-                    ..
-                }) = v.dpp
-                    && let Some(bounded) = self.dpp_bounded(b, ctrl, lane)
-                {
-                    let zero = b.constant_i32(0);
-                    return b.select(self.types.i32_, bounded, zero, shuffled);
-                }
-                return shuffled;
+        let lane = self.lane_index(b).ok()?;
+        let index = match v.dpp {
+            Some(victory_shader::gfx10::Dpp::Row { ctrl, bound_ctrl, .. }) if super::dpp::known(ctrl) => {
+                self.dpp_index(b, ctrl, bound_ctrl, lane)
             }
+            Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => Some(self.dpp8_index(b, sel, lane)),
+            _ => None,
+        }?;
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        let shuffled = b.group_shuffle(self.types.i32_, group, raw, index);
+        if let Some(victory_shader::gfx10::Dpp::Row { ctrl, bound_ctrl: true, .. }) = v.dpp
+            && let Some(bounded) = self.dpp_bounded(b, ctrl, lane)
+        {
+            let zero = b.constant_i32(0);
+            return Some(b.select(self.types.i32_, bounded, zero, shuffled));
         }
+        Some(shuffled)
+    }
+
+    /// Source `at` with its SDWA selection applied, if any.
+    fn sdwa_bits(&mut self, b: &mut Builder, v: &Valu, at: usize, raw: Id) -> Id {
         let Some(sdwa) = v.sdwa else {
             return raw;
         };

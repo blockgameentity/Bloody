@@ -28,11 +28,13 @@ use crate::emitter::sim::mem::Hooks;
 use crate::emitter::sim::{Val, group};
 
 /// `SimHooks` that remember which invocation wrote each word.
-struct Writers {
+pub(super) struct Writers {
     inner: SimHooks,
     now: usize,
     /// Word address -> (invocation, value) of every store, in order.
     stores: BTreeMap<u64, Vec<(usize, u64)>>,
+    /// Every store in program order: `(invocation, address, bytes)`.
+    order: Vec<(usize, u64, u32)>,
 }
 
 impl Hooks for Writers {
@@ -44,6 +46,7 @@ impl Hooks for Writers {
     }
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
         self.stores.entry(address).or_default().push((self.now, value));
+        self.order.push((self.now, address, bytes));
         self.inner.store(address, bytes, value)
     }
     fn lane(&self) -> u32 {
@@ -68,6 +71,23 @@ pub(super) struct Target {
 
 /// The reference's atomic targets of `hash` (seed `seed`) and the translation's stores to them.
 pub(super) fn targets(hash: &str, seed: u64) -> Result<(String, Vec<Target>), String> {
+    let (name, native_mem, hooks) = both(hash, seed)?;
+    let mut atomics: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (addr, _, value, tag) in &native_mem.log {
+        if tag.contains("atomic") {
+            atomics.entry(*addr).or_default().push(*value);
+        }
+    }
+    let out = atomics
+        .into_iter()
+        .map(|(a, native)| Target { address: a, native, translated: hooks.stores.get(&a).cloned().unwrap_or_default() })
+        .collect();
+    Ok((name, out))
+}
+
+/// The whole workgroup of `hash` (seed `seed`) on both sides: the reference's memory and the
+/// translation's (host wave 32) stores, by invocation.
+pub(super) fn both(hash: &str, seed: u64) -> Result<(String, Mem, Writers), String> {
     let data = archive::open().ok_or("no archive")?;
     // SAFETY: nextest runs each test in its own process; this test is single-threaded.
     unsafe { std::env::set_var("ARCHDIFF_HASH", hash) };
@@ -84,12 +104,6 @@ pub(super) fn targets(hash: &str, seed: u64) -> Result<(String, Vec<Target>), St
     let waves = console_waves(program, &p, &io, &s, t, total, width)?;
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
     native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers, &mut BTreeMap::new())?;
-    let mut atomics: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for (addr, _, value, tag) in &native_mem.log {
-        if tag.contains("atomic") {
-            atomics.entry(*addr).or_default().push(*value);
-        }
-    }
     let translated = victory_shader::emit::with_host_max_wave(32, || {
         catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
     });
@@ -101,19 +115,51 @@ pub(super) fn targets(hash: &str, seed: u64) -> Result<(String, Vec<Target>), St
     let mut inner = SimHooks { mem: Mem::new(seed, Side::Stamped, s.windows.clone()), block: s.block.clone(), lane: 0, sync: None };
     inner.block[62] = GUARD_HEADER;
     inner.mem.install_guard(GUARD_HEADER);
-    let mut hooks = Writers { inner, now: 0, stores: BTreeMap::new() };
+    let mut hooks = Writers { inner, now: 0, stores: BTreeMap::new(), order: Vec::new() };
     catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, width, &mut hooks)))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
-    let wanted: BTreeSet<u64> = atomics.keys().copied().collect();
-    let out = wanted
-        .iter()
-        .map(|&a| Target {
-            address: a,
-            native: atomics[&a].clone(),
-            translated: hooks.stores.get(&a).cloned().unwrap_or_default(),
-        })
-        .collect();
-    Ok((e.name.clone(), out))
+    Ok((e.name.clone(), native_mem, hooks))
+}
+
+/// The producer's tile-list stores per lane: the reference runs a store instruction lane by
+/// lane, so its `n`-th non-atomic store is lane `n % 64` of store instruction `n / 64` (every
+/// lane takes the heat-haze branch); each translated invocation's stores are listed in order.
+/// A lane whose addresses differ is printed with both lists. `HEAT_HAZE_SEED` (default 7).
+#[test]
+#[ignore = "needs the archive"]
+fn heat_haze_tile_stores() {
+    silence_panics();
+    if archive::open().is_none() {
+        return;
+    }
+    // SAFETY: single-threaded test process.
+    unsafe {
+        if std::env::var_os("ARCHDIFF_TEXEL").is_none() {
+            std::env::set_var("ARCHDIFF_TEXEL", "0.5,0.5,0.5,0.5");
+        }
+    }
+    let seed = std::env::var("HEAT_HAZE_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7u64);
+    let (name, native, hooks) = both("3ae8718a13806677", seed).expect("both sides run");
+    let plain = |tag: &str| tag.starts_with("buffer_store");
+    let stores: Vec<u64> = native.log.iter().filter(|l| plain(l.3)).map(|l| l.0).collect();
+    let mut want: Vec<Vec<u64>> = vec![Vec::new(); 64];
+    stores.iter().enumerate().for_each(|(n, &a)| want[n % 64].push(a));
+    let mut got: Vec<Vec<u64>> = vec![Vec::new(); 64];
+    let atomics: BTreeSet<u64> = native.log.iter().filter(|l| !plain(l.3)).map(|l| l.0).collect();
+    for &(inv, a, _) in hooks.order.iter().filter(|o| !atomics.contains(&o.1) && o.0 < 64) {
+        got[inv].push(a);
+    }
+    let base = stores.iter().copied().min().unwrap_or(0);
+    let rel = |v: &[u64]| v.iter().map(|a| a.wrapping_sub(base) / 4).collect::<Vec<_>>();
+    println!("== {name} seed {seed}: {} reference stores, base {base:#x} (word index below)", stores.len());
+    let mut bad = 0;
+    for lane in 0..64 {
+        if want[lane] != got[lane] {
+            bad += 1;
+            println!("  lane {lane:2}: reference {:?}\n           translation {:?}", rel(&want[lane]), rel(&got[lane]));
+        }
+    }
+    assert_eq!(bad, 0, "{bad} lanes store elsewhere");
 }
 
 /// The producer's atomic targets, every tile on the heat-haze branch.

@@ -52,6 +52,24 @@ pub(crate) struct Guards {
     /// Guards with no lane value, run unguarded as before (counted, so a
     /// shader that needs one is visible).
     pub(crate) unevaluated: usize,
+    /// While a cross-lane instruction runs in every lane ([`cross_lane`]): its guard, so a
+    /// DPP read of a lane outside it gives 0 as the console does without `fi`.
+    pub(crate) cross_condition: Option<Id>,
+}
+
+/// A VALU instruction that reads other lanes' registers (DPP, `v_permlane16/x16`) and writes
+/// only vector registers. Under a guard it runs in every lane and keeps its result where the
+/// guard holds: inside an `if (guard)` the lanes it reads are not in the subgroup operation
+/// (undefined in SPIR-V; the console reads them, `fi:1`). The second half of a wave64 scan,
+/// `s_mov_b32 exec_lo/exec_hi, 0xffff0000` then `v_permlanex16_b32 v4, v3, -1, -1 fi:1`, reads
+/// lane 15 and 47 from lanes 16-31 and 48-63 (`DepthOfField:CS_TileClassificationNeighborhood3x3`).
+pub(crate) fn cross_lane(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    (v.dpp.is_some() || inst.name().starts_with("v_permlane"))
+        && !inst.writes.is_empty()
+        && inst.writes.iter().all(|(r, _)| matches!(r, Reg::V(_)))
 }
 
 impl Guards {
@@ -170,6 +188,7 @@ impl<'a> Emitter<'a> {
         let shape = match &inst.fields {
             Fields::Exp { vm: true, .. } if self.stage() == Stage::Pixel => Shape::Kill,
             Fields::Image { .. } if !super::body::has_store(inst) => Shape::Select,
+            _ if cross_lane(inst) => Shape::Select,
             _ => Shape::Branch,
         };
         if matches!(shape, Shape::Branch) && self.guards.open.is_some_and(|(g, _)| g == guard) {
@@ -192,7 +211,10 @@ impl<'a> Emitter<'a> {
                 self.lds_barrier_after_inst(i, inst);
             }
             Shape::Select => {
+                let cross = cross_lane(inst);
+                self.guards.cross_condition = cross.then_some(condition);
                 self.select_writes(b, inst, condition);
+                self.guards.cross_condition = None;
                 self.lds_barrier_after_inst(i, inst);
             }
             Shape::Kill => {
