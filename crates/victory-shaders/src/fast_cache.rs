@@ -68,6 +68,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
+    // `0`: a lane read into an SGPR stays inside its lane guard (`emitter/scalar_uniform.rs`).
+    "VICTORY_SGPR_UNIFORM",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
     "VICTORY_EXACT_REGIONS",
     // `0`: every exact exchange keeps its trailing barrier (`emitter/lane_exact.rs`, two banks).

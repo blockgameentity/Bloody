@@ -146,7 +146,7 @@ impl<'a> Emitter<'a> {
         // lane still takes part. It runs unguarded, and keeps its lane's old
         // vector result where the guard says the lane is off
         // (`lane_rendezvous.rs`).
-        if guard.is_some() && self.is_collective(inst) {
+        if guard.is_some() && (self.is_collective(inst) || self.uniform_sgpr_write(inst)) {
             self.close_guard(b);
             self.lds_barrier_before_inst(b, i, inst);
             self.lane_xchg.active = guard.and_then(|g| self.lane_bit(b, g));

@@ -91,6 +91,8 @@ mod lane_xchg;
 mod wave_reduce;
 pub mod split_hazard;
 mod split_uniform;
+mod scalar_uniform;
+pub mod scalar_census;
 mod legacy;
 mod lanes;
 mod load_bounds;
@@ -564,6 +566,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) wave_reduce: wave_reduce::WaveReduce,
     /// Constant-shape cross-lane reads as their own subgroup operation ([`lane_native`]).
     pub(crate) lane_native_on: bool,
+    /// Lane reads into SGPRs run outside their lane guard ([`scalar_uniform`]).
+    pub(crate) sgpr_uniform: bool,
     /// Whether `GroupNonUniformQuad` was declared.
     pub(crate) quad_cap: bool,
 }
@@ -741,6 +745,7 @@ impl<'a> Emitter<'a> {
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
             wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
             lane_native_on: lane_native::enabled(),
+            sgpr_uniform: scalar_uniform::enabled(),
             quad_cap: false,
         }
     }
