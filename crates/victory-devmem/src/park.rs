@@ -91,8 +91,8 @@ impl Trap {
     /// A granule at `addr` is accessible again (call after).
     pub fn unprotected(&self, addr: u64) {
         let b = Self::bucket(addr);
-        if self.counts[b].fetch_update(SeqCst, SeqCst, |c| c.checked_sub(1)).is_ok() {
-            let _ = self.groups[b >> GROUP_SHIFT].fetch_update(SeqCst, SeqCst, |c| c.checked_sub(1));
+        if self.counts[b].try_update(SeqCst, SeqCst, |c| c.checked_sub(1)).is_ok() {
+            let _ = self.groups[b >> GROUP_SHIFT].try_update(SeqCst, SeqCst, |c| c.checked_sub(1));
         }
     }
 
