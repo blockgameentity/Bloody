@@ -123,6 +123,9 @@ pub struct Module {
     mesh_limits: (u32, u32),
     /// A mesh program made as a compute shader (`victory_shader::emit::mesh_fallback`).
     mesh_compute: bool,
+    /// The denormal execution modes and the device bits they were planned for
+    /// ([`Module::set_float_plan`], [`crate::float_controls`]).
+    float_plan: (victory_shader::float_mode::Plan, u32),
 }
 
 impl Module {
@@ -222,9 +225,16 @@ impl Module {
             pointer_check: None,
             mesh_limits: (256, 256),
             mesh_compute,
+            float_plan: Default::default(),
             interface: Vec::new(),
             void,
         }
+    }
+
+    /// The denormal execution modes the entry point declares, planned for a
+    /// device offering float controls `bits`.
+    pub fn set_float_plan(&mut self, plan: victory_shader::float_mode::Plan, bits: u32) {
+        self.float_plan = (plan, bits);
     }
 
     /// Declares `GroupNonUniform`, which every subgroup built-in and
@@ -767,6 +777,7 @@ impl Module {
             );
         }
         body(&mut self.builder, function);
+        crate::float_controls::declare(&mut self.builder, function.id, &self.float_plan.0, self.float_plan.1);
         // LDS and other non-I/O globals are declared lazily while the body is
         // emitted. The builder tracks them for SPIR-V 1.4+'s expanded
         // entry-point interface rule.

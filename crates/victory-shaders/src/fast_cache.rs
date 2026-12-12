@@ -48,6 +48,7 @@ pub fn key_vars() -> &'static [&'static str] {
 }
 
 const PROBE_VARS: &[&str] = &[
+    "VICTORY_FLOAT_CONTROLS", // `float_mode`: `0` declares no denormal execution mode
     // `emitter::image_ext::array_as_2d`: a 2D sample of a 2D-array view.
     "VICTORY_ARRAY_AS_2D",
     "VICTORY_FRAGMENT_TEST",
@@ -236,6 +237,7 @@ fn form_suffix() -> String {
     if victory_shader::emit::f16_f32() {
         s.push_str("-f16");
     }
+    s.push_str(&victory_shader::float_mode::key_suffix()); // the device's float controls
     s
 }
 
@@ -540,19 +542,8 @@ mod tests {
     fn the_entry_point_names_the_stage() {
         let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         // Header, OpCapability Shader (2 words), OpEntryPoint Fragment %1 "m".
-        let fragment = words(&[
-            0x0723_0203,
-            0x10000,
-            0,
-            2,
-            0,
-            0x0002_0011,
-            1,
-            0x0004_000f,
-            4,
-            1,
-            0x6d,
-        ]);
+        let fragment =
+            words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1, 0x0004_000f, 4, 1, 0x6d]);
         assert_eq!(execution_model(&fragment), Some(4));
         assert_eq!(
             execution_model(&words(&[0x0723_0203, 0x10000, 0, 2, 0, 0x0002_0011, 1])),

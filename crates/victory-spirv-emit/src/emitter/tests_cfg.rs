@@ -55,6 +55,7 @@ fn count_op(spirv: &[u8], op: Op) -> usize {
 
 fn make_cs(words: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,
@@ -355,6 +356,7 @@ fn mesh_shader_with_gs_alloc_req_is_structured_with_one_set_mesh_outputs() {
         S_ENDPGM,
     ];
     let prog = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 8,
@@ -395,6 +397,7 @@ fn compute_shader_with_multiblock_s_barrier_preserves_compute_sync_machine() {
         S_ENDPGM,
     ];
     let prog = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,

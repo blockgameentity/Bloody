@@ -75,6 +75,7 @@ pub(super) fn translate_stage(stage: HwStage, body: &[u32]) -> (Vec<u8>, Vec<(Re
         }),
     };
     let program = NativeProgram {
+        float_mode: None,
         stage,
         wave64: false,
         vgprs: 24,

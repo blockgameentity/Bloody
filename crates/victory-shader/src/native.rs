@@ -19,6 +19,8 @@
 //!         +0x14 u32 flags: bit 5 wave32 (else wave64)
 //!         +0x28 u64 root layout table, +0x30 u64 used-resource table
 //!               (payload-relative), +0x38 u32 and +0x3c u32 their counts
+//!         +0x44 u32 FLOAT_MODE (`0xc0` in every program of the title:
+//!               f32 denormals flushed, f16/f64 kept; `float_mode`)
 //!         +0x50 u32 bits 0-9 VGPRs used, bits 20-27 SGPRs used
 //! layout  20 B: u32 root type, u32 table offset (dwords), u32 user SGPRs,
 //!               u32 base register, u8 first user-data dword, u8 root slot,
@@ -96,6 +98,8 @@ const RECORD_SIZE: u64 = 0x54;
 const RECORD_FLAGS: usize = 0x14;
 const FLAG_WAVE32: u32 = 1 << 5;
 const RECORD_REGS: usize = 0x50;
+/// `FLOAT_MODE` of the program's `PGM_RSRC1` (bits 12-19 there), one byte.
+const RECORD_FLOAT_MODE: usize = 0x44;
 const RECORD_LAYOUT: usize = 0x28;
 const RECORD_USED: usize = 0x30;
 const RECORD_COUNTS: usize = 0x38;
@@ -164,6 +168,10 @@ pub struct NativeProgram {
     pub io: StageIo,
     /// GFX10 machine code, as stored.
     pub code: Vec<u8>,
+    /// The `FLOAT_MODE` its `PGM_RSRC1` is programmed with (record `+0x44`):
+    /// denormal and rounding modes. `None` for a program made by hand (a
+    /// test's), which then gets no float execution mode.
+    pub float_mode: Option<crate::float_mode::FloatMode>,
 }
 
 impl NativeProgram {
@@ -555,6 +563,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             used,
             io,
             code: code.to_vec(),
+            float_mode: Some(crate::float_mode::FloatMode(u32_at(record, RECORD_FLOAT_MODE)? as u8)),
         });
     }
     Ok(out)
@@ -725,6 +734,8 @@ mod tests {
             payload.extend_from_slice(&[0; 4]);
             payload.extend_from_slice(&flags.to_le_bytes());
             payload.resize(record as usize + RECORD_REGS, 0);
+            // The D3D12 float mode every shipped program carries.
+            payload[record as usize + RECORD_FLOAT_MODE] = 0xc0;
             payload.extend_from_slice(&(VGPRS | 31 << 20).to_le_bytes());
             payload.extend_from_slice(&empty_stage_data());
             payload.extend_from_slice(code);
@@ -774,6 +785,7 @@ mod tests {
             found,
             [
                 NativeProgram {
+                    float_mode: Some(crate::float_mode::FloatMode::D3D),
                     stage: HwStage::Vs,
                     wave64: true,
                     vgprs: 28,
@@ -786,6 +798,7 @@ mod tests {
                     code: VS_CODE.to_vec()
                 },
                 NativeProgram {
+                    float_mode: Some(crate::float_mode::FloatMode::D3D),
                     stage: HwStage::Ps,
                     wave64: false,
                     vgprs: 28,

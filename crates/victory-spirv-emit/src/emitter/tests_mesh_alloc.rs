@@ -17,6 +17,7 @@ const EXP_POS0: [u32; 2] = [0xF800_00CF, 0x0302_0100];
 
 fn program(words: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 8,

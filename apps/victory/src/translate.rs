@@ -466,6 +466,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     {
         victory_shader::emit::set_host_max_wave(n);
     }
+    victory_vulkan::device::float_controls::state_from_adapter();
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     if victory_shader::emit::host_max_wave() == 0

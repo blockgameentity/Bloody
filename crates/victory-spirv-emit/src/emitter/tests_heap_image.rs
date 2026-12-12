@@ -38,6 +38,7 @@ fn program_with(dim: u8, literal: bool) -> NativeProgram {
     words.extend(mimg_dim(dim, 0x20, 10, 0, 0xF, false, false));
     words.push(0xBF81_0000);
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 24,

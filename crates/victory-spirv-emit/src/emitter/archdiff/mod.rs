@@ -7,6 +7,8 @@
 //! `ARCHDIFF_LIMIT=<n>` select programs; see `tests.rs`.
 
 mod archive;
+mod float_env;
+mod tests_float_mode;
 mod fake;
 mod mesh;
 mod native;

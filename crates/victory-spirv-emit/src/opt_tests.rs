@@ -35,6 +35,7 @@ fn the_switch_is_off_unless_set_and_giant_means_compute_over_the_floor() {
 /// A wave64 compute program of `words` (8x8 threads, ids in v0/v1, s6/s7).
 fn program(words: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

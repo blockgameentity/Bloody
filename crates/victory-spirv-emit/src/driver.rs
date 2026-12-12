@@ -383,9 +383,15 @@ fn assemble<'a>(
         }
         _ => {}
     }
+    // The console's denormal mode, as far as the device offers the execution modes for it.
+    let bits = victory_shader::float_mode::float_controls();
+    let plan = victory_shader::float_mode::plan(program.float_mode, bits);
+    let flush32 = plan.flushes32();
+    module.set_float_plan(plan, bits);
     let mut emitter = crate::emitter::Emitter::new(program, p, st, io, res);
     emitter.use_machine = use_machine;
     emitter.norm_level = level;
+    emitter.flush32 = flush32;
     // The emitter declares into this module and then writes its function
     // into the same one: two id spaces shared nothing but their numbers.
     emitter.declare(&mut module);

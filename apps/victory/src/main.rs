@@ -403,6 +403,8 @@ fn main() -> Result<()> {
             {
                 victory_shader::emit::set_host_max_wave(n);
             }
+            // The denormal execution modes a run on this machine's adapter declares.
+            victory_vulkan::device::float_controls::state_from_adapter();
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs, warm_pipelines.as_deref());
             }

@@ -239,6 +239,10 @@ pub fn precompile(limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
     if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
         victory_shader::emit::set_host_max_wave(subgroup_size);
     }
+    victory_shader::float_mode::set_float_controls(victory_vulkan::device::float_controls::query(
+        device.instance(),
+        device.physical(),
+    ));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     match victory_gpu::pipeline::library_precompile::libraries(&device, threads, limit) {

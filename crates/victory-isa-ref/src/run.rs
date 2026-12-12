@@ -122,6 +122,13 @@ pub struct Operands {
     /// Whether a 16-bit NaN answers the hardware's canonical `0xfe00` rather
     /// than the bits the input carried. Only the packed `f16` forms read it.
     pub canonical_nan: bool,
+    /// The `f32` denormal mode, `MODE.FP_DENORM[1:0]` (the program's `FLOAT_MODE`
+    /// bits 5:4): bit 0 lets denormal inputs through, bit 1 denormal results.
+    /// 3 (keep both, the default here) is exact IEEE; the D3D12 mode the
+    /// console's programs run with is 0 (flush both), read by every `f32`
+    /// operation that computes: arithmetic, conversions, min/max and compares,
+    /// not moves, selects or `v_cmp_class_f32`.
+    pub denorm32: u8,
     /// The VOP3P half selectors of the packed `v_pk_*` forms: bit `i` says
     /// source `i`'s *low* 16-bit lane reads the **upper** half of its word
     /// rather than the lower one.
@@ -145,6 +152,7 @@ impl Default for Operands {
             op_sel_hi: 0,
             denorm: DenormMode::Dependent,
             canonical_nan: true,
+            denorm32: 3,
         }
     }
 }
@@ -229,6 +237,23 @@ impl Operands {
         self.denorm = denorm;
         self.canonical_nan = canonical;
         self
+    }
+
+    /// The same operands with this `f32` denormal mode ([`Operands::denorm32`]):
+    /// 0 flushes denormal inputs and results, 3 keeps both.
+    pub fn denorm32(mut self, field: u8) -> Operands {
+        self.denorm32 = field & 3;
+        self
+    }
+
+    /// Whether an `f32` denormal input is read as a zero.
+    pub(crate) fn flushes_f32_inputs(&self) -> bool {
+        self.denorm32 & 1 == 0
+    }
+
+    /// Whether an `f32` denormal result is written as a zero.
+    pub(crate) fn flushes_f32_results(&self) -> bool {
+        self.denorm32 & 2 == 0
     }
 
     /// Which 16-bit half of source `i` the destination's `high` half reads:

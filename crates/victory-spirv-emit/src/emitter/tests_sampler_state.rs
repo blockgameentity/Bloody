@@ -38,6 +38,7 @@ fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translatio
     words.extend_from_slice(body);
     words.push(S_ENDPGM);
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 24,

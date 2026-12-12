@@ -32,6 +32,7 @@ fn target(index: u32, component: PsvComponent) -> PsvElement {
 
 fn module(psv: Option<Psv>) -> Vec<u8> {
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 24,

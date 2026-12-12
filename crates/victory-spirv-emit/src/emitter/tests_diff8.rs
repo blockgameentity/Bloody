@@ -36,6 +36,7 @@ pub(super) fn build_program(parts: &[Vec<u32>]) -> NativeProgram {
     let mut words: Vec<u32> = parts.iter().flatten().copied().collect();
     words.push(0xBF81_0000);
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

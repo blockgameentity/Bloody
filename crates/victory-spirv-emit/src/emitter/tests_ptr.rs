@@ -20,6 +20,7 @@ pub(crate) fn guarded_load_program() -> Vec<u8> {
     ];
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 8,
@@ -66,6 +67,7 @@ pub(crate) fn guarded_store_program() -> Vec<u8> {
     ];
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 24,

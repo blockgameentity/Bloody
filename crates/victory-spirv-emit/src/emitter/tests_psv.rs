@@ -32,6 +32,7 @@ fn element(row: u8, kind: u8, index: u32, component: PsvComponent, interp: PsvIn
 
 fn pixel(words: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 16,
@@ -68,6 +69,7 @@ fn vertex() -> NativeProgram {
         S_ENDPGM,
     ];
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Vs,
         wave64: true,
         vgprs: 8,

@@ -91,6 +91,7 @@ fn patched(s22: u32, s2: u32, s20: f32, s21: f32) -> Vec<u32> {
 
 fn program(code: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Vs,
         wave64: true,
         vgprs: 16,

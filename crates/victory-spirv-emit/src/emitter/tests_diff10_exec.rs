@@ -16,6 +16,7 @@ fn run(words: &[u32], regs: &[Reg]) -> Vec<u32> {
     let mut code: Vec<u32> = words.to_vec();
     code.push(0xBF81_0000);
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 8,

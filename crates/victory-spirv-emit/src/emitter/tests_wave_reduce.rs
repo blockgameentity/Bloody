@@ -54,6 +54,7 @@ fn program(min: &[u32], max: &[u32]) -> Vec<u32> {
 fn wave32_module(words: &[u32]) -> Vec<u8> {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 64,

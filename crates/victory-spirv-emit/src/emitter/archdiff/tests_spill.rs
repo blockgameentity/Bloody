@@ -27,6 +27,7 @@ fn program(touch: bool) -> NativeProgram {
     }
     w.push(0xBF81_0000);
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

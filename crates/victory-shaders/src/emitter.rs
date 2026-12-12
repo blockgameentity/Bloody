@@ -231,6 +231,8 @@ pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<
         hasher.update(&[0]);
     }
     hasher.update(adapter.unwrap_or("-").as_bytes());
+    // The device's float controls (the denormal execution modes a module declares).
+    hasher.update(victory_shader::float_mode::key_suffix().as_bytes());
     *hasher.finalize().as_bytes()
 }
 

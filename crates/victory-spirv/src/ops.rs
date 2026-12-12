@@ -342,6 +342,9 @@ pub enum Capability {
     RayQueryKHR = 4472,
     /// `SPV_KHR_ray_tracing_position_fetch`, for a ray query.
     RayQueryPositionFetchKHR = 5391,
+    /// `SPV_KHR_float_controls` (core in SPIR-V 1.4): the denormal execution modes.
+    DenormPreserve = 4464,
+    DenormFlushToZero = 4465,
 }
 
 /// The address model the module assumes.
@@ -408,4 +411,8 @@ pub enum ExecutionMode {
     /// `SPV_EXT_mesh_shader` (spirv-as: 5270, 5298).
     OutputPrimitivesEXT = 5270,
     OutputTrianglesEXT = 5298,
+    /// `SPV_KHR_float_controls`: denormals of one bit width kept, or flushed
+    /// to zero (the literal is the width).
+    DenormPreserve = 4459,
+    DenormFlushToZero = 4460,
 }

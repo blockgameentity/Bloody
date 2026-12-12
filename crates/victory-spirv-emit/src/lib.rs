@@ -28,6 +28,7 @@ pub mod mesh_verify;
 pub mod mesh_pull;
 pub mod opt;
 pub mod module;
+pub mod float_controls;
 pub(crate) mod psv_rows;
 pub mod rect_gs;
 pub mod report;

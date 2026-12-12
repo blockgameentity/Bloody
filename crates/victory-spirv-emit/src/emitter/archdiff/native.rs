@@ -477,7 +477,8 @@ impl Native<'_> {
             .vcc(mask_in)
             .scc(self.wave.scc)
             .literal(imm)
-            .lane(self.lane);
+            .lane(self.lane)
+            .denorm32(super::float_env::denorm32_here());
         if let Some(v) = valu {
             operands = operands.with_clamp(v.clamp && !late_clamp);
         }
@@ -525,7 +526,7 @@ impl Native<'_> {
                     self.lane = l;
                     let mut r = out.vector[l];
                     if let Some(v) = valu {
-                        r = finish(name, v.omod, late_clamp, r);
+                        r = finish(name, 0, late_clamp, self.omod_flushed(name, v.omod, r));
                         if let Some(sd) = v.sdwa {
                             r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
                         }
@@ -546,7 +547,7 @@ impl Native<'_> {
                     }
                     let mut r = out.vector[self.lane];
                     if let Some(v) = valu {
-                        r = finish(name, v.omod, late_clamp, r);
+                        r = finish(name, 0, late_clamp, self.omod_flushed(name, v.omod, r));
                         if let Some(sd) = v.sdwa {
                             r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
                         }

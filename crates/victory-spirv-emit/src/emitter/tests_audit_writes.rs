@@ -55,6 +55,7 @@ fn encode(enc: Encoding, op: u32, name: &str) -> Option<Vec<u32>> {
 
 pub(super) fn program(words: &[u32]) -> NativeProgram {
     NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 16,

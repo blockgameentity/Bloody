@@ -19,6 +19,7 @@ fn run_pixel(
     regs: &[Reg],
 ) -> Vec<u32> {
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 16,

@@ -30,6 +30,7 @@ fn exported(word: u32) -> Vec<[u32; 3]> {
         ENDPGM,
     ];
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 8,

@@ -34,7 +34,17 @@ impl<'a> Emitter<'a> {
     /// NaN) where the console's `v_mul_legacy_f32` flushes it and answers `+0.0`; whether the host
     /// itself flushes denormals is the driver's choice, so the test does not lean on it. Found by
     /// the whole-workgroup archdiff (`MSNC_VS_Cable` c5826526b62595ae: `rsq(0) * 1.6e-40`).
+    ///
+    /// Under `DenormFlushToZero 32` (the console's own `f32` mode, declared where the device
+    /// offers it: `crate::float_controls`) the driver reads a denormal operand as zero, and the
+    /// test is the plain `x == 0.0` it was before (one instruction instead of two per operand).
+    /// Devices offering the mode run it as a hardware denormal mode (AMD's `MODE.FP_DENORM`,
+    /// Intel's `cr0`), which flushes the inputs of compares too.
     fn flushed_zero(&mut self, b: &mut Builder, x: Id) -> Id {
+        if self.flush32 {
+            let zero = b.constant_f32(0.0);
+            return b.ford_equal(self.types.bool_, x, zero);
+        }
         let magnitude = self.glsl(b, self.types.f32_, Glsl::FAbs, &[x]);
         let smallest = b.constant_f32(f32::MIN_POSITIVE);
         b.ford_less_than(self.types.bool_, magnitude, smallest)

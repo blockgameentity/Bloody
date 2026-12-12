@@ -255,6 +255,8 @@ mod tests_diff10_exec;
 #[cfg(test)]
 mod tests_legacy_lift;
 #[cfg(test)]
+mod tests_float_controls;
+#[cfg(test)]
 mod tests_export_compr;
 #[cfg(test)]
 mod tests_ps_sim;
@@ -476,6 +478,9 @@ pub(crate) struct Emitter<'a> {
     /// Nested emission over the extended loop normalization
     /// ([`super::emitter::cfg_norm::NormCfg::build_with`]): the driver's retry.
     pub(crate) norm_level: u8,
+    /// The module declares `DenormFlushToZero 32` (`crate::float_controls`):
+    /// the driver flushes `f32` denormals as the console's mode does.
+    pub(crate) flush32: bool,
     /// The instruction being emitted, as the tracer named it: a memory
     /// access's address is looked up by this.
     pub(crate) site: victory_shader::resource::Site,
@@ -709,6 +714,7 @@ impl<'a> Emitter<'a> {
             machine: None,
             use_machine: false,
             norm_level: 0,
+            flush32: false,
             site: (0, 0),
             parameters: None,
             shared: None,

@@ -98,6 +98,7 @@ fn dpp_row_broadcasts_are_known_controls() {
 pub(super) fn try_compute(words: &[u32], vgprs: u16) -> Result<Vec<u8>, crate::Error> {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Cs,
         wave64: true,
         vgprs,
@@ -264,6 +265,7 @@ fn mesh_inputs_and_pack2_fp16_output_translate_and_validate() {
     words.push(0x0302_0100);
     words.push(0xBF81_0000); // s_endpgm
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 8,
@@ -326,6 +328,7 @@ fn pack2_fp16_output_adjacent_to_explicit_row_does_not_duplicate_location() {
         0xBF81_0000,              // s_endpgm
     ];
     let program = NativeProgram {
+        float_mode: None,
         stage: HwStage::Vs,
         wave64: true,
         vgprs: 8,
@@ -461,6 +464,7 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
 
     // Case 1: no fetched attributes — `v3` keeps the `BuiltIn::InstanceIndex` seed.
     let instanced = NativeProgram {
+        float_mode: None,
         stage: HwStage::Vs,
         wave64: true,
         vgprs: 4,
@@ -532,6 +536,7 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
 
     // Case 2: explicit 4-channel vertex attribute in v0..v3 — attribute store must follow seed.
     let with_attr = NativeProgram {
+        float_mode: None,
         stage: HwStage::Vs,
         wave64: true,
         vgprs: 4,

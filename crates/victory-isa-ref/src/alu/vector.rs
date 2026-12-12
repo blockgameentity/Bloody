@@ -20,6 +20,13 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
     use Op::*;
     let lane = field.lane;
     let (a, b, c) = (operands.word(0), operands.word(1), operands.word(2));
+    // The `f32` denormal mode: a flushing one reads every denormal float source
+    // as the zero of its sign (`v_ldexp_f32`'s second source is an integer).
+    let (a, b, c) = if operands.flushes_f32_inputs() && reads_f32(op) {
+        (flush_bits(a), if op == VLdexpF32 { b } else { flush_bits(b) }, flush_bits(c))
+    } else {
+        (a, b, c)
+    };
     let (sa, sb, sc) = (a as i32, b as i32, c as i32);
 
     // A compare is not a per-lane instruction: its result is the whole wave's
@@ -229,7 +236,59 @@ fn finish(operands: &Operands, value: f32) -> u32 {
     } else {
         value
     };
-    value.to_bits()
+    if operands.flushes_f32_results() { flush_bits(value.to_bits()) } else { value.to_bits() }
+}
+
+/// An `f32` denormal as the zero of its sign; any other word unchanged.
+fn flush_bits(w: u32) -> u32 {
+    if w & 0x7f80_0000 == 0 { w & 0x8000_0000 } else { w }
+}
+
+/// The vector instructions that read their sources as `f32` values, so a
+/// flushing denormal mode applies to them. Moves, selects and bit operations
+/// carry the bits and are not here, nor is the class compare (it reports a
+/// denormal as one).
+fn reads_f32(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        VAddF32
+            | VSubF32
+            | VSubrevF32
+            | VMulF32
+            | VMinF32
+            | VMaxF32
+            | VFmaF32
+            | VMadF32
+            | VFrexpMantF32
+            | VFrexpExpI32F32
+            | VLdexpF32
+            | VMin3F32
+            | VMax3F32
+            | VMed3F32
+            | VCvtU32F32
+            | VCvtI32F32
+            | VTruncF32
+            | VFloorF32
+            | VCeilF32
+            | VRndneF32
+            | VFractF32
+            | VRcpF32
+            | VRcpIflagF32
+            | VRsqF32
+            | VSqrtF32
+            | VExpF32
+            | VLogF32
+            | VSinF32
+            | VCosF32
+    )
+}
+
+/// An `f32` compare other than the class test: its sources are flushed under a
+/// flushing denormal mode.
+fn compares_f32(op: Op) -> bool {
+    let name = op.name();
+    name.ends_with("_f32") && !name.contains("class")
 }
 
 /// The bits of `mask` below `lane`: the `v_mbcnt_*` count.
@@ -375,11 +434,13 @@ fn compare(op: Op, operands: &Operands, out: &mut Outputs) {
         let hit = if wide {
             predicate_u64(op, operands.qword(0), operands.qword(1))
         } else {
-            predicate(
-                op,
-                operands.sources[0].lane(lane),
-                operands.sources[1].lane(lane),
-            )
+            let (x, y) = (operands.sources[0].lane(lane), operands.sources[1].lane(lane));
+            let (x, y) = if operands.flushes_f32_inputs() && compares_f32(op) {
+                (flush_bits(x), flush_bits(y))
+            } else {
+                (x, y)
+            };
+            predicate(op, x, y)
         };
         if hit {
             mask |= 1 << lane;
