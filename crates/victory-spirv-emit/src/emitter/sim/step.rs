@@ -347,6 +347,12 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         _ => {
             let mut none = HashMap::new();
             if let Some((id, value)) = exec(&p.types, &inv.vals, &p.glsl_sets, &mut none, i.op, o) {
+                // `ARCHDIFF_FTZ=1`: float arithmetic flushes subnormal results to zero, as the
+                // console default mode (and the reference) does.
+                let value = match value {
+                    Val::Float(f) if f.is_subnormal() && matches!(i.op, 12 | 129 | 131 | 133 | 136 | 140 | 141 | 142 | 148) && ftz() => Val::Float(0.0f32.copysign(f)),
+                    other => other,
+                };
                 inv.vals.insert(id, value);
             }
         }
@@ -360,4 +366,10 @@ fn coord_of(v: &Val) -> [u32; 2] {
         Val::Comp(p) if p.len() >= 2 => [p[0].u(), p[1].u()],
         other => [other.u(), 0],
     }
+}
+
+/// `ARCHDIFF_FTZ`, read once.
+fn ftz() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ARCHDIFF_FTZ").is_some())
 }

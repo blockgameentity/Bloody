@@ -92,6 +92,9 @@ pub fn run(
 ) -> Result<Done, String> {
     let at: HashMap<usize, usize> = list.iter().enumerate().map(|(i, x)| (x.offset, i)).collect();
     let mut n = Native::new(wave, wave64, lane, mem, taint);
+    // `ARCHDIFF_FULL=1`: whole-wave semantics (DPP, readlane) for the one lane that has EXEC, so a
+    // wave reduction of a pixel shader runs (the other lanes hold the identity it fills in).
+    n.full = std::env::var_os("ARCHDIFF_FULL").is_some();
     let mut pc = 0usize;
     let mut steps = 0;
     loop {
