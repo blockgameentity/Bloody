@@ -85,7 +85,7 @@ pub(crate) fn force(on: Option<bool>) {
 /// Whether the switch is on: by default, `VICTORY_VIEW_DIRECT=0` turns it off (the guard call per
 /// access). Keyed in both shader caches (`victory-shaders`).
 pub(crate) fn enabled() -> bool {
-    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_some_and(|v| v == "1"))
+    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_none_or(|v| v != "0"))
 }
 
 /// The base of the access being emitted and its bound in bytes from it.
