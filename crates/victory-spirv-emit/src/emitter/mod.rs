@@ -90,6 +90,9 @@ mod lanes;
 mod lds;
 mod lds_access;
 mod lds_size;
+mod counted_views;
+#[cfg(test)]
+mod tests_counted_views;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
