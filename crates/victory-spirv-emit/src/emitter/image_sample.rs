@@ -494,7 +494,7 @@ impl<'a> Emitter<'a> {
 
     /// Reads coordinates or derivatives shaped for `img_dim`: scalar `f32` (1D),
     /// `vec2<f32>` (2D), or `vec3<f32>` (3D).
-    fn image_addr_for_dim(
+    pub(super) fn image_addr_for_dim(
         &mut self,
         b: &mut Builder,
         inst: &Inst,

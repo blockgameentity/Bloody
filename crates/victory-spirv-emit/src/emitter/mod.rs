@@ -67,7 +67,9 @@ pub mod mesh_probe;
 mod mesh_probe_seeds;
 mod mesh_probe_sites;
 mod image_dim;
+mod image_atomic;
 mod image_ext;
+mod image_lod;
 mod image_load;
 mod image_sample;
 mod sampler_pick;
@@ -143,6 +145,8 @@ mod tests_heap_image;
 mod tests_image_sample;
 #[cfg(test)]
 mod tests_gather;
+#[cfg(test)]
+mod tests_image_ops;
 #[cfg(test)]
 mod tests_sampler_state;
 #[cfg(test)]
@@ -455,6 +459,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) image_query_cap: bool,
     /// The gather the next `emit_sample_call` makes in place of a sample ([`gather`]).
     pub(crate) pending_gather: Option<gather::Gather>,
+    /// Set 2 as `R32ui` storage images per dimension, for `image_atomic_*` ([`image_atomic`]).
+    pub(crate) atomic_bindings: [StorageBinding; 7],
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
     pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
@@ -655,6 +661,7 @@ impl<'a> Emitter<'a> {
             float64: false,
             image_query_cap: false,
             pending_gather: None,
+            atomic_bindings: [StorageBinding::NONE; 7],
             host_lanes,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
@@ -1095,6 +1102,7 @@ impl<'a> Emitter<'a> {
             sampler_array,
             sampler_ty,
         };
+        self.declare_atomics(module);
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
         // One block dword per root parameter: the value *is* the address of
         // what the parameter describes, which is what makes a console

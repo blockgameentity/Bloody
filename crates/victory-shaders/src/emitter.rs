@@ -105,6 +105,9 @@ const KEYED: &[&str] = &[
     "VICTORY_SAMPLER_STATE",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
     "VICTORY_GATHER",
+    // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
+    "VICTORY_IMAGE_ATOMIC",
+    "VICTORY_IMAGE_LOD",
 ];
 
 /// The console's shaders, translated to SPIR-V.

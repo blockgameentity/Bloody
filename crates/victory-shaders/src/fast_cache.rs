@@ -70,6 +70,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SAMPLER_STATE",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
     "VICTORY_GATHER",
+    // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
+    "VICTORY_IMAGE_ATOMIC",
+    "VICTORY_IMAGE_LOD",
     // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).
     "VICTORY_OFFSET_CLAMP",
     "VICTORY_PTR_COUNT",
