@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod binding;
+pub mod code_patch;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;

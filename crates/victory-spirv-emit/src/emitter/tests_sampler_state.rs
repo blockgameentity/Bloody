@@ -50,7 +50,7 @@ fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translatio
             slot: 0,
         }],
         used: vec![],
-        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let _ = ComputeIo { threads: [1, 1, 1], rsrc2: 0 };
