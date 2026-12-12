@@ -176,7 +176,19 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
         native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
     }
     let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers, &mut BTreeMap::new())?;
-    compare_translated(program, &p, &s, seed, host, live, t, total, width, &runs, &native_mem)
+    // Inputs the translation stores before the program runs (a thread id, a user SGPR): their
+    // register needs a second store to hold a result. A VGPR input with no I/O source is the old
+    // word of a partial write, which the module never seeds: one store is the program's own.
+    // `ARCHDIFF_INPUT_THRESHOLD=all` = old (every input needs two, so a VGPR written once was
+    // never compared).
+    let old = std::env::var("ARCHDIFF_INPUT_THRESHOLD").is_ok_and(|v| v == "all");
+    let seeded: BTreeSet<Reg> = p
+        .inputs
+        .iter()
+        .filter(|(r, v)| old || matches!(r, Reg::S(_)) || io.inputs.iter().any(|(x, _)| x == v))
+        .map(|(r, _)| *r)
+        .collect();
+    compare_translated(program, &s, seed, host, live, t, total, width, &runs, &native_mem, &seeded)
 }
 
 /// The reference's waves: one console wave per `width` threads, inputs from `setup`.
@@ -251,7 +263,6 @@ fn translate_memo(program: &NativeProgram, host: u32) -> Result<Translated, Stri
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compare_translated(
     program: &NativeProgram,
-    p: &ir::Program,
     s: &super::run::Setup,
     seed: u64,
     host: u32,
@@ -261,6 +272,7 @@ pub(super) fn compare_translated(
     width: usize,
     runs: &[WaveRun],
     native_mem: &Mem,
+    seeded: &BTreeSet<Reg>,
 ) -> Result<WgVerdict, String> {
     let mesh = program.stage == HwStage::Ms;
     // The translation, as one workgroup of host subgroups.
@@ -340,7 +352,7 @@ pub(super) fn compare_translated(
             if !matches!(key, Key::V(_)) && r.written.get(key).is_some_and(|e| e >> lane & 1 == 0) {
                 continue;
             }
-            let threshold = if p.inputs.iter().any(|(r, _)| *r == reg) { 2 } else { 1 };
+            let threshold = if seeded.contains(&reg) { 2 } else { 1 };
             let Some(id) = by_reg.get(&reg).filter(|id| g.stores[k].get(id).copied().unwrap_or(0) >= threshold) else { continue };
             let got = match vars.get(id) {
                 Some(Val::Int(v)) => *v,

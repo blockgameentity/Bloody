@@ -28,6 +28,7 @@ mod tests_cost;
 mod tests_rotate;
 mod tests_mesh_compute;
 mod tests_sweep;
+mod tests_mask_bits;
 mod tests_reference;
 mod tests_ref_cover;
 mod tests_ref_cover_cmp;
