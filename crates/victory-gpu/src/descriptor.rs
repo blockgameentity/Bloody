@@ -767,7 +767,11 @@ pub(crate) extern "win64" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    record(handle, View::Shader(resource as usize, words(desc)));
+    let desc = words(desc);
+    if let Some(d) = &desc {
+        victory_vulkan::component_mapping::note_srv(d[0], d[1], d[2]);
+    }
+    record(handle, View::Shader(resource as usize, desc));
 }
 
 /// Device method.
@@ -792,6 +796,7 @@ pub(crate) extern "win64" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        victory_vulkan::component_mapping::note_srv(desc[0], desc[1], desc[2]);
         let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
