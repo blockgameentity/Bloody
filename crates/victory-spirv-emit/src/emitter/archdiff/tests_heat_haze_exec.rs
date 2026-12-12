@@ -56,9 +56,15 @@ fn case(mask: u64, seed: u64, bounds: Option<(u32, u32)>) -> (Vec<String>, Strin
             // Width and height in threads, relative to this group's first thread.
             lay(&mut o, data(15) + 0x28, group[0] * 8 + w);
             lay(&mut o, data(15) + 0x2c, group[1] * 8 + h);
-            // A count a frame could hold, and a tile-list base that stays inside the list.
-            lay(&mut o, data(13) + 0x80, 3 + seed as u32);
-            lay(&mut o, data(13) + 0x70, 100);
+        }
+        // A count a frame could hold, a tile-list base inside the list, and counters a frame
+        // could have reached (u9[0], [8], [24], reset by cc155dd9f54e09fe). Seeded words there
+        // made a glc return of ~0x120000 tiles, whose index * stride passes 4 GiB: the reference
+        // adds it in 64 bits, the translation's buffer offset is 32 (no buffer is that large).
+        lay(&mut o, data(13) + 0x80, 3 + seed as u32);
+        lay(&mut o, data(13) + 0x70, 100);
+        for (k, at) in [0u64, 0x20, 0x60].into_iter().enumerate() {
+            lay(&mut o, data(9) + at, (seed as u32 * 13 + k as u32 * 7) % 200);
         }
     });
     let tag = format!("mask {mask:016x} seed {seed} bounds {bounds:?}");
@@ -93,6 +99,11 @@ fn case(mask: u64, seed: u64, bounds: Option<(u32, u32)>) -> (Vec<String>, Strin
     let all: BTreeSet<u64> = want.keys().chain(got.keys()).copied().collect();
     let differ: Vec<u64> = all.into_iter().filter(|a| want.get(a) != got.get(a)).collect();
     line += &format!(" | stored bytes {} vs {}, {} differ", want.len(), got.len(), differ.len());
+    if std::env::var_os("HEAT_HAZE_DIFF").is_some() {
+        for a in differ.iter().step_by(differ.len().div_ceil(8).max(1)) {
+            line += &format!("\n    {a:#x}: {:x?} vs {:x?}", want.get(a), got.get(a));
+        }
+    }
     if let Some(a) = differ.first() {
         bad.push(format!("{tag}: {} bytes differ, first {a:#x}", differ.len()));
     }
