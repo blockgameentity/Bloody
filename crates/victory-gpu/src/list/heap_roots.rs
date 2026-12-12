@@ -217,6 +217,12 @@ pub(crate) fn retire(start: u64, count: u32) {
     }
 }
 
+/// Whether `at` lies in the published resource heap (lock-free).
+#[inline]
+pub(super) fn in_heap(at: u64) -> bool {
+    at >= RANGE.0.load(Ordering::Relaxed) && at < RANGE.1.load(Ordering::Relaxed)
+}
+
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
     // Only tables over this range go stale; 128 is the largest increment (`descriptor::increment`).

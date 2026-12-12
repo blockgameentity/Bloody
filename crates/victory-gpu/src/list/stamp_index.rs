@@ -219,6 +219,12 @@ fn take_and_reopen(start: u64, end: u64, gap: bool) -> usize {
     }
     let slots = take_range(start, end);
     let n = slots.len();
+    // A root-table slot found already stamped by the stamp memo is not indexed
+    // (`stamp_memo::hit`): when one may name an address here, every cached table
+    // goes stale instead, and its next bind stamps it again (from the memo).
+    if super::stamp_memo::take_unindexed(start, end) {
+        super::table_cache::bump_generation();
+    }
     if n > 0 {
         register();
         RETIRES.fetch_add(1, Ordering::Relaxed);

@@ -68,6 +68,19 @@ pub(crate) fn bump_key(key: usize) {
     KEYS_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+/// The retire count of texture `key`'s bucket (the stamp memo keeps it beside
+/// a texture slot it remembers).
+#[inline]
+pub(super) fn key_epoch(key: usize) -> u32 {
+    KEY_EPOCH[bucket(key)].load(Ordering::Acquire)
+}
+
+/// One step per retire of any texture key (read before a stamp looks one up).
+#[inline]
+pub(super) fn keys_generation() -> u64 {
+    KEYS_GEN.load(Ordering::Acquire)
+}
+
 /// A texture a stamp used: its key (and alias owner), and whether its image
 /// is one the CPU may rewrite in place (checked once a frame by a stamp).
 #[derive(Clone, Copy)]
