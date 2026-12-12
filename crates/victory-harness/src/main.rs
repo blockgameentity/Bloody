@@ -31,6 +31,7 @@ mod hot_shaders;
 mod idle_probe;
 mod lit_clock;
 mod pending_at;
+mod report_waits;
 mod profile_fold;
 mod profiler;
 mod vram_watch;

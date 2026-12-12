@@ -593,6 +593,7 @@ pub fn soak_with_env(
         golden,
         profile,
         pending_at: crate::pending_at::PendingAt::load(std::path::Path::new(&log_file)),
+        waits: crate::report_waits::Waits::load(std::path::Path::new(&log_file)),
         blocker: (options.frame_dump || passes_md_path.exists())
             .then(|| crate::blocker::Blocker::load(&options.out, Some(std::path::Path::new(&log_file)))),
         gpu_lock: crate::gpu_lock::GpuLock::from_env(),

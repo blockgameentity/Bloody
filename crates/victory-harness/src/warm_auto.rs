@@ -392,7 +392,7 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
     }
     let began = Instant::now();
     let book = shared.as_ref().and_then(|s| s.parent()).map(|c| c.join(crate::hot_pipelines::FILE));
-    let all = merged_tokens(&options.out, book.as_deref());
+    let all = crate::report_waits::waited_first_from_book(merged_tokens(&options.out, book.as_deref()));
     let mut s = Summary::default();
     let Some(active) = active else {
         s.note = Some("no cache dir".into());

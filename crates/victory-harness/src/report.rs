@@ -180,6 +180,8 @@ pub struct Report {
     pub blocker: Option<crate::blocker::Blocker>,
     /// What the compile queue still owed at the capture or dump.
     pub pending_at: Option<crate::pending_at::PendingAt>,
+    /// Pipelines the frames waited on (`report_waits`).
+    pub waits: Option<crate::report_waits::Waits>,
     /// `--profile-threads` result.
     pub profile: Option<crate::profiler::Profile>,
     /// How long `scripts/gpu` made this run wait for the GPU lock.
@@ -252,6 +254,7 @@ impl Report {
             frame_capture: None,
             blocker: None,
             pending_at: None,
+            waits: None,
             profile: None,
             gpu_lock: None,
             warm: None,
