@@ -120,6 +120,16 @@ impl<'a> Emitter<'a> {
             }
             let uniform = self.wave_uniform(inst, &v.src[0]);
             self.split_hazard("readfirstlane", uniform);
+            // A value the same in every lane the read runs in (`split_uniform`) is each
+            // lane's own: no broadcast, and no split-wave hazard (the upper host subgroup
+            // of a wave64 reads the wave's value, not its own first lane's). Not in the
+            // collective plan, where lanes outside EXEC run the read too. The finding that
+            // the title's first-lane reads are mostly of such values is vodka's
+            // (skuza-oss/vodka, GPL-3.0: `shaders/replace/7c1419b5888b6d38.compute.hlsl`,
+            // `9ac4b1d124bf5473.compute.hlsl`, "each reads a value that is the same in every lane").
+            if uniform && self.lane_native_on && !self.lane_xchg.collective {
+                return Ok(value);
+            }
             let first = b.group_broadcast_first(i32_, group, value);
             self.mesh_probe_first_lane(b, value, first);
             return Ok(first);

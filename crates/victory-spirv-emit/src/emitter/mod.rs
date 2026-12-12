@@ -72,6 +72,7 @@ mod image_sample;
 mod sampler_pick;
 mod image_store;
 mod interp;
+mod lane_native;
 mod lane_ops;
 mod lane_rendezvous;
 mod lane_exact;
@@ -516,6 +517,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lane_xchg: lane_xchg::LaneXchg,
     /// Whole-wave reductions as one group operation ([`wave_reduce`]).
     pub(crate) wave_reduce: wave_reduce::WaveReduce,
+    /// Constant-shape cross-lane reads as their own subgroup operation ([`lane_native`]).
+    pub(crate) lane_native_on: bool,
+    /// Whether `GroupNonUniformQuad` was declared.
+    pub(crate) quad_cap: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -684,6 +689,8 @@ impl<'a> Emitter<'a> {
             hi_lane_spills: HashMap::default(),
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
             wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
+            lane_native_on: lane_native::enabled(),
+            quad_cap: false,
         }
     }
 

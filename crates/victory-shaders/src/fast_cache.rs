@@ -66,6 +66,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
     "VICTORY_WAVE_REDUCE",
+    // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
+    "VICTORY_LANE_NATIVE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
     // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).

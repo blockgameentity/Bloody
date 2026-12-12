@@ -184,6 +184,21 @@ impl<'a> Emitter<'a> {
     /// [`Self::bits_of`] does not.
     pub(crate) fn src_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
         let raw = self.bits_of(b, inst, v.src[at]);
+        // A permutation of a constant shape is its own subgroup operation (`lane_native`).
+        if at == 0 {
+            let shape = match v.dpp {
+                Some(victory_shader::gfx10::Dpp::Row { ctrl, .. }) if super::dpp::known(ctrl) => {
+                    super::lane_native::dpp16_table(ctrl)
+                }
+                Some(victory_shader::gfx10::Dpp::Lanes { sel, .. }) => Some(super::lane_native::dpp8_table(sel)),
+                _ => None,
+            };
+            if let Some(t) = shape
+                && let Some(read) = self.lane_native(b, raw, &t)
+            {
+                return read;
+            }
+        }
         // DPP permutes source 0 across the lanes of the wave, so every lane's
         // copy is the value the lane it reads from holds.
         if at == 0

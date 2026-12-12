@@ -238,6 +238,21 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniformShuffleXor`: the value lane `own ^ mask` holds.
+    pub fn group_shuffle_xor(&mut self, ty: Id, group: Id, value: Id, mask: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(Op::GroupNonUniformShuffleXor, Some(ty), Some(id), &[group.0, value.0, mask.0]);
+        id
+    }
+
+    /// `OpGroupNonUniformQuadBroadcast`: the value lane `index` (a constant
+    /// 0-3) of the own quad holds. Needs `GroupNonUniformQuad`.
+    pub fn group_quad_broadcast(&mut self, ty: Id, group: Id, value: Id, index: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(Op::GroupNonUniformQuadBroadcast, Some(ty), Some(id), &[group.0, value.0, index.0]);
+        id
+    }
+
     /// `OpGroupNonUniform<op>` with group operation Reduce (0): `op` over the
     /// active invocations of `group`, every lane. `op` is one of the integer
     /// arithmetic or bitwise group opcodes.

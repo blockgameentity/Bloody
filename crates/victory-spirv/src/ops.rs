@@ -236,6 +236,10 @@ pub enum Op {
     GroupNonUniformBallotBitCount = 342,
     /// `OpGroupNonUniformShuffle`: one lane's value, chosen per lane (345).
     GroupNonUniformShuffle = 345,
+    /// `OpGroupNonUniformShuffleXor`: the value of lane `own ^ mask` (346).
+    GroupNonUniformShuffleXor = 346,
+    /// `OpGroupNonUniformQuadBroadcast`: the value of one lane of the own quad (365).
+    GroupNonUniformQuadBroadcast = 365,
     /// `OpGroupNonUniform<op>` arithmetic (349-361): a group operation over
     /// the active invocations (`wave_reduce.rs`).
     GroupNonUniformIAdd = 349,
@@ -286,6 +290,8 @@ pub enum Capability {
     GroupNonUniformBallot = 64,
     /// What `OpGroupNonUniformShuffle` needs: a lane-selected read.
     GroupNonUniformShuffle = 65,
+    /// What `OpGroupNonUniformQuadBroadcast` needs.
+    GroupNonUniformQuad = 68,
     /// What `OpGroupNonUniformIAdd`/`UMin`/`BitwiseOr`... need.
     GroupNonUniformArithmetic = 63,
     SubgroupBallotKHR = 4423,
