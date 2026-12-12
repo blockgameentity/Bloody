@@ -163,8 +163,31 @@ pub(super) fn encode_tex_slot(
 /// The shape of the view `view` (a D3D12 SRV or UAV description) asks for of the
 /// image `desc` becomes: an array, cube or 1D-array view when the image can
 /// serve it, else [`ViewShape::PLAIN`] (counted in `imgview.fallback_*`), so the
-/// tag stamped and the view built always agree.
+/// tag stamped and the view built always agree. Under `VICTORY_SRV_SWIZZLE=1`
+/// an SRV's shape also carries its `Shader4ComponentMapping` (word 2), so the
+/// view built for it applies the mapping and keys apart from other mappings.
 pub(super) fn resolved_shape(
+    unordered: bool,
+    view: Option<&[u32]>,
+    desc: Option<&crate::resource::ResourceDesc>,
+) -> ViewShape {
+    let shape = array_shape(unordered, view, desc);
+    with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled())
+}
+
+/// `shape` with the SRV mapping of `view` when `on` (a UAV takes none: a
+/// storage view must keep the identity).
+pub(super) fn with_mapping(shape: ViewShape, unordered: bool, view: Option<&[u32]>, on: bool) -> ViewShape {
+    if !on || unordered {
+        return shape;
+    }
+    let code = view.and_then(|v| v.get(2)).map_or(0, |&m| victory_vulkan::component_mapping::code(m));
+    victory_vulkan::component_mapping::note_shape(code);
+    shape.with_swizzle(code)
+}
+
+/// [`resolved_shape`]'s array / cube part.
+fn array_shape(
     unordered: bool,
     view: Option<&[u32]>,
     desc: Option<&crate::resource::ResourceDesc>,
@@ -316,13 +339,17 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     };
     // The address first and always: it is valid for the GPU whatever happens
     // to the texture (H1: a deferred descriptor with no address froze the GPU).
+    // The retire epoch is read first: a retire of `buf`'s import between here
+    // and the index note reopens the slot (`stamp_index`).
+    let since = super::stamp_index::epoch();
     let dev_addr = match target_host {
-        Some(buf) if buf >= 0x10000 => {
-            let _ = crate::resource::import_span(buf, u64::from(byte_size));
-            crate::resource::device_address_of(buf)
-        }
+        Some(buf) if buf >= 0x10000 => crate::resource::stamp_device_address(buf, u64::from(byte_size)),
         _ => 0,
     };
+    // A structure view under `VICTORY_HOST_RT=1`: the host top level's device
+    // address, or 0 while there is none (`dxr_view`).
+    #[cfg(target_arch = "x86_64")]
+    let dev_addr = crate::dxr_view::slot_value(slot_addr, &view).unwrap_or(dev_addr);
     let mut owed = None;
     let mut retry_placed = false;
     let mut placed_owner = None;
@@ -334,6 +361,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(false, srv_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
+            super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);
             encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
         }
@@ -342,6 +370,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = uav_desc.map_or(0, |d| committed_mip(uav_first_mip(&d), true));
+            super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, first, view_dxgi, shape);
             let enc = encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape);
             let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi);
@@ -358,6 +387,11 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             // past the levels it has no memory for yet.
             let first = crate::resource::first_mip(&view_words);
             let shape = resolved_shape(false, Some(&view_words[..]), Some(&desc));
+            if super::table_shared::recording() {
+                let volatile = crate::pipeline::placed_volatile::checked(addr, &desc);
+                super::table_shared::note_texture(addr as usize, volatile);
+                super::table_shared::note_texture(crate::hazard::placed_owner(addr, &desc), volatile);
+            }
             let slot = if desc.vulkan_image().is_err() {
                 0
             } else if !tex_lazy::enabled() {
@@ -396,6 +430,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             let slot = if desc.vulkan_image().is_err() {
                 0
             } else {
+                super::table_shared::note_texture(addr as usize, false);
                 crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi, shape)
             };
             let enc = encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape);
@@ -421,12 +456,15 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             return Stamp::Nothing;
         }
         match tex_lazy::owe(slot_addr, want, dev_addr) {
-            tex_lazy::OweOutcome::Owed => return Stamp::Owed,
+            tex_lazy::OweOutcome::Owed => {
+                note_stamped(slot_addr, dev_addr, target_host, since);
+                return Stamp::Owed;
+            }
             tex_lazy::OweOutcome::Retry => {
                 if crate::descriptor::record_at(slot_addr) == Some(words) {
                     tex_lazy::store_slot(slot_addr, 0);
                 }
-                note_stamped(slot_addr, dev_addr);
+                note_stamped(slot_addr, dev_addr, target_host, since);
                 return Stamp::Retry;
             }
             tex_lazy::OweOutcome::Refused => {
@@ -439,7 +477,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
         write_words(slot_addr, dev_addr, byte_size, word6);
     }
-    note_stamped(slot_addr, dev_addr);
+    note_stamped(slot_addr, dev_addr, target_host, since);
     if retry_placed {
         Stamp::Retry
     } else if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {
@@ -455,7 +493,11 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
 /// same address) is invisible otherwise. Only a stamp that did *not* survive is
 /// a warning: a correct one is every slot of every frame, and 2000 of those
 /// lines pushed a run's real error out of `report.txt`'s `last output`.
-fn note_stamped(slot_addr: u64, dev_addr: u64) {
+fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: u64) {
+    // Indexed by the title address the device address was resolved from, so a
+    // retire of that import stamps the slot again (`stamp_index`).
+    let target = if dev_addr != 0 { target_host.filter(|&t| t >= 0x10000).unwrap_or(0) } else { 0 };
+    super::stamp_index::note_dev(slot_addr, target, dev_addr, since);
     if dev_addr == 0 {
         return;
     }
@@ -463,13 +505,20 @@ fn note_stamped(slot_addr: u64, dev_addr: u64) {
     const SHARDS: usize = 64;
     static SAID: [Mutex<Option<HashSet<(u64, u64)>>>; SHARDS] =
         [const { Mutex::new(None) }; SHARDS];
+    // Bounded: one entry per (slot, address) ever stamped grew without end (39M
+    // stamps a run); a shard that fills starts over, so a pair is looked at again.
+    const PER_SHARD: usize = 1 << 14;
     let shard = &SAID[((slot_addr >> 5) as usize) & (SHARDS - 1)];
-    if !shard
-        .lock()
-        .get_or_insert_with(HashSet::default)
-        .insert((slot_addr, dev_addr))
     {
-        return;
+        let mut guard = shard.lock();
+        let set = guard.get_or_insert_with(HashSet::default);
+        if set.contains(&(slot_addr, dev_addr)) {
+            return;
+        }
+        if set.len() >= PER_SHARD {
+            set.clear();
+        }
+        set.insert((slot_addr, dev_addr));
     }
     // SAFETY: the slot is the 32-byte descriptor slot just written, in title
     // memory.
@@ -492,6 +541,10 @@ fn note_stamped(slot_addr: u64, dev_addr: u64) {
 #[cfg(test)]
 #[path = "stamp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stamp_bench.rs"]
+mod bench;
 
 /// Whether the view a slot is stamped for samples a depth format, the one a
 /// comparison sampler may read (`DEPTH_IMAGE_BIT`).

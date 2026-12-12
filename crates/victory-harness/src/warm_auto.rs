@@ -147,35 +147,16 @@ pub fn seed_cache(shared: &Path, private: &Path) -> Result<Option<String>> {
     }))
 }
 
-/// `header hex : length` of each cache file, `-` when absent.
+/// `header hex : length` of each cache file, `-` when absent. The header's
+/// data-length field is not part of it (`victory_vulkan::cache_identity`): it
+/// moved with every save, so a grown cache used to drop the whole index.
 pub fn identity(dir: &Path) -> String {
-    CACHE_FILES
-        .iter()
-        .map(|rel| {
-            let p = dir.join(rel);
-            let (Ok(mut f), Ok(meta)) = (std::fs::File::open(&p), std::fs::metadata(&p)) else {
-                return "-".to_owned();
-            };
-            let mut head = [0u8; 32];
-            let _ = std::io::Read::read(&mut f, &mut head);
-            format!("{}:{}", head.iter().map(|b| format!("{b:02x}")).collect::<String>(), meta.len())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    victory_vulkan::cache_identity::identity(dir)
 }
 
-/// Same files, same headers, and no file shorter than when the index was written.
+/// Same files, same stable headers, and no file shorter than when the index was written.
 pub fn identity_holds(recorded: &str, now: &str) -> bool {
-    let (a, b): (Vec<&str>, Vec<&str>) = (recorded.split(' ').collect(), now.split(' ').collect());
-    a.len() == b.len()
-        && a.iter().zip(&b).all(|(r, n)| {
-            let part = |s: &str| s.split_once(':').map(|(h, l)| (h.to_owned(), l.parse::<u64>().unwrap_or(0)));
-            match (part(r), part(n)) {
-                (Some((rh, rl)), Some((nh, nl))) => rh == nh && nl >= rl,
-                (None, None) => r == n,
-                _ => false,
-            }
-        })
+    victory_vulkan::cache_identity::holds(recorded, now)
 }
 
 /// The cache identity plus the translator build: a token built under another
@@ -392,7 +373,7 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
     }
     let began = Instant::now();
     let book = shared.as_ref().and_then(|s| s.parent()).map(|c| c.join(crate::hot_pipelines::FILE));
-    let all = merged_tokens(&options.out, book.as_deref());
+    let all = crate::report_waits::waited_first_from_book(merged_tokens(&options.out, book.as_deref()));
     let mut s = Summary::default();
     let Some(active) = active else {
         s.note = Some("no cache dir".into());

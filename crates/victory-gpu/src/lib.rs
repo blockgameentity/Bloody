@@ -51,6 +51,14 @@ pub mod device;
 pub mod dxr;
 #[cfg(target_arch = "x86_64")]
 mod dxr_bounds;
+#[cfg(target_arch = "x86_64")]
+pub mod dxr_vk;
+#[cfg(target_arch = "x86_64")]
+pub mod dxr_host;
+#[cfg(target_arch = "x86_64")]
+pub mod dxr_record;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod dxr_view;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

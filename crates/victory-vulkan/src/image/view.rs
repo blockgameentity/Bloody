@@ -330,7 +330,6 @@ impl ImageView {
         let view = unsafe { device.device().create_image_view(&info, None) }
             .map_err(|e| format!("vkCreateImageView ({view_type:?}): {e}"))?;
         crate::desc_heap::views::note(view, &info);
-        crate::view_shape::note_shaped_view();
         Ok(ImageView {
             device: device.device().clone(),
             view,

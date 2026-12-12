@@ -13,6 +13,14 @@ pub struct Row {
     pub format: String,
     pub shaders: String,
     pub nonzero: f64,
+    /// `NaN / Inf / neg` cell: pixels with a NaN, an Inf.
+    pub nan: u64,
+    pub inf: u64,
+    /// The `PNG` cell (`pass-N-ADDR.png`, beside the `passes.md`).
+    pub png: String,
+    /// Channel balance: from the row's own cells, or filled from the PNG
+    /// (`pass_channels::fill_from_pngs`) for a dump older than those cells.
+    pub channels: Option<crate::pass_channels::Channels>,
 }
 
 /// `[INDIRECT AUDIT]` of one indirect draw group.
@@ -108,6 +116,11 @@ fn dims(tok: &str) -> Option<(u64, u64)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+/// Field `i` of a `NaN / Inf / neg` cell (`3 / 0 / -`); 0 when absent.
+fn nan_inf(cell: Option<&str>, i: usize) -> u64 {
+    cell.and_then(|c| c.split('/').nth(i)).and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
 /// `(frame, rows)` of a `passes.md`.
 pub fn passes_md(text: &str) -> (Option<u64>, Vec<Row>) {
     let frame = text.lines().next().and_then(|l| number_after(l, "(frame "));
@@ -125,6 +138,10 @@ pub fn passes_md(text: &str) -> (Option<u64>, Vec<Row>) {
                 format: c.get(4)?.trim_matches('`').to_owned(),
                 shaders: (*c.get(5)?).to_owned(),
                 nonzero: c.get(6)?.trim_end_matches('%').parse().ok()?,
+                nan: nan_inf(c.get(8).copied(), 0),
+                inf: nan_inf(c.get(8).copied(), 1),
+                png: c.get(9).map_or_else(String::new, |p| p.trim_matches('`').to_owned()),
+                channels: crate::pass_channels::Channels::parse_cells(&c).map(|(ch, _)| ch),
             })
         })
         .collect();

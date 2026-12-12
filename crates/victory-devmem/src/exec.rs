@@ -117,6 +117,11 @@ pub struct Stats {
     /// Texture-backed granules released / restored by a fault or an eviction (cumulative).
     pub tex_released_granules: u64,
     pub tex_faultback_granules: u64,
+    /// Import windows published for aliases of promoted granules (`alias.rs`), and their granules.
+    pub alias_windows: u64,
+    pub alias_granules: u64,
+    /// Runs not promoted because an alias lay inside the run or was already in VRAM.
+    pub alias_conflicts: u64,
 }
 
 pub struct Executor<H: Host> {
@@ -141,6 +146,8 @@ pub struct Executor<H: Host> {
     pending: Vec<release::Pending>,
     /// Granules whose host pages are punched out: VRAM holds the only copy.
     released: std::collections::BTreeSet<u64>,
+    /// Alias granule -> the promoted granule whose slot it shows (`alias.rs`).
+    alias_of: BTreeMap<u64, u64>,
     pub stats: Stats,
 }
 
@@ -164,6 +171,7 @@ impl<H: Host> Executor<H> {
             ticks: 0,
             pending: Vec::new(),
             released: Default::default(),
+            alias_of: BTreeMap::new(),
             stats: Stats::default(),
         }
     }
@@ -191,7 +199,7 @@ impl<H: Host> Executor<H> {
     }
 
     pub fn state(&self, va: u64) -> State {
-        self.coh.state(va / GRANULE)
+        self.coh.state(self.primary(va / GRANULE))
     }
 
     /// Whether the granule at `va` is currently served from VRAM (placed or being read back).
@@ -228,7 +236,7 @@ impl<H: Host> Executor<H> {
         let mut run_start: Option<u64> = None;
         let mut g = va;
         while g <= end {
-            let ok = g < end && self.coh.promote(g / GRANULE).is_some();
+            let ok = g < end && !self.alias_of.contains_key(&(g / GRANULE)) && self.coh.promote(g / GRANULE).is_some();
             match (ok, run_start) {
                 (true, None) => run_start = Some(g),
                 (false, Some(s)) => {
@@ -253,7 +261,13 @@ impl<H: Host> Executor<H> {
             this.stats.promote_failed += 1;
             0
         };
-        let views = self.host.views(va, len);
+        let starts = self.run_views(va, end);
+        let busy = |n: u64| self.alias_of.contains_key(&n) || self.coh.state(n) != State::Host;
+        if alias::conflict(va, end, &starts, &busy) {
+            self.stats.alias_conflicts += 1;
+            return abort(self, "alias");
+        }
+        let views = alias::merge(starts.iter().flatten().copied());
         if self.host.protect_none(&views).is_err() {
             let _ = self.host.unprotect(&views);
             return abort(self, "protect");
@@ -270,11 +284,12 @@ impl<H: Host> Executor<H> {
         for g in (va..end).step_by(GRANULE as usize) {
             self.coh.uploaded(g / GRANULE);
         }
-        for g in (va..end).step_by(GRANULE as usize) {
-            self.view_starts.insert(g / GRANULE, views.iter().map(|&(a, _)| a + (g - va)).collect());
+        for (i, g) in (va..end).step_by(GRANULE as usize).enumerate() {
+            self.view_starts.insert(g / GRANULE, starts[i].clone());
         }
         self.arena.place(va, len, slot);
         self.host.publish(va, len, slot);
+        self.publish_aliases(va, &starts, slot);
         if self.rel.enabled {
             let mark = self.host.mark();
             self.pending.push(release::Pending { va, len, mark, tick: self.ticks, tries: 0 });
@@ -291,6 +306,7 @@ impl<H: Host> Executor<H> {
         if let Some(answer) = self.tex_fault(g) {
             return answer;
         }
+        let g = self.primary(g);
         match self.coh.state(g) {
             State::Vram => {}
             // Already coming home (a second thread on the same granule): the first
@@ -333,7 +349,11 @@ impl<H: Host> Executor<H> {
     /// granule was released and its VRAM copy could not be read: it stays PROT_NONE and keeps its slot.
     fn home(&mut self, g: u64, may_wait: bool) -> bool {
         let (va, len) = (g * GRANULE, GRANULE);
-        self.host.retract(va, len, may_wait);
+        let views = self.home_views(g);
+        for &(a, l) in &views {
+            self.host.retract(a, l, may_wait);
+        }
+        self.forget_aliases(g, &views);
         let mark = self.host.mark();
         self.host.wait(mark);
         let was_released = self.released.contains(&g);
@@ -351,6 +371,7 @@ impl<H: Host> Executor<H> {
         if was_released {
             if !ok {
                 self.stats.lost_granules += 1;
+                self.view_starts.insert(g, views.iter().map(|&(a, _)| a).collect());
                 self.coh.read_back(g);
                 return false;
             }
@@ -358,7 +379,6 @@ impl<H: Host> Executor<H> {
             self.stats.released_bytes = self.stats.released_bytes.saturating_sub(len);
             self.stats.faultback_granules += 1;
         }
-        let views = self.home_views(g);
         let _ = self.host.unprotect(&views);
         self.quarantine.extend(pieces.into_iter().map(|(s, l)| (s, l, mark)));
         if self.rel.enabled {
@@ -411,6 +431,8 @@ impl<H: Host> Executor<H> {
         let mut n = 0;
         self.tex_forget_range(start, end);
         for g in (start / GRANULE)..end.div_ceil(GRANULE) {
+            // An alias in the range: its primary comes home (that retracts every view).
+            let g = self.primary(g);
             if self.coh.state(g) == State::Vram {
                 self.coh.evacuate_one(g);
                 self.bring_home_resident(g);
@@ -447,6 +469,7 @@ impl<H: Host> Executor<H> {
     }
 }
 
+mod alias;
 mod release;
 mod tex;
 

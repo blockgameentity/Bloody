@@ -166,3 +166,67 @@ fn gvn_root_numbers_the_root_block_across_a_guarded_store() {
     // The second access chain and the second load both become copies.
     assert_eq!(root_copies(true), 2);
 }
+
+/// Entry block only: `r1 = load(7)`, `store(7)`, `r2 = load(7)`, with a guarded
+/// load and a guarded store helper. Returns the module, the helpers and `r1`, `r2`.
+fn smem_module() -> (Vec<u8>, u32, u32, u32, u32) {
+    let mut m = Module::new();
+    m.op(Op::Capability, None, None, &[Capability::Shader as u32]);
+    m.op(Op::MemoryModel, None, None, &[AddressingModel::Logical as u32, MemoryModel::Glsl450 as u32]);
+    let main = m.id();
+    m.op_string(Op::EntryPoint, &[ExecutionModel::GlCompute as u32, main.0], "main");
+    m.op(Op::ExecutionMode, None, None, &[main.0, ExecutionMode::LocalSize as u32, 1, 1, 1]);
+    let (void, u32_, fn_main, fn_helper, seven) = (m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+    m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(fn_helper), &[u32_.0, u32_.0]);
+    m.op(Op::Constant, Some(u32_), Some(seven), &[7]);
+    let mut helper = |m: &mut Module| {
+        let f = m.id();
+        m.op(Op::Function, Some(u32_), Some(f), &[function_control::DONT_INLINE, fn_helper.0]);
+        let (p, l) = (m.id(), m.id());
+        m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
+        m.op(Op::Label, None, Some(l), &[]);
+        m.op(Op::ReturnValue, None, None, &[p.0]);
+        m.op(Op::FunctionEnd, None, None, &[]);
+        f
+    };
+    let (load, store) = (helper(&mut m), helper(&mut m));
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, fn_main.0]);
+    let (entry, r1, s, r2) = (m.id(), m.id(), m.id(), m.id());
+    m.op(Op::Label, None, Some(entry), &[]);
+    m.op(Op::FunctionCall, Some(u32_), Some(r1), &[load.0, seven.0]);
+    m.op(Op::FunctionCall, Some(u32_), Some(s), &[store.0, seven.0]);
+    m.op(Op::FunctionCall, Some(u32_), Some(r2), &[load.0, seven.0]);
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    (m.finish(), load.0, store.0, r1.0, r2.0)
+}
+
+/// Copies made when the calls whose results lie in `smem` are SMEM reads.
+fn smem_copies(smem: impl Fn(u32, u32) -> Vec<(u32, u32)>) -> usize {
+    let (spirv, load, store, r1, r2) = smem_module();
+    assert_eq!(validate(&spirv), None, "the fixture is valid");
+    let roles = Roles { loads: vec![load], stores: vec![store], smem: smem(r1, r2), ..Roles::default() };
+    let out = run(spirv, &roles);
+    assert_eq!(validate(&out), None, "the numbered module is valid");
+    tally(&out).1
+}
+
+#[test]
+fn a_store_keeps_vector_loads_apart() {
+    assert_eq!(smem_copies(|_, _| Vec::new()), 0);
+}
+
+#[test]
+fn two_smem_reads_are_numbered_across_a_store() {
+    assert_eq!(smem_copies(|r1, r2| vec![(r1, r1 + 1), (r2, r2 + 1)]), 1);
+}
+
+#[test]
+fn an_smem_read_is_never_numbered_against_a_vector_load() {
+    // Only the second read is scalar: the first (vector) one may not stand for it.
+    assert_eq!(smem_copies(|_, r2| vec![(r2, r2 + 1)]), 0);
+    assert_eq!(smem_copies(|r1, _| vec![(r1, r1 + 1)]), 0);
+}

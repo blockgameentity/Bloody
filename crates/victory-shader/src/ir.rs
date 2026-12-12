@@ -446,6 +446,10 @@ fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
             });
         };
         entries.sort_by_key(|&e| index[e]);
+        if rotate::wanted() && rotate::fuse(blocks, &region, &entries) {
+            link(blocks);
+            continue;
+        }
         let (header, entry) = (entries[0], entries[1]);
 
         // What `entry` reaches in the loop before the header, and its copies.
@@ -1029,6 +1033,9 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
     }
     Ok(())
 }
+
+#[path = "ir/rotate.rs"]
+mod rotate;
 
 #[cfg(test)]
 #[path = "ir/tests.rs"]

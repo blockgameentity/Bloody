@@ -27,9 +27,13 @@ pub(crate) mod root_kinds;
 mod stamp;
 mod stamp_cas;
 pub(crate) mod stamp_census;
+pub(crate) mod stamp_index;
 mod texbuf;
 pub(crate) use stamp::{seal_of, SLOT_MARK};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use stamp::stamp_slot as restamp_slot;
 pub(crate) mod table_cache;
+pub(crate) mod table_shared;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 
@@ -492,6 +496,7 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
 mod copies;
 mod copy_images;
 mod copy_memory;
+mod copy_placed;
 pub(crate) mod copy_plan;
 mod copy_readback;
 mod copy_vulkan;
@@ -1321,7 +1326,7 @@ extern "win64" fn execute_indirect(
                 let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n < 24 {
                     let mut w = [0u32; 5];
-                    if crate::resource::readable_end(address).is_some_and(|e| address + 20 <= e) {
+                    if crate::devmem::host_may_read(address, 20) && crate::resource::readable_end(address).is_some_and(|e| address + 20 <= e) {
                         // SAFETY: verified readable for 20 bytes.
                         w = unsafe { (address as *const [u32; 5]).read_unaligned() };
                     }

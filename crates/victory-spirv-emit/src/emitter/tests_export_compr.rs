@@ -17,7 +17,7 @@ fn compr_outputs(words: &[u32]) -> Vec<Vec<f32>> {
         vgprs: 16,
         layout: vec![],
         used: vec![],
-        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let (module, registers) = crate::driver::translate_with_registers(&program).expect("translates");
@@ -89,6 +89,7 @@ mod integer {
                 }],
                 input_addr: 2,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

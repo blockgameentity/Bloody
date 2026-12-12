@@ -648,3 +648,42 @@ pub const SAMPLED_MARK_BITS: u32 = 262_144;
 // Guard-header map (one u64 each): 16 = devmem write bitmap (`victory_devmem::bitmap::HEADER_BITMAP_AT`),
 // 24 = sparse window base, 32 = sampled-slot bitmap. Two features once shared byte 24.
 const _: () = assert!(SPARSE_HEADER_BASE_AT != HEADER_SAMPLED_AT && SPARSE_HEADER_BASE_AT != 16 && HEADER_SAMPLED_AT != 16);
+
+/// `VICTORY_PTR_PAGEDIR=1`: byte offset in the pointer-guard header of the page directory's word, one `u64`:
+/// the directory's device address (256-byte aligned) with flag bits in its low byte, [`PAGEDIR_PRESENT`] and
+/// [`PAGEDIR_COMPLETE`]; 0 = no directory (every access takes the guard's exact table scan).
+pub const PAGEDIR_HEADER_AT: u32 = 40;
+/// Bit of the header word: a directory is published at the address in the word's high bits.
+pub const PAGEDIR_PRESENT: u64 = 1 << 1;
+/// Bit of the header word: no import reaches at or past `2^PAGEDIR_SPAN_BITS`, so an address there is
+/// refused by the directory alone (no table scan).
+pub const PAGEDIR_COMPLETE: u64 = 1;
+/// Mask of the header word's flag byte (the directory is 256-byte aligned).
+pub const PAGEDIR_FLAGS: u64 = 0xff;
+/// A directory page: 64 KiB of device address space (`address >> PAGEDIR_PAGE_BITS`).
+pub const PAGEDIR_PAGE_BITS: u32 = 16;
+/// The directory covers device addresses below `2^PAGEDIR_SPAN_BITS` (1 TiB; the RTX 4090's sparse address
+/// space and every buffer device address seen so far are below it). An address at or past it takes the table
+/// scan unless the header says [`PAGEDIR_COMPLETE`].
+pub const PAGEDIR_SPAN_BITS: u32 = 40;
+/// Bits of state per page: [`PAGE_NONE`], [`PAGE_FULL`], [`PAGE_PARTIAL`].
+pub const PAGEDIR_STATE_BITS: u32 = 2;
+/// Pages per `u32` directory word.
+pub const PAGEDIR_PAGES_PER_WORD: u32 = 32 / PAGEDIR_STATE_BITS;
+/// `u32` words of the directory: `2^(40-16) / 16` = 2^20, 4 MiB.
+pub const PAGEDIR_WORDS: usize = 1 << (PAGEDIR_SPAN_BITS - PAGEDIR_PAGE_BITS - 4);
+/// Page state: no import touches the page; an access there is refused (the console's zero / a dropped store).
+pub const PAGE_NONE: u32 = 0;
+/// Page state: the whole page lies inside one merged import; an access wholly in the page is admitted.
+pub const PAGE_FULL: u32 = 1;
+/// Page state: an import edge lies inside the page; an access there takes the exact table scan.
+pub const PAGE_PARTIAL: u32 = 2;
+
+const _: () = assert!(
+    PAGEDIR_HEADER_AT % 8 == 0
+        && PAGEDIR_HEADER_AT != 16
+        && PAGEDIR_HEADER_AT != SPARSE_HEADER_BASE_AT
+        && PAGEDIR_HEADER_AT != HEADER_SAMPLED_AT
+        && PAGEDIR_HEADER_AT + 8 <= 256
+        && PAGEDIR_PAGES_PER_WORD == 16
+);

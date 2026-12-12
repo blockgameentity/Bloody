@@ -347,10 +347,10 @@ impl<'a> Emitter<'a> {
                     let one = b.constant_f32(1.0);
                     b.fdiv(f32_, one, a)
                 }
-                ("sin" | "cos", Some(which)) => {
-                    let turns = self.turns_to_radians(b, a);
-                    self.glsl(b, f32_, which, &[turns])
-                }
+                ("sin" | "cos", Some(_)) => self.sin_cos_turns(b, a, op == "cos"),
+                // Below 1.0 in half precision: f32 results from 1 - 2^-12 on
+                // round to 1.0 there; the largest half below 1.0 is 1 - 2^-11.
+                ("fract", _) => self.fract_below_one(b, a, 1.0 - 1.0 / 4096.0, 1.0 - 1.0 / 2048.0),
                 (_, Some(which)) => self.glsl(b, f32_, which, &[a]),
                 _ => return Err(unsupported(inst)),
             }));

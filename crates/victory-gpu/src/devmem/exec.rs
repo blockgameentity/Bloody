@@ -95,6 +95,10 @@ fn tick() {
         let runs = {
             let s = super::state().lock();
             let mut r = s.ledger.written_runs();
+            // The alias pool is declared CPU-free: not scanned (its many alias views cost a walk each).
+            if super::pool::enabled() {
+                r.retain(|&(va, _)| !super::pool::contains(va));
+            }
             // Read-hot granules are scanned too: a CPU write seen before the placement keeps them home.
             r.extend(s.ledger.hot_runs(frame, s.policy.hot_heat16.max(1)).into_iter().filter(|_| s.policy.hot_heat16 > 0));
             r
@@ -113,7 +117,7 @@ fn tick() {
             let left = s.policy.budget.saturating_sub(e.placed_bytes());
             let per_tick = left.min(PROMOTE_PER_TICK.load(Relaxed));
             let banned = |g: u64| {
-                !watch::ready(g)
+                !(watch::ready(g) || super::pool::contains(g * GRANULE))
                     || crate::phys::run_at(g * GRANULE).is_none_or(|r| r.va > g * GRANULE || r.va + r.len < (g + 1) * GRANULE)
             };
             let mut plan = policy::candidates(&s.ledger, &s.policy, frame, per_tick, &banned);
@@ -189,6 +193,10 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("resident_granules", e.resident_granules() as u64),
         ("placed_bytes", e.placed_bytes()),
         ("disabled", u64::from(e.disabled())),
+        ("alias_windows", s.alias_windows),
+        ("alias_granules", s.alias_granules),
+        ("alias_conflicts", s.alias_conflicts),
+        ("alias_live", e.aliases().len() as u64),
     ] {
         out.push((format!("devmem.exec.{k}"), v));
     }

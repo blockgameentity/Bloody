@@ -45,8 +45,16 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     let StageIo::Cs(cs) = &program.io else {
         return false;
     };
+    // `VICTORY_SPILL_LANES=1`: a read of an SGPR spill slot is a variable load, no exchange.
+    let slots = if super::spill_lanes::enabled() {
+        super::spill_lanes::collect(ir, wave::host_lanes())
+    } else {
+        Default::default()
+    };
     let shape = cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
-        && ir.blocks.iter().any(|blk| blk.insts.iter().any(is_collective_kind));
+        && ir.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| is_collective_kind(i) && !super::spill_lanes::reads_slot(i, &slots))
+        });
     // Default: a program the old plan refuses (`retrying` sets FORCED for its
     // second try), and a loop-free one: its exchanges cost a few barriers per
     // dispatch, while `readlane 32` read as 0 halves a wave64 sum and the

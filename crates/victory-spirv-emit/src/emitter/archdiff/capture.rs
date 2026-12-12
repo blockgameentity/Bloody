@@ -55,6 +55,9 @@ impl Captured {
         poke(table + 4096, 4, 0);
         poke(table + 4104, 8, 0x1_0000);
         poke(table + 4112, 8, u64::MAX);
+        // `VICTORY_PTR_PAGEDIR`: the admit-all directory (`fake::FAKE_DIR`, not complete).
+        let flags = victory_shader::emit::PAGEDIR_PRESENT;
+        poke(header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT), 8, super::fake::FAKE_DIR | flags);
     }
 
     /// A guard table at `header` admitting exactly `ranges` `(base, span)` (no hot entries).
@@ -64,6 +67,8 @@ impl Captured {
         let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
         poke(header, 8, table);
         poke(header + 8, 8, 0);
+        // No page directory: an exact table is checked by the scan alone.
+        poke(header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT), 8, 0);
         for (k, (base, span)) in ranges.iter().enumerate().take(256) {
             poke(table + 16 * k as u64, 8, *base);
             poke(table + 16 * k as u64 + 8, 8, *span);
@@ -104,6 +109,9 @@ impl Hooks for Captured {
         self.reads += 1;
         if self.pokes.contains_key(&address) {
             return (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.pokes.get(&(address + k)).copied().unwrap_or(0)) << (8 * k));
+        }
+        if super::fake::in_fake_dir(address) {
+            return 0x5555_5555_5555_5555 >> (64 - 8 * bytes.min(8));
         }
         if let Some(t) = self.trace.as_mut() {
             t.push((self.current, address, bytes));

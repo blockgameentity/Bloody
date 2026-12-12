@@ -1,0 +1,329 @@
+//! Which descriptor slots carry a device address stamped from which title
+//! address, so that a retired or moved import gets its slots stamped again.
+//!
+//! A stamp ([`super::stamp::stamp_slot_with`]) writes `device_address_of(buf)`
+//! into the title's own slot memory at `+16`. That address belongs to whatever
+//! import covered `buf` at the time. When the import is retired (a remap, a
+//! larger import displacing it, a physical-chunk window removed, a device-local
+//! placement published or retracted) the slot still holds the old address, and
+//! nothing looked at it again: the heap scan keeps a slot `Done` until its title
+//! words change, and the title never rewrites a descriptor that did not change.
+//! `bs3` (capture `frame-3675`): 4,378 heap buffer descriptors pointed outside
+//! every import and 3,312 into a chunk outside every window; the 174 MB instance
+//! buffer's slot `0xf4700220` held `0x13420000`, a retired import (the guard
+//! table has a hole exactly its size there), while the root tables used the live
+//! `0x26da0000`. The guard refuses the stale address, reads give zeros, and
+//! `InstanceCulling:CS_Prop_BatchCull` (`s_load_dwordx4 s[16:19], s[50:51],
+//! s16<<5`, through the heap) culls the geometry away.
+//!
+//! Every stamp with a device address notes `slot -> buf` here ([`note`]); a
+//! retire of `start..end` takes the slots whose `buf` lies in it
+//! ([`retired`]: a range query per shard, never a heap scan) and hands them to
+//! the heap scan ([`super::heap_roots::retry_many`]) and to the root-table
+//! caches ([`super::table_cache::bump_range`]), so the next publish stamps them
+//! with the address of the import that now covers `buf`.
+//!
+//! A stamp racing a retire (address read from the old import, noted after the
+//! retire took its shard) is caught by the retire log: [`note`] compares the
+//! epoch read before the address ([`epoch`]) and reopens the slot itself.
+//!
+//! `VICTORY_STAMP_INDEX=0` turns it off (the old behaviour, for an A/B).
+//! Counters: `stamp_index.*` in `counters-*.json`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+const SHARDS: usize = 64;
+/// Slots one shard remembers (64 shards: 4M, past any heap of the title's).
+const PER_SHARD: usize = 1 << 16;
+/// Retires remembered for [`note`]'s race check; older ones read as "maybe".
+const LOG_MOST: usize = 1024;
+/// Stale slots closer than this are one range for the table caches.
+const MERGE_GAP: u64 = 1024;
+/// Ranges logged per retire before every table cache is made stale instead.
+const TABLE_BUMPS_MOST: usize = 64;
+
+#[derive(Default)]
+struct Shard {
+    /// Title address a slot was stamped from -> the slots.
+    by_target: BTreeMap<u64, SmallVec<[u64; 2]>>,
+    /// Slot -> the title address it was last stamped from.
+    by_slot: FxHashMap<u64, u64>,
+}
+
+impl Shard {
+    fn unlink(&mut self, slot: u64, target: u64) {
+        if let Some(v) = self.by_target.get_mut(&target) {
+            v.retain(|s| *s != slot);
+            if v.is_empty() {
+                self.by_target.remove(&target);
+            }
+        }
+    }
+}
+
+static INDEX: [Mutex<Option<Shard>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// `(epoch after it, start, end)` of the latest retires, oldest first.
+static LOG: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+
+static SLOTS: AtomicU64 = AtomicU64::new(0);
+static RETIRES: AtomicU64 = AtomicU64::new(0);
+static REOPENED: AtomicU64 = AtomicU64::new(0);
+static RACED: AtomicU64 = AtomicU64::new(0);
+/// Of `REOPENED`: slots holding a title pointer whose bytes were imported later.
+static COVERED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static VISITED: AtomicU64 = AtomicU64::new(0);
+static US_MAX: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) static OFF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn enabled() -> bool {
+    #[cfg(test)]
+    if OFF_TEST.load(Ordering::Relaxed) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_INDEX").is_some_and(|v| v == "0"))
+}
+
+fn shard_of(slot: u64) -> &'static Mutex<Option<Shard>> {
+    &INDEX[((slot >> 5) as usize) & (SHARDS - 1)]
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("slots", &SLOTS),
+        ("retires", &RETIRES),
+        ("reopened", &REOPENED),
+        ("raced", &RACED),
+        ("covered", &COVERED),
+        ("dropped", &DROPPED),
+        ("visited", &VISITED),
+        ("us_max", &US_MAX),
+    ] {
+        out.push((format!("stamp_index.{name}"), v.load(Ordering::Relaxed)));
+    }
+}
+
+fn register() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+}
+
+/// The retire epoch; a stamp reads it before it asks for a device address.
+#[inline]
+pub(super) fn epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
+/// [`note_dev`] for tests: an address no import answers, so a race always reopens.
+#[cfg(test)]
+pub(super) fn note(slot: u64, target: u64, since: u64) {
+    note_dev(slot, target, u64::MAX, since);
+}
+
+/// Slot `slot` now holds `dev`, the device address of the title address
+/// `target` (`0`: no device address, the slot is forgotten). `since` is
+/// [`epoch`] read before that address was resolved: a retire of `target` in
+/// between reopens the slot here, unless `dev` is still what `target` resolves
+/// to (the stamp whose own `import_span` made the import that was reported).
+pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
+    if !enabled() {
+        return;
+    }
+    register();
+    {
+        let mut guard = shard_of(slot).lock();
+        if target == 0 {
+            if let Some(shard) = guard.as_mut()
+                && let Some(old) = shard.by_slot.remove(&slot)
+            {
+                shard.unlink(slot, old);
+                SLOTS.fetch_sub(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let shard = guard.get_or_insert_with(Shard::default);
+        match shard.by_slot.get(&slot).copied() {
+            Some(old) if old == target => {}
+            Some(old) => {
+                shard.unlink(slot, old);
+                shard.by_slot.insert(slot, target);
+                shard.by_target.entry(target).or_default().push(slot);
+            }
+            None if shard.by_slot.len() >= PER_SHARD => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            None => {
+                shard.by_slot.insert(slot, target);
+                shard.by_target.entry(target).or_default().push(slot);
+                SLOTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if retired_since(since, target) && crate::resource::device_address_of(target) != dev {
+        RACED.fetch_add(1, Ordering::Relaxed);
+        reopen(vec![slot]);
+    }
+}
+
+/// Whether a retire after epoch `since` covered `target` (or may have: the
+/// log no longer reaches back that far).
+fn retired_since(since: u64, target: u64) -> bool {
+    if EPOCH.load(Ordering::SeqCst) == since {
+        return false;
+    }
+    let log = LOG.lock();
+    if log.front().is_none_or(|&(oldest, ..)| oldest > since + 1) {
+        return true;
+    }
+    log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s <= target && target < e)
+}
+
+/// The import covering title addresses `start..end` was retired or replaced:
+/// every slot stamped from an address in it is stamped again at the next
+/// publish. Answers how many slots were reopened.
+pub(crate) fn retired(start: u64, end: u64) -> usize {
+    take_and_reopen(start, end, false)
+}
+
+/// Title addresses `start..end`, which no import covered, are imported now:
+/// every slot stamped from them holds the title's pointer (what
+/// `device_address_of` answers with no import) and is stamped again. Counted
+/// apart (`stamp_index.covered`). Answers how many slots were reopened.
+pub(crate) fn covered(start: u64, end: u64) -> usize {
+    take_and_reopen(start, end, true)
+}
+
+fn take_and_reopen(start: u64, end: u64, gap: bool) -> usize {
+    if end <= start || !enabled() {
+        return 0;
+    }
+    let began = std::time::Instant::now();
+    {
+        let mut log = LOG.lock();
+        let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        if log.len() >= LOG_MOST {
+            log.pop_front();
+        }
+        log.push_back((e, start, end));
+    }
+    let slots = take_range(start, end);
+    let n = slots.len();
+    if n > 0 {
+        register();
+        RETIRES.fetch_add(1, Ordering::Relaxed);
+        if gap {
+            COVERED.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        let total = REOPENED.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        reopen(slots);
+        if total == n as u64 || total.is_power_of_two() || n >= 1024 {
+            tracing::info!(
+                n,
+                total,
+                start = format_args!("{start:#x}"),
+                end = format_args!("{end:#x}"),
+                gap,
+                "descriptor slots stamped from a retired import are stamped again"
+            );
+        }
+    }
+    US_MAX.fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    n
+}
+
+/// Removes and answers the slots stamped from an address in `start..end`.
+fn take_range(start: u64, end: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut visited = 0u64;
+    for cell in &INDEX {
+        let mut guard = cell.lock();
+        let Some(shard) = guard.as_mut() else { continue };
+        let keys: SmallVec<[u64; 8]> = shard.by_target.range(start..end).map(|(k, _)| *k).collect();
+        for k in keys {
+            visited += 1;
+            let Some(slots) = shard.by_target.remove(&k) else { continue };
+            for s in slots {
+                if shard.by_slot.get(&s) == Some(&k) {
+                    shard.by_slot.remove(&s);
+                    SLOTS.fetch_sub(1, Ordering::Relaxed);
+                    out.push(s);
+                }
+            }
+        }
+    }
+    VISITED.fetch_add(visited, Ordering::Relaxed);
+    out
+}
+
+/// Hands `slots` to the heap scan and makes the root tables over them stale.
+fn reopen(mut slots: Vec<u64>) {
+    slots.sort_unstable();
+    slots.dedup();
+    super::heap_roots::retry_many(&slots);
+    let mut ranges: SmallVec<[(u64, u64); 16]> = SmallVec::new();
+    for &s in &slots {
+        match ranges.last_mut() {
+            Some(last) if s <= last.1.saturating_add(MERGE_GAP) => last.1 = s + 32,
+            _ => ranges.push((s, s + 32)),
+        }
+    }
+    if ranges.len() > TABLE_BUMPS_MOST {
+        super::table_cache::bump_generation();
+    } else {
+        for (s, e) in ranges {
+            super::table_cache::bump_meaning_range(s, e);
+        }
+    }
+}
+
+/// Forgets every slot in `start..end` (a released descriptor heap). Walks the
+/// index once; a heap is released rarely.
+pub(crate) fn forget_slots(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    for cell in &INDEX {
+        let mut guard = cell.lock();
+        let Some(shard) = guard.as_mut() else { continue };
+        let gone: Vec<(u64, u64)> =
+            shard.by_slot.iter().filter(|(s, _)| (start..end).contains(*s)).map(|(s, t)| (*s, *t)).collect();
+        for (s, t) in gone {
+            shard.by_slot.remove(&s);
+            shard.unlink(s, t);
+            SLOTS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The title address slot `slot` is indexed under (tests).
+#[cfg(test)]
+pub(super) fn target_of(slot: u64) -> Option<u64> {
+    shard_of(slot).lock().as_ref().and_then(|s| s.by_slot.get(&slot).copied())
+}
+
+/// Index entries a retire looked at so far (tests: the cost bound).
+#[cfg(test)]
+pub(super) fn visited() -> u64 {
+    VISITED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[path = "stamp_index_tests.rs"]
+mod tests;
+
+/// The `stamp_index.*` counters (tests).
+#[cfg(test)]
+pub(crate) fn fields_for_test(out: &mut Vec<(String, u64)>) {
+    fields(out);
+}

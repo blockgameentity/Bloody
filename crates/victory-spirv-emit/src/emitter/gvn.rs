@@ -47,6 +47,9 @@ pub(crate) struct Roles {
     pub neutral: Vec<u32>,
     /// Guarded stores: they write user memory (never the root-parameter block).
     pub stores: Vec<u32>,
+    /// Id ranges `[lo, hi)` of SMEM loads' guarded reads (`VICTORY_GVN_SMEM=1`, else empty):
+    /// their calls stay numbered against each other in a function that stores.
+    pub smem: Vec<(u32, u32)>,
 }
 
 /// One value-number key: opcode, result type, operand ids (mapped).
@@ -283,6 +286,12 @@ fn key_of(
         x if x == Op::FunctionCall as u32 => {
             let f = o[2];
             let ok = roles.table.contains(&f) || (roles.loads.contains(&f) && !writes_mem);
+            if !ok && writes_mem && roles.loads.contains(&f) && roles.is_smem(o[1]) {
+                // Tagged: an SMEM read is numbered only against another SMEM read.
+                let mut key: Vec<u32> = o[2..].iter().map(map).collect();
+                key.push(u32::MAX);
+                return Some((i.op, o[0], key));
+            }
             ok.then(|| (i.op, o[0], o[2..].iter().map(map).collect()))
         }
         _ => None,
@@ -300,6 +309,7 @@ impl Roles {
             loads,
             neutral: ids(&[h.admits, h.refused]),
             stores: ids(&h.guarded_store),
+            smem: Vec::new(),
         }
     }
 }
@@ -310,4 +320,23 @@ impl Roles {
 /// refused, so a dispatch cannot change what its root parameters read.
 pub(crate) fn root_block_read_only() -> bool {
     std::env::var_os("VICTORY_GVN_ROOT").is_some_and(|v| v == "1")
+}
+
+impl Roles {
+    /// Whether call result `id` is an SMEM load's guarded read.
+    fn is_smem(&self, id: u32) -> bool {
+        self.smem.iter().any(|&(lo, hi)| (lo..hi).contains(&id))
+    }
+}
+
+/// `VICTORY_GVN_SMEM=1` (off by default): a repeated SMEM load (`s_load_*`,
+/// `s_buffer_load_*`: same helper, same address operands) is numbered even in a
+/// function that stores. The console reads SMEM through the scalar cache, which
+/// the program's own vector stores do not update (only `s_dcache_inv` does), so a
+/// repeat that returns the earlier value is what a cache hit does there; and the
+/// compiler only makes a load scalar when no store of the program reaches it.
+/// A program with `s_dcache_inv` keeps every call. Keyed in both shader caches.
+pub(crate) fn smem_enabled(program: &victory_shader::ir::Program) -> bool {
+    std::env::var_os("VICTORY_GVN_SMEM").is_some_and(|v| v == "1")
+        && !program.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_dcache_inv"))
 }

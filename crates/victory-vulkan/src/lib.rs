@@ -16,6 +16,8 @@
 //! an error naming what is missing, so the tests skip cleanly on a machine
 //! with no Vulkan at all.
 
+pub mod accel;
+pub mod accel_passes;
 pub mod allocator;
 pub mod bisect;
 pub mod blocks;
@@ -23,10 +25,12 @@ pub mod budget;
 pub mod buffer;
 pub mod capture;
 pub mod cache;
+pub mod cache_identity;
 mod cache_merge;
 pub mod checkpoints;
 pub mod command;
 pub mod copy_memory;
+pub mod component_mapping;
 pub mod copy_region;
 pub mod defrag;
 pub mod depth_copy;
@@ -76,6 +80,7 @@ pub mod sanitize;
 pub mod mesh_probe;
 pub mod mesh_scratch;
 pub mod sanitize_publish;
+pub mod ptr_pagedir;
 pub mod shader_stats;
 pub mod sparse_window;
 pub mod view_kind;
@@ -92,6 +97,7 @@ pub mod surface;
 pub mod swapchain;
 pub mod sync;
 pub mod depth_load;
+pub mod open_pass;
 pub mod stencil_copy;
 pub mod target_layout;
 pub mod tex_cache;

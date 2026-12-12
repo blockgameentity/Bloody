@@ -28,6 +28,8 @@
 pub mod cache_prune;
 pub mod emitter;
 pub mod fast_cache;
+#[cfg(test)]
+mod key_audit_tests;
 pub mod gaps;
 mod manifest;
 /// The title's names for its shader containers, by hash (`PLAN` §24 R2).

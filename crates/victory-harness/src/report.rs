@@ -180,6 +180,8 @@ pub struct Report {
     pub blocker: Option<crate::blocker::Blocker>,
     /// What the compile queue still owed at the capture or dump.
     pub pending_at: Option<crate::pending_at::PendingAt>,
+    /// Pipelines the frames waited on (`report_waits`).
+    pub waits: Option<crate::report_waits::Waits>,
     /// `--profile-threads` result.
     pub profile: Option<crate::profiler::Profile>,
     /// How long `scripts/gpu` made this run wait for the GPU lock.
@@ -190,6 +192,8 @@ pub struct Report {
     pub perf: Option<crate::perf::Perf>,
     /// Non-zero % of the priority passes, by shader-family name (`passes.md`).
     pub lit_world: Option<crate::lit_world::LitWorld>,
+    /// SRVs asking for a component mapping, counted from the log (`srv_mapping`).
+    pub srv_mapping: Option<crate::srv_mapping::SrvMapping>,
     /// Host PSS by owner and the VRAM ledger against the budgets.
     pub footprint: Option<crate::footprint::Footprint>,
     pub revision: crate::revision::Revision,
@@ -252,11 +256,13 @@ impl Report {
             frame_capture: None,
             blocker: None,
             pending_at: None,
+            waits: None,
             profile: None,
             gpu_lock: None,
             warm: None,
             perf: None,
             lit_world: None,
+            srv_mapping: None,
             footprint: None,
             revision: crate::revision::Revision::default(),
             host_notes: Vec::new(),

@@ -22,7 +22,8 @@ pub(super) fn cast_or_default_view(
     storage: bool,
     shape: ViewShape,
 ) -> Option<u64> {
-    if !shape.is_plain() {
+    let shape = if storage { shape.with_swizzle(0) } else { shape };
+    if shape.own_view() {
         return super::shaped::shaped_view(device, target, rel_mip, Plane::Default, view_dxgi, storage, shape);
     }
     if storage && !target.image.supports_storage() {

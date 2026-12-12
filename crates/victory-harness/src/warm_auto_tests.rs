@@ -130,3 +130,30 @@ fn slow_compiles_parse_and_print_with_names() {
     assert!(lines[0].starts_with("warm slow     #1 ") && lines[0].contains("900 ms") && lines[0].contains("CS_X"), "{lines:?}");
     assert!(s.json().contains("\"slowest\":[{\"ms\":900,\"what\":\"compute:ffdf73bddb63bc03(CS_X)\"}"), "{}", s.json());
 }
+
+#[test]
+fn index_survives_a_save_that_moves_the_header_data_length() {
+    // Our cache files carry their data length at bytes 20..28: every save that grew the
+    // cache changed the "header", and the index of the 32-byte reader died with it.
+    let dir = tmp("index-len");
+    std::fs::create_dir_all(dir.join("compute")).unwrap();
+    let file = |len: u64| {
+        let mut b = b"VICTORIA".to_vec();
+        b.extend_from_slice(&1u32.to_ne_bytes());
+        b.extend_from_slice(&0x65e7_a3ea_1d04_a3b1u64.to_ne_bytes());
+        b.extend_from_slice(&len.to_ne_bytes());
+        b.extend_from_slice(&[0x20, 0, 0, 0, 1, 0, 0, 0, 0xde, 0x10, 0, 0]);
+        b.resize(28 + len as usize, 0x5a);
+        b
+    };
+    std::fs::write(dir.join("pipeline.cache"), file(64)).unwrap();
+    std::fs::write(dir.join("compute/pipeline.cache"), file(256)).unwrap();
+    let done: HashSet<String> = [C1.to_owned()].into();
+    save_index(&dir, &done, "t1").unwrap();
+    std::fs::write(dir.join("pipeline.cache"), file(640)).unwrap();
+    std::fs::write(dir.join("compute/pipeline.cache"), file(2560)).unwrap();
+    assert_eq!(load_index(&dir, Some("t1")), done);
+    std::fs::write(dir.join("compute/pipeline.cache"), file(100)).unwrap();
+    assert!(load_index(&dir, Some("t1")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

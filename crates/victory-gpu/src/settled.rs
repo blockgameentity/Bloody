@@ -106,12 +106,16 @@ pub(crate) fn is_settled() -> bool {
 /// The log line a reader gets as "pending at capture".
 pub(crate) fn pending_line(what: &str, frame: u64) {
     let s = sample();
+    // Of the queued: jobs a bind waits for, and deferred-tier ones (ray tracing,
+    // screen probes: of dl1's 254 bound computes never made in 111 s, 195 were
+    // `CS_RaytracingResolve`, deferred by design).
+    let (wanted, deferred) = crate::pipeline::async_make::pending_split();
     tracing::info!(
         frame,
         queued = s.queued,
         pending_binds = s.pending_binds,
         null_binds = s.null_binds,
-        "pending at {what}: frame={frame} queued={} pending_binds={} null_binds={}",
+        "pending at {what}: frame={frame} queued={} pending_binds={} null_binds={} wanted={wanted} deferred={deferred}",
         s.queued,
         s.pending_binds,
         s.null_binds

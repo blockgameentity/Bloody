@@ -145,8 +145,8 @@ impl<'a> Emitter<'a> {
         if !matches!(v.src[0], Operand::Vector { .. }) {
             return Ok(value);
         }
-        if self.split_wave()
-            && let Operand::Vector { reg, .. } = v.src[0]
+        // A spill slot (`spill_lanes`) is a variable: keys exist only where wanted.
+        if let Operand::Vector { reg, .. } = v.src[0]
             && let Some(lane) = super::wave::constant_lane(v.src[1])
             && let Some(&var) = self.hi_lane_spills.get(&(reg, lane))
         {

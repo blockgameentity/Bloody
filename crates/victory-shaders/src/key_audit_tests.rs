@@ -1,0 +1,90 @@
+//! Every switch the translator reads keys a cache: `victory translate --key-vars`
+//! (`fast_cache::key_vars` + `emitter::key_vars`) is what `victory-soak --ab-live`
+//! uses to decide which A/B sides share a warm, and what `fast_cache` keys its
+//! folder by. A switch read by the translator and missing from both lists is
+//! served the plain module and shares the plain warm: a silent A/B of nothing.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Read by the translator, but tooling rather than translation: dumps, traces and
+/// the validator's plumbing. They change no emitted module.
+const TOOLING: &[&str] = &[
+    "VICTORY_LICM_TRACE",
+    "VICTORY_NORM_DUMP",
+    "VICTORY_SPIRV_DUMP",
+    "VICTORY_SPIRV_INPROCESS",
+    "VICTORY_SPIRV_TOOLS_LIB",
+    "VICTORY_SPIRV_TOOLS_LIBDIR",
+    "VICTORY_SPIRV_VAL",
+    "VICTORY_STRUCTURED_DUMP",
+    "VICTORY_UDIV_WHY",
+];
+
+fn keyed() -> BTreeSet<&'static str> {
+    crate::fast_cache::key_vars().iter().chain(crate::emitter::key_vars()).copied().collect()
+}
+
+/// `"VICTORY_..."` string literals of the non-test sources under `dir`.
+fn literals(dir: &Path, out: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if p.is_dir() {
+            literals(&p, out);
+            continue;
+        }
+        // The translator hash skips the same test-only files (`build.rs`).
+        if !name.ends_with(".rs") || name.starts_with("tests") || name.contains("_test") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        // Code after a file's `#[cfg(test)] mod tests` is test code.
+        let text = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+        for (at, _) in text.match_indices("\"VICTORY_") {
+            let rest = &text[at + 1..];
+            let end = rest.find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).unwrap_or(rest.len());
+            if rest[end..].starts_with('"') {
+                out.insert(rest[..end].to_owned());
+            }
+        }
+    }
+}
+
+#[test]
+fn every_switch_the_translator_reads_is_keyed_or_tooling() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut read = BTreeSet::new();
+    for name in ["victory-shader", "victory-spirv", "victory-spirv-emit"] {
+        literals(&crates.join(name).join("src"), &mut read);
+    }
+    assert!(read.contains("VICTORY_GVN_ROOT"), "the scan found nothing: {read:?}");
+    let keyed = keyed();
+    let missing: Vec<&String> = read.iter().filter(|v| !keyed.contains(v.as_str()) && !TOOLING.contains(&v.as_str())).collect();
+    assert!(missing.is_empty(), "read by the translator but in no key list (add to `fast_cache::PROBE_VARS`): {missing:?}");
+}
+
+/// The A/B switches of 2026-12-12: the translator ones key both lists (a side warms on
+/// its own); `VICTORY_SRV_SWIZZLE` is a view switch (`victory-vulkan::component_mapping`),
+/// so a side with it shares the plain warm.
+#[test]
+fn todays_ab_switches_are_classified() {
+    let (fast, emit): (BTreeSet<_>, BTreeSet<_>) =
+        (crate::fast_cache::key_vars().iter().copied().collect(), crate::emitter::key_vars().iter().copied().collect());
+    for v in ["VICTORY_GVN_ROOT", "VICTORY_GVN_SMEM", "VICTORY_LIFT_LEGACY_WIDE", "VICTORY_BARRIER_SCALAR_CMP", "VICTORY_ROTATED_LOOPS", "VICTORY_PTR_PAGEDIR"] {
+        assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
+    }
+    // Not read by any translator crate (runtime view swizzle).
+    for v in ["VICTORY_SRV_SWIZZLE"] {
+        assert!(!keyed().contains(v), "{v} keys a translation it does not change");
+    }
+}
+
+#[test]
+fn the_key_lists_have_no_duplicates() {
+    for list in [crate::fast_cache::key_vars(), crate::emitter::key_vars()] {
+        let set: BTreeSet<_> = list.iter().collect();
+        assert_eq!(set.len(), list.len(), "a key list names a switch twice");
+    }
+}

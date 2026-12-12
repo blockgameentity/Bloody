@@ -31,6 +31,7 @@ mod hot_shaders;
 mod idle_probe;
 mod lit_clock;
 mod pending_at;
+mod report_waits;
 mod profile_fold;
 mod profiler;
 mod vram_watch;
@@ -41,6 +42,9 @@ mod kernel_events;
 mod kernel_fault;
 mod footprint;
 mod lit_world;
+mod pass_channels;
+mod srv_mapping;
+mod rereport;
 mod perf;
 mod perf_frame;
 mod perf_log;
@@ -141,6 +145,12 @@ fn run() -> Result<()> {
         return gpu_guard::preflight();
     }
     let options = cli::parse(std::env::args_os().skip(1))?;
+    if let Some(dir) = &options.rereport {
+        for line in rereport::lines(dir, options.vs.as_deref()) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     if options.build {
         let t0 = std::time::Instant::now();
         let output = std::process::Command::new("nix")

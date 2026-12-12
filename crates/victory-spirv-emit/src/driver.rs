@@ -104,7 +104,10 @@ pub fn translate_full(
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
-    crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone()))
+    let mut t = crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone()))?;
+    // `VICTORY_SPIRV_OPT` (off): `spirv-opt -O` over the giant compute modules (`crate::opt`).
+    crate::opt::apply(program.stage, &mut t.spirv);
+    Ok(t)
 }
 
 fn translate_once(
@@ -117,7 +120,11 @@ fn translate_once(
     let st = structure::structure_with(&p, crate::emitter::lane_exact_wanted(program, &p));
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let mut io = io::raise(&p, program)?;
-    io.set_psv(psv);
+    let mask = match &program.io {
+        victory_shader::native::StageIo::Ps { cb_shader_mask, .. } => *cb_shader_mask,
+        _ => 0,
+    };
+    io.set_targets(psv, mask);
     let st = st?;
     let out = emit_with(program, &p, &st, &io, &res, force_machine);
     // One line per program: a title that shows no image is usually a shader
@@ -385,7 +392,10 @@ fn assemble<'a>(
     let spirv = module.finish("main", |b, function| {
         emitter.run(b, function);
     });
-    let roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
+    let mut roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
+    if crate::emitter::gvn::smem_enabled(p) {
+        roles.smem = std::mem::take(&mut emitter.smem_ids);
+    }
     let mut spirv = crate::emitter::gvn::run(spirv, &roles);
     if crate::emitter::licm::enabled() {
         spirv = crate::emitter::licm::run(spirv, &roles);
@@ -466,6 +476,9 @@ fn registers_once(
         return Err(gap_error(gap));
     }
     let registers = emitter.vars.iter().map(|(reg, id)| (*reg, id.0)).collect();
+    // As a run: the optimized module when `VICTORY_SPIRV_OPT` asks (its registers are SSA
+    // values then, so only memory effects stay comparable).
+    crate::opt::apply(program.stage, &mut spirv);
     Ok((spirv, registers))
 }
 

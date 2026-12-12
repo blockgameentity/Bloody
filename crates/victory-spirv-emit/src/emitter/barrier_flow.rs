@@ -19,7 +19,8 @@
 //! A lane that leaves early through an unguarded `s_endpgm` in a branch is
 //! control dependence like any other: a barrier after it stays on the machine.
 
-use victory_shader::ir::{Program, Reg};
+use victory_shader::gfx10::Fields;
+use victory_shader::ir::{EXEC, Inst, Program, Reg};
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_shader::structure::{Atom, LaneExit, Structured};
 
@@ -178,6 +179,16 @@ fn divergent_control(
             tainted[v.0 as usize] = true;
         }
     }
+    let scalar_cmp = scalar_compare_uniform();
+    let lane_def: std::collections::HashMap<victory_shader::ir::Value, &Inst> = if scalar_cmp {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .flat_map(|i| i.writes.iter().map(move |w| (w.1, i)))
+            .collect()
+    } else {
+        Default::default()
+    };
     let mut divergent = vec![false; n];
     let mut ctrl = vec![false; n];
     loop {
@@ -214,6 +225,9 @@ fn divergent_control(
             .map(|b| match st.exits[b] {
                 LaneExit::Branch { when, .. } => st.bools.support(when).iter().any(|a| match a {
                     Atom::Uniform(v) => tainted[v.0 as usize],
+                    Atom::Lane(v) if scalar_cmp => lane_def
+                        .get(v)
+                        .is_none_or(|inst| lane_bit_tainted(inst, &tainted)),
                     _ => true,
                 }),
                 _ => false,
@@ -226,4 +240,36 @@ fn divergent_control(
         divergent = next;
         ctrl = next_ctrl;
     }
+}
+
+/// `VICTORY_BARRIER_SCALAR_CMP=1` (off by default): a branch on the lane bit of a
+/// compare (or carry) whose operands are all workgroup-uniform scalars counts as
+/// workgroup-uniform. `v_cmp_lt_f32 s0, s33, 0; s_and_b32 vcc, exec, s0;
+/// s_cbranch_vccnz` is the console's way of testing a uniform float: every lane
+/// computes the same bit, so in the per-lane structured form every invocation of
+/// the workgroup takes the same side and a barrier behind it is reached by all
+/// of them or by none (what `OpControlBarrier` needs: uniform control flow per
+/// workgroup). `CS_ScreenProbes_RadianceSpatialFilter` exits early this way.
+pub fn scalar_compare_uniform() -> bool {
+    std::env::var_os("VICTORY_BARRIER_SCALAR_CMP").is_some_and(|v| v == "1")
+}
+
+/// Whether the per-lane bit `inst` writes (an [`Atom::Lane`]: before EXEC
+/// masking) can differ between lanes of one workgroup. It is a function of the
+/// instruction's operands alone, so it is uniform when the instruction is a VALU
+/// compare or carry with no vector operand, no DPP/SDWA lane exchange, and every
+/// scalar operand untainted. EXEC is left out: it only masks the result, which
+/// the structured form does per lane.
+fn lane_bit_tainted(inst: &Inst, tainted: &[bool]) -> bool {
+    let Fields::Valu(valu) = &inst.fields else { return true };
+    let name = inst.name();
+    let plain = (name.starts_with("v_cmp") || name.starts_with("v_add_co") || name.starts_with("v_sub_co"))
+        && valu.dpp.is_none()
+        && valu.sdwa.is_none();
+    !plain
+        || inst.reads.iter().any(|&(reg, v)| match reg {
+            Reg::V(_) => true,
+            Reg::S(s) if s == EXEC || s == EXEC + 1 => false,
+            _ => tainted[v.0 as usize],
+        })
 }

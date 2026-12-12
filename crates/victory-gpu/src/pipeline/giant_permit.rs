@@ -37,16 +37,19 @@ const MAX_OWN_SWAP_MIB: u64 = 512;
 /// which extra compiles stop starting.
 const MAX_PRESSURE: f64 = 20.0;
 
-static RUNNING: Mutex<usize> = Mutex::new(0);
+/// What each running compile is charged, in MiB ([`estimate_mib`], or the flat [`RAMP_MIB`]).
+static RUNNING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DONE: Condvar = Condvar::new();
 
-/// A running giant compile; dropping it lets the next one start.
-pub(crate) struct Permit(());
+/// A running giant compile (its charge in MiB); dropping it lets the next one start.
+pub(crate) struct Permit(u64);
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut n = RUNNING.lock();
-        *n = n.saturating_sub(1);
+        let mut running = RUNNING.lock();
+        if let Some(i) = running.iter().position(|&c| c == self.0) {
+            running.swap_remove(i);
+        }
         DONE.notify_one();
     }
 }
@@ -202,24 +205,110 @@ pub(crate) fn may_start(running: usize, max: usize, available_mib: Option<u64>, 
             && available_mib.is_none_or(|a| a >= min_free_mib + RAMP_MIB * (running as u64 - 1)))
 }
 
-/// Waits until a giant compile may start and returns its permit.
+/// `VICTORY_GIANT_PERMIT_SIZED=1` (off by default): each compile is charged
+/// what its SPIR-V size predicts ([`estimate_mib`]) instead of a flat
+/// [`RAMP_MIB`]: more ~1.3 MiB modules (ray-tracing resolves, ~1.2-1.5 GiB peak)
+/// run at once, fewer 1.5-3.8 MiB culling modules (3-6 GiB each) do.
+fn sized() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GIANT_PERMIT_SIZED").is_some_and(|v| v == "1"))
+}
+
+/// The compiler RAM a giant of `spirv_bytes` is charged, in MiB (0 bytes =
+/// unknown = the flat [`RAMP_MIB`]). Measured: one cold 1.3 MiB compile peaks
+/// ~1.2-1.5 GiB above the process base; the 1.5-3.8 MiB culling modules take
+/// 3-6 GiB each.
+pub(crate) fn estimate_mib(spirv_bytes: usize) -> u64 {
+    if spirv_bytes == 0 {
+        return RAMP_MIB;
+    }
+    let mib = spirv_bytes as f64 / f64::from(1u32 << 20);
+    if mib <= 1.4 { 1536 } else { ((1024.0 + mib * 1400.0) as u64).min(6144) }
+}
+
+/// [`may_start`] charging each compile its estimate: the bar is
+/// `min_free + sum(running) + new - 2 * RAMP_MIB`, never below `min_free`.
+/// With every estimate at `RAMP_MIB` that is [`may_start`]'s
+/// `min_free + RAMP_MIB * (running - 1)` exactly.
+pub(crate) fn may_start_sized(running: &[u64], new: u64, max: usize, available_mib: Option<u64>, min_free_mib: u64) -> bool {
+    let charged: u64 = running.iter().sum::<u64>() + new;
+    let bar = (min_free_mib + charged).saturating_sub(2 * RAMP_MIB).max(min_free_mib);
+    running.is_empty() || (running.len() < max && available_mib.is_none_or(|a| a >= bar))
+}
+
+/// Waits until a giant compile may start and returns its permit (the one
+/// [`reserve`]d for this thread, when its worker took one with the job).
 pub(crate) fn acquire() -> Permit {
-    let (max, min_free) = limits();
+    acquire_for(0)
+}
+
+/// [`acquire`] for a compile of `spirv_bytes` (0 = unknown).
+pub(crate) fn acquire_for(spirv_bytes: usize) -> Permit {
+    if let Some(p) = RESERVED.with(|r| r.borrow_mut().take()) {
+        return p;
+    }
     let mut n = RUNNING.lock();
     loop {
-        let available = if *n == 0 {
-            None
-        } else if under_pressure() {
-            Some(0)
-        } else {
-            host_available_mib()
-        };
-        if may_start(*n, max, available, min_free) {
-            *n += 1;
-            return Permit(());
+        if let Some(p) = start_one(&mut n, spirv_bytes) {
+            return p;
         }
         DONE.wait_for(&mut n, RECHECK);
     }
+}
+
+/// A permit if one may start now, without waiting.
+pub(crate) fn try_acquire() -> Option<Permit> {
+    try_acquire_for(0)
+}
+
+/// [`try_acquire`] for a compile of `spirv_bytes` (0 = unknown).
+pub(crate) fn try_acquire_for(spirv_bytes: usize) -> Option<Permit> {
+    start_one(&mut RUNNING.lock(), spirv_bytes)
+}
+
+fn start_one(running: &mut Vec<u64>, spirv_bytes: usize) -> Option<Permit> {
+    let (max, min_free) = limits();
+    let available = if running.is_empty() {
+        None
+    } else if under_pressure() {
+        Some(0)
+    } else {
+        host_available_mib()
+    };
+    let est = if sized() { estimate_mib(spirv_bytes) } else { RAMP_MIB };
+    let ok = if sized() {
+        may_start_sized(running, est, max, available, min_free)
+    } else {
+        may_start(running.len(), max, available, min_free)
+    };
+    ok.then(|| {
+        running.push(est);
+        Permit(est)
+    })
+}
+
+thread_local! {
+    /// A permit the lane worker took together with its job (`async_queue::Queue::pop_reserving`).
+    static RESERVED: std::cell::RefCell<Option<Permit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hands `permit` to the next [`acquire`] on this thread.
+pub(crate) fn reserve(permit: Permit) {
+    RESERVED.with(|r| *r.borrow_mut() = Some(permit));
+}
+
+/// Drops a reservation the job did not use (it was requeued, or made from a cache).
+pub(crate) fn release_reserved() {
+    drop(RESERVED.with(|r| r.borrow_mut().take()));
+}
+
+/// Whether lane workers take the permit with the job (default) instead of
+/// waiting for it inside the job (`VICTORY_GIANT_PERMIT_POP=0`, the old way:
+/// up to 4 `GiantCompute` workers could sit in [`acquire`] behind one running
+/// giant while 0.5-1 MiB compiles waited in the queue).
+pub(crate) fn pop_reserving() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_GIANT_PERMIT_POP").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -237,6 +326,36 @@ mod tests {
         assert!(may_start(2, 8, Some(9300), 6144));
         assert!(!may_start(2, 8, Some(9000), 6144), "3 GiB per running compile");
         assert!(may_start(2, 3, None, 6144));
+    }
+
+    #[test]
+    fn sized_charges_follow_the_spirv_and_equal_the_flat_rule_at_ramp() {
+        let _serial = crate::test_serial::lock();
+        assert_eq!(estimate_mib(0), RAMP_MIB);
+        assert_eq!(estimate_mib(1_300 * 1024), 1536, "a ~1.3 MiB ray-tracing resolve");
+        assert!((3000..3300).contains(&estimate_mib(1_536 * 1024)), "1.5 MiB culling ~3 GiB");
+        assert_eq!(estimate_mib(3_900 * 1024), 6144, "3.8 MiB culling, capped at 6 GiB");
+        // All charges at RAMP_MIB: the same answers as the flat rule.
+        for running in 0..4usize {
+            for avail in [0u64, 4000, 6144, 9000, 9216, 12_288, 30_000] {
+                let r = vec![RAMP_MIB; running];
+                assert_eq!(
+                    may_start_sized(&r, RAMP_MIB, 3, Some(avail), 6144),
+                    may_start(running, 3, Some(avail), 6144),
+                    "running {running} avail {avail}"
+                );
+            }
+        }
+        // Two 1.3 MiB modules running: a third starts at 6 GiB free (flat: 9 GiB).
+        assert!(may_start_sized(&[1536, 1536], 1536, 3, Some(6144), 6144));
+        assert!(!may_start(2, 3, Some(6144), 6144));
+        // A 3.8 MiB culling module running: another needs 12 GiB (flat: 6 GiB).
+        assert!(!may_start_sized(&[6144], 6144, 3, Some(9000), 6144));
+        assert!(may_start_sized(&[6144], 6144, 3, Some(12_288), 6144));
+        // Never below min_free, never past max, the first always starts.
+        assert!(!may_start_sized(&[1536], 1536, 3, Some(5000), 6144));
+        assert!(!may_start_sized(&[1536, 1536, 1536], 1536, 3, Some(60_000), 6144));
+        assert!(may_start_sized(&[], 6144, 3, Some(0), 6144));
     }
 
     #[test]
@@ -282,7 +401,26 @@ mod tests {
         // The first compile always starts; a second would wait for free RAM, which
         // a loaded test machine may not have, so only the count of the first is checked.
         let a = acquire();
-        assert!(*RUNNING.lock() >= 1);
+        assert!(RUNNING.lock().len() >= 1);
         drop(a);
+    }
+
+    #[test]
+    fn a_reserved_permit_is_what_acquire_returns_and_is_released_once() {
+        let _serial = crate::test_serial::lock();
+        let before = RUNNING.lock().len();
+        // With nothing running the first permit always starts.
+        let p = if before == 0 { try_acquire().expect("the first permit") } else { return };
+        assert_eq!(RUNNING.lock().len(), 1);
+        reserve(p);
+        let got = acquire();
+        assert_eq!(RUNNING.lock().len(), 1, "acquire took the reservation, not a second permit");
+        release_reserved();
+        assert_eq!(RUNNING.lock().len(), 1, "nothing left to release");
+        drop(got);
+        assert_eq!(RUNNING.lock().len(), 0);
+        reserve(try_acquire().expect("free again"));
+        release_reserved();
+        assert_eq!(RUNNING.lock().len(), 0, "an unused reservation is given back");
     }
 }

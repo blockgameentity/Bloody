@@ -235,6 +235,17 @@ pub(crate) fn placed_owner(addr: u64, desc: &ResourceDesc) -> usize {
         .unwrap_or(addr as usize)
 }
 
+/// [`placed_owner`] and whether `addr`'s own image was written through a
+/// storage bind ([`gpu_written`]), under one lock: a placed-texture stamp hit
+/// asked the tracker three times, from every recording thread.
+pub(crate) fn placed_owner_written(addr: u64, desc: &ResourceDesc) -> (usize, bool) {
+    let tracker = TRACKER.lock();
+    let Some(t) = tracker.as_ref() else {
+        return (addr as usize, false);
+    };
+    (t.written_alias(addr, desc.shape_summary()).unwrap_or(addr as usize), t.is_written(addr as usize))
+}
+
 /// Placed images (key = their address) a storage bind of another key now
 /// writes over: their content is memory's, the GPU's is in the writer's image,
 /// so they are retired and the next placed bind takes [`written_alias`].

@@ -176,6 +176,11 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     }
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
     native_mem.shifted = mesh;
+    // The code itself, for `s_getpc_b64`-relative constant tables (the translation reads
+    // them from its own copy, `code_table.rs`).
+    for (k, &byte) in program.code.iter().enumerate() {
+        native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
+    }
     let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers)?;
 
     // The translation, as one workgroup of host subgroups.

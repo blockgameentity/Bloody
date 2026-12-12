@@ -110,7 +110,7 @@ fn qword(bytes: &[u8], at: usize) -> u64 {
 }
 
 impl BuildDesc {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < BUILD_DESC_BYTES {
             return None;
         }
@@ -134,7 +134,7 @@ impl BuildDesc {
 }
 
 impl Inputs {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < INPUTS_BYTES {
             return None;
         }
@@ -171,7 +171,7 @@ impl Inputs {
 }
 
 impl Geometry {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < GEOMETRY_DESC_BYTES {
             return None;
         }
@@ -200,7 +200,7 @@ impl Geometry {
 }
 
 impl Element {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < ELEMENT_BYTES {
             return None;
         }
@@ -219,14 +219,14 @@ fn committed(at: u64, len: usize) -> bool {
 }
 
 
-fn write_title(at: u64, bytes: &[u8]) {
+pub(crate) fn write_title(at: u64, bytes: &[u8]) {
     // SAFETY: a compacted-size slot the title gave the builder, checked as
     // committed by the caller; the title reads it only after this call.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
 }
 
 /// `len` bytes of committed title CPU memory at `at`, if it can be read.
-fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
+pub(crate) fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
     if at == 0 || len == 0 || !committed(at, len) {
         return None;
     }
@@ -236,7 +236,7 @@ fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
 }
 
 /// The geometry descs of bottom-level `inputs`, all or none.
-fn geometries(inputs: &Inputs) -> Option<Vec<Geometry>> {
+pub(crate) fn geometries(inputs: &Inputs) -> Option<Vec<Geometry>> {
     if inputs.top {
         return Some(Vec::new());
     }
@@ -518,14 +518,22 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
 
 /// The address to bind instead of the builder's own method, when compacted
 /// sizes are answered and this is one of the two methods involved.
+///
+/// With `VICTORY_HOST_RT=1` the four builder calls go to [`crate::dxr_host`]
+/// instead, which falls back to what is bound here when the host does not
+/// answer them.
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
-    if !answers() {
-        return None;
+    let wrapped = answers().then(|| wrapper_of(symbol)).flatten().map(|(which, wrapper)| {
+        REAL[which].store(real, Ordering::Relaxed);
+        wrapper
+    });
+    if let Some(host) = crate::dxr_host::hook(symbol, wrapped.unwrap_or(real)) {
+        return Some(host);
     }
-    let (which, wrapper) = wrapper_of(symbol)?;
-    REAL[which].store(real, Ordering::Relaxed);
-    tracing::info!(symbol, "the builder's method is wrapped: compacted sizes are answered at the call");
-    Some(wrapper)
+    if wrapped.is_some() {
+        tracing::info!(symbol, "the builder's method is wrapped: compacted sizes are answered at the call");
+    }
+    wrapped
 }
 
 #[cfg(test)]

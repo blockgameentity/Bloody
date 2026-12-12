@@ -133,6 +133,29 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   64 MiB as zero (found on the CPU with `archdiff::capture_cs`). Unclamped under the pointer guard
   (`VICTORY_OFFSET_CLAMP=1` = old): indirect mesh draws with non-zero args 6.3 % -> 12.9 %, palm tree and street
   detail in G-buffer RT0. Building walls are still black in RT0.
+- **Native write masks (`CB_TARGET_MASK`), 2026-12-12, CPU-proved only.** Archive-built pipelines wrote every channel of
+  every target, so blended G-buffer overlays (pass #23) could overwrite RT0.a = the material id. Where the mask sits in
+  the `0x4005d8xx` block is not known offline (state blocks are made at run time: not in `shaders.rpf`, its unpacked
+  containers, the exe or a vcap). Each run's **write-mask census** finds it per block layout (`tail_end` 0x11c vertex,
+  0x170 mesh) against each pixel program's own `CB_SHADER_MASK` (native header 0x13c) and applies it (dynamic
+  `vkCmdSetColorWriteMaskEXT`; no pipeline key, no retranslation, no re-warm). Read the log: `write-mask census:` lines
+  (per-layout rates and verdict), `CB_TARGET_MASK found at tail_end - N` (applied) or `not located` (every channel),
+  `write mask: a multi-target pipeline keeps RT0 channels: ...` (G-buffer pipelines with RT0 != 0xf), `write masks:`
+  summary (RT0 histogram). `VICTORY_TARGET_MASK=0` = old (every channel), `=<N>` = fixed position; frame dumps show
+  each pass's `writes=[...]`.
+- **Update 2026-12-12 (`dl1`, `bs3` capture; supersedes "tile classification" below as the first thing to fix).**
+  (1) **The lit HDR target holds only red**: pass `VS_TiledLighting`/`TL_PS_*` (`#72`) has channel maxima R 1, G 0, B 0
+  in every plain run since at least 2026-12-11 15:50 (and `#88..#92` copy it); with `VICTORY_FRAGMENT_TEST=id` all
+  channels show, and other FP16 targets dump all channels, so the TL shaders output G = B = 0 (cause being looked for).
+  (2) **Pass PNGs keep alpha: `magick x.png -alpha off` before judging coverage** (a transparent RT0 looks like a full
+  white scene in a viewer). With alpha off, `dl1` RT0 at 105 s shows road, palms, awnings and the building's floors
+  (47.9 % non-black); `bs3`'s capture at 3675 had scene depth 0.0 on ~94 % of pixels and the material twin 93.4 % sky,
+  so the TL band there is downstream of missing geometry, not of the mask shader. (3) A pass close now moves depth
+  to GENERAL too (`7fa5e1cb`; was left in DEPTH_STENCIL_ATTACHMENT_OPTIMAL while compute read it as GENERAL): lit
+  5.4-7.0 %, unchanged. (4) `archdiff::capture_cs` on `bs3` is starved: the cull kernels read 4k-671k addresses the
+  capture does not hold since the clamp fix, so its "620 of 4597 draws visible" is not evidence yet.
+  (5) **Test-only edits no longer re-warm**: the translator fingerprint skips `#[cfg(test)]` modules (`b6770cd9`;
+  before it, an `archdiff` edit started `dl1` on an empty SPIR-V cache with 372 big computes never compiled).
 - **Lighting blocker: tile classification, not the TL shader math.** With every `TL_PS_*` painted red (`tl1`,
   `--dump-at 75,105`), the lit target is 4.7-9.9 % non-zero while the G-buffer is 42-54 %: the `VS_TiledLighting`
   draws cover only one horizontal band of 16x16 tiles. `VS_TiledLighting` draws a tile only when
@@ -161,6 +184,26 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Warm after an emitter change**: `scripts/warmd` took ~80 min on 24 jobs; ~15 giant computes (InstanceCulling,
   lighting) take 15-21 min each to compile, one 33 min. Any translator source edit (even a comment) changes the
   translator hash and needs this again: batch emitter changes.
+- **Compile queue while a load runs (`dl1`, read from its log, 2026-12-12).** `queued=372` at 111 s was the
+  `BigCompute` lane *translating* (translator changed; driver compiles were cache hits, p50 0.37 ms, p90 9.6 ms):
+  3 workers at 80-94 % drained ~8 jobs/s. Not CPU competition: `bg-precompile-*` are `SCHED_IDLE` on E-cores and
+  the run used ~10 of 28 CPUs; they did speculative archive work while wanted jobs queued. Of 894 bound computes,
+  254 were never made; **195 of those were `CS_RaytracingResolve`** (deferred tier, by design last), the rest screen
+  probes / temporal resolves / emitters. New report lines: `waits` (bind->made p50/p99 per family, open waits, from
+  `pipeline::waits`' `pipeline-wait|` lines; `<out>/waited-pipelines.txt` + `<cache>/waited-pipelines.txt`, put first
+  in the next `--warm-auto` list) and `pending at ... (W wanted by a bind, D deferred ray-tracing/probe tier)`.
+  Default fix: a `GiantCompute` worker takes its giant permit *with* the job and passes permit jobs over while none is
+  free (`VICTORY_GIANT_PERMIT_POP=0` = old: up to 4 workers parked in the permit wait). Off-by-default switches to
+  A/B live: `VICTORY_BG_PRECOMPILE_HOT=1` (bg-precompile + warm lane translate wanted computes first),
+  `VICTORY_DEFERRED_LAST=1` (deferred tier after primed lit-world jobs), `VICTORY_PRIME_WAITED_FIRST=1` (boot
+  primes the waited book first), `VICTORY_PRODUCER_WAIT_MS=<=50` (culling producer waits once for a *running* compile),
+  or more translators: `VICTORY_LANE_WORKERS=bigcompute=6`. Driver time in `dl1` was 3.3 s for 732 computes (136 giants
+  28-44 ms, cache hits): the compute lanes' time is **translation on the lane thread** (a big container translates in
+  `BigCompute`, then moves by SPIR-V size). `waits` lines split each p50 into `(queue X s, work Y s)` (work = a worker on
+  it: translation, probe, compile); the compile's own `ms=` includes the probe and permit wait.
+  `VICTORY_GIANT_PERMIT_SIZED=1` (off): permits charged by SPIR-V size (1.5 GiB up to 1.4 MiB, then 1 GiB + 1.4 GiB/MiB,
+  max 6 GiB) instead of a flat 3 GiB each, so three ~1.3 MiB resolves run at 6 GiB free and two 3.8 MiB culling modules
+  need 12 GiB. The offline compute warm builds the deferred tier (`CS_RaytracingResolve*`, ~200 of ~245 cold giants) last.
 
 ## The GPU is the user's desktop: never take it down
 
@@ -325,6 +368,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 | `--ab-live 'SIDE,SIDE,...'` (+ `--ab-skip-warm`, `--ab-warm-only`, `--ab-passes`, `--ab-need-gib N`, `--ab-ram-wait S`, `--ab-max-misses N`) | **live A/B in one command**, same side syntax as `victory replay --ab` (`VAR=v;VAR=v` per side, sides split on a comma followed by `NAME=`; `plain` = no switch; a lone side is compared against a plain baseline). Per side, one after another, into `<out>/<index>-<switch>-<value>/`: wait until `MemAvailable` >= `--ab-need-gib` (default 14) for up to `--ab-ram-wait` (900 s, then the A/B aborts), **warm with the side's env** (`warm_auto::auto_with_env`: the side's env goes to `translate --translator-id` and `translate --warm`, its own `warm-built-<fnv>.idx` index, so every side's hashes are warm and no side's warm masks another's), then the load with the same flags and `VICTORY_GPU_TIMESTAMPS=1` (unless a side says otherwise), then the side's own `report.txt`/`report.json`. Writes `ab-live.txt`/`ab-live.json` after every side: verdict, frames, fps p50 / 1% low / steady fps, GPU ms/frame, PSS peak, Xid, the lit-world score per side, and the **top-40 pipelines by \|delta GPU ms/frame\|** with ms/bind and ms/frame per side and per-hash deltas, named from the log / the shader-names table. ****Per side: first-bind translations (graphics library misses from `gpl_*_cached`, compute `cached=false` compiles) and bind->compile latency (first bind to "now a Vulkan pipeline", p50/p99/max); a side with more than `--ab-max-misses` (50) misses is flagged INVALID (its warm did not serve its run, so its deltas measure the cache).** Any card-level sign ends the whole A/B** (any kernel Xid of the run, device lost, `GPU is probably locked`, `can't alloc VA space`, `FAULT_UNBOUND_INST_BLOCK`, `TLB invalidation`, `GSP Timeout`, vkCreateDevice failing, Xid 8/62/79/119/120/154/175 in the log): the sides that ran are written, the process exits non-zero. A cold warm is 16+ min per side and is CPU work: run it first off the GPU lock, `HEAVY_EXCLUSIVE=1 scripts/heavy nice -n 19 ./target/release/victory-soak --ab-live ... --ab-warm-only --max-rss 20480 --out X -- victory run <exe> --execute`, then the loads under `scripts/gpu` with `--ab-skip-warm` (same `--out`). `--ab-passes` also dumps pass targets (`passes.md`) so the lit-world column fills; it costs frame time on both sides, so leave it off for an fps A/B. |
 | `perf` section (always on; `report.txt` `perf ...` lines, `perf` in `report.json`) | fps p50 / 1% low from the window stats; over the run's **steady window (second half)**: frames and fps, GPU ms/frame (`gpu_ms` of each `GPU time by pipeline` window over the frames presented in it, `VICTORY_GPU_TIMESTAMPS=1`), **ms/frame and % of a core of each busy thread** (child `/proc/<pid>/task/*/stat` snapshots every 5 s, frames from the window stats file), and the top-40 pipelines (`VICTORY_GPU_TIME_TOP`, default 40) with ms/frame, ms/bind, binds/frame and names. `--vs` gains a `delta perf` line. Not a per-frame trace: GPU ms/frame is the sum of timestamped pipeline intervals, and a run with no `--window` has no frame count except the log's sparse `frame presented` lines (interpolated). |
 | `lit-world` line (`report.txt`, `lit_world` in `report.json`) | `lit-world: gbuffer 31% \| lit 12% \| post 4.1% (3/9) \| composite 0.0% \| final 0.2%` from `passes.md` (needs `VICTORY_PASS_TARGETS`: `--dump-passes`, `--frame-dump`, `--capture`, or `--ab-passes`), classes found by **shader-family names** (`PS_Deferred*`/`*_VS_Transform*`, `TL_PS_*`/`VS_TiledLighting`, `PS_Composite*`, post names, the largest target = final), falling back to "frame-sized sRGB / FP16 target with no shaders" for a capture without names; plus `first empty pass after content`. `--vs` gains a `delta lit` line. |
+| picture checks (`passes.md` channel columns, `picture checks` in `report.txt`, `--rereport DIR`) | every `passes.md` row now ends `\| RGB % / A % \| max R/G/B/A \| mean R/G/B/A \| flags \|` (8-bit as in the PNG, alpha ignored for RGB %; flags `RED-ONLY` = R written and G, B exactly 0, `ALPHA-ONLY` = RGB 0 and alpha varies, `CONSTANT` = one non-black colour on a frame-sized target, `NAN`/`INF`). The lit cell of `lit-world` and of each `--dump-at` line carries the lit target's balance (`lit 7.0% RGB max 1/0/0 RED-ONLY`), so does `delta lit`. `picture checks` = first empty pass after content, first **degenerate** pass after content, every degenerate big target; `srv mapping` counts the log's `an SRV asks for a component mapping` lines (total = largest `n=`, top DXGI formats and swizzles like `RRR1`). `victory-soak --rereport <out> [--vs PREV]` reruns all of it on an old dir (no command; older dumps are read from their PNGs) and diffs `delta lit` against that dir's own `report.json`. |
 | `footprint` section (`report.txt`, `footprint` in `report.json`) | host PSS by owner at the latest `smaps.t<N>` sample of the child's counters (title memfd, title anon, other anon = title heaps + glibc arenas + driver, mimalloc, files, heap) against the 13.5 GiB Series X budget, and VRAM (`footprint.vram.*` ledger: textures duplicated in host memfd, GPU-written images, other; the driver's usage figure) against 6 GiB. |
 | `warm` slowest-10 (`report.txt` `warm slow #N ... ms name`, `warm.slowest` in `report.json`) | `victory translate --warm-pipelines` now prints `pipelines     slow <ms> ms <compute:HASH / stage:HASH+...>` for its 10 slowest compiles (`Report::slowest`, `warm_build.rs`); the soak parses them, names them from the shader-names table and prints them under the `warm  N built, M already cached, K refused, T s` line. **`--ab-live` shares warms**: `victory translate --key-vars` (static; the translation-key lists of `fast_cache`/`emitter`) plus GPL/wave/BVH switches say which env vars a warm depends on; sides with the same keyed env are warmed once (`warm shared with side N`), a side differing only in runtime switches (`VICTORY_PTR_CHECK`-free, e.g. pacing/probe switches) builds nothing. Sides with different keyed env cannot share one translate process (one env per process): each distinct set is one warm, with its own built index. |
 | `--lit-threshold PCT` and "first lit" (`perf lit` line, `perf.first_lit_s`) | seconds from child start to the first `passes.md` (`<out>/passes.md` or `capture/passes.md`, polled once a second) whose lit HDR target is >= PCT % non-zero (default 1). Needs pass dumps (`--dump-passes`, `--frame-dump`, `--capture auto`); resolution = the dump cadence. `perf lit  no pass dump ...` = polled, never lit; no line = no dumps. `--vs` shows `first lit s a -> b`. |
@@ -799,6 +843,20 @@ pure black frame, 0 of 6 with it off (`VICTORY_COPY_MEMORY` unset); `VICTORY_DIS
 `VICTORY_COPY_MEMORY_PART=gpu` runs were not black, `host`/`VICTORY_COPY_NO_TILE=1` were still black sometimes; cause
 not found (suspects: the host half on the submitting thread, imports of source memory). Watchdog crash
 (+0x23cf683) time with it on/off: 52.3/66.3 s vs 48.5/63.5 s, no difference outside noise.
+
+**Correction (2026-12-12, CPU-proved, no GPU run yet):** the premise above was wrong twice. (1) `image_store` *is*
+`OpImageWrite` (`tests_guard`); the sample was **`image_gather4*`**: the compressors
+(`texturecompression:CS_Compress{BC1Mip0,BC1Mip0Fast,BC3Mip0,BC5Mip0,BC7Mip0}`, e.g. 586bfc5ab2fef008,
+521df83f655726e1) read each 4x4 block with 12 `image_gather4_lz[_o]` of the R/G/B planes, which were emitted as one
+filtered sample, offsets ignored -> flat blocks. Fixed (`emitter/gather.rs`, `OpImageGather`, `_o` as a coordinate
+offset, `_c` compared per texel; `VICTORY_GATHER=0` = old, keyed; needs a warm). (2) The compressor's UAV is a
+*placed* view, so its writes are in the image keyed by the scratch texture's **address**
+(`target::storage_placed_view`); `CopyTextureRegion` names the resource **object** over that memory, and
+`target::has(object)` said "no image". The texels never were in console memory, so a memory snapshot can only read
+zeros. `VICTORY_COPY_PLACED=1` (off by default, `list/copy_placed.rs`, `target/copied.rs`) finds the source by its
+address and records one `CopyImageRegion` (GPU only, rectangles inside the 5808x5808 atlas included); check
+`copy_placed.recorded[.<vkfmt>-><vkfmt>]` (107->145 RGBA32UI->BC7, 95->133 RGBA16UI->BC1), the tally path
+`texture to texture (placed image)` and that "a texture copy left out" drops. `VICTORY_COPY_MEMORY` is superseded.
 
 ## GPU freeze on the first meshlet-culling submission: RESOLVED (resource-heap root slot)
 

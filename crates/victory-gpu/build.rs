@@ -15,6 +15,9 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+// Shared with victory-shaders' fingerprint: `test_only(path, out)`.
+include!("../victory-shaders/build_test_only.rs");
+
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
@@ -32,6 +35,18 @@ fn main() {
         let source = crates.join(name).join("src");
         println!("cargo:rerun-if-changed={}", source.display());
         files(&source, &mut all);
+    }
+    let mut skip = Vec::new();
+    for path in &all {
+        if path.extension().is_some_and(|e| e == "rs") {
+            test_only(path, &mut skip);
+        }
+    }
+    all.retain(|p| !skip.iter().any(|s| p.starts_with(s)));
+    if std::env::var_os("VICTORY_TRANSLATOR_LIST").is_some() {
+        for p in &all {
+            println!("cargo:warning=translator file {}", p.display());
+        }
     }
     all.sort();
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
@@ -57,6 +72,7 @@ fn main() {
     // release tag it was built at (v2026.11.28.03), with the commits since
     // when it was built later (v2026.11.28.03-290), else the commit.
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
+    println!("cargo:rerun-if-env-changed=VICTORY_TRANSLATOR_LIST");
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .args(args)

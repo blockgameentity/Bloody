@@ -67,6 +67,16 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if inst.name().starts_with("image_load") => {
                 self.image_load(b, inst)
             }
+            Fields::Image { .. }
+                if inst.name().starts_with("image_atomic_") && super::image_atomic::on() =>
+            {
+                self.image_atomic(b, inst)
+            }
+            Fields::Image { .. }
+                if inst.name() == "image_get_lod" && super::image_lod::on() =>
+            {
+                self.image_get_lod(b, inst)
+            }
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }
@@ -121,7 +131,10 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
         };
-        self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)))
+        let lo = b.module().bound();
+        let out = self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)));
+        self.smem_ids.push((lo, b.module().bound()));
+        out
     }
 
     /// MUBUF/MTBUF: a typed buffer access through a descriptor's address.

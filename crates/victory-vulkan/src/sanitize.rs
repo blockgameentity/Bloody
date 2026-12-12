@@ -465,6 +465,9 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     warn_if_dropped(&built);
     write_table(&mut table, &built);
     DIRTY.store(false, std::sync::atomic::Ordering::Release);
+    if let Err(e) = crate::ptr_pagedir::open(device, table.header_ptr()) {
+        tracing::warn!(%e, "VICTORY_PTR_PAGEDIR: no directory, every access takes the table scan");
+    }
     if let Err(e) = crate::devmem_bitmap::open(device, table.header_ptr()) {
         tracing::warn!(%e, "VICTORY_DEVMEM_BITMAP: no bitmap");
     }
@@ -567,6 +570,8 @@ fn write_table(table: &mut Publisher, built: &ImportTable) {
     }
     // A fresh slot, then one pointer flip: never a table a shader can see half written
     // (`sanitize_publish`).
+    // The page directory first: a new import's pages are FULL before the table names it.
+    crate::ptr_pagedir::publish(imports());
     table.publish(&built.words());
 }
 

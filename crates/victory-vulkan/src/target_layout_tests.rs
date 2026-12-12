@@ -186,9 +186,10 @@ fn open_pass_close_barriers_and_clear_pre_barrier_avoid_all_commands() {
 
 #[test]
 fn a_depth_target_left_in_its_attachment_layout_is_loaded() {
-    // A pass close moves only colour to GENERAL: the next pass on the same
-    // depth must keep it (the depth prepass and G-buffer depth were cleared
-    // to 0 at every later pass open).
+    // Any defined layout keeps the depth at the next pass open (the depth
+    // prepass and G-buffer depth were cleared to 0 at every later pass open
+    // while a close left depth in its attachment layout; it now goes to
+    // GENERAL, `open_pass_tests`).
     assert_eq!(depth_load_op(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL), vk::AttachmentLoadOp::LOAD);
     assert_eq!(depth_load_op(vk::ImageLayout::GENERAL), vk::AttachmentLoadOp::LOAD);
     assert_eq!(depth_load_op(vk::ImageLayout::UNDEFINED), vk::AttachmentLoadOp::CLEAR);

@@ -69,6 +69,34 @@ pub(crate) fn literal_values(blocks: &[victory_shader::ir::Block]) -> HashMap<Va
     map
 }
 
+/// The most literal S#s a chosen sampler is matched against.
+const MAX_CHOICES: usize = 8;
+
+/// Whether `v` is a literal ([`literal_values`]) or a phi whose arguments all
+/// are (through phis; `seen` breaks loops): the distinct literals into `out`.
+fn literal_choices(
+    blocks: &[victory_shader::ir::Block],
+    map: &HashMap<Value, u32>,
+    v: Value,
+    seen: &mut Vec<Value>,
+    out: &mut Vec<u32>,
+) -> bool {
+    if let Some(&w) = map.get(&v) {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+        return out.len() <= MAX_CHOICES;
+    }
+    if seen.contains(&v) {
+        return true;
+    }
+    seen.push(v);
+    let Some(phi) = blocks.iter().flat_map(|b| &b.phis).find(|p| p.value == v) else {
+        return false;
+    };
+    phi.args.iter().all(|&a| literal_choices(blocks, map, a, seen, out))
+}
+
 impl Emitter<'_> {
     /// The literal S# the instruction's sampler operand holds, when all four
     /// words are constants the program set; recorded in `self.samplers` for
@@ -103,27 +131,87 @@ impl Emitter<'_> {
             return None;
         }
         if let Some(w) = self.literal_sharp(inst, code) {
-            // Both variants are made by the host from the words.
-            if !self.samplers.contains(&w) {
-                self.samplers.push(w);
-            }
-            // A literal names its sampler by a specialization constant the host
-            // sets to the S#'s dense index at pipeline creation: no hash, no
-            // collision, nothing persisted (`victory_shader::sampler_spec`).
-            let key = (victory_shader::sampler_state::canonical(w, compare), compare);
-            let spec = match self.sampler_specs.get(&key) {
-                Some(id) => *id,
-                None => {
-                    let n = self.sampler_specs.len() as u32;
-                    let id = b.spec_constant_u32(0, n);
-                    b.name(id, &victory_shader::sampler_spec::name(n, compare, key.0));
-                    self.sampler_specs.insert(key, id);
-                    id
-                }
-            };
-            return Some(b.bitcast(self.types.i32_, spec));
+            return Some(self.literal_index(b, w, compare));
         }
-        Some(self.runtime_hash(b, inst, code, compare))
+        let fallback = self.runtime_hash(b, inst, code, compare);
+        let Some(choices) = self.chosen_sharps(inst, code) else {
+            return Some(fallback);
+        };
+        // An S# the control flow chose among literals (vodka's CHOSEN_SAMPLERS:
+        // `s_mov_b32 s0, 0x92` in one arm, `s_mov_b32 s0, 0` in the other, the
+        // sample after the join): each literal is handed to the host, and the
+        // index is the one whose words the SGPRs hold (a scalar branch: uniform).
+        let ty = self.types.i32_;
+        let mut words = [Id(0); 4];
+        for (k, word) in words.iter_mut().enumerate() {
+            *word = self.bits_of(b, inst, Operand::Scalar { code: code + k as u8, dwords: 1 });
+        }
+        let mut index = fallback;
+        for w in choices {
+            let at = self.literal_index(b, w, compare);
+            let mut all = None;
+            for k in 0..4 {
+                let lit = b.constant_i32(w[k] as i32);
+                let eq = b.iequal(self.types.bool_, words[k], lit);
+                all = Some(match all {
+                    None => eq,
+                    Some(a) => b.logical_and(self.types.bool_, a, eq),
+                });
+            }
+            index = b.select(ty, all.expect("four words"), at, index);
+        }
+        Some(index)
+    }
+
+    /// The dense index (`i32`) of the literal S# `w`, handed to the host.
+    fn literal_index(&mut self, b: &mut Builder, w: [u32; 4], compare: bool) -> Id {
+        // Both variants are made by the host from the words.
+        if !self.samplers.contains(&w) {
+            self.samplers.push(w);
+        }
+        // A literal names its sampler by a specialization constant the host
+        // sets to the S#'s dense index at pipeline creation: no hash, no
+        // collision, nothing persisted (`victory_shader::sampler_spec`).
+        let key = (victory_shader::sampler_state::canonical(w, compare), compare);
+        let spec = match self.sampler_specs.get(&key) {
+            Some(id) => *id,
+            None => {
+                let n = self.sampler_specs.len() as u32;
+                let id = b.spec_constant_u32(0, n);
+                b.name(id, &victory_shader::sampler_spec::name(n, compare, key.0));
+                self.sampler_specs.insert(key, id);
+                id
+            }
+        };
+        b.bitcast(self.types.i32_, spec)
+    }
+
+    /// The literal S#s the four SGPRs from `code` may hold when each word is a
+    /// literal or a join (phi, through phis) of literals and at least one is a
+    /// join: every combination, at most [`MAX_CHOICES`].
+    fn chosen_sharps(&mut self, inst: &Inst, code: u8) -> Option<Vec<[u32; 4]>> {
+        self.literals.get_or_init(|| literal_values(&self.ir.blocks));
+        let map = self.literals.get().expect("made above");
+        let mut sets: Vec<Vec<u32>> = Vec::with_capacity(4);
+        for k in 0..4u8 {
+            let v = inst.read(victory_shader::ir::Reg::S(code.wrapping_add(k)))?;
+            let mut out = Vec::new();
+            if !literal_choices(&self.ir.blocks, map, v, &mut Vec::new(), &mut out) {
+                return None;
+            }
+            sets.push(out);
+        }
+        if sets.iter().all(|s| s.len() == 1) {
+            return None;
+        }
+        let mut all: Vec<[u32; 4]> = vec![[0; 4]];
+        for (k, set) in sets.iter().enumerate() {
+            all = all.iter().flat_map(|w| set.iter().map(move |&x| { let mut w = *w; w[k] = x; w })).collect();
+            if all.len() > MAX_CHOICES {
+                return None;
+            }
+        }
+        Some(all)
     }
 
     /// [`Self::literal_sharp`] for the heap form.
@@ -304,7 +392,7 @@ impl Emitter<'_> {
 
     /// `dref <func> texel` for the S# compare function `func` (0 never, 1 less,
     /// 2 equal, 3 less-equal, 4 greater, 5 not-equal, 6 greater-equal, 7 always).
-    fn compare_by_func(&mut self, b: &mut Builder, dref: Id, texel: Id, func: Id) -> Id {
+    pub(super) fn compare_by_func(&mut self, b: &mut Builder, dref: Id, texel: Id, func: Id) -> Id {
         let bool_ = self.types.bool_;
         let tests = [
             b.constant_bool(false),

@@ -83,6 +83,7 @@ static UNSUPPORTED: Mutex<Option<std::collections::HashSet<ResourceDesc>>> = Mut
 /// memory over it would undo what was drawn.
 static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+pub(crate) mod copied;
 mod describe;
 pub(crate) use describe::{Candidate, candidates, describe, image_of_key};
 #[cfg(test)]
@@ -116,7 +117,7 @@ pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};
 pub(crate) use made::{
     memory_changed, memory_changed_kind, missed, missed_count, note_bound_slot,
-    note_bound_storage_slot, retire, retire_resource, stale, touch,
+    is_dirty, note_bound_storage_slot, retire, retire_resource, stale, touch,
 };
 pub(crate) use phys_cache::invalidate_written_range as invalidate_written_phys;
 pub(crate) use mapped::{note_mapped, refresh_mapped};
@@ -396,7 +397,7 @@ pub(crate) fn sampled_view(
     {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
         let rel = first.saturating_sub(target.mip_shift);
-        let raw = if !shape.is_plain() {
+        let raw = if shape.own_view() {
             shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
         } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
             storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
@@ -417,7 +418,7 @@ pub(crate) fn sampled_view(
         let mut targets = TARGETS.lock();
         let target = targets.as_mut()?.get_mut(&key)?;
         let rel = first.saturating_sub(target.mip_shift);
-        let raw = if !shape.is_plain() {
+        let raw = if shape.own_view() {
             shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
         } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
             storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?

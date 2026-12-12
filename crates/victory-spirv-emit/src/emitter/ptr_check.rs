@@ -205,6 +205,15 @@ impl<'a> Emitter<'a> {
         if self.sparse_direct() {
             return b.constant_bool(true);
         }
+        // `VICTORY_PTR_PAGEDIR`: one directory load decides; the scan below only in a branch.
+        if let Some(var) = self.pagedir {
+            return self.ptr_pagedir_admits(b, var, base, offset, span, |e, b| e.ptr_check_scan(b, base, offset, span));
+        }
+        self.ptr_check_scan(b, base, offset, span)
+    }
+
+    /// The exact table scan: the snapshot form or the `ptr_check_admits` helper call.
+    fn ptr_check_scan(&mut self, b: &mut Builder, base: Id, offset: Id, span: u64) -> Id {
         if let Some(regs) = self.guard_regs {
             return self.ptr_check_admits_regs(b, regs, base, offset, span);
         }

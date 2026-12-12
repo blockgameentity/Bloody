@@ -186,6 +186,8 @@ impl Section {
             | Op::Undef
             | Op::TypeUntypedPointerKHR
             | Op::TypeBufferEXT
+            | Op::TypeRayQueryKHR
+            | Op::TypeAccelerationStructureKHR
             | Op::UntypedVariableKHR
             | Op::Variable => Section::Type,
             _ => Section::Function,

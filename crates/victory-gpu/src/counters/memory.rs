@@ -97,6 +97,7 @@ static PHYSICAL: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
 /// XMem `attributes`.
 pub fn reserved(at: u64, size: u64, protect: u32, attributes: u64) {
     super::dump::ensure();
+    crate::devmem::pool::reserved(at, size, protect, attributes);
     let class = class_of_protection(protect);
     RESERVED[class.index()].add(size);
     {
@@ -132,6 +133,7 @@ fn insert(reg: &mut BTreeMap<u64, (u64, Class)>, at: u64, size: u64, class: Clas
 
 /// The reservation at `at` was released.
 pub fn released(at: u64) {
+    crate::devmem::pool::released(at);
     if REGISTRY.write().remove(&at).is_some() {
         GENERATION.fetch_add(1, Relaxed);
     }

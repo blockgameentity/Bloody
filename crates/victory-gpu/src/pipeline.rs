@@ -203,9 +203,10 @@ struct Pipeline {
     blend: Option<u32>,
     /// Targets 1..7's blend controls from the same block, when it named them.
     blend_rest: Arc<[u32]>,
-    /// Every target's `RenderTargetWriteMask` a stream's blend subobject named;
-    /// `0xf` each where nothing did.
-    writes: [u8; 8],
+    /// Every target's `RenderTargetWriteMask` a stream's blend subobject named,
+    /// or the `CB_TARGET_MASK` of a native description (`description::masks`,
+    /// possibly still waiting for the census); `0xf` each where nothing did.
+    writes: description::masks::Writes,
     /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK` from the
     /// same block (`description::depth_stencil`); `None` where nothing
     /// described them.
@@ -289,7 +290,7 @@ pub(crate) fn bound(this: This) {
         if this.is_null() {
             return [0xf; 8];
         }
-        pipeline(this).writes
+        pipeline(this).writes.current()
     }
 
     /// The depth and stencil words this pipeline was described with, if any.
@@ -504,7 +505,7 @@ fn hand_out_with_elements(
     blend: Option<u32>,
     depth: Option<[u32; 3]>,
     blend_rest: Arc<[u32]>,
-    writes: [u8; 8],
+    writes: impl Into<description::masks::Writes>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -518,7 +519,7 @@ fn hand_out_with_elements(
         input_elements,
         blend,
         blend_rest,
-        writes,
+        writes: writes.into(),
         depth,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -637,13 +638,17 @@ pub(crate) extern "win64" fn create_described(
                     }
                     let blend = description::blend(&blocks, read);
                     let depth = description::depth_stencil(&blocks, read);
+                    description::masks::census(&blocks, read, &shaders);
+                    // `CB_TARGET_MASK` where the census or `VICTORY_TARGET_MASK` puts it
+                    // (`description::masks`); every channel until then.
+                    let writes = description::masks::write_masks(&blocks, read, &shaders);
                     return hand_out_with_elements(
                         shaders,
                         Vec::new(),
                         blend,
                         depth,
                         description::blend_rest(&blocks, read),
-                        [0xf; 8],
+                        writes,
                         iid,
                         out,
                     );
@@ -906,6 +911,10 @@ pub(crate) use vulkan::pending as pending_binds;
 pub(crate) mod inject;
 /// Why a bind became a bind of no pipeline.
 pub(crate) mod unbound;
+pub(crate) mod waits;
+mod waited_book;
+mod hot_translate;
+mod producer_wait;
 mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;
@@ -913,7 +922,7 @@ mod big_gate;
 mod compute_poison;
 mod storage_textures;
 mod textures;
-mod placed_volatile;
+pub(crate) mod placed_volatile;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 pub(crate) mod compute;
 pub(crate) mod spirv_override;
