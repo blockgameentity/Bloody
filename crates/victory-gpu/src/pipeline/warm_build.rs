@@ -70,7 +70,7 @@ fn stage_static(name: &str) -> Option<&'static str> {
     STAGES.iter().copied().find(|s| *s == name)
 }
 
-fn interface_bytes(c: &victory_shaders::fast_cache::CachedSpirv) -> Vec<u8> {
+pub(super) fn interface_bytes(c: &victory_shaders::fast_cache::CachedSpirv) -> Vec<u8> {
     let mut out = Vec::new();
     for (loc, kind) in &c.vertex_inputs {
         out.extend_from_slice(&loc.to_le_bytes());

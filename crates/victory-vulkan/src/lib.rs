@@ -23,6 +23,7 @@ pub mod budget;
 pub mod buffer;
 pub mod capture;
 pub mod cache;
+pub mod cache_identity;
 mod cache_merge;
 pub mod checkpoints;
 pub mod command;
