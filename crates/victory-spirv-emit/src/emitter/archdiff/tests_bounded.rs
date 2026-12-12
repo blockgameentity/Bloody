@@ -1,0 +1,70 @@
+//! `VICTORY_VIEW_BOUNDED_LOADS` on the title's own scalar-buffer readers (vodka's
+//! `BOUNDED_SCALAR_READS`): `PS_GaussianSeparable{Horizontal,Vertical}RGBA` read their weights with
+//! `s_buffer_load_dword{,x2}` through table V#s, one at an offset loaded from the CBV itself.
+//! With the switch every one of those loads goes through the bounded resolve (zero past the view's
+//! stamped length, as past `num_records` on the console), the module is valid, and the per-lane
+//! differential still matches; with it off the module has no bounded resolve at all.
+
+use victory_spirv::ops::Op;
+use victory_spirv::parse::parse;
+
+use super::{archive, run};
+
+const PROGRAMS: [&str; 2] = ["fdf8e3c65718362c", "8abddb04204f3383"];
+
+/// Calls of the function named `resolve_table_bounded` in `module`.
+fn bounded_calls(module: &[u8]) -> usize {
+    let list = parse(module).expect("it parses");
+    let name = victory_spirv::module::literal_string("resolve_table_bounded");
+    let Some(id) = list.iter().find(|i| i.op == Op::Name as u32 && i.operands()[1..] == name[..]).map(|i| i.operands()[0])
+    else {
+        return 0;
+    };
+    list.iter().filter(|i| i.op == Op::FunctionCall as u32 && i.operands()[2] == id).count()
+}
+
+fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        if on {
+            std::env::set_var("VICTORY_VIEW_BOUNDED_LOADS", "1");
+        } else {
+            std::env::remove_var("VICTORY_VIEW_BOUNDED_LOADS");
+        }
+    }
+    body()
+}
+
+#[test]
+fn the_gaussian_weight_reads_are_bounded_only_with_the_switch() {
+    let Some(data) = archive::open() else { return };
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::set_var("ARCHDIFF_STAGE", "ps");
+        std::env::set_var("ARCHDIFF_HASH", PROGRAMS.join(","));
+    }
+    let entries = archive::compute(&data, "", 4);
+    assert_eq!(entries.len(), 2, "both programs are in the archive");
+    for e in &entries {
+        let scalar_buffer_loads = victory_shader::gfx10::decode(&e.program.code)
+            .unwrap()
+            .iter()
+            .filter(|i| i.name().is_some_and(|n| n.starts_with("s_buffer_load")))
+            .count();
+        assert_eq!(scalar_buffer_loads, 4, "{}", e.name);
+        let translate = |on: bool| {
+            with_switch(on, || crate::driver::translate_program(&e.program).expect("it translates").spirv)
+        };
+        let (off, on) = (translate(false), translate(true));
+        if let Some(error) = crate::emitter::tests::validate(&on) {
+            panic!("{}: the bounded module is not valid SPIR-V: {error}", e.name);
+        }
+        assert_eq!(bounded_calls(&off), 0, "{}", e.name);
+        assert!(bounded_calls(&on) >= scalar_buffer_loads, "{}: {} bounded resolves", e.name, bounded_calls(&on));
+        for lane in [0, 5] {
+            let verdict = with_switch(true, || run::compare(&e.program, 7, lane));
+            assert!(matches!(verdict, run::Verdict::Match { .. }), "{} lane {lane}: {verdict:?}", e.name);
+        }
+        println!("{} {}: {} s_buffer_load, {} bounded resolves", e.hash, e.name, scalar_buffer_loads, bounded_calls(&on));
+    }
+}
