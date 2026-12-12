@@ -45,6 +45,8 @@ mod tests_first_lane_loop;
 mod tests_sgpr_uniform;
 mod undef_census;
 mod scalar_census_archive;
+mod tsharp_census;
+mod tests_tsharp_archdiff;
 mod wave_info;
 mod report;
 mod run;

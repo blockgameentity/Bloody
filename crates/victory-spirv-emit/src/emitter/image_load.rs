@@ -113,26 +113,51 @@ impl<'a> Emitter<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err(unsupported(inst));
         };
+        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+        let lod = self.image_addr_i32(b, inst, addr, 0, *a16);
+        let dmask = if *dmask == 0 { 0xF } else { *dmask };
+        let parts = self.query_shape(b, raw_index, dim_ok, img_dim, lod, (dmask & 0x8) != 0);
+        let mut to = 0u8;
+        for (k, &part) in parts.iter().enumerate() {
+            if (dmask >> k) & 1 == 0 {
+                continue;
+            }
+            let bits = b.bitcast(self.types.i32_, part);
+            self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
+            to += 1;
+        }
+        Ok(())
+    }
+
+    /// `(width, height, depth or layers, levels)` of the Set 1 image at `raw_index` seen as
+    /// `img_dim`, at `lod`: the 2D alias falls back to the stand-in (slot 0) when the tag
+    /// does not match (`dim_ok`), any other alias answers zeros then; one level when
+    /// `want_levels` is false. Shared by `image_get_resinfo` and the T# fields (`tsharp.rs`).
+    pub(super) fn query_shape(
+        &mut self,
+        b: &mut Builder,
+        raw_index: Id,
+        dim_ok: Id,
+        img_dim: ImageDim,
+        lod: Id,
+        want_levels: bool,
+    ) -> [Id; 4] {
         if !self.image_query_cap {
             self.image_query_cap = true;
             b.capability(victory_spirv::ops::Capability::ImageQuery);
         }
-        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
-        let lod = self.image_addr_i32(b, inst, addr, 0, *a16);
         let u32_ = self.types.u32_;
         let zero_i = b.constant_i32(0);
         let zero_u = b.constant_u32(0);
         let one = b.constant_u32(1);
-        let dmask = if *dmask == 0 { 0xF } else { *dmask };
-
-        let parts = if img_dim == ImageDim::TwoD {
+        if img_dim == ImageDim::TwoD {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
             let image = self.sampled_image_at(b, index, img_dim);
             let u32_2 = b.vector(u32_, 2);
             let size = b.image_query_size_lod(u32_2, image, lod);
             let width = b.composite_extract(u32_, size, 0);
             let height = b.composite_extract(u32_, size, 1);
-            let levels = if (dmask & 0x8) != 0 {
+            let levels = if want_levels {
                 b.image_query_levels(u32_, image)
             } else {
                 one
@@ -196,7 +221,7 @@ impl<'a> Emitter<'a> {
                 ImageDim::TwoD => unreachable!(),
             };
             // A multisampled image has one level and cannot be asked.
-            let levels = if (dmask & 0x8) != 0 && !img_dim.is_ms() {
+            let levels = if want_levels && !img_dim.is_ms() {
                 b.image_query_levels(u32_, image)
             } else {
                 one
@@ -215,17 +240,7 @@ impl<'a> Emitter<'a> {
                 b.load(u32_, d_var),
                 b.load(u32_, l_var),
             ]
-        };
-        let mut to = 0u8;
-        for (k, &part) in parts.iter().enumerate() {
-            if (dmask >> k) & 1 == 0 {
-                continue;
-            }
-            let bits = b.bitcast(self.types.i32_, part);
-            self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
-            to += 1;
         }
-        Ok(())
     }
 
     /// Emits `OpImage` + `OpImageFetch` for `image_load`, `image_load_mip`,

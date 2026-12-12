@@ -97,7 +97,10 @@ impl Native<'_> {
                 } else {
                     u16::MAX
                 };
+                let window = self.tainting;
                 for k in 0..n {
+                    // A T# field a test lays over a window (`fake::TSHARP_SLOTS`) is meant to agree.
+                    self.tainting = window && !super::fake::tsharp_agreed(address + 4 * u64::from(k));
                     let v = if mask >> k & 1 != 0 { self.mem.read(address + 4 * u64::from(k), 4) as u32 } else { 0 };
                     self.write32(&Operand::Scalar { code: *d + k as u8, dwords: 1 }, v)?;
                 }

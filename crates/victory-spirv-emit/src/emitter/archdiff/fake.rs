@@ -67,6 +67,30 @@ thread_local! {
     pub static OVERLAY_READS: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
+thread_local! {
+    /// 32-byte image slots `(address, native T#, stamped record)` a test lays over a window
+    /// (`tests_tsharp_archdiff`): the reference reads a real T# of the shape, the translation the
+    /// stamp naming its Set 1 slot, whose image query answers [`TSHARP_SHAPE`].
+    pub static TSHARP_SLOTS: std::cell::RefCell<Vec<(u64, [u32; 8], [u32; 8])>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `(width, height, depth or layers, levels)` every image query of the translation answers.
+    pub static TSHARP_SHAPE: std::cell::Cell<Option<[u32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `word_addr` is one of words 1..=5 of a [`TSHARP_SLOTS`] slot: the fields the
+/// translation synthesises, compared (every other window word differs by design).
+pub fn tsharp_agreed(word_addr: u64) -> bool {
+    TSHARP_SLOTS.with(|s| s.borrow().iter().any(|(at, ..)| (at + 4..at + 24).contains(&word_addr)))
+}
+
+fn tsharp_word(side: Side, word_addr: u64) -> Option<u32> {
+    TSHARP_SLOTS.with(|s| {
+        let s = s.borrow();
+        let (at, native, stamped) = s.iter().find(|(at, ..)| (*at..at + 32).contains(&word_addr))?;
+        let k = ((word_addr - at) / 4) as usize;
+        Some(if side == Side::Native { native[k] } else { stamped[k] })
+    })
+}
+
 /// A data word address as the data is keyed ([`ALIAS_GRANULES`]).
 pub fn data_key(word_addr: u64) -> u64 {
     if ALIAS_GRANULES.with(std::cell::Cell::get) { word_addr & !(0x3f << 32) } else { word_addr }
@@ -152,6 +176,9 @@ impl Mem {
     fn base_word(&self, word_addr: u64) -> u32 {
         for &(start, size, p) in &self.windows {
             if (start..start + size).contains(&word_addr) {
+                if let Some(w) = tsharp_word(self.side, word_addr) {
+                    return w;
+                }
                 let rel = word_addr - start;
                 let (g, pos) = (rel / 16, (rel / 4) % 4);
                 // The native descriptor at granule `g` names `D(g + 1)`; the stamp

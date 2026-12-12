@@ -101,6 +101,10 @@ mod lds;
 mod lds_access;
 mod lds_size;
 mod counted_views;
+pub(crate) mod tsharp_reads;
+mod tsharp;
+#[cfg(test)]
+mod tests_tsharp;
 #[cfg(test)]
 mod tests_counted_views;
 mod lds_barrier;
@@ -431,6 +435,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) hazard_at: usize,
     /// Wave-uniform IR values, computed at the first split hazard ([`split_uniform`]).
     pub(crate) split_uniform: std::cell::OnceCell<split_uniform::Uniform>,
+    /// Scalar loads whose T# fields the program reads as numbers (`tsharp.rs`).
+    pub(crate) tsharp: std::cell::OnceCell<tsharp::Plan>,
     /// Whether the instruction just written terminated the function
     /// (`s_endpgm`): the block's own exit must not be written then.
     returned: bool,
@@ -679,6 +685,7 @@ impl<'a> Emitter<'a> {
             gap: None,
             hazard_at: 0,
             split_uniform: std::cell::OnceCell::new(),
+            tsharp: std::cell::OnceCell::new(),
             returned: false,
             decls_at: None,
             cfg: structure::Structured::default(),
