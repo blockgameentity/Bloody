@@ -29,12 +29,14 @@ use crate::emitter::sim::{Val, group};
 
 /// `SimHooks` that remember which invocation wrote each word.
 pub(super) struct Writers {
-    inner: SimHooks,
+    pub(super) inner: SimHooks,
     now: usize,
     /// Word address -> (invocation, value) of every store, in order.
-    stores: BTreeMap<u64, Vec<(usize, u64)>>,
+    pub(super) stores: BTreeMap<u64, Vec<(usize, u64)>>,
     /// Every store in program order: `(invocation, address, bytes)`.
     order: Vec<(usize, u64, u32)>,
+    /// The simulator's undefined-behaviour notes (`sim::group::Group::notes`).
+    pub(super) notes: Vec<String>,
 }
 
 impl Hooks for Writers {
@@ -57,6 +59,10 @@ impl Hooks for Writers {
         self.inner.invocation(index)
     }
     fn texel(&mut self, op: u32, channel: u32) -> Option<f32> {
+        // `ARCHDIFF_TEXEL_MASK`: by the invocation's lane in its console wave of 64.
+        if !super::run::texel_lane_on(self.now % 64) {
+            return Some(0.0);
+        }
         self.inner.texel(op, channel)
     }
 }
@@ -110,14 +116,26 @@ pub(super) fn both(hash: &str, seed: u64) -> Result<(String, Mem, Writers), Stri
     let (module, _) = translated
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
         .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?;
+    if let Ok(path) = std::env::var("HEAT_HAZE_SPV") {
+        std::fs::write(path, &module).map_err(|e| format!("HEAT_HAZE_SPV: {e}"))?;
+    }
     let subgroup = 32u32.min(width as u32);
     let invocations: Vec<Vec<(u32, Val)>> = (0..total as u32).map(|i| group::builtins(i, t, s.group, subgroup)).collect();
     let mut inner = SimHooks { mem: Mem::new(seed, Side::Stamped, s.windows.clone()), block: s.block.clone(), lane: 0, sync: None };
     inner.block[62] = GUARD_HEADER;
     inner.mem.install_guard(GUARD_HEADER);
-    let mut hooks = Writers { inner, now: 0, stores: BTreeMap::new(), order: Vec::new() };
-    catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, width, &mut hooks)))
-        .map_err(|p| format!("sim: {}", panic_text(p)))?;
+    let mut hooks = Writers { inner, now: 0, stores: BTreeMap::new(), order: Vec::new(), notes: Vec::new() };
+    // `HEAT_HAZE_POISON=<seed>`: a variable read before any store holds random bits per host
+    // subgroup (a GPU register left over from other work), not 0, so a result that depends on
+    // one differs from the reference instead of passing by luck.
+    let poison = std::env::var("HEAT_HAZE_POISON").ok().and_then(|v| v.parse::<u64>().ok());
+    let mut sim = || group::run_group(&module, &invocations, subgroup, width, &mut hooks);
+    let ran = catch_unwind(AssertUnwindSafe(|| match poison {
+        Some(p) => crate::emitter::sim::with_poison(p ^ seed, &mut sim),
+        None => sim(),
+    }))
+    .map_err(|p| format!("sim: {}", panic_text(p)))?;
+    hooks.notes = ran.notes;
     Ok((e.name.clone(), native_mem, hooks))
 }
 

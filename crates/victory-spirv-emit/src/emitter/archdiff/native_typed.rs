@@ -109,6 +109,7 @@ impl Native<'_> {
         if self.wave.exec >> self.lane & 1 != 0
             && !*d16
             && let Some(t) = super::run::texel_constant()
+                .map(|t| if super::run::texel_lane_on(self.lane) { t } else { [0.0; 4] })
         {
             // The channels the mask enables, in order, from the shared constant texel.
             let mut k = 0u8;
@@ -122,7 +123,11 @@ impl Native<'_> {
             // `ARCHDIFF_TEXEL` (`run::texel`, zero by default): the channels `dmask` names, in order.
             // Only 2D (and 2D arrays, which the module reads through the 2D tag): the stamped fake
             // descriptors carry the 2D tag, so the module skips 1D, 3D and cube reads.
-            let t = if matches!(*dim & 7, 1 | 5) { super::run::texel() } else { [0.0; 4] };
+            let t = if matches!(*dim & 7, 1 | 5) && super::run::texel_lane_on(self.lane) {
+                super::run::texel()
+            } else {
+                [0.0; 4]
+            };
             // A gather fills four registers; the module answers it with the texel's four channels.
             let mask = if *dmask == 0 || gather { 0xf } else { *dmask };
             let words: Vec<u32> = (0..4).filter(|c| mask >> c & 1 != 0).map(|c| t[c].to_bits()).collect();

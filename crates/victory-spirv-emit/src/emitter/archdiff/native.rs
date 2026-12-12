@@ -525,7 +525,10 @@ impl Native<'_> {
             Dest::Sgpr => {
                 let d = dst.ok_or("ref: no destination")?;
                 if info.pair {
-                    self.write64(&d, out.scalar as u64 | (out.pair & 0xffff_ffff) << 32)?;
+                    // `Outputs::pair` is the whole 64-bit result (`alu::scalar`); its low
+                    // dword as the high one made `s_mov_b64 exec, s[4:5]` restore
+                    // `lo | lo << 32` (a saved upper half came back as the lower one).
+                    self.write64(&d, out.scalar as u64 | (out.pair >> 32) << 32)?;
                 } else {
                     self.write32(&d, out.scalar)?;
                 }
