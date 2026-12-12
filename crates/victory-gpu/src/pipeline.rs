@@ -339,7 +339,7 @@ fn skipped_shader(p: &Pipeline) -> Option<String> {
 /// Whether compute pipelines whose container is not in `shaders.rpf` (the exe's and
 /// DLLs' own programs, 0acb18d1) are bound: `VICTORY_BINARY_SHADERS=1` opts in. Off by
 /// default: with them bound, world loads crashed 55-80 s in on corrupted title data.
-fn binary_shaders_enabled() -> bool {
+pub(crate) fn binary_shaders_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| binary_opt_in(|name| std::env::var(name).ok()))
 }

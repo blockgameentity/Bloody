@@ -60,6 +60,8 @@ pub mod dxr_host;
 pub mod dxr_record;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod dxr_view;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod dxr_zero;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

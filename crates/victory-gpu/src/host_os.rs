@@ -73,6 +73,38 @@ pub(crate) fn read_own_memory(at: u64, buf: &mut [u8]) -> bool {
     }
 }
 
+/// Writes `bytes` into this process's memory at `at`; false if any of it is
+/// not writable (unmapped, read-only, or a `PROT_NONE` view): the write is then
+/// partial or absent, and the host never faults. Linux asks
+/// `process_vm_writev` (no `FOLL_FORCE`, so page protection holds), Windows
+/// `WriteProcessMemory` on its own handle.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn write_own_memory(at: u64, bytes: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let local = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
+        let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: bytes.len() };
+        // SAFETY: both iovecs describe `bytes.len()` bytes; the local one is only read, the kernel
+        // validates the remote one.
+        let put = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+        put >= 0 && put as usize == bytes.len()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut put = 0usize;
+        // SAFETY: `bytes` is a live buffer of the length passed; the kernel validates the target.
+        let ok = unsafe { WriteProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_ptr().cast(), bytes.len(), &mut put) };
+        ok != 0 && put == bytes.len()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (at, bytes);
+        false
+    }
+}
+
 /// `(available, total)` physical memory in MiB: `MemAvailable` and `MemTotal` of
 /// `/proc/meminfo` on Linux, `GlobalMemoryStatusEx` on Windows (`ullAvailPhys`
 /// counts the standby list as available, as `MemAvailable` counts reclaimable

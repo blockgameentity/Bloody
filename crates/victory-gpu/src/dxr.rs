@@ -488,6 +488,8 @@ extern "win64" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *
         tracing::info!(n, answered = answered.len(), "a batched build");
     }
     let narrowed = if real != 0 && answers() { without_overlaps(this, n, descs as u64) } else { None };
+    // Read before the DLL runs, zeroed after it (`crate::dxr_zero`; empty when off).
+    let unbuilt = crate::dxr_zero::build_dests_at(n, descs as u64);
     if real != 0 {
         // SAFETY: the method the title imported, with the title's arguments.
         let real: extern "win64" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
@@ -503,6 +505,7 @@ extern "win64" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *
             put_answer(slot, size);
         }
     }
+    crate::dxr_zero::after_batch("build", &unbuilt);
 }
 
 const BATCHED_SYMBOL: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
@@ -517,21 +520,31 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
 }
 
 /// The address to bind instead of the builder's own method, when compacted
-/// sizes are answered and this is one of the two methods involved.
+/// sizes are answered and this is one of the two methods involved, or when
+/// unbuilt destinations are zeroed ([`crate::dxr_zero`]: the batched build
+/// here, rehydrate and copy there).
 ///
 /// With `VICTORY_HOST_RT=1` the four builder calls go to [`crate::dxr_host`]
 /// instead, which falls back to what is bound here when the host does not
 /// answer them.
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
-    let wrapped = answers().then(|| wrapper_of(symbol)).flatten().map(|(which, wrapper)| {
-        REAL[which].store(real, Ordering::Relaxed);
-        wrapper
-    });
+    let wrapped = wrapper_of(symbol)
+        .filter(|&(which, _)| answers() || (which == BATCHED && crate::dxr_zero::enabled()))
+        .map(|(which, wrapper)| {
+            REAL[which].store(real, Ordering::Relaxed);
+            wrapper
+        })
+        .or_else(|| crate::dxr_zero::hook(symbol, real));
     if let Some(host) = crate::dxr_host::hook(symbol, wrapped.unwrap_or(real)) {
         return Some(host);
     }
     if wrapped.is_some() {
-        tracing::info!(symbol, "the builder's method is wrapped: compacted sizes are answered at the call");
+        tracing::info!(
+            symbol,
+            sizes = answers(),
+            zero = crate::dxr_zero::enabled(),
+            "the builder's method is wrapped (sizes: compacted sizes answered at the call; zero: unbuilt destinations zeroed, VICTORY_AS_ZERO)"
+        );
     }
     wrapped
 }
