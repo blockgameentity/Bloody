@@ -9,13 +9,14 @@
 //! ```text
 //! breadcrumbs value=V lane=graphics lists=33 entered=12 finished=4021 in_flight=2 never_started=1500 unarmed=0
 //! breadcrumbs last finished: list #10 cmd 512 dispatch 8x8x1 compute:<hash>(<name>)
-//! breadcrumbs in flight: list #10 cmd 515 dispatch_indirect args=0x..@0x..*1 compute:<hash>(<name>)
+//! breadcrumbs in flight: list #10 cmd 515 dispatch_indirect args=0x..@0x..*1 args=[x,y,z] groups=N compute:<hash>(<name>) root@0x..=[..]
 //! breadcrumbs next not started: list #10 cmd 517 ...
 //! breadcrumbs list #10 slot 10: entered top=516 bottom=513 finished=40 in_flight=2 never=7
 //! ```
 
 use std::sync::Arc;
 
+use super::crumbs_peek::Peek;
 use victory_vulkan::breadcrumbs::{Crumbs, ListState, Slot, decode, tracked_at};
 use victory_vulkan::stream::{Command, Stream, handles};
 use victory_vulkan::sync::Timeline;
@@ -44,6 +45,8 @@ pub(super) struct Crumb {
     pub(super) kind: &'static str,
     pub(super) pipeline: u64,
     pub(super) detail: Detail,
+    /// The parameter-ring offset of the root block bound at its bind point, if any.
+    pub(super) block: Option<u64>,
 }
 
 /// One list's tracked commands and the ring slot its markers are in.
@@ -84,8 +87,17 @@ fn detail(command: &Command) -> Detail {
 /// pipeline bound at its bind point (graphics for draws, compute for dispatches).
 pub(super) fn list(stream: &Stream, slot: usize) -> ListCrumbs {
     let (mut graphics, mut compute) = (0u64, 0u64);
+    let (mut graphics_block, mut compute_block) = (None, None);
     let mut crumbs = Vec::new();
     for (index, command) in stream.commands().iter().enumerate() {
+        if let Some((point, offset)) = root_block(command) {
+            if point == vk::PipelineBindPoint::COMPUTE {
+                compute_block = Some(offset);
+            } else {
+                graphics_block = Some(offset);
+            }
+            continue;
+        }
         if let Command::BindPipeline { point, pipeline, .. } = command {
             let raw = handles::pipeline_raw(*pipeline);
             if *point == vk::PipelineBindPoint::COMPUTE {
@@ -98,14 +110,25 @@ pub(super) fn list(stream: &Stream, slot: usize) -> ListCrumbs {
         if !tracked_at(command, index) {
             continue;
         }
-        let pipeline = match command {
-            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => compute,
-            c if c.is_work() && !matches!(detail(c), Detail::None) => graphics,
-            _ => 0,
+        let (pipeline, block) = match command {
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => (compute, compute_block),
+            c if c.is_work() && !matches!(detail(c), Detail::None) => (graphics, graphics_block),
+            _ => (0, None),
         };
-        crumbs.push(Crumb { index: index as u32, kind: command.name(), pipeline, detail: detail(command) });
+        crumbs.push(Crumb { index: index as u32, kind: command.name(), pipeline, detail: detail(command), block });
     }
     ListCrumbs { slot, crumbs }
+}
+
+/// The bind point and parameter-ring offset of the root block `command` binds, if it binds one
+/// (`framereplay::cb::slice_of` reads a capture the same way).
+fn root_block(command: &Command) -> Option<(vk::PipelineBindPoint, u64)> {
+    match command {
+        Command::PushDescriptorBuffer { point, offset, .. } => Some((*point, *offset)),
+        Command::SetDescriptorOffsets { point, offsets, .. } => offsets.first().map(|o| (*point, *o)),
+        Command::BindDescriptorSets { point, dynamic_offsets, .. } => dynamic_offsets.first().map(|o| (*point, u64::from(*o))),
+        _ => None,
+    }
 }
 
 /// The table of a submission recorded into slots `base..`, or `None` without markers.
@@ -116,19 +139,23 @@ pub(super) fn set(marks: Option<&Arc<Crumbs>>, lane: &'static str, streams: &[&S
 }
 
 /// One command as a line words it.
-fn word(list: usize, c: &Crumb, label: &dyn Fn(u64) -> String) -> String {
+fn word(list: usize, c: &Crumb, label: &dyn Fn(u64) -> String, peek: &Peek<'_>) -> String {
     let mut out = format!("list #{list} cmd {} {}", c.index, c.kind);
     match c.detail {
         Detail::None => {}
         Detail::Dims(x, y, z) => out.push_str(&format!(" {x}x{y}x{z}")),
         Detail::Draw(n, i) => out.push_str(&format!(" {n}x{i}")),
         Detail::Multi(n) => out.push_str(&format!(" draws={n}")),
-        Detail::Indirect(b, o, n) => out.push_str(&format!(" args={b:#x}@{o:#x}*{n}")),
+        Detail::Indirect(b, o, n) => {
+            out.push_str(&format!(" args={b:#x}@{o:#x}*{n}"));
+            out.push_str(&peek.args_of(c));
+        }
     }
     if c.pipeline != 0 {
         out.push(' ');
         out.push_str(&label(c.pipeline));
     }
+    out.push_str(&peek.root_of(c));
     out
 }
 
@@ -148,6 +175,7 @@ pub(super) fn decode_all(
     lists: &[ListCrumbs],
     read: &dyn Fn(usize) -> Option<Slot>,
     label: &dyn Fn(u64) -> String,
+    peek: &Peek<'_>,
 ) -> Decoded {
     let mut per = Vec::new();
     let (mut entered, mut finished, mut never, mut unarmed) = (0usize, 0usize, 0usize, 0usize);
@@ -168,15 +196,15 @@ pub(super) fn decode_all(
         finished += state.finished;
         never += state.never;
         if let Some(c) = state.last_finished.and_then(find) {
-            last_finished = word(n, c, label);
+            last_finished = word(n, c, label, peek);
         }
         for c in state.in_flight.iter().filter_map(|&i| find(i)) {
-            in_flight.push(word(n, c, label));
+            in_flight.push(word(n, c, label, peek));
         }
         if next == "none"
             && let Some(c) = state.first_never.and_then(find)
         {
-            next = word(n, c, label);
+            next = word(n, c, label, peek);
         }
         let [_, _, top, bottom] = words.unwrap_or_default();
         per.push(if state.entered {
@@ -211,7 +239,7 @@ pub(super) fn decode_all(
 impl CrumbSet {
     /// The decoded markers of the submission at `value`, logged and returned as file lines.
     pub(super) fn report(&self, value: u64, label: &dyn Fn(u64) -> String) -> Vec<String> {
-        let d = decode_all(value, self.lane, &self.lists, &|slot| self.marks.read(slot), label);
+        let d = super::crumbs_peek::with_live(|peek| decode_all(value, self.lane, &self.lists, &|slot| self.marks.read(slot), label, peek));
         let shown: Vec<&str> = d.in_flight.iter().take(LOGGED).map(String::as_str).collect();
         tracing::warn!(
             wanted = value,

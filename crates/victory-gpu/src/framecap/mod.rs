@@ -28,7 +28,7 @@
 
 mod cleared;
 pub(crate) mod collect;
-mod hostargs;
+pub(crate) mod hostargs;
 mod out;
 mod roots;
 mod snap;

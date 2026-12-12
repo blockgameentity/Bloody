@@ -34,6 +34,7 @@ use victory_vulkan::sync::Timeline;
 
 mod banks;
 mod crumbs;
+mod crumbs_peek;
 mod hang;
 mod hang_list;
 mod shared;
