@@ -172,3 +172,27 @@ fn the_emitters_own_workgroup_memory_is_not_the_titles_array() {
     assert_eq!(titles.len(), 1, "exactly one array is the title's LDS: {lens:?}");
     assert!(lens.iter().filter(|(_, n)| *n != Some(129)).all(|(id, _)| *id != titles[0].0));
 }
+
+/// The 64 KiB array (no size in the header) is checked too: an address past
+/// 64 KiB (a float's bits in an idle lane's address register) reads 0, an
+/// address inside reads what was written, and the index never leaves the array.
+#[test]
+fn the_full_size_array_reads_zero_past_64_kib() {
+    set_exact(true);
+    let parts = |at: u32| {
+        vec![
+            mov(0, 8),
+            mov(1, 0x1234_5678),
+            ds(WRITE_B32, 0, 0, 1, 0),
+            mov(2, at),
+            ds(READ_B32, 4, 2, 0, 0),
+        ]
+    };
+    assert_eq!(read_back(&program(0, &parts(8)), 4), 0x1234_5678);
+    for at in [0x1_0000, 0x3F80_0000, 0xFFFF_FFFC] {
+        assert_eq!(read_back(&program(0, &parts(at)), 4), 0, "read at {at:#x}");
+    }
+    set_exact(false);
+    assert_eq!(read_back(&program(6, &parts(0x3F80_0000)), 4), 0, "VICTORY_LDS_EXACT=0");
+    assert_eq!(read_back(&program(6, &parts(8)), 4), 0x1234_5678);
+}
