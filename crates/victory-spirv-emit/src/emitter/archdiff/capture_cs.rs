@@ -111,7 +111,7 @@ impl Hooks for Recording {
 }
 
 /// Where an indirect command's arguments are: the device address of `offset` in the imported `buffer`.
-fn indirect_address(meta: &Meta, buffer: u64, offset: u64) -> Option<u64> {
+pub(super) fn indirect_address(meta: &Meta, buffer: u64, offset: u64) -> Option<u64> {
     meta.memory
         .iter()
         .find(|m| m.buffer == buffer && (m.buffer_offset..m.buffer_offset + m.len).contains(&offset))
@@ -119,7 +119,7 @@ fn indirect_address(meta: &Meta, buffer: u64, offset: u64) -> Option<u64> {
 }
 
 /// `OpExecutionMode %main LocalSize x y z` of a module.
-fn local_size(module: &[u8]) -> [u32; 3] {
+pub(super) fn local_size(module: &[u8]) -> [u32; 3] {
     let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let mut at = 5;
     while at < w.len() {
@@ -132,18 +132,18 @@ fn local_size(module: &[u8]) -> [u32; 3] {
     [64, 1, 1]
 }
 
-enum Groups {
+pub(super) enum Groups {
     Direct([u32; 3]),
     Indirect(Option<u64>),
 }
 
-struct Job {
-    command: usize,
-    hash: String,
-    label: String,
-    module: Vec<u8>,
-    block: Vec<u64>,
-    groups: Groups,
+pub(super) struct Job {
+    pub(super) command: usize,
+    pub(super) hash: String,
+    pub(super) label: String,
+    pub(super) module: Vec<u8>,
+    pub(super) block: Vec<u64>,
+    pub(super) groups: Groups,
 }
 
 /// `ARCHDIFF_CS=list`: every compute dispatch of the capture, `submission command hash`.
@@ -188,7 +188,7 @@ fn submission_of(open: &Opened<File>, first: &str, want: usize) -> usize {
 }
 
 /// The chain's dispatches, and the indirect mesh draws after it: `(command, argument address)`.
-fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize, Vec<Job>, Vec<(usize, Option<u64>)>) {
+pub(super) fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize, Vec<Job>, Vec<(usize, Option<u64>)>) {
     let meta = open.meta.clone();
     let whole = meta.ring.first().map(|r| open.blob(&r.section).expect("ring blob")).expect("a parameter ring");
     let si = submission_of(open, first, want);

@@ -219,10 +219,37 @@ pub(super) fn console_waves(
     Ok(waves)
 }
 
+type Translated = (Vec<u8>, Vec<(Reg, u32)>);
+
+thread_local! {
+    /// The last translation, keyed by code and host wave: `capture_ref` compares many workgroups of one program.
+    static MEMO: std::cell::RefCell<Option<(Vec<u8>, u32, Translated)>> = const { std::cell::RefCell::new(None) };
+    /// Off by default: tests that flip a translator switch between two runs of one program want two translations.
+    pub(super) static MEMO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With [`MEMO_ON`]: the bytes the last translated workgroup stored (`capture_ref` feeds a chain with them).
+    pub(super) static LAST_STORES: std::cell::RefCell<BTreeMap<u64, u8>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// `program` translated at host wave `host` (the last one is kept).
+fn translate_memo(program: &NativeProgram, host: u32) -> Result<Translated, String> {
+    let on = MEMO_ON.with(std::cell::Cell::get);
+    if let Some(t) = MEMO.with(|m| m.borrow().as_ref().filter(|m| on && m.0 == program.code && m.1 == host).map(|m| m.2.clone())) {
+        return Ok(t);
+    }
+    let translated = victory_shader::emit::with_host_max_wave(host, || {
+        catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
+    });
+    let t = translated
+        .map_err(|p| format!("translate: panic {}", panic_text(p)))?
+        .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?;
+    MEMO.with(|m| *m.borrow_mut() = Some((program.code.clone(), host, t.clone())));
+    Ok(t)
+}
+
 /// The translation of `program`, as one workgroup of host subgroups, against the reference's
 /// `runs` and `native_mem`.
 #[allow(clippy::too_many_arguments)]
-fn compare_translated(
+pub(super) fn compare_translated(
     program: &NativeProgram,
     p: &ir::Program,
     s: &super::run::Setup,
@@ -237,12 +264,7 @@ fn compare_translated(
 ) -> Result<WgVerdict, String> {
     let mesh = program.stage == HwStage::Ms;
     // The translation, as one workgroup of host subgroups.
-    let translated = victory_shader::emit::with_host_max_wave(host, || {
-        catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
-    });
-    let (module, registers) = translated
-        .map_err(|p| format!("translate: panic {}", panic_text(p)))?
-        .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?;
+    let (module, registers) = translate_memo(program, host)?;
     if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
         // The module size is in the name: the divergence search cuts the program, and a cut
         // must not overwrite the whole program's module.
@@ -338,6 +360,9 @@ fn compare_translated(
     }
     // Memory.
     let (a, b) = (native_mem.stored(), hooks.mem.stored());
+    if MEMO_ON.with(std::cell::Cell::get) {
+        LAST_STORES.with(|l| l.borrow_mut().clone_from(&b));
+    }
     for addr in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
         let (x, y) = (a.get(addr), b.get(addr));
         if x != y {

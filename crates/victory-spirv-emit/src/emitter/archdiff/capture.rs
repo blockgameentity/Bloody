@@ -87,7 +87,7 @@ impl Captured {
         }
     }
 
-    fn bytes_at(&mut self, address: u64, n: usize) -> Option<Vec<u8>> {
+    pub(super) fn bytes_at(&mut self, address: u64, n: usize) -> Option<Vec<u8>> {
         let i = self.ranges.partition_point(|r| r.0 <= address).checked_sub(1)?;
         let (base, len, section) = self.ranges[i].clone();
         if address + n as u64 > base + len {
