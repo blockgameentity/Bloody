@@ -167,6 +167,11 @@ pub fn trace(b: &mut Builder, walk: &Walk, mut body: Option<Body<'_>>) -> Traced
     let negative = b.ford_less_than(bool_ty, walk.tmin, zero_f);
     let tmin = b.select(f32_ty, negative, zero_f, walk.tmin);
     let mut valid = b.ford_less_than(bool_ty, tmin, walk.tmax);
+    // A view with no host top level stamps address 0 (`dxr_record::top_level_address`):
+    // a miss, never a query on a null structure.
+    let null = b.constant_u64(0);
+    let present = b.inotequal(bool_ty, walk.structure, null);
+    valid = b.logical_and(bool_ty, valid, present);
     for v in walk.origin.iter().chain(&walk.direction) {
         let finite = b.isnan(bool_ty, *v);
         let ok = b.logical_not(bool_ty, finite);

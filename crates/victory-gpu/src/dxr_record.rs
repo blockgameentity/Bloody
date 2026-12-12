@@ -90,6 +90,9 @@ pub struct Structure {
     pub compacted: Option<u64>,
     /// The last timeline value of a submission that named it.
     pub used_at: u64,
+    /// `vkGetAccelerationStructureDeviceAddressKHR` of its Vulkan object, once the
+    /// recorder made one (0 until then: views of it stamp 0, a miss).
+    pub device: u64,
 }
 
 /// What a build of a job is.
@@ -156,6 +159,11 @@ impl Store {
         });
     }
 
+    /// The top level the title built at `title`, if the host holds one.
+    pub fn top_level(&self, title: u64) -> Option<&Structure> {
+        self.structures.get(&title).filter(|s| s.plan.top)
+    }
+
     /// Bytes of storage in use (live and retiring).
     pub fn used(&self) -> u64 {
         self.slabs.iter().map(Suballoc::used).sum()
@@ -182,7 +190,7 @@ impl Store {
         let mut plan = job.plan.clone();
         plan.mode = vk::BuildAccelerationStructureModeKHR::BUILD;
         let compactable = plan.d3d12_flags & 2 != 0;
-        let made = Structure { plan, place, compactable, compacted: None, used_at: at };
+        let made = Structure { plan, place, compactable, compacted: None, used_at: at, device: 0 };
         if let Some(old) = self.structures.insert(job.dest, made) {
             self.give_back(old.place, old.used_at.max(at));
         }
@@ -216,6 +224,7 @@ impl Store {
             compactable: from.compactable && !compacted,
             compacted: if compacted { None } else { from.compacted },
             used_at: at,
+            device: 0,
         };
         if let Some(src) = self.structures.get_mut(&source) {
             src.used_at = at;

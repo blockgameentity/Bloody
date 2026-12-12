@@ -172,8 +172,11 @@ pub(crate) enum C {
     #[allow(dead_code)]
     Recorded,
     NotRecorded,
+    /// Structure views stamped (`dxr_view`), and those with no host top level yet.
+    ViewsStamped,
+    ViewsNoTop,
 }
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 16] = [
     "prebuild_top",
     "prebuild_bottom",
     "prebuild_refused",
@@ -188,8 +191,10 @@ const NAMES: [&str; 14] = [
     "unreadable",
     "recorded",
     "not_recorded",
+    "views_stamped",
+    "views_no_top",
 ];
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 pub(crate) fn count(c: C, n: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();

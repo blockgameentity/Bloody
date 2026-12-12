@@ -117,3 +117,25 @@ fn a_copy_compacts_only_a_compactable_structure_with_a_size_read_back() {
     assert_eq!(s.copy(dst, 0x9999_0000, CopyMode::Clone, 7).0, CopyKind::Nothing);
     assert!(!s.structures.contains_key(&dst));
 }
+
+#[test]
+fn top_level_lookup_keeps_the_device_address_through_updates_only() {
+    let mut s = Store::default();
+    let inputs = Inputs { top: true, flags: 1, count: 4, pointers: false, descs: 0x2_0000_0000 };
+    let top = plan(&inputs, &[], &Options::default()).unwrap();
+    let make = |mode| {
+        let mut plan = top.clone();
+        plan.mode = mode;
+        Job { dest: 0x3000_0000, plan, source: 0, scratch: 0, rehydrate: false }
+    };
+    s.build(&make(vk::BuildAccelerationStructureModeKHR::BUILD), 4096, 1).unwrap();
+    s.build(&job(0x3100_0000, 0, 3, 0), 1000, 1).unwrap();
+    assert!(s.top_level(0x3100_0000).is_none(), "a bottom level is not a top level");
+    assert_eq!(s.top_level(0x3000_0000).map(|t| t.device), Some(0), "no Vulkan object yet");
+    s.structures.get_mut(&0x3000_0000).unwrap().device = 0xdead_0000;
+    let (kind, _) = s.build(&make(vk::BuildAccelerationStructureModeKHR::UPDATE), 4096, 2).unwrap();
+    assert_eq!(kind, BuildKind::Update);
+    assert_eq!(s.top_level(0x3000_0000).map(|t| t.device), Some(0xdead_0000), "updated in place");
+    s.build(&make(vk::BuildAccelerationStructureModeKHR::BUILD), 4096, 3).unwrap();
+    assert_eq!(s.top_level(0x3000_0000).map(|t| t.device), Some(0), "a new build is a new object");
+}
