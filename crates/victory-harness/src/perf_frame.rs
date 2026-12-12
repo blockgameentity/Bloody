@@ -5,16 +5,15 @@
 //! difference between the first snapshot of the steady window and the last,
 //! over the frames presented between them, is ms per frame per stage (summed
 //! over threads, with the busiest thread named). Stages nest: `submit` holds
-//! `submit_lock`, `slot_wait` and `execute`; `stamp` sits inside `bind_placed`
-//! and `texture` inside `bind_placed`. Only [`TOP_LEVEL`] ones are added up
-//! for the unattributed remainder.
+//! `submit_lock`, `slot_wait` and `execute`; `stamp` sits inside `table_stamp` (a root table scan,
+//! memo hits included) or `publish`; `texture` inside `bind_placed`.
 
 use crate::thread_cpu::Snap;
 
 /// Stages shown, in this order (name in `counters`, label).
 const STAGES: &[&str] = &[
     "submit", "submit_lock", "slot_wait", "execute", "timeline_wait", "fence_block", "pipe_wait", "guest_wait",
-    "present", "publish", "gather", "bind_placed", "stamp", "view_decode", "texture", "image_create", "upload",
+    "present", "publish", "gather", "bind_placed", "table_stamp", "stamp", "view_decode", "texture", "image_create", "upload",
     "import",
 ];
 

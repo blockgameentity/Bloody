@@ -284,7 +284,7 @@ pub(crate) struct AllocationInfo {
 mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
-pub(crate) use import_cache::stamp_device_address;
+pub(crate) use import_cache::{stamp_device_address, tables_generation};
 mod overlay;
 pub(crate) use snapshot::{ImportRange, import_ranges, read_mirror};
 

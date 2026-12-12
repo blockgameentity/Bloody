@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use victory_vulkan::view_shape::{self, Fallback, ImageKind, ViewShape};
 
 use super::stamp_cas;
+use super::stamp_view::{buffer_view_window, committed_mip, uav_first_mip};
 use super::tex_lazy::{self, Want};
 
 /// Word `+28` of a CBV/SRV/UAV slot whose record we wrote (`descriptor::record`)
@@ -84,7 +85,11 @@ fn write_addr(slot_addr: u64, dev_addr: u64, byte_size: u32) -> bool {
 
 /// Writes the buffer byte size at `+12`, buffer address at `+16`, and texture
 /// slot at `+24` of the slot at `slot_addr`.
-fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
+pub(super) fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) {
+    // Already there (a copy of a stamped record, or stamped before): nothing to write.
+    if stamp_cas::holds(slot_addr, dev_addr, byte_size, tex_slot) {
+        return;
+    }
     if !write_addr(slot_addr, dev_addr, byte_size) {
         return;
     }
@@ -210,75 +215,9 @@ fn array_shape(
     shape
 }
 
-/// A committed resource's view mip (`MipSlice` for a UAV, `MostDetailedMip` for an SRV), or 0
-/// where `VICTORY_VIEW_MIP` turns it off: `0` both (the old rule: every committed view showed mip
-/// 0, so a depth pyramid's four UAVs of mips 0..3 all wrote mip 0), `uav` / `srv` only that side.
-fn committed_mip(mip: u32, unordered: bool) -> u32 {
-    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    let (uav, srv) = *MODE.get_or_init(|| match std::env::var("VICTORY_VIEW_MIP").as_deref() {
-        Ok("0") => (false, false),
-        Ok("uav") => (true, false),
-        Ok("srv") => (false, true),
-        _ => (true, true),
-    });
-    if (unordered && uav) || (!unordered && srv) { mip } else { 0 }
-}
-
-/// Extracts `MipSlice` from a `D3D12_UNORDERED_ACCESS_VIEW_DESC` (`TEXTURE2D` = 4,
-/// `TEXTURE2DARRAY` = 5, `TEXTURE3D` = 8), where the union starts at word 2.
-fn uav_first_mip(view: &[u32]) -> u32 {
-    match *view {
-        [_, 4 | 5 | 8, mip, ..] => mip.min(15),
-        _ => 0,
-    }
-}
-
 /// Stamps one 32-byte descriptor slot (see `roots::stamp_table_slots`).
 pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
     stamp_slot_with(slot_addr, None)
-}
-
-/// Computes `(first_byte_offset, view_byte_size, element_stride)` for a D3D12
-/// SRV (`unordered = false`) or UAV (`unordered = true`) buffer view descriptor.
-/// Returns `(0, total_size_u32, 0)` for non-buffer views or unknown formats.
-fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u32, u32) {
-    if desc.len() < 9 || desc[1] != 1 {
-        return (0, total_size.min(u64::from(u32::MAX)) as u32, 0);
-    }
-    let (start, count, stride, flags) = if unordered {
-        (2usize, desc[4], desc[5], desc[8])
-    } else {
-        (4usize, desc[6], desc[7], desc[8])
-    };
-    let element = if stride > 0 {
-        u64::from(stride)
-    } else if flags & 1 != 0 {
-        4
-    } else {
-        crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
-    };
-    if element == 0 {
-        return (0, total_size.min(u64::from(u32::MAX)) as u32, 0);
-    }
-    let first = u64::from(desc[start]) | (u64::from(desc[start + 1]) << 32);
-    let first_bytes = first.saturating_mul(element);
-    let offset = if total_size == 0 || first_bytes < total_size {
-        first_bytes
-    } else {
-        0
-    };
-    let rem = total_size.saturating_sub(offset);
-    let view_bytes = u64::from(count).saturating_mul(element);
-    let byte_size = if view_bytes > 0 && (total_size == 0 || view_bytes <= rem) {
-        view_bytes
-    } else {
-        rem
-    };
-    (
-        offset,
-        byte_size.min(u64::from(u32::MAX)) as u32,
-        element.min(u64::from(u32::MAX)) as u32,
-    )
 }
 
 /// Stamps one 32-byte descriptor slot if it still carries `expected` (when
@@ -286,7 +225,6 @@ fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
-    let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
         // Empty or non-record slot: settled for its current words; `heap_roots`
         // re-queues it automatically whenever the guest writes new words.
@@ -295,6 +233,13 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     if expected.is_some_and(|exp| exp != words) {
         return Stamp::Nothing;
     }
+    // A record stamped before on this thread (`stamp_memo`); the `stamp`
+    // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
+    if let Some(stamp) = super::stamp_memo::hit(slot_addr, words) {
+        return stamp;
+    }
+    let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
+    let mut memo = super::stamp_memo::Fill::begin(words);
     let decode = crate::counters::time(crate::counters::Stage::ViewDecode);
     let decoded = crate::descriptor::view_of_record(words);
     decode.done();
@@ -349,7 +294,13 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     // A structure view under `VICTORY_HOST_RT=1`: the host top level's device
     // address, or 0 while there is none (`dxr_view`).
     #[cfg(target_arch = "x86_64")]
-    let dev_addr = crate::dxr_view::slot_value(slot_addr, &view).unwrap_or(dev_addr);
+    let dev_addr = match crate::dxr_view::slot_value(slot_addr, &view) {
+        Some(top) => {
+            memo.refuse();
+            top
+        }
+        None => dev_addr,
+    };
     let mut owed = None;
     let mut retry_placed = false;
     let mut placed_owner = None;
@@ -392,6 +343,9 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
                 super::table_shared::note_texture(addr as usize, volatile);
                 super::table_shared::note_texture(crate::hazard::placed_owner(addr, &desc), volatile);
             }
+            if desc.vulkan_image().is_ok() {
+                memo.texture(addr, &desc);
+            }
             let slot = if desc.vulkan_image().is_err() {
                 0
             } else if !tex_lazy::enabled() {
@@ -422,6 +376,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
             encode_tex_slot(slot, Some(&desc), plane, view_dxgi, shape)
         }
         View::Placed(true, res_words, view_words) if res_words[0] != 1 => {
+            memo.refuse();
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
             let view_dxgi = view_words[0];
@@ -443,6 +398,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     if texbuf_width != 0 && dev_addr == 0 {
         byte_size = texbuf_width;
     }
+    memo.buffer(target_host, byte_size, dev_addr);
     // Eliminate TOCTOU clobbers: if the guest overwrote the slot while
     // `import_at` / texture lookup ran, do not write stamped words into it.
     if crate::descriptor::record_at(slot_addr) != Some(words) {
@@ -476,6 +432,9 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     } else {
         let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
         write_words(slot_addr, dev_addr, byte_size, word6);
+        if !retry_placed {
+            memo.keep(word6, tex_slot, placed_owner);
+        }
     }
     note_stamped(slot_addr, dev_addr, target_host, since);
     if retry_placed {
@@ -493,7 +452,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
 /// same address) is invisible otherwise. Only a stamp that did *not* survive is
 /// a warning: a correct one is every slot of every frame, and 2000 of those
 /// lines pushed a run's real error out of `report.txt`'s `last output`.
-fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: u64) {
+pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: u64) {
     // Indexed by the title address the device address was resolved from, so a
     // retire of that import stamps the slot again (`stamp_index`).
     let target = if dev_addr != 0 { target_host.filter(|&t| t >= 0x10000).unwrap_or(0) } else { 0 };

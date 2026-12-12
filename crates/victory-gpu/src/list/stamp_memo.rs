@@ -1,0 +1,397 @@
+//! What a descriptor record stamps, remembered per thread (`VICTORY_STAMP_MEMO`, on by default;
+//! `=0` turns it off).
+//!
+//! `dl1`: 428k `stamp_slot` calls a frame, 512 ms of them on one title thread (`guest-32`,
+//! `Set*RootDescriptorTable`), for far fewer distinct views. The title fills a root table whole
+//! right before it binds it, in a transient page (vodka `tablefill.rs`), by copying records out of
+//! its heap, which the heap scan has stamped already; and a table scan reads on past the table into
+//! the page's older tables (up to 256 slots). So nearly every slot a scan looks at holds a record
+//! seen before, often with its stamp words already in place.
+//!
+//! A constant view or a view of placed memory is named whole by its record words (`descriptor`:
+//! kinds `CONSTANT`/`PLACED`, immutable for given words), so what its stamp writes -- the buffer's
+//! device address, the size, the stride or the texture slot -- is a function of the words, except
+//! for what this keeps checking on every hit:
+//! - the device address is reused only while the mirror and import tables are unwritten since it
+//!   was resolved ([`crate::resource::tables_generation`], the rule `import_cache` already relies
+//!   on) and only when its import covered the whole view; otherwise it is asked again
+//!   ([`crate::resource::stamp_device_address`], which also makes a missing import as before);
+//! - a texture slot holds while its texture keys were not retired
+//!   ([`super::table_shared::key_epoch`]), the key is not dirty, and only for the frame it was
+//!   found in: the first stamp of a frame goes the whole way (residency touch, CPU-rewritten and
+//!   stale checks, as before; a texture the CPU may rewrite in place is checked there);
+//! - a stamp that saw a texture retire while it ran is not remembered.
+//!
+//! A hit checks the slot still holds the record, writes the stamp words only if the slot does not
+//! hold them already (the same CAS writes), and notes the slot in `stamp_index` / `heap_owners`
+//! exactly as a full stamp does. Views of resources (kind 0, `View::Shader`/`Unordered`, whose
+//! entry may be freed), storage textures, structure views and owed or retried stamps are never
+//! remembered. Counters: `stamp_memo.*` in `counters-*.json`.
+
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use super::stamp::Stamp;
+
+/// Sets of two (16k records a thread, ~1.5 MiB).
+const SETS: usize = 8192;
+
+#[derive(Clone, Copy)]
+struct Memo {
+    /// The record's `i` and generation (`[1..3]` of its words); generation `0` = empty.
+    words: [u32; 2],
+    /// Title address of the buffer (`0`: none).
+    target: u64,
+    dev: u64,
+    /// Sum of the mirror and import table generations `dev` was resolved at (both only grow, so
+    /// the sum moves when either does); `u64::MAX`: `dev` is asked again on every hit.
+    gens: u64,
+    size: u32,
+    word6: u32,
+    /// The texture slot part of `word6` (`0` for a buffer or the stand-in).
+    tex: u32,
+    has_target: bool,
+    /// Placed texture: its address and the owner of its image (`[0, 0]` for a buffer).
+    keys: [usize; 2],
+    /// A placed texture the CPU may rewrite in place (`placed_volatile`, checked once a frame).
+    volatile: bool,
+    epochs: [u32; 2],
+    frame: u64,
+    /// `heap_owners` note of a placed view (its address), `0` for a constant view.
+    owner_note: u64,
+}
+
+const EMPTY: Memo = Memo {
+    words: [0; 2],
+    target: 0,
+    dev: 0,
+    gens: u64::MAX,
+    size: 0,
+    word6: 0,
+    tex: 0,
+    has_target: false,
+    keys: [0; 2],
+    volatile: false,
+    epochs: [0; 2],
+    frame: 0,
+    owner_note: 0,
+};
+
+thread_local! {
+    static MEMO: RefCell<Option<Box<[[Memo; 2]]>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(on)` overrides the switch on this thread.
+    pub(super) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub(super) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ON.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO").is_some_and(|v| v == "0"))
+}
+
+/// Forgets this thread's memo (tests).
+#[cfg(test)]
+pub(super) fn clear() {
+    MEMO.with(|m| *m.borrow_mut() = None);
+}
+
+/// Whether record `words` names its view whole (constant or placed).
+fn memoable(words: [u32; 3]) -> bool {
+    matches!(words[2] >> 30, 1 | 2)
+}
+
+fn set(words: [u32; 3]) -> usize {
+    let h = (u64::from(words[1]) | u64::from(words[2]) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 40) as usize & (SETS - 1)
+}
+
+fn gens_now() -> u64 {
+    let (m, i) = crate::resource::tables_generation();
+    m.wrapping_add(i)
+}
+
+#[derive(Clone, Copy)]
+enum C {
+    Hit,
+    Unwritten,
+    Fill,
+    MissAbsent,
+    MissFrame,
+    MissKey,
+    Readdress,
+    Kind0,
+}
+const NAMES: [&str; 8] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0"];
+static TOTALS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+thread_local! {
+    static HERE: [Cell<u32>; 8] = const { [const { Cell::new(0) }; 8] };
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in NAMES.iter().zip(&TOTALS) {
+        out.push((format!("stamp_memo.{name}"), v.load(Relaxed)));
+    }
+}
+
+/// Counted per thread and added in batches (a shared counter per stamp is a
+/// cache line every stamping thread writes).
+fn count(c: C) {
+    let i = c as usize;
+    HERE.with(|h| {
+        let n = h[i].get() + 1;
+        if n < 256 {
+            h[i].set(n);
+        } else {
+            h[i].set(0);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::counters::register_provider(fields));
+            TOTALS[i].fetch_add(u64::from(n), Relaxed);
+        }
+    });
+}
+
+/// The counters so far, this thread's unflushed counts included (tests, bench).
+#[cfg(test)]
+pub(super) fn totals() -> [u64; 8] {
+    let mut out = [0; 8];
+    HERE.with(|h| {
+        for i in 0..8 {
+            out[i] = TOTALS[i].load(Relaxed) + u64::from(h[i].get());
+        }
+    });
+    out
+}
+
+/// The stamp of `words` into `slot` from this thread's memo, or `None` (the
+/// caller stamps the whole way and may keep the result with a [`Fill`]).
+pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
+    if !enabled() {
+        return None;
+    }
+    if !memoable(words) {
+        count(C::Kind0);
+        return None;
+    }
+    let key = [words[1], words[2]];
+    let s = set(words);
+    let found = MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))));
+    let Some((w, m)) = found else {
+        count(C::MissAbsent);
+        return None;
+    };
+    if m.keys[0] != 0 {
+        if m.frame != crate::frame::current() {
+            count(C::MissFrame);
+            return None;
+        }
+        for k in m.keys {
+            if k != 0 && crate::target::is_dirty(k) {
+                count(C::MissKey);
+                return None;
+            }
+        }
+        if m.keys.iter().zip(m.epochs).any(|(&k, e)| k != 0 && super::table_shared::key_epoch(k) != e) {
+            count(C::MissKey);
+            return None;
+        }
+        for k in m.keys {
+            super::table_shared::note_texture(k, m.volatile);
+        }
+    }
+    let since = super::stamp_index::epoch();
+    let dev = if m.target < 0x10000 {
+        0
+    } else if m.gens != u64::MAX && m.gens == gens_now() {
+        m.dev
+    } else {
+        count(C::Readdress);
+        let g = gens_now();
+        let dev = crate::resource::stamp_device_address(m.target, u64::from(m.size));
+        if m.gens != u64::MAX && dev == m.dev {
+            MEMO.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut()
+                    && t[s][w].words == m.words
+                {
+                    t[s][w].gens = g;
+                }
+            });
+        }
+        dev
+    };
+    // The title may have rewritten the slot meanwhile (as the full stamp checks).
+    if crate::descriptor::record_at(slot) != Some(words) {
+        return Some(Stamp::Nothing);
+    }
+    // The indexes that send a slot back to be stamped again (an evicted texture, a retired
+    // import) serve the heap scan: a root table's slot is stamped again at its next bind, and a
+    // retire makes every cached table stale (`stamp_index::take_and_reopen`). A table slot that
+    // already holds its stamp is left out of them: the title refills transient tables with copies
+    // of heap records all the time, and indexing each copy cost more than the rest of the hit.
+    let in_heap = super::heap_roots::in_heap(slot);
+    if m.owner_note != 0 && in_heap {
+        super::heap_owners::note(slot, m.owner_note);
+    }
+    if super::stamp_cas::holds(slot, dev, m.size, m.word6) {
+        if in_heap {
+            let target = if dev != 0 && m.target >= 0x10000 { m.target } else { 0 };
+            super::stamp_index::note_dev(slot, target, dev, since);
+        } else if m.target >= 0x10000 {
+            note_unindexed(m.target);
+        }
+        count(C::Unwritten);
+    } else {
+        super::stamp::write_words(slot, dev, m.size, m.word6);
+        super::stamp::note_stamped(slot, dev, m.has_target.then_some(m.target), since);
+    }
+    count(C::Hit);
+    Some(if dev != 0 || m.tex != 0 || !m.has_target { Stamp::Done } else { Stamp::Nothing })
+}
+
+/// 64 MiB granules of title address space (folded past 1 TiB) that a root-table slot left out
+/// of `stamp_index` names: a retire over one makes every cached table stale.
+static UNINDEXED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+const GRANULE: u32 = 26;
+const GRANULES: u64 = 256 * 64;
+
+fn note_unindexed(target: u64) {
+    let g = (target >> GRANULE) % GRANULES;
+    let (word, bit) = (&UNINDEXED[(g >> 6) as usize], 1u64 << (g & 63));
+    if word.load(Relaxed) & bit == 0 {
+        word.fetch_or(bit, Relaxed);
+    }
+}
+
+/// Whether a table slot left out of `stamp_index` may name an address in `start..end`; if so
+/// every mark is cleared (the caller then makes every cached table stale, so each is stamped
+/// again at its next bind and marks again). Cleared before the caller's bump: a hit after the
+/// clear keeps its mark, one before it belongs to a table the bump makes stale.
+pub(super) fn take_unindexed(start: u64, end: u64) -> bool {
+    let (first, last) = (start >> GRANULE, (end.saturating_sub(1)) >> GRANULE);
+    let any = if last.saturating_sub(first) >= GRANULES {
+        UNINDEXED.iter().any(|w| w.load(Relaxed) != 0)
+    } else {
+        (first..=last).any(|g| {
+            let g = g % GRANULES;
+            UNINDEXED[(g >> 6) as usize].load(Relaxed) & (1 << (g & 63)) != 0
+        })
+    };
+    if any {
+        for w in &UNINDEXED {
+            w.store(0, Relaxed);
+        }
+    }
+    any
+}
+
+/// What a full stamp found, gathered as it goes, kept by [`Fill::keep`].
+pub(super) struct Fill {
+    on: bool,
+    words: [u32; 3],
+    keys_gen: u64,
+    gens: u64,
+    target: u64,
+    has_target: bool,
+    size: u32,
+    dev: u64,
+    keys: [usize; 2],
+    volatile: bool,
+}
+
+impl Fill {
+    /// Before the stamp resolves anything: the generations its answers will be checked against.
+    pub(super) fn begin(words: [u32; 3]) -> Fill {
+        let on = enabled() && memoable(words);
+        Fill {
+            on,
+            words,
+            keys_gen: if on { super::table_shared::keys_generation() } else { 0 },
+            gens: if on { gens_now() } else { u64::MAX },
+            target: 0,
+            has_target: false,
+            size: 0,
+            dev: 0,
+            keys: [0; 2],
+            volatile: false,
+        }
+    }
+
+    /// The buffer the stamp names (`None`: no address) and the device address it resolved.
+    pub(super) fn buffer(&mut self, target: Option<u64>, size: u32, dev: u64) {
+        self.has_target = target.is_some();
+        self.target = target.unwrap_or(0);
+        self.size = size;
+        self.dev = dev;
+    }
+
+    /// A placed texture's slot: kept with its keys (address and image owner).
+    pub(super) fn texture(&mut self, addr: u64, desc: &crate::resource::ResourceDesc) {
+        if !self.on {
+            return;
+        }
+        // One the CPU may rewrite is checked once a frame by the full stamp, which the frame
+        // rule below keeps (`placed_volatile::rewritten` answers once a frame anyway).
+        self.volatile = crate::pipeline::placed_volatile::checked(addr, desc);
+        self.keys = [addr as usize, crate::hazard::placed_owner(addr, desc)];
+    }
+
+    /// Something not a function of the words decided this stamp.
+    pub(super) fn refuse(&mut self) {
+        self.on = false;
+    }
+
+    /// The stamp wrote `word6` (`tex`: its texture slot part) and noted `owner_note` in
+    /// `heap_owners`: remembered for the next stamp of the same record on this thread.
+    pub(super) fn keep(self, word6: u32, tex: u32, owner_note: Option<u64>) {
+        if !self.on || super::table_shared::keys_generation() != self.keys_gen {
+            return;
+        }
+        let fixed = self.target >= 0x10000
+            && self.dev != 0
+            && self.dev != self.target
+            // (A texture view's size is 0: its own address must be covered.)
+            && crate::resource::device_address_covered(self.target, u64::from(self.size.max(1))).is_some_and(|(d, _)| d == self.dev);
+        let epochs = self.keys.map(|k| if k != 0 { super::table_shared::key_epoch(k) } else { 0 });
+        let memo = Memo {
+            words: [self.words[1], self.words[2]],
+            target: self.target,
+            dev: self.dev,
+            gens: if fixed { self.gens } else { u64::MAX },
+            size: self.size,
+            word6,
+            tex,
+            has_target: self.has_target,
+            keys: self.keys,
+            volatile: self.volatile,
+            epochs,
+            frame: crate::frame::current(),
+            owner_note: owner_note.unwrap_or(0),
+        };
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; SETS].into_boxed_slice());
+            let pair = &mut t[set(self.words)];
+            // Newest first; the same record replaces itself.
+            if pair[0].words != memo.words {
+                pair[1] = pair[0];
+            }
+            pair[0] = memo;
+        });
+        count(C::Fill);
+    }
+}
+
+#[cfg(test)]
+#[path = "stamp_memo_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "stamp_memo_bench.rs"]
+mod bench;

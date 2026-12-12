@@ -57,6 +57,14 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     device
 }
 
+/// The write generations of the mirror and import tables: a device address
+/// [`super::device_address_of`] answered holds while both are unchanged (the
+/// stamp memo keeps them beside each address it remembers).
+#[inline]
+pub(crate) fn tables_generation() -> (u64, u64) {
+    (super::MIRRORS_GEN.load(Ordering::Acquire), super::IMPORTS.generation())
+}
+
 /// Keeps the import range over `address` for this thread, if no mirrored heap
 /// shares any of it (the mirror table is asked first and would answer there).
 fn remember(address: u64) {

@@ -29,6 +29,24 @@ fn q(slot: u64, off: u64) -> Option<&'static AtomicU64> {
     at.is_multiple_of(8).then(|| unsafe { AtomicU64::from_ptr(at as *mut u64) })
 }
 
+/// Whether the slot already carries exactly these stamp words under its own
+/// seal: size at `+12`, `addr` at `+16` and `word6` at `+24`. A stamp that finds
+/// them there has nothing to write (a table the title filled by copying stamped
+/// heap records, or one stamped before and bound again).
+pub(super) fn holds(slot: u64, addr: u64, size: u32, word6: u32) -> bool {
+    let (Some(q8), Some(q16), Some(q24)) = (q(slot, 8), q(slot, 16), q(slot, 24)) else {
+        return false;
+    };
+    let w8 = q8.load(Acquire);
+    let w24 = q24.load(Acquire);
+    if (w8 >> 32) as u32 != size || w24 as u32 != word6 || q16.load(Acquire) != addr {
+        return false;
+    }
+    // SAFETY: as `q`.
+    let i = unsafe { ((slot + 4) as *const u32).read_unaligned() };
+    (w24 >> 32) as u32 == seal_of(i, w8 as u32) && q8.load(Acquire) == w8 && q24.load(Acquire) == w24
+}
+
 /// Stores size at `+12` and `addr` at `+16`; `false` if the slot is not ours
 /// (or became the title's).
 pub(super) fn write_size_addr(slot: u64, addr: u64, size: u32) -> bool {

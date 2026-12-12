@@ -233,6 +233,7 @@ pub(crate) fn max_slots_at(table_host: u64) -> Option<u64> {
 
 /// Stamps the table at `table_host` (`max_slots` from [`max_slots_at`]).
 pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
+    let _t = crate::counters::time(crate::counters::Stage::TableStamp);
     // Check if slot 0..3 looks like a descriptor table before scanning.
     let is_table = (0..max_slots.min(4))
         .any(|i| crate::descriptor::view(table_host + i * 32).is_some());

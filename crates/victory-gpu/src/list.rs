@@ -26,6 +26,8 @@ pub(crate) mod roots;
 pub(crate) mod root_kinds;
 mod stamp;
 mod stamp_cas;
+mod stamp_memo;
+mod stamp_view;
 pub(crate) mod stamp_census;
 pub(crate) mod stamp_index;
 mod texbuf;
