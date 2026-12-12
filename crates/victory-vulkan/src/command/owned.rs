@@ -238,18 +238,29 @@ impl Ring {
         T: Send,
         F: Fn(usize, &mut T, &mut CommandBuffer<'_>) -> Result<(), String> + Sync,
     {
+        self.record_zipped_at(0, tasks, f)
+    }
+
+    /// [`record_zipped`](Self::record_zipped) into slots `base..base + tasks.len()`
+    /// (a bank of a ring with several, `victory-gpu`'s `VICTORY_RING_DEPTH`).
+    /// The index `f` gets is the task's, counted from 0.
+    pub fn record_zipped_at<T, F>(&mut self, base: usize, tasks: &mut [T], f: F) -> Result<(), String>
+    where
+        T: Send,
+        F: Fn(usize, &mut T, &mut CommandBuffer<'_>) -> Result<(), String> + Sync,
+    {
         if tasks.is_empty() {
             return Ok(());
         }
-        if tasks.len() > self.slots.len() {
+        if base + tasks.len() > self.slots.len() {
             return Err(format!(
                 "no command buffer at slot {}: the ring holds {}",
-                self.slots.len(),
+                base + tasks.len() - 1,
                 self.slots.len()
             ));
         }
         let device = &self.device;
-        let slot_slice = &mut self.slots[..tasks.len()];
+        let slot_slice = &mut self.slots[base..base + tasks.len()];
         let results: Vec<Result<(), String>> = match recording_pool() {
             Some(pool) if tasks.len() > 1 => pool.install(|| {
                 slot_slice

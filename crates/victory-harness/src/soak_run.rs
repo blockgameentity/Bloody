@@ -501,6 +501,10 @@ pub fn soak_with_env(
             ran_s: ran.as_secs_f64(),
         })
     };
+    if let Some((from, to)) = perf.steady_window {
+        let file = crate::queue_timeline::path_for(&paths.counters);
+        perf.queue = crate::queue_timeline::load(&file, from, to, perf.steady_frames);
+    }
     perf.first_lit = lit_clock.first.clone();
     perf.lit_polled = lit_clock.polled;
     let stuck_log = crate::report_stuck::first_in(log_text.lines());

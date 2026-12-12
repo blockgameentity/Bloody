@@ -59,6 +59,10 @@ pub struct Perf {
     pub pipelines: Vec<PipeCost>,
     /// Where a frame's wall time goes (`perf frame` lines), when the counters had stage timers.
     pub budget: Option<crate::perf_frame::FrameBudget>,
+    /// The steady window in Unix seconds (`from`, `to`), for readers of other files.
+    pub steady_window: Option<(f64, f64)>,
+    /// Gaps between submissions on the GPU (`perf queue`, `queue-timeline-*.txt`).
+    pub queue: Option<crate::queue_timeline::QueueCost>,
 }
 
 pub struct Inputs<'a> {
@@ -100,6 +104,7 @@ pub fn compute(i: &Inputs) -> Perf {
     }
     let steady = t0 + (t1 - t0) * 0.5;
     p.steady_s = t1 - steady;
+    p.steady_window = Some((steady, t1));
     let frames = series(i);
     p.steady_frames = between(&frames, steady, t1);
     gpu(&mut p, i, &frames, steady);
@@ -285,6 +290,9 @@ impl Perf {
         if let Some(b) = &self.budget {
             out.extend(b.lines());
         }
+        if let Some(q) = &self.queue {
+            out.extend(q.lines());
+        }
         if !self.pipelines.is_empty() {
             out.push(format!("perf gpu      top {} pipelines (ms/frame, ms/bind, binds/frame):", self.pipelines.len()));
             for (n, c) in self.pipelines.iter().enumerate() {
@@ -323,7 +331,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{}}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -338,7 +346,8 @@ impl Perf {
             n(self.first_lit.as_ref().map(|h| h.secs)),
             threads.join(","),
             pipes.join(","),
-            self.budget.as_ref().map_or("null".to_owned(), |b| b.json())
+            self.budget.as_ref().map_or("null".to_owned(), |b| b.json()),
+            self.queue.as_ref().map_or("null".to_owned(), |q| q.json())
         )
     }
 }

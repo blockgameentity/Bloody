@@ -40,6 +40,7 @@ pub mod lit_world;
 pub mod perf;
 pub mod perf_frame;
 pub mod perf_log;
+pub mod queue_timeline;
 pub mod thread_cpu;
 pub mod picture;
 pub mod picture_diff;

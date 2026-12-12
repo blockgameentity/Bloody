@@ -117,6 +117,7 @@ pub mod remap;
 mod args_snap;
 mod texcopy;
 pub mod present_timeline;
+pub mod queue_timeline;
 pub mod screen;
 pub mod timeline;
 

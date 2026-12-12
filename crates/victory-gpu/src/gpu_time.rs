@@ -28,6 +28,10 @@ fn top_n() -> usize {
 pub(crate) struct Slots {
     pools: Vec<Option<TimestampPool>>,
     pending: Vec<bool>,
+    /// The submission value each slot was last submitted with ([`Slots::submitted`]).
+    values: Vec<u64>,
+    /// The async compute queue's slots, for the queue timeline's lane.
+    pub(crate) compute: bool,
 }
 
 impl Slots {
@@ -41,11 +45,12 @@ impl Slots {
         if self.pools.len() <= slot {
             self.pools.resize_with(slot + 1, || None);
             self.pending.resize(slot + 1, false);
+            self.values.resize(slot + 1, 0);
         }
         if std::mem::take(&mut self.pending[slot])
             && let Some(pool) = &self.pools[slot]
         {
-            charge(pool);
+            charge(pool, self.compute, self.values[slot], slot);
         }
         if self.pools[slot].is_none() {
             match TimestampPool::new(device) {
@@ -60,26 +65,28 @@ impl Slots {
         self.pools[slot].as_mut()
     }
 
-    /// Prepares `count` timestamp pools sequentially (resolving any pending
-    /// marks from prior uses) so parallel stream recording can write into
-    /// disjoint slots without locking.
+    /// Prepares the timestamp pools of `range` sequentially (resolving any
+    /// pending marks from prior uses) so parallel stream recording can write
+    /// into disjoint slots without locking.
     pub(crate) fn prepare_many(
         &mut self,
         device: &victory_vulkan::device::Device,
-        count: usize,
+        range: std::ops::Range<usize>,
     ) -> Option<&mut [Option<TimestampPool>]> {
         if !timestamps::enabled() {
             return None;
         }
+        let count = range.end;
         if self.pools.len() < count {
             self.pools.resize_with(count, || None);
             self.pending.resize(count, false);
+            self.values.resize(count, 0);
         }
-        for slot in 0..count {
+        for slot in range.clone() {
             if std::mem::take(&mut self.pending[slot])
                 && let Some(pool) = &self.pools[slot]
             {
-                charge(pool);
+                charge(pool, self.compute, self.values[slot], slot);
             }
             if self.pools[slot].is_none() {
                 match TimestampPool::new(device) {
@@ -92,7 +99,15 @@ impl Slots {
             }
             self.pending[slot] = true;
         }
-        Some(&mut self.pools[..count])
+        Some(&mut self.pools[range])
+    }
+
+    /// Names the submission `value` that the slots of `range` were just
+    /// submitted with, so their marks can be told apart on the queue timeline.
+    pub(crate) fn submitted(&mut self, range: std::ops::Range<usize>, value: u64) {
+        for v in self.values.iter_mut().take(range.end).skip(range.start) {
+            *v = value;
+        }
     }
 }
 
@@ -106,10 +121,14 @@ static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
-fn charge(pool: &TimestampPool) {
-    let Some(intervals) = pool.resolve() else {
+fn charge(pool: &TimestampPool, compute: bool, value: u64, slot: usize) {
+    let Some((intervals, span)) = pool.resolve_span() else {
         return;
     };
+    if let Some((first, last)) = span {
+        let timed_us = (intervals.iter().map(|(_, ms)| ms).sum::<f64>() * 1000.0) as u64;
+        crate::queue_timeline::gpu_span(compute, value, slot, first, last, timed_us);
+    }
     let mut guard = WINDOW_NOW.lock();
     let window = guard.get_or_insert_with(|| Window {
         began: Instant::now(),
