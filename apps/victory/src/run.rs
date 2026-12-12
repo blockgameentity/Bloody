@@ -140,6 +140,7 @@ pub fn run(
     // The title's own shader archive, indexed by native program on a thread of
     // its own: a console pipeline description hands over bare code, and this
     // is where that code's container is (`pipeline::native_index`).
+    pc_graphics::apply_gates();
     if let Some(folder) = exe.parent() {
         victory_gpu::pipeline::use_shader_archive(
             folder.join("shaders.rpf"),

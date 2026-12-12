@@ -178,6 +178,17 @@ pub(super) fn apply(image: &mut PreparedImage) {
     apply_with_config(image, cfg);
 }
 
+/// The live shader gates (Vignette, Ray Tracing) from the PC graphics settings, without the
+/// title-code patches: the one run path (`run.rs`, since d2f91151) loads a cached image and
+/// never called [`apply`], so `VICTORY_RAYTRACING=off` skipped no shader in a run (b6:
+/// `billboard_nobump:CS_RaytracingResolve` in the stuck submission) while the warm left them out.
+pub(crate) fn apply_gates() {
+    let cfg = PcGraphicsConfig::load();
+    victory_gpu::pipeline::set_vignette_enabled(cfg.vignette);
+    victory_gpu::pipeline::set_raytracing_enabled(cfg.raytracing);
+    tracing::info!(raytracing = cfg.raytracing, vignette = cfg.vignette, "pc_graphics: shader gates set");
+}
+
 pub(crate) fn apply_with_config(image: &mut PreparedImage, cfg: PcGraphicsConfig) {
     victory_gpu::pipeline::set_vignette_enabled(cfg.vignette);
     victory_gpu::pipeline::set_raytracing_enabled(cfg.raytracing);
