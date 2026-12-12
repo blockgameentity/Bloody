@@ -121,13 +121,14 @@ fn capture_stale_stamps() {
     };
     let show = super::capture_wg::env("ARCHDIFF_STALE", 20) as usize;
     let mut n = [0u64; 4];
+    let mut moved = [0usize; 3];
     let addrs: Vec<u64> = std::env::var("ARCHDIFF_ADDRS")
         .unwrap_or_default()
         .split(',')
         .filter(|s| !s.is_empty())
         .map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex"))
         .collect();
-    let scan = |n: &mut [u64; 4], what: &str, title: u64, bytes: &[u8]| {
+    let mut scan = |n: &mut [u64; 4], what: &str, title: u64, bytes: &[u8]| {
         for (k, s) in bytes.chunks_exact(32).enumerate() {
             if u32::from_le_bytes(s[0..4].try_into().unwrap()) != crate::emitter::memory_guard::VIEW_TAG {
                 continue;
@@ -153,6 +154,19 @@ fn capture_stale_stamps() {
             } else {
                 n[2] += 1
             }
+            // A buffer record (`words[2]` bit 31) names its title address in words 1-2: a live window
+            // there at another device address is a stamp left behind by an import that moved.
+            let w2 = u32::from_le_bytes(s[8..12].try_into().unwrap());
+            if w2 & 0x8000_0000 != 0 {
+                let va = u64::from(u32::from_le_bytes(s[4..8].try_into().unwrap())) | (u64::from(w2 & 0x7fff_ffff) << 32);
+                if let Some(live) = meta.memory.iter().find(|m| (m.base..m.base + m.len).contains(&va)).and_then(|m| Some(m.device_address? + va - m.base)) {
+                    moved[usize::from(what == "memory")] += 1;
+                    if moved[2] < 8 {
+                        moved[2] += 1;
+                        println!("  moved: {what} slot at title {:#x} names title {va:#x}, stamped {dev:#x}, live window at {live:#x}", title + 32 * k as u64);
+                    }
+                }
+            }
             if (n[3] as usize) < show && (len != 0 || std::env::var_os("ARCHDIFF_STALE_TEX").is_some()) {
                 n[3] += 1;
                 println!("  {what} slot at title {:#x}: device {dev:#x} len {len:#x} import {imp:x?} head held {}", title + 32 * k as u64, held(dev));
@@ -171,4 +185,5 @@ fn capture_stale_stamps() {
         scan(&mut n, "memory", m.base, &b);
     }
     println!("with the memory read after the frame: {} stamped slots, {} inside an import but outside the windows, {} outside every import", n[0], n[1], n[2]);
+    println!("stale buffer stamps whose title address has a live window elsewhere (an import that moved): {} kept, {} after the frame", moved[0], moved[1]);
 }
