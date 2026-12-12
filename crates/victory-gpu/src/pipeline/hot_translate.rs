@@ -1,6 +1,6 @@
 //! `VICTORY_BG_PRECOMPILE_HOT=1` (off by default): the background precompile
-//! workers translate the containers of bound compute pipelines still queued
-//! before they go on with the archive.
+//! workers (and the `Lane::Warm` book warmer) translate the containers of bound
+//! compute pipelines still queued before they go on with the archive (book).
 //!
 //! After a translator change every compute pipeline is translated again, and
 //! that is CPU work on the compute lanes: `target/loop/dl1` ended with
