@@ -1202,7 +1202,7 @@ impl Stream {
         if commands.pass_is_open() {
             commands.end_rendering();
         }
-        if !open.color.is_empty() {
+        if open.has_attachments() {
             pending.push(commands, open.close_barriers(), coalesce);
         }
         if !run.is_empty() {
@@ -1246,10 +1246,10 @@ impl Stream {
             |open: &mut crate::target_layout::OpenPass,
              seed: &mut crate::target_layout::LayoutMap,
              snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
-                for (image, _) in open.color.drain(..) {
-                    snapshot.touch_writer(seed, image, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
+                // Colour and depth to GENERAL, as `OpenPass::close_barriers` records.
+                for (image, _, writer) in open.take_closing() {
+                    snapshot.touch_writer(seed, image, vk::ImageLayout::GENERAL, writer);
                 }
-                open.depth = None;
             };
         let open_begin =
             |cmd: &Command,
@@ -1466,7 +1466,7 @@ impl Stream {
                 }
             }
         }
-        if !open.color.is_empty() {
+        if open.has_attachments() {
             close_pass(&mut open, &mut seed, snapshot);
         }
         seed
