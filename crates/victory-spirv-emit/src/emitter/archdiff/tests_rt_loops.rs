@@ -6,29 +6,44 @@
 //!
 //! The reference counts the back edges each console wave takes (`wg::native_group`), the
 //! node test reading its node from the fake memory (`native_bvh.rs`); the translation counts
-//! how often each invocation enters each loop header (`sim::mem::Hooks::label`). One test per
-//! memory shape (each its own process: `bvh::miss_on` is read once per process):
+//! how often each invocation enters each loop header (`sim::mem::Hooks::label`). The translation
+//! takes the node test as the process's env says (`victory_shader::bvh_miss`: the miss by default,
+//! the real test with `VICTORY_BVH_MISS=0`); each program's header line says which. One test per
+//! memory shape, each its own process:
 //!
 //! * `rt_loops_seeded`: every word the seeded fake memory's (constant buffers, ray and bin
 //!   buffers, BVH nodes: a garbage structure);
-//! * `rt_loops_miss`: the same, but every node test misses (reference `ARCHDIFF_BVH=miss`,
-//!   translation `VICTORY_BVH_NODE_TEST=0 VICTORY_BVH_MISS=1`): a structure whose nodes are
-//!   zero answers this for every ray that does not pass exactly through the origin;
+//! * `rt_loops_miss`: the same, but every node test misses on both sides (reference
+//!   `ARCHDIFF_BVH=miss`, translation `VICTORY_BVH_MISS=1`);
 //! * `rt_loops_zero`: all data zero (`fake::PATTERN`), descriptors kept;
 //! * `rt_loops_cycle`: seeded data, but every node is one cyclic box node
 //!   (`native_bvh::cycle_node`: all four children name it, every box holds every ray), the
 //!   reference reading it wherever it looks (`ARCHDIFF_BVH=cycle`) and the translation's loads
 //!   answering it inside each node burst it starts (a dword load 64-byte aligned above 2^36),
-//!   the nodes the reference read and `CYCLE_NODE`.
+//!   the nodes the reference read and `CYCLE_NODE`;
+//! * `rt_loops_word`: every data word `RT_LOOPS_WORD` (an attempt at an instance-node chain;
+//!   the words tried never reach a traversal).
 //!
-//! Found with it (2026-12-12, `0f82c70098f4c4df`, `ARCHDIFF_TEXEL` below): the reference's
-//! traversal loops are bounded only by the iteration cap the program reads from its constant
-//! buffer (`s67 = cb[0x1ac]`, `s_cmp_le_u32 s67, s7x` in each loop): on the cyclic structure
-//! seed 13 ran loops `0x50c0`/`0x79d0` 655,359 times (the seeded cap). The translation could not
-//! be driven there yet: the root pointer is built from descriptor words, which the fake
-//! memories lay out differently for the two sides (`fake::Mem::base_word`: native granule `g`
-//! names `D(g + 1)`, the stamp `D(g)`), so its root's kind and address are not the reference's
-//! and the translated traversal leaves after one node.
+//! Found with it (2026-12-12, `0f82c70098f4c4df`, `ARCHDIFF_TEXEL` below):
+//!
+//! * The reference read `global_load_* v[a:a+1], null` (saddr NULL = off) as a zero SGPR base
+//!   plus the low VGPR, so its root pointer came from the wrong address (fixed in
+//!   `native_mem.rs`). The "655,359 trips on seed 13" of this test's first version was that: with
+//!   the right root, seed 13's root is a triangle and both sides end at once. `fake::
+//!   ALIAS_GRANULES` (on here, `RT_LOOPS_ALIAS=0` off) keys data without the descriptor index:
+//!   the program takes the structure's base from raw descriptor words, which name `D(g + 1)`
+//!   natively and `D(g)` in the stamp.
+//! * With one root on both sides, the translation's real node test never entered a box: its
+//!   "minimum x is a number" was `FOrdNotEqual(x, x)`, false for every `x` (fixed in
+//!   `bvh_node.rs`). So on the GPU the real test answered every box node as a miss already.
+//! * Seed 6, cyclic structure: the reference walks `0x3810` to its step limit; the real test
+//!   (`VICTORY_BVH_MISS=0`) walks with it, to `VICTORY_LOOP_LIMIT` (4,097 entries with
+//!   `VICTORY_LOOP_LIMIT=4096`); the default miss leaves after 2. Seeds 1-12 of `seeded`, `zero`
+//!   and `cycle` with the miss: no translated loop entered more than 3 times.
+//! * What the miss does not end: kind-6 (instance) pointers. The program follows an instance
+//!   node by the pointer's low bits (`v_cmpx_eq_u32 6, v58 & 6`) and reads the BLAS root and
+//!   base from the node's dwords 12-15 (`0x537c`, `0x54d0` in `0x50c0`'s loop) whatever the node
+//!   test answered, so such a chain is bounded only by `s67 = cb[0x1ac]`.
 //!
 //! The traversal only starts on lanes whose visibility-buffer texel says so: drive it with
 //! `ARCHDIFF_TEXEL=0x80001234,0x3f000000,0x3f000000,0x3f800000` (bit 31 set, bit 29 clear).
@@ -48,7 +63,7 @@ use victory_shader::ir;
 use victory_shader::native::{NativeProgram, StageIo};
 
 use super::archive;
-use super::fake::{Mem, PATTERN, Side};
+use super::fake::{ALIAS_GRANULES, Mem, PATTERN, Side};
 use super::native_bvh::{CYCLE_NODE, CYCLE_READS, Nodes, cycle_node};
 use super::run::{GUARD_HEADER, SimHooks, panic_text, setup, silence_panics};
 use super::wg::{console_waves, native_group};
@@ -288,9 +303,20 @@ fn run(mode: &str) {
     if mode == "zero" {
         PATTERN.with(|p| p.set(Some(&[0])));
     }
+    // The BVH programs read a descriptor's raw words as the structure's base (`fake::ALIAS_GRANULES`):
+    // without this the translation's root pointer and kind are not the reference's.
+    let alias = std::env::var("RT_LOOPS_ALIAS").map_or(true, |v| v != "0");
+    ALIAS_GRANULES.with(|a| a.set(alias));
+    let node_test = if crate::emitter::bvh::miss_on() { "miss" } else { "real" };
     let mut flagged = Vec::new();
     for e in archive::compute(&data, "", 16) {
-        println!("== {} {} ({} B, wave64 {}) memory {mode}", e.hash, e.name, e.program.code.len(), e.program.wave64);
+        println!(
+            "== {} {} ({} B, wave64 {}) memory {mode}, translated node test {node_test}, granules aliased {alias}",
+            e.hash,
+            e.name,
+            e.program.code.len(),
+            e.program.wave64
+        );
         let first = std::env::var("RT_LOOPS_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7u64);
         for seed in first..first + seeds {
             let clock = std::time::Instant::now();
@@ -350,4 +376,19 @@ fn rt_loops_miss() {
 #[ignore = "needs the archive"]
 fn rt_loops_zero() {
     run("zero");
+}
+
+/// Every data word one value (`RT_LOOPS_WORD`, default `0x0600_0006`): a node pointer of kind 6
+/// (instance) whose instance words name another kind-6 root, mask bits set, and an iteration cap
+/// (`s67 = cb[0x1ac]`) of the same huge value. The program follows instance nodes by the
+/// pointer's kind, not by the node test's answer, so the miss alone does not end this chain.
+#[test]
+#[ignore = "needs the archive"]
+fn rt_loops_word() {
+    let word = std::env::var("RT_LOOPS_WORD")
+        .ok()
+        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0x0600_0006);
+    PATTERN.with(|p| p.set(Some(Box::leak(Box::new([word])))));
+    run("word");
 }

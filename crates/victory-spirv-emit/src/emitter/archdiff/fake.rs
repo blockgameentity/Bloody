@@ -49,6 +49,15 @@ thread_local! {
     pub static PATTERN: std::cell::Cell<Option<&'static [u32]>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Data words keyed without the descriptor index (`g`, address bits 32..37 of a
+    /// [`Mem::data_base`]), so every descriptor of a table names the same data. For programs
+    /// that read a descriptor's raw words as an address (not through the translator's table
+    /// path): the native word names `D(g + 1)`, the stamp's word at the same offset `D(g)`, and
+    /// what each side then reads would differ (`tests_rt_loops`: the BVH root pointer and kind).
+    pub static ALIAS_GRANULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// SplitMix64: a seeded, address-keyed hash.
 pub fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -88,6 +97,7 @@ impl Mem {
         if let Some(p) = PATTERN.with(std::cell::Cell::get) {
             return p[(word_addr / 4) as usize % p.len()];
         }
+        let word_addr = if ALIAS_GRANULES.with(std::cell::Cell::get) { word_addr & !(0x3f << 32) } else { word_addr };
         let h = mix(self.seed ^ word_addr.wrapping_mul(0x2545_F491_4F6C_DD1D));
         let lo = (h >> 8) as u32;
         // Mostly small integers, which stay valid as indices, offsets and counts when

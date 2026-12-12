@@ -6,7 +6,7 @@
 //!
 //! `ARCHDIFF_BVH` says what the nodes hold: `seeded` (default, the fake memory's words: a
 //! garbage structure), `zero` (every node word zero: a structure that was never built) or
-//! `miss` (the node test answers [`crate::emitter::bvh::miss`], what `VICTORY_BVH_MISS=1`
+//! `miss` (the node test answers [`crate::emitter::bvh::miss`], what the default (no BVH built)
 //! translates it to).
 
 use victory_shader::bvh::{self, Ray};
