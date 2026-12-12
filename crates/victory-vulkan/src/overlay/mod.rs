@@ -14,15 +14,21 @@ pub mod font_ttf;
 pub mod glyphs;
 pub mod menu_button;
 pub use menu_button::{ButtonSlot, ButtonState};
+pub mod swf_bits;
 pub mod swf_font;
+pub mod swf_movie;
 pub mod swf_raster;
+pub mod swf_render;
+pub mod swf_shape;
 pub mod title_font;
+pub mod title_glyphs;
+pub mod cpu_ref;
 
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-pub use atlas::{DEFAULT_PIXEL_HEIGHT, FontSource, GlyphAtlas, GlyphMetrics};
+pub use atlas::{DEFAULT_PIXEL_HEIGHT, Face, FontSource, GlyphAtlas, GlyphMetrics};
 pub use controller_diagram::{
     ControlId, ControllerDiagramState, ControllerStyle, DiagramRect, control_anchor,
     detect_controller_style, pill_rect,
@@ -214,9 +220,24 @@ impl OverlayDrawList {
         color: Color,
         text: &str,
     ) -> f32 {
+        self.push_text_in(atlas, Face::Display, x, y, scale, color, text)
+    }
+
+    /// [`Self::push_text`] in `face` (the atlas's body face for list entries and copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text_in(
+        &mut self,
+        atlas: &GlyphAtlas,
+        face: Face,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: Color,
+        text: &str,
+    ) -> f32 {
         let mut cursor = x;
         for ch in text.chars() {
-            let g = atlas.glyph(ch);
+            let g = atlas.glyph_in(face, ch);
             if g.width > 0.0 && g.height > 0.0 {
                 self.quads.push(Quad {
                     x: (cursor + g.bearing_x * scale).round(),
