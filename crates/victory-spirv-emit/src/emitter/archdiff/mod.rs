@@ -53,18 +53,13 @@ mod tests_hair_blur;
 mod tests_heat_haze_exec;
 mod tests_first_lane_loop;
 mod tests_sgpr_uniform;
-<<<<<<< HEAD
 mod tests_whole_wave;
 mod undef_census;
 mod scalar_census_archive;
 mod whole_wave_census;
 mod whole_wave_ab;
-=======
 mod tests_carry_mask;
-mod undef_census;
-mod scalar_census_archive;
 mod mask_write_census;
->>>>>>> worktree-agent-a3b159687262a8f27
 mod wave_info;
 mod report;
 mod run;

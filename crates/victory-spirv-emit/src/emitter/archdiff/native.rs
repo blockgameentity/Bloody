@@ -462,15 +462,12 @@ impl Native<'_> {
             }
             sources.push(one);
         }
-<<<<<<< HEAD
         if let (true, Some(v)) = (packed, valu) {
             self.packed_halves(&mut sources, v, name)?;
         }
         // The VOP3 output stage is omod, then clamp: the oracle's clamp runs only when no omod follows.
         let late_clamp = valu.is_some_and(|v| v.clamp && v.omod != 0 && name.contains("f32"));
-=======
         if name == "v_subrev_co_ci_u32" { sources.swap(0, 1) } // `S1 - S0 - carry`, modifiers kept
->>>>>>> worktree-agent-a3b159687262a8f27
         let mask_in = match (valu, srcs.get(used)) {
             (Some(_), Some(m)) => self.read_mask(m)?,
             _ => self.wave.vcc,
