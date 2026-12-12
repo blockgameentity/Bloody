@@ -70,7 +70,7 @@ The goals, in this order: **(1) a lit 3D world on screen** (passes #4 G-buffer, 
 #108-#113, #119 final fully drawn), **(2) translated shader code that beats the console's own**, not
 merely "near-native" (user, 2026-12-10: quality and performance better than the console game; Vulkan
 1.4, Rust and the CPU are the means), **(3) title GPU buffers in GPU memory** (not read over PCIe).
-Target: well beyond the console's frame rate: **300+ fps on this machine** (user, 2026-12-10; 3.3 ms per frame).
+Target: well beyond the console's frame rate: **300+ fps on this machine** (user, 2026-12-10; 3.3 ms per frame). **Natively** (user, 2026-12-12): at the console's own resolution and settings, no lower internal resolution, no upscaler, no generated frames; the end goal of the project.
 **True end goal (user, 2026-12-10): the game at a solid 60 fps on the Steam Deck.** The Deck is an RDNA2 APU
 (the console's own GPU ISA, 8 CUs, ~1.6 TFLOPS, ~7x below Series X), 4 Zen2 cores (about half the console's
 8), 16 GB LPDDR5 *shared* by CPU and GPU (~88-102 GB/s), Vulkan through RADV/ACO, 1280x800. Consequences
