@@ -204,12 +204,11 @@ pub(crate) fn placed_texture_cached(
     let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
     // A small texture the CPU rewrote in place since its image was made (the CPU
     // occlusion buffer, `placed_volatile`) is stale too; one the GPU wrote never is.
-    let rewritten = || {
-        crate::hazard::placed_owner(addr, desc) == addr as usize
-            && !crate::hazard::gpu_written(addr as usize)
-            && super::placed_volatile::rewritten(addr, desc)
-    };
+    // One tracker look answers both (a hit asked it three times, on every recording thread).
     let stale = crate::hazard::stale(addr as usize);
+    let (owner, written) =
+        if desc_matches && !stale { crate::hazard::placed_owner_written(addr, desc) } else { (addr as usize, false) };
+    let rewritten = || owner == addr as usize && !written && super::placed_volatile::rewritten(addr, desc);
     if !desc_matches || stale || rewritten() {
         cache_miss(if !desc_matches { &MISS_DESC } else if stale { &MISS_STALE } else { &MISS_REWRITTEN });
         super::placed_volatile::forget(addr);
@@ -228,7 +227,6 @@ pub(crate) fn placed_texture_cached(
     drop(map);
     // A slot made through a GPU-written alias (`hazard::written_alias`) lives
     // as long as that image; its retire forgets the alias's slots, not these.
-    let owner = crate::hazard::placed_owner(addr, desc);
     if !crate::target::touch(owner) && owner != addr as usize {
         cache_miss(&MISS_EVICTED);
         if let Some(m) = PLACED_SLOTS.lock().as_mut() {
@@ -342,6 +340,14 @@ pub(crate) fn test_seed_sampled_slot_with(
     let mut guard = SLOTS.lock();
     let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
     entries.push((plane, u64::from(view_dxgi), slot, mem_key));
+}
+
+/// Seeds a placed texture's cached slot (what [`make_placed_texture`] leaves), for benches.
+#[cfg(test)]
+pub(crate) fn test_seed_placed_slot(addr: u64, desc: &crate::resource::ResourceDesc, first: u32, view_dxgi: u32, slot: u32) {
+    let view_key = ViewShape::PLAIN.key(view_dxgi);
+    let mut guard = PLACED_SLOTS.lock();
+    guard.get_or_insert_with(HashMap::new).entry(addr).or_default().push((first, Plane::Default, view_key, slot, *desc));
 }
 
 #[cfg(test)]

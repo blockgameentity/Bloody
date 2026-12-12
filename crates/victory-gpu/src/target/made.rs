@@ -329,6 +329,11 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
     added
 }
 
+/// [`stale`] without taking the mark (the shared table cache asks once a frame).
+pub(crate) fn is_dirty(key: usize) -> bool {
+    ANY_DIRTY.load(Ordering::Acquire) && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
+}
+
 /// Whether the image for `key` has to be made again: its memory changed
 /// ([`memory_changed`]). Taken: answering yes clears the mark.
 pub(crate) fn stale(key: usize) -> bool {
@@ -485,7 +490,7 @@ pub(crate) fn retire(key: usize) {
     if let Some(target) = target {
         crate::pipeline::vulkan::forget_texture_slots(key);
         // Cached root tables may hold this texture's slots: stamp them again.
-        crate::list::table_cache::bump_generation();
+        crate::list::table_cache::bump_texture(key);
         crate::remap::retire(Box::new(RetiredTarget(target)));
     }
 }

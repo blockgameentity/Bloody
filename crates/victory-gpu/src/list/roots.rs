@@ -145,7 +145,7 @@ pub(crate) fn set_for(
     let at = slot as usize;
     let id = list as usize;
     let w = which(compute);
-    let check_table = is_table && address >= 0x10000;
+    let check_table = is_table && address >= 0x10000 && !super::table_shared::enabled();
     let cur_gen = if check_table { table_cache::generation() } else { 0 };
     let root = if address == 0 {
         Root::None
@@ -163,6 +163,7 @@ pub(crate) fn set_for(
         }
         check_table && !entry.table_cache.contains(address, cur_gen)
     });
+    if is_table && address >= 0x10000 && super::table_shared::enabled() { super::table_shared::ensure(address) }
     if needs_stamp && table_cache::stamp_table_slots(address) {
         with_tables(|t| {
             if let Some(entry) = t.lists.get_mut(&id) {

@@ -56,11 +56,14 @@ impl<G> Drop for Held<G> {
 pub(crate) struct TrackedRw<T> {
     inner: parking_lot::RwLock<T>,
     after_release: fn(),
+    /// One step per write guard, taken as it is acquired (before the table can
+    /// change): a value read under a read guard names the table as it was then.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl<T> TrackedRw<T> {
     pub(crate) const fn new(v: T, after_release: fn()) -> Self {
-        TrackedRw { inner: parking_lot::RwLock::new(v), after_release }
+        TrackedRw { inner: parking_lot::RwLock::new(v), after_release, generation: std::sync::atomic::AtomicU64::new(0) }
     }
 
     pub(crate) fn read(&self) -> Held<parking_lot::RwLockReadGuard<'_, T>> {
@@ -72,13 +75,21 @@ impl<T> TrackedRw<T> {
     pub(crate) fn write(&self) -> Held<parking_lot::RwLockWriteGuard<'_, T>> {
         let g = self.inner.write();
         enter();
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Held(Some(g), self.after_release)
+    }
+
+    /// Changes whenever a write guard was taken since: a lookup cached with the
+    /// value read under a read guard is still the table's answer while it is equal.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Never waits; the caller decides what a busy lock means.
     pub(crate) fn try_write(&self) -> Option<Held<parking_lot::RwLockWriteGuard<'_, T>>> {
         let g = self.inner.try_write()?;
         enter();
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Some(Held(Some(g), self.after_release))
     }
 }
