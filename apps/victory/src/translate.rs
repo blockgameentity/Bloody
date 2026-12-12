@@ -263,8 +263,15 @@ pub fn warm(
         return Ok(());
     }
     // Names in the log's stats labels (`stage:hash(name)`), as a run prints them.
+    // `scripts/warmd` passes `shaders.rpf` itself, which `archive_under` (a folder holding it)
+    // did not take: the warm then had no names, so the ray-tracing filter below kept every resolve.
+    let archive = paths
+        .iter()
+        .find(|p| p.is_file() && p.file_name().is_some_and(|n| n == "shaders.rpf"))
+        .cloned()
+        .or_else(|| victory_shaders::names::archive_under(&paths));
     if !entries.is_empty()
-        && let Some(archive) = victory_shaders::names::archive_under(&paths)
+        && let Some(archive) = archive
     {
         victory_shaders::names::install(victory_shaders::names::index_path(&cfg).ok(), &archive);
     }
