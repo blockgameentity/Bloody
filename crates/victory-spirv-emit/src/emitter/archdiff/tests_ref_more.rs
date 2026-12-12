@@ -113,6 +113,26 @@ fn computed_jump_and_flbit() {
     }
 }
 
+/// `s_cmp_eq_u64` compares whole pairs (a difference in the high dword alone counts) and
+/// `v_ffbh_i32` finds the first bit from the MSB that differs from the sign.
+#[test]
+fn cmp64_and_ffbh_i32() {
+    let cmp = 0x17E << 23 | 0x12 << 16 | 4 << 8 | 2;
+    assert_eq!(name_of(&[cmp]), "s_cmp_eq_u64");
+    let mut w = seeded(1);
+    (w.sgpr[2], w.sgpr[3], w.sgpr[4], w.sgpr[5]) = (7, 1, 7, 2);
+    assert!(!run(&[cmp], false, w.clone(), 0, false).unwrap().scc);
+    w.sgpr[5] = 1;
+    assert!(run(&[cmp], false, w, 0, false).unwrap().scc);
+    let ffbh = vop1(0x3b, 2, 0x100);
+    assert_eq!(name_of(&[ffbh]), "v_ffbh_i32");
+    for (x, want) in [(0x0000_1000u32, 19u32), (0xffff_efff, 19), (0, u32::MAX), (u32::MAX, u32::MAX), (0x4000_0000, 1)] {
+        let mut w = seeded(1);
+        w.vgpr[0][0] = x;
+        assert_eq!(run(&[ffbh], false, w, 0, false).unwrap().vgpr[2][0], want, "{x:#x}");
+    }
+}
+
 #[test]
 fn global_sub_dword() {
     // global_store_short v[8:9], v0, off; global_load_sshort v2, v[8:9], off; global_load_ushort v3, ...

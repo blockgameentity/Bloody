@@ -111,6 +111,17 @@ impl Native<'_> {
                 self.image_zero(f, name.starts_with("image_gather")).map(|()| true)
             }
             Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
+            Fields::Image { data: Operand::Vector { reg, .. }, dmask, .. } if matches!(name, "image_get_lod" | "image_get_resinfo") => {
+                // A texture's size and the hardware's LOD are not simulated on either side (the
+                // texture descriptors are fakes): the channels become tainted zeros.
+                if self.lane_on() {
+                    self.tainting = true;
+                    for k in 0..dmask.count_ones().max(1) as u8 {
+                        self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, 0)?;
+                    }
+                }
+                Ok(true)
+            }
             // Image atomics act on texels neither side simulates: one that returns the old value
             // (`glc`) reads zero, like a load.
             Fields::Image { data: Operand::Vector { reg, .. }, cache, .. } if name.starts_with("image_atomic_") => {

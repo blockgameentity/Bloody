@@ -27,6 +27,20 @@ impl Native<'_> {
             self.write32(d, i32::from(*i as i16) as u32)?;
             return Ok(true);
         }
+        if matches!(name, "s_cmp_eq_u64" | "s_cmp_lg_u64") {
+            // SOPC 64-bit equality: SCC only.
+            let [a, b] = src.as_slice() else { return Ok(false) };
+            let tainted = self.tainted(a) || self.tainted(b);
+            let eq = self.read64(a)? == self.read64(b)?;
+            self.wave.scc = eq == (name == "s_cmp_eq_u64");
+            if tainted {
+                self.taint.insert(Key::Scc);
+            } else {
+                self.taint.remove(&Key::Scc);
+            }
+            self.set_writer(Key::Scc);
+            return Ok(true);
+        }
         if matches!(name, "s_flbit_i32_b32" | "s_flbit_i32") {
             // The first bit from the MSB that is set (`_b32`) or differs from the sign (`_i32`),
             // counted from bit 31; -1 when there is none. SCC is not written.
