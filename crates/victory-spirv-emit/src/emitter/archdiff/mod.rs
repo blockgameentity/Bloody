@@ -55,6 +55,8 @@ mod capture_ps;
 mod capture_spirv;
 mod capture_wg;
 mod capture_cs;
+mod capture_ref;
+mod capture_ref_explain;
 mod capture_gbuf;
 mod capture_draws;
 mod capture_miss;

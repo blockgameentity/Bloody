@@ -67,6 +67,26 @@ thread_local! {
     pub static OVERLAY_READS: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
+/// Memory a test serves in place of the seeded data (`capture_ref.rs`: a captured frame), by
+/// side: the console's reference may read a word differently from the translation (a
+/// descriptor the host stamped reads as the V# the console would have made). `None` falls back
+/// to the seeded data.
+pub trait Backing {
+    fn word(&mut self, side: Side, word_addr: u64) -> Option<u32>;
+    /// Whether `address` is a descriptor word (the reference taints what it loads from one).
+    fn in_window(&mut self, _address: u64) -> bool {
+        false
+    }
+}
+
+thread_local! {
+    pub static BACKING: std::cell::RefCell<Option<Box<dyn Backing>>> = std::cell::RefCell::new(None);
+}
+
+fn backing_word(side: Side, word_addr: u64) -> Option<u32> {
+    BACKING.with(|b| b.borrow_mut().as_mut().and_then(|b| b.word(side, word_addr)))
+}
+
 /// A data word address as the data is keyed ([`ALIAS_GRANULES`]).
 pub fn data_key(word_addr: u64) -> u64 {
     if ALIAS_GRANULES.with(std::cell::Cell::get) { word_addr & !(0x3f << 32) } else { word_addr }
@@ -200,6 +220,9 @@ impl Mem {
         if in_fake_dir(address) {
             return 0x55;
         }
+        if let Some(w) = backing_word(self.side, address & !3) {
+            return (w >> (8 * (address & 3))) as u8;
+        }
         if let Some(w) = overlay_word(address & !3).filter(|_| !self.in_window(address)) {
             return (w >> (8 * (address & 3))) as u8;
         }
@@ -288,5 +311,6 @@ impl Mem {
     /// side by design.
     pub fn in_window(&self, address: u64) -> bool {
         self.windows.iter().any(|&(s, size, _)| (s..s + size).contains(&address))
+            || BACKING.with(|b| b.borrow_mut().as_mut().is_some_and(|b| b.in_window(address)))
     }
 }

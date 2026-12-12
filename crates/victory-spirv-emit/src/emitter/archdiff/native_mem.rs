@@ -97,8 +97,19 @@ impl Native<'_> {
                 } else {
                     u16::MAX
                 };
+                // The scalar cache reads whole dwords: the offset's two low bits are dropped (an
+                // odd `soffset`, `CS_Slod_BatchCull`'s header + 0x68 on a captured header, read the
+                // unaligned bytes here where the hardware and the translation read the dword).
+                // Relative to the base, as the translation indexes dwords from it (real bases are
+                // aligned; some test views are not).
+                let at = if name.starts_with("s_buffer_") {
+                    let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;
+                    base.wrapping_add(address.wrapping_sub(base) & !3)
+                } else {
+                    address
+                };
                 for k in 0..n {
-                    let v = if mask >> k & 1 != 0 { self.mem.read(address + 4 * u64::from(k), 4) as u32 } else { 0 };
+                    let v = if mask >> k & 1 != 0 { self.mem.read(at + 4 * u64::from(k), 4) as u32 } else { 0 };
                     self.write32(&Operand::Scalar { code: *d + k as u8, dwords: 1 }, v)?;
                 }
                 Ok(true)
