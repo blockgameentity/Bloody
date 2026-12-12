@@ -65,15 +65,30 @@ impl QueuedJob {
         self.urgency.as_ref().is_none_or(|b| b.load(Ordering::Relaxed) == 0)
     }
 
-    fn score(&self, bound_first: bool) -> (bool, usize, usize, u64) {
+    fn deferred(&self) -> bool {
+        self.priority >> 24 >= DEFERRED_TIER
+    }
+
+    fn score(&self, bound_first: bool, deferred_last: bool) -> (bool, bool, usize, usize, u64) {
         let tier = self.priority >> 24;
         let size = self.priority & ((1 << 24) - 1);
         let urgency = self
             .urgency
             .as_ref()
             .map_or(0, |b| b.load(Ordering::Relaxed).min(MAX_URGENCY) as usize);
-        (bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
+        (deferred_last && self.deferred(), bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
     }
+}
+
+/// `VICTORY_DEFERRED_LAST=1` (off by default): deferred-tier jobs (ray tracing,
+/// screen probes, GPU particles) wait while any other job is queued, primed
+/// ones included. Default: a deferred job a bind asked for goes before every
+/// primed lit-world kernel nobody has bound yet (dl1: 195 bound
+/// `CS_RaytracingResolve` translations held the 3 `BigCompute` workers while
+/// the primed hot set waited for the title to bind it), and aging lifts it.
+pub(super) fn deferred_last() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFERRED_LAST").is_some_and(|v| v == "1"))
 }
 
 #[derive(Default)]
@@ -86,12 +101,19 @@ pub(super) struct Queue {
     /// (compute lanes: the boot warmer primes ~1000 pipelines by name tier,
     /// and a primed giant must not hold a permit queue a frame is blocked on).
     bound_first: bool,
+    /// [`deferred_last`].
+    deferred_last: bool,
 }
 
 impl Queue {
     /// A queue that serves wanted jobs (a bind counted on their counter) first.
     pub(super) fn bound_first() -> Self {
         Self { bound_first: true, ..Self::default() }
+    }
+
+    /// [`Self::bound_first`], with deferred-tier jobs after all others when `deferred_last`.
+    pub(super) fn compute(deferred_last: bool) -> Self {
+        Self { bound_first: true, deferred_last, ..Self::default() }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -147,7 +169,10 @@ impl Queue {
             return Some((job, false));
         }
         let pops = self.pops;
-        let eligible = |e: &QueuedJob| permit_free || !e.needs_permit;
+        let permitted = |e: &QueuedJob| permit_free || !e.needs_permit;
+        // `deferred_last`: aging never lifts a deferred job over another one.
+        let any_plain = self.deferred_last && self.jobs.iter().any(|e| permitted(e) && !e.deferred());
+        let eligible = |e: &QueuedJob| permitted(e) && !(any_plain && e.deferred());
         // With `bound_first`, aging only lifts a job nobody asked for while no
         // asked-for job waits: a primed giant must not take every 4th permit.
         let any_wanted = self.bound_first && self.jobs.iter().any(|e| eligible(e) && !e.unwanted());
@@ -167,8 +192,8 @@ impl Queue {
                 .jobs
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| eligible(e))
-                .min_by_key(|(_, entry)| entry.score(self.bound_first))
+                .filter(|(_, e)| permitted(e))
+                .min_by_key(|(_, entry)| entry.score(self.bound_first, self.deferred_last))
                 .map(|(idx, _)| idx)?,
         };
         self.pops += 1;
@@ -317,6 +342,30 @@ mod tests {
         push(&mut q, (64 << 24) + 1_200_000, Some(Arc::new(AtomicU64::new(4))), "bound-rt");
         drain(&mut q);
         assert_eq!(*order.lock(), ["primed-critical", "bound-rt"]);
+    }
+
+    #[test]
+    fn deferred_last_serves_primed_lit_world_jobs_before_asked_for_ray_tracing() {
+        let _serial = crate::test_serial::lock();
+        let run = |deferred_last: bool| {
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let push = pusher(&order);
+            let mut q = Queue::compute(deferred_last);
+            let asked = Arc::new(AtomicU64::new(8));
+            push(&mut q, (64 << 24) + 300_000, Some(Arc::clone(&asked)), "rt-resolve-bound");
+            push(&mut q, 9_000, Some(Arc::new(AtomicU64::new(0))), "lighting-primed");
+            push(&mut q, (1 << 24) + 40_000, Some(Arc::clone(&asked)), "normal-bound");
+            push(&mut q, (64 << 24) + 100_000, Some(Arc::new(AtomicU64::new(0))), "rt-primed");
+            // Every job aged: aging must not lift a deferred one under the switch.
+            q.pops = AGING_POPS * AGED_EVERY;
+            drain(&mut q);
+            let v = order.lock().clone();
+            v
+        };
+        assert_eq!(run(true), ["normal-bound", "lighting-primed", "rt-resolve-bound", "rt-primed"]);
+        // The default keeps bound-first over tier for asked-for deferred jobs.
+        let default = run(false);
+        assert!(default.iter().position(|t| *t == "rt-resolve-bound") < default.iter().position(|t| *t == "lighting-primed"));
     }
 
     #[test]

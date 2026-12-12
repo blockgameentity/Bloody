@@ -538,7 +538,7 @@ fn start(lane: Lane) -> &'static Pool {
     let compute_lane = matches!(lane, Lane::Compute | Lane::BigCompute | Lane::GiantCompute);
     // Compute lanes hold ~1000 primed pipelines nobody has bound yet: a bind
     // waiting goes first (`Queue::bound_first`).
-    let queue = if compute_lane { Queue::bound_first() } else { Queue::default() };
+    let queue = if compute_lane { Queue::compute(super::async_queue::deferred_last()) } else { Queue::default() };
     let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(queue), ready: Condvar::new() }));
     let track_fg = is_foreground(lane);
     let permits = lane == Lane::GiantCompute && super::giant_permit::pop_reserving();
