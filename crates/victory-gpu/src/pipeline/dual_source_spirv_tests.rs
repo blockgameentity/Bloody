@@ -120,3 +120,29 @@ fn a_spirv_1_4_module_keeps_its_demoted_outputs_in_the_interface() {
     let old = as_dual_source(&pixel(&[0, 1, 2])).unwrap().unwrap();
     assert_eq!(entry(&old), entry(&pixel(&[0, 1, 2])) - 1);
 }
+
+/// `DUAL_SOURCE_ZST=<a.zst,b.zst,...>` (entries of the SPIR-V cache, `<cache>/spirv-<build>/<xx>/<hash>.zst`)
+/// and `DUAL_SOURCE_OUT=<dir>`: each translation rewritten, both modules written as
+/// `<hash>.spv` / `<hash>-dual.spv` for `spirv-val --target-env vulkan1.3` and interface checks.
+#[test]
+#[ignore = "needs DUAL_SOURCE_ZST and DUAL_SOURCE_OUT"]
+fn real_cache_entries_rewrite() {
+    let (Ok(list), Ok(out)) = (std::env::var("DUAL_SOURCE_ZST"), std::env::var("DUAL_SOURCE_OUT")) else { return };
+    let out = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+    for path in list.split(',').filter(|p| !p.is_empty()) {
+        let path = std::path::Path::new(path);
+        let hash = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(path).expect("cache entry");
+        let entry: victory_shaders::fast_cache::CachedSpirv =
+            victory_shaders::fast_cache::decode_zstd(&bytes).expect("decodes");
+        std::fs::write(out.join(format!("{hash}.spv")), &entry.spirv).unwrap();
+        match as_dual_source(&entry.spirv) {
+            Ok(Some(dual)) => {
+                std::fs::write(out.join(format!("{hash}-dual.spv")), &dual).unwrap();
+                println!("{hash}: {} -> {} bytes", entry.spirv.len(), dual.len());
+            }
+            other => println!("{hash}: {other:?}"),
+        }
+    }
+}

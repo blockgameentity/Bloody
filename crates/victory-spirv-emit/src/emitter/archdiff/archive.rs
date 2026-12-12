@@ -119,7 +119,36 @@ pub fn ps_as_cs(program: NativeProgram) -> NativeProgram {
                 code[inst.offset + 4 * w..][..4].copy_from_slice(&0xBF80_0000u32.to_le_bytes());
             }
         }
+        // Interpolants (a compute stage has none): `v_interp_p1_f32` / `v_interp_mov_f32` become
+        // `v_cvt_f32_u32 vdst, v0` (the lane's index as a float) and `v_interp_p2_f32` scales it
+        // by an inline constant chosen by attribute and channel, so every lane sees its own
+        // value and a branch on an interpolant diverges across the wave.
+        for inst in list.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("v_interp_"))) {
+            let w = u32::from_le_bytes(code[inst.offset..][..4].try_into().unwrap());
+            if w >> 26 == 0x35 && inst.words.len() == 2 {
+                // A VOP3 interpolation (`v_interp_p2_f16`, `_p1ll_f16`, ...): `v_cvt_f32_u32` as VOP3.
+                let dst = w & 0xff;
+                code[inst.offset..][..4].copy_from_slice(&((0x35 << 26) | (0x186 << 16) | dst).to_le_bytes());
+                code[inst.offset + 4..][..4].copy_from_slice(&256u32.to_le_bytes());
+                continue;
+            }
+            if w >> 26 != 0x32 {
+                continue;
+            }
+            let (dst, op, attr, chan) = ((w >> 18) & 0xff, (w >> 16) & 3, (w >> 10) & 0x3f, (w >> 8) & 3);
+            let new = if op == 1 {
+                // v_mul_f32 vdst, <0.5 | -0.5 | 1.0 | ... | -4.0>, vdst
+                (0x08 << 25) | dst << 17 | dst << 9 | (240 + (attr * 4 + chan) % 8)
+            } else {
+                // v_cvt_f32_u32 vdst, v0
+                0x7E00_0000 | dst << 17 | 0x06 << 9 | 256
+            };
+            code[inst.offset..][..4].copy_from_slice(&new.to_le_bytes());
+        }
     }
     let users = program.layout.iter().map(|p| u32::from(p.user_data) + u32::from(p.sgprs)).max().unwrap_or(0).min(31);
-    NativeProgram { stage: HwStage::Cs, io: StageIo::Cs(ComputeIo { rsrc2: users << 1, threads: [32, 1, 1] }), code, ..program }
+    // `ARCHDIFF_PS_THREADS` (default 32): 64 runs a wave64 pixel program as a whole wave, both
+    // host halves at host wave 32.
+    let threads = std::env::var("ARCHDIFF_PS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    NativeProgram { stage: HwStage::Cs, io: StageIo::Cs(ComputeIo { rsrc2: users << 1, threads: [threads, 1, 1] }), code, ..program }
 }
