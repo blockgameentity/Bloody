@@ -167,6 +167,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RCP_ROUND",
     // `1`: a load through a table view past its stamped byte length reads 0 (`emitter/memory_guard.rs`).
     "VICTORY_VIEW_BOUNDED_LOADS",
+    // `1`: accesses through a stamped view or a root parameter check one inline bound, no guard call (`emitter/view_direct.rs`).
+    "VICTORY_VIEW_DIRECT",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

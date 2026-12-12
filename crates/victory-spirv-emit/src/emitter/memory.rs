@@ -7,7 +7,6 @@ use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
 use victory_shader::resource::{Address, CODE, REGISTER, Site, Source};
 use victory_spirv::builder::Builder;
-use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::names::dwords;
@@ -33,7 +32,7 @@ impl<'a> Emitter<'a> {
     /// One memory instruction, dispatched by its encoding.
     pub(crate) fn memory(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         match &inst.fields {
-            Fields::Smem { .. } => self.smem(b, inst),
+            Fields::Smem { .. } => self.scoped_view(|e| e.smem(b, inst)),
             Fields::Flat { .. } => self.flat(b, inst),
             Fields::Ds { .. } => self.ds(b, inst),
             // A descriptor-built buffer (MUBUF/MTBUF) names its resource by
@@ -43,7 +42,7 @@ impl<'a> Emitter<'a> {
             // descriptor's own root parameter. So a typed buffer access is a
             // flat one over the traced address, which is what the console's
             // unified memory makes it.
-            Fields::Buffer { .. } => self.buffer(b, inst),
+            Fields::Buffer { .. } => self.scoped_view(|e| e.buffer(b, inst)),
             // An image access needs a descriptor, a sampler and a format,
             // none of which this emitter can state yet; refusing is the only
             // honest answer.
@@ -116,6 +115,9 @@ impl<'a> Emitter<'a> {
                     return self.code_read(b, offset, n, |k| Reg::S(code.wrapping_add(k)));
                 }
                 let base_u64 = self.base_address(b, inst, address)?;
+                if self.view_direct() {
+                    self.bind_view(b, None, Some(address), base_u64);
+                }
                 let mut offset = self.byte_offset(b, address)?;
                 if inst.name().starts_with("s_buffer_") {
                     offset = self.add_smem_offset(b, inst, offset, *smem_off, *soffset);
@@ -138,6 +140,13 @@ impl<'a> Emitter<'a> {
                 let out = self.smem_table_bounded(b, inst, table_addr, at, n, code);
                 self.smem_ids.push((lo, b.module().bound()));
                 return out;
+            }
+            // `VICTORY_VIEW_DIRECT`: one resolve, then the access under the view's bound.
+            AccessBase::Table(table_addr) if self.view_direct() => {
+                let stride = b.constant_u32(u32::from(n) * DWORD);
+                let view = self.resolve_table_view(b, inst, table_addr, true, stride)?;
+                self.bind_view(b, Some(view), None, view.base);
+                (view.base, self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset))
             }
             // `VICTORY_VIEW_BOUNDED_LOADS`: zero past the view's stamped byte length.
             AccessBase::Table(table_addr) if super::view_bounds::enabled() => {
@@ -282,190 +291,6 @@ impl<'a> Emitter<'a> {
         // needs a scalar condition, which `UGreaterThan` is.
         let over = b.ugt(self.types.bool_, offset, ceiling);
         Ok(b.select(self.types.u32_, over, ceiling, offset))
-    }
-    /// The physical memory of a buffer, as a runtime array of dwords: the
-    /// element type every `OpLoad`/`OpStore` here reads and writes. Made and
-    /// laid out once in `Emitter::declare`, because the physical storage
-    /// class requires an `ArrayStride` and decorating a cached type twice is
-    /// "decorated with ArrayStride multiple times".
-    pub(crate) fn physical_array(&self, _b: &mut Builder) -> Id {
-        self.types.u32_array
-    }
-
-    /// The dword index for byte `offset`: `offset >> 2`.
-    pub(crate) fn dword_index(&self, b: &mut Builder, offset: Id) -> Id {
-        let two = b.constant_u32(2);
-        b.shift_right_logical(self.types.u32_, offset, two)
-    }
-
-    /// The pointer to dword `k` from a precomputed dword `base_index`.
-    pub(crate) fn dword_pointer_at(&self, b: &mut Builder, base: Id, base_index: Id, k: u8) -> Id {
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, self.types.u32_);
-        let index = if k == 0 {
-            base_index
-        } else {
-            let step = b.constant_u32(u32::from(k));
-            b.iadd(self.types.u32_, base_index, step)
-        };
-        b.access_chain(ptr_ty, base, &[index])
-    }
-
-    /// The pointer to dword `k` of the buffer `base` at byte `offset`.
-    pub(crate) fn dword_pointer(&self, b: &mut Builder, base: Id, offset: Id, k: u8) -> Id {
-        let at = if k == 0 {
-            offset
-        } else {
-            let step = b.constant_u32(u32::from(k) * DWORD);
-            b.iadd(self.types.u32_, offset, step)
-        };
-        // The console's address is a byte address, so the dword index is
-        // `at >> 2`, avoiding an integer division per dword.
-        let index = self.dword_index(b, at);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, self.types.u32_);
-        b.access_chain(ptr_ty, base, &[index])
-    }
-
-    /// The 64-bit device address that holds root parameter `param`'s value.
-    fn parameter_value(&mut self, b: &mut Builder, param: usize) -> Result<Id, Error> {
-        let Some(block) = self.parameters else {
-            return Err(Error::Unsupported {
-                offset: 0,
-                what: "a root parameter with no parameter block",
-            });
-        };
-        // `param` is an index into `program.layout`, whose entries are root
-        // parameter / table ranges; `entry.slot` is the D3D12 root-signature
-        // slot index that `SetGraphicsRoot*` writes into the block. Indexing
-        // by `param` instead of `entry.slot` read unset slots (e.g. 22) as 0.
-        let layout_entry = self.program.layout.get(param);
-        let slot = match layout_entry {
-            // The heap has no root-signature slot: its base has one of its own.
-            Some(entry) if entry.root == victory_shader::RootType::ResourceHeap => {
-                victory_shader::emit::RESOURCE_HEAP_SLOT
-            }
-            Some(entry) => u32::from(entry.slot),
-            None => u32::try_from(param).map_err(|_| Error::Unsupported {
-                offset: 0,
-                what: "a root parameter beyond the parameter block",
-            })?,
-        };
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if let Some(entry) = layout_entry
-                && usize::from(entry.slot) != param
-                && SAID.fetch_add(1, Ordering::Relaxed) < 8
-            {
-                tracing::info!(
-                    param,
-                    slot = entry.slot,
-                    root = ?entry.root,
-                    table_offset_dwords = entry.table_offset_dwords,
-                    "mapped layout param index to root signature slot"
-                );
-            }
-        }
-        // A *table* read as a buffer base is a mismatch worth naming.
-        //
-        // `block[slot]` holds the table's base address; the descriptor a
-        // buffer load wants is at `table + offset`, inside it. So a program
-        // that says `root=Table` here and then does a `buffer_load` off the
-        // value reads the table's own bytes as data, which is a plausible
-        // shape of garbage and not a crash -- exactly the kind of wrong that
-        // survives to a black frame. Printed once per (param, slot), because
-        // the fix is at the layout, not per instruction.
-        //
-        // The value is *right* when `resolve_table_address` finds the view tag
-        // in the slot it names (`s[code] == VIEW_TAG`), which is why this is a
-        // warning and not a refusal: the emitter's own null-and-tag guarded
-        // indirection is what makes a table a legitimate base here.
-        if let Some(entry) = layout_entry
-            && entry.root == victory_shader::RootType::Table
-        {
-            use std::collections::HashSet;
-            use std::sync::OnceLock;
-            static SAID: OnceLock<std::sync::Mutex<HashSet<(usize, u32)>>> = OnceLock::new();
-            let seen = SAID.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
-            let first = seen
-                .lock()
-                .map(|mut seen| seen.insert((param, slot)))
-                .unwrap_or(false);
-            if first {
-                tracing::warn!(
-                    param,
-                    slot,
-                    table_offset_dwords = entry.table_offset_dwords,
-                    "a descriptor table is a buffer base here: the slot's stamped \
-                     device address is used when it carries the view tag, and the \
-                     table's own bytes otherwise"
-                );
-            }
-        }
-        let cur_block = b.current_label();
-        if let Some(cached) = self.addr_cache.get_param(cur_block, slot) {
-            return Ok(cached);
-        }
-        // `block` is `struct { u64[] }`, so the chain is member 0, then the
-        // element.
-        let index = b.constant_u32(slot);
-        // The block holds one 64-bit device address per root parameter, which
-        // is what `OpConvertUToPtr` takes under the physical addressing model
-        // this module declares.
-        let u64_ = b.int(64, false);
-        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
-        let array = b.runtime_array(u64_);
-        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
-        let member = b.constant_u32(0);
-        let array = b.access_chain(array_ty, block, &[member]);
-        let at = b.access_chain(ptr_ty, array, &[index]);
-        let value = b.load(u64_, at);
-        // In the *shader*, this is the descriptor an `s_buffer_load` reads: a
-        // device address the Vulkan side publishes into the block. A zero here
-        // is a read of nothing, which is a black frame with no validation error
-        // to say so -- so the value is named, and a disassembly of the module
-        // (`spirv-dis` names OpName) can point at it.
-        b.name(value, "root_parameter");
-        self.addr_cache.put_param(cur_block, slot, value);
-        Ok(value)
-    }
-
-    /// `block[slot]` as the shader loads it, for a probe.
-    ///
-    /// A root parameter that reads zero is a frame with no data and no
-    /// validation message, so the one thing worth being able to see from
-    /// outside is whether the value the shader *loads* is the address the host
-    /// published. `VICTORY_VERTEX_TEST=root` exports its two dwords as colour
-    /// channels, which turns "the block is bound and holds X" into a pixel.
-    pub(crate) fn block_word(&mut self, b: &mut Builder, slot: u32) -> Option<Id> {
-        let block = self.parameters?;
-        let u64_ = b.int(64, false);
-        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
-        let array = b.runtime_array(u64_);
-        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
-        let member = b.constant_u32(0);
-        let array = b.access_chain(array_ty, block, &[member]);
-        let index = b.constant_u32(slot);
-        let at = b.access_chain(ptr_ty, array, &[index]);
-        Some(b.load(u64_, at))
-    }
-
-    /// The workgroup's shared memory, made once.
-    ///
-    /// A fixed array, not a runtime one: Vulkan allows `OpTypeRuntimeArray`
-    /// only as the last member of a struct, so a variable of it is refused
-    /// (VUID-StandaloneSpirv-OpTypeRuntimeArray-04680) and every compute
-    /// shader that used LDS was one `spirv-val` error away from translating.
-    /// The console's LDS is 64 KiB, which is [`LDS_DWORDS`] dwords; an access
-    /// past the end is the title's own bug and reads whatever the host's
-    /// array has there, as the console would read its own scratch.
-    pub(crate) fn shared_memory(&mut self, b: &mut Builder) -> Id {
-        if let Some(id) = self.shared {
-            return id;
-        }
-        let array = b.array(self.types.u32_, super::lds_size::lds_dwords_for(self.program));
-        let id = b.variable(array, StorageClass::Workgroup, None);
-        self.shared = Some(id);
-        id
     }
 }
 

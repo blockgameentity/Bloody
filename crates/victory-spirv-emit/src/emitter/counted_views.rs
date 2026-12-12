@@ -68,13 +68,12 @@ impl Emitter<'_> {
         offset: Id,
         code: u8,
     ) -> Result<(), Error> {
-        // Two 4-dword reads (`+0`, `+16`) through the helper every V# load uses.
-        let ret_ty = self.guarded_load_ret_ty(b, 4);
-        let fn_id = *self.helpers.guarded_load[3].get_or_insert_with(|| b.id());
+        // Two 4-dword reads (`+0`, `+16`) as every V# load makes them (the helper, or inline
+        // under `VICTORY_VIEW_DIRECT`'s bound).
         let u32_ = self.types.u32_;
         let sixteen = b.constant_u32(16);
         let upper = b.iadd(u32_, offset, sixteen);
-        let halves = [b.call(ret_ty, fn_id, &[base_u64, offset]), b.call(ret_ty, fn_id, &[base_u64, upper])];
+        let halves = [self.load_dwords(b, base_u64, offset, 4), self.load_dwords(b, base_u64, upper, 4)];
         let i32_ = self.types.i32_;
         let bool_ = self.types.bool_;
         let word = |b: &mut Builder, k: u32| {

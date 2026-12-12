@@ -108,6 +108,7 @@ mod lds_rmw;
 mod machine;
 mod masks;
 mod memory;
+mod addr_cache;
 mod memory_guard;
 mod memory_guard_fns;
 mod resolve_write;
@@ -121,12 +122,18 @@ mod sparse_direct;
 pub(crate) mod ptr_regs;
 mod ptr_pagedir;
 mod view_bounds;
+mod view_direct;
+mod ptr_reach;
 #[cfg(test)]
 mod tests_pagedir;
 #[cfg(test)]
 mod tests_view_bounds;
+#[cfg(test)]
+mod tests_view_direct;
 mod register_address;
 mod registers;
+mod root_param;
+mod mem_ptr;
 mod relative;
 mod root_constants;
 mod scalar;
@@ -514,6 +521,8 @@ pub(crate) struct Emitter<'a> {
     /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
     /// addresses/strides ([`memory_guard::BlockAddrCache`]).
     pub(crate) addr_cache: memory_guard::BlockAddrCache,
+    /// `VICTORY_VIEW_DIRECT`: the bounded base of the memory access being emitted ([`view_direct`]).
+    pub(crate) view_bound: Option<view_direct::ViewBound>,
     /// `VICTORY_LOAD_BOUNDS`: whether loads are range-checked, and its per-block cache ([`load_bounds`]).
     pub(crate) bounds: load_bounds::BoundsCache,
     /// Mesh-shader output limits `(max_vertices, max_primitives)`.
@@ -717,6 +726,7 @@ impl<'a> Emitter<'a> {
             pagedir: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
+            view_bound: None,
             bounds: load_bounds::BoundsCache::new(),
             mesh_limits: (256, 256),
             mesh_out: None,

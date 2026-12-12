@@ -1290,6 +1290,15 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
         .map(|(range, &(_, _, into))| range.start - into)
 }
 
+/// Bytes from `address` to the end of the mirror or import that [`device_address_of`] answers it
+/// from (the same order), `None` when neither holds it (the title's raw pointer stands).
+pub(crate) fn device_room(address: u64) -> Option<u64> {
+    if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
+        return Some(range.end - address);
+    }
+    IMPORTS.read().get_key_value(&address).map(|(range, _)| range.end - address)
+}
+
 /// The *device* address a console address names.
 ///
 /// A console root argument is a GPU address the title computed, and it is a

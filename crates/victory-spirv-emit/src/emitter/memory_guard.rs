@@ -20,6 +20,7 @@ use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 
+pub(crate) use super::addr_cache::BlockAddrCache;
 use super::Emitter;
 use crate::Error;
 
@@ -70,68 +71,11 @@ pub(crate) struct HelperFns {
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,
     pub guarded_store: [Option<Id>; 4],
-}
-
-/// Per-SPIR-V-block cache of read-only root parameter loads and resolved
-/// descriptor-table addresses/strides. Cleared automatically whenever
-/// `Builder::current_label()` changes so every cached `Id` strictly dominates
-/// its reuse in the same SPIR-V basic block.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BlockAddrCache {
-    block: Option<Id>,
-    params: Vec<(u32, Id)>,
-    table_loads: Vec<(Address, Id)>,
-    table_strides: Vec<((Address, Id), Id)>,
-}
-
-impl BlockAddrCache {
-    fn sync(&mut self, block: Option<Id>) {
-        if self.block != block || block.is_none() {
-            self.block = block;
-            self.params.clear();
-            self.table_loads.clear();
-            self.table_strides.clear();
-        }
-    }
-
-    pub(crate) fn get_param(&mut self, block: Option<Id>, slot: u32) -> Option<Id> {
-        self.sync(block);
-        self.params.iter().find(|&&(s, _)| s == slot).map(|&(_, id)| id)
-    }
-
-    pub(crate) fn put_param(&mut self, block: Option<Id>, slot: u32, id: Id) {
-        self.sync(block);
-        if block.is_some() {
-            self.params.push((slot, id));
-        }
-    }
-
-    fn get_table_load(&mut self, block: Option<Id>, addr: Address) -> Option<Id> {
-        self.sync(block);
-        self.table_loads.iter().find(|&&(a, _)| a == addr).map(|&(_, id)| id)
-    }
-
-    fn put_table_load(&mut self, block: Option<Id>, addr: Address, id: Id) {
-        self.sync(block);
-        if block.is_some() {
-            self.table_loads.push((addr, id));
-        }
-    }
-
-    fn get_table_stride(&mut self, block: Option<Id>, addr: Address, default_stride: Id) -> Option<Id> {
-        self.sync(block);
-        self.table_strides
-            .iter()
-            .find(|&&((a, d), _)| a == addr && d == default_stride)
-            .map(|&(_, id)| id)
-    }
-
-    fn put_table_stride(&mut self, block: Option<Id>, addr: Address, default_stride: Id, id: Id) {
-        self.sync(block);
-        if block.is_some() {
-            self.table_strides.push(((addr, default_stride), id));
-        }
-    }
+    /// `VICTORY_VIEW_DIRECT`: `resolve_table_view` and `ptr_check_reach` ([`super::view_direct`]).
+    pub resolve_view: Option<Id>,
+    pub resolve_view_root: Option<Id>,
+    pub reach: Option<Id>,
+    pub root_reach: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -419,6 +363,9 @@ impl<'a> Emitter<'a> {
             self.emit_resolve_load_stride_fn(b, id);
         }
         self.emit_resolve_write_fn(b);
+        self.emit_resolve_view_fn(b);
+        self.emit_root_reach_fn(b);
+        self.emit_ptr_check_reach_fn(b);
         if let Some(id) = self.helpers.texbuf {
             self.emit_texbuf_fn(b, id);
         }
@@ -445,6 +392,10 @@ impl<'a> Emitter<'a> {
         n: u8,
         dst: impl Fn(u8) -> Reg,
     ) -> Result<(), Error> {
+        if self.bound_for(base_u64).is_some() {
+            self.view_load(b, base_u64, offset, n, dst);
+            return Ok(());
+        }
         if matches!(n, 8 | 16) {
             let ret_ty = self.guarded_load_ret_ty(b, n);
             let slot = if n == 8 {
@@ -509,6 +460,10 @@ impl<'a> Emitter<'a> {
         offset: Id,
         values: &[Id],
     ) -> Result<(), Error> {
+        if let Some(len) = self.bound_for(base_u64) {
+            self.view_store(b, base_u64, len, offset, values);
+            return Ok(());
+        }
         let mut chunk = 0usize;
         while chunk < values.len() {
             let take = (values.len() - chunk).min(4);
