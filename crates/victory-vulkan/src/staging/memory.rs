@@ -64,10 +64,19 @@ pub struct HostBuffer {
 impl HostBuffer {
     /// A buffer of at least `bytes`, usable as a copy source.
     pub fn new(device: &Device, bytes: u64) -> Result<HostBuffer, String> {
-        let info = vk::BufferCreateInfo::default()
+        Self::with_families(device, bytes, None)
+    }
+
+    /// [`HostBuffer::new`], shared (`CONCURRENT`) by `families` when they are two or more: a
+    /// copy source both title queues read (`ptr_pagedir`'s mirror).
+    pub fn with_families(device: &Device, bytes: u64, families: Option<&[u32]>) -> Result<HostBuffer, String> {
+        let mut info = vk::BufferCreateInfo::default()
             .size(bytes.max(1))
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if let Some(f) = families.filter(|f| f.len() > 1) {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);
+        }
         // SAFETY: `info` describes one buffer and outlives the call.
         let buffer = unsafe { device.device().create_buffer(&info, None) }
             .map_err(|e| format!("vkCreateBuffer(staging, {bytes} bytes): {e}"))?;

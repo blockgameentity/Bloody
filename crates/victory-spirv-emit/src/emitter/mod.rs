@@ -111,8 +111,11 @@ mod ptr_check;
 mod sparse_direct;
 pub(crate) mod ptr_regs;
 mod ptr_pagedir;
+mod view_bounds;
 #[cfg(test)]
 mod tests_pagedir;
+#[cfg(test)]
+mod tests_view_bounds;
 mod register_address;
 mod registers;
 mod relative;

@@ -81,6 +81,7 @@ pub mod mesh_probe;
 pub mod mesh_scratch;
 pub mod sanitize_publish;
 pub mod ptr_pagedir;
+pub mod ptr_pagedir_stage;
 pub mod shader_stats;
 pub mod sparse_window;
 pub mod view_kind;

@@ -26,12 +26,18 @@
 //! is self-contained (unlike a `(base, span)` pair), so there is nothing to tear. A
 //! retired import's pages go NONE at the same publish its table entry goes away.
 //!
-//! The directory sits in host-visible upload memory (like the table); the header word at
-//! `PAGEDIR_HEADER_AT` (address | flags) is written once at open and again only when
-//! [`PAGEDIR_COMPLETE`] changes. Older GPUs: needs only `bufferDeviceAddress` (Pascal has
-//! it); no descriptor heap, no sparse binding.
+//! Placement (`ptr_pagedir_stage`): on a discrete GPU the words the shaders read are in plain
+//! device-local memory, updated by copies of only the changed words at the head of each title
+//! submission (mirror in system RAM -> VRAM, between two barriers); on UMA (Steam Deck), with
+//! `VICTORY_PTR_PAGEDIR_PLACE=host`, or when the device-local buffer cannot be made, they are the
+//! mapped `Class::Upload` buffer itself (`DEVICE_LOCAL | HOST_VISIBLE`: on this driver the ReBAR
+//! type, so VRAM as well, charged to BAR1). The header word at `PAGEDIR_HEADER_AT` (address |
+//! flags) is written once at open and again only when [`PAGEDIR_COMPLETE`] changes. Older GPUs:
+//! needs only `bufferDeviceAddress` (Pascal has it); no descriptor heap, no sparse binding, no ReBAR.
 
 use parking_lot::Mutex;
+
+use crate::ptr_pagedir_stage::{Commands, Pending, Placement, record_copies};
 use victory_shader::emit::{
     PAGE_FULL, PAGE_NONE, PAGE_PARTIAL, PAGEDIR_COMPLETE, PAGEDIR_HEADER_AT, PAGEDIR_PAGE_BITS,
     PAGEDIR_PAGES_PER_WORD, PAGEDIR_PRESENT, PAGEDIR_SPAN_BITS, PAGEDIR_STATE_BITS, PAGEDIR_WORDS,
@@ -187,13 +193,25 @@ pub fn decide(words: &[u32], hw: u64, addr: u64, span: u64) -> Decision {
     }
 }
 
+/// The staged form's buffers and the ranges each queue still has to copy
+/// ([`crate::ptr_pagedir_stage`]).
+struct Stage {
+    mirror: ash::vk::Buffer,
+    device: ash::vk::Buffer,
+    pending: Pending,
+}
+
 /// The directory's mapping and the extents its words describe.
 pub struct PageDir {
+    /// The words the host writes: the directory itself ([`Placement::Host`]) or the mirror the
+    /// staged copies read ([`Placement::Staged`]).
     mapped: usize,
+    /// The device address the shaders read (the header word's address).
     address: u64,
     header: usize,
     ranges: Vec<(u64, u64)>,
     header_word: u64,
+    stage: Option<Stage>,
 }
 
 impl PageDir {
@@ -206,20 +224,24 @@ impl PageDir {
     pub unsafe fn new(mapped: usize, address: u64, header: usize) -> PageDir {
         // SAFETY: the caller's mapping covers BYTES.
         unsafe { std::ptr::write_bytes(mapped as *mut u8, 0, BYTES) };
-        PageDir { mapped, address, header, ranges: Vec::new(), header_word: 0 }
+        PageDir { mapped, address, header, ranges: Vec::new(), header_word: 0, stage: None }
     }
 
     /// Brings the words up to `imports` (only the changed ones), then the header word.
-    /// Answers how many words were written.
+    /// Answers how many words were written. In the staged form the changed words are queued
+    /// for every title queue's next submission.
     pub fn update(&mut self, imports: impl IntoIterator<Item = (u64, u64)>) -> usize {
         let new = merged(imports);
         let mut written = 0;
         for span in changed_words(&self.ranges, &new) {
-            for w in span {
+            for w in span.clone() {
                 // SAFETY: `w < PAGEDIR_WORDS` (`words_of` clips to the coverage); one
                 // aligned u32 store, so a reader sees the old or the new word.
                 unsafe { std::ptr::write_volatile((self.mapped + 4 * w) as *mut u32, word(&new, w).to_le()) };
                 written += 1;
+            }
+            if let Some(stage) = self.stage.as_mut() {
+                stage.pending.add(span);
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -236,6 +258,9 @@ impl PageDir {
 
 static PAGEDIR: Mutex<Option<PageDir>> = Mutex::new(None);
 
+/// Whether the directory is staged (a lock-free test for [`prologue`]'s common case).
+static STAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Allocates the directory, fills it from the live imports and names it in the guard
 /// header (`header` = `sanitize_publish::Publisher::header_ptr`). No-op unless
 /// [`requested`]; a failure leaves the header word 0 (every access takes the scan).
@@ -243,6 +268,40 @@ pub fn open(device: &crate::device::Device, header: usize) -> Result<(), String>
     if !requested() || PAGEDIR.lock().is_some() {
         return Ok(());
     }
+    // SAFETY: the device is live.
+    let props = unsafe { device.instance().get_physical_device_memory_properties(device.physical()) };
+    let mut placement = crate::ptr_pagedir_stage::placement(crate::blocks::is_uma(&props));
+    let mut dir = None;
+    if placement == Placement::Staged {
+        match open_staged(device, header) {
+            Ok(d) => dir = Some(d),
+            Err(e) => {
+                tracing::warn!(%e, "VICTORY_PTR_PAGEDIR: no device-local directory; the shaders read the upload buffer");
+                placement = Placement::Host;
+            }
+        }
+    }
+    let mut dir = match dir {
+        Some(d) => d,
+        None => open_host(device, header)?,
+    };
+    let written = dir.update(crate::sanitize::imports());
+    tracing::info!(
+        address = format_args!("{:#x}", dir.address),
+        ?placement,
+        bytes = BYTES,
+        written,
+        extents = dir.ranges.len(),
+        complete = complete(&dir.ranges),
+        "VICTORY_PTR_PAGEDIR: the guard's page directory is published"
+    );
+    STAGED.store(dir.stage.is_some(), std::sync::atomic::Ordering::Release);
+    *PAGEDIR.lock() = Some(dir);
+    Ok(())
+}
+
+/// The in-place form: the shaders read the mapped upload buffer.
+fn open_host(device: &crate::device::Device, header: usize) -> Result<PageDir, String> {
     // SAFETY: as the table heap in `sanitize::open`: never freed (forgotten below).
     let heap = unsafe { device.heap(crate::resource::Class::Upload, BYTES as u64)? };
     let (Some(address), Some(at)) = (heap.address(), heap.pointer()) else {
@@ -253,18 +312,36 @@ pub fn open(device: &crate::device::Device, header: usize) -> Result<(), String>
     }
     std::mem::forget(heap);
     // SAFETY: a fresh mapping of BYTES that is never freed; the header outlives it.
-    let mut dir = unsafe { PageDir::new(at.as_ptr() as usize, address, header) };
-    let written = dir.update(crate::sanitize::imports());
-    tracing::info!(
-        address = format_args!("{address:#x}"),
-        bytes = BYTES,
-        written,
-        extents = dir.ranges.len(),
-        complete = complete(&dir.ranges),
-        "VICTORY_PTR_PAGEDIR: the guard's page directory is published"
-    );
-    *PAGEDIR.lock() = Some(dir);
-    Ok(())
+    Ok(unsafe { PageDir::new(at.as_ptr() as usize, address, header) })
+}
+
+/// The staged form: a device-local directory and a mapped system-RAM mirror, the whole
+/// directory queued for every queue (the device buffer is not read before its queue copied it).
+fn open_staged(device: &crate::device::Device, header: usize) -> Result<PageDir, String> {
+    // SAFETY: both live for the device's life (forgotten below).
+    let local = unsafe { device.heap(crate::resource::Class::Device, BYTES as u64)? };
+    let (Some(address), Some(dst)) = (local.address(), local.buffer()) else {
+        return Err("the device-local directory has no device address or buffer".into());
+    };
+    // System RAM, coherent, never the BAR type (`staging::memory::pick`), shared by both queues.
+    let families = device.compute_sharing_families();
+    let mirror = crate::staging::memory::HostBuffer::with_families(device, BYTES as u64, families.as_ref().map(|f| &f[..]))?;
+    let src = mirror.buffer();
+    // SAFETY: the whole mapping, written only under `PAGEDIR`'s lock from now on.
+    let Some(at) = (unsafe { mirror.bytes_mut(0, BYTES as u64) }).map(|b| b.as_mut_ptr()) else {
+        return Err("the directory's mirror is not mapped".into());
+    };
+    if address & 0xff != 0 {
+        return Err(format!("the page directory at {address:#x} is not 256-byte aligned"));
+    }
+    std::mem::forget(local);
+    std::mem::forget(mirror);
+    // SAFETY: a fresh mapping of BYTES that is never freed; the header outlives it.
+    let mut dir = unsafe { PageDir::new(at as usize, address, header) };
+    let mut pending = Pending::default();
+    pending.add(0..PAGEDIR_WORDS);
+    dir.stage = Some(Stage { mirror: src, device: dst, pending });
+    Ok(dir)
 }
 
 /// Updates the directory to `imports` (`sanitize::write_table`, every publish).
@@ -279,6 +356,26 @@ pub fn publish(imports: impl IntoIterator<Item = (u64, u64)>) {
             );
         }
     }
+}
+
+/// The head of a title submission's first command buffer (`victory-gpu`'s
+/// `Recorder::execute_streams_with_waits`, slot 0, before its streams): the staged form copies
+/// the words this queue has not copied yet. Nothing in the in-place form or without a directory.
+pub fn prologue(commands: &crate::command::CommandBuffer<'_>, compute: bool) {
+    if !STAGED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let queue = usize::from(compute);
+    let (ranges, mirror, device) = {
+        let mut held = PAGEDIR.lock();
+        let Some(stage) = held.as_mut().and_then(|d| d.stage.as_mut()) else { return };
+        if stage.pending.is_empty(queue) {
+            return;
+        }
+        (stage.pending.take(queue), stage.mirror, stage.device)
+    };
+    let bytes = record_copies(&mut Commands { commands, mirror, device }, &ranges);
+    crate::stats::pagedir_copied(bytes);
 }
 
 #[cfg(test)]

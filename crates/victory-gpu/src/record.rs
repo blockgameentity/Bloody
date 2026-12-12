@@ -536,7 +536,10 @@ impl Recorder {
                     })
                     .collect(),
             };
-            self.ring.record_zipped_at(base, &mut tasks, |_slot, task, commands| {
+            self.ring.record_zipped_at(base, &mut tasks, |slot, task, commands| {
+                if slot == 0 {
+                    victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
+                }
                 let (res, final_layouts) = victory_vulkan::target_layout::with_local_layouts(
                     std::mem::take(&mut task.seed),
                     || task.stream.record_with(commands, task.timing.take()),
@@ -555,7 +558,13 @@ impl Recorder {
                     None
                 };
                 self.ring
-                    .record(slot, |commands| stream.record_with(commands, timing))?;
+                    .record(slot, |commands| {
+                        // `VICTORY_PTR_PAGEDIR` (staged): the directory words this queue has not copied yet, first.
+                        if slot == 0 {
+                            victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
+                        }
+                        stream.record_with(commands, timing)
+                    })?;
             }
         }
         if let Err(e) = self.ring.submit_with_waits(

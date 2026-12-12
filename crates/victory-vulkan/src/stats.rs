@@ -228,6 +228,15 @@ pub fn pointer_table_published(entries: usize) {
 static POINTER_PUBLISHES: AtomicU64 = AtomicU64::new(0);
 static POINTER_TABLE: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_PTR_PAGEDIR` staged form: one prologue copied `bytes` of directory words.
+pub fn pagedir_copied(bytes: u64) {
+    PAGEDIR_COPIES.fetch_add(1, Relaxed);
+    PAGEDIR_COPIED.fetch_add(bytes, Relaxed);
+}
+
+static PAGEDIR_COPIES: AtomicU64 = AtomicU64::new(0);
+static PAGEDIR_COPIED: AtomicU64 = AtomicU64::new(0);
+
 /// `bytes` went to an image by `vkCopyMemoryToImage`.
 pub fn host_copy(bytes: u64) {
     HOST_COPIES.fetch_add(1, Relaxed);
@@ -257,6 +266,8 @@ fn json() -> String {
         ("passes_max_per_submission", PASSES.max.load(Relaxed)),
         ("descriptor_heaps_bound", HEAPS_BOUND.load(Relaxed)),
         ("pointer_table_publishes", POINTER_PUBLISHES.load(Relaxed)),
+        ("pagedir_copies", PAGEDIR_COPIES.load(Relaxed)),
+        ("pagedir_copied_bytes", PAGEDIR_COPIED.load(Relaxed)),
         ("pointer_table_entries", POINTER_TABLE.load(Relaxed)),
         // The guard's own tally, read from the table's mapping: how many
         // accesses `VICTORY_PTR_CHECK` refused since the last publish.
