@@ -98,10 +98,10 @@ fn lock_exclusive_windows(file: &fs::File) -> std::io::Result<()> {
     if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// The bytes of `disk` (a driver payload checked for this adapter) with
-/// `ours` merged in: a scratch cache made from `disk`, ours merged into it,
-/// its data read back.
-pub(crate) fn merged(device: &ash::Device, ours: vk::PipelineCache, disk: &[u8]) -> Result<Vec<u8>, String> {
+/// A scratch cache made from `disk` (a driver payload checked for this
+/// adapter) with `ours` merged into it; the caller writes its bytes out and
+/// destroys it. `disk` may go as soon as this returns (the driver copied it).
+pub(crate) fn merged(device: &ash::Device, ours: vk::PipelineCache, disk: &[u8]) -> Result<vk::PipelineCache, String> {
     let info = vk::PipelineCacheCreateInfo::default().initial_data(disk);
     // SAFETY: `disk` lives across the call and passed the same header check
     // `Cache::open` applies before handing bytes to the driver.
@@ -109,13 +109,12 @@ pub(crate) fn merged(device: &ash::Device, ours: vk::PipelineCache, disk: &[u8])
         .map_err(|e| format!("vkCreatePipelineCache (merge): {e}"))?;
     // SAFETY: `scratch` is this function's alone (the destination must be
     // externally synchronized); `ours` is only read.
-    let result = unsafe { device.merge_pipeline_caches(scratch, &[ours]) }
-        .map_err(|e| format!("vkMergePipelineCaches: {e}"))
-        // SAFETY: the scratch cache is live and only this thread uses it.
-        .and_then(|()| unsafe { device.get_pipeline_cache_data(scratch) }.map_err(|e| format!("vkGetPipelineCacheData: {e}")));
-    // SAFETY: made above, no create uses it.
-    unsafe { device.destroy_pipeline_cache(scratch, None) };
-    result
+    if let Err(e) = unsafe { device.merge_pipeline_caches(scratch, &[ours]) } {
+        // SAFETY: made above, no create uses it.
+        unsafe { device.destroy_pipeline_cache(scratch, None) };
+        return Err(format!("vkMergePipelineCaches: {e}"));
+    }
+    Ok(scratch)
 }
 
 /// The driver's byte count for `cache` without copying the bytes.
