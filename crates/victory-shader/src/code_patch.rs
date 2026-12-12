@@ -127,11 +127,12 @@ pub const CODE: &[Code] = &[
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc).
 const DEFRAG_SCAN: &[u32] = include!("code_patch/defrag_scan.rs");
 
+mod pops;
 mod water;
 
-/// Every rule: [`CODE`], then the water programs' ([`water::WATER`]).
+/// Every rule: [`CODE`], the water programs' ([`water::WATER`]), the POPS stretch ([`pops::POPS`]).
 pub fn all() -> impl Iterator<Item = &'static Code> {
-    CODE.iter().chain(water::WATER)
+    CODE.iter().chain(water::WATER).chain(pops::POPS)
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored.

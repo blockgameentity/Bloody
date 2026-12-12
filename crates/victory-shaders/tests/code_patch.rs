@@ -22,6 +22,16 @@ const PROGRAMS: &[(&str, &str, u32)] = &[
     ("eafaa1e48defad03", "CS_TransmissionVolumetrics", 64),
     ("78a1547e5327a659", "CS_TransmissionVolumetrics_VolumePortalsOnly", 64),
     ("1104342644cb7aa0", "CS_TransmissionVolumetrics_GenerateTiles", 32),
+    ("cc64cd0b29f11c50", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("0a8b418e72417075", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("1c49953fe8baf154", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("5d532a547213fa29", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("85414eaacc4b1d70", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("de10152e73390351", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("4ad64e654bd3a441", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("39d6f81c5f2912b5", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("3d74a2d0e73f745e", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("360223a4d4227e3c", "PS_PedTexturedCutOutTint_Zero", 64),
 ];
 
 fn programs_of(bytes: &[u8]) -> Vec<NativeProgram> {
@@ -81,7 +91,9 @@ fn every_rule_matches_its_program_in_the_archive() {
                             r.was
                         );
                     }
-                    let patched = p.patched_code();
+                    // The code rules alone (a pixel program has export patches of its own).
+                    let mut patched = p.code.clone();
+                    victory_shader::code_patch::apply(&mut patched);
                     let changed: Vec<usize> =
                         (0..p.code.len()).step_by(4).filter(|&at| patched[at..at + 4] != p.code[at..at + 4]).collect();
                     assert!(!changed.is_empty(), "{hash}: the rules change something");
