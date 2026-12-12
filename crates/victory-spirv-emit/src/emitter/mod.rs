@@ -51,6 +51,7 @@ mod flow;
 mod guard;
 pub(crate) mod gvn;
 pub(crate) mod licm;
+mod licm_budget;
 #[cfg(test)]
 mod tests_licm;
 #[cfg(test)]
@@ -100,6 +101,9 @@ mod masks;
 mod memory;
 mod memory_guard;
 mod memory_guard_fns;
+mod resolve_write;
+#[cfg(test)]
+mod tests_resolve_write;
 mod names;
 mod operands;
 mod pixel_inputs;

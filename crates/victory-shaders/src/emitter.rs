@@ -95,6 +95,10 @@ const KEYED: &[&str] = &[
     "VICTORY_BARRIER_SCALAR_CMP",
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
+    // `1`: a store's descriptor resolve is an invariant call plus the bounds test (`resolve_write`).
+    "VICTORY_RESOLVE_WRITE",
+    // `1` (with `VICTORY_RESOLVE_LICM`, `VICTORY_GVN_SMEM`): invariant SMEM reads leave loops (`licm`).
+    "VICTORY_LICM_SMEM",
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",

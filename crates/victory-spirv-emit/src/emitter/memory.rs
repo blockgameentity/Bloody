@@ -313,7 +313,7 @@ impl<'a> Emitter<'a> {
                         let zero32 = b.constant_u32(0);
                         b.select(self.types.u32_, wrapped, zero32, end)
                     };
-                    self.resolve_table_address(b, inst, table_addr, allow_fallback, access_end)?
+                    self.resolve_store_base(b, inst, table_addr, allow_fallback, access_end)?
                 }
             }
         };

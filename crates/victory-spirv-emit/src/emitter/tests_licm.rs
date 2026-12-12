@@ -89,3 +89,43 @@ fn a_call_fed_by_a_variable_stored_in_the_loop_stays() {
     let out = run(spirv, &Roles { table: vec![helper], ..Roles::default() });
     assert!(!call_before_loop(&out));
 }
+
+/// `module(false)`'s call as an SMEM read (`smem`) or a vector load, with `VICTORY_LICM_SMEM` set or not.
+fn hoisted_as_load(smem: bool, switch: bool) -> bool {
+    let (spirv, helper) = module(false);
+    let call = parse(&spirv).expect("parses").iter().find(|i| i.op == Op::FunctionCall as u32).expect("call").operands()[1];
+    let roles = Roles { loads: vec![helper], smem: if smem { vec![(call, call + 1)] } else { Vec::new() }, ..Roles::default() };
+    // SAFETY: nextest runs each test in its own process; `licm` only reads the variable.
+    unsafe { std::env::set_var("VICTORY_LICM_SMEM", if switch { "1" } else { "0" }) };
+    let out = run(spirv, &roles);
+    assert_eq!(validate(&out), None, "the module stays valid");
+    call_before_loop(&out)
+}
+
+#[test]
+fn an_invariant_smem_read_moves_only_when_asked() {
+    assert!(!hoisted_as_load(true, false), "off: an SMEM read stays in the loop");
+    assert!(hoisted_as_load(true, true), "on: an invariant SMEM read moves to the preheader");
+}
+
+#[test]
+fn a_vector_load_never_moves() {
+    assert!(!hoisted_as_load(false, true));
+}
+
+#[test]
+fn the_budget_takes_the_cheapest_reads_first_and_shares_what_they_need() {
+    use super::licm_budget::pick;
+    let words = |k: usize| [0, 8, 1, 2, 4][k];
+    // Read 1 (8 words) alone; read 3 needs read 2; read 4 alone.
+    let cands = vec![(1, vec![1]), (3, vec![2, 3]), (4, vec![4])];
+    let got = |budget| {
+        let mut v: Vec<usize> = pick(cands.clone(), words, budget).into_iter().collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(got(3), vec![2, 3], "1 + 2 words fit, then nothing else");
+    assert_eq!(got(7), vec![2, 3, 4]);
+    assert_eq!(got(15), vec![1, 2, 3, 4]);
+    assert_eq!(got(0), Vec::<usize>::new());
+}
