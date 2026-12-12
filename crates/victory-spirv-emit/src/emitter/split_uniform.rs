@@ -37,7 +37,12 @@ pub(crate) struct Uniform {
 
 /// Instructions whose result depends on the lane executing them.
 fn lane_variant(name: &str) -> bool {
-    name.starts_with("v_mbcnt") || name == "v_writelane_b32" || name.starts_with("v_interp") || name.starts_with("ds_swizzle")
+    // An atomic returns each lane its own old value, even at one address.
+    name.contains("atomic")
+        || name.contains("_rtn_")
+        || name.starts_with("ds_append")
+        || name.starts_with("ds_consume")
+        || name.starts_with("v_mbcnt") || name == "v_writelane_b32" || name.starts_with("v_interp") || name.starts_with("ds_swizzle")
         || name.starts_with("ds_permute") || name.starts_with("ds_bpermute") || name.starts_with("v_permlane")
 }
 
@@ -161,7 +166,8 @@ impl Uniform {
                 return;
             }
             Fields::Smem { .. } => return,
-            Fields::Valu(v) if !lane_variant(name) => {
+            // A DPP source is another lane's register, which may lie outside EXEC.
+            Fields::Valu(v) if !lane_variant(name) && v.dpp.is_none() => {
                 let mut s = v.src.iter().try_fold(None, |acc, s| join(Some(acc), self.operand_scope(inst, s)));
                 let selects = name.starts_with("v_cndmask") || name.contains("_co_ci_") || name.starts_with("v_div_fmas");
                 if selects {
@@ -183,10 +189,12 @@ impl Uniform {
                 }
                 s
             }
-            Fields::Buffer { addr, .. } => self.operand_scope(inst, addr),
-            Fields::Flat { addr: Some(a), .. } => self.operand_scope(inst, a),
+            // With neither `offen` nor `idxen` the address VGPR is not read: SGPRs only.
+            Fields::Buffer { offen: false, idxen: false, .. } if !lane_variant(name) => Some(None),
+            Fields::Buffer { addr, .. } if !lane_variant(name) => self.operand_scope(inst, addr),
+            Fields::Flat { addr: Some(a), .. } if !lane_variant(name) => self.operand_scope(inst, a),
             Fields::Ds { addr: Some(a), .. } if !lane_variant(name) => self.operand_scope(inst, a),
-            Fields::Image { addr, .. } => addr.iter().try_fold(None, |acc, a| join(Some(acc), self.operand_scope(inst, a))),
+            Fields::Image { addr, .. } if !lane_variant(name) => addr.iter().try_fold(None, |acc, a| join(Some(acc), self.operand_scope(inst, a))),
             _ => None,
         };
         // Written under a lane-varying EXEC, a result is uniform only among its lanes.

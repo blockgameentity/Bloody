@@ -56,6 +56,13 @@ impl<'a> Emitter<'a> {
             let Some(value) = self.load_i32(b, self.read_value(inst, Reg::V(source_reg))) else {
                 return Err(unsupported(inst));
             };
+            if let Some(read) = self.lane_native(b, value, &super::lane_native::swizzle_table(pattern)) {
+                let Some(Operand::Vector { reg: dst_reg, .. }) = *dst else {
+                    return Err(unsupported(inst));
+                };
+                self.store_i32(b, Reg::V(dst_reg), read);
+                return Ok(());
+            }
             let Some(lane) = self.lane_index(b).ok() else {
                 return Err(unsupported(inst));
             };

@@ -479,12 +479,41 @@ fn ds_swizzle_is_a_shuffle_in_quad_and_bitmask_mode() {
         ],
         4,
     );
-    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 2);
+    // The rotation is a general permutation; the xor is its own operation (`lane_native`).
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffleXor), 1);
     let instructions = parse(&module).expect("it parses");
     let declared = instructions
         .iter()
         .any(|i| i.op == Op::Capability as u32 && i.operands[0] == 65);
     assert!(declared, "GroupNonUniformShuffle is declared");
+}
+
+/// Quad broadcasts (`ds_swizzle` quad mode `[2,2,2,2]`, bitmask `lane & 0x1c | 1`) and a
+/// `quad_perm:[1,0,3,2]` DPP are `QuadBroadcast` / `ShuffleXor` in a compute module that
+/// `spirv-val` accepts, with `GroupNonUniformQuad` declared (`lane_native`).
+#[test]
+fn constant_lane_shapes_are_their_own_subgroup_ops() {
+    let module = compute_module(
+        &[
+            0xD8D4_80AA, // ds_swizzle_b32 v1, v0 offset:0x80aa (quad: 2,2,2,2)
+            0x0100_0000,
+            0xD8D4_003C, // ds_swizzle_b32 v2, v0 offset:0x3c (bitmask: lane & 0x1c | 1)
+            0x0200_0000,
+            0x7E0602FA, // v_mov_b32 v3, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+            0xFF00_B100,
+            0xBF81_0000, // s_endpgm
+        ],
+        4,
+    );
+    if let Some(err) = validate(&module) {
+        panic!("spirv-val: {err}");
+    }
+    assert_eq!(count(&module, Op::GroupNonUniformQuadBroadcast), 2);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffleXor), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformShuffle), 0);
+    let instructions = parse(&module).expect("it parses");
+    assert!(instructions.iter().any(|i| i.op == Op::Capability as u32 && i.operands[0] == 68));
 }
 
 /// `ds_cmpst_rtn_b32 v3, v0, v1, v2` is one compare-exchange on LDS.
