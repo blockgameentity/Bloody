@@ -65,6 +65,10 @@ impl Hooks for SimHooks {
     fn texel(&mut self, _op: u32, channel: u32) -> Option<f32> {
         Some(texel()[channel as usize % 4])
     }
+    fn image_query(&mut self, op: u32) -> Option<[u32; 3]> {
+        let [w, h, d, levels] = super::fake::TSHARP_SHAPE.with(std::cell::Cell::get)?;
+        Some(if op == 106 { [levels; 3] } else { [w, h, d] })
+    }
     fn lane(&self) -> u32 {
         self.lane
     }

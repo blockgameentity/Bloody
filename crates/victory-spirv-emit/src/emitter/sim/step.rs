@@ -293,6 +293,20 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             }
             inv.vals.insert(o[1], v);
         }
+        // `OpImageQuerySizeLod` / `OpImageQuerySize` / `OpImageQueryLevels`: the host's shape.
+        103 | 104 | 106 if hooks.image_query(i.op).is_some() => {
+            let words = hooks.image_query(i.op).unwrap_or([0; 3]);
+            let mut v = zero_of(&p.types, o[0]);
+            match &mut v {
+                Val::Comp(parts) => {
+                    for (c, part) in parts.iter_mut().enumerate() {
+                        *part = Val::Int(words[c.min(2)]);
+                    }
+                }
+                other => *other = Val::Int(words[0]),
+            }
+            inv.vals.insert(o[1], v);
+        }
         86..=98 | 100..=107 => {
             let mut v = zero_of(&p.types, o[0]);
             if (87..=95).contains(&i.op) {

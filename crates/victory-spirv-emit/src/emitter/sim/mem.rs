@@ -33,6 +33,11 @@ pub trait Hooks {
     fn texel_at(&mut self, op: u32, channel: u32, _coord: &[u32]) -> Option<f32> {
         self.texel(op, channel)
     }
+    /// An image query (`op` 103 `OpImageQuerySizeLod`, 104 `OpImageQuerySize`: the components in
+    /// order; 106 `OpImageQueryLevels`: word 0); `None` (the default) answers zero.
+    fn image_query(&mut self, _op: u32) -> Option<[u32; 3]> {
+        None
+    }
     /// `OpImageWrite` of a storage image: texel bits `texel` at `coord` (ignored by default).
     fn image_write(&mut self, _coord: [u32; 2], _texel: [u32; 4]) {}
     /// `OpImageRead` of a storage image at `coord`, as raw texel bits; `None` answers zero.

@@ -145,6 +145,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SWIZZLE_EXEC",
     // `0`: dword 2 of a V# loaded from a table slot is what memory holds, not its record count (`counted_views.rs`).
     "VICTORY_COUNTED_VIEWS",
+    // `0`: words 1..=5 of a T# a program reads as numbers are the stamp's, not the image's shape (`tsharp.rs`).
+    "VICTORY_TSHARP_FIELDS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).

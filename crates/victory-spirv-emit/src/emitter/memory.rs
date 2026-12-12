@@ -80,11 +80,23 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// A scalar load, then the T# fields a program reads as numbers (`tsharp.rs`).
+    fn smem(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+        self.smem_load(b, inst)?;
+        if let Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } = &inst.fields
+            && let Some(dim) = dwords(inst.name()).and_then(|n| self.tsharp_site(inst, n))
+            && !self.heap_skips_load()
+        {
+            self.synthesize_tsharp(b, *code, dim)?;
+        }
+        Ok(())
+    }
+
     /// A scalar load: `s_load_dword*` through a root parameter.
     ///
     /// Every dword of the result is one `OpLoad` of one `u32`, in register
     /// order, so the arm does not depend on the shape of the load.
-    fn smem(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
+    fn smem_load(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         if self.heap_skips_load() {
             return Ok(());
         }
