@@ -23,6 +23,12 @@ pub(crate) fn note_mapped(key: usize) {
     MAPPED.lock().get_or_insert_with(Default::default).insert(key);
 }
 
+/// Whether the title has mapped the texture `key` (its image is refreshed from
+/// the CPU's writes at binds, so a cache that skips a bind must not hold it).
+pub(crate) fn is_mapped(key: usize) -> bool {
+    MAPPED.lock().as_ref().is_some_and(|m| m.contains(&key))
+}
+
 /// Drops the shadow snapshot for a retired target so its bytes can be freed.
 pub(super) fn forget_shadow(key: usize) {
     if let Some(shadows) = SHADOWS.lock().as_mut() {

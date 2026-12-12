@@ -6,7 +6,8 @@
 //! over the frames presented between them, is ms per frame per stage (summed
 //! over threads, with the busiest thread named). Stages nest: `submit` holds
 //! `submit_lock`, `slot_wait` and `execute`; `stamp` sits inside `table_stamp` (a root table scan,
-//! memo hits included) or `publish`; `texture` inside `bind_placed`.
+//! memo hits included) or `publish`; `texture` inside `bind_placed`; `readable` (how far title memory
+//! is readable: `maps::readable_end`) inside any of them and outside.
 
 use crate::thread_cpu::Snap;
 
@@ -14,7 +15,7 @@ use crate::thread_cpu::Snap;
 const STAGES: &[&str] = &[
     "submit", "submit_lock", "slot_wait", "execute", "timeline_wait", "fence_block", "pipe_wait", "guest_wait",
     "present", "publish", "gather", "bind_placed", "table_stamp", "stamp", "view_decode", "texture", "image_create", "upload",
-    "import",
+    "import", "readable",
 ];
 
 #[derive(Clone, Debug, PartialEq)]

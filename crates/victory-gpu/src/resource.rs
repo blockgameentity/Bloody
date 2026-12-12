@@ -3223,13 +3223,6 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
-    let heap = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 0,
-        visible_nodes: 0,
-    };
     let desc = ResourceDesc {
         dimension: BUFFER,
         alignment: 0,
@@ -3242,6 +3235,19 @@ pub(crate) fn test_buffer(width: u64) -> This {
         sample_quality: 0,
         layout: 1,
         flags: 0,
+    };
+    test_committed(desc)
+}
+
+/// A committed resource of `desc` (tests: a texture object a view can name).
+#[cfg(test)]
+pub(crate) fn test_committed(desc: ResourceDesc) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
