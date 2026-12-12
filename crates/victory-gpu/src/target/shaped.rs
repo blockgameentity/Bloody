@@ -1,9 +1,12 @@
 //! Array and cube views of a title texture, the views a shader that reads a
-//! 2D-array / 1D-array image through the descriptor tag (`view_shape`) gets.
+//! 2D-array / 1D-array image through the descriptor tag (`view_shape`) gets,
+//! and views carrying an SRV's component mapping (`VICTORY_SRV_SWIZZLE=1`,
+//! `ViewShape::swizzle`; plain or arrayed).
 //!
 //! A tag is stamped only for a slot built from one of these views, keyed by
 //! `(mip, plane, storage, shape.key(format))` so a cube view, an array view of
-//! the same layers and a plain view never share a slot or a cache entry.
+//! the same layers and a plain view never share a slot or a cache entry, and
+//! neither do two mappings of one image (the mapping is in `shape.key`).
 
 use victory_vulkan::device::Device;
 use victory_vulkan::image::{ImageView, ViewPlane};
@@ -15,10 +18,11 @@ use super::plane::Plane;
 /// `(first mip, plane, storage, shape.key(view_dxgi))`.
 pub(crate) type ShapedKey = (u32, Plane, bool, u64);
 
-/// The `VkImageView` raw handle of `target` for a non-plain `shape`, from the
-/// mip `rel` on, for `plane` and `view_dxgi` (`0` = the image's own format),
-/// made once and kept. `None` (so the slot stays the stand-in and no tag is
-/// stamped) when the image cannot serve the shape.
+/// The `VkImageView` raw handle of `target` for a `shape` that needs a view of
+/// its own (`ViewShape::own_view`), from the mip `rel` on, for `plane` and
+/// `view_dxgi` (`0` = the image's own format), made once and kept. `None` (so
+/// the slot stays the stand-in and no tag is stamped) when the image cannot
+/// serve the shape. A storage view never takes a mapping.
 pub(super) fn shaped_view(
     device: &Device,
     target: &mut Target,
@@ -28,8 +32,9 @@ pub(super) fn shaped_view(
     storage: bool,
     shape: ViewShape,
 ) -> Option<u64> {
+    let shape = if storage { shape.with_swizzle(0) } else { shape };
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
-    let key: ShapedKey = (rel, plane, storage, shape.key(cache_dxgi));
+    let key = shaped_key(rel, plane, storage, cache_dxgi, shape);
     if let Some((_, view)) = target.shaped.iter().find(|(k, _)| *k == key) {
         return Some(view.raw());
     }
@@ -39,9 +44,42 @@ pub(super) fn shaped_view(
         Plane::Stencil => ViewPlane::Stencil,
     };
     let view = ImageView::for_shape(device, &target.image, rel, sel, view_dxgi, storage, shape)
-        .map_err(|why| tracing::warn!(%why, ?shape, "an array view of a title texture was refused"))
+        .map_err(|why| tracing::warn!(%why, ?shape, "an array or mapped view of a title texture was refused"))
         .ok()??;
     let raw = view.raw();
     target.shaped.push((key, view));
     Some(raw)
+}
+
+/// The key of a view in `Target::shaped`.
+fn shaped_key(rel: u32, plane: Plane, storage: bool, cache_dxgi: u32, shape: ViewShape) -> ShapedKey {
+    (rel, plane, storage, shape.key(cache_dxgi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mappings_of_one_image_get_their_own_entries() {
+        let enc = |r: u32, g: u32, b: u32, a: u32| r | g << 3 | b << 6 | a << 9 | 0x1000;
+        let code = victory_vulkan::component_mapping::code;
+        let grey = ViewShape::PLAIN.with_swizzle(code(enc(0, 0, 0, 5)));
+        let alpha = ViewShape::PLAIN.with_swizzle(code(enc(4, 4, 4, 3)));
+        let keys = [
+            shaped_key(0, Plane::Default, false, 61, grey),
+            shaped_key(0, Plane::Default, false, 61, alpha),
+            shaped_key(1, Plane::Default, false, 61, grey),
+            shaped_key(0, Plane::Default, false, 0, grey),
+            shaped_key(0, Plane::Depth, false, 0, grey),
+            shaped_key(0, Plane::Stencil, false, 0, grey),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // Same image, mip, plane, format and mapping: one entry.
+        assert_eq!(keys[0], shaped_key(0, Plane::Default, false, 61, grey));
+    }
 }

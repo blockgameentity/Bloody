@@ -163,8 +163,31 @@ pub(super) fn encode_tex_slot(
 /// The shape of the view `view` (a D3D12 SRV or UAV description) asks for of the
 /// image `desc` becomes: an array, cube or 1D-array view when the image can
 /// serve it, else [`ViewShape::PLAIN`] (counted in `imgview.fallback_*`), so the
-/// tag stamped and the view built always agree.
+/// tag stamped and the view built always agree. Under `VICTORY_SRV_SWIZZLE=1`
+/// an SRV's shape also carries its `Shader4ComponentMapping` (word 2), so the
+/// view built for it applies the mapping and keys apart from other mappings.
 pub(super) fn resolved_shape(
+    unordered: bool,
+    view: Option<&[u32]>,
+    desc: Option<&crate::resource::ResourceDesc>,
+) -> ViewShape {
+    let shape = array_shape(unordered, view, desc);
+    with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled())
+}
+
+/// `shape` with the SRV mapping of `view` when `on` (a UAV takes none: a
+/// storage view must keep the identity).
+pub(super) fn with_mapping(shape: ViewShape, unordered: bool, view: Option<&[u32]>, on: bool) -> ViewShape {
+    if !on || unordered {
+        return shape;
+    }
+    let code = view.and_then(|v| v.get(2)).map_or(0, |&m| victory_vulkan::component_mapping::code(m));
+    victory_vulkan::component_mapping::note_shape(code);
+    shape.with_swizzle(code)
+}
+
+/// [`resolved_shape`]'s array / cube part.
+fn array_shape(
     unordered: bool,
     view: Option<&[u32]>,
     desc: Option<&crate::resource::ResourceDesc>,

@@ -396,7 +396,7 @@ pub(crate) fn sampled_view(
     {
         target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
         let rel = first.saturating_sub(target.mip_shift);
-        let raw = if !shape.is_plain() {
+        let raw = if shape.own_view() {
             shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
         } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
             storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
@@ -417,7 +417,7 @@ pub(crate) fn sampled_view(
         let mut targets = TARGETS.lock();
         let target = targets.as_mut()?.get_mut(&key)?;
         let rel = first.saturating_sub(target.mip_shift);
-        let raw = if !shape.is_plain() {
+        let raw = if shape.own_view() {
             shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
         } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
             storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?

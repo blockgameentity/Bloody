@@ -8,7 +8,8 @@
 //! here take the identity, so a single-channel texture the title views as
 //! `(R, R, R, 1)` reads `(r, 0, 0, 1)`: only red survives a multiply by it.
 //! This module is the decode; [`note_srv`] counts the views that ask for
-//! anything but the identity, so one run says whether the title does.
+//! anything but the identity, so one run says whether the title does, and
+//! `apply` carries the mapping to the view under `VICTORY_SRV_SWIZZLE=1`.
 //!
 //! Encoding (`D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING`): 3 bits per output
 //! component, R at bits 0-2 ... A at bits 9-11, and bit 12 always set
@@ -16,6 +17,12 @@
 //! A field is 0-3 for memory component R/G/B/A, 4 for zero, 5 for one.
 
 use ash::vk;
+
+mod apply;
+pub use apply::{
+    DEPTH_BASE, STENCIL_BASE, code, code_of, compose, counts, enabled, enabled_from, from_code, note_shape,
+    note_view,
+};
 
 /// `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING`: R, G, B, A.
 pub const DEFAULT: u32 = 0x1688;
@@ -74,13 +81,23 @@ static NOT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// Counts an SRV description (`format`, `dimension`, `mapping` = words 0-2)
 /// whose mapping is not the identity, and logs the first ones and every
-/// power of two after: the mapping is not applied to the view.
+/// power of two after: the mapping is applied to the view only under
+/// `VICTORY_SRV_SWIZZLE=1` ([`enabled`]).
 pub fn note_srv(format: u32, dimension: u32, mapping: u32) {
     if is_identity(mapping) {
         return;
     }
     let n = NOT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n <= 16 || n.is_power_of_two() {
+    if (n <= 16 || n.is_power_of_two()) && enabled() {
+        tracing::info!(
+            n,
+            format,
+            dimension,
+            mapping = format_args!("{mapping:#x}"),
+            swizzle = ?decode(mapping),
+            "an SRV asks for a component mapping: applied (VICTORY_SRV_SWIZZLE=1)"
+        );
+    } else if n <= 16 || n.is_power_of_two() {
         tracing::info!(
             n,
             format,
