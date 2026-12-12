@@ -230,9 +230,12 @@ pub(crate) fn log_queue_depth() {
     let each: Vec<u64> = lanes.iter().map(|l| pending(*l)).collect();
     let total: u64 = each.iter().sum();
     let [probe_hits, probe_misses, ..] = super::giant_probe::counts();
+    let (wanted, deferred) = super::async_make::pending_split();
     tracing::info!(
         frame = crate::frame::current(),
         queued = total,
+        wanted,
+        deferred,
         pending_binds = super::vulkan::pending(),
         fast = each[0],
         lighting = each[1],

@@ -34,6 +34,10 @@ pub(crate) const AGED_EVERY: u64 = 4;
 pub(crate) const MAX_URGENCY: u64 = 64;
 /// What one bind in a pass that reaches the presented frame adds.
 pub(crate) const PRESENTED_WEIGHT: u64 = 4;
+/// Tier (`priority >> 24`) from which a job is deferred work: `compute`'s
+/// `RAYTRACING_PENALTY` (1 << 30) puts ray-tracing resolves, screen probes and
+/// GPU particles here, behind every lit-world pass by design.
+pub(crate) const DEFERRED_TIER: usize = 64;
 
 /// Records that a bind found its pipeline not made: a draw/dispatch dropped.
 pub(crate) fn note_blocked(counter: &AtomicU64, presented: bool) {
@@ -92,6 +96,15 @@ impl Queue {
 
     pub(super) fn len(&self) -> usize {
         self.front.len() + self.jobs.len()
+    }
+
+    /// `(wanted, deferred)`: queued jobs a bind is waiting for (front jobs and
+    /// any with a blocked bind counted), and jobs in the deferred tier
+    /// ([`DEFERRED_TIER`]: ray tracing, screen probes, GPU particles).
+    pub(super) fn split(&self) -> (usize, usize) {
+        let wanted = self.front.len() + self.jobs.iter().filter(|e| !e.unwanted()).count();
+        let deferred = self.jobs.iter().filter(|e| e.priority >> 24 >= DEFERRED_TIER).count();
+        (wanted, deferred)
     }
 
     pub(super) fn push_front(&mut self, job: Job) {
@@ -304,6 +317,19 @@ mod tests {
         push(&mut q, (64 << 24) + 1_200_000, Some(Arc::new(AtomicU64::new(4))), "bound-rt");
         drain(&mut q);
         assert_eq!(*order.lock(), ["primed-critical", "bound-rt"]);
+    }
+
+    #[test]
+    fn the_split_counts_wanted_and_deferred_jobs() {
+        let _serial = crate::test_serial::lock();
+        let mut q = Queue::bound_first();
+        let asked = Arc::new(AtomicU64::new(3));
+        q.push((64 << 24) + 1_200_000, Some(Arc::clone(&asked)), Box::new(|| {}));
+        q.push((64 << 24) + 900_000, Some(Arc::new(AtomicU64::new(0))), Box::new(|| {}));
+        q.push(40_000, Some(asked), Box::new(|| {}));
+        q.push(50_000, None, Box::new(|| {}));
+        q.push_front(Box::new(|| {}));
+        assert_eq!(q.split(), (3, 2), "front + two asked-for; two ray-tracing tier");
     }
 
     #[test]

@@ -69,9 +69,7 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    fn index(self) -> usize {
-        self as usize
-    }
+    fn index(self) -> usize { self as usize }
 
     fn name(self) -> &'static str {
         match self {
@@ -366,9 +364,13 @@ pub(crate) fn active() -> usize {
 
 /// Current queued job count for `lane` (excluding jobs currently running on workers).
 pub(crate) fn pending(lane: Lane) -> u64 {
-    POOLS[lane.index()]
-        .get()
-        .map_or(0, |pool| pool.queue.lock().len() as u64)
+    POOLS[lane.index()].get().map_or(0, |pool| pool.queue.lock().len() as u64)
+}
+
+/// `(wanted, deferred)` queued on the foreground lanes (`Queue::split`).
+pub(crate) fn pending_split() -> (u64, u64) {
+    let each = FOREGROUND.map(|l| POOLS[l.index()].get().map_or((0, 0), |p| p.queue.lock().split()));
+    each.iter().fold((0, 0), |(w, d), &(a, b)| (w + a as u64, d + b as u64))
 }
 
 /// Runs `job` on a worker of `lane`, in the order that lane's jobs arrive.
@@ -475,9 +477,7 @@ pub(crate) fn p99_exceeds_budget() -> bool {
     P99_US.load(Ordering::Relaxed) > P99_BUDGET_US
 }
 
-pub(crate) fn set_idle_priority() {
-    crate::host_os::idle_priority();
-}
+pub(crate) fn set_idle_priority() { crate::host_os::idle_priority() }
 
 fn low_latency_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
