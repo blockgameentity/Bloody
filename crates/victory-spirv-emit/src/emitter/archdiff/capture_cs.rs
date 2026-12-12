@@ -9,6 +9,13 @@
 //! dispatch after it in its submission up to the first `last` (a chain: each sees what the
 //! previous ones stored, an indirect dispatch reads its group counts from that memory), then the
 //! indirect mesh-draw arguments of the rest of the submission as the chain left them.
+//!
+//! After each dispatch the most-missed pages are explained (`ARCHDIFF_MISSES=<n>`, default 6;
+//! `capture_miss::explain`): inside the guard table or not, which GPU import, and the nearest
+//! captured window. `ARCHDIFF_MISS_TRACE=<n>` prints the loads before the first miss of `n` pages.
+//! A miss outside every import is what the GPU's guard refuses too (zero on both); a miss inside a
+//! physical chunk (`phys.rs`, imported whole) but outside every title window is bytes the GPU
+//! reads and the capture does not hold, because no title address shows them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -26,6 +33,9 @@ struct Recording {
     cap: Captured,
     /// `ARCHDIFF_TRACE=<hash prefix>`: loads left to print for the job running now.
     trace_left: usize,
+    /// `ARCHDIFF_MISS_TRACE=<n>`: the loads before a miss, printed for the first `n` missed pages.
+    recent: std::collections::VecDeque<(usize, u64, u32, u64)>,
+    miss_said: std::collections::HashSet<u64>,
     written: HashMap<u64, u8>,
     stores: Vec<(usize, u64, u32, u64)>,
 }
@@ -49,6 +59,19 @@ impl Hooks for Recording {
             self.trace_left -= 1;
             let after = if over && v != base { format!(" (after the frame {base:#x})") } else { String::new() };
             println!("    load inv {} {address:#x} x{bytes} = {v:#x}{after}", self.cap.current);
+        }
+        let missed = self.cap.miss_pages.contains_key(&(address & !0xfff)) && !over;
+        if missed && self.miss_said.len() < env("ARCHDIFF_MISS_TRACE", 0) as usize && self.miss_said.insert(address & !0xfff) {
+            println!("    miss {address:#x} x{bytes} by inv {}; its loads before:", self.cap.current);
+            for &(inv, a, n, x) in self.recent.iter().skip(self.recent.len().saturating_sub(24)) {
+                println!("      inv {inv} {a:#x} x{n} = {x:#x}");
+            }
+        }
+        if !(0x7000_0000..0x7002_0000).contains(&address) {
+            if self.recent.len() >= 48 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((self.cap.current, address, bytes, v));
         }
         v
     }
@@ -225,7 +248,7 @@ fn capture_cs() {
         open.meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
     ranges.sort();
     println!("submission {si}: {} dispatches in the chain, {} indirect mesh draws after it", jobs.len(), draws.len());
-    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, written: HashMap::new(), stores: Vec::new() };
+    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), written: HashMap::new(), stores: Vec::new() };
     // Root targets as they were at submission (`Meta::host_data`, what a replay writes back): the
     // memory sections were read after the frame, when the title may have rewritten them.
     let meta = rec.cap.open.meta.clone();
@@ -292,6 +315,7 @@ fn capture_cs() {
             rec.cap.first_miss.take(),
             t0.elapsed().as_secs_f32()
         );
+        super::capture_miss::explain(&mut rec.cap, env("ARCHDIFF_MISSES", 6) as usize);
     }
     let mut nonzero = 0;
     for (k, (ci, a)) in draws.iter().enumerate() {
