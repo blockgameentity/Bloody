@@ -1,9 +1,12 @@
 //! A front-end style menu button ("Video Settings"), drawn in the title's
-//! own idiom: a flat bar that is dark with a thin light border at rest and
-//! turns solid white with dark text when hovered or focused, like the
-//! highlighted entry of the title's menus.
+//! own idiom (its LEGAL NOTICES "Next" button and list entries): at rest a
+//! 2 px white frame around the label in the title's text face; focused or
+//! hovered it is the title's selected entry, a white bar fading to the right
+//! with dark text. The shortcut sits at the right edge as the title's own
+//! glyph (LB RB) or its white key pill (O).
 
-use super::{ButtonGlyph, Color, GlyphAtlas, OverlayDrawList, PromptHitRect, ui_scale};
+use super::controller_diagram::ControllerStyle;
+use super::{ButtonGlyph, Color, Face, GlyphAtlas, OverlayDrawList, PromptHitRect, ui_scale};
 
 /// Interaction state of a [`OverlayDrawList::push_menu_button`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +29,8 @@ pub struct ButtonSlot {
     pub top: f32,
 }
 
-const TEXT_DARK: Color = Color::rgba(0.07, 0.07, 0.09, 1.0);
+const TEXT_DARK: Color = Color::rgba(0.11, 0.08, 0.13, 1.0);
+const WHITE: Color = Color::rgba(1.0, 1.0, 1.0, 1.0);
 
 impl OverlayDrawList {
     /// Draws the button and returns its clickable rectangle.
@@ -43,43 +47,63 @@ impl OverlayDrawList {
             return PromptHitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
         }
         let scale = ui_scale(viewport);
-        let text_scale = scale * 1.0;
-        let pad_x = 22.0 * scale;
-        let hint_scale = scale * 0.7;
-        let text_w = atlas.measure_width(label, text_scale);
-        let hint_w = atlas.measure_width(hint.label(), hint_scale * 0.82) + 16.0 * hint_scale;
-        let w = (pad_x * 2.0 + text_w + 28.0 * scale + hint_w).max(280.0 * scale).round();
-        let h = (atlas.line_height * text_scale + 22.0 * scale).round();
-        let x = (56.0 * scale).round();
+        let text_scale = scale * 0.95;
+        let pad_x = 18.0 * scale;
+        let h = (64.0 * scale).round();
+        let d = (30.0 * scale).round();
+        let hint_w = self.measure_hint(atlas, hint, d);
+        let text_w = atlas.measure_in(Face::Body, label, text_scale);
+        let w = (pad_x * 2.0 + text_w + 24.0 * scale + hint_w).max(440.0 * scale).round();
+        let x = (32.0 * scale).round().max((viewport.0 as f32 * 0.017).round());
         let y = (viewport.1 as f32 * slot.top).round().min(viewport.1 as f32 - h - 8.0 * scale);
+        let t = (2.0 * scale).round().max(1.0);
 
-        let (fill, text, border) = match state {
-            ButtonState::Normal => (
-                Color::rgba(0.04, 0.04, 0.06, 0.74),
-                Color::TEXT,
-                Some(Color::rgba(0.96, 0.96, 0.98, 0.55)),
-            ),
-            ButtonState::Hovered => (Color::rgba(0.96, 0.96, 0.98, 0.95), TEXT_DARK, None),
-            ButtonState::Focused => (
-                Color::rgba(0.04, 0.04, 0.06, 0.82),
-                Color::TEXT,
-                Some(Color::rgba(0.96, 0.96, 0.98, 0.95)),
-            ),
-            ButtonState::Pressed => (Color::rgba(0.78, 0.78, 0.82, 0.95), TEXT_DARK, None),
+        let lit = matches!(state, ButtonState::Hovered | ButtonState::Focused);
+        let text = match state {
+            ButtonState::Normal => WHITE,
+            _ => TEXT_DARK,
         };
-        self.push_rect(atlas, x, y, w, h, fill);
-        if let Some(b) = border {
-            let t = if state == ButtonState::Focused { 3.0 * scale } else { 2.0 * scale }.round().max(1.0);
-            self.push_rect(atlas, x, y, w, t, b);
-            self.push_rect(atlas, x, y + h - t, w, t, b);
-            self.push_rect(atlas, x, y, t, h, b);
-            self.push_rect(atlas, x + w - t, y, t, h, b);
+        match state {
+            // A faint shade keeps the frame readable on a bright picture.
+            ButtonState::Normal => self.push_rect(atlas, x, y, w, h, Color::rgba(0.0, 0.0, 0.0, 0.28)),
+            ButtonState::Pressed => self.push_rect(atlas, x, y, w, h, Color::rgba(0.8, 0.78, 0.82, 0.96)),
+            _ => fade(self, atlas, x, y, w, h, if state == ButtonState::Focused { 0.3 } else { 0.55 }),
         }
-        self.push_text(atlas, x + pad_x, y + (h - atlas.line_height * text_scale) * 0.5, text_scale, text, label);
-        let hint_h = (atlas.line_height * hint_scale * 0.92).round();
-        let hx = x + w - pad_x * 0.75 - hint_w;
-        self.push_button(atlas, hx, y + (h - hint_h) * 0.5, hint_scale, hint);
+        let frame = if lit { WHITE.with_alpha(0.55) } else { WHITE };
+        self.push_rect(atlas, x, y, w, t, frame);
+        self.push_rect(atlas, x, y + h - t, w, t, frame);
+        self.push_rect(atlas, x, y + t, t, h - 2.0 * t, frame);
+        self.push_rect(atlas, x + w - t, y + t, t, h - 2.0 * t, frame);
+        let ty = y + (h - atlas.line_height * text_scale) * 0.5;
+        self.push_text_in(atlas, Face::Body, x + pad_x, ty, text_scale, text, label);
+        self.push_hint(atlas, hint, x + w - pad_x - hint_w, y + h * 0.5, d);
         PromptHitRect { x, y, w, h }
+    }
+
+    fn measure_hint(&self, atlas: &GlyphAtlas, hint: ButtonGlyph, d: f32) -> f32 {
+        let mut probe = OverlayDrawList::new();
+        probe
+            .push_glyph(ControllerStyle::Xbox, hint, 0.0, 0.0, d)
+            .unwrap_or_else(|| probe.push_title_button(atlas, 0.0, 0.0, d, hint.label()))
+    }
+
+    fn push_hint(&mut self, atlas: &GlyphAtlas, hint: ButtonGlyph, x: f32, cy: f32, d: f32) {
+        if self.push_glyph(ControllerStyle::Xbox, hint, x, cy, d).is_none() {
+            self.push_title_button(atlas, x, cy, d, hint.label());
+        }
+    }
+}
+
+/// The title's selected-entry bar: opaque white on the left, fading to `end` alpha on the right.
+fn fade(list: &mut OverlayDrawList, atlas: &GlyphAtlas, x: f32, y: f32, w: f32, h: f32, end: f32) {
+    let steps = ((w / 6.0).round() as usize).clamp(8, 160);
+    let edge = |i: usize| (x + w * i as f32 / steps as f32).round();
+    for i in 0..steps {
+        let t = (i as f32 + 0.5) / steps as f32;
+        let k = ((t - 0.3) / 0.7).clamp(0.0, 1.0);
+        let a = 0.97 * (1.0 + (end - 1.0) * k * k * (3.0 - 2.0 * k));
+        let (x0, x1) = (edge(i), edge(i + 1));
+        list.push_rect(atlas, x0, y, x1 - x0, h, WHITE.with_alpha(a));
     }
 }
 

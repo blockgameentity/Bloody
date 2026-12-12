@@ -33,6 +33,8 @@ pub struct Font {
     pub descent: f32,
     pub leading: f32,
     pub glyphs: BTreeMap<u16, Glyph>,
+    /// Glyph codes in file order (static text names glyphs by this index).
+    pub codes: Vec<u16>,
     pub kerning: BTreeMap<(u16, u16), f32>,
 }
 
@@ -206,6 +208,7 @@ fn parse_font2(body: &[u8], v3: bool) -> Option<Font> {
             }
         }
     }
+    font.codes = codes.clone();
     for (i, shape) in shapes.into_iter().enumerate() {
         font.glyphs.insert(
             codes[i],

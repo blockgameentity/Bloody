@@ -233,6 +233,19 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// Tells the screen tracker when the title receives a new confirm press (A on
+/// any pad or on the keyboard's stand-in pad): the start screen ends there
+/// (`victory_gpu::screen::tracker`).
+fn note_confirm_edge(pads: &[Option<PadState>], keys: &[KeyState]) {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let down = pads.iter().flatten().any(|p| p.buttons & A != 0) || fallback(keys).buttons & A != 0;
+    if down && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        victory_gpu::screen::note_confirm();
+    } else if !down {
+        HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     #[cfg(windows)]
     if let Some(state) = mnk::sample() {
@@ -575,6 +588,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse())
         };
+        note_confirm_edge(&pads, &keys);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);

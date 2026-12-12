@@ -166,14 +166,30 @@ pub fn choose(fonts: &[(String, Font)]) -> Option<&Font> {
         })
 }
 
+/// The title's text face (its menus' list entries and body copy), the body face of the atlas:
+/// `VICTORY_UI_BODY_FONT_NAME` (substring) if set, else the first of [`BODY`] that was captured.
+pub fn choose_body(fonts: &[(String, Font)]) -> Option<&Font> {
+    let want = std::env::var("VICTORY_UI_BODY_FONT_NAME").ok().map(|s| s.to_lowercase());
+    let usable = || fonts.iter().map(|(_, f)| f).filter(|f| ascii_count(f) >= GLYPH_COUNT - 6);
+    if let Some(w) = want {
+        return usable().find(|f| f.name.to_lowercase().contains(&w));
+    }
+    BODY.iter().find_map(|b| usable().find(|f| f.name == *b))
+}
+
+/// Text faces, in order of preference (the legal and settings pages set their entries in the first).
+const BODY: [&str; 2] = ["robin_pro_regular", "futura_book"];
+
 /// Builds the overlay atlas from the captured font, `None` when there is no capture.
 pub fn load_atlas(dir: &Path, pixel_height: u32) -> Option<GlyphAtlas> {
     let fonts = fonts_in(dir);
     let font = choose(&fonts)?;
-    let atlas = GlyphAtlas::build_from(
+    let body = choose_body(&fonts).filter(|b| b.name != font.name);
+    let atlas = GlyphAtlas::build_faces(
         pixel_height,
         super::atlas::FontSource::TitleUi(font.name.clone()),
         |ch| super::swf_raster::rasterize(font, ch, pixel_height),
+        body.map(|b| move |ch| super::swf_raster::rasterize(b, ch, pixel_height)),
     );
     (atlas.glyph('A').width > 0.0).then_some(atlas)
 }

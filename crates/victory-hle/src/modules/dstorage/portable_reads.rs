@@ -57,6 +57,7 @@ pub(super) fn lap(phase: Phase, start: Instant) -> Instant {
 
 /// Counts the bytes a read took from its source and gave its destination.
 pub(super) fn bytes(source: usize, destination: usize) {
+    victory_gpu::screen::note_title_io(destination as u64);
     BYTES_IN.0.fetch_add(source as u64, Ordering::Relaxed);
     BYTES_OUT.0.fetch_add(destination as u64, Ordering::Relaxed);
 }

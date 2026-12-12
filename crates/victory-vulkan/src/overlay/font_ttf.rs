@@ -338,6 +338,7 @@ pub fn build_from_bytes(data: &[u8], pixel_height: u32) -> Option<GlyphAtlas> {
         glyphs,
         pixels,
         source: FontSource::BuiltInSans,
+        body: None,
     })
 }
 

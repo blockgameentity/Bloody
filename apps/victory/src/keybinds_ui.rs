@@ -6,7 +6,7 @@ use std::time::Instant;
 use victory_remap::{Bindings, Button, Key, SwapOffer};
 use victory_vulkan::overlay::{
     ButtonGlyph, Color, ControlId, ControllerDiagramState, ControllerStyle, DiagramRect,
-    GlyphAtlas, OverlayDrawList, detect_controller_style, pill_rect, ui_scale,
+    Face, GlyphAtlas, OverlayDrawList, detect_controller_style, pill_rect, ui_scale,
 };
 
 use crate::ux_polish::{ActiveInputDevice, ToastQueue, active_input_device};
@@ -343,34 +343,43 @@ impl KeybindsUi {
 
         // Controller Style: Auto | Xbox | PlayStation selector pill (row 0)
         let style_txt = format!("Controller Style: {}", self.style_mode.label());
-        let sw = atlas.measure_width(&style_txt, scale * 0.78) + 24.0 * scale;
+        let sw = atlas.measure_in(Face::Body, &style_txt, scale * 0.78) + 24.0 * scale;
         let sx = x + w - sw - 16.0 * scale;
         let sy = y + 10.0 * scale;
         let selected = self.selected_idx == 0;
         let (fill, ink) = match (bare, selected) {
             (true, true) => (Color::rgba(1.0, 1.0, 1.0, 0.95), Color::rgba(0.11, 0.08, 0.13, 1.0)),
-            (true, false) => (Color::rgba(1.0, 1.0, 1.0, 0.10), Color::TEXT),
+            (true, false) => (Color::rgba(0.0, 0.0, 0.0, 0.2), Color::TEXT),
             (false, _) => (Color::ROW_SELECTED, Color::TEXT),
         };
         if selected && !bare {
             list.push_rect(atlas, sx - 2.0, sy - 2.0, sw + 4.0, 28.0 * scale + 4.0, Color::ACCENT);
         }
-        list.push_rect(atlas, sx, sy, sw, 28.0 * scale, fill);
-        list.push_text(atlas, sx + 12.0 * scale, sy + 4.0 * scale, scale * 0.78, ink, &style_txt);
+        let sh = 30.0 * scale;
+        list.push_rect(atlas, sx, sy, sw, sh, fill);
+        if bare && !selected {
+            // The title's secondary button: a white frame.
+            let t = (1.5 * scale).round().max(1.0);
+            let c = Color::rgba(1.0, 1.0, 1.0, 0.85);
+            list.push_rect(atlas, sx, sy, sw, t, c);
+            list.push_rect(atlas, sx, sy + sh - t, sw, t, c);
+            list.push_rect(atlas, sx, sy + t, t, sh - 2.0 * t, c);
+            list.push_rect(atlas, sx + sw - t, sy + t, t, sh - 2.0 * t, c);
+        }
+        let ty = sy + (sh - atlas.line_height * scale * 0.78) * 0.5;
+        list.push_text_in(atlas, Face::Body, sx + 12.0 * scale, ty, scale * 0.78, ink, &style_txt);
 
         if self.pending_conflict.is_some() {
             let glyph = swap_prompt_glyph(device, self.effective_style());
             let px = x + 18.0 * scale;
-            let py = y + h - 32.0 * scale;
-            let bw = list.push_button(atlas, px, py, scale * 0.80, glyph);
-            list.push_text(
-                atlas,
-                px + bw + 8.0 * scale,
-                py + 2.0 * scale,
-                scale * 0.78,
-                Color::ACCENT,
-                "Swap",
-            );
+            let cy = y + h - 18.0 * scale;
+            let d = (28.0 * scale).round();
+            let bw = match list.push_glyph(self.effective_style(), glyph, px, cy, d) {
+                Some(w) => w,
+                None => list.push_title_button(atlas, px, cy, d, glyph.label()),
+            };
+            let ts = scale * 0.85;
+            list.push_text(atlas, px + bw + 8.0 * scale, cy - atlas.line_height * ts * 0.5, ts, Color::ACCENT, "SWAP");
         }
     }
 
@@ -390,7 +399,7 @@ impl KeybindsUi {
             return true;
         }
         for (i, id) in ControlId::ALL.iter().enumerate() {
-            let p = pill_rect(rect, *id);
+            let p = pill_rect(rect, self.effective_style(), *id);
             if px >= p.x && px <= p.x + p.w && py >= p.y && py <= p.y + p.h {
                 let again = self.selected_idx == i + 1;
                 self.selected_idx = i + 1;
@@ -485,11 +494,11 @@ mod tests {
         let xb_list = render_mode(ActiveInputDevice::Gamepad, ControllerStyleMode::Xbox);
         let ps_list = render_mode(ActiveInputDevice::Gamepad, ControllerStyleMode::PlayStation);
 
-        assert!(xb_list.quads.iter().any(|q| q.color == ButtonGlyph::X.tint()));
-        assert!(!xb_list.quads.iter().any(|q| q.color == ButtonGlyph::PsSquare.tint()));
-        assert!(ps_list.quads.iter().any(|q| q.color == ButtonGlyph::PsSquare.tint()));
-        assert!(!kb_list.quads.iter().any(|q| q.color == ButtonGlyph::X.tint()));
-        assert!(!kb_list.quads.iter().any(|q| q.color == ButtonGlyph::PsSquare.tint()));
+        // The prompt is the device's own glyph (a sprite, or the key pill without a sheet), so the
+        // three pictures differ.
+        assert_ne!(kb_list.quads, xb_list.quads);
+        assert_ne!(xb_list.quads, ps_list.quads);
+        assert!(xb_list.quads.iter().any(|q| q.color == Color::ACCENT), "SWAP label");
 
         // Gamepad X/Square (0x4000) triggers swap when conflict is pending.
         ui.handle_inputs(&[], ControlId::X.bit(), &mut toasts, now);

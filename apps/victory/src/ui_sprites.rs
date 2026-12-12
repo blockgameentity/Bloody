@@ -1,6 +1,8 @@
 //! The overlay's image sprites: controller diagrams and button glyphs.
 //!
-//! Committed fallback: the CC0 Xbox Series / PS5 set in
+//! Xbox glyphs: the title's own, rendered from its `input_icons.gfx` captured in
+//! the user's cache (`victory_vulkan::overlay::title_glyphs`), when present.
+//! Committed fallback (and the PlayStation style): the CC0 Xbox Series / PS5 set in
 //! `assets/input-prompts/` (see its README), embedded in the binary.
 //! Preferred when present and local-only (never committed): PNGs the user
 //! extracted from the title, in `<cache>/victory/ui-glyphs/<set>/<name>.png`
@@ -9,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use victory_vulkan::overlay::{SpriteImage, SpriteSheet, install_sprites};
+use victory_vulkan::overlay::{SpriteImage, SpriteSheet, install_sprites, title_glyphs};
 
 macro_rules! embed {
     ($set:literal: $($n:literal),* $(,)?) => {
@@ -48,6 +50,14 @@ fn decode(name: &str, bytes: &[u8]) -> Option<Decoded> {
     Some(Decoded { name: name.to_string(), w: info.width, h: info.height, rgba })
 }
 
+/// Size the title's glyphs are rendered at (longer side, px): a 4K prompt is ~64 px.
+const TITLE_GLYPH_PX: u32 = 96;
+
+/// `<cache>/ui-font` (the captured movies), as `title_font` finds it.
+fn title_glyph_dir() -> Option<PathBuf> {
+    victory_vulkan::overlay::title_font::default_dir()
+}
+
 fn glyph_dir() -> Option<PathBuf> {
     Some(crate::ui_font::user_base()?.join("ui-glyphs"))
 }
@@ -56,6 +66,15 @@ fn glyph_dir() -> Option<PathBuf> {
 /// the sheet. Returns how many sprites came from the local directory.
 pub fn install() -> usize {
     let mut all: Vec<Decoded> = XBOX.iter().chain(PS5).filter_map(|(n, b)| decode(n, b)).collect();
+    // The title's own Xbox glyphs (rendered from its captured `input_icons.gfx`) replace the CC0 ones.
+    let title = title_glyph_dir().map(|d| title_glyphs::cached_sprites(&d, TITLE_GLYPH_PX)).unwrap_or_default();
+    if !title.is_empty() {
+        tracing::info!(count = title.len(), "overlay: the title's own controller glyphs (input_icons.gfx)");
+    }
+    for (name, img) in title {
+        all.retain(|x| x.name != name);
+        all.push(Decoded { name, w: img.width, h: img.height, rgba: img.rgba });
+    }
     let mut local = 0;
     if let Some(dir) = glyph_dir() {
         for set in ["xbox", "ps5"] {
