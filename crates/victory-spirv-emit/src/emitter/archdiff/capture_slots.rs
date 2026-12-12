@@ -33,14 +33,25 @@ fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
 }
 
 #[test]
-#[ignore = "needs ARCHDIFF_CAPTURE, ARCHDIFF_SUB, ARCHDIFF_CMD and ARCHDIFF_TABLE"]
+#[ignore = "needs ARCHDIFF_CAPTURE, ARCHDIFF_SUB + ARCHDIFF_CMD (or ARCHDIFF_HASH) and ARCHDIFF_TABLE"]
 fn capture_slots() {
     let var = |n: &str| std::env::var(n).ok();
-    let (Some(path), Some(sub), Some(cmd), Some(table)) = (var("ARCHDIFF_CAPTURE"), var("ARCHDIFF_SUB"), var("ARCHDIFF_CMD"), var("ARCHDIFF_TABLE")) else {
+    let (Some(path), Some(table)) = (var("ARCHDIFF_CAPTURE"), var("ARCHDIFF_TABLE")) else {
         return;
     };
-    let (sub, cmd): (usize, usize) = (sub.parse().expect("ARCHDIFF_SUB"), cmd.parse().expect("ARCHDIFF_CMD"));
     let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    // `ARCHDIFF_HASH=<compute hash>[:n]`: the n-th (default first) dispatch of that program, in
+    // place of `ARCHDIFF_SUB` / `ARCHDIFF_CMD`.
+    let (sub, cmd): (usize, usize) = match var("ARCHDIFF_HASH") {
+        Some(h) => {
+            let (hash, n) = h.split_once(':').map_or((h.as_str(), 0), |(a, b)| (a, b.parse().expect("ARCHDIFF_HASH n")));
+            dispatch_of(&open, hash, n).unwrap_or_else(|| panic!("no dispatch {n} of {hash}"))
+        }
+        None => (
+            var("ARCHDIFF_SUB").expect("ARCHDIFF_SUB").parse().expect("ARCHDIFF_SUB"),
+            var("ARCHDIFF_CMD").expect("ARCHDIFF_CMD").parse().expect("ARCHDIFF_CMD"),
+        ),
+    };
     let meta = open.meta.clone();
     if std::env::var_os("ARCHDIFF_LIST").is_some() {
         for (i, c) in open.submissions[sub].iter().enumerate().take(cmd + 1) {
@@ -364,4 +375,26 @@ fn capture_image_texels() {
             println!("  {} distinct; top {:x?}", top.len(), &top[..top.len().min(20)]);
         }
     }
+}
+
+/// `(submission, command)` of the `want`-th dispatch of the compute program `hash`.
+fn dispatch_of(open: &Opened<File>, hash: &str, want: usize) -> Option<(usize, usize)> {
+    let mut seen = 0usize;
+    for (si, sub) in open.submissions.iter().enumerate() {
+        let mut bound = None::<u64>;
+        for (ci, c) in sub.iter().enumerate() {
+            if let CmdRec::BindPipeline { compute: true, pipeline, .. } = c {
+                bound = Some(*pipeline);
+            }
+            if matches!(c, CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. })
+                && open.meta.pipelines.iter().any(|p| Some(p.handle) == bound && p.stages.iter().any(|s| s.hash == hash))
+            {
+                if seen == want {
+                    return Some((si, ci));
+                }
+                seen += 1;
+            }
+        }
+    }
+    None
 }
