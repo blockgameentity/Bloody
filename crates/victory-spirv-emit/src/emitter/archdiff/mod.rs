@@ -28,6 +28,8 @@ mod tests_reference;
 mod tests_hazard;
 mod tests_wave_split;
 mod tests_xchg_banks;
+mod tests_switch_ab;
+mod tests_legacy_census;
 mod tests_spill;
 mod tests_swizzle;
 mod tests_vodka;

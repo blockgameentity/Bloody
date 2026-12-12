@@ -400,6 +400,9 @@ fn assemble<'a>(
     if crate::emitter::licm::enabled() {
         spirv = crate::emitter::licm::run(spirv, &roles);
     }
+    if crate::emitter::dead_calls::enabled() {
+        spirv = crate::emitter::dead_calls::run(spirv);
+    }
     crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
     (spirv, emitter)
 }

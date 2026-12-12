@@ -103,6 +103,8 @@ const KEYED: &[&str] = &[
     "VICTORY_RESOLVE_WRITE",
     // `1` (with `VICTORY_RESOLVE_LICM`, `VICTORY_GVN_SMEM`): invariant SMEM reads leave loops (`licm`).
     "VICTORY_LICM_SMEM",
+    // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
+    "VICTORY_DEAD_CALLS",
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",
