@@ -35,6 +35,7 @@ mod capture;
 mod capture_poison;
 mod capture_slots;
 mod capture_ps;
+mod capture_spirv;
 mod capture_wg;
 mod capture_cs;
 mod capture_gbuf;

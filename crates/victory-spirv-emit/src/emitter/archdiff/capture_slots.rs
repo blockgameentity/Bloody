@@ -152,6 +152,7 @@ fn capture_rt_writers() {
     let open = Opened::open(File::open(&path).expect("capture")).expect("open");
     for (s, sub) in open.submissions.iter().enumerate() {
         let (mut at, mut pipeline, mut masks, mut blend) = (None, 0u64, Vec::new(), Vec::new());
+        let (mut eqs, mut constants) = (Vec::<[i32; 6]>::new(), [0f32; 4]);
         for (i, c) in sub.iter().enumerate() {
             match c {
                 CmdRec::BeginTarget { color, .. } => {
@@ -165,6 +166,8 @@ fn capture_rt_writers() {
                 CmdRec::BindPipeline { compute: false, pipeline: p, .. } => pipeline = *p,
                 CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::WriteMask { masks: m, .. }) => masks.clone_from(m),
                 CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendEnable { enable, .. }) => blend.clone_from(enable),
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendEquation { equations, .. }) => eqs.clone_from(equations),
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendConstants(c)) => constants = *c,
                 CmdRec::Draw { .. }
                 | CmdRec::DrawIndexed { .. }
                 | CmdRec::DrawIndirect { .. }
@@ -176,7 +179,8 @@ fn capture_rt_writers() {
                 | CmdRec::MultiDrawIndexed { .. } => {
                     if let Some(k) = at {
                         let shaders = open.meta.pipelines.iter().find(|p| p.handle == pipeline).map(|p| p.label.clone()).unwrap_or_default();
-                        println!("  #{i} {} pipeline {pipeline:#x} {shaders} mask {:x?} blend {:?}", c.name(), masks.get(k), blend.get(k));
+                        // Equation: `[src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op]` (Vk enums).
+                        println!("  #{i} {} pipeline {pipeline:#x} {shaders} mask {:x?} blend {:?} eq {:?} constants {constants:?}", c.name(), masks.get(k), blend.get(k), eqs.get(k));
                     }
                 }
                 _ => {}
