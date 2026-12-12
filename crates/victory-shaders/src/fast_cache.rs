@@ -43,7 +43,6 @@ const DEBUG_PROBES: &[&str] = &[
 /// address, so slot 62 holds whatever the title put there and the guard
 /// dereferences it -- a title word used as a pointer, which is the shape of the
 /// `0x1813f?_00xxxxxx` faults this switch exists to explain.
-/// The switches that key a cached module in the fast cache.
 pub fn key_vars() -> &'static [&'static str] {
     PROBE_VARS
 }
@@ -58,8 +57,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VERTEX_TEST_ONLY",
     "VICTORY_SLICE_STAMP",
     "VICTORY_SHADER_LOOP_LIMIT",
-    // What `emit::loop_limit` reads; the one above is read by nothing (a limit got the cached 65,535 bound).
-    "VICTORY_LOOP_LIMIT",
+    "VICTORY_LOOP_LIMIT", // What `emit::loop_limit` reads; the one above is read by nothing.
     "VICTORY_PTR_CHECK",
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
@@ -77,14 +75,16 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare keeps stale mask bits (`guard`).
+    // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare keeps stale mask bits (`guard`);
+    // a lane mask's scalar op on the dwords as data, a wave32 count/ff1 of a mask its bits (`mask_bits`).
     "VICTORY_GATHER",
     "VICTORY_CMP_MASK_ZERO",
+    "VICTORY_MASK_BITS",
+    "VICTORY_BCNT32",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",
-    // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).
-    "VICTORY_OFFSET_CLAMP",
+    "VICTORY_OFFSET_CLAMP", // `1`: byte offsets keep the 64 MiB fence under the pointer guard.
     "VICTORY_PTR_COUNT",
     // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
     "VICTORY_UAV_TEX_BUFFER",

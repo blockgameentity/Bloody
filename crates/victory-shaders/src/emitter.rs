@@ -149,6 +149,10 @@ const KEYED: &[&str] = &[
     "VICTORY_GATHER",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).
     "VICTORY_CMP_MASK_ZERO",
+    // `0`: a lane mask's scalar op works on the dwords as data, not the lane bits (`emitter/mask_bits.rs`).
+    "VICTORY_MASK_BITS",
+    // `0`: a wave32 `s_bcnt1_i32_b32` of a saved lane mask counts the dword's bits (`emitter/mask_bits.rs`).
+    "VICTORY_BCNT32",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",
