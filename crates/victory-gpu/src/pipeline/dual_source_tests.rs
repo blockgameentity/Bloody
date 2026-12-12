@@ -105,3 +105,34 @@ fn a_dual_source_block_writes_target_zero_only() {
     let masks = block.iter().find_map(|c| match c { DynamicState::ColorWriteMask { masks, .. } => Some(masks.clone()), _ => None }).unwrap();
     assert!(masks.iter().all(|m| *m == vk::ColorComponentFlags::RGBA));
 }
+
+/// The bind's variant (its key, `wanted`) and the block a list sends for the same state agree on
+/// every `CB_BLEND0_CONTROL` word: a pipeline without `Location 0 Index 1` is never drawn with an
+/// `SRC1_*` factor on target 0, and the dual variant never without one (b4/b5 hang audit).
+#[test]
+fn the_variant_and_the_dynamic_equation_agree_for_every_blend_word() {
+    let _serial = crate::test_serial::lock();
+    use victory_vulkan::dynamic::DynamicState;
+    let bind = || Some((victory_vulkan::stream::Command::Barrier(Vec::new()), std::sync::Arc::from([])));
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut duals = 0;
+    for k in 0..20_000u32 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        // Factors 0..31 in each field, blending on, separate alpha on half the time.
+        let word = if k < 32 { 1 | k << 8 | 1 << 30 } else { (x as u32) | 1 << 30 };
+        for colors in [1usize, 3] {
+            let state = State { bind: bind(), blend_rest: std::sync::Arc::from([word, word]), ..with_blend(Some(word)) };
+            let Some(block) = super::super::dynamic::block_in(&state, colors, false) else { continue };
+            let eqs = block
+                .iter()
+                .find_map(|c| match c { DynamicState::ColorBlendEquation { equations, .. } => Some(equations.clone()), _ => None })
+                .unwrap();
+            assert_eq!(eqs[0].reads_src1(), wanted(&state), "word {word:#x}");
+            assert!(eqs[1..].iter().all(|e| !e.reads_src1()), "word {word:#x}: SRC1 on a target past 0");
+            duals += usize::from(wanted(&state));
+        }
+    }
+    assert!(duals > 0 || !supported(), "the sweep reached dual-source words");
+}
