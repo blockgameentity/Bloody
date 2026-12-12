@@ -133,6 +133,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   64 MiB as zero (found on the CPU with `archdiff::capture_cs`). Unclamped under the pointer guard
   (`VICTORY_OFFSET_CLAMP=1` = old): indirect mesh draws with non-zero args 6.3 % -> 12.9 %, palm tree and street
   detail in G-buffer RT0. Building walls are still black in RT0.
+- **Native write masks (`CB_TARGET_MASK`), 2026-12-12, CPU-proved only.** Archive-built pipelines wrote every channel of
+  every target, so blended G-buffer overlays (pass #23) could overwrite RT0.a = the material id. Where the mask sits in
+  the `0x4005d8xx` block is not known offline (state blocks are made at run time: not in `shaders.rpf`, its unpacked
+  containers, the exe or a vcap). Each run's **write-mask census** finds it per block layout (`tail_end` 0x11c vertex,
+  0x170 mesh) against each pixel program's own `CB_SHADER_MASK` (native header 0x13c) and applies it (dynamic
+  `vkCmdSetColorWriteMaskEXT`; no pipeline key, no retranslation, no re-warm). Read the log: `write-mask census:` lines
+  (per-layout rates and verdict), `CB_TARGET_MASK found at tail_end - N` (applied) or `not located` (every channel),
+  `write mask: a multi-target pipeline keeps RT0 channels: ...` (G-buffer pipelines with RT0 != 0xf), `write masks:`
+  summary (RT0 histogram). `VICTORY_TARGET_MASK=0` = old (every channel), `=<N>` = fixed position; frame dumps show
+  each pass's `writes=[...]`.
 - **Update 2026-12-12 (`dl1`, `bs3` capture; supersedes "tile classification" below as the first thing to fix).**
   (1) **The lit HDR target holds only red**: pass `VS_TiledLighting`/`TL_PS_*` (`#72`) has channel maxima R 1, G 0, B 0
   in every plain run since at least 2026-12-11 15:50 (and `#88..#92` copy it); with `VICTORY_FRAGMENT_TEST=id` all
