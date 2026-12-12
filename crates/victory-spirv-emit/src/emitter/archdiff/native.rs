@@ -525,7 +525,10 @@ impl Native<'_> {
             Dest::Sgpr => {
                 let d = dst.ok_or("ref: no destination")?;
                 if info.pair {
-                    self.write64(&d, out.scalar as u64 | (out.pair & 0xffff_ffff) << 32)?;
+                    // `pair` is the whole 64-bit result (`alu::scalar::pair_value`); its low word is
+                    // `scalar`. (It was `scalar | (pair & 0xffff_ffff) << 32`: the low word written
+                    // into both halves, so every mask op whose halves differ was wrong here.)
+                    self.write64(&d, out.pair)?;
                 } else {
                     self.write32(&d, out.scalar)?;
                 }

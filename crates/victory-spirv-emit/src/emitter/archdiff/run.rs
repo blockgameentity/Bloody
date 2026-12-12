@@ -85,6 +85,15 @@ pub(super) fn texel_constant() -> Option<[f32; 4]> {
     Some(out)
 }
 
+/// `ARCHDIFF_TEXEL_LANES=<hex u64>`: only the console lanes whose bit is set (lane = invocation
+/// index mod 64 in a whole-workgroup run) read [`texel`]; the others read zero, on both sides
+/// (unset: every lane reads it). A ballot over a texel test then has a shape.
+pub(super) fn texel_lane_on(lane: usize) -> bool {
+    let Ok(v) = std::env::var("ARCHDIFF_TEXEL_LANES") else { return true };
+    let v = v.trim().trim_start_matches("0x").replace('_', "");
+    u64::from_str_radix(&v, 16).map_or(true, |m| m >> (lane % 64) & 1 != 0)
+}
+
 pub(super) fn silence_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
