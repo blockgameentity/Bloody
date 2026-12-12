@@ -60,7 +60,7 @@ fn capture_slots() {
     if std::env::var_os("ARCHDIFF_LIST").is_some() {
         for (i, c) in open.submissions[sub].iter().enumerate().take(cmd + 1) {
             match c {
-                CmdRec::PushDescriptorBuffer { .. } | CmdRec::SetDescriptorOffsets { .. } | CmdRec::BindDescriptorSets { .. } | CmdRec::PushConstants { .. } => println!("  #{i} {c:x?}"),
+                CmdRec::PushDescriptorBuffer { .. } | CmdRec::SetDescriptorOffsets { .. } | CmdRec::BindDescriptorSets { .. } | CmdRec::PushConstants { .. } | CmdRec::Dynamic(_) | CmdRec::BeginTarget { .. } | CmdRec::BindPipeline { .. } | CmdRec::Draw { .. } => println!("  #{i} {c:x?}"),
                 _ => println!("  #{i} {}", c.name()),
             }
         }
@@ -139,6 +139,49 @@ fn capture_slots() {
         );
         println!("  block[{slot}]={base:#x} +{off:#x} {}: words {w:08x?} -> slot {tex} (enc {enc:#x}): {what}", if uav { "uav" } else { "srv" });
         println!("      {}", super::capture_ps::describe_t(&w));
+    }
+}
+
+/// `ARCHDIFF_RT=<image handle>`: every pass of the capture that renders into the image, with the
+/// attachment index it has there, and each draw's pipeline, write masks and blend enables.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_RT"]
+fn capture_rt_writers() {
+    let (Ok(path), Ok(image)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_RT")) else { return };
+    let image = u64::from_str_radix(image.trim_start_matches("0x"), 16).expect("image handle");
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    for (s, sub) in open.submissions.iter().enumerate() {
+        let (mut at, mut pipeline, mut masks, mut blend) = (None, 0u64, Vec::new(), Vec::new());
+        for (i, c) in sub.iter().enumerate() {
+            match c {
+                CmdRec::BeginTarget { color, .. } => {
+                    at = color.iter().position(|a| a.0 == image);
+                    if let Some(k) = at {
+                        let formats: Vec<i32> = color.iter().map(|a| a.2).collect();
+                        println!("sub {s} #{i}: pass with the image as attachment {k} of formats {formats:?}");
+                    }
+                }
+                CmdRec::EndRendering => at = None,
+                CmdRec::BindPipeline { compute: false, pipeline: p, .. } => pipeline = *p,
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::WriteMask { masks: m, .. }) => masks.clone_from(m),
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendEnable { enable, .. }) => blend.clone_from(enable),
+                CmdRec::Draw { .. }
+                | CmdRec::DrawIndexed { .. }
+                | CmdRec::DrawIndirect { .. }
+                | CmdRec::DrawIndirectCount { .. }
+                | CmdRec::DrawMeshTasks { .. }
+                | CmdRec::DrawMeshTasksIndirect { .. }
+                | CmdRec::DrawMeshTasksIndirectCount { .. }
+                | CmdRec::MultiDraw { .. }
+                | CmdRec::MultiDrawIndexed { .. } => {
+                    if let Some(k) = at {
+                        let shaders = open.meta.pipelines.iter().find(|p| p.handle == pipeline).map(|p| p.label.clone()).unwrap_or_default();
+                        println!("  #{i} {} pipeline {pipeline:#x} {shaders} mask {:x?} blend {:?}", c.name(), masks.get(k), blend.get(k));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 

@@ -103,6 +103,18 @@ impl Native<'_> {
         let Fields::Image { data: Operand::Vector { reg, .. }, dmask, tfe: false, d16, dim, .. } = f else {
             return Err("ref: image_load operands".into());
         };
+        if self.wave.exec >> self.lane & 1 != 0
+            && !*d16
+            && let Some(t) = super::run::texel_constant()
+        {
+            // The channels the mask enables, in order, from the shared constant texel.
+            let mut k = 0u8;
+            for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
+                self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, t[c].to_bits())?;
+                k += 1;
+            }
+            return Ok(());
+        }
         if self.wave.exec >> self.lane & 1 != 0 {
             // `ARCHDIFF_TEXEL` (`run::texel`, zero by default): the channels `dmask` names, in order.
             // Only 2D (and 2D arrays, which the module reads through the 2D tag): the stamped fake
@@ -144,6 +156,28 @@ impl Native<'_> {
         let Some(dst @ Operand::Vector { .. }) = &v.dst else { return Err(format!("ref: destination of {name}")) };
         if let Some(word) = self.unfused_mad(name, v, dst)? {
             self.write32(dst, word)?;
+            return Ok(true);
+        }
+        // `v_cvt_f32_f16` without modifiers (an SDWA source select is fine): the half's exact
+        // float, so the half-float constants of a light (colours, directions) stay compared.
+        if name == "v_cvt_f32_f16"
+            && v.neg == 0
+            && v.abs == 0
+            && !v.clamp
+            && v.omod == 0
+            && v.dpp.is_none()
+            && v.opsel == 0
+            && v.sdwa.is_none_or(|s| s.dst_sel == 6)
+            && let Some(src) = v.src.first()
+        {
+            self.tainting = self.tainted(src);
+            let mut w = self.read(src)?;
+            if let Some(s) = v.sdwa {
+                w = super::native_src::sdwa_pick(w, s.src_sel[0], false);
+            }
+            if self.wave.exec >> self.lane & 1 != 0 {
+                self.write32(dst, half_to_f32(w as u16).to_bits())?;
+            }
             return Ok(true);
         }
         self.tainting = true;
@@ -202,4 +236,20 @@ impl Native<'_> {
         self.exports.push((self.lane, *target, channels));
         Ok(())
     }
+}
+
+/// IEEE half to float, exactly (denormals, infinities and NaNs included).
+pub(super) fn half_to_f32(h: u16) -> f32 {
+    let (sign, exp, man) = (u32::from(h >> 15), u32::from(h >> 10 & 0x1f), u32::from(h & 0x3ff));
+    let bits = match (exp, man) {
+        (0, 0) => sign << 31,
+        (0, m) => {
+            // Denormal: m * 2^-24, exact in f32.
+            let f = m as f32 * f32::from_bits(0x3380_0000);
+            return if sign != 0 { -f } else { f };
+        }
+        (0x1f, m) => sign << 31 | 0x7f80_0000 | m << 13,
+        (e, m) => sign << 31 | (e + 112) << 23 | m << 13,
+    };
+    f32::from_bits(bits)
 }

@@ -78,7 +78,15 @@ impl Mem {
         let lo = (h >> 8) as u32;
         // Mostly small integers, which stay valid as indices, offsets and counts when
         // a program feeds loaded words back into addresses; a minority are floats.
+        // `ARCHDIFF_FLOATS=1`: every datum a float (constant buffers of a pixel program are
+        // floats; small integers read as floats are denormals the console flushes).
+        let floats = std::env::var_os("ARCHDIFF_FLOATS").is_some();
         match h & 7 {
+            _ if floats => {
+                let sign = (lo >> 31) << 31;
+                let exp = 126 + (lo >> 20 & 3);
+                sign | (exp << 23) | ((lo & 0x3ff) << 13)
+            }
             0..=4 => lo & 0x3f,
             5 => (lo & 0xff) + 0x100,
             _ => {

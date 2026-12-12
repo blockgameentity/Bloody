@@ -67,6 +67,24 @@ impl Hooks for SimHooks {
     fn lane(&self) -> u32 {
         self.lane
     }
+    fn texel(&mut self, _op: u32, channel: u32) -> Option<f32> {
+        texel_constant().map(|t| t[channel as usize & 3])
+    }
+}
+
+/// `ARCHDIFF_TEXEL=r,g,b,a` (floats, or `0x` bit patterns): what every texture load or sample returns on both sides,
+/// channel by channel, in place of zero (a pixel program whose depth reads 0 takes its sky path).
+pub(super) fn texel_constant() -> Option<[f32; 4]> {
+    let v = std::env::var("ARCHDIFF_TEXEL").ok()?;
+    let mut out = [0.0; 4];
+    for (k, x) in v.split(',').take(4).enumerate() {
+        let x = x.trim();
+        out[k] = match x.strip_prefix("0x") {
+            Some(hex) => f32::from_bits(u32::from_str_radix(hex, 16).ok()?),
+            None => x.parse().ok()?,
+        };
+    }
+    Some(out)
 }
 
 pub(super) fn silence_panics() {

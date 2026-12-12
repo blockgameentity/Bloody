@@ -60,6 +60,7 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
                 skip -= 1;
                 continue;
             }
+            let program = if std::env::var_os("ARCHDIFF_PS_AS_CS").is_some() { ps_as_cs(program) } else { program };
             out.push(Entry { name: name.to_owned(), hash, program });
             if out.len() >= limit {
                 break;
@@ -100,4 +101,25 @@ pub fn end_after(program: &NativeProgram, list: &[victory_shader::gfx10::Instruc
 /// The 16 hex digits the shader-name table and the logs name a container by.
 pub fn hash16(container: &[u8]) -> String {
     victory_core::hash::hash(container).to_hex()[..16].to_owned()
+}
+
+/// `ARCHDIFF_PS_AS_CS=1`: a pixel program run as a compute program, its export patches applied
+/// and its exports turned into `s_nop`, so the reference and the translation can be compared
+/// register by register (`explain_first` cuts). The pixel system values (barycentrics, position)
+/// read as zero on both sides; textures read zero on both sides as always.
+pub fn ps_as_cs(program: NativeProgram) -> NativeProgram {
+    use victory_shader::native::{ComputeIo, StageIo};
+    if program.stage != HwStage::Ps {
+        return program;
+    }
+    let mut code = program.patched_code();
+    if let Ok(list) = victory_shader::gfx10::decode(&code) {
+        for inst in list.iter().filter(|i| i.name() == Some("exp")) {
+            for w in 0..inst.words.len() {
+                code[inst.offset + 4 * w..][..4].copy_from_slice(&0xBF80_0000u32.to_le_bytes());
+            }
+        }
+    }
+    let users = program.layout.iter().map(|p| u32::from(p.user_data) + u32::from(p.sgprs)).max().unwrap_or(0).min(31);
+    NativeProgram { stage: HwStage::Cs, io: StageIo::Cs(ComputeIo { rsrc2: users << 1, threads: [32, 1, 1] }), code, ..program }
 }
