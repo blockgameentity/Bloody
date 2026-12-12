@@ -207,6 +207,14 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining
   misses are `miss_new` (the cache is per list and cleared on barriers; a shared cache is the next step).
+  **b10 (2026-12-12), CPU-proved only:** the cost was not the table cache. (1) `readable_end` (739k calls, 19.9 s,
+  p50 20-30 us on the job/tex-make threads, also under `tex_lazy`'s queue lock) walked every 2 MiB bucket of the
+  fault trap across the title's adjacent 24 GiB arenas once a VRAM chunk was live, with `victory-devmem` at
+  opt-level 0: now one count per GiB group (`1203840a`, bench 9.6 us -> 40 ns; `VICTORY_READABLE_SCAN=1` = old).
+  (2) 942k of 1.25M whole stamps were kind-0 records (views of resource objects), which the stamp memo refused:
+  now remembered while their table entry is not freed (`337a4ca1`, `VICTORY_STAMP_MEMO_KIND0=0` = old). Read
+  `frame readable` (new) and `frame stamp` in `perf frame`, `t.readable.*.p50_us` (expect ~0), and
+  `stamp_memo.{kind0_hit,miss_entry,refused,kind0}` in `counters-*.json`. `VICTORY_TABLE_SHARED=1` stays off.
 - **Tried and reverted: rotating ring slots** (submissions always record into slots `0..n` and wait for the
   previous submission). A live A/B (`rr1`): steady fps 2.2 -> 2.3 (noise) and the rotating side ended
   `GPU TIMELINE FROZEN` (8 s, no Xid). The frame is GPU-bound, so overlap buys nothing yet; don't retry it
