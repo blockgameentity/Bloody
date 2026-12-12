@@ -116,15 +116,15 @@ fn translate_once(
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
     let p = victory_shader::spill::build(program)?;
-    // Structurisation first: tracing per-lane descriptors needs it.
-    let st = structure::structure_with(&p, crate::emitter::lane_exact_wanted(program, &p));
-    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let mut io = io::raise(&p, program)?;
     let mask = match &program.io {
         victory_shader::native::StageIo::Ps { cb_shader_mask, .. } => *cb_shader_mask,
         _ => 0,
     };
     io.set_targets(psv, mask);
+    // Structurisation first: tracing per-lane descriptors needs it.
+    let st = crate::emitter::exact_structure(program, &p, &io);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let st = st?;
     let out = emit_with(program, &p, &st, &io, &res, force_machine);
     // One line per program: a title that shows no image is usually a shader
@@ -456,9 +456,9 @@ fn registers_once(
     program: &NativeProgram,
 ) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
     let p = victory_shader::spill::build(program)?;
-    let st = structure::structure_with(&p, crate::emitter::lane_exact_wanted(program, &p));
-    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let io = io::raise(&p, program)?;
+    let st = crate::emitter::exact_structure(program, &p, &io);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let st = st?;
     let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, 0);
     // As `emit`: the extended nesting is the retry when the default one is
