@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
 
 mod exec;
-mod backing;
-mod host;
+pub(crate) mod backing;
+pub(crate) mod trap;
+pub(crate) mod host;
 pub(crate) mod hot;
 pub(crate) mod pool;
 mod watch;
@@ -54,7 +55,7 @@ pub(crate) fn mode() -> Mode {
 }
 
 /// The adapter shares memory with the CPU (no PCIe, no VRAM to place into). No device: not UMA.
-fn unified_memory() -> bool {
+pub(crate) fn unified_memory() -> bool {
     use victory_devmem::uma::{MemHeap, is_uma};
     let Some(q) = crate::record::shared() else { return false };
     let (integrated, raw) = q.device().memory_summary();
@@ -87,7 +88,7 @@ pub(crate) fn state() -> &'static Mutex<State> {
 
 fn class(address: u64) -> Class {
     use crate::counters::memory::Class as C;
-    if pool::contains(address) {
+    if pool::enabled() && pool::contains(address) {
         return Class::GpuPool;
     }
     match crate::counters::memory::classify(address) {

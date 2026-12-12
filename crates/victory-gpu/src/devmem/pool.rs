@@ -1,4 +1,5 @@
-//! `VICTORY_DEVMEM_POOL=1` (off by default; needs `VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1` to move
+//! The title's alias pool, tracked always (`phys::vram` places it in VRAM by default on a discrete
+//! GPU, `VICTORY_VRAM_POOL`). `VICTORY_DEVMEM_POOL=1` (off by default; needs `VICTORY_DEVMEM=1 VICTORY_DEVMEM_EXEC=1` to move
 //! anything): the title's alias pool (`victory_devmem::title`, reservation protection `0x2404`,
 //! attributes `0x23`) is GPU-only memory by the title's own declaration. Its granules get the ledger
 //! class `GpuPool`: planned on their first GPU access, exempt from the "write-combined = CPU-written"
@@ -23,14 +24,14 @@ pub(crate) fn enabled() -> bool {
 
 /// A title reservation (from `counters::memory::reserved`): remembered when it is the alias pool.
 pub(crate) fn reserved(at: u64, size: u64, protect: u32, attributes: u64) {
-    if !enabled() || !is_gpu_pool(protect, attributes) || size == 0 {
+    if !is_gpu_pool(protect, attributes) || size == 0 {
         return;
     }
     let mut p = POOL.write();
     p.add(at, size);
     SEEN.fetch_add(1, Relaxed);
     LIVE.store(p.bytes(), Relaxed);
-    tracing::info!(at = format_args!("{at:#x}"), size, "VICTORY_DEVMEM_POOL: the title's alias pool (GPU-only by declaration)");
+    tracing::info!(at = format_args!("{at:#x}"), size, "the title's alias pool (GPU-only by declaration)");
 }
 
 pub(crate) fn released(at: u64) {
@@ -46,6 +47,11 @@ pub(crate) fn released(at: u64) {
 /// Whether `address` lies in the alias pool. Lock-free `false` while no pool is known.
 pub(crate) fn contains(address: u64) -> bool {
     LIVE.load(Relaxed) != 0 && POOL.read().contains(address, 0)
+}
+
+/// Whether all of `address..address+len` lies in the alias pool.
+pub(crate) fn contains_range(address: u64, len: u64) -> bool {
+    LIVE.load(Relaxed) != 0 && POOL.read().contains(address, len)
 }
 
 #[cfg(test)]

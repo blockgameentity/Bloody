@@ -48,6 +48,7 @@ fn books_lock() -> &'static parking_lot::RwLock<Books> {
         victory_gpu::counters::register_provider(census);
         victory_gpu::set_title_memory_runs(run_lookup);
         victory_gpu::set_title_memory_views(views_lookup);
+        victory_gpu::set_title_memory_backing_views(backing_views_lookup);
         // The fault hook of `VICTORY_DEVMEM`: Linux registers it here; Windows has its own
         // (`victory_windows::devtrap`, owned with `victory-devmem`).
         #[cfg(target_os = "linux")]
@@ -82,6 +83,18 @@ fn views_lookup(va: u64, len: u64) -> Vec<(u64, u64)> {
         at += PAGE;
     }
     drop(g);
+    page_ranges(addrs)
+}
+
+/// `VICTORY_VRAM_POOL`: every address that shows a page of `backing` (its `PhysRun::backing`) in
+/// bytes `[offset, offset + len)` of it, as ranges.
+fn backing_views_lookup(backing: u64, offset: u64, len: u64) -> Vec<(u64, u64)> {
+    let addrs = books_read().backing_views(backing, offset, len);
+    page_ranges(addrs)
+}
+
+/// Page addresses, sorted, deduplicated and joined into ranges.
+fn page_ranges(mut addrs: Vec<usize>) -> Vec<(u64, u64)> {
     addrs.sort_unstable();
     addrs.dedup();
     let mut out: Vec<(u64, u64)> = Vec::new();
@@ -104,6 +117,17 @@ fn key(slice: &PageSlice) -> (usize, usize) {
 }
 
 impl Books {
+    /// Every address a page of `backing` in bytes `[offset, offset + len)` is shown at.
+    fn backing_views(&self, backing: u64, offset: u64, len: u64) -> Vec<usize> {
+        let mut addrs: Vec<usize> = Vec::new();
+        for index in offset as usize / PAGE..(offset + len).div_ceil(PAGE as u64) as usize {
+            if let Some(list) = self.shown.get(&(backing as usize, index)) {
+                addrs.extend_from_slice(list);
+            }
+        }
+        addrs
+    }
+
     /// Adds a run, both ways.
     fn insert(&mut self, start: usize, first: &PageSlice, pages: usize) {
         victory_gpu::counters::memory::mapped(start as u64, (pages * PAGE) as u64);
@@ -427,6 +451,24 @@ mod tests {
             backing: Arc::clone(backing),
             index,
         }
+    }
+
+    /// `VICTORY_VRAM_POOL` protects every view of a page it serves from VRAM: asked by backing
+    /// offset, the books answer each alias, wherever it is shown.
+    #[test]
+    fn every_alias_of_a_backing_page_is_found_by_its_offset() {
+        let backing = super::super::pages::test_backing();
+        let id = Arc::as_ptr(&backing) as u64;
+        let mut books = Books::default();
+        books.insert(0x10_0000, &slice(4, &backing), 8);
+        books.insert(0x80_0000, &slice(9, &backing), 1);
+        let page = PAGE as u64;
+        let views = page_ranges(books.backing_views(id, 9 * page, page));
+        assert_eq!(views, vec![(0x10_0000 + 5 * page, page), (0x80_0000, page)]);
+        // Pages 4..=6: one range of the first run; a page shown nowhere adds nothing.
+        assert_eq!(page_ranges(books.backing_views(id, 2 * page, 5 * page)), vec![(0x10_0000, 3 * page)]);
+        books.forget(0x80_0000, PAGE);
+        assert_eq!(page_ranges(books.backing_views(id, 9 * page, page)), vec![(0x10_0000 + 5 * page, page)]);
     }
 
     /// Cutting a hole in a run keeps both sides, each with the right pages,

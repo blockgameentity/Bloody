@@ -174,6 +174,13 @@ pub fn set_title_memory_views(f: fn(u64, u64) -> Vec<(u64, u64)>) {
     devmem::set_views(f);
 }
 
+/// Registers the title memory manager's answer to "every address that shows bytes
+/// `offset..offset+len` of backing `backing`" (`PhysRun::backing`; `VICTORY_VRAM_POOL` protects
+/// every view of a chunk it serves from VRAM).
+pub fn set_title_memory_backing_views(f: fn(u64, u64, u64) -> Vec<(u64, u64)>) {
+    phys::vram::set_backing_views(f);
+}
+
 /// The SIGSEGV hook for `VICTORY_DEVMEM` (register with
 /// `victory_loader::linux::devtrap::set`): `true` = the page is accessible again.
 pub fn devmem_fault(address: u64) -> bool {

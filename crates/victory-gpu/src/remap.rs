@@ -67,6 +67,8 @@ pub fn memory_remapped(start: u64, len: u64) {
             tracing::info!(imports = n, "imports retired by remaps so far");
         }
     }
+    // A view of a VRAM pool chunk mapped here is protected; one that left is forgotten.
+    crate::phys::vram::on_remapped(start, len);
     images(start, len, false);
 }
 
@@ -74,6 +76,8 @@ pub fn memory_remapped(start: u64, len: u64) {
 /// (a DirectStorage read into mapped pages).
 pub fn memory_written(start: u64, len: u64) {
     reported(4);
+    // Bytes written into the backing of a VRAM pool chunk go to its VRAM copy.
+    crate::phys::vram::on_written(start, len);
     crate::target::invalidate_written_phys(start, start.saturating_add(len));
     images(start, len, true);
 }

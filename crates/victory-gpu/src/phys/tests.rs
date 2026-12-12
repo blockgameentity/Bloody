@@ -241,3 +241,37 @@ fn an_adapter_that_allows_less_gets_smaller_chunks_not_wrong_ones() {
         prewarm_physical_backing(3, 999_999, 32 << 20, Arc::downgrade(&live));
         drop(live);
     }
+
+/// `VICTORY_VRAM_POOL`: two aliases of one VRAM chunk resolve to the same device bytes in the import
+/// table, the guard table built from the heap's range admits every access inside it, and a demotion
+/// (retract + `retired_at`) takes both the windows and the guard range out.
+#[test]
+fn a_vram_chunk_resolves_in_the_import_table_and_the_guard_for_every_alias() {
+    let _serial = crate::test_serial::lock();
+    use crate::resource::{device_address_of, device_place, devmem_retract, hold_chunk};
+    use victory_vulkan::sanitize;
+    // A 256 MiB chunk of backing 9 starting at backing byte 256 MiB, in VRAM at 0x6_0000_0000.
+    let (start, len, buffer, vram) = (CHUNK, CHUNK, 0xD0, 0x6_0000_0000_u64);
+    sanitize::imported(vram, len); // what `DeviceHeap::make` does
+    let a = run(0x7c00_0000_0000, 9, CHUNK + 3 * PAGE, 4, 2 * CHUNK / PAGE);
+    let b = run(0x7d00_0000_0000, 9, CHUNK + 4 * PAGE, 2, 2 * CHUNK / PAGE);
+    for r in [&a, &b] {
+        let p = vram::window(r, start, len, buffer, vram).expect("inside the chunk");
+        assert_eq!((p.va_lo, p.va_hi), (r.va, r.va + r.len));
+        hold_chunk(&p);
+    }
+    // Backing byte CHUNK + 4 pages + 17 is shown by both.
+    let (in_a, in_b) = (a.va + PAGE + 17, b.va + 17);
+    assert_eq!(device_address_of(in_a), vram + 4 * PAGE + 17);
+    assert_eq!(device_address_of(in_b), device_address_of(in_a), "one copy for every alias");
+    assert_eq!(device_place(in_b).map(|p| p.0), Some(buffer));
+    let guard = sanitize::ImportTable::of(sanitize::imports());
+    assert!(guard.contains(device_address_of(in_a), 16) && guard.contains(vram + len - 16, 16));
+    assert!(!guard.contains(vram + len - 8, 16), "the guard bounds the access by the chunk");
+    // Demotion: windows out, then the heap's guard range.
+    devmem_retract(a.va, a.len, true);
+    devmem_retract(b.va, b.len, true);
+    sanitize::retired_at(vram);
+    assert!(device_place(in_a).is_none() && device_place(in_b).is_none());
+    assert!(!sanitize::ImportTable::of(sanitize::imports()).contains(vram + 4 * PAGE, 16));
+}
