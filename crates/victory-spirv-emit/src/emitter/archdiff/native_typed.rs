@@ -160,6 +160,11 @@ impl Native<'_> {
             return Ok(false);
         }
         let Some(dst @ Operand::Vector { .. }) = &v.dst else { return Err(format!("ref: destination of {name}")) };
+        // The conversions `native_half.rs` computes exactly; a modifier it refuses leaves the
+        // old opaque answer (a tainted zero) rather than stopping the run.
+        if let Ok(true) = self.half_lane(name, v) {
+            return Ok(true);
+        }
         if let Some(word) = self.unfused_mad(name, v, dst)? {
             self.write32(dst, word)?;
             return Ok(true);
@@ -248,7 +253,7 @@ impl Native<'_> {
     /// `v_ffbl_b32`: the index of the lowest set bit, -1 for none (`victory_isa_ref` has no op
     /// for it). `Ok(false)` for any other instruction.
     pub(super) fn ffbl(&mut self, name: &str, v: &victory_shader::gfx10::Valu) -> Result<bool, String> {
-        let (true, Some(d), [s]) = (name == "v_ffbl_b32", v.dst, v.src.as_slice()) else { return Ok(false) };
+        let (true, Some(d), [s]) = (matches!(name, "v_ffbl_b32" | "v_ffbh_i32"), v.dst, v.src.as_slice()) else { return Ok(false) };
         if v.dpp.is_some() || v.sdwa.is_some() {
             return Err(format!("ref: modifier on {name}"));
         }
@@ -256,7 +261,14 @@ impl Native<'_> {
         self.per_lane(|n| {
             if n.wave.exec >> n.lane & 1 != 0 {
                 let x = n.read(&s)?;
-                n.write32(&d, if x == 0 { u32::MAX } else { x.trailing_zeros() })?;
+                // `v_ffbh_i32`: the first bit from the MSB that differs from the sign, -1 for 0 and -1.
+                let r = if name == "v_ffbl_b32" {
+                    if x == 0 { u32::MAX } else { x.trailing_zeros() }
+                } else {
+                    let y = if x >> 31 != 0 { !x } else { x };
+                    if y == 0 { u32::MAX } else { y.leading_zeros() }
+                };
+                n.write32(&d, r)?;
             }
             Ok(())
         })?;

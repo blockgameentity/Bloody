@@ -79,6 +79,10 @@ mod tests;
 #[cfg(test)]
 mod tests_corpus;
 #[cfg(test)]
+mod tests_dpp;
+#[cfg(test)]
+mod tests_half_rtz;
+#[cfg(test)]
 mod tests_edges;
 #[cfg(test)]
 mod tests_scc_rules;

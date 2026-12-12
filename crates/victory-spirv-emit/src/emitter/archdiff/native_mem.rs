@@ -43,6 +43,17 @@ fn sub_load(name: &str) -> Option<(u32, bool)> {
     })
 }
 
+/// `(bytes, signed)` of a sub-dword global access (not the `_d16` forms, which keep half a register).
+fn global_sub(name: &str) -> Option<(u32, bool)> {
+    Some(match name {
+        "global_load_ubyte" | "global_store_byte" => (1, false),
+        "global_load_sbyte" => (1, true),
+        "global_load_ushort" | "global_store_short" => (2, false),
+        "global_load_sshort" => (2, true),
+        _ => return None,
+    })
+}
+
 /// Dwords a `..._dword[xN]` access moves; `None` for any other width.
 pub fn width(name: &str) -> Option<u32> {
     if let Some(at) = name.find("format_") {
@@ -121,6 +132,17 @@ impl Native<'_> {
                 self.image_zero(f, name.starts_with("image_gather")).map(|()| true)
             }
             Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
+            Fields::Image { data: Operand::Vector { reg, .. }, dmask, .. } if matches!(name, "image_get_lod" | "image_get_resinfo") => {
+                // A texture's size and the hardware's LOD are not simulated on either side (the
+                // texture descriptors are fakes): the channels become tainted zeros.
+                if self.lane_on() {
+                    self.tainting = true;
+                    for k in 0..dmask.count_ones().max(1) as u8 {
+                        self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, 0)?;
+                    }
+                }
+                Ok(true)
+            }
             // Image atomics act on texels neither side simulates: one that returns the old value
             // (`glc`) reads zero, like a load.
             Fields::Image { data: Operand::Vector { reg, .. }, cache, .. } if name.starts_with("image_atomic_") => {
@@ -133,6 +155,21 @@ impl Native<'_> {
                 Ok(true)
             }
             Fields::Buffer { .. } if name.starts_with("buffer_atomic_") => self.buffer_atomic(name, f),
+            Fields::Buffer { data: Some(Operand::Vector { reg: d, .. }), lds: false, tfe: false, .. }
+                if name.contains("load_format_d16_") =>
+            {
+                // A 16-bit format load converts each channel by the descriptor's (or the
+                // instruction's) format to a half or a 16-bit integer: not modelled. The registers
+                // become tainted zeros, so what is computed from them stays out of the comparison.
+                let channels = name.rsplit('_').next().map_or(1, |c| c.len() as u8);
+                if self.lane_on() {
+                    self.tainting = true;
+                    for k in 0..channels.div_ceil(2) {
+                        self.write32(&Operand::Vector { reg: d + k, dwords: 1 }, 0)?;
+                    }
+                }
+                Ok(true)
+            }
             Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
                 if name.starts_with("buffer_load_dword") || sub_load(name).is_some() || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>
@@ -198,12 +235,13 @@ impl Native<'_> {
                 Ok(true)
             }
             Fields::Flat { dst, addr, data, saddr, offset, lds, .. }
-                if name.starts_with("global_load_dword") || name.starts_with("global_store_dword") =>
+                if name.starts_with("global_load_dword") || name.starts_with("global_store_dword") || global_sub(name).is_some() =>
             {
                 if *lds {
                     return Err("ref: lds global access".into());
                 }
-                let n = width(name).ok_or_else(|| format!("ref: {name}"))?;
+                let sub = global_sub(name);
+                let n = if sub.is_some() { 1 } else { width(name).ok_or_else(|| format!("ref: {name}"))? };
                 let Some(Operand::Vector { reg: va, .. }) = addr else {
                     return Err(format!("ref: operands of {name}"));
                 };
@@ -233,7 +271,17 @@ impl Native<'_> {
                     };
                     for k in 0..n {
                         let reg = Operand::Vector { reg: reg0 + k as u8, dwords: 1 };
-                        if storing {
+                        if let Some((bytes, signed)) = sub {
+                            // The low bytes stored; a load zero- or sign-extends to a dword.
+                            if storing {
+                                let v = u64::from(self.read(&reg)?);
+                                self.mem.write(at, bytes, v & ((1 << (8 * bytes)) - 1));
+                            } else {
+                                let raw = self.mem.read(at, bytes) as u32;
+                                let shift = 32 - 8 * bytes;
+                                self.write32(&reg, if signed { ((raw << shift) as i32 >> shift) as u32 } else { raw })?;
+                            }
+                        } else if storing {
                             let v = u64::from(self.read(&reg)?);
                             self.mem.write(at + 4 * u64::from(k), 4, v);
                         } else {

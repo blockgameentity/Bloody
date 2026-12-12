@@ -3,9 +3,9 @@
 //! does -- DPP, `ds_swizzle`/`ds_[b]permute`, `v_writelane`, the mesh
 //! allocation message. The one-lane model stays the default (`run`).
 
-use victory_isa_ref::lane::{dpp16, dpp8, dpp_writes, swizzle};
-use victory_isa_ref::{Source, WAVE_LANES};
-use victory_shader::gfx10::{Dpp, Fields, Operand};
+use victory_isa_ref::lane::swizzle;
+use victory_isa_ref::WAVE_LANES;
+use victory_shader::gfx10::{Fields, Operand};
 
 use super::native::{Key, Native};
 
@@ -100,37 +100,10 @@ impl Native<'_> {
         }
     }
 
-    /// Source 0 as a DPP control reads it, and the lanes the result may be written to.
-    pub(super) fn dpp_source(&self, s: &Source, dpp: Dpp) -> (Source, u64) {
-        let mut out = *s;
-        let mut writes = 0u64;
-        for lane in 0..WAVE_LANES {
-            let (from, fi, zero) = match dpp {
-                Dpp::Row { ctrl, row_mask, bank_mask, bound_ctrl, fi } => {
-                    if !dpp_writes(row_mask, bank_mask, lane) {
-                        continue;
-                    }
-                    match dpp16(ctrl, lane, bound_ctrl) {
-                        // Out of the row with `bound_ctrl`: the console reads zero.
-                        Some(at) if bound_ctrl && !matches!(ctrl, 0x000..=0x0FF) && out_of_row(ctrl, lane) => (at, fi, true),
-                        Some(at) => (at, fi, false),
-                        None => continue,
-                    }
-                }
-                Dpp::Lanes { sel, fi } => (dpp8(sel, lane), fi, false),
-            };
-            let on = self.wave.exec >> from & 1 != 0;
-            out.lanes[lane] = if zero || (!on && !fi) { 0 } else { s.lanes[from] };
-            out.high[lane] = if zero || (!on && !fi) { 0 } else { s.high[from] };
-            writes |= 1 << lane;
-        }
-        (out, writes)
-    }
-
     /// Cross-lane instructions no per-lane rule covers.
     pub(super) fn wave_op(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
         if !self.full {
-            return Ok(false);
+            return self.one_lane_cross(name, f);
         }
         match (name, f) {
             ("v_writelane_b32", Fields::Valu(v)) => {
@@ -196,17 +169,6 @@ impl Native<'_> {
             }
             _ => Ok(false),
         }
-    }
-}
-
-/// Whether a row shift's source for `lane` leaves its row of 16.
-fn out_of_row(ctrl: u16, lane: usize) -> bool {
-    let within = lane & 15;
-    let step = usize::from(ctrl & 0xF);
-    match ctrl {
-        0x101..=0x10F => within + step > 15,
-        0x111..=0x11F => within < step,
-        _ => false,
     }
 }
 
