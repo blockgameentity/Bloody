@@ -423,6 +423,26 @@ pub(super) fn blend_rest(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bo
     }
 }
 
+/// Every word of the graphics-state block (the one [`blend`] reads) and its
+/// `tail_end` in bytes: what the colour write mask is read from ([`masks`]).
+/// The block is a few hundred bytes; one longer than 4 KiB is not read.
+pub(super) fn state_words(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<(Vec<u32>, usize)> {
+    let (block, tail_end) = graphics_state_end(blocks, read)?;
+    if block.len > 4096 {
+        return None;
+    }
+    let mut bytes = vec![0u8; block.len / 4 * 4];
+    if !read(block.at, &mut bytes) {
+        return None;
+    }
+    let words = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    Some((words, tail_end))
+}
+
+/// The colour write mask (`CB_TARGET_MASK`) of an archive-built pipeline.
+#[path = "description_masks.rs"]
+pub(super) mod masks;
+
 #[cfg(test)]
 #[path = "description_tests.rs"]
 mod tests;
