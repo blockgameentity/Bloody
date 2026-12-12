@@ -1,7 +1,7 @@
 //! Why a title pipeline's bind became a bind of no pipeline.
 //!
 //! `Command::unbind` is what a bind this target could not make turns into, and
-//! the recorder says so once per bind ("a null host pipeline was bound"). That
+//! the recorder counts it ("a null host pipeline was bound", rate-limited with a running `n=`). That
 //! line names neither the pipeline nor the reason; this does, once per distinct
 //! pipeline and reason, with a running total per reason.
 //!

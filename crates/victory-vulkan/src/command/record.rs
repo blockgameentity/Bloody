@@ -694,10 +694,7 @@ impl CommandBuffer<'_> {
             self.heap_compute.set(pipeline != vk::Pipeline::null() && crate::desc_heap::pipeline::is_heap(pipeline));
         }
         if pipeline == vk::Pipeline::null() {
-            tracing::warn!(
-                ?bind_point,
-                "a null host pipeline was bound: the bind is dropped"
-            );
+            super::null_bind::bound(bind_point);
             return;
         }
         // `vkCmdBindPipeline` does not take the layout, but every later

@@ -185,18 +185,19 @@ pub(crate) fn parse(text: &str) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// Lines of `log` that report a null bind, read in a stream: a log is
-/// hundreds of megabytes on a long run.
+/// Null binds `log` reports (a rate-limited line counts every bind since the last, see
+/// `crate::null_binds`), read in a stream: a log is hundreds of megabytes on a long run.
 fn null_binds(log: &Path) -> Option<u64> {
     let mut reader = BufReader::new(std::fs::File::open(log).ok()?);
-    let (mut line, mut n) = (Vec::new(), 0u64);
+    let mut line = Vec::new();
+    let mut tally = crate::null_binds::Tally::default();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return Some(n),
+            Ok(0) | Err(_) => return Some(tally.total()),
             Ok(_) => {
                 if line.windows(NULL_BIND.len()).any(|w| w == NULL_BIND) {
-                    n += 1;
+                    tally.add(&String::from_utf8_lossy(&line));
                 }
             }
         }

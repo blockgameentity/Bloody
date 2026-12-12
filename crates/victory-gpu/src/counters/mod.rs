@@ -308,6 +308,9 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     IMPORTS.fields("import", &mut out);
     out.push(("import.hits".into(), IMPORT_HITS.load(Relaxed)));
+    let null = victory_vulkan::command::null_bind::counts();
+    out.push(("null_binds.graphics".into(), null[0]));
+    out.push(("null_binds.compute".into(), null[1]));
     out.push(("stamp.calls".into(), STAMP_CALLS.iter().map(|c| c.0.load(Relaxed)).sum()));
     IMAGES.fields("image", &mut out);
     PLACED_RING.fields("placed", &mut out);

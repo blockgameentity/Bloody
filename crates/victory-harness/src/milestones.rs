@@ -137,6 +137,8 @@ pub struct Detector {
     /// Null-bind count and queue-sample presence, for the fallback.
     queue_lines: bool,
     null_fallback: Option<Hit>,
+    /// Null binds by point: a rate-limited line stands for every bind since the last one.
+    nulls: crate::null_binds::Tally,
 }
 
 impl Detector {
@@ -159,9 +161,9 @@ impl Detector {
         if let Some(f) = kv(line, " frame=") {
             self.frame = self.frame.max(f);
         }
-        if line.contains("a null host pipeline was bound") {
+        if let Some((_, binds)) = self.nulls.add(line) {
             let b = self.buckets.entry(idx).or_default();
-            b.null_binds += 1;
+            b.null_binds += binds;
             b.frame = b.frame.max(self.frame);
             return;
         }

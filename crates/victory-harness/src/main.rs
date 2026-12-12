@@ -38,6 +38,7 @@ mod profiler;
 mod vram_watch;
 mod ab_misses;
 mod milestones;
+mod null_binds;
 mod milestones_report;
 mod kernel_events;
 mod kernel_fault;
