@@ -27,7 +27,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::super::{MAPPINGS, PAGE_NOACCESS, PAGE_READONLY, alias, host, readable};
+use super::super::{MAPPINGS, PAGE_NOACCESS, PAGE_READONLY, State, alias, host, readable};
 
 /// The host page, the unit of a decommit outside physical views.
 const HOST_PAGE: usize = 4096;
@@ -72,7 +72,8 @@ fn span(address: usize, size: usize) -> Option<(usize, usize)> {
     let mappings = MAPPINGS.read();
     let (&base, mapping) = mappings.range(..=address).next_back()?;
     let limit = base + mapping.size;
-    if address >= limit {
+    // A placeholder has no pages to take back (Windows refuses the decommit).
+    if address >= limit || mapping.state == State::Placeholder {
         return None;
     }
     let start = address & !(HOST_PAGE - 1);

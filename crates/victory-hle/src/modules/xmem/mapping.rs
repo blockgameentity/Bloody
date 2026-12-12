@@ -12,6 +12,8 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 pub(super) mod decommit;
+#[cfg(target_os = "linux")]
+mod placeholder;
 mod range;
 
 /// The allocation granularity: Windows places every reservation on a 64 KiB
@@ -114,6 +116,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     #[cfg(target_os = "linux")]
     if !address.is_null()
         && allocation & MEM_RESERVE == 0
+        && !placeholder::is_placeholder(address as usize)
         && let Some(at) = decommit::commit_in_place(address as usize, size, protection)
     {
         return at as *mut c_void;
@@ -187,13 +190,50 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     static RESERVE_NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let reserve_rw = !commits
         && !*RESERVE_NONE.get_or_init(|| std::env::var_os("VICTORY_RESERVE_NONE").is_some());
-    let protection_bits = if writable || reserve_rw {
+    // A placeholder (`MEM_RESERVE_PLACEHOLDER`) is never accessible: `PROT_NONE` until a
+    // replace maps over it (`mapping/placeholder.rs`).
+    #[cfg(target_os = "linux")]
+    let state = if placeholder::enabled() && allocation & placeholder::MEM_RESERVE_PLACEHOLDER != 0 {
+        State::Placeholder
+    } else {
+        State::Plain
+    };
+    #[cfg(not(target_os = "linux"))]
+    let state = State::Plain;
+    let protection_bits = if state == State::Placeholder {
+        libc::PROT_NONE
+    } else if writable || reserve_rw {
         libc::PROT_READ | libc::PROT_WRITE
     } else if commits {
         libc::PROT_READ
     } else {
         libc::PROT_NONE
     };
+    // A reservation in place of a placeholder is mapped over the placeholder's own pages: the
+    // range is never unmapped, so no other mapping can take it meanwhile.
+    #[cfg(target_os = "linux")]
+    if !address.is_null()
+        && allocation & placeholder::MEM_REPLACE_PLACEHOLDER != 0
+        && placeholder::enabled()
+    {
+        let done = placeholder::replace(address as usize, size, protection_bits, flags);
+        placeholder::note("replace", address as usize, size, &done);
+        match done {
+            placeholder::Replaced::Mapped => {
+                hugepages(address, size, commits);
+                return record(
+                    address,
+                    size,
+                    protection,
+                    attributes,
+                    protection_bits == libc::PROT_NONE,
+                    State::Replaced,
+                );
+            }
+            placeholder::Replaced::Refused => return std::ptr::null_mut(),
+            placeholder::Replaced::NotPlaceholder => {}
+        }
+    }
     // SAFETY: a mapping request with a null fd, which `MAP_ANONYMOUS` allows.
     // With no address asked for, the base lands on the 64 KiB granularity the
     // console guarantees (see [`GRANULARITY`]).
@@ -238,6 +278,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                     protection,
                     attributes,
                     protection_bits == libc::PROT_NONE,
+                    state,
                 );
             }
             try_size /= 2;
@@ -253,20 +294,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         );
         return std::ptr::null_mut();
     }
-    #[cfg(target_os = "linux")]
-    {
-        static HUGEPAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if commits
-            && size >= (2 << 20)
-            && *HUGEPAGES
-                .get_or_init(|| !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0"))
-        {
-            // O5: advise THP on >= 2 MiB committed anonymous mappings.
-            unsafe {
-                libc::madvise(mapped, size, libc::MADV_HUGEPAGE);
-            }
-        }
-    }
+    hugepages(mapped, size, commits);
     if !commits && size >= (1 << 30) {
         tracing::info!(
             at = format_args!("{mapped:p}"),
@@ -283,7 +311,27 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         protection,
         attributes,
         protection_bits == libc::PROT_NONE,
+        state,
     )
+}
+
+/// O5: advise THP on >= 2 MiB committed anonymous mappings.
+fn hugepages(mapped: *mut c_void, size: usize, commits: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        static HUGEPAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if commits
+            && size >= (2 << 20)
+            && *HUGEPAGES
+                .get_or_init(|| !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0"))
+        {
+            // SAFETY: advice on a mapping this module just made.
+            unsafe {
+                libc::madvise(mapped, size, libc::MADV_HUGEPAGE);
+            }
+        }
+    }
+    let _ = (mapped, size, commits);
 }
 
 /// Records a mapping this module made, so a query about it answers.
@@ -293,6 +341,7 @@ fn record(
     protection: u32,
     attributes: u64,
     host_none: bool,
+    state: State,
 ) -> *mut c_void {
     #[cfg(target_os = "linux")]
     {
@@ -307,7 +356,7 @@ fn record(
     victory_gpu::counters::memory::reserved(mapped as u64, size as u64, protection, attributes);
     MAPPINGS
         .write()
-        .insert(mapped as usize, Mapping { size, protection });
+        .insert(mapped as usize, Mapping { size, protection, state });
     // The *result* is what a crash needs: a title that dereferences a null
     // answers "why was it null" with the call that returned one. The request is
     // already traced above; the answer is not, and the answer is the field an
@@ -332,7 +381,10 @@ const MEM_RELEASE: u32 = 0x8000;
 ///   touches read zero from now on and the reservation stays
 ///   ([`decommit::decommit`]: physical views unmapped, pinned pages zeroed in
 ///   place, the rest given back), then a rate-limited host heap trim.
-/// - `MEM_RELEASE` (`0x8000`) or unspecified: unmaps the reservation.
+/// - `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER` (`0x8002`): splits a placeholder, or turns a
+///   replaced reservation back into one; `MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS` (`0x8001`)
+///   merges placeholders ([`placeholder`]: the range stays mapped `PROT_NONE` throughout).
+/// - `MEM_RELEASE` (`0x8000`) or unspecified: unmaps the reservation (a placeholder too).
 pub unsafe extern "win64" fn XMemVirtualFree(
     address: *mut c_void,
     size: usize,
@@ -354,6 +406,31 @@ pub unsafe extern "win64" fn XMemVirtualFree(
         }
         let _ = size;
         return 1;
+    }
+    #[cfg(target_os = "linux")]
+    if free_type & MEM_RELEASE != 0
+        && free_type & (placeholder::MEM_PRESERVE_PLACEHOLDER | placeholder::MEM_COALESCE_PLACEHOLDERS) != 0
+        && placeholder::enabled()
+    {
+        let (what, freed) = if free_type & placeholder::MEM_PRESERVE_PLACEHOLDER != 0 {
+            ("preserve", placeholder::preserve(addr, size))
+        } else {
+            ("coalesce", placeholder::coalesce(addr, size))
+        };
+        placeholder::note(what, addr, size, &freed);
+        return match freed {
+            placeholder::Freed::Done | placeholder::Freed::NotMine => 1,
+            placeholder::Freed::Refused(why) => {
+                tracing::warn!(
+                    at = format_args!("{addr:#x}"),
+                    size,
+                    free_type = format_args!("{free_type:#x}"),
+                    why,
+                    "VirtualFree refused (placeholder)"
+                );
+                0
+            }
+        };
     }
     let removed = MAPPINGS.write().remove(&addr);
     #[cfg(target_os = "linux")]
@@ -425,7 +502,8 @@ pub unsafe extern "win64" fn XMemVirtualQuery(
                     partition_id: 0,
                     _pad: 0,
                     region_size: mapping.size - (address as usize - *base),
-                    state: MEM_COMMIT,
+                    // A placeholder is reserved address space, nothing more.
+                    state: if mapping.state == State::Placeholder { MEM_RESERVE } else { MEM_COMMIT },
                     protect: mapping.protection,
                     kind: 0,
                 });
