@@ -140,7 +140,7 @@ mod tests {
             // Decommit only the middle page.
             assert_eq!(XMemVirtualFree(ptr.add(4096).cast(), 4096, MEM_DECOMMIT), 1);
             assert_eq!(ptr.read(), 0xAA, "first page untouched");
-            assert_eq!(ptr.add(4096).read(), 0x00, "middle page zeroed by MADV_DONTNEED");
+            assert_eq!(ptr.add(4096).read(), 0x00, "middle page reads zero once decommitted");
             assert_eq!(ptr.add(8192).read(), 0xAA, "third page untouched");
             assert_eq!(XMemVirtualFree(base, 0, MEM_RELEASE), 1);
         }
