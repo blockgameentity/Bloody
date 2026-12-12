@@ -104,9 +104,25 @@ pub const PAGE_NOACCESS: u32 = 0x01;
 
 /// A mapping this module made, so a query can answer about it.
 #[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mapping {
     size: usize,
     protection: u32,
+    state: State,
+}
+
+/// What a [`Mapping`] is, in Windows' terms (`mapping/placeholder.rs`).
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// A reservation (and what was committed in it), or a commit.
+    Plain,
+    /// A placeholder (`MEM_RESERVE_PLACEHOLDER`): mapped `PROT_NONE`, split and coalesced in
+    /// place, never unmapped until it is released.
+    Placeholder,
+    /// A reservation made over a placeholder (`MEM_REPLACE_PLACEHOLDER`): released with
+    /// `MEM_PRESERVE_PLACEHOLDER` it is a placeholder again.
+    Replaced,
 }
 
 /// What this module has mapped, by base address.
