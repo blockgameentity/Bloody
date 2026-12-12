@@ -902,6 +902,7 @@ pub mod warm_book;
 pub mod hot_pipelines;
 pub mod warm_index;
 mod warm_build;
+mod warm_memory;
 pub mod compute_warm;
 pub(crate) mod draw_state;
 /// What the pipeline key costs: distinct values per key field, per run.

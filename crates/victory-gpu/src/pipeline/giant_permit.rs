@@ -98,7 +98,7 @@ pub(crate) fn mem_available_mib(meminfo: &str) -> Option<u64> {
 }
 
 /// `MemAvailable`, or the cgroup's headroom when that is smaller.
-fn host_available_mib() -> Option<u64> {
+pub(crate) fn host_available_mib() -> Option<u64> {
     let host = crate::host_os::memory_mib().map(|(available, _)| available);
     match (host, cgroup_headroom_mib()) {
         (Some(h), Some(c)) => Some(h.min(c)),
