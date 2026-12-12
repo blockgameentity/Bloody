@@ -233,6 +233,8 @@ mod tests_sparse;
 mod tests_register;
 #[cfg(test)]
 mod tests_valu;
+#[cfg(test)]
+mod tests_trig_fract;
 
 use victory_spirv::det::HashMap;
 

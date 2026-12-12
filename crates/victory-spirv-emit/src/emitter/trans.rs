@@ -115,11 +115,44 @@ impl<'a> Emitter<'a> {
         )
     }
 
-    /// A transcendental's input in turns (`v_sin_f32`, `v_cos_f32`) as the
-    /// radians `GLSL.std.450` takes: the console computes `sin(2 * pi * x)`.
-    pub(super) fn turns_to_radians(&mut self, b: &mut Builder, turns: Id) -> Id {
+    /// Sine or cosine of an angle in turns (`v_sin_f32`, `v_cos_f32`: the
+    /// console computes `sin(2 * pi * x)`), as the hardware takes it. The whole
+    /// turns are taken off first (`x - round_even(x)`, exact, within half a
+    /// turn), so a large angle keeps its fraction where scaling to radians
+    /// first rounds it away; a zero passes unreduced (the sine of -0 is -0).
+    /// The sine of a half turn and the cosine of a quarter turn are exactly +0
+    /// on the hardware, where the host's function of the rounded angle gives
+    /// about 1e-7. Infinities and NaN give NaN. Ported from vodka (GPL-3.0,
+    /// `larp-shader/src/emit/lower.rs` `trig_turns`).
+    pub(super) fn sin_cos_turns(&mut self, b: &mut Builder, x: Id, cosine: bool) -> Id {
+        let (f32_, bool_) = (self.types.f32_, self.types.bool_);
+        let whole = self.glsl(b, f32_, Glsl::RoundEven, &[x]);
+        let part = b.fsub(f32_, x, whole);
+        let zero = b.constant_f32(0.0);
+        let is_zero = b.ford_equal(bool_, x, zero);
+        let part = b.select(f32_, is_zero, x, part);
         let tau = b.constant_f32(std::f32::consts::TAU);
-        b.fmul(self.types.f32_, turns, tau)
+        let angle = b.fmul(f32_, part, tau);
+        let r = self.glsl(b, f32_, if cosine { Glsl::Cos } else { Glsl::Sin }, &[angle]);
+        let at = b.constant_f32(if cosine { 0.25 } else { 0.5 });
+        let size = self.glsl(b, f32_, Glsl::FAbs, &[part]);
+        let exact = b.ford_equal(bool_, size, at);
+        b.select(f32_, exact, zero, r)
+    }
+
+    /// `a - floor(a)`, which on the hardware never reaches 1.0: where the host
+    /// rounds it to 1.0 or above (a tiny negative `a`), `below_one`, the largest
+    /// value under 1.0 in the operation's width. The compare is against a
+    /// `threshold` distinct from `below_one` so that a driver cannot fold the
+    /// select into a min that swallows NaN (vodka observed it on NVIDIA). Ported
+    /// from vodka (GPL-3.0, `larp-shader/src/emit/lower.rs` `fract`).
+    pub(super) fn fract_below_one(&mut self, b: &mut Builder, a: Id, threshold: f32, below_one: f32) -> Id {
+        let (f32_, bool_) = (self.types.f32_, self.types.bool_);
+        let r = self.glsl(b, f32_, Glsl::Fract, &[a]);
+        let limit = b.constant_f32(threshold);
+        let k = b.constant_f32(below_one);
+        let over = b.ford_greater_than_equal(bool_, r, limit);
+        b.select(f32_, over, k, r)
     }
 
     /// One instruction of the families above.
@@ -204,16 +237,10 @@ impl<'a> Emitter<'a> {
                 // Rounded to nearest where a whole-number rounding reads it (`rcp_round`).
                 if self.rcp_quantized(inst) { self.rcp_rounded(b, a, r) } else { r }
             }
-            "v_sin_f32" => {
+            "v_sin_f32" | "v_cos_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 // The input is in turns: `sin(2 * pi * x)`.
-                let a = self.turns_to_radians(b, a);
-                self.glsl(b, f32_, Glsl::Sin, &[a])
-            }
-            "v_cos_f32" => {
-                let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let a = self.turns_to_radians(b, a);
-                self.glsl(b, f32_, Glsl::Cos, &[a])
+                self.sin_cos_turns(b, a, name == "v_cos_f32")
             }
             "v_exp_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
@@ -247,7 +274,7 @@ impl<'a> Emitter<'a> {
             }
             "v_fract_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                self.glsl(b, f32_, Glsl::Fract, &[a])
+                self.fract_below_one(b, a, 1.0, f32::from_bits(0x3F7F_FFFF))
             }
             "v_fma_f32" | "v_mad_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
