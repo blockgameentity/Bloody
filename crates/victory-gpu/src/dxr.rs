@@ -110,7 +110,7 @@ fn qword(bytes: &[u8], at: usize) -> u64 {
 }
 
 impl BuildDesc {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < BUILD_DESC_BYTES {
             return None;
         }
@@ -134,7 +134,7 @@ impl BuildDesc {
 }
 
 impl Inputs {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < INPUTS_BYTES {
             return None;
         }
@@ -171,7 +171,7 @@ impl Inputs {
 }
 
 impl Geometry {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < GEOMETRY_DESC_BYTES {
             return None;
         }
@@ -200,7 +200,7 @@ impl Geometry {
 }
 
 impl Element {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < ELEMENT_BYTES {
             return None;
         }
