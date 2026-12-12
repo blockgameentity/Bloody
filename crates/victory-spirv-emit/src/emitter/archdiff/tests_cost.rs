@@ -15,7 +15,7 @@ fn cost_dump() {
     let host = std::env::var("ARCHDIFF_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32);
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("ARCHDIFF_HASH", &hashes) };
-    for e in archive::compute(&data, "", 16) {
+    for e in archive::compute(&data, "", 256) {
         let before = crate::emitter::finite::counts();
         if let Ok(p) = victory_shader::spill::build(&e.program) {
             let st = victory_shader::structure::structure_with(&p, crate::emitter::lane_exact_wanted(&e.program, &p));
