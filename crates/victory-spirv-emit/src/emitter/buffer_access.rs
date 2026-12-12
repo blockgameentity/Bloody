@@ -105,16 +105,26 @@ impl<'a> Emitter<'a> {
             }
             _ => None,
         };
+        // `VICTORY_VIEW_DIRECT`: base, bound and stride from one resolve (`view_direct`); a load
+        // `VICTORY_LOAD_BOUNDS` already bounds keeps that path.
+        let view = match access_base {
+            AccessBase::Table(t) if bounded_view.is_none() && self.view_direct() => {
+                Some(self.resolve_table_view(b, inst, t, allow_fallback, default_stride)?)
+            }
+            _ => None,
+        };
         // `VICTORY_VIEW_BOUNDED_LOADS` (the coarser whole-access check), when
-        // `VICTORY_LOAD_BOUNDS` does not already bound the load.
-        let bounded_load = allow_fallback && bounded_view.is_none() && super::view_bounds::enabled();
+        // `VICTORY_LOAD_BOUNDS` / `VICTORY_VIEW_DIRECT` do not already bound the load.
+        let bounded_load = allow_fallback && bounded_view.is_none() && view.is_none() && super::view_bounds::enabled();
         // Resolve the view's element stride once when `idxen` or MUBUF
         // `buffer_{load,store}_format_*` needs it (e.g. `buffer_store_format_xyzw`
         // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
         // For loads, combine address + stride into one `ptr_check_admits` call.
-        let mut resolved_table_base = bounded_view.map(|v| v.addr);
+        let mut resolved_table_base = bounded_view.map(|v| v.addr).or(view.map(|v| v.base));
         let table_stride = if let Some(view) = bounded_view {
             (*idxen || is_mubuf_format).then(|| self.view_stride(b, view))
+        } else if let Some(v) = view {
+            (*idxen || is_mubuf_format).then_some(v.stride)
         } else if (*idxen || is_mubuf_format)
             && let AccessBase::Table(table_addr) = access_base
         {
@@ -219,6 +229,13 @@ impl<'a> Emitter<'a> {
                 }
             }
         };
+        if self.view_direct() && !in_code && bounded_view.is_none() {
+            let root = match access_base {
+                AccessBase::Direct(address) => Some(address),
+                AccessBase::Table(_) => None,
+            };
+            self.bind_view(b, view, root, base_u64);
+        }
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err(unsupported(inst));
         };

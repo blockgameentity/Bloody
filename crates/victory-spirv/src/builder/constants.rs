@@ -89,9 +89,17 @@ impl Builder {
     /// A composite constant of type `ty` from `parts`.
     pub fn constant_composite(&mut self, ty: Id, parts: &[Id]) -> Id {
         let operands: Vec<u32> = parts.iter().map(|p| p.0).collect();
+        // One id per (composite type, parts): a composite type holds no scalar constant, so
+        // the key never meets one of `constant_typed`'s.
+        let key = ConstantKey::new(ty, &operands);
+        let hash = hash_of(&key);
+        if let Some(existing) = self.constant_cache.get(&key, hash) {
+            return existing;
+        }
         let id = self.module.id();
         self.module
             .op(Op::ConstantComposite, Some(ty), Some(id), &operands);
+        self.constant_cache.insert(key, hash, id);
         id
     }
 

@@ -78,7 +78,7 @@ impl<'a> Emitter<'a> {
             None => live,
             Some(check) => {
                 let span = u64::from(channels) * u64::from(DWORD);
-                let inside = self.ptr_check_admits(b, check, base_u64, offset, span);
+                let inside = self.access_admits(b, check, base_u64, offset, span);
                 b.logical_and(self.types.bool_, live, inside)
             }
         };

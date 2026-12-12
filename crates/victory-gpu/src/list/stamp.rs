@@ -291,6 +291,12 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         Some(buf) if buf >= 0x10000 => crate::resource::stamp_device_address(buf, u64::from(byte_size)),
         _ => 0,
     };
+    // The stamped length never runs past the device range the address lies in (`stamp_room`).
+    let stamped = super::stamp_room::stamped_len(target_host, dev_addr, byte_size);
+    if stamped != byte_size {
+        memo.unclamped(byte_size);
+        byte_size = stamped;
+    }
     // A structure view under `VICTORY_HOST_RT=1`: the host top level's device
     // address, or 0 while there is none (`dxr_view`).
     #[cfg(target_arch = "x86_64")]
