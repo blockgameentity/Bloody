@@ -258,6 +258,12 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
 
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
     native_mem.shifted = program.stage == HwStage::Ms;
+    // The code itself, for `s_getpc_b64`-relative constant tables, as `wg.rs` does (the
+    // translation reads them from its own copy, `code_table.rs`); without it the console
+    // side read seeded noise where the table is.
+    for (k, &byte) in program.code.iter().enumerate() {
+        native_mem.poke(native::CODE_BASE + k as u64, 1, u64::from(byte));
+    }
     let done = native::run(&list, program.wave64, s.wave.clone(), s.lane, &mut native_mem, std::env::var("ARCHDIFF_NATIVE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000), s.pointers.clone())?;
 
     let (module, registers) = catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))

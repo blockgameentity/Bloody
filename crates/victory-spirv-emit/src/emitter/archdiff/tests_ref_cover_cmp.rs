@@ -66,10 +66,16 @@ pub(super) fn compare_new(programs: &[(String, String, NativeProgram)], rows: &[
                         }
                     }
                 } else {
+                    // Host 32 against the console, then what only the split shows: a class a
+                    // 64-lane host of the same seed has too is the translation's or the seed's
+                    // (random descriptors make constant-buffer loads differ), not the split's.
                     match wg::compare(&p, seed, 32, None) {
                         WgVerdict::Match { .. } => ("match", String::new()),
                         WgVerdict::Skip(s) => ("skip", s),
-                        WgVerdict::Mismatch(m) => ("mismatch", short(&m)),
+                        WgVerdict::Mismatch(m) => match wg::split_only(&p, seed, None) {
+                            WgVerdict::Mismatch(only) => ("split", short(&only)),
+                            _ => ("mismatch", short(&m)),
+                        },
                     }
                 }
             }))
@@ -89,7 +95,7 @@ pub(super) fn compare_new(programs: &[(String, String, NativeProgram)], rows: &[
         if let Some(f) = file.as_mut() {
             let _ = writeln!(f, "{tag}\t{hash}\t{name}\t{mode}\t{verdict}\t{}", detail.replace(['\t', '\n'], " "));
         }
-        if *verdict == "mismatch" {
+        if *verdict == "mismatch" || *verdict == "split" {
             println!("  MISMATCH {mode} {tag} {hash} {name}: {}", detail.chars().take(300).collect::<String>());
         }
     }
