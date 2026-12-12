@@ -149,6 +149,14 @@ pub fn asked() -> bool {
     on(std::env::var("VICTORY_DESC_HEAP").ok().as_deref())
 }
 
+/// [`asked`], read once per process: for per-draw callers (every root publish asked, and
+/// `std::env::var` takes the environment's lock and allocates). The switch is a run's, set
+/// before it starts; a test that sets it in-process uses [`asked`].
+pub fn asked_once() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(asked)
+}
+
 /// Whether a mirror should be opened at all: the switch, the extension and the
 /// device address the bind info needs.
 ///

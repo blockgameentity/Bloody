@@ -31,7 +31,7 @@ pub(crate) fn note_span(slot: usize, span: u32) {
 /// [`words`] for the heap of the run, or nothing when the form is off or no
 /// heap is bound. Counts a fallback in `heapform.legacy`.
 pub(crate) fn for_publish(roots: &[Root]) -> SmallVec<[(u32, u64); 8]> {
-    if !victory_vulkan::desc_heap::asked() {
+    if !victory_vulkan::desc_heap::asked_once() {
         return SmallVec::new();
     }
     let Some((start, count, step)) = super::heap_roots::geometry() else {

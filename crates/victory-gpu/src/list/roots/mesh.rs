@@ -1,6 +1,6 @@
 //! One-off parameter slices for the compute mesh fallback (`crate::mesh_fallback`).
 
-use super::{device_words, snapshot_constants, which, with_tables};
+use super::{device_words, snapshot_constants, which, with_list};
 
 /// A fresh graphics-ring slice holding `list`'s current graphics root arguments
 /// with `extra` slots overwritten (the scratch addresses of one mesh draw), or
@@ -8,8 +8,9 @@ use super::{device_words, snapshot_constants, which, with_tables};
 /// offset: the next ordinary draw binds the list's own slice again.
 pub(crate) fn publish_with(list: crate::list::This, extra: &[(u32, u64)]) -> Option<u32> {
     let w = which(false);
-    let (roots, consts) = with_tables(|t| {
-        let entry = t.lists.get(&(list as usize))?;
+    let id = list as usize;
+    let (roots, consts) = with_list(id, |lists| {
+        let entry = lists.get(&id)?;
         let roots = entry.roots[w];
         let consts = snapshot_constants(&entry.constants[w], &roots);
         Some((roots, consts))

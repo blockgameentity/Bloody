@@ -213,6 +213,10 @@ pub fn import_gone(bytes: u64) {
 pub fn import_hit() {
     IMPORT_HITS.fetch_add(1, Relaxed);
 }
+/// `n` import hits counted elsewhere (a thread's batch).
+pub fn import_hits(n: u64) {
+    IMPORT_HITS.fetch_add(n, Relaxed);
+}
 /// An image of `bytes` (mip 0) was made.
 pub fn image_made(bytes: u64) {
     IMAGES.made.fetch_add(1, Relaxed);

@@ -1,5 +1,24 @@
 use super::*;
 
+thread_local! {
+    /// Every slice `write_and_record` wrote on this thread: its inputs and words.
+    pub(super) static WRITTEN: std::cell::RefCell<Vec<Written>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether [`WRITTEN`] records (off for the other tests and the benches: it doubles the work).
+    pub(super) static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Every list's entry as one map, for `f` (the store keeps them in shards).
+struct Tables {
+    lists: store::Lists,
+}
+
+fn with_tables<R>(f: impl FnOnce(&mut Tables) -> R) -> R {
+    let mut t = Tables { lists: store::take_all() };
+    let r = f(&mut t);
+    store::put_all(t.lists);
+    r
+}
+
 #[test]
 fn per_list_roots_are_isolated_and_cleared_on_reset_or_sig_change() {
     let _serial = crate::test_serial::lock();
@@ -146,4 +165,78 @@ fn table_stamp_cache_avoids_rescan_until_invalidated() {
     assert_eq!(buf[0][4], 0x0010_0000, "re-stamped after descriptor write");
 
     drop_list(list);
+}
+
+/// One slice `write_and_record` wrote: `(compute, words, the words the uncached lookups gave then)`.
+pub(super) type Written = (bool, Vec<(u32, u64)>, Vec<(u32, u64)>);
+
+/// A recorded sequence of root sets over three lists and two imports (one replaced midway, one
+/// dropped, a slot outside both): every slice's words are the ones the uncached lookups give for
+/// the same roots, and the last-set view reads back what the old shared table held.
+#[test]
+fn published_words_equal_the_uncached_lookups_through_import_changes() {
+    let _serial = crate::test_serial::lock();
+    // No import is made here (and no device opened for one): the tables are the test's own.
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
+    use crate::resource::{hold_import, retire_imports};
+    let mem = vec![0u64; (8 << 20) / 8];
+    let base = (mem.as_ptr() as u64 + 0xffff) & !0xffff;
+    let (a_lo, b_lo) = (base, base + (2 << 20));
+    hold_import(a_lo, 2 << 20, 31, 0xd700_0000_0000);
+    hold_import(b_lo, 2 << 20, 32, 0xd780_0000_0000);
+    let outside = base + (6 << 20);
+    let lists = [0x9001 as super::super::This, 0x9002 as super::super::This, 0x9003 as super::super::This];
+    for &l in &lists {
+        clear_list(l);
+    }
+    crate::resource::ROOT_FAST.with(|c| c.set(0));
+    WRITTEN.with(|w| w.borrow_mut().clear());
+    RECORDING.with(|r| r.set(true));
+    let mut expect_last = [Root::None; store::SLOTS];
+    for d in 0..300u64 {
+        let list = lists[(d % 3) as usize];
+        let compute = d % 7 == 0;
+        let cb = a_lo + (d % 97) * 256;
+        let table = b_lo + (d % 13) * 4096;
+        let third = if d % 5 == 0 { outside } else { a_lo + 0x100 };
+        set_for(list, compute, 0, cb, false);
+        set_for(list, compute, 1, table, false);
+        set_for(list, compute, 2, third, false);
+        set_constants_for(list, compute, 3, (d % 3) as u32, &[d as u32, 1, 2]);
+        if !compute {
+            expect_last[0] = Root::Address(cb);
+            expect_last[1] = Root::Address(table);
+            expect_last[2] = Root::Address(third);
+            expect_last[3] = Root::Constants;
+        }
+        let _ = flush_if_dirty(list, compute);
+        if d == 120 {
+            // The import under `a` moves: every thread's cached range is stale now.
+            retire_imports(a_lo, a_lo + (2 << 20));
+            hold_import(a_lo, 2 << 20, 33, 0xd7c0_0000_0000);
+        }
+        if d == 200 {
+            retire_imports(b_lo, b_lo + (2 << 20));
+        }
+    }
+    RECORDING.with(|r| r.set(false));
+    let written = WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    let fast = crate::resource::ROOT_FAST.with(std::cell::Cell::get);
+    assert!(fast > 400, "most slots answered from the thread's ranges: {fast}");
+    assert!(written.len() >= 290, "a publish per draw: {}", written.len());
+    for (i, (_, words, uncached)) in written.iter().enumerate() {
+        assert_eq!(words, uncached, "slice {i}");
+    }
+    // After the move slot 0 reads the new import; with `b` gone the table slot is the title's pointer.
+    let (_, last, _) = written.last().unwrap();
+    assert!(last.iter().any(|&(s, w)| s == 0 && w >> 40 == 0xd7c0_0000_0000 >> 40), "{last:x?}");
+    assert!(last.iter().any(|&(s, w)| s == 1 && w == b_lo + (299 % 13) * 4096), "{last:x?}");
+    assert_eq!(store::last(0), expect_last);
+    assert_eq!(parameters(false), store::collect_roots(&expect_last).to_vec());
+    for &l in &lists {
+        clear_list(l);
+    }
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(false));
+    retire_imports(a_lo, a_lo + (2 << 20));
+    drop(mem);
 }

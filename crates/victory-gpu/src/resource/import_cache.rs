@@ -82,6 +82,80 @@ fn remember(address: u64) {
     LAST.with(|l| l.set(found));
 }
 
+/// Import ranges each thread keeps for root arguments: a draw's root slots name a handful of
+/// allocations (tables, constant buffers, the instance buffer), so one range is too few.
+const ROOT_RANGES: usize = 8;
+
+thread_local! {
+    static ROOT_LAST: std::cell::RefCell<([Option<Last>; ROOT_RANGES], usize)> =
+        const { std::cell::RefCell::new(([None; ROOT_RANGES], 0)) };
+    /// Import hits answered from [`ROOT_LAST`], added to the shared counter every 256.
+    static ROOT_HITS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: root addresses answered from this thread's ranges.
+    pub(crate) static ROOT_FAST: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What a root argument's publish needs of `address`: whether [`super::import_at`] answered a
+/// buffer (it imports the range when none covers it yet), and [`super::device_address_of`].
+///
+/// The old path asked both every time, per root slot per publish: `excluded_va`'s mutex, three
+/// read guards of the shared tables and the import-hit counter, ~1.9 us a slot with five recording
+/// threads at once (`roots/bench.rs`). An address inside a range this thread already found in the
+/// import table (and no mirror shares), with neither table written since and nothing excluded, is
+/// a hit there and has the same device address: answered from the thread's own copy.
+pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
+    if enabled() && !crate::phys::clip::excluded_va(address) {
+        let (mirrors_gen, imports_gen) = tables_generation();
+        let hit = ROOT_LAST.with(|r| {
+            r.borrow().0.iter().flatten().find_map(|l| {
+                (l.mirrors_gen == mirrors_gen && l.imports_gen == imports_gen && l.start <= address && address < l.end)
+                    .then(|| l.device + (address - l.start))
+            })
+        });
+        if let Some(device) = hit {
+            #[cfg(test)]
+            ROOT_FAST.with(|c| c.set(c.get() + 1));
+            root_hit();
+            return (true, device);
+        }
+    }
+    let imported = super::import_at(address).is_some();
+    let device = super::device_address_of(address);
+    // Kept when a table answered (`remember` keeps only an import range no mirror shares).
+    if device != address && enabled() {
+        remember(address);
+        if let Some(l) = LAST.with(Cell::get)
+            && l.start <= address
+            && address < l.end
+        {
+            ROOT_LAST.with(|r| {
+                let mut r = r.borrow_mut();
+                let (ranges, next) = &mut *r;
+                let at = ranges.iter().position(|e| e.is_none_or(|e| e.start == l.start)).unwrap_or(*next);
+                ranges[at] = Some(l);
+                *next = (at + 1) % ROOT_RANGES;
+            });
+        }
+    }
+    (imported, device)
+}
+
+/// One import hit, counted in this thread and added to the shared counter every 256 (exact to
+/// within 255 per thread, as `counters::stamp_called`).
+fn root_hit() {
+    let n = ROOT_HITS.with(Cell::get) + 1;
+    if n < 256 {
+        ROOT_HITS.with(|c| c.set(n));
+        return;
+    }
+    ROOT_HITS.with(|c| c.set(0));
+    crate::counters::import_hits(u64::from(n));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

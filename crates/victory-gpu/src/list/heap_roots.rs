@@ -560,6 +560,15 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     Some((RESOURCE_HEAP_SLOT, dev_addr))
 }
 
+/// Tests and benches: the steady state of a run whose heap was published at device address
+/// `dev` (0: back to "nothing published"), so [`word`] answers from the fast path.
+#[cfg(test)]
+pub(crate) fn test_published(dev: u64) {
+    FAST_DEV_ADDR.store(dev, Ordering::Release);
+    FAST_NEEDS_WORK.store(dev == 0, Ordering::Release);
+    FAST_NEXT_SWEEP_MS.store(if dev == 0 { 0 } else { u64::MAX }, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 #[path = "heap_roots_tests.rs"]
 mod tests;
