@@ -336,6 +336,9 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in victory_vulkan::cache::counts() {
         out.push((format!("pipeline_cache.{name}"), n));
     }
+    for (name, n) in victory_vulkan::pipeline_binary::counts() {
+        out.push((format!("pipeline_binary.{name}"), n));
+    }
     for (name, n) in victory_vulkan::sparse_window::counts() {
         out.push((format!("sparse.{name}"), n));
     }

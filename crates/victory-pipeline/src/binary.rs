@@ -1,35 +1,49 @@
-//! Driver pipeline binaries (`VK_KHR_pipeline_binary`), kept for a precompile
-//! (PLAN section 17.1).
+//! Driver pipeline binaries (`VK_KHR_pipeline_binary`), one file per pipeline.
 //!
-//! A `VkPipelineCache` is one file the driver rewrites whole — 845 MB here, and
-//! written again every time it grows — so a run that made a thousand pipelines
-//! rewrote it a thousand times. A binary is that driver's own output for *one*
-//! pipeline, so it can be stored per key and read back before the pipeline is
-//! made: no compile, no async stand-in draw, no cache rewrite.
+//! A `VkPipelineCache` is one opaque blob: the driver keeps a copy of all of it
+//! for the whole run (2.1 + 2.8 GB here, `docs/design/memfoot.md` section 6),
+//! and it only grows, because nothing can drop an entry of an older translator
+//! build from it. A binary is the driver's output for *one* pipeline, so a run
+//! reads only the pipelines it makes, when it makes them, and holds none of
+//! them afterwards.
 //!
-//! Three things decide whether a stored binary is still this pipeline:
+//! Layout: `<root>/<driver>/<xx>/<pipeline key hex>.bin`, where
 //!
-//! - the **driver's** UUID (`VkPhysicalDeviceIDProperties::driverUUID`). A
-//!   binary from another driver is not a miss to be compiled over, it is data
-//!   the driver would misinterpret, so it lives in that driver's directory and
-//!   is never read for another one;
-//! - the **translation**, under the shader cache's own 16-hex name: a changed
-//!   translator, or a different container, is a different binary;
-//! - the pipeline **description** — the stages and the state they are made
-//!   with — hashed, because one translation becomes several pipelines.
+//! - `<driver>` is [`Driver::identify`]: the driver UUID, the
+//!   `pipelineCacheUUID` and the extension's *global key*
+//!   (`vkGetPipelineKeyKHR` with no create info), which changes whenever
+//!   anything outside one pipeline's create info changes what it compiles to
+//!   (driver build, enabled features). Another driver's binaries are not
+//!   misses to compile over but data the driver would misread, so they live
+//!   in another directory, and [`BinaryStore::activate`] sweeps them away;
+//! - the pipeline key is the driver's own hash of the whole create info (the
+//!   final SPIR-V of every stage, specialization, state, layout, flags):
+//!   content addressing by the one party that knows what matters. Equal
+//!   SPIR-V from another translator build is the same file.
 //!
-//! Nothing here is an error on a run: a missing file, a short one, or a name
-//! that is not a hash is a miss, and the caller compiles as today. The store is
-//! filled by `victory precompile`, which is the only place a binary can be
-//! produced (PLAN section 17.1); until that step lands nothing calls `publish`.
+//! `<root>/store.id` names the active driver directory, so an index of what a
+//! warm built (`warm-spirv*.idx`, `warm-built*.idx`) can tell a replaced store
+//! from a grown one (`victory_vulkan::cache_identity`).
+//!
+//! Nothing here is an error on a run: a missing, short or corrupt file is a
+//! miss (a corrupt one is also deleted), and the caller compiles.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
-/// The driver's own identity, `VkPhysicalDeviceIDProperties::driverUUID`.
+pub use crate::binary_entry::{Binary, Corrupt, Entry};
+
+/// The file naming the active driver directory.
+pub const ID_FILE: &str = "store.id";
+/// A staging file older than this belongs to a writer that died.
+const STALE_STAGING: Duration = Duration::from_secs(600);
+
+/// Which driver's binaries a directory holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Driver([u8; 16]);
 
@@ -38,11 +52,32 @@ impl Driver {
         Driver(bytes)
     }
 
-    /// 32 lowercase hex digits: the directory this driver's binaries live in,
-    /// so another driver's are not merely stale, they are somewhere else.
+    /// The identity of a device's binaries: its driver UUID,
+    /// `pipelineCacheUUID` and the extension's global key, plus the entry
+    /// format (a new format is a new directory, never a misread file).
+    pub fn identify(driver_uuid: &[u8; 16], cache_uuid: &[u8; 16], global_key: &[u8]) -> Driver {
+        let mut h = victory_core::hash::Hasher::new();
+        h.update(crate::binary_entry::MAGIC);
+        h.update(driver_uuid);
+        h.update(cache_uuid);
+        h.update(&(global_key.len() as u64).to_le_bytes());
+        h.update(global_key);
+        Driver(*h.finalize().as_bytes())
+    }
+
+    /// 32 lowercase hex digits: the directory this driver's binaries live in.
     pub fn to_hex(&self) -> String {
         victory_core::hash::Hash::from_bytes(self.0).to_hex()
     }
+}
+
+/// What a read found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Hit(Entry),
+    Miss,
+    /// The file was there and was not a whole entry for this key; it is gone.
+    Corrupt(Corrupt),
 }
 
 /// Driver binaries under a cache directory of their own.
@@ -66,91 +101,116 @@ impl BinaryStore {
         &self.root
     }
 
-    /// Where one binary lives, or `None` when `translation` is not the hex name
-    /// of a shader: a path built from arbitrary text could leave the root, and
-    /// nothing that is not a hash was ever stored.
-    pub fn path_for(
-        &self,
-        driver: &Driver,
-        translation: &str,
-        description: &[u8],
-    ) -> Option<PathBuf> {
-        let name = translation.to_ascii_lowercase();
-        // 16 digits is the shader cache's name, 32 a whole digest.
-        if !matches!(name.len(), 16..=32) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    /// Makes `driver` the store's driver: records it in [`ID_FILE`] (when it
+    /// changed) and drops every other driver's directory and this driver's
+    /// stale staging files. Answers how many other directories were dropped.
+    pub fn activate(&self, driver: &Driver) -> io::Result<usize> {
+        let hex = driver.to_hex();
+        let id = self.root.join(ID_FILE);
+        if fs::read_to_string(&id).ok().as_deref().map(str::trim) != Some(hex.as_str()) {
+            atomic_write(&self.root, &id, format!("{hex}\n").as_bytes())?;
+        }
+        let dropped = self.discard_others(driver)?;
+        self.sweep_staging(driver);
+        Ok(dropped)
+    }
+
+    /// Where the entry for `key` lives, or `None` for a key no driver gives
+    /// (empty or longer than `VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR`).
+    pub fn path_for(&self, driver: &Driver, key: &[u8]) -> Option<PathBuf> {
+        if key.is_empty() || key.len() > crate::binary_entry::MAX_KEY {
             return None;
         }
-        let (prefix, _) = name.split_at(2);
-        let described = victory_core::hash::hash(description).to_hex();
-        Some(
-            self.root
-                .join(driver.to_hex())
-                .join(prefix)
-                .join(format!("{name}-{}.bin", &described[..16])),
-        )
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        Some(self.root.join(driver.to_hex()).join(&hex[..2]).join(format!("{hex}.bin")))
     }
 
-    /// The binary for this driver, translation and description, if it is there.
-    pub fn read(&self, driver: &Driver, translation: &str, description: &[u8]) -> Option<Vec<u8>> {
-        fs::read(self.path_for(driver, translation, description)?).ok()
+    /// Whether an entry is there (not whether it is whole: [`BinaryStore::read`]).
+    pub fn contains(&self, driver: &Driver, key: &[u8]) -> bool {
+        self.path_for(driver, key).is_some_and(|p| p.is_file())
     }
 
-    /// Whether one is there; cheaper than [`BinaryStore::read`] when only the
-    /// answer matters.
-    pub fn contains(&self, driver: &Driver, translation: &str, description: &[u8]) -> bool {
-        self.path_for(driver, translation, description)
-            .is_some_and(|path| path.is_file())
+    /// The entry for `key`. A hit refreshes the file's modification time, so
+    /// [`BinaryStore::prune_unused`] keeps what runs still use; a corrupt file
+    /// is deleted.
+    pub fn read(&self, driver: &Driver, key: &[u8]) -> Lookup {
+        let Some(path) = self.path_for(driver, key) else { return Lookup::Miss };
+        let Ok(bytes) = fs::read(&path) else { return Lookup::Miss };
+        match Entry::decode(&bytes, key) {
+            Ok(entry) => {
+                if let Ok(f) = fs::File::options().write(true).open(&path) {
+                    let _ = f.set_modified(SystemTime::now());
+                }
+                Lookup::Hit(entry)
+            }
+            Err(why) => {
+                tracing::warn!(?why, path = %path.display(), "a stored pipeline binary is corrupt; dropped");
+                let _ = fs::remove_file(&path);
+                Lookup::Corrupt(why)
+            }
+        }
     }
 
-    /// Publishes the driver's bytes for this key, atomically: a run killed
-    /// mid-write leaves the previous entry, never half of a new one.
-    ///
-    /// An entry already there is kept rather than replaced — the driver's
-    /// answer for a given key is the same answer, so the second write is
-    /// nothing but disk.
-    pub fn publish(
-        &self,
-        driver: &Driver,
-        translation: &str,
-        description: &[u8],
-        binary: &[u8],
-    ) -> Result<PathBuf> {
-        let path = self
-            .path_for(driver, translation, description)
-            .with_context(|| format!("{translation:?} is not a shader's hex name"))?;
+    /// Publishes `entry` under its pipeline key, atomically: a run killed
+    /// mid-write leaves nothing or the whole entry, never half of one.
+    /// `Ok(false)`: an entry was already there and is kept (the driver's
+    /// answer for one key is the same answer).
+    pub fn publish(&self, driver: &Driver, entry: &Entry) -> Result<bool> {
+        entry.valid().map_err(|why| anyhow::anyhow!("not a storable entry: {why}"))?;
+        let path = self.path_for(driver, &entry.pipeline_key).expect("a valid entry has a valid key");
         if path.is_file() {
-            return Ok(path);
+            return Ok(false);
         }
         let dir = path.parent().expect("a hashed path has a parent");
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        static STAGED: AtomicU64 = AtomicU64::new(0);
-        let staged = dir.join(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            STAGED.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = fs::write(&staged, binary)
-            .with_context(|| format!("writing {}", staged.display()))
-            .and_then(|()| {
-                fs::rename(&staged, &path)
-                    .with_context(|| format!("renaming into {}", path.display()))
-            });
-        if let Err(e) = written {
-            let _ = fs::remove_file(&staged);
-            return Err(e);
-        }
-        Ok(path)
+        atomic_write(dir, &path, &entry.encode()).with_context(|| format!("writing {}", path.display()))?;
+        Ok(true)
     }
 
-    /// Drops every driver's entries but `keep`'s, and answers how many were
-    /// dropped: a driver update leaves a whole store's worth of binaries no
-    /// driver will read, and the store has no other owner to sweep them.
-    pub fn discard_others(&self, keep: &Driver) -> std::io::Result<usize> {
+    /// Drops the entry for `key` (one the driver refused to import).
+    pub fn remove(&self, driver: &Driver, key: &[u8]) {
+        if let Some(path) = self.path_for(driver, key) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Files and bytes this driver's directory holds.
+    pub fn size(&self, driver: &Driver) -> (usize, u64) {
+        let mut out = (0, 0);
+        self.each_entry(driver, |_, meta| {
+            out.0 += 1;
+            out.1 += meta.len();
+        });
+        out
+    }
+
+    /// Drops this driver's entries no run has read or written since `before`
+    /// (an older translator build's pipelines), and answers files and bytes
+    /// dropped. Entries are small and independent, so this is the whole of
+    /// what pruning an opaque `VkPipelineCache` cannot do.
+    pub fn prune_unused(&self, driver: &Driver, before: SystemTime) -> (usize, u64) {
+        let mut out = (0, 0);
+        self.each_entry(driver, |path, meta| {
+            if meta.modified().is_ok_and(|m| m < before) && fs::remove_file(path).is_ok() {
+                out.0 += 1;
+                out.1 += meta.len();
+            }
+        });
+        out
+    }
+
+    /// Drops every driver's entries but `keep`'s, and answers how many
+    /// directories went: a driver update leaves a whole store's worth of
+    /// binaries no driver will read.
+    pub fn discard_others(&self, keep: &Driver) -> io::Result<usize> {
         let kept = keep.to_hex();
         let mut dropped = 0;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy() == kept {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Only what this store made: 32 hex digits.
+            let ours = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            if !entry.file_type()?.is_dir() || name == kept || !ours {
                 continue;
             }
             fs::remove_dir_all(entry.path())?;
@@ -158,111 +218,49 @@ impl BinaryStore {
         }
         Ok(dropped)
     }
+
+    fn each_entry(&self, driver: &Driver, mut f: impl FnMut(&Path, &fs::Metadata)) {
+        let Ok(dirs) = fs::read_dir(self.root.join(driver.to_hex())) else { return };
+        for dir in dirs.flatten() {
+            let Ok(files) = fs::read_dir(dir.path()) else { continue };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().is_some_and(|e| e == "bin")
+                    && let Ok(meta) = file.metadata()
+                {
+                    f(&path, &meta);
+                }
+            }
+        }
+    }
+
+    fn sweep_staging(&self, driver: &Driver) {
+        let Ok(dirs) = fs::read_dir(self.root.join(driver.to_hex())) else { return };
+        let old = SystemTime::now().checked_sub(STALE_STAGING).unwrap_or(SystemTime::UNIX_EPOCH);
+        for dir in dirs.flatten() {
+            let Ok(files) = fs::read_dir(dir.path()) else { continue };
+            for file in files.flatten() {
+                let staged = file.file_name().to_string_lossy().starts_with(".tmp-");
+                let stale = file.metadata().and_then(|m| m.modified()).is_ok_and(|m| m < old);
+                if staged && stale {
+                    let _ = fs::remove_file(file.path());
+                }
+            }
+        }
+    }
+}
+
+/// Writes `bytes` to a staging file in `dir` and renames it onto `path`.
+fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+    let staged = dir.join(format!(".tmp-{}-{}", std::process::id(), STAGED.fetch_add(1, Ordering::Relaxed)));
+    let written = fs::write(&staged, bytes).and_then(|()| fs::rename(&staged, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    written
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const AMD: Driver = Driver([0x11; 16]);
-    const NVIDIA: Driver = Driver([0x22; 16]);
-    const NAME: &str = "5983e7a1cb6cacb2";
-    const STATE: &[u8] = b"vs+ps, blend off";
-
-    fn store() -> (tempfile::TempDir, BinaryStore) {
-        let tmp = tempfile::tempdir().expect("a temp dir");
-        let store = BinaryStore::open(tmp.path().join("binaries")).expect("a store");
-        (tmp, store)
-    }
-
-    #[test]
-    fn a_binary_round_trips_and_the_description_is_part_of_the_key() {
-        let (_tmp, store) = store();
-        assert!(!store.contains(&AMD, NAME, STATE));
-        let path = store
-            .publish(&AMD, NAME, STATE, b"driver bytes")
-            .expect("published");
-        assert_eq!(
-            store.read(&AMD, NAME, STATE).as_deref(),
-            Some(&b"driver bytes"[..])
-        );
-        assert!(store.contains(&AMD, NAME, STATE));
-        // One translation, two pipelines: the state is what tells them apart.
-        assert!(!store.contains(&AMD, NAME, b"vs+ps, blend on"));
-        assert!(store.read(&AMD, NAME, b"vs+ps, blend on").is_none());
-        assert!(!store.contains(&AMD, "0123456789abcdef", STATE));
-        assert_eq!(path, store.path_for(&AMD, NAME, STATE).unwrap());
-    }
-
-    #[test]
-    fn another_drivers_binary_is_never_read() {
-        let (_tmp, store) = store();
-        store
-            .publish(&AMD, NAME, STATE, b"amd bytes")
-            .expect("published");
-        assert!(
-            store.read(&NVIDIA, NAME, STATE).is_none(),
-            "not read for another driver"
-        );
-        assert_eq!(
-            store.discard_others(&NVIDIA).unwrap(),
-            1,
-            "AMD's whole directory"
-        );
-        assert!(store.read(&AMD, NAME, STATE).is_none());
-        assert_eq!(
-            store.discard_others(&NVIDIA).unwrap(),
-            0,
-            "nothing left to drop"
-        );
-    }
-
-    #[test]
-    fn a_name_that_is_not_a_hash_is_a_miss_rather_than_a_path() {
-        let (_tmp, store) = store();
-        let long = "a".repeat(33);
-        for bad in [
-            "",
-            "..",
-            "../../etc/passwd",
-            "not hex at all",
-            "0123456789abcde",
-            long.as_str(),
-        ] {
-            assert!(store.path_for(&AMD, bad, STATE).is_none(), "{bad:?}");
-            assert!(store.read(&AMD, bad, STATE).is_none(), "{bad:?}");
-            assert!(!store.contains(&AMD, bad, STATE), "{bad:?}");
-            assert!(store.publish(&AMD, bad, STATE, b"x").is_err(), "{bad:?}");
-        }
-        // Upper case is the same shader, so it is the same entry.
-        store
-            .publish(&AMD, &NAME.to_uppercase(), STATE, b"x")
-            .expect("published");
-        assert!(store.contains(&AMD, NAME, STATE));
-    }
-
-    #[test]
-    fn publishing_twice_is_one_entry_and_leaves_no_staging_file() {
-        let (_tmp, store) = store();
-        let first = store
-            .publish(&AMD, NAME, STATE, b"first")
-            .expect("published");
-        let second = store
-            .publish(&AMD, NAME, STATE, b"second")
-            .expect("published");
-        assert_eq!(first, second);
-        assert_eq!(
-            fs::read(&second).unwrap(),
-            b"first",
-            "the entry already there is kept"
-        );
-        let entries = fs::read_dir(second.parent().unwrap()).unwrap().count();
-        assert_eq!(entries, 1, "one entry, no temporary left beside it");
-    }
-
-    #[test]
-    fn a_store_inside_the_repo_is_refused() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
-        assert!(BinaryStore::open(inside).is_err());
-    }
-}
+#[path = "binary_tests.rs"]
+mod tests;

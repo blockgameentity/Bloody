@@ -10,9 +10,10 @@
 //! a game update or a converter fix only redoes what changed.
 
 mod binary;
+mod binary_entry;
 mod cache;
 
-pub use binary::{BinaryStore, Driver};
+pub use binary::{Binary, BinaryStore, Corrupt, Driver, Entry, ID_FILE, Lookup};
 pub use cache::{Cache, CacheKey};
 
 /// A deterministic transformation of one input into one output.

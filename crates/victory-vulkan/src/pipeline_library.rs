@@ -216,7 +216,6 @@ fn create(
     mut info: vk::GraphicsPipelineCreateInfo<'_>,
     cache: vk::PipelineCache,
     kind: Kind,
-    binary: Option<crate::pipeline_binary::Description>,
 ) -> Result<Pipeline, String> {
     // Whether the cache answered (core 1.3): what proves a part `victory
     // precompile` made is the one a run gets. No per-stage feedback (a count
@@ -228,22 +227,25 @@ fn create(
     info.p_next = std::ptr::from_ref(&asked).cast();
     let began = std::time::Instant::now();
     let raw = device.device().clone();
-    let made = if let Some(description) = binary {
+    // Parts with a shader stage and optimised links compile, so they go
+    // through the pipeline store (`crate::pipeline_binary`: the extension
+    // allows binaries for libraries); vertex input / fragment output parts and
+    // fast links compile nothing.
+    let through_store = matches!(kind, Kind::PreRaster | Kind::Fragment | Kind::Optimized);
+    let made = if through_store {
+        let flags = info.flags;
+        let original = info.p_next;
         let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
-        crate::pipeline_binary::create(
-            device,
-            &description,
-            &pipeline_create,
-            info.p_next,
-            |p_next| {
-                info.p_next = p_next;
-                // SAFETY: every pointer inside `info` is a local of the
-                // caller or of this function that outlives this call.
-                unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
-                    .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
-            },
-        )
+        pipeline_create.p_next = std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut();
+        let mut chained = info;
+        crate::pipeline_binary::create(device, &pipeline_create, flags, original, |p_next, cached| {
+            chained.p_next = p_next;
+            let cache = if cached { cache } else { vk::PipelineCache::null() };
+            // SAFETY: every pointer inside `chained` is a local of the caller
+            // or of this function that outlives this call.
+            unsafe { raw.create_graphics_pipelines(cache, &[chained], None) }
+                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
+        })
     } else {
         // SAFETY: every pointer inside `info` is a local of the caller or of
         // this function that outlives this call; the layout belongs to this device.
@@ -306,7 +308,6 @@ pub fn vertex_input(
         info,
         cache,
         Kind::VertexInput,
-        None,
     )
 }
 
@@ -368,7 +369,7 @@ pub fn pre_raster(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    let pipeline = create(device, layout.handle(), info, cache, Kind::PreRaster, None)?;
+    let pipeline = create(device, layout.handle(), info, cache, Kind::PreRaster)?;
     if has_mesh {
         crate::pipeline::register_mesh_pipeline(pipeline.handle());
     }
@@ -408,7 +409,7 @@ pub fn fragment_shader(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, Kind::Fragment, None)
+    create(device, layout.handle(), info, cache, Kind::Fragment)
 }
 
 /// The fragment-output interface: the attachment formats of the pass.
@@ -454,7 +455,6 @@ pub fn fragment_output(
         info,
         cache,
         Kind::Output,
-        None,
     )
 }
 
@@ -466,7 +466,6 @@ pub fn link(
     layout: &Layout,
     parts: &[&Pipeline],
     optimized: bool,
-    binary_description: Option<crate::pipeline_binary::Description>,
     cache: vk::PipelineCache,
 ) -> Result<Pipeline, String> {
     let raw: Vec<vk::Pipeline> = parts.iter().map(|p| p.handle()).collect();
@@ -494,7 +493,6 @@ pub fn link(
         } else {
             Kind::Link
         },
-        binary_description,
     )?;
     if has_mesh {
         crate::pipeline::register_mesh_pipeline(pipeline.handle());

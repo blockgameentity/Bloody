@@ -1,254 +1,186 @@
-use super::export::{capture_flags, publish_with_bytes};
+//! The store's decisions on the CPU: no driver, closures in its place.
+
+use std::cell::RefCell;
+
+use ash::vk::Handle as _;
+
 use super::*;
+use victory_pipeline::{Binary, Corrupt};
 
 #[test]
-fn the_switch_is_explicitly_opt_in() {
-    for off in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
-        assert!(!enabled(off), "{off:?}");
-    }
-    assert!(enabled(Some("1")));
-}
-
-#[test]
-fn keys_change_with_the_translation_and_description() {
-    let one = key_for("5983e7a1cb6cacb2", b"one pipeline");
-    assert_eq!(one.len(), 32);
-    assert!(one.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(one, key_for("5983e7a1cb6cacb2", b"one pipeline"));
-    assert_ne!(one, key_for("0123456789abcdef", b"one pipeline"));
-    assert_ne!(one, key_for("5983e7a1cb6cacb2", b"another pipeline"));
-}
-
-#[test]
-fn a_miss_creates_normally_and_a_rejected_binary_retries() {
-    let original = 0x1234usize as *const c_void;
-    let imported = 0x5678usize as *const c_void;
-    for (bytes, calls) in [(None, 1), (Some(&b""[..]), 1), (Some(&b"bad"[..]), 2)] {
-        let mut seen = Vec::new();
-        let mut create = |next| {
-            seen.push(next);
-            if next == imported {
-                Err("bad import".to_owned())
-            } else {
-                Ok(42)
-            }
-        };
-        let result = create_with_bytes(bytes, original, &mut create, |_, create| {
-            assert_eq!(create(imported), Err("bad import".to_owned()));
-            Err("rejected".to_owned())
-        });
-        assert_eq!(result, Ok(42));
-        assert_eq!(
-            seen,
-            if calls == 1 {
-                vec![original]
-            } else {
-                vec![imported, original]
-            }
-        );
-    }
-}
-
-#[test]
-fn every_part_input_changes_the_description() {
-    let base = Description {
-        layout: b"layout".to_vec(),
-        parts: vec![PartDescription {
-            kind: "pre-rasterization",
-            stages: vec![StageDescription {
-                stage: 1,
-                spirv: b"spirv".to_vec(),
-                spec: vec![],
-            }],
-            ..PartDescription::default()
-        }],
-        optimized: None,
+fn the_switch_names_the_store_and_cache_stays_the_default() {
+    let env = |store: Option<&str>, legacy: Option<&str>| {
+        binary_wanted_in(|name| match name {
+            "VICTORY_PIPELINE_STORE" => store.map(str::to_owned),
+            "VICTORY_PIPELINE_BINARIES" => legacy.map(str::to_owned),
+            _ => None,
+        })
     };
-    let same = base.clone();
-    assert_eq!(base.bytes(), same.bytes());
-    assert_eq!(base.translation().len(), 16);
-    for changed in [
-        PartDescription {
-            kind: "fragment",
-            ..base.parts[0].clone()
-        },
-        PartDescription {
-            integer_inputs: vec![(0, 4)],
-            ..base.parts[0].clone()
-        },
-        PartDescription {
-            topology: Some(4),
-            ..base.parts[0].clone()
-        },
-        PartDescription {
-            rectangles: true,
-            ..base.parts[0].clone()
-        },
-        PartDescription {
-            color: vec![37],
-            ..base.parts[0].clone()
-        },
-        PartDescription {
-            depth: Some(126),
-            ..base.parts[0].clone()
-        },
-    ] {
-        let other = Description {
-            parts: vec![changed],
-            ..base.clone()
-        };
-        assert_ne!(base.bytes(), other.bytes());
-    }
-    let two_stages = Description {
-        parts: vec![PartDescription {
-            stages: vec![
-                StageDescription {
-                    stage: 1,
-                    spirv: b"vertex".to_vec(),
-                    spec: vec![],
-                },
-                StageDescription {
-                    stage: 16,
-                    spirv: b"fragment".to_vec(),
-                    spec: vec![],
-                },
-            ],
-            ..base.parts[0].clone()
-        }],
-        ..base
-    };
-    assert_eq!(two_stages.translation().len(), 32);
+    assert!(!env(None, None), "cache is the default");
+    assert!(!env(Some("cache"), None));
+    assert!(!env(Some(""), None));
+    assert!(env(Some("binary"), None));
+    assert!(env(Some(" binary\n"), None));
+    assert!(env(None, Some("1")), "the old name");
+    assert!(!env(None, Some("0")));
+    assert!(!env(Some("cache"), Some("1")), "the new name wins");
 }
 
 #[test]
-fn a_stored_binary_is_found_only_under_its_full_key() {
-    let tmp = tempfile::tempdir().expect("a temp dir");
-    let store = BinaryStore::open(tmp.path().join("binaries")).expect("a store");
-    let driver = Driver::from_bytes([0x42; 16]);
-    let description = b"final SPIR-V and fixed state";
-    let name = key_for("5983e7a1cb6cacb2", description);
-    store
-        .publish(&driver, &name, description, b"driver bytes")
-        .expect("published");
+fn the_store_lives_beside_the_cache_files() {
+    let dir = Path::new("/somewhere/vulkan-pipelines");
+    assert_eq!(store_dir(dir), dir.join("binaries"));
+}
+
+#[test]
+fn capture_keeps_every_flag_and_adds_capture() {
+    let base = vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    let flags = capture_flags(base);
+    assert!(flags.contains(vk::PipelineCreateFlags2::CAPTURE_DATA_KHR));
+    assert!(flags.contains(vk::PipelineCreateFlags2::LIBRARY_KHR));
+    assert!(flags.contains(vk::PipelineCreateFlags2::DESCRIPTOR_BUFFER_EXT));
+}
+
+const IMPORTED: *const c_void = 0x5678usize as *const c_void;
+const ORIGINAL: *const c_void = 0x1234usize as *const c_void;
+const CAPTURE: *const c_void = 0x9abcusize as *const c_void;
+
+fn entry() -> Entry {
+    Entry { pipeline_key: vec![7; 20], binaries: vec![Binary { key: vec![1; 32], data: b"code".to_vec() }] }
+}
+
+fn pipe(n: u64) -> Vec<vk::Pipeline> {
+    vec![vk::Pipeline::from_raw(n)]
+}
+
+/// What happened, in order, for one create through [`flow`].
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Import,
+    Forget,
+    Make(usize, bool),
+    Export,
+    Publish,
+    Release,
+}
+
+struct Case {
+    lookup: Lookup,
+    import_ok: bool,
+    capture_ok: bool,
+    export_ok: bool,
+}
+
+fn run(case: Case) -> (Result<(Vec<vk::Pipeline>, Outcome), String>, Vec<Step>, Stats) {
+    let steps = RefCell::new(Vec::new());
+    let stats = Stats::default();
+    let Case { lookup, import_ok, capture_ok, export_ok } = case;
+    let mut make = |chain: *const c_void, cached: bool| {
+        steps.borrow_mut().push(Step::Make(chain as usize, cached));
+        match chain {
+            c if c == CAPTURE && !capture_ok => Err("capture refused".to_owned()),
+            c if c == IMPORTED && !import_ok => Err("import refused".to_owned()),
+            c if c == IMPORTED => Ok(pipe(1)),
+            c if c == CAPTURE => Ok(pipe(2)),
+            _ => Ok(pipe(3)),
+        }
+    };
+    let result = flow(
+        lookup,
+        &stats,
+        |_, make| {
+            steps.borrow_mut().push(Step::Import);
+            make(IMPORTED, false)
+        },
+        || steps.borrow_mut().push(Step::Forget),
+        |capture| capture(CAPTURE),
+        |_| {
+            steps.borrow_mut().push(Step::Export);
+            if export_ok { Ok(entry()) } else { Err("export refused".to_owned()) }
+        },
+        |_| {
+            steps.borrow_mut().push(Step::Publish);
+            Ok(true)
+        },
+        |_| steps.borrow_mut().push(Step::Release),
+        &mut make,
+        ORIGINAL,
+    );
+    (result, steps.into_inner(), stats)
+}
+
+#[test]
+fn a_hit_is_imported_with_no_cache_and_nothing_compiles() {
+    let (result, steps, stats) =
+        run(Case { lookup: Lookup::Hit(entry()), import_ok: true, capture_ok: true, export_ok: true });
+    assert_eq!(result, Ok((pipe(1), Outcome::Hit)));
+    assert_eq!(steps, vec![Step::Import, Step::Make(IMPORTED as usize, false)]);
+    assert_eq!(stats.hits.load(Relaxed), 1);
+    assert_eq!(stats.bytes_read.load(Relaxed), 4);
+    assert_eq!(stats.misses.load(Relaxed), 0);
+}
+
+#[test]
+fn a_miss_compiles_with_capture_publishes_and_releases() {
+    let (result, steps, stats) = run(Case { lookup: Lookup::Miss, import_ok: true, capture_ok: true, export_ok: true });
+    assert_eq!(result, Ok((pipe(2), Outcome::Published)));
+    assert_eq!(steps, vec![Step::Make(CAPTURE as usize, false), Step::Export, Step::Release, Step::Publish]);
+    assert_eq!((stats.misses.load(Relaxed), stats.published.load(Relaxed)), (1, 1));
+}
+
+#[test]
+fn a_refused_import_forgets_the_entry_and_recaptures() {
+    let (result, steps, stats) =
+        run(Case { lookup: Lookup::Hit(entry()), import_ok: false, capture_ok: true, export_ok: true });
+    assert_eq!(result, Ok((pipe(2), Outcome::Published)));
     assert_eq!(
-        store.read(&driver, &name, description).as_deref(),
-        Some(&b"driver bytes"[..])
+        steps,
+        vec![
+            Step::Import,
+            Step::Make(IMPORTED as usize, false),
+            Step::Forget,
+            Step::Make(CAPTURE as usize, false),
+            Step::Export,
+            Step::Release,
+            Step::Publish
+        ]
     );
-    assert!(store.read(&driver, &name, b"other state").is_none());
-    assert!(
-        store
-            .read(&Driver::from_bytes([0x43; 16]), &name, description)
-            .is_none()
-    );
+    assert_eq!(stats.import_failed.load(Relaxed), 1);
 }
 
 #[test]
-fn capture_flags_preserves_base_flags_and_sets_capture_data() {
-    let base = vk::PipelineCreateFlags::ALLOW_DERIVATIVES | vk::PipelineCreateFlags::from_raw(0x0000_0800);
-    let flags2 = capture_flags(base);
-    assert!(flags2.contains(vk::PipelineCreateFlags2::CAPTURE_DATA_KHR));
-    assert!(flags2.contains(vk::PipelineCreateFlags2::ALLOW_DERIVATIVES));
-    assert!(flags2.contains(vk::PipelineCreateFlags2::LIBRARY_KHR));
+fn a_corrupt_entry_counts_and_recaptures() {
+    let (result, _, stats) = run(Case {
+        lookup: Lookup::Corrupt(Corrupt::Checksum),
+        import_ok: true,
+        capture_ok: true,
+        export_ok: true,
+    });
+    assert_eq!(result, Ok((pipe(2), Outcome::Published)));
+    assert_eq!((stats.corrupt.load(Relaxed), stats.misses.load(Relaxed)), (1, 1));
 }
 
 #[test]
-fn publish_with_bytes_handles_cache_hit_errors_empty_and_round_trip() {
-    let tmp = tempfile::tempdir().expect("a temp dir");
-    let store = BinaryStore::open(tmp.path().join("binaries")).expect("a store");
-    let driver = Driver::from_bytes([0x77; 16]);
-    let desc = Description {
-        layout: b"layout".to_vec(),
-        parts: vec![PartDescription {
-            kind: "compute",
-            stages: vec![StageDescription {
-                stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
-                spirv: b"compute spirv".to_vec(),
-                spec: vec![],
-            }],
-            ..PartDescription::default()
-        }],
-        optimized: None,
-    };
-    let translation = desc.translation();
-    let desc_bytes = desc.bytes();
-    let name = key_for(&translation, &desc_bytes);
-
-    // Export succeeds -> written to store, release called, readable via `create_with_bytes`.
-    let mut released = 0;
-    let published = publish_with_bytes(
-        store.contains(&driver, &name, &desc_bytes),
-        || Ok(b"compiled binary".to_vec()),
-        |bytes| store.publish(&driver, &name, &desc_bytes, bytes).map(|_| ()).map_err(|e| format!("{e}")),
-        || released += 1,
-    );
-    assert_eq!(published, Ok(true));
-    assert_eq!(released, 1);
-
-    let read_back = store.read(&driver, &name, &desc_bytes);
-    assert_eq!(read_back.as_deref(), Some(&b"compiled binary"[..]));
-    let mut imported_payload = Vec::new();
-    let reused = create_with_bytes(
-        read_back.as_deref(),
-        std::ptr::null(),
-        &mut |_| Err("should not fall back".to_owned()),
-        |bytes, _| {
-            imported_payload.extend_from_slice(bytes);
-            Ok(99)
-        },
-    );
-    assert_eq!(reused, Ok(99));
-    assert_eq!(imported_payload, b"compiled binary");
-
-    // Already stored -> export skipped, release still called.
-    let mut exported = false;
-    let skipped = publish_with_bytes(
-        store.contains(&driver, &name, &desc_bytes),
-        || {
-            exported = true;
-            Ok(b"new".to_vec())
-        },
-        |_| panic!("should not publish when already stored"),
-        || released += 1,
-    );
-    assert_eq!(skipped, Ok(false));
-    assert!(!exported);
-    assert_eq!(released, 2);
-
-    // Empty export -> error, release still called, store untouched.
-    let empty_err = publish_with_bytes(
-        false,
-        || Ok(Vec::new()),
-        |_| panic!("must not publish empty bytes"),
-        || released += 1,
-    );
-    assert!(empty_err.is_err());
-    assert_eq!(released, 3);
-
-    // Export failure -> error, release still called.
-    let fail_err = publish_with_bytes(
-        false,
-        || Err("driver refused".to_owned()),
-        |_| panic!("must not publish on failure"),
-        || released += 1,
-    );
-    assert_eq!(fail_err, Err("driver refused".to_owned()));
-    assert_eq!(released, 4);
+fn a_refused_capture_compiles_plainly_with_the_cache_allowed() {
+    let (result, steps, stats) = run(Case { lookup: Lookup::Miss, import_ok: true, capture_ok: false, export_ok: true });
+    assert_eq!(result, Ok((pipe(3), Outcome::Plain)));
+    assert_eq!(steps, vec![Step::Make(CAPTURE as usize, false), Step::Make(ORIGINAL as usize, true)]);
+    assert_eq!(stats.capture_failed.load(Relaxed), 1);
 }
 
-/// Same SPIR-V, other literal-S# dense indices: another pipeline.
 #[test]
-fn specialization_values_change_the_description() {
-    let mk = |spec: Vec<u32>| Description {
-        layout: b"layout".to_vec(),
-        parts: vec![PartDescription {
-            kind: "graphics",
-            stages: vec![StageDescription { stage: 1, spirv: b"spirv".to_vec(), spec }],
-            ..PartDescription::default()
-        }],
-        optimized: None,
-    };
-    let (none, a, b) = (mk(vec![]), mk(vec![0, 16384]), mk(vec![0, 16385]));
-    assert_ne!(none.bytes(), a.bytes());
-    assert_ne!(a.bytes(), b.bytes());
-    assert_eq!(a.bytes(), mk(vec![0, 16384]).bytes());
+fn a_refused_export_keeps_the_pipeline_and_still_releases() {
+    let (result, steps, stats) = run(Case { lookup: Lookup::Miss, import_ok: true, capture_ok: true, export_ok: false });
+    assert_eq!(result, Ok((pipe(2), Outcome::CapturedOnly)));
+    assert_eq!(steps, vec![Step::Make(CAPTURE as usize, false), Step::Export, Step::Release]);
+    assert_eq!(stats.export_failed.load(Relaxed), 1);
+}
+
+#[test]
+fn a_key_round_trips_through_the_vulkan_struct() {
+    let key = import::key_of(&[9; 32]);
+    assert_eq!(key.key_size, 32);
+    assert_eq!(&key.key[..], &[9; 32][..]);
+    let short = import::key_of(&[1, 2, 3]);
+    assert_eq!((short.key_size, &short.key[..3]), (3, &[1u8, 2, 3][..]));
 }

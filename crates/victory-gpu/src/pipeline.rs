@@ -885,6 +885,7 @@ mod dual_source_spirv;
 mod output_kinds;
 pub(crate) mod vertex_layout;
 pub mod vk_cache;
+mod vk_cache_rotate;
 pub(crate) mod vk_cache_term;
 /// The pipeline cache a run makes its pipelines against, kept on disk: what
 /// `victory precompile` fills for it.

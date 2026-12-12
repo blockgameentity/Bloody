@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 use super::hot_pipelines::Entry;
 
 const FILE: &str = "warm-spirv.idx";
+
+/// The index of the store this process builds into: `warm-spirv.idx` for the
+/// pipeline cache, `warm-spirv.binary.idx` for the binary store
+/// (`VICTORY_PIPELINE_STORE=binary`), each keyed to its own identity.
+fn file() -> String {
+    victory_vulkan::cache_identity::index_file(FILE, victory_vulkan::pipeline_binary::binary_wanted())
+}
 /// Bumped when something outside the SPIR-V changes what a pipeline compiles
 /// to (layout building, pipeline state, linking).
 const STATE_VERSION: &str = "warm-state-1";
@@ -144,7 +151,7 @@ pub fn entry_key(
 /// moved with every save, so any grown cache threw the whole index away and
 /// every warm logged `unchanged=0`.
 pub fn identity(dir: &Path) -> String {
-    victory_vulkan::cache_identity::identity(dir)
+    victory_vulkan::cache_identity::identity_in(dir, victory_vulkan::pipeline_binary::binary_wanted())
 }
 
 /// Same files, same stable headers, no file shorter than when the index was written.
@@ -154,7 +161,7 @@ pub fn identity_holds(recorded: &str, now: &str) -> bool {
 
 /// Loads the keys in `dir`'s index while its identity holds.
 pub fn load(dir: &Path) -> HashSet<String> {
-    let Ok(text) = std::fs::read_to_string(dir.join(FILE)) else { return HashSet::new() };
+    let Ok(text) = std::fs::read_to_string(dir.join(file())) else { return HashSet::new() };
     parse(&text, &identity(dir))
 }
 
@@ -177,9 +184,9 @@ pub fn save(dir: &Path, done: &HashSet<String>) -> std::io::Result<()> {
         text.push('\n');
     }
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{FILE}.{}.new", std::process::id()));
+    let tmp = dir.join(format!("{}.{}.new", file(), std::process::id()));
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(FILE))
+    std::fs::rename(&tmp, dir.join(file()))
 }
 
 /// Where the index lives for the run's cache dir.

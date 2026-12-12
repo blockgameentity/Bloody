@@ -272,9 +272,6 @@ pub struct Layout {
     sets: Vec<vk::DescriptorSetLayout>,
     push_parameters: bool,
     descriptor_buffer: bool,
-    signature_key: Vec<u8>,
-    descriptor_indexing: bool,
-    push_descriptor: bool,
 }
 
 impl Layout {
@@ -322,13 +319,6 @@ impl Layout {
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         // SAFETY: all set layouts were created just above and live until
         // this layout's `Drop`; the create info borrows them for the call.
-        let mut signature_key = Vec::new();
-        for binding in bindings() {
-            signature_key.extend_from_slice(&binding.binding.to_le_bytes());
-            signature_key.extend_from_slice(&binding.descriptor_type.as_raw().to_le_bytes());
-            signature_key.extend_from_slice(&binding.descriptor_count.to_le_bytes());
-            signature_key.extend_from_slice(&binding.stage_flags.as_raw().to_le_bytes());
-        }
         let layout = match unsafe { device.device().create_pipeline_layout(&info, None) } {
             Ok(layout) => layout,
             Err(e) => {
@@ -345,9 +335,6 @@ impl Layout {
             sets,
             push_parameters,
             descriptor_buffer: use_descriptor_buffer,
-            signature_key,
-            descriptor_indexing: device.extensions.descriptor_indexing,
-            push_descriptor: device.extensions.push_descriptor,
         })
     }
 
@@ -401,14 +388,6 @@ impl Layout {
                     .size(8),
             );
         }
-        let mut signature_key = Vec::new();
-        for binding in &lowered.bindings {
-            signature_key.extend_from_slice(&binding.binding.to_le_bytes());
-            signature_key.extend_from_slice(&binding.descriptor_type.as_raw().to_le_bytes());
-            signature_key.extend_from_slice(&binding.descriptor_count.to_le_bytes());
-            signature_key.extend_from_slice(&binding.stage_flags.as_raw().to_le_bytes());
-        }
-        signature_key.extend_from_slice(&lowered.push_constants.to_le_bytes());
         let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         if lowered.push_constants > 0 || crate::command::pointer_check_enabled() {
             // Vulkan refuses a `size` of zero, so an empty range is omitted
@@ -432,9 +411,6 @@ impl Layout {
             sets,
             push_parameters: false,
             descriptor_buffer: matches!(lowered.shape, crate::signature::Shape::Heap { .. }),
-            signature_key,
-            descriptor_indexing: device.extensions.descriptor_indexing,
-            push_descriptor: device.extensions.push_descriptor,
         })
     }
 
@@ -465,24 +441,6 @@ impl Layout {
         } else {
             vk::PipelineCreateFlags::empty()
         }
-    }
-
-    /// The fixed layout state, not runtime descriptor-set handles. Serialized
-    /// bindings distinguish translated root signatures as well as the default
-    /// two-set layout; feature flags distinguish push/indexed/descriptor-buffer variants.
-    pub(crate) fn binary_key(&self) -> Vec<u8> {
-        let mut out = b"pipeline-layout-v1\0".to_vec();
-        out.extend_from_slice(&u32::from(self.push_parameters).to_le_bytes());
-        out.extend_from_slice(&u32::from(self.descriptor_indexing).to_le_bytes());
-        out.extend_from_slice(&u32::from(self.push_descriptor).to_le_bytes());
-        out.extend_from_slice(&u32::from(self.descriptor_buffer).to_le_bytes());
-        out.extend_from_slice(&u32::from(crate::command::pointer_check_enabled()).to_le_bytes());
-        out.extend_from_slice(&(self.sets.len() as u32).to_le_bytes());
-        // A lowered root signature's bindings are serialized at construction;
-        // the default layout is represented by its set count and flags.
-        out.extend_from_slice(&(self.signature_key.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.signature_key);
-        out
     }
 }
 
@@ -1884,32 +1842,22 @@ impl Pipeline {
         info.p_next = std::ptr::from_mut(&mut rendering).cast::<std::ffi::c_void>();
         let raw = device.device().clone();
         let original_p_next = std::ptr::from_ref(&rendering).cast::<std::ffi::c_void>();
-        let created = if crate::pipeline_binary::active(device) {
-            let description =
-                crate::pipeline_binary::Description::graphics(layout, stages, &color, depth, &state);
-            let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-            pipeline_create.p_next = std::ptr::from_mut(&mut info).cast::<std::ffi::c_void>();
-            crate::pipeline_binary::create(
-                device,
-                &description,
-                &pipeline_create,
-                original_p_next,
-                |p_next| {
-                    info.p_next = p_next;
-                    // SAFETY: every pointer inside `info` is a local of this
-                    // function that outlives the call, the layout was made by
-                    // this device, and each stage borrows a live module.
-                    unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
-                        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
-                },
-            )
-        } else {
-            // SAFETY: every pointer inside `info` is a local of this
-            // function that outlives the call, the layout was made by
-            // this device, and each stage borrows a live module.
-            unsafe { raw.create_graphics_pipelines(cache, &[info], None) }
+        // Through the pipeline store (`crate::pipeline_binary`): with
+        // `VICTORY_PIPELINE_STORE=binary` a stored binary is imported or the
+        // compile is captured and stored; otherwise this is the plain create.
+        let flags = info.flags;
+        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
+        pipeline_create.p_next = std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut();
+        let mut chained = info;
+        let created = crate::pipeline_binary::create(device, &pipeline_create, flags, original_p_next, |p_next, cached| {
+            chained.p_next = p_next;
+            let cache = if cached { cache } else { vk::PipelineCache::null() };
+            // SAFETY: every pointer inside `chained` is a local of this
+            // function that outlives the call, the layout was made by this
+            // device, and each stage borrows a live module.
+            unsafe { raw.create_graphics_pipelines(cache, &[chained], None) }
                 .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
-        };
+        });
         match created {
             Ok(pipelines) => match pipelines.first() {
                 Some(pipeline) => {

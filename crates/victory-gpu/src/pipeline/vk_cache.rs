@@ -37,13 +37,16 @@ static COMPUTE_PREFETCH: Mutex<Option<Prefetch>> = Mutex::new(None);
 pub fn prefetch() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        if !wanted() {
+        // `VICTORY_PIPELINE_STORE=binary` reads no cache file at boot; on a
+        // device without the extension `cache()` still opens one, unprefetched.
+        if !wanted() || victory_vulkan::pipeline_binary::binary_wanted() {
             return;
         }
         super::vk_cache_term::install();
         let Some(dir) = directory() else {
             return;
         };
+        super::vk_cache_rotate::rotate_if_big(&dir);
         if CACHE.get().is_none() {
             *GRAPHICS_PREFETCH.lock() = Some(cache::prefetch_async(&dir));
         }
@@ -76,8 +79,11 @@ fn wanted() -> bool {
 pub fn cache(device: &Device) -> Option<&'static Cache> {
     CACHE
         .get_or_init(|| {
-            if !wanted() {
+            if !wanted() || victory_vulkan::pipeline_binary::active(device) {
                 return None;
+            }
+            if let Some(dir) = directory() {
+                super::vk_cache_rotate::rotate_if_big(&dir);
             }
             let prefetch = GRAPHICS_PREFETCH.lock().take();
             let opened = match directory() {
@@ -202,8 +208,11 @@ pub(crate) fn save_soon() {
 pub fn compute_cache(device: &Device) -> Option<&'static Cache> {
     COMPUTE_CACHE
         .get_or_init(|| {
-            if !wanted() {
+            if !wanted() || victory_vulkan::pipeline_binary::active(device) {
                 return None;
+            }
+            if let Some(dir) = directory() {
+                super::vk_cache_rotate::rotate_if_big(&dir);
             }
             let dir = directory().map(|d| d.join("compute"));
             let prefetch = COMPUTE_PREFETCH.lock().take();

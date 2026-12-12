@@ -24,6 +24,10 @@ use parking_lot::Mutex;
 
 use crate::cli::Options;
 
+#[path = "warm_auto_binary.rs"]
+mod binary;
+pub use binary::{binary_store, seed_binaries};
+
 const INDEX: &str = "warm-built.idx";
 /// Sibling dirs scanned for `hot-pipelines.txt`, newest first.
 const MAX_SIBLINGS: usize = 40;
@@ -154,6 +158,13 @@ pub fn identity(dir: &Path) -> String {
     victory_vulkan::cache_identity::identity(dir)
 }
 
+/// The identity an index file is keyed to: the cache files' for a plain
+/// index, the binary store's `store.id` for a `*.binary.idx` one.
+fn identity_of(dir: &Path, index: &str) -> String {
+    let binary = victory_vulkan::cache_identity::index_is_binary(index);
+    victory_vulkan::cache_identity::identity_in(dir, binary)
+}
+
 /// Same files, same stable headers, and no file shorter than when the index was written.
 pub fn identity_holds(recorded: &str, now: &str) -> bool {
     victory_vulkan::cache_identity::holds(recorded, now)
@@ -190,7 +201,7 @@ pub fn load_index_named(dir: &Path, translator: Option<&str>, name: &str) -> Has
     let Ok(text) = std::fs::read_to_string(dir.join(name)) else { return HashSet::new() };
     let mut lines = text.lines();
     match lines.next().and_then(|l| l.strip_prefix("identity ")) {
-        Some(id) if identity_holds(id, &with_translator(&identity(dir), translator)) => lines.map(str::to_owned).collect(),
+        Some(id) if identity_holds(id, &with_translator(&identity_of(dir, name), translator)) => lines.map(str::to_owned).collect(),
         _ => HashSet::new(),
     }
 }
@@ -204,7 +215,7 @@ pub fn save_index(dir: &Path, done: &HashSet<String>, translator: &str) -> Resul
 pub fn save_index_named(dir: &Path, done: &HashSet<String>, translator: &str, name: &str) -> Result<()> {
     let mut tokens: Vec<&String> = done.iter().collect();
     tokens.sort();
-    let mut text = format!("identity {}\n", with_translator(&identity(dir), translator));
+    let mut text = format!("identity {}\n", with_translator(&identity_of(dir, name), translator));
     for t in tokens {
         text.push_str(t);
         text.push('\n');
@@ -294,8 +305,17 @@ pub fn hashes_of_token(t: &str) -> Vec<String> {
 }
 
 /// Switches that change what a warm builds without being in a translation key:
-/// how pipelines are made and which programs exist.
-const PIPELINE_VARS: [&str; 5] = ["VICTORY_GPL", "VICTORY_GPL_RELINK", "VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE", "VICTORY_BVH_BUILDER"];
+/// how pipelines are made, which programs exist, and where the compiled code
+/// is kept (`VICTORY_PIPELINE_STORE`: a binary-store side warms its own store).
+const PIPELINE_VARS: [&str; 7] = [
+    "VICTORY_GPL",
+    "VICTORY_GPL_RELINK",
+    "VICTORY_HOST_MAX_WAVE",
+    "VICTORY_HOST_WAVE",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_PIPELINE_STORE",
+    "VICTORY_PIPELINE_BINARIES",
+];
 
 /// Every env switch a warm depends on: `victory translate --key-vars` (the
 /// translation keys of all three caches) plus [`PIPELINE_VARS`]. `None` when the
@@ -341,16 +361,18 @@ pub fn auto(options: &Options) -> Result<Option<Summary>> {
     auto_with_env(options, &[])
 }
 
-/// The index file of a warm under `env`: the plain one when it is empty.
+/// The index file of a warm under `env`: the plain one when it is empty;
+/// `*.binary.idx` when the run builds into the binary store.
 pub fn index_name(env: &[(String, String)]) -> String {
+    let binary = binary_store(env);
     if env.is_empty() {
-        return INDEX.to_owned();
+        return victory_vulkan::cache_identity::index_file(INDEX, binary);
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in env.iter().flat_map(|(k, v)| k.bytes().chain([b'=']).chain(v.bytes()).chain([b';'])) {
         h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
     }
-    format!("warm-built-{h:016x}.idx")
+    victory_vulkan::cache_identity::index_file(&format!("warm-built-{h:016x}.idx"), binary)
 }
 
 /// [`auto`] with the translation environment of one A/B side: every switch
@@ -364,7 +386,10 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
     let (shared, active) = cache_dirs();
     if let (Some(shared), Some(active)) = (&shared, &active) {
         if !options.cold_cache && std::env::var_os("VICTORY_PIPELINE_CACHE_DIR").is_some() {
-            match seed_cache(shared, active) {
+            // The binary store needs none of the cache files (gigabytes) and
+            // all of its own entries.
+            let seeded = if binary_store(env) { seed_binaries(shared, active) } else { seed_cache(shared, active) };
+            match seeded {
                 Ok(Some(line)) => println!("{line}"),
                 Ok(None) => {}
                 Err(why) => println!("cache seed    failed: {why:#}"),

@@ -50,6 +50,42 @@ pub fn identity(dir: &Path) -> String {
     FILES.iter().map(|rel| file_identity(&dir.join(rel))).collect::<Vec<_>>().join(" ")
 }
 
+/// The binary store's identity file (`victory_pipeline::ID_FILE`), for
+/// crates that do not depend on the store itself.
+pub const BINARY_ID_FILE: &str = victory_pipeline::ID_FILE;
+
+/// The word that marks an identity (and an index file name) as the binary
+/// store's (`VICTORY_PIPELINE_STORE=binary`).
+const BINARY_WORD: &str = "store=binary";
+
+/// [`identity`] of the store a run builds into: the cache files, or with
+/// `binary` the binary store's `store.id` (which names driver + global key,
+/// so a driver update or a purged store invalidates the index and a growing
+/// store keeps it). The two never hold for each other.
+pub fn identity_in(dir: &Path, binary: bool) -> String {
+    if !binary {
+        return identity(dir);
+    }
+    let store = std::env::var_os("VICTORY_PIPELINE_BINARY_DIR")
+        .map_or_else(|| crate::pipeline_binary::store_dir(dir), std::path::PathBuf::from);
+    format!("{} {BINARY_WORD}", file_identity(&store.join(victory_pipeline::ID_FILE)))
+}
+
+/// The index file `base` (`warm-spirv.idx`, `warm-built.idx`, ...) of a store:
+/// the binary store keeps its own (`warm-spirv.binary.idx`), so switching the
+/// store back and forth never throws the other one's index away.
+pub fn index_file(base: &str, binary: bool) -> String {
+    match (binary, base.strip_suffix(".idx")) {
+        (true, Some(stem)) if !stem.ends_with(".binary") => format!("{stem}.binary.idx"),
+        _ => base.to_owned(),
+    }
+}
+
+/// Whether an index file name is a binary store's ([`index_file`]).
+pub fn index_is_binary(name: &str) -> bool {
+    name.ends_with(".binary.idx")
+}
+
 /// The part of a header that does not move when the cache grows: everything
 /// but our data-length field, for a file in our format; the whole header for
 /// any other file.
@@ -145,6 +181,30 @@ mod tests {
         let a = format!("{} translator=abc", id(7, 10, 1));
         assert!(holds(&a, &format!("{} translator=abc", id(7, 20, 1))));
         assert!(!holds(&a, &format!("{} translator=abd", id(7, 20, 1))));
+    }
+
+    #[test]
+    fn the_binary_store_has_its_own_identity_and_index_files() {
+        assert_eq!(index_file("warm-spirv.idx", false), "warm-spirv.idx");
+        assert_eq!(index_file("warm-spirv.idx", true), "warm-spirv.binary.idx");
+        assert_eq!(index_file("warm-built-00ff.idx", true), "warm-built-00ff.binary.idx");
+        assert_eq!(index_file("warm-built.binary.idx", true), "warm-built.binary.idx");
+        assert!(index_is_binary(&index_file("warm-built.idx", true)));
+        assert!(!index_is_binary("warm-built.idx"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("binaries");
+        std::fs::create_dir_all(&store).unwrap();
+        let none = identity_in(dir.path(), true);
+        assert!(none.ends_with(BINARY_WORD), "{none}");
+        assert!(!holds(&identity(dir.path()), &none), "never the cache's identity");
+        std::fs::write(store.join(victory_pipeline::ID_FILE), "aa".repeat(16) + "\n").unwrap();
+        let first = identity_in(dir.path(), true);
+        assert!(!holds(&none, &first), "a store that appeared is another store");
+        assert!(holds(&first, &identity_in(dir.path(), true)), "a growing store keeps the index");
+        // A driver update rewrites store.id with another directory name.
+        std::fs::write(store.join(victory_pipeline::ID_FILE), "bb".repeat(16) + "\n").unwrap();
+        assert!(!holds(&first, &identity_in(dir.path(), true)));
     }
 
     #[test]

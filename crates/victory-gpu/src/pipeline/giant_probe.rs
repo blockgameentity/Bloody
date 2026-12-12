@@ -17,9 +17,10 @@
 //! on the worker that translated the module, before the job would be handed to
 //! `Lane::GiantCompute`; a hit is bound at once, only a miss
 //! (`VK_PIPELINE_COMPILE_REQUIRED`) goes on to the giant queue and its permit.
-//! A device without `pipelineCreationCacheControl` (or with pipeline binaries
-//! on) answers `Unsupported` and takes the old path; `VICTORY_GIANT_PROBE=0`
-//! turns the probe off.
+//! With `VICTORY_PIPELINE_STORE=binary` the probe asks the binary store
+//! instead (a stored binary is a create without a compile). A device with
+//! neither answers `Unsupported` and takes the old path;
+//! `VICTORY_GIANT_PROBE=0` turns the probe off.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

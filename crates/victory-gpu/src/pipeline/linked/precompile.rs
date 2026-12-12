@@ -33,9 +33,9 @@ pub struct Report {
     pub cached: u64,
     /// Translations of another stage (geometry, tessellation), or unreadable.
     pub other: usize,
-    /// Compute driver binaries published to `BinaryStore` (`VICTORY_PIPELINE_BINARIES=1`).
+    /// Pipelines whose driver binaries were stored (`VICTORY_PIPELINE_STORE=binary`).
     pub binaries: usize,
-    /// Compute driver binaries already present in `BinaryStore`.
+    /// Pipelines made from binaries already in the store.
     pub binaries_cached: usize,
     /// `(hash, why)` of every part the driver refused.
     pub refused: Vec<(String, String)>,
@@ -54,17 +54,20 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
     }
     let layout = crate::pipeline::vulkan::layout_with_sets(device, &[])
         .ok_or("no pipeline layout on this device")?;
-    let Some(cache) = crate::pipeline::vk_cache::cache(device) else {
+    // With the binary store every create below stores its own binary; there
+    // is no cache file to write.
+    let binaries_active = victory_vulkan::pipeline_binary::active(device);
+    let cache = crate::pipeline::vk_cache::cache(device);
+    if cache.is_none() && !binaries_active {
         return Err("no pipeline cache to make the parts into (VICTORY_PIPELINE_CACHE=0?)".to_owned());
-    };
+    }
+    let published_before = binary_published();
     let began = std::time::Instant::now();
     let hashes = victory_shaders::fast_cache::cached_hashes();
     let wanted = &hashes[..hashes.len().min(limit.unwrap_or(usize::MAX))];
     let before: u64 = [Kind::PreRaster, Kind::Fragment].iter().map(|&k| library::counts(k).cache_hits).sum();
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 6]; // vertex, rect, pixel, other, mesh, compute
-    let binary_counts = [const { AtomicUsize::new(0) }; 2]; // published, already cached
-    let publish_binaries = victory_vulkan::pipeline_binary::active(device);
     let compute_cache = crate::pipeline::vk_cache::compute_cache(device);
     let refused = Mutex::new(Vec::new());
     let (done, last) = (AtomicUsize::new(0), Mutex::new(began));
@@ -89,28 +92,10 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
                             let spirv_bytes = translation.spirv.len();
                             let _big_guard = (spirv_bytes > crate::pipeline::compute::SERIALIZED_SPIRV)
                                 .then(crate::pipeline::async_make::big_compile_lock);
-                            if publish_binaries {
+                            if binaries_active || compute_cache.is_some() {
+                                let handle = compute_cache.map_or_else(Default::default, |c| c.handle());
                                 let outcome = device.shader_module(&translation.spirv).and_then(|module| {
-                                    victory_vulkan::pipeline_binary::publish_compute(
-                                        device,
-                                        layout,
-                                        &module,
-                                        cache.handle(),
-                                    )
-                                });
-                                match outcome {
-                                    Ok(true) => _ = binary_counts[0].fetch_add(1, Ordering::Relaxed),
-                                    Ok(false) => _ = binary_counts[1].fetch_add(1, Ordering::Relaxed),
-                                    Err(why) => refused.lock().push((hash.clone(), why)),
-                                }
-                            } else if let Some(cc) = compute_cache {
-                                let outcome = device.shader_module(&translation.spirv).and_then(|module| {
-                                    victory_vulkan::pipeline::Pipeline::compute(
-                                        device,
-                                        layout,
-                                        &module,
-                                        cc.handle(),
-                                    )
+                                    victory_vulkan::pipeline::Pipeline::compute(device, layout, &module, handle)
                                 });
                                 match outcome {
                                     Ok(_) => _ = counts[5].fetch_add(1, Ordering::Relaxed),
@@ -146,14 +131,15 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
         }
     });
     let after: u64 = [Kind::PreRaster, Kind::Fragment].iter().map(|&k| library::counts(k).cache_hits).sum();
-    let written = cache.save()?;
+    let written = cache.map(victory_vulkan::cache::Cache::save).transpose()?.unwrap_or(false);
     if let Some(cc) = compute_cache {
         let _ = cc.save();
     }
     let mut refused = refused.into_inner();
     refused.sort();
     let [vertex, rect, pixel, other, mesh, compute] = counts.map(AtomicUsize::into_inner);
-    let [binaries, binaries_cached] = binary_counts.map(AtomicUsize::into_inner);
+    let now = binary_published();
+    let (binaries, binaries_cached) = ((now.0 - published_before.0) as usize, (now.1 - published_before.1) as usize);
     Ok(Report {
         translations: hashes.len(),
         asked: wanted.len(),
@@ -168,9 +154,16 @@ pub fn libraries(device: &Device, threads: usize, limit: Option<usize>) -> Resul
         binaries_cached,
         refused,
         seconds: began.elapsed().as_secs_f64(),
-        cache: cache.path().map(PathBuf::from),
+        cache: cache.and_then(|c| c.path().map(PathBuf::from)),
         written,
     })
+}
+
+/// (published, made from the store) so far, from the store's counters.
+fn binary_published() -> (u64, u64) {
+    let counts = victory_vulkan::pipeline_binary::counts();
+    let get = |name: &str| counts.iter().find(|(n, _)| *n == name).map_or(0, |(_, v)| *v);
+    (get("published"), get("hits"))
 }
 
 /// After each translation: every 30 s, one thread prints how far the step is
@@ -183,7 +176,7 @@ fn checkpoint(
     began: std::time::Instant,
     done: &AtomicUsize,
     of: usize,
-    cache: &victory_vulkan::cache::Cache,
+    cache: Option<&victory_vulkan::cache::Cache>,
 ) {
     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
     {
@@ -193,6 +186,10 @@ fn checkpoint(
         }
         *last = std::time::Instant::now();
     }
+    let Some(cache) = cache else {
+        println!("libraries      {n} of {of} translations, {:.0} s, binaries stored as made", began.elapsed().as_secs_f64());
+        return;
+    };
     let written = cache.save().map_or_else(|e| format!("not written: {e}"), |w| if w { "written" } else { "unchanged" }.to_owned());
     println!("libraries      {n} of {of} translations, {:.0} s, cache {written}", began.elapsed().as_secs_f64());
 }
@@ -214,7 +211,7 @@ impl Report {
         ];
         if self.binaries > 0 || self.binaries_cached > 0 {
             out.push(format!(
-                "binaries       {} compute published ({} already in store)",
+                "binaries       {} published, {} made from the store",
                 self.binaries, self.binaries_cached
             ));
         }
@@ -241,6 +238,6 @@ mod tests {
             ..Report::default()
         }
         .lines();
-        assert!(with.iter().any(|l| l == "binaries       3 compute published (2 already in store)"));
+        assert!(with.iter().any(|l| l == "binaries       3 published, 2 made from the store"));
     }
 }

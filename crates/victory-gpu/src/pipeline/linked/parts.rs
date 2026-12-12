@@ -17,33 +17,13 @@ pub(crate) struct Part {
     /// A pre-rasterization part's vertex attributes. A shader that is another
     /// `Arc` with the same hash gets them from here when its part exists.
     pub(crate) inputs: Vec<(u32, u8)>,
-    pub(crate) description: Option<victory_vulkan::pipeline_binary::PartDescription>,
     pub(crate) big: bool,
 }
 
 impl Part {
     /// A part with no shader of its own (vertex input, fragment output).
-    pub(crate) fn bare(
-        device: &Device,
-        pipeline: Pipeline,
-        kind: &'static str,
-        configure: impl FnOnce(&mut victory_vulkan::pipeline_binary::PartDescription),
-    ) -> Part {
-        let description = victory_vulkan::pipeline_binary::active(device).then(|| {
-            let mut desc = victory_vulkan::pipeline_binary::PartDescription {
-                kind,
-                ..Default::default()
-            };
-            configure(&mut desc);
-            desc
-        });
-        Part {
-            pipeline,
-            stages: Vec::new(),
-            inputs: Vec::new(),
-            description,
-            big: false,
-        }
+    pub(crate) fn bare(pipeline: Pipeline) -> Part {
+        Part { pipeline, stages: Vec::new(), inputs: Vec::new(), big: false }
     }
 }
 
@@ -122,22 +102,10 @@ pub(crate) fn pre_raster(
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
     let pipeline = pipeline?;
-    let description = victory_vulkan::pipeline_binary::active(device).then(|| {
-        victory_vulkan::pipeline_binary::PartDescription {
-            kind: "pre-rasterization",
-            stages: infos
-                .iter()
-                .map(victory_vulkan::pipeline_binary::StageDescription::new)
-                .collect(),
-            rectangles: rects,
-            ..Default::default()
-        }
-    });
     Ok(Part {
         pipeline,
         stages,
         inputs: translation.vertex_inputs.clone(),
-        description,
         big,
     })
 }
@@ -163,15 +131,6 @@ pub(crate) fn pre_raster_mesh(
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
     let pipeline = pipeline?;
-    let description = victory_vulkan::pipeline_binary::active(device).then(|| {
-        victory_vulkan::pipeline_binary::PartDescription {
-            kind: "pre-rasterization",
-            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
-                &stage,
-            )],
-            ..Default::default()
-        }
-    });
     Ok(Part {
         pipeline,
         stages: vec![(
@@ -180,7 +139,6 @@ pub(crate) fn pre_raster_mesh(
             kept_bytes(&mesh),
         )],
         inputs: Vec::new(),
-        description,
         big,
     })
 }
@@ -206,15 +164,6 @@ pub(crate) fn fragment(
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
     let pipeline = pipeline?;
-    let description = victory_vulkan::pipeline_binary::active(device).then(|| {
-        victory_vulkan::pipeline_binary::PartDescription {
-            kind: "fragment-shader",
-            stages: vec![victory_vulkan::pipeline_binary::StageDescription::new(
-                &stage,
-            )],
-            ..Default::default()
-        }
-    });
     Ok(Part {
         pipeline,
         stages: vec![(
@@ -223,7 +172,6 @@ pub(crate) fn fragment(
             kept_bytes(&pixel),
         )],
         inputs: Vec::new(),
-        description,
         big,
     })
 }

@@ -93,7 +93,6 @@ fn part(
 pub(super) struct Linked {
     pub(super) stages: Vec<(String, String, Vec<u8>)>,
     parts: Vec<Arc<Part>>,
-    description: Option<victory_vulkan::pipeline_binary::Description>,
     big: bool,
 }
 
@@ -111,7 +110,6 @@ impl Linked {
             layout,
             &parts,
             true,
-            self.description.clone(),
             cache!(device),
         );
         drop(_big_guard);
@@ -215,18 +213,14 @@ pub(super) fn make(
             made(
                 "vertex-input",
                 "",
-                library::vertex_input(device, class, cache!(device)).map(|pipeline| {
-                    Part::bare(device, pipeline, "vertex-input", |desc| {
-                        desc.topology = class.map(victory_vulkan::pipeline_binary::format_topology);
-                    })
-                }),
+                library::vertex_input(device, class, cache!(device)).map(Part::bare),
             )
         })?;
         // Keyed like the whole pipeline on the integer attributes
         // (`vulkan::key_with_vertex`): a retyped module is another part.
         let ints = super::vertex_layout::integer_inputs(elements);
         let count = if ints == 0 { 0 } else { elements.len() };
-        let mut pre = part(
+        let pre = part(
             &PRE,
             format!("{}|{rects}|{ints:x}|{count}", vs.hash()),
             || {
@@ -241,20 +235,6 @@ pub(super) fn make(
         )?;
         // The vertex input a list states is read off the shader (`dynamic`).
         vs.set_inputs(&pre.inputs);
-        // All attributes that differ in integer class participate in the part's
-        // key. Their final SPIR-V is already included; this also records the
-        // requested input shape that produced that retype.
-        if let Some(pre) = Arc::get_mut(&mut pre)
-            && let Some(desc) = pre.description.as_mut()
-        {
-            desc.integer_inputs = vs
-                .inputs()
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| ints & (1 << index) != 0)
-                .map(|(_, input)| *input)
-                .collect();
-        }
         (Some(vertex_input), pre)
     };
     // The dual-source variant is another module (`super::dual_source`), so another part;
@@ -293,12 +273,7 @@ pub(super) fn make(
         made(
             "fragment-output",
             "",
-            part.map(|pipeline| {
-                Part::bare(device, pipeline, "fragment-output", |desc| {
-                    desc.color = color.to_vec();
-                    desc.depth = depth;
-                })
-            }),
+            part.map(Part::bare),
         )
     })?;
     let mut parts = Vec::with_capacity(4);
@@ -313,21 +288,6 @@ pub(super) fn make(
     let part_refs: Vec<&Pipeline> = parts.iter().map(|p| &p.pipeline).collect();
     let big = parts.iter().any(|p| p.big);
     let optimized = library::optimized();
-    let binary_active = victory_vulkan::pipeline_binary::active(device);
-    let part_descriptions = || {
-        parts
-            .iter()
-            .filter_map(|p| p.description.clone())
-            .collect::<Vec<_>>()
-    };
-    let initial_desc = binary_active.then(|| {
-        victory_vulkan::pipeline_binary::Description::linked(
-            layout,
-            parts.len(),
-            part_descriptions(),
-            optimized,
-        )
-    });
     let is_lighting = super::vulkan::graphics_class_for_shaders(shaders).is_lighting();
     let _big_guard = (optimized && big).then(|| {
         if is_lighting {
@@ -341,7 +301,6 @@ pub(super) fn make(
         layout,
         &part_refs,
         optimized,
-        initial_desc,
         cache!(device),
     );
     drop(_big_guard);
@@ -364,20 +323,11 @@ pub(super) fn make(
         .chain(&parts[frag_idx].stages)
         .cloned()
         .collect();
-    let description = (binary_active && relinks()).then(|| {
-        victory_vulkan::pipeline_binary::Description::linked(
-            layout,
-            parts.len(),
-            part_descriptions(),
-            true,
-        )
-    });
     Some((
         pipeline,
         Linked {
             stages,
             parts,
-            description,
             big,
         },
     ))

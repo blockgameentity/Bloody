@@ -26,6 +26,8 @@ pub struct Footprint {
     /// `pipeline_cache.*`: bytes handed to the driver from the cache files (held in `other_anon`),
     /// saves, merges, the largest heap copy a load or save held, the slowest save in ms.
     pub pipeline_cache: [u64; 5],
+    /// `pipeline_binary.*` (`VICTORY_PIPELINE_STORE=binary`): active, hits, misses, published, bytes read.
+    pub pipeline_binary: [u64; 5],
     pub mimalloc: u64,
     pub files: u64,
     pub heap: u64,
@@ -97,6 +99,8 @@ impl Footprint {
         }
         let c = |k: &str| get(fields, &format!("pipeline_cache.{k}")).unwrap_or(0);
         f.pipeline_cache = [c("loaded_bytes"), c("saves"), c("merges"), c("heap_copy_max_bytes"), c("save_ms_max")];
+        let b = |k: &str| get(fields, &format!("pipeline_binary.{k}")).unwrap_or(0);
+        f.pipeline_binary = [b("active"), b("hits"), b("misses"), b("published"), b("bytes_read")];
         let v = |k: &str| get(fields, &format!("phys.vram.{k}")).unwrap_or(0);
         f.vram_pool = [v("bytes_live"), v("chunks_live"), v("demoted.cpu"), v("demoted.pressure")];
         (at_s.is_some() || f.vram_ledger).then_some(f)
@@ -143,6 +147,13 @@ impl Footprint {
                     "  {} pipeline caches handed to the driver (of other anon: the driver keeps them); {saves} saves ({merges} merged, slowest {save_ms} ms), largest heap copy {}",
                     g(loaded),
                     if heap_copy > 0 { g(heap_copy).trim().to_owned() } else { "none (mapped files)".to_owned() }
+                ));
+            }
+            let [active, hits, misses, published, read] = self.pipeline_binary;
+            if active > 0 {
+                out.push(format!(
+                    "  pipeline binary store: {hits} made from binaries ({} read, none kept), {misses} compiled, {published} stored; no pipeline cache loaded",
+                    g(read).trim()
                 ));
             }
         }
