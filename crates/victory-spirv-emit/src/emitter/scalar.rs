@@ -376,7 +376,6 @@ impl<'a> Emitter<'a> {
                 let is_exec =
                     matches!(a_reg, victory_shader::gfx10::Operand::Scalar { code: 126, .. });
                 let (lo_i32, hi_i32) = if is_exec {
-                    self.split_hazard("lane-count", false);
                     let zero = b.constant_i32(0);
                     let pred = b.inotequal(bool_, a, zero);
                     let group = b.constant_u32(super::dpp::SUBGROUP);
@@ -412,8 +411,14 @@ impl<'a> Emitter<'a> {
                     let wave_bits = b.bitwise_and(u32_, idx, c32_u);
                     let wave_off = b.bitcast(i32_, wave_bits);
                     let shifted = b.iadd(i32_, lsb, wave_off);
-                    b.select(i32_, both, minus_one, shifted)
+                    // That is this half's first lane; the console wave's is the lower
+                    // half's when it has one (`wave_first_set`).
+                    let own = b.select(i32_, both, minus_one, shifted);
+                    self.wave_first_set(b, own)
                 } else {
+                    if is_exec {
+                        self.split_hazard("lane-count", false);
+                    }
                     lsb
                 }
             }

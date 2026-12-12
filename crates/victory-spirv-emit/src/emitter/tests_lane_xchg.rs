@@ -314,3 +314,32 @@ fn the_exact_exchange_can_be_turned_off() {
     victory_shader::emit::set_host_max_wave(0);
     assert!(err.to_string().contains("of lane 63 on a host of 32-lane waves"));
 }
+
+/// `s_ff1_i32_b64 s2, exec` names the first active lane of the *console* wave: on a split
+/// wave the halves swap their own first lanes (the rendezvous' two arrivals), where each half
+/// used to answer its own and both halves elected a lane for a once-per-wave atomic
+/// (`DepthOfField:CS_TileClassificationNeighborhood3x3` doubled the heat-haze dispatch count,
+/// `archdiff::tests_heat_haze`). A pair that is not `EXEC` is two dwords, no exchange.
+#[test]
+fn ff1_of_exec_is_the_console_waves_first_lane() {
+    let module = translate32(&[0xBE82_147E, 0xBF81_0000]);
+    assert_eq!(count(&module, Op::AtomicIAdd), 2, "one exchange");
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
+    let pair = translate32(&[0xBE82_1404, 0xBF81_0000]);
+    assert_eq!(count(&pair, Op::AtomicIAdd), 0);
+}
+
+/// The default (exact) exchange: a 64-thread program on a 32-lane host meets at a workgroup
+/// barrier for the `s_ff1_i32_b64 exec` election; a wave64 host needs none.
+#[test]
+fn ff1_of_exec_exchanges_by_default_on_a_split_wave() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe { std::env::remove_var("VICTORY_LANE_XCHG") };
+    victory_shader::emit::set_host_max_wave(32);
+    let split = compute_module(&[0xBE82_147E, 0xBF81_0000], 16);
+    victory_shader::emit::set_host_max_wave(0);
+    let whole = compute_module(&[0xBE82_147E, 0xBF81_0000], 16);
+    assert!(count(&split, Op::ControlBarrier) >= 1, "the halves meet");
+    assert_eq!(count(&whole, Op::ControlBarrier), 0);
+}

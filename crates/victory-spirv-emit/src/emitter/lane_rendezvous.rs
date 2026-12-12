@@ -68,7 +68,13 @@ pub(crate) const fn targets(n: u32) -> (u32, u32) {
 /// mask, a count of a ballot. Used by the plan to declare the exchange.
 pub(crate) fn is_collective_kind(inst: &Inst) -> bool {
     let Fields::Valu(v) = &inst.fields else {
-        return matches!(inst.name(), "s_bcnt1_i32_b64");
+        return match inst.name() {
+            "s_bcnt1_i32_b64" => true,
+            // The console wave's first active lane: the election before a once-per-wave
+            // atomic (`Emitter::wave_first_set`).
+            "s_ff1_i32_b64" => reads_exec(inst),
+            _ => false,
+        };
     };
     let vector = matches!(v.src[0], Operand::Vector { .. });
     match inst.name() {
@@ -78,6 +84,11 @@ pub(crate) fn is_collective_kind(inst: &Inst) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a scalar instruction's first source is `EXEC`.
+pub(crate) fn reads_exec(inst: &Inst) -> bool {
+    matches!(&inst.fields, Fields::Sop { src, .. } if matches!(src.first(), Some(Operand::Scalar { code: 126, .. })))
 }
 
 /// Whether `inst` is a `v_readlane_b32` of a vector register, constant lane or
@@ -239,6 +250,37 @@ impl Emitter<'_> {
             Some([other, _]) => b.iadd(u32_, own, other),
             None => own,
         }
+    }
+
+    /// `s_ff1_i32_b64 s, exec` of the console wave: `own` is this half's first active lane as a
+    /// console lane (`0..63`, -1 when the half has none). The answer is the lower half's when
+    /// it has one, else the upper half's. Each half alone answered its own first lane, so the
+    /// "first lane does the wave's atomic" idiom ran once per *half*:
+    /// `DepthOfField:CS_TileClassificationNeighborhood3x3` added its wave-wide tile sum twice
+    /// to the heat-haze dispatch record (`archdiff::tests_heat_haze`).
+    pub(crate) fn wave_first_set(&mut self, b: &mut Builder, own: Id) -> Id {
+        if !self.can_exchange() {
+            self.split_hazard("lane-count", false);
+            return own;
+        }
+        let (u32_, i32_, bool_) = (self.types.u32_, self.types.i32_, self.types.bool_);
+        let Some((index, _, half)) = self.wave_slots(b) else {
+            return own;
+        };
+        let c32 = b.constant_u32(32);
+        let partner = b.bitwise_xor(u32_, index, c32);
+        let word = b.bitcast(u32_, own);
+        let Some([other, _]) = self.wave_exchange(b, [word, word], partner) else {
+            return own;
+        };
+        let zero = b.constant_u32(0);
+        let lower = b.iequal(bool_, half, zero);
+        let lower_word = b.select(u32_, lower, word, other);
+        let upper_word = b.select(u32_, lower, other, word);
+        let none = b.constant_u32(u32::MAX);
+        let lower_has = b.inotequal(bool_, lower_word, none);
+        let picked = b.select(u32_, lower_has, lower_word, upper_word);
+        b.bitcast(i32_, picked)
     }
 
     /// The count of the lower half's set bits when this invocation is in the
