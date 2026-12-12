@@ -95,6 +95,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_SPARSE_DIRECT",
+    // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
+    "VICTORY_SPILL_LANES",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

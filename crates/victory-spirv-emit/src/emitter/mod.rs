@@ -73,6 +73,7 @@ mod sampler_pick;
 mod image_store;
 mod interp;
 mod lane_ops;
+mod spill_lanes;
 mod lane_rendezvous;
 mod lane_exact;
 pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
@@ -513,8 +514,9 @@ pub(crate) struct Emitter<'a> {
     /// calls in them under `VICTORY_GVN_SMEM=1`).
     pub(crate) smem_ids: Vec<(u32, u32)>,
     /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
-    /// wave64 shader spills uniform SGPRs into lanes `>= host_lanes` (`32..64`)
-    /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
+    /// shader spills uniform SGPRs into VGPR lanes via `v_writelane_b32` and
+    /// restores them via `v_readlane_b32` ([`spill_lanes`]: lanes `>= host_lanes`
+    /// of a split wave64, every constant lane under `VICTORY_SPILL_LANES=1`).
     pub(crate) hi_lane_keys: victory_spirv::det::HashSet<(u8, u32)>,
     pub(crate) hi_lane_spills: HashMap<(u8, u32), Id>,
     /// `v_readlane_b32` across the two host subgroups ([`lane_xchg`]).
@@ -686,71 +688,11 @@ impl<'a> Emitter<'a> {
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             smem_ids: Vec::new(),
-            hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
+            hi_lane_keys: spill_lanes::collect(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
             wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
         }
-    }
-
-    /// Scans `ir` on split-wave hosts (`wave64` on 32-lane GPU) for SGPR-spill
-    /// VGPRs whose high lanes (`host_lanes..64`) are only accessed via constant-lane
-    /// `v_writelane_b32` / `v_readlane_b32`.
-    fn collect_hi_lane_spills(
-        ir: &Program,
-        host_lanes: u32,
-    ) -> victory_spirv::det::HashSet<(u8, u32)> {
-        let mut keys = victory_spirv::det::HashSet::default();
-        if !ir.wave64 || host_lanes >= wave::CONSOLE_WAVE {
-            return keys;
-        }
-        let mut non_spill = [false; 256];
-        for block in &ir.blocks {
-            for inst in &block.insts {
-                let name = inst.name();
-                if matches!(name, "v_writelane_b32" | "v_readlane_b32") {
-                    if let Fields::Valu(v) = &inst.fields {
-                        let dyn_lane = wave::constant_lane(v.src[1]).is_none();
-                        if dyn_lane {
-                            if let Some(Operand::Vector { reg, .. }) = v.dst {
-                                non_spill[reg as usize] = true;
-                            }
-                            if let Operand::Vector { reg, .. } = v.src[0] {
-                                non_spill[reg as usize] = true;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                for &(reg, _) in &inst.reads {
-                    if let Reg::V(r) = reg {
-                        non_spill[r as usize] = true;
-                    }
-                }
-                for &(reg, _) in &inst.writes {
-                    if let Reg::V(r) = reg {
-                        non_spill[r as usize] = true;
-                    }
-                }
-            }
-        }
-        for block in &ir.blocks {
-            for inst in &block.insts {
-                if inst.name() != "v_writelane_b32" {
-                    continue;
-                }
-                if let Fields::Valu(v) = &inst.fields
-                    && let Some(Operand::Vector { reg, .. }) = v.dst
-                    && !non_spill[reg as usize]
-                    && let Some(lane) = wave::constant_lane(v.src[1])
-                    && lane >= host_lanes
-                    && lane < wave::CONSOLE_WAVE
-                {
-                    keys.insert((reg, lane));
-                }
-            }
-        }
-        keys
     }
 
     fn init_hi_lane_spills(&mut self, b: &mut Builder) {

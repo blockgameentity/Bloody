@@ -393,6 +393,9 @@ fn v_cndmask_selects_src1_when_mask_nonzero_and_src0_when_zero() {
 /// not clobber earlier lanes.
 #[test]
 fn v_writelane_selects_only_target_lane() {
+    // The lane-op form; `VICTORY_SPILL_LANES=1` makes this slot a variable (`archdiff/tests_spill.rs`).
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::remove_var("VICTORY_SPILL_LANES") };
     let mut words = smov(3, 42);
     // `v_writelane_b32 v8, s3, 5` (VOP3 0x361, vdst=8, src0=s3, src1=inline 5 (128+5)).
     words.extend(vop3(0x361, 8, [3, 128 + 5, 0]));
