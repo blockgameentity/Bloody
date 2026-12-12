@@ -104,24 +104,8 @@ pub struct Traced {
     pub count: Id,
 }
 
-/// What a register read after the walk means (vodka's `Meaning`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Meaning {
-    /// The committed triangle's node pointer: 1 on a hit, else 0.
-    Hit,
-    /// The committed instance's node pointer: 1 on a hit, else 0.
-    Instance,
-    /// The committed t on a hit, else the value at E (the walk's t max).
-    CommittedTOrEntry,
-    BaryI,
-    BaryJ,
-    /// 0xFE front, 0xFF back on a hit, else the value at E.
-    HitKind,
-    /// The walk's pass count.
-    Count,
-    /// Carried through: the value at E.
-    Scratch,
-}
+/// What a register read after the walk means: the site table's.
+pub use victory_shader::rt_sites::Meaning;
 
 /// The value a register of meaning `m` holds after the walk, as a 32-bit
 /// integer of type `int` (the emitter's register type); `entry` is the
