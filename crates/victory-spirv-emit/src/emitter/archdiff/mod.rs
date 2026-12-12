@@ -23,6 +23,7 @@ mod tests_rotate;
 mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_hazard;
+mod tests_wave_split;
 mod tests_spill;
 mod tests_swizzle;
 mod tests_vodka;
