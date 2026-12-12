@@ -311,6 +311,51 @@ pub(crate) fn lift_of(a: u8, c: u8) -> Lift {
     }
 }
 
+/// Whether `VICTORY_LIFT_LEGACY_WIDE=1` (default off) widens [`lift_of`]: see
+/// [`lift_wide`]. Keyed in both shader caches.
+pub fn wide() -> bool {
+    enabled() && std::env::var_os("VICTORY_LIFT_LEGACY_WIDE").is_some_and(|v| v == "1")
+}
+
+/// The two operands of one legacy product read the same register.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Same {
+    /// Different sources (or not known to be the same).
+    No,
+    /// Same register, same `neg`/`abs` modifiers: `x * x`.
+    Exact,
+    /// Same register, different modifiers: `x * -x`, `|x| * x`.
+    Modified,
+}
+
+/// [`lift_of`] plus two cases it leaves to the expansion although the IEEE
+/// product gives the DX9 answer (`VICTORY_LIFT_LEGACY_WIDE=1`):
+///
+/// - one factor finite *and* nonzero (`FIN | NZN`, e.g. any normal literal),
+///   the other anything: a zero meets only a finite value, so the product is a
+///   signed zero, which `+0.0` turns into the rule's `+0.0`; an infinity or a
+///   NaN meets a nonzero value, where IEEE and DX9 agree -> `AddZero`;
+/// - both factors the same register: `x * x` is `+0.0` for either zero and
+///   never `-0.0`, NaN only for a NaN `x` -> `Plain`; with different modifiers
+///   (`x * -x`) a zero gives `-0.0` -> `AddZero`.
+///
+/// Against the exact expansion `(a == 0 || c == 0) ? +0.0 : a * c` both forms
+/// give the same bits except the sign of a product of two nonzero factors that
+/// underflows to `-0.0` (the exception [`Lift::AddZero`] already has).
+pub(crate) fn lift_wide(a: u8, c: u8, same: Same) -> Lift {
+    let base = lift_of(a, c);
+    if base != Lift::No {
+        return base;
+    }
+    match same {
+        Same::Exact => return Lift::Plain,
+        Same::Modified => return Lift::AddZero,
+        Same::No => {}
+    }
+    let finite_nonzero = |x: u8| x & (FIN | NZN) == FIN | NZN;
+    if finite_nonzero(a) || finite_nonzero(c) { Lift::AddZero } else { Lift::No }
+}
+
 thread_local! {
     static LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
 }

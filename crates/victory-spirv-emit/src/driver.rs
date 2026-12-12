@@ -385,7 +385,10 @@ fn assemble<'a>(
     let spirv = module.finish("main", |b, function| {
         emitter.run(b, function);
     });
-    let roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
+    let mut roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
+    if crate::emitter::gvn::smem_enabled(p) {
+        roles.smem = std::mem::take(&mut emitter.smem_ids);
+    }
     let mut spirv = crate::emitter::gvn::run(spirv, &roles);
     if crate::emitter::licm::enabled() {
         spirv = crate::emitter::licm::run(spirv, &roles);

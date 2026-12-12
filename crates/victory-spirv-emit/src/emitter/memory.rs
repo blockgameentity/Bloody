@@ -121,7 +121,10 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
         };
-        self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)))
+        let lo = b.module().bound();
+        let out = self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)));
+        self.smem_ids.push((lo, b.module().bound()));
+        out
     }
 
     /// MUBUF/MTBUF: a typed buffer access through a descriptor's address.

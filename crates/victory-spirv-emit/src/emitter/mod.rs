@@ -507,6 +507,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) ssa_cache: registers::SsaCache,
     /// What is known of each float value (`finite`).
     pub(crate) facts: finite::Facts,
+    /// Id ranges `[lo, hi)` allocated by each SMEM load's guarded read (`gvn` numbers the
+    /// calls in them under `VICTORY_GVN_SMEM=1`).
+    pub(crate) smem_ids: Vec<(u32, u32)>,
     /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
     /// wave64 shader spills uniform SGPRs into lanes `>= host_lanes` (`32..64`)
     /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
@@ -680,6 +683,7 @@ impl<'a> Emitter<'a> {
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
+            smem_ids: Vec::new(),
             hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
