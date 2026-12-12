@@ -28,6 +28,12 @@ fn cost_dump() {
                     st.exits.len()
                 );
             }
+            // `ARCHDIFF_BLOCKS=1`: the IR's blocks (after node splitting) with their edges.
+            if std::env::var_os("ARCHDIFF_BLOCKS").is_some() {
+                for (i, b) in p.blocks.iter().enumerate() {
+                    println!("   block {i} @{:#x} preds {:?} exit {:?}", b.offset, b.preds, b.exit);
+                }
+            }
         }
         let native = victory_shader::gfx10::decode(&e.program.code).map(|l| l.len()).unwrap_or(0);
         let t = victory_shader::emit::with_host_max_wave(host, || {
@@ -57,4 +63,30 @@ fn cost_dump() {
             Err(err) => println!("== {} {}: translate: {err}", e.hash, e.name),
         }
     }
+}
+
+/// `ARCHDIFF_BARRIER_CENSUS=1`: every compute program whose barrier-flow class
+/// differs between the plain classification and `VICTORY_BARRIER_SCALAR_CMP=1`,
+/// one `hash name before -> after` line each, then the totals.
+#[test]
+fn barrier_census() {
+    let (Some(data), Some(_)) = (archive::open(), std::env::var_os("ARCHDIFF_BARRIER_CENSUS")) else { return };
+    let (mut seen, mut moved) = (0usize, 0usize);
+    for e in archive::compute(&data, "", usize::MAX) {
+        let Ok(p) = victory_shader::spill::build(&e.program) else { continue };
+        let skip_free = crate::emitter::lane_exact_wanted(&e.program, &p);
+        let Ok(st) = victory_shader::structure::structure_with(&p, skip_free) else { continue };
+        let class = |on: &str| {
+            // SAFETY: nextest runs each test in its own process; no other thread reads it.
+            unsafe { std::env::set_var("VICTORY_BARRIER_SCALAR_CMP", on) };
+            crate::emitter::barrier_flow::classify(&e.program, &p, &st)
+        };
+        let (before, after) = (class("0"), class("1"));
+        seen += 1;
+        if before != after {
+            moved += 1;
+            println!("{} {} {before:?} -> {after:?}", e.hash, e.name);
+        }
+    }
+    println!("barrier census: {seen} programs, {moved} change class");
 }

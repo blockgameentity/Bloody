@@ -19,6 +19,7 @@ mod native_wave;
 mod wg;
 mod tests_wg;
 mod tests_cost;
+mod tests_rotate;
 mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_hazard;
