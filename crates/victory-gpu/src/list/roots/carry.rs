@@ -20,7 +20,12 @@ pub(crate) fn slice_at(offset: u32) -> (u32, u64) {
 /// `list` wrote the slice at `offset`.
 pub(crate) fn note(list: usize, offset: u32) {
     let at = slice_at(offset);
-    SLICES.lock().get_or_insert_with(FxHashMap::default).entry(list).or_default().push(at);
+    let mut m = SLICES.lock();
+    let v = m.get_or_insert_with(FxHashMap::default).entry(list).or_default();
+    // A republish of the same words lands on the same slice (the offset cache).
+    if v.last() != Some(&at) {
+        v.push(at);
+    }
 }
 
 /// `list` was reset: its slices go with its recording.
