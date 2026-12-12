@@ -29,6 +29,7 @@ pub mod lit_clock;
 pub mod pending_at;
 pub mod report_waits;
 pub mod profile_fold;
+pub mod guest_images;
 pub mod profiler;
 pub mod vram_watch;
 pub mod ab_misses;

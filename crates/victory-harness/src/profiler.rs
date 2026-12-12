@@ -15,7 +15,11 @@
 //! ~90 us per sample (measured on a `sleep` child: 87 us), so 199 Hz (default, under 2 %) costs that thread ~1.7 %,
 //! 499 Hz ~4.4 %, and every other thread nothing;
 //! 99 Hz ~0.9 %. The tracee runs again as soon as the registers and stack are read.
-//! Title (guest) code is not in a file mapping: its frames stay raw addresses.
+//! Title (guest) code is not in a file mapping: its images come from the child's log
+//! (`guest_images`) and print as `game_scarlett_master.exe+0xRVA`. Code ranges are merged over the
+//! run, never replaced by an empty read (pl1: the last refresh read the maps of the exited child,
+//! so every frame printed raw), and saved as `<out>/profile-maps.txt`. Threads that share a name
+//! are kept apart as `name-<tid>` (pl1's two `title-main` threads read as one, at exactly 50 %).
 //!
 //! Windows: the same sampler with `SuspendThread` + `GetThreadContext` + `ReadProcessMemory`
 //! (`winhost::stacks::sample_thread`) in place of the ptrace calls, thread names from
@@ -41,6 +45,7 @@ const TOP: usize = 30;
 struct Raw {
     samples: BTreeMap<String, Vec<Sample>>,
     execs: Vec<crate::ptrace_frames::Exec>,
+    maps: String,
     stopped: Duration,
     began: Option<Instant>,
 }
@@ -131,6 +136,15 @@ impl Profiler {
         self.handle.take()?.join().ok()?;
         let raw = std::mem::take(&mut *self.raw.lock());
         let span_s = raw.began.map_or(0.0, |b| b.elapsed().as_secs_f64());
+        if !raw.maps.is_empty() {
+            let guest: String = raw
+                .execs
+                .iter()
+                .filter(|e| crate::guest_images::is_guest(&e.path))
+                .map(|e| format!("{:x}-{:x} r-xp 00000000 00:00 0 {}\n", e.start, e.end, e.path))
+                .collect();
+            let _ = std::fs::write(out.join("profile-maps.txt"), format!("{}# title images (from the child's log)\n{guest}", raw.maps));
+        }
         let mut namer = crate::ptrace_frames::Namer::default();
         let mut p = Profile { hz: self.hz, stopped_ms: raw.stopped.as_secs_f64() * 1e3, span_s, ..Profile::default() };
         for (thread, samples) in &raw.samples {
@@ -150,14 +164,26 @@ fn sampler(pid: u32, globs: &[String], hz: u32, stop: &AtomicBool, raw: &Mutex<R
     raw.lock().began = Some(Instant::now());
     let (mut targets, mut refreshed) = (Vec::new(), None::<Instant>);
     let mut mem: Option<HostMem> = None;
+    let (mut guest, mut guest_tries): (Vec<crate::ptrace_frames::Exec>, u32) = (Vec::new(), 0);
     let mut next = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             refreshed = Some(Instant::now());
             targets = targets_of(pid, globs);
-            let (execs, opened) = host_view(pid);
-            raw.lock().execs = execs;
-            mem = opened;
+            let (execs, maps, opened) = host_view(pid);
+            if let Some(m) = opened {
+                // The log is read at most 3 times (a run without title images names none).
+                if guest.is_empty() && guest_tries < 3 {
+                    guest_tries += 1;
+                    guest = guest_view(pid, &m);
+                }
+                mem = Some(m);
+            }
+            let mut r = raw.lock();
+            merge(&mut r.execs, execs.into_iter().chain(guest.iter().cloned()));
+            if !maps.is_empty() {
+                r.maps = maps;
+            }
         }
         let execs = raw.lock().execs.clone();
         for (tid, name) in &targets {
@@ -184,16 +210,45 @@ type HostMem = std::fs::File;
 #[cfg(windows)]
 type HostMem = crate::winhost::proc::ProcMem;
 
-/// The child's executable ranges and an open handle on its memory.
+/// Adds code ranges not known yet; a range seen once stays (a sample taken while a library was
+/// there still points into it), unless a new mapping overlaps it.
+fn merge(known: &mut Vec<crate::ptrace_frames::Exec>, new: impl Iterator<Item = crate::ptrace_frames::Exec>) {
+    for e in new {
+        if !known.iter().any(|k| k.start == e.start && k.end == e.end) {
+            known.retain(|k| k.end <= e.start || k.start >= e.end);
+            known.push(e);
+        }
+    }
+}
+
+/// The title's images, from the child's log and its PE headers (empty until the log names one).
 #[cfg(not(windows))]
-fn host_view(pid: u32) -> (Vec<crate::ptrace_frames::Exec>, Option<HostMem>) {
-    let execs = std::fs::read_to_string(format!("/proc/{pid}/maps")).map(|m| crate::ptrace_frames::executables(&m)).unwrap_or_default();
-    (execs, std::fs::File::open(format!("/proc/{pid}/mem")).ok())
+fn guest_view(pid: u32, mem: &HostMem) -> Vec<crate::ptrace_frames::Exec> {
+    let log = crate::guest_images::log_path(pid).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    crate::guest_images::images(&log, mem)
 }
 
 #[cfg(windows)]
-fn host_view(pid: u32) -> (Vec<crate::ptrace_frames::Exec>, Option<HostMem>) {
-    (crate::winhost::stacks::modules(pid), crate::winhost::proc::ProcMem::open(pid))
+fn guest_view(_: u32, _: &HostMem) -> Vec<crate::ptrace_frames::Exec> {
+    Vec::new()
+}
+
+/// The child's executable ranges, its maps text and an open handle on its memory.
+#[cfg(not(windows))]
+fn host_view(pid: u32) -> (Vec<crate::ptrace_frames::Exec>, String, Option<HostMem>) {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+    (crate::ptrace_frames::executables(&maps), maps, std::fs::File::open(format!("/proc/{pid}/mem")).ok())
+}
+
+#[cfg(windows)]
+fn host_view(pid: u32) -> (Vec<crate::ptrace_frames::Exec>, String, Option<HostMem>) {
+    (crate::winhost::stacks::modules(pid), String::new(), crate::winhost::proc::ProcMem::open(pid))
+}
+
+/// Threads that share a name get `-<tid>`, so two `title-main`s are two profiles, not one.
+fn apart(v: Vec<(i32, String)>) -> Vec<(i32, String)> {
+    let count = |n: &str| v.iter().filter(|(_, m)| m == n).count();
+    v.iter().map(|(t, n)| (*t, if count(n) > 1 { format!("{n}-{t}") } else { n.clone() })).collect()
 }
 
 /// `(tid, name)` of the threads whose name (`GetThreadDescription`) matches one of `globs`.
@@ -205,7 +260,7 @@ fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
         .map(|t| (t.tid as i32, t.name))
         .collect();
     v.sort();
-    v
+    apart(v)
 }
 
 #[cfg(windows)]
@@ -227,7 +282,7 @@ fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
         })
         .collect();
     v.sort();
-    v
+    apart(v)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -285,6 +340,19 @@ mod tests {
     }
 
     #[test]
+    fn same_named_threads_are_kept_apart_and_ranges_only_grow() {
+        let v = apart(vec![(7, "title-main".into()), (8, "guest-20".into()), (9, "title-main".into())]);
+        assert_eq!(v, vec![(7, "title-main-7".into()), (8, "guest-20".into()), (9, "title-main-9".into())]);
+        let e = |s: u64, n: &str| crate::ptrace_frames::Exec { start: s, end: s + 0x1000, base: s, path: n.into() };
+        let mut known = vec![e(0x1000, "a")];
+        merge(&mut known, std::iter::empty());
+        assert_eq!(known.len(), 1, "an empty read (the child exited) keeps what was known");
+        merge(&mut known, [e(0x1000, "a"), e(0x5000, "b")].into_iter());
+        merge(&mut known, [e(0x1800, "c")].into_iter());
+        assert_eq!(known.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), ["b", "c"], "an overlapping new mapping replaces the old one");
+    }
+
+    #[test]
     fn a_child_threads_stack_is_sampled_and_the_thread_keeps_running() {
         // `cmd` waits for `ping` on Windows: its threads are parked, like `sleep`'s.
         #[cfg(windows)]
@@ -297,11 +365,21 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         let dir = std::env::temp_dir().join(format!("victory-profile-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let prof = p.finish(&dir);
         let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
+        let _ = child.wait();
+        // As in a soak, `finish` runs after the child is gone and the sampler has refreshed once
+        // more: the frames must still be named (pl1 printed every one raw).
+        std::thread::sleep(Duration::from_millis(1200));
+        let prof = p.finish(&dir);
         assert!(alive, "sampling must not kill or stop the child");
         let prof = prof.expect("samples from a sleeping child (ptrace is allowed on our own child)");
+        #[cfg(not(windows))]
+        {
+            let named = prof.threads[0].table(5).iter().filter(|(f, _, _)| !f.starts_with("0x")).count();
+            assert!(named > 0, "frames named after the child exited: {:?}", prof.threads[0].table(5));
+            assert!(dir.join("profile-maps.txt").exists());
+        }
         assert!(prof.threads[0].samples > 10, "{}", prof.threads[0].samples);
         eprintln!("profile test: {} samples, {:.0} ms stopped, {:.2}% overhead", prof.threads[0].samples, prof.stopped_ms, prof.overhead_pct());
         assert!(prof.overhead_pct() < 50.0);

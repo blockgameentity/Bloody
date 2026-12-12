@@ -33,6 +33,7 @@ mod lit_clock;
 mod pending_at;
 mod report_waits;
 mod profile_fold;
+mod guest_images;
 mod profiler;
 mod vram_watch;
 mod ab_misses;
