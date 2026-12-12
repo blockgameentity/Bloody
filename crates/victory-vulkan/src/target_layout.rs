@@ -423,70 +423,7 @@ pub enum ClearValue {
     },
 }
 
-/// The pass open while a stream is replayed: its attachments, so a clear of
-/// one of them happens inside it.
-#[derive(Default)]
-pub struct OpenPass {
-    pub color: Vec<(vk::Image, vk::Format)>,
-    pub depth: Option<(vk::Image, vk::Format)>,
-    pub extent: vk::Extent2D,
-}
-
-impl OpenPass {
-    /// Whether a clear of `image` with `value` falls on one of the pass's
-    /// own attachments, and so can be done inside it.
-    pub fn holds(&self, image: vk::Image, value: ClearValue) -> bool {
-        match value {
-            ClearValue::Color(_) => self.color.iter().any(|(i, _)| *i == image),
-            ClearValue::DepthStencil { .. } => self.depth.is_some_and(|(i, _)| i == image),
-        }
-    }
-
-    /// Returns the colour-attachment `COLOR_ATTACHMENT_OPTIMAL -> GENERAL`
-    /// transitions without recording them yet, so callers can coalesce them
-    /// with adjacent barriers into one `vkCmdPipelineBarrier2`.
-    pub fn close_barriers(&mut self) -> Vec<crate::command::Barrier> {
-        if self.color.is_empty() {
-            self.depth = None;
-            return Vec::new();
-        }
-        let barriers = self
-            .color
-            .drain(..)
-            .map(|(image, format)| {
-                set_writer(image, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
-                crate::command::Barrier::Image {
-                    image,
-                    aspect: crate::format::aspect(format),
-                    from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    to: vk::ImageLayout::GENERAL,
-                    src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    dst: vk::PipelineStageFlags2::ALL_GRAPHICS
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::ALL_TRANSFER,
-                    src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    dst_access: vk::AccessFlags2::SHADER_READ
-                        | vk::AccessFlags2::SHADER_WRITE
-                        | vk::AccessFlags2::TRANSFER_READ
-                        | vk::AccessFlags2::TRANSFER_WRITE
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                }
-            })
-            .collect();
-        self.depth = None;
-        barriers
-    }
-
-    /// The colour attachments, done with: to `GENERAL` (what a sample, a
-    /// copy, a readback or the next pass expects), recorded so.
-    pub fn close(&mut self, commands: &crate::command::CommandBuffer<'_>) {
-        let barriers = self.close_barriers();
-        if !barriers.is_empty() && crate::bisect::barriers_enabled() {
-            commands.barrier(&barriers);
-        }
-    }
-}
+pub use crate::open_pass::OpenPass;
 
 /// Builds the pre-clear transition barrier for an outside-of-pass clear of
 /// `image` using its tracked last writer stage instead of `ALL_COMMANDS`.
