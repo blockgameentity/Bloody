@@ -1,0 +1,267 @@
+//! The host half of [`super::vram`]: a chunk's device memory, its zero fill and copies on the
+//! transfer queue, the backing's holes (`SEEK_DATA`), protection of the title's views, and the
+//! demotion steps (`victory_devmem::vram::Mover`).
+//!
+//! Rules (a violation deadlocks the fault service or shows wrong bytes): title memory is never
+//! read or written by its title address here (the views are `PROT_NONE`): bytes go through a
+//! fresh shared mapping of the backing memfd (`phys::map_view`); queue locks are taken with a
+//! deadline (`Lane::Transfer`); the import table is never waited for (`devmem_retract` defers).
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
+use victory_devmem::GRANULE;
+use victory_devmem::vram::{blocks_to_write, upload_segments};
+use victory_vulkan::device_heap::{DeviceHeap, Lane};
+
+use crate::devmem::backing::Held;
+use crate::phys::PhysRun;
+use crate::record::QueueLane;
+
+/// One chunk of a backing, in device-local memory in place of the host import.
+pub(crate) struct Chunk {
+    heap: DeviceHeap,
+    pub(super) buffer: u64,
+    pub(super) device: u64,
+    pub(super) len: u64,
+    /// The title's backing (dead once the title freed the pages).
+    pub(super) keep: Weak<dyn Any + Send + Sync>,
+    /// Our own grip on the memfd (readback, `SEEK_DATA`), independent of the books' lock.
+    fd: Arc<Held>,
+    /// Title windows published through this chunk: `va_lo -> va_hi` (retracted on demotion).
+    windows: Mutex<BTreeMap<u64, u64>>,
+}
+
+// SAFETY: the heap is `Class::Device` (never mapped: no pointer inside); its Vulkan handles are
+// plain ids, used under the transfer queue's lock for copies and destroyed once, in `Drop`, after
+// `remap::retire_unlisted` saw the GPU past every submission that may name them.
+unsafe impl Send for Chunk {}
+// SAFETY: as above; every `&self` method only records copies under the queue's lock.
+unsafe impl Sync for Chunk {}
+
+fn device() -> Result<&'static victory_vulkan::device::Device, String> {
+    crate::record::shared().map(|q| q.device()).ok_or_else(|| "no device".to_string())
+}
+
+impl Chunk {
+    /// Device-local memory for `len` backing bytes of `run`'s backing, zeroed (an untouched memfd
+    /// page reads zero; so must its VRAM copy). The data pages come with [`Chunk::upload_data`],
+    /// once the views are protected.
+    pub(super) fn make(run: &PhysRun, len: u64) -> Result<Chunk, String> {
+        let dev = device()?;
+        let heap = DeviceHeap::new_all_queues(dev, len)?;
+        heap.fill_zero(dev, Lane::Transfer)?;
+        let (buffer, device, _) = heap.placement();
+        Ok(Chunk { heap, buffer, device, len, keep: Arc::downgrade(&run.keep), fd: Held::of(run)?, windows: Mutex::new(BTreeMap::new()) })
+    }
+
+    /// Copies the backing's data pages (`SEEK_DATA`) of the chunk at backing offset `start` into
+    /// VRAM; holes stay zero. Answers the bytes copied (0 for a backing nobody wrote).
+    pub(super) fn upload_data(&self, start: u64) -> Result<u64, String> {
+        let segments = upload_segments(&data_ranges(self.fd.fd(), start, self.len), start, self.len);
+        let mut copied = 0;
+        for (off, n) in segments {
+            self.upload_range(start, off, n)?;
+            copied += n;
+        }
+        Ok(copied)
+    }
+
+    /// Backing bytes `start+off .. +n` (written by someone other than the GPU) into VRAM at `off`.
+    pub(super) fn upload_range(&self, start: u64, off: u64, n: u64) -> Result<(), String> {
+        let at = start + off;
+        let page = at & !4095;
+        let view = crate::phys::map_view(self.fd.fd(), page, (at - page) + n, 4096).ok_or("map_view")?;
+        // SAFETY: the view maps `(at - page) + n` bytes of the backing, shared.
+        let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
+        self.heap.upload_on(device()?, Lane::Transfer, off, bytes)
+    }
+
+    pub(super) fn note_window(&self, lo: u64, hi: u64) {
+        let mut w = self.windows.lock();
+        let e = w.entry(lo).or_insert(hi);
+        *e = (*e).max(hi);
+    }
+}
+
+impl crate::remap::Unlist for Arc<Chunk> {
+    fn unlist(&self) -> bool {
+        if Arc::strong_count(self) != 1 {
+            return false;
+        }
+        self.heap.unlist();
+        true
+    }
+}
+
+/// The data (non-hole) ranges of `fd` in `start..start+len`, as backing offsets. Windows: the
+/// whole range (no `SEEK_DATA`; a section's untouched pages read zero either way).
+fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let end = start + len;
+        let mut out = Vec::new();
+        let mut at = start;
+        while at < end {
+            // SAFETY: plain `lseek` on our own descriptor (it does not move anyone's reads: memfd
+            // I/O here goes through mappings).
+            let data = unsafe { libc::lseek(fd, at as i64, libc::SEEK_DATA) };
+            if data < 0 || data as u64 >= end {
+                break;
+            }
+            // SAFETY: as above.
+            let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+            let hole = if hole < 0 { end } else { (hole as u64).min(end) };
+            out.push((data as u64, hole - data as u64));
+            at = hole;
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        vec![(start, len)]
+    }
+}
+
+/// Whether backing bytes `at..at+len` are all a hole (read zero, hold no page).
+fn is_hole(fd: i32, at: u64, len: u64) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: plain `lseek` on our own descriptor.
+        let data = unsafe { libc::lseek(fd, at as i64, libc::SEEK_DATA) };
+        data < 0 || data as u64 >= at + len
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, at, len);
+        false
+    }
+}
+
+fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
+    for &(a, l) in ranges {
+        for g in (a / GRANULE..(a + l).div_ceil(GRANULE)).map(|g| g * GRANULE) {
+            f(g);
+        }
+    }
+}
+
+/// `PROT_NONE` on title ranges, the trap's counts first (a fault right after must find them).
+pub(super) fn protect(ranges: &[(u64, u64)]) -> Result<(), String> {
+    let trap = crate::devmem::trap::ensure().ok_or("no trap")?;
+    each_granule(ranges, |g| trap.protected(g));
+    let r = crate::devmem::backing::protect(ranges, true);
+    if r.is_err() {
+        let _ = crate::devmem::backing::protect(ranges, false);
+        each_granule(ranges, |g| trap.unprotected(g));
+    }
+    r
+}
+
+pub(super) fn unprotect(ranges: &[(u64, u64)]) {
+    let _ = crate::devmem::backing::protect(ranges, false);
+    forget(ranges);
+}
+
+/// The trap's counts down, no protection change (the mapping there is not ours any more).
+pub(super) fn forget(ranges: &[(u64, u64)]) {
+    if let Some(trap) = crate::devmem::host::TRAP.get() {
+        each_granule(ranges, |g| trap.unprotected(g));
+    }
+}
+
+/// Staged readback piece.
+const PIECE: u64 = 64 << 20;
+
+pub(super) struct Mover;
+
+impl victory_devmem::vram::Mover<Arc<Chunk>> for Mover {
+    fn retract(&self, chunk: &Arc<Chunk>, _held: bool) {
+        // Never waits for the import table (the parked thread may hold it): a busy table takes
+        // the change at its next release (`resource::apply_deferred_retracts`).
+        let windows = std::mem::take(&mut *chunk.windows.lock());
+        for (lo, hi) in windows {
+            crate::resource::devmem_retract(lo, hi - lo, false);
+        }
+    }
+
+    fn wait_gpu(&self) {
+        let lanes = crate::devmem::issued();
+        if let Some(q) = crate::record::shared() {
+            q.wait_lane_value(QueueLane::Graphics, lanes[0]);
+            q.wait_lane_value(QueueLane::Compute, lanes[1]);
+        }
+    }
+
+    fn readback(&self, chunk: &Arc<Chunk>, _backing: u64, start: u64, len: u64) -> Result<u64, String> {
+        let dev = device()?;
+        let fd = chunk.fd.fd();
+        let mut written = 0;
+        let mut buf = vec![0u8; PIECE.min(len) as usize];
+        let mut off = 0;
+        while off < len {
+            let n = PIECE.min(len - off);
+            let piece = &mut buf[..n as usize];
+            chunk.heap.read_on(dev, Lane::Transfer, off, piece)?;
+            for (b, l) in blocks_to_write(piece, off, GRANULE as usize, &|o, l| is_hole(fd, start + o, l)) {
+                let at = start + off + b as u64;
+                let page = at & !4095;
+                let view = crate::phys::map_view(fd, page, (at - page) + l as u64, 4096).ok_or("map_view")?;
+                // SAFETY: the view maps `(at - page) + l` bytes, shared and writable.
+                let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), l) };
+                out.copy_from_slice(&piece[b..b + l]);
+                written += l as u64;
+            }
+            off += n;
+        }
+        Ok(written)
+    }
+
+    fn unprotect(&self, ranges: &[(u64, u64)]) {
+        unprotect(ranges);
+    }
+
+    fn forget(&self, ranges: &[(u64, u64)]) {
+        forget(ranges);
+    }
+
+    fn retire(&self, chunk: Arc<Chunk>) {
+        let len = chunk.len;
+        crate::remap::retire_unlisted(chunk, len);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The upload of a chunk's initial data reads only what the backing holds: a fresh memfd is all
+    /// holes (zero fill, nothing copied, no page committed); written pages are found exactly.
+    #[test]
+    fn data_ranges_follow_the_memfds_pages() {
+        // SAFETY: a fresh memfd of our own.
+        let fd = unsafe { libc::memfd_create(c"vram-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mib = 1u64 << 20;
+        // SAFETY: sizing our own memfd.
+        assert_eq!(unsafe { libc::ftruncate(fd, (8 * mib) as i64) }, 0);
+        assert!(data_ranges(fd, 0, 8 * mib).is_empty());
+        assert!(is_hole(fd, 0, 8 * mib));
+        let page = [7u8; 4096];
+        for at in [mib, mib + 4096, 5 * mib] {
+            // SAFETY: writing 4 KiB inside our own memfd.
+            assert_eq!(unsafe { libc::pwrite(fd, page.as_ptr().cast(), 4096, at as i64) }, 4096);
+        }
+        let d = data_ranges(fd, 0, 8 * mib);
+        let covered = |at: u64| d.iter().any(|&(s, l)| s <= at && at < s + l);
+        assert!(covered(mib) && covered(mib + 4096) && covered(5 * mib));
+        assert!(!covered(3 * mib), "untouched pages stay holes: {d:x?}");
+        assert!(is_hole(fd, 2 * mib, mib) && !is_hole(fd, 5 * mib, 4096));
+        assert_eq!(data_ranges(fd, 2 * mib, 2 * mib), vec![], "clipped to the asked range");
+        // SAFETY: our own descriptor.
+        unsafe { libc::close(fd) };
+    }
+}

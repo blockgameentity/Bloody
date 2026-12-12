@@ -115,8 +115,14 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_NATIVE",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
     "VICTORY_EXACT_REGIONS",
+    // `0`: every exact exchange keeps its trailing barrier (`emitter/lane_exact.rs`, two banks).
+    "VICTORY_XCHG_BANKS",
+    // `0`: a wave64 mask count at a uniform point is made at the mask's writes (`emitter/bcnt_site.rs`).
+    "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    "VICTORY_LOAD_BOUNDS",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
     "VICTORY_SPILL_LANES",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).

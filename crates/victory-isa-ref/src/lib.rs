@@ -53,7 +53,8 @@
 //! loads and stores one lane of a pair.
 //!
 //! Still missing: `f64`, the transcendental and the conversion/round-mode
-//! forms, `v_fma_mix*`, the dot products, memory and wave control. Every vector
+//! forms, `v_fma_mix*`, the dot products, memory and wave control ([`buffer`]
+//! holds only the range check of buffer accesses: which dwords read zero). Every vector
 //! op that was here has its SGPR form, and the compares carry the manual's
 //! whole predicate table, so a wrong predicate (`lt` for `le`, `ge` for `gt`)
 //! is a failing test rather than a picture nobody can explain.
@@ -62,6 +63,7 @@
 
 mod alu;
 mod bits;
+pub mod buffer;
 pub mod corpus;
 pub mod float;
 pub mod half;

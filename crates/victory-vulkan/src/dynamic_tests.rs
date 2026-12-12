@@ -153,3 +153,36 @@ fn dynamic_state_records_where_the_device_has_it_or_refuses() {
     assert!(mixed.record(&buffer).is_err());
     buffer.end().expect("recording closes");
 }
+
+/// The title's transmission blend (`PS_Textured_Eight`, glass, ptfx into the lit HDR target,
+/// `bs3` capture): `CB_BLEND0_CONTROL` colour `ONE + dst * SRC1_COLOR`, alpha
+/// `ONE + dst * SRC1_ALPHA` -- the Vulkan equation `[1, 15, 0, 1, 17, 0]` the capture printed.
+#[test]
+fn the_transmission_blend_reads_the_second_output() {
+    let control = 1 | 15 << 8 | 1 << 16 | 17 << 24 | 1 << 29 | 1 << 30;
+    let eq = crate::translate::gfx10_blend(control).expect("enabled").equation();
+    let raw = |f: vk::BlendFactor| f.as_raw();
+    assert_eq!(
+        [raw(eq.src_color), raw(eq.dst_color), eq.color_op.as_raw(), raw(eq.src_alpha), raw(eq.dst_alpha), eq.alpha_op.as_raw()],
+        [1, 15, 0, 1, 17, 0]
+    );
+    assert!(eq.reads_src1());
+    let fallback = eq.without_src1();
+    assert!(!fallback.reads_src1());
+    assert_eq!((fallback.dst_color, fallback.dst_alpha), (vk::BlendFactor::SRC_COLOR, vk::BlendFactor::SRC_ALPHA));
+    assert_eq!(fallback.src_color, vk::BlendFactor::ONE);
+    // Scaleform's alpha blend and an opaque target read no second output.
+    assert!(!crate::translate::gfx10_blend(0xe501_0504).expect("enabled").equation().reads_src1());
+    assert!(!BlendEquation::opaque().reads_src1());
+    assert_eq!(BlendEquation::opaque().without_src1(), BlendEquation::opaque());
+    for f in [
+        vk::BlendFactor::SRC1_COLOR,
+        vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        vk::BlendFactor::SRC1_ALPHA,
+        vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
+    ] {
+        assert!(is_src1(f));
+        let only_src = BlendEquation { src_color: f, ..BlendEquation::opaque() };
+        assert!(only_src.reads_src1() && !only_src.without_src1().reads_src1());
+    }
+}

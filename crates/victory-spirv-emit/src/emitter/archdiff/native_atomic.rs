@@ -40,7 +40,7 @@ impl Native<'_> {
         };
         let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
         let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;
-        let (stride, records) = (u64::from(w(1) >> 16 & 0x3fff), u64::from(w(2)));
+        let stride = u64::from(w(1) >> 16 & 0x3fff);
         let vaddr = match addr {
             Operand::Vector { reg, .. } => *reg,
             _ => 0,
@@ -58,7 +58,7 @@ impl Native<'_> {
         } else {
             u64::from(self.read(soffset)?)
         };
-        let in_range = if stride == 0 { voff + u64::from(*offset) + 4 <= records } else { index < records };
+        let in_range = super::native_mem::range_mask([w(0), w(1), w(2), w(3)], index, voff + u64::from(*offset), lane, 1, 0, true) != 0;
         // The translation indexes dwords from the base (`offset >> 2`); an unaligned atomic is undefined on the console.
         let at = base + ((index * stride + voff + u64::from(*offset) + soff) & !3);
         self.tainting = self.mem.in_window(at);

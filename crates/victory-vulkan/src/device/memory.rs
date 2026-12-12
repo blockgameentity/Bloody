@@ -13,6 +13,12 @@ use crate::heap::Heap;
 use crate::resource::{Class, memory_type};
 
 impl Device {
+    /// [`Self::transfer_access`] with a deadline (`None`: still busy; a fault service must not block
+    /// on a lock its parked thread may hold). For copies into and out of a [`crate::device_heap`].
+    pub fn try_transfer_access_for(&self, wait: std::time::Duration) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.transfer.as_ref().map_or(&self.queue_access, |t| &t.access).try_lock_for(wait)
+    }
+
     /// Creates a heap of `class` memory holding at least `bytes`.
     ///
     /// # Safety

@@ -880,6 +880,8 @@ pub(crate) mod sampler_state;
 /// The title's topology, which the Vulkan pipelines are keyed and built on.
 pub(crate) mod topology;
 pub(crate) mod dynamic;
+pub(crate) mod dual_source;
+mod dual_source_spirv;
 pub(crate) mod vertex_layout;
 pub mod vk_cache;
 pub(crate) mod vk_cache_term;

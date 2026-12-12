@@ -20,10 +20,12 @@
 //! shader either translates or says which instruction stopped it, so a gap
 //! can never render wrongly in silence.
 
+mod bcnt_site;
 mod bitops;
 pub(crate) mod inline_auto;
 mod body;
 mod frag_probe;
+mod buffer_access;
 mod gather;
 mod buffer_atomic;
 mod texbuf;
@@ -91,6 +93,7 @@ pub mod split_hazard;
 mod split_uniform;
 mod legacy;
 mod lanes;
+mod load_bounds;
 mod lds;
 mod lds_access;
 mod lds_size;
@@ -508,6 +511,8 @@ pub(crate) struct Emitter<'a> {
     /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
     /// addresses/strides ([`memory_guard::BlockAddrCache`]).
     pub(crate) addr_cache: memory_guard::BlockAddrCache,
+    /// `VICTORY_LOAD_BOUNDS`: whether loads are range-checked, and its per-block cache ([`load_bounds`]).
+    pub(crate) bounds: load_bounds::BoundsCache,
     /// Mesh-shader output limits `(max_vertices, max_primitives)`.
     pub(crate) mesh_limits: (u32, u32),
     /// The compute form of a mesh program: addresses and slot, made in the entry block ([`mesh_compute`]).
@@ -538,6 +543,8 @@ pub(crate) struct Emitter<'a> {
     /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
     /// `s_bcnt1_i32_b64` ([`masks::WaveMaskBcnt`]).
     pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
+    /// Counts made where they stand ([`bcnt_site`]), by `(block, instruction)`.
+    pub(crate) bcnt_sites: victory_spirv::det::HashSet<(usize, usize)>,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
     pub(crate) ssa_cache: registers::SsaCache,
     /// What is known of each float value (`finite`).
@@ -705,6 +712,7 @@ impl<'a> Emitter<'a> {
             pagedir: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
+            bounds: load_bounds::BoundsCache::new(),
             mesh_limits: (256, 256),
             mesh_out: None,
             mesh_sync: None,
@@ -724,6 +732,7 @@ impl<'a> Emitter<'a> {
             },
             heap_img: None,
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
+            bcnt_sites: Default::default(),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             smem_ids: Vec::new(),
@@ -1151,8 +1160,10 @@ impl<'a> Emitter<'a> {
         self.decls_at = Some(b.function_len());
         self.init_addr_vars(b);
         self.init_hi_lane_spills(b);
+        self.plan_bcnt_sites();
         self.init_wave_mask_bcnt(b);
         self.init_lane_rendezvous(b);
+        self.init_exact_banks(b);
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own
         // VGPR. Loading them here -- in the entry block, before any body -- is

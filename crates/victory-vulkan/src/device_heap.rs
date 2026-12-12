@@ -1,9 +1,12 @@
 //! A device-local heap the CPU never maps: VRAM with a buffer device address,
 //! filled and read through staging copies. For memory the GPU reads hard and
-//! the CPU touches rarely (a replay's captured title memory). It takes no
-//! BAR1 space: the type is `DEVICE_LOCAL` and not `HOST_VISIBLE` when the
-//! adapter has one (on a resizable-BAR card the host-visible VRAM type is
-//! charged against BAR1, which ran out on this machine before).
+//! the CPU touches rarely (a replay's captured title memory, the title's
+//! GPU-only pool: `victory-gpu::phys::vram`). It takes no BAR1 space: the type
+//! is `DEVICE_LOCAL` and not `HOST_VISIBLE` when the adapter has one (on a
+//! resizable-BAR card the host-visible VRAM type is charged against BAR1,
+//! which ran out on this machine before).
+
+use std::time::Duration;
 
 use ash::vk;
 
@@ -14,6 +17,21 @@ use crate::staging::memory::HostBuffer;
 
 /// Staging chunk for one copy.
 const CHUNK: u64 = 64 << 20;
+
+/// Which queue a fill or copy is submitted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// The primary queue: ordered after every title submission made before it (a wait of up to a
+    /// GPU-bound frame).
+    Main,
+    /// The transfer queue (the primary one when the adapter has none): runs beside title work.
+    /// Needs a heap made with [`DeviceHeap::new_all_queues`]. Its lock is taken with a deadline
+    /// (a fault service must not wait forever for a thread it parked).
+    Transfer,
+}
+
+/// How long a [`Lane::Transfer`] submission waits for the queue's lock.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 pub struct DeviceHeap {
     device: ash::Device,
@@ -27,8 +45,24 @@ pub fn pick_type(types: &[vk::MemoryType], bits: u32) -> Option<u32> {
     first(&|t| !t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)).or_else(|| first(&|_| true)).map(|i| i as u32)
 }
 
+
 impl DeviceHeap {
     pub fn new(device: &Device, bytes: u64) -> Result<DeviceHeap, String> {
+        let shared = device.compute_sharing_families();
+        Self::make(device, bytes, shared.as_ref().map(|f| f.as_slice()))
+    }
+
+    /// A heap every queue family of the device may use without an ownership transfer (graphics,
+    /// async compute, transfer): a [`Lane::Transfer`] fill or copy is then seen by the title's
+    /// queues as is.
+    pub fn new_all_queues(device: &Device, bytes: u64) -> Result<DeviceHeap, String> {
+        let mut families = vec![device.graphics_family(), device.compute_family(), device.transfer_family()];
+        families.sort_unstable();
+        families.dedup();
+        Self::make(device, bytes, (families.len() > 1).then_some(families.as_slice()))
+    }
+
+    fn make(device: &Device, bytes: u64, families: Option<&[u32]>) -> Result<DeviceHeap, String> {
         if !device.extensions.buffer_device_address {
             return Err("no VK_KHR_buffer_device_address".into());
         }
@@ -38,10 +72,9 @@ impl DeviceHeap {
         if types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
             tracing::warn!(memory_type, "device heap: the only device-local type is host-visible (BAR1 is charged)");
         }
-        let shared = device.compute_sharing_families();
         // SAFETY: the type is this adapter's; `Class::Device` is not mapped; the
         // heap is destroyed with this device in `Drop`.
-        let heap = unsafe { Heap::new_shared(device.device(), memory_type, Class::Device, bytes, true, shared.as_ref().map(|f| f.as_slice())) }?;
+        let heap = unsafe { Heap::new_shared(device.device(), memory_type, Class::Device, bytes, true, families) }?;
         let address = heap.address().filter(|&a| a != 0).ok_or("a device heap reports no device address")?;
         crate::sanitize::imported(address, heap.size());
         Ok(DeviceHeap { device: device.device().clone(), heap })
@@ -52,13 +85,25 @@ impl DeviceHeap {
         (self.heap.buffer().map_or(0, |b| ash::vk::Handle::as_raw(b)), self.heap.address().unwrap_or(0), self.heap.size())
     }
 
-    fn copy(&self, device: &Device, staging: &HostBuffer, to_heap: bool, offset: u64, len: u64) -> Result<(), String> {
+    /// Takes the heap's range out of the pointer guard's table now (the memory stays until
+    /// [`Drop`], once the GPU is past every submission that may name it).
+    pub fn unlist(&self) {
+        if let Some(address) = self.heap.address() {
+            crate::sanitize::retired_at(address);
+        }
+    }
+
+    /// Records `record` between two full barriers into a one-time command buffer, submits it on
+    /// `lane` and waits for it.
+    fn submit(&self, device: &Device, lane: Lane, record: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Buffer)) -> Result<(), String> {
         let heap_buffer = self.heap.buffer().ok_or("device heap without a buffer")?;
-        let (src, dst, src_off, dst_off) =
-            if to_heap { (staging.buffer(), heap_buffer, 0, offset) } else { (heap_buffer, staging.buffer(), offset, 0) };
+        let (family, queue) = match lane {
+            Lane::Main => (device.queue_family(), device.queue()),
+            Lane::Transfer => (device.transfer_family(), device.transfer_queue()),
+        };
         let d = device.device();
-        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(device.queue_family());
-        // SAFETY: objects made and destroyed in this call; both buffers live
+        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        // SAFETY: objects made and destroyed in this call; every buffer named lives
         // through it; the queue is used under its external-sync lock.
         unsafe {
             let pool = d.create_command_pool(&pool_info, None).map_err(|e| e.to_string())?;
@@ -72,26 +117,55 @@ impl DeviceHeap {
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             let all = vk::PipelineStageFlags::ALL_COMMANDS;
             d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
-            d.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: src_off, dst_offset: dst_off, size: len }]);
+            record(d, cb, heap_buffer);
             d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
             d.end_command_buffer(cb).map_err(|e| e.to_string())?;
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
             let cbs = [cb];
-            {
-                let _q = device.queue_access();
-                d.queue_submit(device.queue(), &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).map_err(|e| e.to_string())?;
-            }
-            let waited = d.wait_for_fences(&[fence], true, 20_000_000_000);
-            if waited.is_ok() {
+            let submitted = {
+                let lock = match lane {
+                    Lane::Main => Some(device.queue_access()),
+                    Lane::Transfer => device.try_transfer_access_for(LOCK_WAIT),
+                };
+                match lock {
+                    Some(_q) => d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).map_err(|e| e.to_string()),
+                    None => Err("the transfer queue stayed locked".to_string()),
+                }
+            };
+            let never_submitted = submitted.is_err();
+            let waited = submitted.and_then(|()| d.wait_for_fences(&[fence], true, 20_000_000_000).map_err(|e| format!("device heap copy: {e}")));
+            // A submission that timed out may still run: its pool and fence leak rather than die under it.
+            if waited.is_ok() || never_submitted {
                 d.destroy_fence(fence, None);
                 d.destroy_command_pool(pool, None);
             }
-            waited.map_err(|e| format!("device heap copy: {e}"))
+            waited
         }
+    }
+
+    fn copy(&self, device: &Device, lane: Lane, staging: &HostBuffer, to_heap: bool, offset: u64, len: u64) -> Result<(), String> {
+        let staged = staging.buffer();
+        self.submit(device, lane, |d, cb, heap| {
+            let (src, dst, src_off, dst_off) = if to_heap { (staged, heap, 0, offset) } else { (heap, staged, offset, 0) };
+            // SAFETY: recording into the command buffer `submit` began.
+            unsafe { d.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: src_off, dst_offset: dst_off, size: len }]) };
+        })
+    }
+
+    /// Writes zeros over the whole heap and waits (fresh device memory is not zeroed by Vulkan's
+    /// rules; title memory that nobody wrote reads zero on the console and from a memfd hole).
+    pub fn fill_zero(&self, device: &Device, lane: Lane) -> Result<(), String> {
+        // SAFETY: recording into the command buffer `submit` began.
+        self.submit(device, lane, |d, cb, heap| unsafe { d.cmd_fill_buffer(cb, heap, 0, vk::WHOLE_SIZE, 0) })
     }
 
     /// Writes `bytes` at `offset`, in staged chunks; waits for the copies.
     pub fn upload(&self, device: &Device, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        self.upload_on(device, Lane::Main, offset, bytes)
+    }
+
+    /// [`Self::upload`] on `lane`.
+    pub fn upload_on(&self, device: &Device, lane: Lane, offset: u64, bytes: &[u8]) -> Result<(), String> {
         let mut staging = HostBuffer::new(device, (bytes.len() as u64).clamp(1, CHUNK))?;
         let mut done = 0u64;
         let result = (|| {
@@ -100,7 +174,7 @@ impl DeviceHeap {
                 // SAFETY: `n` bytes fit the staging buffer, which nothing else uses.
                 let dst = unsafe { staging.bytes_mut(0, n) }.ok_or("staging buffer is not mapped")?;
                 dst.copy_from_slice(&bytes[done as usize..(done + n) as usize]);
-                self.copy(device, &staging, true, offset + done, n)?;
+                self.copy(device, lane, &staging, true, offset + done, n)?;
                 done += n;
             }
             Ok(())
@@ -112,12 +186,17 @@ impl DeviceHeap {
 
     /// Reads `out.len()` bytes at `offset`; waits for the copy.
     pub fn read(&self, device: &Device, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.read_on(device, Lane::Main, offset, out)
+    }
+
+    /// [`Self::read`] on `lane`.
+    pub fn read_on(&self, device: &Device, lane: Lane, offset: u64, out: &mut [u8]) -> Result<(), String> {
         let mut staging = HostBuffer::new(device, (out.len() as u64).clamp(1, CHUNK))?;
         let mut done = 0u64;
         let result = (|| {
             while done < out.len() as u64 {
                 let n = (out.len() as u64 - done).min(staging.size());
-                self.copy(device, &staging, false, offset + done, n)?;
+                self.copy(device, lane, &staging, false, offset + done, n)?;
                 // SAFETY: the copy into the staging buffer was waited for.
                 let src = unsafe { staging.bytes_mut(0, n) }.ok_or("staging buffer is not mapped")?;
                 out[done as usize..(done + n) as usize].copy_from_slice(src);
@@ -130,6 +209,7 @@ impl DeviceHeap {
         result
     }
 }
+
 
 impl Drop for DeviceHeap {
     fn drop(&mut self) {

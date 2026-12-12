@@ -287,3 +287,72 @@ Build this branch with `scripts/heavy` (4 jobs). All numbers come from `counters
    `passed` 0, picture non-bg px within noise of the plain run. Fail on any Xid: stop, report, do not rerun
    unchanged. Then 1024 and 4096 MiB, each only after the previous is clean; compare GPU time by pipeline
    (`gpu-stats`) and frames against the plain run.
+
+## 9. The pool born in VRAM (`VICTORY_VRAM_POOL`, **on by default on a discrete GPU**)
+
+What kept GPU-only title memory out of VRAM by default: the executor above needs CPU-write evidence,
+copies data in, and is off; meanwhile every title buffer, the GPU-only alias pool included, reaches the
+GPU through the 256 MiB host-pointer chunks of `phys::place`, and the driver commits every page of an
+import (dl1: `phys.chunk_forced_commit_bytes` 5.2 GB of 7.48 GB imported). The alias pool
+(reservation protection `0x2404`, attributes `0x23`, `victory_devmem::title::is_gpu_pool`) has no CPU
+access and no initial data by declaration (vodka's analysis), so it needs neither evidence nor a copy:
+it is **born in VRAM**.
+
+- **Where:** `phys::place` asks `phys::vram::place` first. A chunk of a backing (same key as the host
+  import: backing + chunk start) is a `DeviceHeap` (DEVICE_LOCAL, not HOST_VISIBLE: no BAR1, shared by
+  the graphics/compute/transfer families) instead of a host import. Every alias of a page names the one
+  copy; a remap is a book update, never an evacuation. The pool is tracked always (`devmem::pool`);
+  `VICTORY_DEVMEM_POOL=1` still only changes the executor's ledger class.
+- **Decision** (`victory_devmem::vram::decide`, pure): not demoted before (no ping-pong); CPU-demotion
+  breaker (`VICTORY_VRAM_POOL_DEMOTIONS`, default 8: a declaration the title breaks that often is not
+  trusted for the rest of the run); no live host import of that chunk (bytes never held twice); our
+  budget (`VICTORY_VRAM_POOL_MAX_MIB`, default 25 % of the largest device-local heap, at least 256 MiB:
+  6 GiB on a 24 GiB card, 1.5 GiB on a 6 GB card); the driver's `VK_EXT_memory_budget` room
+  (`budget::admits`); and, last (it walks the title's books), **every** view of the chunk's pages inside
+  the pool (`set_title_memory_backing_views`). Budget refusals retry; the others hold for the run (the
+  chunk becomes a host import as before).
+- **Making a chunk:** VRAM zero-filled on the transfer lane (an untouched memfd page reads zero), every
+  view `PROT_NONE` (shared trap, `devmem::trap`: counts first, then `mprotect`), *then* the backing's data
+  pages (`SEEK_DATA`, through a separate shared mapping of the memfd) copied in, so nothing written
+  before the protection is lost and nothing can be written behind the copy. Fresh pool backings are all
+  holes: nothing is copied and no host page is ever committed.
+- **Views that appear later** (`memory_remapped`): protected if they show a VRAM chunk's page; views that
+  leave are forgotten (the trap counts only: the address shows other memory now).
+  **DirectStorage** writes through the backing (`memory_written`) are uploaded into the VRAM copy; a write
+  through a protected title address faults and demotes.
+- **CPU touch** (SIGSEGV on a protected view, served by the one `devmem-svc` thread, pool first, then the
+  executor): demote the chunk: book entry out and marked host, import windows retracted (never waiting
+  for `IMPORTS`; deferred if the parked thread holds it), wait for the timeline values already issued,
+  read back on the transfer lane, write only blocks that are non-zero or not holes (an all-zero block over
+  a hole stays a hole), unprotect, then `remap::retire_unlisted` frees the heap after the GPU passed it
+  (guard range dropped first). A failed readback keeps the views unreadable (`lost`) rather than show zeros.
+- **Pressure** (`vram-tick`, 1 s): chunks of freed backings are dropped without readback; when
+  `VK_EXT_memory_budget` usage is within `VICTORY_VRAM_POOL_MARGIN_PCT` (5 %) of the driver's budget,
+  the coldest chunk (last placement frame) is demoted (does not count toward the breaker).
+- **Guard and pagedir:** `DeviceHeap::make` enters the heap's device range in `sanitize::imported`, so the
+  pointer guard and `VICTORY_PTR_PAGEDIR` admit VRAM chunks like any import; import-table windows are
+  `hold_chunk` places (`phys/tests.rs` `a_vram_chunk_resolves_in_the_import_table_and_the_guard_for_every_alias`).
+  `maps::readable_end` never lets a span cross the edge of a protected view (`Book::readable_end`).
+- **Off:** `VICTORY_VRAM_POOL=0`; forced off on unified memory (Steam Deck: zero-copy stays the design),
+  with `VICTORY_PHYS_IMPORT=0|off|check`, `VICTORY_CAPTURE` (a capture reads title memory), a
+  `VICTORY_SPARSE_WINDOW`, or when the executor owns the pool (`VICTORY_DEVMEM_POOL=1` +
+  `VICTORY_DEVMEM_EXEC=1` + `VICTORY_DEVMEM`). The log says which (`VICTORY_VRAM_POOL: ...`).
+- **Counters** (`counters-*.json`): `phys.vram.{enabled,off_reason,budget_bytes,chunks_live,bytes_live,
+  bytes_peak,chunks_made,places,initial_data_bytes,dstorage_upload_bytes,refused.*,alloc_failed,
+  protect_failed,demoted.{cpu,pressure,dead},faults_served,faults_held,faults_retried,lost,
+  readback_bytes,views_protected,readable_capped}`. Read beside them: `phys.pinned_bytes` and
+  `phys.chunk_forced_commit_bytes` (should fall by about `bytes_live`), smaps memfd PSS (`footprint`), and
+  the driver's VRAM figure (`footprint.vram`).
+- **Proof (CPU only):** `victory-devmem` `vram_tests.rs` (defaults per GPU kind, switches, decision order,
+  budget and freeing, ordered demotion with aliases, lost copies, dead backings, aborted chunks, breaker,
+  remaps, coldest under pressure, readback hole rule, upload segments, readable edges);
+  `phys/vram_host.rs` (`SEEK_DATA` on a real memfd); `xmem/portable_alias.rs` (every alias found by
+  backing offset); `phys/tests.rs` (import table + guard).
+- **Known limits:** never run on a GPU. Our own readers that make an image from title memory by title
+  address (a texture placed in the pool with no GPU-written image) demote its chunk (correct, costly:
+  watch `demoted.cpu` and the first 16 `the CPU touched pool memory` lines). A list recorded before a
+  demotion and submitted after it writes the VRAM copy, which is freed only after the usual retire margin;
+  its writes after the demotion are lost (the executor's retract epochs are not used here yet). Windows
+  keeps the backing alive through the chunk's section handle, so dead chunks are freed only at pressure.
+  Between the title's `mmap` of a new alias and our protect, a CPU write through that alias would reach
+  the backing only (the pool declares none).

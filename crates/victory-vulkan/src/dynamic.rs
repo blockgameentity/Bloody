@@ -323,6 +323,47 @@ impl BlendEquation {
             alpha_op: vk::BlendOp::ADD,
         }
     }
+
+    /// Whether any of the four factors reads the pixel shader's second output
+    /// (`SRC1_*`, dual-source blending): on the console the CB takes `mrt1` as
+    /// source 1 of target 0; in Vulkan it is the output at `Location 0 Index 1`.
+    pub fn reads_src1(&self) -> bool {
+        [self.src_color, self.dst_color, self.src_alpha, self.dst_alpha].into_iter().any(is_src1)
+    }
+
+    /// The same equation with every `SRC1_*` factor read as its `SRC_*`
+    /// (source 0) twin: the fallback of a device without `dualSrcBlend`, where
+    /// an `SRC1_*` factor is not allowed at all (`VUID-VkColorBlendEquationEXT-dualSrcBlend-07357`).
+    pub fn without_src1(&self) -> BlendEquation {
+        BlendEquation {
+            src_color: src0_twin(self.src_color),
+            dst_color: src0_twin(self.dst_color),
+            src_alpha: src0_twin(self.src_alpha),
+            dst_alpha: src0_twin(self.dst_alpha),
+            ..*self
+        }
+    }
+}
+
+/// `SRC1_COLOR`, `ONE_MINUS_SRC1_COLOR`, `SRC1_ALPHA` or `ONE_MINUS_SRC1_ALPHA`.
+pub fn is_src1(factor: vk::BlendFactor) -> bool {
+    matches!(
+        factor,
+        vk::BlendFactor::SRC1_COLOR
+            | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+            | vk::BlendFactor::SRC1_ALPHA
+            | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+    )
+}
+
+fn src0_twin(factor: vk::BlendFactor) -> vk::BlendFactor {
+    match factor {
+        vk::BlendFactor::SRC1_COLOR => vk::BlendFactor::SRC_COLOR,
+        vk::BlendFactor::ONE_MINUS_SRC1_COLOR => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        vk::BlendFactor::SRC1_ALPHA => vk::BlendFactor::SRC_ALPHA,
+        vk::BlendFactor::ONE_MINUS_SRC1_ALPHA => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        other => other,
+    }
 }
 
 impl crate::pipeline::Blend {

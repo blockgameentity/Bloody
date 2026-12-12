@@ -143,6 +143,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `write mask: a multi-target pipeline keeps RT0 channels: ...` (G-buffer pipelines with RT0 != 0xf), `write masks:`
   summary (RT0 histogram). `VICTORY_TARGET_MASK=0` = old (every channel), `=<N>` = fixed position; frame dumps show
   each pass's `writes=[...]`.
+- **Dual-source blending, 2026-12-12, CPU-proved only.** Transparent draws into the lit HDR target (`PS_Textured_Eight`,
+  `PS_Textured`, `PS_AlphaTransmission`, ptfx, glass; `bs3` capture) blend `[ONE, SRC1_COLOR, ADD, ONE, SRC1_ALPHA, ADD]`:
+  the CB takes `mrt1` as source 1 of target 0, and our `mrt1` was `Location 1`, so source 1 was undefined. Now
+  (`victory-gpu/src/pipeline/dual_source.rs`): a bind whose RT0 blend reads `SRC1_*` on a device with `dualSrcBlend` is
+  its own pipeline key, GPL fragment part (`<hash>|dual`) and warm entry (`hot-pipeline|g|...|dual`); its pixel module is
+  rewritten at pipeline creation (`dual_source_spirv.rs`, word-level: `Location 1` -> `Location 0 Index 1`, outputs at 2+
+  become `Private`), targets 1..7 get write mask 0. Translations, the translator hash and every other pipeline key are
+  unchanged (no re-warm). No `dualSrcBlend` or `VICTORY_DUAL_SOURCE=0`: `SRC1_*` read as `SRC_*` (`dual_source.fallback`).
+  Log: `dual-source blending: SRC1_* factors ...` (once), `dual-source variant: pixel shader mrt1 is Location 0 Index 1`;
+  counters `dual_source.{rewritten,unchanged,refused,fallback}`.
 - **Update 2026-12-12 (`dl1`, `bs3` capture; supersedes "tile classification" below as the first thing to fix).**
   (1) **The lit HDR target holds only red**: pass `VS_TiledLighting`/`TL_PS_*` (`#72`) has channel maxima R 1, G 0, B 0
   in every plain run since at least 2026-12-11 15:50 (and `#88..#92` copy it); with `VICTORY_FRAGMENT_TEST=id` all

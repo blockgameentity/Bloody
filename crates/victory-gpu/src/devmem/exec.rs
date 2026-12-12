@@ -44,12 +44,10 @@ pub(crate) fn start() {
         if !watch::start() {
             return;
         }
-        let Ok(trap) = victory_devmem::park::Trap::new() else { return };
-        let _ = TRAP.set(trap);
-        // Windows: the vectored handler asks this hook first (Linux: victory-hle registers
-        // `devmem_fault` with the loader's signal hook).
-        #[cfg(windows)]
-        victory_windows::devtrap::set(crate::devmem::fault);
+        // The trap and its `devmem-svc` thread are shared with the pool born in VRAM (`phys::vram`).
+        if super::trap::ensure().is_none() {
+            return;
+        }
         crate::devmem::set_active();
         let state = super::state().lock();
         let storm = std::env::var("VICTORY_DEVMEM_STORM").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -65,22 +63,20 @@ pub(crate) fn start() {
         if let Some(mib) = std::env::var("VICTORY_DEVMEM_PROMOTE_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
             PROMOTE_PER_TICK.store(mib << 20, Relaxed);
         }
-        std::thread::Builder::new().name("devmem-svc".into()).spawn(service).ok();
         std::thread::Builder::new().name("devmem-tick".into()).spawn(tick).ok();
         tracing::info!("VICTORY_DEVMEM_EXEC: executor on (budget {} MiB)", super::state().lock().policy.budget >> 20);
     });
 }
 
-fn service() {
-    let trap = TRAP.get().expect("trap set before the thread");
-    loop {
-        trap.serve_once(true, |addr, held| match EXEC.get().and_then(|e| e.try_lock_for(Duration::from_secs(2))) {
-            Some(mut e) => e.on_fault(addr, held),
-            None => {
-                FAULT_TIMEOUTS.fetch_add(1, Relaxed);
-                false
-            }
-        });
+/// The executor's answer to a parked fault (`devmem::trap`): `false` = not ours, a real fault.
+pub(super) fn serve(addr: u64, held: bool) -> bool {
+    let Some(exec) = EXEC.get() else { return false };
+    match exec.try_lock_for(Duration::from_secs(2)) {
+        Some(mut e) => e.on_fault(addr, held),
+        None => {
+            FAULT_TIMEOUTS.fetch_add(1, Relaxed);
+            false
+        }
     }
 }
 
@@ -117,7 +113,8 @@ fn tick() {
             let left = s.policy.budget.saturating_sub(e.placed_bytes());
             let per_tick = left.min(PROMOTE_PER_TICK.load(Relaxed));
             let banned = |g: u64| {
-                !(watch::ready(g) || super::pool::contains(g * GRANULE))
+                !(watch::ready(g) || (super::pool::enabled() && super::pool::contains(g * GRANULE)))
+                    || crate::phys::vram::claims(g * GRANULE)
                     || crate::phys::run_at(g * GRANULE).is_none_or(|r| r.va > g * GRANULE || r.va + r.len < (g + 1) * GRANULE)
             };
             let mut plan = policy::candidates(&s.ledger, &s.policy, frame, per_tick, &banned);

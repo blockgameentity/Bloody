@@ -34,6 +34,9 @@ pub struct Footprint {
     /// `--max-vram` peaks, MiB: the whole card and the child's own (0 = not read).
     pub vram_peak_card: u64,
     pub vram_peak_own: u64,
+    /// `VICTORY_VRAM_POOL`: the title's GPU-only pool in VRAM (`phys.vram.bytes_live`), chunks and
+    /// CPU/pressure demotions (none of it is a host page: it replaces a host import).
+    pub vram_pool: [u64; 4],
     /// `--idle-probe` readings: anonymous memory not touched for N seconds.
     pub idle: Vec<crate::idle_probe::Idle>,
 }
@@ -84,6 +87,8 @@ impl Footprint {
             f.vram_ledger = true;
             f.vram_big = l("big_bytes").unwrap_or(0);
         }
+        let v = |k: &str| get(fields, &format!("phys.vram.{k}")).unwrap_or(0);
+        f.vram_pool = [v("bytes_live"), v("chunks_live"), v("demoted.cpu"), v("demoted.pressure")];
         (at_s.is_some() || f.vram_ledger).then_some(f)
     }
 
@@ -155,6 +160,10 @@ impl Footprint {
                     out.push(format!("  {} driver usage figure (all VRAM, samples)", g(self.vram_usage)));
                 }
             }
+            if self.vram_pool[1] > 0 {
+                let [_, n, cpu, pressure] = self.vram_pool;
+                out.push(format!("  {} title GPU-only pool born in VRAM, no host copy ({n} chunks; demoted cpu {cpu}, pressure {pressure})", g(self.vram_pool[0])));
+            }
         }
         out
     }
@@ -172,7 +181,7 @@ impl Footprint {
             })
             .collect();
         format!(
-            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
+            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
             self.at_s,
             self.host_pss,
             self.title_memfd,
@@ -187,6 +196,7 @@ impl Footprint {
             self.vram_writable,
             self.vram_other,
             self.vram_usage,
+            self.vram_pool[0],
             self.vram_peak_card,
             self.vram_peak_own,
             idle.join(","),
@@ -245,5 +255,24 @@ mod vram_peak_tests {
         assert!(f.json().contains("\"vram_peak_card_mib\":21000"));
         let g = Footprint { vram_peak_card: 5, ..Footprint::default() };
         assert!(g.lines()[0].contains("not listed"));
+    }
+
+    #[test]
+    fn the_pool_in_vram_is_its_own_line() {
+        let gib = 1u64 << 30;
+        let fields: Vec<(String, u64)> = [
+            ("smaps.t30.pss_kb", 1024),
+            ("smaps.t30.usage_device_bytes", 8 * gib),
+            ("phys.vram.bytes_live", 3 * gib),
+            ("phys.vram.chunks_live", 12),
+            ("phys.vram.demoted.cpu", 1),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let f = Footprint::from_fields(&fields).unwrap();
+        let text = f.lines().join("\n");
+        assert!(text.contains(" 3.00 GiB title GPU-only pool born in VRAM") && text.contains("12 chunks; demoted cpu 1, pressure 0"), "{text}");
+        assert!(f.json().contains(&format!("\"vram_pool\":{}", 3 * gib)));
     }
 }

@@ -332,6 +332,10 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::phys::counts() {
         out.push((format!("phys.{name}"), n));
     }
+    #[cfg(target_os = "linux")]
+    for (name, n) in crate::phys::vram::counts() {
+        out.push((format!("phys.{name}"), n));
+    }
     out.push(("ucrt_heap_mib".into(), victory_core::arena::ucrt_live_bytes() >> 20));
     for (name, n) in victory_vulkan::sparse_window::counts() {
         out.push((format!("sparse.{name}"), n));

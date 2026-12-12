@@ -223,6 +223,12 @@ pub(crate) fn chunk_geometry() -> Option<(u64, u64)> {
     Some((CHUNK.min(l.max_size) & !(l.alignment.max(1) - 1), l.alignment))
 }
 
+/// Whether a live host import of chunk `chunk` of `backing` exists (its pages are pinned on the
+/// host already: a VRAM copy would hold them twice).
+pub(crate) fn host_chunk(backing: u64, chunk: u64) -> bool {
+    CHUNKS.read().as_ref().is_some_and(|m| matches!(m.get(&(backing, chunk)), Some(Slot::Ready(c)) if c.keep.strong_count() > 0))
+}
+
 /// The chunk and window serving `address`, importing the chunk on first use.
 /// `None` is the old per-mapping import (see the module's list of reasons).
 pub(crate) fn place(address: u64) -> Option<Place> {
@@ -259,6 +265,12 @@ pub(crate) fn place(address: u64) -> Option<Place> {
             (run, plan)
         }
     };
+    // `VICTORY_VRAM_POOL`: the title's GPU-only pool is a VRAM chunk, keyed the same way.
+    match vram::place(&run, &plan, address) {
+        vram::Served::Vram(place) => return Some(place),
+        vram::Served::Refused => return None,
+        vram::Served::Host => {}
+    }
     let key = (run.backing, plan.chunk);
     let chunk = {
         let known = CHUNKS.read().as_ref().and_then(|m| match m.get(&key) {
@@ -302,6 +314,8 @@ mod backing;
 mod os;
 pub(crate) use os::{View, map_view};
 pub(crate) mod clip;
+pub(crate) mod vram;
+mod vram_host;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
 pub use prewarm::prewarm_physical_backing;
