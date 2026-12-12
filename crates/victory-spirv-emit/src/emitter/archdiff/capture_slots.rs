@@ -17,13 +17,14 @@ use victory_vulkan::capture::{CmdRec, Opened};
 fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
     let meta = &open.meta;
     let (mut ring, mut off, mut dynamic) = (None, None, None);
+    let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     for c in open.submissions.get(sub)?.iter().take(cmd) {
         match c {
-            CmdRec::PushDescriptorBuffer { buffer, offset, compute: true, .. } if meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
+            CmdRec::PushDescriptorBuffer { buffer, offset, compute, .. } if *compute == want && meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
                 ring = Some(*offset);
             }
-            CmdRec::SetDescriptorOffsets { offsets, compute: true, .. } => off = offsets.first().copied(),
-            CmdRec::BindDescriptorSets { dynamic_offsets, compute: true, .. } if !dynamic_offsets.is_empty() => {
+            CmdRec::SetDescriptorOffsets { offsets, compute, .. } if *compute == want => off = offsets.first().copied(),
+            CmdRec::BindDescriptorSets { dynamic_offsets, compute, .. } if *compute == want && !dynamic_offsets.is_empty() => {
                 dynamic = dynamic_offsets.first().map(|v| u64::from(*v));
             }
             _ => {}
@@ -40,17 +41,19 @@ fn capture_slots() {
         return;
     };
     let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
-    // `ARCHDIFF_HASH=<compute hash>[:n]`: the n-th (default first) dispatch of that program, in
-    // place of `ARCHDIFF_SUB` / `ARCHDIFF_CMD`.
-    let (sub, cmd): (usize, usize) = match var("ARCHDIFF_HASH") {
-        Some(h) => {
+    // `ARCHDIFF_HASH=<hash>[:n]`: the n-th dispatch of that compute program, or with `ARCHDIFF_GRAPHICS=1` the
+    // `ARCHDIFF_NTH`-th draw (default 0) under a pipeline holding that stage, in place of `ARCHDIFF_SUB`/`ARCHDIFF_CMD`.
+    let (sub, cmd): (usize, usize) = match (var("ARCHDIFF_SUB"), var("ARCHDIFF_CMD"), var("ARCHDIFF_HASH")) {
+        (Some(s), Some(c), _) => (s.parse().expect("ARCHDIFF_SUB"), c.parse().expect("ARCHDIFF_CMD")),
+        (_, _, Some(h)) if var("ARCHDIFF_GRAPHICS").is_some() => {
+            let nth: usize = var("ARCHDIFF_NTH").and_then(|v| v.parse().ok()).unwrap_or(0);
+            super::capture_ps::nth_draw_of(&open, &h, nth).expect("no draw under a pipeline with that stage")
+        }
+        (_, _, Some(h)) => {
             let (hash, n) = h.split_once(':').map_or((h.as_str(), 0), |(a, b)| (a, b.parse().expect("ARCHDIFF_HASH n")));
             dispatch_of(&open, hash, n).unwrap_or_else(|| panic!("no dispatch {n} of {hash}"))
         }
-        None => (
-            var("ARCHDIFF_SUB").expect("ARCHDIFF_SUB").parse().expect("ARCHDIFF_SUB"),
-            var("ARCHDIFF_CMD").expect("ARCHDIFF_CMD").parse().expect("ARCHDIFF_CMD"),
-        ),
+        _ => return,
     };
     let meta = open.meta.clone();
     if std::env::var_os("ARCHDIFF_LIST").is_some() {
@@ -130,6 +133,7 @@ fn capture_slots() {
             },
         );
         println!("  block[{slot}]={base:#x} +{off:#x} {}: words {w:08x?} -> slot {tex} (enc {enc:#x}): {what}", if uav { "uav" } else { "srv" });
+        println!("      {}", super::capture_ps::describe_t(&w));
     }
 }
 

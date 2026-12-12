@@ -25,6 +25,15 @@ pub enum Verdict {
 /// Position exports with a non-zero channel that were looked for in the translated outputs.
 pub static EXPORTS_CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The pixel a pixel shader runs at (`gl_FragCoord`, and the position VGPRs on the native side).
+pub(super) const PIXEL: [f32; 4] = [100.5, 200.5, 0.5, 1.0];
+
+/// What every image load and sample answers on both sides: `ARCHDIFF_TEXEL=r,g,b,a` (default zero).
+pub(super) fn texel() -> [f32; 4] {
+    let v: Vec<f32> = std::env::var("ARCHDIFF_TEXEL").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    if v.len() == 4 { [v[0], v[1], v[2], v[3]] } else { [0.0; 4] }
+}
+
 /// Where the harness puts the pointer-check header.
 pub(super) const GUARD_HEADER: u64 = 0x7000_0000;
 
@@ -51,6 +60,9 @@ impl Hooks for SimHooks {
     }
     fn mesh_sync(&mut self) -> Option<Vec<u32>> {
         self.sync.clone()
+    }
+    fn texel(&mut self, _op: u32, channel: u32) -> Option<f32> {
+        Some(texel()[channel as usize % 4])
     }
     fn lane(&self) -> u32 {
         self.lane
@@ -91,7 +103,9 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
     let (threads, mesh) = match &program.io {
         StageIo::Cs(cs) => (cs.threads, false),
         StageIo::Ms(ms) => ([ms.threads, 1, 1], true),
-        _ => return Err("input: not a compute or mesh program".into()),
+        // A pixel shader: one pixel per lane, at [`PIXEL`].
+        StageIo::Ps { .. } => ([1, 1, 1], false),
+        _ => return Err("input: not a compute, mesh or pixel program".into()),
     };
     let mut wave = Wave::new();
     let mut block = vec![0u64; 128];
@@ -164,6 +178,11 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
             // Mesh: v5 = WorkgroupId.x * threads; s3 = threads | wave index << 24.
             Input::MeshGroup if mesh => group[0].wrapping_mul(t[0]),
             Input::MergedWaveInfo if mesh => t[0].clamp(1, 255) | ((lane as u32 >> 6) & 0xf) << 24,
+            Input::Position(c) => PIXEL[*c as usize % 4].to_bits(),
+            Input::Barycentric { index, .. } => [0.25f32, 0.5, 1.0][*index as usize % 3].to_bits(),
+            Input::FrontFace => 1,
+            Input::Ancillary => 0,
+            Input::SampleCoverage => 1,
             other => return Err(format!("input: {other:?}")),
         };
         match reg {
@@ -195,8 +214,8 @@ pub fn compare_live(program: &NativeProgram, seed: u64, lane: usize, live: Optio
 }
 
 fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&BTreeSet<Reg>>) -> Result<Verdict, String> {
-    if !matches!(program.stage, HwStage::Cs | HwStage::Ms) {
-        return Err("input: not a compute or mesh program".into());
+    if !matches!(program.stage, HwStage::Cs | HwStage::Ms | HwStage::Ps) {
+        return Err("input: not a compute, mesh or pixel program".into());
     }
     let cap = std::env::var("ARCHDIFF_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(8000usize);
     if program.code.len() > cap {
@@ -210,7 +229,7 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
 
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
     native_mem.shifted = program.stage == HwStage::Ms;
-    let done = native::run(&list, program.wave64, s.wave.clone(), s.lane, &mut native_mem, 20_000, s.pointers.clone())?;
+    let done = native::run(&list, program.wave64, s.wave.clone(), s.lane, &mut native_mem, std::env::var("ARCHDIFF_NATIVE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000), s.pointers.clone())?;
 
     let (module, registers) = catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
@@ -225,6 +244,7 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
         (29, Val::Int(lane as u32)),
         (26, vec3(s.group)),
         (27, vec3(s.local)),
+        (15, Val::Comp(PIXEL.iter().map(|x| Val::Float(*x)).collect())),
     ];
     let mut hooks = SimHooks {
         // Slot 62 is the guard table.
@@ -271,6 +291,25 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
     let mut classes: Vec<(String, String)> = Vec::new();
     let (mut compared, mut missing) = (0, 0);
     let by_reg: BTreeMap<Reg, u32> = registers.iter().map(|(r, id)| (*r, *id)).collect();
+    // `ARCHDIFF_SHOW=14,11,16,9`: those VGPRs at the end on both sides (a pixel shader's export sources).
+    if let Ok(show) = std::env::var("ARCHDIFF_SHOW") {
+        for n in show.split(',').filter_map(|x| x.trim().parse::<u8>().ok()) {
+            let native = done.wave.vgpr[n as usize][lane];
+            let tainted = done.taint.contains(&Key::V(n));
+            let got = by_reg.get(&Reg::V(n)).and_then(|id| outcome.vars.get(id)).map(|v| format!("{v:?}"));
+            println!("  v{n}: native {native:#x} ({}){} translated {got:?}", f32::from_bits(native), if tainted { " tainted" } else { "" });
+        }
+        // The module's outputs: every `vec4` of floats it holds (the colour export among them).
+        for (id, v) in &outcome.vars {
+            if let Val::Comp(items) = v
+                && items.len() == 4
+                && items.iter().all(|x| matches!(x, Val::Float(_)))
+            {
+                println!("  vec4 %{id}: {items:?}");
+            }
+        }
+        println!("  native exports {:x?}", done.exports);
+    }
     for (key, writer) in done.writer.iter().filter(|(k, _)| !done.taint.contains(k)) {
         let (reg, native_value) = match key {
             Key::S(n) => (Reg::S(*n), done.wave.sgpr[*n as usize]),
@@ -296,7 +335,9 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
             other => return Err(format!("sim: register {reg:?} holds {other:?}")),
         };
         compared += 1;
-        if !same(native_value, got) {
+        // `ARCHDIFF_NEAR=1`: floats equal up to `near` (the reference flushes denormals).
+        let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some() && near(native_value, got);
+        if !same(native_value, got) && !near_ok {
             classes.push((
                 format!("reg:{writer}"),
                 format!("{reg:?} native {native_value:#x} translated {got:#x}"),

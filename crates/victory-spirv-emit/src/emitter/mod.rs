@@ -211,6 +211,8 @@ mod tests_diff8_lane;
 #[cfg(test)]
 mod tests_diff9_fold;
 #[cfg(test)]
+mod tests_diff10_exec;
+#[cfg(test)]
 mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_export_compr;
@@ -1183,6 +1185,7 @@ impl<'a> Emitter<'a> {
         } else if self.stage() == Stage::Pixel {
             self.load_fragment_inputs(b);
         }
+        self.seed_exec(b);
         self.load_root_constants(b);
         self.init_guard_regs(b);
         let entry_inputs = self.ir.inputs.clone();
