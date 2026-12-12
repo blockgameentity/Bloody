@@ -112,21 +112,23 @@ impl OverlayDrawList {
     pub fn push_glyph(&mut self, style: ControllerStyle, glyph: ButtonGlyph, x: f32, cy: f32, d: f32) -> Option<f32> {
         let white = Color::rgba(1.0, 1.0, 1.0, 1.0);
         let names: Vec<String> = match glyph {
-            ButtonGlyph::Key("LB / RB") => vec!["xbox/lb".into(), "xbox/rb".into()],
-            ButtonGlyph::Key("L1 / R1") => vec!["ps5/l1".into(), "ps5/r1".into()],
+            ButtonGlyph::Key("LB / RB" | "LB+RB") => vec!["xbox/lb".into(), "xbox/rb".into()],
+            ButtonGlyph::Key("L1 / R1" | "L1+R1") => vec!["ps5/l1".into(), "ps5/r1".into()],
             g => {
                 let s = glyph_sprite(style, g)?;
-                self.push_sprite(&s, x, cy - d * 0.5, d, d, white);
-                return Some(d);
+                let w = glyph_width(&s, d);
+                self.push_sprite(&s, x, cy - d * 0.5, w, d, white);
+                return Some(w);
             }
         };
         let mut cx = x;
         for n in names {
             let s = sprite(&n)?;
-            self.push_sprite(&s, cx, cy - d * 0.5, d, d, white);
-            cx += d * 1.05;
+            let w = glyph_width(&s, d);
+            self.push_sprite(&s, cx, cy - d * 0.5, w, d, white);
+            cx += w + d * 0.08;
         }
-        Some(cx - x - d * 0.05)
+        Some(cx - x - d * 0.08)
     }
 
     /// A keyboard prompt: a white pill with a dark label (the title's own
@@ -140,6 +142,11 @@ impl OverlayDrawList {
         self.push_text(atlas, x + (w - tw) * 0.5, cy - atlas.line_height * scale * 0.5, scale, Color::rgba(0.07, 0.06, 0.08, 1.0), label);
         w
     }
+}
+
+/// Width of a glyph sprite drawn `d` tall (the title's shoulder glyphs are wider than tall).
+pub fn glyph_width(s: &Sprite, d: f32) -> f32 {
+    if s.h > 0.0 { d * s.w / s.h } else { d }
 }
 
 /// Text scale inside a keyboard prompt button of diameter `d`: one letter

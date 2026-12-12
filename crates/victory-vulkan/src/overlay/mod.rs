@@ -5,6 +5,7 @@
 //! buffers, and never initializes the overlay pipeline or glyph atlas.
 
 pub mod atlas;
+pub mod callouts;
 pub mod controller_art;
 pub mod controller_diagram;
 pub mod shapes;
@@ -64,6 +65,11 @@ impl Color {
     pub const MUTED: Self = Self::rgba(0.66, 0.68, 0.74, 1.0);
     pub const BADGE_BG: Self = Self::rgba(0.96, 0.96, 0.98, 0.22);
     pub const TOAST_BG: Self = Self::rgba(0.14, 0.08, 0.10, 0.92);
+
+    /// The same colour with alpha `a`.
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
 }
 
 /// One axis-aligned textured quad in window pixel coordinates (top-left origin).

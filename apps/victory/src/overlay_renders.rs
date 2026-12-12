@@ -97,15 +97,42 @@ fn menu_button_renders_in_every_state() {
     let atlas = setup();
     for size in SIZES {
         let bg = background(size.0, size.1, std::env::var("OVERLAY_BG").ok().as_deref());
-        for (state, tag) in [(ButtonState::Normal, "normal"), (ButtonState::Focused, "focused"), (ButtonState::Hovered, "hovered")] {
-            let mut list = OverlayDrawList::new();
+        // Every state stacked on one picture, at the start screen's slot and above it.
+        let mut list = OverlayDrawList::new();
+        let states = [ButtonState::Normal, ButtonState::Focused, ButtonState::Hovered, ButtonState::Pressed];
+        for (i, state) in states.into_iter().enumerate() {
             let hint = crate::ux_context::video_settings_hint(if state == ButtonState::Focused {
                 ActiveInputDevice::Gamepad
             } else {
                 ActiveInputDevice::Keyboard
             });
-            list.push_menu_button(&atlas, size, ButtonSlot { top: 0.62 }, "Video Settings", hint, state);
-            let p = save(&format!("menu-button-{tag}-{}x{}.png", size.0, size.1), &atlas, &list, size.0, size.1, &bg);
+            list.push_menu_button(&atlas, size, ButtonSlot { top: 0.62 - 0.1 * i as f32 }, "Video Settings", hint, state);
+        }
+        let p = save(&format!("menu-button-{}x{}.png", size.0, size.1), &atlas, &list, size.0, size.1, &bg);
+        println!("{}", p.display());
+    }
+}
+
+#[test]
+fn controller_diagram_renders_in_every_state_and_style() {
+    use victory_vulkan::overlay::{ControlId, ControllerDiagramState, ControllerStyle, DiagramRect};
+    let atlas = setup();
+    let rig = Rig::new();
+    for size in SIZES {
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        for (style, tag) in [(ControllerStyle::Xbox, "xbox"), (ControllerStyle::PlayStation, "ps5")] {
+            // RT held, A waiting for a key, X in conflict.
+            let mut state: ControllerDiagramState = rig.keybinds.to_diagram_state(ControlId::RightTrigger.bit());
+            state.style = style;
+            state.bare = true;
+            state.selected = Some(ControlId::A);
+            state.listening_for_rebind = true;
+            state.conflict = Some(ControlId::X);
+            let mut list = OverlayDrawList::new();
+            let rect = DiagramRect { x: w * 0.05, y: h * 0.1, w: w * 0.9, h: h * 0.8 };
+            list.push_controller_diagram(&atlas, rect, &state);
+            let bg = background(size.0, size.1, None);
+            let p = save(&format!("diagram-{tag}-{}x{}.png", size.0, size.1), &atlas, &list, size.0, size.1, &bg);
             println!("{}", p.display());
         }
     }
