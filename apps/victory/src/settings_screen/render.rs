@@ -58,17 +58,6 @@ fn fade_rect(list: &mut OverlayDrawList, atlas: &GlyphAtlas, r: Rect, base: Colo
     }
 }
 
-/// Filled disc as horizontal strips (quads only).
-fn disc(list: &mut OverlayDrawList, atlas: &GlyphAtlas, cx: f32, cy: f32, r: f32, color: Color) {
-    let strips = (r * 2.0).ceil().max(6.0) as usize;
-    let h = 2.0 * r / strips as f32;
-    for i in 0..strips {
-        let dy = -r + h * (i as f32 + 0.5);
-        let half = (r * r - dy * dy).max(0.0).sqrt();
-        list.push_rect(atlas, cx - half, cy - r + h * i as f32, half * 2.0, h + 0.5, color);
-    }
-}
-
 /// `LABEL (button)` as the title writes a prompt, right edge at `right`.
 /// Returns the left edge.
 #[allow(clippy::too_many_arguments)]
