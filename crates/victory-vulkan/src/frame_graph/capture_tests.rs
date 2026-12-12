@@ -140,11 +140,12 @@ fn capture_barrier_elision() {
     let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
     let open = Opened::open(File::open(&path).expect("capture")).expect("open");
     let streams = streams(&open.submissions);
-    let (mut judged, mut dropped, mut commands) = (0, 0, 0);
+    let (mut judged, mut dropped, mut commands, mut later) = (0, 0, 0, 0);
     let mut why: BTreeMap<String, usize> = BTreeMap::new();
     for s in &streams {
         let p = plan(s.commands());
         judged += p.judged;
+        later += p.by_later;
         dropped += p.dropped.len();
         commands += s.commands().iter().filter(|c| matches!(c, Command::Barrier(_))).count();
         for &(ci, e) in &p.dropped {
@@ -155,9 +156,9 @@ fn capture_barrier_elision() {
             assert!(!p.keeps(ci, e));
         }
         // The proof restated per work item, on the real stream.
-        super::tests::verify(s.commands(), &p).expect("every dropped barrier is proven");
+        super::verify::verify(s.commands(), &p).expect("every dropped barrier is proven");
     }
-    println!("barrier commands {commands}, global entries judged {judged}, dropped {dropped}");
+    println!("barrier commands {commands}, global entries judged {judged}, dropped {dropped} ({later} covered by a later barrier)");
     for (k, v) in &why {
         println!("  {v:5} dropped {k}");
     }

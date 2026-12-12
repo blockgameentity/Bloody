@@ -1,26 +1,30 @@
-//! `VICTORY_BARRIER_ELIDE=1`: leave out title barriers an earlier barrier of the
+//! `VICTORY_BARRIER_ELIDE=1`: leave out title barriers another barrier of the
 //! same stream already provides (off by default).
 //!
-//! The proof, per elided barrier `B` (a global `MemoryScoped` dependency):
+//! A global `MemoryScoped` barrier `B` orders the work before it in `B.src`
+//! stages before the work after it (this stream and later submissions) in
+//! `B.dst` stages, with `B`'s accesses. It is dropped by one of two rules, each
+//! relying on a barrier `K` the plan keeps, with no generic (`Memory`) barrier,
+//! query, conditional or unknown command between `B` and `K`:
 //!
-//! - `P` is the last global barrier this plan keeps before `B` in the stream,
-//!   with no generic (`Memory`) barrier, query, conditional or unknown command
-//!   between them (any of those forgets `P`);
-//! - `P` covers `B`: `P.src ⊇ B.src`, `P.dst ⊇ B.dst` and both access masks
-//!   contain `B`'s, after expanding meta flags ([`super::stages`]);
-//! - no command between `P` and `B` executes in a stage of `B.src`
-//!   ([`super::stages::work_stages`], which is conservative: an indirect draw
-//!   counts compute for the clamp batch, a pass's load/store counts all of
-//!   graphics, a barrier inside an open pass counts the pass's store).
+//! - **covered before** (`K` earlier): `K` covers `B` (`K.src ⊇ B.src`,
+//!   `K.dst ⊇ B.dst`, both access masks contain `B`'s, meta flags expanded by
+//!   [`super::stages`]) and no command between `K` and `B` runs in a stage of
+//!   `B.src`. `B`'s first scope then holds only work from before `K`, which `K`
+//!   already ordered before every later command in `B.dst`.
+//! - **covered after** (`K` later): `K` covers `B` and no command between `B`
+//!   and `K` runs in a stage of `B.dst`. `B`'s second scope then holds only work
+//!   after `K`, which `K` orders after all of `B`'s first scope (it is before `K`
+//!   too, in `K.src`). A barrier another one relies on is never dropped.
 //!
-//! Then `B`'s first synchronization scope holds only work from before `P`, in
-//! stages `P.src` names; `P` already made that work happen-before, and its
-//! writes available and visible to, every later command in `B.dst` with `B`'s
-//! accesses. `B` adds nothing, so dropping it changes no ordering and no
-//! visibility. Image barriers are never dropped and never serve as `P`. The
-//! first barrier of every stream is kept (earlier submissions may be in flight).
+//! Stages a command runs in come from [`super::stages::work_stages`], which is
+//! conservative (an indirect draw counts compute for the clamp batch, a pass's
+//! load/store counts all of graphics, a barrier inside an open pass counts the
+//! pass's store). Image barriers are never dropped and never relied on. Earlier
+//! submissions count as work in every stage before the stream, later ones as
+//! work in every stage after it, so the first and last barriers that matter stay.
 
-use ash::vk;
+use ash::vk::PipelineStageFlags2 as S;
 
 use super::stages::{Scope, work_stages};
 use crate::command::Barrier;
@@ -41,7 +45,7 @@ pub fn note_dropped(n: usize) {
     }
     let before = DROPPED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     if before == 0 {
-        tracing::info!("VICTORY_BARRIER_ELIDE: leaving out title barriers an earlier barrier already provides");
+        tracing::info!("VICTORY_BARRIER_ELIDE: leaving out title barriers another barrier already provides");
     }
 }
 
@@ -57,6 +61,8 @@ pub struct Plan {
     pub dropped: Vec<(usize, usize)>,
     /// Global barrier entries looked at (kept + dropped).
     pub judged: usize,
+    /// Of `dropped`, how many by the covered-after rule.
+    pub by_later: usize,
 }
 
 impl Plan {
@@ -71,13 +77,23 @@ impl Plan {
     }
 }
 
-/// The plan for `commands`; `enabled(command, index)` says whether the
-/// recorder will record a command at all (`crate::bisect`).
-pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Plan {
-    let mut plan = Plan::default();
-    let mut prev: Option<Scope> = None;
-    let mut since = vk::PipelineStageFlags2::empty();
-    // Whether a title pass may be open: a barrier then closes it (store ops).
+/// The stream as the planner sees it.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Event {
+    /// Work in these (expanded) stages.
+    Work(S),
+    /// A global barrier entry; `None` scope = not modelled (kept, relied on by nothing).
+    Global { command: usize, entry: usize, scope: Option<Scope> },
+    /// Something whose effect on ordering is not modelled: nothing is relied on across it.
+    Forget,
+}
+
+/// `commands` as events; `enabled(command, index)` says whether the recorder
+/// records a command at all (`crate::bisect`).
+pub(super) fn events(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Vec<Event> {
+    let store = work_stages(&Command::EndRendering);
+    let mut out = Vec::new();
+    // Whether a title pass may be open: a barrier or other work then closes it (store ops).
     let mut pass_open = false;
     for (index, command) in commands.iter().enumerate() {
         if !enabled(command, index) {
@@ -93,45 +109,98 @@ pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool
                 Command::EndRendering => pass_open = false,
                 // A draw after a close reopens the pass (load ops: graphics, in its stages).
                 _ if crate::stream_opt::is_draw(command) => pass_open = true,
-                // Other work closes an open pass first: its store ops run here.
                 _ => {
                     if pass_open {
-                        since |= work_stages(&Command::EndRendering);
+                        out.push(Event::Work(store));
                     }
                     pass_open = false;
                 }
             }
-            since |= stages;
-            if stages.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
-                prev = None;
+            out.push(Event::Work(stages));
+            if stages.contains(S::ALL_COMMANDS) {
+                out.push(Event::Forget);
             }
             continue;
         };
         if pass_open && !barriers.is_empty() {
-            since |= work_stages(&Command::EndRendering);
+            out.push(Event::Work(store));
             pass_open = false;
         }
         for (entry, b) in barriers.iter().enumerate() {
             match *b {
                 Barrier::Image { .. } => {}
-                Barrier::Memory { .. } => prev = None,
+                Barrier::Memory { .. } => out.push(Event::Forget),
                 Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
-                    plan.judged += 1;
                     let scope = Scope::new(src_stage, dst_stage, src_access, dst_access);
-                    let redundant = match (prev, scope) {
-                        (Some(p), Some(s)) => p.covers(&s) && !since.intersects(s.src_stage),
-                        _ => false,
-                    };
-                    if redundant {
-                        plan.dropped.push((index, entry));
-                    } else {
-                        prev = scope;
-                        since = vk::PipelineStageFlags2::empty();
+                    out.push(Event::Global { command: index, entry, scope });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The plan for `commands`; `enabled` as for [`events`].
+pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Plan {
+    let ev = events(commands, enabled);
+    let mut plan = Plan::default();
+    let mut dropped = vec![false; ev.len()];
+    let mut relied = vec![false; ev.len()];
+    // Covered before: the last kept global barrier and the stages worked since.
+    let mut prev: Option<(usize, Scope)> = None;
+    let mut since = S::empty();
+    for (i, e) in ev.iter().enumerate() {
+        match *e {
+            Event::Work(s) => since |= s,
+            Event::Forget => prev = None,
+            Event::Global { scope, .. } => {
+                plan.judged += 1;
+                match (prev, scope) {
+                    (Some((k, p)), Some(s)) if p.covers(&s) && !since.intersects(s.src_stage) => {
+                        dropped[i] = true;
+                        relied[k] = true;
+                    }
+                    _ => {
+                        prev = scope.map(|s| (i, s));
+                        since = S::empty();
                     }
                 }
             }
         }
     }
+    // Covered after, from the end: the next kept global barrier and the stages worked before it.
+    let mut next: Option<Scope> = None;
+    let mut until = S::empty();
+    for (i, e) in ev.iter().enumerate().rev() {
+        match *e {
+            Event::Work(s) => until |= s,
+            Event::Forget => next = None,
+            Event::Global { scope, .. } => {
+                if dropped[i] {
+                    continue;
+                }
+                match (next, scope) {
+                    (Some(n), Some(s)) if !relied[i] && n.covers(&s) && !until.intersects(s.dst_stage) => {
+                        dropped[i] = true;
+                        plan.by_later += 1;
+                    }
+                    _ => {
+                        next = scope;
+                        until = S::empty();
+                    }
+                }
+            }
+        }
+    }
+    plan.dropped = ev
+        .iter()
+        .zip(&dropped)
+        .filter_map(|(e, d)| match (*d, e) {
+            (true, Event::Global { command, entry, .. }) => Some((*command, *entry)),
+            _ => None,
+        })
+        .collect();
+    plan.dropped.sort_unstable();
     plan
 }
 

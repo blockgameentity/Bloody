@@ -22,6 +22,7 @@ pub mod elide;
 pub mod graph;
 pub mod spirv_scan;
 pub mod stages;
+pub mod verify;
 
 #[cfg(test)]
 mod capture_tests;

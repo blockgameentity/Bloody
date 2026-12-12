@@ -2,8 +2,9 @@
 
 use ash::vk::{self, AccessFlags2 as A, PipelineStageFlags2 as S};
 
-use super::elide::plan;
+use super::elide::{Plan, plan};
 use super::stages::{Scope, expand_access, expand_stages};
+use super::verify::verify;
 use crate::command::Barrier;
 use crate::stream::Command;
 
@@ -34,67 +35,8 @@ fn copy() -> Command {
     Command::CopyBuffer { src: vk::Buffer::null(), src_offset: 0, dst: vk::Buffer::null(), dst_offset: 0, size: 4 }
 }
 
-/// The proof restated per work item, independently of the planner: for every
-/// dropped barrier `B` and every earlier piece of work `W` running in a stage of
-/// `B.src` (earlier submissions count as work in every stage before the stream;
-/// a barrier while a pass may be open counts the pass's store), some kept global
-/// barrier `K` between `W` and `B` orders `W`'s stages before `B.dst` with `B`'s
-/// accesses.
-pub(super) fn verify(commands: &[Command], plan: &super::elide::Plan) -> Result<(), String> {
-    use super::stages::work_stages;
-    // (index, stages) of every piece of work; index 0 stands for earlier submissions.
-    let mut work: Vec<(usize, S)> = vec![(0, expand_stages(S::ALL_COMMANDS).unwrap())];
-    let mut kept: Vec<(usize, Scope)> = Vec::new();
-    let mut open = false;
-    for (i, c) in commands.iter().enumerate() {
-        let (at, work_at) = (2 * i + 2, 2 * i + 1);
-        match c {
-            Command::Barrier(bs) => {
-                if open {
-                    work.push((work_at, work_stages(&Command::EndRendering)));
-                    open = false;
-                }
-                for (e, b) in bs.iter().enumerate() {
-                    let Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } = *b else { continue };
-                    let Some(s) = Scope::new(src_stage, dst_stage, src_access, dst_access) else { continue };
-                    if plan.keeps(i, e) {
-                        kept.push((at, s));
-                        continue;
-                    }
-                    for &(w, stages) in &work {
-                        let need = stages & s.src_stage;
-                        if need.is_empty() {
-                            continue;
-                        }
-                        let ok = kept.iter().any(|(k, ks)| {
-                            *k > w
-                                && ks.src_stage.contains(need)
-                                && ks.dst_stage.contains(s.dst_stage)
-                                && ks.src_access.contains(s.src_access)
-                                && ks.dst_access.contains(s.dst_access)
-                        });
-                        if !ok {
-                            return Err(format!("command {i} entry {e}: work at {w} ({:#x}) is not ordered by a kept barrier", need.as_raw()));
-                        }
-                    }
-                }
-            }
-            _ => {
-                let stages = work_stages(c);
-                if stages.is_empty() {
-                    continue;
-                }
-                let draw = crate::stream_opt::is_draw(c);
-                let begins = matches!(c, Command::BeginTarget { .. } | Command::BeginRendering { .. });
-                if open && !draw && !begins && !matches!(c, Command::EndRendering) {
-                    work.push((work_at, work_stages(&Command::EndRendering)));
-                }
-                open = draw || begins;
-                work.push((work_at, stages));
-            }
-        }
-    }
-    Ok(())
+fn drops(dropped: Vec<(usize, usize)>) -> Plan {
+    Plan { dropped, ..Plan::default() }
 }
 
 #[test]
@@ -103,17 +45,41 @@ fn the_independent_check_accepts_the_plans_and_refuses_a_bad_drop() {
         vec![dispatch(), uav(), draw(), compute_to_compute(), dispatch()],
         vec![dispatch(), uav(), draw(), compute_to_compute(), compute_to_compute()],
         vec![dispatch(), uav(), dispatch(), compute_to_compute(), dispatch()],
+        vec![dispatch(), compute_to_compute(), copy(), uav(), draw()],
     ];
     for s in &streams {
         verify(s, &plan(s)).expect("the planner's drops are proven");
     }
-    // Dropping the barrier after a dispatch would leave that dispatch unordered.
-    let s = &streams[2];
-    let bad = super::elide::Plan { dropped: vec![(3, 0)], judged: 2 };
-    assert!(verify(s, &bad).is_err());
-    // Dropping the first barrier leaves earlier submissions unordered.
-    let bad = super::elide::Plan { dropped: vec![(1, 0)], judged: 2 };
-    assert!(verify(&streams[0], &bad).is_err());
+    // Dropping the barrier between two dispatches leaves them unordered.
+    assert!(verify(&streams[2], &drops(vec![(3, 0)])).is_err());
+    // Dropping the first barrier leaves the draw unordered after the dispatch.
+    assert!(verify(&streams[0], &drops(vec![(1, 0)])).is_err());
+    // Dropping the last barrier leaves later submissions unordered.
+    assert!(verify(&streams[2], &drops(vec![(3, 0), (1, 0)])).is_err());
+}
+
+/// `dispatch; compute->compute; copy; UAV; draw`: nothing after the first barrier
+/// runs compute before the UAV barrier, which orders the dispatch before every
+/// later shading stage.
+#[test]
+fn a_barrier_whose_destination_stages_wait_for_a_covering_later_one_goes() {
+    let s = [dispatch(), compute_to_compute(), copy(), uav(), draw()];
+    let p = plan(&s);
+    assert_eq!(p.dropped, vec![(1, 0)]);
+    assert_eq!(p.by_later, 1);
+    let s = [dispatch(), compute_to_compute(), dispatch(), uav(), draw()];
+    assert!(plan(&s).dropped.is_empty(), "the dispatch between waits on the first barrier");
+}
+
+#[test]
+fn a_barrier_relied_on_by_an_earlier_drop_is_never_dropped_by_a_later_one() {
+    // UAV covers the compute->compute after it (nothing computes between), and a
+    // wider barrier after both would cover UAV: UAV must stay.
+    let wide = scoped(S::ALL_COMMANDS, S::ALL_COMMANDS, A::MEMORY_WRITE, A::MEMORY_READ | A::MEMORY_WRITE);
+    let s = [dispatch(), uav(), copy(), compute_to_compute(), copy(), wide, draw()];
+    let p = plan(&s);
+    assert!(p.keeps(1, 0) || p.keeps(3, 0), "{p:?}");
+    verify(&s, &p).expect("proven");
 }
 
 #[test]
@@ -146,13 +112,6 @@ fn a_barrier_whose_source_stages_did_no_work_since_a_covering_one_goes() {
 #[test]
 fn work_in_a_source_stage_keeps_the_barrier() {
     let s = [dispatch(), uav(), dispatch(), compute_to_compute(), dispatch()];
-    assert!(plan(&s).dropped.is_empty());
-}
-
-#[test]
-fn a_wider_later_barrier_stays() {
-    // compute->compute does not cover the UAV barrier's graphics destination.
-    let s = [dispatch(), compute_to_compute(), copy(), uav(), draw()];
     assert!(plan(&s).dropped.is_empty());
 }
 
