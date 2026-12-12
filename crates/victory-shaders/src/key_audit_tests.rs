@@ -88,3 +88,33 @@ fn the_key_lists_have_no_duplicates() {
         assert_eq!(set.len(), list.len(), "a key list names a switch twice");
     }
 }
+
+/// The settings the BVH miss rule must tell apart, as an env map.
+fn env(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+    pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+}
+
+/// `key` agrees with `victory_shader::bvh_miss` on every way to state the node test's answer.
+fn bvh_rule<K: PartialEq + std::fmt::Debug>(key: impl Fn(&[(&str, &str)]) -> K) {
+    let plain = key(&[]);
+    assert_eq!(key(&[("VICTORY_BVH_MISS", "1")]), plain, "=1 is the plain translation");
+    let real = key(&[("VICTORY_BVH_MISS", "0")]);
+    assert_ne!(real, plain, "=0 is the real node test");
+    assert_eq!(key(&[("VICTORY_BVH_BUILDER", "1")]), real, "the builder means the real test");
+    assert_eq!(key(&[("VICTORY_BINARY_SHADERS", "1")]), real);
+    assert_eq!(key(&[("VICTORY_BVH_BUILDER", "1"), ("VICTORY_BVH_MISS", "1")]), plain);
+    assert_eq!(key(&[("VICTORY_BVH_BUILDER", "1"), ("VICTORY_BVH_MISS", "0")]), real);
+}
+
+/// The node test is the miss unless the BVH builder is bound (`victory_shader::bvh_miss`): both
+/// keys name that answer, so a run and `victory translate --warm` with the same env agree, a
+/// `VICTORY_BVH_MISS=1` side shares the plain folder, and the builder alone means the real test.
+#[test]
+fn the_bvh_switches_key_the_node_tests_answer() {
+    bvh_rule(|p| crate::emitter::key_of(&env(p), None));
+    bvh_rule(|p| {
+        let v = env(p);
+        crate::fast_cache::probe_suffix(|k| v.get(k).cloned())
+    });
+    assert_eq!(crate::fast_cache::probe_suffix(|_| None), "", "a plain run keeps its folder");
+}

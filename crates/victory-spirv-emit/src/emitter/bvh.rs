@@ -1,10 +1,12 @@
 //! The console's ray-tracing node test, `image_bvh_intersect_ray` and
-//! `image_bvh64_intersect_ray`, as a ray that misses (`VICTORY_BVH_MISS=1`).
+//! `image_bvh64_intersect_ray`, as a ray that misses: **the default whenever we build no BVH**
+//! (`victory_shader::bvh_miss`: the builder's programs are off unless `VICTORY_BVH_BUILDER=1` or
+//! `VICTORY_BINARY_SHADERS=1`; `VICTORY_BVH_MISS=1` forces the miss, `=0` the real test).
 //!
 //! The title does not use a ray-tracing API: 64 compute programs (shadow
 //! masks, indirect light, probes) walk the console's own BVH and call this
-//! one instruction per node (`docs/decisions/0008-ray-tracing.md`). Without the switch the
-//! instruction is refused, as before. With it, the result is what the node
+//! one instruction per node (`docs/decisions/0008-ray-tracing.md`). Without the miss the
+//! instruction is the real test (`bvh_node.rs`) or refused. With it, the result is what the node
 //! test returns when nothing is entered, so every traversal ends at its first
 //! node and the program shades "nothing hit": it translates and runs, and
 //! its picture is the title's own no-hit light (the same stand-in that
@@ -24,10 +26,9 @@ use super::Emitter;
 use super::body::unsupported;
 use crate::Error;
 
-/// Whether `VICTORY_BVH_MISS=1` asks for the node test as a miss.
+/// Whether the node test is translated as a miss (`victory_shader::bvh_miss::miss`).
 pub(crate) fn miss_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
+    victory_shader::bvh_miss::miss()
 }
 
 /// Whether `name` is one of the two node-test instructions.

@@ -9,6 +9,7 @@
 pub mod binding;
 pub mod code_patch;
 pub mod bvh;
+pub mod bvh_miss;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;

@@ -150,7 +150,11 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VIEW_LIMIT",
     "VICTORY_HOST_RDNA",
     "VICTORY_SAMPLED_MARKS",
+    // The node test is the miss unless one of the builder switches binds the BVH builder
+    // (`victory_shader::bvh_miss`); `probe_suffix` keys the answer, not these values.
     "VICTORY_BVH_MISS",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_BINARY_SHADERS",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
     "VICTORY_MRT_RULE",
     // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
@@ -238,11 +242,12 @@ fn form_suffix() -> String {
 
 /// `-p<16 hex>` naming the set translation switches (`PROBE_VARS`, name and value), or ""
 /// when none is set: a plain run keeps its folder, each distinct setting gets its own.
-fn probe_suffix(get: impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn probe_suffix(get: impl Fn(&str) -> Option<String>) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut any = false;
     for k in PROBE_VARS {
-        let Some(v) = get(k).filter(|v| !v.is_empty()) else {
+        // The BVH switches key the node test's answer, not their values (`bvh_miss::key_value`).
+        let Some(v) = victory_shader::bvh_miss::key_value(k, &get).filter(|v| !v.is_empty()) else {
             continue;
         };
         any = true;
