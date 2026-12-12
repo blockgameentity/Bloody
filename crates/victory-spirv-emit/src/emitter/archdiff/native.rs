@@ -63,6 +63,9 @@ pub struct Native<'a> {
     pub written_exec: BTreeMap<Key, u64>,
 }
 
+/// Where the native model places the program's own code for `s_getpc_b64`.
+pub const CODE_BASE: u64 = 0x5c00_0000_0000;
+
 const IGNORED: &[&str] = &[
     "s_nop", "s_waitcnt", "s_waitcnt_vmcnt", "s_waitcnt_vscnt", "s_waitcnt_lgkmcnt",
     "s_waitcnt_expcnt", "s_inst_prefetch", "v_nop", "s_setprio", "s_clause", "s_barrier",
@@ -147,6 +150,27 @@ impl<'a> Native<'a> {
             return Ok(Flow::Barrier(pc + 1));
         } else if name == "s_sendmsg" && n.full {
             n.message(&fields);
+        } else if name == "s_getpc_b64" {
+            // The address of the next instruction, with the code at `CODE_BASE` (`wg.rs`
+            // pokes it there), so the constant table the compiler appends is readable.
+            let Fields::Sop { dst: Some(d), .. } = &fields else { return Err("ref: s_getpc_b64 form".into()) };
+            n.write64(d, CODE_BASE + next as u64)?;
+        } else if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
+            // VOP3 64-bit shifts (`victory-isa-ref` has none): src1 shifted by src0 & 63.
+            let Fields::Valu(v) = &fields else { return Err(format!("ref: {name} form")) };
+            let (Some(d), [s0, s1]) = (v.dst, v.src.as_slice()) else { return Err(format!("ref: {name} form")) };
+            if v.neg != 0 || v.abs != 0 || v.omod != 0 || v.clamp || v.dpp.is_some() || v.sdwa.is_some() {
+                return Err(format!("ref: modifier on {name}"));
+            }
+            n.per_lane(|n| {
+                let (k, x) = (n.read(s0)? & 63, n.read64(s1)?);
+                let r = match name {
+                    "v_lshlrev_b64" => x << k,
+                    "v_lshrrev_b64" => x >> k,
+                    _ => ((x as i64) >> k) as u64,
+                };
+                n.write64(&d, r)
+            })?;
         } else if name == "exp" {
             n.per_lane(|n| n.record_export(&fields))?;
         } else if IGNORED.contains(&name) {

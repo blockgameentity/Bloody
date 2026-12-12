@@ -28,6 +28,12 @@ fn cost_dump() {
                     st.exits.len()
                 );
             }
+            // `ARCHDIFF_BLOCKS=1`: the IR's blocks (after node splitting) with their edges.
+            if std::env::var_os("ARCHDIFF_BLOCKS").is_some() {
+                for (i, b) in p.blocks.iter().enumerate() {
+                    println!("   block {i} @{:#x} preds {:?} exit {:?}", b.offset, b.preds, b.exit);
+                }
+            }
         }
         let native = victory_shader::gfx10::decode(&e.program.code).map(|l| l.len()).unwrap_or(0);
         let t = victory_shader::emit::with_host_max_wave(host, || {

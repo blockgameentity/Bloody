@@ -192,3 +192,50 @@ fn relative_vgpr_access_spans_up_to_the_vgpr_count() {
     assert_eq!(movrels.read(Reg::V(4)), movreld.write(Reg::V(4)));
     assert!(build(&code, false, 4).is_err(), "v4 is past 4 VGPRs");
 }
+
+/// A rotated loop entered at `A` and `B` by one test peeled before it and
+/// repeated at its latch (`VICTORY_ROTATED_LOOPS=1`): one new header holds the
+/// test, so nothing is copied; without the switch node splitting copies `B`.
+#[test]
+fn rotated_loop_entries_fuse_into_one_header() {
+    let words = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBF07_8400, // s_cmp_lg_u32 s0, 4
+        0xBF85_0006, // s_cbranch_scc1 A
+        0xBF82_0003, // s_branch B
+        0x8000_8100, // L: s_add_u32 s0, s0, 1
+        0xBF07_8400, // s_cmp_lg_u32 s0, 4
+        0xBF85_0002, // s_cbranch_scc1 A (else B)
+        0xBF06_8900, // B: s_cmp_eq_u32 s0, 9
+        0xBF85_0002, // s_cbranch_scc1 exit
+        0x8001_8101, // A: s_add_u32 s1, s1, 1
+        0xBF82_FFF9, // s_branch L
+        S_ENDPGM,
+    ];
+    let copies = |p: &Program| {
+        let mut offsets: Vec<usize> = p.blocks.iter().map(|b| b.offset).collect();
+        offsets.sort_unstable();
+        offsets.windows(2).filter(|w| w[0] == w[1]).count()
+    };
+    let split = build_words(&words, true);
+    assert!(copies(&split) > 0, "node splitting copies the second entry");
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_ROTATED_LOOPS", "1") };
+    let fused = build_words(&words, true);
+    let shape: Vec<_> = fused.blocks.iter().map(|b| (b.offset, b.exit)).collect();
+    // The new header takes the offset of the latch's branch; nothing is copied.
+    assert_eq!(copies(&fused), 0, "{shape:#?}");
+    assert_eq!(fused.blocks.len(), 7, "{shape:#?}");
+    let h = fused
+        .blocks
+        .iter()
+        .find(|b| b.insts.len() == 1 && b.insts[0].name() == "s_cbranch_scc1" && b.preds.len() == 2)
+        .unwrap_or_else(|| panic!("no fused header: {shape:#?}"));
+    // SSA joins the two testers' SCC at the header, and its branch reads the join.
+    let phi = h.phis.iter().find(|f| f.reg == Reg::Scc).expect("an SCC phi");
+    assert_eq!(h.insts[0].read(Reg::Scc), Some(phi.value));
+    let order = reverse_postorder(&fused.blocks);
+    let mut index = vec![usize::MAX; fused.blocks.len()];
+    order.iter().enumerate().for_each(|(i, &b)| index[b] = i);
+    assert!(irreducible_edge(&fused.blocks, &order, &index).is_none());
+}
