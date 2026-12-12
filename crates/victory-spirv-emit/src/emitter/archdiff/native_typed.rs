@@ -102,14 +102,34 @@ impl Native<'_> {
     /// `image_load`: textures are not simulated on either side, so the
     /// reference returns zeros and what is compared is everything that does not
     /// depend on the texel.
-    pub(super) fn image_zero(&mut self, f: &Fields) -> Result<(), String> {
-        let Fields::Image { data: Operand::Vector { reg, .. }, dmask, tfe: false, d16, .. } = f else {
+    pub(super) fn image_zero(&mut self, f: &Fields, gather: bool) -> Result<(), String> {
+        let Fields::Image { data: Operand::Vector { reg, .. }, dmask, tfe: false, d16, dim, .. } = f else {
             return Err("ref: image_load operands".into());
         };
+        if self.wave.exec >> self.lane & 1 != 0
+            && !*d16
+            && let Some(t) = super::run::texel_constant()
+        {
+            // The channels the mask enables, in order, from the shared constant texel.
+            let mut k = 0u8;
+            for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
+                self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, t[c].to_bits())?;
+                k += 1;
+            }
+            return Ok(());
+        }
         if self.wave.exec >> self.lane & 1 != 0 {
-            let n = if *d16 { dmask.count_ones().div_ceil(2) } else { dmask.count_ones() };
+            // `ARCHDIFF_TEXEL` (`run::texel`, zero by default): the channels `dmask` names, in order.
+            // Only 2D (and 2D arrays, which the module reads through the 2D tag): the stamped fake
+            // descriptors carry the 2D tag, so the module skips 1D, 3D and cube reads.
+            let t = if matches!(*dim & 7, 1 | 5) { super::run::texel() } else { [0.0; 4] };
+            // A gather fills four registers; the module answers it with the texel's four channels.
+            let mask = if *dmask == 0 || gather { 0xf } else { *dmask };
+            let words: Vec<u32> = (0..4).filter(|c| mask >> c & 1 != 0).map(|c| t[c].to_bits()).collect();
+            let n = if gather { 4 } else if *d16 { dmask.count_ones().div_ceil(2) } else { dmask.count_ones() };
             for k in 0..n.max(1) as u8 {
-                self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, 0)?;
+                let word = if *d16 { 0 } else { words.get(usize::from(k)).copied().unwrap_or(0) };
+                self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, word)?;
             }
         }
         Ok(())
@@ -124,7 +144,7 @@ pub(super) const OPAQUE: &[&str] = &[
     // tainted zero keeps them out of the comparison and the rest of the program in it.
     "v_cvt_f32_f16", "v_mac_f32", "v_madak_f32", "v_madmk_f32", "v_mad_legacy_f32", "v_mac_legacy_f32",
     "v_fma_mix_f32", "v_subrev_co_ci_u32", "v_cubema_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubeid_f32",
-    "v_cvt_pk_u8_f32",
+    "v_cvt_pk_u8_f32", "v_lshrrev_b16",
 ];
 
 impl Native<'_> {
@@ -137,9 +157,69 @@ impl Native<'_> {
             return Ok(false);
         }
         let Some(dst @ Operand::Vector { .. }) = &v.dst else { return Err(format!("ref: destination of {name}")) };
+        if let Some(word) = self.unfused_mad(name, v, dst)? {
+            self.write32(dst, word)?;
+            return Ok(true);
+        }
+        // `v_cvt_f32_f16` without modifiers (an SDWA source select is fine): the half's exact
+        // float, so the half-float constants of a light (colours, directions) stay compared.
+        if name == "v_cvt_f32_f16"
+            && v.neg == 0
+            && v.abs == 0
+            && !v.clamp
+            && v.omod == 0
+            && v.dpp.is_none()
+            && v.opsel == 0
+            && v.sdwa.is_none_or(|s| s.dst_sel == 6)
+            && let Some(src) = v.src.first()
+        {
+            self.tainting = self.tainted(src);
+            let mut w = self.read(src)?;
+            if let Some(s) = v.sdwa {
+                w = super::native_src::sdwa_pick(w, s.src_sel[0], false);
+            }
+            if self.wave.exec >> self.lane & 1 != 0 {
+                self.write32(dst, half_to_f32(w as u16).to_bits())?;
+            }
+            return Ok(true);
+        }
         self.tainting = true;
         self.write32(dst, 0)?;
         Ok(true)
+    }
+
+    /// The unfused multiply-adds (`v_mad*`, `v_mac*`, legacy: `0 * x = 0`), computed for the lane:
+    /// `a * b` rounded, then `+ c`, with VOP3 `neg`/`abs`, `clamp` and `omod`. `None` for the others.
+    fn unfused_mad(&mut self, name: &str, v: &victory_shader::gfx10::Valu, dst: &Operand) -> Result<Option<u32>, String> {
+        let legacy = name.contains("legacy");
+        let mac = name.starts_with("v_mac");
+        if !matches!(name, "v_mac_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" | "v_mac_legacy_f32") {
+            return Ok(None);
+        }
+        let mut f = [0f32; 3];
+        for (k, slot) in f.iter_mut().enumerate() {
+            let op = if mac && k == 2 { dst } else { v.src.get(k).ok_or_else(|| format!("ref: operands of {name}"))? };
+            let mut w = self.read(op)?;
+            if v.abs >> k & 1 != 0 {
+                w &= 0x7fff_ffff;
+            }
+            if v.neg >> k & 1 != 0 {
+                w ^= 0x8000_0000;
+            }
+            *slot = f32::from_bits(w);
+        }
+        let product = if legacy && (f[0] == 0.0 || f[1] == 0.0) { 0.0 } else { f[0] * f[1] };
+        let mut r = product + f[2];
+        r *= match v.omod {
+            1 => 2.0,
+            2 => 4.0,
+            3 => 0.5,
+            _ => 1.0,
+        };
+        if v.clamp {
+            r = if r.is_nan() { 0.0 } else { r.clamp(0.0, 1.0) };
+        }
+        Ok(Some(r.to_bits()))
     }
 
     /// `exp pos0..pos3`: the enabled channels of the lane, if the lane is on.
@@ -159,4 +239,20 @@ impl Native<'_> {
         self.exports.push((self.lane, *target, channels));
         Ok(())
     }
+}
+
+/// IEEE half to float, exactly (denormals, infinities and NaNs included).
+pub(super) fn half_to_f32(h: u16) -> f32 {
+    let (sign, exp, man) = (u32::from(h >> 15), u32::from(h >> 10 & 0x1f), u32::from(h & 0x3ff));
+    let bits = match (exp, man) {
+        (0, 0) => sign << 31,
+        (0, m) => {
+            // Denormal: m * 2^-24, exact in f32.
+            let f = m as f32 * f32::from_bits(0x3380_0000);
+            return if sign != 0 { -f } else { f };
+        }
+        (0x1f, m) => sign << 31 | 0x7f80_0000 | m << 13,
+        (e, m) => sign << 31 | (e + 112) << 23 | m << 13,
+    };
+    f32::from_bits(bits)
 }

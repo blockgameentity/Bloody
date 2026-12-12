@@ -54,6 +54,18 @@ pub struct GlyphAtlas {
     pub glyphs: [GlyphMetrics; GLYPH_COUNT],
     pub pixels: Vec<u8>,
     pub source: FontSource,
+    /// The body face ([`Face::Body`]) when the atlas holds two; `None` draws it with the main face.
+    pub body: Option<Box<[GlyphMetrics; GLYPH_COUNT]>>,
+}
+
+/// Which of the atlas's faces a text is set in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Face {
+    /// The main face: the title's condensed display face (headings, prompts, labels).
+    #[default]
+    Display,
+    /// The title's text face (list entries, body copy), when loaded.
+    Body,
 }
 
 impl GlyphAtlas {
@@ -96,89 +108,63 @@ impl GlyphAtlas {
         source: FontSource,
         raster: impl Fn(char) -> glyphs::RasterizedGlyph,
     ) -> Self {
-        let width = ATLAS_WIDTH;
-        let height = ATLAS_HEIGHT;
-        let mut pixels = vec![0u8; (width * height) as usize];
+        Self::build_faces(pixel_height, source, raster, None::<fn(char) -> glyphs::RasterizedGlyph>)
+    }
 
-        // 4x4 solid white block at (1, 1)..(5, 5) with 1px transparent border
-        // so linear filtering at `white_uv` always reads 1.0.
-        for y in 1..5 {
-            for x in 1..5 {
-                pixels[(y * width + x) as usize] = 255;
-            }
-        }
-        let white_uv = (3.0 / width as f32, 3.0 / height as f32);
-
-        let mut glyphs = [GlyphMetrics::default(); GLYPH_COUNT];
-        let mut cur_x = 8u32;
-        let mut cur_y = 2u32;
-        let mut row_h = 0u32;
-        let pad = 2u32;
-
-        for idx in 0..GLYPH_COUNT {
-            let ch = (FIRST_CHAR + idx as u8) as char;
-            let g = raster(ch);
-            if g.width > 0 && g.height > 0 {
-                if cur_x + g.width + pad > width {
-                    cur_x = 2;
-                    cur_y += row_h + pad;
-                    row_h = 0;
-                }
-                if cur_y + g.height + pad <= height {
-                    for gy in 0..g.height {
-                        let dst_row = ((cur_y + gy) * width + cur_x) as usize;
-                        let src_row = (gy * g.width) as usize;
-                        pixels[dst_row..dst_row + g.width as usize]
-                            .copy_from_slice(&g.pixels[src_row..src_row + g.width as usize]);
-                    }
-                    glyphs[idx] = GlyphMetrics {
-                        u0: cur_x as f32 / width as f32,
-                        v0: cur_y as f32 / height as f32,
-                        u1: (cur_x + g.width) as f32 / width as f32,
-                        v1: (cur_y + g.height) as f32 / height as f32,
-                        width: g.width as f32,
-                        height: g.height as f32,
-                        bearing_x: g.bearing_x,
-                        bearing_y: g.bearing_y,
-                        advance: g.advance,
-                    };
-                    cur_x += g.width + pad;
-                    row_h = row_h.max(g.height);
-                } else {
-                    glyphs[idx].advance = g.advance;
-                }
-            } else {
-                glyphs[idx].advance = g.advance;
-            }
-        }
-
+    /// Like [`Self::build_from`], with a second face ([`Face::Body`]) packed
+    /// beside the first when `body` is given.
+    pub fn build_faces(
+        pixel_height: u32,
+        source: FontSource,
+        raster: impl Fn(char) -> glyphs::RasterizedGlyph,
+        body: Option<impl Fn(char) -> glyphs::RasterizedGlyph>,
+    ) -> Self {
+        let mut p = Packer::new(ATLAS_WIDTH, ATLAS_HEIGHT);
+        let glyphs = p.face(raster);
+        let body = body.map(|b| Box::new(p.face(b)));
         Self {
-            width,
-            height,
+            width: p.width,
+            height: p.height,
             pixel_height,
             line_height: (pixel_height as f32 * 1.25).round(),
-            white_uv,
+            white_uv: (3.0 / p.width as f32, 3.0 / p.height as f32),
             glyphs,
-            pixels,
+            pixels: p.pixels,
             source,
+            body,
         }
     }
+
 
     /// Looks up metrics for `ch`: typographic characters the UI text uses
     /// (`·`, `—`, `…`, curly quotes, arrows) are drawn as their ASCII
     /// look-alikes ([`ascii_stand_in`]), anything else outside ASCII as `'?'`.
     pub fn glyph(&self, ch: char) -> GlyphMetrics {
+        self.glyph_in(Face::Display, ch)
+    }
+
+    /// [`Self::glyph`] in `face` (the main face when the atlas has no body face).
+    pub fn glyph_in(&self, face: Face, ch: char) -> GlyphMetrics {
+        let set = match (face, &self.body) {
+            (Face::Body, Some(b)) => &**b,
+            _ => &self.glyphs,
+        };
         let code = ascii_stand_in(ch) as u32;
         if (u32::from(FIRST_CHAR)..=u32::from(LAST_CHAR)).contains(&code) {
-            self.glyphs[(code - u32::from(FIRST_CHAR)) as usize]
+            set[(code - u32::from(FIRST_CHAR)) as usize]
         } else {
-            self.glyphs[(b'?' - FIRST_CHAR) as usize]
+            set[(b'?' - FIRST_CHAR) as usize]
         }
     }
 
     /// Measures the pixel width of `text` at `scale`.
     pub fn measure_width(&self, text: &str, scale: f32) -> f32 {
-        text.chars().map(|ch| self.glyph(ch).advance * scale).sum()
+        self.measure_in(Face::Display, text, scale)
+    }
+
+    /// [`Self::measure_width`] in `face`.
+    pub fn measure_in(&self, face: Face, text: &str, scale: f32) -> f32 {
+        text.chars().map(|ch| self.glyph_in(face, ch).advance * scale).sum()
     }
 
     /// Saves the rasterized atlas to `path` atomically (best-effort).
@@ -262,7 +248,74 @@ impl GlyphAtlas {
             glyphs,
             pixels,
             source: FontSource::BuiltInSans,
+            body: None,
         })
+    }
+}
+
+
+/// Shelf packer of the atlas: a white block at the top left, then glyph rows.
+struct Packer {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    x: u32,
+    y: u32,
+    row_h: u32,
+}
+
+impl Packer {
+    fn new(width: u32, height: u32) -> Self {
+        let mut pixels = vec![0u8; (width * height) as usize];
+        // 4x4 solid white block at (1, 1)..(5, 5) with 1px transparent border
+        // so linear filtering at `white_uv` always reads 1.0.
+        for y in 1..5 {
+            for x in 1..5 {
+                pixels[(y * width + x) as usize] = 255;
+            }
+        }
+        Self { width, height, pixels, x: 8, y: 2, row_h: 0 }
+    }
+
+    /// Packs printable ASCII from `raster`; glyphs that do not fit keep only their advance.
+    fn face(&mut self, raster: impl Fn(char) -> glyphs::RasterizedGlyph) -> [GlyphMetrics; GLYPH_COUNT] {
+        const PAD: u32 = 2;
+        let mut out = [GlyphMetrics::default(); GLYPH_COUNT];
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let g = raster((FIRST_CHAR + idx as u8) as char);
+            slot.advance = g.advance;
+            if g.width == 0 || g.height == 0 {
+                continue;
+            }
+            if self.x + g.width + PAD > self.width {
+                self.x = 2;
+                self.y += self.row_h + PAD;
+                self.row_h = 0;
+            }
+            if self.y + g.height + PAD > self.height {
+                continue;
+            }
+            for gy in 0..g.height {
+                let dst = ((self.y + gy) * self.width + self.x) as usize;
+                let src = (gy * g.width) as usize;
+                self.pixels[dst..dst + g.width as usize].copy_from_slice(&g.pixels[src..src + g.width as usize]);
+            }
+            let (w, h) = (self.width as f32, self.height as f32);
+            *slot = GlyphMetrics {
+                u0: self.x as f32 / w,
+                v0: self.y as f32 / h,
+                u1: (self.x + g.width) as f32 / w,
+                v1: (self.y + g.height) as f32 / h,
+                width: g.width as f32,
+                height: g.height as f32,
+                bearing_x: g.bearing_x,
+                bearing_y: g.bearing_y,
+                advance: g.advance,
+            };
+            self.x += g.width + PAD;
+            self.row_h = self.row_h.max(g.height);
+        }
+        out
     }
 }
 

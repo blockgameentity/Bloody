@@ -32,6 +32,7 @@ use victory_vulkan::device::{self, Device};
 use victory_vulkan::stream::{Command, Stream};
 use victory_vulkan::sync::Timeline;
 
+mod banks;
 mod hang;
 mod shared;
 use hang::describe;
@@ -149,6 +150,11 @@ pub struct Recorder {
     /// Pre-populated `0..slots` index slice reused by `execute` and
     /// `execute_streams` to avoid a per-submission `Vec<usize>` allocation.
     slots_scratch: Vec<usize>,
+    /// Banks of `slots` slots each (`VICTORY_RING_DEPTH`, [`banks`]); the ring
+    /// and `slot_values` hold `depth * slots`.
+    depth: usize,
+    /// The bank the next submission records into.
+    bank: usize,
     /// The last submission this queue handed to the GPU: its timeline value
     /// and what it was made of.
     ///
@@ -257,14 +263,27 @@ impl Recorder {
             Ok(false) => {}
             Err(e) => tracing::warn!(why = %e, "VICTORY_DESC_HEAP: no mirror heap"),
         }
+        Recorder::assemble(ring, timeline, slots as usize, banks::depth_from_env(), false)
+    }
+
+    /// The recorder over a made ring: `depth` banks of `slots` slots.
+    fn assemble(mut ring: Ring, timeline: std::sync::Arc<Timeline>, slots: usize, depth: usize, compute: bool) -> Result<Recorder, String> {
+        ring.ensure(slots * depth)?;
+        if depth > 1 {
+            tracing::info!(depth, slots, compute, "VICTORY_RING_DEPTH: ring slots in banks, one submission records while the previous runs");
+        }
+        let mut timing = crate::gpu_time::Slots::default();
+        timing.compute = compute;
         Ok(Recorder {
             timeline,
             ring,
             next: 0,
-            slots: slots as usize,
-            slot_values: vec![0; slots as usize],
-            slots_scratch: (0..slots as usize).collect(),
-            timing: crate::gpu_time::Slots::default(),
+            slots,
+            slot_values: vec![0; slots * depth],
+            slots_scratch: (0..slots * depth).collect(),
+            depth,
+            bank: 0,
+            timing,
             last_submit: None,
             lost: false,
         })
@@ -275,17 +294,7 @@ impl Recorder {
     pub fn new_compute(device: std::sync::Arc<Device>, slots: u32) -> Result<Recorder, String> {
         let ring = Ring::new_compute(device, slots)?;
         let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
-        Ok(Recorder {
-            timeline,
-            ring,
-            next: 0,
-            slots: slots as usize,
-            slot_values: vec![0; slots as usize],
-            slots_scratch: (0..slots as usize).collect(),
-            timing: crate::gpu_time::Slots::default(),
-            last_submit: None,
-            lost: false,
-        })
+        Recorder::assemble(ring, timeline, slots as usize, 1, true)
     }
 
     /// Shared handle to this recorder's timeline semaphore for lock-free
@@ -307,19 +316,6 @@ impl Recorder {
 
     pub fn slots(&self) -> usize {
         self.slots
-    }
-
-    /// Grows the ring and slot-tracking vector so at least `needed` lists can
-    /// be recorded in one submission without dropping frames.
-    fn ensure_slots(&mut self, needed: usize) -> Result<(), String> {
-        if needed <= self.slots {
-            return Ok(());
-        }
-        self.ring.ensure(needed)?;
-        self.slot_values.resize(needed, 0);
-        self.slots_scratch.extend(self.slots..needed);
-        self.slots = needed;
-        Ok(())
     }
 
     /// The fence value the GPU has reached: `GetCompletedValue`.
@@ -441,7 +437,6 @@ impl Recorder {
             self.next = value;
             return Ok(value);
         }
-        self.ensure_slots(streams.len())?;
         // `VICTORY_FAULT_TEST=1`: loses the device on the first submission by a
         // store through `0xdead0000`, to see what `VK_EXT_device_fault` reports.
         if !is_compute {
@@ -482,19 +477,19 @@ impl Recorder {
         };
         let allow_timestamps = !is_compute || self.ring.device().compute_timestamps_supported();
         let value = self.next + 1;
-        let max_used = self
-            .slot_values
-            .iter()
-            .take(active_streams.len())
-            .copied()
-            .max()
-            .unwrap_or(0);
+        let n = active_streams.len();
         // A buffer is not recorded into again until the submission that last
         // used it has finished: waiting on the max timeline value once frees all
-        // slots in `0..active_streams.len()` together for parallel recording.
+        // slots of the bank together for parallel recording (`banks`; with one
+        // bank, slots `0..n` and the submission before this one). Before a
+        // widening too, which moves the banks.
+        let max_used = self.next_wait_value(n);
         if max_used != 0 {
             self.wait(max_used)?;
         }
+        self.ensure_slots(n)?;
+        let range = self.next_range(n);
+        let base = range.start;
         if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
                 stream: &'a victory_vulkan::stream::Stream,
@@ -512,7 +507,7 @@ impl Recorder {
             };
             let mut timing_slots = if allow_timestamps {
                 self.timing
-                    .prepare_many(self.ring.device(), active_streams.len())
+                    .prepare_many(self.ring.device(), range.clone())
             } else {
                 None
             };
@@ -541,7 +536,10 @@ impl Recorder {
                     })
                     .collect(),
             };
-            self.ring.record_zipped(&mut tasks, |_slot, task, commands| {
+            self.ring.record_zipped_at(base, &mut tasks, |slot, task, commands| {
+                if slot == 0 {
+                    victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
+                }
                 let (res, final_layouts) = victory_vulkan::target_layout::with_local_layouts(
                     std::mem::take(&mut task.seed),
                     || task.stream.record_with(commands, task.timing.take()),
@@ -552,18 +550,25 @@ impl Recorder {
             let finals: Vec<_> = tasks.into_iter().map(|t| t.final_layouts).collect();
             victory_vulkan::target_layout::commit_layouts(&finals);
         } else {
-            for (slot, stream) in active_streams.iter().copied().enumerate() {
+            for (i, stream) in active_streams.iter().copied().enumerate() {
+                let slot = base + i;
                 let timing = if allow_timestamps {
                     self.timing.take(self.ring.device(), slot)
                 } else {
                     None
                 };
                 self.ring
-                    .record(slot, |commands| stream.record_with(commands, timing))?;
+                    .record(slot, |commands| {
+                        // `VICTORY_PTR_PAGEDIR` (staged): the directory words this queue has not copied yet, first.
+                        if slot == 0 {
+                            victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
+                        }
+                        stream.record_with(commands, timing)
+                    })?;
             }
         }
         if let Err(e) = self.ring.submit_with_waits(
-            &self.slots_scratch[..active_streams.len()],
+            &self.slots_scratch[range.clone()],
             &self.timeline,
             waits,
             value,
@@ -580,11 +585,7 @@ impl Recorder {
         // Only a submitted value names a slot: marked before the submit, a
         // failed record or submit left a value nothing will signal, and the
         // next submission waited on it forever, holding the queue.
-        for slot in 0..active_streams.len() {
-            if let Some(entry) = self.slot_values.get_mut(slot) {
-                *entry = value;
-            }
-        }
+        self.mark_submitted(range, value);
         self.last_submit = Some((value, describe(base_streams)));
         crate::devmem::note_issued(is_compute, value);
         self.next = value;

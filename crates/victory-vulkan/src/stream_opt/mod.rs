@@ -192,7 +192,8 @@ pub fn command_work_stages(command: &Command) -> WorkStages {
         | Command::BeginQuery { .. }
         | Command::EndQuery { .. }
         | Command::WriteTimestamp { .. }
-        | Command::CopyQueryResults { .. } => WorkStages::ALL,
+        | Command::CopyQueryResults { .. }
+        | Command::Accel(_) => WorkStages::ALL,
         _ => WorkStages::EMPTY,
     }
 }

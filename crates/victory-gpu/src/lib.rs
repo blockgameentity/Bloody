@@ -31,6 +31,7 @@
 
 mod held;
 mod fence_serial;
+mod fence_async;
 mod buffer_dump;
 mod gpu_time;
 mod import_dedup;
@@ -51,6 +52,14 @@ pub mod device;
 pub mod dxr;
 #[cfg(target_arch = "x86_64")]
 mod dxr_bounds;
+#[cfg(target_arch = "x86_64")]
+pub mod dxr_vk;
+#[cfg(target_arch = "x86_64")]
+pub mod dxr_host;
+#[cfg(target_arch = "x86_64")]
+pub mod dxr_record;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod dxr_view;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -117,6 +126,7 @@ pub mod remap;
 mod args_snap;
 mod texcopy;
 pub mod present_timeline;
+pub mod queue_timeline;
 pub mod screen;
 pub mod timeline;
 

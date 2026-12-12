@@ -62,14 +62,27 @@ impl<'a> Emitter<'a> {
             index = b.iadd(u32_, index, step);
         }
         let mut ok = None;
+        let known = self.lds_known.map(|k| (k >> 2).saturating_add(extra));
         if let Some(bound) = super::lds_size::lds_bound(self.program) {
-            let known = self.lds_known.map(|k| (k >> 2).saturating_add(extra));
             if !known.is_some_and(|i| i < bound) {
                 let limit = b.constant_u32(bound);
                 let inside = b.ult(self.types.bool_, index, limit);
                 index = b.select(u32_, inside, index, limit);
                 ok = Some(inside);
             }
+        } else if !known.is_some_and(|i| i < super::memory::LDS_DWORDS) {
+            // The 64 KiB array (no size in the header, or `VICTORY_LDS_EXACT=0`) has
+            // no spare dword: an address past it reads 0 (the console's answer) from
+            // the last dword's place, and a store lands on the last dword rather than
+            // outside the array. Before, the index went out unchecked: an address
+            // register holding a float's bits (a lane the console keeps out of the
+            // read, vodka's `idle_lds_reads`) indexed past the `Workgroup` variable,
+            // which is undefined in SPIR-V and an "Out-Of-Range Address" on NVIDIA
+            // with shader error reporting on.
+            let last = b.constant_u32(super::memory::LDS_DWORDS - 1);
+            let inside = b.ule(self.types.bool_, index, last);
+            index = b.select(u32_, inside, index, last);
+            ok = Some(inside);
         }
         let ptr_ty = b.pointer(StorageClass::Workgroup, u32_);
         (b.access_chain(ptr_ty, shared, &[index]), ok)

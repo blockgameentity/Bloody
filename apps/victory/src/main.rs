@@ -39,6 +39,8 @@ mod sass_board;
 mod ux_context;
 mod ux_polish;
 mod ux_runtime;
+#[cfg(test)]
+mod overlay_renders;
 mod windowed;
 // The Vulkan warm is one path on every host (the Windows D3D12 `warm` went with the host D3D12).
 mod warm_compute;

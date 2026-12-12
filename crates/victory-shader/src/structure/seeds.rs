@@ -40,7 +40,7 @@ impl<'a> Lanes<'a> {
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             active: HashSet::default(),
-            skip_free: false,
+            skip_free: Vec::new(),
         })
     }
 
@@ -104,7 +104,7 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let when = if self.skip_free && super::mask_skip(p, b) { Bool::FALSE } else { self.branch(last) };
+                let when = if self.skip_free.get(b).copied().unwrap_or(false) && super::mask_skip(p, b) { Bool::FALSE } else { self.branch(last) };
                 self.when[b] = Some(when);
             }
         }

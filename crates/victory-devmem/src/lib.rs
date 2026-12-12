@@ -19,6 +19,7 @@ mod park_sys;
 pub mod winmem;
 pub mod ledger;
 pub mod policy;
+pub mod title;
 pub mod uma;
 
 /// The unit everything is tracked in: the console's 64 KiB page.

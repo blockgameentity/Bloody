@@ -70,7 +70,7 @@ static SLICE_STAMPS: [AtomicU64; PARAMETERS_SLICES as usize] =
 static SLOT_REBINDS: AtomicU64 = AtomicU64::new(0);
 static SLOT_REUSE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 /// Per slot: the value of the submission that last carried a draw naming it.
-static SLOT_NAMED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SLOT_NAMED: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 
 static HOST_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
 static HOST_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -171,20 +171,24 @@ pub fn slice_written(idx: u64) {
     }
 }
 
-/// A draw names Set 1 `slot` (a bind or a cache hit).
+/// A draw names Set 1 `slot` (a bind or a cache hit). Lock-free: every
+/// placed-texture stamp hit names its slot, from every recording thread, and
+/// one `Mutex<Vec>` for all of them was a point every one of them queued on.
 pub fn slot_named(slot: u32) {
-    let mut named = SLOT_NAMED.lock();
-    if named.len() <= slot as usize {
-        named.resize(slot as usize + 1, 0);
+    if let Some(cell) = slot_named_cells().get(slot as usize) {
+        cell.store(carrier(), Relaxed);
     }
-    named[slot as usize] = carrier();
+}
+
+fn slot_named_cells() -> &'static [AtomicU64] {
+    SLOT_NAMED.get_or_init(|| (0..crate::pipeline::SAMPLED_COUNT).map(|_| AtomicU64::new(0)).collect())
 }
 
 /// `slot` is about to hold another view. It was occupied if a draw ever named it:
 /// counts a rebind, and one the carrying submission has not run for.
 pub fn slot_rebound(slot: u32) {
     BINDS.add(1);
-    let then = SLOT_NAMED.lock().get(slot as usize).copied().unwrap_or(0);
+    let then = slot_named_cells().get(slot as usize).map_or(0, |c| c.load(Relaxed));
     if then != 0 {
         SLOT_REBINDS.fetch_add(1, Relaxed);
         if !reached(then) {
@@ -224,6 +228,15 @@ pub fn pointer_table_published(entries: usize) {
 static POINTER_PUBLISHES: AtomicU64 = AtomicU64::new(0);
 static POINTER_TABLE: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_PTR_PAGEDIR` staged form: one prologue copied `bytes` of directory words.
+pub fn pagedir_copied(bytes: u64) {
+    PAGEDIR_COPIES.fetch_add(1, Relaxed);
+    PAGEDIR_COPIED.fetch_add(bytes, Relaxed);
+}
+
+static PAGEDIR_COPIES: AtomicU64 = AtomicU64::new(0);
+static PAGEDIR_COPIED: AtomicU64 = AtomicU64::new(0);
+
 /// `bytes` went to an image by `vkCopyMemoryToImage`.
 pub fn host_copy(bytes: u64) {
     HOST_COPIES.fetch_add(1, Relaxed);
@@ -253,6 +266,8 @@ fn json() -> String {
         ("passes_max_per_submission", PASSES.max.load(Relaxed)),
         ("descriptor_heaps_bound", HEAPS_BOUND.load(Relaxed)),
         ("pointer_table_publishes", POINTER_PUBLISHES.load(Relaxed)),
+        ("pagedir_copies", PAGEDIR_COPIES.load(Relaxed)),
+        ("pagedir_copied_bytes", PAGEDIR_COPIED.load(Relaxed)),
         ("pointer_table_entries", POINTER_TABLE.load(Relaxed)),
         // The guard's own tally, read from the table's mapping: how many
         // accesses `VICTORY_PTR_CHECK` refused since the last publish.

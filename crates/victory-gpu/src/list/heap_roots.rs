@@ -134,8 +134,11 @@ pub(crate) fn start_addr() -> u64 {
     HEAP.lock().start
 }
 
-/// Invalidates the cached descriptor-heap GPU device address when an import
-/// overlapping the heap is retired or replaced.
+/// The import covering title addresses `start..end` was retired or replaced:
+/// drops the cached heap device address when the heap is in it, and reopens
+/// every heap or table slot stamped with an address from it
+/// ([`super::stamp_index::retired`]). Callers pass the whole range whose device
+/// mapping changed (every removed import's own range, not only the remap).
 pub(crate) fn on_import_retired(start: u64, end: u64) {
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
@@ -143,6 +146,15 @@ pub(crate) fn on_import_retired(start: u64, end: u64) {
         FAST_DEV_ADDR.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
+    super::stamp_index::retired(start, end);
+}
+
+/// Title addresses `start..end`, which no import covered, are imported now:
+/// every slot stamped from them holds the title's own pointer
+/// (`device_address_of`'s answer while nothing covered them) and is stamped
+/// again ([`super::stamp_index::covered`]).
+pub(crate) fn on_import_covered(start: u64, end: u64) {
+    super::stamp_index::covered(start, end);
 }
 
 /// `SetDescriptorHeaps`: remembers the view heap among `heaps`.
@@ -183,6 +195,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
 /// Drops the tracked heap when its `ID3D12DescriptorHeap` is released.
 pub(crate) fn retire(start: u64, count: u32) {
     super::table_cache::bump_generation();
+    super::stamp_index::forget_slots(start, start.saturating_add(u64::from(count) * 32));
     let mut heap = HEAP.lock();
     if heap.start == start && heap.count == count.min(MOST) {
         *heap = Heap {
@@ -202,6 +215,12 @@ pub(crate) fn retire(start: u64, count: u32) {
         FAST_DEV_ADDR.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
+}
+
+/// Whether `at` lies in the published resource heap (lock-free).
+#[inline]
+pub(super) fn in_heap(at: u64) -> bool {
+    at >= RANGE.0.load(Ordering::Relaxed) && at < RANGE.1.load(Ordering::Relaxed)
 }
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
@@ -231,8 +250,16 @@ static RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// failed, or the record changed under it): its descriptor is looked at again
 /// at the next publish instead of staying marked as owed.
 pub(crate) fn retry(at: u64) {
-    if at >= RANGE.0.load(Ordering::Relaxed) && at < RANGE.1.load(Ordering::Relaxed) {
-        RETRY.lock().push(at);
+    retry_many(&[at]);
+}
+
+/// [`retry`] of each of `slots` under one lock (slots outside the heap are
+/// ignored: a table's are restamped through `table_cache`).
+pub(crate) fn retry_many(slots: &[u64]) {
+    let (lo, hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
+    let mut inside = slots.iter().copied().filter(|&at| at >= lo && at < hi).peekable();
+    if inside.peek().is_some() {
+        RETRY.lock().extend(inside);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
 }

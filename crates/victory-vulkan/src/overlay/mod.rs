@@ -5,6 +5,7 @@
 //! buffers, and never initializes the overlay pipeline or glyph atlas.
 
 pub mod atlas;
+pub mod callouts;
 pub mod controller_art;
 pub mod controller_diagram;
 pub mod shapes;
@@ -14,15 +15,21 @@ pub mod font_ttf;
 pub mod glyphs;
 pub mod menu_button;
 pub use menu_button::{ButtonSlot, ButtonState};
+pub mod swf_bits;
 pub mod swf_font;
+pub mod swf_movie;
 pub mod swf_raster;
+pub mod swf_render;
+pub mod swf_shape;
 pub mod title_font;
+pub mod title_glyphs;
+pub mod cpu_ref;
 
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-pub use atlas::{DEFAULT_PIXEL_HEIGHT, FontSource, GlyphAtlas, GlyphMetrics};
+pub use atlas::{DEFAULT_PIXEL_HEIGHT, Face, FontSource, GlyphAtlas, GlyphMetrics};
 pub use controller_diagram::{
     ControlId, ControllerDiagramState, ControllerStyle, DiagramRect, control_anchor,
     detect_controller_style, pill_rect,
@@ -58,6 +65,11 @@ impl Color {
     pub const MUTED: Self = Self::rgba(0.66, 0.68, 0.74, 1.0);
     pub const BADGE_BG: Self = Self::rgba(0.96, 0.96, 0.98, 0.22);
     pub const TOAST_BG: Self = Self::rgba(0.14, 0.08, 0.10, 0.92);
+
+    /// The same colour with alpha `a`.
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
 }
 
 /// One axis-aligned textured quad in window pixel coordinates (top-left origin).
@@ -214,9 +226,24 @@ impl OverlayDrawList {
         color: Color,
         text: &str,
     ) -> f32 {
+        self.push_text_in(atlas, Face::Display, x, y, scale, color, text)
+    }
+
+    /// [`Self::push_text`] in `face` (the atlas's body face for list entries and copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text_in(
+        &mut self,
+        atlas: &GlyphAtlas,
+        face: Face,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: Color,
+        text: &str,
+    ) -> f32 {
         let mut cursor = x;
         for ch in text.chars() {
-            let g = atlas.glyph(ch);
+            let g = atlas.glyph_in(face, ch);
             if g.width > 0.0 && g.height > 0.0 {
                 self.quads.push(Quad {
                     x: (cursor + g.bearing_x * scale).round(),

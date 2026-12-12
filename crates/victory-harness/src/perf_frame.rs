@@ -5,16 +5,15 @@
 //! difference between the first snapshot of the steady window and the last,
 //! over the frames presented between them, is ms per frame per stage (summed
 //! over threads, with the busiest thread named). Stages nest: `submit` holds
-//! `submit_lock`, `slot_wait` and `execute`; `stamp` sits inside `bind_placed`
-//! and `texture` inside `bind_placed`. Only [`TOP_LEVEL`] ones are added up
-//! for the unattributed remainder.
+//! `submit_lock`, `slot_wait` and `execute`; `stamp` sits inside `table_stamp` (a root table scan,
+//! memo hits included) or `publish`; `texture` inside `bind_placed`.
 
 use crate::thread_cpu::Snap;
 
 /// Stages shown, in this order (name in `counters`, label).
 const STAGES: &[&str] = &[
     "submit", "submit_lock", "slot_wait", "execute", "timeline_wait", "fence_block", "pipe_wait", "guest_wait",
-    "present", "publish", "gather", "bind_placed", "stamp", "view_decode", "texture", "image_create", "upload",
+    "present", "publish", "gather", "bind_placed", "table_stamp", "stamp", "view_decode", "texture", "image_create", "upload",
     "import",
 ];
 
@@ -136,7 +135,10 @@ impl FrameBudget {
         let st: Vec<String> = self
             .stages
             .iter()
-            .map(|s| format!("{{\"stage\":\"{}\",\"ms_frame\":{},\"calls_frame\":{}}}", s.stage, n(s.ms_frame), n(s.calls_frame)))
+            .map(|s| {
+                let top = s.top.as_ref().map_or(String::new(), |(t, ms)| format!(",\"top\":{},\"top_ms\":{}", crate::report::json_quoted(t), n(*ms)));
+                format!("{{\"stage\":\"{}\",\"ms_frame\":{},\"calls_frame\":{}{top}}}", s.stage, n(s.ms_frame), n(s.calls_frame))
+            })
             .collect();
         format!(
             "{{\"frames\":{},\"wall_ms\":{},\"gpu_ms\":{},\"submit_other_ms\":{},\"stages\":[{}]}}",

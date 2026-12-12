@@ -351,6 +351,9 @@ pub enum Command {
     CopyDepthFromImage(crate::depth_copy::DepthCopy),
     /// Bytes of one range of title memory into another ([`crate::copy_memory`]).
     CopyMemory(crate::copy_memory::MemoryCopy),
+    /// A build, copy or compacted-size read back of acceleration structures
+    /// (`accel.rs`): outside any pass, like a dispatch.
+    Accel(crate::accel::AccelCommand),
     /// A rectangle of an image subresource into a title buffer: a read back.
     CopyImageToBuffer(crate::copy_memory::ImageToBuffer),
     /// Clears an image to one colour.
@@ -976,6 +979,7 @@ impl Stream {
                 command,
                 Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
+                    | Command::Accel(_)
                     | Command::CopyImageRegion(_)
                     | Command::CopyDepthFromImage(_)
                     | Command::CopyImageToBuffer(_)
@@ -1202,7 +1206,7 @@ impl Stream {
         if commands.pass_is_open() {
             commands.end_rendering();
         }
-        if !open.color.is_empty() {
+        if open.has_attachments() {
             pending.push(commands, open.close_barriers(), coalesce);
         }
         if !run.is_empty() {
@@ -1246,10 +1250,10 @@ impl Stream {
             |open: &mut crate::target_layout::OpenPass,
              seed: &mut crate::target_layout::LayoutMap,
              snapshot: &mut crate::target_layout::LayoutSnapshot<'_>| {
-                for (image, _) in open.color.drain(..) {
-                    snapshot.touch_writer(seed, image, vk::ImageLayout::GENERAL, TargetWriter::COLOR);
+                // Colour and depth to GENERAL, as `OpenPass::close_barriers` records.
+                for (image, _, writer) in open.take_closing() {
+                    snapshot.touch_writer(seed, image, vk::ImageLayout::GENERAL, writer);
                 }
-                open.depth = None;
             };
         let open_begin =
             |cmd: &Command,
@@ -1378,6 +1382,7 @@ impl Stream {
                 command,
                 Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
+                    | Command::Accel(_)
                     | Command::CopyImageRegion(_)
                     | Command::CopyDepthFromImage(_)
                     | Command::CopyImageToBuffer(_)
@@ -1466,7 +1471,7 @@ impl Stream {
                 }
             }
         }
-        if !open.color.is_empty() {
+        if open.has_attachments() {
             close_pass(&mut open, &mut seed, snapshot);
         }
         seed
@@ -1930,6 +1935,9 @@ impl Command {
             Command::CopyDepthFromImage(copy) => crate::depth_copy::record(commands, copy),
             // Alone, with a barrier on each side; `Stream::record` gathers runs.
             Command::CopyMemory(copy) => crate::copy_memory::record_run(commands, &[copy]),
+            Command::Accel(accel) => {
+                crate::accel::record(commands, accel);
+            }
             Command::CopyImageToBuffer(copy) => {
                 crate::copy_memory::record_to_buffer(commands, copy)
             }
@@ -1989,6 +1997,7 @@ impl Command {
                 | Command::CopyImageRegion(_)
                 | Command::CopyDepthFromImage(_)
                 | Command::CopyMemory(_)
+                | Command::Accel(_)
                 | Command::CopyImageToBuffer(_)
                 | Command::ClearColorImage { .. }
         )
@@ -2034,6 +2043,7 @@ pub(crate) fn name_of(command: &Command) -> &'static str {
         Command::CopyImageRegion(_) => "copy_image_region",
         Command::CopyDepthFromImage(_) => "copy_depth_from_image",
         Command::CopyMemory(_) => "copy_memory",
+        Command::Accel(a) => a.name(),
         Command::CopyImageToBuffer(_) => "copy_image_to_buffer",
         Command::ClearColorImage { .. } => "clear_color_image",
         Command::BeginConditional { .. } => "begin_conditional",

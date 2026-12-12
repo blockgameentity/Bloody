@@ -308,6 +308,8 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
                 });
             }
         }
+        // `VICTORY_BG_PRECOMPILE_HOT=1`: what a bind waits for goes before the book.
+        while super::hot_translate::serve_one() {}
         if refused_set().lock().contains(&rec.key) {
             done += 1;
             continue;

@@ -66,8 +66,17 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
     "VICTORY_WAVE_REDUCE",
+    // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
+    "VICTORY_LANE_NATIVE",
+    // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
+    "VICTORY_EXACT_REGIONS",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
+    "VICTORY_GATHER",
+    // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
+    "VICTORY_IMAGE_ATOMIC",
+    "VICTORY_IMAGE_LOD",
     // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).
     "VICTORY_OFFSET_CLAMP",
     "VICTORY_PTR_COUNT",
@@ -75,6 +84,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_UAV_TEX_BUFFER",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
+    "VICTORY_LIFT_LEGACY_WIDE",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
     "VICTORY_DESC_HEAP",
@@ -89,10 +99,62 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_TEX_FEEDBACK",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
+    "VICTORY_GVN_SMEM",
+    "VICTORY_BARRIER_SCALAR_CMP",
+    "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
+    "VICTORY_RESOLVE_WRITE",
+    "VICTORY_LICM_SMEM",
     "VICTORY_SPARSE_DIRECT",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
+    // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
+    "VICTORY_SPIRV_OPT",
+    "VICTORY_SPIRV_OPT_MIN_KIB",
+    // Translator switches that only the old `victory-gpu` `shader_cache` keyed: it went with the
+    // host D3D12 path (9a27ef70) and these keyed nothing since, so a side setting one was served
+    // the plain module and shared the plain warm (`key_audit_tests` now fails on such a gap).
+    // Keyed here only while set, so the plain folder and its warm stay as they are.
+    "VICTORY_ADDRESS_PHI",
+    "VICTORY_REGISTER_ADDRESS",
+    "VICTORY_BRANCH_UNDEFINED",
+    "VICTORY_BVH_NODE_TEST",
+    "VICTORY_BVH_NO_HIT",
+    "VICTORY_BVH_RAY_QUERY",
+    "VICTORY_F16",
+    "VICTORY_GROUP_SYNC",
+    "VICTORY_MACHINE_BUDGET",
+    "VICTORY_MESH_BUDGET",
+    "VICTORY_MESH_FALLBACK",
+    "VICTORY_NESTED_ONLY",
+    "VICTORY_RAW_VIEWS",
+    "VICTORY_SHADER_OPT",
+    "VICTORY_VIEW_HEAP_LIMIT",
+    // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
+    "VICTORY_SPILL_LANES",
+    // `1`: the pointer guard admits through the page directory (`emitter/ptr_pagedir.rs`).
+    "VICTORY_PTR_PAGEDIR",
+    // Read by the translator (`victory_shader::emit`, `driver.rs`, `machine.rs`, `flow.rs`,
+    // `bvh_node.rs`) and change what it emits, but were not keyed: a process with one set wrote
+    // its modules into the plain folder, and every later run and warm loaded them.
+    "VICTORY_EARLY_DEPTH",
+    // `victory translate`'s `set_view_heap_limit` / `set_host_rdna` come from these.
+    "VICTORY_VIEW_LIMIT",
+    "VICTORY_HOST_RDNA",
+    "VICTORY_SAMPLED_MARKS",
+    "VICTORY_BVH_MISS",
+    // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
+    "VICTORY_MRT_RULE",
+    // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
+    "VICTORY_SWIZZLE_EXEC",
+    // `0`: dword 2 of a V# loaded from a table slot is what memory holds, not its record count (`counted_views.rs`).
+    "VICTORY_COUNTED_VIEWS",
+    // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
+    "VICTORY_CODE_PATCH",
+    // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
+    "VICTORY_RCP_ROUND",
+    // `1`: a load through a table view past its stamped byte length reads 0 (`emitter/memory_guard.rs`).
+    "VICTORY_VIEW_BOUNDED_LOADS",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
@@ -265,7 +327,11 @@ pub fn spirv_cache_dir() -> Option<PathBuf> {
             let dir = cfg.cache_subdir(&sub).ok()?;
             let _ = std::fs::create_dir_all(&dir);
             static PRUNE: std::sync::Once = std::sync::Once::new();
-            PRUNE.call_once(|| crate::cache_prune::spawn(cfg.cache_dir.clone(), env!("VICTORY_TRANSLATOR_HASH")));
+            PRUNE.call_once(|| {
+                // Once per process: which folder this run's modules come from (`victory-soak --tax`).
+                tracing::info!(dir = %dir.display(), "the SPIR-V cache of this translator build");
+                crate::cache_prune::spawn(cfg.cache_dir.clone(), env!("VICTORY_TRANSLATOR_HASH"));
+            });
             Some(dir)
         }
     }
@@ -434,6 +500,10 @@ pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, 
     let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
     Ok((path, hit))
 }
+
+#[cfg(test)]
+#[path = "fast_cache_keys_tests.rs"]
+mod keys_tests;
 
 #[cfg(test)]
 mod tests {

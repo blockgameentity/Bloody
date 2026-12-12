@@ -19,11 +19,15 @@ mod fold;
 mod function;
 pub mod images;
 mod memory;
+pub mod ray_query;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod untyped_tests;
+
+#[cfg(test)]
+mod ray_query_tests;
 
 pub use function::{Block, Function};
 pub use images::Operands as ImageOperands;
@@ -90,6 +94,8 @@ struct Declared {
     images: rustc_hash::FxHashMap<ImageKey, Id>,
     sampler: Option<Id>,
     sampled_images: rustc_hash::FxHashMap<u32, Id>,
+    ray_query: Option<Id>,
+    acceleration_structure: Option<Id>,
 }
 
 /// A module under construction: its words, its ids and its declared types.

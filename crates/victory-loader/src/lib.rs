@@ -20,6 +20,7 @@
 //! host.
 
 pub mod boot_patches;
+pub mod table_fill;
 mod code;
 pub mod crash_log;
 pub mod exports;

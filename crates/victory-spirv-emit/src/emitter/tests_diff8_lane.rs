@@ -126,6 +126,14 @@ fn eval_wave32(parts: &[Vec<u32>], target: Reg) -> [u32; 32] {
                         let (val, idx) = (consts[&o[3]], consts[&o[4]]);
                         std::array::from_fn(|l| val[(idx[l] & 31) as usize])
                     }
+                    op if op == Op::GroupNonUniformShuffleXor as u32 => {
+                        let (val, m) = (consts[&o[3]], consts[&o[4]]);
+                        std::array::from_fn(|l| val[(l as u32 ^ m[l]) as usize & 31])
+                    }
+                    op if op == Op::GroupNonUniformQuadBroadcast as u32 => {
+                        let (val, k) = (consts[&o[3]], consts[&o[4]]);
+                        std::array::from_fn(|l| val[(l as u32 & !3 | k[l] & 3) as usize])
+                    }
                     op if op == Op::GroupNonUniformBroadcastFirst as u32 => [consts[&o[3]][0]; 32],
                     other => panic!("eval_wave32 unsupported SPIR-V op {other}"),
                 };

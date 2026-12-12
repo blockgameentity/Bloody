@@ -9,6 +9,13 @@
 //! dispatch after it in its submission up to the first `last` (a chain: each sees what the
 //! previous ones stored, an indirect dispatch reads its group counts from that memory), then the
 //! indirect mesh-draw arguments of the rest of the submission as the chain left them.
+//!
+//! After each dispatch the most-missed pages are explained (`ARCHDIFF_MISSES=<n>`, default 6;
+//! `capture_miss::explain`): inside the guard table or not, which GPU import, and the nearest
+//! captured window. `ARCHDIFF_MISS_TRACE=<n>` prints the loads before the first miss of `n` pages.
+//! A miss outside every import is what the GPU's guard refuses too (zero on both); a miss inside a
+//! physical chunk (`phys.rs`, imported whole) but outside every title window is bytes the GPU
+//! reads and the capture does not hold, because no title address shows them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -26,6 +33,14 @@ struct Recording {
     cap: Captured,
     /// `ARCHDIFF_TRACE=<hash prefix>`: loads left to print for the job running now.
     trace_left: usize,
+    /// `ARCHDIFF_MISS_TRACE=<n>`: the loads before a miss, printed for the first `n` missed pages.
+    recent: std::collections::VecDeque<(usize, u64, u32, u64)>,
+    miss_said: std::collections::HashSet<u64>,
+    /// Device ranges of the captured windows that hold a span kept at submission, sorted, and the
+    /// loads of bytes in them that were *not* kept: read after the frame, when the title may have
+    /// refilled the buffer for the next one (a time-skewed input).
+    kept_wins: Vec<(u64, u64)>,
+    skewed: u64,
     written: HashMap<u64, u8>,
     stores: Vec<(usize, u64, u32, u64)>,
 }
@@ -49,6 +64,24 @@ impl Hooks for Recording {
             self.trace_left -= 1;
             let after = if over && v != base { format!(" (after the frame {base:#x})") } else { String::new() };
             println!("    load inv {} {address:#x} x{bytes} = {v:#x}{after}", self.cap.current);
+        }
+        if !over {
+            let i = self.kept_wins.partition_point(|w| w.0 <= address);
+            self.skewed += u64::from(i > 0 && address < self.kept_wins[i - 1].1);
+        }
+        let missed = self.cap.miss_pages.contains_key(&(address & !0xfff)) && !over;
+        if missed && self.miss_said.len() < env("ARCHDIFF_MISS_TRACE", 0) as usize && self.miss_said.insert(address & !0xfff) {
+            println!("    miss {address:#x} x{bytes} by inv {}; its loads before:", self.cap.current);
+            let own: Vec<_> = self.recent.iter().filter(|r| r.0 == self.cap.current).collect();
+            for (_, a, n, x) in &own[own.len().saturating_sub(40)..] {
+                println!("      {a:#x} x{n} = {x:#x}");
+            }
+        }
+        if !(0x7000_0000..0x7002_0000).contains(&address) {
+            if self.recent.len() >= 4096 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((self.cap.current, address, bytes, v));
         }
         v
     }
@@ -195,7 +228,8 @@ fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize
                 };
                 let module = open.blob(&stage.spirv).expect("module");
                 jobs.push(Job { command: ci, hash: stage.hash.clone(), label: p.label.clone(), module, block, groups });
-                done = stage.hash == *last;
+                // `ARCHDIFF_LAST_CMD=<n>`: `last` ends the chain only at or after command n (a chain through a second dispatch of `first`).
+                done = stage.hash == *last && ci >= env("ARCHDIFF_LAST_CMD", 0) as usize;
             }
             _ => {}
         }
@@ -225,7 +259,7 @@ fn capture_cs() {
         open.meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
     ranges.sort();
     println!("submission {si}: {} dispatches in the chain, {} indirect mesh draws after it", jobs.len(), draws.len());
-    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, written: HashMap::new(), stores: Vec::new() };
+    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), kept_wins: Vec::new(), skewed: 0, written: HashMap::new(), stores: Vec::new() };
     // Root targets as they were at submission (`Meta::host_data`, what a replay writes back): the
     // memory sections were read after the frame, when the title may have rewritten them.
     let meta = rec.cap.open.meta.clone();
@@ -234,6 +268,7 @@ fn capture_cs() {
     for h in meta.host_data.iter().filter(|h| h.submission as usize <= si) {
         let Some(m) = meta.memory.iter().find(|m| (m.base..m.base + m.len).contains(&h.title)) else { continue };
         let Some(dev) = m.device_address.map(|d| d + h.title - m.base) else { continue };
+        rec.kept_wins.push((m.device_address.unwrap(), m.device_address.unwrap() + m.len));
         let Some(src) = kept.get(h.at as usize..(h.at + h.len) as usize) else { continue };
         for (k, &byte) in src.iter().enumerate() {
             let at = dev + k as u64;
@@ -243,9 +278,25 @@ fn capture_cs() {
         spans += 1;
         bytes += src.len();
     }
+    rec.kept_wins.sort_unstable();
+    rec.kept_wins.dedup();
     println!("kept at submission: {spans} spans, {bytes} bytes written back ({differ} differ from the memory read after the frame)");
+    // `ARCHDIFF_POKE=<device address>:<u32>,...`: words to serve in place of the captured ones (a
+    // descriptor's stamp corrected, to see what the chain does with it).
+    for poke in std::env::var("ARCHDIFF_POKE").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {
+        let (at, v) = poke.split_once(':').expect("ARCHDIFF_POKE=<address>:<value>");
+        let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).expect("hex");
+        let (at, v) = (hex(at), hex(v) as u32);
+        println!("poke {at:#x}: {:#x} -> {v:#x}", rec.cap.load(at, 4) as u32);
+        (0..4u64).for_each(|k| drop(rec.written.insert(at + k, (v >> (8 * k)) as u8)));
+    }
     let header = 0x7000_0000;
-    rec.cap.install_guard(header);
+    // `ARCHDIFF_GUARD=real`: the capture's own guard table (+ the page directory with the switch on).
+    if std::env::var("ARCHDIFF_GUARD").is_ok_and(|v| v == "real") {
+        rec.cap.install_real(header);
+    } else {
+        rec.cap.install_guard(header);
+    }
     let cap_groups = env("ARCHDIFF_GROUPS", 1 << 20);
     for job in &jobs {
         let mut block = job.block.clone();
@@ -253,6 +304,7 @@ fn capture_cs() {
             block[62] = header;
         }
         rec.cap.block = block;
+        rec.cap.pd.job = job.hash[..8].to_owned();
         let groups = match job.groups {
             Groups::Direct(g) => g,
             Groups::Indirect(Some(a)) => [0, 4, 8].map(|o| rec.load(a + o, 4) as u32),
@@ -269,7 +321,7 @@ fn capture_cs() {
             println!("  cmd {:4} {} {} groups {groups:?} x {local:?}", job.command, &job.hash[..8], job.label);
             continue;
         }
-        let (s0, m0, t0) = (rec.stores.len(), rec.cap.misses, Instant::now());
+        let (s0, m0, t0, k0, d0) = (rec.stores.len(), rec.cap.misses, Instant::now(), rec.skewed, rec.cap.pd.brief());
         let prepared = crate::emitter::sim::prep::prepare(&job.module, &mut rec);
         rec.trace_left = if std::env::var("ARCHDIFF_TRACE").is_ok_and(|h| !h.is_empty() && job.hash.starts_with(&h)) { env("ARCHDIFF_TRACE_N", 64) as usize } else { 0 };
         if rec.trace_left > 0 {
@@ -283,16 +335,21 @@ fn capture_cs() {
             panics += usize::from(r.is_err());
         }
         println!(
-            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {panics} panics, {:.1} s",
+            "  cmd {:4} {} {:<56} groups {groups:?} x {local:?}: {} stores, {} misses (first {:x?}), {} skewed loads, {panics} panics, {:.1} s; guard dir/partial/alone {:?}",
             job.command,
             &job.hash[..8],
             job.label.chars().take(56).collect::<String>(),
             rec.stores.len() - s0,
             rec.cap.misses - m0,
             rec.cap.first_miss.take(),
-            t0.elapsed().as_secs_f32()
+            rec.skewed - k0,
+            t0.elapsed().as_secs_f32(),
+            rec.cap.pd.brief().iter().zip(d0).map(|(a, b)| a - b).collect::<Vec<_>>()
         );
+        super::capture_miss::explain(&mut rec.cap, env("ARCHDIFF_MISSES", 6) as usize);
     }
+    rec.cap.pd.report("chain");
+    rec.cap.pd.report_views("chain");
     let mut nonzero = 0;
     for (k, (ci, a)) in draws.iter().enumerate() {
         let args = a.map(|a| [0, 4, 8].map(|o| rec.load(a + o, 4) as u32));
@@ -302,6 +359,7 @@ fn capture_cs() {
         }
     }
     println!("indirect mesh draws after the chain: {nonzero} of {} with x != 0", draws.len());
+    draws_by_submission(&mut rec, si, &draws);
     let mut pages: BTreeMap<u64, (usize, Vec<(u64, u64)>)> = BTreeMap::new();
     for &(_, a, _, v) in &rec.stores {
         let e = pages.entry(a & !0xfff).or_default();
@@ -357,8 +415,24 @@ fn capture_who_writes() {
 /// emitter (with the run's switches) in place of the module the capture kept: whether a
 /// translator change alters what the chain computes.
 fn retranslate(jobs: &mut [Job]) {
-    let Some(data) = super::archive::open() else { panic!("no shaders.rpf (ARCHDIFF_ARCHIVE)") };
     let wanted: std::collections::HashSet<String> = jobs.iter().map(|j| j.hash.clone()).collect();
+    let made = retranslate_hashes(&wanted, victory_shader::native::HwStage::Cs);
+    for job in jobs.iter_mut() {
+        match made.get(&job.hash) {
+            Some(m) => job.module = m.clone(),
+            None => println!("  {} kept the captured module (not retranslated)", job.hash),
+        }
+    }
+    println!("retranslated {} of {} programs", made.len(), wanted.len());
+}
+
+/// The `stage` programs of the containers `wanted` (content hashes) in `shaders.rpf`, translated
+/// by this build's emitter with this process's switches.
+pub(super) fn retranslate_hashes(
+    wanted: &std::collections::HashSet<String>,
+    stage: victory_shader::native::HwStage,
+) -> HashMap<String, Vec<u8>> {
+    let Some(data) = super::archive::open() else { panic!("no shaders.rpf (ARCHDIFF_ARCHIVE)") };
     let mut made: HashMap<String, Vec<u8>> = HashMap::new();
     for record in victory_game::sgd5::records(&data) {
         let Some(bytes) = record.unpack() else { continue };
@@ -369,17 +443,45 @@ fn retranslate(jobs: &mut [Job]) {
         let Ok(container) = victory_shader::Container::parse(&bytes) else { continue };
         let Some(dxil) = container.part(victory_shader::FourCC::DXIL) else { continue };
         let Ok(programs) = victory_shader::native::native_programs(dxil.data) else { continue };
-        let Some(program) = programs.into_iter().find(|p| p.stage == victory_shader::native::HwStage::Cs) else { continue };
+        let Some(program) = programs.into_iter().find(|p| p.stage == stage) else { continue };
         match victory_shader::emit::with_program(&hash, || crate::driver::translate_with_registers(&program)) {
             Ok((module, _)) => drop(made.insert(hash, module)),
             Err(e) => println!("  retranslate {hash}: {e}"),
         }
     }
-    for job in jobs.iter_mut() {
-        match made.get(&job.hash) {
-            Some(m) => job.module = m.clone(),
-            None => println!("  {} kept the captured module (not retranslated)", job.hash),
+    made
+}
+
+/// The indirect mesh draws per submission: how many have `x != 0`, how many of their argument
+/// addresses a *later* submission's draws use too (several views share one argument array, each
+/// view's cull chain rewriting it: the capture, read after the frame, holds the last view's
+/// counts there, not this one's), and how many this run stored. A view's own result is only in
+/// the addresses no later view reuses, or in what this run computed.
+fn draws_by_submission(rec: &mut Recording, si: usize, draws: &[(usize, Option<u64>)]) {
+    let sub = |ci: usize| if ci >= 100_000 { ci / 100_000 } else { si };
+    let mut last: HashMap<u64, usize> = HashMap::new();
+    for &(ci, a) in draws {
+        if let Some(a) = a {
+            let s = last.entry(a).or_insert(0);
+            *s = (*s).max(sub(ci));
         }
     }
-    println!("retranslated {} of {} programs", made.len(), wanted.len());
+    let stored: std::collections::HashSet<u64> = rec.stores.iter().map(|s| s.1).collect();
+    // [draws, x != 0, args reused later, x != 0 among the ones not reused, stored by this run]
+    let mut per: BTreeMap<usize, [usize; 5]> = BTreeMap::new();
+    for &(ci, a) in draws {
+        let e = per.entry(sub(ci)).or_default();
+        e[0] += 1;
+        let Some(a) = a else { continue };
+        let x = rec.load(a, 4) as u32;
+        let reused = last.get(&a).is_some_and(|&s| s > sub(ci));
+        e[1] += usize::from(x != 0);
+        e[2] += usize::from(reused);
+        e[3] += usize::from(!reused && x != 0);
+        e[4] += usize::from(stored.contains(&a));
+    }
+    println!("per submission: draws, x != 0, args reused by a later submission, x != 0 of the rest, stored by this run");
+    for (s, [n, nz, reused, own_nz, st]) in per {
+        println!("  sub {s:3}: {n:4} draws, {nz:4} x != 0, {reused:4} reused later, {own_nz:4} of {} own x != 0, {st:4} stored", n - reused);
+    }
 }

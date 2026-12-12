@@ -1,6 +1,9 @@
 # 0008 — Ray tracing: translate the node test, do not map to Vulkan RT
 
-- Status: accepted (stage 1 done)
+- Status: accepted (stage 1 done); **superseded in part by `docs/rt-plan.md`** (2026-12-12):
+  reason 2 below is refuted. The static world reaches the builder through
+  `RehydrateRaytracingAccelerationStructureBatched2X`, whose descriptions hold its geometry,
+  and vodka builds host structures from them.
 - Date: 2026-12-03
 - Relates to: `docs/fork-ray-tracing.md` (what the D3D12 fork learned),
   `docs/shaders.md`, decision 0004.

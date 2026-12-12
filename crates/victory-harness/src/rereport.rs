@@ -1,0 +1,60 @@
+//! `victory-soak --rereport DIR [--vs PREV]`: runs today's picture report code
+//! (`lit-world` with the lit target's channel balance, `--dump-at` lines,
+//! `picture checks`, `srv mapping`) on a previous `--out`, without a run. The
+//! `delta lit` line compares with `PREV/report.json`, or with `DIR`'s own
+//! `report.json` (what the report said then against what it says now).
+
+use std::path::{Path, PathBuf};
+
+use crate::lit_world::{self, LitWorld};
+
+/// The newest `run-*.log` in `dir`.
+pub(crate) fn newest_log(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("run-") && n.ends_with(".log")))
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
+    let mut out = vec![format!("rereport      {}", dir.display())];
+    let lit = LitWorld::load(dir);
+    match &lit {
+        Some(l) => out.extend(l.lines()),
+        None => out.push(format!("lit-world     no passes.md in {} (nor capture/, at-*/)", dir.display())),
+    }
+    match newest_log(dir).and_then(|log| crate::srv_mapping::SrvMapping::load(&log)) {
+        Some(s) => out.extend(s.lines()),
+        None => out.push("srv mapping   no `an SRV asks for a component mapping` line in the log".to_owned()),
+    }
+    let prev = vs.map_or_else(|| dir.join("report.json"), |p| if p.is_dir() { p.join("report.json") } else { p.to_path_buf() });
+    if let (Some(l), Ok(text)) = (&lit, std::fs::read_to_string(&prev))
+        && let Some(line) = lit_world::vs_line(&text, l)
+    {
+        out.push(format!("{line}   (vs {})", prev.display()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rereads_a_previous_out_dir() {
+        let dir = std::env::temp_dir().join(format!("rereport-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("passes.md"), include_str!("../fixtures/passes-wcap-10.md")).unwrap();
+        let prev = format!("{{\"lit_world\":{}}}", LitWorld::parse(include_str!("../fixtures/passes-lw-on.md")).unwrap().json());
+        std::fs::write(dir.join("report.json"), prev).unwrap();
+        std::fs::write(dir.join("run-1-1.log"), "x INFO a: an SRV asks for a component mapping the view does not apply n=3 format=61 swizzle=ComponentMapping { r: R, g: R, b: R, a: ONE }\n").unwrap();
+        let text = lines(&dir, None).join("\n");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(text.contains("lit-world: gbuffer 36%"), "{text}");
+        assert!(text.contains("picture checks  first empty pass after content: #63"), "{text}");
+        assert!(text.contains("srv mapping   3 SRVs"), "{text}");
+        assert!(text.contains("delta lit    : gbuffer 31% -> 36%"), "{text}");
+    }
+}

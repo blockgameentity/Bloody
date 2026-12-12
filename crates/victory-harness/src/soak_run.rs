@@ -501,6 +501,10 @@ pub fn soak_with_env(
             ran_s: ran.as_secs_f64(),
         })
     };
+    if let Some((from, to)) = perf.steady_window {
+        let file = crate::queue_timeline::path_for(&paths.counters);
+        perf.queue = crate::queue_timeline::load(&file, from, to, perf.steady_frames);
+    }
     perf.first_lit = lit_clock.first.clone();
     perf.lit_polled = lit_clock.polled;
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
@@ -517,11 +521,7 @@ pub fn soak_with_env(
         lost.first = device_fault[0].chars().take(160).collect();
     }
 
-    let frame_dump = frame_dump_path
-        .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default();
+    let frame_dump = frame_dump_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|text| text.lines().map(str::to_owned).collect()).unwrap_or_default();
 
     let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
     crate::footprint::attach(&mut footprint, &idle_probe.done, &vram_watch);
@@ -556,9 +556,7 @@ pub fn soak_with_env(
         picture,
         capture,
         overrides: {
-            // The trace's path is decided here, not by an option, so the
-            // banner's entry is added where the file is: a reader of the
-            // report can then find the one the child was told to write.
+            // The trace's path is decided here (not by an option), so its banner entry is added here.
             let mut overrides = crate::env_banner::collect(options);
             overrides.extend(crate::env_banner::trace_dt_entry(trace_dt_path.as_deref()));
             overrides.sort();
@@ -572,12 +570,8 @@ pub fn soak_with_env(
         presented_log,
         stuck_log,
         window,
-        range_probe: range_probe_path
-            .as_deref()
-            .and_then(crate::report_range_probe::RangeProbe::load),
-        trace_dt: trace_dt_path
-            .as_deref()
-            .and_then(crate::report_trace_dt::TraceDt::load),
+        range_probe: range_probe_path.as_deref().and_then(crate::report_range_probe::RangeProbe::load),
+        trace_dt: trace_dt_path.as_deref().and_then(crate::report_trace_dt::TraceDt::load),
         device_fault,
         triage,
         zero_pass,
@@ -585,24 +579,25 @@ pub fn soak_with_env(
         milestones: crate::milestones::Milestones::from_log(std::path::Path::new(&log_file)),
         vuids,
         vs_lines: Vec::new(),
-        frame_capture: options
-            .frame_capture
-            .as_deref()
-            .zip(frame_capture_dir.as_deref())
-            .map(|(asked, dir)| crate::frame_capture::FrameCapture::collect(asked, dir)),
+        frame_capture: options.frame_capture.as_deref().zip(frame_capture_dir.as_deref()).map(|(asked, dir)| crate::frame_capture::FrameCapture::collect(asked, dir)),
         golden,
         profile,
         pending_at: crate::pending_at::PendingAt::load(std::path::Path::new(&log_file)),
+        waits: crate::report_waits::Waits::load(std::path::Path::new(&log_file)),
         blocker: (options.frame_dump || passes_md_path.exists())
             .then(|| crate::blocker::Blocker::load(&options.out, Some(std::path::Path::new(&log_file)))),
         gpu_lock: crate::gpu_lock::GpuLock::from_env(),
         warm: crate::warm_auto::last(),
         footprint,
         lit_world: crate::lit_world::LitWorld::load(&options.out),
+        srv_mapping: crate::srv_mapping::SrvMapping::load(std::path::Path::new(&log_file)),
         perf: Some(perf),
+        score: None,
+        tax: None,
         revision: crate::revision::current(),
         host_notes: crate::host_notes::lines(options),
     };
+    crate::report_score::attach(&mut report, std::path::Path::new(&log_file));
     report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);
     Ok(report)
 }

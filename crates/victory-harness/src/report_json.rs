@@ -82,7 +82,12 @@ impl Report {
             self.pss_end,
             self.pss_peak,
             self.cost.cpu_ticks as f64 / 100.0,
-            self.extra_json(),
+            format!(
+                "{},\"score\":{},\"tax\":{}",
+                self.extra_json(),
+                self.score.as_ref().map_or_else(|| "null".to_owned(), crate::scoreboard::Scoreboard::json),
+                self.tax.as_ref().map_or_else(|| "null".to_owned(), crate::tax::Tax::json)
+            ),
         )
     }
 
@@ -115,7 +120,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"footprint\":{},\"pending_at\":{},\"profile\":{},\"host_notes\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"srv_mapping\":{},\"footprint\":{},\"pending_at\":{},\"waits\":{},\"profile\":{},\"host_notes\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -182,8 +187,10 @@ impl Report {
             self.warm.as_ref().map_or_else(|| "null".to_owned(), crate::warm_auto::Summary::json),
             self.perf.as_ref().map_or_else(|| "null".to_owned(), crate::perf::Perf::json),
             self.lit_world.as_ref().map_or_else(|| "null".to_owned(), crate::lit_world::LitWorld::json),
+            self.srv_mapping.as_ref().map_or_else(|| "null".to_owned(), crate::srv_mapping::SrvMapping::json),
             self.footprint.as_ref().map_or_else(|| "null".to_owned(), crate::footprint::Footprint::json),
             self.pending_at.as_ref().map_or_else(|| "null".to_owned(), |p| p.json(self.blocker.as_ref().map(|b| b.unbound_dispatches))),
+            self.waits.as_ref().map_or_else(|| "null".to_owned(), crate::report_waits::Waits::json),
             self.profile.as_ref().map_or_else(|| "null".to_owned(), crate::profiler::Profile::json),
             json_list(&self.host_notes),
         )

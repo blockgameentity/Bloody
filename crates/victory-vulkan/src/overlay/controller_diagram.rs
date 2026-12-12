@@ -1,6 +1,6 @@
 //! Live interactive Xbox / PlayStation controller remapping diagram for the 2D overlay.
 
-use super::{Color, GlyphAtlas, OverlayDrawList, ui_scale};
+use super::{Color, GlyphAtlas, OverlayDrawList, callouts};
 
 /// Visual controller layout style for the interactive diagram.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,14 +134,6 @@ impl ControlId {
             _ => Color::rgba(0.24, 0.26, 0.32, 0.95),
         }
     }
-
-    fn is_left_callout(self) -> bool {
-        matches!(
-            self,
-            Self::LeftTrigger | Self::LeftBumper | Self::Back | Self::LeftStick
-                | Self::DpadUp | Self::DpadLeft | Self::DpadRight | Self::DpadDown
-        )
-    }
 }
 
 /// Rectangle in window pixel coordinates.
@@ -166,26 +158,10 @@ pub struct ControllerDiagramState {
     pub bare: bool,
 }
 
-/// Overlay scale the diagram uses for its own sizes inside `rect`.
-fn diagram_scale(rect: DiagramRect) -> f32 {
-    ui_scale((rect.w as u32 * 2, (rect.h * 1.6) as u32))
-}
-
-/// Callout pill of control `id` inside the diagram drawn in `rect` (hit-testing).
-pub fn pill_rect(rect: DiagramRect, id: ControlId) -> DiagramRect {
-    let scale = diagram_scale(rect);
-    let pill_w = rect.w * 0.22;
-    let pill_h = (rect.h * 0.075).max(24.0 * scale);
-    let row_step = (rect.h * 0.82) / 8.0;
-    let top_y = rect.y + rect.h * 0.13;
-    let on_left = id.is_left_callout();
-    let slot = ControlId::ALL
-        .iter()
-        .filter(|c| c.is_left_callout() == on_left)
-        .position(|c| *c == id)
-        .unwrap_or(0);
-    let x = if on_left { rect.x + 12.0 * scale } else { rect.x + rect.w - pill_w - 12.0 * scale };
-    DiagramRect { x, y: top_y + slot as f32 * row_step, w: pill_w, h: pill_h }
+/// Callout row of control `id` inside the diagram drawn in `rect` (hit-testing).
+pub fn pill_rect(rect: DiagramRect, style: ControllerStyle, id: ControlId) -> DiagramRect {
+    let i = ControlId::ALL.iter().position(|c| *c == id).unwrap_or(0);
+    callouts::rows(rect, style)[i]
 }
 
 impl ControllerDiagramState {
@@ -205,97 +181,34 @@ pub fn control_anchor(style: ControllerStyle, body: DiagramRect, id: ControlId) 
 }
 
 impl OverlayDrawList {
-    /// Renders an interactive controller silhouette with live callouts, pressed-button
-    /// highlights, active rebind prompt, and conflict amber indicator.
-    pub fn push_controller_diagram(
-        &mut self,
-        atlas: &GlyphAtlas,
-        rect: DiagramRect,
-        state: &ControllerDiagramState,
-    ) {
+    /// Renders the controller with live callouts (the title's glyph and the
+    /// bound key per control), pressed-button highlights, the rebind prompt
+    /// and conflicts in amber.
+    pub fn push_controller_diagram(&mut self, atlas: &GlyphAtlas, rect: DiagramRect, state: &ControllerDiagramState) {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let scale = diagram_scale(rect);
-        let amber = Color::rgba(0.98, 0.72, 0.18, 1.0);
-        let pressed_glow = Color::rgba(0.28, 0.90, 0.96, 1.0);
-
-        // Panel shell + header
+        let scale = callouts::diagram_scale(rect);
         if !state.bare {
             self.push_rect(atlas, rect.x, rect.y, rect.w, rect.h, Color::PANEL_BG);
             self.push_rect(atlas, rect.x, rect.y, rect.w, 3.0 * scale, Color::ACCENT);
             let header = format!("CONTROLLER & KEYBINDS · {}", state.style.title());
             self.push_text(atlas, rect.x + 18.0 * scale, rect.y + 12.0 * scale, scale * 0.95, Color::TEXT, &header);
         }
-
-        let body = DiagramRect {
-            x: rect.x + rect.w * 0.25,
-            y: rect.y + rect.h * 0.12,
-            w: rect.w * 0.50,
-            h: rect.h * 0.82,
-        };
-        // The real controller's silhouette and controls (Xbox Series or DualSense).
+        let body = callouts::diagram_body(rect);
         let art = super::controller_art::art_rect(body);
         super::controller_art::push_pad_body(self, atlas, art, state.style);
-
-
         for id in ControlId::ALL {
+            let Some(col) = callouts::accent(state, id) else { continue };
             let (ax, ay) = control_anchor(state.style, body, id);
-            let is_pressed = state.pressed_mask & id.bit() != 0;
-            let is_selected = state.selected == Some(id);
-            let is_conflict = state.conflict == Some(id);
-
             let ring_r = match id {
                 ControlId::LeftStick | ControlId::RightStick => art.w * 0.075,
                 ControlId::LeftTrigger | ControlId::RightTrigger | ControlId::LeftBumper | ControlId::RightBumper => art.w * 0.06,
                 _ => art.w * 0.045,
             };
-            let border = if is_pressed {
-                Some(pressed_glow)
-            } else if is_conflict {
-                Some(amber)
-            } else if is_selected {
-                Some(if state.bare { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::ACCENT })
-            } else {
-                None
-            };
-            if let Some(col) = border {
-                self.push_ring(atlas, ax, ay, ring_r, (art.w * 0.007).max(2.0), col);
-            }
-
-            let on_left = id.is_left_callout();
-            let pill = pill_rect(rect, id);
-            let (px, py, pill_w, pill_h) = (pill.x, pill.y, pill.w, pill.h);
-            let edge_x = if on_left { px + pill_w } else { px };
-            let line_col = border.unwrap_or(if state.bare { Color::rgba(1.0, 1.0, 1.0, 0.30) } else { Color::rgba(0.42, 0.46, 0.56, 0.72) });
-            let line_x = edge_x.min(ax);
-            self.push_rect(atlas, line_x, ay - 1.0, (ax - edge_x).abs(), 2.0, line_col);
-            self.push_rect(atlas, edge_x - 1.0, ay.min(py + pill_h * 0.5), 2.0, (ay - (py + pill_h * 0.5)).abs(), line_col);
-
-            if let Some(col) = border {
-                self.push_rect(atlas, px - 2.0, py - 2.0, pill_w + 4.0, pill_h + 4.0, col);
-            }
-            let fill = match (state.bare, is_selected) {
-                (true, true) => Color::rgba(1.0, 1.0, 1.0, 0.95),
-                (true, false) => Color::rgba(1.0, 1.0, 1.0, 0.10),
-                (false, true) => Color::ROW_SELECTED,
-                (false, false) => Color::rgba(0.11, 0.13, 0.18, 0.95),
-            };
-            self.push_rect(atlas, px, py, pill_w, pill_h, fill);
-
-            let text = if is_selected && state.listening_for_rebind {
-                format!("{}: Press a key...", id.label(state.style))
-            } else if is_conflict {
-                format!("{}: [{}] (Conflict)", id.label(state.style), state.binding_for(id))
-            } else {
-                format!("{}: [{}]", id.label(state.style), state.binding_for(id))
-            };
-            let ink = Color::rgba(0.11, 0.08, 0.13, 1.0);
-            let text_col = if is_conflict { amber } else if is_selected && state.listening_for_rebind { if state.bare { Color::rgba(0.70, 0.18, 0.50, 1.0) } else { Color::ACCENT } } else if is_selected && state.bare { ink } else { Color::TEXT };
-            let ts = if state.bare { scale * 0.82 } else { scale * 0.68 };
-            let ty = if state.bare { py + (pill_h - atlas.line_height * ts) * 0.5 } else { py + 4.0 * scale };
-            self.push_text(atlas, px + 8.0 * scale, ty, ts, text_col, &text);
+            self.push_ring(atlas, ax, ay, ring_r, (art.w * 0.006).max(2.0), col);
         }
+        self.push_callouts(atlas, rect, state);
     }
 }
 
@@ -348,9 +261,7 @@ mod tests {
         list.push_controller_diagram(&atlas, rect, &state);
         assert!(list.quads.len() > 80);
 
-        let amber = Color::rgba(0.98, 0.72, 0.18, 1.0);
-        let pressed_glow = Color::rgba(0.28, 0.90, 0.96, 1.0);
-        assert!(list.quads.iter().any(|q| q.color == pressed_glow));
-        assert!(list.quads.iter().any(|q| q.color == amber));
+        assert!(list.quads.iter().any(|q| q.color == callouts::PRESSED));
+        assert!(list.quads.iter().any(|q| q.color == callouts::AMBER));
     }
 }

@@ -95,7 +95,7 @@ impl Native<'_> {
             }
             // Textures are not simulated on either side: loads and samples read zero, stores vanish.
             Fields::Image { .. } if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") => {
-                self.image_zero(f).map(|()| true)
+                self.image_zero(f, name.starts_with("image_gather")).map(|()| true)
             }
             Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
             // Image atomics act on texels neither side simulates: one that returns the old value

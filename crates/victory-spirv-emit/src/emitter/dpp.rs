@@ -247,6 +247,9 @@ impl Emitter<'_> {
     ) -> Result<Id, Error> {
         let i32_ = self.types.i32_;
         let bool_ = self.types.bool_;
+        if self.dpp_writes_all(ctrl, row_mask, bank_mask, bound_ctrl) {
+            return Ok(result);
+        }
         let lane = self.lane_index(b)?;
         let mut writes = self.dpp_writes(b, row_mask, bank_mask, lane);
         if !bound_ctrl && let Some(bounded) = self.dpp_bounded(b, ctrl, lane) {

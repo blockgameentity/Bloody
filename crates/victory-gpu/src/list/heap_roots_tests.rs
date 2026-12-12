@@ -163,3 +163,139 @@ fn retiring_matching_heap_clears_range_and_resets_state() {
     assert_eq!(RANGE.1.load(Ordering::Relaxed), 0);
     assert_eq!(HEAP.lock().start, 0);
 }
+
+/// `bs3`: a buffer descriptor stamped `Done` kept the device address of an
+/// import that was retired later (the instance buffer's slot `0xf4700220` held
+/// `0x13420000`, a hole in the guard table), because a `Done` slot is looked at
+/// again only when its title words change. A retire now reopens exactly the
+/// slots stamped from it, and the next publish gives them the new address.
+#[test]
+fn a_retired_import_gets_its_heap_slots_stamped_again_and_no_others() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
+    use crate::descriptor::View;
+    use crate::resource::{hold_import, retire_imports};
+    let mut mem = vec![[0u32; 8]; 4];
+    let start = mem.as_mut_ptr() as u64;
+    let (buf_a, buf_b) = (vec![0u8; 8192], vec![0u8; 8192]);
+    let a = (buf_a.as_ptr() as u64 + 4095) & !4095;
+    let b = (buf_b.as_ptr() as u64 + 4095) & !4095;
+    hold_import(a, 4096, 0xA1, 0x1000_0000);
+    hold_import(b, 4096, 0xB1, 0x2000_0000);
+    crate::descriptor::test_record(start, View::Constant(a + 0x40, 256));
+    crate::descriptor::test_record(start + 32, View::Constant(b + 0x80, 256));
+    RANGE.0.store(start, Ordering::Relaxed);
+    RANGE.1.store(start + 4 * 32, Ordering::Relaxed);
+    RETRY.lock().clear();
+    // SAFETY: slot `i` of `mem`, alive for the test; the stamp writes `+16` through `start`.
+    let addr_at = |i: u64| unsafe { ((start + i * 32 + 16) as *const u64).read_unaligned() };
+
+    let mut heap = heap_over(&mem);
+    let stamp_all = |heap: &mut Heap| -> Vec<usize> {
+        let (jobs, _) = heap.gather();
+        for j in &jobs {
+            let state = match stamp_slot_with(heap.start + j.i as u64 * 32, Some(j.words)) {
+                Stamp::Done => State::Done,
+                Stamp::Owed => State::Deferred,
+                Stamp::Nothing | Stamp::Retry => State::Open,
+            };
+            heap.seen[j.i] = (j.words, state);
+        }
+        jobs.iter().map(|j| j.i).filter(|&i| i < 2).collect()
+    };
+    assert_eq!(stamp_all(&mut heap), [0, 1]);
+    assert_eq!((addr_at(0), addr_at(1)), (0x1000_0040, 0x2000_0080));
+    assert!(stamp_all(&mut heap).is_empty(), "stamped slots are left alone");
+
+    // The import behind slot 0 is retired and made again elsewhere.
+    assert_eq!(retire_imports(a, a + 4096), 1);
+    hold_import(a, 4096, 0xA2, 0x3000_0000);
+    assert_eq!(stamp_all(&mut heap), [0], "only the slot stamped from the retired import");
+    assert_eq!(addr_at(0), 0x3000_0040, "the live import's address");
+    assert_eq!(addr_at(1), 0x2000_0080, "the other import's slot is untouched");
+    assert!(stamp_all(&mut heap).is_empty());
+
+    retire_imports(a, a + 4096);
+    retire_imports(b, b + 4096);
+    RANGE.0.store(0, Ordering::Relaxed);
+    RANGE.1.store(0, Ordering::Relaxed);
+    RETRY.lock().clear();
+}
+
+/// A buffer descriptor stamped while no import covered its buffer holds the
+/// title's own pointer (`device_address_of`'s answer then; `bs3` had 38 such
+/// slots, refused by the pointer guard). The heap scan keeps it `Done`, so
+/// before, it stayed that way after the bytes were imported. Now a physical
+/// window (`hold_chunk`) or an import (`hold_import`, the shape of
+/// `register_import`) over bytes no import covered reopens exactly those slots,
+/// and the next publish stamps the device address.
+#[test]
+fn a_slot_stamped_with_a_title_pointer_is_stamped_again_once_its_bytes_are_imported() {
+    let _serial = crate::test_serial::lock();
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
+    crate::counters::reset_heap_marks_for_test();
+    use crate::descriptor::View;
+    use crate::resource::{hold_chunk, hold_import, retire_imports};
+    let mut mem = vec![[0u32; 8]; 4];
+    let start = mem.as_mut_ptr() as u64;
+    let (buf_a, buf_b, buf_c) = (vec![0u8; 8192], vec![0u8; 8192], vec![0u8; 8192]);
+    let page = |v: &Vec<u8>| (v.as_ptr() as u64 + 4095) & !4095;
+    let (a, b, c) = (page(&buf_a), page(&buf_b), page(&buf_c));
+    hold_import(c, 4096, 0xC1, 0x6000_0000);
+    crate::descriptor::test_record(start, View::Constant(a + 0x40, 256));
+    crate::descriptor::test_record(start + 32, View::Constant(b + 0x80, 256));
+    crate::descriptor::test_record(start + 64, View::Constant(c + 0x20, 256));
+    RANGE.0.store(start, Ordering::Relaxed);
+    RANGE.1.store(start + 4 * 32, Ordering::Relaxed);
+    RETRY.lock().clear();
+    // SAFETY: slot `i` of `mem`, alive for the test; the stamp writes `+16` through `start`.
+    let addr_at = |i: u64| unsafe { ((start + i * 32 + 16) as *const u64).read_unaligned() };
+    let mut heap = heap_over(&mem);
+    let stamp_all = |heap: &mut Heap| -> Vec<usize> {
+        let (jobs, _) = heap.gather();
+        for j in &jobs {
+            let state = match stamp_slot_with(heap.start + j.i as u64 * 32, Some(j.words)) {
+                Stamp::Done => State::Done,
+                Stamp::Owed => State::Deferred,
+                Stamp::Nothing | Stamp::Retry => State::Open,
+            };
+            heap.seen[j.i] = (j.words, state);
+        }
+        jobs.iter().map(|j| j.i).filter(|&i| i < 3).collect()
+    };
+    assert_eq!(stamp_all(&mut heap), [0, 1, 2]);
+    assert_eq!((addr_at(0), addr_at(1)), (a + 0x40, b + 0x80), "no import yet: the title's pointers");
+    assert_eq!(addr_at(2), 0x6000_0020);
+    assert!(stamp_all(&mut heap).is_empty(), "all three are Done");
+
+    let covered = |n: &str| {
+        let mut out = Vec::new();
+        crate::list::stamp_index::fields_for_test(&mut out);
+        out.iter().find(|(k, _)| k == n).map_or(0, |(_, v)| *v)
+    };
+    let before = covered("stamp_index.covered");
+    // A physical window lands over `a` (nothing was imported there).
+    hold_chunk(&crate::phys::Place { va_lo: a, va_hi: a + 4096, buffer: 0xA1, device: 0x7000_0000, into: 0 });
+    assert_eq!(stamp_all(&mut heap), [0], "only the slot whose bytes the window covers");
+    assert_eq!(addr_at(0), 0x7000_0040, "the window's device address");
+    // An import of `b` and the page after it (nothing there before either).
+    hold_import(b, 8192, 0xB1, 0x8000_0000);
+    assert_eq!(stamp_all(&mut heap), [1]);
+    assert_eq!(addr_at(1), 0x8000_0080);
+    assert_eq!(addr_at(2), 0x6000_0020, "a slot of an import that did not move is untouched");
+    assert_eq!(covered("stamp_index.covered") - before, 2);
+    assert!(stamp_all(&mut heap).is_empty());
+    // A moved import (a window re-placed over `c` at another device address)
+    // is a retire, not a cover: the slot is stamped again all the same.
+    hold_chunk(&crate::phys::Place { va_lo: c, va_hi: c + 4096, buffer: 0xC2, device: 0x6800_0000, into: 0 });
+    assert_eq!(stamp_all(&mut heap), [2]);
+    assert_eq!(addr_at(2), 0x6800_0020);
+    assert_eq!(covered("stamp_index.covered") - before, 2);
+
+    for (v, n) in [(a, 4096), (b, 8192), (c, 4096)] {
+        retire_imports(v, v + n);
+    }
+    RANGE.0.store(0, Ordering::Relaxed);
+    RANGE.1.store(0, Ordering::Relaxed);
+    RETRY.lock().clear();
+}

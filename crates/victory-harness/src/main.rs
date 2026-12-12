@@ -31,7 +31,9 @@ mod hot_shaders;
 mod idle_probe;
 mod lit_clock;
 mod pending_at;
+mod report_waits;
 mod profile_fold;
+mod guest_images;
 mod profiler;
 mod vram_watch;
 mod ab_misses;
@@ -41,9 +43,21 @@ mod kernel_events;
 mod kernel_fault;
 mod footprint;
 mod lit_world;
+mod pass_channels;
+mod srv_mapping;
+mod rereport;
+mod history;
+mod pipe_key;
+mod report_score;
+mod scoreboard;
+mod tax;
+mod tax_find;
+mod tax_native;
+mod tax_spirv;
 mod perf;
 mod perf_frame;
 mod perf_log;
+mod queue_timeline;
 mod thread_cpu;
 mod picture;
 mod picture_diff;
@@ -140,7 +154,21 @@ fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("gpu-check") {
         return gpu_guard::preflight();
     }
+    // Offline report modes (`--tax DIR`, `--history [N]`, `--history-add DIR...`): no run.
+    if let Some(done) = report_score::dispatch() {
+        return done;
+    }
     let options = cli::parse(std::env::args_os().skip(1))?;
+    if let Some(dir) = &options.rereport {
+        let score = report_score::rereport_lines(dir, options.vs.as_deref());
+        for line in score.iter().take_while(|l| !l.starts_with("tax ")).chain(&rereport::lines(dir, options.vs.as_deref())) {
+            println!("{line}");
+        }
+        for line in score.iter().skip_while(|l| !l.starts_with("tax ")) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     if options.build {
         let t0 = std::time::Instant::now();
         let output = std::process::Command::new("nix")

@@ -255,3 +255,126 @@ fn the_switch_off_keeps_every_expansion() {
     assert!(!plain);
     assert_eq!(got, expansion(fa, fc).to_bits());
 }
+
+/// `VICTORY_LIFT_LEGACY_WIDE=1` on for the rest of this test's process.
+fn wide_on() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LIFT_LEGACY_WIDE", "1") };
+}
+
+/// A product of two nonzero factors that rounds to zero: the one case where the
+/// lifted forms may give `+0.0` for the expansion's `-0.0`.
+fn underflows(a: f32, c: f32) -> bool {
+    a != 0.0 && c != 0.0 && a * c == 0.0
+}
+
+#[test]
+fn wide_lift_matches_the_expansion_and_the_reference() {
+    wide_on();
+    let vals = values();
+    let mut bad = Vec::new();
+    let mut lifted = 0;
+    for &x in &vals {
+        for &y in &vals {
+            for (a, c) in [(Kind::Const(x), Kind::Unknown(y)), (Kind::Unknown(x), Kind::Const(y))] {
+                let (got, plain, fa, fc) = run_mul(a, c);
+                // One finite nonzero factor: lifted, whatever the other holds.
+                let fin_nz =
+                    |k: Kind, f: f32| matches!(k, Kind::Const(_)) && f.is_finite() && f.abs() >= f32::MIN_POSITIVE;
+                if (fin_nz(a, fa) || fin_nz(c, fc)) && !plain {
+                    bad.push(format!("{a:?} * {c:?}: one factor finite and nonzero, not lifted"));
+                }
+                lifted += usize::from(plain);
+                let exp = expansion(fa, fc).to_bits();
+                if !underflows(fa, fc) && !float_bits_eq(got, exp) {
+                    bad.push(format!("{a:?} * {c:?} plain={plain}: got {got:#x} expansion {exp:#x}"));
+                }
+                let want = mul_legacy(fa, fc).to_bits();
+                if !denormal_involved(fa, fc) && !float_bits_eq(got, want) {
+                    bad.push(format!("{a:?} * {c:?} plain={plain}: got {got:#x} want {want:#x}"));
+                }
+            }
+        }
+    }
+    assert!(lifted > 200, "patterns lift: {lifted}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn wide_lift_squares_one_register() {
+    wide_on();
+    let mut bad = Vec::new();
+    // neg/abs bits per operand: x*x, -x*-x, |x|*|x| stay plain; x*-x, |x|*x add +0.0.
+    let mods = [(0, 0), (3, 0), (0, 3), (1, 0), (2, 0), (0, 1), (0, 2)];
+    for &x in &values() {
+        for &(neg, abs) in &mods {
+            let (mut prog, fx) = Kind::Unknown(x).make(4, 6);
+            prog.push(vop3m(0x107, DST, [V4, V4, 0], Mods { neg, abs, ..Mods::default() }));
+            let before = local_counts();
+            let got = run_emitted(&prog);
+            let plain = local_counts()[1] - before[1] == 1;
+            let side = |bit: u32| {
+                let v = if abs >> bit & 1 != 0 { fx.abs() } else { fx };
+                if neg >> bit & 1 != 0 { -v } else { v }
+            };
+            let (fa, fc) = (side(0), side(1));
+            if !plain {
+                bad.push(format!("{x:#x} neg={neg} abs={abs}: one register, not lifted"));
+            }
+            let exp = expansion(fa, fc).to_bits();
+            if !underflows(fa, fc) && !float_bits_eq(got, exp) {
+                bad.push(format!("{x:#x} neg={neg} abs={abs}: got {got:#x} expansion {exp:#x}"));
+            }
+            let want = mul_legacy(fa, fc).to_bits();
+            if !denormal_involved(fa, fc) && !float_bits_eq(got, want) {
+                bad.push(format!("{x:#x} neg={neg} abs={abs}: got {got:#x} want {want:#x}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn wide_lift_mads_match_the_legacy_mad() {
+    wide_on();
+    let vals = values();
+    let mut bad = Vec::new();
+    let mut lifted = 0;
+    for &x in &vals {
+        for &y in &vals {
+            for &d in &[0u32, 0x8000_0000, 0x3fc0_0000, 0x7fc0_0000, 0xff80_0000] {
+                for (a, c) in [(Kind::Const(x), Kind::Unknown(y)), (Kind::Unknown(x), Kind::Const(y))] {
+                    let (prog, fa, fc) = mad_program(a, c, d);
+                    let before = local_counts();
+                    let got = run_emitted(&prog);
+                    lifted += usize::from(local_counts()[3] - before[3] == 1);
+                    let fd = f32::from_bits(d);
+                    let want = if fa == 0.0 || fc == 0.0 { 0.0 + fd } else { fa.mul_add(fc, fd) };
+                    if !underflows(fa, fc) && !float_bits_eq(got, want.to_bits()) {
+                        bad.push(format!("{a:?} * {c:?} + {d:#x}: got {got:#x} want {:#x}", want.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(lifted > 200, "mads lift: {lifted}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn wide_lift_still_refuses_what_it_cannot_prove() {
+    wide_on();
+    for (a, c) in [
+        (Kind::Unknown(0x3f80_0000), Kind::Unknown(0x4000_0000)),
+        (Kind::Const(0), Kind::Unknown(0x7f80_0000)),
+        (Kind::Const(1), Kind::Unknown(0x7f80_0000)),
+        (Kind::Const(0x7f80_0000), Kind::Unknown(0)),
+        (Kind::Const(0x7fc0_0000), Kind::Unknown(0)),
+        (Kind::CvtU(3), Kind::Unknown(0x7f80_0000)),
+        (Kind::Clamped(0x3f00_0000), Kind::Unknown(0)),
+    ] {
+        let (got, plain, fa, fc) = run_mul(a, c);
+        assert!(!plain, "{a:?} * {c:?} must not lift");
+        assert!(float_bits_eq(got, expansion(fa, fc).to_bits()), "{a:?} * {c:?}: got {got:#x}");
+    }
+}

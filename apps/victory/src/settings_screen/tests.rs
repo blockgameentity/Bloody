@@ -174,6 +174,7 @@ fn layout_page(rig: &Rig) -> (f32, f32) {
     let p = rig.screen.layout(0).page;
     let pill = victory_vulkan::overlay::pill_rect(
         victory_vulkan::overlay::DiagramRect { x: p.x, y: p.y, w: p.w, h: p.h },
+        rig.keybinds.effective_style(),
         victory_vulkan::overlay::ControlId::A,
     );
     (pill.x + pill.w * 0.5, pill.y + pill.h * 0.5)

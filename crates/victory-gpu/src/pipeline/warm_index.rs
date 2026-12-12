@@ -18,18 +18,48 @@ use std::path::{Path, PathBuf};
 use super::hot_pipelines::Entry;
 
 const FILE: &str = "warm-spirv.idx";
-const CACHE_FILES: [&str; 2] = ["pipeline.cache", "compute/pipeline.cache"];
 /// Bumped when something outside the SPIR-V changes what a pipeline compiles
 /// to (layout building, pipeline state, linking).
 const STATE_VERSION: &str = "warm-state-1";
 
-/// Switches that change a pipeline without changing its SPIR-V.
+/// Switches that change a pipeline without changing its SPIR-V: what is built
+/// (GPL parts or whole pipelines, mesh or its compute form), the layout
+/// (`VICTORY_PTR_CHECK`), or the create flags the driver keys its cache by
+/// (`VICTORY_SHADER_STATS` / `VICTORY_SASS_DUMP` add capture flags,
+/// `VICTORY_PIPELINE_BINARIES` another create path). The translator build is
+/// deliberately not here: equal SPIR-V under a new translator is the same
+/// pipeline to the driver.
+const SALT_VARS: [&str; 6] = [
+    "VICTORY_GPL",
+    "VICTORY_MESH_SHADERS",
+    "VICTORY_PTR_CHECK",
+    "VICTORY_SHADER_STATS",
+    "VICTORY_PIPELINE_BINARIES",
+    "VICTORY_SASS_DUMP",
+];
+
 fn salt() -> String {
-    let mut s = format!("{STATE_VERSION} wave={}", victory_shader::emit::host_max_wave());
-    for name in ["VICTORY_GPL", "VICTORY_MESH_SHADERS", "VICTORY_PTR_CHECK"] {
-        s.push_str(&format!(" {name}={}", std::env::var(name).unwrap_or_default()));
+    salt_of(victory_shader::emit::host_max_wave(), |name| std::env::var(name).ok())
+}
+
+/// [`salt`] for a host wave width and an environment.
+pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
+    let mut s = format!("{STATE_VERSION} wave={wave}");
+    for name in SALT_VARS {
+        let value = get(name).unwrap_or_default();
+        // Only whether a dump directory is set changes the flags, not its path.
+        let value = if name == "VICTORY_SASS_DUMP" { u8::from(!value.is_empty()).to_string() } else { value };
+        s.push_str(&format!(" {name}={value}"));
     }
     s
+}
+
+/// The key of a compute pipeline from its translation: the key [`entry_key`]
+/// gives an `Entry::Compute`, so `victory precompile`'s giant warm and
+/// `translate --warm-pipelines` share one index.
+pub fn compute_key(spirv: &[u8], interface: Vec<u8>) -> String {
+    let state = state_text(&Entry::Compute { hash: String::new() });
+    key(&salt(), &state, &[Stage { stage: "compute", spirv, interface }])
 }
 
 /// What a stage contributes to a pipeline key.
@@ -106,34 +136,17 @@ pub fn entry_key(
     Some(Ok(key(&salt, &state, &stages)))
 }
 
-/// `header hex : length` of each cache file, `-` when absent.
+/// `header hex : length` of each cache file, `-` when absent. The header's
+/// data-length field is not part of it (`victory_vulkan::cache_identity`): it
+/// moved with every save, so any grown cache threw the whole index away and
+/// every warm logged `unchanged=0`.
 pub fn identity(dir: &Path) -> String {
-    CACHE_FILES
-        .iter()
-        .map(|rel| {
-            let p = dir.join(rel);
-            let (Ok(mut f), Ok(meta)) = (std::fs::File::open(&p), std::fs::metadata(&p)) else {
-                return "-".to_owned();
-            };
-            let mut head = [0u8; 32];
-            let _ = std::io::Read::read(&mut f, &mut head);
-            format!("{}:{}", head.iter().map(|b| format!("{b:02x}")).collect::<String>(), meta.len())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    victory_vulkan::cache_identity::identity(dir)
 }
 
-/// Same files, same headers, no file shorter than when the index was written.
+/// Same files, same stable headers, no file shorter than when the index was written.
 pub fn identity_holds(recorded: &str, now: &str) -> bool {
-    let (a, b): (Vec<&str>, Vec<&str>) = (recorded.split(' ').collect(), now.split(' ').collect());
-    a.len() == b.len()
-        && a.iter().zip(&b).all(|(r, n)| match (r.split_once(':'), n.split_once(':')) {
-            (Some((rh, rl)), Some((nh, nl))) => {
-                rh == nh && nl.parse::<u64>().unwrap_or(0) >= rl.parse::<u64>().unwrap_or(u64::MAX)
-            }
-            (None, None) => r == n,
-            _ => false,
-        })
+    victory_vulkan::cache_identity::holds(recorded, now)
 }
 
 /// Loads the keys in `dir`'s index while its identity holds.
@@ -259,6 +272,58 @@ mod tests {
         assert!(!identity_holds("ab:100 -", "ab:99 -"));
         assert!(!identity_holds("ab:100 -", "- -"));
         assert!(!identity_holds("ab:100", "ab:100 -"));
+    }
+
+    #[test]
+    fn salt_names_create_flag_switches_but_not_the_translator() {
+        let _serial = crate::test_serial::lock();
+        let plain = salt_of(32, |_| None);
+        assert_eq!(plain, salt_of(32, |_| None));
+        assert_ne!(plain, salt_of(64, |_| None), "wave width");
+        let stats = salt_of(32, |k| (k == "VICTORY_SHADER_STATS").then(|| "1".into()));
+        assert_ne!(plain, stats, "capture-statistics flag is in the driver's key");
+        let d1 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/a".into()));
+        let d2 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/b".into()));
+        assert_eq!(d1, d2, "the dump path is not a pipeline property");
+        assert_ne!(plain, d1);
+        assert!(!plain.contains(victory_shaders::fast_cache::TRANSLATOR_HASH));
+    }
+
+    #[test]
+    fn compute_key_equals_the_entry_key_of_a_compute_entry() {
+        let _serial = crate::test_serial::lock();
+        let c: HashMap<String, Vec<u8>> = [("aaaaaaaaaaaaaaaa".to_owned(), vec![5u8])].into();
+        let e = Entry::Compute { hash: "aaaaaaaaaaaaaaaa".into() };
+        let via_entry = entry_key(&e, &c, "t1", |_, c| Some((vec![c[0], 1], vec![3]))).unwrap().unwrap();
+        assert_eq!(compute_key(&[5, 1], vec![3]), via_entry);
+        assert_ne!(compute_key(&[5, 2], vec![3]), via_entry);
+    }
+
+    #[test]
+    fn an_index_survives_a_grown_cache_file() {
+        let _serial = crate::test_serial::lock();
+        let done: HashSet<String> = ["k1".to_owned()].into();
+        let dir = std::env::temp_dir().join(format!("warm-idx-grow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("compute")).unwrap();
+        // Our header with a data length that moves on every save.
+        let file = |len: u64| {
+            let mut b = b"VICTORIA".to_vec();
+            b.extend_from_slice(&1u32.to_ne_bytes());
+            b.extend_from_slice(&7u64.to_ne_bytes());
+            b.extend_from_slice(&len.to_ne_bytes());
+            b.extend_from_slice(&[0x20, 0, 0, 0, 1, 0, 0, 0]);
+            b.resize(28 + len as usize, 0xcd);
+            b
+        };
+        std::fs::write(dir.join("pipeline.cache"), file(100)).unwrap();
+        std::fs::write(dir.join("compute/pipeline.cache"), file(1000)).unwrap();
+        save(&dir, &done).unwrap();
+        std::fs::write(dir.join("compute/pipeline.cache"), file(5000)).unwrap();
+        assert_eq!(load(&dir), done, "a checkpoint or a game load grew the compute cache");
+        std::fs::write(dir.join("compute/pipeline.cache"), file(10)).unwrap();
+        assert!(load(&dir).is_empty(), "a smaller cache lost entries");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -260,9 +260,9 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
                 Val::Int(if op == 343 { bits.trailing_zeros() } else { 63u32.wrapping_sub(bits.leading_zeros()) })
             })
             .collect(),
-        // Shuffle, ShuffleXor, ShuffleUp, ShuffleDown; QuadBroadcast (366), QuadSwap (367).
-        345..=348 | 366 | 367 => {
-            let values = by_lane(invs, if op >= 366 { 3 } else { 3 });
+        // Shuffle, ShuffleXor, ShuffleUp, ShuffleDown; QuadBroadcast (365), QuadSwap (366).
+        345..=348 | 365 | 366 => {
+            let values = by_lane(invs, 3);
             tangle
                 .iter()
                 .map(|&k| {
@@ -273,7 +273,7 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
                         346 => own ^ x,
                         347 => own.wrapping_sub(x),
                         348 => own.wrapping_add(x),
-                        366 => own & !3 | x,
+                        365 => own & !3 | x,
                         _ => own ^ (x + 1),
                     };
                     values.get(&from).cloned().unwrap_or_else(|| {
@@ -282,6 +282,55 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
                         }
                         arg(invs, k, 3)
                     })
+                })
+                .collect()
+        }
+        // Arithmetic (IAdd..BitwiseXor): Reduce, InclusiveScan, ExclusiveScan over the active lanes.
+        349..=361 => {
+            let vals: Vec<Val> = tangle.iter().map(|&k| arg(invs, k, 4)).collect();
+            let fold = |a: &Val, b: &Val| -> Val {
+                let bits = |v: &Val| match v {
+                    Val::Float(f) => f.to_bits(),
+                    other => other.u(),
+                };
+                let (x, y) = (bits(a), bits(b));
+                let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+                let float = |r: f32| Val::Float(r);
+                match op {
+                    349 => Val::Int(x.wrapping_add(y)),
+                    350 => float(fx + fy),
+                    351 => Val::Int(x.wrapping_mul(y)),
+                    352 => float(fx * fy),
+                    353 => Val::Int((x as i32).min(y as i32) as u32),
+                    354 => Val::Int(x.min(y)),
+                    355 => float(fx.min(fy)),
+                    356 => Val::Int((x as i32).max(y as i32) as u32),
+                    357 => Val::Int(x.max(y)),
+                    358 => float(fx.max(fy)),
+                    359 => Val::Int(x & y),
+                    360 => Val::Int(x | y),
+                    _ => Val::Int(x ^ y),
+                }
+            };
+            let total = vals.iter().skip(1).fold(vals[0].clone(), |a, b| fold(&a, b));
+            (0..tangle.len())
+                .map(|n| match o[3] {
+                    0 => total.clone(),
+                    1 => vals[1..=n].iter().fold(vals[0].clone(), |a, b| fold(&a, b)),
+                    _ => {
+                        let identity = match op {
+                            349 | 357 | 360 | 361 => Val::Int(0),
+                            350 => Val::Float(0.0),
+                            351 => Val::Int(1),
+                            352 => Val::Float(1.0),
+                            353 => Val::Int(i32::MAX as u32),
+                            354 | 359 => Val::Int(u32::MAX),
+                            355 => Val::Float(f32::INFINITY),
+                            356 => Val::Int(i32::MIN as u32),
+                            _ => Val::Float(f32::NEG_INFINITY),
+                        };
+                        vals[..n].iter().fold(identity, |a, b| fold(&a, b))
+                    }
                 })
                 .collect()
         }

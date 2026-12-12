@@ -130,6 +130,10 @@ pub fn run(
         println!("compute        {} giants (SPIR-V > 1 MiB), {refused} did not translate", kept.len());
         list = kept;
     }
+    // Same SPIR-V + state as a pipeline already built (under any translator build): no driver call.
+    let (kept, unchanged) = compute_warm::skip_built(std::mem::take(&mut list), cores);
+    println!("compute        {unchanged} unchanged: same SPIR-V + state already in the built index");
+    list = kept;
     compute_warm::order_biggest_first(&mut list);
     if let Some(n) = limit {
         list.truncate(n);

@@ -293,7 +293,7 @@ fn view_from(
     shape: ViewShape,
 ) -> Option<u64> {
     let rel = base.saturating_sub(target.mip_shift);
-    if !shape.is_plain() {
+    if shape.own_view() {
         return super::shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape);
     }
     if plane == Plane::Default && view_dxgi != 0 {

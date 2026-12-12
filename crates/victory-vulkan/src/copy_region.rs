@@ -53,6 +53,22 @@ pub fn region(r: &ImageRegion) -> vk::ImageCopy {
         })
 }
 
+/// The texel-block extents `((width, height) of the source, of the destination)` when
+/// `vkCmdCopyImage` may copy between the two raw `VkFormat`s: both colour and the same
+/// texel-block size in bytes (`R32G32B32A32_UINT` and `BC7`, `R16G16B16A16_UINT` and `BC1`:
+/// "size-compatible" formats). `None` otherwise: a copy between colour formats of different
+/// block sizes is invalid, which [`crate::format::copy_image_formats_compatible`] does not check.
+pub fn size_compatible(from: i32, to: i32) -> Option<((u32, u32), (u32, u32))> {
+    let (a, b) = (vk::Format::from_raw(from), vk::Format::from_raw(to));
+    let colour = vk::ImageAspectFlags::COLOR;
+    if crate::format::aspect(a) != colour || crate::format::aspect(b) != colour {
+        return None;
+    }
+    let (ax, ay, a_bytes) = crate::footprint::block_size(a)?;
+    let (bx, by, b_bytes) = crate::footprint::block_size(b)?;
+    (a_bytes == b_bytes).then_some(((ax, ay), (bx, by)))
+}
+
 /// Records the copy. A pass must not be open (the stream closes it first).
 ///
 /// The source is taken as written by whatever wrote it last (a compute pass
@@ -103,11 +119,7 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
     ];
     commands.barrier(&before);
     commands.copy_image_regions(r.from, r.to, &[region(r)]);
-    crate::target_layout::set_writer(
-        r.to,
-        L::GENERAL,
-        crate::target_layout::TargetWriter::TRANSFER,
-    );
+    crate::target_layout::set_writer(r.to, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
     let to_aspect = crate::format::aspect(r.to_format);
     let attach_access = if to_aspect.contains(vk::ImageAspectFlags::COLOR) {
         A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE
@@ -128,13 +140,55 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
             | A::TRANSFER_WRITE
             | attach_access,
     };
-    commands.barrier(&[after]);
+    // The source is read by the copy and the title's next work may write it
+    // again (the compressor's scratch texture takes the next texture right
+    // after): that write must not start before the read ends (write after read).
+    // It goes back to the layout it is tracked in.
+    let source_after = Barrier::Image {
+        image: r.from,
+        aspect: crate::format::aspect(r.from_format),
+        from: L::GENERAL,
+        to: src_from,
+        src: S::ALL_TRANSFER,
+        dst: S::ALL_COMMANDS,
+        src_access: A::NONE,
+        dst_access: A::NONE,
+    };
+    commands.barrier(&[after, source_after]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ash::vk::Handle;
+
+    #[test]
+    fn size_compatible_pairs_formats_of_one_block_size() {
+        let f = |v: vk::Format| v.as_raw();
+        // The title's compressor: 16-byte blocks as RGBA32 texels, 8-byte ones as RGBA16.
+        assert_eq!(
+            size_compatible(f(vk::Format::R32G32B32A32_UINT), f(vk::Format::BC7_UNORM_BLOCK)),
+            Some(((1, 1), (4, 4)))
+        );
+        assert_eq!(
+            size_compatible(f(vk::Format::R16G16B16A16_UINT), f(vk::Format::BC1_RGBA_UNORM_BLOCK)),
+            Some(((1, 1), (4, 4)))
+        );
+        assert_eq!(
+            size_compatible(f(vk::Format::BC7_SRGB_BLOCK), f(vk::Format::R32G32B32A32_UINT)),
+            Some(((4, 4), (1, 1)))
+        );
+        // Different block sizes, and depth, are refused.
+        let refused = [
+            (vk::Format::R32G32B32A32_UINT, vk::Format::BC1_RGBA_UNORM_BLOCK),
+            (vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_UINT),
+            (vk::Format::D32_SFLOAT, vk::Format::R32_UINT),
+        ];
+        for (a, b) in refused {
+            assert_eq!(size_compatible(f(a), f(b)), None, "{a:?} -> {b:?}");
+        }
+        assert!(size_compatible(f(vk::Format::R8G8B8A8_UNORM), f(vk::Format::R32_UINT)).is_some());
+    }
 
     #[test]
     fn the_region_names_both_subresources_and_the_sources_extent() {

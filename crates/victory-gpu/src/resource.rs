@@ -282,6 +282,10 @@ pub(crate) struct AllocationInfo {
 }
 
 mod snapshot;
+#[path = "resource/import_cache.rs"]
+mod import_cache;
+pub(crate) use import_cache::{stamp_device_address, tables_generation};
+mod overlay;
 pub(crate) use snapshot::{ImportRange, import_ranges, read_mirror};
 
 #[cfg(test)]
@@ -965,6 +969,16 @@ fn place<'a>(
 static MIRRORS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64)>>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
 
+/// One step per write guard of [`MIRRORS`], taken as it is acquired (see
+/// `crate::held::TrackedRw::generation`; `import_cache` keys on both).
+static MIRRORS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mirrors_write() -> parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>> {
+    let guard = MIRRORS.write();
+    MIRRORS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    guard
+}
+
 /// Counts a view whose address is in no mirrored heap, and names the first
 /// few: a bind dropped here is a draw that reads nothing, so the address is
 /// the whole diagnosis.
@@ -1011,8 +1025,13 @@ pub(crate) fn apply_deferred_retracts() {
         DEFERRED_COUNT.store(0, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *q)
     };
+    for &(va, len) in &list {
+        overlay::remove(&mut all, va, va + len);
+    }
+    drop(all);
+    // A slot restamped between the retract and now took the old window's address.
     for (va, len) in list {
-        all.remove(va..va + len);
+        crate::list::heap_roots::on_import_retired(va, va + len);
     }
 }
 
@@ -1114,7 +1133,11 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     if retired_held > 0 || retire_start < start || retire_end > end {
         crate::list::table_cache::bump_generation();
     }
-    crate::list::heap_roots::on_import_retired(retire_start, retire_end);
+    // Each removed import's whole range changed its device address, not only the
+    // remapped pages: a slot stamped from anywhere in it is stale (`stamp_index`).
+    for r in &ranges {
+        crate::list::heap_roots::on_import_retired(r.start, r.end);
+    }
     ranges.len() as u64
 }
 
@@ -1135,6 +1158,7 @@ fn register_import(
     let end = base.saturating_add(bytes);
     let mut retired = Vec::new();
     let displaced;
+    let (gaps, hit): (Vec<(u64, u64)>, Vec<(u64, u64)>);
     {
         let mut all = IMPORTS.write();
         let mut held = IMPORT_HELD.write();
@@ -1143,6 +1167,8 @@ fn register_import(
             .map(|(r, &v)| (r.clone(), v))
             .collect();
         displaced = !overlaps.is_empty();
+        gaps = overlay::uncovered(overlaps.iter().map(|(r, _)| r.clone()), base, end);
+        hit = overlaps.iter().map(|(r, _)| (r.start.max(base), r.end.min(end))).collect();
         let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
         for (r, (old_buf, old_dev, old_into)) in overlaps {
             if r.end > end {
@@ -1150,6 +1176,14 @@ fn register_import(
                 suffix = Some((end..r.end, (old_buf, old_dev + delta, old_into + delta)));
             }
             if r.start == base {
+                // The old import at `base` is replaced below (`held.insert(base, ..)`), but a
+                // tail of it past `end` stays in the table as the suffix: it keeps the memory
+                // alive, or that suffix names freed memory once the old one is released.
+                if r.end > end
+                    && let Some(old_h) = held.get(&base).cloned()
+                {
+                    held.insert(end, old_h);
+                }
                 continue;
             }
             if r.start > base {
@@ -1178,8 +1212,14 @@ fn register_import(
     for old in retired {
         crate::remap::retire_unlisted(old, 0);
     }
-    if displaced {
-        crate::list::heap_roots::on_import_retired(base, end);
+    for (lo, hi) in hit {
+        crate::list::heap_roots::on_import_retired(lo, hi);
+    }
+    // Where no import was, a stamp wrote the title's own pointer
+    // (`device_address_of`'s answer then), which the guard refuses: those slots
+    // are stamped again too (`bs3`: 38 slots held such a pointer).
+    for (lo, hi) in gaps {
+        crate::list::heap_roots::on_import_covered(lo, hi);
     }
     displaced
 }
@@ -1187,25 +1227,21 @@ fn register_import(
 /// Registers `bytes` at `base` as a range a shader can read, and keeps the
 /// `VkDeviceMemory` and buffer alive for the run.
 pub(crate) fn hold_import(base: u64, bytes: u64, buffer: u64, device: u64) {
-    if bytes == 0 {
-        return;
-    }
-    let end = base.saturating_add(bytes);
-    IMPORTS.write().insert(base..end, (buffer, device, 0));
-    IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
-    IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+    hold_import_at(base, bytes, buffer, device, 0);
 }
 
 /// Registers `bytes` at `base` as `into` bytes into `buffer`, whose device address there is
-/// `device` (a replay's device-local copy of captured memory).
+/// `device` (a replay's device-local copy of captured memory). Slots stamped from what
+/// changed device address (an import displaced, or no import at all) are stamped again.
 pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, into: u64) {
     if bytes == 0 {
         return;
     }
     let end = base.saturating_add(bytes);
-    IMPORTS.write().insert(base..end, (buffer, device, into));
+    let (moved, _) = overlay::insert(&mut IMPORTS.write(), None, base, end, (buffer, device, into));
     IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+    overlay::report(moved);
 }
 
 /// Removes every import window that names `buffer` (a retired chunk) and restamps descriptors
@@ -1230,12 +1266,20 @@ pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
 /// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
 /// chunk outlives every remap, and a remap only removes this entry.
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
-    IMPORTS.write().insert(
-        place.va_lo..place.va_hi,
-        (place.buffer, place.device, place.into),
-    );
+    // A window over part of another import keeps that import's tail right and its
+    // memory held; slots stamped from what the window moved are stamped again.
+    let (moved, orphans) = {
+        let mut all = IMPORTS.write();
+        let mut held = IMPORT_HELD.write();
+        let value = (place.buffer, place.device, place.into);
+        overlay::insert(&mut all, Some(&mut *held), place.va_lo, place.va_hi, value)
+    };
     IMPORT_MIN.fetch_min(place.va_lo, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(place.va_hi, std::sync::atomic::Ordering::Release);
+    for h in orphans {
+        crate::remap::retire_unlisted(h, 0);
+    }
+    overlay::report(moved);
 }
 
 /// The base of the imported range `address` sits in, for its offset.
@@ -1365,6 +1409,13 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
         .map(|(range, &(buffer, _, into))| (buffer, address - range.start + into))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: no import is made on this thread (what a stamp sees when nothing
+    /// can be imported), and no Vulkan device is opened for one.
+    pub(crate) static NO_IMPORT_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Imports the page range starting at `address` -- the title's own memory --
 /// and answers the buffer a bind can name.
 ///
@@ -1374,6 +1425,10 @@ fn imported_place(address: u64) -> Option<(u64, u64)> {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
+    #[cfg(test)]
+    if NO_IMPORT_TEST.with(std::cell::Cell::get) {
+        return None;
+    }
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -1601,6 +1656,10 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    #[cfg(test)]
+    if NO_IMPORT_TEST.with(std::cell::Cell::get) {
+        return None;
+    }
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
@@ -2098,7 +2157,7 @@ impl Memory {
         };
         let base = ptr.as_ptr() as u64;
         if placement.size > 0 {
-            MIRRORS.write().insert(
+            mirrors_write().insert(
                 base..base.saturating_add(placement.size),
                 (placement.buffer, placement.device_address),
             );
@@ -2182,7 +2241,7 @@ impl Memory {
             // CPU pointer a title holds and does arithmetic on -- because that
             // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
             let base = ptr.as_ptr() as u64;
-            MIRRORS.write().insert(
+            mirrors_write().insert(
                 base..base.saturating_add(info.size),
                 (device.buffer, device.device_address),
             );
@@ -2201,7 +2260,7 @@ impl Drop for Memory {
             // (a new allocation the allocator put at the same address) named the destroyed
             // buffer, and a frame capture read unmapped memory (cap7: 15 ranges unreadable).
             let base = self.ptr.as_ptr() as u64;
-            MIRRORS.write().remove(base..base.saturating_add(self.layout.size() as u64));
+            mirrors_write().remove(base..base.saturating_add(self.layout.size() as u64));
             return;
         }
         match (self.attributes, ALLOCATOR.get()) {
@@ -3320,7 +3379,7 @@ pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
 /// heap (`buffer`, `device` address of `va`, `into` = offset of `va` in the
 /// buffer). Descriptors stamped from the old window are restamped.
 pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
-    IMPORTS.write().insert(va..va + len, (buffer, device, into));
+    let _ = overlay::insert(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
     crate::list::heap_roots::on_import_retired(va, va + len);
 }
 
@@ -3330,9 +3389,9 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
 /// the lock's next release when the lock is busy; the cached heap address is dropped at once.
 pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
     if may_wait {
-        IMPORTS.write().remove(va..va + len);
+        overlay::remove(&mut IMPORTS.write(), va, va + len);
     } else if let Some(mut all) = IMPORTS.try_write() {
-        all.remove(va..va + len);
+        overlay::remove(&mut all, va, va + len);
     } else {
         let mut q = DEFERRED_RETRACTS.lock();
         q.push((va, len));

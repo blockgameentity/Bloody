@@ -177,14 +177,26 @@ pub(crate) fn note_graphics(
     topology: u32,
     elements: &[(u32, u32, u32)],
 ) {
-    let entry = Entry::Graphics {
-        color: color.to_vec(),
-        depth,
-        topology,
-        elements: elements.to_vec(),
-        shaders: shaders.iter().map(|s| (s.stage.to_owned(), s.hash().to_owned())).collect(),
-    };
-    tracing::info!("{}", entry.format());
+    tracing::info!("{}", Entry::graphics(shaders, color, depth, topology, elements).format());
+}
+
+impl Entry {
+    /// The graphics entry a bind of `shaders` in this state stands for.
+    pub(crate) fn graphics(
+        shaders: &[Arc<Shader>],
+        color: &[i32],
+        depth: Option<i32>,
+        topology: u32,
+        elements: &[(u32, u32, u32)],
+    ) -> Entry {
+        Entry::Graphics {
+            color: color.to_vec(),
+            depth,
+            topology,
+            elements: elements.to_vec(),
+            shaders: shaders.iter().map(|s| (s.stage.to_owned(), s.hash().to_owned())).collect(),
+        }
+    }
 }
 
 /// Logs a compute compile being started.

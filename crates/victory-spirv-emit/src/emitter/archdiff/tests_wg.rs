@@ -24,9 +24,11 @@ pub fn first_divergence(e: &Entry, seed: u64, host: u32, stride: usize) -> Optio
         wg::compare(&program, seed, host, Some(&live))
     };
     let stride = stride.max(1);
-    for k in (0..list.len()).step_by(stride) {
+    // `ARCHDIFF_FROM=<k>`: start the scan at instruction k (past a divergence already explained).
+    let from = env_usize("ARCHDIFF_FROM", 0).min(list.len());
+    for k in (from..list.len()).step_by(stride) {
         if let WgVerdict::Mismatch(m) = cut(k) {
-            for j in k.saturating_sub(stride - 1)..k {
+            for j in k.saturating_sub(stride - 1).max(from)..k {
                 if let WgVerdict::Mismatch(m) = cut(j) {
                     return Some((j, m));
                 }
@@ -54,6 +56,19 @@ fn wg_explain() {
                 other => println!("  whole seed {s}: {other:?}"),
             }
         }
+        // `ARCHDIFF_CUT=<k>`: the verdict of the prefix ending after instruction k alone.
+        if let Some(k) = std::env::var("ARCHDIFF_CUT").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let k = k.min(list.len() - 1);
+            let program = archive::end_after(&e.program, &list, k);
+            // `ARCHDIFF_LIVE=V14,V11,S3`: the registers compared (a pixel program's export sources).
+            let live = match std::env::var("ARCHDIFF_LIVE") {
+                Ok(v) => v.split(',').filter_map(parse_reg).collect(),
+                Err(_) => archive::read_after(&e.program, list[k].offset),
+            };
+            println!("  cut after #{k} ({:x} {}): live {live:?}", list[k].offset, list[k].text(e.program.wave64));
+            println!("  {:?}", wg::compare(&program, seed, host, Some(&live)));
+            continue;
+        }
         if std::env::var_os("ARCHDIFF_NO_SCAN").is_some() {
             continue;
         }
@@ -68,4 +83,39 @@ fn wg_explain() {
             None => println!("  no prefix diverges"),
         }
     }
+}
+
+/// `V14` / `S3` as a register.
+fn parse_reg(s: &str) -> Option<victory_shader::ir::Reg> {
+    let n = s.get(1..)?.parse().ok()?;
+    match s.as_bytes().first()? {
+        b'V' | b'v' => Some(victory_shader::ir::Reg::V(n)),
+        b'S' | b's' => Some(victory_shader::ir::Reg::S(n)),
+        _ => None,
+    }
+}
+
+/// `ARCHDIFF_CENSUS_CNDMASK=1` (with `ARCHDIFF_STAGE`): how many programs hold a `v_cndmask_b32`
+/// with `abs`/`neg` on a source, the form `VICTORY_CNDMASK_MODS=0` translates without them.
+#[test]
+fn census_cndmask_mods() {
+    let (Some(data), Some(_)) = (archive::open(), std::env::var_os("ARCHDIFF_CENSUS_CNDMASK")) else { return };
+    let (mut programs, mut with, mut sites) = (0, 0, 0);
+    for e in archive::compute(&data, "", usize::MAX) {
+        programs += 1;
+        let Ok(list) = victory_shader::gfx10::decode(&e.program.code) else { continue };
+        let n = list
+            .iter()
+            .filter(|i| i.name() == Some("v_cndmask_b32"))
+            .filter(|i| matches!(i.fields(e.program.wave64), victory_shader::gfx10::Fields::Valu(v) if v.neg | v.abs != 0))
+            .count();
+        if n > 0 {
+            with += 1;
+            sites += n;
+            if with <= 20 {
+                println!("  {} {} ({n})", e.hash, e.name);
+            }
+        }
+    }
+    println!("{with} of {programs} programs, {sites} sites");
 }

@@ -16,14 +16,16 @@ use victory_vulkan::capture::{CmdRec, Opened};
 /// The compute ring offset in force at `(sub, cmd)` (`ARCHDIFF_GRAPHICS=1`: the graphics one).
 fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
     let meta = &open.meta;
+    let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     let (mut ring, mut off, mut dynamic) = (None, None, None);
+    let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     for c in open.submissions.get(sub)?.iter().take(cmd) {
         match c {
-            CmdRec::PushDescriptorBuffer { buffer, offset, compute: true, .. } if meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
+            CmdRec::PushDescriptorBuffer { buffer, offset, compute, .. } if *compute == want && meta.buffers.iter().any(|b| b.handle == *buffer && b.kind == "ring") => {
                 ring = Some(*offset);
             }
-            CmdRec::SetDescriptorOffsets { offsets, compute: true, .. } => off = offsets.first().copied(),
-            CmdRec::BindDescriptorSets { dynamic_offsets, compute: true, .. } if !dynamic_offsets.is_empty() => {
+            CmdRec::SetDescriptorOffsets { offsets, compute, .. } if *compute == want => off = offsets.first().copied(),
+            CmdRec::BindDescriptorSets { dynamic_offsets, compute, .. } if *compute == want && !dynamic_offsets.is_empty() => {
                 dynamic = dynamic_offsets.first().map(|v| u64::from(*v));
             }
             _ => {}
@@ -33,27 +35,44 @@ fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
 }
 
 #[test]
-#[ignore = "needs ARCHDIFF_CAPTURE, ARCHDIFF_SUB, ARCHDIFF_CMD and ARCHDIFF_TABLE"]
+#[ignore = "needs ARCHDIFF_CAPTURE, ARCHDIFF_SUB + ARCHDIFF_CMD (or ARCHDIFF_HASH) and ARCHDIFF_TABLE"]
 fn capture_slots() {
     let var = |n: &str| std::env::var(n).ok();
-    let (Some(path), Some(sub), Some(cmd), Some(table)) = (var("ARCHDIFF_CAPTURE"), var("ARCHDIFF_SUB"), var("ARCHDIFF_CMD"), var("ARCHDIFF_TABLE")) else {
+    let (Some(path), Some(table)) = (var("ARCHDIFF_CAPTURE"), var("ARCHDIFF_TABLE")) else {
         return;
     };
-    let (sub, cmd): (usize, usize) = (sub.parse().expect("ARCHDIFF_SUB"), cmd.parse().expect("ARCHDIFF_CMD"));
     let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    // `ARCHDIFF_HASH=<hash>[:n]`: the n-th dispatch of that compute program, or with `ARCHDIFF_GRAPHICS=1` the
+    // `ARCHDIFF_NTH`-th draw (default 0) under a pipeline holding that stage, in place of `ARCHDIFF_SUB`/`ARCHDIFF_CMD`.
+    let (sub, cmd): (usize, usize) = match (var("ARCHDIFF_SUB"), var("ARCHDIFF_CMD"), var("ARCHDIFF_HASH")) {
+        (Some(s), Some(c), _) => (s.parse().expect("ARCHDIFF_SUB"), c.parse().expect("ARCHDIFF_CMD")),
+        (_, _, Some(h)) if var("ARCHDIFF_GRAPHICS").is_some() => {
+            let nth: usize = var("ARCHDIFF_NTH").and_then(|v| v.parse().ok()).unwrap_or(0);
+            super::capture_ps::nth_draw_of(&open, &h, nth).expect("no draw under a pipeline with that stage")
+        }
+        (_, _, Some(h)) => {
+            let (hash, n) = h.split_once(':').map_or((h.as_str(), 0), |(a, b)| (a, b.parse().expect("ARCHDIFF_HASH n")));
+            dispatch_of(&open, hash, n).unwrap_or_else(|| panic!("no dispatch {n} of {hash}"))
+        }
+        _ => return,
+    };
     let meta = open.meta.clone();
     if std::env::var_os("ARCHDIFF_LIST").is_some() {
         for (i, c) in open.submissions[sub].iter().enumerate().take(cmd + 1) {
             match c {
-                CmdRec::PushDescriptorBuffer { .. } | CmdRec::SetDescriptorOffsets { .. } | CmdRec::BindDescriptorSets { .. } | CmdRec::PushConstants { .. } => println!("  #{i} {c:x?}"),
+                CmdRec::PushDescriptorBuffer { .. } | CmdRec::SetDescriptorOffsets { .. } | CmdRec::BindDescriptorSets { .. } | CmdRec::PushConstants { .. } | CmdRec::Dynamic(_) | CmdRec::BeginTarget { .. } | CmdRec::BindPipeline { .. } | CmdRec::Draw { .. } => println!("  #{i} {c:x?}"),
                 _ => println!("  #{i} {}", c.name()),
             }
         }
     }
     let ring = ring_at(&open, sub, cmd).expect("no ring offset before the command");
     let whole = open.blob(&meta.ring.first().expect("a ring in the capture").section).expect("ring blob");
-    let block: Vec<u64> = whole[ring as usize..(ring as usize + 512).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let block: Vec<u64> = whole[ring as usize..(ring as usize + 1024).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     println!("submission {sub} command {cmd}: {}; ring offset {ring:#x}; block 0..8 {:x?}", open.submissions[sub][cmd].name(), &block[..8.min(block.len())]);
+    // `ARCHDIFF_BLOCK=<i>,<j>,...`: more block slots (60 = the resource heap base, 64.. = packed root constants).
+    for i in std::env::var("ARCHDIFF_BLOCK").unwrap_or_default().split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+        println!("  block[{i}] = {:#x}", block.get(i).copied().unwrap_or(0));
+    }
     let mut ranges: Vec<(u64, u64, String, u64)> = meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base), m.base))).collect();
     ranges.sort();
     let host = open.blob(&meta.host_data_section).unwrap_or_default();
@@ -119,6 +138,50 @@ fn capture_slots() {
             },
         );
         println!("  block[{slot}]={base:#x} +{off:#x} {}: words {w:08x?} -> slot {tex} (enc {enc:#x}): {what}", if uav { "uav" } else { "srv" });
+        println!("      {}", super::capture_ps::describe_t(&w));
+    }
+}
+
+/// `ARCHDIFF_RT=<image handle>`: every pass of the capture that renders into the image, with the
+/// attachment index it has there, and each draw's pipeline, write masks and blend enables.
+#[test]
+#[ignore = "needs ARCHDIFF_CAPTURE and ARCHDIFF_RT"]
+fn capture_rt_writers() {
+    let (Ok(path), Ok(image)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_RT")) else { return };
+    let image = u64::from_str_radix(image.trim_start_matches("0x"), 16).expect("image handle");
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    for (s, sub) in open.submissions.iter().enumerate() {
+        let (mut at, mut pipeline, mut masks, mut blend) = (None, 0u64, Vec::new(), Vec::new());
+        for (i, c) in sub.iter().enumerate() {
+            match c {
+                CmdRec::BeginTarget { color, .. } => {
+                    at = color.iter().position(|a| a.0 == image);
+                    if let Some(k) = at {
+                        let formats: Vec<i32> = color.iter().map(|a| a.2).collect();
+                        println!("sub {s} #{i}: pass with the image as attachment {k} of formats {formats:?}");
+                    }
+                }
+                CmdRec::EndRendering => at = None,
+                CmdRec::BindPipeline { compute: false, pipeline: p, .. } => pipeline = *p,
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::WriteMask { masks: m, .. }) => masks.clone_from(m),
+                CmdRec::Dynamic(victory_vulkan::capture::cmd::DynRec::BlendEnable { enable, .. }) => blend.clone_from(enable),
+                CmdRec::Draw { .. }
+                | CmdRec::DrawIndexed { .. }
+                | CmdRec::DrawIndirect { .. }
+                | CmdRec::DrawIndirectCount { .. }
+                | CmdRec::DrawMeshTasks { .. }
+                | CmdRec::DrawMeshTasksIndirect { .. }
+                | CmdRec::DrawMeshTasksIndirectCount { .. }
+                | CmdRec::MultiDraw { .. }
+                | CmdRec::MultiDrawIndexed { .. } => {
+                    if let Some(k) = at {
+                        let shaders = open.meta.pipelines.iter().find(|p| p.handle == pipeline).map(|p| p.label.clone()).unwrap_or_default();
+                        println!("  #{i} {} pipeline {pipeline:#x} {shaders} mask {:x?} blend {:?}", c.name(), masks.get(k), blend.get(k));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -364,4 +427,26 @@ fn capture_image_texels() {
             println!("  {} distinct; top {:x?}", top.len(), &top[..top.len().min(20)]);
         }
     }
+}
+
+/// `(submission, command)` of the `want`-th dispatch of the compute program `hash`.
+fn dispatch_of(open: &Opened<File>, hash: &str, want: usize) -> Option<(usize, usize)> {
+    let mut seen = 0usize;
+    for (si, sub) in open.submissions.iter().enumerate() {
+        let mut bound = None::<u64>;
+        for (ci, c) in sub.iter().enumerate() {
+            if let CmdRec::BindPipeline { compute: true, pipeline, .. } = c {
+                bound = Some(*pipeline);
+            }
+            if matches!(c, CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. })
+                && open.meta.pipelines.iter().any(|p| Some(p.handle) == bound && p.stages.iter().any(|s| s.hash == hash))
+            {
+                if seen == want {
+                    return Some((si, ci));
+                }
+                seen += 1;
+            }
+        }
+    }
+    None
 }

@@ -80,19 +80,38 @@ pub struct ViewShape {
     pub first_layer: u32,
     /// Layers of the view (cube: 6 per cube, face-major).
     pub layers: u32,
+    /// The SRV's component mapping as a `component_mapping::code` (`0` =
+    /// identity, always `0` unless `VICTORY_SRV_SWIZZLE=1`). Independent of
+    /// the layers: a plain view can carry one ([`ViewShape::own_view`]).
+    pub swizzle: u16,
 }
 
 /// Limits of [`ViewShape::key`]'s packing.
 const KEY_FIRST_BITS: u32 = 13;
 const KEY_LAYER_BITS: u32 = 16;
+/// Width of [`ViewShape::swizzle`] and its place in [`ViewShape::key`].
+const SWIZZLE_MASK: u16 = 0xfff;
+const KEY_SWIZZLE_SHIFT: u32 = 16;
 
 impl ViewShape {
     /// The image's own view of its first layer, tagged as before.
-    pub const PLAIN: ViewShape = ViewShape { tag: 0, first_layer: 0, layers: 0 };
+    pub const PLAIN: ViewShape = ViewShape { tag: 0, first_layer: 0, layers: 0, swizzle: 0 };
 
-    /// Whether this is the plain view.
+    /// Whether this is the plain view (its layers; see [`ViewShape::own_view`]
+    /// for whether the image's own views serve it).
     pub fn is_plain(self) -> bool {
         self.layers == 0
+    }
+
+    /// Whether a view of this shape is one of its own (an array/cube range or
+    /// a component mapping), not one of the image's own views.
+    pub fn own_view(self) -> bool {
+        !self.is_plain() || self.swizzle != 0
+    }
+
+    /// This shape with the SRV component mapping `code` (`component_mapping::code`).
+    pub fn with_swizzle(self, code: u16) -> ViewShape {
+        ViewShape { swizzle: code & SWIZZLE_MASK, ..self }
     }
 
     /// The tag to stamp for a view of `kind`: this shape's, or the image's own.
@@ -118,16 +137,21 @@ impl ViewShape {
             }
     }
 
-    /// One cache key for `(view_dxgi, shape)`: just `view_dxgi` when plain, so
-    /// a cache that has only ever held plain views keys exactly as before.
+    /// One cache key for `(view_dxgi, shape)`: just `view_dxgi` when plain and
+    /// unswizzled, so a cache that has only ever held such views keys exactly
+    /// as before. A mapping takes bits 16..=27 (formats are far below them,
+    /// and `bind_sampled_texture` keeps the first mip at 28..=31); the array
+    /// range takes 32..=63.
     pub fn key(self, view_dxgi: u32) -> u64 {
+        let swizzle = u64::from(self.swizzle & SWIZZLE_MASK) << KEY_SWIZZLE_SHIFT;
+        let dxgi = if swizzle == 0 { u64::from(view_dxgi) } else { u64::from(view_dxgi & 0xffff) | swizzle };
         if self.is_plain() {
-            return u64::from(view_dxgi);
+            return dxgi;
         }
         let tag = u64::from(self.tag >> 28) & 7;
         let first = u64::from(self.first_layer) & ((1 << KEY_FIRST_BITS) - 1);
         let layers = u64::from(self.layers) & ((1 << KEY_LAYER_BITS) - 1);
-        u64::from(view_dxgi)
+        dxgi
             | first << 32
             | layers << (32 + KEY_FIRST_BITS)
             | tag << (32 + KEY_FIRST_BITS + KEY_LAYER_BITS)
@@ -187,7 +211,7 @@ pub fn resolve(req: Request, kind: ImageKind, image_layers: u32) -> (ViewShape, 
             && count <= rest
             && first < 1 << KEY_FIRST_BITS
             && count < 1 << KEY_LAYER_BITS)
-            .then_some(ViewShape { tag, first_layer: first, layers: count })
+            .then_some(ViewShape { tag, first_layer: first, layers: count, swizzle: 0 })
     };
     match tag {
         IMAGE_DIM_2D_MS | IMAGE_DIM_2D_MS_ARRAY => (ViewShape::PLAIN, Some(Fallback::Multisampled)),
@@ -322,7 +346,7 @@ mod tests {
 
     #[test]
     fn keys_tell_shapes_ranges_and_formats_apart() {
-        let arr = |tag, first_layer, layers| ViewShape { tag, first_layer, layers };
+        let arr = |tag, first_layer, layers| ViewShape { tag, first_layer, layers, swizzle: 0 };
         let a = arr(IMAGE_DIM_2D_ARRAY, 0, 6);
         let keys = [
             ViewShape::PLAIN.key(0),
@@ -343,6 +367,41 @@ mod tests {
     }
 
     #[test]
+    fn swizzles_key_apart_and_identity_keys_as_before() {
+        use crate::component_mapping::code;
+        let enc = |r: u32, g: u32, b: u32, a: u32| r | g << 3 | b << 6 | a << 9 | 0x1000;
+        let a = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers: 6, swizzle: 0 };
+        // Identity: the key, the plainness and the own-view answer are unchanged.
+        for s in [ViewShape::PLAIN, a] {
+            let id = s.with_swizzle(code(0x1688));
+            assert_eq!(id, s);
+            assert_eq!(id.key(71), s.key(71));
+            assert_eq!(id.own_view(), !s.is_plain());
+        }
+        let grey = code(enc(0, 0, 0, 5));
+        let bgra = code(enc(2, 1, 0, 3));
+        let p_grey = ViewShape::PLAIN.with_swizzle(grey);
+        assert!(p_grey.is_plain() && p_grey.own_view(), "a mapped plain view is a view of its own");
+        let mut keys = std::collections::HashSet::new();
+        for fmt in [0u32, 61, 71, 191] {
+            for s in [ViewShape::PLAIN, a] {
+                for sw in [0, grey, bgra] {
+                    let k = s.with_swizzle(sw).key(fmt);
+                    assert!(keys.insert(k), "{fmt} {s:?} {sw:#x} collides");
+                    // Room for `bind_sampled_texture`'s first mip at bits 28..=31.
+                    assert_eq!(k & (0xf << 28), 0);
+                }
+            }
+        }
+        // Every one of the 1296 mappings gets its own key per format.
+        let all: std::collections::HashSet<u64> = (0..6u32)
+            .flat_map(|r| (0..6u32).flat_map(move |g| (0..36u32).map(move |ba| enc(r, g, ba % 6, ba / 6))))
+            .map(|m| ViewShape::PLAIN.with_swizzle(code(m)).key(61))
+            .collect();
+        assert_eq!(all.len(), 1296);
+    }
+
+    #[test]
     fn plain_tags_follow_the_resource_dimension() {
         assert_eq!(ImageKind::from_resource_dimension(2).plain_tag(), IMAGE_DIM_1D);
         assert_eq!(ImageKind::from_resource_dimension(3).plain_tag(), IMAGE_DIM_2D);
@@ -356,7 +415,7 @@ mod fits_tests {
 
     #[test]
     fn a_shape_fits_only_the_image_kind_its_tag_names_and_its_own_layers() {
-        let s = |tag, first_layer, layers| ViewShape { tag, first_layer, layers };
+        let s = |tag, first_layer, layers| ViewShape { tag, first_layer, layers, swizzle: 0 };
         let a2 = s(IMAGE_DIM_2D_ARRAY, 0, 6);
         assert!(a2.fits(ImageKind::D2, 6));
         assert!(!a2.fits(ImageKind::D2, 5), "too few layers");

@@ -50,7 +50,7 @@ fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translatio
             slot: 0,
         }],
         used: vec![],
-        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let _ = ComputeIo { threads: [1, 1, 1], rsrc2: 0 };
@@ -127,4 +127,35 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(unknown.samplers.is_empty());
     assert!(ops(&unknown.spirv).contains(&(Op::SampledImage as u32)));
     assert!(ops(&unknown.spirv).contains(&(Op::IMul as u32)), "the bucket of a runtime S# is hashed in the shader");
+}
+
+/// vodka's CHOSEN_SAMPLERS shape (PS_TexturedDeferred 006267451f43e7de at 0x23c):
+/// a scalar branch sets the S#'s first word to 0x92 (clamp) in one arm and 0
+/// (wrap) in the other, the sample after the join reads it. Both literals are
+/// handed to the host and the index is the one whose words the SGPRs hold.
+#[test]
+fn a_sampler_the_branch_chose_among_literals_hands_both_to_the_host() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
+    let mut body = vec![
+        0xBF06_8008, // s_cmp_eq_u32 s8, 0
+        0xBF85_0003, // s_cbranch_scc1 -> the wrap arm
+        0xBE90_03FF, // s_mov_b32 s16, 0x92 (clamp on x, y, z)
+        0x92,
+        0xBF82_0001, // s_branch -> the join
+        0xBE90_0380, // s_mov_b32 s16, 0 (wrap)
+    ];
+    body.extend(mov(17, 0x00c0_0000));
+    body.extend(mov(18, 0x1450_0000));
+    body.extend(mov(19, 0));
+    body.extend(mimg_dim(1, 0x27, 10, 0, 0xF, false, false));
+    let t = translate(&body, None);
+    let clamp = [0x92, 0x00c0_0000, 0x1450_0000, 0];
+    let wrap = [0, 0x00c0_0000, 0x1450_0000, 0];
+    assert!(t.samplers.contains(&clamp) && t.samplers.contains(&wrap), "{:x?}", t.samplers);
+    let words: Vec<u32> = t.spirv.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    assert_eq!(victory_shader::sampler_spec::entries(&words).len(), 2, "one dense index per literal");
+    let o = ops(&t.spirv);
+    assert!(o.contains(&(Op::Select as u32)), "the index is picked by the words held");
+    assert!(o.contains(&(Op::IMul as u32)), "with the run-time hash as the fallback");
 }

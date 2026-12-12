@@ -78,6 +78,7 @@ fn now_ms() -> u64 {
 fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u32; 3]) {
     let count_word = counter.and_then(|c| {
         (c >= 0x10000
+            && crate::devmem::host_may_read(c, 4)
             && crate::resource::readable_end(c).is_some_and(|e| c.saturating_add(4) <= e))
         .then(|| {
             // SAFETY: checked `c..c+4` lies in readable memory.
@@ -90,7 +91,9 @@ fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u3
         0 | 1 => 8u64,
         _ => return (count_word, words),
     };
+    // A promoted (VRAM) granule is not read: the read would demote it (`devmem::host_may_read`).
     if address >= 0x10000
+        && crate::devmem::host_may_read(address, need)
         && crate::resource::readable_end(address).is_some_and(|e| address.saturating_add(need) <= e)
     {
         if need == 12 {

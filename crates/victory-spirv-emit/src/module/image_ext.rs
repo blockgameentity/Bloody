@@ -24,6 +24,8 @@ pub struct Shape {
 #[derive(Default)]
 pub(super) struct ExtImages {
     made: HashMap<(u32, bool, bool, bool, bool), Variable>,
+    /// The `R32ui` aliases of image atomics ([`Module::atomic_alias`]).
+    atomic: HashMap<(u32, bool, bool), Variable>,
 }
 
 impl Module {
@@ -76,5 +78,43 @@ impl Module {
         let v = Variable { id, ty: array, space };
         self.ext_images.made.insert(key, v);
         v
+    }
+}
+
+/// SPIR-V `ImageFormat` `R32ui`: an image atomic's `OpTypeImage` must name its
+/// format (`VUID-StandaloneSpirv-OpImageTexelPointer-04658`).
+pub const FORMAT_R32UI: u32 = 33;
+
+impl Module {
+    /// Set 2, Binding 0 aliased as `R32ui` storage images of `shape`: the type
+    /// `image_atomic_*` takes its texel pointers from. Returns the variable and
+    /// its `OpTypeImage`. Made once per shape.
+    pub fn atomic_alias(&mut self, shape: Shape, count: u32) -> (Variable, victory_spirv::module::Id) {
+        let key = (shape.dim as u32, shape.arrayed, shape.multisampled);
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: self.u32_ty,
+            dim: shape.dim,
+            depth: 0,
+            arrayed: shape.arrayed,
+            multisampled: shape.multisampled,
+            sampled_kind: 2,
+            format: FORMAT_R32UI,
+        });
+        if let Some(&v) = self.ext_images.atomic.get(&key) {
+            return (v, image);
+        }
+        if shape.dim == Dim::OneD && !self.image_1d_cap {
+            self.image_1d_cap = true;
+            self.builder.module.op(victory_spirv::ops::Op::Capability, None, None, &[CAP_IMAGE_1D]);
+        }
+        let array = self.builder.array(image, count);
+        let space = StorageClass::UniformConstant;
+        let id = self.builder.variable(array, space, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
+        self.interface.push(id);
+        let v = Variable { id, ty: array, space };
+        self.ext_images.atomic.insert(key, v);
+        (v, image)
     }
 }

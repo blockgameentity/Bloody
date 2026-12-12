@@ -7,6 +7,10 @@
 //! read whatever lay behind the buffer, which inside one of the host's 256 MiB
 //! physical import chunks is a neighbour's bytes, not zero.
 //!
+//! `VICTORY_VIEW_BOUNDED_LOADS` (`view_bounds.rs`) is the coarser whole-access
+//! version for table views only; with both set, this check takes the loads it
+//! covers and that one is not applied to them.
+//!
 //! What a descriptor says, by where it comes from:
 //!
 //! - **A table view** (`Source::Loaded`, the title's D3D12 views): the host

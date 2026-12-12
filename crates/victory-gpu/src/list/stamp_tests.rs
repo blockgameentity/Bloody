@@ -432,3 +432,38 @@ fn every_depth_stencil_view_format_takes_the_right_path() {
         }
     }
 }
+
+#[test]
+fn an_srv_mapping_rides_on_the_shape_only_when_on_and_never_on_a_uav() {
+    let _serial = crate::test_serial::lock();
+    use crate::target::Plane;
+    let grey = 0x1000 | 5 << 9; // (R, R, R, 1)
+    let srv = [61u32, 4, grey, 0, 0, 1, 0, 0];
+    let plain = ViewShape::PLAIN;
+    // Off (the default): nothing changes.
+    assert_eq!(with_mapping(plain, false, Some(&srv), false), plain);
+    // On: the SRV's mapping, keyed apart from the plain view; the tag stays the plain one.
+    let mapped = with_mapping(plain, false, Some(&srv), true);
+    assert_eq!(mapped.swizzle, victory_vulkan::component_mapping::code(grey));
+    assert!(mapped.is_plain() && mapped.own_view());
+    assert_ne!(mapped.key(61), plain.key(61));
+    let tex = crate::resource::ResourceDesc::sampled(61, 64, 64);
+    assert_eq!(
+        encode_tex_slot(5, Some(&tex), Plane::Default, 61, mapped),
+        encode_tex_slot(5, Some(&tex), Plane::Default, 61, plain),
+        "a mapping does not change what is stamped"
+    );
+    // A cube keeps its range and takes the mapping too.
+    let mut cube_tex = crate::resource::ResourceDesc::sampled(71, 64, 64);
+    cube_tex.set_array_size_for_test(6);
+    let cube = [71u32, 9, grey, 0, 0, 5, 0, 0];
+    let shape = array_shape(false, Some(&cube), Some(&cube_tex));
+    let both = with_mapping(shape, false, Some(&cube), true);
+    assert_eq!((both.tag, both.first_layer, both.layers), (shape.tag, shape.first_layer, shape.layers));
+    assert_ne!(both.key(71), shape.key(71));
+    // The identity and a zeroed word leave the shape alone; a UAV never takes one.
+    assert_eq!(with_mapping(plain, false, Some(&[61, 4, 0x1688, 0]), true), plain);
+    assert_eq!(with_mapping(plain, false, Some(&[61, 4, 0, 0]), true), plain);
+    assert_eq!(with_mapping(plain, false, None, true), plain);
+    assert_eq!(with_mapping(plain, true, Some(&srv), true), plain);
+}

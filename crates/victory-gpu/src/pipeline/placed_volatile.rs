@@ -54,6 +54,12 @@ fn span(addr: u64, desc: &ResourceDesc) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) })
 }
 
+/// Whether a placed texture is one this module checks once a frame (so a cache
+/// that skips its stamp must not skip that check).
+pub(crate) fn checked(addr: u64, desc: &ResourceDesc) -> bool {
+    !desc.gpu_writable() && crate::resource::texture_layout(desc).is_some_and(|l| l.size != 0 && l.size <= limit()) && addr != 0
+}
+
 fn hash(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytes)
 }

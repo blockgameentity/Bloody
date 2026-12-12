@@ -15,7 +15,11 @@ use crate::Error;
 
 impl<'a> Emitter<'a> {
     fn lift_for(&self, inst: &Inst, v: &Valu) -> Lift {
-        finite::lift_of(self.facts.operand(inst, v, 0), self.facts.operand(inst, v, 1))
+        let (a, c) = (self.facts.operand(inst, v, 0), self.facts.operand(inst, v, 1));
+        if !finite::wide() {
+            return finite::lift_of(a, c);
+        }
+        finite::lift_wide(a, c, same_source(inst, v))
     }
 
     /// `x + 0.0`, which maps `-0.0` to `+0.0` and leaves every other value.
@@ -79,5 +83,27 @@ impl<'a> Emitter<'a> {
             if lift == Lift::AddZero { self.add_plus_zero(b, fused) } else { fused }
         };
         self.output_modifier(b, out, v)
+    }
+}
+
+/// Whether both factors of a legacy product read one value (`v_mul_legacy_f32
+/// v0, v1, v1`): the same register holding the same SSA value, no SDWA/DPP.
+fn same_source(inst: &Inst, v: &Valu) -> finite::Same {
+    use victory_shader::gfx10::Operand;
+    let (Some(&x), Some(&y)) = (v.src.first(), v.src.get(1)) else {
+        return finite::Same::No;
+    };
+    let register = |o: Operand| matches!(o, Operand::Vector { .. } | Operand::Scalar { .. });
+    if v.sdwa.is_some() || v.dpp.is_some() || x != y || !register(x) {
+        return finite::Same::No;
+    }
+    let reg = super::operands::register_of(x);
+    if inst.read(reg).is_none() {
+        return finite::Same::No;
+    }
+    if (v.neg & 1) == (v.neg >> 1 & 1) && (v.abs & 1) == (v.abs >> 1 & 1) {
+        finite::Same::Exact
+    } else {
+        finite::Same::Modified
     }
 }

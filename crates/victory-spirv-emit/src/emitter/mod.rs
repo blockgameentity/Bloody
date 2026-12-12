@@ -25,6 +25,7 @@ pub(crate) mod inline_auto;
 mod body;
 mod frag_probe;
 mod buffer_access;
+mod gather;
 mod buffer_atomic;
 mod texbuf;
 mod bvh;
@@ -51,6 +52,7 @@ mod flow;
 mod guard;
 pub(crate) mod gvn;
 pub(crate) mod licm;
+mod licm_budget;
 #[cfg(test)]
 mod tests_licm;
 #[cfg(test)]
@@ -67,16 +69,22 @@ pub mod mesh_probe;
 mod mesh_probe_seeds;
 mod mesh_probe_sites;
 mod image_dim;
+mod image_atomic;
 mod image_ext;
+mod image_lod;
 mod image_load;
 mod image_sample;
 mod sampler_pick;
 mod image_store;
 mod interp;
+mod exact_regions;
+mod lane_native;
 mod lane_ops;
+mod spill_lanes;
 mod lane_rendezvous;
 mod lane_exact;
 pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
+pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
 mod wave_reduce;
@@ -88,6 +96,9 @@ mod load_bounds;
 mod lds;
 mod lds_access;
 mod lds_size;
+mod counted_views;
+#[cfg(test)]
+mod tests_counted_views;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
@@ -95,12 +106,21 @@ mod masks;
 mod memory;
 mod memory_guard;
 mod memory_guard_fns;
+mod resolve_write;
+#[cfg(test)]
+mod tests_resolve_write;
 mod names;
 mod operands;
 mod pixel_inputs;
 mod ptr_check;
 mod sparse_direct;
 pub(crate) mod ptr_regs;
+mod ptr_pagedir;
+mod view_bounds;
+#[cfg(test)]
+mod tests_pagedir;
+#[cfg(test)]
+mod tests_view_bounds;
 mod register_address;
 mod registers;
 mod relative;
@@ -110,6 +130,7 @@ mod scalar_scc;
 mod sdwa;
 pub(crate) mod structure;
 mod trans;
+mod rcp_round;
 mod mad64;
 mod subdword;
 mod typed;
@@ -142,6 +163,10 @@ mod tests_heap;
 mod tests_heap_image;
 #[cfg(test)]
 mod tests_image_sample;
+#[cfg(test)]
+mod tests_gather;
+#[cfg(test)]
+mod tests_image_ops;
 #[cfg(test)]
 mod tests_sampler_state;
 #[cfg(test)]
@@ -213,6 +238,8 @@ mod tests_diff8_lane;
 #[cfg(test)]
 mod tests_diff9_fold;
 #[cfg(test)]
+mod tests_diff10_exec;
+#[cfg(test)]
 mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_export_compr;
@@ -234,6 +261,8 @@ mod tests_sparse;
 mod tests_register;
 #[cfg(test)]
 mod tests_valu;
+#[cfg(test)]
+mod tests_trig_fract;
 
 use victory_spirv::det::HashMap;
 
@@ -452,6 +481,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) float64: bool,
     /// Whether the module declares `ImageQuery` (`image_get_resinfo` was used).
     pub(crate) image_query_cap: bool,
+    /// The gather the next `emit_sample_call` makes in place of a sample ([`gather`]).
+    pub(crate) pending_gather: Option<gather::Gather>,
+    /// Set 2 as `R32ui` storage images per dimension, for `image_atomic_*` ([`image_atomic`]).
+    pub(crate) atomic_bindings: [StorageBinding; 7],
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
     pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
@@ -470,6 +503,8 @@ pub(crate) struct Emitter<'a> {
     /// `None` everywhere else: an unset switch emits no instruction at all.
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
     pub(crate) guard_regs: Option<ptr_regs::GuardRegs>,
+    /// `VICTORY_PTR_PAGEDIR`: the `Private` copy of the header's page-directory word ([`ptr_pagedir`]).
+    pub(crate) pagedir: Option<Id>,
     /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
     pub(crate) helpers: memory_guard::HelperFns,
     /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
@@ -511,15 +546,23 @@ pub(crate) struct Emitter<'a> {
     pub(crate) ssa_cache: registers::SsaCache,
     /// What is known of each float value (`finite`).
     pub(crate) facts: finite::Facts,
+    /// Id ranges `[lo, hi)` allocated by each SMEM load's guarded read (`gvn` numbers the
+    /// calls in them under `VICTORY_GVN_SMEM=1`).
+    pub(crate) smem_ids: Vec<(u32, u32)>,
     /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
-    /// wave64 shader spills uniform SGPRs into lanes `>= host_lanes` (`32..64`)
-    /// via `v_writelane_b32` and restores them via `v_readlane_b32`.
+    /// shader spills uniform SGPRs into VGPR lanes via `v_writelane_b32` and
+    /// restores them via `v_readlane_b32` ([`spill_lanes`]: lanes `>= host_lanes`
+    /// of a split wave64, every constant lane under `VICTORY_SPILL_LANES=1`).
     pub(crate) hi_lane_keys: victory_spirv::det::HashSet<(u8, u32)>,
     pub(crate) hi_lane_spills: HashMap<(u8, u32), Id>,
     /// `v_readlane_b32` across the two host subgroups ([`lane_xchg`]).
     pub(crate) lane_xchg: lane_xchg::LaneXchg,
     /// Whole-wave reductions as one group operation ([`wave_reduce`]).
     pub(crate) wave_reduce: wave_reduce::WaveReduce,
+    /// Constant-shape cross-lane reads as their own subgroup operation ([`lane_native`]).
+    pub(crate) lane_native_on: bool,
+    /// Whether `GroupNonUniformQuad` was declared.
+    pub(crate) quad_cap: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -653,6 +696,8 @@ impl<'a> Emitter<'a> {
             float16: false,
             float64: false,
             image_query_cap: false,
+            pending_gather: None,
+            atomic_bindings: [StorageBinding::NONE; 7],
             host_lanes,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
@@ -661,6 +706,7 @@ impl<'a> Emitter<'a> {
             addr_vars: HashMap::default(),
             ptr_check: None,
             guard_regs: None,
+            pagedir: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
             bounds: load_bounds::BoundsCache::new(),
@@ -685,71 +731,14 @@ impl<'a> Emitter<'a> {
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
-            hi_lane_keys: Self::collect_hi_lane_spills(ir, host_lanes),
+            smem_ids: Vec::new(),
+            hi_lane_keys: spill_lanes::collect(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
             lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
             wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
+            lane_native_on: lane_native::enabled(),
+            quad_cap: false,
         }
-    }
-
-    /// Scans `ir` on split-wave hosts (`wave64` on 32-lane GPU) for SGPR-spill
-    /// VGPRs whose high lanes (`host_lanes..64`) are only accessed via constant-lane
-    /// `v_writelane_b32` / `v_readlane_b32`.
-    fn collect_hi_lane_spills(
-        ir: &Program,
-        host_lanes: u32,
-    ) -> victory_spirv::det::HashSet<(u8, u32)> {
-        let mut keys = victory_spirv::det::HashSet::default();
-        if !ir.wave64 || host_lanes >= wave::CONSOLE_WAVE {
-            return keys;
-        }
-        let mut non_spill = [false; 256];
-        for block in &ir.blocks {
-            for inst in &block.insts {
-                let name = inst.name();
-                if matches!(name, "v_writelane_b32" | "v_readlane_b32") {
-                    if let Fields::Valu(v) = &inst.fields {
-                        let dyn_lane = wave::constant_lane(v.src[1]).is_none();
-                        if dyn_lane {
-                            if let Some(Operand::Vector { reg, .. }) = v.dst {
-                                non_spill[reg as usize] = true;
-                            }
-                            if let Operand::Vector { reg, .. } = v.src[0] {
-                                non_spill[reg as usize] = true;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                for &(reg, _) in &inst.reads {
-                    if let Reg::V(r) = reg {
-                        non_spill[r as usize] = true;
-                    }
-                }
-                for &(reg, _) in &inst.writes {
-                    if let Reg::V(r) = reg {
-                        non_spill[r as usize] = true;
-                    }
-                }
-            }
-        }
-        for block in &ir.blocks {
-            for inst in &block.insts {
-                if inst.name() != "v_writelane_b32" {
-                    continue;
-                }
-                if let Fields::Valu(v) = &inst.fields
-                    && let Some(Operand::Vector { reg, .. }) = v.dst
-                    && !non_spill[reg as usize]
-                    && let Some(lane) = wave::constant_lane(v.src[1])
-                    && lane >= host_lanes
-                    && lane < wave::CONSOLE_WAVE
-                {
-                    keys.insert((reg, lane));
-                }
-            }
-        }
-        keys
     }
 
     fn init_hi_lane_spills(&mut self, b: &mut Builder) {
@@ -1094,6 +1083,7 @@ impl<'a> Emitter<'a> {
             sampler_array,
             sampler_ty,
         };
+        self.declare_atomics(module);
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
         // One block dword per root parameter: the value *is* the address of
         // what the parameter describes, which is what makes a console
@@ -1148,6 +1138,7 @@ impl<'a> Emitter<'a> {
         }
         self.declare_ptr_check(module);
         self.declare_guard_regs(module);
+        self.declare_pagedir(module);
     }
 
     /// Writes the whole shader into `function`.
@@ -1184,8 +1175,10 @@ impl<'a> Emitter<'a> {
         } else if self.stage() == Stage::Pixel {
             self.load_fragment_inputs(b);
         }
+        self.seed_exec(b);
         self.load_root_constants(b);
         self.init_guard_regs(b);
+        self.init_pagedir(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);

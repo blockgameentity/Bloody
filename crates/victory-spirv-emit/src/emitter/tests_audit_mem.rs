@@ -55,8 +55,10 @@ fn stored(module: &[u8]) -> HashSet<u32> {
 fn by_design(name: &str, reg: Reg) -> bool {
     // An LDS-bound buffer load writes LDS, not its VGPR range; image TFE/LWE
     // status is a separate dword the decoder appends.
-    let _ = (name, reg);
-    false
+    // An image atomic's width is its dmask (0x1 = 32-bit, 0x3 = 64-bit, cmpswap twice that);
+    // the audit encodes dmask 0xf, which the decoder counts as four returned dwords while a
+    // 32-bit atomic returns one (`image_atomic.rs`).
+    name.starts_with("image_atomic") && !name.ends_with("cmpswap") && matches!(reg, Reg::V(9..=11))
 }
 
 #[test]

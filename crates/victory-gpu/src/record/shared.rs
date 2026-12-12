@@ -245,7 +245,7 @@ impl Recorder {
         if self.lost {
             return None;
         }
-        let value = self.slot_values.iter().take(lists).copied().max().filter(|&v| v != 0)?;
+        let value = Some(self.next_wait_value(lists)).filter(|&v| v != 0)?;
         if self.timeline.value().is_ok_and(|at| at >= value) {
             return None;
         }

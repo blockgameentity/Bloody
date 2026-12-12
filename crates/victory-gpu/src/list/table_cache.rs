@@ -12,7 +12,7 @@
 //! 108M descriptor reads of WC memory in 133 s, 1.6 s of stamping per frame).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -54,6 +54,7 @@ pub(crate) fn generation() -> u64 {
 pub(crate) fn bump_generation() {
     BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
     log(0, u64::MAX);
+    meaning_log(0, u64::MAX);
 }
 
 /// Descriptors at `start..end` were written (a create or a copy): only the
@@ -62,6 +63,27 @@ pub(crate) fn bump_generation() {
 pub(crate) fn bump_range(start: u64, end: u64) {
     BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
     log(start, end);
+}
+
+/// The slots at `start..end` must be stamped again although their bytes did
+/// not change (the import their address came from was retired): both the
+/// per-list caches and the shared one ([`super::table_shared`]) go stale there.
+#[inline]
+pub(crate) fn bump_meaning_range(start: u64, end: u64) {
+    BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
+    log(start, end);
+    meaning_log(start, end);
+}
+
+/// The image of texture `key` was retired. Per-list caches cannot tell which
+/// tables name it, so every one goes stale (the old rule); the shared cache
+/// checks the texture keys it stamped instead ([`super::table_shared::bump_key`]),
+/// so this does not reach its log: ~400 retires a second emptied it every 2.5 ms.
+#[inline]
+pub(crate) fn bump_texture(key: usize) {
+    BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
+    log(0, u64::MAX);
+    super::table_shared::bump_key(key);
 }
 
 fn log(start: u64, end: u64) {
@@ -75,14 +97,44 @@ fn log(start: u64, end: u64) {
     log.push_back((g, start, end));
 }
 
+/// Generation of [`MEANING_LOG`]: one step per event that changes what a stamp
+/// writes without changing the descriptor bytes (imports, heap retires).
+static MEANING_GEN: AtomicU64 = AtomicU64::new(1);
+static MEANING_LOG: RwLock<VecDeque<(u64, u64, u64)>> = RwLock::new(VecDeque::new());
+
+fn meaning_log(start: u64, end: u64) {
+    let mut log = MEANING_LOG.write();
+    let g = MEANING_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if log.len() >= LOG_MOST {
+        log.pop_front();
+    }
+    log.push_back((g, start, end));
+}
+
+/// Current generation of the meaning log (read before a table is stamped).
+#[inline]
+pub(crate) fn meaning_generation() -> u64 {
+    MEANING_GEN.load(Ordering::Acquire)
+}
+
+/// Whether no meaning event after `since` overlaps `table..table + span`.
+pub(crate) fn meaning_untouched(table: u64, span: u64, since: u64) -> bool {
+    if MEANING_GEN.load(Ordering::Acquire) == since {
+        return true;
+    }
+    overlaps(&MEANING_LOG.read(), table, table.saturating_add(span), since).is_ok()
+}
+
 /// Whether no write after generation `since` overlaps the table at `table`.
 fn untouched(table: u64, since: u64) -> Result<(), &'static AtomicU64> {
-    let log = LOG.read();
+    overlaps(&LOG.read(), table, table.saturating_add(TABLE_SPAN), since)
+}
+
+fn overlaps(log: &VecDeque<(u64, u64, u64)>, table: u64, end: u64, since: u64) -> Result<(), &'static AtomicU64> {
     match log.front() {
         Some(&(oldest, ..)) if oldest > since + 1 => return Err(&MISSES_OLD),
         _ => {}
     }
-    let end = table.saturating_add(TABLE_SPAN);
     let hit = log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < end && e > table);
     if hit { Err(&MISSES_WRITTEN) } else { Ok(()) }
 }
@@ -160,27 +212,46 @@ impl TableStampCache {
 /// [`Stamp::Retry`]), meaning `table_host` is safe to cache until descriptors
 /// change.
 pub(crate) fn stamp_table_slots(table_host: u64) -> bool {
-    if table_host < 0x10000 {
-        return false;
-    }
-    let Some(end) = crate::resource::readable_end(table_host) else {
-        return false;
-    };
+    table_host >= 0x10000 && max_slots_at(table_host).is_some_and(|max| stamp_table(table_host, max).settled)
+}
+
+/// What [`stamp_table`] looked at.
+pub(crate) struct Scanned {
+    /// No slot returned [`Stamp::Retry`].
+    pub(crate) settled: bool,
+    /// Slots whose bytes decide what was stamped: up to and including the
+    /// slot the scan stopped at (all `max` when it was not a table).
+    pub(crate) len: u64,
+}
+
+/// How many 32-byte slots of a table at `table_host` are readable (at most 256).
+pub(crate) fn max_slots_at(table_host: u64) -> Option<u64> {
+    let end = crate::resource::readable_end(table_host)?;
     let max_slots = ((end.saturating_sub(table_host)) / 32).min(256);
-    if max_slots == 0 {
-        return false;
-    }
+    (max_slots != 0).then_some(max_slots)
+}
+
+/// Stamps the table at `table_host` (`max_slots` from [`max_slots_at`]).
+pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
+    let _t = crate::counters::time(crate::counters::Stage::TableStamp);
+    // The title's own fill said how many slots the table has (`table_fill`).
+    let max_slots = if super::table_fill::hooked() {
+        super::table_fill::count_at(table_host).map_or(max_slots, |n| n.min(max_slots))
+    } else {
+        max_slots
+    };
     // Check if slot 0..3 looks like a descriptor table before scanning.
     let is_table = (0..max_slots.min(4))
         .any(|i| crate::descriptor::view(table_host + i * 32).is_some());
-    dump_table(table_host, end);
+    dump_table(table_host, table_host + max_slots * 32);
     if !is_table {
-        return true;
+        return Scanned { settled: true, len: max_slots };
     }
     let mut settled = true;
+    let mut len = max_slots;
     for i in 0..max_slots {
         let slot_addr = table_host + i * 32;
-        // SAFETY: `slot_addr..slot_addr + 32 <= end`, checked above.
+        // SAFETY: `slot_addr..slot_addr + 32` is readable (`max_slots_at`).
         let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
         if words[0] != 0x4549_5676 {
             if words == [0; 3] {
@@ -188,13 +259,14 @@ pub(crate) fn stamp_table_slots(table_host: u64) -> bool {
             }
             // Stop at the first non-zero non-descriptor slot so a small table
             // never walks into adjacent floats or guest objects.
+            len = i + 1;
             break;
         }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
         }
     }
-    settled
+    Scanned { settled, len }
 }
 
 /// One line per distinct table (the first 24): its first four slots, which
@@ -210,9 +282,17 @@ fn dump_table(table_host: u64, readable_end: u64) {
     // never written. The first three publishes of a table and every sixtieth
     // after that are worth a line; the rest are the same fact again.
     static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    // Once 24 tables are listed, the list is fixed: a table not in it (nearly every
+    // publish of a frame, on every recording thread) is told so without the lock.
+    static LISTED: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+    static FULL: AtomicBool = AtomicBool::new(false);
+    if FULL.load(Ordering::Acquire) && !LISTED.iter().any(|a| a.load(Ordering::Relaxed) == table_host) {
+        return;
+    }
     let times = {
         let mut seen = SEEN.lock();
         if seen.len() >= 24 && !seen.iter().any(|(at, _)| *at == table_host) {
+            FULL.store(true, Ordering::Release);
             return;
         }
         match seen.iter_mut().find(|(at, _)| *at == table_host) {
@@ -221,6 +301,7 @@ fn dump_table(table_host: u64, readable_end: u64) {
                 *n
             }
             None => {
+                LISTED[seen.len()].store(table_host, Ordering::Relaxed);
                 seen.push((table_host, 1));
                 1
             }

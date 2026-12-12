@@ -5,7 +5,7 @@
 //! bottom-right as `LABEL (button)`.
 
 use victory_settings::{Category, MenuRowView, RowKind};
-use victory_vulkan::overlay::{ButtonGlyph, Color, ControllerStyle, DiagramRect, GlyphAtlas, OverlayDrawList};
+use victory_vulkan::overlay::{ButtonGlyph, Color, ControllerStyle, DiagramRect, Face, FontSource, GlyphAtlas, OverlayDrawList};
 
 use super::layout::{Hit, Layout, Rect};
 use super::{Focus, SettingsScreen};
@@ -58,23 +58,13 @@ fn fade_rect(list: &mut OverlayDrawList, atlas: &GlyphAtlas, r: Rect, base: Colo
     }
 }
 
-/// Filled disc as horizontal strips (quads only).
-fn disc(list: &mut OverlayDrawList, atlas: &GlyphAtlas, cx: f32, cy: f32, r: f32, color: Color) {
-    let strips = (r * 2.0).ceil().max(6.0) as usize;
-    let h = 2.0 * r / strips as f32;
-    for i in 0..strips {
-        let dy = -r + h * (i as f32 + 0.5);
-        let half = (r * r - dy * dy).max(0.0).sqrt();
-        list.push_rect(atlas, cx - half, cy - r + h * i as f32, half * 2.0, h + 0.5, color);
-    }
-}
-
 /// `LABEL (button)` as the title writes a prompt, right edge at `right`.
 /// Returns the left edge.
 #[allow(clippy::too_many_arguments)]
 fn prompt(list: &mut OverlayDrawList, atlas: &GlyphAtlas, style: ControllerStyle, right: f32, y: f32, h: f32, unit: f32, glyph: ButtonGlyph, label: &str) -> f32 {
-    let ts = unit * 0.82;
-    let d = h * 0.92;
+    // The title's footer: condensed caps beside a glyph about as tall as the caps line (BACK (B)).
+    let ts = unit * 0.9;
+    let d = (unit * 34.0).round();
     let cy = y + h * 0.5;
     // Controller glyphs are real images; keys (and anything the sheet lacks)
     // are the title's white pill.
@@ -89,9 +79,29 @@ fn prompt(list: &mut OverlayDrawList, atlas: &GlyphAtlas, style: ControllerStyle
         bx
     };
     let lw = atlas.measure_width(label, ts);
-    let lx = bx - unit * 12.0 - lw;
+    let lx = bx - unit * 10.0 - lw;
     list.push_text(atlas, lx, cy - atlas.line_height * ts * 0.5, ts, WHITE, label);
     lx
+}
+
+/// Scale of list entries and copy in the body face, relative to the layout unit.
+const BODY: f32 = 0.92;
+
+/// Offsets to draw a heading at: the built-in face is thin and is drawn twice; the title's
+/// condensed face is already bold.
+fn fake_bold(atlas: &GlyphAtlas, dx: f32) -> Vec<f32> {
+    if matches!(atlas.source, FontSource::TitleUi(_)) { vec![0.0] } else { vec![0.0, dx] }
+}
+
+/// The selected entry: a white bar fading right, inside a hairline frame (the title's list).
+fn selection(list: &mut OverlayDrawList, atlas: &GlyphAtlas, r: Rect, unit: f32) {
+    let r = Rect { y: r.y + 1.0, h: r.h - 3.0, ..r };
+    fade_rect(list, atlas, r, WHITE.with_a(0.97), 0.3, 0.3);
+    let t = unit.round().max(1.0);
+    let c = WHITE.with_a(0.45);
+    list.push_rect(atlas, r.x, r.y, r.w, t, c);
+    list.push_rect(atlas, r.x, r.bottom() - t, r.w, t, c);
+    list.push_rect(atlas, r.right() - t, r.y + t, t, r.h - 2.0 * t, c);
 }
 
 fn title_case(s: &str) -> String {
@@ -133,8 +143,8 @@ impl SettingsScreen {
             }
         }
 
-        let hs = u * 1.5;
-        for dx in [0.0, u * 1.0] {
+        let hs = u * 1.7;
+        for dx in fake_bold(atlas, u * 1.0) {
             list.push_text(atlas, lay.title.x + dx, lay.title.y + (lay.title.h - lh * hs) * 0.4, hs, WHITE, "PC SETTINGS");
         }
 
@@ -142,7 +152,7 @@ impl SettingsScreen {
         let cat = self.category();
         let pad = (w * 0.012).round();
         let hy = lay.heading.y + (lay.heading.h - lh * u * 1.15) * 0.3;
-        for dx in [0.0, u * 0.8] {
+        for dx in fake_bold(atlas, u * 0.8) {
             list.push_text(atlas, lay.heading.x + dx, hy, u * 1.15, WHITE, cat.label());
         }
         let uy = lay.heading.bottom() - 4.0 * u;
@@ -164,8 +174,7 @@ impl SettingsScreen {
                 help = f.rows[g].help;
             }
         }
-        let hs = u * 0.8;
-        list.push_text(atlas, lay.help.x, lay.help.y + lay.help.h * 0.3, hs, MUTED, help);
+        list.push_text_in(atlas, Face::Body, lay.help.x, lay.help.y + lay.help.h * 0.3, u * BODY * 0.85, MUTED, help);
 
         // Footer: prompts bottom-right, status text bottom-left.
         let mut right = lay.footer.right();
@@ -200,9 +209,9 @@ impl SettingsScreen {
             let current = i == self.cat;
             let hovered = self.hover == Some(Hit::Tab(i));
             let focused = current && self.focus == Focus::Tabs;
-            let ts = u * 1.0;
+            let ts = u * BODY;
             let color = if focused {
-                fade_rect(list, atlas, Rect { y: r.y + 1.0, h: r.h - 3.0, ..*r }, WHITE.with_a(0.96), 0.45, 0.35);
+                selection(list, atlas, *r, u);
                 INK
             } else {
                 if current {
@@ -212,7 +221,7 @@ impl SettingsScreen {
                 }
                 WHITE
             };
-            list.push_text(atlas, r.x + r.w * 0.045, r.y + (r.h - atlas.line_height * ts) * 0.5, ts, color, &title_case(Category::ALL[i].label()));
+            list.push_text_in(atlas, Face::Body, r.x + r.w * 0.045, r.y + (r.h - atlas.line_height * ts) * 0.5, ts, color, &title_case(Category::ALL[i].label()));
             list.push_rect(atlas, r.x, r.bottom() - 1.0, r.w * 0.96, 1.0, RULE);
         }
     }
@@ -224,14 +233,14 @@ impl SettingsScreen {
             let Some(&g) = idxs.get(first + slot) else { break };
             let row = &rows[g];
             let focused = self.focus == Focus::Rows && first + slot == self.row;
-            let ts = u * 1.0;
+            let ts = u * BODY;
             let ty = r.y + (r.h - atlas.line_height * ts) * 0.5;
             let locked = row.read_only;
             if focused {
-                fade_rect(list, atlas, Rect { y: r.y + 1.0, h: r.h - 3.0, ..*r }, WHITE.with_a(0.96), 0.55, 0.35);
+                selection(list, atlas, *r, u);
             }
             let base = if focused { INK } else if locked { MUTED } else { WHITE };
-            list.push_text(atlas, r.x + pad, ty, ts, base, &row.label);
+            list.push_text_in(atlas, Face::Body, r.x + pad, ty, ts, base, &row.label);
             let is_setting = matches!(row.kind, RowKind::Setting { .. });
             let value = match (&row.note, locked) {
                 (Some(n), true) => n.as_str(),
@@ -244,10 +253,10 @@ impl SettingsScreen {
                 list.push_text(atlas, rx - cw, ty, chev, base, ">");
                 rx -= cw + pad * 0.5;
             }
-            let vw = atlas.measure_width(value, ts);
+            let vw = atlas.measure_in(Face::Body, value, ts);
             let restart = row.badge == Some("Applies after restart") && is_setting;
             let vcol = if focused { INK } else if locked { MUTED } else { WHITE };
-            list.push_text(atlas, rx - vw, ty, ts, vcol, value);
+            list.push_text_in(atlas, Face::Body, rx - vw, ty, ts, vcol, value);
             let mut lx = rx - vw - pad * 0.5;
             if is_setting && !locked && (focused || self.hover == Some(Hit::Row(slot))) {
                 let cw = atlas.measure_width("<", chev);

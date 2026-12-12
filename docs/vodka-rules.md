@@ -1,0 +1,78 @@
+# vodka per-program rules and code patches: what we do instead
+
+vodka ([skuza-oss/vodka](https://github.com/skuza-oss/vodka), GPL-3.0, a fork of larp, cloned
+2026-12-12) fixes programs by hash: `crates/larp-shader/src/emit/by_hash/*.rs` (rules), `code.rs`
+(`CODE`, GFX10 words replaced, keyed by code length + FNV-1a) and lowering tables. This file has one
+row per rule and per patch with our answer. Hash map: `docs/vodka-map.md`.
+
+**Policy (user, 2026-12-12):** the translator has to be right on its own, with no hand-written
+shaders and no per-program rewrites for speed. A vodka rule turns into **general emitter behaviour**
+wherever the console semantics can be worked out. A per-program `code_patch` entry is allowed only
+when the title's own GFX10 code depends on something about the console that we cannot work out in
+general (a correctness fix). Each such entry says below why it could not be general.
+
+Status codes:
+
+- **a**: already handled by us in general.
+- **b**: a console-semantics fix we lacked, now ported or pending.
+- **c**: specific to vodka's design (DXIL, its split-wave lowering, its D3D12 driver), so nothing
+  for us to do.
+
+Evidence tool: `archdiff/tests_vodka.rs`, which runs on the CPU with no device.
+
+- `ARCHDIFF_VODKA=1|<name or hash substring>` runs every program `docs/vodka-map.md` lists through
+  a 32-lane host translation plus `spirv-val`. For each program it prints:
+  - the cross-half hazards by kind;
+  - whether the exact lane plan (`lane_exact.rs`) applies;
+  - whether each wave-wide `execz`/`vccz` skip is kept or walked skip-free.
+- `ARCHDIFF_VODKA_HZ=1` adds each hazard's instruction.
+- `ARCHDIFF_VODKA_AT=<from>:<to>` disassembles a byte range.
+- `ARCHDIFF_VODKA_SKIPS=1` runs the skip census over the whole archive.
+
+Results at `b04b761e` + this branch: all 175 mapped programs translate and validate at host wave 32.
+
+## Rules (`by_hash/*.rs`)
+
+| vodka rule | what theirs does | ours | status | evidence |
+|---|---|---|---|---|
+| `stripped_gone` (66 programs, e.g. `CS_Tree_BatchCull`) | keeps the title's `s_cbranch_execz` skips that their lowering would strip | Structurisation is per lane: a mask skip becomes a per-lane branch, and a lane outside EXEC still takes it (`structure/mod.rs` `mask_skip`). Skips are walked skip-free only under the exact plan, and only where that is the console's own semantics. | a | `vodka_census`: `CS_Tree_BatchCull` e72257eabafce4b8 and `_ImposterOnly` 2bca053e5ead6444 keep all their skips ("kept"). `vodka_skip_census` over the archive: 425 wave64 64-thread programs with a collective, 141 on the exact plan, 0 with a loop or a scalar store inside a skip-free region. |
+| `idle_lds_reads` (46) | bounds LDS reads of lanes outside EXEC | General: the LDS index is bounded inside the declared array (`c12c7c07`), and with `VICTORY_LDS_EXACT` (default) a read past the allocation returns 0 | a | `c12c7c07`, `lds_size.rs` |
+| `swizzle_exec` (table) | `ds_swizzle`/`ds_bpermute` read 0 from a source lane outside EXEC | General, `VICTORY_SWIZZLE_EXEC` (on by default) | a | `9123f6c0`, `archdiff/tests_swizzle.rs` |
+| `unread` edges (table: `CS_RaytracingResolve` x7, `CS_PrescalarizeLightLoop`) | their structuriser refused join edges whose values nothing reads | Ours translates them unchanged | c | `vodka_census` rows: tr ok |
+| `chosen_samplers` (47) | treats a sampler the branch picks from literal S#s as the S# itself | General: `VICTORY_SAMPLER_STATE=1` (host Set 1 sampler array + `sampler_pick.rs`). A hash list would not work because the host side has to change too. | b (ported, off) | `8dc0a389`; all 40 of their programs validate. **Default not proven without a GPU: needs a live A/B.** |
+| `bounded_scalar_reads` (Gaussian decoration blur) | an `s_buffer_load` past a 16-byte raw view reads 0, as the console's range check does | General: `VICTORY_VIEW_BOUNDED_LOADS=1` reads 0 past a table view's stamped length, for every program. It is on branch `pagedir2` (`488d1eb8`, `fa95a564`, with an archdiff test of the blur's weight loads) and **not merged to main**. | b (ported on a branch, off) | `pagedir2` |
+| `counted_views` (`CS_MinTimestepReduce` f85a2c1918c69d74) | dword 2 of a buffer view loaded from table `+0` is its record count, so `s_cmp_eq_u32 s2, 0` exits on an empty view | **General now**: `VICTORY_COUNTED_VIEWS` (on unless `0`, keyed). Any 4-dword scalar load from the start of a table slot carrying our view tag gets console `num_records` in dword 2: `+12 size / +24 stride` for a stride in 1..=2048, else the size. A null view stamps size 0. Before, dword 2 was the record's generation, never 0, so empty-view exits never fired and buffer `GetDimensions` returned a generation. | b (ported, default on) | `emitter/counted_views.rs`. `tests_counted_views.rs` runs on the interpreter: empty view takes the exit (old reading does not), structured view counts elements, raw/texel views count bytes or texels, untagged slot unchanged. 175 of 175 mapped programs still translate and validate. Not covered: this program also reads image width/height bits straight from a T# (`s9`/`s10`/`s11` at 0x7c-0xa8); our image record has no such fields (see "Open"). |
+| `own_barriers` (`CS_CollectTriangles_Meshlets`, `BuildProjDecalTrail*`) | their per-program barrier placement for 1024-thread groups | Ours translates both. The append idiom (`s_ff1` + `mbcnt` + `ds_add_rtn` on dword 1) is correct per host half: each kept triangle still gets its own slot, in a different order among waves, which vodka's own comment allows. The other LDS traffic is atomics or behind the title's barriers. | a | `vodka_census` rows: tr ok (CollectTriangles 32 KiB LDS; BuildProjDecalTrail on the state machine) |
+| `exchanged_adds` (`CS_BeginUpdate` b3bb432f8a0102ab) | rewrites an LDS `atomicrmw add` of a negated operand because NVIDIA's **D3D12** driver refused the pipeline (0x8007000E) | Ours emits a SPIR-V atomic (`lds_rmw.rs`, with a CAS fallback). That driver refusal is a DXIL/D3D12 matter, and no Vulkan run has logged it. | c | `vodka_census`: tr ok; no run log names b3bb |
+| `half_wave_lds` (`CS_IrradianceCache_IntegrateIrradianceSH` 4aca98a22d97d995) | proves one LDS reduction needs no barrier because every lane of each round is below 32 | Ours emits the title's code per lane. Every reading and writing lane of each round (K = 32..2, then lane 0) is in host subgroup 0, so the order the console has is the order we have. The rule exists for vodka's "halves meet" lowering. | c | disassembly 0x1114-0x2760 (`ARCHDIFF_VODKA_AT`) |
+| `batched_lane_reads` (same program) | 27 x `v_readlane_b32 s, v, 0` done in 2 barriers instead of 54 | A speed rule for their exchange form, so it is not ported (policy: no per-program speed rules). The general path is the exact lane plan (`lane_exact.rs`), which exchanges cross-half reads wherever its graph conditions hold. Under `VICTORY_LANE_EXACT=all` this program is "exact" (skip-free, no loop, no scalar store). | c (general alternative: `VICTORY_LANE_EXACT=all`) | `ARCHDIFF_VODKA_HZ=1`: 31 readlane (27 of lane 0 at 0x2878-0x2a3c, 4 after cross-row min reductions), 3 readfirstlane (addresses from the loop counter v45) |
+| `alike` (IntegrateIrradianceSH, `CS_IrradianceCache_Shade`, `_ShadeSecondary`) | asserts that some `v_readfirstlane_b32` values are the same in every lane | The general form is our uniformity analysis (`split_hazard`'s `uniform`). It already clears the scalar-made ones. The 3 left read addresses built from a loop counter through a phi ("input or phi"), which the analysis cannot follow yet. | b (general extension pending) | census hazard lists. A loop-counter-through-phi uniformity rule would clear them for every program. |
+| `ordered_views` (10 builds of `PS_PedTexturedCutOutTint_Zero`) | declares the three glc UAVs of the POPS section rasterizer-ordered | General rule: in a pixel program with `LOAD_COLLISION_WAVEID` (RSRC2 bit 25, these 10 alone), the glc image accesses between the ordered-section entry and `MSG_ORDERED_PS_DONE` go in a fragment-interlock critical section (`VK_EXT_fragment_shader_interlock`, available back to Pascal on NVIDIA). Not built: nothing in the codebase uses interlock yet. | b (pending) | `code_patch/pops.rs` notes the section is unordered today |
+| `whole` (151 programs: `WaveWide`, `LanePairs`, `ConsoleBranches`, `WaveWideMade`, `LocalWaves`) | their per-program choice of a wave64-on-wave32 form | The general equivalent is the exact plan, chosen by program shape (`lane_exact::exact_wanted`). The default gives it to programs the old plan refuses or that have no loop. `VICTORY_LANE_EXACT=all` gives it to every 64-thread program with a collective. | a/b (general, wider coverage behind a switch) | `VICTORY_LANE_EXACT=all ARCHDIFF_VODKA=whole`: 34 of 34 rows; every 64-thread one is "exact" with 0 loops/scalar stores in skip-free regions (e.g. `CS_IrradianceCache_Shade`, `CS_Gather`, `TV_Tiled_LocalLights`, `CS_GenerateShaderBinOffsets` fc788bafe4e1a25e with only 2 lane-count hazards left). The tiled shadows (128/256 threads) keep their skips. `CS_ProjDecalResolve_Scalarized` 05f9df04655dd2d4 is refused under `=all` (a per-lane descriptor) but translates by default. **Live A/B wanted.** |
+
+## Code patches (`CODE`, 28 entries)
+
+Ported entries live in `crates/victory-shader/src/code_patch.rs` and its submodules
+(`VICTORY_CODE_PATCH`: `0` off, `all` adds the opt-in ones). `crates/victory-shaders/tests/code_patch.rs`
+checks every `was` word against the archive and validates the patched translation.
+
+| vodka entry | program | ours | status | why it is not a general rule |
+|---|---|---|---|---|
+| `0x89a2_528d_b866_59d0` | `meshlet_tessellation:CS_CalcChunkOffsets` 9881dad7309f821a: stores the mesh record `(x, 0, 0)` | ported (`630ae2b3`), default | b | A console mesh dispatch has one dimension, so `(x, 0, 0)` means x groups there; on the host it means 0. **A general rule exists:** treat every indirect mesh record as `(x, 1, 1)` in the indirect pass (`victory-vulkan/src/indirect_clamp`, a precompiled GLSL shader whose 64-byte push block is full). Not done here (needs the shader rebuilt plus a mesh-vs-dispatch flag; every other writer the patch's comment names already stores `(x, 1, 1)`). Until then the patch stays and is a correctness fix. **Follow-up:** move it into the clamp pass and drop the patch. |
+| `0xbb0a_7864_d480_5479`, `0xd18d_1f34_9527_02ae` | `CS_DefragHeap_ComputeRelocations` (two builds): a scan that needs one 64-lane wave | ported (`e91e6bf1`), 32-lane hosts only | b | The scan walks blocks with wave 0's 64 lanes as one unit, through LDS, inside a loop. The exact plan cannot exchange inside a loop, and without the rule the program is refused at wave 32 (`v_readlane_b32 of lane 63`, test `the_defrag_scan_is_refused_at_wave_32_without_its_rule`). A general form would be a loop-capable cross-half exchange (the rendezvous form, `VICTORY_LANE_XCHG=rendezvous`), which is not proven safe. |
+| `0xdd96_..`, `0x8ea4_..` (x2), `0x19f9_..` (x2), `0x3167_..` (x2) | water `CS_TransmissionVolumetrics*`: thread 0 alone writes the tile's LDS min/max identities, even when it is a dry pixel outside EXEC | ported (`a532a575`), default | b | This is the title's own latent bug. When thread 0 is dry, nobody writes the identities: the console reads stale LDS left by an earlier group, and we read zero, which is the wrong identity for the min. The visible result is black 16x16 blocks along the waterline. No general rule can reproduce stale LDS contents. The patch makes every lane store the same constants (valid console code, same result where thread 0 is water). |
+| `0x377a_8d97_4fb8_631f` (x2) | `TV_GenerateTiles` 1104342644cb7aa0: the tile-list allocation's elected lane | ported, **opt-in**, not recommended | c | Fixes vodka's split-wave lowering. Ours runs the election and the `v_readfirstlane` over the whole console wave in general (the program is exact under `=all`). Kept only as `VICTORY_CODE_PATCH=all`; a candidate for removal. |
+| `0x8ea4_..` (third entry) | `TV_Tiled_LocalLights` 75e5d4a9ba704312: a light-bit loop that carries its bits through `v_readfirstlane` | ported, **opt-in**, not recommended | c | Same as above: a fault of vodka's lowering that ours does not have. |
+| `0xc0b5_..` .. `0x3865_..` (10) | `PS_PedTexturedCutOutTint_Zero` x10: the POPS wait (collision wave id in s18, `src_pops_exiting_wave_id`) | ported (`85d211bc`), default | b | The host has neither hardware value. Without the patch the wait loop runs to the loop bound. A general rule would be: "`LOAD_COLLISION_WAVEID` → s18 = the no-overlap id, operand 239 = 1", which is exactly what the patch's words encode. These 10 builds are the only programs with that RSRC2 bit, so a general emitter rule and the patch cover the same set. The proper general fix is fragment interlock (`ordered_views` above), which would replace this patch. |
+| `0x38bf_6bf8_a176_2414` | `VS_WaterResolveTiled_Variant` 3310e46021bf3bd7: `v_cmp_lt_u32 vcc, 2, v3` at 0x1cc then `v_cndmask_b32 v0, v0, v7, vcc` at 0x1d8 | not ported | c | Their translation rebuilt vcc at 0x1cc from earlier mask tests (a chain of i1 selects), and the host ran it as false. Ours keeps the compare's own per-lane bit (a `Lane` atom in the structured form, read by `v_cndmask`). The title's code needs no change. |
+| `0xa936_ffd2_ae90_59be` | `PS_VoxelizeVisiblity` (3 builds): `v56` lanes used as a park for scalars | not ported | c | It was their refusal ("an opaque lane mask" at a join). Ours translates all three (`vodka_census`). |
+| `0x40c3_10aa_bce1_82f4` (x2), `0x342a_9848_c7dc_1377` (x2) | `CS_TraceShadowRays_ScreenSpaceOnlyFullRes` eb9a057a81d18c42 / `_Checkerboard` e6ac855a4cddb16d: shift a stored value for their shadow atlas layout | not ported | c | These encode their own atlas layout, matching their hand-written HLSL replacements of the atlas readers. We keep the console's layout. |
+
+## Open, found on the way
+
+- **T# fields read as numbers.** `CS_MinTimestepReduce` computes its image size from the T# words
+  (`(s9 >> 30 | s10 << 2) & 0x3fff` + 1, `bfe(s10, 14, 16)` + 1, base level `bfe(s11, 12, 4)`).
+  Our image record holds no such fields. The general fix is the same idea as `counted_views` for
+  `s_load_dwordx8` at a slot start: synthesise the T# width/height/levels words from the image's
+  shape. That needs the shape in the slot (the stamp has it at `+24`'s dimension tag only).
+- **Mesh records as one dimension**: see `CS_CalcChunkOffsets` above.

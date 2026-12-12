@@ -293,7 +293,10 @@ pub(super) fn exec(
             (Val::Long(a), Val::Long(b)) => Val::Long(a.wrapping_add(b)),
             (a, b) => int(a.u().wrapping_add(b.u())),
         }),
-        130 => out(int(v(2).u().wrapping_sub(v(3).u()))),
+        130 => out(match (v(2), v(3)) {
+            (Val::Long(a), Val::Long(b)) => Val::Long(a.wrapping_sub(b)),
+            (a, b) => int(a.u().wrapping_sub(b.u())),
+        }),
         132 => out(match (v(2), v(3)) {
             (Val::Long(a), Val::Long(b)) => Val::Long(a.wrapping_mul(b)),
             (a, b) => int(a.u().wrapping_mul(b.u())),
@@ -418,7 +421,10 @@ pub(super) fn exec(
             (a, b) => int(a.u() | b.u()),
         }),
         198 => out(int(v(2).u() ^ v(3).u())),
-        199 => out(int(v(2).u() & v(3).u())),
+        199 => out(match (v(2), v(3)) {
+            (Val::Long(a), Val::Long(b)) => Val::Long(a & b),
+            (a, b) => int(a.u() & b.u()),
+        }),
         200 => out(int(!v(2).u())),
         204 => out(int(v(2).u().reverse_bits())),
         205 => out(int(v(2).u().count_ones())),
@@ -437,7 +443,7 @@ pub(super) fn exec(
         }
         // Subgroup operations: this invocation is the whole subgroup.
         333 | 338 => out(v(3)),
-        345 => out(v(3)),
+        345 | 346 | 365 => out(v(3)),
         // Barriers; `OpSetMeshOutputsEXT` only declares counts.
         224 | 225 | 5295 => None,
         other => panic!("SPIR-V instruction {other} is not simulated"),

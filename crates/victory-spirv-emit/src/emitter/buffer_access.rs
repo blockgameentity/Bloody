@@ -105,6 +105,9 @@ impl<'a> Emitter<'a> {
             }
             _ => None,
         };
+        // `VICTORY_VIEW_BOUNDED_LOADS` (the coarser whole-access check), when
+        // `VICTORY_LOAD_BOUNDS` does not already bound the load.
+        let bounded_load = allow_fallback && bounded_view.is_none() && super::view_bounds::enabled();
         // Resolve the view's element stride once when `idxen` or MUBUF
         // `buffer_{load,store}_format_*` needs it (e.g. `buffer_store_format_xyzw`
         // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
@@ -115,7 +118,7 @@ impl<'a> Emitter<'a> {
         } else if (*idxen || is_mubuf_format)
             && let AccessBase::Table(table_addr) = access_base
         {
-            if allow_fallback {
+            if allow_fallback && !bounded_load {
                 let (base, stride) =
                     self.resolve_table_load_and_stride(b, inst, table_addr, default_stride)?;
                 resolved_table_base = Some(base);
@@ -193,6 +196,13 @@ impl<'a> Emitter<'a> {
             AccessBase::Table(table_addr) => {
                 if let Some(base) = resolved_table_base {
                     base
+                } else if bounded_load {
+                    let span = match super::subdword::sub_kind(name) {
+                        Some(sub) => b.constant_u32(sub.bits / 8),
+                        None => format_span.unwrap_or(default_stride),
+                    };
+                    let end = self.access_end(b, offset, span);
+                    self.resolve_table_bounded(b, inst, table_addr, end)?
                 } else {
                     let access_end = if allow_fallback {
                         b.constant_u32(0)
@@ -205,7 +215,7 @@ impl<'a> Emitter<'a> {
                         let zero32 = b.constant_u32(0);
                         b.select(self.types.u32_, wrapped, zero32, end)
                     };
-                    self.resolve_table_address(b, inst, table_addr, allow_fallback, access_end)?
+                    self.resolve_store_base(b, inst, table_addr, allow_fallback, access_end)?
                 }
             }
         };

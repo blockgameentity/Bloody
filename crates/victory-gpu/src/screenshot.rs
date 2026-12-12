@@ -14,6 +14,12 @@
 //!
 //! `VICTORY_SCREENSHOT` is the harness's `--screenshot`, in the forms it takes:
 //! `all`, one frame number, `every:N`, or empty for none.
+//!
+//! The periodic forms are also held to a share of wall time ([`duty`],
+//! `VICTORY_SCREENSHOT_DUTY`), because a capture waits for the queue and
+//! reads back on the title's present thread.
+
+mod duty;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -168,6 +174,11 @@ pub(crate) fn dump_pass_targets(device: &victory_vulkan::device::Device, dir: &s
     }
 }
 
+/// The forms that write again and again on a clock (`all`, `last`, `after:N`).
+fn is_periodic(which: &str) -> bool {
+    which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") || which.starts_with("after:")
+}
+
 /// Gives `all` / `last`'s one-a-second budget back after a write that failed.
 fn give_back(which: &str) {
     if which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") {
@@ -193,12 +204,17 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
     // whether or not this frame is written: the last frame's picture is read
     // after the run, and only the present knows which target that was.
     let (drawn, drawn_any) = victory_vulkan::command::issued::draws();
+    let periodic = is_periodic(&which);
+    if periodic && !duty::allows_now() {
+        return;
+    }
     if !wants(&which, number, drawn > 0, drawn_any > 0) {
         return;
     }
     let Some(queue) = crate::record::shared() else {
         return;
     };
+    let _cost = periodic.then(duty::Cost::start);
     let result = {
         let res = crate::target::write_png_of(queue.device(), &path, shown);
         if res.is_ok()
@@ -253,10 +269,12 @@ struct PassMdRow {
 
 fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
     use std::fmt::Write;
+    // The channel columns go after `PNG` so readers that index the first nine
+    // cells (`contact_sheet`, `zero_pass_triage`, replay fidelity) keep working.
     let mut out = format!(
         "# Offscreen Pass Targets (frame {frame})\n\n\
-         | #N | addr | WxH | format | shaders | non-zero % | min/max luma | NaN / Inf / neg | PNG |\n\
-         |---:|---|---|---|---|---:|---|---|---|\n"
+         | #N | addr | WxH | format | shaders | non-zero % | min/max luma | NaN / Inf / neg | PNG | RGB % / A % | max R/G/B/A | mean R/G/B/A | flags |\n\
+         |---:|---|---|---|---|---:|---|---|---|---|---|---|---|\n"
     );
     for row in rows {
         let s = row.summary;
@@ -270,9 +288,10 @@ fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
         } else {
             format!("{} / {} / -", s.nan_px, s.inf_px)
         };
+        let mean = s.mean();
         let _ = writeln!(
             out,
-            "| #{} | `{:#x}` | {}x{} | `{}` | {} | {:.2}% | {:.3}..{:.3} | {} | `{}` |",
+            "| #{} | `{:#x}` | {}x{} | `{}` | {} | {:.2}% | {:.3}..{:.3} | {} | `{}` | {:.2}% / {:.2}% | {}/{}/{}/{} | {:.1}/{:.1}/{:.1}/{:.1} | {} |",
             row.pass_idx,
             row.addr,
             s.width,
@@ -283,10 +302,56 @@ fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
             s.min_luma,
             s.max_luma,
             nan_inf,
-            row.png_name
+            row.png_name,
+            s.non_zero_pct(),
+            s.alpha_pct(),
+            s.max[0],
+            s.max[1],
+            s.max[2],
+            s.max[3],
+            mean[0],
+            mean[1],
+            mean[2],
+            mean[3],
+            pass_flags(&row.format_name, &s),
         );
     }
     out
+}
+
+/// Whether a format names a blue and an alpha channel (`R16G16B16A16_SFLOAT`: both;
+/// `R16_SFLOAT`: neither, so a red-only picture of it is no defect).
+fn names_blue_alpha(format: &str) -> (bool, bool) {
+    let b = format.as_bytes();
+    let has = |c: u8| b.windows(2).any(|w| w[0] == c && w[1].is_ascii_digit());
+    (has(b'B'), has(b'A'))
+}
+
+/// The `flags` cell of a `passes.md` row: `RED-ONLY` (R written, G and B exactly 0 everywhere),
+/// `ALPHA-ONLY` (RGB all 0, alpha varies), `CONSTANT` (one non-black colour on every pixel of a
+/// frame-sized target, 1280x720 and up: small maps are often flat by design), `NAN`/`INF`; `-`
+/// for none. The harness applies the same rules to dumps written before this
+/// column (`victory_harness::pass_channels::defects`).
+fn pass_flags(format: &str, s: &crate::target::RgbaSummary) -> String {
+    let (blue, alpha) = names_blue_alpha(format);
+    let [r, g, b, a] = s.max;
+    let mut flags = Vec::new();
+    if blue && r > 0 && g == 0 && b == 0 {
+        flags.push("RED-ONLY");
+    }
+    if alpha && (r | g | b) == 0 && a > 0 && s.min[3] != a {
+        flags.push("ALPHA-ONLY");
+    }
+    if s.width >= 1280 && s.height >= 720 && s.min == s.max && (r | g | b) != 0 {
+        flags.push("CONSTANT");
+    }
+    if s.nan_px > 0 {
+        flags.push("NAN");
+    }
+    if s.inf_px > 0 {
+        flags.push("INF");
+    }
+    if flags.is_empty() { "-".to_owned() } else { flags.join(" ") }
 }
 
 #[cfg(test)]
@@ -351,6 +416,8 @@ mod tests {
                 max: [200, 150, 100, 255],
                 min_luma: 0.0,
                 max_luma: 0.62,
+                sum: [0; 4],
+                alpha_px: 3_686_400,
             },
             format_name: "R16G16B16A16_SFLOAT".into(),
             shaders: "vertex:1234(VS_Main)+pixel:5678(PS_DeferredTextured)".into(),
@@ -361,5 +428,47 @@ mod tests {
         assert!(md.contains("5.00%"));
         assert!(md.contains("0.000..0.620"));
         assert!(md.contains("`pass-5-2004cb82800.png`"));
+        assert!(md.contains("| 5.00% / 100.00% | 200/150/100/255 | 0.0/0.0/0.0/0.0 | - |"), "{md}");
+    }
+
+    fn summary(min: [u8; 4], max: [u8; 4], size: u32) -> crate::target::RgbaSummary {
+        crate::target::RgbaSummary {
+            width: size,
+            height: size,
+            format_bits: 97,
+            non_zero_px: 1,
+            nan_px: 0,
+            inf_px: 0,
+            neg_px: 0,
+            min,
+            max,
+            min_luma: 0.0,
+            max_luma: 0.0,
+            sum: [0; 4],
+            alpha_px: 0,
+        }
+    }
+
+    #[test]
+    fn pass_flags_name_red_only_alpha_only_constant_and_nan() {
+        let _serial = crate::test_serial::lock();
+        let hdr = "R16G16B16A16_SFLOAT";
+        // The lit HDR target of `dl1` at-105: R written, G and B never.
+        assert_eq!(pass_flags(hdr, &summary([0, 0, 0, 0], [255, 0, 0, 255], 64)), "RED-ONLY");
+        // A single-channel format has no G or B to miss.
+        assert_eq!(pass_flags("R16_SFLOAT", &summary([0; 4], [255, 0, 0, 0], 64)), "-");
+        assert_eq!(pass_flags(hdr, &summary([0; 4], [0, 0, 0, 200], 64)), "ALPHA-ONLY");
+        // Opaque black everywhere is empty, not alpha-only.
+        assert_eq!(pass_flags(hdr, &summary([0, 0, 0, 255], [0, 0, 0, 255], 64)), "-");
+        assert_eq!(pass_flags("R8G8B8A8_UNORM", &summary([127; 4], [127; 4], 1280)), "CONSTANT");
+        // A 512x512 neutral wind-ripple map is flat by design.
+        assert_eq!(pass_flags("R8G8B8A8_UNORM", &summary([127; 4], [127; 4], 512)), "-");
+        // A 1x1 exposure value is constant by nature.
+        assert_eq!(pass_flags("R32G32B32A32_SFLOAT", &summary([40; 4], [40; 4], 1)), "-");
+        let mut nan = summary([0; 4], [10, 20, 30, 255], 64);
+        nan.nan_px = 3;
+        assert_eq!(pass_flags(hdr, &nan), "NAN");
+        assert_eq!(names_blue_alpha("A2B10G10R10_UNORM"), (true, true));
+        assert_eq!(names_blue_alpha("vk:1000"), (false, false));
     }
 }

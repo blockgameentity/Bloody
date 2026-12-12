@@ -64,6 +64,16 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if inst.name().starts_with("image_load") => {
                 self.image_load(b, inst)
             }
+            Fields::Image { .. }
+                if inst.name().starts_with("image_atomic_") && super::image_atomic::on() =>
+            {
+                self.image_atomic(b, inst)
+            }
+            Fields::Image { .. }
+                if inst.name() == "image_get_lod" && super::image_lod::on() =>
+            {
+                self.image_get_lod(b, inst)
+            }
             Fields::Image { .. } => self.image_sample(b, inst),
             _ => Err(unsupported(inst)),
         }
@@ -108,16 +118,32 @@ impl<'a> Emitter<'a> {
                 let mut offset = self.byte_offset(b, address)?;
                 if inst.name().starts_with("s_buffer_") {
                     offset = self.add_smem_offset(b, inst, offset, *smem_off, *soffset);
+                } else if self.reads_counted_view(n, address) {
+                    let lo = b.module().bound();
+                    let out = self.load_counted_view(b, inst, base_u64, offset, code);
+                    self.smem_ids.push((lo, b.module().bound()));
+                    return out;
                 }
                 (base_u64, offset)
             }
+            // `VICTORY_LOAD_BOUNDS`: the hardware's per-dword rule (`load_bounds.rs`).
             AccessBase::Table(table_addr) if self.load_bounds_on() => {
                 let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
                 let no_soff = matches!(soffset, Operand::Scalar { code: 125, .. } | Operand::Const(128));
                 let imm = *smem_off as u32;
                 let imm = if self.offsets_unclamped() { imm } else { imm.min(IMPORT_SPAN as u32) };
                 let at = (offset, no_soff.then_some(imm));
-                return self.smem_table_bounded(b, inst, table_addr, at, n, code);
+                let lo = b.module().bound();
+                let out = self.smem_table_bounded(b, inst, table_addr, at, n, code);
+                self.smem_ids.push((lo, b.module().bound()));
+                return out;
+            }
+            // `VICTORY_VIEW_BOUNDED_LOADS`: zero past the view's stamped byte length.
+            AccessBase::Table(table_addr) if super::view_bounds::enabled() => {
+                let offset = self.add_smem_offset_from_zero(b, inst, *smem_off, *soffset);
+                let span = b.constant_u32(u32::from(n) * DWORD);
+                let end = self.access_end(b, offset, span);
+                (self.resolve_table_bounded(b, inst, table_addr, end)?, offset)
             }
             AccessBase::Table(table_addr) => {
                 let zero = b.constant_u32(0);
@@ -126,7 +152,10 @@ impl<'a> Emitter<'a> {
                 (base_u64, offset)
             }
         };
-        self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)))
+        let lo = b.module().bound();
+        let out = self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::S(code.wrapping_add(k)));
+        self.smem_ids.push((lo, b.module().bound()));
+        out
     }
 
     /// The address the tracer found for the instruction being emitted.

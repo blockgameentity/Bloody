@@ -44,6 +44,31 @@ pub enum Op {
     TypeBufferEXT = 5115,
     /// `SPV_EXT_descriptor_heap`: turn a buffer descriptor into a pointer.
     BufferPointerEXT = 5119,
+    /// `SPV_KHR_ray_query` (numbers from spirv-headers 1.4.363 `spirv.h`).
+    TypeRayQueryKHR = 4472,
+    TypeAccelerationStructureKHR = 5341,
+    ConvertUToAccelerationStructureKHR = 4447,
+    RayQueryInitializeKHR = 4473,
+    RayQueryTerminateKHR = 4474,
+    RayQueryGenerateIntersectionKHR = 4475,
+    RayQueryConfirmIntersectionKHR = 4476,
+    RayQueryProceedKHR = 4477,
+    RayQueryGetIntersectionTypeKHR = 4479,
+    RayQueryGetRayTMinKHR = 6016,
+    RayQueryGetRayFlagsKHR = 6017,
+    RayQueryGetIntersectionTKHR = 6018,
+    RayQueryGetIntersectionInstanceCustomIndexKHR = 6019,
+    RayQueryGetIntersectionInstanceIdKHR = 6020,
+    RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR = 6021,
+    RayQueryGetIntersectionGeometryIndexKHR = 6022,
+    RayQueryGetIntersectionPrimitiveIndexKHR = 6023,
+    RayQueryGetIntersectionBarycentricsKHR = 6024,
+    RayQueryGetIntersectionFrontFaceKHR = 6025,
+    RayQueryGetIntersectionCandidateAABBOpaqueKHR = 6026,
+    RayQueryGetWorldRayDirectionKHR = 6029,
+    RayQueryGetWorldRayOriginKHR = 6030,
+    /// `SPV_KHR_ray_tracing_position_fetch`: the hit triangle's three vertices.
+    RayQueryGetIntersectionTriangleVertexPositionsKHR = 5340,
     ConstantTrue = 41,
     ConstantFalse = 42,
     Constant = 43,
@@ -236,6 +261,10 @@ pub enum Op {
     GroupNonUniformBallotBitCount = 342,
     /// `OpGroupNonUniformShuffle`: one lane's value, chosen per lane (345).
     GroupNonUniformShuffle = 345,
+    /// `OpGroupNonUniformShuffleXor`: the value of lane `own ^ mask` (346).
+    GroupNonUniformShuffleXor = 346,
+    /// `OpGroupNonUniformQuadBroadcast`: the value of one lane of the own quad (365).
+    GroupNonUniformQuadBroadcast = 365,
     /// `OpGroupNonUniform<op>` arithmetic (349-361): a group operation over
     /// the active invocations (`wave_reduce.rs`).
     GroupNonUniformIAdd = 349,
@@ -286,6 +315,8 @@ pub enum Capability {
     GroupNonUniformBallot = 64,
     /// What `OpGroupNonUniformShuffle` needs: a lane-selected read.
     GroupNonUniformShuffle = 65,
+    /// What `OpGroupNonUniformQuadBroadcast` needs.
+    GroupNonUniformQuad = 68,
     /// What `OpGroupNonUniformIAdd`/`UMin`/`BitwiseOr`... need.
     GroupNonUniformArithmetic = 63,
     SubgroupBallotKHR = 4423,
@@ -307,6 +338,10 @@ pub enum Capability {
     ImageRobustAccess = 4484,
     /// `SPV_EXT_mesh_shader` (spirv-as: 5283).
     MeshShadingEXT = 5283,
+    /// `SPV_KHR_ray_query`.
+    RayQueryKHR = 4472,
+    /// `SPV_KHR_ray_tracing_position_fetch`, for a ray query.
+    RayQueryPositionFetchKHR = 5391,
 }
 
 /// The address model the module assumes.

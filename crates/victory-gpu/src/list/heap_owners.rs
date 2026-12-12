@@ -2,6 +2,9 @@
 //! (`target::residency`, P6) can ask for those slots to be stamped again. Without this a bindless slot
 //! stays `Done` with its Set 1 slot cleared to the stand-in forever: the title never rewrites a
 //! descriptor that did not change, and nothing else looks at it again.
+//!
+//! Every placed-texture stamp notes its slot here, from every recording and heap-scan thread, so
+//! the map is split by texture address into shards (one lock for all was a queue every stamp joined).
 
 use std::collections::BTreeMap;
 
@@ -9,12 +12,17 @@ use parking_lot::Mutex;
 
 /// Per texture, at most this many slots are remembered (a texture is rarely in more descriptors).
 const PER_TEXTURE: usize = 16;
+const SHARDS: usize = 64;
 
-static OWNERS: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
+static OWNERS: [Mutex<BTreeMap<u64, Vec<u64>>>; SHARDS] = [const { Mutex::new(BTreeMap::new()) }; SHARDS];
+
+fn shard(tex_addr: u64) -> &'static Mutex<BTreeMap<u64, Vec<u64>>> {
+    &OWNERS[((tex_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS]
+}
 
 /// Slot `slot_addr` was stamped for the placed texture at `tex_addr`.
 pub(super) fn note(slot_addr: u64, tex_addr: u64) {
-    let mut m = OWNERS.lock();
+    let mut m = shard(tex_addr).lock();
     let v = m.entry(tex_addr).or_default();
     if !v.contains(&slot_addr) && v.len() < PER_TEXTURE {
         v.push(slot_addr);
@@ -23,7 +31,7 @@ pub(super) fn note(slot_addr: u64, tex_addr: u64) {
 
 /// The slots stamped for the texture at `tex_addr`, forgotten (a new stamp notes them again).
 pub(crate) fn take(tex_addr: u64) -> Vec<u64> {
-    OWNERS.lock().remove(&tex_addr).unwrap_or_default()
+    shard(tex_addr).lock().remove(&tex_addr).unwrap_or_default()
 }
 
 /// An evicted texture's slots, handed to the heap scan to be stamped again. Returns how many.

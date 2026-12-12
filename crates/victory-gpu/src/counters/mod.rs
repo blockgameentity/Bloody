@@ -83,16 +83,25 @@ pub enum Stage {
     GuestWait,
     /// The window sink: blit, overlay and present (includes the acquire).
     Present,
+    /// `table_cache::stamp_table`: one root table scan, every slot (memo hits
+    /// included; `stamp` times only the slots that go the whole way).
+    TableStamp,
 }
 
-const STAGES: usize = 23;
+const STAGES: usize = 24;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
     "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
-    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present",
+    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp",
 ];
-/// Distinct thread names kept; the rest share the last row.
-const THREADS: usize = 64;
+/// Rows of thread names kept; the last row is shared by every thread past the
+/// others and is dumped as [`OVERFLOW_NAME`]. (64 was too few: a world load
+/// names ~53 guest threads plus tex-make, heap-scan and pipeline workers, and
+/// the 64th name -- `guest-32` in `dl1` -- then carried every later thread's
+/// time under its own name: its `stamp` and `guest_wait` were many threads'.)
+const THREADS: usize = 128;
+/// The shared last row's name in the dump.
+pub const OVERFLOW_NAME: &str = "other-threads";
 
 static HISTS: [[Hist; THREADS]; STAGES] = [const { [const { Hist::new() }; THREADS] }; STAGES];
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -110,7 +119,7 @@ fn slot() -> usize {
     let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
     let mut names = NAMES.lock();
     let at = names.iter().position(|n| *n == name).unwrap_or_else(|| {
-        if names.len() < THREADS {
+        if names.len() < THREADS - 1 {
             names.push(name);
             names.len() - 1
         } else {
@@ -288,6 +297,8 @@ pub fn fields() -> Vec<(String, u64)> {
         for (t, thread) in names.iter().enumerate() {
             stage_fields(name, thread, &HISTS[s][t..=t], &mut out);
         }
+        // Threads past the named rows (empty, and so not dumped, until one comes).
+        stage_fields(name, OVERFLOW_NAME, &HISTS[s][THREADS - 1..], &mut out);
         // The stage over all threads.
         stage_fields(name, "all", &HISTS[s], &mut out);
     }
@@ -301,6 +312,9 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("heap.count".into(), HEAP_COUNT.load(Relaxed)));
     out.push(("heap.written_high".into(), HEAP_WRITTEN.load(Relaxed)));
     out.push(("heap.nonzero_high".into(), HEAP_NONZERO.load(Relaxed)));
+    let (deferred, at_once) = crate::fence_async::counts();
+    out.push(("fence_async.deferred".into(), deferred));
+    out.push(("fence_async.at_once".into(), at_once));
     if let Some(n) = victory_vulkan::sanitize::refused_evidence() {
         out.push(("ptr_guard.refused".into(), n));
     }
@@ -317,6 +331,9 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     for (name, n) in victory_vulkan::view_shape::counts() {
         out.push((format!("imgview.{name}"), n));
+    }
+    for (name, n) in victory_vulkan::component_mapping::counts() {
+        out.push((format!("srv_swizzle.{name}"), n));
     }
     memory::fields(&mut out);
     // Called with no lock held: a provider may take locks of its own.

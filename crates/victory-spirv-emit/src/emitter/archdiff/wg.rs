@@ -176,6 +176,11 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     }
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());
     native_mem.shifted = mesh;
+    // The code itself, for `s_getpc_b64`-relative constant tables (the translation reads
+    // them from its own copy, `code_table.rs`).
+    for (k, &byte) in program.code.iter().enumerate() {
+        native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
+    }
     let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers)?;
 
     // The translation, as one workgroup of host subgroups.
@@ -205,12 +210,44 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
 
     let mut out = Tally::default();
-    for note in &g.notes {
+    // `ARCHDIFF_NO_UB=1`: registers only (a pixel program run as compute reads its system values unset).
+    for note in g.notes.iter().filter(|_| std::env::var_os("ARCHDIFF_NO_UB").is_none()) {
         out.add(format!("ub:{}", note.split(" (").next().unwrap_or(note)), note.clone(), 0);
     }
     // Registers, per invocation.
     let by_reg: BTreeMap<Reg, u32> = registers.iter().map(|(r, id)| (*r, *id)).collect();
     let mut compared = 0;
+    // `ARCHDIFF_SHOW=1`: invocation 0's live registers, native and translated, and why one is skipped.
+    if std::env::var_os("ARCHDIFF_SHOW").is_some()
+        && let (Some(live), Some(vars)) = (live, g.vars.first())
+    {
+        let r = &runs[0];
+        for reg in live {
+            let key = match reg {
+                Reg::S(n) => Key::S(*n),
+                Reg::V(n) => Key::V(*n),
+                Reg::Scc => Key::Scc,
+            };
+            let want = match reg {
+                Reg::S(n) => r.wave.sgpr[*n as usize],
+                Reg::V(n) => r.wave.vgpr[*n as usize][0],
+                Reg::Scc => u32::from(r.wave.scc),
+            };
+            let id = by_reg.get(reg);
+            let got = id.and_then(|id| vars.get(id)).map(|v| match v {
+                Val::Int(v) => *v,
+                Val::Bool(b) => u32::from(*b),
+                Val::Float(f) => f.to_bits(),
+                _ => 0,
+            });
+            println!(
+                "    show {reg:?}: native {want:#010x} (writer {:?}, tainted {}) translated {got:x?} (stores {:?})",
+                r.writer.get(&key),
+                r.taint.contains(&key),
+                id.and_then(|id| g.stores[0].get(id))
+            );
+        }
+    }
     for (k, vars) in g.vars.iter().enumerate() {
         let (r, lane) = (&runs[k / width], k % width);
         let sg = k / subgroup as usize;
@@ -235,7 +272,9 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
                 _ => continue,
             };
             compared += 1;
-            if !same(want, got) {
+            // `ARCHDIFF_IGNORE=S80,V12`: registers whose difference is already explained.
+            let ignored = std::env::var("ARCHDIFF_IGNORE").is_ok_and(|v| v.split(',').any(|x| x == format!("{reg:?}").replace(['(', ')'], "")));
+            if !same(want, got) && !ignored {
                 out.add(format!("reg:{writer} {reg:?}"), format!("inv {k} (lane {lane}) native {want:#x} translated {got:#x}"), sg);
             }
         }

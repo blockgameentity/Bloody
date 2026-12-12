@@ -1,0 +1,170 @@
+//! The identity of the pipeline cache files, for the indexes that remember what
+//! the offline warm already built (`victory-gpu`'s `warm-spirv.idx`, the soak's
+//! `warm-built*.idx`).
+//!
+//! An index is only true while the cache files still hold what was built: a
+//! file another driver wrote, a purged or replaced file, or one that shrank
+//! invalidates it; a grown one keeps it. The identity used to be the first 32
+//! bytes of each file plus its length, compared byte for byte. Bytes 20..28 of
+//! our header ([`crate::cache`]) are the *data length*, so every save that grew
+//! the cache (each checkpoint of another warm, the SIGTERM flush, every game
+//! load) changed the "header" and threw the whole index away: all warms in
+//! `target/loop/warmd-*.log` (2026-12-11/12) logged `unchanged=0`, and each
+//! re-asked the driver for all ~3,245 hot pipelines after any translator
+//! change. Now the length field is left out of the comparison; what is kept is
+//! our magic, format version and fingerprint (adapter name + format), and the
+//! driver's own header (vendor, device, `pipelineCacheUUID`) behind it.
+
+use std::path::Path;
+
+/// The cache files of a pipeline cache directory an index is keyed to.
+pub const FILES: [&str; 2] = ["pipeline.cache", "compute/pipeline.cache"];
+
+/// `VICTORIA` in hex: the start of a file in our format.
+const MAGIC_HEX: &str = "564943544f524941";
+/// Our header is magic (8), version (4), fingerprint (8), data length (8);
+/// the driver's `VkPipelineCacheHeaderVersionOne` (32) follows it.
+const LENGTH_HEX: std::ops::Range<usize> = 40..56;
+/// Bytes read: our header plus the driver's.
+const READ: usize = 28 + 32;
+
+/// `header hex : length` of the file at `path` (`-` when it cannot be read).
+pub fn file_identity(path: &Path) -> String {
+    let (Ok(mut f), Ok(meta)) = (std::fs::File::open(path), std::fs::metadata(path)) else {
+        return "-".to_owned();
+    };
+    let mut head = [0u8; READ];
+    let mut got = 0;
+    while got < READ {
+        match std::io::Read::read(&mut f, &mut head[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    let hex: String = head[..got].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}:{}", meta.len())
+}
+
+/// The identity of every file of [`FILES`] under `dir`, space separated.
+pub fn identity(dir: &Path) -> String {
+    FILES.iter().map(|rel| file_identity(&dir.join(rel))).collect::<Vec<_>>().join(" ")
+}
+
+/// The part of a header that does not move when the cache grows: everything
+/// but our data-length field, for a file in our format; the whole header for
+/// any other file.
+fn stable(header: &str) -> String {
+    if header.starts_with(MAGIC_HEX) && header.len() >= LENGTH_HEX.end {
+        format!("{}{}", &header[..LENGTH_HEX.start], &header[LENGTH_HEX.end..])
+    } else {
+        header.to_owned()
+    }
+}
+
+/// Whether one file's identity still holds: same stable header (an index
+/// written by the 32-byte reader records less of the driver header, which
+/// must then be a prefix of what is read now), and no shorter than recorded.
+fn part_holds(recorded: &str, now: &str) -> bool {
+    match (recorded.split_once(':'), now.split_once(':')) {
+        (Some((rh, rl)), Some((nh, nl))) => {
+            let (rs, ns) = (stable(rh), stable(nh));
+            let header = rs == ns || (rh.starts_with(MAGIC_HEX) && rs.len() < ns.len() && ns.starts_with(&rs));
+            header && nl.parse::<u64>().unwrap_or(0) >= rl.parse::<u64>().unwrap_or(u64::MAX)
+        }
+        (None, None) => recorded == now,
+        _ => false,
+    }
+}
+
+/// Whether an index recorded with identity `recorded` is still true for a
+/// directory whose identity is `now`. Space-separated words that are not file
+/// identities (`translator=...`) must match exactly.
+pub fn holds(recorded: &str, now: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (recorded.split(' ').collect(), now.split(' ').collect());
+    a.len() == b.len() && a.iter().zip(&b).all(|(r, n)| part_holds(r, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Our header + a driver header, as hex, for a cache whose data is `len` bytes.
+    fn header(fingerprint: u64, len: u64, uuid: u8) -> String {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"VICTORIA");
+        b.extend_from_slice(&1u32.to_ne_bytes());
+        b.extend_from_slice(&fingerprint.to_ne_bytes());
+        b.extend_from_slice(&len.to_ne_bytes());
+        b.extend_from_slice(&32u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0x10deu32.to_le_bytes());
+        b.extend_from_slice(&0x2684u32.to_le_bytes());
+        b.extend_from_slice(&[uuid; 16]);
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn id(fingerprint: u64, len: u64, uuid: u8) -> String {
+        format!("{}:{}", header(fingerprint, len, uuid), len + 28)
+    }
+
+    #[test]
+    fn a_grown_cache_keeps_the_index() {
+        // The real failure: the data length in the header moved with every save.
+        let before = format!("{} {}", id(7, 2_129_483, 9), id(7, 274_294_016, 9));
+        let after = format!("{} {}", id(7, 2_200_000, 9), id(7, 300_000_000, 9));
+        assert!(holds(&before, &after));
+        assert!(holds(&before, &before));
+    }
+
+    #[test]
+    fn a_shrunk_replaced_or_foreign_cache_drops_it() {
+        let before = id(7, 1000, 9);
+        assert!(!holds(&before, &id(7, 999, 9)), "shrunk");
+        assert!(!holds(&before, &id(8, 2000, 9)), "another adapter or format");
+        assert!(!holds(&before, &id(7, 2000, 3)), "another driver cache UUID");
+        assert!(!holds(&before, "-"), "gone");
+        assert!(!holds(&format!("{before} -"), &before), "file count");
+        assert!(holds("- -", "- -"));
+    }
+
+    #[test]
+    fn an_index_written_by_the_32_byte_reader_still_holds() {
+        // The identity line of /home/desu/gta6/cache/vulkan-pipelines/warm-spirv.idx (2026-12-12).
+        let old = "564943544f5249410100000065e7a3ea1d04a3b14b7e20000000000020000000:2129511";
+        // What the new reader sees after the cache grew: same fingerprint, longer data.
+        let mut now = header(0, 2_300_000, 9);
+        now.replace_range(24..40, "65e7a3ea1d04a3b1");
+        assert!(holds(old, &format!("{now}:2300028")));
+        // A different fingerprint is still a different cache.
+        let other = header(0, 2_300_000, 9);
+        assert!(!holds(old, &format!("{other}:2300028")));
+    }
+
+    #[test]
+    fn non_identity_words_must_match_exactly() {
+        let a = format!("{} translator=abc", id(7, 10, 1));
+        assert!(holds(&a, &format!("{} translator=abc", id(7, 20, 1))));
+        assert!(!holds(&a, &format!("{} translator=abd", id(7, 20, 1))));
+    }
+
+    #[test]
+    fn identity_reads_files_on_disk() {
+        let dir = std::env::temp_dir().join(format!("cache-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("compute")).unwrap();
+        let bytes = |len: u64| {
+            let h = header(5, len, 2);
+            let mut b: Vec<u8> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect();
+            b.resize(28 + len as usize, 0xab);
+            b
+        };
+        std::fs::write(dir.join("pipeline.cache"), bytes(100)).unwrap();
+        let first = identity(&dir);
+        assert!(first.ends_with(" -"), "{first}");
+        std::fs::write(dir.join("pipeline.cache"), bytes(500)).unwrap();
+        assert!(holds(&first, &identity(&dir)));
+        std::fs::write(dir.join("pipeline.cache"), bytes(50)).unwrap();
+        assert!(!holds(&first, &identity(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

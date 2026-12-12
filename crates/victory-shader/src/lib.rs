@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod binding;
+pub mod code_patch;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -17,6 +18,7 @@ pub mod ir;
 pub mod native;
 pub mod psv;
 pub mod resource;
+pub mod rt_sites;
 pub mod sampler_spec;
 pub mod sampler_state;
 pub mod signature;
