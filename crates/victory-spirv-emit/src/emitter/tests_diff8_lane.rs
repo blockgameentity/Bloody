@@ -223,6 +223,15 @@ fn fuzz_dpp_and_cross_lane_wave32() {
                     let s0 = if oob { 0 } else { 0x100 + src_idx };
                     s0.wrapping_add(100 + lane)
                 };
+                // The oracle crate's rule (every lane on) must say the same for RDNA2's controls.
+                use victory_isa_ref::lane::{DppRead, dpp16_read};
+                let oracle = dpp16_read(ctrl as u16, lane as usize, 0xffff_ffff, row_mask as u8, bank_mask as u8, bound_ctrl, false);
+                let oracle = oracle.map(|r| match r {
+                    DppRead::Keep => old,
+                    DppRead::Zero => 100 + lane,
+                    DppRead::Lane(from) => (0x100 + from as u32).wrapping_add(100 + lane),
+                });
+                assert!(oracle.is_none_or(|o| o == want), "isa-ref DPP16 ctrl={ctrl:#x} lane={lane}: {oracle:?} vs {want:#x}");
                 assert_eq!(got[lane as usize], want, "DPP16 ctrl={ctrl:#x} rm={row_mask:#x} bm={bank_mask:#x} bc={bound_ctrl} lane={lane}");
             }
         }

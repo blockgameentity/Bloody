@@ -14,7 +14,8 @@ use victory_isa_ref::{Dest, WAVE_LANES};
 use victory_shader::gfx10::{Fields, Instruction, NULL, Operand, Valu};
 
 use super::fake::Mem;
-use super::native_src::{is_wide, omod, sdwa_pick, sdwa_put};
+use super::native_dpp::{finish, float_clamp};
+use super::native_src::{is_wide, sdwa_pick, sdwa_put};
 
 /// Which register a write lands in, for triage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -369,58 +370,6 @@ impl Native<'_> {
         if self.wave64 { self.read64(op) } else { Ok(u64::from(self.read(op)?)) }
     }
 
-    /// Rules `run_one` has no op for: SOPK moves, the `saveexec` and `wrexec` families and
-    /// `v_ffbl_b32` (the lowest set bit's index, -1 for none).
-    fn special(&mut self, name: &str, f: &Fields) -> Result<bool, String> {
-        if let Fields::Valu(v) = f {
-            return self.ffbl(name, v);
-        }
-        let Fields::Sop { dst, src, imm } = f else { return Ok(false) };
-        if name == "s_movk_i32" {
-            let (Some(d), Some(i)) = (dst, imm) else { return Ok(false) };
-            self.write32(d, i32::from(*i as i16) as u32)?;
-            return Ok(true);
-        }
-        // `wrexec`: EXEC and the destination both take the new mask.
-        let wrexec = name.contains("_wrexec_");
-        let Some(base) = name
-            .strip_suffix("_saveexec_b64")
-            .or(name.strip_suffix("_saveexec_b32"))
-            .or(name.strip_suffix("_wrexec_b64"))
-            .or(name.strip_suffix("_wrexec_b32"))
-        else {
-            return Ok(false);
-        };
-        let (Some(d), [s]) = (dst, src.as_slice()) else { return Ok(false) };
-        let wide = name.ends_with("b64");
-        self.tainting = true;
-        if self.full {
-            (self.tainting, self.masking) = (false, true);
-        }
-        let a = if wide { self.read64(s)? } else { u64::from(self.read(s)?) };
-        let e = self.wave.exec;
-        let r = match base {
-            "s_and" => a & e,
-            "s_or" => a | e,
-            "s_xor" => a ^ e,
-            "s_andn2" => a & !e,
-            "s_orn2" => a | !e,
-            "s_andn1" => !a & e,
-            "s_orn1" => !a | e,
-            "s_nand" => !(a & e),
-            "s_nor" => !(a | e),
-            "s_xnor" => !(a ^ e),
-            other => return Err(format!("ref: {other}_saveexec")),
-        };
-        let r = if wide { r } else { r & 0xffff_ffff };
-        let saved = if wrexec { r & self.mask_all() } else { e };
-        if wide { self.write64(d, saved)? } else { self.write32(d, saved as u32)? }
-        self.wave.exec = r & self.mask_all();
-        self.wave.scc = self.wave.exec != 0;
-        self.set_writer(Key::Scc);
-        Ok(true)
-    }
-
     fn alu(&mut self, name: &'static str, f: &Fields) -> Result<(), String> {
         let alias = match name {
             "v_fmac_f32" | "v_fmaak_f32" | "v_fmamk_f32" => Some(Op::VFmaF32),
@@ -440,8 +389,14 @@ impl Native<'_> {
                 (*dst, s, None, imm.map_or(0, |i| u32::from(i)))
             }
             Fields::Valu(v) => {
-                if (v.dpp.is_some() && !self.full) || (v.opsel != 0 && name.contains("16") && !name.starts_with("v_permlane")) {
-                    return Err(format!("ref: modifier (dpp/opsel) on {name}"));
+                if v.opsel != 0 && name.contains("16") && !name.starts_with("v_permlane") && !name.starts_with("v_pk_") {
+                    return Err(format!("ref: modifier (opsel) on {name}"));
+                }
+                if v.clamp && !float_clamp(name) && !name.starts_with("v_pk_") {
+                    return Err(format!("ref: clamp (saturation) on {name}"));
+                }
+                if v.dpp.is_some() && info.dest != Dest::Vgpr {
+                    return Err(format!("ref: dpp on {name}, which writes a mask"));
                 }
                 if v.sdwa.is_some() && matches!(info.dest, Dest::Vcc | Dest::Exec) {
                     return Err(format!("ref: sdwa compare {name}"));
@@ -478,6 +433,7 @@ impl Native<'_> {
         }
         let mut sources = Vec::new();
         let mut dpp_writes = u64::MAX;
+        let packed = name.starts_with("v_pk_");
         for (k, s) in srcs.iter().take(used).enumerate() {
             let mut one = self.source(s, is_wide(s, name, k))?;
             if name == "v_readfirstlane_b32" && !self.full {
@@ -490,14 +446,18 @@ impl Native<'_> {
                 one.lanes = one.lanes.map(|w| sdwa_pick(w, sel, sext));
             }
             if let (0, Some(d)) = (k, valu.and_then(|v| v.dpp)) {
-                let (moved, writes) = self.dpp_source(&one, d);
-                (one, dpp_writes) = (moved, writes);
+                (one, dpp_writes) = self.dpp_source(&one, d)?;
             }
-            if let Some(v) = valu {
+            if let Some(v) = valu.filter(|_| !packed) {
                 one = self.modify(one, v, k, name)?;
             }
             sources.push(one);
         }
+        if let (true, Some(v)) = (packed, valu) {
+            self.packed_halves(&mut sources, v, name)?;
+        }
+        // The VOP3 output stage is omod, then clamp: the oracle's clamp runs only when no omod follows.
+        let late_clamp = valu.is_some_and(|v| v.clamp && v.omod != 0 && name.contains("f32"));
         let mask_in = match (valu, srcs.get(used)) {
             (Some(_), Some(m)) => self.read_mask(m)?,
             _ => self.wave.vcc,
@@ -509,7 +469,10 @@ impl Native<'_> {
             .literal(imm)
             .lane(self.lane);
         if let Some(v) = valu {
-            operands = operands.with_clamp(v.clamp);
+            operands = operands.with_clamp(v.clamp && !late_clamp);
+        }
+        if packed {
+            operands = operands.half_select(0, 0b111);
         }
         let out = if self.full { run_wave(op, &operands, if self.wave64 { 64 } else { 32 }) } else { run_one(op, &operands) };
         // Whole-wave: a lane mask read per lane (`v_cndmask`, a carry in) gives values, not a mask.
@@ -552,7 +515,7 @@ impl Native<'_> {
                     self.lane = l;
                     let mut r = out.vector[l];
                     if let Some(v) = valu {
-                        r = omod(name, v.omod, r);
+                        r = finish(name, v.omod, late_clamp, r);
                         if let Some(sd) = v.sdwa {
                             r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
                         }
@@ -566,14 +529,14 @@ impl Native<'_> {
                 }
             }
             Dest::Vgpr => {
-                if self.wave.exec >> self.lane & 1 != 0 {
+                if (self.wave.exec & dpp_writes) >> self.lane & 1 != 0 {
                     let d = dst.ok_or("ref: no destination")?;
                     if info.pair {
                         return Err(format!("ref: 64-bit vector result of {name}"));
                     }
                     let mut r = out.vector[self.lane];
                     if let Some(v) = valu {
-                        r = omod(name, v.omod, r);
+                        r = finish(name, v.omod, late_clamp, r);
                         if let Some(sd) = v.sdwa {
                             r = sdwa_put(r, self.read(&d)?, sd.dst_sel, sd.dst_unused);
                         }
