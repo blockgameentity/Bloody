@@ -23,6 +23,7 @@ mod exec;
 mod backing;
 mod host;
 pub(crate) mod hot;
+pub(crate) mod pool;
 mod watch;
 mod retile;
 pub(crate) mod texrel;
@@ -86,6 +87,9 @@ pub(crate) fn state() -> &'static Mutex<State> {
 
 fn class(address: u64) -> Class {
     use crate::counters::memory::Class as C;
+    if pool::contains(address) {
+        return Class::GpuPool;
+    }
     match crate::counters::memory::classify(address) {
         C::WriteCombined => Class::WriteCombined,
         C::Cached => Class::Cached,
@@ -109,6 +113,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     bitmap_fields(out);
     exec::fields(out);
     hot::fields(out);
+    pool::fields(out);
     let _ = GRANULE;
 }
 
@@ -188,6 +193,19 @@ pub(crate) fn bitmap_fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.bitmap.granule_marks".into(), BITMAP_GRANULES.load(Relaxed)));
     out.push(("devmem.bitmap.ambiguous_max".into(), BITMAP_AMBIGUOUS.load(Relaxed)));
     out.push(("devmem.bitmap.orphan_bits_max".into(), BITMAP_ORPHANS.load(Relaxed)));
+}
+
+/// Whether our own code may read title memory `addr..addr+len` by its title address without taking
+/// the executor's fault path. A read of a promoted granule is served (VRAM read back, granule
+/// demoted: pinned to the host after two), so a telemetry read of GPU-written data (the indirect
+/// arguments the culling kernels write, read by `indirect_stats` at every `ExecuteIndirect`) would
+/// send the most valuable granules home for good. Lock-free and conservative: `false` when any
+/// 2 MiB bucket the range touches holds a protected granule (bucket collisions included).
+pub(crate) fn host_may_read(addr: u64, len: u64) -> bool {
+    let Some(trap) = host::TRAP.get() else { return true };
+    const BUCKET: u64 = 2 << 20;
+    let end = addr.saturating_add(len.max(1));
+    (addr / BUCKET..end.div_ceil(BUCKET)).all(|b| !trap.is_watched(b * BUCKET))
 }
 
 /// The signal hook's answer; false while the executor is off.

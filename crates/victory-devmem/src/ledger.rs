@@ -15,6 +15,9 @@ pub enum Class {
     Cached,
     /// Not an XMem reservation (heaps, stacks).
     Other,
+    /// The title's alias pool (`title::is_gpu_pool`, `VICTORY_DEVMEM_POOL=1`): write-combined by its
+    /// protection, but no CPU code reads or writes it. GPU-only on its first GPU access.
+    GpuPool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,6 +171,10 @@ impl Ledger {
     pub fn kind(&self, granule: u64, now: u64, quiet: u64) -> Kind {
         let Some(e) = self.g.get(&granule) else { return Kind::Cold };
         let cpu_recent = e.cpu_touches > 0 && now.saturating_sub(e.last_cpu_touch) < quiet;
+        if e.class == Class::GpuPool && !cpu_recent && e.gpu_writes + e.gpu_reads > 0 {
+            // Declared GPU-only by the title: a read is enough (the census cannot see every bindless write).
+            return Kind::GpuOnly;
+        }
         match (e.gpu_writes > 0, cpu_recent || e.class == Class::WriteCombined && e.cpu_touches > 0) {
             (true, false) if e.class != Class::WriteCombined => Kind::GpuOnly,
             (true, _) => Kind::Shared,

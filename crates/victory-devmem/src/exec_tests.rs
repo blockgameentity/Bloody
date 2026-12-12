@@ -17,6 +17,8 @@ struct World {
     log: Vec<String>,
     fail_upload: bool,
     published: BTreeSet<u64>,
+    /// The slot each published granule names (heap, offset).
+    slot_of: std::collections::BTreeMap<u64, (u32, u64)>,
     issued: u64,
     epoch: u64,
     /// Start epochs of lists recorded and not reset yet.
@@ -80,11 +82,12 @@ impl Host for Mock {
         w.pages[(va - BASE) as usize..(va - BASE + len) as usize].copy_from_slice(&src);
         Ok(())
     }
-    fn publish(&self, va: u64, len: u64, _: Slot) {
+    fn publish(&self, va: u64, len: u64, s: Slot) {
         let mut w = self.0.borrow_mut();
         w.log.push("publish".into());
         for g in (va..va + len).step_by(GRANULE as usize) {
             w.published.insert(g);
+            w.slot_of.insert(g, (s.heap, s.offset + (g - va)));
         }
     }
     fn retract(&self, va: u64, len: u64, may_wait: bool) {
@@ -132,7 +135,7 @@ fn promote_protects_every_view_before_the_copy_and_publishes_after() {
     let mut e = exec(8, 2, 100);
     let moved = e.run_plan(&[BASE..BASE + 4 * GRANULE]);
     assert_eq!(moved, 4 * GRANULE);
-    assert_eq!(e.host().log(), ["protect", "upload", "publish"]);
+    assert_eq!(e.host().log(), ["protect", "upload", "publish", "publish"], "the range, then its alias");
     let w = e.host().0.borrow();
     assert_eq!(w.protected.len(), 8, "four granules, the range and its alias");
     assert_eq!(&w.vram[0][..16], &w.pages[..16]);
@@ -148,7 +151,7 @@ fn a_touch_brings_the_gpu_written_bytes_home_before_the_cpu_resumes() {
     gpu_writes(&e, BASE + GRANULE, 0xEE);
     e.host().0.borrow_mut().log.clear();
     assert!(e.on_fault(BASE + GRANULE + 100, false));
-    assert_eq!(e.host().log(), ["retract", "wait", "readback", "unprotect"]);
+    assert_eq!(e.host().log(), ["retract", "retract", "wait", "readback", "unprotect"], "every view is retracted first");
     let w = e.host().0.borrow();
     assert_eq!(w.pages[GRANULE as usize], 0xEE, "the CPU sees what the GPU wrote");
     assert!(!w.published.contains(&(BASE + GRANULE)) && w.published.contains(&BASE));
@@ -265,7 +268,7 @@ fn a_fault_from_a_thread_holding_the_table_lock_never_waits_for_it() {
     e.run_plan(&[BASE..BASE + 2 * GRANULE]);
     e.host().0.borrow_mut().log.clear();
     assert!(e.on_fault(BASE + 7, true));
-    assert_eq!(e.host().log(), ["retract-nowait", "wait", "readback", "unprotect"]);
+    assert_eq!(e.host().log(), ["retract-nowait", "retract-nowait", "wait", "readback", "unprotect"]);
     assert_eq!(e.stats.faults_held, 1);
     // The bytes are home even though the table change may still be deferred.
     assert_eq!(e.state(BASE), State::Host);
@@ -320,4 +323,57 @@ fn a_read_hot_buffer_is_placed_serves_the_gpu_and_comes_home_on_a_cpu_touch() {
     }
     let again = hot_candidates(&l, &p, 32, u64::MAX, &|_| false);
     assert!(!again.iter().any(|r| r.start <= BASE && BASE < r.end), "the touched granule is not re-offered while the CPU is active");
+}
+
+#[test]
+fn every_alias_is_published_to_the_same_vram_bytes() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 3 * GRANULE]);
+    let w = e.host().0.borrow();
+    for i in 0..3 {
+        let (g, a) = (BASE + i * GRANULE, ALIAS + i * GRANULE);
+        assert!(w.published.contains(&a), "alias {i} published");
+        assert_eq!(w.slot_of[&g], w.slot_of[&a], "alias {i} names the primary's VRAM bytes, not a copy");
+    }
+    drop(w);
+    assert_eq!((e.stats.alias_windows, e.stats.alias_granules), (1, 3), "three consecutive aliases, one window");
+    assert_eq!(e.resident_granules(), 3, "aliases are not granules of their own");
+    assert_eq!(e.placed_bytes(), 3 * GRANULE, "one VRAM copy");
+    assert!(e.in_vram(ALIAS + GRANULE), "an alias reports its primary's state");
+}
+
+#[test]
+fn a_fault_on_an_alias_brings_the_primary_home_and_retracts_every_view() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    gpu_writes(&e, BASE + GRANULE, 0xAB);
+    e.host().0.borrow_mut().log.clear();
+    assert!(e.on_fault(ALIAS + GRANULE + 4, false), "the alias is ours");
+    let w = e.host().0.borrow();
+    assert_eq!(w.pages[GRANULE as usize], 0xAB, "the CPU reading through the alias sees the GPU's write");
+    assert!(!w.published.contains(&(BASE + GRANULE)) && !w.published.contains(&(ALIAS + GRANULE)));
+    assert!(w.published.contains(&BASE) && w.published.contains(&ALIAS), "the other granule stays placed");
+    assert!(!w.protected.contains(&(ALIAS + GRANULE, GRANULE)) && !w.protected.contains(&(BASE + GRANULE, GRANULE)));
+    drop(w);
+    assert_eq!(e.state(ALIAS + GRANULE), State::Host);
+    assert!(!e.aliases().contains_key(&((ALIAS + GRANULE) / GRANULE)));
+    assert_eq!(e.stats.demoted_granules, 1);
+}
+
+#[test]
+fn a_plan_naming_an_alias_of_a_placed_granule_moves_nothing() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    let before = e.placed_bytes();
+    assert_eq!(e.run_plan(&[ALIAS..ALIAS + 2 * GRANULE]), 0, "a second copy of the same pages is never made");
+    assert_eq!(e.placed_bytes(), before);
+}
+
+#[test]
+fn a_remap_of_an_alias_range_brings_the_primary_home() {
+    let mut e = exec(8, 2, 100);
+    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    assert_eq!(e.evacuate_range(ALIAS, ALIAS + GRANULE), 1);
+    assert_eq!(e.state(BASE), State::Host);
+    assert!(e.in_vram(BASE + GRANULE));
 }

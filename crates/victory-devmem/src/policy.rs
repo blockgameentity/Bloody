@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::GRANULE;
-use crate::ledger::{Kind, Ledger};
+use crate::ledger::{Class, Kind, Ledger};
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -61,19 +61,23 @@ pub fn hot_candidates(l: &Ledger, p: &Policy, now: u64, budget_left: u64, banned
 /// cut to `budget_left`. `banned` says whether a granule may never move
 /// (demoted too often, descriptor heap, ring).
 pub fn candidates(l: &Ledger, p: &Policy, now: u64, budget_left: u64, banned: &dyn Fn(u64) -> bool) -> Vec<Range<u64>> {
-    let mut runs: Vec<Range<u64>> = Vec::new();
+    // `(run, pool)`: the title's alias pool (`Class::GpuPool`) is declared GPU-only, so it needs no
+    // write count, no minimum run and goes first; it never joins a run of another class.
+    let mut runs: Vec<(Range<u64>, bool)> = Vec::new();
     for (n, g) in l.iter() {
-        if g.gpu_writes < p.min_gpu_writes || banned(n) || l.kind(n, now, p.quiet_frames) != Kind::GpuOnly {
+        let pool = g.class == Class::GpuPool;
+        if (!pool && g.gpu_writes < p.min_gpu_writes) || banned(n) || l.kind(n, now, p.quiet_frames) != Kind::GpuOnly {
             continue;
         }
         let (s, e) = (n * GRANULE, (n + 1) * GRANULE);
         match runs.last_mut() {
-            Some(r) if r.end == s => r.end = e,
-            _ => runs.push(s..e),
+            Some((r, was)) if r.end == s && *was == pool => r.end = e,
+            _ => runs.push((s..e, pool)),
         }
     }
-    runs.retain(|r| r.end - r.start >= p.min_run);
-    runs.sort_by_key(|r| std::cmp::Reverse(r.end - r.start));
+    runs.retain(|(r, pool)| *pool || r.end - r.start >= p.min_run);
+    runs.sort_by_key(|(r, pool)| (!*pool, std::cmp::Reverse(r.end - r.start)));
+    let runs = runs.into_iter().map(|(r, _)| r);
     let mut left = budget_left;
     let mut out = Vec::new();
     for r in runs {
@@ -189,5 +193,45 @@ mod room_tests {
         assert_eq!(hot_room(6 * gib, 4 * gib, 50), 0, "already over the share: nothing is added");
         assert_eq!(hot_room(0, 0, 50), 0);
         assert_eq!(hot_room(24 * gib, 0, 500), 24 * gib, "a share over 100 is 100");
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn note(l: &mut Ledger, first: u64, n: u64, write: bool, times: u32, class: Class) {
+        for _ in 0..times {
+            l.note_gpu(first * GRANULE, n * GRANULE, write, 1, class);
+        }
+    }
+
+    #[test]
+    fn a_pool_granule_is_gpu_only_on_its_first_access_and_a_wc_heap_never_is() {
+        let mut l = Ledger::default();
+        note(&mut l, 0, 1, false, 1, Class::GpuPool); // one read, one granule
+        note(&mut l, 10, 8, true, 20, Class::WriteCombined); // an upload heap the GPU also writes
+        let c = candidates(&l, &Policy::default(), 2, u64::MAX, &|_| false);
+        assert_eq!(c, vec![0..GRANULE], "the pool needs no write count and no minimum run; WC stays home");
+    }
+
+    #[test]
+    fn the_pool_goes_first_when_the_budget_is_short_and_never_merges_with_a_cached_neighbour() {
+        let mut l = Ledger::default();
+        note(&mut l, 0, 16, true, 9, Class::Cached); // a long cached GPU-only run
+        note(&mut l, 16, 2, true, 1, Class::GpuPool); // a short pool run right after it
+        let p = Policy::default();
+        let c = candidates(&l, &p, 2, 6 * GRANULE, &|_| false);
+        assert_eq!(c, vec![0..4 * GRANULE, 16 * GRANULE..18 * GRANULE], "pool first, then what is left of the cached run");
+    }
+
+    #[test]
+    fn a_pool_granule_the_cpu_touched_recently_stays_home() {
+        let mut l = Ledger::default();
+        note(&mut l, 0, 1, true, 1, Class::GpuPool);
+        l.note_cpu(0, 1, 5);
+        let p = Policy::default();
+        assert!(candidates(&l, &p, 6, u64::MAX, &|_| false).is_empty());
+        assert_eq!(candidates(&l, &p, 6 + p.quiet_frames, u64::MAX, &|_| false), vec![0..GRANULE], "forgiven after the quiet frames");
     }
 }

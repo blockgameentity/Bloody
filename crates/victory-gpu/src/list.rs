@@ -1326,7 +1326,7 @@ extern "win64" fn execute_indirect(
                 let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n < 24 {
                     let mut w = [0u32; 5];
-                    if crate::resource::readable_end(address).is_some_and(|e| address + 20 <= e) {
+                    if crate::devmem::host_may_read(address, 20) && crate::resource::readable_end(address).is_some_and(|e| address + 20 <= e) {
                         // SAFETY: verified readable for 20 bytes.
                         w = unsafe { (address as *const [u32; 5]).read_unaligned() };
                     }
