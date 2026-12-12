@@ -19,7 +19,12 @@ pub const GPU_BOUND_PCT: f64 = 80.0;
 /// Stage timers that time a wait, not CPU work.
 const WAITS: &[&str] = &["submit_lock", "slot_wait", "timeline_wait", "fence_block", "pipe_wait", "guest_wait"];
 /// Stages timed inside another (`perf_frame`): the culprit names the inner one too.
-const NESTED: &[(&str, &[&str])] = &[("bind_placed", &["stamp", "texture"]), ("texture", &["image_create", "upload"])];
+const NESTED: &[(&str, &[&str])] = &[
+    ("bind_placed", &["stamp", "texture"]),
+    ("texture", &["image_create", "upload"]),
+    ("table_stamp", &["stamp", "readable"]),
+    ("stamp", &["readable"]),
+];
 /// Thread names of the title's own threads (the critical path's candidates).
 const TITLE_THREADS: &[&str] = &["guest-", "title-"];
 
