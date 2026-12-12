@@ -114,6 +114,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RAW_VIEWS",
     "VICTORY_SHADER_OPT",
     "VICTORY_VIEW_HEAP_LIMIT",
+    // `1`: the pointer guard admits through the page directory (`emitter/ptr_pagedir.rs`).
+    "VICTORY_PTR_PAGEDIR",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

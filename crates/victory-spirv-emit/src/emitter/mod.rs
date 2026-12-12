@@ -99,6 +99,9 @@ mod pixel_inputs;
 mod ptr_check;
 mod sparse_direct;
 pub(crate) mod ptr_regs;
+mod ptr_pagedir;
+#[cfg(test)]
+mod tests_pagedir;
 mod register_address;
 mod registers;
 mod relative;
@@ -470,6 +473,8 @@ pub(crate) struct Emitter<'a> {
     /// `None` everywhere else: an unset switch emits no instruction at all.
     pub(crate) ptr_check: Option<ptr_check::PtrCheck>,
     pub(crate) guard_regs: Option<ptr_regs::GuardRegs>,
+    /// `VICTORY_PTR_PAGEDIR`: the `Private` copy of the header's page-directory word ([`ptr_pagedir`]).
+    pub(crate) pagedir: Option<Id>,
     /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
     pub(crate) helpers: memory_guard::HelperFns,
     /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
@@ -662,6 +667,7 @@ impl<'a> Emitter<'a> {
             addr_vars: HashMap::default(),
             ptr_check: None,
             guard_regs: None,
+            pagedir: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
             mesh_limits: (256, 256),
@@ -1149,6 +1155,7 @@ impl<'a> Emitter<'a> {
         }
         self.declare_ptr_check(module);
         self.declare_guard_regs(module);
+        self.declare_pagedir(module);
     }
 
     /// Writes the whole shader into `function`.
@@ -1188,6 +1195,7 @@ impl<'a> Emitter<'a> {
         self.seed_exec(b);
         self.load_root_constants(b);
         self.init_guard_regs(b);
+        self.init_pagedir(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);
