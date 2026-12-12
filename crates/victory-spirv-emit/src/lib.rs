@@ -30,6 +30,7 @@ pub mod module;
 pub(crate) mod psv_rows;
 pub mod rect_gs;
 pub mod report;
+pub mod rt_walk;
 pub mod sanitize;
 pub mod symbol;
 pub mod undef_check;
