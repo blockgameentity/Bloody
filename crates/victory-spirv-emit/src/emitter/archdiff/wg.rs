@@ -88,7 +88,10 @@ pub(super) fn native_group(
                     break Err("bound: the native program does not stop".to_owned());
                 }
                 if pcs {
-                    println!("    pc w{w} {:#06x} {} exec {:#x}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec);
+                    // `ARCHDIFF_PCS_SGPR=<n>`: also the SGPR pair n, n+1 and SCC before the instruction.
+                    let s = std::env::var("ARCHDIFF_PCS_SGPR").ok().and_then(|v| v.parse::<usize>().ok());
+                    let pair = s.map(|s| format!(" s[{s}:{}] {:#x}:{:#x} scc {}", s + 1, n.wave.sgpr[s], n.wave.sgpr[s + 1], n.wave.scc));
+                    println!("    pc w{w} {:#06x} {} exec {:#x}{}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec, pair.unwrap_or_default());
                 }
                 match n.step(list, &at, r.pc) {
                     Ok(Flow::Next(p)) => {
@@ -291,9 +294,11 @@ fn compare_translated(
                 _ => 0,
             });
             println!(
-                "    show {reg:?}: native {want:#010x} (writer {:?}, tainted {}) translated {got:x?} (stores {:?})",
+                "    show {reg:?}: native {want:#010x} (writer {:?}, tainted {}, mask {}, exec at write {:x?}) translated {got:x?} (stores {:?})",
                 r.writer.get(&key),
                 r.taint.contains(&key),
+                r.masks.contains(&key),
+                r.written.get(&key),
                 id.and_then(|id| g.stores[0].get(id))
             );
         }

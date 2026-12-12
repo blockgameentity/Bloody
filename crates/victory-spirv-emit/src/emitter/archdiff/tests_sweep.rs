@@ -5,6 +5,11 @@
 //! `[ARCHDIFF_LIMIT=n] [ARCHDIFF_SEED=7] [ARCHDIFF_SWEEP_OUT=<file>] cargo
 //! nextest run -p victory-spirv-emit wg_sweep --run-ignored all --no-capture`
 //! (all cores: run it `nice` through `scripts/heavy`).
+//!
+//! `ARCHDIFF_SWEEP_MODE=ref`: every mesh and compute program (wave32 too) against the console
+//! reference at host `ARCHDIFF_HOST` (default 32), every class, not only the split's. A program
+//! whose only classes are the simulator's `ub:` notes (a variable read before any store, its
+//! value then masked off) is counted `ub`, apart from real mismatches.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -28,13 +33,15 @@ fn wg_sweep() {
     let Some(data) = archive::open() else { return };
     let limit = env_usize("ARCHDIFF_LIMIT", usize::MAX);
     let seed = env_usize("ARCHDIFF_SEED", 7) as u64;
+    let reference = std::env::var("ARCHDIFF_SWEEP_MODE").is_ok_and(|m| m == "ref");
+    let host = env_usize("ARCHDIFF_HOST", 32) as u32;
     let mut programs: Vec<(String, Entry)> = Vec::new();
     let mut seen = HashSet::new();
     for (stage, tag) in [("ms", "ms"), ("cs", "cs")] {
         // SAFETY: nextest runs each test in its own process; set before the workers start.
         unsafe { std::env::set_var("ARCHDIFF_STAGE", stage) };
         for e in archive::compute(&data, "", usize::MAX) {
-            if !e.program.wave64 || !matches!(e.program.stage, HwStage::Ms | HwStage::Cs) {
+            if !(e.program.wave64 || reference) || !matches!(e.program.stage, HwStage::Ms | HwStage::Cs) {
                 continue;
             }
             if seen.insert(victory_core::hash::hash(&e.program.code).to_hex()) {
@@ -43,18 +50,21 @@ fn wg_sweep() {
         }
     }
     programs.truncate(limit);
-    println!("{} distinct wave64 mesh/compute programs", programs.len());
+    println!("{} distinct {}mesh/compute programs", programs.len(), if reference { "" } else { "wave64 " });
     let rows: Vec<Row> = programs
         .par_iter()
         .map(|(tag, e)| {
             let none = std::collections::BTreeSet::new();
-            let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wg::split_only(&e.program, seed, Some(&none))))
-                .unwrap_or_else(|_| WgVerdict::Skip("panic".into()));
+            let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if reference { wg::compare(&e.program, seed, host, Some(&none)) } else { wg::split_only(&e.program, seed, Some(&none)) }
+            }))
+            .unwrap_or_else(|_| WgVerdict::Skip("panic".into()));
             let label = format!("{tag} {} {}", e.hash, e.name);
             match v {
                 WgVerdict::Match { .. } => (label, String::new(), "match", Vec::new()),
                 WgVerdict::Skip(why) => (label, why.chars().take(60).collect(), "skip", Vec::new()),
-                WgVerdict::Mismatch(m) => (label, String::new(), "split", m),
+                WgVerdict::Mismatch(m) if reference && m.iter().all(|c| c.0.starts_with("ub:")) => (label, String::new(), "ub", m),
+                WgVerdict::Mismatch(m) => (label, String::new(), if reference { "mismatch" } else { "split" }, m),
             }
         })
         .collect();
@@ -72,6 +82,12 @@ fn wg_sweep() {
             *skips.entry(k).or_default() += 1;
         }
         for (class, detail) in m {
+            if reference && class.starts_with("ub:") {
+                if let Some(f) = out.as_mut() {
+                    let _ = writeln!(f, "{label}\t{class}\t{}", detail.chars().take(200).collect::<String>());
+                }
+                continue;
+            }
             // The class without the register number: `reg:v_readfirstlane_b32 S(..)` -> `reg:v_readfirstlane_b32 S`.
             let short: String = class.split('(').next().unwrap_or(class).to_owned();
             let e = classes.entry(short).or_default();

@@ -65,7 +65,7 @@ impl Native<'_> {
         let words = [w(0), w(1), w(2), w(3)];
         let (dwords, bytes) = if payload < 32 { (1, payload / 8) } else { (payload / 32, 0) };
         let in_range = super::native_mem::range_mask(words, index, voff + u64::from(*offset), self.lane, dwords, bytes, true) != 0;
-        let at = base + index * stride + voff + u64::from(*offset) + soff;
+        let at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
         self.tainting = (0..bits * channels / 32).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
         if self.wave.exec >> self.lane & 1 == 0 {
             return Ok(());

@@ -51,12 +51,33 @@ impl Native<'_> {
         if !matches!(f, Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Image { .. } | Fields::Ds { .. }) {
             return Ok(false);
         }
+        // `ARCHDIFF_LANE_MAJOR=1`: every dword of a lane before the next lane (the old order).
+        if let Some(split) = dword_stores(name, f).filter(|_| std::env::var_os("ARCHDIFF_LANE_MAJOR").is_none()) {
+            // Lanes whose elements overlap store in an order the ISA leaves open; the translation
+            // stores dword by dword over the wave (one `OpStore` per dword, invocations in step),
+            // so the reference does too and a fake stride shorter than the element (4 bytes) does
+            // not show up as a difference.
+            for f in &split {
+                self.per_lane(|n| n.memory(dword_name(name), f).map(|_| ()))?;
+            }
+            return Ok(true);
+        }
         let mut known = true;
         self.per_lane(|n| {
             known = n.memory(name, f)? || n.lds(name, f)?;
             if known { Ok(()) } else { Err(format!("ref: {name}")) }
         })?;
         Ok(known)
+    }
+
+    /// SCC written by a scalar op: its writer, and its taint and mask marks as the destination's.
+    /// A mask op's SCC ("any lane of the new mask": `s_and_saveexec_b64`, `s_andn2_b64 vcc, exec,
+    /// s[18:19]`) is a wave-wide fact the translation never stores as a register: the
+    /// structurizer turns it into a per-lane condition at its branch (`scalar_scc.rs`), so it is
+    /// not compared (it showed as `reg:s_andn2_b64 Scc` in MST_DS_PNTri 305664b5a4106465).
+    pub(super) fn scc_written(&mut self) {
+        self.set_writer(Key::Scc);
+        self.taint_key(Key::Scc);
     }
 
     /// Whether `op` reads a lane mask (VCC, EXEC or an SGPR pair holding one).
@@ -215,4 +236,37 @@ impl Native<'_> {
             _ => Ok(false),
         }
     }
+}
+
+/// A multi-dword `buffer_store_dwordxN` / `global_store_dwordxN` as N one-dword stores, dword
+/// `k` at `offset + 4k` from `data + k`; `None` for anything else.
+fn dword_stores(name: &str, f: &Fields) -> Option<Vec<Fields>> {
+    let n: u8 = match name.strip_prefix("buffer_store_dwordx").or(name.strip_prefix("global_store_dwordx"))? {
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        _ => return None,
+    };
+    let one = |reg: u8| Some(Operand::Vector { reg, dwords: 1 });
+    let split = |k: u8| {
+        let mut g = f.clone();
+        match &mut g {
+            Fields::Buffer { data: data @ Some(Operand::Vector { .. }), offset, format: None, lds: false, tfe: false, .. } => {
+                let Some(Operand::Vector { reg, .. }) = *data else { return None };
+                (*data, *offset) = (one(reg + k), *offset + 4 * u16::from(k));
+            }
+            Fields::Flat { data: data @ Some(Operand::Vector { .. }), offset, lds: false, .. } => {
+                let Some(Operand::Vector { reg, .. }) = *data else { return None };
+                (*data, *offset) = (one(reg + k), *offset + 4 * i16::from(k));
+            }
+            _ => return None,
+        }
+        Some(g)
+    };
+    (0..n).map(split).collect()
+}
+
+/// The one-dword mnemonic of a split store.
+fn dword_name(name: &str) -> &'static str {
+    if name.starts_with("global_") { "global_store_dword" } else { "buffer_store_dword" }
 }

@@ -218,7 +218,7 @@ impl Native<'_> {
         if self.wave64 { u64::MAX } else { u64::from(u32::MAX) }
     }
 
-    fn taint_key(&mut self, key: Key) {
+    pub(super) fn taint_key(&mut self, key: Key) {
         if self.masking {
             self.mask_keys.insert(key);
         } else {
@@ -417,7 +417,7 @@ impl Native<'_> {
         if wide { self.write64(d, saved)? } else { self.write32(d, saved as u32)? }
         self.wave.exec = r & self.mask_all();
         self.wave.scc = self.wave.exec != 0;
-        self.set_writer(Key::Scc);
+        self.scc_written();
         Ok(true)
     }
 
@@ -534,7 +534,7 @@ impl Native<'_> {
                 }
                 if info.writes_scc {
                     self.wave.scc = out.scc;
-                    self.set_writer(Key::Scc);
+                    self.scc_written();
                 }
             }
             Dest::Scc => {
