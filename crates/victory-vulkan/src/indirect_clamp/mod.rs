@@ -12,7 +12,8 @@
 //! *run* of indirect mesh draws (all of them at once, merged by buffer range)
 //! and in front of each indirect dispatch: it copies the records into a
 //! device-local scratch ring and **zeroes** every record that is over a limit
-//! (an axis, the total, or the mesh sanity cap `VICTORY_INDIRECT_MESH_MAX`)
+//! (an axis, the total, the mesh sanity cap `VICTORY_INDIRECT_MESH_MAX` or the
+//! dispatch sanity cap `VICTORY_INDIRECT_DISPATCH_MAX`, 4M groups by default)
 //! or whose words have the high bit set; the draw or dispatch is pointed at
 //! the copy. Records are zeroed, not clamped: a limit-sized grid is millions
 //! of workgroups and would itself time the GPU out. A `*Count` variant also

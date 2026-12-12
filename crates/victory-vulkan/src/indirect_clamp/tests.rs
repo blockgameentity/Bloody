@@ -25,6 +25,35 @@ pub(crate) const DISPATCH: Limits = Limits {
     axis: [0x7fff_ffff, 65535, 65535],
     total: u64::MAX,
 };
+/// The dispatch limits under the default sanity cap (`VICTORY_INDIRECT_DISPATCH_MAX`).
+pub(crate) const DISPATCH_CAPPED: Limits = Limits {
+    axis: [0x7fff_ffff, 65535, 65535],
+    total: super::gpu::DEFAULT_DISPATCH_MAX,
+};
+
+/// A dispatch record under the axis limit but past the sanity cap is zeroed: the heat-haze
+/// dispatch (`CS_IndirectApplyDiffusionInScattering_HeatHaze`) of the b7/b8/b10 freezes reads a
+/// count its producer adds to, and anything up to 2^31-1 groups passed the device limits.
+/// The largest record the title really makes (115,200x1x1) and a 4K screen of 8x8 tiles pass.
+#[test]
+fn a_dispatch_past_the_sanity_cap_is_zeroed() {
+    use super::gpu::dispatch_limits;
+    let axis = DISPATCH.axis;
+    assert_eq!(dispatch_limits(axis, super::gpu::DEFAULT_DISPATCH_MAX), DISPATCH_CAPPED);
+    assert_eq!(dispatch_limits(axis, 0), DISPATCH, "0 = no cap");
+    for kept in [[115_200, 1, 1], [480, 270, 1], [4_194_304, 1, 1], [2048, 2048, 1]] {
+        assert_eq!(clamp_record(kept, &DISPATCH_CAPPED), (kept, Verdict::Kept), "{kept:?}");
+    }
+    for zeroed in [[4_194_305, 1, 1], [55_080 * 1000, 1, 1], [0x7fff_ffff, 1, 1], [2048, 2048, 2], [65535, 65535, 1]] {
+        assert_eq!(clamp_record(zeroed, &DISPATCH_CAPPED), ([0; 3], Verdict::Zeroed), "{zeroed:?}");
+        assert_eq!(clamp_record(zeroed, &DISPATCH).1, Verdict::Kept, "uncapped: {zeroed:?}");
+    }
+    // The compiled shader agrees (CPU model of the SPIR-V).
+    let records = vec![[115_200, 1, 1], [0x7fff_ffff, 1, 1], [4_194_305, 1, 1], [2_684_471_200, 1, 1]];
+    let (out, stats, _) = gpu(&records, &DISPATCH_CAPPED, None);
+    assert_eq!(out, vec![[115_200, 1, 1], [0; 3], [0; 3], [0; 3]]);
+    assert_eq!([stats[0], stats[1]], [1, 3], "one absurd, three zeroed");
+}
 
 pub(crate) fn edge_records() -> Vec<[u32; 3]> {
     let l = MESH.axis[0];
@@ -123,7 +152,7 @@ fn the_rule_on_edge_records() {
 
 #[test]
 fn the_compiled_shader_matches_the_rule_on_every_edge_record() {
-    for limits in [MESH, DISPATCH, CAPPED] {
+    for limits in [MESH, DISPATCH, CAPPED, DISPATCH_CAPPED] {
         let records = edge_records();
         let (out, stats, _) = gpu(&records, &limits, None);
         let (mut absurd, mut zeroed) = (0, 0);

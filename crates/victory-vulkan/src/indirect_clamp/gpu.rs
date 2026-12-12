@@ -89,6 +89,25 @@ fn mesh_max() -> u64 {
         .unwrap_or(DEFAULT_MESH_MAX)
 }
 
+/// Default `VICTORY_INDIRECT_DISPATCH_MAX`: most workgroups one indirect dispatch record may
+/// name. The largest measured in the title is 115,200 (`CS_FinalGather_*`; a 4K screen in 8x8
+/// tiles is 129,600): 4M is 32x that, and a few hundred ms of the costliest kernel, where a
+/// garbage count under the axis limit (2^31-1) is billions of groups and an Xid 109.
+pub const DEFAULT_DISPATCH_MAX: u64 = 1 << 22;
+
+/// The dispatch sanity cap (`VICTORY_INDIRECT_DISPATCH_MAX`, 0 = none).
+fn dispatch_max() -> u64 {
+    std::env::var("VICTORY_INDIRECT_DISPATCH_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_DISPATCH_MAX)
+}
+
+/// The dispatch limits: the device's axes, and the sanity cap `cap` as the total (0 = none).
+pub(crate) fn dispatch_limits(axis: [u32; 3], cap: u64) -> Limits {
+    Limits { axis, total: if cap == 0 { u64::MAX } else { cap } }
+}
+
 struct Note {
     kind: Kind,
     writers: Vec<u64>,
@@ -126,10 +145,7 @@ fn limits(device: &Device) -> (Limits, Limits) {
     let phys = device.physical();
     // SAFETY: plain property queries on the device's own adapter.
     let core = unsafe { inst.get_physical_device_properties(phys) }.limits;
-    let dispatch = Limits {
-        axis: core.max_compute_work_group_count,
-        total: u64::MAX,
-    };
+    let dispatch = dispatch_limits(core.max_compute_work_group_count, dispatch_max());
     let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
     let mesh_limits = if device.extensions.mesh_shader {
         let mut p2 = vk::PhysicalDeviceProperties2::default();
