@@ -149,6 +149,8 @@ const KEYED: &[&str] = &[
     "VICTORY_GATHER",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).
     "VICTORY_CMP_MASK_ZERO",
+    // `0`: a guarded carry-out (`v_add_co_u32`, `_co_ci_`, `v_mad_u64_u32`) keeps the old mask bit there too.
+    "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",

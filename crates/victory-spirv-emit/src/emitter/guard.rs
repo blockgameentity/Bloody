@@ -81,6 +81,22 @@ pub(crate) fn mask_compare(inst: &Inst) -> bool {
         && std::env::var("VICTORY_CMP_MASK_ZERO").map_or(true, |v| v != "0")
 }
 
+/// The lane-mask register of a VOP3b carry-out (`v_add_co_u32`, `v_sub_co_u32`,
+/// `v_subrev_co_u32`, the `_co_ci_u32` forms, `v_mad_u64_u32` / `v_mad_i64_i32`), the one
+/// register its per-lane bit goes to (`valu_more.rs::store_carry`). The console writes that mask
+/// whole, 0 in the lanes EXEC leaves out, as it does a compare's ([`mask_compare`]).
+/// `VICTORY_CARRY_MASK_ZERO=0` keeps the old guarded form (inactive lanes keep the old bit).
+pub(crate) fn mask_carry(inst: &Inst) -> Option<Reg> {
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    let reg = super::operands::register_of(v.carry?);
+    (matches!(reg, Reg::S(_))
+        && !super::compare::is_compare(inst.name())
+        && std::env::var("VICTORY_CARRY_MASK_ZERO").map_or(true, |v| v != "0"))
+    .then_some(reg)
+}
+
 impl Guards {
     pub(crate) fn new(st: &Structured) -> Self {
         let atoms = st
@@ -193,6 +209,21 @@ impl<'a> Emitter<'a> {
             self.lds_barrier_after_inst(i, inst);
             return;
         }
+        // A carry-out into a lane mask: the lanes outside the guard write 0 to it, in an `else`
+        // (no lane outside runs the arithmetic or reads a register it never wrote).
+        if let (Some(g), Some(mask)) = (guard, mask_carry(inst)) {
+            self.close_guard(b);
+            self.lds_barrier_before_inst(b, i, inst);
+            match self.lane_bit(b, g) {
+                Some(condition) => self.carry_else_zero(b, inst, condition, mask),
+                None => {
+                    self.guards.unevaluated += 1;
+                    self.instruction(b, inst);
+                }
+            }
+            self.lds_barrier_after_inst(i, inst);
+            return;
+        }
         let Some(guard) = guard else {
             self.close_guard(b);
             self.lds_barrier_before_inst(b, i, inst);
@@ -276,6 +307,28 @@ impl<'a> Emitter<'a> {
         b.label(then);
         self.block = then;
         self.guards.open = Some((guard, merge));
+    }
+
+    /// `if (condition) { inst } else { mask = 0 }`: [`mask_carry`]'s whole-mask write.
+    fn carry_else_zero(&mut self, b: &mut Builder, inst: &Inst, condition: Id, mask: Reg) {
+        self.flush_and_clear_ssa(b);
+        let (then, other, merge) = (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+        let (then_at, other_at, merge_at) = (b.at(then), b.at(other), b.at(merge));
+        b.selection_merge(merge_at, 0);
+        b.branch_conditional(condition, then_at, other_at);
+        b.label(then);
+        self.block = then;
+        self.instruction(b, inst);
+        self.flush_and_clear_ssa(b);
+        b.branch(merge_at);
+        b.label(other);
+        self.block = other;
+        let off = b.constant_bool(false);
+        self.store_bit(b, mask, off);
+        self.flush_and_clear_ssa(b);
+        b.branch(merge_at);
+        b.label(merge);
+        self.block = merge;
     }
 
     /// Runs `inst` in every lane and keeps its vector results only where

@@ -195,7 +195,7 @@ impl<'a> Native<'a> {
                 target = Some((next as i64 + 4 * i64::from(imm as i16)) as usize);
             }
         } else if !n.opaque_any(name, &fields)?
-            && !n.counts(name, &fields)?
+            && !n.counts(name, &fields)? && !n.mad64(name, &fields)?
             && !n.special(name, &fields)?
             && !n.wave_op(name, &fields)?
             && !n.memory_any(name, &fields)?
@@ -352,7 +352,7 @@ impl Native<'_> {
     }
 
     /// A lane-mask destination: one dword in wave32, a pair in wave64.
-    fn write_mask(&mut self, op: &Operand, m: u64) -> Result<(), String> {
+    pub(super) fn write_mask(&mut self, op: &Operand, m: u64) -> Result<(), String> {
         self.tainting = true;
         if self.full {
             (self.tainting, self.masking) = (false, true);
@@ -425,7 +425,7 @@ impl Native<'_> {
         let alias = match name {
             "v_fmac_f32" | "v_fmaak_f32" | "v_fmamk_f32" => Some(Op::VFmaF32),
             "v_add_co_ci_u32" => Some(Op::VAddcU32),
-            "v_sub_co_ci_u32" => Some(Op::VSubbU32),
+            "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => Some(Op::VSubbU32),
             _ => None,
         };
         let op = if alias.is_some() { alias } else { Op::from_name(name) }
@@ -498,6 +498,7 @@ impl Native<'_> {
             }
             sources.push(one);
         }
+        if name == "v_subrev_co_ci_u32" { sources.swap(0, 1) } // `S1 - S0 - carry`, modifiers kept
         let mask_in = match (valu, srcs.get(used)) {
             (Some(_), Some(m)) => self.read_mask(m)?,
             _ => self.wave.vcc,
@@ -562,7 +563,7 @@ impl Native<'_> {
                 self.lane = lane;
                 if info.writes_vcc {
                     let c = valu.and_then(|v| v.carry).unwrap_or(Operand::Scalar { code: 106, dwords: 2 });
-                    self.write_mask(&c, out.vcc)?;
+                    self.write_mask(&c, out.vcc & self.carry_lanes())?;
                 }
             }
             Dest::Vgpr => {
@@ -582,7 +583,7 @@ impl Native<'_> {
                 }
                 if info.writes_vcc {
                     let c = valu.and_then(|v| v.carry).unwrap_or(Operand::Scalar { code: 106, dwords: 2 });
-                    self.write_mask(&c, out.vcc)?;
+                    self.write_mask(&c, out.vcc & self.carry_lanes())?;
                 }
             }
             Dest::Vcc => {

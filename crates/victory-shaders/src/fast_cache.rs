@@ -77,9 +77,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare keeps stale mask bits (`guard`).
+    // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare / carry-out keeps stale mask bits (`guard`).
     "VICTORY_GATHER",
-    "VICTORY_CMP_MASK_ZERO",
+    "VICTORY_CMP_MASK_ZERO", "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",
