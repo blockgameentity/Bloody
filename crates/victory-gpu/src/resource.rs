@@ -2875,8 +2875,11 @@ fn hand_out_resource(
 impl Drop for Resource {
     fn drop(&mut self) {
         let key = std::ptr::from_ref::<Resource>(self) as usize;
+        // A `tex-prep` worker making this texture finishes first, and none starts.
+        crate::target::prep::dying(key);
         crate::target::retire_resource(key);
         crate::descriptor::forget(key);
+        crate::target::prep::dead(key);
     }
 }
 

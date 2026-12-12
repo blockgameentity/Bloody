@@ -203,6 +203,17 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   the GPU stats (`VICTORY_GPU_STATS`), and the third `perf queue` line (compute lane ms, ms beside graphics, cross-lane
   waits). On the bs3 capture the 20 leading compute submissions are all needed by direct sub 21 (image hazards): expect
   little overlap on that frame.
+- **Committed textures made ahead, never shown unfinished** (2026-12-12, CPU-proved only; `target/prep.rs`). b10:
+  `heap-scan-N` made committed textures inline while stamping (`t.texture.heap-scan-*` ~22 s, `t.detile` 20-28 ms per
+  3.2 MB, p99 117 ms; the same detile is ~1 ms in `benches/detile.rs`, so most of it is not the detile arithmetic: look at
+  `t.texture` vs `t.detile` vs `t.upload` per thread). Now a descriptor written into the shader-visible heap queues its
+  slot for `tex-prep-N` workers (2, E-cores), which make the image with the stamp's own code (`sampled::make`) after
+  hashing its memory (xxh3); the first stamp re-hashes under a claim: equal = `tex_prep.hit`, else retired and made
+  inline (`tex_prep.stale`). Every maker of a committed texture's image holds a claim until its upload is issued and
+  `sampled_view` waits for another thread's claim (`VICTORY_TEX_PREP_WAIT_MS`, 2000; past it `tex_prep.wait_expired`
+  and the old behaviour), so a stamp never gets an image still uploading (that race existed between stamp threads).
+  A resource release waits for a worker's claim (`prep::dying`). `VICTORY_TEX_PREP=0` no workers, `VICTORY_TEX_CLAIM=0`
+  no claims. Check `tex_prep.{made,hit,stale,waits,wait_us,wait_expired}` and `t.texture.{heap-scan,tex-prep}-*`.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining

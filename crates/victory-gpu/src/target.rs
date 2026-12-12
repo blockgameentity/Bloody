@@ -101,6 +101,9 @@ mod made;
 mod mapped;
 mod phys_cache;
 mod placed;
+pub(crate) mod prep;
+mod sampled;
+pub(crate) use sampled::sampled_view;
 mod plane;
 pub(crate) use plane::Plane;
 mod probe;
@@ -368,152 +371,6 @@ fn image_or_reuse(
         }
     }
     Some((false, true, phys_info))
-}
-
-/// Returns `(view_raw, shader_read_only)` for sampling `resource` in Set 1.
-///
-/// If `resource` is already a Vulkan render target, returns its view in
-/// `GENERAL` layout (`shader_read_only = false`). Otherwise, if `resource` is
-/// a CPU-backed texture (`resource::texture_memory`), creates its Vulkan image
-/// and uploads its mip-0 texels via Vulkan 1.4 `hostImageCopy` (`upload::upload`),
-/// returning its view in `SHADER_READ_ONLY_OPTIMAL` (`shader_read_only = true`).
-pub(crate) fn sampled_view(
-    device: &Device,
-    resource: This,
-    first: u32,
-    plane: Plane,
-    view_dxgi: u32,
-    shape: victory_vulkan::view_shape::ViewShape,
-) -> Option<(u64, bool)> {
-    let key = resource as usize;
-    if key == 0 {
-        return None;
-    }
-    if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
-        crate::hazard::note_bind(crate::hazard::Side::Sampled, key, ptr as u64, &desc, "srv_committed");
-    }
-    if let Some(targets) = TARGETS.lock().as_mut()
-        && let Some(target) = targets.get_mut(&key)
-    {
-        target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-        let rel = first.saturating_sub(target.mip_shift);
-        let raw = if shape.own_view() {
-            shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
-        } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
-            storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
-        } else {
-            target.view_for_plane(plane)
-        };
-        let sro = !target.image.is_general()
-            && UPLOADED.lock().as_ref().is_some_and(|u| u.contains(&key));
-        return Some((raw, sro));
-    }
-    let (ptr, desc) = crate::resource::texture_memory(resource)?;
-    if ptr.is_null() {
-        return None;
-    }
-    let _texture = crate::counters::time(crate::counters::Stage::Texture);
-    let (reused, sro, phys_info) = image_or_reuse(device, resource, &desc, None)?;
-    let (img, raw, img_desc, tracked) = {
-        let mut targets = TARGETS.lock();
-        let target = targets.as_mut()?.get_mut(&key)?;
-        let rel = first.saturating_sub(target.mip_shift);
-        let raw = if shape.own_view() {
-            shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
-        } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
-            storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
-        } else {
-            target.view_for_plane(plane)
-        };
-        (
-            std::sync::Arc::clone(&target.image),
-            raw,
-            target.image.description(),
-            std::sync::Arc::clone(&target._tracked),
-        )
-    };
-    let needed = victory_vulkan::upload::byte_size_3d(
-        img_desc.format, img_desc.width, img_desc.height, img_desc.depth,
-    )?;
-    if reused {
-        if !desc.gpu_writable() {
-            let span_bytes = span(&desc, needed);
-            uploaded_with_phys(
-                key,
-                ptr as u64,
-                span_bytes,
-                &desc,
-                phys_info.map(|(_, _, pk)| pk),
-                false,
-            );
-        }
-        return Some((raw, sro));
-    }
-    // The driver reads `needed` bytes from `ptr` on the host, so a texture
-    // whose memory is not readable that far faults inside the driver
-    // (libnvidia-glcore), where our handler cannot name it. Such a texture is
-    // one the title never touches from the CPU (a GPU-only target): it gets
-    // a zeroed image, so its view still exists for the draws that sample it.
-    let end = crate::resource::readable_end(ptr as u64);
-    let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
-    let gpu_detiled = readable && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
-    if !gpu_detiled {
-        let zeros;
-        let detiled = readable
-            .then(|| {
-                let _t = crate::counters::time(crate::counters::Stage::Detile);
-                linear_mip0(ptr, &desc, needed)
-            })
-            .flatten();
-        let pulled;
-        let bytes = if let Some(d) = detiled.as_deref() {
-            d
-        } else if readable {
-            crate::counters::memory::read(crate::counters::memory::Reader::Upload, ptr as u64, needed);
-            // SAFETY: `ptr..ptr+needed` lies in readable mappings (checked above).
-            let raw = unsafe { std::slice::from_raw_parts(ptr, needed as usize) };
-            pulled = detile::pull_if_wc(ptr as u64, raw);
-            pulled.as_ref()
-        } else {
-            tracing::info!(
-                resource = format_args!("{key:#x}"),
-                at = format_args!("{:#x}", ptr as u64),
-                needed,
-                readable = end.map(|e| e.saturating_sub(ptr as u64)),
-                format = ?img_desc.format,
-                width = img_desc.width,
-                height = img_desc.height,
-                "a texture's memory is not readable for its mip 0: uploading zeros"
-            );
-            zeros = vec![0u8; needed as usize];
-            &zeros[..]
-        };
-        let uploading = crate::counters::time(crate::counters::Stage::Upload);
-        let sent = victory_vulkan::upload::upload_with_layout(device, &img, bytes, desc.gpu_writable());
-        uploading.done();
-        if let Err(why) = sent {
-            tracing::warn!(resource = format_args!("{key:#x}"), %why, "hostImageCopy texture upload failed");
-            return None;
-        }
-    } else if desc.gpu_writable() {
-        let _ = victory_vulkan::upload::transition_to_general(device, &img);
-    }
-    let span_bytes = span(&desc, needed);
-    crate::counters::memory::texture_made(ptr as u64, span_bytes);
-    if !desc.gpu_writable() {
-        uploaded_with_phys(
-            key,
-            ptr as u64,
-            span_bytes,
-            &desc,
-            phys_info.as_ref().map(|(_, _, pk)| pk.clone()),
-            false,
-        );
-        if let Some((_, cached_span, pk)) = phys_info {
-            phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
-        }
-    }
-    Some((raw, !img.is_general()))
 }
 
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr`,
