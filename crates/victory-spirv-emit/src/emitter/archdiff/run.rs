@@ -67,9 +67,6 @@ impl Hooks for SimHooks {
     fn lane(&self) -> u32 {
         self.lane
     }
-    fn texel(&mut self, _op: u32, channel: u32) -> Option<f32> {
-        texel_constant().map(|t| t[channel as usize & 3])
-    }
 }
 
 /// `ARCHDIFF_TEXEL=r,g,b,a` (floats, or `0x` bit patterns): what every texture load or sample returns on both sides,
