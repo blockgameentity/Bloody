@@ -304,6 +304,7 @@ fn json() -> String {
         ("slice_skips_pending", crate::slice_carry::counts().0),
         ("slice_abandoned", crate::slice_carry::counts().1),
         ("slice_carried_stale", crate::slice_carry::counts().2),
+        ("slice_forced_pending", crate::slice_carry::counts().3),
         ("texture_binds", BINDS.total.load(Relaxed)),
         ("texture_binds_max_per_submission", BINDS.max.load(Relaxed)),
         ("slot_rebinds", SLOT_REBINDS.load(Relaxed)),

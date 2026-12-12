@@ -75,6 +75,8 @@ static LAP: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
 pub(crate) static SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ABANDONED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CARRIED_STALE: AtomicU64 = AtomicU64::new(0);
+/// Writers that skipped 64 pending slices in a row and took the last anyway.
+pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 /// The stamps of slice `idx`.
 pub(crate) fn stamps(idx: usize) -> [u64; 2] {
@@ -112,8 +114,8 @@ pub fn carried(slices: &[(u32, u64)], lane: usize, value: u64) {
 }
 
 /// `(skips, abandoned, carried after a rewrite)` so far.
-pub fn counts() -> (u64, u64, u64) {
-    (SKIPS.load(Relaxed), ABANDONED.load(Relaxed), CARRIED_STALE.load(Relaxed))
+pub fn counts() -> (u64, u64, u64, u64) {
+    (SKIPS.load(Relaxed), ABANDONED.load(Relaxed), CARRIED_STALE.load(Relaxed), FORCED.load(Relaxed))
 }
 
 #[cfg(test)]

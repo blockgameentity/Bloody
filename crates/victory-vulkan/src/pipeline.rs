@@ -1028,7 +1028,11 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
     let turn = loop {
         let turn = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tries += 1;
-        if crate::stats::claim_slice(turn % PARAMETERS_SLICES, turn / PARAMETERS_SLICES) || tries >= 64 {
+        if crate::stats::claim_slice(turn % PARAMETERS_SLICES, turn / PARAMETERS_SLICES) {
+            break turn;
+        }
+        if tries >= 64 {
+            crate::slice_carry::FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             break turn;
         }
     };

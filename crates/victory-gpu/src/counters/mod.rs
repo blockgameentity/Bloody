@@ -318,10 +318,6 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::record::xqueue::counts() {
         out.push((format!("xqueue.{name}"), n));
     }
-    let (skips, abandoned, stale) = victory_vulkan::slice_carry::counts();
-    out.push(("slice_carry.skips_pending".into(), skips));
-    out.push(("slice_carry.abandoned".into(), abandoned));
-    out.push(("slice_carry.carried_stale".into(), stale));
     if let Some(n) = victory_vulkan::sanitize::refused_evidence() {
         out.push(("ptr_guard.refused".into(), n));
     }
