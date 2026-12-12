@@ -37,6 +37,9 @@ pub fn build(entries: &[Entry], containers: HashMap<String, Vec<u8>>, threads: u
         .and_then(|v| v.parse().ok())
         .unwrap_or(12usize);
     let report = victory_gpu::pipeline::hot_pipelines::build(entries, &containers, threads.min(cap));
+    if let Some(line) = report.workers_line() {
+        println!("{line}");
+    }
     println!("{}", report.line());
     for line in report.slow_lines() {
         println!("{line}");

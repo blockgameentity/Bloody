@@ -234,6 +234,25 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `VICTORY_GIANT_PERMIT_SIZED=1` (off): permits charged by SPIR-V size (1.5 GiB up to 1.4 MiB, then 1 GiB + 1.4 GiB/MiB,
   max 6 GiB) instead of a flat 3 GiB each, so three ~1.3 MiB resolves run at 6 GiB free and two 3.8 MiB culling modules
   need 12 GiB. The offline compute warm builds the deferred tier (`CS_RaytracingResolve*`, ~200 of ~245 cold giants) last.
+- **Unmade pipelines after a full warm are the driver, not the warm (`b11` vs `b10`, 2026-12-12).** `b11` made 410 of 619
+  keys (`b10` 683/691) after `scripts/warmd` built 3166 of 3167. Audit: (a) not in the book: **0** (all 1305 `b11`
+  `hot-pipelines.txt` tokens, `|dual` variants included, were in `<cache>/hot-pipelines.txt` before the run); (b) warm/run
+  key mismatch: **0** (same `spirv-67cc...-w32` dir; `gpl_pre_raster` 274/274 and `gpl_fragment` 304/304 were cache hits, no
+  `not in the pipeline cache` line); (d) refused by the driver: **43**, every one `vkCreateGraphicsPipelines: unknown error`
+  after 0.4-7 s, from 18:01:01.8 (the world's first seconds; NVRM `can't update VA space` at :03), the same keys made in
+  6-26 ms in `b10`; (c) still queued at device loss: **~166**, 159 of them `TL_PS_*` on `Lane::Lighting` (169 queued): its 2
+  workers sat 3 + 3 s in refused creates, then 5-6 s in two creates that returned only when the device was lost (01:14.94),
+  after which the queue drained at ~25 ms each. `b10` had the same refusal burst (18 lines, 47:03-05) but its `TL_PS_*`
+  were bound and made (179) at 47:00.8, before it. The ~3.5k null **compute** binds in one second are taint policy drops
+  (`taint.dropped_by_policy` 4673; `b10` 9697), not pipelines. Next: the driver's failure (VA space / the
+  `draw_indirect args=[4293655596,...]` hang), not warm coverage.
+- **Warm memory (2026-12-12):** `warmd --jobs 20` under `WARMD_MAX=12G` was OOM-killed 5 min into compiling, 5 s after its
+  first checkpoint was due (inferred, not measured: the caches it opens are 2.1 GB graphics + 2.8 GB compute on disk, and
+  a save holds one more copy);
+  `--jobs 10` finished. `scripts/warmd` now clamps `--jobs` to `(cap - cache files - 2 GiB) / WARMD_JOB_MIB` (512), and
+  `translate --warm-pipelines` sizes its compile workers to the cgroup headroom it measures once the caches are open, less
+  one cache copy and 1 GiB, at `VICTORY_WARM_JOB_MIB` each, and starts a compile only while that much is free
+  (`pipeline/warm_memory.rs`; `warm-up      N compile workers of M asked: ...`).
 
 ## The GPU is the user's desktop: never take it down
 

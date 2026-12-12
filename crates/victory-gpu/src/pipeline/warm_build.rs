@@ -31,10 +31,17 @@ pub struct Report {
     pub compile_seconds: u64,
     /// The slowest compiles: (milliseconds, `compute:HASH` or `stage:HASH+stage:HASH`), slowest first.
     pub slowest: Vec<(u64, String)>,
+    /// How many compile workers ran and why (`warm_memory`); empty when nothing was compiled.
+    pub workers: String,
 }
 
 impl Report {
     /// One `pipelines     slow ...` line per slow compile (the harness's `warm` section reads them).
+    /// `warm-up      N compile workers of M asked: ...`, when anything was compiled.
+    pub fn workers_line(&self) -> Option<String> {
+        (!self.workers.is_empty()).then(|| format!("warm-up      {}", self.workers))
+    }
+
     pub fn slow_lines(&self) -> Vec<String> {
         self.slowest.iter().map(|(ms, what)| format!("pipelines     slow {ms} ms {what}")).collect()
     }
@@ -98,18 +105,30 @@ fn save_caches() {
     }
 }
 
-/// Builds `entries` on `threads` threads against the run's device and caches,
-/// then writes both caches out. `containers` maps shader hash -> bytes.
+/// Opens both caches (so the memory they hold is counted before the compile
+/// workers are sized) and returns the larger one's loaded size in MiB: what a
+/// checkpoint's save holds once more while it writes.
+fn open_caches_mib() -> u64 {
+    let Some(queue) = crate::record::shared() else { return 0 };
+    let device = queue.device();
+    [super::vk_cache::cache(device), super::vk_cache::compute_cache(device)]
+        .into_iter()
+        .flatten()
+        .map(|c| c.loaded() as u64 >> 20)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Builds `entries` against the run's device and caches, then writes both
+/// caches out. `containers` maps shader hash -> bytes.
 ///
-/// Compile concurrency is the caller's `threads`: the giant-compile permit of
-/// the normal path still bounds the multi-MiB ones (`VICTORY_WARM_GIANT_PARALLEL`,
-/// default `threads`).
+/// Translation runs on `threads` threads; compiles on as many of them as the
+/// memory left once the caches are open allows ([`super::warm_memory`]); the
+/// giant-compile permit of the normal path still bounds the multi-MiB ones
+/// (`VICTORY_WARM_GIANT_PARALLEL`, default the compile workers).
 pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: usize) -> Report {
     let began = Instant::now();
     super::vk_cache::compute_saves_by_caller();
-    super::big_gate::set_max(threads);
-    let giant = std::env::var("VICTORY_WARM_GIANT_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(threads);
-    super::giant_permit::set_max_parallel(giant.max(1));
     let workers = threads.clamp(1, entries.len().max(1));
 
     // Phase 1: the final SPIR-V of every entry (translations come from the
@@ -149,7 +168,29 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
     let translate_seconds = began.elapsed().as_secs();
     tracing::info!(entries = entries.len(), unchanged, todo = todo.len(), translate_seconds, "warm: keys computed");
 
-    // Phase 2: compile what the index does not cover.
+    // Phase 2: compile what the index does not cover, on as many workers as
+    // the memory left with both caches open holds.
+    let job_mib = super::warm_memory::job_mib();
+    let save_mib = if todo.is_empty() { 0 } else { open_caches_mib() };
+    let (compilers_n, memory) = if todo.is_empty() {
+        (1, String::new())
+    } else {
+        let headroom = super::warm_memory::headroom_mib();
+        let n = super::warm_memory::workers_for(workers.min(todo.len()), headroom, save_mib, job_mib);
+        let note = format!(
+            "{n} compile workers of {} asked: {} MiB free once the caches are open, {save_mib} MiB kept for a \
+             cache save + {} slack, {job_mib} MiB per compile (VICTORY_WARM_JOB_MIB)",
+            workers.min(todo.len()),
+            headroom.map_or_else(|| "unlimited".to_owned(), |h| h.to_string()),
+            super::warm_memory::SLACK_MIB,
+        );
+        tracing::info!(workers = n, asked = workers, ?headroom, save_mib, job_mib, "warm: compile workers sized to memory");
+        (n, note)
+    };
+    super::big_gate::set_max(compilers_n);
+    let giant = std::env::var("VICTORY_WARM_GIANT_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(compilers_n);
+    super::giant_permit::set_max_parallel(giant.max(1));
+    let gate = super::warm_memory::Gate::new(save_mib, job_mib);
     let compile_began = Instant::now();
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 3];
@@ -182,11 +223,12 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                 }
             });
         }
-        let compilers: Vec<_> = (0..workers)
+        let compilers: Vec<_> = (0..compilers_n)
             .map(|_| {
                 s.spawn(|| {
                     while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let entry = &entries[i];
+                        let _admitted = gate.enter();
                         let started = Instant::now();
                         let outcome = match entry {
                             Entry::Compute { hash } => match shader_of("compute", hash) {
@@ -233,6 +275,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
         seconds: began.elapsed().as_secs(),
         translate_seconds,
         compile_seconds: compile_began.elapsed().as_secs(),
+        workers: memory,
         slowest: {
             let mut t = timed.into_inner();
             t.sort_by(|a, b| b.0.cmp(&a.0));
