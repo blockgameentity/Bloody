@@ -47,6 +47,8 @@ struct Memo {
     /// the sum moves when either does); `u64::MAX`: `dev` is asked again on every hit.
     gens: u64,
     size: u32,
+    /// The descriptor's length before `stamp_room` cut `size` to its range (`0`: the same as `size`).
+    full: u32,
     word6: u32,
     /// The texture slot part of `word6` (`0` for a buffer or the stand-in).
     tex: u32,
@@ -67,6 +69,7 @@ const EMPTY: Memo = Memo {
     dev: 0,
     gens: u64::MAX,
     size: 0,
+    full: 0,
     word6: 0,
     tex: 0,
     has_target: false,
@@ -207,6 +210,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         }
     }
     let since = super::stamp_index::epoch();
+    let mut size = m.size;
     let dev = if m.target < 0x10000 {
         0
     } else if m.gens != u64::MAX && m.gens == gens_now() {
@@ -214,8 +218,11 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     } else {
         count(C::Readdress);
         let g = gens_now();
-        let dev = crate::resource::stamp_device_address(m.target, u64::from(m.size));
-        if m.gens != u64::MAX && dev == m.dev {
+        let full = if m.full != 0 { m.full } else { m.size };
+        let dev = crate::resource::stamp_device_address(m.target, u64::from(full));
+        // The tables moved: the range's room may have too (`stamp_room`).
+        size = super::stamp_room::stamped_len(Some(m.target), dev, full);
+        if m.gens != u64::MAX && dev == m.dev && size == m.size {
             MEMO.with(|t| {
                 if let Some(t) = t.borrow_mut().as_mut()
                     && t[s][w].words == m.words
@@ -239,7 +246,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     if m.owner_note != 0 && in_heap {
         super::heap_owners::note(slot, m.owner_note);
     }
-    if super::stamp_cas::holds(slot, dev, m.size, m.word6) {
+    if super::stamp_cas::holds(slot, dev, size, m.word6) {
         if in_heap {
             let target = if dev != 0 && m.target >= 0x10000 { m.target } else { 0 };
             super::stamp_index::note_dev(slot, target, dev, since);
@@ -248,7 +255,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         }
         count(C::Unwritten);
     } else {
-        super::stamp::write_words(slot, dev, m.size, m.word6);
+        super::stamp::write_words(slot, dev, size, m.word6);
         super::stamp::note_stamped(slot, dev, m.has_target.then_some(m.target), since);
     }
     count(C::Hit);
@@ -300,6 +307,7 @@ pub(super) struct Fill {
     target: u64,
     has_target: bool,
     size: u32,
+    full: u32,
     dev: u64,
     keys: [usize; 2],
     volatile: bool,
@@ -317,6 +325,7 @@ impl Fill {
             target: 0,
             has_target: false,
             size: 0,
+            full: 0,
             dev: 0,
             keys: [0; 2],
             volatile: false,
@@ -329,6 +338,12 @@ impl Fill {
         self.target = target.unwrap_or(0);
         self.size = size;
         self.dev = dev;
+    }
+
+    /// `stamp_room` cut the descriptor's `full` length to the stamped one: a hit that resolves the
+    /// address again cuts `full` again, against the tables of then.
+    pub(super) fn unclamped(&mut self, full: u32) {
+        self.full = full;
     }
 
     /// A placed texture's slot: kept with its keys (address and image owner).
@@ -365,6 +380,7 @@ impl Fill {
             dev: self.dev,
             gens: if fixed { self.gens } else { u64::MAX },
             size: self.size,
+            full: self.full,
             word6,
             tex,
             has_target: self.has_target,
