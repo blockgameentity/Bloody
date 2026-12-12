@@ -37,6 +37,23 @@ fn print_patches(patches: &[(u32, Vec<u8>, Vec<u8>)], names: Vec<String>) {
     }
 }
 
+/// The PC graphics settings' title-code patches (`VICTORY_RAYTRACING=off`, the shadow/reflection
+/// cap, LOD), read from the original image and added to the build's list, so both hosts apply
+/// the one definition with the same old-bytes check (`pc_graphics::title_patches`).
+fn with_pc_graphics(
+    patches: &mut Vec<(u32, Vec<u8>, Vec<u8>)>,
+    names: &mut Vec<String>,
+    hash: &str,
+    original: &[u8],
+    info: &victory_pe::ImageInfo,
+) {
+    let cfg = super::pc_graphics::PcGraphicsConfig::load();
+    for p in super::pc_graphics::title_patches(hash, original, info, cfg) {
+        patches.push((p.rva, p.old, p.new));
+        names.push(format!("pc_graphics {}", p.name));
+    }
+}
+
 /// Windows: prepare a copy of the image (a DLL without entry point, imports or TLS callbacks),
 /// patch it, write it under `images` and let the Windows loader map it.
 #[cfg(windows)]
@@ -44,8 +61,10 @@ pub(super) fn load_main(exe: &Path, images: &Path) -> Result<Main> {
     use anyhow::Context;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
-    let build = print_build(&prepared.original_hash.to_hex());
-    let (patches, names) = super::collect_title_patches(build, true)?;
+    let hash = prepared.original_hash.to_hex();
+    let build = print_build(&hash);
+    let (mut patches, mut names) = super::collect_title_patches(build, true)?;
+    with_pc_graphics(&mut patches, &mut names, &hash, &original, &prepared.info);
     if !patches.is_empty() {
         prepared.patch(&patches)?;
         print_patches(&patches, names);
@@ -63,11 +82,15 @@ pub(super) fn load_main(exe: &Path, images: &Path) -> Result<Main> {
     let mapped = victory_loader::linux::image::map_file(exe)?;
     let hash = super::cached_exe_hash(exe, &mapped, images).to_hex();
     let build = print_build(&hash);
-    let (patches, names) = super::collect_title_patches(build, true)?;
+    let (mut patches, mut names) = super::collect_title_patches(build, true)?;
     let info = victory_pe::ImageInfo::parse(&mapped)?;
+    with_pc_graphics(&mut patches, &mut names, &hash, &mapped, &info);
     let image = victory_loader::linux::image::load_with_patches(&mapped, info, exe, &patches)?;
     print_patches(&patches, names);
-    Ok(Main { image, copy_name: String::new() })
+    Ok(Main {
+        image,
+        copy_name: String::new(),
+    })
 }
 
 /// `--break`, `--watch-write` (and on Linux the UI font tee): after the code patches, because a
@@ -77,7 +100,9 @@ pub(super) fn install_probes(base: usize, size: usize) {
     {
         victory_windows::probes::install(base, size);
         victory_windows::watchpoints::install(base, size);
-        println!("probes         --break / --watch-write installed (Windows: vectored handler + debug registers)");
+        println!(
+            "probes         --break / --watch-write installed (Windows: vectored handler + debug registers)"
+        );
     }
     #[cfg(not(windows))]
     {

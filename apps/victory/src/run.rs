@@ -13,7 +13,6 @@ mod boot_patch_run;
 #[allow(dead_code)]
 mod native_1440p;
 #[path = "pc_graphics.rs"]
-#[allow(dead_code)]
 pub(crate) mod pc_graphics;
 #[path = "run_dlls.rs"]
 mod run_dlls;

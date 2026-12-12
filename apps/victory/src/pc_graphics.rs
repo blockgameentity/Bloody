@@ -6,8 +6,6 @@
 //! keeping memory pools (`0x1e1ced0`) and frame pacing (`0x402a770`) 100% Series X.
 //! Every patch checks XXH3-128 hashes of the stock bytes before writing.
 
-use anyhow::{Context, Result};
-use victory_loader::PreparedImage;
 use victory_settings::{Capabilities, SettingsStore};
 
 pub(super) const RETAIL_BUILD: &str = "4b1a9744c15d0a5c2630f542452b4f81";
@@ -146,17 +144,6 @@ fn same(bytes: &[u8], expected_hash: &str) -> bool {
     victory_core::hash::hash(bytes).to_hex().as_str() == expected_hash
 }
 
-fn field(image: &mut PreparedImage, rva: u32, len: usize) -> Result<&mut [u8]> {
-    let offset = image
-        .info
-        .rva_to_file_offset(rva)
-        .with_context(|| format!("missing PC graphics patch RVA {rva:#x}"))? as usize;
-    image
-        .bytes
-        .get_mut(offset..offset + len)
-        .with_context(|| format!("truncated PC graphics patch site at {rva:#x}"))
-}
-
 /// Checks stock XXH3-128 hash before running `patch` so unknown builds skip safely.
 pub(crate) fn patch_verified(
     slice: &mut [u8],
@@ -172,35 +159,56 @@ pub(crate) fn patch_verified(
     true
 }
 
-/// Applies live toggles and hash-guarded PC graphics patches to `image`.
-pub(super) fn apply(image: &mut PreparedImage) {
-    let cfg = PcGraphicsConfig::load();
-    apply_with_config(image, cfg);
+/// One PC graphics title-code patch in the form both loaders take (`collect_title_patches`:
+/// RVA, the stock bytes that must be there, the bytes written), with its name. Windows hands it
+/// to `PreparedImage::patch` (the patch set is part of the image copy's file name, so a copy
+/// made with another set is never reused); Linux to `load_with_patches`, which patches the
+/// mapping it makes and caches nothing. Both refuse the whole set if the stock bytes are not there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PcPatch {
+    pub rva: u32,
+    pub old: Vec<u8>,
+    pub new: Vec<u8>,
+    pub name: &'static str,
 }
 
-/// The live shader gates (Vignette, Ray Tracing) from the PC graphics settings, without the
-/// title-code patches: the one run path (`run.rs`, since d2f91151) loads a cached image and
-/// never called [`apply`], so `VICTORY_RAYTRACING=off` skipped no shader in a run (b6:
-/// `billboard_nobump:CS_RaytracingResolve` in the stuck submission) while the warm left them out.
-pub(crate) fn apply_gates() {
-    let cfg = PcGraphicsConfig::load();
-    victory_gpu::pipeline::set_vignette_enabled(cfg.vignette);
-    victory_gpu::pipeline::set_raytracing_enabled(cfg.raytracing);
-    tracing::info!(raytracing = cfg.raytracing, vignette = cfg.vignette, "pc_graphics: shader gates set");
-}
-
-pub(crate) fn apply_with_config(image: &mut PreparedImage, cfg: PcGraphicsConfig) {
-    victory_gpu::pipeline::set_vignette_enabled(cfg.vignette);
-    victory_gpu::pipeline::set_raytracing_enabled(cfg.raytracing);
-
-    if image.original_hash.to_hex().as_str() != RETAIL_BUILD {
-        return;
+/// The PC graphics patches `cfg` asks for, read from the *original* image (`original`, `info`
+/// parsed from it): none for another build (`original_hash` is its XXH3-128 hex), and a site whose
+/// stock bytes do not hash as expected is left out with a warning.
+pub(crate) fn title_patches(
+    original_hash: &str,
+    original: &[u8],
+    info: &victory_pe::ImageInfo,
+    cfg: PcGraphicsConfig,
+) -> Vec<PcPatch> {
+    if original_hash != RETAIL_BUILD {
+        return Vec::new();
     }
+    sites(cfg, &|rva, len| {
+        let at = info.rva_to_file_offset(rva)? as usize;
+        original.get(at..at + len).map(<[u8]>::to_vec)
+    })
+}
 
+/// The one definition of every site: `stock(rva, len)` gives the original bytes there.
+fn sites(cfg: PcGraphicsConfig, stock: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Vec<PcPatch> {
+    let mut out = Vec::new();
+    let mut site = |rva: u32, len: usize, hash: &str, name: &'static str, patch: &dyn Fn(&mut [u8])| {
+        let Some(old) = stock(rva, len) else {
+            tracing::warn!(site = name, rva = format_args!("{rva:#x}"), "PC graphics patch site is not in the image");
+            return false;
+        };
+        let mut new = old.clone();
+        if !patch_verified(&mut new, hash, name, patch) {
+            return false;
+        }
+        out.push(PcPatch { rva, old, new, name });
+        true
+    };
+
+    // `jne 0x546d79c` (`0F 85 19 01 00 00`) -> `jmp 0x546d79c; nop`
     if !cfg.raytracing
-        && let Ok(site) = field(image, RT_BRANCH_RVA, RT_BRANCH_LEN)
-        && patch_verified(site, STOCK_RT_BRANCH, "raytracing_branch", |b| {
-            // `jne 0x546d79c` (`0F 85 19 01 00 00`) -> `jmp 0x546d79c; nop`
+        && site(RT_BRANCH_RVA, RT_BRANCH_LEN, STOCK_RT_BRANCH, "raytracing_branch", &|b| {
             b.copy_from_slice(&[0xe9, 0x1a, 0x01, 0x00, 0x00, 0x90]);
         })
     {
@@ -208,8 +216,7 @@ pub(crate) fn apply_with_config(image: &mut PreparedImage, cfg: PcGraphicsConfig
     }
 
     if let Some(cap) = cfg.target_resolution_cap()
-        && let Ok(site) = field(image, SHADOW_BLOCK_RVA, SHADOW_BLOCK_LEN)
-        && patch_verified(site, STOCK_SHADOW_BLOCK, "shadow_target_cap", |b| {
+        && site(SHADOW_BLOCK_RVA, SHADOW_BLOCK_LEN, STOCK_SHADOW_BLOCK, "shadow_target_cap", &|b| {
             // NOP `je short 0x1944619` so clamp applies on Series X, then set cap.
             b[0..2].copy_from_slice(&[0x90, 0x90]);
             let cmp = (cap + 1).to_le_bytes();
@@ -224,8 +231,7 @@ pub(crate) fn apply_with_config(image: &mut PreparedImage, cfg: PcGraphicsConfig
     }
 
     if let Some(mult) = cfg.lod_multiplier()
-        && let Ok(site) = field(image, LOD_BLOCK_RVA, LOD_BLOCK_LEN)
-        && patch_verified(site, STOCK_LOD_BLOCK, "lod_multiplier", |b| {
+        && site(LOD_BLOCK_RVA, LOD_BLOCK_LEN, STOCK_LOD_BLOCK, "lod_multiplier", &|b| {
             // `mov eax, imm32; vmovd xmm0, eax; nop * 11` before `vmulss xmm0, xmm0, xmm6`
             b.fill(0x90);
             b[0] = 0xb8;
@@ -237,93 +243,26 @@ pub(crate) fn apply_with_config(image: &mut PreparedImage, cfg: PcGraphicsConfig
     }
 
     if cfg.lod_quality == QualityTier::Low
-        && let Ok(site) = field(image, TARGET4K_JE_RVA, TARGET4K_JE_LEN)
-        && patch_verified(site, STOCK_TARGET4K_JE, "skip_4k_target", |b| {
+        && site(TARGET4K_JE_RVA, TARGET4K_JE_LEN, STOCK_TARGET4K_JE, "skip_4k_target", &|b| {
             b.copy_from_slice(&[0x90, 0x90]);
         })
     {
         tracing::info!("pc_graphics: secondary 4K target skipped for Low LOD");
     }
+    out
+}
+
+/// The live shader gates (Vignette, Ray Tracing) from the PC graphics settings. The title-code
+/// half is [`title_patches`], which `run_host::load_main` adds to the image's patch list on both
+/// hosts (d2f91151 merged the run paths and dropped the old in-place `apply`, so
+/// `VICTORY_RAYTRACING=off` patched nothing and skipped no shader in a run).
+pub(crate) fn apply_gates() {
+    let cfg = PcGraphicsConfig::load();
+    victory_gpu::pipeline::set_vignette_enabled(cfg.vignette);
+    victory_gpu::pipeline::set_raytracing_enabled(cfg.raytracing);
+    tracing::info!(raytracing = cfg.raytracing, vignette = cfg.vignette, "pc_graphics: shader gates set");
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn patch_verified_applies_only_on_exact_stock_hash_match() {
-        let mut stock = vec![0x11, 0x22, 0x33, 0x44];
-        let stock_hash = victory_core::hash::hash(&stock).to_hex();
-        let mut wrong = vec![0x99, 0x22, 0x33, 0x44];
-
-        assert!(!patch_verified(&mut wrong, &stock_hash, "test_mismatch", |b| {
-            b.fill(0x90);
-        }));
-        assert_eq!(wrong, vec![0x99, 0x22, 0x33, 0x44]);
-
-        assert!(patch_verified(&mut stock, &stock_hash, "test_match", |b| {
-            b.fill(0x90);
-        }));
-        assert_eq!(stock, vec![0x90; 4]);
-    }
-
-    #[test]
-    fn config_resolves_caps_multipliers_and_toggles() {
-        let cfg = PcGraphicsConfig::from_lookup(|k| match k {
-            "VICTORY_RAYTRACING" => Some("off".to_owned()),
-            "VICTORY_LOD_QUALITY" => Some("medium".to_owned()),
-            "VICTORY_SHADOW_QUALITY" => Some("medium".to_owned()),
-            "VICTORY_REFLECTIONS" => Some("low".to_owned()),
-            "VICTORY_VIGNETTE" => Some("off".to_owned()),
-            _ => None,
-        });
-        assert!(!cfg.raytracing);
-        assert!(!cfg.vignette);
-        assert_eq!(cfg.target_resolution_cap(), Some(512));
-        assert_eq!(cfg.lod_multiplier(), Some(0.75));
-
-        let defaults = PcGraphicsConfig::default();
-        assert!(defaults.raytracing);
-        assert!(defaults.vignette);
-        assert_eq!(defaults.target_resolution_cap(), None);
-        assert_eq!(defaults.lod_multiplier(), None);
-    }
-
-    #[test]
-    fn retail_binary_matches_stock_hashes_and_patches_when_env_set() {
-        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
-            return;
-        };
-        let bytes = std::fs::read(path).unwrap();
-        let mut image = victory_loader::prepare(&bytes).unwrap();
-        let cfg = PcGraphicsConfig {
-            raytracing: false,
-            lod_quality: QualityTier::Low,
-            shadow_quality: QualityTier::Medium,
-            reflections: ReflectionsTier::High,
-            volumetrics: QualityTier::High,
-            vignette: false,
-        };
-        apply_with_config(&mut image, cfg);
-        assert!(!victory_gpu::pipeline::vignette_enabled());
-        assert!(!victory_gpu::pipeline::raytracing_enabled());
-        assert_eq!(
-            field(&mut image, RT_BRANCH_RVA, RT_BRANCH_LEN).unwrap(),
-            &[0xe9, 0x1a, 0x01, 0x00, 0x00, 0x90]
-        );
-        assert_eq!(
-            &field(&mut image, SHADOW_BLOCK_RVA, SHADOW_BLOCK_LEN).unwrap()[22..26],
-            &1024u32.to_le_bytes()
-        );
-        assert_eq!(
-            &field(&mut image, LOD_BLOCK_RVA, LOD_BLOCK_LEN).unwrap()[1..5],
-            &0.5f32.to_le_bytes()
-        );
-        assert_eq!(
-            field(&mut image, TARGET4K_JE_RVA, TARGET4K_JE_LEN).unwrap(),
-            &[0x90, 0x90]
-        );
-        victory_gpu::pipeline::set_vignette_enabled(true);
-        victory_gpu::pipeline::set_raytracing_enabled(true);
-    }
-}
+#[path = "pc_graphics_tests.rs"]
+mod tests;
