@@ -25,6 +25,9 @@ pub struct Code {
     /// What the title's code there is, word for word (the rule applies only to
     /// these words, so a key collision changes nothing).
     pub was: &'static [u32],
+    /// Whether the rule holds on every host, or only on one of 32-lane waves (code
+    /// with no form there; a host with the console's waves runs the title's code).
+    pub every_host: bool,
 }
 
 const S_NOP: u32 = 0xBF80_0000;
@@ -55,12 +58,67 @@ pub const CODE: &[Code] = &[
             0x7E0A_0281, // 1c4 v_mov_b32 v5, 1
             0x7E0C_0281, // 1c8 v_mov_b32 v6, 1
         ],
+        every_host: true,
         was: &[
             0x7E0A_0280, // v_mov_b32 v5, 0
             0x7E0C_0280, // v_mov_b32 v6, 0
         ],
     },
+    // CS_DefragHeap_ComputeRelocations (ours ff50dc44dd404070 vfx_triangleClip, vodka
+    // 02384a60fda6f2d0; and 207f9f0000cfb4b0 vfx_proj_decal_trail, vodka 22338086ea4c5364):
+    // groups of 128 threads, two console waves, LDS. Its scan (0xcc..0x5dc) needs a wave of
+    // 64: wave 0 (threads 0..63, `v_cmpx_gt_u32 64, v0` at 0xcc) walks the heap's blocks up
+    // and lists the free ones (tag to LDS[0x2024 + 4n], footer to LDS[0x3024 + 4n], count in
+    // LDS[4]), wave 1 walks down and lists the used ones (LDS[0x24 + 4n], LDS[0x1024 + 4n],
+    // LDS[0]). Each round lane i holds block i of the round, the qualifying lanes take list
+    // slots by `v_mbcnt`, and lane 63 steps to block 64, which `v_readlane_b32 .., 63` hands
+    // the next round: on a 32-lane host the lower host wave has no lane 63, and no exchange
+    // can give it one (the two console waves run different loops for different numbers of
+    // rounds, so a group barrier inside either would wait for threads that never come). The
+    // translator refuses it at wave 32 (`v_readlane_b32 of lane 63`: 2 of the 3 refusals of
+    // the wave-32 gate). The two waves share nothing in the scan but constants thread 0 wrote
+    // before the first barrier; from the barrier at 0x5e4 the program is right a lane at a
+    // time.
+    //
+    // The replacement is that serial walk done once by one lane per console wave (thread 0
+    // for wave 0, thread 64 for wave 1; the others skip it): the same blocks' tags loaded,
+    // the same words to the same LDS dwords, the same final counts, the console's rounds
+    // kept (an inner loop of 64, an outer one), no cross-lane instruction; itself valid
+    // console code with the same result. It writes v5..v12, s2, s3 (set again after 0x5dc
+    // before any read) and reads v0, v4, v24, v25 and the heap's descriptor s8..s11. vodka
+    // checked it by interpreting both codes (console's in waves of 64, the replacement a
+    // lane at a time) on well-formed and arbitrary heaps: identical LDS, heap reads and
+    // outputs wherever the order of the atomics is fixed. Only on 32-lane hosts.
+    Code {
+        len: 2880,
+        fnv: 0xbb0a_7864_d480_5479,
+        from: 0xcc,
+        to: 0x5dc,
+        words: DEFRAG_SCAN,
+        every_host: false,
+        was: &[
+            0x7DA8_00C0, // 0cc v_cmpx_gt_u32 exec, 64, v0
+        ],
+    },
+    // The same program in another build: outside 0xcc..0x5dc the same words but for two
+    // `v_nop` payloads; inside, independent instructions in another order (moves at
+    // 0x130/0x138, 0x208/0x20c, 0x3d4/0x3d8 swapped, `s_and_b64` at 0x230 commuted). What the
+    // replacement reads and what the code after 0x5dc reads of it are the same.
+    Code {
+        len: 2880,
+        fnv: 0xd18d_1f34_9527_02ae,
+        from: 0xcc,
+        to: 0x5dc,
+        words: DEFRAG_SCAN,
+        every_host: false,
+        was: &[
+            0x7DA8_00C0, // 0cc v_cmpx_gt_u32 exec, 64, v0
+        ],
+    },
 ];
+
+/// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc).
+const DEFRAG_SCAN: &[u32] = include!("code_patch/defrag_scan.rs");
 
 /// The FNV-1a (64-bit) of a program's code as stored.
 pub fn code_key(bytes: &[u8]) -> u64 {
@@ -81,7 +139,8 @@ fn word_at(code: &[u8], at: usize) -> Option<u32> {
 pub fn rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + '_ {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter().filter(move |r| {
-        r.len == len
+        (r.every_host || crate::emit::host_max_wave() == 32)
+            && r.len == len
             && r.fnv == fnv
             && r.to <= len
             && r.was.iter().enumerate().all(|(k, &w)| word_at(code, r.from + 4 * k) == Some(w))
