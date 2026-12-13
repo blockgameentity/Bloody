@@ -106,6 +106,7 @@ pub mod depth_load;
 pub mod open_pass;
 pub mod stencil_copy;
 pub mod target_layout;
+pub mod viewport_trail;
 pub mod tex_cache;
 pub mod texture;
 pub mod timestamps;

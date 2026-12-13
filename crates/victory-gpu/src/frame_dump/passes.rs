@@ -200,6 +200,7 @@ mod tests {
             blend_enable: None,
             color_keys: vec![(index as usize, victory_vulkan::format::numbers::r16g16b16a16_sfloat())],
             clear_ds: None,
+            view: String::new(),
             draws: Vec::new(),
         };
         for _ in 0..draws {

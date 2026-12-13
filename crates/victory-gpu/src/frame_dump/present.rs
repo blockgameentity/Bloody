@@ -99,13 +99,14 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             format!(" blend=[{}]", s.join(","))
         });
         let ds_str = format!(
-            " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} stencil_cmp={} cull={}{wm_str}{bl_str}{clear_ds_str}",
+            " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} stencil_cmp={} cull={}{wm_str}{bl_str}{clear_ds_str}{}",
             pass.depth_test,
             pass.depth_write,
             pass.depth_compare.as_deref().unwrap_or("none"),
             pass.stencil_test,
             pass.stencil_compare.as_deref().unwrap_or("none"),
             pass.cull_mode.as_deref().unwrap_or("none"),
+            pass.view,
         );
         out.push_str(&format!(
             "pass #{idx}: target={target_label} {}x{} fmts={:?} depth={:?} clear=[{:.2},{:.2},{:.2},{:.2}]{ds_str} draws={}{tag}\n",

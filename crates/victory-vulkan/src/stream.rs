@@ -796,6 +796,7 @@ impl Stream {
         let mut last_sets: Option<&Command> = None;
         let mut last_viewport: Option<&Command> = None;
         let mut last_scissor: Option<&Command> = None;
+        let mut trail = crate::viewport_trail::Trail::new(crate::viewport_trail::Policy::from_env());
         let clamp_plan = crate::indirect_clamp::plan(&self.commands);
         let mut clamp = crate::indirect_clamp::gpu::Replay::new(&clamp_plan);
         let mut last_cbind: Option<&Command> = None;
@@ -1066,7 +1067,19 @@ impl Stream {
                 // The title's viewport and scissor outlive a change of target
                 // (D3D12 state), and the pass just set its whole area over
                 // them: what the title set last is put back (a viewport set
-                // before `OMSetRenderTargets` was lost here).
+                // before `OMSetRenderTargets` was lost here) -- unless a draw
+                // already used it for a target of another size and the title
+                // stated nothing since (`viewport_trail`).
+                if let Command::BeginTarget { extent, .. } = command {
+                    let verdict = trail.begin((extent.width, extent.height));
+                    if !verdict.viewport {
+                        last_viewport = None;
+                    }
+                    if !verdict.scissor {
+                        last_scissor = None;
+                    }
+                    crate::viewport_trail::warn_if_small(&trail, (extent.width, extent.height), verdict.other_extent);
+                }
                 for again in [last_viewport, last_scissor].into_iter().flatten() {
                     again.record_with_desc_state(commands, &mut desc_state)?;
                 }
@@ -1135,6 +1148,7 @@ impl Stream {
                 held_sets = None;
             }
             if is_draw_cmd {
+                trail.draw();
                 if draw_limit.is_some_and(|lim| draws_in_pass >= lim) {
                     continue;
                 }
@@ -1159,8 +1173,14 @@ impl Stream {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     ..
                 } => last_sets = Some(command),
-                Command::SetViewport(_) => last_viewport = Some(command),
-                Command::SetScissor(_) => last_scissor = Some(command),
+                Command::SetViewport(v) => {
+                    last_viewport = Some(command);
+                    trail.set_viewport(v);
+                }
+                Command::SetScissor(r) => {
+                    last_scissor = Some(command);
+                    trail.set_scissor(r);
+                }
                 Command::SetStencilReference(reference) => stencil_reference = *reference,
                 Command::BindPipeline {
                     point: vk::PipelineBindPoint::COMPUTE,
