@@ -109,6 +109,7 @@ pub mod whole_wave;
 pub mod split_hazard;
 mod split_uniform;
 mod scalar_uniform;
+mod readfirst_mov;
 pub mod scalar_census;
 mod legacy;
 mod lanes;
