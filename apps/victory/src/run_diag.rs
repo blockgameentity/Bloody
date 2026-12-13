@@ -131,5 +131,3 @@ fn poke(base: usize, size: usize) {
         }
     });
 }
-
-/// DLLs the host or our runtime provide are never taken from the title.

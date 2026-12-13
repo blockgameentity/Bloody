@@ -1,3 +1,4 @@
+/// DLLs the host or our runtime provide are never taken from the title.
 ///
 /// On a host with no `System32` to pass through to, [`HostPolicy`] allows
 /// nothing, so every DLL the runtime does not serve comes from the title's
