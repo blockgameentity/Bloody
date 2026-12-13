@@ -302,6 +302,8 @@ mod import_cache;
 mod span_fail;
 #[path = "resource/span_pool.rs"]
 mod span_pool;
+#[path = "resource/stamp_fill.rs"]
+mod stamp_fill;
 pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
@@ -1802,6 +1804,22 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    let mut fill = false;
+    if byte_size < MIN_SPAN_IMPORT {
+        match stamp_fill::wants(address, byte_size) {
+            stamp_fill::Fill::Done(buffer) => return Some(buffer),
+            stamp_fill::Fill::Span => fill = true,
+            stamp_fill::Fill::No => {}
+        }
+    }
+    let got = import_span_in(address, byte_size, fill);
+    if fill {
+        stamp_fill::after(address, byte_size);
+    }
+    got
+}
+
+fn import_span_in(address: u64, byte_size: u64, fill: bool) -> Option<u64> {
     #[cfg(test)]
     if NO_IMPORT_TEST.with(std::cell::Cell::get) {
         return None;
@@ -1813,7 +1831,7 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
     if let Some(buffer) = crate::phys::vram_grow::ensure(address, byte_size) {
         return Some(buffer);
     }
-    if byte_size < MIN_SPAN_IMPORT {
+    if byte_size < MIN_SPAN_IMPORT && !fill {
         return import_at(address);
     }
     if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address)
@@ -1883,7 +1901,7 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         // Delegate to `import_at` so thousands of small buffers share one chunk
         // instead of fragmenting `IMPORTS` into tiny per-buffer allocations.
         const CHUNK: u64 = 64 << 20;
-        if let Some((map_start, map_end)) = mapped_range(address) {
+        if let Some((map_start, map_end)) = mapped_range(address).filter(|_| !fill) {
             let rel = address.saturating_sub(map_start);
             let chunk_base = (map_start + (rel / CHUNK) * CHUNK) & !(ALIGN - 1);
             let chunk_end = map_end.min(chunk_base.saturating_add(CHUNK)) & !(ALIGN - 1);
