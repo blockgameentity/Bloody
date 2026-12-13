@@ -229,20 +229,26 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         return;
     }
     let label = if compute { crate::indirect_audit::current_compute_shader(this as usize).map(|t| t.1) } else { draw_label(this) };
-    let Some(label) = label else { return };
+    let Some(label) = label else {
+        census(0, "no shader label for the work");
+        return;
+    };
     let wanted: Vec<usize> = (0..cfg.specs.len()).filter(|&i| label.contains(cfg.specs[i].needle.as_str())).collect();
     if wanted.is_empty() {
+        census(1, "label matches no spec");
         return;
     }
     let frame = crate::frame::current();
     let (dir, hit) = {
         let mut st = STATE.lock();
         if round_dir(&mut st, cfg, frame).is_none() {
+            census(2, "no round open (dump time not reached or round closed)");
             return;
         }
         let Some(r) = st.round.as_mut() else { return };
         let hit: Vec<usize> = wanted.into_iter().filter(|i| !r.fired.contains(i)).collect();
         if hit.is_empty() {
+            census(3, "every matching spec already fired this round");
             return;
         }
         (r.dir.clone(), hit)
@@ -289,6 +295,7 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         }
     }
     if entries.is_empty() {
+        census(4, "no readable image slot");
         // The spec stays armed: a later frame of the round may have its images.
         skip_note(&label, &skipped);
         return;
@@ -336,6 +343,18 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         if let Some(j) = jobs.remove(&old) {
             crate::texcopy::give(j.staging);
         }
+    }
+}
+
+/// Counts why `after_work` returned early (`image dump: census ...`, logged at powers of two of the
+/// calls that reached a spec check): b26d set `VICTORY_DUMP_IMAGES` and got neither a dump nor a
+/// "nothing to dump" line, so something before the images was silent.
+fn census(slot: usize, why: &str) {
+    static C: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    let n = C[slot].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        let all: Vec<u64> = C.iter().map(|c| c.load(Relaxed)).collect();
+        tracing::info!("image dump: census [no_label, no_spec, no_round, fired, no_image] = {all:?} (this: {why}) at frame {}", crate::frame::current());
     }
 }
 
