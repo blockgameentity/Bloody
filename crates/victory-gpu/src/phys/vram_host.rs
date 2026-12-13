@@ -97,6 +97,11 @@ impl Chunk {
         self.heap.upload_on(device()?, Lane::Transfer, off, bytes)
     }
 
+    /// The chunk's `VkDeviceMemory` and memory type (bound into the sparse window, `vram_sparse`).
+    pub(super) fn memory(&self) -> (victory_vulkan::sparse_window::Memory, u32) {
+        self.heap.memory()
+    }
+
     pub(super) fn backing_fd(&self) -> i32 {
         self.fd.fd()
     }

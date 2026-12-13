@@ -39,14 +39,23 @@ impl Geometry {
 /// Which owner (a `VkDeviceMemory` handle) each bound byte range belongs to.
 #[derive(Default)]
 pub struct Books {
-    owned: RangeMap<u64, u64>,
+    /// `(owner, delta)`: `delta = memory_offset - window offset` (wrapping), so equal values merge only
+    /// where memory continues too, and a rebind of the same memory at another offset is a change.
+    owned: RangeMap<u64, (u64, u64)>,
 }
 
 impl Books {
     /// Records `off..off + len` as bound to `owner` (replacing earlier owners
     /// of any part, as a second `vkQueueBindSparse` over it does).
-    pub fn bind(&mut self, off: u64, len: u64, owner: u64) {
-        self.owned.insert(off..off + len, owner);
+    pub fn bind(&mut self, off: u64, len: u64, owner: u64, memory_offset: u64) {
+        self.owned.insert(off..off + len, (owner, memory_offset.wrapping_sub(off)));
+    }
+
+    /// Whether all of `off..off + len` is already bound to `owner` at `memory_offset` (a repeated
+    /// placement of the same page needs no queue work).
+    pub fn is_bound(&self, off: u64, len: u64, owner: u64, memory_offset: u64) -> bool {
+        let want = (owner, memory_offset.wrapping_sub(off));
+        len > 0 && self.owned.gaps(&(off..off + len)).next().is_none() && self.owned.overlapping(&(off..off + len)).all(|(_, v)| *v == want)
     }
 
     /// The parts of `off..off + len` still owned by `owner`, forgotten: the
@@ -57,7 +66,7 @@ impl Books {
         let mine: Vec<Range<u64>> = self
             .owned
             .overlapping(&want)
-            .filter(|(_, o)| **o == owner)
+            .filter(|(_, o)| o.0 == owner)
             .map(|(r, _)| r.start.max(want.start)..r.end.min(want.end))
             .collect();
         for r in &mine {
@@ -71,7 +80,7 @@ impl Books {
         let mine: Vec<Range<u64>> = self
             .owned
             .iter()
-            .filter(|(_, o)| **o == owner)
+            .filter(|(_, o)| o.0 == owner)
             .map(|(r, _)| r.clone())
             .collect();
         for r in &mine {
@@ -132,9 +141,9 @@ mod tests {
     #[test]
     fn release_only_returns_what_the_owner_still_holds() {
         let mut b = Books::default();
-        b.bind(0, 0x10_0000, 1);
+        b.bind(0, 0x10_0000, 1, 0);
         // Memory 2 takes the middle over (a remap bound new pages there).
-        b.bind(0x4_0000, 0x4_0000, 2);
+        b.bind(0x4_0000, 0x4_0000, 2, 0);
         let gone = b.release(0, 0x10_0000, 1);
         assert_eq!(gone, vec![0..0x4_0000, 0x8_0000..0x10_0000]);
         assert_eq!(b.bound_bytes(), 0x4_0000, "owner 2's bytes stay bound");
@@ -145,7 +154,7 @@ mod tests {
     #[test]
     fn a_partial_release_clips_to_the_asked_range() {
         let mut b = Books::default();
-        b.bind(0, 0x10_0000, 7);
+        b.bind(0, 0x10_0000, 7, 0);
         assert_eq!(b.release(0x2_0000, 0x1_0000, 7), vec![0x2_0000..0x3_0000]);
         assert_eq!(b.bound_bytes(), 0xf_0000);
     }
@@ -162,6 +171,17 @@ mod tests {
         let hot = table.hot_ranges();
         assert_eq!(hot[0].map(|r| r.span()), Some(512 << 30));
         assert!(table.contains(0x5e_fdfe_0000 + 0x1234, 16));
+    }
+
+    #[test]
+    fn a_repeat_bind_is_known_but_another_memory_offset_is_not() {
+        let mut b = Books::default();
+        b.bind(0x1_0000, 0x2_0000, 5, 0x30_0000);
+        assert!(b.is_bound(0x1_0000, 0x2_0000, 5, 0x30_0000));
+        assert!(b.is_bound(0x2_0000, 0x1_0000, 5, 0x31_0000), "a part, memory continuing");
+        assert!(!b.is_bound(0x1_0000, 0x2_0000, 5, 0x40_0000), "same memory, another offset (a remap)");
+        assert!(!b.is_bound(0x1_0000, 0x2_0000, 6, 0x30_0000), "another memory");
+        assert!(!b.is_bound(0x1_0000, 0x3_0000, 5, 0x30_0000), "runs past the bound part");
     }
 
     #[test]

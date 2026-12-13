@@ -1848,13 +1848,25 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         }
     } else {
         // Common case 1: a single physical run already covers `target_end`.
-        if let Some(place) = crate::phys::place(address)
+        let first = crate::phys::place(address);
+        if let Some(place) = first
             && place.va_hi >= target_end
         {
             hold_chunk(&place);
             if capped_want > place.va_hi {
                 note_growable_span(base, capped_want);
             }
+            return Some(place.buffer);
+        }
+        // `VICTORY_VRAM_SPARSE`: a view of the VRAM pool that runs past its first placement (scattered
+        // backing pages) cannot be a host import (the pages are protected, their bytes in VRAM): the
+        // placements that follow are bound into the sparse window next to it, device-contiguous.
+        if let Some(place) = first
+            && crate::phys::vram_sparse::on()
+            && crate::devmem::pool::contains(address)
+        {
+            hold_chunk(&place);
+            crate::phys::vram_sparse::extend(&place, target_end, hold_chunk);
             return Some(place.buffer);
         }
         // Common case 2: not a physical-page run (regular VirtualAlloc arena)

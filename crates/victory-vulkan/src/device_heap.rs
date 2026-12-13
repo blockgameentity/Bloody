@@ -36,6 +36,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 pub struct DeviceHeap {
     device: ash::Device,
     heap: Heap,
+    memory_type: u32,
 }
 
 /// The type to allocate: device-local and not host-visible, else any device-local one.
@@ -77,7 +78,13 @@ impl DeviceHeap {
         let heap = unsafe { Heap::new_shared(device.device(), memory_type, Class::Device, bytes, true, families) }?;
         let address = heap.address().filter(|&a| a != 0).ok_or("a device heap reports no device address")?;
         crate::sanitize::imported(address, heap.size());
-        Ok(DeviceHeap { device: device.device().clone(), heap })
+        Ok(DeviceHeap { device: device.device().clone(), heap, memory_type })
+    }
+
+    /// The heap's `VkDeviceMemory` and its memory type index (`VICTORY_VRAM_SPARSE` binds it into
+    /// the sparse window; the type must be one the sparse buffer accepts).
+    pub fn memory(&self) -> (vk::DeviceMemory, u32) {
+        (self.heap.memory(), self.memory_type)
     }
 
     /// `(buffer, device address of offset 0, size)`.
@@ -216,6 +223,8 @@ impl Drop for DeviceHeap {
         if let Some(address) = self.heap.address() {
             crate::sanitize::retired_at(address);
         }
+        // Unbind whatever of the sparse window this memory held (no-op without a window).
+        crate::sparse_window::release_memory(self.heap.memory());
         // SAFETY: the only owner; the replay drops it after the GPU is idle.
         unsafe { self.heap.destroy(&self.device) };
     }

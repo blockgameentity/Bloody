@@ -27,6 +27,7 @@
 //! the default window is 512 GiB.
 
 mod books;
+pub mod plan;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -45,8 +46,16 @@ use crate::device::Device;
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_SPARSE_WINDOW").is_some_and(|v| !v.is_empty() && v != "0")
+        let on = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0");
+        on("VICTORY_SPARSE_WINDOW") || vram_requested()
     })
+}
+
+/// `VICTORY_VRAM_SPARSE=1` (off): the VRAM pool's chunks are bound into the window at their title
+/// address too (a view scattered over backing pages becomes device-contiguous). Implies the window.
+pub fn vram_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SPARSE").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the
@@ -86,6 +95,8 @@ struct Window {
     geometry: Geometry,
     buffer: vk::Buffer,
     base: u64,
+    /// The sparse buffer's `memoryTypeBits`: memory of another type is refused ([`plan::type_ok`]).
+    type_bits: u32,
     fence: vk::Fence,
     raw: ash::Device,
     inner: Mutex<Books>,
@@ -100,16 +111,18 @@ unsafe impl Sync for Window {}
 static WINDOW: OnceLock<Option<Window>> = OnceLock::new();
 
 /// `(bound, outside, unaligned, failed)` counters.
-static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const BOUND: usize = 0;
 const OUTSIDE: usize = 1;
 const UNALIGNED: usize = 2;
 const FAILED: usize = 3;
 const UNBOUND: usize = 4;
+const REPEAT: usize = 5;
+const TYPE_REFUSED: usize = 6;
 
 /// `(name, value)` for the counters dump.
 pub fn counts() -> impl Iterator<Item = (&'static str, u64)> {
-    ["bound", "outside", "unaligned", "failed", "unbound"]
+    ["bound", "outside", "unaligned", "failed", "unbound", "repeat", "type_refused"]
         .into_iter()
         .zip(COUNT.iter().map(|c| c.load(Relaxed)))
         .map(|(n, v)| (n, v))
@@ -158,7 +171,8 @@ fn create(device: &Device) -> Option<Window> {
         }
     };
     // SAFETY: the buffer was just made.
-    let page = unsafe { raw.get_buffer_memory_requirements(buffer) }.alignment;
+    let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
+    let page = req.alignment;
     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: made with SHADER_DEVICE_ADDRESS.
     let base = unsafe { raw.get_buffer_device_address(&address) };
@@ -178,6 +192,7 @@ fn create(device: &Device) -> Option<Window> {
         geometry: Geometry { origin, size, page },
         buffer,
         base,
+        type_bits: req.memory_type_bits,
         fence,
         raw: raw.clone(),
         inner: Mutex::new(Books::default()),
@@ -214,11 +229,19 @@ impl Window {
 /// when the range is outside the window, not page aligned, or the bind failed
 /// (the caller keeps the plain import). Waits for the bind: when this returns
 /// `Some`, the GPU sees the memory there.
-pub fn bind(
+pub fn bind(device: &Device, va: u64, len: u64, memory: vk::DeviceMemory, memory_offset: u64) -> Option<u64> {
+    bind_typed(device, va, len, memory, None, memory_offset)
+}
+
+/// [`bind`] of device memory of known type `memory_type` (a VRAM chunk, `VICTORY_VRAM_SPARSE`): a type
+/// outside the sparse buffer's `memoryTypeBits` is refused (the caller keeps the chunk's own
+/// address), and a placement already bound at that memory offset costs no queue work.
+pub fn bind_typed(
     device: &Device,
     va: u64,
     len: u64,
     memory: vk::DeviceMemory,
+    memory_type: Option<u32>,
     memory_offset: u64,
 ) -> Option<u64> {
     if !requested() {
@@ -251,8 +274,16 @@ pub fn bind(
         COUNT[UNALIGNED].fetch_add(1, Relaxed);
         return None;
     }
+    if !plan::type_ok(w.type_bits, memory_type) {
+        COUNT[TYPE_REFUSED].fetch_add(1, Relaxed);
+        return None;
+    }
     use ash::vk::Handle;
     let owner = memory.as_raw();
+    if memory_type.is_some() && w.inner.lock().is_bound(off, len, owner, memory_offset) {
+        COUNT[REPEAT].fetch_add(1, Relaxed);
+        return Some(w.geometry.address(w.base, va));
+    }
     let bind = [vk::SparseMemoryBind::default()
         .resource_offset(off)
         .size(len)
@@ -261,7 +292,7 @@ pub fn bind(
     let mut books = w.inner.lock();
     match w.submit(&bind) {
         Ok(()) => {
-            books.bind(off, len, owner);
+            books.bind(off, len, owner, memory_offset);
             COUNT[BOUND].fetch_add(1, Relaxed);
             Some(w.geometry.address(w.base, va))
         }

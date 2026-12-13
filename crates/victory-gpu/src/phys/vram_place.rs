@@ -66,6 +66,7 @@ fn hit(book: &mut Book<Arc<Chunk>>, run: &PhysRun, address: u64) -> Hit {
 /// A found chunk's window is published to the import table: remember it for retraction. A chunk
 /// that went home meanwhile is not served (its retraction has run; the host import answers).
 fn serve(p: Place, chunk: &Chunk) -> Served {
+    let p = super::vram_sparse::windowed(p, chunk);
     chunk.note_window(p.va_lo, p.va_hi);
     if chunk.dead.load(SeqCst) {
         return Served::Host;
@@ -154,6 +155,7 @@ fn fast(run: &PhysRun, address: u64) -> Option<Served> {
     }
     chunk.used.store(crate::frame::current(), Relaxed);
     let Some(p) = window(run, key.1, len, chunk.buffer, chunk.device) else { return Some(Served::Refused) };
+    let p = super::vram_sparse::windowed(p, &chunk);
     chunk.note_window(p.va_lo, p.va_hi);
     if chunk.dead.load(SeqCst) {
         return None;
@@ -249,6 +251,7 @@ fn make_old(book: &mut Held, run: &PhysRun, plan: &Plan, views: &[(u64, u64, u64
     let e = book.get(key).expect("inserted above");
     match window(run, plan.start, plan.len, e.chunk.buffer, e.chunk.device) {
         Some(p) => {
+            let p = super::vram_sparse::windowed(p, &e.chunk);
             e.chunk.note_window(p.va_lo, p.va_hi);
             bump(0, 1);
             Served::Vram(p)
