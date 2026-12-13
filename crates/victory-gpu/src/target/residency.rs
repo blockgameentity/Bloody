@@ -181,6 +181,7 @@ pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
     let mut retired = 0u64;
     let max_dirty_frame = current_frame.saturating_sub(DEAD_DIRTY_AGE_FRAMES);
     let abandoned = super::made::abandoned_dirty(max_dirty_frame);
+    let abandoned = super::made::sweep_abandoned(abandoned, current_frame);
     for &key in &abandoned {
         super::made::retire(key);
         retired += 1;
@@ -434,7 +435,7 @@ mod tests {
 
         // Before reaching DEAD_SWEEP_INTERVAL_FRAMES / DEAD_DIRTY_AGE_FRAMES, nothing reclaims.
         assert_eq!(reclaim_dead_targets(marked_frame + 1), 0);
-        assert!(super::super::made::abandoned_dirty(marked_frame).contains(&key));
+        assert!(super::super::made::abandoned_dirty(marked_frame).iter().any(|m| m.0 == key));
 
         let before = reclaimed_dead_total();
         let retired = reclaim_dead_targets(marked_frame + DEAD_SWEEP_INTERVAL_FRAMES + DEAD_DIRTY_AGE_FRAMES);

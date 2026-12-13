@@ -105,6 +105,7 @@ pub(crate) use inplace::{
     enabled as remake_in_place_enabled, mark_pending as mark_remake_pending, remake as remake_in_place,
     take_pending as take_remake_pending,
 };
+mod content_hash;
 mod dirty;
 mod made;
 mod mapped;
