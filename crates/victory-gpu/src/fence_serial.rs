@@ -85,14 +85,20 @@ pub(crate) fn drain() {
     }
 }
 
-/// After `lists` were submitted: waits for the GPU, then does their held writes in order.
-pub(crate) fn submitted(lists: &[This]) {
+/// The writes held for `lists`, in list order (they leave the hold).
+pub(crate) fn take(lists: &[This]) -> Vec<(u64, Written, usize)> {
     let mut writes = Vec::new();
     if let Some(m) = HELD.lock().as_mut() {
         for l in lists {
             writes.extend(m.remove(&(*l as usize)).unwrap_or_default());
         }
     }
+    writes
+}
+
+/// After `lists` were submitted: waits for the GPU, then does their held writes in order.
+pub(crate) fn submitted(lists: &[This]) {
+    let writes = take(lists);
     if writes.is_empty() {
         return;
     }

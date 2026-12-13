@@ -1786,7 +1786,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    if crate::fence_serial::on() {
+    if crate::fence_serial::on() || crate::overlap::policy().hold_writes {
         crate::fence_serial::hold(this, address, what, bytes);
         return;
     }
