@@ -193,6 +193,8 @@ pub struct Options {
     pub dump_passes: bool,
     /// `--dump-at settled`: dump the pass targets on the first settled frame (`VICTORY_DUMP_AT`).
     pub dump_at_settled: bool,
+    /// `--dump-at world`: `settled` (also set) but the first non-movie frame whose G-buffer ran.
+    pub dump_at_world: bool,
     /// `--dump-at 60,90`: pass targets at these seconds into the run (`VICTORY_DUMP_AT=t:..`), into `at-<s>/`.
     pub dump_at_times: Vec<f64>,
     /// Pre-warm shader cache before launching the title from a `hot-shaders.txt`
@@ -304,6 +306,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         draw_limit: None,
         dump_passes: false,
         dump_at_settled: false,
+        dump_at_world: false,
         dump_at_times: Vec::new(),
         warm_from: None,
         warm_all_used: false,
@@ -462,6 +465,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--dump-passes" => options.dump_passes = true,
             "--dump-at" => match value("--dump-at")?.trim() {
                 "settled" => options.dump_at_settled = true,
+                "world" => {
+                    options.dump_at_settled = true;
+                    options.dump_at_world = true;
+                }
                 other => {
                     options.dump_at_times = other
                         .split(',')

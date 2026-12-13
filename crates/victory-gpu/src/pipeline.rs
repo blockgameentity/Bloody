@@ -642,6 +642,7 @@ pub(crate) extern "win64" fn create_described(
                     // `CB_TARGET_MASK` where the census or `VICTORY_TARGET_MASK` puts it
                     // (`description::masks`); every channel until then.
                     let writes = description::masks::write_masks(&blocks, read, &shaders);
+                    description_dump_blend::note(&blocks, read, &shaders, writes.current());
                     return hand_out_with_elements(
                         shaders,
                         Vec::new(),
@@ -870,6 +871,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 pub(crate) mod description;
+pub(crate) mod description_dump_blend;
 pub(crate) mod stream_state;
 
 /// A bound title pipeline on the recorder's own device: the half of

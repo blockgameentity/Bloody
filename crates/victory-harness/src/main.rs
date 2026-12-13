@@ -45,6 +45,7 @@ mod milestones_report;
 mod kernel_events;
 mod kernel_fault;
 mod footprint;
+mod lit_shown;
 mod lit_world;
 mod pass_channels;
 mod srv_mapping;

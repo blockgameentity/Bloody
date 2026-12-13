@@ -89,7 +89,7 @@ fn env_f(key: &str, default: f64) -> f64 {
 /// `VICTORY_CAPTURE_SETTLED=1` or `VICTORY_DUMP_AT=settled`.
 pub(crate) fn wanted() -> (bool, bool) {
     let on = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.is_empty() && v != "0");
-    (on("VICTORY_CAPTURE_SETTLED"), std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "settled"))
+    (on("VICTORY_CAPTURE_SETTLED"), std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "settled" || v == "world"))
 }
 
 /// The live counters, as a sample.
@@ -148,13 +148,17 @@ pub(crate) fn timed() -> &'static [f64] {
     })
 }
 
-fn on_present_timed(frame: u64, shown: Option<usize>) {
+fn on_present_timed(frame: u64, shown: Option<usize>, movie: bool) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let at = timed();
     let i = NEXT.load(Ordering::Relaxed);
     let now = start().elapsed().as_secs_f64();
     let Some(&due) = at.get(i) else { return };
     if now < due {
+        return;
+    }
+    // A Bink movie frame holds no world: wait for the next frame (up to the cap past `due`).
+    if !crate::settled_movie::timed_may_dump(movie, due, now, crate::settled_movie::movie_cap_s()) {
         return;
     }
     // Every time already passed is one dump: the next present is not 30 s late.
@@ -182,8 +186,9 @@ fn on_present_timed(frame: u64, shown: Option<usize>) {
 /// Called at every present, before the capture latch. Cheap when nothing asked for "settled".
 pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let _ = start();
+    let (movie, deferred) = crate::settled_movie::take_frame_kind();
     if !timed().is_empty() {
-        on_present_timed(frame, shown);
+        on_present_timed(frame, shown, movie);
     }
     let (capture, dump) = wanted();
     if !capture && !dump {
@@ -203,7 +208,14 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let settled = st.tracker.observe(s);
     SETTLED.store(settled, Ordering::Relaxed);
     let min_work = env_f("VICTORY_SETTLED_MIN_WORK", crate::framecap::LIT_WORK as f64) as u64;
-    if dump && !st.dumped && dump_ready(settled, frame_work, min_work) {
+    // `VICTORY_DUMP_AT=world`: the first world-sized non-movie frame whose G-buffer ran, settled or not.
+    let world_mode = std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "world");
+    let ready = if world_mode {
+        crate::settled_movie::world_ready(frame_work, min_work, movie, deferred)
+    } else {
+        dump_ready(settled, frame_work, min_work)
+    };
+    if dump && !st.dumped && ready {
         st.dumped = true;
         drop(guard);
         if let Some(queue) = crate::record::shared() {
