@@ -124,6 +124,88 @@ fit (6 GB), not an assumption of 24 GB.
   runs GPU loads/replays and takes A/B requests from the others. Never rerun something that ran away
   or was OOM-killed without changing the cause first.
 
+## Visual correctness: state at 2026-12-14 (measured, do not repeat)
+
+Runs `target/loop/b37..b45`, windowed, warm cache, `VICTORY_PIPELINE_STORE=binary VICTORY_RAYTRACING=off`. Run scripts are in
+the session scratchpad and are lost on reboot; each run's `report.txt` banner lists its switches.
+
+- **New defaults this session.** Every one has `=0` to restore the old behaviour, and every translator one is keyed:
+  - **Runtime:**
+    - `VICTORY_VRAM_POOL` is **off** (`=1` = old). See the first bullet below.
+    - `VICTORY_STAMP_FILL` on, with `VICTORY_STAMP_FILL_WINDOW_MIB=1` and `_MAX_MIB` bounding the live bytes.
+    - `VICTORY_BG_PRECOMPILE_POLICY=book` (`=auto` = old archive-wide speculation during a load).
+  - **Emitter (keyed, so a change needs a warm):**
+    - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
+    - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).
+    - `VICTORY_LDS_BARRIER_UNIFORM`.
+    - `VICTORY_INTERP_F16`: `v_interp_p2_f16` writes an f16 into op_sel[3]'s half.
+    - `VICTORY_CVT_RPI`: round half up.
+    - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
+    - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
+    - `VICTORY_INTERLOCK`: fragment shader interlock for the 10 POPS programs, found by `DB_SHADER_CONTROL` bit 16.
+    - Device-detected: `VICTORY_MAX_RECONV`, `VICTORY_QUAD_CONTROL`, `VICTORY_COMPUTE_DERIV` (`VICTORY_SPV_FEATURES=0` = none).
+  - **Cache folder:** the device's SPIR-V feature bits and the interlock bit are part of the SPIR-V cache folder name
+    (`-sf<hex>`, `-il`). A new driver or GPU means a cold warm.
+  - **Warming:**
+    - `scripts/warmd` ignores keyed opt-in switches ("up to date"). A non-default keyed switch needs
+      `--ab-live ... --ab-warm-only` inside `scripts/heavy scripts/shell`.
+    - A/B top-up warms now run one translate thread per 768 MiB of the ceiling (26 at 20 GiB).
+- **The VRAM pool cut big views: proved, the cause of the black probe lighting.**
+  - **What:** the title scatters a GPU buffer's pages over pool chunks, so a stamped view reached only its first
+    device-contiguous run.
+  - **Proof, b38d (pool on) vs b39d (pool off):**
+
+    | | pool on | pool off |
+    |---|---|---|
+    | screen-probe ray list | 15 % | 100 % |
+    | ray directions | 26 % | 100 % |
+    | ray radiance | 88 % | 100 % |
+    | ray radiance words non-zero | 0 | 576k of 1M |
+    | lit at 75 s | 0-8 % | 27 % |
+
+  - **Tried and failed:** growing pool views over later runs (`VICTORY_POOL_GROW`, off): no contiguous VRAM to grow into.
+  - **Real fix:** per-buffer chunk placement. Not started.
+- **Small cut views, pool off: fixed by `stamp_fill`.** 4.9k views of 4 MiB or less had readable tails that were never
+  imported. Now `clamped_short` is 6-372.
+  - The first version (b43) made 12k host imports, one per growth step: 2.4 s/frame CPU.
+  - Now 1 MiB grid windows double a continued import: 1.6k made in b44.
+  - `import.live_bytes` was never decremented for displaced imports; fixed.
+- **Lighting came back (b43, narrow + stamp_fill):** the tiled-lighting target was 61 % lit at 75 s, RGB max 0.48/0.75/1.
+  - Without `narrow` (b42): ambient only, max ~4.5e-4. The ray-bin offset kernels gave half-wave sums and scans.
+  - `SAMPLE_C_PCF=0`: worse (10 %, red-only).
+- **The blocker now: skinned-mesh wedges at depth 0.**
+  - Flat-coloured triangles next to characters. RT0 is written, and the material twin reads scene depth 0, so the
+    pixels count as sky.
+  - b44 per-draw `depth:` tags (new, `frame_dump/draw_ds.rs`): every G-buffer draw is `T1 W1 GREATER_OR_EQUAL`
+    (reverse-Z, cleared to 0). So the fragments are rasterised at z == 0: the vertices are broken.
+  - At 75 s one draw (`b9adf17360a237a7` MSNC_VS_TransformSkinD + `9e93b8cb9fa4a3a8`, `draw_mesh(3x1)`) covered the
+    whole frame and lit was 0 %. **The wedges are why lighting comes and goes between captures.**
+  - Its `[VIEWS]` show `table0+0x0` (stride 64) holding `ffffffff` at +0x18 and `-5.9e36` at +0x3c.
+  - The mesh programs match the console on the CPU on random data and on word patterns (`archdiff/tests_wedge.rs`). A
+    killed console vertex is `(x, y, -1, 1)`, beyond the far plane in reverse-Z.
+  - Suspects: input data (wrong view/offset), or the console's primitive assembler discarding non-finite vertices
+    where NVIDIA rasterises them.
+  - `b45` (A/B plain vs `VICTORY_MESH_PROBE=wcull:far`, `--dump-at 60,75,90`) was started at the end of the session:
+    read `target/loop/b45/ab-live.txt`.
+  - An uncommitted, unreviewed WIP of a mesh NaN-cull switch is in the worktree `.claude/worktrees/agent-aa0be070e6073c5c0`.
+    Re-derive it; don't merge it blind.
+- **Also open:**
+  - **Skin and hair unlit:** class 29/6 pixels 0 while cloth (class 7) is lit. The skin/hair TL pipelines are made; tile
+    classification or their inputs are the suspects. Dump `TL_PS_PBR_MATERIAL_SKIN/HAIR` with the TL args snapshot.
+  - **Lit vs. sky:** the lit scene is ~1000x dimmer than the sky (sky paraboloid 1017, TL ~1.5). A double exposure is
+    suspected: `PS_ResetExposure` writes buffer elements 0/1, `PS_CompositeNMB` loads an image at x=2.
+  - **TAA:** the output alternates between a black and a washed-out frame.
+  - **lightAtlas** (`5b5e531f`) is the top GPU cost, 110-256 ms/frame, and still hits the 65,535 loop bound.
+    - Its loop runs from the wave-min to the wave-max depth slice of a LUT at table0+0x240. It is never infinite on
+      legal data.
+    - Suspect: the LUT's typed-format code is stamped 0, so R16G16_UINT pairs are read as dwords. The log now prints
+      `code=`/`stamped=`.
+    - vodka's `shaders/replace/2561af9577c47289.compute.hlsl` header documents the program.
+- **vodka (skuza-oss/vodka, GPL-3.0):** ported rules are listed in `docs/vodka-rules.md`, per family.
+  - vodka has nothing on the screen-probe RayMiss/Inject/ActivateProbes chain.
+  - Its replacement-shader headers are region-by-region console semantics: use them as specs (user policy: no HLSL).
+- **Measured cost of tooling:** `VICTORY_DUMP_IMAGES`/`--frame-dump` runs are not perf runs. b44's 0.65 fps had dumps on.
+
 ## Lighting and frame time: state at 2026-12-11 (measured, do not repeat)
 
 Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,bs1..bs3,rr1,tl1}`).

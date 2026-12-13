@@ -53,29 +53,33 @@ cargo build --release -p victory
 
 ## Current Status
 
-Measured 2026-12-11 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.73.04), warm shader cache, street scene,
-windowed (`target/loop/rr1`, `target/loop/tl1`).
+Measured 2026-12-14 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.73.04), warm shader cache, windowed world
+loads (`target/loop/b42`, `b43`, `b44`).
 
-![G-buffer albedo (top) and the lit HDR target with every tiled-lighting shader painted red (bottom)](docs/status/lighting-band.png)
+![G-buffer albedo (top) and the lit HDR target (bottom) of the intro cutscene at 75 s](docs/status/b43-gbuffer-lit.png)
 
-*Top: G-buffer RT0, 42 % covered (street, palm tree, poles, signs; building walls still black). Bottom: the lit
-target with every `TL_PS_*` painted red: the lighting draws reach only **one horizontal band of tiles**. The
-rest of the frame gets no light, and the auto-exposure scales the nearly empty image up to a flat cream.*
+*Top: G-buffer RT0 at 75 s (`b43`, intro cutscene): a fully textured character in a hoodie; the flat pink plane on the
+left is a **wedge**, a skinned-mesh triangle rasterised at depth 0. Bottom: the tiled-lighting target of the same frame,
+**61 % lit** for the first time (blue key light). The wedge reads as sky and gets no light; the face and hair are
+still unlit.*
 
-- **Stability**: 110 s windowed world loads with **0 Xids**, no GPU timeline freeze, no crash.
-- **What's drawn**: the 3D world in the G-buffer (42-54 % of the frame). Since `db11c364` the culling kernels read the
-  whole 174 MB instance buffer: they had been reading every batch header past 64 MiB as zero. Indirect mesh draws with
-  non-zero args doubled (6.3 % -> 12.9 %).
-- **Where it stops**: lighting. `CS_GenerateMaterialMasks` / `CS_MaterialTiles` mark only one band of tiles as
-  lit-material, so `VS_TiledLighting` skips the rest. The lit HDR target is 4.7-9.9 % non-zero, and the presented
-  frame is black or overexposed cream.
-- **Frame time**: **2.2-2.4 fps**, GPU-bound. 418 ms wall per frame, of which 308 ms is GPU time (74 % busy).
-  The biggest costs are the hair solver (`smh_sim_*`, ~60 ms/frame), `CS_Gather_Classified_0` (34-40 ms) and particle
-  update (15-25 ms). Descriptor stamping CPU time per frame halved (`ac2768de`) but sits off the critical path.
-- **New tooling**: `victory-soak --dump-at 75,105` writes the pass targets at those times of one live load. Combined
-  with `VICTORY_FRAGMENT_TEST_ONLY`, it shows where a shader family covers pixels without a capture.
-- **Verified subsystems** (unchanged): Linux `cpal` / Spatial Audio output, Vulkan 2D overlay plane, PC graphics
-  settings, DLSS/DLSS-G/HDR10 device and swapchain paths.
+- **Stability**: 150 s windowed world loads, 0 Xids, 0 VUIDs, no GPU timeline freeze.
+- **What's drawn**: characters, cars and streets in the G-buffer (53-91 % of the frame), with real materials and faces.
+  The tiled-lighting target is lit (61 %, RGB max 0.48/0.75/1) on frames that no wedge covers.
+- **Where it stops**: **skinned-mesh wedges.** Some `MSNC_VS_TransformSkinD` draws export vertices that land at clip
+  depth 0. In `b44` one such draw covered the whole G-buffer at 75 s, and the frame read as sky with 0 % lit. That is why
+  lighting appears and vanishes between captures. Depth state is ruled out: every G-buffer draw tests and writes depth
+  GREATER_OR_EQUAL (per-draw `depth:` tags in `frame-dump.txt`). The mesh programs match the console on the CPU on random
+  data, so the input data is suspected (`[VIEWS]` of the draw show a NaN word and -5.9e36).
+- **Also open**:
+  - **Skin and hair are unlit:** `TL_PS_*SKIN`/`*HAIR` output 0 while cloth is lit.
+  - **Lit scene vs. sky:** the lit scene is ~1000x dimmer than the sky in absolute units (a double exposure is suspected).
+  - **Alternating frames:** TAA output alternates between a black and a washed-out frame.
+- **Frame time**: 0.65-1.4 fps steady, mostly GPU-bound (GPU 670-890 ms/frame). The top GPU cost is
+  `ptfx_CS_lightAtlas_Sprite` (110-256 ms/frame); some of its workgroups still run their loop to the 65,535-trip bound.
+- **Memory**: the host PSS peak is 16-19.8 GiB. bg-precompile no longer translates the whole archive during a load.
+- **Fixed this session**: several translation and runtime bugs, each with its own switch (`=0` restores the old behaviour).
+  See the 2026-12-14 section of AGENTS.md.
 
 ---
 
@@ -165,4 +169,4 @@ See [`AGENTS.md`](AGENTS.md) for the full working contract (line caps, `parking_
 
 ## Licence & Credits
 
-Bloody descends from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and carries [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) as its Windows base; all are **GPL-3.0-or-later**, as is this repository. No game assets, title binaries, or proprietary SDK binaries are included in or will ever be committed to this repository ([asset policy](docs/asset-policy.md)).
+Bloody descends from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and carries [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) as its Windows base. Several translation rules are ported from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (a GPL-3.0 D3D12 layer for the same title; see `docs/vodka-rules.md` and the attribution in each ported file); all are **GPL-3.0-or-later**, as is this repository. No game assets, title binaries, or proprietary SDK binaries are included in or will ever be committed to this repository ([asset policy](docs/asset-policy.md)).
