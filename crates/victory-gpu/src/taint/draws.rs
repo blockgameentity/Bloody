@@ -106,7 +106,7 @@ pub(crate) fn skip_draw(list: usize) -> bool {
         return false;
     }
     LOOKED.fetch_add(1, Relaxed);
-    let r = super::roots_of(false);
+    let r = super::roots_of(list, false);
     let spans: Vec<(u64, u64)> = r.tables.iter().chain(&r.raw).chain(&r.raw_inputs).copied().collect();
     if spans.is_empty() {
         return false;

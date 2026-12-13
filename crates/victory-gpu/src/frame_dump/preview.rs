@@ -14,7 +14,7 @@ use super::{FrameState, PassRecord, PipelineMeta, Slot4Value, dump_path, state};
 
 static LAST_R0: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_stride: Option<u32>) {
+pub(crate) fn record_draw_inputs(this: crate::object::This, indices: u32, first: u32, base: i32, list_stride: Option<u32>) {
     if dump_path().is_none() {
         return;
     }
@@ -29,14 +29,14 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_strid
     st.queued_draw_inputs
         .push((key, Some(crate::list::views::live_draw_bind())));
     st.queued_roots
-        .push(format!(" list_stride={list_stride:?}{}", roots_summary()));
+        .push(format!(" list_stride={list_stride:?}{}", roots_summary(this)));
 }
 
 /// The root arguments in force at record time: per root its first descriptor's
 /// eight words, then each of the next seven 32-byte slots as `tag:texslot`.
-pub(crate) fn roots_summary() -> String {
+pub(crate) fn roots_summary(this: crate::object::This) -> String {
     let mut out = String::new();
-    for (slot, at) in crate::list::roots::parameters(false) {
+    for (slot, at) in crate::list::roots::parameters_in(this, false) {
         if at < 0x10000 {
             continue;
         }
