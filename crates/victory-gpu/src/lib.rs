@@ -94,6 +94,7 @@ pub mod pipeline;
 pub mod record;
 mod framecap;
 mod table_watch;
+pub(crate) mod desc_trace;
 pub mod framereplay;
 pub mod query;
 pub mod queue;
