@@ -82,6 +82,22 @@ pub(super) fn get(offset: u64) -> Option<&'static [u8]> {
     map.get(start..start + len)
 }
 
+/// Whether [`open`] has run (or been skipped for good: a store that did not open never will).
+pub(super) fn opened() -> bool {
+    STORE.get().is_some()
+}
+
+/// Calls `f` with every container an earlier run kept (the boot prefetch hashes them to find
+/// the ones its book names without unpacking the archive).
+pub(super) fn for_each(mut f: impl FnMut(&'static [u8])) {
+    let Some((map, by)) = STORE.get().and_then(|s| s.kept.as_ref()) else { return };
+    for &(start, len) in by.values() {
+        if let Some(bytes) = map.get(start..start + len) {
+            f(bytes);
+        }
+    }
+}
+
 /// Notes a container this run unpacked, to be written for the next.
 pub(super) fn note(offset: u64, bytes: &'static [u8]) {
     let Some(store) = STORE.get() else { return };

@@ -31,11 +31,16 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
+use parking_lot::Mutex;
+
+use crate::binary_zstd::{self, Dict, Mode};
 pub use crate::binary_entry::{Binary, Corrupt, Entry};
 
 /// The file naming the active driver directory.
@@ -84,6 +89,11 @@ pub enum Lookup {
 #[derive(Debug, Clone)]
 pub struct BinaryStore {
     root: PathBuf,
+    /// How entries are written (`VICTORY_STORE_COMPRESS`, see [`crate::binary_zstd`]).
+    mode: Mode,
+    /// Dictionaries read so far, by id, and the one new entries are compressed with.
+    dicts: Arc<Mutex<HashMap<u64, Dict>>>,
+    writer: Arc<Mutex<Option<Dict>>>,
 }
 
 impl BinaryStore {
@@ -93,7 +103,75 @@ impl BinaryStore {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(BinaryStore { root })
+        Ok(BinaryStore { root, mode: Mode::from_env(), dicts: Arc::default(), writer: Arc::default() })
+    }
+
+    /// The same store writing entries as `mode` says (tests; a run uses `VICTORY_STORE_COMPRESS`).
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    fn driver_dir(&self, driver: &Driver) -> PathBuf {
+        self.root.join(driver.to_hex())
+    }
+
+    /// The dictionary `id` of this driver's directory.
+    fn dict(&self, driver: &Driver, id: u64) -> Option<Dict> {
+        if let Some(dict) = self.dicts.lock().get(&id) {
+            return Some(dict.clone());
+        }
+        let bytes = fs::read(self.driver_dir(driver).join(Dict::file_name(id))).ok()?;
+        let dict = Dict::new(bytes);
+        // A file that is not the dictionary its name says is no dictionary.
+        (dict.id == id).then(|| {
+            self.dicts.lock().insert(id, dict.clone());
+            dict
+        })
+    }
+
+    /// The dictionary new entries are compressed with: the first one on disk, else one made of
+    /// `entry`'s largest binary and written for every run after this one.
+    fn write_dict(&self, driver: &Driver, entry: &Entry) -> Option<Dict> {
+        let mut held = self.writer.lock();
+        if held.is_some() {
+            return held.clone();
+        }
+        let dir = self.driver_dir(driver);
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("dict-") && n.ends_with(".zdict"))
+            .collect();
+        names.sort();
+        for name in &names {
+            let Ok(id) = u64::from_str_radix(&name["dict-".len()..name.len() - ".zdict".len()], 16) else { continue };
+            if let Some(dict) = self.dict(driver, id) {
+                *held = Some(dict.clone());
+                return Some(dict);
+            }
+        }
+        let largest = entry.binaries.iter().max_by_key(|b| b.data.len())?;
+        let dict = Dict::new(largest.data.clone());
+        fs::create_dir_all(&dir).ok()?;
+        atomic_write(&dir, &dir.join(Dict::file_name(dict.id)), &dict.bytes).ok()?;
+        self.dicts.lock().insert(dict.id, dict.clone());
+        *held = Some(dict.clone());
+        Some(dict)
+    }
+
+    /// `entry` as the bytes a file holds, compressed when the mode and a dictionary allow.
+    fn encoded(&self, driver: &Driver, entry: &Entry) -> Vec<u8> {
+        let raw = entry.encode();
+        if self.mode == Mode::Off {
+            return raw;
+        }
+        self.write_dict(driver, entry)
+            .and_then(|dict| binary_zstd::compress(&raw, &dict).ok())
+            .filter(|packed| packed.len() < raw.len())
+            .unwrap_or(raw)
     }
 
     /// The store's root, for a report.
@@ -125,6 +203,23 @@ impl BinaryStore {
         Some(self.root.join(driver.to_hex()).join(&hex[..2]).join(format!("{hex}.bin")))
     }
 
+    /// A file that is not a whole entry: logged, deleted, answered as corrupt.
+    fn dropped(&self, path: &Path, why: Corrupt) -> Lookup {
+        tracing::warn!(?why, path = %path.display(), "a stored pipeline binary is corrupt; dropped");
+        let _ = fs::remove_file(path);
+        Lookup::Corrupt(why)
+    }
+
+    /// Rewrites the plain file at `path` as a compressed one (`Mode::Migrate`); a failure leaves it.
+    fn migrate(&self, driver: &Driver, path: &Path, entry: &Entry) {
+        let packed = self.encoded(driver, entry);
+        if binary_zstd::is_compressed(&packed)
+            && let Some(dir) = path.parent()
+        {
+            let _ = atomic_write(dir, path, &packed);
+        }
+    }
+
     /// Whether an entry is there (not whether it is whole: [`BinaryStore::read`]).
     pub fn contains(&self, driver: &Driver, key: &[u8]) -> bool {
         self.path_for(driver, key).is_some_and(|p| p.is_file())
@@ -136,8 +231,24 @@ impl BinaryStore {
     pub fn read(&self, driver: &Driver, key: &[u8]) -> Lookup {
         let Some(path) = self.path_for(driver, key) else { return Lookup::Miss };
         let Ok(bytes) = read_uncached(&path) else { return Lookup::Miss };
+        // A compressed file holds the plain encoding inside; the checksum in it is checked the same.
+        let (bytes, migrate) = if binary_zstd::is_compressed(&bytes) {
+            let unpacked = binary_zstd::dict_id(&bytes)
+                .and_then(|id| self.dict(driver, id).ok_or(Corrupt::Shape("dictionary missing")))
+                .and_then(|dict| binary_zstd::decompress(&bytes, &dict));
+            match unpacked {
+                Ok(raw) => (raw, false),
+                Err(why) => return self.dropped(&path, why),
+            }
+        } else {
+            // Mode::Migrate: the plain file a run reads is written back compressed once it checks out.
+            (bytes, self.mode == Mode::Migrate)
+        };
         match Entry::decode_owned(bytes, key) {
             Ok(entry) => {
+                if migrate {
+                    self.migrate(driver, &path, &entry);
+                }
                 if let Ok(f) = fs::File::options().write(true).open(&path) {
                     let _ = f.set_modified(SystemTime::now());
                 }
@@ -163,7 +274,7 @@ impl BinaryStore {
         }
         let dir = path.parent().expect("a hashed path has a parent");
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        atomic_write(dir, &path, &entry.encode()).with_context(|| format!("writing {}", path.display()))?;
+        atomic_write(dir, &path, &self.encoded(driver, entry)).with_context(|| format!("writing {}", path.display()))?;
         Ok(true)
     }
 
@@ -264,6 +375,10 @@ fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 #[path = "binary_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "binary_zstd_store_tests.rs"]
+mod zstd_tests;
 
 /// Reads a store entry and drops its pages from the page cache: an entry is read once per run and
 /// its bytes go to the driver (b15: 4.15 GB read, charged to the 24 GiB cgroup as file cache).
