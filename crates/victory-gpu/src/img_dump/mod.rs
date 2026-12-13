@@ -300,11 +300,21 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         skip_note(&label, &skipped);
         return;
     }
+    let Some(queue) = crate::record::shared() else { return };
+    // Taken before the spec counts as fired: b31d marked the TL spec fired, then lost the job
+    // silently because the MM job still held 512 MiB of the 768 MiB staging budget (a buffer
+    // returns to the pool only once its files are written). A refused buffer retries next draw.
+    let staging = match crate::texcopy::take(queue.device(), total + 16) {
+        Ok(s) => s,
+        Err(why) => {
+            census(4, "no staging buffer (budget held by jobs not yet written)");
+            skip_note(&label, &[format!("{why}: {} MiB wanted (VICTORY_SNAPSHOT_BUDGET_MIB raises the budget)", (total + 16) >> 20)]);
+            return;
+        }
+    };
     if let Some(r) = STATE.lock().round.as_mut() {
         r.fired.extend(hit.iter().copied());
     }
-    let Some(queue) = crate::record::shared() else { return };
-    let Ok(staging) = crate::texcopy::take(queue.device(), total + 16) else { return };
     let id = NEXT.fetch_add(1, Relaxed);
     for e in &entries {
         push(
@@ -354,7 +364,7 @@ fn census(slot: usize, why: &str) {
     let n = C[slot].fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() {
         let all: Vec<u64> = C.iter().map(|c| c.load(Relaxed)).collect();
-        tracing::info!("image dump: census [no_label, no_spec, no_round, fired, no_image] = {all:?} (this: {why}) at frame {}", crate::frame::current());
+        tracing::info!("image dump: census [no_label, no_spec, no_round, fired, no_image_or_staging] = {all:?} (this: {why}) at frame {}", crate::frame::current());
     }
 }
 

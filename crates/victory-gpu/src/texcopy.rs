@@ -58,6 +58,17 @@ const KEPT: usize = 8192;
 
 /// What all the staging buffers may add up to, taken from the host's memory.
 const BUDGET: u64 = 768 << 20;
+/// beside one still waiting to be written (b31d lost its TL job to this).
+/// Whether `class` more bytes fit under `budget`.
+fn fits(made: u64, class: u64, budget: u64) -> bool {
+    made + class <= budget
+}
+
+/// `BUDGET`, or `VICTORY_SNAPSHOT_BUDGET_MIB` (a dump of a lit pass wants 512 MiB beside jobs still waiting to be written).
+fn budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_BUDGET_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(BUDGET, |m| m << 20))
+}
 
 struct Table {
     jobs: HashMap<u64, Job>,
@@ -99,13 +110,13 @@ pub(crate) fn take(device: &Device, bytes: u64) -> Result<Staging, &'static str>
             return Ok(pool.swap_remove(at));
         }
     }
-    if MADE.load(Relaxed) + class > BUDGET {
+    if !fits(MADE.load(Relaxed), class, budget()) {
         return Err("the staging budget for texture snapshots is spent");
     }
     match Staging::new(device, class) {
         Ok(staging) => {
             let made = MADE.fetch_add(staging.size(), Relaxed) + staging.size();
-            if made.is_power_of_two() || made > BUDGET - (BUDGET >> 3) {
+            if made.is_power_of_two() || made > budget() - (budget() >> 3) {
                 tracing::info!(made, class, "texture snapshot staging made");
             }
             Ok(staging)
@@ -293,6 +304,16 @@ pub(crate) fn counts() -> [u64; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b32d: a 512 MiB and a 64 MiB dump job held 576 MiB until written, so the next jobs
+    /// (FinalGather, RayMiss, ...) found no buffer under 768 MiB and were lost after being marked fired.
+    #[test]
+    fn dump_jobs_in_flight_exhaust_the_staging_budget() {
+        assert!(fits(0, 512 << 20, BUDGET));
+        assert!(fits(512 << 20, 64 << 20, BUDGET));
+        assert!(!fits(576 << 20, 256 << 20, BUDGET), "refused (img_dump now logs it and retries)");
+        assert!(fits(576 << 20, 256 << 20, 1024 << 20), "VICTORY_SNAPSHOT_BUDGET_MIB=1024 admits it");
+    }
 
     /// A staging buffer is a power of two of at least 64 KiB, so the pool finds
     /// one again for any snapshot of about its size.
