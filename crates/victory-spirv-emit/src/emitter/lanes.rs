@@ -43,11 +43,29 @@ impl<'a> Emitter<'a> {
                 let when_true = self.lane_bit_inner(b, high)?;
                 let when_false = self.lane_bit_inner(b, low)?;
                 let bool_ = self.types.bool_;
-                Some(b.select(bool_, condition, when_true, when_false))
+                Some(if exec_ssa() {
+                    logical_select(b, bool_, condition, when_true, when_false)
+                } else {
+                    b.select(bool_, condition, when_true, when_false)
+                })
             }
         };
         self.diagrams.insert(diagram, result);
         result
+    }
+
+    /// A bool variable's value; under `VICTORY_EXEC_SSA` one load per variable and block (the diagrams of a
+    /// block share their atoms: ~8 reloads of the same path predicates per selection block before).
+    fn load_bool_var(&mut self, b: &mut Builder, var: Id) -> Id {
+        if !exec_ssa() {
+            return b.load(self.types.bool_, var);
+        }
+        if let Some(&loaded) = self.bool_loads.get(&var) {
+            return loaded;
+        }
+        let loaded = b.load(self.types.bool_, var);
+        self.bool_loads.insert(var, loaded);
+        loaded
     }
 
     /// The SPIR-V boolean an atom is.
@@ -61,10 +79,10 @@ impl<'a> Emitter<'a> {
             Atom::Lane(value) | Atom::Phi(value) | Atom::Opaque(value)
                 if let Some(var) = self.atom_var(value) =>
             {
-                Some(b.load(self.types.bool_, var))
+                Some(self.load_bool_var(b, var))
             }
             Atom::Uniform(value) if let Some(var) = self.atom_var(value) => {
-                Some(b.load(self.types.bool_, var))
+                Some(self.load_bool_var(b, var))
             }
             Atom::Lane(value) | Atom::Phi(value) | Atom::Opaque(value) => self.load_bit(b, value),
             // A uniform value: SCC is a bool already; any other dword is
@@ -77,7 +95,7 @@ impl<'a> Emitter<'a> {
             // The whole wave outside EXEC at a block's branch, made there (`whole_wave.rs`).
             Atom::WaveNone(block) => {
                 let var = self.wave_none_var(b, block as usize);
-                Some(b.load(self.types.bool_, var))
+                Some(self.load_bool_var(b, var))
             }
             // A constant lane set (`s_mov_b32 exec_lo, 0xffff0000`): the
             // console lane's own bit of it.
@@ -126,3 +144,31 @@ impl<'a> Emitter<'a> {
 
 /// The memo table's type, named here so the emitter's field reads plainly.
 pub(crate) type Diagrams = HashMap<Diagram, Option<Id>>;
+
+/// `VICTORY_EXEC_SSA` (default on, `=0` the old chains): a diagram node is `OpLogicalAnd/Or/Not` where one
+/// branch is a constant (`select(c, x, false)` = `c && x`), and the atom loads of a block are shared.
+pub(crate) fn exec_ssa() -> bool {
+    std::env::var_os("VICTORY_EXEC_SSA").is_none_or(|v| v != "0")
+}
+
+/// `c ? t : f` over bools without an `OpSelect` when either arm is a constant or both are one value.
+fn logical_select(b: &mut Builder, ty: Id, c: Id, t: Id, f: Id) -> Id {
+    if t == f {
+        return t;
+    }
+    match (b.bool_of(t), b.bool_of(f)) {
+        (Some(true), Some(false)) => c,
+        (Some(false), Some(true)) => b.logical_not(ty, c),
+        (None, Some(false)) => b.logical_and(ty, c, t),
+        (Some(true), None) => b.logical_or(ty, c, f),
+        (None, Some(true)) => {
+            let n = b.logical_not(ty, c);
+            b.logical_or(ty, n, t)
+        }
+        (Some(false), None) => {
+            let n = b.logical_not(ty, c);
+            b.logical_and(ty, n, f)
+        }
+        _ => b.select(ty, c, t, f),
+    }
+}
