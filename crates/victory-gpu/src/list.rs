@@ -32,6 +32,7 @@ mod table_fill;
 /// The host side of `victory_loader::table_fill` (`VICTORY_TABLE_FILL_HOOK=1`).
 pub use table_fill::note as table_fill_note;
 mod stamp_view;
+mod typed_format;
 pub(crate) mod stamp_census;
 pub(crate) mod stamp_index;
 mod texbuf;

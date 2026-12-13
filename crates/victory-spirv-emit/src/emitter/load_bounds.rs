@@ -563,6 +563,7 @@ impl<'a> Emitter<'a> {
         let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
         let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
         let stamped = word(self, b, SLOT_STRIDE_OFFSET);
+        let stamped = self.strip(b, stamped);
         let lo64 = b.uconvert(u64_, lo);
         let hi64 = b.uconvert(u64_, hi);
         let shift = b.constant_u64(32);

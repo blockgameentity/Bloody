@@ -136,6 +136,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LOAD_BOUNDS",
     // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
     "VICTORY_UNTAGGED",
+    // `1`: MUBUF typed accesses convert by the stamped format code (`emitter/typed_format.rs`).
+    "VICTORY_TYPED_FORMAT",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).

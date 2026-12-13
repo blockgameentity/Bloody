@@ -30,6 +30,8 @@ mod buffer_access;
 mod gather;
 mod buffer_atomic;
 mod texbuf;
+mod typed_format;
+mod typed_format_conv;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
@@ -282,6 +284,8 @@ mod tests_ref;
 pub(crate) mod tests_ptr;
 #[cfg(test)]
 mod tests_texbuf;
+#[cfg(test)]
+mod tests_typed_format;
 #[cfg(test)]
 mod tests_sparse;
 #[cfg(test)]

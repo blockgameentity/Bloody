@@ -423,6 +423,7 @@ impl Emitter<'_> {
         let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
         let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
         let stride = word(self, b, SLOT_STRIDE_OFFSET);
+        let stride = self.strip(b, stride);
         let want_tag = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(bool_, tag, want_tag);
         let (lo64, hi64) = (b.uconvert(u64_, lo), b.uconvert(u64_, hi));

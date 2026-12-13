@@ -258,6 +258,7 @@ impl<'a> Emitter<'a> {
         let at24 = b.iadd(u32_, table_off, off24);
         let stride_ptr = self.dword_pointer(b, base, at24, 0);
         let stride = b.load_aligned(u32_, stride_ptr, DWORD);
+        let stride = self.strip(b, stride);
         let nonzero = b.inotequal(self.types.bool_, stride, zero32);
         let use_stamped = b.logical_and(self.types.bool_, is_view, nonzero);
         let raw_stride = self.untagged_stride(b, base, table_off, default_stride);
@@ -320,6 +321,7 @@ impl<'a> Emitter<'a> {
         let at24 = b.iadd(self.types.u32_, table_off, off24);
         let stride_ptr = self.dword_pointer(b, base, at24, 0);
         let stride = b.load_aligned(self.types.u32_, stride_ptr, DWORD);
+        let stride = self.strip(b, stride);
         let nonzero = b.inotequal(self.types.bool_, stride, zero32);
         let use_stamped = b.logical_and(self.types.bool_, is_view, nonzero);
         let raw_stride = self.untagged_stride(b, base, table_off, default_stride);

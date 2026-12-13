@@ -1,0 +1,386 @@
+//! `VICTORY_TYPED_FORMAT=1`: MUBUF `buffer_{load,store}_format_*` (and the `d16` forms) through a
+//! table view convert by the view's own data format.
+//!
+//! A MUBUF typed access names no format: the V# does, and the translator used to take every
+//! `Buffer<T>` as one 32-bit element per channel. `victory-gpu` now stamps a 7-bit format code
+//! beside the element stride of word `+24` of a typed buffer view (`list/typed_format.rs`, layout
+//! of `victory_vulkan::pipeline::TYPED_FORMAT_*`): code bits 0..=3 at bit 28, bits 4..=6 at bit 24
+//! (bit 27 is [`super::texbuf::TEXBUF_BIT`] and stays clear), the stride in bits 0..24.
+//! Code 0 (32-bit channels, structured/raw views, unknown) keeps today's access untouched.
+//!
+//! The module reads the code once per access (`resolve_table_format`, uniform), then branches:
+//! code 0 -> the plain tail, else the element is loaded as up to two dwords and each named
+//! channel converted ([`super::typed_format_conv`]), or packed and stored with the unnamed
+//! channels' bits left alone (atomic AND/OR; a plain store when the whole dword is written).
+//!
+//! Composition: this runs after the address, the `VICTORY_LOAD_BOUNDS` range check and the
+//! `VICTORY_VIEW_DIRECT` bound have produced the access's `base_u64` and `offset`; it only
+//! replaces the final value conversion. With the switch on, the stride readers of those modules
+//! mask the word with [`strip`] so the code never scales an index.
+
+use std::cell::Cell;
+
+use victory_shader::ir::Reg;
+use victory_shader::ir::Inst;
+use victory_shader::resource::Address;
+use victory_spirv::builder::Builder;
+use victory_spirv::module::Id;
+
+use super::buffer_atomic::Rmw;
+use super::memory_guard::{MIN_DEVICE_ADDRESS, SLOT_STRIDE_OFFSET, VIEW_TAG};
+use super::trans::Glsl;
+use super::typed_format_conv::{FLOAT, SINT, UINT};
+use super::{Emitter, unsupported};
+use crate::Error;
+
+/// Must match `victory_vulkan::pipeline::TYPED_FORMAT_LOW_SHIFT` / `_HIGH_SHIFT` / `TYPED_STRIDE_MASK`.
+pub(crate) const FORMAT_LOW_SHIFT: u32 = 28;
+pub(crate) const FORMAT_HIGH_SHIFT: u32 = 24;
+pub(crate) const STRIDE_MASK: u32 = 0x00FF_FFFF;
+
+thread_local! {
+    static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Tests turn the switch without touching the process environment.
+#[cfg(test)]
+pub(crate) fn force(on: Option<bool>) {
+    FORCE.with(|f| f.set(on));
+}
+
+/// Whether the switch is on (`VICTORY_TYPED_FORMAT=1`; default off until a live run shows which
+/// formats the title's typed views have).
+pub(crate) fn enabled() -> bool {
+    FORCE.with(Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_TYPED_FORMAT").is_some_and(|v| v == "1"))
+}
+
+/// What one typed access does with its register(s).
+pub(super) struct Access {
+    pub base_u64: Id,
+    pub offset: Id,
+    pub reg: u8,
+    pub storing: bool,
+    /// Channels the mnemonic names (`x`..`xyzw`).
+    pub named: u8,
+    pub d16: bool,
+}
+
+impl Emitter<'_> {
+    /// A stride word with the format code removed (a no-op without the switch).
+    pub(super) fn strip(&mut self, b: &mut Builder, word: Id) -> Id {
+        if !enabled() {
+            return word;
+        }
+        let mask = b.constant_u32(STRIDE_MASK);
+        b.bitwise_and(self.types.u32_, word, mask)
+    }
+
+    /// The tail of a MUBUF format access through a table view: code 0 runs `plain`, else the
+    /// converting access.
+    pub(super) fn buffer_tail_typed(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        table_addr: Address,
+        a: &Access,
+        plain: &mut dyn FnMut(&mut Self, &mut Builder) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let table_u64 = self.base_address(b, inst, table_addr)?;
+        let table_off = self.byte_offset(b, table_addr)?;
+        let fn_id = *self.helpers.format_word.get_or_insert_with(|| b.id());
+        let code = b.call(u32_, fn_id, &[table_u64, table_off]);
+        let zero = b.constant_u32(0);
+        let typed = b.inotequal(bool_, code, zero);
+        self.flush_and_clear_ssa(b);
+        let (t_lbl, p_lbl, m_lbl) = (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+        let (t_at, p_at, m_at) = (b.at(t_lbl), b.at(p_lbl), b.at(m_lbl));
+        b.selection_merge(m_at, 0);
+        b.branch_conditional(typed, t_at, p_at);
+        b.label(t_lbl);
+        self.block = t_lbl;
+        self.typed_access(b, inst, a, code)?;
+        self.flush_and_clear_ssa(b);
+        b.branch(m_at);
+        b.label(p_lbl);
+        self.block = p_lbl;
+        plain(self, b)?;
+        self.flush_and_clear_ssa(b);
+        b.branch(m_at);
+        b.label(m_lbl);
+        self.block = m_lbl;
+        Ok(())
+    }
+
+    fn typed_access(&mut self, b: &mut Builder, inst: &Inst, a: &Access, code: Id) -> Result<(), Error> {
+        let p = self.format_parts(b, code);
+        let u32_ = self.types.u32_;
+        let (aligned, shift) = self.dword_field(b, a.offset);
+        // Element bytes: 8-bit x n, 16-bit x 2n, packed 4.
+        let (one, two) = (b.constant_u32(1), b.constant_u32(2));
+        let packed = b.uge(self.types.bool_, p.cls, two);
+        let wide = b.shift_left(u32_, p.cnt, p.cls);
+        let four = b.constant_u32(4);
+        let bytes = b.select(u32_, packed, four, wide);
+        let _ = one;
+        let eight = b.constant_u32(8);
+        let is8 = b.iequal(self.types.bool_, bytes, eight);
+        if a.storing {
+            self.typed_store(b, inst, a, p, (aligned, shift, is8))
+        } else {
+            self.typed_load(b, a, p, (aligned, shift, is8))
+        }
+    }
+
+    fn typed_load(
+        &mut self,
+        b: &mut Builder,
+        a: &Access,
+        p: super::typed_format_conv::Parts,
+        at: (Id, Id, Id),
+    ) -> Result<(), Error> {
+        let (aligned, shift, is8) = at;
+        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
+        let reg = a.reg;
+        let n = usize::from(a.named.min(4));
+        let dest_regs = if a.d16 { n.div_ceil(2) } else { n };
+        // The raw dwords land in v[reg], v[reg+1]: keep what those held.
+        let old = [self.load_reg_i32(b, Reg::V(reg)), self.load_reg_i32(b, Reg::V(reg.wrapping_add(1)))];
+        self.guarded_load_u64(b, a.base_u64, aligned, 1, |_| Reg::V(reg))?;
+        let w0 = self.load_reg_i32(b, Reg::V(reg));
+        let w0 = b.bitcast(u32_, w0);
+        self.flush_and_clear_ssa(b);
+        let (go, skip) = (b.reserve_label().label, b.reserve_label().label);
+        let (go_at, skip_at) = (b.at(go), b.at(skip));
+        b.selection_merge(skip_at, 0);
+        b.branch_conditional(is8, go_at, skip_at);
+        b.label(go);
+        self.block = go;
+        let four = b.constant_u32(4);
+        let next = b.iadd(u32_, aligned, four);
+        self.guarded_load_u64(b, a.base_u64, next, 1, |_| Reg::V(reg.wrapping_add(1)))?;
+        self.flush_and_clear_ssa(b);
+        b.branch(skip_at);
+        b.label(skip);
+        self.block = skip;
+        let w1 = self.load_reg_i32(b, Reg::V(reg.wrapping_add(1)));
+        let w1 = b.bitcast(u32_, w1);
+        let w0 = b.shift_right_logical(u32_, w0, shift);
+        let vals: Vec<Id> = (0..n).map(|k| self.typed_decode(b, p, [w0, w1], k)).collect();
+        if !a.d16 {
+            for (k, &v) in vals.iter().enumerate() {
+                self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), v);
+            }
+        } else {
+            let is_u = self.kind_is(b, p.kind, UINT);
+            let is_s = self.kind_is(b, p.kind, SINT);
+            let is_int = b.logical_or(self.types.bool_, is_u, is_s);
+            let ffff = b.constant_u32(0xFFFF);
+            let sixteen = b.constant_u32(16);
+            for j in 0..dest_regs {
+                let lo = vals[2 * j];
+                let (hi, keep) = match vals.get(2 * j + 1) {
+                    Some(&h) => (h, None),
+                    None => (b.constant_u32(0), Some(old[j.min(1)])),
+                };
+                let (lo_f, hi_f) = (b.bitcast(self.types.f32_, lo), b.bitcast(self.types.f32_, hi));
+                let pair = b.composite_construct(self.types.f32_2, &[lo_f, hi_f]);
+                let halves = self.glsl(b, u32_, Glsl::PackHalf2x16, &[pair]);
+                let lo_i = b.bitwise_and(u32_, lo, ffff);
+                let hi_i = b.shift_left(u32_, hi, sixteen);
+                let ints = b.bitwise_or(u32_, lo_i, hi_i);
+                let mut word = b.select(u32_, is_int, ints, halves);
+                if let Some(old) = keep {
+                    let old = b.bitcast(u32_, old);
+                    let top = b.constant_u32(0xFFFF_0000);
+                    let kept = b.bitwise_and(u32_, old, top);
+                    let low = b.constant_u32(0xFFFF);
+                    let word_low = b.bitwise_and(u32_, word, low);
+                    word = b.bitwise_or(u32_, word_low, kept);
+                }
+                self.store_i32(b, Reg::V(reg.wrapping_add(j as u8)), word);
+            }
+        }
+        // `v[reg+1]` was scratch unless the access writes it.
+        if dest_regs < 2 {
+            self.store_i32(b, Reg::V(reg.wrapping_add(1)), old[1]);
+        }
+        let _ = i32_;
+        Ok(())
+    }
+
+    fn kind_is(&mut self, b: &mut Builder, kind: Id, want: u32) -> Id {
+        let w = b.constant_u32(want);
+        b.iequal(self.types.bool_, kind, w)
+    }
+
+    fn typed_store(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        a: &Access,
+        p: super::typed_format_conv::Parts,
+        at: (Id, Id, Id),
+    ) -> Result<(), Error> {
+        let (aligned, shift, is8) = at;
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let n = usize::from(a.named.min(4));
+        let is_float = self.kind_is(b, p.kind, FLOAT);
+        let is_sint = self.kind_is(b, p.kind, SINT);
+        let (zero, all) = (b.constant_u32(0), b.constant_u32(!0));
+        let (mut v, mut m) = ([zero; 2], [zero; 2]);
+        for k in 0..n {
+            let reg = Reg::V(a.reg.wrapping_add(if a.d16 { (k / 2) as u8 } else { k as u8 }));
+            let raw = self.load_reg_i32(b, reg);
+            let raw = b.bitcast(u32_, raw);
+            let fu = if a.d16 {
+                let sh = b.constant_u32(16 * (k as u32 % 2));
+                let part = b.shift_right_logical(u32_, raw, sh);
+                let ffff = b.constant_u32(0xFFFF);
+                let half = b.bitwise_and(u32_, part, ffff);
+                let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[half]);
+                let f = b.composite_extract(self.types.f32_, pair, 0);
+                let f = b.bitcast(u32_, f);
+                let sixteen = b.constant_u32(16);
+                let up = b.shift_left(u32_, half, sixteen);
+                let up = b.bitcast(self.types.i32_, up);
+                let s = b.shift_right_arithmetic(self.types.i32_, up, sixteen);
+                let s = b.bitcast(u32_, s);
+                let int = b.select(u32_, is_sint, s, half);
+                [f, int]
+            } else {
+                [raw, raw]
+            };
+            let _ = is_float;
+            let field = self.typed_encode(b, p, fu, k);
+            let (second, off, bits) = self.field_of(b, p, k);
+            let kc = b.constant_u32(k as u32);
+            let present = b.ult(bool_, kc, p.cnt);
+            let mask = self.mask_of(b, bits);
+            let (placed, mplaced) = (b.shift_left(u32_, field, off), b.shift_left(u32_, mask, off));
+            let not_second = b.logical_not(bool_, second);
+            for (d, here) in [(0, b.logical_and(bool_, present, not_second)), (1, b.logical_and(bool_, present, second))] {
+                let add_v = b.select(u32_, here, placed, zero);
+                let add_m = b.select(u32_, here, mplaced, zero);
+                v[d] = b.bitwise_or(u32_, v[d], add_v);
+                m[d] = b.bitwise_or(u32_, m[d], add_m);
+            }
+        }
+        let _ = all;
+        v[0] = b.shift_left(u32_, v[0], shift);
+        m[0] = b.shift_left(u32_, m[0], shift);
+        self.typed_store_dword(b, a.base_u64, aligned, m[0], v[0])?;
+        // Dword 1 of an 8-byte element, when a named channel reaches it.
+        let has = b.inotequal(bool_, m[1], zero);
+        let go_if = b.logical_and(bool_, is8, has);
+        self.flush_and_clear_ssa(b);
+        let (go, skip) = (b.reserve_label().label, b.reserve_label().label);
+        let (go_at, skip_at) = (b.at(go), b.at(skip));
+        b.selection_merge(skip_at, 0);
+        b.branch_conditional(go_if, go_at, skip_at);
+        b.label(go);
+        self.block = go;
+        let four = b.constant_u32(4);
+        let next = b.iadd(u32_, aligned, four);
+        self.typed_store_dword(b, a.base_u64, next, m[1], v[1])?;
+        self.flush_and_clear_ssa(b);
+        b.branch(skip_at);
+        b.label(skip);
+        self.block = skip;
+        let _ = inst;
+        Ok(())
+    }
+
+    /// Writes the `mask` bits of the dword at `base + off` with `val`: a plain store when the
+    /// mask is the whole dword, else AND-then-OR (other lanes write the neighbours' bits).
+    fn typed_store_dword(&mut self, b: &mut Builder, base: Id, off: Id, mask: Id, val: Id) -> Result<(), Error> {
+        let bool_ = self.types.bool_;
+        let u32_ = self.types.u32_;
+        let all = b.constant_u32(!0);
+        let full = b.iequal(bool_, mask, all);
+        self.flush_and_clear_ssa(b);
+        let (f_lbl, p_lbl, m_lbl) = (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+        let (f_at, p_at, m_at) = (b.at(f_lbl), b.at(p_lbl), b.at(m_lbl));
+        b.selection_merge(m_at, 0);
+        b.branch_conditional(full, f_at, p_at);
+        b.label(f_lbl);
+        self.block = f_lbl;
+        self.guarded_store_u64(b, base, off, &[val])?;
+        self.flush_and_clear_ssa(b);
+        b.branch(m_at);
+        b.label(p_lbl);
+        self.block = p_lbl;
+        let keep = b.bitwise_not(u32_, mask);
+        self.atomic_values(b, Rmw::And, (base, off), &[keep], None)?;
+        self.atomic_values(b, Rmw::Or, (base, off), &[val], None)?;
+        self.flush_and_clear_ssa(b);
+        b.branch(m_at);
+        b.label(m_lbl);
+        self.block = m_lbl;
+        Ok(())
+    }
+
+    /// Emits `resolve_table_format(table_u64, table_off) -> code`: the slot's format code when it
+    /// carries the view tag, else 0.
+    pub(super) fn emit_format_fn(&mut self, b: &mut Builder, fn_id: Id) {
+        let u64_ = b.int(64, false);
+        let u32_ = self.types.u32_;
+        let (function, params) =
+            b.function_with_params_at(fn_id, "resolve_table_format", u32_, &[u64_, u32_], self.helper_control());
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let [table_u64, table_off] = [params[0], params[1]];
+        let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
+        let zero = b.constant_u32(0);
+        let out = self.new_variable(b, u32_);
+        b.store(out, zero);
+        let live = b.uge(self.types.bool_, table_u64, min_addr);
+        let ok = match self.ptr_check {
+            None => live,
+            Some(check) => {
+                let inside = self.ptr_check_admits(b, check, table_u64, table_off, 28);
+                b.logical_and(self.types.bool_, live, inside)
+            }
+        };
+        let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(ok, then_block, merge_block);
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::PhysicalStorageBuffer, array);
+        let base = self.direct_ptr(b, ptr_ty, table_u64);
+        let tag_ptr = self.dword_pointer(b, base, table_off, 0);
+        let tag = b.load_aligned(u32_, tag_ptr, 4);
+        let want = b.constant_u32(VIEW_TAG);
+        let is_view = b.iequal(self.types.bool_, tag, want);
+        let off24 = b.constant_u32(SLOT_STRIDE_OFFSET);
+        let at24 = b.iadd(u32_, table_off, off24);
+        let w_ptr = self.dword_pointer(b, base, at24, 0);
+        let word = b.load_aligned(u32_, w_ptr, 4);
+        let (lo_sh, hi_sh, m15, m7) =
+            (b.constant_u32(FORMAT_LOW_SHIFT), b.constant_u32(FORMAT_HIGH_SHIFT), b.constant_u32(15), b.constant_u32(7));
+        let lo = b.shift_right_logical(u32_, word, lo_sh);
+        let lo = b.bitwise_and(u32_, lo, m15);
+        let hi = b.shift_right_logical(u32_, word, hi_sh);
+        let hi = b.bitwise_and(u32_, hi, m7);
+        let four = b.constant_u32(4);
+        let hi = b.shift_left(u32_, hi, four);
+        let code = b.bitwise_or(u32_, lo, hi);
+        let code = b.select(u32_, is_view, code, zero);
+        b.store(out, code);
+        b.branch(merge_block);
+        b.label(merge_label);
+        self.block = merge_label;
+        let result = b.load(u32_, out);
+        b.return_value(result);
+        b.end_function(function);
+    }
+}
+
+/// The refusal for an access shape this module does not take.
+#[allow(dead_code)]
+pub(super) fn refuse(inst: &Inst) -> Error {
+    unsupported(inst)
+}
