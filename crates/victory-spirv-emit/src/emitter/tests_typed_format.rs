@@ -146,7 +146,12 @@ const MARK: u32 = 0xA5A5_A5A5;
 /// `v4..v7 = regs`, the V# from table slot 0, `access` through `v0 = 0` (idxen), then a plain
 /// `buffer_store_dwordx4 v[4:7]` to `DATA + OUT` (offen with v2 = 0).
 fn program(regs: [u32; 4], access: u32) -> Vec<u32> {
-    let mut p = vec![0x7E00_0280]; // v_mov_b32 v0, 0
+    program_at(regs, access, 0)
+}
+
+/// [`program`] with element index `index` (0..=63) in `v0`.
+fn program_at(regs: [u32; 4], access: u32, index: u32) -> Vec<u32> {
+    let mut p = vec![0x7E00_0200 | (128 + index)]; // v_mov_b32 v0, index
     for (k, r) in regs.iter().enumerate() {
         p.extend([0x7E08_02FF + (k as u32) * 0x2_0000, *r]);
     }
@@ -366,15 +371,51 @@ fn the_conversion_composes_with_load_bounds_and_view_direct() {
 
 #[test]
 fn spirv_growth_is_reported() {
-    let sizes: Vec<usize> = [false, true]
-        .iter()
-        .map(|&on| {
-            typed_format::force(Some(on));
-            let m = compute_module_with(&program([MARK; 4], load_op(2)), 8, layout());
-            let s = compute_module_with(&program([MARK; 4], store_op(4)), 8, layout());
+    let ops = [("load x", load_op(1)), ("load xy", load_op(2)), ("load xyzw", load_op(4)), ("store x", store_op(1)), ("store xyzw", store_op(4))];
+    for (name, op) in ops {
+        let sizes: Vec<usize> = [false, true]
+            .iter()
+            .map(|&on| {
+                typed_format::force(Some(on));
+                let m = compute_module_with(&program([MARK; 4], op), 8, layout());
+                typed_format::force(None);
+                m.len()
+            })
+            .collect();
+        eprintln!("typed_format spirv bytes {name}: off {} on {}", sizes[0], sizes[1]);
+    }
+}
+
+/// An R8 / R16 UAV store at element `i` of a 16-byte buffer of 0xA5 changes only that element's
+/// bytes (the dword's other bytes are the neighbours' and stay), for every element position.
+#[test]
+fn sub_dword_uav_stores_touch_only_their_element() {
+    let code = |cnt: u32, cls: u32, kind: u32| (cnt - 1) | cls << 2 | kind << 4;
+    // (name, element bytes, code, store value as register bits)
+    let cases = [
+        ("R8_UINT", 1u32, code(1, 0, 3), 0x5Bu32),
+        ("R8_UNORM", 1, code(1, 0, 1), 0.5f32.to_bits()),
+        ("R16_UINT", 2, code(1, 1, 3), 0x1234),
+        ("R16_FLOAT", 2, code(1, 1, 5), 1.0f32.to_bits()),
+        ("R8G8_UINT", 2, code(2, 0, 3), 0x7C),
+    ];
+    for (name, size, code, value) in cases {
+        for index in 0..(16 / size) {
+            let named = if name == "R8G8_UINT" { 2 } else { 1 };
+            let mut host = Host::view(word24(size, code), [0xA5; 8]);
+            for k in 8..16u64 {
+                host.memory.insert(DATA + k, 0xA5);
+            }
+            typed_format::force(Some(true));
+            let m = super::tests_ptr::with_ptr_check(false, || {
+                compute_module_with(&program_at([value; 4], store_op(named), index), 8, layout())
+            });
             typed_format::force(None);
-            m.len() + s.len()
-        })
-        .collect();
-    eprintln!("typed_format spirv bytes (load xy + store xyzw): off {} on {}", sizes[0], sizes[1]);
+            sim::run_hooked(&m, &[], &mut host);
+            let changed: Vec<u64> = (0..16u64).filter(|&k| host.memory.get(&(DATA + k)) != Some(&0xA5)).collect();
+            let (lo, hi) = (u64::from(index * size), u64::from(index * size + size));
+            assert!(!changed.is_empty(), "{name} element {index}: nothing written");
+            assert!(changed.iter().all(|k| (lo..hi).contains(k)), "{name} element {index}: bytes {changed:?} changed, element is {lo}..{hi}");
+        }
+    }
 }

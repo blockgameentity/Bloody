@@ -32,6 +32,7 @@ mod buffer_atomic;
 mod texbuf;
 mod typed_format;
 mod typed_format_conv;
+mod typed_format_fns;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
