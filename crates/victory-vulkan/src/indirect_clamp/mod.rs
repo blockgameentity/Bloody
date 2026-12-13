@@ -87,12 +87,13 @@ pub enum Barriers {
     Title,
 }
 
-/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `title`).
+/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`: a bs3 replay A/B moved 101k px in 6 pass targets with
+/// `title` against 1 px for `all` vs `all`, so some dispatch inside a span feeds a later one; `title` stays opt-in).
 pub fn barriers() -> Barriers {
     static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
-        Ok("all") => Barriers::All,
-        _ => Barriers::Title,
+        Ok("title") => Barriers::Title,
+        _ => Barriers::All,
     })
 }
 
