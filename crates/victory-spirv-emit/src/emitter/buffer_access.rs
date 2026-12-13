@@ -273,10 +273,23 @@ impl<'a> Emitter<'a> {
                 Some(bytes) => self.whole_ok(b, &mut bound, bytes),
                 None => self.dword_ok(b, &mut bound, 0),
             };
-            base_u64 = self.bound_base(b, base_u64, first);
+            base_u64 = match bounded_view {
+                // `VICTORY_VIEW_DIRECT`: the descriptor's range and the guard's reach as one inline bound.
+                Some(view) if self.view_direct() => {
+                    self.bind_bounded_view(b, view, first);
+                    base_u64
+                }
+                _ => self.bound_base(b, base_u64, first),
+            };
             if whole_bytes.is_none() && format_span.is_none() {
                 tail_masks = (1..n).map(|k| (k, self.dword_ok(b, &mut bound, k))).collect();
             }
+        }
+        if let Some(view) = bounded_view
+            && self.view_direct()
+            && self.view_bound.is_none()
+        {
+            self.bind_bounded_view(b, view, None);
         }
         if let Some(sub) = sub {
             return if storing {
