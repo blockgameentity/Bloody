@@ -20,6 +20,12 @@ use victory_spirv::builder::Builder;
 use super::{Emitter, unsupported};
 use crate::Error;
 
+/// `VICTORY_INTERP_F16=0`: `v_interp_p2_f16` writes a full f32 (old). On by default.
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INTERP_F16").map_or(true, |v| v.trim() != "0"))
+}
+
 impl<'a> Emitter<'a> {
     /// One interpolation instruction.
     pub(crate) fn interp(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
@@ -60,6 +66,23 @@ impl<'a> Emitter<'a> {
         let channel = u32::from(attribute.channel.min(3));
         let f32_ = self.types.f32_;
         let scalar = b.composite_extract(f32_, vector, channel);
+        // `v_interp_p2_f16` (RDNA2 ISA, VOP3 interpolation; vodka `interphigh.rs`
+        // as the spec): the omod then clamp apply to the f32 value, ONE f16
+        // rounding follows, and the half lands in the low or (`op_sel[3]`) high
+        // 16 bits of vdst with the other half kept. Consumers (`v_fma_mix_f32`
+        // sel_lo, `v_cvt_f32_f16`, packed ops) read halves. `attrN.c high` was
+        // mapped to the attribute's second row by the tracer (`PsInput::row2`).
+        // `VICTORY_INTERP_F16=0`: the old full f32 in vdst.
+        if on()
+            && let Fields::Valu(v) = &inst.fields
+            && inst.name() == "v_interp_p2_f16"
+        {
+            let modified = self.output_modifier(b, scalar, v)?;
+            let field = self.half_of_f32(b, modified);
+            let bits = self.finish_half_field(b, inst, v, dst, field)?;
+            self.store_i32(b, dst, bits);
+            return Ok(());
+        }
         // The register file holds bit patterns, and a half-precision input
         // is a 32-bit float here: the console's f16 pair is the host's f32.
         let bits = b.bitcast(self.types.i32_, scalar);

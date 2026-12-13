@@ -128,6 +128,16 @@ pub fn ps_as_cs(program: NativeProgram) -> NativeProgram {
             if w >> 26 == 0x35 && inst.words.len() == 2 {
                 // A VOP3 interpolation (`v_interp_p2_f16`, `_p1ll_f16`, ...): `v_cvt_f32_u32` as VOP3.
                 let dst = w & 0xff;
+                // `v_interp_p2_f16` writes a half (op_sel[3] picks it; omod/clamp apply): its stand-in
+                // is `v_cvt_f16_f32` of the attribute's inline constant (as the f32 forms) as VOP3 with the same op_sel/clamp/omod, so the consumers read
+                // halves on both sides (`VICTORY_INTERP_F16`).
+                if (w >> 16) & 0x3ff == 0x35a {
+                    let w1 = u32::from_le_bytes(code[inst.offset + 4..][..4].try_into().unwrap());
+                    let new0 = (w & 0xF800) | (0x35 << 26) | (0x18a << 16) | dst;
+                    code[inst.offset..][..4].copy_from_slice(&new0.to_le_bytes());
+                    code[inst.offset + 4..][..4].copy_from_slice(&((240 + ((w1 & 0x3f) * 4 + (w1 >> 6 & 3)) % 8) | (w1 & (3 << 27))).to_le_bytes());
+                    continue;
+                }
                 code[inst.offset..][..4].copy_from_slice(&((0x35 << 26) | (0x186 << 16) | dst).to_le_bytes());
                 code[inst.offset + 4..][..4].copy_from_slice(&256u32.to_le_bytes());
                 continue;
