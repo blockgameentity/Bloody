@@ -12,12 +12,18 @@
 //!   descriptor words as data (wild matrices, wrong light counts).
 //! - `zero`: no base. The shader reads the console's answer for an unbound buffer (0) and a
 //!   store is discarded.
+//! - `auto`: `zero` when every table access of the program goes through a root parameter the root
+//!   signature declares a descriptor table (`RootType::Table`: its slots are views the title made
+//!   through the API, so an untagged one was never written or was freed and the console reads a null
+//!   V#), else `table` (a root descriptor, a register address or an unknown parameter may be a direct
+//!   buffer). Decided per program, so the helpers need no extra argument.
 //! - `vsharp`: the slot is a GFX10 V# the title wrote itself: base = `w0 | (w1 & 0xffff) << 32`,
 //!   stride = `w1 >> 16 & 0x3fff`, `num_records` = `w2` (0 = no base, as on the console). A
 //!   zero slot reads 0. Stores stay discarded (only loads take the raw base).
 
 use std::cell::Cell;
 
+use victory_shader::RootType;
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 
@@ -27,6 +33,7 @@ use super::memory_guard::DWORD;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Table,
+    Auto,
     Zero,
     Vsharp,
 }
@@ -41,22 +48,50 @@ pub(crate) fn force(mode: Option<Mode>) {
     FORCE.with(|f| f.set(mode));
 }
 
-/// `VICTORY_UNTAGGED=zero|vsharp`; anything else is the table fallback.
+/// `VICTORY_UNTAGGED=zero|vsharp|auto`; anything else is the table fallback.
 pub(crate) fn mode() -> Mode {
     FORCE.with(Cell::get).unwrap_or_else(|| match std::env::var("VICTORY_UNTAGGED").as_deref() {
         Ok("zero") => Mode::Zero,
+        Ok("auto") => Mode::Auto,
         Ok("vsharp") => Mode::Vsharp,
         _ => Mode::Table,
     })
 }
 
 impl Emitter<'_> {
+    /// The mode this program gets: `auto` is `zero` when every table access names a descriptor-table
+    /// root parameter, else `table`.
+    fn untagged_mode(&self) -> Mode {
+        match mode() {
+            Mode::Auto if self.all_table_accesses_are_root_tables() => Mode::Zero,
+            Mode::Auto => Mode::Table,
+            m => m,
+        }
+    }
+
+    fn all_table_accesses_are_root_tables(&self) -> bool {
+        use super::memory::{AccessBase, first_access_base};
+        let bad = self.res.descriptors.iter().find_map(|d| match first_access_base(&d.source, &self.res.scalar) {
+            Some(AccessBase::Table(a)) if a.register.is_some() || self.program.layout.get(a.param).is_none_or(|p| p.root != RootType::Table) => Some(a),
+            _ => None,
+        });
+        if let Some(a) = bad {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                let root = self.program.layout.get(a.param).map(|p| p.root);
+                tracing::info!(param = a.param, ?root, register = a.register.is_some(), "VICTORY_UNTAGGED=auto keeps the table base: a table access is not through a descriptor-table root parameter");
+            }
+        }
+        bad.is_none()
+    }
+
     /// The buffer base for an untagged slot (`base`: the table as a `PhysicalStorageBuffer`
     /// array pointer, the slot at byte `table_off`). `table_u64` is the old fallback.
     pub(super) fn untagged_base(&mut self, b: &mut Builder, base: Id, table_off: Id, table_u64: Id) -> Id {
         let zero64 = b.constant_u64(0);
-        match mode() {
-            Mode::Table => table_u64,
+        match self.untagged_mode() {
+            Mode::Table | Mode::Auto => table_u64,
             Mode::Zero => zero64,
             Mode::Vsharp => {
                 let (u32_, u64_) = (self.types.u32_, b.int(64, false));
@@ -82,7 +117,7 @@ impl Emitter<'_> {
 
     /// The element stride of an untagged slot: `default` unless `vsharp` reads one from word 1.
     pub(super) fn untagged_stride(&mut self, b: &mut Builder, base: Id, table_off: Id, default: Id) -> Id {
-        if mode() != Mode::Vsharp {
+        if self.untagged_mode() != Mode::Vsharp {
             return default;
         }
         let u32_ = self.types.u32_;
