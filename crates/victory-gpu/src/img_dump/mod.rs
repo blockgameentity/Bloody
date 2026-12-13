@@ -248,7 +248,7 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
             let Some(info) = v.image else { continue };
             let Some(fmt) = texels::classify(info.bits) else { continue };
             let bytes = u64::from(info.width) * u64::from(info.height) * fmt.bytes() as u64;
-            if !seen.insert(info.raw) || bytes == 0 || bytes > MAX_IMAGE_BYTES {
+            if !seen.insert((info.raw, v.view_fmt)) || bytes == 0 || bytes > MAX_IMAGE_BYTES {
                 continue;
             }
             let off = total.next_multiple_of(16);

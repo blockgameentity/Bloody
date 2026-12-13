@@ -315,6 +315,11 @@ fn write_and_record(
     let at = if compute {
         let at = victory_vulkan::pipeline::write_compute_parameters(&words);
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
+        // A dispatch's `[VIEWS]` used to read the entry a *graphics* publish left at this ring offset a
+        // lap earlier (b16: CS_GenerateMaterialMasks "slot 110 = BC4 8x4" was another table's slot).
+        if crate::frame_dump::active() {
+            crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
+        }
         at
     } else {
         publish_graphics_words(roots, consts, &words)
@@ -326,6 +331,23 @@ fn write_and_record(
         entry.heap_dev[w] = heap_dev;
     });
     at
+}
+
+/// `[r0, r1, r2]` host addresses of the root tables in force (the frame dump's `[VIEWS]`).
+fn frame_dump_tables(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> [u64; 3] {
+    let r2_val = match roots[2] {
+        Root::Address(a) => a,
+        Root::Constants => consts
+            .iter()
+            .find(|(slot, _, _)| *slot == 2)
+            .map_or(0, |(_, w, _)| u64::from(w[0]) | (u64::from(w[1]) << 32)),
+        Root::None => 0,
+    };
+    [
+        match roots[0] { Root::Address(a) => a, _ => 0 },
+        match roots[1] { Root::Address(a) => a, _ => 0 },
+        r2_val,
+    ]
 }
 
 fn publish_graphics_words(
@@ -353,20 +375,7 @@ fn publish_graphics_words(
     }
     let at = victory_vulkan::pipeline::write_parameters(words);
     if crate::frame_dump::active() {
-        let r2_val = match roots[2] {
-            Root::Address(a) => a,
-            Root::Constants => consts
-                .iter()
-                .find(|(slot, _, _)| *slot == 2)
-                .map_or(0, |(_, w, _)| u64::from(w[0]) | (u64::from(w[1]) << 32)),
-            Root::None => 0,
-        };
-        let r012 = [
-            match roots[0] { Root::Address(a) => a, _ => 0 },
-            match roots[1] { Root::Address(a) => a, _ => 0 },
-            r2_val,
-        ];
-        crate::frame_dump::record_root_tables(at, r012);
+        crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
         if let Some((_, cwords, _)) = consts.iter().find(|(slot, _, _)| *slot == 4) {
             crate::frame_dump::record_root_constants_slot4(at, [cwords[0], cwords[1]]);
         } else if let Root::Address(addr) = roots[4] {
