@@ -71,6 +71,29 @@ fn host_and_full(view: Option<View>) -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// `VICTORY_DUMP_CB_WORDS=<n>`: under each non-image view line of a `VICTORY_DUMP_VIEWS` program, the first
+/// `n` words of the buffer (as hex and f32), so a constant buffer's values (a sun illuminance, a
+/// pre-exposure scale) are in the frame dump without a second run for `VICTORY_DUMP_BUFFER`.
+fn cb_words() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_DUMP_CB_WORDS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0))
+}
+
+/// The words line of [`cb_words`] for the buffer at title address `host` (`full` bytes), `n` words at most.
+fn cb_line(host: u64, full: Option<u64>, n: usize) -> String {
+    let n = n.min(full.map_or(n, |f| (f / 4) as usize)).min(512);
+    let Some(w) = super::preview::read_words(host, n) else { return "        words: unreadable\n".to_owned() };
+    let mut out = String::new();
+    for (k, chunk) in w.chunks(4).enumerate() {
+        let _ = write!(out, "        +{:#05x}:", k * 16);
+        for &x in chunk {
+            let _ = write!(out, " {x:08x}({:.6e})", f32::from_bits(x));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// The view slots of the root tables `r012` (`[r0, r1, r2]` host addresses), one line each.
 pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
     let mut out = format!("    [VIEWS] {label}\n");
@@ -115,6 +138,9 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             }
             out.push_str(&line);
             out.push('\n');
+            if let (Some(h), Some(n)) = (host, cb_words()) {
+                out.push_str(&cb_line(h, full, n));
+            }
         }
     }
     out
