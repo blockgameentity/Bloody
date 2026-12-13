@@ -174,10 +174,10 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
 /// coordinate) in [0, 1), so a program that tests its inputs takes
 /// its real branches (the default zero texel sends `CS_GenerateMaterialMasks` down the sky
 /// path), and every storage-image write is kept by coordinate.
-struct AbHooks {
-    inner: SimHooks,
-    seed: u64,
-    writes: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
+pub(super) struct AbHooks {
+    pub(super) inner: SimHooks,
+    pub(super) seed: u64,
+    pub(super) writes: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
 }
 
 fn mix(mut x: u64) -> u64 {

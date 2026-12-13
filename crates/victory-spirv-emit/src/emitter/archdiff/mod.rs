@@ -26,6 +26,7 @@ mod native_half;
 mod wg;
 mod wg_ab;
 mod tests_wg;
+mod tests_wg_fold;
 mod tests_cost;
 #[cfg(test)]
 mod tests_view_census;
