@@ -42,6 +42,7 @@ pub(super) fn preload() {
                     graphics = set.len(),
                     "warm book read: these graphics builds are cheap for lane borrowing"
                 );
+                super::slow_list::load();
                 let _ = SET.set(set);
             });
     });
@@ -50,7 +51,10 @@ pub(super) fn preload() {
 /// Whether the graphics build `entry` stands for is in the warm book.
 pub(super) fn contains(entry: &Entry) -> bool {
     SET.get()
-        .is_some_and(|set| !set.is_empty() && set.contains(&entry.format()))
+        .is_some_and(|set| !set.is_empty() && {
+            let token = entry.format();
+            set.contains(&token) && !super::slow_list::contains(&token)
+        })
 }
 
 /// [`contains`] for a build of `shaders` in this state.

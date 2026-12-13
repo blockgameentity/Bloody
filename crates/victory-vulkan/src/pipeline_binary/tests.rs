@@ -203,6 +203,33 @@ fn a_corrupt_entry_counts_and_recaptures() {
 }
 
 #[test]
+fn a_transient_capture_refusal_is_asked_again_and_then_published() {
+    let steps = RefCell::new(Vec::new());
+    let stats = Stats::default();
+    let mut calls = 0;
+    let mut make = |chain: *const c_void, cached: bool| {
+        steps.borrow_mut().push(Step::Make(chain as usize, cached));
+        calls += 1;
+        if calls == 1 { Err("vkCreateGraphicsPipelines: An unknown error has occurred".to_owned()) } else { Ok(pipe(2)) }
+    };
+    let result = flow(
+        Lookup::Miss,
+        &stats,
+        |_, _| unreachable!("a miss"),
+        || {},
+        |capture| capture(CAPTURE),
+        |_| Ok(entry()),
+        |_| Ok(true),
+        |_| steps.borrow_mut().push(Step::Release),
+        &mut make,
+        ORIGINAL,
+    );
+    assert_eq!(result, Ok((pipe(2), Outcome::Published)));
+    assert_eq!(stats.capture_retried.load(Relaxed), 1);
+    assert_eq!(stats.capture_failed.load(Relaxed), 0);
+}
+
+#[test]
 fn a_refused_capture_compiles_plainly_with_the_cache_allowed() {
     let (result, steps, stats) = run(Case { lookup: Lookup::Miss, import_ok: true, capture_ok: false, export_ok: true });
     assert_eq!(result, Ok((pipe(3), Outcome::Plain)));

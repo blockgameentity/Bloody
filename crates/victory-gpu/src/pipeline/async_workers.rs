@@ -38,9 +38,40 @@ pub(crate) fn configured(lane: &str) -> Option<usize> {
     .copied()
 }
 
+/// The scaled count of a small-job lane: `max(base, cores / 6)` up to 8, from
+/// the host's cores and `MemAvailable` (MiB). `b14` used ~10 of 28 CPUs while
+/// 901 builds queued behind 3 workers. Hosts of <= 4 cores (the Deck) and ones
+/// with under 12 GiB available keep `base`.
+pub(crate) fn scaled_for(base: usize, cores: usize, available_mib: Option<u64>) -> usize {
+    if cores <= 4 || available_mib.is_some_and(|m| m < 12 * 1024) {
+        return base;
+    }
+    (cores / 6).clamp(base, 8.max(base))
+}
+
+/// [`scaled_for`] for this host, read once when the lane starts.
+/// `VICTORY_LANE_SCALE=0` = the fixed counts.
+pub(crate) fn scaled(base: usize) -> usize {
+    if std::env::var_os("VICTORY_LANE_SCALE").is_some_and(|v| v == "0") {
+        return base;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    scaled_for(base, cores, crate::host_os::memory_mib().map(|(a, _)| a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lanes_grow_with_idle_cores_but_not_on_a_deck_or_a_full_machine() {
+        assert_eq!(scaled_for(3, 28, Some(20_000)), 4);
+        assert_eq!(scaled_for(3, 64, Some(20_000)), 8);
+        assert_eq!(scaled_for(3, 16, Some(20_000)), 3, "cores / 6 = 2: base");
+        assert_eq!(scaled_for(3, 4, Some(20_000)), 3, "Steam Deck: today's count");
+        assert_eq!(scaled_for(3, 28, Some(8_000)), 3, "no headroom: today's count");
+        assert_eq!(scaled_for(3, 28, None), 4);
+    }
 
     #[test]
     fn spec_keeps_known_lanes_with_sane_counts_only() {

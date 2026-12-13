@@ -8,7 +8,7 @@
 //!
 //! Now each worker records when it took its job (`Busy`). A lane whose
 //! every worker has been inside one job for `VICTORY_LANE_BORROW_MS`
-//! (default 1000) is *stuck*; an idle worker of another foreground lane
+//! (default 250, was 1000: `b14`'s 60 borrows came too late) is *stuck*; an idle worker of another foreground lane
 //! ([`is_borrower`]: not `GiantCompute`, whose workers hold giant permits,
 //! nor `Background`/`Warm`, which run at idle priority) looks every [`POLL`]
 //! and takes the best-scored *cheap* job of a stuck graphics lane
@@ -51,7 +51,7 @@ fn stuck_after_ms() -> u64 {
         std::env::var("VICTORY_LANE_BORROW_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1000)
+            .unwrap_or(250)
     })
 }
 

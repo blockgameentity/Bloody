@@ -378,10 +378,11 @@ fn build_async(
         .iter()
         .any(|s| s.stage == "mesh" || s.stage == "amplification");
     let class = graphics_class_for_shaders(&shaders);
+    let entry = super::hot_pipelines::Entry::graphics(&shaders, &color, depth, topology, &elements, dual);
+    let cheap = super::known_hot::contains(&entry);
     if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class) {
         let priority = super::async_make::graphics_priority(class, spirv_bytes);
         let blocked = Arc::clone(&slot.blocked);
-        let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
         super::async_make::submit_graphics(
             next_lane,
             priority,
@@ -395,12 +396,18 @@ fn build_async(
     }
     let began = std::time::Instant::now();
     // One build at a time while the driver answers `VK_ERROR_UNKNOWN` (`driver_gate`).
-    let gate = super::driver_gate::enter();
+    // Known hits get their own small gate while a storm lasts.
+    let gate = super::driver_gate::enter(cheap);
     super::driver_retry::clear();
+    let compile_began = std::time::Instant::now();
     let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
     drop(gate);
-    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let ok = made.is_some();
+    if ok {
+        // A compile that took seconds is not a cheap hit next run (`slow_list`).
+        super::slow_list::note(&entry.format(), compile_began.elapsed());
+    }
+    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let mut complete = Some(complete);
     if !ok && made::retry_after_refusal(&slot, &shaders, || drop(complete.take())) {
         // Asked again by the first bind after the backoff (`Slot::begin`).
