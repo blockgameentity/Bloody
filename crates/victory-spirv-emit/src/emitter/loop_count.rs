@@ -25,13 +25,20 @@ pub fn enabled() -> bool {
 impl Emitter<'_> {
     /// Counts this lane's leaving a loop at its bound, when `over` (a bool) is true; one `if` in the
     /// loop's continue block, ahead of the branch that leaves.
-    pub(crate) fn count_loop_limit(&mut self, b: &mut Builder, over: Id) {
+    pub(crate) fn count_loop_limit(&mut self, b: &mut Builder, over: Id, header: usize) {
         if !enabled() {
             return;
         }
+        // Words 193..195 split the hits by loop: the loop's rank among this program's bounded loops by
+        // console offset (rank 2 and up share word 195); the mapping is logged at translation.
+        let mut heads: Vec<usize> = self.loop_steps.keys().copied().collect();
+        heads.sort_by_key(|h| self.ir.blocks[*h].offset);
+        let rank = heads.iter().position(|h| *h == header).unwrap_or(0);
+        let own = WORD + 1 + (rank as u32).min(2);
+        tracing::info!(program = %victory_shader::emit::program(), loop_offset = format_args!("{:#x}", self.ir.blocks[header].offset), rank, word = own, "loop limit counter: this loop adds to the word");
         self.mesh_probe_if(b, over, |b, e| {
             let one = b.constant_u32(1);
-            e.mesh_probe_add(b, &[(Word::At(WORD), one)]);
+            e.mesh_probe_add(b, &[(Word::At(WORD), one), (Word::At(own), one)]);
         });
     }
 }

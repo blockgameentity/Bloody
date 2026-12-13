@@ -160,7 +160,7 @@ impl<'a> Emitter<'a> {
                             over = b.logical_or(self.types.bool_, over, past);
                         }
                         let eff_merge = lp.eff_merge;
-                        self.count_loop_limit(b, over);
+                        self.count_loop_limit(b, over, h);
                         let merge_b = b.at(self.target_label(eff_merge));
                         b.branch_conditional(over, merge_b, header_b);
                     } else {

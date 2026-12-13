@@ -18,11 +18,11 @@ use super::knobs::BYTES;
 use super::run::{setup, silence_panics};
 use super::tests_rt_loops::{LOOP_LIMIT, native_trips, translated_trips};
 
-fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
+pub(super) fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-fn put(base: u64, words: impl Iterator<Item = u32>) {
+pub(super) fn put(base: u64, words: impl Iterator<Item = u32>) {
     BYTES.with(|b| {
         let mut b = b.borrow_mut();
         for (k, w) in words.enumerate() {
@@ -78,8 +78,21 @@ fn lightatlas_loops() {
             put(at(0x9c0), (0..115_200u32 * 13).map(|w| match w % 13 { 0 => 1, 1 => if (w / 13) % 8 == 0 { 4 } else { bits }, _ => 0 }));
             if let Some(rec) = std::env::var("LA_REC").ok().and_then(|v| v.parse::<u64>().ok()) {
                 let t1 = |off: u64| Mem::data_base(_p1, off / 16 + 1);
-                put(t1(0xc0), floats(rec, 4096));
+                let half = std::env::var_os("LA_PRE").is_some();
+                put(t1(0xc0), floats(rec, 4096).map(move |w| if half { (w & 0xffff_0000) | 0x3c00 } else { w }));
                 put(t1(0x60), std::iter::repeat_n(0x2008_03ff, 600));
+            }
+            // `LA_UNTAG=0:0x240,0:0x6a0,1:0x1c0`: table:offset of slots whose stamp tag is zeroed (an untagged slot).
+            for spec in std::env::var("LA_UNTAG").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+                let (t, off) = spec.split_once(':').unwrap_or(("0", spec));
+                let off = u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0);
+                let p = if t == "0" { p0 } else { _p1 };
+                if let Some(w) = s.windows.iter().find(|w| w.2 == p) {
+                    put(w.0 + off, std::iter::once(0));
+                }
+            }
+            if std::env::var_os("LA_PRE").is_some() {
+                super::tests_lightatlas_pre::prelude(_p1, seed);
             }
             if std::env::var_os("LA_WG").is_some() {
                 let v = super::wg::compare(&e.program, seed, env("ARCHDIFF_HOST", 32), None);
