@@ -251,7 +251,12 @@ pub fn max(a: u16, b: u16, mode: Mode) -> u16 {
 /// The median of three halves, composed from the same `minNum`/`maxNum`.
 pub fn med3(a: u16, b: u16, c: u16, mode: Mode) -> u16 {
     let (x, y, z) = (read(a, mode), read(b, mode), read(c, mode));
-    store(max_num(min_num(x, y), min_num(max_num(x, y), z)), mode)
+    let med = if x.is_nan() || y.is_nan() || z.is_nan() {
+        min_num(min_num(x, y), z)
+    } else {
+        max_num(min_num(x, y), min_num(max_num(x, y), z))
+    };
+    store(med, mode)
 }
 
 /// Two halves in one dword, the low lane first: what a packed instruction

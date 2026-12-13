@@ -1502,3 +1502,5 @@ mod archdiff;
 pub(crate) fn zero_regs() -> bool {
     std::env::var_os("VICTORY_ZERO_REGS").is_some_and(|v| v == "1")
 }
+#[cfg(test)]
+mod tests_nan_minmax;

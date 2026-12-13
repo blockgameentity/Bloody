@@ -391,7 +391,20 @@ impl<'a> Emitter<'a> {
                 let low = self.glsl(b, f32_, Glsl::NMin, &[a, c]);
                 let high = self.glsl(b, f32_, Glsl::NMax, &[a, c]);
                 let middle = self.glsl(b, f32_, Glsl::NMin, &[high, d]);
-                return self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+                let median = self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+                if !nan_minmax() {
+                    return median;
+                }
+                // With a NaN among the three the console's `v_med3_f32` is
+                // `v_min3_f32` (ISA manual; LLVM's `fmed3` fold agrees): the
+                // plain median answers the larger of the other two when the
+                // NaN is `d`.
+                let bool_ = self.types.bool_;
+                let (na, nc, nd) = (b.isnan(bool_, a), b.isnan(bool_, c), b.isnan(bool_, d));
+                let any = b.logical_or(bool_, na, nc);
+                let any = b.logical_or(bool_, any, nd);
+                let min3 = self.glsl(b, f32_, Glsl::NMin, &[low, d]);
+                return b.select(f32_, any, min3, median);
             }
             let op = if name.contains("min3") {
                 Glsl::NMin
@@ -431,4 +444,10 @@ impl<'a> Emitter<'a> {
         let first = pick(b, min, a, c);
         pick(b, min, first, d)
     }
+}
+
+/// `VICTORY_NAN_MINMAX=0`: `v_med3_f32` with a NaN operand is the plain median (old). Keyed.
+pub(crate) fn nan_minmax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NAN_MINMAX").map_or(true, |v| v.trim() != "0"))
 }

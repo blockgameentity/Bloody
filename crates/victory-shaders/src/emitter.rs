@@ -185,6 +185,7 @@ const KEYED: &[&str] = &[
     "VICTORY_RCP_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
     "VICTORY_GATHER",
+    "VICTORY_NAN_MINMAX",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).
     "VICTORY_CMP_MASK_ZERO",
     // `0`: a guarded carry-out (`v_add_co_u32`, `_co_ci_`, `v_mad_u64_u32`) keeps the old mask bit there too.
