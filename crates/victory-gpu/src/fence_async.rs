@@ -62,6 +62,24 @@ static QUEUE: Mutex<VecDeque<Due>> = Mutex::new(VecDeque::new());
 static READY: Condvar = Condvar::new();
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static AT_ONCE: AtomicU64 = AtomicU64::new(0);
+/// Dues pushed and not yet told by the worker (queued or in its hands). While it is above zero
+/// nothing is told "at once": a later value of the same fence, or a later write to the same
+/// address, would land first and the worker's older one after it (a value going backwards).
+static OUTSTANDING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether work whose points are already complete (`complete`) may be told at the call: only with
+/// nothing of an earlier call still waiting in the worker's FIFO (see [`OUTSTANDING`]).
+pub(crate) fn tell_at_once(complete: bool, outstanding: u64) -> bool {
+    complete && outstanding == 0
+}
+
+fn push(due: Due) {
+    let mut q = QUEUE.lock();
+    OUTSTANDING.fetch_add(1, Relaxed);
+    q.push_back(due);
+    drop(q);
+    READY.notify_one();
+}
 
 /// Whether queue `Signal`s are told late: `VICTORY_FENCE_ASYNC=1`, or, unless
 /// it is `0`, whenever the async compute lane is running (two lanes in flight:
@@ -91,13 +109,13 @@ pub(crate) fn defer_point(fence: usize, value: u64, point: [u64; 2]) -> bool {
     let Some(shared) = crate::record::shared_if_open() else { return false };
     let [graphics, compute] = point;
     let done = |lane, v: u64| v == 0 || shared.completed_for(lane).is_none_or(|c| c >= v);
-    if done(QueueLane::Graphics, graphics) && done(QueueLane::Compute, compute) {
+    let complete = done(QueueLane::Graphics, graphics) && done(QueueLane::Compute, compute);
+    if tell_at_once(complete, OUTSTANDING.load(Relaxed)) {
         AT_ONCE.fetch_add(1, Relaxed);
         return false;
     }
     start_worker();
-    QUEUE.lock().push_back(Due { fence, value, graphics, compute, writes: Vec::new() });
-    READY.notify_one();
+    push(Due { fence, value, graphics, compute, writes: Vec::new() });
     let n = DEFERRED.fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() && n >= 64 {
         tracing::info!(deferred = n, at_once = AT_ONCE.load(Relaxed), "fence async: signals told after the GPU so far");
@@ -135,6 +153,7 @@ fn worker() {
             crate::fence::set_if_live(due.fence, due.value);
         }
         write_now(due.writes);
+        OUTSTANDING.fetch_sub(1, Relaxed);
     }
 }
 
@@ -161,13 +180,13 @@ pub(crate) fn submitted(queue: usize, lists: &[crate::object::This]) {
     let done = |lane, v: u64| {
         v == 0 || crate::record::shared_if_open().is_none_or(|s| s.completed_for(lane).is_none_or(|c| c >= v))
     };
-    if done(QueueLane::Graphics, graphics) && done(QueueLane::Compute, compute) {
+    let complete = done(QueueLane::Graphics, graphics) && done(QueueLane::Compute, compute);
+    if tell_at_once(complete, OUTSTANDING.load(Relaxed)) {
         write_now(writes);
         return;
     }
     start_worker();
-    QUEUE.lock().push_back(Due { fence: 0, value: 0, graphics, compute, writes });
-    READY.notify_one();
+    push(Due { fence: 0, value: 0, graphics, compute, writes });
 }
 
 fn write_now(writes: Vec<(u64, Written, usize)>) {
@@ -179,6 +198,32 @@ fn write_now(writes: Vec<(u64, Written, usize)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_told_at_once_past_an_earlier_call_still_in_the_fifo() {
+        assert!(tell_at_once(true, 0));
+        assert!(!tell_at_once(true, 1), "a later value would land before the older one the worker still holds");
+        assert!(!tell_at_once(false, 0));
+    }
+
+    /// The race the counter closes: two writes to one address, the older still queued, the newer's
+    /// points already complete. Without the rule the final word is the older value.
+    #[test]
+    fn a_complete_later_write_does_not_overtake_an_earlier_queued_one() {
+        let mut word = [0u32; 1];
+        let at = word.as_mut_ptr() as u64;
+        let mut fifo: Vec<Vec<(u64, Written, usize)>> = vec![vec![(at, Written::Value(1), 4)]];
+        let newer = vec![(at, Written::Value(2), 4)];
+        if tell_at_once(true, fifo.len() as u64) {
+            write_now(newer);
+        } else {
+            fifo.push(newer);
+        }
+        for w in fifo {
+            write_now(w);
+        }
+        assert_eq!(word[0], 2);
+    }
 
     #[test]
     fn a_write_due_carries_its_writes_and_no_fence() {

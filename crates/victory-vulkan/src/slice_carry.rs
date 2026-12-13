@@ -139,4 +139,68 @@ mod tests {
         // Carried on compute only: graphics owes nothing.
         assert_eq!(carry([pending(1), 0], 1, 4), [0, 4]);
     }
+
+    /// The ring under `VICTORY_QUEUE_OVERLAP`: the title records submissions of `per` slices ahead of
+    /// their issue (`ahead` of them recorded before the oldest is issued), a submission is issued
+    /// with the next value, and the GPU is an adversary that completes only what a writer waits for
+    /// or what keeps at most `depth` submissions unfinished. Whatever the depth, a slice is never
+    /// rewritten while the value that carried it is above `done`, and a pending (recorded, not issued)
+    /// slice is never taken by the lap right behind it.
+    fn ring(size: usize, per: usize, depth: u64, ahead: usize, subs: usize) {
+        let (mut g, mut c, mut lap) = (vec![0u64; size], vec![0u64; size], vec![0u64; size]);
+        let (mut turn, mut issued, mut done) = (0usize, 0u64, 0u64);
+        let mut recorded: std::collections::VecDeque<Vec<(usize, u64)>> = Default::default();
+        for _ in 0..subs {
+            let mut mine = Vec::new();
+            for _ in 0..per {
+                let mut tries = 0;
+                let idx = loop {
+                    let t = turn;
+                    turn += 1;
+                    tries += 1;
+                    let (idx, l) = (t % size, (t / size) as u64);
+                    if l == 0 {
+                        break (idx, l);
+                    }
+                    match claim([g[idx], c[idx]], l, [done, done]) {
+                        Claim::Free | Claim::Abandoned => break (idx, l),
+                        Claim::Wait(need) => {
+                            done = done.max(need[0]).max(need[1]);
+                            break (idx, l);
+                        }
+                        Claim::Skip => assert!(tries < 64 * 8, "ring starved by pending slices"),
+                    }
+                };
+                let (i, l) = idx;
+                if g[i] & PENDING == 0 {
+                    assert!(g[i] <= done, "slice {i} rewritten while carrier {} runs (done {done})", g[i]);
+                }
+                (g[i], c[i], lap[i]) = (pending(l), 0, l);
+                mine.push((i, l));
+            }
+            recorded.push_back(mine);
+            if recorded.len() > ahead {
+                let slices = recorded.pop_front().unwrap();
+                issued += 1;
+                for (i, l) in slices {
+                    if lap[i] == l {
+                        [g[i], c[i]] = carry([g[i], c[i]], 0, issued);
+                    }
+                }
+                // The slot wait: at most `depth` unfinished.
+                done = done.max(issued.saturating_sub(depth));
+            }
+        }
+    }
+
+    #[test]
+    fn no_slice_is_rewritten_under_its_carrier_at_any_depth() {
+        for depth in 1..=4 {
+            for ahead in 0..=3 {
+                for (size, per) in [(64, 5), (64, 31), (97, 40), (256, 3)] {
+                    ring(size, per, depth, ahead, 600);
+                }
+            }
+        }
+    }
 }
