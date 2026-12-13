@@ -14,9 +14,9 @@ use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
 const OP_FUNCTION: u32 = 54;
 
 pub(crate) fn is_auto() -> bool {
-    // Unset is `auto` (b15 kernel survey: 4-8 ms single dispatches over a ~40-instruction console body pay one
-    // call boundary per guarded access). `mesh` = the old default (compute `DontInline`).
-    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Err(_) | Ok("auto" | "gfx"))
+    // Unset is `mesh` (compute `DontInline`) again: b16 vs b15, 28 matched pipelines, per-bind GPU time moved by +44 ms/frame
+    // net (lightAtlas +15 %) against ~6 ms gained on the targeted single dispatches. `auto`/`gfx` opt in.
+    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Ok("auto" | "gfx"))
 }
 
 /// `VICTORY_GUARD_INLINE=gfx`: `auto`, and pixel and vertex programs too (up to

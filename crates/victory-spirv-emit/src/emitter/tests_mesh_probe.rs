@@ -234,9 +234,12 @@ fn compute_guard_helpers_stay_dont_inline_under_mesh() {
 }
 
 #[test]
-fn compute_guard_helpers_inline_by_default_below_the_size_cap() {
+fn compute_guard_helpers_inline_under_auto_below_the_size_cap() {
     // SAFETY: nextest runs each test in a process of its own.
-    unsafe { std::env::set_var("VICTORY_PTR_CHECK", "1") };
+    unsafe {
+        std::env::set_var("VICTORY_PTR_CHECK", "1");
+        std::env::set_var("VICTORY_GUARD_INLINE", "auto");
+    }
     let c = helper_controls(&super::tests_ptr::guarded_load_program());
     assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::INLINE), "{c:?}");
 }
