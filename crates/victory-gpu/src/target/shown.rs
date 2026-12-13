@@ -9,7 +9,6 @@
 use std::collections::{HashMap, HashSet};
 
 use parking_lot::Mutex;
-use victory_vulkan::device::Device;
 use victory_vulkan::presenter::Source;
 use victory_vulkan::readback::FloatStats;
 
@@ -103,19 +102,6 @@ pub(crate) fn key_of_image(image_raw: u64) -> Option<usize> {
     })
 }
 
-/// Writes the frame the title last drew into `png`, if it drew into one.
-///
-/// This is the title's own present: there is no swapchain in this path (the
-/// console's `Present` is a queue method and the images are the title's), so
-/// the picture is the last colour target a pass opened on, read back from the
-/// device. `png` is a path, not a folder -- a later frame of the same name
-/// replaces it, which is what `current.png` means.
-///
-/// The form is `RGBA8`, which is what `write_png` takes; a target in any
-/// other format is refused by name rather than decoded as if it were pixels.
-pub(crate) fn write_png(device: &Device, png: &std::path::Path) -> Result<(u32, u32), String> {
-    write_png_of(device, png, None)
-}
 
 /// Pixel statistics across an RGBA8 readback buffer (plus optional float diagnostics).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,7 +208,7 @@ pub(crate) fn scan_float_rgba(rgba_f32: &[f32]) -> (u64, u64, u64, f32, f32) {
 
 /// Summarizes non-zero RGB pixel counts, per-channel `[min..max]` bounds, and
 /// normalized Rec.709 luminance range across an RGBA8 buffer without allocating.
-pub(crate) fn summarize_rgba_with_format(
+pub(super) fn summarize_rgba_with_format(
     width: u32,
     height: u32,
     format_bits: i32,
@@ -295,16 +281,7 @@ pub(crate) fn summarize_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbaSummar
     summarize_rgba_with_format(width, height, 37, rgba, FloatStats::default())
 }
 
-/// [`write_png`], for a caller that knows which title resource the frame is.
-pub(crate) fn write_png_of(
-    device: &Device,
-    png: &std::path::Path,
-    shown: Option<usize>,
-) -> Result<(u32, u32), String> {
-    write_png_summary(device, png, shown).map(|s| (s.width, s.height))
-}
-
-fn resolve_target_key(shown: Option<usize>, allow_fallback: bool) -> Result<(usize, bool), String> {
+pub(super) fn resolve_target_key(shown: Option<usize>, allow_fallback: bool) -> Result<(usize, bool), String> {
     let presented = shown.filter(|key| {
         PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
     });
@@ -319,155 +296,6 @@ fn resolve_target_key(shown: Option<usize>, allow_fallback: bool) -> Result<(usi
         })?;
         Ok((key, true))
     }
-}
-
-/// [`write_png_of`], returning full-target pixel statistics (`RgbaSummary`) for
-/// pass-target non-blank diagnostics. Falls back to `LAST_COLOR` when `shown`
-/// has not yet opened a pass.
-pub(crate) fn write_png_summary(
-    device: &Device,
-    png: &std::path::Path,
-    shown: Option<usize>,
-) -> Result<RgbaSummary, String> {
-    write_png_summary_inner(device, png, shown, true)
-}
-
-/// [`write_png_summary`] for an explicit offscreen pass target (`VICTORY_PASS_TARGETS=1`),
-/// never falling back to `LAST_COLOR` if the target was retired.
-pub(crate) fn write_pass_png_summary(
-    device: &Device,
-    png: &std::path::Path,
-    key: usize,
-) -> Result<RgbaSummary, String> {
-    write_png_summary_inner(device, png, Some(key), false)
-}
-
-fn write_png_summary_inner(
-    device: &Device,
-    png: &std::path::Path,
-    shown: Option<usize>,
-    allow_fallback: bool,
-) -> Result<RgbaSummary, String> {
-    let (key, was_presented) = resolve_target_key(shown, allow_fallback)?;
-    tracing::info!(
-        shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
-        read = format_args!("{key:#x}"),
-        presented = was_presented,
-        "a screenshot reads the frame"
-    );
-    // Clone the `Arc<Image>` and drop `TARGETS` immediately so texture uploads
-    // and retirements do not stall behind GPU fence waits or PNG encoding.
-    let image = {
-        let targets = TARGETS.lock();
-        let target = targets
-            .as_ref()
-            .and_then(|all| all.get(&key))
-            .ok_or_else(|| "the last colour target has no image".to_owned())?;
-        std::sync::Arc::clone(&target.image)
-    };
-    let format_bits = image.format_bits();
-    if std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "skip") {
-        let extent = image.extent();
-        tracing::warn!(
-            width = extent.width,
-            height = extent.height,
-            "the readback is skipped (VICTORY_READBACK_TEST=skip): the picture is a blank frame of \
-             this size, and the device is not asked to copy anything"
-        );
-        return Ok(RgbaSummary {
-            width: extent.width,
-            height: extent.height,
-            format_bits,
-            non_zero_px: 0,
-            nan_px: 0,
-            inf_px: 0,
-            neg_px: 0,
-            min: [0; 4],
-            max: [0; 4],
-            min_luma: 0.0,
-            max_luma: 0.0,
-            sum: [0; 4],
-            alpha_px: 0,
-        });
-    }
-    // Serialize layout lookup and readback submission against `execute_streams`
-    // so concurrent queues cannot transition the target mid-readback.
-    let (width, height, rgba, float_stats) = {
-        let _submitting = crate::record::SUBMITTING.lock();
-        let (mip, layer) = sub_of(key);
-        if !allow_fallback && victory_vulkan::readback_grid::enabled() {
-            let e = image.extent();
-            victory_vulkan::readback_grid::request((e.width >> mip).max(1), (e.height >> mip).max(1));
-        }
-        victory_vulkan::readback::with_subresource(mip, layer, || {
-            victory_vulkan::readback::read_image_rgba_tracked_stats(device, &image)
-        })
-        .map_err(|why| format!("read back {key:#x}: {why}"))?
-    };
-    // Raw floats per cell of an HDR pass target: its PNG is clamped and sRGB encoded.
-    let cells = victory_vulkan::readback_grid::take();
-    if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
-    }
-    // What the frame holds, counted: a picture of one flat colour and a picture
-    // of a scene are both "written", and only the colours say which. Every
-    // 64th pixel is sampled (an image the size of the target is not walked),
-    // and the count of distinct colours plus the two most common are enough to
-    // tell a clear from content.
-    {
-        let mut seen: HashMap<u32, u32> = HashMap::new();
-        let pixels = rgba.chunks_exact(4).step_by(64);
-        let mut sampled = 0u32;
-        for px in pixels {
-            // Keyed in RGBA order, which is how the harness prints a picture
-            // (`#rrggbbaa`). `u32::from_le_bytes` would key the same bytes as
-            // `#aabbggrr`, and one run reading its own log that way is enough
-            // to invert red and black -- measured: a probe exporting black was
-            // read as red, and a correct finding was withdrawn because of it.
-            let at = u32::from_be_bytes([px[0], px[1], px[2], px[3]]);
-            *seen.entry(at).or_insert(0) += 1;
-            sampled += 1;
-        }
-        let mut counts: Vec<(u32, u32)> = seen.into_iter().collect();
-        counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        let top: Vec<String> = counts
-            .iter()
-            .take(3)
-            .map(|(at, n)| format!("#{at:08x}x{n}"))
-            .collect();
-        // The first bytes as they are, not only the arithmetic that summarises
-        // them: a channel order or an alpha the reader dropped is invisible in
-        // "colours=1", and every conclusion drawn from a picture depends on
-        // this being the target's own bytes.
-        let head: Vec<String> = rgba
-            .chunks_exact(4)
-            .take(4)
-            .map(|p| format!("{p:02x?}"))
-            .collect();
-        tracing::info!(
-            key = format_args!("{key:#x}"),
-            width,
-            height,
-            colours = counts.len(),
-            sampled,
-            top = ?top,
-            head = ?head,
-            "the frame read back"
-        );
-    }
-    std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
-        .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
-    if let Some(grid) = cells {
-        let _ = std::fs::write(png.with_extension("cells.txt"), grid.report());
-    }
-    Ok(summarize_rgba_with_format(
-        width,
-        height,
-        format_bits,
-        &rgba,
-        float_stats,
-    ))
 }
 
 /// The area of the last pass a title target opened, `(width, height)`.
