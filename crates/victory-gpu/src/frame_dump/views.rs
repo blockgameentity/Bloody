@@ -10,7 +10,8 @@
 //! `archdiff` `view_accesses` (`ARCHDIFF_VIEW_ACCESSES=1 ARCHDIFF_HASH=<hash>`: table param, slot offset, the
 //! largest offset reached, `need`): a slot whose `len` is under that `need` reads zero (or drops stores).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use parking_lot::Mutex;
 use std::fmt::Write as _;
 
 use crate::descriptor::View;
@@ -119,13 +120,41 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
     out
 }
 
+type Memo = FxHashMap<(String, [u64; 3]), String>;
+static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
+/// `describe` runs made, and answered from the memo (the cost counters of a dump with views on).
+pub(crate) static DESCRIBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A new dump starts: tables are read as they are now, so the answers of the last one are stale.
+pub(super) fn begin_dump() {
+    *MEMO.lock() = None;
+    crate::desc_trace::begin_dump();
+}
+
+/// [`describe`], once per `(label, tables)` per dump: dispatches that share tables (most of a
+/// frame's) read and format the same 256 slots each, which was a third of the submit thread's
+/// samples in b17.
+fn describe_memo(label: &str, r012: [u64; 3]) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let key = (label.to_owned(), r012);
+    if let Some(hit) = MEMO.lock().as_ref().and_then(|m| m.get(&key)) {
+        MEMO_HITS.fetch_add(1, Relaxed);
+        return hit.clone();
+    }
+    DESCRIBED.fetch_add(1, Relaxed);
+    let text = describe(label, r012);
+    MEMO.lock().get_or_insert_with(FxHashMap::default).insert(key, text.clone());
+    text
+}
+
 /// Views of a draw or dispatch at parameter-ring offset `off`, when its label is asked for.
-pub(super) fn for_param(label: &str, off: Option<u64>, tables: &HashMap<u64, [u64; 3]>) -> String {
+pub(super) fn for_param(label: &str, off: Option<u64>, tables: &FxHashMap<u64, [u64; 3]>) -> String {
     if !wanted(label) {
         return String::new();
     }
     match off.and_then(|o| tables.get(&o)) {
-        Some(&r012) => describe(label, r012),
+        Some(&r012) => describe_memo(label, r012),
         None => format!("    [VIEWS] {label}: no root tables recorded for param {off:?}\n"),
     }
 }

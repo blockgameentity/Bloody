@@ -240,3 +240,18 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
     retire_imports(a_lo, a_lo + (2 << 20));
     drop(mem);
 }
+
+#[test]
+fn parameters_of_reads_the_lists_own_roots_not_the_last_thread_to_set_one() {
+    let _serial = crate::test_serial::lock();
+    let a = 0x2001 as super::super::This;
+    let b = 0x2002 as super::super::This;
+    set_for(a, true, 0, 0xAAAA_0000, false);
+    set_for(b, true, 0, 0xBBBB_0000, false);
+    // The global snapshot is whoever set last; the list's own view is its own.
+    assert_eq!(parameters(true), vec![(0, 0xBBBB_0000)]);
+    assert_eq!(parameters_of(a, true), vec![(0, 0xAAAA_0000)]);
+    assert_eq!(parameters_of(b, true), vec![(0, 0xBBBB_0000)]);
+    // A list that set nothing falls back to the snapshot.
+    assert_eq!(parameters_of(0x2003 as super::super::This, true), vec![(0, 0xBBBB_0000)]);
+}

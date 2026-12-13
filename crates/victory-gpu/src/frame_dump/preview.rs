@@ -207,8 +207,8 @@ fn read_u32s_checked(addr: u64, count: usize) -> Option<Vec<u32>> {
 /// for the first `PS_DeferredTextured` draw in the frame.
 pub(super) fn audit_material_chain(
     passes: &[PassRecord],
-    slot4: &HashMap<u64, Slot4Value>,
-    root_tables: &HashMap<u64, [u64; 3]>,
+    slot4: &rustc_hash::FxHashMap<u64, Slot4Value>,
+    root_tables: &rustc_hash::FxHashMap<u64, [u64; 3]>,
     pipes: &HashMap<u64, PipelineMeta>,
 ) -> String {
     let mut out = format!("[GBUFFER AUDIT] heap={:#x}\n", crate::list::heap_roots::start_addr());

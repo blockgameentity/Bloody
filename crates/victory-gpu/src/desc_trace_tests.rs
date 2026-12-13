@@ -73,3 +73,47 @@ fn describe_names_the_record_and_the_history() {
     assert!(text.contains(&format!("src {:#x}: ", s.at(0))), "{text}");
     crate::descriptor::forget(0x7777_0000);
 }
+
+/// Cost of one recorded stamp with `VICTORY_DUMP_VIEWS` set (every stamp of the title pays it,
+/// dumping or not): the old SipHash map + per-call thread hash against the Fx map + cached
+/// thread number. Prints ns per stamp (`--no-capture`); asserts only that the new one is not slower.
+#[test]
+fn recording_a_stamp_is_cheaper_than_the_sip_map_it_replaced() {
+    use std::time::Instant;
+    let _serial = crate::test_serial::lock();
+    let _t = Trace::on();
+    let s = Slots::new(4096);
+    let n = 400_000usize;
+    for i in 0..4096 {
+        note_stamp(s.at(i), "full");
+    }
+    let t = Instant::now();
+    for i in 0..n {
+        note_stamp(s.at(i % 4096), "memo");
+    }
+    let new_ns = t.elapsed().as_nanos() as f64 / n as f64;
+
+    // The old shape: std HashMap (SipHash), Vec per slot, a DefaultHasher thread number per call.
+    let old: Mutex<std::collections::HashMap<u64, Vec<Ev>>> = Mutex::new(std::collections::HashMap::new());
+    let old_thread = || {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::thread::current().id().hash(&mut h);
+        h.finish() & 0xffff
+    };
+    let t = Instant::now();
+    for i in 0..n {
+        let slot = s.at(i % 4096);
+        let ev = Ev { what: What::Stamp("memo", 0, 0), frame: 0, thread: old_thread() };
+        let mut g = old.lock();
+        let v = g.entry(slot).or_default();
+        v.retain(|e| !matches!(e.what, What::Stamp(..)));
+        if v.len() >= KEEP {
+            v.remove(0);
+        }
+        v.push(ev);
+    }
+    let old_ns = t.elapsed().as_nanos() as f64 / n as f64;
+    eprintln!("desc_trace stamp record: {new_ns:.0} ns/stamp (was {old_ns:.0} ns/stamp)");
+    assert!(new_ns <= old_ns * 1.2, "{new_ns} vs {old_ns}");
+}
