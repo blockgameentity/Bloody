@@ -37,15 +37,26 @@ pub(crate) fn widened(want: u32, soffset: u32) -> u32 {
 }
 
 impl Emitter<'_> {
-    /// `view` with its bound moved: `len' = min(want + soffset, reach)`.
-    pub(crate) fn view_excluding_soffset(&mut self, b: &mut Builder, view: View, soffset: Id) -> View {
+    /// `view` with its bound as the console checks it: `len' = min(want + soffset, reach)` when an SGPR
+    /// `soffset` is added (`VICTORY_SOFFSET_RANGE`), and for an access with no index (`idxen` off)
+    /// through a structured view (stamped stride > a dword) only `reach`: the V# is `OOB_SELECT` 1 and
+    /// checks the index alone (`VICTORY_BOUNDS_STRUCT_OFFEN`, as `load_bounds` does for loads).
+    pub(crate) fn view_console_bound(&mut self, b: &mut Builder, view: View, soffset: Option<Id>, idxen: bool) -> View {
         let (bool_, u32_) = (self.types.bool_, self.types.u32_);
-        let sum = b.iadd(u32_, view.want, soffset);
-        let wrapped = b.ult(bool_, sum, view.want);
-        let max = b.constant_u32(u32::MAX);
-        let widened = b.select(u32_, wrapped, max, sum);
-        let shorter = b.ult(bool_, widened, view.reach);
-        let len = b.select(u32_, shorter, widened, view.reach);
+        let mut len = view.len;
+        if let Some(soffset) = soffset.filter(|_| enabled()) {
+            let sum = b.iadd(u32_, view.want, soffset);
+            let wrapped = b.ult(bool_, sum, view.want);
+            let max = b.constant_u32(u32::MAX);
+            let widened = b.select(u32_, wrapped, max, sum);
+            let shorter = b.ult(bool_, widened, view.reach);
+            len = b.select(u32_, shorter, widened, view.reach);
+        }
+        if !idxen && super::load_bounds::structured_offen() {
+            let dword = b.constant_u32(4);
+            let structured = b.ugt(bool_, view.stamped, dword);
+            len = b.select(u32_, structured, view.reach, len);
+        }
         View { len, ..view }
     }
 }

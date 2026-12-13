@@ -29,7 +29,7 @@ pub(super) fn uav_first_mip(view: &[u32]) -> u32 {
 /// Computes `(first_byte_offset, view_byte_size, element_stride)` for a D3D12
 /// SRV (`unordered = false`) or UAV (`unordered = true`) buffer view descriptor.
 /// Returns `(0, total_size_u32, 0)` for non-buffer views or unknown formats.
-pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u32, u32) {
+pub(crate) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u32, u32) {
     if desc.len() < 9 || desc[1] != 1 {
         return (0, total_size.min(u64::from(u32::MAX)) as u32, 0);
     }

@@ -114,6 +114,8 @@ pub(crate) struct View {
     pub want: Id,
     /// Bytes from `base` inside the guard range holding it.
     pub reach: Id,
+    /// The stride the stamp wrote (0: none, a raw view).
+    pub stamped: Id,
 }
 
 impl Emitter<'_> {
@@ -187,6 +189,7 @@ impl Emitter<'_> {
             stride: b.select(u32_, none, default_stride, stamped),
             want: b.composite_extract(u32_, r, 3),
             reach: b.composite_extract(u32_, r, 4),
+            stamped,
         })
     }
 
