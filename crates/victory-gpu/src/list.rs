@@ -42,6 +42,7 @@ pub(crate) use stamp::{seal_of, SLOT_MARK};
 pub(crate) use stamp::stamp_slot as restamp_slot;
 pub(crate) mod table_cache;
 pub(crate) mod table_shared;
+mod table_store;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 
