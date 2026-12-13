@@ -256,13 +256,14 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     }
     let mut settled = true;
     let mut len = max_slots;
+    let mut zeros = 0u64;
     for i in 0..max_slots {
         let slot_addr = table_host + i * 32;
         // SAFETY: `slot_addr..slot_addr + 32` is readable (`max_slots_at`).
         let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
         if words[0] != 0x4549_5676 {
             if words == [0; 3] {
-                UNTAGGED_ZERO.fetch_add(1, Ordering::Relaxed);
+                zeros += 1;
                 continue;
             }
             // Stop at the first non-zero non-descriptor slot so a small table
@@ -274,6 +275,9 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
         }
+    }
+    if zeros != 0 {
+        UNTAGGED_ZERO.fetch_add(zeros, Ordering::Relaxed);
     }
     Scanned { settled, len }
 }
