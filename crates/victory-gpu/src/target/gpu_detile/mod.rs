@@ -291,6 +291,8 @@ pub(crate) fn try_detile_gpu(
                     fb_no_layout = FALLBACK_NO_LAYOUT.load(Relaxed),
                     fb_uncovered = FALLBACK_UNCOVERED.load(Relaxed),
                     fb_params = FALLBACK_PARAMS.load(Relaxed),
+                    batches = victory_vulkan::detile::batch_stats().0,
+                    pool_wait_us = victory_vulkan::detile::batch_stats().2,
                     "P5(b) GPU detile: textures detiled directly on GPU"
                 );
             }
