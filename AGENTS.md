@@ -214,6 +214,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   and the old behaviour), so a stamp never gets an image still uploading (that race existed between stamp threads).
   A resource release waits for a worker's claim (`prep::dying`). `VICTORY_TEX_PREP=0` no workers, `VICTORY_TEX_CLAIM=0`
   no claims. Check `tex_prep.{made,hit,stale,waits,wait_us,wait_expired}` and `t.texture.{heap-scan,tex-prep}-*`.
+- **Resolve numbering and hoisting, default on (2026-12-13, CPU-proved only; needs a re-warm).** `VICTORY_GVN_ROOT`
+  (`=0` old) numbers root-block loads and `resolve_table_view_root`/`ptr_check_root_reach` calls across stores;
+  `VICTORY_RESOLVE_LICM` (default `spec`, `=1` only blocks that run every iteration, `=0` off) hoists them out of loops,
+  now under a per-loop register cap `VICTORY_LICM_REGS` (default 96 dwords, `=off` none; `licm_pressure`: live-in dwords of
+  the loop and of every loop inside it). Under `VIEW_DIRECT` `VICTORY_GVN_SMEM`/`VICTORY_LICM_SMEM` find nothing (SMEM reads
+  are no guard calls any more) and stay opt-in. Static, wave 32, calls per hot-loop trip old -> new: `627e7923`
+  (Gather_Classified_0) 85 -> 0, `30c0886e`/`390928c0` 114 -> 0, `5b5e531f` (lightAtlas) 52 -> 0, `3476ab18` 4 -> 0,
+  `821d3abe`/`bb2eec6d`/`03cec562`/`7638ef47` 4 -> 0; SPIR-V instructions 0.0-1.9 % fewer. Hoist alone, without
+  `GVN_ROOT`, would keep 374 dwords live in Gather_0's outer loop (cap 96 trims it to 94); with both, 74. `VICTORY_LICM_TRACE=1`
+  prints `live_in_words` per loop. A GPU run must check register counts (pipeline executable properties) of those kernels.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining
