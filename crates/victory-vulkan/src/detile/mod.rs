@@ -8,9 +8,14 @@
 //! BDA source addresses (contiguous or scattered 64 KiB page tables) with zero
 //! CPU detiling and zero staging buffer copies.
 
+mod batch;
 mod buffers;
+mod combine;
+mod gens;
+mod record;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -70,7 +75,7 @@ struct DetileRunner {
     pipe_16b: vk::Pipeline,
     cmd_pool: vk::CommandPool,
     desc_pool: vk::DescriptorPool,
-    timeline: Timeline,
+    timeline: Arc<Timeline>,
     next: u64,
     free_cbs: Vec<vk::CommandBuffer>,
     in_flight: Vec<InFlight>,
@@ -85,6 +90,12 @@ struct DetileRunner {
 }
 
 static RUNNER: Mutex<Option<DetileRunner>> = Mutex::new(None);
+
+/// `(batches, textures, pool wait us)` of the batched path (`VICTORY_DETILE_BATCH=1`).
+pub fn batch_stats() -> (u64, u64, u64) {
+    let (b, t) = batch::batch_stats();
+    (b, t, batch::pool_wait_us())
+}
 
 /// Uploads (or returns the cached BDA of) a detile pattern table `[px..., py...]`.
 pub fn upload_pattern_table(
@@ -134,6 +145,9 @@ pub fn run_detile(
 ) -> Result<(), String> {
     if dispatches.is_empty() {
         return Ok(());
+    }
+    if batch::enabled() {
+        return batch::run(device, image, view_format, shaders, dispatches, page_bdas, keep_alive);
     }
     let mut guard = RUNNER.lock();
     let runner = get_or_init(&mut guard, device, shaders)?;
@@ -197,116 +211,34 @@ pub fn run_detile(
     let mut views = Vec::with_capacity(dispatches.len());
     let mut sets = Vec::with_capacity(dispatches.len());
 
-    let record_res = (|| -> Result<(), String> {
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: `cb` is freshly reset or allocated and exclusively owned here.
-        unsafe { runner.device.begin_command_buffer(cb, &begin) }
-            .map_err(|e| format!("vkBeginCommandBuffer (detile): {e}"))?;
-
-        let whole = image.whole();
-        let to_general = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::NONE)
-            .src_access_mask(vk::AccessFlags2::NONE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .image(image.handle())
-            .subresource_range(whole)];
-        let dep_in = vk::DependencyInfo::default().image_memory_barriers(&to_general);
-        // SAFETY: `cb` is recording and `image` is live.
-        unsafe {
-            runner.device.cmd_pipeline_barrier2(cb, &dep_in);
-            runner
-                .device
-                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
-        }
-
-        let layouts = [runner.set_layout];
-        for d in dispatches {
-            let sub = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .base_mip_level(d.mip)
-                .level_count(1)
-                .base_array_layer(d.layer)
-                .layer_count(1);
-            let view = ImageView::with_range_and_usage(
-                device,
-                image,
-                sub,
-                view_format,
-                vk::ImageUsageFlags::STORAGE,
-            )?;
-            let alloc = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(runner.desc_pool)
-                .set_layouts(&layouts);
-            // SAFETY: `desc_pool` is locked by `RUNNER` and has headroom.
-            let set = unsafe { runner.device.allocate_descriptor_sets(&alloc) }
-                .map_err(|e| format!("vkAllocateDescriptorSets (detile): {e}"))?[0];
-            let img_info = [vk::DescriptorImageInfo::default()
-                .image_view(view.handle())
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&img_info)];
-            let mut push = d.push_bytes;
-            if let Some((_, pt_bda)) = page_slot {
-                push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
-            }
-            // SAFETY: `set` and `view` are live; `views` keeps `view` alive until GPU finishes.
-            unsafe {
-                runner.device.update_descriptor_sets(&write, &[]);
-                runner.device.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    runner.pipe_layout,
-                    0,
-                    &[set],
-                    &[],
-                );
-                runner.device.cmd_push_constants(
-                    cb,
-                    runner.pipe_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    &push,
-                );
-                runner.device.cmd_dispatch(
-                    cb,
-                    d.width_blocks.div_ceil(8),
-                    d.height_blocks.div_ceil(8),
-                    1,
-                );
-            }
-            views.push(view);
-            sets.push(set);
-        }
-
-        let to_sampled = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            )
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-            .old_layout(vk::ImageLayout::GENERAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image(image.handle())
-            .subresource_range(whole)];
-        let dep_out = vk::DependencyInfo::default().image_memory_barriers(&to_sampled);
-        // SAFETY: `cb` is recording and `image` is live.
-        unsafe {
-            runner.device.cmd_pipeline_barrier2(cb, &dep_out);
-            runner
-                .device
-                .end_command_buffer(cb)
-                .map_err(|e| format!("vkEndCommandBuffer (detile): {e}"))?;
-        }
-        Ok(())
-    })();
+    let rctx = record::Ctx {
+        dev: &runner.device,
+        pipe_layout: runner.pipe_layout,
+        pipe,
+    };
+    let layouts = [runner.set_layout];
+    let (dev, pool) = (&runner.device, runner.desc_pool);
+    let mut alloc_set = || -> Result<vk::DescriptorSet, String> {
+        let alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        // SAFETY: `desc_pool` is locked by `RUNNER` and has headroom.
+        unsafe { dev.allocate_descriptor_sets(&alloc) }
+            .map(|v| v[0])
+            .map_err(|e| format!("vkAllocateDescriptorSets (detile): {e}"))
+    };
+    let record_res = record::record(
+        &rctx,
+        device,
+        cb,
+        image,
+        view_format,
+        dispatches,
+        page_slot.map(|(_, bda)| bda),
+        &mut alloc_set,
+        &mut views,
+        &mut sets,
+    );
 
     if let Err(e) = record_res {
         if !sets.is_empty() {
@@ -484,7 +416,7 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
         pipe_16b,
         cmd_pool,
         desc_pool,
-        timeline,
+        timeline: Arc::new(timeline),
         next: 0,
         free_cbs: Vec::new(),
         in_flight: Vec::new(),

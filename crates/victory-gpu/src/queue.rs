@@ -162,6 +162,10 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     if crate::fence_serial::on() {
         // SAFETY: as above.
         crate::fence_serial::submitted(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    } else if crate::overlap::policy().hold_writes {
+        // Held writes (`list::defer_write`) follow the GPU, in order with the fences.
+        // SAFETY: as above.
+        crate::fence_async::submitted(this as usize, unsafe { std::slice::from_raw_parts(lists, count as usize) });
     }
 }
 

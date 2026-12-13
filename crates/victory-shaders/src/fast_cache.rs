@@ -102,6 +102,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",
+    "VICTORY_GUARD_INLINE_LOOPS",
     "VICTORY_DEVMEM_BITMAP",
     "VICTORY_TEX_FEEDBACK",
     "VICTORY_LDS_EXACT",
@@ -113,7 +114,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RESOLVE_WRITE",
     "VICTORY_LICM_SMEM", "VICTORY_DEAD_CALLS",
     "VICTORY_SPARSE_DIRECT",
-    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
     // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
     "VICTORY_UNTAGGED",

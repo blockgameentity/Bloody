@@ -295,6 +295,7 @@ fn main() -> Result<()> {
     // be before the title's threads exist. Unset: nothing changes.
 
     victory_core::limit_arenas();
+    victory_core::arena::register_heap_numbers(victory_core::heap_sample::mi_numbers);
     victory_core::arena::register_heap_purge(|| {
         unsafe extern "C" {
             fn mi_collect(force: bool);

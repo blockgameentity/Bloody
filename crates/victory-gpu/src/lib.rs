@@ -32,6 +32,7 @@
 mod held;
 mod fence_serial;
 mod fence_async;
+mod overlap;
 mod buffer_dump;
 mod gpu_time;
 mod import_dedup;
@@ -39,6 +40,7 @@ mod isolator;
 mod file_at;
 mod host_os;
 mod maps;
+mod procmap;
 pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
 mod phys_run;
 mod phys;

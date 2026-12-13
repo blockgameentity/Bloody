@@ -109,6 +109,7 @@ const KEYED: &[&str] = &[
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",
+    "VICTORY_GUARD_INLINE_LOOPS",
     "VICTORY_DEVMEM_BITMAP",
     "VICTORY_TEX_FEEDBACK",
     "VICTORY_DESC_HEAP",
@@ -131,7 +132,7 @@ const KEYED: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
     // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
     "VICTORY_UNTAGGED",

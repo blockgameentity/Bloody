@@ -153,6 +153,7 @@ pub(crate) fn try_detile_gpu(
     if !enabled() {
         return false;
     }
+    let _gpu_detile = crate::counters::time(crate::counters::Stage::GpuDetile);
     let d = image.description();
     if !d.is_2d() || !d.block_view_compatible {
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
@@ -265,7 +266,8 @@ pub(crate) fn try_detile_gpu(
             (!pins.is_empty()).then(|| Box::new(pins.clone()) as Box<dyn Send>),
         ),
     };
-    match victory_vulkan::detile::run_detile(
+    let running = crate::counters::time(crate::counters::Stage::DetileRun);
+    let ran = victory_vulkan::detile::run_detile(
         device,
         image,
         view_format,
@@ -273,7 +275,9 @@ pub(crate) fn try_detile_gpu(
         &dispatches,
         page_bdas,
         keep_alive,
-    ) {
+    );
+    running.done();
+    match ran {
         Ok(()) => {
             let n = DONE.fetch_add(1, Relaxed) + 1;
             let scat = if scattered {
@@ -291,6 +295,8 @@ pub(crate) fn try_detile_gpu(
                     fb_no_layout = FALLBACK_NO_LAYOUT.load(Relaxed),
                     fb_uncovered = FALLBACK_UNCOVERED.load(Relaxed),
                     fb_params = FALLBACK_PARAMS.load(Relaxed),
+                    batches = victory_vulkan::detile::batch_stats().0,
+                    pool_wait_us = victory_vulkan::detile::batch_stats().2,
                     "P5(b) GPU detile: textures detiled directly on GPU"
                 );
             }

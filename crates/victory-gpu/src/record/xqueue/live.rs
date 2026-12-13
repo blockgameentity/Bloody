@@ -141,6 +141,11 @@ impl<P: Send + 'static> Live<P> {
         told
     }
 
+    /// Where `queue` stands (see `Model::position`): `None` while it is held.
+    pub fn position(&self, queue: QueueId) -> Option<Point> {
+        self.state.lock().model.position(queue)
+    }
+
     /// `Wait`, the fence holding `cpu` now.
     pub fn wait(&'static self, queue: QueueId, fence: FenceId, value: u64, cpu: u64) {
         let mut st = self.state.lock();

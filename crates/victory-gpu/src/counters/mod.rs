@@ -86,13 +86,17 @@ pub enum Stage {
     /// `table_cache::stamp_table`: one root table scan, every slot (memo hits
     /// included; `stamp` times only the slots that go the whole way).
     TableStamp,
+    /// `gpu_detile::try_detile_gpu`: source resolve, tables, and the `run_detile` call.
+    GpuDetile,
+    /// ... of which `victory_vulkan::detile::run_detile`: the runner lock, views and sets, recording and `vkQueueSubmit2`.
+    DetileRun,
 }
 
-const STAGES: usize = 24;
+const STAGES: usize = 26;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
     "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
-    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp",
+    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run",
 ];
 /// Rows of thread names kept; the last row is shared by every thread past the
 /// others and is dumped as [`OVERFLOW_NAME`]. (64 was too few: a world load

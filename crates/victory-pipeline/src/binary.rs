@@ -136,7 +136,7 @@ impl BinaryStore {
     pub fn read(&self, driver: &Driver, key: &[u8]) -> Lookup {
         let Some(path) = self.path_for(driver, key) else { return Lookup::Miss };
         let Ok(bytes) = fs::read(&path) else { return Lookup::Miss };
-        match Entry::decode(&bytes, key) {
+        match Entry::decode_owned(bytes, key) {
             Ok(entry) => {
                 if let Ok(f) = fs::File::options().write(true).open(&path) {
                     let _ = f.set_modified(SystemTime::now());
