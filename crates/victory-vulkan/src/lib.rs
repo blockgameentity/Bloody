@@ -115,6 +115,7 @@ pub mod texture;
 pub mod timestamps;
 pub mod translate;
 pub mod upload;
+pub mod waitstat;
 /// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
 pub mod warm;
 pub mod wg_fold;

@@ -90,6 +90,8 @@ struct DetileRunner {
 }
 
 static RUNNER: Mutex<Option<DetileRunner>> = Mutex::new(None);
+/// Waits for [`RUNNER`] (`lock.detile_runner.*`).
+pub(super) static RUNNER_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("detile_runner");
 
 /// `(batches, textures, pool wait us)` of the batched path (`VICTORY_DETILE_BATCH=1`).
 pub fn batch_stats() -> (u64, u64, u64) {
@@ -117,7 +119,7 @@ pub fn upload_pattern_table(
             return Ok(bda);
         }
     }
-    let mut guard = RUNNER.lock();
+    let mut guard = RUNNER_WAIT.lock(&RUNNER);
     let runner = get_or_init(&mut guard, device, shaders)?;
     if let Some(&bda) = runner.tables.get(words) {
         if fast {
@@ -219,7 +221,7 @@ fn run_inner(
     if batch::enabled() {
         return batch::run(device, image, view_format, shaders, dispatches, page_bdas, keep_alive, in_place);
     }
-    let mut guard = RUNNER.lock();
+    let mut guard = RUNNER_WAIT.lock(&RUNNER);
     let runner = get_or_init(&mut guard, device, shaders)?;
     let pipe = match view_format {
         vk::Format::R8_UINT => runner.pipe_1b,

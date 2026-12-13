@@ -403,7 +403,8 @@ impl super::create::Device {
     /// it for that call and no longer. It is not re-entrant, so nothing may
     /// hold it while calling a function that takes it.
     pub fn queue_access(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.queue_access.lock()
+        static WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("queue_access");
+        WAIT.lock(&self.queue_access)
     }
 
     /// The primary graphics/compute queue family index (alias for [`Self::queue_family`]).

@@ -91,13 +91,23 @@ pub enum Stage {
     GpuDetile,
     /// ... of which `victory_vulkan::detile::run_detile`: the runner lock, views and sets, recording and `vkQueueSubmit2`.
     DetileRun,
+    /// `placed_texture_cached`: the `PLACED_SLOTS` lookup and its hazard/target checks (b17: ~480 ms/frame of `bind_placed` was in no timer).
+    PlacedCached,
+    /// `make_placed_texture`: `sampled_placed_view`, the image and view of a placed texture (holds `texture`).
+    PlacedView,
+    /// ... `record_slot_view` + `update_sampled_raw`: writing the Set 1 descriptor.
+    SlotBind,
+    /// ... `note_bound_slot` (the owning target's slot list, under `TARGETS`).
+    NoteBound,
+    /// ... the `PLACED_SLOTS` entry insert and `placed_volatile::made`.
+    PlacedMap,
 }
 
-const STAGES: usize = 26;
+const STAGES: usize = 31;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
     "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
-    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run",
+    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run", "placed_cached", "placed_view", "slot_bind", "note_bound", "placed_map",
 ];
 /// Rows of thread names kept; the last row is shared by every thread past the
 /// others and is dumped as [`OVERFLOW_NAME`]. (64 was too few: a world load
@@ -336,6 +346,11 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("null_binds.compute".into(), null[1]));
     out.push(("stamp.calls".into(), STAMP_CALLS.iter().map(|c| c.0.load(Relaxed)).sum()));
     out.extend(victory_core::pagecache::fields());
+    victory_vulkan::waitstat::fields(&mut out);
+    let (batches, textures, pool_wait_us) = victory_vulkan::detile::batch_stats();
+    out.push(("detile_batch.batches".into(), batches));
+    out.push(("detile_batch.textures".into(), textures));
+    out.push(("detile_batch.pool_wait_us".into(), pool_wait_us));
     IMAGES.fields("image", &mut out);
     PLACED_RING.fields("placed", &mut out);
     SAMPLED_RING.fields("sampled", &mut out);
