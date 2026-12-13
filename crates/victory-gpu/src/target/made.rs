@@ -523,6 +523,8 @@ mod tests {
         note_bind(Side::Sampled, written, 0x70_0000, &desc, "test");
         assert_eq!(memory_changed(0x70_0000, 0x70_0100), 1);
         assert_eq!(memory_changed(0x71_0000, 0x71_0100), 1);
+        // Past the dirty quiet time (`target::dirty`, 40 ms): a mark is taken only once writes stop.
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(!hazard_stale(written), "the GPU wrote it: keep the image");
         assert!(hazard_stale(plain), "a CPU-made image is remade");
         crate::hazard::forget(written);
@@ -539,6 +541,7 @@ mod tests {
         assert_eq!(memory_changed(0x2000, 0x3000), 0, "beside both");
         assert!(!stale(7));
         assert_eq!(memory_changed(0x1800, 0x1900), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(stale(7), "marked");
         assert!(!stale(7), "taken once");
         assert!(!stale(8));
