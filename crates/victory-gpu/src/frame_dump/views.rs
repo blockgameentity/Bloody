@@ -81,7 +81,7 @@ fn cb_words() -> Option<usize> {
 
 /// The words line of [`cb_words`] for the buffer at title address `host` (`full` bytes), `n` words at most.
 fn cb_line(host: u64, full: Option<u64>, n: usize) -> String {
-    let n = n.min(full.map_or(n, |f| (f / 4) as usize)).min(512);
+    let n = n.min(full.map_or(n, |f| (f / 4) as usize)).min(2048);
     let Some(w) = super::preview::read_words(host, n) else { return "        words: unreadable\n".to_owned() };
     let mut out = String::new();
     for (k, chunk) in w.chunks(4).enumerate() {
