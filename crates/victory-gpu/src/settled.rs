@@ -166,8 +166,10 @@ fn on_present_timed(frame: u64, shown: Option<usize>) {
     let base = std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
     let dir = base.join(format!("at-{due:.0}"));
     let _ = std::fs::create_dir_all(&dir);
-    crate::screenshot::dump_pass_targets(queue.device(), &dir, frame, shown);
-    tracing::info!(frame, at_s = format_args!("{now:.1}"), dir = %dir.display(), "VICTORY_DUMP_AT: pass targets written");
+    let shown_dir = dir.clone();
+    crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
+        tracing::info!(frame, at_s = format_args!("{now:.1}"), dir = %shown_dir.display(), "VICTORY_DUMP_AT: pass targets written");
+    });
     pending_line("dump", frame);
 }
 
@@ -200,8 +202,9 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         drop(guard);
         if let Some(queue) = crate::record::shared() {
             let dir = std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
-            crate::screenshot::dump_pass_targets(queue.device(), &dir, frame, shown);
-            tracing::info!(frame, "VICTORY_DUMP_AT=settled: pass targets written");
+            crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
+                tracing::info!(frame, "VICTORY_DUMP_AT=settled: pass targets written");
+            });
             pending_line("dump", frame);
         }
     }

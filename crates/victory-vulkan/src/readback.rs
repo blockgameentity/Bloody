@@ -27,15 +27,11 @@
 
 use ash::vk;
 
-use crate::buffer::{Buffer, Usage};
-use crate::command::Barrier;
 use crate::device::Device;
-use crate::footprint::ALIGNMENT;
 use crate::heap::Heap;
 use crate::image::Image;
-use crate::resource::{Class, HEAP_ALIGNMENT};
-use crate::sync::Fence;
-use crate::upload::{byte_size, copy_for};
+use crate::resource::Class;
+use crate::upload::byte_size;
 
 /// Per-pixel float diagnostics collected during HDR (`R32G32B32A32_SFLOAT` /
 /// `R16G16B16A16_SFLOAT`) readback before tone-mapping clamps them to RGBA8.
@@ -145,76 +141,22 @@ fn read_image_rgba_in_stats(
     image: &Image,
     current: vk::ImageLayout,
 ) -> Result<(u32, u32, Vec<u8>, FloatStats), String> {
-    let extent = sub_extent(image);
-    let (width, height) = (extent.width, extent.height);
-    if width == 0 || height == 0 {
-        return Err(format!("a {width}x{height} image has no pixels to read"));
-    }
-    if !image
-        .description()
-        .usage
-        .contains(vk::ImageUsageFlags::TRANSFER_SRC)
-    {
-        return Err(format!(
-            "a {width}x{height} {:?} image was not created with TRANSFER_SRC, so nothing can copy \
-             out of it",
-            image.format()
-        ));
-    }
-    // One channel order per format, decided once: a `B8G8R8A8` texel is the
-    // same four bytes with red and blue the other way round, and every other
-    // 8-bit format is not a picture this can name.
-    let format = image.format();
-    // The console's HDR intermediate is four floats a texel, so it takes the
-    // float decode below rather than the byte-for-byte path: a linear buffer
-    // written out as eight-bit channels is either black (anything under
-    // 1/255) or white (anything over one), which is exactly the flat colour a
-    // screenshot exists to rule out.
-    let floats = matches!(
-        format,
-        vk::Format::R32G32B32A32_SFLOAT | vk::Format::R16G16B16A16_SFLOAT
-    );
-    let packed_rgb10a2 = format == vk::Format::A2B10G10R10_UNORM_PACK32;
-    let swizzle = match format {
-        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => false,
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => true,
-        _ if floats || packed_rgb10a2 => false,
-        other => {
-            return Err(format!(
-                "read_image_rgba: {other:?} is not an RGBA format, so its bytes are not pixels"
-            ));
-        }
-    };
-    let size = byte_size(image.format(), width, height)
-        .ok_or_else(|| format!("{:?} has no known byte size", image.format()))?;
-
+    let RgbaPlan { width, height, size } = rgba_plan(image)?;
     // Vulkan 1.4 `hostImageCopy` avoids staging allocation + queue submit for
     // small/medium images, while huge 4K HDR targets (132 MiB) are far faster
     // via GPU DMA detiling (`staged_readback`: ~50 ms vs ~9 s CPU deswizzle).
+    // The host path waits for the whole queue (`vkQueueWaitIdle`): fine for a
+    // replay or a test, never for a title thread (`target::shown` uses `begin_rgba`).
     const HOST_COPY_MAX_BYTES: u64 = 4 << 20;
     let copied = if size <= HOST_COPY_MAX_BYTES
         && device.extensions.host_image_copy
-        && image
-            .description()
-            .usage
-            .contains(vk::ImageUsageFlags::HOST_TRANSFER)
+        && image.description().usage.contains(vk::ImageUsageFlags::HOST_TRANSFER)
     {
         host_readback(device, image, current, size as usize)?
     } else {
         staged_readback(device, image, current, width, height, size)?
     };
-    let (mut rgba, float_stats) = if floats {
-        float_rgba(format, &copied)
-    } else if packed_rgb10a2 {
-        (rgb10a2_rgba(&copied), FloatStats::default())
-    } else {
-        (copied, FloatStats::default())
-    };
-    if swizzle {
-        for texel in rgba.chunks_exact_mut(4) {
-            texel.swap(0, 2);
-        }
-    }
+    let (rgba, float_stats) = decode_copied(image.format(), copied)?;
     Ok((width, height, rgba, float_stats))
 }
 
@@ -302,132 +244,83 @@ fn staged_readback_aspect(
     size: u64,
     aspect: vk::ImageAspectFlags,
 ) -> Result<Vec<u8>, String> {
-    // function returns; `Heap` has no `Drop` that frees, which is why the
-    // `destroy` below is not optional.
-    // One heap alignment on top of the pixels: `Heap` starts its cursor one
-    // alignment past zero, so a heap of exactly the image's size has no room
-    // for the buffer in it, and a small texture would fail rather than read.
-    let mut staging = staging(device, size.saturating_add(HEAP_ALIGNMENT))?;
-    // SAFETY: the heap was allocated on this device and nothing else refers
-    // to it; the buffer lives in a scope that ends before the heap is
-    // destroyed.
-    let buffer = unsafe {
-        Buffer::new(
-            device.device(),
-            &staging,
-            size,
-            // The floor a copy's offset must meet, not the heap's page size:
-            // a 64 KiB-aligned buffer is one the small heaps above cannot hold.
-            ALIGNMENT,
-            Usage {
-                transfer: true,
-                ..Usage::default()
-            },
-        )
-    }?;
-    let mut in_flight: Option<Fence> = None;
-    let result = (|| -> Result<Vec<u8>, String> {
-        let pool = device.pool()?;
-        let mut commands = pool.buffer()?;
-        commands.begin()?;
-        // `GENERAL` in, `TRANSFER_SRC_OPTIMAL` for the copy: a layout
-        // transition named with the stages on each side, so the copy cannot
-        // read before the preceding writes are visible.
-        commands.barrier(&[Barrier::Image {
-            image: image.handle(),
-            aspect: image.aspects(),
-            from: current,
-            to: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            src: vk::PipelineStageFlags2::ALL_COMMANDS,
-            dst: vk::PipelineStageFlags2::TRANSFER,
-            src_access: crate::command::ALL_WRITES,
-            dst_access: vk::AccessFlags2::TRANSFER_READ,
-        }]);
-        // `copy_for` states the whole of mip 0, layer 0, tightly packed: the
-        // buffer holds the image with no padding, which is what makes the
-        // read below a straight `to_vec`.
-        let mut copy = [copy_for(width, height)];
-        copy[0].image_subresource.mip_level = current_sub().0;
-        copy[0].image_subresource.base_array_layer = current_sub().1;
-        copy[0].image_subresource.aspect_mask = aspect;
-        // SAFETY: recording is open; the image is in the transfer source
-        // layout the barrier just put it in and asks for `TRANSFER_SRC`
-        // (checked above); the destination buffer asks for `TRANSFER_DST`
-        // and is large enough for the tight extent; `copy` outlives the call.
-        unsafe {
-            commands.device().cmd_copy_image_to_buffer(
-                commands.raw(),
-                image.handle(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                buffer.handle(),
-                &copy,
-            )
-        };
-        // Back to `GENERAL`, so a caller that samples or renders into the
-        // image next is not reading a layout this left behind.
-        commands.barrier(&[Barrier::Image {
-            image: image.handle(),
-            aspect: image.aspects(),
-            from: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            to: vk::ImageLayout::GENERAL,
-            src: vk::PipelineStageFlags2::TRANSFER,
-            dst: vk::PipelineStageFlags2::ALL_COMMANDS,
-            src_access: vk::AccessFlags2::TRANSFER_READ,
-            dst_access: crate::command::ALL_READS,
-        }]);
-        commands.end()?;
-        // A fence rather than `vkDeviceWaitIdle`: only this submission has
-        // to finish, and the wait is what makes the buffer's bytes readable.
-        let fence = Fence::new(device)?;
-        device.submit(&commands, &[], &[], fence.handle())?;
-        in_flight = Some(fence);
-        let fence = in_flight.as_ref().expect("just stored");
-        // A *bounded* wait, not `vkWaitForFences(u64::MAX)`.
-        //
-        // Measured on this tree: the submission is accepted and the capture is
-        // written, but an unbounded wait on its fence loses the device --
-        // `VICTORY_READBACK_TEST=nofence` ran the same soak with no loss at
-        // all. So the wait is polled with a ceiling and a stall timer of its
-        // own: a fence that never signals is reported as such, with the device
-        // still alive, instead of taking the whole run down with it.
-        let started = std::time::Instant::now();
-        const CEILING: std::time::Duration = std::time::Duration::from_millis(2000);
-        loop {
-            match fence.signalled_now() {
-                Ok(true) => {
-                    in_flight = None;
-                    break;
-                }
-                Ok(false) => {}
-                Err(why) => return Err(format!("a readback fence: {why}")),
-            }
-            if started.elapsed() > CEILING {
-                return Err(format!(
-                    "the readback's submission has not finished after {CEILING:?}: the copy is \
-                     skipped rather than waited for, which is what loses the device"
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        // SAFETY: the submission that wrote the buffer has finished, and
-        // nothing else reads or writes this range.
-        unsafe { buffer.read(0, size as usize) }
-    })();
-    if let Some(pending_fence) = in_flight {
-        // Never free staging memory or the buffer while the submitted readback
-        // command buffer's fence has not signalled (timeout or device hang).
-        std::mem::forget(pending_fence);
-        std::mem::forget(buffer);
-        std::mem::forget(staging);
-        return result;
+    // Bounded: an unbounded wait on this fence once lost the device
+    // (`VICTORY_READBACK_TEST=nofence`), so a copy that does not finish in
+    // 2 s is skipped and its memory leaked rather than waited for.
+    crate::readback_async::begin(device, image, current, current_sub(), (width, height), size, aspect)?
+        .wait_bounded(std::time::Duration::from_millis(2000))
+}
+
+/// What an RGBA readback of `image` (at the thread's subresource) needs.
+pub struct RgbaPlan {
+    pub width: u32,
+    pub height: u32,
+    pub size: u64,
+}
+
+/// Checks `image` can be read as RGBA and says how many bytes the copy is.
+pub fn rgba_plan(image: &Image) -> Result<RgbaPlan, String> {
+    let extent = sub_extent(image);
+    let (width, height) = (extent.width, extent.height);
+    if width == 0 || height == 0 {
+        return Err(format!("a {width}x{height} image has no pixels to read"));
     }
-    // The heap's memory is freed only after the buffer that was bound into
-    // it is dropped, so its `Drop` runs first.
-    drop(buffer);
-    // SAFETY: the device is the one the heap was allocated on, the GPU work
-    // is finished (the fence above), and nothing else uses the memory.
-    unsafe { staging.destroy(device.device()) };
-    result
+    if !image.description().usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        return Err(format!("a {width}x{height} {:?} image was not created with TRANSFER_SRC", image.format()));
+    }
+    decode_kind(image.format())?;
+    let size = byte_size(image.format(), width, height).ok_or_else(|| format!("{:?} has no known byte size", image.format()))?;
+    Ok(RgbaPlan { width, height, size })
+}
+
+/// Submits the RGBA copy of the thread's subresource and returns at once (never waits).
+pub fn begin_rgba(
+    device: &Device,
+    image: &Image,
+    current: vk::ImageLayout,
+) -> Result<(crate::readback_async::Pending, RgbaPlan), String> {
+    let plan = rgba_plan(image)?;
+    let p = crate::readback_async::begin(
+        device,
+        image,
+        current,
+        current_sub(),
+        (plan.width, plan.height),
+        plan.size,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    Ok((p, plan))
+}
+
+/// `(floats, packed_rgb10a2, swizzle)` for a format a screenshot can decode.
+fn decode_kind(format: vk::Format) -> Result<(bool, bool, bool), String> {
+    let floats = matches!(format, vk::Format::R32G32B32A32_SFLOAT | vk::Format::R16G16B16A16_SFLOAT);
+    let packed = format == vk::Format::A2B10G10R10_UNORM_PACK32;
+    let swizzle = match format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => false,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => true,
+        _ if floats || packed => false,
+        other => return Err(format!("read_image_rgba: {other:?} is not an RGBA format, so its bytes are not pixels")),
+    };
+    Ok((floats, packed, swizzle))
+}
+
+/// The copied bytes of an image of `format` as RGBA8 (floats tone-mapped, BGRA swizzled).
+pub fn decode_copied(format: vk::Format, copied: Vec<u8>) -> Result<(Vec<u8>, FloatStats), String> {
+    let (floats, packed, swizzle) = decode_kind(format)?;
+    let (mut rgba, stats) = if floats {
+        float_rgba(format, &copied)
+    } else if packed {
+        (rgb10a2_rgba(&copied), FloatStats::default())
+    } else {
+        (copied, FloatStats::default())
+    };
+    if swizzle {
+        for texel in rgba.chunks_exact_mut(4) {
+            texel.swap(0, 2);
+        }
+    }
+    Ok((rgba, stats))
 }
 
 /// Unpacks `A2B10G10R10_UNORM_PACK32` (DXGI `R10G10B10A2_UNORM`, format 64)

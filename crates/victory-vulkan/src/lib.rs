@@ -75,6 +75,7 @@ pub mod presenter;
 pub mod query;
 pub mod raster;
 pub mod readback;
+pub mod readback_async;
 pub mod readback_grid;
 pub mod resource;
 pub mod robust;

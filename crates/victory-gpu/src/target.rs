@@ -138,6 +138,7 @@ mod refused;
 mod shaped;
 pub(crate) mod residency;
 pub(crate) mod shown;
+pub(crate) mod shown_async;
 mod storage;
 pub(crate) mod texsrc;
 pub(crate) mod tex_modes;
@@ -160,7 +161,7 @@ pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &Resour
 
 pub(crate) use shown::{
     RgbaSummary, format_name, key_of_image, last_pass_area, set_last_color, set_last_color_sub,
-    source as shown_source, write_pass_png_summary, write_png, write_png_of, write_png_summary,
+    source as shown_source,
 };
 
 /// How many were made and how many could not be, for a run's report: a
