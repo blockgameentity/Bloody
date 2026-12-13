@@ -120,6 +120,14 @@ impl Window {
     fn flush(&self, reqs: &[Req]) -> Result<(), vk::Result> {
         let mut st = self.inner.lock();
         self.drain_locked(&mut st);
+        // A memory with a deferred release that is bound again: its old pages go now (after the mark the
+        // retract took), or the deferred release would later unbind the new pages.
+        for owner in reqs.iter().map(|r| r.owner).collect::<std::collections::BTreeSet<_>>() {
+            if let Some(mark) = st.unbinds.take(owner) {
+                let ranges = st.books.release_all(owner);
+                self.unbind(&ranges, Some(mark));
+            }
+        }
         let todo: Vec<&Req> = reqs.iter().filter(|r| !(r.typed && st.books.is_bound(r.off, r.len, r.owner, r.memory_offset))).collect();
         COUNT[REPEAT].fetch_add((reqs.len() - todo.len()) as u64, Relaxed);
         if todo.is_empty() {
