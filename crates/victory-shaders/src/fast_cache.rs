@@ -181,6 +181,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SOFFSET_RANGE",
     // `0`: a load through a root-parameter table resolves it by loaded address, not by slot (`emitter/load_bounds.rs`).
     "VICTORY_BOUNDS_ROOT",
+    // `1`: a by-slot descriptor resolve checks its table slot against the table's reach, one hoistable call per slot (`emitter/table_reach.rs`).
+    "VICTORY_TABLE_REACH",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

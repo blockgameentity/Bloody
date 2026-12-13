@@ -164,14 +164,22 @@ impl Emitter<'_> {
     ) -> Result<View, Error> {
         // A table that is a root parameter is named by its block slot, so the call's operands
         // are constants (`ptr_check_root_reach`'s argument); a register-built one by its value.
+        let mut root_slot = None;
         let (fn_slot, table) = match self.parameter_slot(table_addr.param) {
-            Ok(slot) if Self::bounded_root(table_addr) => (&mut self.helpers.resolve_view_root, b.constant_u32(slot)),
+            Ok(slot) if Self::bounded_root(table_addr) => {
+                root_slot = Some(slot);
+                (&mut self.helpers.resolve_view_root, b.constant_u32(slot))
+            }
             _ => {
                 let table_u64 = self.base_address(b, inst, table_addr)?;
                 (&mut self.helpers.resolve_view, table_u64)
             }
         };
         let fn_id = *fn_slot.get_or_insert_with(|| b.id());
+        let reach = match root_slot {
+            Some(slot) if self.table_reach_on() => Some(self.root_reach(b, slot)),
+            _ => None,
+        };
         let table_off = self.byte_offset(b, table_addr)?;
         let by_len = b.constant_bool(by_len);
         let fallback = b.constant_bool(fallback);
@@ -179,7 +187,10 @@ impl Emitter<'_> {
         let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
         // The default stride is applied here, not in the helper, so every width's access
         // through one view shares one call (`gvn` numbers calls by their operands).
-        let r = b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len]);
+        let r = match reach {
+            Some(reach) => b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len, reach]),
+            None => b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len]),
+        };
         let stamped = b.composite_extract(u32_, r, 2);
         let zero = b.constant_u32(0);
         let none = b.iequal(self.types.bool_, stamped, zero);
@@ -384,8 +395,9 @@ impl Emitter<'_> {
         let (bool_, u32_, u64_) = (self.types.bool_, self.types.u32_, b.int(64, false));
         let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
         let (name, first) = if by_slot { ("resolve_table_view_root", u32_) } else { ("resolve_table_view", u64_) };
-        let (function, params) =
-            b.function_with_params_at(fn_id, name, ret_ty, &[first, u32_, bool_, bool_], self.helper_control());
+        let with_reach = by_slot && self.table_reach_on();
+        let sig: &[Id] = if with_reach { &[first, u32_, bool_, bool_, u32_] } else { &[first, u32_, bool_, bool_] };
+        let (function, params) = b.function_with_params_at(fn_id, name, ret_ty, sig, self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let [table, table_off, fallback, by_len] = [params[0], params[1], params[2], params[3]];
@@ -409,7 +421,11 @@ impl Emitter<'_> {
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
         let live = b.uge(bool_, table_u64, min_addr);
         // Reads tag (+0), byte_len (+12), dev_addr (+16..+24) and stride (+24..+28).
-        let inside = self.ptr_check_admits(b, PtrCheck, table_u64, table_off, 28);
+        let inside = if with_reach {
+            self.table_slot_fits(b, table_off, params[4])
+        } else {
+            self.ptr_check_admits(b, PtrCheck, table_u64, table_off, 28)
+        };
         let ok = b.logical_and(bool_, live, inside);
         let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
         let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
