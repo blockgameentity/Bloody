@@ -457,6 +457,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) root_srvs: Vec<u8>,
     /// The SPIR-V boolean each of structurisation's diagrams denotes.
     pub(crate) diagrams: lanes::Diagrams,
+    /// Bool-variable loads of this block (`VICTORY_EXEC_SSA`): one `OpLoad` per variable and block.
+    pub(crate) bool_loads: HashMap<Id, Id>,
     /// The `GLSL.std.450` set, for the instructions core SPIR-V lacks.
     pub(crate) glsl_set: Id,
     /// The first instruction the emitter could not translate.
@@ -718,6 +720,7 @@ impl<'a> Emitter<'a> {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             diagrams: lanes::Diagrams::default(),
+            bool_loads: HashMap::default(),
             glsl_set: Id(0),
             gap: None,
             hazard_at: 0,
@@ -1271,6 +1274,7 @@ impl<'a> Emitter<'a> {
                 self.block = label;
                 self.returned = false;
                 self.diagrams.clear();
+                self.bool_loads.clear();
                 self.clear_ssa();
                 self.block_body(b, i);
             }

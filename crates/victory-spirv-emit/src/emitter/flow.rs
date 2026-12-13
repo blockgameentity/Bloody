@@ -99,6 +99,7 @@ impl<'a> Emitter<'a> {
                         NormKind::Block(ir_idx) => {
                             self.returned = false;
                             self.diagrams.clear();
+                            self.bool_loads.clear();
                             self.block_body(b, ir_idx);
                         }
                         NormKind::SetExitVar { var_idx, val } => {

@@ -114,6 +114,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_REGS",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
+    // `0`: lane-condition diagrams keep their `OpSelect` chains and per-use bool loads (`emitter/lanes.rs`).
+    "VICTORY_EXEC_SSA",
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",

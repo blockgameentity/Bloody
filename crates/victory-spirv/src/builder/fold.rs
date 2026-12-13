@@ -28,7 +28,7 @@ impl Builder {
     }
 
     /// The value of a boolean constant.
-    fn bool_of(&self, id: Id) -> Option<bool> {
+    pub fn bool_of(&self, id: Id) -> Option<bool> {
         if self.declared.bool_true == Some(id) {
             Some(true)
         } else if self.declared.bool_false == Some(id) {
