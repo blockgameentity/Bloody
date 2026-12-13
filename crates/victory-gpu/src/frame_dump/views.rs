@@ -94,6 +94,72 @@ fn cb_line(host: u64, full: Option<u64>, n: usize) -> String {
     out
 }
 
+/// Output caps of one dump (a dump with `VICTORY_DUMP_CB_WORDS=1100` reached 614 MB in b22d: 22k buffers
+/// x 275 lines, mostly the same buffers under every table). `VICTORY_DUMP_CB_BUDGET_KIB` (4096) bounds the
+/// words text, `VICTORY_DUMP_VIEWS_BUDGET_KIB` (16384) the whole `[VIEWS]` text; past a budget lines are
+/// summaries and the counters say how much was left out.
+#[derive(Default)]
+pub(crate) struct Caps {
+    cb_used: usize,
+    views_used: usize,
+    /// `(host address, words)` -> ordinal of the view block that printed them first.
+    seen: FxHashMap<(u64, usize), u32>,
+    pub cb_printed: u64,
+    pub cb_same: u64,
+    pub cb_over: u64,
+    pub views_over: u64,
+    blocks: u32,
+}
+
+/// What to do with one buffer's words.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CbPlan {
+    Print,
+    Same(u32),
+    Over,
+}
+
+fn budget(var: &str, default_kib: usize) -> usize {
+    std::env::var(var).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_kib) * 1024
+}
+
+impl Caps {
+    /// Decides for `(host, n)` words given the current block ordinal; `Print` charges `cost` bytes.
+    pub(crate) fn plan_cb(&mut self, host: u64, n: usize, cost: usize, cap: usize) -> CbPlan {
+        if let Some(&k) = self.seen.get(&(host, n)) {
+            self.cb_same += 1;
+            return CbPlan::Same(k);
+        }
+        if self.cb_used + cost > cap {
+            self.cb_over += 1;
+            return CbPlan::Over;
+        }
+        self.cb_used += cost;
+        self.cb_printed += 1;
+        self.seen.insert((host, n), self.blocks);
+        CbPlan::Print
+    }
+}
+
+static CAPS: Mutex<Option<Caps>> = Mutex::new(None);
+
+/// The `[VIEWS]` cost line of the dump (appended by `present`): blocks, memo, and what the caps left out.
+pub(super) fn cost_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g = CAPS.lock();
+    let c = g.as_ref();
+    format!(
+        "dump views: described={} memo_hits={} cb_words printed={} same={} over_budget={} views_blocks_over_budget={}
+",
+        DESCRIBED.load(Relaxed),
+        MEMO_HITS.load(Relaxed),
+        c.map_or(0, |c| c.cb_printed),
+        c.map_or(0, |c| c.cb_same),
+        c.map_or(0, |c| c.cb_over),
+        c.map_or(0, |c| c.views_over),
+    )
+}
+
 /// The view slots of the root tables `r012` (`[r0, r1, r2]` host addresses), one line each.
 pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
     let mut out = format!("    [VIEWS] {label}\n");
@@ -139,14 +205,24 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             out.push_str(&line);
             out.push('\n');
             if let (Some(h), Some(n)) = (host, cb_words()) {
-                out.push_str(&cb_line(h, full, n));
+                let n = n.min(full.map_or(n, |f| (f / 4) as usize)).min(2048);
+                let plan = CAPS.lock().get_or_insert_with(Caps::default).plan_cb(h, n, n * 30, budget("VICTORY_DUMP_CB_BUDGET_KIB", 4096));
+                match plan {
+                    CbPlan::Print => out.push_str(&cb_line(h, full, n)),
+                    CbPlan::Same(k) => {
+                        let _ = writeln!(out, "        words: {n} words at {h:#x}, same as view block #{k}");
+                    }
+                    CbPlan::Over => {
+                        let _ = writeln!(out, "        words: {n} words at {h:#x} left out (VICTORY_DUMP_CB_BUDGET_KIB reached)");
+                    }
+                }
             }
         }
     }
     out
 }
 
-type Memo = FxHashMap<(String, [u64; 3]), String>;
+type Memo = FxHashMap<(String, [u64; 3]), (u32, String)>;
 static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
 /// `describe` runs made, and answered from the memo (the cost counters of a dump with views on).
 pub(crate) static DESCRIBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -155,6 +231,9 @@ pub(crate) static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// A new dump starts: tables are read as they are now, so the answers of the last one are stale.
 pub(super) fn begin_dump() {
     *MEMO.lock() = None;
+    *CAPS.lock() = None;
+    DESCRIBED.store(0, std::sync::atomic::Ordering::Relaxed);
+    MEMO_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
     crate::desc_trace::begin_dump();
 }
 
@@ -164,13 +243,33 @@ pub(super) fn begin_dump() {
 fn describe_memo(label: &str, r012: [u64; 3]) -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let key = (label.to_owned(), r012);
-    if let Some(hit) = MEMO.lock().as_ref().and_then(|m| m.get(&key)) {
+    if let Some((k, _)) = MEMO.lock().as_ref().and_then(|m| m.get(&key)) {
         MEMO_HITS.fetch_add(1, Relaxed);
-        return hit.clone();
+        return format!("    [VIEWS] {label}: same views as block #{k}\n");
     }
     DESCRIBED.fetch_add(1, Relaxed);
-    let text = describe(label, r012);
-    MEMO.lock().get_or_insert_with(FxHashMap::default).insert(key, text.clone());
+    let k = {
+        let mut g = CAPS.lock();
+        let c = g.get_or_insert_with(Caps::default);
+        c.blocks += 1;
+        c.blocks
+    };
+    let mut text = describe(label, r012);
+    let cap = budget("VICTORY_DUMP_VIEWS_BUDGET_KIB", 16384);
+    {
+        let mut g = CAPS.lock();
+        let c = g.get_or_insert_with(Caps::default);
+        if c.views_used + text.len() > cap {
+            c.views_over += 1;
+            text = format!("    [VIEWS] {label}: left out (VICTORY_DUMP_VIEWS_BUDGET_KIB reached)\n");
+        } else {
+            c.views_used += text.len();
+            if let Some(nl) = text.find('\n') {
+                text.insert_str(nl, &format!(" (block #{k})"));
+            }
+        }
+    }
+    MEMO.lock().get_or_insert_with(FxHashMap::default).insert(key, (k, text.clone()));
     text
 }
 
@@ -188,6 +287,27 @@ pub(super) fn for_param(label: &str, off: Option<u64>, tables: &FxHashMap<u64, [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cb_words_are_printed_once_per_buffer_and_stop_at_the_budget() {
+        let mut c = Caps::default();
+        c.blocks = 1;
+        assert_eq!(c.plan_cb(0x1000, 100, 3000, 7000), CbPlan::Print);
+        c.blocks = 2;
+        assert_eq!(c.plan_cb(0x1000, 100, 3000, 7000), CbPlan::Same(1));
+        assert_eq!(c.plan_cb(0x2000, 100, 3000, 7000), CbPlan::Print);
+        assert_eq!(c.plan_cb(0x3000, 100, 3000, 7000), CbPlan::Over);
+        assert_eq!((c.cb_printed, c.cb_same, c.cb_over), (2, 1, 1));
+        // 22k buffers x 275 lines would be 590 MB; the default 4 MiB budget admits 4 MiB / (n*30).
+        let mut big = Caps::default();
+        let mut text = 0usize;
+        for i in 0..22_000u64 {
+            if big.plan_cb(0x10000 + i * 0x1000, 1100, 1100 * 30, 4 << 20) == CbPlan::Print {
+                text += 1100 * 30;
+            }
+        }
+        assert!(text <= 4 << 20, "{text}");
+    }
 
     #[test]
     fn untagged_and_unreadable_tables_give_only_the_header() {

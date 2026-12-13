@@ -13,6 +13,7 @@ pub mod bisect_world;
 pub mod budget;
 pub mod cli;
 pub mod frame_capture;
+pub mod frame_dump_digest;
 pub mod collector;
 pub mod contact_sheet;
 pub mod data_dir;

@@ -49,14 +49,18 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     if passes.is_empty() && dispatches == 0 {
         return;
     }
+    // At least a second apart, and 20x the last dump's own cost apart: a dump with views and constant
+    // buffers took seconds on the title's submit thread (b22d: guest-20 at 84 % of a core).
+    let min_gap = Duration::from_secs(1).max(Duration::from_micros(LAST_COST_US.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(duty_factor())));
     let should_write = st
         .last_written
-        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1) && total_draws > 0);
+        .is_none_or(|t| t.elapsed() >= min_gap && total_draws > 0);
     if !should_write {
         return;
     }
     st.last_written = Some(Instant::now());
     super::views::begin_dump();
+    let built = Instant::now();
 
     let pipes = pipelines().lock();
     let mut out = String::new();
@@ -211,11 +215,29 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         crate::buffer_dump::dump_on_present(frame, Path::new("."));
     }
     out.push_str(&crate::list::stamp_census::lines());
+    LAST_COST_US.store(built.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    out.push_str(&format!(
+        "dump cost: built in {} ms, {:.1} MiB of text
+{}",
+        built.elapsed().as_millis(),
+        out.len() as f64 / 1_048_576.0,
+        super::views::cost_line()
+    ));
     let _ = std::fs::write(path, &out);
     if let Some(line) = keep_match(&out) {
         KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(frame, line, "frame dump kept: VICTORY_FRAME_DUMP_KEEP matched");
     }
+}
+
+/// Microseconds the last dump took to build.
+static LAST_COST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_FRAME_DUMP_DUTY` (default 20): the next dump waits this many times the last one's build time
+/// (`=0` = the old once-a-second cadence).
+fn duty_factor() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_FRAME_DUMP_DUTY").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
 /// Set once a dump matched `VICTORY_FRAME_DUMP_KEEP`: later frames no longer
