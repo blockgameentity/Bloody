@@ -174,9 +174,23 @@ impl SplitWaveLdsPlan {
         let post_dom_entry = post_dominates_entry(n, &successors, &guarded_early_exit);
         let in_cycle = blocks_in_cycles(n, &successors);
 
-        let uniform_blocks: Vec<bool> = (0..n)
+        let mut uniform_blocks: Vec<bool> = (0..n)
             .map(|b| reachable[b] && post_dom_entry[b] && !in_cycle[b] && !guarded_early_exit[b])
             .collect();
+        if super::barrier_flow::lds_uniform_branches() {
+            // A block behind a *workgroup-uniform* branch (an early `s_cbranch_scc1` to `s_endpgm` on
+            // a constant, say) is reached by every invocation or by none, so a barrier there cannot
+            // hang; it just does not post-dominate the entry. Without this the lens-flare mip chains
+            // (`CS_GeneratePowerOfTwoMips`: ds_write by lane 32, ds_read by lane 0 in one console
+            // wave, no `s_barrier`) got no barrier at all (archdiff `ub:race`, host 32 only).
+            let wg_uniform = super::barrier_flow::workgroup_uniform_blocks(program, ir, st);
+            let after_exit = super::barrier_flow::reachable_from_exits(n, &successors, &guarded_early_exit);
+            for b in 0..n {
+                if reachable[b] && !in_cycle[b] && !guarded_early_exit[b] && wg_uniform[b] && !after_exit[b] {
+                    uniform_blocks[b] = true;
+                }
+            }
+        }
 
         // Per-block LDS summaries (respecting explicit `s_barrier`).
         let mut blk_has_s_barrier = vec![false; n];
@@ -257,6 +271,14 @@ impl SplitWaveLdsPlan {
             }
         }
 
+        if std::env::var_os("VICTORY_LDS_BARRIER_TRACE").is_some() {
+            for b in 0..n {
+                eprintln!(
+                    "lds barrier block {b}: uniform={} postdom={} cycle={} guarded_exit={} lds={} dirty_in={} access_from={}",
+                    uniform_blocks[b], post_dom_entry[b], in_cycle[b], guarded_early_exit[b], blk_has_internal_lds[b], dirty_in[b], access_from[b]
+                );
+            }
+        }
         let needs_entry_barrier: Vec<bool> = (0..n)
             .map(|b| b > 0 && uniform_blocks[b] && dirty_in[b] && access_from[b])
             .collect();
