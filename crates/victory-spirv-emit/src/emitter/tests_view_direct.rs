@@ -200,3 +200,40 @@ fn the_bound_gives_the_consoles_answers() {
     // A stale stamp (an address no range holds): every view access reads 0 and stores nothing.
     assert_eq!(stores(&module(true, 4, 1, 0), 64, true, true, 0x9000_0000), vec![]);
 }
+
+/// `VICTORY_BOUNDS_ROOT`: with `VICTORY_LOAD_BOUNDS` on, a load through a root-parameter table calls
+/// `resolve_table_bounds_root(slot, ..)` (constant operands, one number for the value numbering)
+/// instead of `resolve_table_bounds(loaded address, ..)`, and reads and stores what the old form does.
+#[test]
+fn a_root_table_load_resolves_by_slot_and_answers_as_before() {
+    let build = |root: bool, offset: u32, load: u32| {
+        // SAFETY: nextest runs each test in a process of its own.
+        unsafe { std::env::set_var("VICTORY_VIEW_DIRECT", "1") };
+        super::load_bounds::force(Some(true));
+        super::load_bounds::force_root(Some(root));
+        let m = with_guard(true, false, || compute_module_with(&program(offset, load, 0), 8, layout()));
+        super::load_bounds::force_root(None);
+        super::load_bounds::force(None);
+        m
+    };
+    let (mut cases, mut differ) = (0, Vec::new());
+    for load in [1, 2] {
+        for offset in [0, 4, 24, 30, 32, 60] {
+            let (old, new) = (build(false, offset, load), build(true, offset, load));
+            assert!(calls(&new, "resolve_table_bounds_root") > 0, "the load resolves by slot");
+            assert_eq!(calls(&new, "resolve_table_bounds_root"), calls(&new, "resolve_table_bounds"), "only the by-slot form is called");
+            assert_eq!(calls(&old, "resolve_table_bounds_root"), 0);
+            assert!(calls(&old, "resolve_table_bounds") > 0);
+            for len in [0, 8, 32, 64] {
+                for (tag, hot, view_at) in [(true, true, DATA), (true, false, DATA), (false, true, DATA), (true, true, 0x9000_0000)] {
+                    cases += 1;
+                    let (a, b) = (stores(&old, len, tag, hot, view_at), stores(&new, len, tag, hot, view_at));
+                    if a != b {
+                        differ.push(format!("x{load} +{offset} len {len} tag {tag} hot {hot} at {view_at:#x}: by address {a:x?} by slot {b:x?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} of {cases} cases differ:\n{}", differ.len(), differ.join("\n"));
+}

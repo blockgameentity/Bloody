@@ -311,6 +311,7 @@ impl Roles {
                 h.resolve_load_stride,
                 h.resolve_write,
                 h.resolve_bounds,
+                h.resolve_bounds_root,
                 h.resolve_view,
                 h.resolve_view_root,
                 h.reach,
