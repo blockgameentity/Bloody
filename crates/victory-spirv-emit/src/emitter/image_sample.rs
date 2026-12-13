@@ -167,7 +167,7 @@ impl<'a> Emitter<'a> {
 
         // 2. `_b`: 1 float `bias` (never `a16`-packed).
         let bias = if mods.bias {
-            let v = self.image_addr_f32(b, inst, addr, cursor);
+            let v = self.image_bias(b, inst, addr, cursor, *a16);
             cursor += 1;
             Some(v)
         } else {
@@ -215,7 +215,8 @@ impl<'a> Emitter<'a> {
         let coordinate = self.image_addr_for_dim(b, inst, addr, coord_base, coords, img_dim, *a16);
         let coordinate = if img_dim == ImageDim::TwoDArray && (*dim & 7) == super::image_ext::DIM_CUBE
         {
-            self.cube_layer(b, coordinate)
+            let faced = self.cube_face_coords(b, coordinate);
+            self.cube_layer(b, faced)
         } else if img_dim == ImageDim::TwoDArray && (*dim & 7) == DIM_2D {
             // A 2D instruction on a 2D-array view (`with_sample_alias`): its first layer.
             let x = b.composite_extract(self.types.f32_, coordinate, 0);
@@ -235,6 +236,20 @@ impl<'a> Emitter<'a> {
             Some(b.constant_f32(0.0))
         } else {
             None
+        };
+
+        // A compute program's implicit sample: the console takes the level from the quad's lanes
+        // (`image_cs_grad`); explicit gradients stand in for the derivatives SPIR-V compute lacks.
+        let grad = if grad.is_none()
+            && !mods.lod
+            && !mods.lod_zero
+            && !mods.gather
+            && self.stage() == crate::module::Stage::Compute
+            && super::image_cs_grad::on()
+        {
+            self.quad_gradients(b, coordinate, img_dim, bias)
+        } else {
+            grad
         };
 
         let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
@@ -432,7 +447,7 @@ impl<'a> Emitter<'a> {
 
     /// Reads the `dword_idx`-th raw `i32` word from an MIMG `addr` list
     /// (supporting both contiguous register ranges and NSA operand lists).
-    fn image_addr_word(
+    pub(super) fn image_addr_word(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
@@ -459,7 +474,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Reads one 32-bit `f32` operand at `dword_idx`, defaulting to `0.0`.
-    fn image_addr_f32(
+    pub(super) fn image_addr_f32(
         &mut self,
         b: &mut Builder,
         inst: &Inst,

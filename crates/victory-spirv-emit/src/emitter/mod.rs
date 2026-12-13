@@ -30,6 +30,7 @@ mod frag_probe;
 mod buffer_access;
 mod gather;
 mod gather_level;
+mod image_cs_grad;
 mod buffer_atomic;
 mod texbuf;
 mod typed_format;
@@ -207,6 +208,8 @@ mod tests_heap_image;
 mod tests_image_sample;
 #[cfg(test)]
 mod tests_gather;
+#[cfg(test)]
+mod tests_image_lowering;
 #[cfg(test)]
 mod tests_image_ops;
 #[cfg(test)]
