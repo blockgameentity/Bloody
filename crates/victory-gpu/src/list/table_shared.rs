@@ -140,6 +140,7 @@ static MISS_FRAME: AtomicU64 = AtomicU64::new(0);
 static UNCACHED: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    super::table_store::fields(out);
     for (name, v) in [
         ("hit", &HITS),
         ("miss_new", &MISS_NEW),
