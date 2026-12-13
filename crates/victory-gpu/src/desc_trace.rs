@@ -6,7 +6,8 @@
 //! title (a create, a copy from heap slot X), or did our stamp resolve another record's view?
 //! Off unless asked for: nothing is recorded and every hook is one relaxed load.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::fmt::Write as _;
 
 use parking_lot::Mutex;
@@ -50,19 +51,25 @@ pub(crate) struct Ev {
     pub thread: u64,
 }
 
-static SLOTS: Mutex<Option<HashMap<u64, Vec<Ev>>>> = Mutex::new(None);
+static SLOTS: Mutex<Option<FxHashMap<u64, SmallVec<[Ev; KEEP]>>>> = Mutex::new(None);
 
 fn thread_no() -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::thread::current().id().hash(&mut h);
-    h.finish() & 0xffff
+    // Hashed once per thread (a SipHash and a `Thread` clone per recorded write otherwise).
+    thread_local! {
+        static NO: u64 = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::thread::current().id().hash(&mut h);
+            h.finish() & 0xffff
+        };
+    }
+    NO.with(|n| *n)
 }
 
 fn push(slot: u64, what: What) {
     let ev = Ev { what, frame: crate::frame::current(), thread: thread_no() };
     let mut g = SLOTS.lock();
-    let map = g.get_or_insert_with(HashMap::new);
+    let map = g.get_or_insert_with(FxHashMap::default);
     if map.len() >= MAX_SLOTS {
         map.clear();
     }
@@ -105,7 +112,7 @@ pub(crate) fn note_stamp(slot: u64, route: &'static str) {
 }
 
 pub(crate) fn events(slot: u64) -> Vec<Ev> {
-    SLOTS.lock().as_ref().and_then(|m| m.get(&slot).cloned()).unwrap_or_default()
+    SLOTS.lock().as_ref().and_then(|m| m.get(&slot).map(|v| v.to_vec())).unwrap_or_default()
 }
 
 /// The record kind of `words[2]`: `0` table entry, `1` constant view, `2` placed view.
@@ -129,6 +136,29 @@ fn event_line(e: &Ev) -> String {
 
 /// Heap slot indexes (up to `max`) whose first three words equal `words`.
 fn heap_matches(words: [u32; 3], max: usize) -> Vec<u64> {
+    // One scan of the 1.2M-slot heap per distinct record per dump (b17: this was a third of the
+    // submit thread's samples: shared tables repeat the same records for every dispatch).
+    let key = (words, max);
+    if let Some(hit) = MEMO.lock().as_ref().and_then(|m| m.get(&key)) {
+        return hit.clone();
+    }
+    let out = heap_scan(words, max);
+    MEMO.lock().get_or_insert_with(FxHashMap::default).insert(key, out.clone());
+    out
+}
+
+type ScanMemo = FxHashMap<([u32; 3], usize), Vec<u64>>;
+static MEMO: Mutex<Option<ScanMemo>> = Mutex::new(None);
+/// Heap scans made (a test and the counters read it).
+pub(crate) static SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A new dump starts: the heap changed since the last one, so forget the answers of [`heap_matches`].
+pub(crate) fn begin_dump() {
+    *MEMO.lock() = None;
+}
+
+fn heap_scan(words: [u32; 3], max: usize) -> Vec<u64> {
+    SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some((start, count, step)) = crate::list::heap_roots::geometry() else { return Vec::new() };
     let mut out = Vec::new();
     for i in 0..u64::from(count) {

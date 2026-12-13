@@ -19,7 +19,7 @@ const LISTED: usize = 16;
 
 pub(super) fn audit(
     passes: &[PassRecord],
-    root_tables: &HashMap<u64, [u64; 3]>,
+    root_tables: &rustc_hash::FxHashMap<u64, [u64; 3]>,
     pipes: &HashMap<u64, PipelineMeta>,
 ) -> String {
     let mut out = String::new();

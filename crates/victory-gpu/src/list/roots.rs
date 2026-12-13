@@ -211,6 +211,17 @@ pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
     collect_roots(&store::last(which(compute))).to_vec()
 }
 
+/// The root tables `list` itself set at this bind point (`(slot, address)`), falling back to
+/// the global last-set snapshot when the list has none. `parameters` is whichever thread set a
+/// root last: with several recording threads (the Subrender jobs) that is often another list's
+/// (why `VICTORY_DUMP_IMAGES` of compute work found no images).
+pub(crate) fn parameters_of(list: super::This, compute: bool) -> Vec<(u32, u64)> {
+    let w = which(compute);
+    let id = list as usize;
+    let own = with_list(id, |lists| lists.get(&id).map(|e| collect_roots(&e.roots[w]).to_vec())).unwrap_or_default();
+    if own.is_empty() { parameters(compute) } else { own }
+}
+
 /// Stamps one 32-byte descriptor slot (see `table_cache::stamp_table_slots`).
 pub(crate) use super::stamp::stamp_slot;
 

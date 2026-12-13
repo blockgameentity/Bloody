@@ -153,6 +153,16 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State { round: None, next_due: 0, plain_rounds: 0, settled_done: false });
 static TABLE: Mutex<Option<(HashMap<u64, Job>, Vec<u64>)>> = Mutex::new(None);
 static DUE: Mutex<Vec<(bool, u64, Job)>> = Mutex::new(Vec::new());
+static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Why a table slot a spec asked for gave no image.
+#[derive(Debug, Default)]
+struct Misses {
+    not_view: u32,
+    no_image: u32,
+    unreadable_format: u32,
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static IMAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -238,15 +248,26 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
-    for (root, table) in crate::list::roots::parameters(compute) {
+    let mut miss = Misses::default();
+    let tables = crate::list::roots::parameters_of(this, compute);
+    for &(root, table) in &tables {
         let Some(end) = crate::resource::readable_end(table) else { continue };
         for slot in 0..(end.saturating_sub(table) / 32).min(MAX_TABLE_SLOTS) {
             if !hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_none_or(|s| s.contains(&slot))) {
                 continue;
             }
-            let Some(v) = image_view(table + slot * 32) else { continue };
-            let Some(info) = v.image else { continue };
-            let Some(fmt) = texels::classify(info.bits) else { continue };
+            let Some(v) = image_view(table + slot * 32) else {
+                miss.not_view += 1;
+                continue;
+            };
+            let Some(info) = v.image else {
+                miss.no_image += 1;
+                continue;
+            };
+            let Some(fmt) = texels::classify(info.bits) else {
+                miss.unreadable_format += 1;
+                continue;
+            };
             let bytes = u64::from(info.width) * u64::from(info.height) * fmt.bytes() as u64;
             if !seen.insert((info.raw, v.view_fmt)) || bytes == 0 || bytes > MAX_IMAGE_BYTES {
                 continue;
@@ -266,6 +287,16 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         }
     }
     if entries.is_empty() {
+        // Not consumed: a later dispatch of the same shader in this round may hold the images
+        // (b17: the first attempt used up the spec and the round).
+        if let Some(r) = STATE.lock().round.as_mut() {
+            for i in &hit {
+                r.fired.remove(i);
+            }
+        }
+        if MISSES.fetch_add(1, Relaxed).is_power_of_two() {
+            tracing::info!("image dump: {label} frame {frame}: no image to dump ({miss:?}, tables {:?})", tables);
+        }
         return;
     }
     let Some(queue) = crate::record::shared() else { return };

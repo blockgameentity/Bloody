@@ -235,8 +235,8 @@ struct FrameState {
     queued_draw_inputs: Vec<((u32, u32, i32), Option<(u64, u64, u32)>)>,
     queued_roots: Vec<String>,
     last_pass_metas: Vec<PassTargetMeta>,
-    root_constants_slot4: HashMap<u64, Slot4Value>,
-    root_tables: HashMap<u64, [u64; 3]>,
+    root_constants_slot4: rustc_hash::FxHashMap<u64, Slot4Value>,
+    root_tables: rustc_hash::FxHashMap<u64, [u64; 3]>,
     pass_indirects: BTreeMap<usize, Vec<(&'static str, victory_vulkan::stream::handles::Buffer, u64)>>,
 }
 
@@ -251,8 +251,8 @@ impl FrameState {
             queued_draw_inputs: Vec::new(),
             queued_roots: Vec::new(),
             last_pass_metas: Vec::new(),
-            root_constants_slot4: HashMap::new(),
-            root_tables: HashMap::new(),
+            root_constants_slot4: Default::default(),
+            root_tables: Default::default(),
             pass_indirects: BTreeMap::new(),
         }
     }

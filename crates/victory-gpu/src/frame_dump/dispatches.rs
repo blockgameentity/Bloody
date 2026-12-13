@@ -182,7 +182,7 @@ pub(crate) fn format_line(
 pub(crate) fn format_section(
     records: &[Record],
     values: &BTreeMap<u64, u64>,
-    tables: &std::collections::HashMap<u64, [u64; 3]>,
+    tables: &rustc_hash::FxHashMap<u64, [u64; 3]>,
 ) -> String {
     let mut out = format!("dispatch order ({}):\n", records.len());
     for (n, rec) in records.iter().enumerate() {

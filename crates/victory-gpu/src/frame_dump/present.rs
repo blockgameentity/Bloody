@@ -56,6 +56,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         return;
     }
     st.last_written = Some(Instant::now());
+    super::views::begin_dump();
 
     let pipes = pipelines().lock();
     let mut out = String::new();
