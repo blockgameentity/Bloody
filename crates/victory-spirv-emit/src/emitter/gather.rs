@@ -44,6 +44,8 @@ pub(crate) struct Gather {
     pub(crate) compare: Option<(Id, Id)>,
     /// `_l` (not `_lz`): the named level; the four texels are fetched at it (`gather_level.rs`).
     pub(crate) level: Option<Id>,
+    /// `image_sample_c*` with no comparison sampler (`pcf`): the S#'s magnification filter is point.
+    pub(crate) pcf: Option<Id>,
 }
 
 /// The component a gather's `dmask` names: its lowest set bit (R when none).
@@ -75,6 +77,7 @@ impl Emitter<'_> {
             let texels = self.gather_level(b, image_ty, sampled, img_dim, coordinate, &g);
             return self.gather_compared(b, texels, g.compare);
         }
+        let coordinate0 = coordinate;
         let coordinate = match g.offset {
             Some(word) => {
                 if !self.image_query_cap {
@@ -108,7 +111,11 @@ impl Emitter<'_> {
         };
         let component = b.constant_u32(if g.compare.is_some() { 0 } else { g.component });
         let texels = b.image_gather(self.types.f32_4, sampled, coordinate, component, ImageOperands::None);
-        self.gather_compared(b, texels, g.compare)
+        let compared = self.gather_compared(b, texels, g.compare);
+        match g.pcf {
+            Some(point) => self.pcf_blend(b, image_ty, sampled, img_dim, coordinate0, compared, point),
+            None => compared,
+        }
     }
 
     /// The comparison of `_c` gathers: each of the four texels against the reference, 1.0 where it passes.

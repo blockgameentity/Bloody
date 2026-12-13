@@ -122,3 +122,20 @@ They run as plain translations there, so vodka is no spec for them. What vodka d
 | `CS_ScreenProbes_FinalGather_0/1` (`replace:compute`) | probe-grid reservoir loops, L2 SH, RGB9E5 pack: a speed rewrite | no semantic difference named | already right (fg-chain.md: native E5 output is 0 / dust on the same inputs). |
 | `CS_IrradianceCache_Shade` / `_ShadeSecondary` (`WHOLE` WaveWide + `ALIKE`) | wave OR over 64 lanes (volume loops, 2 or 8 rounds, bit walks of 33 rounds at most) | both host halves must walk the regions together | covered by the exact plan (wave64); not re-run here. |
 | `CS_Primary_Shade`, `ShadeVerify`, `IrradianceCache_ShadeVerify` | none | n/a | cause of the loop limit is `VICTORY_UNTAGGED` table reads (primary-shade-limit.md), not a vodka rule. |
+
+## Lowering audit part 2: image ops, typed formats, exports (CPU, 2026-12-13)
+
+Source vodka `larp-shader/src/emit/lower.rs` (`image`, `read_bias`, `cube_direction`, `format_load`), GPL-3.0. Report: scratchpad `vodka-images.md`.
+
+| vodka claim | ours | verdict |
+|---|---|---|
+| `image_gather4_l[_o]`: four texel reads at the named level | OpImageGather read level 0 (culling depth pyramid) | **fixed** `VICTORY_GATHER_LEVEL` (`gather_level.rs`), 232 insts / 16 CS, re-warm |
+| `image_sample_c*`: comparison | skipped without `VICTORY_SAMPLER_STATE` (raw depth) | **fixed** `VICTORY_SAMPLE_C_PCF` (`pcf.rs`: gather + per-texel compare + bilinear weights), 15.2k insts / 3.7k programs |
+| CS implicit sample: gradients from quad lanes | level 0 | **fixed** `VICTORY_CS_SAMPLE_GRAD` (`image_cs_grad.rs`), 1.8k insts / 761 CS |
+| a16 `_b` bias is an f16 in a whole dword | read as f32 | **fixed** `VICTORY_A16_BIAS`, 112 insts |
+| cube s,t in [1,2] (+1.5) | passed to the 2D-array alias unchanged | **fixed** `VICTORY_CUBE_FACE_COORD`, 19.6k insts |
+| `format_load` all GFX10 formats | title uses tbuffer 24/50/56/60/69 only; `typed.rs` has them | already right; scaled/float/565 formats not served and not used |
+| compr / null / mrtz exports | no compr in the archive, mrtz depth-only, null stores nothing | already right |
+| rcp/rsq/sqrt/log/exp edges | `rcp_round.rs`, isa-ref fuzzer | already right |
+
+Open: `_cl` min-LOD clamp; sample_c on heap descriptors.

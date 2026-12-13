@@ -30,6 +30,7 @@ mod frag_probe;
 mod buffer_access;
 mod gather;
 mod gather_level;
+mod pcf;
 mod image_cs_grad;
 mod buffer_atomic;
 mod texbuf;

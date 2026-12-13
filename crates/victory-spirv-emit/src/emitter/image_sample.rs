@@ -181,13 +181,24 @@ impl<'a> Emitter<'a> {
         //    the value is skipped and the depth is returned as a plain sample. With
         //    it, the S# picks a comparison sampler and `OpImageSampleDref*` runs.
         let want_dref = mods.compare && !mods.gather && super::sampler_pick::sampler_state_on();
+        // No comparison sampler: the comparison and the filter are made here (`pcf`), over a
+        // gather of the footprint, for the base-level `_c` forms.
+        let pcf = mods.compare
+            && !mods.gather
+            && !want_dref
+            && !heap
+            && !mods.derivs
+            && !mods.lod
+            && super::pcf::on()
+            && super::gather::fits(img_dim)
+            && matches!(*sampler, Some(Operand::Scalar { .. }));
         let dref = if want_dref {
             let v = self.image_addr_f32(b, inst, addr, cursor);
             cursor += 1;
             Some(v)
         } else {
             if mods.compare {
-                if gather {
+                if gather || pcf {
                     gather_dref = Some(self.image_addr_f32(b, inst, addr, cursor));
                 }
                 cursor += 1;
@@ -244,6 +255,7 @@ impl<'a> Emitter<'a> {
             && !mods.lod
             && !mods.lod_zero
             && !mods.gather
+            && !pcf
             && self.stage() == crate::module::Stage::Compute
             && super::image_cs_grad::on()
         {
@@ -264,6 +276,12 @@ impl<'a> Emitter<'a> {
             Some(_) => self.dref_guard(b, inst, *rsrc, *sampler),
             None => None,
         };
+        if pcf && let (Some(dref), Some(sampler)) = (gather_dref, *sampler) {
+            let func = self.gather_compare_func(b, inst, Some(sampler));
+            let point = self.sampler_is_point(b, inst, sampler);
+            self.pending_gather =
+                Some(super::gather::Gather { component: 0, offset: None, compare: Some((dref, func)), level: None, pcf: point });
+        }
         if gather {
             let compare = match gather_dref {
                 Some(dref) => Some((dref, self.gather_compare_func(b, inst, *sampler))),
@@ -272,7 +290,7 @@ impl<'a> Emitter<'a> {
             let component = super::gather::component(*dmask);
             // `_l` (not `_lz`): the named level (`gather_level`).
             let level = if mods.lod && super::gather_level::on() { explicit_lod } else { None };
-            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare, level });
+            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare, level, pcf: None });
         }
         let zero_i = b.constant_i32(0);
         let texel = if heap {

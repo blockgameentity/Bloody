@@ -92,6 +92,32 @@ fn a_cube_sample_moves_its_face_coordinates_from_1_2_to_0_1() {
     assert_eq!(count(&module, Op::FSub), 3);
 }
 
+const SAMPLE_C_LZ: u8 = 0x2f;
+
+#[test]
+fn a_shadow_sample_without_a_comparison_sampler_compares_a_gathered_footprint() {
+    for stage in [HwStage::Ps, HwStage::Cs] {
+        let body = mimg_dim(DIM_2D, SAMPLE_C_LZ, 10, 0, 0x1, false, false);
+        let (module, _) = translate_stage(stage, &body);
+        assert_eq!(count(&module, Op::ImageGather), 1, "{stage:?}");
+        assert_eq!(count(&module, Op::ImageSampleExplicitLod), 0, "{stage:?}");
+        assert_eq!(count(&module, Op::ImageSampleDrefExplicitLod), 0, "{stage:?}");
+        // Four texels compared by the S#'s function, the footprint's size asked once.
+        assert!(count(&module, Op::FOrdLessThanEqual) >= 4, "{stage:?}");
+        assert_eq!(count(&module, Op::ImageQuerySizeLod), 1, "{stage:?}");
+    }
+}
+
+#[test]
+fn victory_sample_c_pcf_0_keeps_the_depth_sample() {
+    // SAFETY: one test per process; read once by `pcf::on`.
+    unsafe { std::env::set_var("VICTORY_SAMPLE_C_PCF", "0") };
+    let body = mimg_dim(DIM_2D, SAMPLE_C_LZ, 10, 0, 0x1, false, false);
+    let (module, _) = translate_stage(HwStage::Ps, &body);
+    assert_eq!(count(&module, Op::ImageGather), 0);
+    assert_eq!(count(&module, Op::ImageSampleExplicitLod), 1);
+}
+
 #[test]
 fn victory_cube_face_coord_0_keeps_the_coordinates() {
     // SAFETY: one test per process; read once by `cube_face_on`.
