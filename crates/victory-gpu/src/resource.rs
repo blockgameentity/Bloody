@@ -1646,6 +1646,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return Some(buffer);
     }
     let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    crate::prefault::before_import(base as usize, span);
     let imported = victory_vulkan::mirror::import(queue.device(), base as usize, span);
     vulkan.done();
     let (import, memory, buffer) = match imported {
@@ -1941,6 +1942,7 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
     let span = import_end.saturating_sub(import_base);
 
     let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    crate::prefault::before_import(import_base as usize, span);
     let imported = victory_vulkan::mirror::import(queue.device(), import_base as usize, span);
     vulkan.done();
     let (import, memory, buffer) = match imported {

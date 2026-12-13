@@ -215,6 +215,13 @@ pub fn import_gone(bytes: u64) {
     IMPORTS.gone.fetch_add(1, Relaxed);
     IMPORTS.gone_bytes.fetch_add(bytes, Relaxed);
 }
+/// `n` slices populated before a host-pointer import (`prefault`).
+pub fn prefault(n: u64) {
+    PREFAULT_SLICES.fetch_add(n, Relaxed);
+    PREFAULT_CALLS.fetch_add(1, Relaxed);
+}
+static PREFAULT_SLICES: AtomicU64 = AtomicU64::new(0);
+static PREFAULT_CALLS: AtomicU64 = AtomicU64::new(0);
 pub fn import_hit() {
     IMPORT_HITS.fetch_add(1, Relaxed);
 }
@@ -322,6 +329,8 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     IMPORTS.fields("import", &mut out);
     out.push(("import.hits".into(), IMPORT_HITS.load(Relaxed)));
+    out.push(("import.prefault_calls".into(), PREFAULT_CALLS.load(Relaxed)));
+    out.push(("import.prefault_slices".into(), PREFAULT_SLICES.load(Relaxed)));
     let null = victory_vulkan::command::null_bind::counts();
     out.push(("null_binds.graphics".into(), null[0]));
     out.push(("null_binds.compute".into(), null[1]));

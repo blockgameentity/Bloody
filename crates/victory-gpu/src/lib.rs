@@ -36,6 +36,7 @@ mod overlap;
 mod buffer_dump;
 mod gpu_time;
 mod import_dedup;
+mod prefault;
 mod isolator;
 mod file_at;
 mod host_os;
