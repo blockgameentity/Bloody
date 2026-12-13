@@ -101,7 +101,8 @@ fn a_guarded_d16_load_counts_its_refusal() {
         }]
     };
     let emit = || {
-        compute_module_with(
+        super::typed_format::force(Some(false)); // the plain access under test, not the converting one
+        let m = compute_module_with(
             &[
                 0xBE84_0300, // s_mov_b32 s4, s0
                 0xBE85_0380, // s_mov_b32 s5, 0
@@ -115,7 +116,9 @@ fn a_guarded_d16_load_counts_its_refusal() {
             ],
             8,
             layout(),
-        )
+        );
+        super::typed_format::force(None);
+        m
     };
     let off = with_ptr_check(false, emit);
     let on = with_ptr_check(true, emit);
