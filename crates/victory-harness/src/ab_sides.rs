@@ -204,6 +204,9 @@ mod tests {
         assert_eq!(warm_failure(&Ok(Some(few))), None);
         let many = Summary { built: 100, refused: 20, ..Summary::default() };
         assert!(warm_failure(&Ok(Some(many))).is_some());
+        // b37: the one known refusal of a small top-up warm is not a failure.
+        let topup = Summary { built: 2, refused: 1, ..Summary::default() };
+        assert_eq!(warm_failure(&Ok(Some(topup))), None);
         assert!(!AbOptions::default().allow_cold, "a failed warm refuses its side unless --ab-allow-cold");
     }
 

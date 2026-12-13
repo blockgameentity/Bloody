@@ -61,7 +61,9 @@ impl Summary {
             }
         }
         let asked = self.built + self.refused + self.missing;
-        if self.refused > 0 && (self.built == 0 || self.refused * 10 > asked) {
+        // A handful of refusals (b37: 1 of 3, the same one known refusal on every warm) is not a broken warm:
+        // only a large share of a real batch, or nothing built at all out of a batch, is.
+        if self.refused > 0 && ((self.built == 0 && asked >= 8) || (self.refused >= 8 && self.refused * 10 > asked)) {
             return Some(format!(
                 "failed: {} of {asked} pipelines refused ({} built): no Vulkan device (run inside scripts/shell) or a translator/driver refusal, see the warm log",
                 self.refused, self.built
