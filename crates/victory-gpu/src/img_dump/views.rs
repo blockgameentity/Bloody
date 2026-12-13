@@ -63,6 +63,27 @@ pub(crate) struct ImageView {
     pub enc: Enc,
 }
 
+/// Depth formats (`VkFormat` numbers) whose compute UAVs go through a storage twin.
+fn is_depth_format(bits: i32) -> bool {
+    matches!(bits, 124..=130)
+}
+
+/// A UAV of a depth image's depth or stencil plane writes into a storage twin
+/// (`target::depth_twin`), and the depth image itself holds the *previous* sync until the barrier
+/// after the dispatch: a dump taken right after the dispatch of the depth image shows the old
+/// frame. So the dump follows the twin (`VICTORY_DUMP_IMAGES_TWIN=0` = the depth image, old).
+fn uav_twin_or(uav: bool, key: usize, view_dxgi: u32, own: Option<ImageInfo>) -> Option<ImageInfo> {
+    if !uav || std::env::var_os("VICTORY_DUMP_IMAGES_TWIN").is_some_and(|v| v == "0") {
+        return own;
+    }
+    match &own {
+        Some(i) if is_depth_format(i.bits) => {
+            crate::target::twin_info_of_key(key, matches!(view_dxgi, 22 | 47 | 62 | 120)).or(own)
+        }
+        _ => own,
+    }
+}
+
 /// The texture view at `at` (a 32-byte table slot), or `None` for anything else.
 pub(crate) fn image_view(at: u64) -> Option<ImageView> {
     let view = crate::descriptor::view(at)?;
@@ -116,7 +137,7 @@ pub(crate) fn image_view(at: u64) -> Option<ImageView> {
                 key: r,
                 aliased: false,
                 gpu_written: false,
-                image: crate::target::info_of_key(r),
+                image: uav_twin_or(uav, r, d.map_or(0, |d| d[0]), crate::target::info_of_key(r)),
                 enc,
             })
         }
@@ -207,5 +228,15 @@ mod tests {
         assert!(line.contains("key=0x2000 (alias owner) gpu_written=true"), "{line}");
         assert!(line.contains("enc[slot=5 dim=2d uint=true depth=false]"), "{line}");
         assert!(line.contains("vk_image=0xabc vkfmt=98 160x90 mips=1 layers=1"), "{line}");
+    }
+
+    #[test]
+    fn a_depth_uav_without_a_twin_and_any_srv_keep_their_own_image() {
+        let own = Some(ImageInfo { raw: 7, bits: 129, width: 4, height: 4, mips: 1, layers: 1 });
+        assert_eq!(uav_twin_or(false, 1, 56, own.clone()).map(|i| i.raw), Some(7));
+        assert_eq!(uav_twin_or(true, 0xdead, 56, own).map(|i| i.raw), Some(7), "no twin registered: the depth image");
+        let colour = Some(ImageInfo { raw: 9, bits: 13, width: 4, height: 4, mips: 1, layers: 1 });
+        assert_eq!(uav_twin_or(true, 1, 62, colour).map(|i| i.raw), Some(9));
+        assert!(is_depth_format(129) && !is_depth_format(97));
     }
 }
