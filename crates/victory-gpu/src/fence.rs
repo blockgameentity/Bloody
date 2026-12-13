@@ -40,6 +40,9 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+    /// The highest value a queue `Signal` named for it (told or not yet): `GetCompletedValue`
+    /// below it is a poll that saw the GPU behind.
+    signalled: AtomicU64,
 }
 
 /// Title events registered with a value the fence had not reached (`SetEventOnCompletion`), the
@@ -48,6 +51,9 @@ struct Fence {
 /// the title waiting on its own submission order; with `VICTORY_QUEUE_OVERLAP` (told after the
 /// GPU) the same counters include the GPU: compare `event_wait_us` per frame between the two.
 static EVENT_PENDING: AtomicU64 = AtomicU64::new(0);
+/// `GetCompletedValue` calls, and those that answered below the highest queue `Signal` value.
+static POLLS: AtomicU64 = AtomicU64::new(0);
+static POLLS_BEHIND: AtomicU64 = AtomicU64::new(0);
 static EVENT_READY: AtomicU64 = AtomicU64::new(0);
 static EVENT_TOLD: AtomicU64 = AtomicU64::new(0);
 static EVENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
@@ -61,8 +67,10 @@ fn told_late(since: std::time::Instant) {
 }
 
 /// `(name, value)` of the title-event counters (`fence.*` in `counters-*.json`).
-pub(crate) fn counts() -> [(&'static str, u64); 5] {
+pub(crate) fn counts() -> [(&'static str, u64); 7] {
     [
+        ("polls", POLLS.load(Ordering::Relaxed)),
+        ("polls_behind", POLLS_BEHIND.load(Ordering::Relaxed)),
         ("event_ready", EVENT_READY.load(Ordering::Relaxed)),
         ("event_pending", EVENT_PENDING.load(Ordering::Relaxed)),
         ("event_told", EVENT_TOLD.load(Ordering::Relaxed)),
@@ -102,6 +110,7 @@ pub(crate) extern "win64" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        signalled: AtomicU64::new(initial),
     });
     LIVE.lock()
         .insert((&raw const fence.value) as usize, &raw const *fence as usize);
@@ -163,6 +172,10 @@ pub(crate) extern "win64" fn completed(this: This) -> u64 {
 /// The title's `GetCompletedValue`.
 extern "win64" fn completed_called(this: This) -> u64 {
     let value = completed(this);
+    POLLS.fetch_add(1, Ordering::Relaxed);
+    if value < fence(this).signalled.load(Ordering::Relaxed) {
+        POLLS_BEHIND.fetch_add(1, Ordering::Relaxed);
+    }
     value
 }
 extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
@@ -299,6 +312,10 @@ pub(crate) fn written(at: usize, bytes: usize) {
     drop(waiters);
     wake::notify();
     reached_on_cpu(fence_ptr, value);
+}
+/// A queue `Signal` named `value` for the fence (before it is told).
+pub(crate) fn note_signalled(this: This, value: u64) {
+    fence(this).signalled.fetch_max(value, Ordering::Relaxed);
 }
 pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");

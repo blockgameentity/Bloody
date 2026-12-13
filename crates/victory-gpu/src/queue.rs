@@ -496,6 +496,7 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    crate::fence::note_signalled(fence, value);
     // The fence is told after the work the queue was given before it: at once
     // (one lane), once the GPU has passed that work (the compute lane,
     // `VICTORY_FENCE_ASYNC`), or, for a queue held behind a `Wait`, when its
