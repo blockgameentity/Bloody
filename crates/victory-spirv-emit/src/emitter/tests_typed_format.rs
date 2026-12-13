@@ -419,3 +419,27 @@ fn sub_dword_uav_stores_touch_only_their_element() {
         }
     }
 }
+
+/// `VICTORY_TYPED_OUTLINE` changes the module's shape, never a byte of what it reads or writes:
+/// every format, every named-channel count, loads and stores, plain and d16 forms.
+#[test]
+fn the_outlined_and_the_per_site_forms_agree() {
+    let ops: Vec<u32> = (1..=4).flat_map(|n| [load_op(n), store_op(n)]).chain((0x80..0x88).map(|o| 0xE000_2000 | o << 18)).collect();
+    for (_, widths, _, code) in formats() {
+        let stride = (widths.iter().sum::<u32>().div_ceil(8)).max(1);
+        for &op in &ops {
+            for element in ELEMENTS {
+                let outs: Vec<Vec<u32>> = [false, true]
+                    .iter()
+                    .map(|&outline| {
+                        super::typed_format_outline::force(Some(outline));
+                        let (host, _) = run([0x1234_5678, 0x9ABC_DEF0, 0x3C00_4000, 0xFFFF_0001], op, Host::view(word24(stride, code), element), true);
+                        super::typed_format_outline::force(None);
+                        (0..8).map(|k| host.word(DATA + 4 * k)).chain((0..4).map(|k| host.word(DATA + OUT + 4 * k))).collect()
+                    })
+                    .collect();
+                assert_eq!(outs[0], outs[1], "code {code:#x} op {op:#x} element {element:02x?}");
+            }
+        }
+    }
+}

@@ -113,6 +113,10 @@ impl Emitter<'_> {
     }
 
     fn typed_access(&mut self, b: &mut Builder, inst: &Inst, a: &Access, code: Id) -> Result<(), Error> {
+        if super::typed_format_outline::enabled() {
+            let _ = inst;
+            return self.typed_outlined(b, a, code);
+        }
         let p = self.format_parts(b, code);
         let u32_ = self.types.u32_;
         let (aligned, shift) = self.dword_field(b, a.offset);
@@ -126,7 +130,7 @@ impl Emitter<'_> {
         let eight = b.constant_u32(8);
         let is8 = b.iequal(self.types.bool_, bytes, eight);
         if a.storing {
-            self.typed_store(b, inst, a, p, (aligned, shift, is8))
+            self.typed_store(b, a, p, (aligned, shift, is8))
         } else {
             self.typed_load(b, a, p, (aligned, shift, is8))
         }
@@ -209,7 +213,7 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn kind_is(&mut self, b: &mut Builder, kind: Id, want: u32) -> Id {
+    pub(super) fn kind_is(&mut self, b: &mut Builder, kind: Id, want: u32) -> Id {
         let w = b.constant_u32(want);
         b.iequal(self.types.bool_, kind, w)
     }
@@ -217,23 +221,41 @@ impl Emitter<'_> {
     fn typed_store(
         &mut self,
         b: &mut Builder,
-        inst: &Inst,
         a: &Access,
         p: super::typed_format_conv::Parts,
         at: (Id, Id, Id),
     ) -> Result<(), Error> {
         let (aligned, shift, is8) = at;
-        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let n = usize::from(a.named.min(4));
-        let is_float = self.kind_is(b, p.kind, FLOAT);
+        let m = if a.d16 { n.div_ceil(2) } else { n };
+        let raws: Vec<Id> = (0..m)
+            .map(|k| {
+                let raw = self.load_reg_i32(b, Reg::V(a.reg.wrapping_add(k as u8)));
+                b.bitcast(self.types.u32_, raw)
+            })
+            .collect();
+        let (v, mk) = self.typed_store_fields(b, p, &raws, n, a.d16, shift);
+        self.typed_store_rounds(b, a.base_u64, (aligned, is8), v, mk)
+    }
+
+    /// The element's two dwords' field values and masks (shifted to the element's place) for the
+    /// `n` named channels of `raws` (one register per channel, or per two with `d16`).
+    pub(super) fn typed_store_fields(
+        &mut self,
+        b: &mut Builder,
+        p: super::typed_format_conv::Parts,
+        raws: &[Id],
+        n: usize,
+        d16: bool,
+        shift: Id,
+    ) -> ([Id; 2], [Id; 2]) {
+        let u32_ = self.types.u32_;
         let is_sint = self.kind_is(b, p.kind, SINT);
-        let (zero, all) = (b.constant_u32(0), b.constant_u32(!0));
+        let zero = b.constant_u32(0);
         let mut acc = b.composite_construct(self.types.u32_4, &[zero; 4]);
         for k in 0..n {
-            let reg = Reg::V(a.reg.wrapping_add(if a.d16 { (k / 2) as u8 } else { k as u8 }));
-            let raw = self.load_reg_i32(b, reg);
-            let raw = b.bitcast(u32_, raw);
-            let fu = if a.d16 {
+            let raw = raws[if d16 { k / 2 } else { k }];
+            let fu = if d16 {
                 let sh = b.constant_u32(16 * (k as u32 % 2));
                 let part = b.shift_right_logical(u32_, raw, sh);
                 let ffff = b.constant_u32(0xFFFF);
@@ -251,16 +273,27 @@ impl Emitter<'_> {
             } else {
                 [raw, raw]
             };
-            let _ = is_float;
             acc = self.call_typed_enc(b, k, p.code, fu, acc);
         }
         let [v0, m0, v1, m1] = [0, 1, 2, 3].map(|i| b.composite_extract(u32_, acc, i));
-        let (mut v, mut m) = ([v0, v1], [m0, m1]);
-        let _ = all;
-        v[0] = b.shift_left(u32_, v[0], shift);
-        m[0] = b.shift_left(u32_, m[0], shift);
-        // One store body for both element dwords (a loop of at most two rounds keeps one copy of
-        // the guarded store / atomic code); dword 1 only for an 8-byte element a named channel reaches.
+        let v0 = b.shift_left(u32_, v0, shift);
+        let m0 = b.shift_left(u32_, m0, shift);
+        ([v0, v1], [m0, m1])
+    }
+
+    /// One store body for both element dwords (a loop of at most two rounds keeps one copy of
+    /// the guarded store / atomic code); dword 1 only for an 8-byte element a named channel reaches.
+    pub(super) fn typed_store_rounds(
+        &mut self,
+        b: &mut Builder,
+        base_u64: Id,
+        at: (Id, Id),
+        v: [Id; 2],
+        m: [Id; 2],
+    ) -> Result<(), Error> {
+        let (aligned, is8) = at;
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let zero = b.constant_u32(0);
         let index = self.new_variable(b, u32_);
         b.store(index, zero);
         self.flush_and_clear_ssa(b);
@@ -281,7 +314,6 @@ impl Emitter<'_> {
         let second = b.iequal(bool_, i, one);
         let mask = b.select(u32_, second, m[1], m[0]);
         let val = b.select(u32_, second, v[1], v[0]);
-        let four = b.constant_u32(4);
         let step = b.shift_left(u32_, i, two);
         let at = b.iadd(u32_, aligned, step);
         let has = b.inotequal(bool_, mask, zero);
@@ -295,7 +327,7 @@ impl Emitter<'_> {
         b.branch_conditional(active, go_at, skip_at);
         b.label(go);
         self.block = go;
-        self.typed_store_dword(b, a.base_u64, at, mask, val)?;
+        self.typed_store_dword(b, base_u64, at, mask, val)?;
         self.flush_and_clear_ssa(b);
         b.branch(skip_at);
         b.label(skip);
@@ -308,7 +340,6 @@ impl Emitter<'_> {
         b.branch(header_at);
         b.label(done);
         self.block = done;
-        let _ = inst;
         Ok(())
     }
 

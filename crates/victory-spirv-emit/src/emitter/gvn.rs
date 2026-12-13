@@ -304,8 +304,19 @@ impl Roles {
         let ids = |v: &[Option<victory_spirv::Id>]| v.iter().flatten().map(|i| i.0).collect::<Vec<_>>();
         let mut loads = ids(&h.guarded_load);
         loads.extend(ids(&[h.guarded_load_8, h.guarded_load_16]));
+        // `VICTORY_TYPED_OUTLINE`: the typed-format word read is a table helper (numbered, hoisted out of loops);
+        // `typed_ld` is a guarded load, `typed_st` a guarded store, `typed_dec` / `typed_enc` are pure: none of them
+        // is an unknown call (which would count as a write of the root block and stop every hoist around it).
+        let outline = super::typed_format_outline::enabled();
+        // `VICTORY_TYPED_HOIST=0`: the format word is read at every access again (no register held across a loop for it).
+        let format = if outline && std::env::var_os("VICTORY_TYPED_HOIST").is_none_or(|v| v != "0") { h.format_word } else { None };
+        if outline {
+            loads.extend(ids(&h.typed_ld));
+        }
+        let (stores, pure) = if outline { (ids(&h.typed_st), ids(&[h.typed_dec, h.typed_enc])) } else { (Vec::new(), Vec::new()) };
         Roles {
             table: ids(&[
+                format,
                 h.resolve_table,
                 h.resolve_stride,
                 h.resolve_load_stride,
@@ -318,8 +329,8 @@ impl Roles {
                 h.root_reach,
             ]),
             loads,
-            neutral: ids(&[h.admits, h.refused]),
-            stores: ids(&h.guarded_store),
+            neutral: ids(&[h.admits, h.refused]).into_iter().chain(pure).collect(),
+            stores: ids(&h.guarded_store).into_iter().chain(stores).collect(),
             smem: Vec::new(),
         }
     }

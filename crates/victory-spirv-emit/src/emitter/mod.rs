@@ -33,6 +33,7 @@ mod texbuf;
 mod typed_format;
 mod typed_format_conv;
 mod typed_format_fns;
+mod typed_format_outline;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
