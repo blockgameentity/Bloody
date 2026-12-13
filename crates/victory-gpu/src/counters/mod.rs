@@ -326,6 +326,9 @@ pub fn fields() -> Vec<(String, u64)> {
     let (deferred, at_once) = crate::fence_async::counts();
     out.push(("fence_async.deferred".into(), deferred));
     out.push(("fence_async.at_once".into(), at_once));
+    for (name, n) in crate::fence::counts() {
+        out.push((format!("fence.{name}"), n));
+    }
     for (name, n) in crate::record::xqueue::counts() {
         out.push((format!("xqueue.{name}"), n));
     }

@@ -558,6 +558,7 @@ impl Recorder {
                     .collect(),
             };
             self.ring.record_zipped_at(base, &mut tasks, |slot, task, commands| {
+                // `slot` counts from `base` here: the first list of the submission, in any bank.
                 if slot == 0 {
                     victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
                 }
@@ -581,8 +582,10 @@ impl Recorder {
                 };
                 self.ring
                     .record(slot, |commands| {
-                        // `VICTORY_PTR_PAGEDIR` (staged): the directory words this queue has not copied yet, first.
-                        if slot == 0 {
+                        // `VICTORY_PTR_PAGEDIR` (staged): the directory words this queue has not copied yet, first,
+                        // in the first list of the *submission* (`i`, not the ring slot: with banks
+                        // `VICTORY_RING_DEPTH` a later bank starts at `base`, never at slot 0).
+                        if i == 0 {
                             victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
                         }
                         let writer = writers.get(i).copied().flatten();

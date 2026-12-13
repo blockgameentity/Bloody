@@ -39,7 +39,36 @@ struct Fence {
     value: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+}
+
+/// Title events registered with a value the fence had not reached (`SetEventOnCompletion`), the
+/// ones set since, and the microseconds they waited: how often and how long the title waits on its
+/// own fence. Fences told early (the default) are set at the title's `Signal`, so a wait there is
+/// the title waiting on its own submission order; with `VICTORY_QUEUE_OVERLAP` (told after the
+/// GPU) the same counters include the GPU: compare `event_wait_us` per frame between the two.
+static EVENT_PENDING: AtomicU64 = AtomicU64::new(0);
+static EVENT_READY: AtomicU64 = AtomicU64::new(0);
+static EVENT_TOLD: AtomicU64 = AtomicU64::new(0);
+static EVENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static EVENT_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+fn told_late(since: std::time::Instant) {
+    let us = since.elapsed().as_micros() as u64;
+    EVENT_TOLD.fetch_add(1, Ordering::Relaxed);
+    EVENT_WAIT_US.fetch_add(us, Ordering::Relaxed);
+    EVENT_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+}
+
+/// `(name, value)` of the title-event counters (`fence.*` in `counters-*.json`).
+pub(crate) fn counts() -> [(&'static str, u64); 5] {
+    [
+        ("event_ready", EVENT_READY.load(Ordering::Relaxed)),
+        ("event_pending", EVENT_PENDING.load(Ordering::Relaxed)),
+        ("event_told", EVENT_TOLD.load(Ordering::Relaxed)),
+        ("event_wait_us", EVENT_WAIT_US.load(Ordering::Relaxed)),
+        ("event_wait_max_us", EVENT_WAIT_MAX_US.load(Ordering::Relaxed)),
+    ]
 }
 
 /// Live fences by the address of their value, which titles also write
@@ -141,6 +170,7 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
     let mut waiters = fence.waiters.lock();
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
+            EVENT_READY.fetch_add(1, Ordering::Relaxed);
             set_event(event as usize);
         }
         return S_OK;
@@ -150,7 +180,8 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
         block_until(fence, value);
         return S_OK;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, std::time::Instant::now()));
+    EVENT_PENDING.fetch_add(1, Ordering::Relaxed);
     S_OK
 }
 
@@ -192,9 +223,10 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock();
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
+            told_late(since);
             set_event(event);
         }
         !reached
@@ -256,9 +288,10 @@ pub(crate) fn written(at: usize, bytes: usize) {
     let fence = unsafe { &*(fence as *const Fence) };
     let mut waiters = fence.waiters.lock();
     let value = fence.value.load(Ordering::Acquire);
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
+            told_late(since);
             set_event(event);
         }
         !reached
