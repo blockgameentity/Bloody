@@ -1,6 +1,6 @@
 //! `VICTORY_GUARD_INLINE=auto`: mesh programs get `Inline` guard/load helpers
 //! (as the default), compute programs get them only when the module is small
-//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 256), so the giant culling kernels
+//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 512), so the giant culling kernels
 //! (1-22 MB) keep `DontInline` and the driver's compile time stays bounded.
 //! Inlining roughly halves the sort/scan kernels on the GPU (replay of
 //! `wcap-10`: `CS_SortRayTiles` 1041 -> 454 ms per bind, frame -38 %).
@@ -14,7 +14,9 @@ use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
 const OP_FUNCTION: u32 = 54;
 
 pub(crate) fn is_auto() -> bool {
-    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Ok("auto" | "gfx"))
+    // Unset is `auto` (b15 kernel survey: 4-8 ms single dispatches over a ~40-instruction console body pay one
+    // call boundary per guarded access). `mesh` = the old default (compute `DontInline`).
+    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Err(_) | Ok("auto" | "gfx"))
 }
 
 /// `VICTORY_GUARD_INLINE=gfx`: `auto`, and pixel and vertex programs too (up to
@@ -34,7 +36,7 @@ pub(crate) fn gfx_max_bytes() -> usize {
 
 /// Modules up to this many bytes get inlined helpers under `auto`.
 pub(crate) fn max_bytes() -> usize {
-    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 10
+    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 10
 }
 
 /// Rewrites every `DontInline` function of `spirv` to `Inline`; answers how many.
