@@ -122,3 +122,10 @@ fn a_cross_lane_op_gets_reconvergence_exactly_when_the_body_has_one() {
     let cross_lane = parse(&m).expect("valid module").iter().any(|i| (333..=366).contains(&i.op));
     assert_eq!(reconverges, cross_lane);
 }
+
+#[test]
+fn the_derivative_group_replaces_the_quad_broadcast_gradients_and_they_stay_the_fallback() {
+    let broadcasts = |m: &[u8]| parse(m).expect("valid module").iter().filter(|i| i.op == 365).count();
+    assert_eq!(broadcasts(&sample(HwStage::Cs, IMAGE_SAMPLE, support::NVIDIA_4090)), 0);
+    assert!(broadcasts(&sample(HwStage::Cs, IMAGE_SAMPLE, support::STATED | support::MAXIMAL_RECONVERGENCE)) > 0);
+}

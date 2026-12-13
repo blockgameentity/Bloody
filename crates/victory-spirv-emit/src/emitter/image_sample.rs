@@ -257,6 +257,7 @@ impl<'a> Emitter<'a> {
             && !mods.gather
             && !pcf
             && self.stage() == crate::module::Stage::Compute
+            && !self.compute_derivs // the derivative group does it for real (`spv_features`); the quad gradients are the fallback
             && super::image_cs_grad::on()
         {
             self.quad_gradients(b, coordinate, img_dim, bias)
