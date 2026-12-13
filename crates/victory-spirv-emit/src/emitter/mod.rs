@@ -945,6 +945,18 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        // `tsharp.rs` queries the sampled alias of the dimension that takes each T#.
+        for &(_, dim) in self.tsharp_plan() {
+            match ImageDim::for_op(dim, ImageOp::Query) {
+                ImageDim::OneD => samp_1d = true,
+                ImageDim::ThreeD => samp_3d = true,
+                d => {
+                    if let Some(k) = d.ext_index() {
+                        ext_want_sampled[k][0] = true;
+                    }
+                }
+            }
+        }
         let (sampler_array, sampler_ty) = if want_samplers {
             module.sampler_array(victory_shader::sampler_state::SAMPLER_COUNT)
         } else {
