@@ -304,6 +304,14 @@ impl Roles {
         let ids = |v: &[Option<victory_spirv::Id>]| v.iter().flatten().map(|i| i.0).collect::<Vec<_>>();
         let mut loads = ids(&h.guarded_load);
         loads.extend(ids(&[h.guarded_load_8, h.guarded_load_16]));
+        // `VICTORY_TYPED_OUTLINE`: `typed_ld` is a guarded load, `typed_st` a guarded store (not unknown calls,
+        // which would count as a write of the root block and stop every hoist around them).
+        let outline = super::typed_format_outline::enabled();
+        // `VICTORY_TYPED_HOIST=0`: the format word is read at every access again (no register held across a loop for it).
+        let hoist = std::env::var_os("VICTORY_TYPED_HOIST").is_none_or(|v| v != "0");
+        if outline {
+            loads.extend(ids(&h.typed_ld));
+        }
         let mut table = ids(&[
                 h.resolve_table,
                 h.resolve_stride,
@@ -317,8 +325,10 @@ impl Roles {
                 h.root_reach,
         ]);
         let mut neutral = ids(&[h.admits, h.refused]);
-        if format_enabled() {
+        if format_enabled() && hoist {
             table.extend(ids(&[h.format_word]));
+        }
+        if format_enabled() || outline {
             // Pure arithmetic over their arguments: no memory access, so no write for the loads around them to fear.
             neutral.extend(ids(&[h.typed_dec, h.typed_enc]));
         }
@@ -326,7 +336,7 @@ impl Roles {
             table,
             loads,
             neutral,
-            stores: ids(&h.guarded_store),
+            stores: ids(&h.guarded_store).into_iter().chain(if outline { ids(&h.typed_st) } else { Vec::new() }).collect(),
             smem: Vec::new(),
         }
     }

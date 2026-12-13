@@ -74,6 +74,9 @@ pub(crate) struct HelperFns {
     /// `VICTORY_TYPED_FORMAT`: per-channel decode / encode helpers ([`super::typed_format_fns`]).
     pub typed_dec: Option<Id>,
     pub typed_enc: Option<Id>,
+    /// `VICTORY_TYPED_OUTLINE`: whole converting accesses, keyed `(bounded, d16, channels)` ([`super::typed_format_outline`]).
+    pub typed_ld: [Option<Id>; 16],
+    pub typed_st: [Option<Id>; 16],
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,
@@ -335,6 +338,7 @@ impl<'a> Emitter<'a> {
 
     /// Emits whichever helper functions `main` called, after `main` ends.
     pub(crate) fn emit_helper_functions(&mut self, b: &mut Builder) {
+        self.emit_typed_outlined_fns(b);
         // Emit guarded_load / guarded_store first because their bodies may
         // lazily request `admits` and `refused` helpers.
         let loads = self.helpers.guarded_load;
