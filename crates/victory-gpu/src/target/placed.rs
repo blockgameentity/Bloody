@@ -158,7 +158,13 @@ pub(crate) fn sampled_placed_view(
             if target.from <= base {
                 target.last_used_frame.store(frame, Ordering::Relaxed);
                 let sro = !target.image.is_general();
-                return view_from(device, target, base, plane, view_dxgi, shape).map(|raw| (raw, sro));
+                // A target already under this address may have been made from another resource's
+                // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
+                // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
+                // SRV must view it as *this* resource's format, as the written-alias branch does, or the
+                // float sample reads the packed bits in red and 0 in green and blue.
+                let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
+                return view_from(device, target, base, plane, dxgi, shape).map(|raw| (raw, sro));
             }
             // Made from a later level than this view reads: make it again.
             drop(targets);
