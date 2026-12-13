@@ -187,6 +187,27 @@ fn storm_cheap() -> usize {
     *N.get_or_init(|| env_u64("VICTORY_DRIVER_STORM_CHEAP").unwrap_or(2) as usize)
 }
 
+/// Bytes asked of `memory.reclaim` when the cgroup is short of room.
+const RECLAIM_BYTES: u64 = 2 << 30;
+
+/// A cold build about to enter the driver with the cgroup within `VICTORY_RELIEVE_HEADROOM_MIB` (3072) of
+/// its limit first asks the kernel to shed file cache (b15: the driver's allocations failed at 23.9-24.5 of
+/// 24.6 GiB). One look per 100 ms (`pagecache::memcg` reads three small files), one reclaim per 500 ms.
+fn relieve() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let floor = env_u64("VICTORY_RELIEVE_HEADROOM_MIB").unwrap_or(3072) << 20;
+    if floor > 0 && victory_core::pagecache::memcg().is_some_and(|m| m.headroom() < floor) {
+        victory_core::pagecache::reclaim(RECLAIM_BYTES);
+    }
+}
+
 /// A build admitted by [`enter`]; leaving lets the next one in.
 pub(crate) struct Pass(bool);
 
@@ -211,6 +232,9 @@ pub(crate) fn enter(cheap: bool) -> Option<Pass> {
     }
     let cheap = cheap && storm_cheap() > 0;
     let cap = cap();
+    if !cheap {
+        relieve();
+    }
     let started = Instant::now();
     let mut waited = false;
     let mut state = STATE.lock();
@@ -271,10 +295,13 @@ pub(crate) fn refused_unknown() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::counters::register_provider(fields));
         let n = STORMS.fetch_add(1, Relaxed) + 1;
+        // The cgroup near its limit is the candidate cause: ask the kernel to shed file cache now.
+        let reclaimed = victory_core::pagecache::reclaim(RECLAIM_BYTES);
         tracing::warn!(
             storm = n,
             inflight,
             hold_ms = hold().as_millis() as u64,
+            reclaimed,
             memcg = %memcg_line(),
             "driver storm begins: a create was refused with VK_ERROR_UNKNOWN; graphics builds enter one at a time"
         );
@@ -311,14 +338,21 @@ fn memcg_line() -> String {
                 let current: u64 = read("memory.current")
                     .and_then(|c| c.trim().parse().ok())
                     .unwrap_or(0);
+                let mut stat = victory_core::pagecache::Memcg::default();
+                if let Some(t) = read("memory.stat") {
+                    victory_core::pagecache::parse_stat(&t, &mut stat);
+                }
                 let (hits, kills) = read("memory.events").map_or((0, 0), |e| events(&e));
                 let name = dir
                     .file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 out.push(format!(
-                    "{name} {}/{} MiB max_events={hits} oom_kill={kills}",
+                    "{name} {}/{} MiB (anon {} file {} shmem {}) max_events={hits} oom_kill={kills}",
                     current >> 20,
-                    max >> 20
+                    max >> 20,
+                    stat.anon >> 20,
+                    stat.file >> 20,
+                    stat.shmem >> 20
                 ));
             }
             if !dir.pop() {
