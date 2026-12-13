@@ -57,8 +57,7 @@ pub(crate) struct Job {
 const KEPT: usize = 8192;
 
 /// What all the staging buffers may add up to, taken from the host's memory.
-
-/// beside one still waiting to be written (b31d lost its TL job to this).
+const BUDGET: u64 = 768 << 20;
 /// Whether `class` more bytes fit under `budget`.
 fn fits(made: u64, class: u64, budget: u64) -> bool {
     made + class <= budget
