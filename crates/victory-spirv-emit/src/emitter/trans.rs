@@ -285,7 +285,12 @@ impl<'a> Emitter<'a> {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = self.float_of(b, inst, v.src[2], Some(&v), 2)?;
-                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+                if super::mad_unfused::is_unfused_mad(name) {
+                    // RDNA's MAD rounds the product on its own (`mad_unfused.rs`).
+                    self.mad_separate(b, a, c, d)
+                } else {
+                    self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+                }
             }
             "v_ldexp_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;

@@ -183,6 +183,10 @@ const KEYED: &[&str] = &[
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
+    // `0`: v_mad_f32/madak/madmk/mad_legacy are fused (`Fma`), not product rounded then add (`emitter/mad_unfused.rs`).
+    "VICTORY_MAD_UNFUSED",
+    // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
+    "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     "VICTORY_GATHER",

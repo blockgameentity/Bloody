@@ -170,7 +170,9 @@ mod sdwa;
 pub(crate) mod structure;
 mod trans;
 mod rcp_round;
+mod round16;
 mod mad64;
+mod mad_unfused;
 mod subdword;
 mod typed;
 pub mod udiv;
@@ -254,6 +256,8 @@ mod tests_diff;
 mod tests_diff2;
 #[cfg(test)]
 mod tests_diff3;
+#[cfg(test)]
+mod tests_mad_round;
 #[cfg(test)]
 mod tests_diff4;
 #[cfg(test)]
@@ -511,6 +515,9 @@ pub(crate) struct Emitter<'a> {
     /// The module declares `DenormFlushToZero 32` (`crate::float_controls`):
     /// the driver flushes `f32` denormals as the console's mode does.
     pub(crate) flush32: bool,
+    /// The round mode of 16-bit results before each instruction, for a program that writes `MODE`
+    /// (`round16.rs`).
+    pub(crate) round16: Option<Vec<Vec<Option<u8>>>>,
     /// The instruction being emitted, as the tracer named it: a memory
     /// access's address is looked up by this.
     pub(crate) site: victory_shader::resource::Site,
@@ -748,6 +755,7 @@ impl<'a> Emitter<'a> {
             use_machine: false,
             norm_level: 0,
             flush32: false,
+            round16: round16::plan(ir),
             site: (0, 0),
             parameters: None,
             shared: None,
