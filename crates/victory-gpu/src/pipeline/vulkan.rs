@@ -373,6 +373,8 @@ fn build_async(
     lane: super::async_make::Lane,
     complete: made::Complete,
 ) {
+    // A worker has it: a submission may wait for it (`Slot::wait_for_mode`).
+    slot.set_running(true);
     let spirv_bytes = combined_spirv_len(&shaders);
     let is_mesh = shaders
         .iter()
@@ -383,6 +385,7 @@ fn build_async(
     if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class) {
         let priority = super::async_make::graphics_priority(class, spirv_bytes);
         let blocked = Arc::clone(&slot.blocked);
+        slot.set_running(false);
         super::async_make::submit_graphics(
             next_lane,
             priority,
