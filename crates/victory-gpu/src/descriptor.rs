@@ -679,6 +679,7 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    crate::uav_memory::note(&view);
     // A sampler slot is 16 bytes (`increment`): `+28` is the next sampler's.
     let resource_slot = !matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     let name = match &view {

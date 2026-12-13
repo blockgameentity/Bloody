@@ -4,17 +4,22 @@
 //! The stream crate sees no addresses; here they exist. Right before a `Dispatch` /
 //! `DispatchIndirect` the recorder pushes a `Command::DispatchHint` holding
 //!
-//! * the dispatch's write set: the buffers of the UAVs in its root tables and the import windows
-//!   of its root UAVs (`taint::dispatch_writes`), or *unknown* when the bound program takes a UAV
-//!   from the resource heap or past the 16 views the table scan reads, or when its UAVs did not
-//!   resolve to a view at all;
+//! * the dispatch's write set: the buffers of the UAVs in its root tables (placed buffer UAVs
+//!   included) and the import windows of its root UAVs (`taint::dispatch_writes`), or *unknown*
+//!   when the program has a UAV given as a root address the scan did not resolve;
+//! * for a program that takes a UAV from the resource heap (or past the 16 views the table scan
+//!   reads) and has no root-address UAV: `WriteSet::Heap`, those ranges plus "whatever a UAV
+//!   descriptor names" ([`crate::uav_memory`]); such a dispatch conflicts only with a record that
+//!   lies in memory some UAV descriptor names (`DispatchHint::args_in_uav`);
 //! * for an indirect dispatch, the address of its record.
 //!
 //! Nothing is recorded unless the mode is `precise` (no cost for the other modes).
 //! `VICTORY_PRECISE_HEAP=unknown` also makes every program whose root signature has a resource
-//! heap parameter unknown (default: only a program whose `used` list takes a UAV from it).
+//! heap parameter a heap program (paranoid setting); `VICTORY_PRECISE_BOUND=0` makes heap
+//! programs unknown again (the first `precise`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
 
@@ -33,13 +38,24 @@ pub(crate) enum Class {
     Heap,
 }
 
+/// A program's class, and whether it has a UAV that is not a descriptor-table / heap entry (a root
+/// address, which no descriptor bounds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Info {
+    pub class: Class,
+    pub root_uav: bool,
+}
+
 /// A table slot at or past this index is not looked at by the root scan.
 const SCAN_VIEWS: u32 = 16;
 
 /// Whether hints are recorded (the mode is `precise` and the clamp is on).
 pub(crate) fn enabled() -> bool {
-    victory_vulkan::indirect_clamp::enabled()
-        && victory_vulkan::indirect_clamp::barriers() == victory_vulkan::indirect_clamp::Barriers::Precise
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        victory_vulkan::indirect_clamp::enabled()
+            && victory_vulkan::indirect_clamp::barriers() == victory_vulkan::indirect_clamp::Barriers::Precise
+    })
 }
 
 fn heap_unknown() -> bool {
@@ -47,17 +63,32 @@ fn heap_unknown() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PRECISE_HEAP").is_ok_and(|v| v == "unknown"))
 }
 
+/// `VICTORY_PRECISE_BOUND=0`: a heap program's write set is unknown (no UAV-memory bound).
+fn bound_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PRECISE_BOUND").is_ok_and(|v| v != "0") || std::env::var_os("VICTORY_PRECISE_BOUND").is_none())
+}
+
 /// The class of a compute container (its first compute program).
-pub(crate) fn classify(container: &[u8]) -> Class {
+pub(crate) fn classify(container: &[u8]) -> Info {
     use victory_shader::native::{ResourceType, RootType};
-    let Ok(c) = victory_shader::Container::parse(container) else { return Class::Heap };
-    let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return Class::Heap };
-    let Ok(programs) = victory_shader::native::native_programs(part.data) else { return Class::Heap };
+    // Anything unparsed: unknown, and it may write through a root address.
+    let all = Info { class: Class::Heap, root_uav: true };
+    let Ok(c) = victory_shader::Container::parse(container) else { return all };
+    let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return all };
+    let Ok(programs) = victory_shader::native::native_programs(part.data) else { return all };
     let Some(p) = programs.iter().find(|p| p.stage == victory_shader::native::HwStage::Cs) else {
-        return Class::Heap;
+        return all;
     };
+    // A UAV that is neither a descriptor-table entry nor a heap entry (a root address, anything
+    // else a root signature holds) is not bounded by a descriptor.
+    let root_uav = p
+        .used
+        .iter()
+        .filter(|u| u.kind == ResourceType::Uav)
+        .any(|u| !matches!(u.root, RootType::Table | RootType::ResourceHeap));
     if heap_unknown() && p.layout.iter().any(|l| l.root == RootType::ResourceHeap) {
-        return Class::Heap;
+        return Info { class: Class::Heap, root_uav };
     }
     let mut any = false;
     for u in p.used.iter().filter(|u| u.kind == ResourceType::Uav) {
@@ -68,20 +99,26 @@ pub(crate) fn classify(container: &[u8]) -> Class {
             _ => false,
         };
         if !reachable {
-            return Class::Heap;
+            return Info { class: Class::Heap, root_uav };
         }
     }
-    if any { Class::Roots } else { Class::None }
+    Info { class: if any { Class::Roots } else { Class::None }, root_uav }
 }
 
-static CLASSES: Mutex<Option<HashMap<String, Class>>> = Mutex::new(None);
-static BOUND: Mutex<Option<HashMap<usize, Class>>> = Mutex::new(None);
+static CLASSES: Mutex<Option<HashMap<String, Info>>> = Mutex::new(None);
+static BOUND: Mutex<Option<HashMap<usize, (Info, Arc<str>)>>> = Mutex::new(None);
+/// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
+static BY_HASH: Mutex<Option<HashMap<Arc<str>, [u64; 4]>>> = Mutex::new(None);
+/// Hashes listed in the counters (the programs with the most unknown write sets).
+const TOP: usize = 24;
 
 static NONE: AtomicU64 = AtomicU64::new(0);
 static KNOWN: AtomicU64 = AtomicU64::new(0);
 static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 static HEAP: AtomicU64 = AtomicU64::new(0);
 static ARGS: AtomicU64 = AtomicU64::new(0);
+static BOUNDED: AtomicU64 = AtomicU64::new(0);
+static ARGS_FREE: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
@@ -90,8 +127,24 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("dispatch_hint.unresolved", &UNRESOLVED),
         ("dispatch_hint.heap", &HEAP),
         ("dispatch_hint.args", &ARGS),
+        ("dispatch_hint.bounded", &BOUNDED),
+        ("dispatch_hint.args_not_in_uav", &ARGS_FREE),
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
+    }
+    let (n, saturated, bufs, textures) = crate::uav_memory::stats();
+    out.push(("uav_memory.intervals".to_owned(), n as u64));
+    out.push(("uav_memory.saturated".to_owned(), u64::from(saturated)));
+    out.push(("uav_memory.buffer_uavs".to_owned(), bufs));
+    out.push(("uav_memory.texture_uavs".to_owned(), textures));
+    // The programs behind `heap` / `unresolved`, the most unknown first.
+    let guard = BY_HASH.lock();
+    let mut rows: Vec<_> = guard.iter().flatten().collect();
+    rows.sort_by_key(|(h, c)| (std::cmp::Reverse(c[1] + c[3]), (*h).clone()));
+    for (h, c) in rows.into_iter().take(TOP) {
+        for (k, name) in ["heap_bounded", "heap_unknown", "unresolved_bounded", "unresolved_unknown"].iter().enumerate() {
+            out.push((format!("dispatch_hint.by_hash.{h}.{name}"), c[k]));
+        }
     }
 }
 
@@ -102,12 +155,12 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    let class = *CLASSES
+    let info = *CLASSES
         .lock()
         .get_or_insert_with(Default::default)
         .entry(hash.to_owned())
         .or_insert_with(|| classify(container));
-    BOUND.lock().get_or_insert_with(Default::default).insert(list, class);
+    BOUND.lock().get_or_insert_with(Default::default).insert(list, (info, hash.into()));
 }
 
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
@@ -115,15 +168,31 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     if !enabled() {
         return None;
     }
-    let class = BOUND.lock().as_ref().and_then(|m| m.get(&list).copied()).unwrap_or(Class::Heap);
-    let writes = match class {
+    let (info, hash) = BOUND
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&list).cloned())
+        .unwrap_or((Info { class: Class::Heap, root_uav: true }, "?".into()));
+    let bump = |k: usize| {
+        BY_HASH.lock().get_or_insert_with(Default::default).entry(hash.clone()).or_default()[k] += 1;
+    };
+    // No UAV is a root address: whatever the scan misses is memory a descriptor names.
+    let bounded = !info.root_uav && bound_on();
+    let writes = match info.class {
         Class::None => {
             NONE.fetch_add(1, Relaxed);
             WriteSet::Known(Vec::new().into())
         }
         Class::Heap => {
             HEAP.fetch_add(1, Relaxed);
-            WriteSet::Unknown
+            if bounded {
+                BOUNDED.fetch_add(1, Relaxed);
+                bump(0);
+                WriteSet::Heap(crate::taint::dispatch_writes(list).unwrap_or_default().into())
+            } else {
+                bump(1);
+                WriteSet::Unknown
+            }
         }
         Class::Roots => match crate::taint::dispatch_writes(list) {
             Some(r) => {
@@ -132,14 +201,25 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
             }
             None => {
                 UNRESOLVED.fetch_add(1, Relaxed);
-                WriteSet::Unknown
+                if bounded {
+                    BOUNDED.fetch_add(1, Relaxed);
+                    bump(2);
+                    WriteSet::Heap(Vec::new().into())
+                } else {
+                    bump(3);
+                    WriteSet::Unknown
+                }
             }
         },
     };
+    let args_in_uav = args.is_none_or(|a| crate::uav_memory::covers(a, 12));
     if args.is_some() {
         ARGS.fetch_add(1, Relaxed);
+        if !args_in_uav {
+            ARGS_FREE.fetch_add(1, Relaxed);
+        }
     }
-    Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)) }))
+    Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav }))
 }
 
 #[cfg(test)]
@@ -147,8 +227,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unparsable_container_is_heap() {
-        assert_eq!(classify(&[1, 2, 3]), Class::Heap);
+    fn an_unparsable_container_is_heap_with_a_root_uav() {
+        assert_eq!(classify(&[1, 2, 3]), Info { class: Class::Heap, root_uav: true });
     }
 
     #[test]

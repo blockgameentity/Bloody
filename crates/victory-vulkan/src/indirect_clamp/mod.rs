@@ -384,7 +384,7 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
                 let h = hint.take();
                 // An earlier dispatch of the span may have written this record.
                 let conflict = if precise {
-                    !disp.is_empty() && wr.conflicts(h.and_then(|h| h.args))
+                    !disp.is_empty() && wr.conflicts(h)
                 } else {
                     exact && !disp.is_empty() && writers.iter().any(|&w| w != compute || !self_ok)
                 };

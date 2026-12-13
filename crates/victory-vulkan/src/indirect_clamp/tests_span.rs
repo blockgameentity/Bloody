@@ -212,6 +212,7 @@ fn hint(writes: Option<&[(u64, u64)]>, args: Option<(u64, u64)>) -> Command {
     Command::DispatchHint(DispatchHint {
         writes: writes.map_or(WriteSet::Unknown, |w| WriteSet::Known(w.into())),
         args,
+        args_in_uav: true,
     })
 }
 
@@ -266,4 +267,19 @@ fn precise_counts_direct_dispatches_and_forgets_at_a_barrier() {
     // A pipeline that cannot write is ignored whatever the hint says.
     let ro = [bind(9), hint(None, Some((0, 12))), ind(0), bind(9), hint(None, Some((0, 12))), ind(12)];
     assert_eq!(plan_oracle(&ro, Barriers::Precise, &oracle).batches.len(), 1);
+}
+
+/// A heap-indexed writer (`WriteSet::Heap`) splits only in front of a record some UAV may cover.
+#[test]
+fn precise_bounds_a_heap_writer_by_uav_memory() {
+    use super::plan_oracle;
+    use super::precise::{DispatchHint, WriteSet};
+    let heap_writer = Command::DispatchHint(DispatchHint { writes: WriteSet::Heap(Vec::new().into()), args: None, args_in_uav: true });
+    let reader = |at: u64, in_uav: bool| {
+        Command::DispatchHint(DispatchHint { writes: WriteSet::Known(Vec::new().into()), args: Some((at, 12)), args_in_uav: in_uav })
+    };
+    let free = [bind(1), heap_writer.clone(), direct(), bind(2), reader(0x9000, false), ind(0), bind(3), reader(0x9010, false), ind(12)];
+    assert_eq!(plan_oracle(&free, Barriers::Precise, &oracle).batches.len(), 1);
+    let covered = [bind(1), heap_writer, direct(), bind(2), reader(0x9000, true), ind(0)];
+    assert_eq!(plan_oracle(&covered, Barriers::Precise, &oracle).batches.len(), 1, "the covered record ends the span in front of it (the span before it holds no indirect dispatch)");
 }

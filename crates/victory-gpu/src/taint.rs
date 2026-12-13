@@ -196,6 +196,9 @@ struct Roots {
     raw_inputs: Vec<(u64, u64)>,
     /// The root UAVs of `raw`, to the end of their import (not capped at [`RAW_SPAN`]).
     raw_full: Vec<(u64, u64)>,
+    /// Placed (resource-less) buffer UAVs of the tables, whole resource: only the clamp planner's
+    /// hint uses them (taint's own rules never did; adding them there would change what it skips).
+    uav_placed: Vec<(u64, u64)>,
     /// UAV views whose resource is not a buffer (a texture holds no indirect record) or is gone.
     uav_other: usize,
     /// Every buffer any table view names (SRV, UAV, CBV): the conservative set.
@@ -239,6 +242,14 @@ fn roots_of(list: usize, compute: bool) -> Roots {
                 }
                 View::Shader(res, _) => out.tables.extend(buffer_of(res)),
                 View::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
+                View::Placed(true, res, d) => {
+                    let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+                    if res[0] == 1 && d[1] == 1 && base >= 0x10000 {
+                        out.uav_placed.push((base, (u64::from(res[4]) | u64::from(res[5]) << 32).max(1)));
+                    } else {
+                        out.uav_other += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -458,6 +469,7 @@ pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
     let r = roots(list);
     let mut out = r.uav;
     out.extend(r.raw_full);
+    out.extend(r.uav_placed);
     (!out.is_empty() || r.uav_other > 0).then_some(out)
 }
 

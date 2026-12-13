@@ -25,6 +25,10 @@ pub enum WriteSet {
     Unknown,
     /// Exactly these ranges (empty: no buffer memory at all).
     Known(Arc<[Range]>),
+    /// These ranges, plus whatever a UAV descriptor of the title (resource heap, or a table slot
+    /// the root scan does not read) may name: a heap-indexed UAV can only write memory some UAV
+    /// descriptor points at, so it conflicts with a record only if [`DispatchHint::args_in_uav`].
+    Heap(Arc<[Range]>),
 }
 
 /// Recorded in front of a dispatch (`Command::DispatchHint`).
@@ -34,6 +38,9 @@ pub struct DispatchHint {
     pub writes: WriteSet,
     /// Where an indirect dispatch's record is (`None` for a direct dispatch or an unresolved one).
     pub args: Option<Range>,
+    /// The record lies in memory some UAV descriptor ever made names (`true` when not known,
+    /// the conservative answer). Only a [`WriteSet::Heap`] writer is judged by it.
+    pub args_in_uav: bool,
 }
 
 fn overlap(a: Range, b: Range) -> bool {
@@ -44,6 +51,8 @@ fn overlap(a: Range, b: Range) -> bool {
 #[derive(Default)]
 pub struct Writers {
     unknown: bool,
+    /// A dispatch of the span writes through heap-indexed UAVs.
+    heap: bool,
     ranges: Vec<Range>,
 }
 
@@ -51,13 +60,18 @@ impl Writers {
     /// A new span.
     pub fn clear(&mut self) {
         self.unknown = false;
+        self.heap = false;
         self.ranges.clear();
     }
 
     /// Whether an indirect dispatch whose record is at `args` may read something an earlier
     /// dispatch of the span wrote. An unresolved record conflicts with any write at all.
-    pub fn conflicts(&self, args: Option<Range>) -> bool {
+    pub fn conflicts(&self, hint: Option<&DispatchHint>) -> bool {
         if self.unknown {
+            return true;
+        }
+        let args = hint.and_then(|h| h.args);
+        if self.heap && (args.is_none() || hint.is_none_or(|h| h.args_in_uav)) {
             return true;
         }
         match args {
@@ -73,7 +87,8 @@ impl Writers {
             return;
         }
         match hint.map(|h| &h.writes) {
-            Some(WriteSet::Known(ranges)) => {
+            Some(WriteSet::Known(ranges) | WriteSet::Heap(ranges)) => {
+                self.heap |= matches!(hint.map(|h| &h.writes), Some(WriteSet::Heap(_)));
                 self.ranges.extend(ranges.iter().copied().filter(|r| r.1 != 0));
                 if self.ranges.len() > MAX_RANGES {
                     self.unknown = true;
@@ -89,16 +104,17 @@ mod tests {
     use super::*;
 
     fn known(r: &[Range]) -> DispatchHint {
-        DispatchHint { writes: WriteSet::Known(r.into()), args: None }
+        DispatchHint { writes: WriteSet::Known(r.into()), args: None, args_in_uav: true }
     }
 
     #[test]
     fn disjoint_ranges_do_not_conflict_and_overlapping_ones_do() {
         let mut w = Writers::default();
         w.note(true, Some(&known(&[(0x1000, 0x100)])));
-        assert!(!w.conflicts(Some((0x2000, 12))));
-        assert!(!w.conflicts(Some((0x1100, 12))), "one past the end");
-        assert!(w.conflicts(Some((0x10f4, 12))));
+        let at = |a: u64| DispatchHint { writes: WriteSet::Unknown, args: Some((a, 12)), args_in_uav: true };
+        assert!(!w.conflicts(Some(&at(0x2000))));
+        assert!(!w.conflicts(Some(&at(0x1100))), "one past the end");
+        assert!(w.conflicts(Some(&at(0x10f4))));
         assert!(w.conflicts(None), "an unresolved record may be anywhere");
     }
 
@@ -106,12 +122,13 @@ mod tests {
     fn unknown_and_missing_hints_conflict_with_everything_a_pipeline_may_write() {
         let mut w = Writers::default();
         w.note(false, None);
-        assert!(!w.conflicts(Some((8, 12))), "a pipeline that cannot write is ignored");
+        let at = DispatchHint { writes: WriteSet::Unknown, args: Some((8, 12)), args_in_uav: true };
+        assert!(!w.conflicts(Some(&at)), "a pipeline that cannot write is ignored");
         w.note(true, None);
-        assert!(w.conflicts(Some((8, 12))));
+        assert!(w.conflicts(Some(&at)));
         w.clear();
-        w.note(true, Some(&DispatchHint { writes: WriteSet::Unknown, args: None }));
-        assert!(w.conflicts(Some((8, 12))));
+        w.note(true, Some(&DispatchHint { writes: WriteSet::Unknown, args: None, args_in_uav: true }));
+        assert!(w.conflicts(Some(&at)));
         w.clear();
         assert!(!w.conflicts(None));
     }
@@ -121,6 +138,20 @@ mod tests {
         let mut w = Writers::default();
         let many: Vec<Range> = (0..=MAX_RANGES as u64).map(|i| (i * 0x1000, 8)).collect();
         w.note(true, Some(&known(&many)));
-        assert!(w.conflicts(Some((0xdead_0000, 12))));
+        assert!(w.conflicts(Some(&DispatchHint { writes: WriteSet::Unknown, args: Some((0xdead_0000, 12)), args_in_uav: true })));
+    }
+
+    #[test]
+    fn a_heap_writer_conflicts_only_with_a_record_inside_uav_memory() {
+        let rec = |a: u64, in_uav: bool| DispatchHint { writes: WriteSet::Unknown, args: Some((a, 12)), args_in_uav: in_uav };
+        let mut w = Writers::default();
+        w.note(true, Some(&DispatchHint { writes: WriteSet::Heap(vec![(0x1000, 0x100)].into()), args: None, args_in_uav: true }));
+        assert!(!w.conflicts(Some(&rec(0x9000, false))), "no UAV descriptor names the record");
+        assert!(w.conflicts(Some(&rec(0x9000, true))), "some UAV may be over it");
+        assert!(w.conflicts(Some(&rec(0x1010, false))), "its own known range still counts");
+        assert!(w.conflicts(None), "no hint on the reader: conservative");
+        let mut unresolved = rec(0x9000, false);
+        unresolved.args = None;
+        assert!(w.conflicts(Some(&unresolved)), "an unresolved record may be anywhere");
     }
 }

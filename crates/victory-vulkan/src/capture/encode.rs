@@ -263,9 +263,12 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
         Command::DispatchHint(h) => CmdRec::DispatchHint {
             writes: match &h.writes {
                 crate::indirect_clamp::precise::WriteSet::Unknown => None,
-                crate::indirect_clamp::precise::WriteSet::Known(r) => Some(r.iter().map(|&(a, b)| [a, b]).collect()),
+                crate::indirect_clamp::precise::WriteSet::Known(r)
+                | crate::indirect_clamp::precise::WriteSet::Heap(r) => Some(r.iter().map(|&(a, b)| [a, b]).collect()),
             },
             args: h.args.map(|(a, b)| [a, b]),
+            heap: matches!(h.writes, crate::indirect_clamp::precise::WriteSet::Heap(_)),
+            args_in_uav: h.args_in_uav,
         },
         Command::DispatchIndirect { buffer, offset } => {
             CmdRec::DispatchIndirect { buffer: buffer.as_raw(), offset: *offset }

@@ -502,7 +502,7 @@ fn capture_precise_batches() {
             if matches!(c, Command::Dispatch { .. } | Command::DispatchIndirect { .. }) {
                 let unknown = producer.get(&cur).copied().unwrap_or(true);
                 let writes = if unknown { WriteSet::Unknown } else { WriteSet::Known(Vec::new().into()) };
-                out.push(Command::DispatchHint(DispatchHint { writes, args: None }));
+                out.push(Command::DispatchHint(DispatchHint { writes, args: None, args_in_uav: true }));
             }
             out.push(c.clone());
         }
