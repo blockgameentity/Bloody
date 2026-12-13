@@ -42,6 +42,8 @@ pub(crate) struct Gather {
     pub(crate) offset: Option<Id>,
     /// `_c`: the reference and the S#'s compare function (0..7).
     pub(crate) compare: Option<(Id, Id)>,
+    /// `_l` (not `_lz`): the named level; the four texels are fetched at it (`gather_level.rs`).
+    pub(crate) level: Option<Id>,
 }
 
 /// The component a gather's `dmask` names: its lowest set bit (R when none).
@@ -56,7 +58,7 @@ pub(crate) fn fits(img_dim: ImageDim) -> bool {
 }
 
 /// The signed 6-bit field of `word` at `shift`, as an `i32`.
-fn signed6(e: &mut Emitter<'_>, b: &mut Builder, word: Id, shift: i32) -> Id {
+pub(super) fn signed6(e: &mut Emitter<'_>, b: &mut Builder, word: Id, shift: i32) -> Id {
     let ty = e.types.i32_;
     let up = b.constant_i32(26 - shift);
     let down = b.constant_i32(26);
@@ -69,6 +71,10 @@ impl Emitter<'_> {
     /// `coordinate`, with `g`'s offset and comparison.
     pub(super) fn gather_with(&mut self, b: &mut Builder, image_ty: Id, sampled: Id, img_dim: ImageDim, coordinate: Id, g: Gather) -> Id {
         let f32_ = self.types.f32_;
+        if g.level.is_some() {
+            let texels = self.gather_level(b, image_ty, sampled, img_dim, coordinate, &g);
+            return self.gather_compared(b, texels, g.compare);
+        }
         let coordinate = match g.offset {
             Some(word) => {
                 if !self.image_query_cap {
@@ -102,7 +108,13 @@ impl Emitter<'_> {
         };
         let component = b.constant_u32(if g.compare.is_some() { 0 } else { g.component });
         let texels = b.image_gather(self.types.f32_4, sampled, coordinate, component, ImageOperands::None);
-        let Some((dref, func)) = g.compare else {
+        self.gather_compared(b, texels, g.compare)
+    }
+
+    /// The comparison of `_c` gathers: each of the four texels against the reference, 1.0 where it passes.
+    pub(super) fn gather_compared(&mut self, b: &mut Builder, texels: Id, compare: Option<(Id, Id)>) -> Id {
+        let f32_ = self.types.f32_;
+        let Some((dref, func)) = compare else {
             return texels;
         };
         let (one, zero) = (b.constant_f32(1.0), b.constant_f32(0.0));

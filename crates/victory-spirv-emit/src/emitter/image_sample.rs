@@ -255,7 +255,9 @@ impl<'a> Emitter<'a> {
                 None => None,
             };
             let component = super::gather::component(*dmask);
-            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare });
+            // `_l` (not `_lz`): the named level (`gather_level`).
+            let level = if mods.lod && super::gather_level::on() { explicit_lod } else { None };
+            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare, level });
         }
         let zero_i = b.constant_i32(0);
         let texel = if heap {

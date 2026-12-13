@@ -29,6 +29,7 @@ mod body;
 mod frag_probe;
 mod buffer_access;
 mod gather;
+mod gather_level;
 mod buffer_atomic;
 mod texbuf;
 mod typed_format;

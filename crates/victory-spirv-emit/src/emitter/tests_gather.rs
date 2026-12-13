@@ -102,3 +102,39 @@ fn victory_gather_0_keeps_the_old_sample_path() {
     assert_eq!(count(&module, Op::ImageGather), 0);
     assert_eq!(samples(&module), 1);
 }
+
+const GATHER4_L: u8 = 0x44;
+const GATHER4_L_O: u8 = 0x54;
+
+#[test]
+fn a_gather_at_a_named_level_fetches_four_texels_of_that_level() {
+    // image_gather4_l v[10:13], v[0:2], ... dmask:0x1: u, v, level (`_o`: the offset word first).
+    for (op, offset) in [(GATHER4_L, false), (GATHER4_L_O, true)] {
+        let body = mimg_dim(1, op, 10, 0, 0x1, false, false);
+        let (module, _) = translate_stage(HwStage::Cs, &body);
+        assert_eq!(count(&module, Op::ImageGather), 0, "no base-level gather (offset {offset})");
+        assert_eq!(count(&module, Op::ImageFetch), 4);
+        assert_eq!(count(&module, Op::ImageQueryLevels), 1);
+        assert_eq!(samples(&module), 0);
+        // The offset's two signed 6-bit fields are decoded only with `_o`.
+        assert_eq!(count(&module, Op::ShiftRightArithmetic), if offset { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn a_gather_lz_still_reads_the_base_level_with_op_image_gather() {
+    let body = mimg_dim(1, GATHER4_LZ, 10, 1, 0x1, false, false);
+    let (module, _) = translate_stage(HwStage::Cs, &body);
+    assert_eq!(count(&module, Op::ImageGather), 1);
+    assert_eq!(count(&module, Op::ImageFetch), 0);
+}
+
+#[test]
+fn victory_gather_level_0_keeps_the_base_level_gather() {
+    // SAFETY: nextest runs one test per process; read once by `gather_level::on`.
+    unsafe { std::env::set_var("VICTORY_GATHER_LEVEL", "0") };
+    let body = mimg_dim(1, GATHER4_L, 10, 0, 0x1, false, false);
+    let (module, _) = translate_stage(HwStage::Cs, &body);
+    assert_eq!(count(&module, Op::ImageGather), 1);
+    assert_eq!(count(&module, Op::ImageFetch), 0);
+}
