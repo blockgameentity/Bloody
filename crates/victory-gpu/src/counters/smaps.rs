@@ -106,6 +106,29 @@ pub fn arena_heaps(vmas: &[Vma]) -> u64 {
     vmas.iter().enumerate().filter(|&(i, v)| arena_part(v, vmas.get(i + 1)) > 0).count() as u64
 }
 
+/// Count and PSS (kB) of the anonymous mappings outside every title reservation
+/// (`other.anon`), by mapping size: `lt1m`, `1m_8m`, `8m_32m`, `ge32m`. Says whether
+/// the 4 GiB is a few big heaps or hundreds of driver/allocator chunks.
+pub fn other_anon_histogram(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> BTreeMap<&'static str, (u64, u64)> {
+    let mut out: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    for (i, v) in vmas.iter().enumerate() {
+        if backing(&v.path) != "anon" || v.pss == 0 || overlap(v.start, v.end)[3] == 0 || arena_part(v, vmas.get(i + 1)) > 0 {
+            continue;
+        }
+        let mib = (v.end - v.start) >> 20;
+        let bucket = match mib {
+            0 => "lt1m",
+            1..=7 => "1m_8m",
+            8..=31 => "8m_32m",
+            _ => "ge32m",
+        };
+        let e = out.entry(bucket).or_default();
+        e.0 += 1;
+        e.1 += v.pss;
+    }
+    out
+}
+
 /// `(rss_kb, pss_kb)` by `"<class>.<backing>"`. `overlap` says how many bytes
 /// of a range lie in each class (the registry's, injected so a test can stand
 /// in for it).
@@ -195,6 +218,15 @@ Pss:                  10 kB
         assert_eq!(v[1].path, "");
         assert_eq!(v[2].path, "[heap]");
         assert_eq!(v[3].start, 0x7f00_0030_0000);
+    }
+
+    #[test]
+    fn other_anon_is_bucketed_by_mapping_size() {
+        let _serial = crate::test_serial::lock();
+        let v = parse(TEXT);
+        let got = other_anon_histogram(&v, |_, _| [0, 0, 0, 1]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["1m_8m"], (1, 100));
     }
 
     #[test]

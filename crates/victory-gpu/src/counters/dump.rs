@@ -103,6 +103,14 @@ fn sample(t: u64, age: f64) {
     out.push((format!("smaps.t{t}.rss_kb"), vmas.iter().map(|v| v.rss).sum()));
     out.push((format!("smaps.t{t}.pss_kb"), vmas.iter().map(|v| v.pss).sum()));
     out.push((format!("smaps.t{t}.arena_heaps"), smaps::arena_heaps(&vmas)));
+    if let Some((rss, commit)) = victory_core::arena::heap_numbers() {
+        out.push((format!("smaps.t{t}.mimalloc_rss_mib"), rss as u64));
+        out.push((format!("smaps.t{t}.mimalloc_commit_mib"), commit as u64));
+    }
+    for (bucket, (n, kb)) in smaps::other_anon_histogram(&vmas, memory::overlap) {
+        out.push((format!("smaps.t{t}.other_anon_vma.{bucket}.n"), n));
+        out.push((format!("smaps.t{t}.other_anon_vma.{bucket}.pss_kb"), kb));
+    }
     for (key, (rss, pss)) in by {
         out.push((format!("smaps.t{t}.{key}.rss_kb"), rss));
         out.push((format!("smaps.t{t}.{key}.pss_kb"), pss));

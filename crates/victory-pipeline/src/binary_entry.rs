@@ -97,6 +97,31 @@ impl Entry {
 
     /// The entry in `bytes`, checked whole, for `want` (the pipeline key asked).
     pub fn decode(bytes: &[u8], want: &[u8]) -> Result<Entry, Corrupt> {
+        let (pipeline_key, spans) = Self::parse(bytes, want)?;
+        let binaries = spans.into_iter().map(|(key, lo, hi)| Binary { key, data: bytes[lo..hi].to_vec() }).collect();
+        Ok(Entry { pipeline_key, binaries })
+    }
+
+    /// [`Entry::decode`] over a buffer it may consume: the largest binary keeps
+    /// the file's own allocation (moved to the front, truncated) instead of a
+    /// second copy, so a read holds one copy of the data, not two.
+    pub fn decode_owned(mut bytes: Vec<u8>, want: &[u8]) -> Result<Entry, Corrupt> {
+        let (pipeline_key, spans) = Self::parse(&bytes, want)?;
+        let big = (0..spans.len()).max_by_key(|&i| spans[i].2 - spans[i].1).expect("at least one binary");
+        let mut binaries: Vec<Binary> = Vec::with_capacity(spans.len());
+        for (i, (key, lo, hi)) in spans.iter().enumerate() {
+            let data = if i == big { Vec::new() } else { bytes[*lo..*hi].to_vec() };
+            binaries.push(Binary { key: key.clone(), data });
+        }
+        let (lo, hi) = (spans[big].1, spans[big].2);
+        bytes.truncate(hi);
+        bytes.drain(..lo);
+        binaries[big].data = bytes;
+        Ok(Entry { pipeline_key, binaries })
+    }
+
+    /// Checks `bytes` whole; the pipeline key and each binary's `(key, start, end)`.
+    fn parse(bytes: &[u8], want: &[u8]) -> Result<(Vec<u8>, Vec<(Vec<u8>, usize, usize)>), Corrupt> {
         if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
             return Err(Corrupt::Magic);
         }
@@ -113,15 +138,16 @@ impl Entry {
         if count == 0 || count > MAX_BINARIES {
             return Err(Corrupt::Shape("binary count"));
         }
-        let mut binaries = Vec::with_capacity(count as usize);
+        let mut spans = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let key = r.key()?;
             let len = r.u64()?;
             if len == 0 || len > MAX_DATA {
                 return Err(Corrupt::Shape("binary data size"));
             }
-            let data = r.take(len as usize)?.to_vec();
-            binaries.push(Binary { key, data });
+            let lo = r.at;
+            r.take(len as usize)?;
+            spans.push((key, lo, r.at));
         }
         if r.at != body.len() {
             return Err(Corrupt::Shape("trailing bytes"));
@@ -129,7 +155,7 @@ impl Entry {
         if pipeline_key != want {
             return Err(Corrupt::OtherKey);
         }
-        Ok(Entry { pipeline_key, binaries })
+        Ok((pipeline_key, spans))
     }
 
     /// Bytes of binary data held.
