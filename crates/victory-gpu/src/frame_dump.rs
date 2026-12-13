@@ -22,6 +22,8 @@ mod dump;
 mod image;
 mod order;
 mod rects;
+mod view;
+use view::{refresh_view, view_note};
 mod passes;
 mod plan;
 mod png;
@@ -190,6 +192,8 @@ struct PassRecord {
     write_masks: Option<Vec<u8>>,
     blend_enable: Option<Vec<bool>>,
     clear_ds: Option<(Option<f32>, Option<u8>)>,
+    /// The viewport and scissor in force at the pass's first draw and where they came from.
+    view: String,
     draws: Vec<DrawRecord>,
 }
 
@@ -327,7 +331,11 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
         let mut cur_write_masks: Option<Vec<u8>> = None;
         let mut cur_blend_enable: Option<Vec<bool>> = None;
         let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
+        let mut trail = victory_vulkan::viewport_trail::Trail::new(victory_vulkan::viewport_trail::Policy::from_env());
         for cmd in stream.commands() {
+            if victory_vulkan::stream_opt::is_draw(cmd) {
+                trail.draw();
+            }
             match cmd {
                 Command::ClearTarget {
                     value:
@@ -438,8 +446,19 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                         write_masks: cur_write_masks.clone(),
                         blend_enable: cur_blend_enable.clone(),
                         clear_ds: pending_clear_ds.take(),
+                        view: String::new(),
                         draws: Vec::new(),
                     });
+                    let verdict = trail.begin((extent.width, extent.height));
+                    if let Some(p) = st.passes.last_mut() {
+                        p.view = view_note(&trail, p.extent, verdict.other_extent);
+                    }
+                    // Rect-list draws write inside the scissor the pass really had.
+                    active_rect = Some(trail.effective_scissor((extent.width, extent.height)));
+                }
+                Command::SetViewport(v) => {
+                    trail.set_viewport(v);
+                    refresh_view(&mut st, &trail);
                 }
                 Command::BeginRendering { extent, .. } => {
                     st.passes.push(PassRecord {
@@ -459,10 +478,13 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                         write_masks: cur_write_masks.clone(),
                         blend_enable: cur_blend_enable.clone(),
                         clear_ds: pending_clear_ds.take(),
+                        view: String::new(),
                         draws: Vec::new(),
                     });
                 }
                 Command::SetScissor(rects) => {
+                    trail.set_scissor(rects);
+                    refresh_view(&mut st, &trail);
                     active_rect = rects.first().map(|r| [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32]);
                 }
                 Command::BindPipeline { pipeline, .. } => {
