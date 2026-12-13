@@ -165,6 +165,57 @@ impl Native<'_> {
         Ok(true)
     }
 
+    /// `v_fma_mix_f32` / `v_fma_mixlo_f16` / `v_fma_mixhi_f16` at the executing lane: `op_sel_hi[k]`
+    /// set = source k is a half (`op_sel[k]` picks which of the dword), clear = a single; `neg_hi`
+    /// takes the absolute value first, then `neg` negates; one fused `f32` multiply-add; `clamp`
+    /// to [0, 1]; the half forms round to nearest even into one half and keep the other.
+    /// `Ok(false)` for any other name.
+    pub(super) fn fma_mix_lane(&mut self, name: &str, v: &Valu) -> Result<bool, String> {
+        if !matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
+            return Ok(false);
+        }
+        if v.dpp.is_some() || v.sdwa.is_some() || v.omod != 0 || v.src.len() < 3 {
+            return Err(format!("ref: dpp/sdwa/omod on {name}"));
+        }
+        let Some(dst @ Operand::Vector { .. }) = v.dst else { return Err(format!("ref: destination of {name}")) };
+        self.tainting = v.src[..3].iter().any(|s| self.tainted(s));
+        if self.wave.exec >> self.lane & 1 == 0 {
+            return Ok(true);
+        }
+        let mut x = [0f32; 3];
+        for (k, slot) in x.iter_mut().enumerate() {
+            let w = self.read(&v.src[k])?;
+            let mut f = if v.opsel_hi >> k & 1 != 0 {
+                half::to_f32(if v.opsel >> k & 1 != 0 { (w >> 16) as u16 } else { w as u16 })
+            } else if w & 0x7f80_0000 == 0 {
+                f32::from_bits(w & 0x8000_0000)
+            } else {
+                f32::from_bits(w)
+            };
+            if v.neg_hi >> k & 1 != 0 {
+                f = f.abs();
+            }
+            if v.neg >> k & 1 != 0 {
+                f = -f;
+            }
+            *slot = f;
+        }
+        let mut r = x[0].mul_add(x[1], x[2]);
+        if v.clamp {
+            r = victory_isa_ref::float::clamp_01(r);
+        }
+        let word = match name {
+            "v_fma_mix_f32" => r.to_bits(),
+            _ => {
+                let h = u32::from(half::store(r, Mode::default()));
+                let old = self.read(&dst)?;
+                if name == "v_fma_mixlo_f16" { (old & 0xffff_0000) | h } else { (old & 0xffff) | h << 16 }
+            }
+        };
+        self.write32(&dst, word)?;
+        Ok(true)
+    }
+
     /// `v_cmp[x]_<cond>_f16` and `v_cmp[x]_class_f16`, every lane the model runs: the mask goes to
     /// the destination (VCC or an SGPR pair) or, for `v_cmpx`, to EXEC. `Ok(false)` for other names.
     pub(super) fn half_cmp(&mut self, name: &str, v: &Valu) -> Result<bool, String> {

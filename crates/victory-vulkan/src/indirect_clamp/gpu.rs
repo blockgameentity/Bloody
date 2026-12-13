@@ -19,6 +19,7 @@ use crate::device::Device;
 use crate::heap::Heap;
 use crate::resource::Class;
 use crate::stream::Command;
+use crate::stream_opt::WorkStages;
 
 /// Scratch ring bytes: a batch is 12 bytes a record, so even a 479-draw run
 /// is a few KiB; the ring is only a landing area that is reused at once.
@@ -210,17 +211,19 @@ fn resources(device: &Device) -> Option<Arc<Resources>> {
 }
 
 impl Resources {
-    fn alloc(&self, bytes: u64) -> Option<u64> {
+    /// `(offset, wrapped)`: the ring restarted at 0, so its old contents may still be read.
+    fn alloc(&self, bytes: u64) -> Option<(u64, bool)> {
         if bytes > RING_BYTES / 2 {
             return None;
         }
         let mut cur = self.cursor.lock();
-        if *cur + bytes > RING_BYTES {
+        let wrapped = *cur + bytes > RING_BYTES;
+        if wrapped {
             *cur = 0;
         }
         let at = *cur;
         *cur += bytes;
-        Some(at)
+        Some((at, wrapped))
     }
 }
 
@@ -286,6 +289,8 @@ pub struct Replay<'p> {
     bases: Vec<Option<u64>>,
     ring: vk::Buffer,
     writers: Vec<u64>,
+    /// Whether the last title memory barrier made writes visible to a compute storage read.
+    covered: bool,
 }
 
 impl<'p> Replay<'p> {
@@ -296,6 +301,7 @@ impl<'p> Replay<'p> {
             bases: vec![None; plan.batches.len()],
             ring: vk::Buffer::null(),
             writers: Vec::new(),
+            covered: false,
         }
     }
 
@@ -309,6 +315,18 @@ impl<'p> Replay<'p> {
         }
     }
 
+    /// Notes a title barrier command (as recorded, after any elision): [`super::Barriers::Title`]
+    /// leans on it for the clamp's own read of the records, which only a barrier whose consumer
+    /// side includes a compute shader storage read provides ([`super::covers_clamp_read`]).
+    pub fn note_barriers(&mut self, barriers: &[Barrier]) {
+        let memory = |b: &&Barrier| !matches!(b, Barrier::Image { .. });
+        if barriers.iter().any(super::covers_clamp_read) {
+            self.covered = true;
+        } else if barriers.iter().filter(memory).next().is_some() {
+            self.covered = false;
+        }
+    }
+
     /// Whether the plan has a batch in front of command `index`.
     pub fn starts_batch(&self, index: usize) -> bool {
         self.plan.batch_at(index).is_some()
@@ -317,7 +335,10 @@ impl<'p> Replay<'p> {
     /// Records the batch in front of `index`, if the plan has one and the
     /// device can run it (the pass must be closed). Returns whether it did,
     /// which is when the caller must put back its own compute state.
-    pub fn run(&mut self, commands: &CommandBuffer<'_>, index: usize) -> bool {
+    ///
+    /// `dirty` is the work recorded since the stream's last barrier: in
+    /// [`super::Barriers::Title`] mode the batch waits for that and nothing else.
+    pub fn run(&mut self, commands: &CommandBuffer<'_>, index: usize, dirty: WorkStages) -> bool {
         let Some((b, batch)) = self.plan.batch_at(index) else {
             return false;
         };
@@ -333,7 +354,7 @@ impl<'p> Replay<'p> {
             SKIPPED.fetch_add(1, Relaxed);
             return false;
         }
-        let Some(base) = res.alloc(batch.bytes) else {
+        let Some((base, wrapped)) = res.alloc(batch.bytes) else {
             SKIPPED.fetch_add(1, Relaxed);
             return false;
         };
@@ -341,7 +362,7 @@ impl<'p> Replay<'p> {
             return false;
         };
         self.ring = ring_buffer;
-        record(commands, device, &res, batch, base, &self.writers);
+        record(commands, device, &res, batch, (base, wrapped), &self.writers, (dirty, self.covered));
         self.bases[b] = Some(base);
         true
     }
@@ -395,6 +416,29 @@ impl<'p> Replay<'p> {
     }
 }
 
+/// Clamp batches recorded with no barrier in front (`VICTORY_DISPATCH_BARRIERS=title`).
+pub static ELIDED_PRE: AtomicU64 = AtomicU64::new(0);
+
+/// The barrier in front of a batch: before it, the culling kernels that wrote the records (and
+/// the draws that read the ring's last contents) are ordered before the clamp.
+///
+/// `All` (default): everything, `ALL_COMMANDS`. `Title`: the title's own barrier already ordered
+/// the writers of the records before the command the batch stands in front of (the batch is
+/// recorded after it), so only work recorded since that barrier (`dirty`) is waited for, and
+/// everything when the ring wrapped (a draw or dispatch of the previous lap may still read it).
+pub(crate) fn pre_barrier(mode: super::Barriers, wrapped: bool, dirty: WorkStages, covered: bool) -> Option<Barrier> {
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let dst = (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE);
+    let (src_stage, src_access) = if mode == super::Barriers::All || wrapped || !covered {
+        (S::ALL_COMMANDS, A::MEMORY_WRITE)
+    } else if dirty.is_empty() {
+        return None;
+    } else {
+        dirty.src_scope()
+    };
+    Some(Barrier::MemoryScoped { src_stage, dst_stage: dst.0, src_access, dst_access: dst.1 })
+}
+
 fn address(device: &Device, buffer: vk::Buffer) -> u64 {
     let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: every title buffer is made with `SHADER_DEVICE_ADDRESS` (heap
@@ -407,8 +451,9 @@ fn record(
     device: &Device,
     res: &Resources,
     batch: &Batch,
-    base: u64,
+    (base, wrapped): (u64, bool),
     writers: &[u64],
+    (dirty, covered): (WorkStages, bool),
 ) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let (limits, pipeline) = match batch.kind {
@@ -445,12 +490,11 @@ fn record(
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
     // Everything before (the culling kernels that wrote the records, the
     // draws that read the ring's last contents) is ordered before the clamp.
-    commands.barrier(&[Barrier::MemoryScoped {
-        src_stage: S::ALL_COMMANDS,
-        dst_stage: S::COMPUTE_SHADER,
-        src_access: A::MEMORY_WRITE,
-        dst_access: A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
-    }]);
+    if let Some(pre) = pre_barrier(super::barriers(), wrapped, dirty, covered) {
+        commands.barrier(&[pre]);
+    } else {
+        ELIDED_PRE.fetch_add(1, Relaxed);
+    }
     let raw = device.device();
     let cb = commands.raw();
     // SAFETY: recording is open outside a pass; the pipeline and layout match.
@@ -491,6 +535,11 @@ fn record(
 
 #[cfg(test)]
 impl Replay<'_> {
+    /// Whether the last title memory barrier covers the clamp's read.
+    pub(super) fn covered(&self) -> bool {
+        self.covered
+    }
+
     /// Pretends batch `b` was recorded at ring offset `base` of `ring`.
     pub(super) fn assume(&mut self, b: usize, base: u64, ring: vk::Buffer) {
         self.bases[b] = Some(base);

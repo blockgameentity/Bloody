@@ -122,7 +122,7 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             extent: [extent.width, extent.height],
             clear: *clear,
         },
-        Command::ClearTarget { image, format, value } => CmdRec::ClearTarget {
+        Command::ClearTarget { image, format, value, .. } => CmdRec::ClearTarget {
             image: image.as_raw(),
             format: format.as_raw(),
             value: match *value {
@@ -260,6 +260,16 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             vertex_offset: *vertex_offset,
         },
         Command::Dispatch { x, y, z } => CmdRec::Dispatch { x: *x, y: *y, z: *z },
+        Command::DispatchHint(h) => CmdRec::DispatchHint {
+            writes: match &h.writes {
+                crate::indirect_clamp::precise::WriteSet::Unknown => None,
+                crate::indirect_clamp::precise::WriteSet::Known(r)
+                | crate::indirect_clamp::precise::WriteSet::Heap(r) => Some(r.iter().map(|&(a, b)| [a, b]).collect()),
+            },
+            args: h.args.map(|(a, b)| [a, b]),
+            heap: matches!(h.writes, crate::indirect_clamp::precise::WriteSet::Heap(_)),
+            args_in_uav: h.args_in_uav,
+        },
         Command::DispatchIndirect { buffer, offset } => {
             CmdRec::DispatchIndirect { buffer: buffer.as_raw(), offset: *offset }
         }

@@ -33,11 +33,33 @@ const LINK_TIME_OPTIMIZATION: vk::PipelineCreateFlags =
 /// what a link-time-optimised link needs.
 const RETAIN_LTO_INFO: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(0x0080_0000);
 
-/// `VICTORY_GPL_RELINK=0`: keep fast-linked pipelines instead of retaining LTO
-/// info and relinking them in the background.
+/// Whether fast links are optimised again in the background, and so whether
+/// the parts retain link-time-optimisation info (the driver then keeps its
+/// compiler IR per part: ~2 MiB each in a binary, up to ~4 GiB of host memory
+/// for the 1,236 parts of `target/loop/b14`).
+///
+/// `VICTORY_GPL_RELINK=0` off, `=1` on, unset: on, except with the pipeline
+/// binary store, where it is off. There b14 started 22 relinks in 90 s (the
+/// background lane gets no turn behind the foreground ones), 21 were refused
+/// with `VK_ERROR_UNKNOWN`, 1 succeeded, so the retained IR was cost only.
+/// The flags are part of a binary's key: flipping this needs a re-warm.
 pub fn relink_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_GPL_RELINK").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| {
+        relink_default(
+            std::env::var("VICTORY_GPL_RELINK").ok().as_deref(),
+            crate::pipeline_binary::binary_wanted(),
+        )
+    })
+}
+
+/// [`relink_enabled`]'s decision from the switch and whether the binary store is asked for.
+pub(crate) fn relink_default(switch: Option<&str>, binary_store: bool) -> bool {
+    match switch.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !binary_store,
+    }
 }
 
 fn part_flags_for(
@@ -267,6 +289,7 @@ fn create(
                 && feedback
                     .flags
                     .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+            let hit = hit || (through_store && crate::pipeline_binary::last_create_was_store_hit());
             LAST_HIT.set(hit);
             if hit {
                 HITS[at].fetch_add(1, Ordering::Relaxed);
@@ -503,6 +526,15 @@ pub fn link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relink_is_off_by_default_only_with_the_binary_store() {
+        assert!(relink_default(None, false));
+        assert!(!relink_default(None, true));
+        assert!(!relink_default(Some("0"), false));
+        assert!(relink_default(Some("1"), true));
+        assert!(relink_default(Some(""), false));
+    }
 
     #[test]
     fn part_flags_only_retain_lto_info_when_needed() {

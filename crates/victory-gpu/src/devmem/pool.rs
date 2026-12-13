@@ -27,6 +27,7 @@ pub(crate) fn reserved(at: u64, size: u64, protect: u32, attributes: u64) {
     if !is_gpu_pool(protect, attributes) || size == 0 {
         return;
     }
+    victory_vulkan::sparse_window::note_pool(at, size);
     let mut p = POOL.write();
     p.add(at, size);
     SEEN.fetch_add(1, Relaxed);

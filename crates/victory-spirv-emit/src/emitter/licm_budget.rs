@@ -81,6 +81,22 @@ impl Uses {
     }
 }
 
+/// The default cap of values a hoisted loop keeps live from before it, in dwords
+/// (`VICTORY_LICM_REGS`): `CS_Gather_Classified_0`'s outer loop holds 74 with the resolves
+/// numbered (`VICTORY_GVN_ROOT=1`), 374 without, where the hoist alone would spill.
+pub(crate) const DEFAULT_REGS: usize = 96;
+
+/// The cap on the estimated dwords a loop reads that were defined before it, after the
+/// table resolves are hoisted ([`super::licm_pressure::live_in`]); `None` = no cap
+/// (`VICTORY_LICM_REGS=off`). Unset: [`DEFAULT_REGS`]; `=<n>`: `n`.
+pub(crate) fn regs() -> Option<usize> {
+    match std::env::var("VICTORY_LICM_REGS").ok().as_deref() {
+        None | Some("") => Some(DEFAULT_REGS),
+        Some("off" | "all") => None,
+        Some(n) => n.parse::<usize>().ok().or(Some(DEFAULT_REGS)),
+    }
+}
+
 /// The SMEM calls (body indices) one loop may move: each candidate is `(its own index, the
 /// SMEM calls its move needs, itself included)`; the cheapest go first while the words fit.
 pub(crate) fn pick(mut candidates: Vec<(usize, Vec<usize>)>, words: impl Fn(usize) -> usize, budget: usize) -> HashSet<usize> {

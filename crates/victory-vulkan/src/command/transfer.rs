@@ -203,14 +203,41 @@ impl CommandBuffer<'_> {
     /// transfer, so it cannot be recorded inside a rendering pass and the
     /// image must have been transitioned first.
     pub fn clear_color_image(&self, image: vk::Image, layout: vk::ImageLayout, color: [f32; 4]) {
+        self.clear_color_subresource(image, layout, color, 0, 0);
+    }
+
+    /// [`Self::clear_color_image`] over one mip and one array slice.
+    pub fn clear_color_subresource(
+        &self,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        color: [f32; 4],
+        mip: u32,
+        layer: u32,
+    ) {
         let clear = vk::ClearColorValue { float32: color };
-        let ranges = [whole_image()];
+        let ranges = [whole_image().base_mip_level(mip).base_array_layer(layer)];
         // SAFETY: recording is open, the image is in a layout a clear may
         // write, and the range and the colour borrow for the call.
         unsafe {
             self.device()
                 .cmd_clear_color_image(self.raw(), image, layout, &clear, &ranges);
         }
+    }
+
+    /// Makes the folded sibling (`true`) or the base pipeline (`false`) the bound compute pipeline
+    /// when the bound one has a sibling (`crate::wg_fold`); a bind starts on the base.
+    pub(crate) fn use_folded(&self, folded: bool) {
+        let Some(mut bound) = self.fold.get() else { return };
+        if bound.on_folded == folded {
+            return;
+        }
+        let pipeline = if folded { bound.binding.folded } else { bound.base };
+        // SAFETY: recording is open outside a pass with a compute pipeline bound; both pipelines
+        // were made on this layout.
+        unsafe { self.device().cmd_bind_pipeline(self.raw(), vk::PipelineBindPoint::COMPUTE, pipeline) };
+        bound.on_folded = folded;
+        self.fold.set(Some(bound));
     }
 
     /// Dispatches `x` by `y` by `z` workgroups.
@@ -258,6 +285,29 @@ impl CommandBuffer<'_> {
             }
             return;
         }
+        // `VICTORY_WG_FOLD`: a pipeline with a folded sibling runs it, with `k` of its workgroups
+        // in each (`crate::wg_fold`); the original X is pushed for the tail guard.
+        // A dispatch of fewer groups than the fold would not fill one folded workgroup: base.
+        if let Some(bound) = self.fold.get()
+            && x >= bound.binding.k
+        {
+            self.use_folded(true);
+            // SAFETY: recording is open with a compute pipeline bound and no pass open; the
+            // sibling was made on this layout, whose guard range covers the push.
+            unsafe {
+                self.device().cmd_push_constants(
+                    self.raw(),
+                    bound.layout,
+                    vk::ShaderStageFlags::ALL,
+                    crate::wg_fold::X_PUSH_OFFSET,
+                    &x.to_le_bytes(),
+                );
+                self.device().cmd_dispatch(self.raw(), x.div_ceil(bound.binding.k), y, z);
+            }
+            crate::wg_fold::FOLDED_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.use_folded(false);
         // SAFETY: recording is open with a compute pipeline bound and no pass
         // open; a zero workgroup count is legal and runs nothing.
         unsafe { self.device().cmd_dispatch(self.raw(), x, y, z) };

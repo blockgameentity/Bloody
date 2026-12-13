@@ -41,13 +41,17 @@ use crate::stream::Command;
 pub mod draw;
 pub mod gpu;
 mod log;
+pub mod precise;
 pub mod shader;
+pub mod writes;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_draw;
+#[cfg(test)]
+mod tests_span;
 
 pub use log::fields;
 
@@ -69,6 +73,41 @@ const MERGE_GAP: u64 = 0;
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// How the clamp orders itself against the title's own work (`VICTORY_DISPATCH_BARRIERS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Barriers {
+    /// `all` (`VICTORY_DISPATCH_BARRIERS=all`, the old default): one clamp batch per indirect dispatch, drained against *all* earlier work
+    /// (`ALL_COMMANDS` -> compute) and followed by its own barrier.
+    All,
+    /// `title` (default since b23): the indirect dispatches between two of the title's barriers share one batch,
+    /// and the batch waits only for work recorded since the title's last barrier (nothing when
+    /// the title's barrier was the previous command), or for everything when the ring wrapped or
+    /// the title's last memory barrier does not cover a compute storage read ([`covers_clamp_read`]).
+    /// The title's barriers say what may overlap; the clamp adds none of its own between them.
+    Title,
+    /// `exact` (`VICTORY_DISPATCH_BARRIERS=exact`): [`Barriers::Title`] with the span ended in front of
+    /// any indirect dispatch that follows a dispatch whose pipeline may write memory
+    /// ([`writes`]): each record is then read after everything that could have written it, as in
+    /// `all`, while spans of dispatches that only read stay one batch.
+    Exact,
+    /// `precise` (`VICTORY_DISPATCH_BARRIERS=precise`): [`Barriers::Exact`] with the recorder's
+    /// per-dispatch write sets and record addresses ([`precise`]): a span ends only when an
+    /// earlier dispatch's writes overlap a later indirect dispatch's record.
+    Precise,
+}
+
+/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`: a bs3 replay A/B moved 101k px in 6 pass targets with
+/// `title` against 1 px for `all` vs `all`, so some dispatch inside a span feeds a later one; `title` stays opt-in).
+pub fn barriers() -> Barriers {
+    static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
+        Ok("title") => Barriers::Title,
+        Ok("exact") => Barriers::Exact,
+        Ok("precise") => Barriers::Precise,
+        _ => Barriers::All,
+    })
 }
 
 /// Whether vertex draws are clamped too (`VICTORY_INDIRECT_CLAMP_DRAWS=0` leaves them out).
@@ -235,6 +274,8 @@ struct Run {
     mesh_consumers: Vec<u64>,
     draw: Vec<Item>,
     draw_consumers: Vec<u64>,
+    /// Indirect dispatches of the open span ([`Barriers::Title`] only).
+    disp: Vec<Item>,
 }
 
 fn note_consumer(list: &mut Vec<u64>, bound: u64) {
@@ -283,10 +324,31 @@ fn draw_item(index: usize, command: &Command) -> Option<(Item, bool)> {
 /// predicated batch would be skipped with their draws, but one hoisted over
 /// the block's edge would not be.
 pub fn plan(commands: &[Command]) -> Plan {
+    plan_with(commands, barriers())
+}
+
+/// [`plan`] in an explicit mode. In [`Barriers::Title`] the indirect dispatches of a span with no
+/// barrier, copy, pass boundary or draw between them are one batch in front of the first: the
+/// title promises (by not placing a barrier) that nothing in the span writes another's records.
+pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
+    plan_oracle(commands, mode, &|pipeline| writes::of(pipeline).any())
+}
+
+/// [`plan_with`] with the answer to "may the compute pipeline with this raw handle write
+/// memory" given ([`Barriers::Exact`] asks it).
+pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
     }
+    let spans = mode != Barriers::All;
+    let exact = mode == Barriers::Exact;
+    let precise = mode == Barriers::Precise;
+    let mut wr = precise::Writers::default();
+    let mut hint: Option<&precise::DispatchHint> = None;
+    // The compute pipeline bound, and whether a dispatch of the open span may have written.
+    let (mut compute, mut writers) = (0u64, Vec::<u64>::new());
+    let self_ok = exact && writes::same_pipeline_ok();
     let draws = draws_enabled();
     let mut run = Run::default();
     let mut in_conditional = false;
@@ -295,10 +357,20 @@ pub fn plan(commands: &[Command]) -> Plan {
         if let Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } = command {
             bound = vk::Handle::as_raw(*pipeline);
         }
+        if let Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } = command {
+            compute = vk::Handle::as_raw(*pipeline);
+        }
+        if spans && !run.disp.is_empty() && !continues_span(command) {
+            let disp = std::mem::take(&mut run.disp);
+            emit(&mut plan, Kind::Dispatch, disp, Vec::new());
+        }
+        if run.disp.is_empty() {
+            writers.clear();
+            wr.clear();
+        }
         let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
             Command::DispatchIndirect { buffer, offset } if !in_conditional => {
-                flush(&mut plan, &mut run);
                 let item = Item {
                     index,
                     src: *buffer,
@@ -307,7 +379,42 @@ pub fn plan(commands: &[Command]) -> Plan {
                     words: 3,
                     count: None,
                 };
-                emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
+                let mut disp = std::mem::take(&mut run.disp);
+                flush(&mut plan, &mut run);
+                let h = hint.take();
+                // An earlier dispatch of the span may have written this record.
+                let conflict = if precise {
+                    !disp.is_empty() && wr.conflicts(h)
+                } else {
+                    exact && !disp.is_empty() && writers.iter().any(|&w| w != compute || !self_ok)
+                };
+                if conflict {
+                    emit(&mut plan, Kind::Dispatch, std::mem::take(&mut disp), Vec::new());
+                    writers.clear();
+                    wr.clear();
+                }
+                run.disp = disp;
+                if spans {
+                    writes::note_writer(&mut writers, exact && may_write(compute), compute);
+                    if precise {
+                        wr.note(may_write(compute), h);
+                    }
+                    run.disp.push(item);
+                } else {
+                    emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
+                }
+            }
+            // A direct dispatch may write what a later draw's records say, but not what the
+            // open dispatch span's say (the title would have put a barrier in between).
+            Command::Dispatch { .. } if spans && !in_conditional => {
+                writes::note_writer(&mut writers, exact && !run.disp.is_empty() && may_write(compute), compute);
+                if precise && !run.disp.is_empty() {
+                    wr.note(may_write(compute), hint);
+                }
+                hint = None;
+                let disp = std::mem::take(&mut run.disp);
+                flush(&mut plan, &mut run);
+                run.disp = disp;
             }
             _ if drawn.is_some() => {
                 let Some((item, vertex)) = drawn else { continue };
@@ -319,6 +426,7 @@ pub fn plan(commands: &[Command]) -> Plan {
                     note_consumer(&mut run.draw_consumers, bound);
                 }
             }
+            Command::DispatchHint(h) => hint = Some(h),
             Command::BeginConditional { .. } => {
                 flush(&mut plan, &mut run);
                 in_conditional = true;
@@ -332,7 +440,29 @@ pub fn plan(commands: &[Command]) -> Plan {
         }
     }
     flush(&mut plan, &mut run);
+    if !run.disp.is_empty() {
+        let disp = std::mem::take(&mut run.disp);
+        emit(&mut plan, Kind::Dispatch, disp, Vec::new());
+    }
     plan
+}
+
+/// Whether `barrier` makes earlier writes visible to a *compute shader's storage read*, which is
+/// how the clamp reads the records. [`Barriers::Title`] relies on the title's barrier in front of
+/// a batch for that (a title barrier that only names `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` as
+/// its consumer, as for an `ExecuteIndirect`, would not cover it). Image barriers carry no buffer
+/// memory dependency.
+pub fn covers_clamp_read(barrier: &crate::command::Barrier) -> bool {
+    use crate::command::Barrier;
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let reads = A::SHADER_READ | A::SHADER_STORAGE_READ | A::MEMORY_READ;
+    match *barrier {
+        Barrier::Memory { dst_access, .. } => dst_access.intersects(reads),
+        Barrier::MemoryScoped { dst_stage, dst_access, .. } => {
+            dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_COMMANDS) && dst_access.intersects(reads)
+        }
+        Barrier::Image { .. } => false,
+    }
 }
 
 fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
@@ -346,8 +476,17 @@ fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
     );
 }
 
+/// Commands an indirect-dispatch span ([`Barriers::Title`]) may contain: other dispatches and
+/// state. A draw, a barrier, a copy, a pass edge, a query: anything else ends it.
+fn continues_span(command: &Command) -> bool {
+    matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. })
+        || crate::stream_opt::is_pure_state(command)
+}
+
 fn flush(plan: &mut Plan, run: &mut Run) {
-    let run = std::mem::take(run);
+    // Mesh and vertex-draw items only: the dispatch span (if any) stays open.
+    let disp = std::mem::take(&mut run.disp);
+    let run = std::mem::replace(run, Run { disp, ..Run::default() });
     if !run.mesh.is_empty() {
         emit(plan, Kind::Mesh, run.mesh, run.mesh_consumers);
     }

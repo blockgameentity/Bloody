@@ -118,7 +118,10 @@ fn a_remembered_resource_texture_holds_until_retired_remapped_or_the_frame_ends(
     // The memory under it changes (a remap): dirty, so the whole stamp takes the stale mark.
     let ptr = mem.expect("a texture").0 as u64;
     crate::target::test_mark_uploaded(key, ptr, 64 * 64 * 4, &desc);
+    // Really new bytes: the content gate (`VICTORY_CONTENT_GATE`) keeps an image whose bytes did not change.
+    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0x5a, 4096) };
     assert!(crate::target::memory_changed(ptr, ptr + 4096) > 0);
+    std::thread::sleep(std::time::Duration::from_millis(60)); // past the dirty quiet time (`target::dirty`)
     stamp_slot(s.at(4));
     assert_eq!(word6(s.at(4)), 0, "a remapped texture's old slot is not served");
     assert!(!crate::target::is_dirty(key), "the mark was taken by the whole stamp");
@@ -158,4 +161,53 @@ fn a_mapped_texture_and_a_storage_texture_are_never_remembered() {
     assert_eq!(delta(&before, C::Fill), 0);
     crate::pipeline::vulkan::forget_texture_slots(key);
     crate::descriptor::forget(key);
+}
+
+fn placed_srv_words(addr: u64) -> ([u32; 14], [u32; 16]) {
+    let desc = ResourceDesc::sampled(28, 8, 4);
+    // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`[u32; 14]`).
+    let res: [u32; 14] = unsafe { std::mem::transmute(desc) };
+    let mut view = [0u32; 16];
+    (view[0], view[1]) = (28, 4);
+    (view[10], view[11]) = (addr as u32, (addr >> 32) as u32);
+    (res, view)
+}
+
+/// The b16 model (`CS_GenerateMaterialMasks` reads a placed BC4 8x4 where the depth SRV belongs): a
+/// slot stamped (and remembered) for a placed view, then re-created as a view of a resource object, or
+/// overwritten whole by a copy of another slot (the title's table fill), is stamped for the record it
+/// holds *now*, on the same thread that remembered the old one.
+#[test]
+fn a_slot_recreated_or_copied_over_is_stamped_for_the_record_it_holds_now() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    let desc = ResourceDesc::sampled(28, 64, 64);
+    let tex = crate::resource::test_committed(desc);
+    let key = tex as usize;
+    let mem = crate::resource::texture_memory(tex).map(|(p, d)| (p as usize, d));
+    crate::pipeline::vulkan::test_seed_sampled_slot_with(key, Plane::Default, 0, 77, mem);
+    let s = Slots::new(6);
+    let (slot, twin, heap) = (s.at(0), s.at(1), s.at(2));
+    let (res, view) = placed_srv_words(0x6400_0000_0000);
+    crate::descriptor::test_record(slot, View::Placed(false, res, view));
+    crate::descriptor::test_record(twin, View::Placed(false, res, view));
+    stamp_slot(slot);
+    stamp_slot(twin);
+    let placed_w6 = word6(slot);
+    // Re-created in the same slot as the resource's own view.
+    crate::descriptor::test_record(slot, View::Shader(key, None));
+    assert_eq!(stamp_slot(slot), Stamp::Done);
+    assert_eq!(word6(slot) & 0xffff, 77, "the resource's texture slot");
+    assert_ne!(word6(slot), placed_w6, "not the placed view's memo");
+    // A heap record copied whole over the remembered twin.
+    crate::descriptor::test_record(heap, View::Shader(key, None));
+    stamp_slot(heap);
+    // SAFETY: two 32-byte slots.
+    unsafe { std::ptr::copy(heap as *const u8, twin as *mut u8, 32) };
+    stamp_slot(twin);
+    assert_eq!(word6(twin) & 0xffff, 77, "the copied record, not the old placed one");
+    // The resource is released: the old record names nothing.
+    crate::descriptor::forget(key);
+    assert_eq!(stamp_slot(twin), Stamp::Nothing);
+    crate::pipeline::vulkan::forget_texture_slots(key);
 }

@@ -24,14 +24,16 @@ pub(crate) mod heap_roots;
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 pub(crate) mod root_kinds;
+mod rect_clear;
 mod stamp;
 mod stamp_cas;
 mod stamp_memo;
-mod stamp_room;
+pub(crate) mod stamp_room;
 mod table_fill;
 /// The host side of `victory_loader::table_fill` (`VICTORY_TABLE_FILL_HOOK=1`).
 pub use table_fill::note as table_fill_note;
-mod stamp_view;
+pub(crate) mod stamp_view;
+mod typed_format;
 pub(crate) mod stamp_census;
 pub(crate) mod stamp_index;
 mod texbuf;
@@ -40,6 +42,7 @@ pub(crate) use stamp::{seal_of, SLOT_MARK};
 pub(crate) use stamp::stamp_slot as restamp_slot;
 pub(crate) mod table_cache;
 pub(crate) mod table_shared;
+mod table_store;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 
@@ -526,21 +529,14 @@ extern "win64" fn clear_rtv(
 ) {
     {
         // Recorded where the title asked for it: passes load their targets,
-        // so this is what clears one. Rectangles are not kept: the whole
-        // view is cleared (said, bounded, when a title asks for less).
+        // so this is what clears one. Rectangles are kept (`rect_clear`).
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(colour) = (unsafe { color.as_ref() }).copied() else {
             return;
         };
-        if count > 0 && !rects.is_null() {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(clears = n, ?colour, rects = count, "a title colour clear of rectangles clears the whole view");
-            }
-        }
-        state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour));
+        // SAFETY: the title passes `count` rectangles.
+        let rects = unsafe { rect_clear::read_rects(count, rects) };
+        state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour), &rects);
     }
 }
 
@@ -557,7 +553,8 @@ extern "win64" fn clear_dsv(
 ) {
     {
         // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
-        let _ = (count, rects);
+        // SAFETY: the title passes `count` rectangles.
+        let rects = unsafe { rect_clear::read_rects(count, rects) };
         state::clear_target(
             this,
             handle,
@@ -565,6 +562,7 @@ extern "win64" fn clear_dsv(
                 depth: (flags & 1 != 0).then_some(depth),
                 stencil: (flags & 2 != 0).then_some(stencil),
             },
+            &rects,
         );
     }
 }
@@ -708,6 +706,14 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // on a Vulkan target, and a bisect with it measured nothing.
         let skipped = crate::pipeline::is_skipped(pipeline);
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
+        crate::settled_movie::note_bind_for_movie(shaders.iter().map(|s| (s.stage, s.hash())));
+        // `VICTORY_LOOP_LIMIT_COUNT=1`: name every bound program's bucket for `loop limit hit: <hash> <name> N`.
+        if victory_vulkan::mesh_probe::loop_limit_count() {
+            for s in shaders.iter() {
+                let hash = s.hash().to_string();
+                victory_vulkan::mesh_probe::note(&hash, &format!("{} {}", &hash[..hash.len().min(16)], victory_shaders::names::label(&hash)));
+            }
+        }
         if !crate::pipeline::compute::is_compute(&shaders) {
             crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
             if victory_vulkan::mesh_probe::enabled()
@@ -729,6 +735,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 };
                 crate::target::note_compute_bound(&cs.hash().to_string());
                 crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container(), bound);
+                crate::dispatch_hint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container());
                 crate::indirect_audit::note_compute_pipeline(
                     this as usize,
                     cs.hash(),
@@ -996,7 +1003,7 @@ mod record_call {
             return;
         }
         super::state::flush_roots(this, false);
-        crate::devmem::on_draw();
+        crate::devmem::on_draw(this as usize);
         record(
             this,
             Command::Draw {
@@ -1006,6 +1013,7 @@ mod record_call {
                 first_instance,
             },
         );
+        crate::img_dump::after_work(this, false, record);
     }
 
     /// `DrawIndexed(indices, instances, first, base, first_instance)`.
@@ -1022,7 +1030,7 @@ mod record_call {
             return;
         }
         super::state::flush_roots(this, false);
-        crate::devmem::on_draw();
+        crate::devmem::on_draw(this as usize);
         record(
             this,
             Command::DrawIndexed {
@@ -1033,15 +1041,20 @@ mod record_call {
                 first_instance,
             },
         );
+        crate::img_dump::after_work(this, false, record);
     }
 
     /// `Dispatch(x, y, z)`.
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::state::flush_roots(this, true);
         crate::indirect_audit::note_compute_dispatch(this as usize);
-        crate::devmem::on_dispatch(true);
+        crate::devmem::on_dispatch(this as usize, true);
         crate::taint::on_dispatch(this as usize);
+        if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {
+            record(this, hint);
+        }
         record(this, Command::Dispatch { x, y, z });
+        crate::img_dump::after_work(this, true, record);
     }
 
     /// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
@@ -1143,6 +1156,12 @@ mod record_call {
             2 | 105 if count_span.is_none() && (max == 1 || stride >= 12 && stride % 4 == 0) => {
                 super::state::flush_roots(this, true);
                 for i in 0..max {
+                    if let Some(hint) = crate::dispatch_hint::hint(
+                        this as usize,
+                        Some(address + u64::from(i) * u64::from(stride)),
+                    ) {
+                        record(this, hint);
+                    }
                     record(
                         this,
                         Command::DispatchIndirect {
@@ -1369,6 +1388,9 @@ extern "win64" fn execute_indirect(
         }
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
             && record_call::execute_indirect(this, *kind, stride, max, address, counter);
+        if ran {
+            crate::img_dump::after_work(this, *kind == 2 || *kind == 105, record);
+        }
     }
     if ran {
         return;
@@ -1786,7 +1808,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    if crate::fence_serial::on() {
+    if crate::fence_serial::on() || crate::overlap::policy().hold_writes {
         crate::fence_serial::hold(this, address, what, bytes);
         return;
     }

@@ -68,6 +68,8 @@ struct MadeRecord {
     phys: Option<PhysKey>,
     is_placed: bool,
     writable: bool,
+    /// xxh3 of `start..end` when the image was made (`content_hash`).
+    hash: Option<u64>,
 }
 
 #[derive(Default)]
@@ -85,6 +87,7 @@ impl MadeIndex {
         phys: Option<PhysKey>,
         is_placed: bool,
         writable: bool,
+        hash: Option<u64>,
     ) {
         if let Some(old) = self.by_key.insert(
             key,
@@ -94,6 +97,7 @@ impl MadeIndex {
                 phys: phys.clone(),
                 is_placed,
                 writable,
+                hash,
             },
         ) {
             self.remove_from_buckets(key, old.start, old.end);
@@ -137,7 +141,7 @@ impl MadeIndex {
         }
     }
 
-    fn overlapping(&self, start: u64, end: u64) -> Vec<(usize, Option<PhysKey>, bool)> {
+    fn overlapping(&self, start: u64, end: u64) -> Vec<(usize, Option<PhysKey>, bool, u64, u64)> {
         if end <= start {
             return Vec::new();
         }
@@ -151,12 +155,16 @@ impl MadeIndex {
                         let rec = self.by_key.get(&key);
                         let phys = rec.and_then(|v| v.phys.clone());
                         let writable = rec.is_some_and(|v| v.writable);
-                        hit.push((key, phys, writable));
+                        hit.push((key, phys, writable, s, e));
                     }
                 }
             }
         }
         hit
+    }
+
+    fn hash_of(&self, key: usize) -> Option<(u64, u64, Option<u64>)> {
+        self.by_key.get(&key).map(|r| (r.start, r.end, r.hash))
     }
 
     fn span_of(&self, key: usize) -> Option<(u64, u64)> {
@@ -208,12 +216,6 @@ fn made_from() -> &'static RwLock<MadeIndex> {
     MADE_FROM.get_or_init(|| RwLock::new(MadeIndex::default()))
 }
 
-/// Keys whose memory changed since their image was made ([`stale`]), mapped to
-/// the frame they were marked dirty.
-static DIRTY: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
-
-/// Whether [`DIRTY`] may hold anything: the bind path asks every time.
-static ANY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Lock-free bounding box of all ranges in [`MADE_FROM`].
 static MADE_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -238,6 +240,7 @@ pub(super) fn uploaded_with_phys(
         .lock()
         .get_or_insert_with(Default::default)
         .insert(key);
+    super::dirty::note_made(key);
     // A texture the GPU writes is the GPU's: its memory is not what it
     // shows, and making it again from there would undo what was drawn (an
     // R8 target remade from memory every frame turned the picture black).
@@ -246,9 +249,10 @@ pub(super) fn uploaded_with_phys(
     }
     super::mapped::keep_shadow(key, start, len);
     let end = start.saturating_add(len);
+    let hash = super::content_hash::of(start, end);
     made_from()
         .write()
-        .insert(key, start, end, phys, is_placed, false);
+        .insert(key, start, end, phys, is_placed, false, hash);
     MADE_MIN.fetch_min(start, Ordering::Release);
     MADE_MAX.fetch_max(end, Ordering::Release);
 }
@@ -262,7 +266,7 @@ pub(super) fn track_writable_phys(key: usize, start: u64, len: u64, phys: PhysKe
     crate::phys::clip::rt_backed(start, len);
     made_from()
         .write()
-        .insert(key, start, end, Some(phys), false, true);
+        .insert(key, start, end, Some(phys), false, true, None);
     MADE_MIN.fetch_min(start, Ordering::Release);
     MADE_MAX.fetch_max(end, Ordering::Release);
 }
@@ -292,7 +296,7 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
     let frame = crate::frame::current();
     let mut writable_remapped = Vec::new();
     let mut dirty_keys = Vec::new();
-    for (key, phys, writable) in hit {
+    for (key, phys, writable, s, e) in hit {
         if writable {
             if !content_changed {
                 if let Some(ref pk) = phys {
@@ -305,19 +309,13 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
         if let Some(ref pk) = phys {
             phys_cache::detach_va(pk, key, content_changed);
         }
+        super::content_hash::cause(content_changed, start, end, s, e);
         dirty_keys.push(key);
     }
     let added = if dirty_keys.is_empty() {
         0
     } else {
-        let mut dirty = DIRTY.lock();
-        let dirty = dirty.get_or_insert_with(Default::default);
-        let before = dirty.len();
-        for key in dirty_keys {
-            dirty.entry(key).or_insert(frame);
-        }
-        ANY_DIRTY.store(true, Ordering::Release);
-        (dirty.len() - before) as u64
+        super::dirty::mark_at(dirty_keys, frame, super::dirty::now_ms())
     };
     if !writable_remapped.is_empty() {
         writable_remapped.sort_unstable();
@@ -332,40 +330,76 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
 
 /// [`stale`] without taking the mark (the shared table cache asks once a frame).
 pub(crate) fn is_dirty(key: usize) -> bool {
-    ANY_DIRTY.load(Ordering::Acquire) && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
+    super::dirty::is_dirty(key)
 }
 
 /// Whether the image for `key` has to be made again: its memory changed
 /// ([`memory_changed`]). Taken: answering yes clears the mark.
 pub(crate) fn stale(key: usize) -> bool {
-    if !ANY_DIRTY.load(Ordering::Acquire) {
+    super::dirty::take_at(key, super::dirty::now_ms()) && !same_content(key)
+}
+
+/// Whether the memory image `key` was made from still holds the bytes it was made from
+/// (`content_hash`); the caller already cleared the mark.
+fn same_content(key: usize) -> bool {
+    use super::content_hash as ch;
+    if !ch::enabled() {
         return false;
     }
-    let mut dirty = DIRTY.lock();
-    let Some(set) = dirty.as_mut() else {
-        return false;
+    let Some((s, e, h)) = made_from().read().hash_of(key) else { return false };
+    let same = ch::unchanged(s, e, h);
+    match same {
+        Some(true) => ch::SAME.fetch_add(1, Ordering::Relaxed),
+        Some(false) => ch::DIFF.fetch_add(1, Ordering::Relaxed),
+        None => ch::UNHASHED.fetch_add(1, Ordering::Relaxed),
     };
-    let was = set.remove(&key).is_some();
-    if set.is_empty() {
-        ANY_DIRTY.store(false, Ordering::Release);
+    same == Some(true)
+}
+
+/// The abandoned-dirty sweep: of the marks `abandoned` (key, last write frame) those whose memory
+/// still holds what the image was made from are dropped (the image stays); the rest are answered
+/// for retiring. A check costs a hash of the span, so at most [`ch::SWEEP_BUDGET_US`] is spent; a
+/// mark not checked in time waits for the next sweep unless it is older than `FORCE_AGE_FRAMES`.
+pub(super) fn sweep_abandoned(abandoned: Vec<(usize, u64, u64)>, frame: u64) -> Vec<usize> {
+    use super::content_hash as ch;
+    if !ch::enabled() {
+        return abandoned.into_iter().map(|(k, _, _)| k).collect();
     }
-    was
+    let t = std::time::Instant::now();
+    let mut retire = Vec::new();
+    for (key, last, seq) in abandoned {
+        let over = t.elapsed().as_micros() as u64 >= ch::SWEEP_BUDGET_US;
+        if over {
+            if frame.saturating_sub(last) >= ch::FORCE_AGE_FRAMES {
+                retire.push(key);
+            } else {
+                ch::ABANDONED_WAITING.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
+        }
+        let rec = made_from().read().hash_of(key);
+        match rec.and_then(|(s, e, h)| ch::unchanged(s, e, h)) {
+            Some(true) => {
+                if !super::dirty::forget_if_quiet(key, seq) {
+                    continue;
+                }
+                ch::ABANDONED_SAME.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(false) => {
+                ch::ABANDONED_DIFF.fetch_add(1, Ordering::Relaxed);
+                retire.push(key);
+            }
+            None => retire.push(key),
+        }
+    }
+    ch::ABANDONED_RETIRED.fetch_add(retire.len() as u64, Ordering::Relaxed);
+    retire
 }
 
 /// Returns all dirty keys marked on or before `max_dirty_frame`
 /// (abandoned remapped/overwritten textures).
-pub(super) fn abandoned_dirty(max_dirty_frame: u64) -> Vec<usize> {
-    if !ANY_DIRTY.load(Ordering::Acquire) {
-        return Vec::new();
-    }
-    let dirty = DIRTY.lock();
-    let Some(map) = dirty.as_ref() else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter(|&(_, &marked_at)| marked_at <= max_dirty_frame)
-        .map(|(&k, _)| k)
-        .collect()
+pub(super) fn abandoned_dirty(max_dirty_frame: u64) -> Vec<(usize, u64, u64)> {
+    super::dirty::abandoned_marks(max_dirty_frame)
 }
 
 /// Samples up to `limit` placed entries in `MADE_FROM` starting at `cursor`
@@ -472,14 +506,7 @@ pub(crate) fn retire(key: usize) {
     if let Some(pk) = made_from().write().remove(key) {
         phys_cache::detach_va(&pk, key, false);
     }
-    if ANY_DIRTY.load(Ordering::Acquire)
-        && let Some(dirty) = DIRTY.lock().as_mut()
-    {
-        dirty.remove(&key);
-        if dirty.is_empty() {
-            ANY_DIRTY.store(false, Ordering::Release);
-        }
-    }
+    super::dirty::forget(key);
     if let Some(descriptions) = super::DESCRIPTIONS.lock().as_mut() {
         descriptions.remove(&key);
     }
@@ -563,6 +590,8 @@ mod tests {
         note_bind(Side::Sampled, written, 0x70_0000, &desc, "test");
         assert_eq!(memory_changed(0x70_0000, 0x70_0100), 1);
         assert_eq!(memory_changed(0x71_0000, 0x71_0100), 1);
+        // Past the dirty quiet time (`target::dirty`, 40 ms): a mark is taken only once writes stop.
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(!hazard_stale(written), "the GPU wrote it: keep the image");
         assert!(hazard_stale(plain), "a CPU-made image is remade");
         crate::hazard::forget(written);
@@ -579,6 +608,7 @@ mod tests {
         assert_eq!(memory_changed(0x2000, 0x3000), 0, "beside both");
         assert!(!stale(7));
         assert_eq!(memory_changed(0x1800, 0x1900), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(stale(7), "marked");
         assert!(!stale(7), "taken once");
         assert!(!stale(8));
@@ -588,6 +618,56 @@ mod tests {
             0,
             "retired: no longer made from it"
         );
+    }
+
+    /// A write that leaves the bytes as they were costs no remake; one that changes them does; a write
+    /// landing after the check keeps its mark.
+    #[test]
+    fn a_rewrite_of_the_same_bytes_keeps_the_image() {
+        let _serial = crate::test_serial::lock();
+        let mut buf = vec![3u8; 0x4000];
+        let start = buf.as_ptr() as u64;
+        let end = start + 0x4000;
+        let Some(hash) = crate::target::content_hash::of(start, end) else { return };
+        let desc = ResourceDesc::sampled(41, 64, 64);
+        let key = 0xC0DE_0001usize;
+        uploaded(key, start, 0x4000, &desc);
+        made_from().write().insert(key, start, end, None, true, false, Some(hash));
+        assert_eq!(memory_changed(start, start + 0x100), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!stale(key), "same bytes: the image stays");
+        assert!(!crate::target::dirty::is_dirty(key), "and the mark is gone");
+        buf[0x2000] = 9;
+        assert_eq!(memory_changed(start, start + 0x3000), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(stale(key), "different bytes: made again");
+        retire(key);
+    }
+
+    #[test]
+    fn the_abandoned_sweep_drops_unchanged_marks_and_retires_changed_ones() {
+        let _serial = crate::test_serial::lock();
+        let mut buf = vec![5u8; 0x2000];
+        let start = buf.as_ptr() as u64;
+        let end = start + 0x2000;
+        let Some(hash) = crate::target::content_hash::of(start, end) else { return };
+        let (same, diff) = (0xC0DE_0002usize, 0xC0DE_0003usize);
+        made_from().write().insert(same, start, end, None, true, false, Some(hash));
+        made_from().write().insert(diff, start, end, None, true, false, Some(hash ^ 1));
+        crate::target::dirty::mark_at([same, diff], 1, 1);
+        let marks = abandoned_dirty(1);
+        let kept = sweep_abandoned(marks.clone(), 2);
+        assert!(kept.contains(&diff) && !kept.contains(&same));
+        assert!(!crate::target::dirty::is_dirty(same));
+        // A write between the read of the marks and the drop keeps the mark.
+        crate::target::dirty::mark_at([diff], 3, 3);
+        let (k, _, seq) = marks.into_iter().find(|m| m.0 == diff).unwrap();
+        assert!(!crate::target::dirty::forget_if_quiet(k, seq));
+        assert!(crate::target::dirty::is_dirty(diff));
+        buf[0] = 0;
+        retire(same);
+        retire(diff);
+        crate::target::dirty::forget(diff);
     }
 
     #[test]

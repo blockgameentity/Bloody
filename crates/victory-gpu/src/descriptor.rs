@@ -31,8 +31,16 @@ pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::
 pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
     let other = usize::from(!IN_TEXTURE_PASS.get());
     let ns = started.elapsed().as_nanos() as u64;
-    LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    ns
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::counters::register_provider(|out| {
+            for (i, v) in LOCK_WAITS.iter().enumerate() {
+                let (what, who) = (["queue", "views"][i / 2], ["texture_pass", "other"][i % 2]);
+                out.push((format!("lock.{what}.{who}.wait_us"), v.load(std::sync::atomic::Ordering::Relaxed) / 1000));
+            }
+        });
+    });
+    LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);    ns
 }
 
 /// The places that take the lock of the queue of textures picked by index
@@ -254,7 +262,11 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
-
+    /// The view description's words as the title wrote them (`D3D12_*_VIEW_DESC`: format,
+    /// view dimension, then the dimension's fields; a depth view has a flags word before them).
+    pub(crate) fn desc_words(&self) -> Option<[u32; 6]> {
+        (self.described != 0).then_some(self.desc)
+    }
 
 
 }
@@ -667,9 +679,19 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    crate::uav_memory::note(&view);
     // A sampler slot is 16 bytes (`increment`): `+28` is the next sampler's.
     let resource_slot = !matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    let name = match &view {
+        View::Shader(..) => "srv",
+        View::Unordered(..) => "uav",
+        View::Placed(false, ..) => "placed_srv",
+        View::Placed(true, ..) => "placed_uav",
+        View::Constant(..) => "cbv",
+        _ => "other",
+    };
     let [i, generation] = words_for(view);
+    crate::desc_trace::note_create(handle, name, [i, generation]);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     if resource_slot {
@@ -757,6 +779,21 @@ pub(crate) fn view_of_record(words: [u32; 3]) -> Option<View> {
 #[cfg(test)]
 pub(crate) fn test_record(handle: u64, view: View) {
     record(handle, view);
+}
+
+/// Whether `handle` holds a record of a live view, without taking the table of views for the kinds
+/// that name their view whole (constant, placed): the table scan asks up to four slots per table, on
+/// every recording thread (`VICTORY_RECORD_PROBE=view` = look the view up as before).
+pub(crate) fn is_view(handle: u64) -> bool {
+    static LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(words) = record_at(handle) else { return false };
+    if !*LOOKUP.get_or_init(|| std::env::var("VICTORY_RECORD_PROBE").is_ok_and(|v| v == "view")) && inline() {
+        let kind = words[2] >> KIND_SHIFT;
+        if kind == CONSTANT || kind == PLACED {
+            return true;
+        }
+    }
+    view_of_record(words).is_some()
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -964,6 +1001,9 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
     };
     let len = u64::from(count) * step;
     crate::list::heap_roots::wrote(dst, count);
+    if src != 0 {
+        crate::desc_trace::note_copy(dst, src, count, step);
+    }
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         // SAFETY: as above.

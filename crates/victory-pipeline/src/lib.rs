@@ -11,6 +11,7 @@
 
 mod binary;
 mod binary_entry;
+pub mod binary_zstd;
 mod cache;
 
 pub use binary::{Binary, BinaryStore, Corrupt, Driver, Entry, ID_FILE, Lookup};

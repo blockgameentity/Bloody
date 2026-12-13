@@ -45,6 +45,7 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
         println!("ab-live       `victory translate --key-vars` unavailable: warming every side with its whole env");
     }
     let owners = ab_sides::warm_owners(&ab.sides, keyed.as_deref());
+    let mut warm_failed: Vec<Option<String>> = vec![None; ab.sides.len()];
     for (i, side) in ab.sides.iter().enumerate() {
         println!("ab-live       === {} ===", side.name);
         let mut opts = options.clone();
@@ -57,8 +58,17 @@ pub fn run(options: &Options, budget: &Budget) -> Result<()> {
             opts.warm_auto = true;
             if owners[i] != i {
                 println!("warm          shared with side {} ({}): same translation keys, nothing to build", owners[i], ab.sides[owners[i]].name);
-            } else if let Err(why) = crate::warm_auto::auto_with_env(&opts, &ab_sides::keyed_env(&translation_env, keyed.as_deref())) {
-                println!("warm          skipped: {why:#}");
+                warm_failed[i] = warm_failed[owners[i]].clone();
+            } else {
+                let warmed = crate::warm_auto::auto_with_env(&opts, &ab_sides::keyed_env(&translation_env, keyed.as_deref()));
+                warm_failed[i] = ab_sides::warm_failure(&warmed);
+            }
+            if let Some(why) = &warm_failed[i] {
+                println!("warm          FAILED: {why}");
+                if !ab.allow_cold {
+                    aborted = Some(format!("{}: its warm failed ({why}); a cold run would measure the cache (--ab-allow-cold runs it anyway)", side.name));
+                    break;
+                }
             }
         }
         if ab.warm_only {

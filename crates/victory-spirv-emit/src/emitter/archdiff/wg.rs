@@ -43,7 +43,7 @@ pub(super) struct WaveRun {
     taint: BTreeSet<Key>,
     masks: BTreeSet<Key>,
     written: BTreeMap<Key, u64>,
-    exports: Vec<(usize, u8, [Option<u32>; 4])>,
+    pub(super) exports: Vec<(usize, u8, [Option<u32>; 4])>,
     sent: Option<u32>,
     state: u8,
 }
@@ -91,7 +91,12 @@ pub(super) fn native_group(
                     // `ARCHDIFF_PCS_SGPR=<n>`: also the SGPR pair n, n+1 and SCC before the instruction.
                     let s = std::env::var("ARCHDIFF_PCS_SGPR").ok().and_then(|v| v.parse::<usize>().ok());
                     let pair = s.map(|s| format!(" s[{s}:{}] {:#x}:{:#x} scc {}", s + 1, n.wave.sgpr[s], n.wave.sgpr[s + 1], n.wave.scc));
-                    println!("    pc w{w} {:#06x} {} exec {:#x}{}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec, pair.unwrap_or_default());
+                    // `ARCHDIFF_PCS_V=<n,n,..>`: those VGPRs of the first and last active lane.
+                    let vs = std::env::var("ARCHDIFF_PCS_V").ok().map(|l| {
+                        let (lo, hi) = (n.wave.exec.trailing_zeros() as usize, 63usize.saturating_sub(n.wave.exec.leading_zeros() as usize));
+                        l.split(',').filter_map(|v| v.trim().parse::<usize>().ok()).map(|v| format!(" v{v}={:#x}/{:#x}", n.wave.vgpr[v][lo.min(63)], n.wave.vgpr[v][hi])).collect::<String>()
+                    });
+                    println!("    pc w{w} {:#06x} {} exec {:#x}{}{}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec, pair.unwrap_or_default(), vs.unwrap_or_default());
                 }
                 match n.step(list, &at, r.pc) {
                     Ok(Flow::Next(p)) => {
@@ -352,7 +357,8 @@ pub(super) fn compare_translated(
             // `ARCHDIFF_IGNORE=S80,V12`: registers whose difference is already explained.
             let ignored = std::env::var("ARCHDIFF_IGNORE").is_ok_and(|v| v.split(',').any(|x| x == format!("{reg:?}").replace(['(', ')'], "")));
             // `ARCHDIFF_NEAR=1`: floats equal up to `near` (the reference flushes denormals).
-            let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some() && near(want, got);
+            let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some() && near(want, got)
+                || matches!(reg, Reg::S(_)) && super::knobs::bool_mask(want, got);
             if !same(want, got) && !ignored && !near_ok {
                 out.add(format!("reg:{writer} {reg:?}"), format!("inv {k} (lane {lane}) native {want:#x} translated {got:#x}"), sg);
             }

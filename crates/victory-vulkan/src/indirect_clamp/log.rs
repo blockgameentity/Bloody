@@ -43,6 +43,7 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_groups", GROUPS.load(Relaxed)),
         ("indirect.clamp_records", RECORDS.load(Relaxed)),
         ("indirect.clamp_skipped", SKIPPED.load(Relaxed)),
+        ("indirect.clamp_pre_barrier_elided", super::gpu::ELIDED_PRE.load(Relaxed)),
     ]
 }
 

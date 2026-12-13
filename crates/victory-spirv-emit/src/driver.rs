@@ -12,6 +12,7 @@ use victory_shader::{io, ir, native, resource, structure};
 use crate::Error;
 use crate::emitter::barrier_flow::{BarrierFlow, classify};
 use crate::module::{Module, Stage};
+use crate::phases::Phases;
 
 /// A translated shader: the module plus what a pipeline must bind for it.
 #[derive(Debug, Clone)]
@@ -110,13 +111,29 @@ pub fn translate_full(
     Ok(t)
 }
 
+/// The program's blocks and the resources the tracer found, as a translation sees them (static
+/// tools: `archdiff/view_accesses.rs`).
+#[cfg(test)]
+pub(crate) fn tracked(
+    program: &NativeProgram,
+) -> Result<(victory_shader::ir::Program, resource::Resources), Error> {
+    let p = victory_shader::spill::build(program)?;
+    let io = io::raise(&p, program)?;
+    let st = crate::emitter::exact_structure(program, &p, &io);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
+    Ok((p, res))
+}
+
 fn translate_once(
     program: &NativeProgram,
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
+    let mut t = Phases::new("translate");
     let p = victory_shader::spill::build(program)?;
+    t.tick("spill::build");
     let mut io = io::raise(&p, program)?;
+    t.tick("io::raise");
     let mask = match &program.io {
         victory_shader::native::StageIo::Ps { cb_shader_mask, .. } => *cb_shader_mask,
         _ => 0,
@@ -124,9 +141,12 @@ fn translate_once(
     io.set_targets(psv, mask);
     // Structurisation first: tracing per-lane descriptors needs it.
     let st = crate::emitter::exact_structure(program, &p, &io);
+    t.tick("exact_structure");
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
+    t.tick("resource::track");
     let st = st?;
     let out = emit_with(program, &p, &st, &io, &res, force_machine);
+    t.tick("emit_with");
     // One line per program: a title that shows no image is usually a shader
     // that did not translate, and the *reason* is what a reader needs.
     match &out {
@@ -287,11 +307,18 @@ fn nested(
     level: u8,
 ) -> Result<Translation, Result<String, Error>> {
     let (spirv, emitter) = assemble(program, p, st, io, res, false, level);
+    let mut t = Phases::new("nested");
     match emitter.gap.as_ref().map(gap_error) {
         Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => Err(Err(e)),
         Some(Error::Unsupported { what, .. }) => Err(Ok(what.to_owned())),
         Some(other) => Err(Err(other)),
-        None => match crate::validate::validate(&spirv).reason() {
+        None => match {
+            let r = crate::validate::validate(&spirv);
+            t.tick("validate");
+            r
+        }
+        .reason()
+        {
             None => Ok(translation(program, spirv, emitter)),
             Some(why) => {
                 // `VICTORY_STRUCTURED_DUMP=<dir>`: the refused nested module,
@@ -394,22 +421,32 @@ fn assemble<'a>(
     emitter.flush32 = flush32;
     // The emitter declares into this module and then writes its function
     // into the same one: two id spaces shared nothing but their numbers.
+    let mut t = Phases::new("assemble");
     emitter.declare(&mut module);
+    t.tick("declare");
     let spirv = module.finish("main", |b, function| {
         emitter.run(b, function);
     });
+    t.tick("emit+finish");
     let mut roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
     if crate::emitter::gvn::smem_enabled(p) {
         roles.smem = std::mem::take(&mut emitter.smem_ids);
     }
     let mut spirv = crate::emitter::gvn::run(spirv, &roles);
+    t.tick("gvn");
     if crate::emitter::licm::enabled() {
         spirv = crate::emitter::licm::run(spirv, &roles);
     }
+    t.tick("licm");
+    crate::emitter::typed_unswitch::apply(&mut spirv, &roles.format_word);
+    t.tick("typed_unswitch");
     if crate::emitter::dead_calls::enabled() {
         spirv = crate::emitter::dead_calls::run(spirv);
     }
-    crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
+    t.tick("dead_calls");
+    let above_cap = crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
+    crate::emitter::inline_loops::apply(&mut spirv, above_cap);
+    t.tick("inline");
     (spirv, emitter)
 }
 

@@ -19,6 +19,27 @@ static CHECKED: AtomicU64 = AtomicU64::new(0);
 static CLAMPED: AtomicU64 = AtomicU64::new(0);
 static CLAMPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static UNBACKED: AtomicU64 = AtomicU64::new(0);
+/// Clamps that cut a view under 1 GiB to less than half: a short run, not an arena-wide view.
+static SHORT: AtomicU64 = AtomicU64::new(0);
+static LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Short cuts by what follows the room (`resource::room_end`): nothing there (a hole), a window of
+/// another buffer (scattered chunks), a window of the same buffer (scattered backing pages), and
+/// whether the cut view lies in the VRAM pool (host import impossible: its pages are protected).
+static CUT_GAP: AtomicU64 = AtomicU64::new(0);
+static CUT_OTHER: AtomicU64 = AtomicU64::new(0);
+static CUT_SAME: AtomicU64 = AtomicU64::new(0);
+static CUT_POOL: AtomicU64 = AtomicU64::new(0);
+/// Short clamps whose cut-off tail is readable title memory (a run/import seam, not unbacked pages).
+static TAIL_READABLE: AtomicU64 = AtomicU64::new(0);
+
+/// Distinct short-cut views already logged: the same view is stamped again and again, and the first 64
+/// lines of b18 were all boot-time repeats of 13 views (the cut views at frame time never showed).
+fn first_time(host: u64, byte_size: u32) -> bool {
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u32)>>> = parking_lot::Mutex::new(None);
+    let mut seen = SEEN.lock();
+    let set = seen.get_or_insert_with(Default::default);
+    set.len() < 4096 && set.insert((host, byte_size))
+}
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -27,7 +48,7 @@ fn enabled() -> bool {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in
-        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED)]
+        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT), ("cut_gap", &CUT_GAP), ("cut_other_buffer", &CUT_OTHER), ("cut_same_buffer", &CUT_SAME), ("cut_in_pool", &CUT_POOL), ("clamped_short_tail_readable", &TAIL_READABLE)]
     {
         out.push((format!("stamp_room.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -55,7 +76,7 @@ pub(super) fn clamp(byte_size: u32, room: Option<u64>) -> (u32, Room) {
 }
 
 /// [`clamp`] of the view at title address `host` stamped with `dev_addr` (0: no address, unchanged).
-pub(super) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u32 {
+pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u32 {
     let Some(host) = host else { return byte_size };
     if dev_addr == 0 || byte_size == 0 || !enabled() {
         return byte_size;
@@ -69,6 +90,34 @@ pub(super) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
         Room::Clamped => {
             CLAMPED.fetch_add(1, Ordering::Relaxed);
             CLAMPED_BYTES.fetch_add(u64::from(byte_size - len), Ordering::Relaxed);
+            if byte_size < (1 << 30) && u64::from(len) * 2 < u64::from(byte_size) {
+                SHORT.fetch_add(1, Ordering::Relaxed);
+                let end = crate::resource::room_end(host);
+                let by = match end {
+                    Some(crate::resource::RoomEnd::Gap) => &CUT_GAP,
+                    Some(crate::resource::RoomEnd::SameBuffer) => &CUT_SAME,
+                    _ => &CUT_OTHER,
+                };
+                by.fetch_add(1, Ordering::Relaxed);
+                let pool = crate::devmem::pool::contains(host);
+                if pool {
+                    CUT_POOL.fetch_add(1, Ordering::Relaxed);
+                }
+                // Is the cut-off tail host memory the title can read (a seam between device windows: the
+                // loads past the cut are zeros here but real data) or unbacked pages?
+                let readable = crate::resource::readable_end(host).unwrap_or(0);
+                let tail_readable = readable >= host + u64::from(byte_size);
+                if tail_readable {
+                    TAIL_READABLE.fetch_add(1, Ordering::Relaxed);
+                }
+                // Once per distinct view, 64 KiB and up. The culling kernels read their instance buffers through such views: a length cut
+                // short is zeros for every load past it (`VICTORY_LOAD_BOUNDS`).
+                if byte_size >= (1 << 16) && first_time(host, byte_size) && LOGGED.fetch_add(1, Ordering::Relaxed) < 1024 {
+                    tracing::info!(
+                        "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}; next: {end:?}, in the VRAM pool: {pool}, tail readable: {tail_readable}"
+                    );
+                }
+            }
         }
         Room::Unbacked => {
             UNBACKED.fetch_add(1, Ordering::Relaxed);
@@ -96,6 +145,18 @@ mod tests {
     }
 
     #[test]
+    fn a_view_across_two_device_contiguous_windows_keeps_its_length() {
+        let _serial = crate::test_serial::lock();
+        let (start, dev) = (0x6400_0000_0000u64, 0xd400_0000_0000u64);
+        crate::resource::hold_import(start, 0x1_0000, 9, dev);
+        // The next window: same buffer, device address continues -> one run.
+        crate::resource::hold_import(start + 0x1_0000, 0x1_0000, 9, dev + 0x1_0000);
+        let room = crate::resource::device_room(start + 0xff00);
+        crate::resource::retire_imports(start, start + 0x2_0000);
+        assert_eq!(room, Some(0x1_0100));
+    }
+
+    #[test]
     fn a_stamp_against_a_real_import_is_cut_to_its_room() {
         let _serial = crate::test_serial::lock();
         // A 64 KiB import window (the table only; no device needed).
@@ -112,5 +173,43 @@ mod tests {
         assert_eq!(crate::resource::device_room(start + 0x1_0000), None);
         assert_eq!(stamped_len(Some(start + 0x1_0000), start + 0x1_0000, 32), 32);
         crate::resource::retire_imports(start, start + 0x1_0000);
+    }
+}
+
+#[cfg(test)]
+mod scattered_tests {
+    use crate::resource::{RoomEnd, device_room, hold_import, hold_import_at, retire_imports, room_end};
+
+    /// A 256 KiB view over four 64 KiB title windows, as P3 makes them for pages that are
+    /// consecutive in the title and scattered in the backing.
+    #[test]
+    fn a_view_over_scattered_windows_is_cut_where_the_device_address_jumps() {
+        let _serial = crate::test_serial::lock();
+        let (va, dev) = (0x6500_0000_0000u64, 0xd500_0000_0000u64);
+        let w = 0x1_0000u64;
+        // Same chunk buffer 5: pages 0 and 1 continue, page 2 is elsewhere in the chunk.
+        hold_import_at(va, w, 5, dev, 0);
+        hold_import_at(va + w, w, 5, dev + w, w);
+        hold_import_at(va + 2 * w, w, 5, dev + 0x40_0000, 0x40_0000);
+        // Page 3: another chunk buffer, its own device address.
+        hold_import_at(va + 3 * w, w, 6, 0xd600_0000_0000, 0);
+        assert_eq!(device_room(va + 0x100), Some(2 * w - 0x100), "cut at the jump inside one chunk");
+        assert_eq!(room_end(va + 0x100), Some(RoomEnd::SameBuffer));
+        assert_eq!(room_end(va + 2 * w + 8), Some(RoomEnd::OtherBuffer));
+        assert_eq!(super::stamped_len(Some(va), dev, 4 * w as u32), 2 * w as u32);
+        retire_imports(va, va + 4 * w);
+    }
+
+    #[test]
+    fn windows_of_two_buffers_that_continue_in_device_space_are_one_room() {
+        let _serial = crate::test_serial::lock();
+        let (va, dev) = (0x6600_0000_0000u64, 0xd700_0000_0000u64);
+        // The sparse window: every window is K + va, whatever chunk buffer holds it.
+        hold_import(va, 0x1_0000, 7, dev);
+        hold_import(va + 0x1_0000, 0x1_0000, 8, dev + 0x1_0000);
+        // Default (`VICTORY_ROOM_JOIN` unset): one room across the buffers; a hole after is a gap.
+        assert_eq!(device_room(va), Some(0x2_0000));
+        assert_eq!(room_end(va), Some(RoomEnd::Gap));
+        retire_imports(va, va + 0x2_0000);
     }
 }

@@ -199,6 +199,7 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
                     ClearValue::DepthStencil { depth: *depth, stencil: *stencil }
                 }
             },
+            area: None, // a capture keeps whole-image clears (rectangles and sub-views are not recorded in it)
         },
         CmdRec::BindPipeline { compute, pipeline, layout } => Command::BindPipeline {
             point: bind_point(*compute),
@@ -330,6 +331,15 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
             vertex_offset: *vertex_offset,
         },
         CmdRec::Dispatch { x, y, z } => Command::Dispatch { x: *x, y: *y, z: *z },
+        CmdRec::DispatchHint { writes, args, heap, args_in_uav } => Command::DispatchHint(crate::indirect_clamp::precise::DispatchHint {
+            writes: match writes {
+                None => crate::indirect_clamp::precise::WriteSet::Unknown,
+                Some(r) if *heap => crate::indirect_clamp::precise::WriteSet::Heap(r.iter().map(|&[a, b]| (a, b)).collect()),
+                Some(r) => crate::indirect_clamp::precise::WriteSet::Known(r.iter().map(|&[a, b]| (a, b)).collect()),
+            },
+            args: args.map(|[a, b]| (a, b)),
+            args_in_uav: *args_in_uav,
+        }),
         CmdRec::DispatchIndirect { buffer, offset } => {
             Command::DispatchIndirect { buffer: c.buffer(*buffer)?, offset: *offset }
         }

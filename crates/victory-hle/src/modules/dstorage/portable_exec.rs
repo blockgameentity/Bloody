@@ -490,6 +490,7 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
             Err(_) => return Err(E_INVALIDARG),
         }
     }
+    victory_core::pagecache::drop_range_pressed(&file.file, req.offset, out.len() as u64);
     Ok(())
 }
 
@@ -531,6 +532,8 @@ fn read_exact_at_vec(file: &DStorageFile, offset: u64, len: usize) -> std::io::R
         }
         // SAFETY: `pread` initialized all `len` bytes.
         unsafe { buf.set_len(len) };
+        // The bytes are ours now and go to title memory: under cgroup pressure the file cache is a second copy.
+        victory_core::pagecache::drop_range_pressed(&file.file, offset, len as u64);
         Ok(buf)
     }
     #[cfg(not(target_os = "linux"))]

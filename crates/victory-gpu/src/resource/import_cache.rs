@@ -38,6 +38,7 @@ fn enabled() -> bool {
 /// writes. From this thread's last import range when it still covers the span.
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     if !enabled() {
+        crate::phys::vram_seam::before_stamp(address, byte_size);
         let _ = super::import_span(address, byte_size);
         return super::device_address_of(address);
     }
@@ -51,6 +52,8 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     {
         return l.device + (address - l.start);
     }
+    // A pool view over several VRAM windows stays on the host (`VICTORY_VRAM_SEAM`).
+    crate::phys::vram_seam::before_stamp(address, byte_size);
     let _ = super::import_span(address, byte_size);
     let device = super::device_address_of(address);
     remember(address);

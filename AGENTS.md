@@ -117,7 +117,7 @@ fit (6 GB), not an assumption of 24 GB.
   images). Plain-VRAM placement cut replay GPU time 41% (tiny dispatches 50x). The pointer guard costs
   ~6 dependent table loads per access, ~300 checks per pixel in `PS_Textured_Eight`; every compute
   declared a 64 KiB LDS array. Replay of wcap-10, 0 px changed: `VICTORY_LDS_EXACT=1` 5386 ms/frame,
-  `+ VICTORY_GUARD_TABLE_REGS=1` 4702, `+ VICTORY_GUARD_INLINE=auto` (compute <= 256 KiB inlined, +15%
+  `+ VICTORY_GUARD_TABLE_REGS=1` 4702 (default on since 2026-12-13, keyed; `=0` = per-access table reads), `+ VICTORY_GUARD_INLINE=auto` (compute <= 256 KiB inlined, +15%
   cold build) 3333 (-38%). The world was ~1.6 fps live, GPU-bound (~340 ms GPU per frame; the title
   waits on us, we wait on the GPU).
 - **One owner per area, one GPU runner.** Agents edit only their own worktree/branch; exactly one agent
@@ -214,6 +214,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   and the old behaviour), so a stamp never gets an image still uploading (that race existed between stamp threads).
   A resource release waits for a worker's claim (`prep::dying`). `VICTORY_TEX_PREP=0` no workers, `VICTORY_TEX_CLAIM=0`
   no claims. Check `tex_prep.{made,hit,stale,waits,wait_us,wait_expired}` and `t.texture.{heap-scan,tex-prep}-*`.
+- **Resolve numbering and hoisting, default on (2026-12-13, CPU-proved only; needs a re-warm).** `VICTORY_GVN_ROOT`
+  (`=0` old) numbers root-block loads and `resolve_table_view_root`/`ptr_check_root_reach` calls across stores;
+  `VICTORY_RESOLVE_LICM` (default `spec`, `=1` only blocks that run every iteration, `=0` off) hoists them out of loops,
+  now under a per-loop register cap `VICTORY_LICM_REGS` (default 96 dwords, `=off` none; `licm_pressure`: live-in dwords of
+  the loop and of every loop inside it). Under `VIEW_DIRECT` `VICTORY_GVN_SMEM`/`VICTORY_LICM_SMEM` find nothing (SMEM reads
+  are no guard calls any more) and stay opt-in. Static, wave 32, calls per hot-loop trip old -> new: `627e7923`
+  (Gather_Classified_0) 85 -> 0, `30c0886e`/`390928c0` 114 -> 0, `5b5e531f` (lightAtlas) 52 -> 0, `3476ab18` 4 -> 0,
+  `821d3abe`/`bb2eec6d`/`03cec562`/`7638ef47` 4 -> 0; SPIR-V instructions 0.0-1.9 % fewer. Hoist alone, without
+  `GVN_ROOT`, would keep 374 dwords live in Gather_0's outer loop (cap 96 trims it to 94); with both, 74. `VICTORY_LICM_TRACE=1`
+  prints `live_in_words` per loop. A GPU run must check register counts (pipeline executable properties) of those kernels.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining
@@ -230,6 +240,17 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   previous submission). A live A/B (`rr1`): steady fps 2.2 -> 2.3 (noise) and the rotating side ended
   `GPU TIMELINE FROZEN` (8 s, no Xid). The frame is GPU-bound, so overlap buys nothing yet; don't retry it
   before the GPU cost is down.
+- **Heavy-loop cost, CPU-proved only (2026-12-13, b13 outliers `5b5e531f` lightAtlas_Sprite, `298a2e62` SkyRadianceCache,
+  `70cd2610` CloudMultiScatteringCache, `7638ef47` PS_BakeDecorations).** Their hot loops make 78 / 67 / 21 / 27 serial
+  `DontInline` guarded loads per trip (a call boundary the driver cannot schedule loads across; the console issues the
+  `s_buffer_load`s back to back and waits once). `VICTORY_GUARD_INLINE_LOOPS=1` (off, keyed; `emitter/inline_loops.rs`) makes
+  the calls *inside entry-point loops* reach `Inline` copies of the helpers (closure, fresh ids, `NoContraction` copied) and
+  leaves every other call outlined: loop `DontInline` calls -> 0, expanded size lightAtlas 28.9k -> 39.9k instrs
+  (`VICTORY_GUARD_INLINE=1`: 76.7k), Sky 6.8k -> 18.7k (full: 23.8k). Composes with `auto`/`gfx` (they inline small
+  modules whole first). With `VICTORY_RESOLVE_LICM=spec VICTORY_GVN_ROOT=1 VICTORY_GVN_SMEM=1 VICTORY_LICM_SMEM=1`
+  (all four exist, off) the *invariant* loads leave the loops: Sky 67 -> 13 calls per trip (`=all`: 0), Cloud 21 -> 2 (`=all`: 1),
+  lightAtlas 78 -> 46, BakeDecorations 27 -> 26 (its loads depend on the loop index: inherent). `LICM_SMEM=all` took
+  `CS_Gather_Classified_0` to 255 regs, so the default budget stays 32. Live A/B: `--ab-live` with those switches.
 - **Warm after an emitter change**: `scripts/warmd` took ~80 min on 24 jobs; ~15 giant computes (InstanceCulling,
   lighting) take 15-21 min each to compile, one 33 min. Any translator source edit (even a comment) changes the
   translator hash and needs this again: batch emitter changes.

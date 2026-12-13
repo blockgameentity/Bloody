@@ -330,9 +330,9 @@ fn state_and_plain_draws_do_not_end_a_run() {
 }
 
 #[test]
-fn every_indirect_dispatch_is_its_own_batch() {
+fn every_indirect_dispatch_is_its_own_batch_in_all_mode() {
     let d = |o| Command::DispatchIndirect { buffer: buf(3), offset: o };
-    let p = plan(&[d(0), d(12), d(24)]);
+    let p = super::plan_with(&[d(0), d(12), d(24)], super::Barriers::All);
     assert_eq!(p.batches.len(), 3);
     assert!(p.batches.iter().all(|b| b.kind == Kind::Dispatch && b.groups.len() == 1));
 }

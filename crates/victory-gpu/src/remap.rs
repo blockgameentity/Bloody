@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 /// Submissions a retired thing outlives the last one issued when it was
 /// retired: lists recorded before a remap may sit through bursts of compute or
 /// copy submissions before `ExecuteCommandLists`, so keep a 256-submission margin.
-const MARGIN: u64 = 256;
+pub(crate) const MARGIN: u64 = 256;
 
 /// The last timeline value the primary graphics queue issued ([`note_issued`]).
 static ISSUED: AtomicU64 = AtomicU64::new(0);
@@ -77,6 +77,14 @@ pub fn memory_remapped(start: u64, len: u64) {
 /// backing range, not per view; [`memory_written`] for the views still marks images.
 pub fn backing_written(backing: u64, offset: u64, len: u64) {
     crate::phys::vram::on_backing_written(backing, offset, len);
+}
+
+/// Held by a writer of title backing bytes from before its first host write to after
+/// [`backing_written`] (`VICTORY_VRAM_PUNCH`: a punch of stale snapshot pages waits for none in flight).
+pub use crate::phys::vram_punch::WriteGuard as BackingWriteGuard;
+
+pub fn backing_write_guard() -> Option<BackingWriteGuard> {
+    crate::phys::vram_punch::write_guard()
 }
 
 /// Whether a writer of ours must write title range `start..start+len` through its backing rather

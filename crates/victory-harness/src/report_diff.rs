@@ -157,8 +157,10 @@ pub fn against(before: &Path, report: &Report) -> Vec<String> {
     // If both runs wrote a `frame-dump.txt`, show a compact line diff via `similar`.
     let prev_dump = before.with_file_name("frame-dump.txt");
     if !report.frame_dump.is_empty()
-        && let Ok(old_text) = std::fs::read_to_string(&prev_dump)
+        && prev_dump.is_file()
     {
+        // Digest against digest (the dumps themselves can be hundreds of MB).
+        let old_text = crate::frame_dump_digest::digest_file(&prev_dump).join("\n");
         let new_text = report.frame_dump.join("\n");
         let diff = similar::TextDiff::from_lines(&old_text, &new_text);
         let mut shown = 0usize;

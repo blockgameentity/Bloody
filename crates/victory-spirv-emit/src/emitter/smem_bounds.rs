@@ -58,6 +58,14 @@ pub(crate) enum SmemMode {
     Exact,
 }
 
+/// `VICTORY_SMEM_WHOLE=1` (default off, keyed): `s_buffer_load_*` through a table view uses the
+/// whole-access check (`SmemMode::Whole`) even while `VICTORY_LOAD_BOUNDS` is on, which otherwise
+/// forces the per-dword `Exact` rule. `lightAtlas_Sprite` (`5b5e531f`) makes 85 such loads per
+/// light iteration; each `Exact` load is ~12 SPIR-V instructions and a branch diamond.
+pub(crate) fn whole_under_bounds() -> bool {
+    std::env::var_os("VICTORY_SMEM_WHOLE").is_some_and(|v| v == "1")
+}
+
 /// The mode when `VICTORY_SMEM_BOUNDS` is unset.
 const DEFAULT: SmemMode = SmemMode::Whole;
 

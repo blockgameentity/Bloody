@@ -30,7 +30,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "heap_scan.rs"]
 mod heap_scan;
+#[path = "heap_stamp.rs"]
+mod heap_stamp;
+#[path = "heap_sweep.rs"]
+mod heap_sweep;
 
+use heap_stamp::{commit, stamp_jobs};
+#[cfg(test)]
 use super::stamp::{Stamp, stamp_slot_with};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
 
@@ -93,6 +99,7 @@ struct Heap {
     rescan: bool,
 }
 
+static HEAP_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_roots");
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
     start: 0,
     count: 0,
@@ -230,7 +237,7 @@ pub(crate) fn wrote(at: u64, count: u32) {
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
     }
-    let mut heap = HEAP.lock();
+    let mut heap = HEAP_LOCK.lock(&HEAP);
     let end = (at - heap.start) / heap.step.max(1) + u64::from(count);
     crate::counters::heap_written(end);
     heap.high_written = heap.high_written.max(end as usize);
@@ -268,37 +275,6 @@ pub(crate) fn retry_many(slots: &[u64]) {
     }
 }
 
-/// Writes the descriptor at `at` (heap offset `offset` from `start`) into the
-/// P1 mirror, when one is open and the record names something a buffer
-/// descriptor can express. Answers whether it did.
-///
-/// The heap descriptor a translated shader reads is a *buffer* descriptor: a
-/// device address and a size, no `VkBuffer`. A texture-only record has no
-/// address here and stays for the stamp path, which knows how to place a
-/// texture in Set 1.
-fn mirror_index(start: u64, offset: u64, step: u64, words: &[u32; 3]) -> bool {
-    let index = match u32::try_from(offset / step.max(1)) {
-        Ok(index) => index,
-        Err(_) => return false,
-    };
-    // Indices from SET1_BASE up belong to the Set 1 / Set 2 mirror region.
-    if index >= victory_vulkan::desc_heap::sets::SET1_BASE {
-        return false;
-    }
-    let address = u64::from(words[1]) | (u64::from(words[2]) << 32);
-    // A record with no address is not a buffer descriptor; leave it to the
-    // stamp, which handles the texture case. `words[0]` is the view tag.
-    if address < 0x10000 || words[0] != 0x4549_5676 {
-        return false;
-    }
-    let _ = start;
-    // A megabyte is the bound the title's own descriptors use for a buffer
-    // root; the heap descriptor carries the address, and a shader's own
-    // offsets stay inside what the title placed.
-    victory_vulkan::desc_heap::with(|mirror| mirror.write_storage_buffer(index, address, 1 << 20).is_ok())
-        .unwrap_or(false)
-}
-
 /// One descriptor to stamp: its index and the words read.
 struct Job {
     i: usize,
@@ -313,22 +289,31 @@ impl Heap {
     }
 
     fn gather_at(&mut self, now: std::time::Instant) -> (Vec<Job>, usize) {
+        let (mut jobs, later, looked) = self.gather_split(now, false);
+        jobs.extend(later);
+        (jobs, looked)
+    }
+
+    /// [`Heap::gather_at`], with the round-robin window's jobs apart when `split` (the sweep
+    /// finds writes nobody announced: [`heap_sweep`] may stamp those off the title's thread).
+    fn gather_split(&mut self, now: std::time::Instant, split: bool) -> (Vec<Job>, Vec<Job>, usize) {
         let _gather = crate::counters::time(crate::counters::Stage::Gather);
         let count = self.count as usize;
         if count == 0 || self.start == 0 {
-            return (Vec::new(), 0);
+            return (Vec::new(), Vec::new(), 0);
         }
         let readable = crate::resource::readable_end(self.start)
             .map_or(0, |end| (end.saturating_sub(self.start) / self.step.max(1)) as usize)
             .min(count);
         if readable == 0 {
-            return (Vec::new(), 0);
+            return (Vec::new(), Vec::new(), 0);
         }
         if self.seen.len() != count {
             self.seen = vec![([0; 3], State::Open); count];
         }
         let reopened = self.reopen(std::mem::take(&mut *RETRY.lock()), readable);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut sweep: Vec<(usize, usize)> = Vec::new();
         if std::mem::take(&mut self.rescan) {
             self.dirty.clear();
             ranges.push((0, readable));
@@ -358,24 +343,23 @@ impl Heap {
                 if due {
                     self.last_sweep = Some(now);
                     let span = (self.high_written + FAST_MARGIN).min(readable).max(1);
-                    push_wrapped_window(&mut ranges, &mut self.cursor, span, FAST_WINDOW);
+                    push_wrapped_window(if split { &mut sweep } else { &mut ranges }, &mut self.cursor, span, FAST_WINDOW);
                 }
             } else {
-                push_wrapped_window(&mut ranges, &mut self.cursor, readable, WINDOW);
+                push_wrapped_window(if split { &mut sweep } else { &mut ranges }, &mut self.cursor, readable, WINDOW);
             }
         }
         let ranges = heap_scan::merge_ranges(ranges);
-        let (jobs, high, looked) = heap_scan::scan_ranges(
-            &self.seen,
-            self.start,
-            self.step,
-            &ranges,
-            |i, words| Job { i, words },
-        );
+        let sweep = heap_scan::subtract_ranges(heap_scan::merge_ranges(sweep), &ranges);
+        let (jobs, high, looked) =
+            heap_scan::scan_ranges(&self.seen, self.start, self.step, &ranges, |i, words| Job { i, words });
+        let (later, high_later, looked_later) =
+            heap_scan::scan_ranges(&self.seen, self.start, self.step, &sweep, |i, words| Job { i, words });
+        let (high, looked) = (high.max(high_later), looked + looked_later);
         self.high_written = self.high_written.max(high);
         crate::counters::heap_nonzero(high as u64);
         crate::counters::memory::read_many(crate::counters::memory::Reader::HeapScan, self.start, looked as u64, 12);
-        (jobs, looked)
+        (jobs, later, looked)
     }
 
     /// Marks the descriptors at `slots` (addresses) as not stamped and returns
@@ -474,8 +458,9 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let _serial = PUBLISH.lock();
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
-    let (start, count, step, jobs, looked, imported) = {
-        let mut heap = HEAP.lock();
+    let deferred;
+    let (start, count, step, mut jobs, looked, imported) = {
+        let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == 0 || heap.count == 0 {
             FAST_NEEDS_WORK.store(false, Ordering::Release);
             return None;
@@ -483,54 +468,40 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
         let imported =
             crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
-        let (jobs, looked) = heap.gather();
+        let split = heap_sweep::enabled();
+        let (mut jobs, later, looked) = heap.gather_split(std::time::Instant::now(), split);
+        // The sweep's finds that are not unordered-access views are stamped by the `heap-sweep`
+        // thread: marked `Deferred` meanwhile, so no scan queues them a second time.
+        let (mut later_now, mut later_soon) = (Vec::new(), Vec::new());
+        for job in later {
+            if heap_sweep::deferrable(job.words) { later_soon.push(job) } else { later_now.push(job) }
+        }
+        jobs.extend(later_now);
+        for job in &later_soon {
+            heap.seen[job.i] = (job.words, State::Deferred);
+        }
+        deferred = later_soon;
         (heap.start, heap.count, heap.step, jobs, looked, imported)
     };
+    let deferred_n = deferred.len();
+    if let Err(back) = heap_sweep::submit(start, count, step, deferred) {
+        // Backlog full: this publish stamps them itself.
+        let mut heap = HEAP_LOCK.lock(&HEAP);
+        if heap.start == start && heap.seen.len() == count as usize {
+            for job in &back {
+                heap.seen[job.i].1 = State::Open;
+            }
+        }
+        drop(heap);
+        jobs.extend(back);
+    }
     let gather_us = began.elapsed().as_micros() as u64;
     // `HEAP` is free from here: `SetDescriptorHeaps` and `wrote` go on, while
     // `PUBLISH` keeps a second publish thread from racing on the same slots.
-    let results = heap_scan::map_jobs(&jobs, |job| {
-        // P1 (`VICTORY_DESC_HEAP=1`): a heap descriptor goes into *our* heap at
-        // the title's own index, and the title's bytes are left alone. That is
-        // the whole point of the mirror -- a shader indexes the heap directly,
-        // so nothing has to be stamped into the title's memory for it. Falls
-        // through to the stamp when the mirror is not open (the default).
-        if mirror_index(start, job.i as u64 * step, step, &job.words) {
-            return (job.i, job.words, State::Done, false);
-        }
-        let (state, retry) = match stamp_slot_with(start + job.i as u64 * step, Some(job.words)) {
-            Stamp::Nothing => (State::Open, false),
-            Stamp::Done => (State::Done, false),
-            Stamp::Owed => (State::Deferred, false),
-            Stamp::Retry => (State::Open, true),
-        };
-        (job.i, job.words, state, retry)
-    });
+    let results = stamp_jobs(start, step, &jobs);
     let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
     let stamped = results.iter().filter(|r| r.2 != State::Open).count();
-    if !results.is_empty() {
-        let mut heap = HEAP.lock();
-        if heap.start == start && heap.count == count && heap.seen.len() == count as usize {
-            let readable = crate::resource::readable_end(start)
-                .map_or(0, |end| (end.saturating_sub(start) / step.max(1)) as usize)
-                .min(count as usize);
-            let now = std::time::Instant::now();
-            for (i, words, state, retry) in results {
-                // Only commit `Done`/`Deferred` if the slot still carries the
-                // exact words we stamped; otherwise keep it `Open` for re-scan.
-                if state == State::Open || (i < readable && heap.read(i) == words) {
-                    heap.seen[i] = (words, state);
-                } else {
-                    heap.seen[i] = (words, State::Open);
-                }
-                if retry {
-                    heap.record_retry(i, words, now);
-                } else {
-                    heap.clear_retry(i);
-                }
-            }
-        }
-    }
+    commit(start, count, step, results, false);
     {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
@@ -542,6 +513,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
                 stamped,
                 jobs = jobs.len(),
                 owed,
+                deferred = deferred_n,
                 us = began.elapsed().as_micros() as u64,
                 gather_us,
                 imported = imported.is_some(),

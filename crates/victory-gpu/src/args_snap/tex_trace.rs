@@ -77,7 +77,7 @@ pub(crate) fn draw(this: crate::object::This) {
         .iter()
         .map(|s| format!("{}({})", s.hash(), victory_shaders::names::name_of(s.hash()).unwrap_or_default()))
         .collect();
-    dispatch(&label.join("+"), &crate::list::roots::parameters(false));
+    dispatch(&label.join("+"), &crate::list::roots::parameters_in(this, false));
 }
 
 /// Called at every compute dispatch with the dispatch's root tables (`(root, title address)`).

@@ -222,10 +222,19 @@ pub fn apply_clear_to_plan(
     image: vk::Image,
     format: vk::Format,
     value: ClearValue,
+    area: Option<&crate::clear_area::ClearArea>,
 ) -> bool {
+    // A clear of a rectangle is not a load op, and a clear of another mip or
+    // slice of the image is not this pass's attachment.
+    if area.is_some_and(|a| !a.is_full()) {
+        return false;
+    }
+    let is_view = |view: vk::ImageView| {
+        area.is_none_or(|a| a.view == vk::ImageView::null() || view == vk::ImageView::null() || a.view == view)
+    };
     match value {
         ClearValue::Color(rgba) => {
-            let Some(slot) = color.iter().position(|(img, _, _)| *img == image) else {
+            let Some(slot) = color.iter().position(|(img, view, _)| *img == image && is_view(*view)) else {
                 return false;
             };
             fused.color[slot] = (
@@ -240,7 +249,7 @@ pub fn apply_clear_to_plan(
             depth: d_val,
             stencil: s_val,
         } => {
-            if !depth.is_some_and(|(img, _, _)| img == image) {
+            if !depth.is_some_and(|(img, view, _)| img == image && is_view(view)) {
                 return false;
             }
             if let Some((d_load, s_load, has_stencil, cv)) = fused.depth.as_mut() {
@@ -327,8 +336,9 @@ pub fn plan_fused_clears(
                 image,
                 format,
                 value,
+                area,
             } => {
-                if !apply_clear_to_plan(&mut fused, color, depth, *image, *format, *value) {
+                if !apply_clear_to_plan(&mut fused, color, depth, *image, *format, *value, area.as_deref()) {
                     break;
                 }
                 fused.skipped_indices.push(idx);

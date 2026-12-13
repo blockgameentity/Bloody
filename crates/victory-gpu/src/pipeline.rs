@@ -642,6 +642,7 @@ pub(crate) extern "win64" fn create_described(
                     // `CB_TARGET_MASK` where the census or `VICTORY_TARGET_MASK` puts it
                     // (`description::masks`); every channel until then.
                     let writes = description::masks::write_masks(&blocks, read, &shaders);
+                    description_dump_blend::note(&blocks, read, &shaders, writes.current());
                     return hand_out_with_elements(
                         shaders,
                         Vec::new(),
@@ -870,6 +871,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 pub(crate) mod description;
+pub(crate) mod description_dump_blend;
 pub(crate) mod stream_state;
 
 /// A bound title pipeline on the recorder's own device: the half of
@@ -896,9 +898,12 @@ pub use linked::precompile as library_precompile;
 pub mod async_make;
 mod async_pool;
 mod known_hot;
+pub(crate) mod slow_list;
 mod lane_borrow;
+mod store_prefetch;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;
+pub mod bg_policy;
 pub mod bg_precompile;
 mod bg_world;
 pub mod boot_warm;
@@ -920,6 +925,7 @@ pub(crate) mod inject;
 /// Why a bind became a bind of no pipeline.
 pub(crate) mod unbound;
 pub(crate) mod waits;
+pub(crate) mod unwind;
 mod waited_book;
 mod hot_translate;
 mod producer_wait;
@@ -929,6 +935,7 @@ mod giant_probe;
 mod big_gate;
 mod driver_gate;
 mod driver_retry;
+mod compute_fold;
 mod compute_poison;
 mod storage_textures;
 mod textures;
@@ -949,6 +956,7 @@ pub mod native_index;
 pub fn use_shader_archive(archive: std::path::PathBuf, saved: Option<std::path::PathBuf>) {
     {
         boot_warm::start(archive.clone());
+        store_prefetch::start(archive.clone());
         if let Some(dir) = warm_book::default_book_dir() {
             warm_book::start_warm_from_dir(dir);
         }

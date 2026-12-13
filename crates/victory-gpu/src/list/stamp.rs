@@ -230,6 +230,19 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
 /// Stamps one 32-byte descriptor slot if it still carries `expected` (when
 /// given) and remains unchanged across resource resolution.
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
+    let stamp = stamp_slot_inner(slot_addr, expected);
+    if crate::desc_trace::enabled() {
+        crate::desc_trace::note_stamp(slot_addr, ROUTE.with(|r| r.replace("full")));
+    }
+    stamp
+}
+
+thread_local! {
+    /// How the last stamp of this thread was answered (`desc_trace`): `memo` or the whole way.
+    static ROUTE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("full") };
+}
+
+fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
@@ -243,6 +256,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
     if let Some(stamp) = super::stamp_memo::hit(slot_addr, words) {
+        ROUTE.with(|r| r.set("memo"));
         return stamp;
     }
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
@@ -254,7 +268,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     let (target_host, mut byte_size, buf_stride) = match view {
-        View::Constant(buf, size) => (Some(buf), size, 0),
+        View::Constant(buf, size) => (Some(buf), size, super::stamp_view::cbv_stride()),
         View::Placed(unordered, res_words, desc) => {
             let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
             let total_sz = u64::from(crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size());
@@ -488,8 +502,9 @@ pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u6
     // stamps a run); a shard that fills starts over, so a pair is looked at again.
     const PER_SHARD: usize = 1 << 14;
     let shard = &SAID[((slot_addr >> 5) as usize) & (SHARDS - 1)];
+    static SAID_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("said");
     {
-        let mut guard = shard.lock();
+        let mut guard = SAID_LOCK.lock(shard);
         let set = guard.get_or_insert_with(HashSet::default);
         if set.contains(&(slot_addr, dev_addr)) {
             return;

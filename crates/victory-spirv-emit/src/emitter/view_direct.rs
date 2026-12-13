@@ -1,4 +1,4 @@
-//! `VICTORY_VIEW_DIRECT` (on by default, `=0` the old guard call per access): accesses
+//! `VICTORY_VIEW_DIRECT` (on by default since 2026-12-13, `=0` the old guard call per access): accesses
 //! through a stamped buffer view or a root parameter check one bound, inline, instead of
 //! calling the pointer guard per access. `s_buffer_load` through a table view under
 //! `VICTORY_SMEM_BOUNDS=whole` (the default) takes the bound too: `min(stamped length, reach)`,
@@ -56,6 +56,14 @@
 //! access read a neighbour's bytes. `VICTORY_PTR_COUNT=1` (the refusal count, a diagnostic)
 //! keeps the guard call so that every refusal is counted.
 //!
+//! # With `VICTORY_LOAD_BOUNDS`
+//!
+//! A buffer load or `s_buffer_load` through a table view takes `resolve_table_bounds`' result
+//! (descriptor range: stamped length, elements) and, under this switch, one more field, the reach
+//! (`FIELD_REACH`). The descriptor's range check `ok` is not folded into a null base any more: the
+//! inline bound is `ok ? reach : 0` (`bind_bounded_view`), so one resolve serves both and no guard
+//! call remains (`821d3abe93c582a1`: 338 guarded calls -> 0 with both on).
+//!
 //! Off, and under `VICTORY_SPARSE_DIRECT` / `VICTORY_PTR_FORM=stub` / `VICTORY_PTR_COUNT=1` / no
 //! guard, nothing changes.
 
@@ -85,7 +93,7 @@ pub(crate) fn force(on: Option<bool>) {
 /// Whether the switch is on: by default, `VICTORY_VIEW_DIRECT=0` turns it off (the guard call per
 /// access). Keyed in both shader caches (`victory-shaders`).
 pub(crate) fn enabled() -> bool {
-    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_some_and(|v| v == "1"))
+    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_none_or(|v| v != "0"))
 }
 
 /// The base of the access being emitted and its bound in bytes from it.
@@ -102,6 +110,12 @@ pub(crate) struct View {
     pub base: Id,
     pub len: Id,
     pub stride: Id,
+    /// The stamped length alone (`u32::MAX`: none or not used), before the `min` with `reach`.
+    pub want: Id,
+    /// Bytes from `base` inside the guard range holding it.
+    pub reach: Id,
+    /// The stride the stamp wrote (0: none, a raw view).
+    pub stamped: Id,
 }
 
 impl Emitter<'_> {
@@ -150,22 +164,33 @@ impl Emitter<'_> {
     ) -> Result<View, Error> {
         // A table that is a root parameter is named by its block slot, so the call's operands
         // are constants (`ptr_check_root_reach`'s argument); a register-built one by its value.
+        let mut root_slot = None;
         let (fn_slot, table) = match self.parameter_slot(table_addr.param) {
-            Ok(slot) if Self::bounded_root(table_addr) => (&mut self.helpers.resolve_view_root, b.constant_u32(slot)),
+            Ok(slot) if Self::bounded_root(table_addr) => {
+                root_slot = Some(slot);
+                (&mut self.helpers.resolve_view_root, b.constant_u32(slot))
+            }
             _ => {
                 let table_u64 = self.base_address(b, inst, table_addr)?;
                 (&mut self.helpers.resolve_view, table_u64)
             }
         };
         let fn_id = *fn_slot.get_or_insert_with(|| b.id());
+        let reach = match root_slot {
+            Some(slot) if self.table_reach_on() => Some(self.root_reach(b, slot)),
+            _ => None,
+        };
         let table_off = self.byte_offset(b, table_addr)?;
         let by_len = b.constant_bool(by_len);
         let fallback = b.constant_bool(fallback);
         let (u64_, u32_) = (b.int(64, false), self.types.u32_);
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_]);
+        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
         // The default stride is applied here, not in the helper, so every width's access
         // through one view shares one call (`gvn` numbers calls by their operands).
-        let r = b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len]);
+        let r = match reach {
+            Some(reach) => b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len, reach]),
+            None => b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len]),
+        };
         let stamped = b.composite_extract(u32_, r, 2);
         let zero = b.constant_u32(0);
         let none = b.iequal(self.types.bool_, stamped, zero);
@@ -173,6 +198,9 @@ impl Emitter<'_> {
             base: b.composite_extract(u64_, r, 0),
             len: b.composite_extract(u32_, r, 1),
             stride: b.select(u32_, none, default_stride, stamped),
+            want: b.composite_extract(u32_, r, 3),
+            reach: b.composite_extract(u32_, r, 4),
+            stamped,
         })
     }
 
@@ -361,14 +389,15 @@ impl Emitter<'_> {
         }
     }
 
-    /// `(table, off, fallback, by_len) -> { u64 base, u32 bound, u32 stride }` (stride 0 = none
+    /// `(table, off, fallback, by_len) -> { u64 base, u32 bound, u32 stride, u32 want, u32 reach }` (stride 0 = none
     /// stamped); `by_slot`: `table` is the parameter-block slot holding the table's address.
     fn emit_resolve_view_body(&mut self, b: &mut Builder, fn_id: Id, by_slot: bool) {
         let (bool_, u32_, u64_) = (self.types.bool_, self.types.u32_, b.int(64, false));
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_]);
+        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
         let (name, first) = if by_slot { ("resolve_table_view_root", u32_) } else { ("resolve_table_view", u64_) };
-        let (function, params) =
-            b.function_with_params_at(fn_id, name, ret_ty, &[first, u32_, bool_, bool_], self.helper_control());
+        let with_reach = by_slot && self.table_reach_on();
+        let sig: &[Id] = if with_reach { &[first, u32_, bool_, bool_, u32_] } else { &[first, u32_, bool_, bool_] };
+        let (function, params) = b.function_with_params_at(fn_id, name, ret_ty, sig, self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let [table, table_off, fallback, by_len] = [params[0], params[1], params[2], params[3]];
@@ -386,13 +415,17 @@ impl Emitter<'_> {
             (false, _) => table,
         };
         let (zero64, zero32) = (b.constant_u64(0), b.constant_u32(0));
-        let none = b.composite_construct(ret_ty, &[zero64, zero32, zero32]);
+        let none = b.composite_construct(ret_ty, &[zero64, zero32, zero32, zero32, zero32]);
         let out = self.new_variable(b, ret_ty);
         b.store(out, none);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
         let live = b.uge(bool_, table_u64, min_addr);
         // Reads tag (+0), byte_len (+12), dev_addr (+16..+24) and stride (+24..+28).
-        let inside = self.ptr_check_admits(b, PtrCheck, table_u64, table_off, 28);
+        let inside = if with_reach {
+            self.table_slot_fits(b, table_off, params[4])
+        } else {
+            self.ptr_check_admits(b, PtrCheck, table_u64, table_off, 28)
+        };
         let ok = b.logical_and(bool_, live, inside);
         let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
         let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
@@ -415,13 +448,15 @@ impl Emitter<'_> {
         let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
         let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
         let stride = word(self, b, SLOT_STRIDE_OFFSET);
+        let stride = self.strip(b, stride);
         let want_tag = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(bool_, tag, want_tag);
         let (lo64, hi64) = (b.uconvert(u64_, lo), b.uconvert(u64_, hi));
         let shift = b.constant_u64(32);
         let hi64 = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi64);
-        let raw = b.select(u64_, fallback, table_u64, zero64);
+        let untagged = self.untagged_base(b, slot, table_off, table_u64);
+        let raw = b.select(u64_, fallback, untagged, zero64);
         let addr = b.select(u64_, is_view, dev_addr, raw);
         // The stamped length bounds a store always, a load under `VICTORY_VIEW_BOUNDED_LOADS`;
         // 0 = unknown: the reach alone.
@@ -434,7 +469,7 @@ impl Emitter<'_> {
         let shorter = b.ult(bool_, want, reach);
         let len = b.select(u32_, shorter, want, reach);
         let stride = b.select(u32_, is_view, stride, zero32);
-        let view = b.composite_construct(ret_ty, &[addr, len, stride]);
+        let view = b.composite_construct(ret_ty, &[addr, len, stride, want, reach]);
         b.store(out, view);
         b.branch(merge_block);
 

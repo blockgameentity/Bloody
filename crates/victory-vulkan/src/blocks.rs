@@ -280,6 +280,10 @@ impl Block {
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(|| Mutex::new(Pool::default()));
 /// Serializes new block creation (`vkAllocateMemory`) without holding `POOL`
 /// across the driver allocation, so `release()` and block hits never stall.
+static POOL_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("block_pool");
+static GATE_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("block_create_gate");
+/// `vkAllocateMemory` of a whole new image block (`dur.block_alloc.*`).
+static BLOCK_ALLOC: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("block_alloc");
 static CREATE_GATE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Default)]
@@ -306,7 +310,7 @@ pub struct Stats {
 
 /// What the allocator holds right now.
 pub fn stats() -> Stats {
-    let pool = POOL.lock();
+    let pool = POOL_WAIT.lock(&POOL);
     Stats {
         blocks: pool.blocks.len(),
         bytes: pool.bytes(),
@@ -361,14 +365,14 @@ fn try_place_existing(pool: &mut Pool, memory_type: u32, want: u64, request: &Re
 pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Result<Placed, String> {
     let want = size_class(request.size, CLASS);
     {
-        let mut pool = POOL.lock();
+        let mut pool = POOL_WAIT.lock(&POOL);
         if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
             return Ok(placed);
         }
     }
-    let _creating = CREATE_GATE.lock();
+    let _creating = GATE_WAIT.lock(&CREATE_GATE);
     {
-        let mut pool = POOL.lock();
+        let mut pool = POOL_WAIT.lock(&POOL);
         if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
             return Ok(placed);
         }
@@ -379,7 +383,10 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
     let size = BLOCK.max(want);
     // SAFETY: the caller's device is live and `memory_type` is a type the
     // image's own requirements allowed.
-    let memory = create(device, memory_type, size)?;
+    let memory = {
+        let _t = BLOCK_ALLOC.time();
+        create(device, memory_type, size)?
+    };
     let mut block = Block::new(memory, size);
     let Some(offset) = block.place(request) else {
         // A block that cannot hold its own first request would be a leak.
@@ -390,7 +397,7 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
             request.alignment
         ));
     };
-    let mut pool = POOL.lock();
+    let mut pool = POOL_WAIT.lock(&POOL);
     let key = Key {
         memory_type,
         id: pool.next_id,
@@ -414,26 +421,35 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
 /// Gives a placement back, and a block with no live range left with it: a
 /// title that drops its last texture has to see the memory again.
 pub fn release(device: &ash::Device, placed: Placed) {
-    let mut pool = POOL.lock();
-    let Some(block) = pool.blocks.get_mut(&placed.key) else {
-        return;
+    // `vkFreeMemory` of a 256 MiB block takes the driver milliseconds: it runs after `POOL` is
+    // released, so a placement or another image's drop is not stuck behind it (`image_create`
+    // p99 8 ms and max 3 s in `b13` while its p50 was 26 us).
+    let emptied = {
+        let mut pool = POOL_WAIT.lock(&POOL);
+        let Some(block) = pool.blocks.get_mut(&placed.key) else {
+            return;
+        };
+        if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
+            tracing::warn!(?placed, "an image block free was refused");
+            return;
+        }
+        if !block.is_empty() {
+            return;
+        }
+        let removed = pool.blocks.remove(&placed.key);
+        if removed.is_some() {
+            tracing::debug!(
+                key = ?placed.key,
+                bytes = pool.bytes(),
+                blocks = pool.blocks.len(),
+                "image block given back"
+            );
+        }
+        removed
     };
-    if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
-        tracing::warn!(?placed, "an image block free was refused");
-        return;
-    }
-    if !block.is_empty() {
-        return;
-    }
-    if let Some(block) = pool.blocks.remove(&placed.key) {
+    if let Some(block) = emptied {
         // SAFETY: no live range is left in it, so no image is bound to it.
         unsafe { device.free_memory(block.memory, None) };
-        tracing::debug!(
-            key = ?placed.key,
-            bytes = pool.bytes(),
-            blocks = pool.blocks.len(),
-            "image block given back"
-        );
     }
 }
 

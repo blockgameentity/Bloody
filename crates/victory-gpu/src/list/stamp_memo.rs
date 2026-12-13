@@ -503,3 +503,7 @@ mod kind0_bench;
 #[cfg(test)]
 #[path = "stamp_memo_bench.rs"]
 mod bench;
+
+#[cfg(test)]
+#[path = "stamp_contention_bench.rs"]
+mod contention_bench;

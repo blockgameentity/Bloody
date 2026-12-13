@@ -240,3 +240,46 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
     retire_imports(a_lo, a_lo + (2 << 20));
     drop(mem);
 }
+
+#[test]
+fn parameters_of_reads_the_lists_own_roots_not_the_last_thread_to_set_one() {
+    let _serial = crate::test_serial::lock();
+    let a = 0x2001 as super::super::This;
+    let b = 0x2002 as super::super::This;
+    set_for(a, true, 0, 0xAAAA_0000, false);
+    set_for(b, true, 0, 0xBBBB_0000, false);
+    // The global snapshot is whoever set last; the list's own view is its own.
+    assert_eq!(parameters(true), vec![(0, 0xBBBB_0000)]);
+    assert_eq!(parameters_of(a, true), vec![(0, 0xAAAA_0000)]);
+    assert_eq!(parameters_of(b, true), vec![(0, 0xBBBB_0000)]);
+    // A list that set nothing falls back to the snapshot.
+    assert_eq!(parameters_of(0x2003 as super::super::This, true), vec![(0, 0xBBBB_0000)]);
+}
+
+/// Two lists recorded interleaved (the Subrender jobs): every consumer that asks per list
+/// (`taint`, the indirect audit) must see its own tables at each point, whoever set last.
+#[test]
+fn parameters_in_is_per_list_per_bind_point_under_interleaved_recording() {
+    let _serial = crate::test_serial::lock();
+    let a = 0x2101 as super::super::This;
+    let b = 0x2102 as super::super::This;
+    let none = 0x2103 as super::super::This;
+    set_for(a, true, 0, 0xA000_0000, true);
+    set_for(b, true, 0, 0xB000_0000, true);
+    set_for(a, true, 3, 0xA300_0000, true);
+    set_for(b, false, 1, 0xB100_0000, true);
+    set_for(a, false, 2, 0xA200_0000, true);
+    // The global snapshot is a mix of both lists; each list's own view is exact.
+    assert_eq!(parameters_in(a, true), vec![(0, 0xA000_0000), (3, 0xA300_0000)]);
+    assert_eq!(parameters_in(b, true), vec![(0, 0xB000_0000)]);
+    assert_eq!(parameters_in(a, false), vec![(2, 0xA200_0000)]);
+    assert_eq!(parameters_in(b, false), vec![(1, 0xB100_0000)]);
+    assert_ne!(parameters(true), parameters_in(a, true));
+    // A list that set nothing names nothing (unlike `parameters_of`, no fallback).
+    assert!(parameters_in(none, true).is_empty());
+    // A reset forgets only that list.
+    clear_list(a);
+    assert!(parameters_in(a, true).is_empty());
+    assert_eq!(parameters_in(b, true), vec![(0, 0xB000_0000)]);
+    clear_list(b);
+}

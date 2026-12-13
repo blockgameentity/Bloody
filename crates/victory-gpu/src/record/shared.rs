@@ -134,6 +134,17 @@ impl Shared {
         Some(Sem::timeline(tl.handle(), value))
     }
 
+    /// Raw `VkSemaphore` of `lane`'s timeline (0 = no such lane): the sparse window's bind queue
+    /// waits on it ([`victory_vulkan::sparse_window::order`]).
+    pub fn lane_semaphore_raw(&self, lane: QueueLane) -> u64 {
+        use ash::vk::Handle;
+        match lane {
+            QueueLane::Graphics => Some(&self.graphics_timeline),
+            QueueLane::Compute => self.compute_timeline.as_ref(),
+        }
+        .map_or(0, |t| t.handle().as_raw())
+    }
+
     /// Queries the GPU-completed timeline counter of `lane` without taking
     /// either recorder lock.
     pub fn completed_for(&self, lane: QueueLane) -> Option<u64> {

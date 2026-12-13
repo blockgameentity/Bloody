@@ -12,14 +12,28 @@ use parking_lot::Mutex;
 /// Must equal `victory_spirv_emit::emitter::mesh_probe::SLOT` (checked by a
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
+/// The word of a bucket `VICTORY_LOOP_LIMIT_COUNT=1` adds to when a lane leaves a loop at its bound
+/// (`victory_spirv_emit` `loop_count`; after the seed comparison, words 112-191).
+pub const LOOP_LIMIT_WORD: usize = 192;
 pub const BUCKETS: u32 = 4096;
-pub const WORDS: u32 = 192;
+pub const WORDS: u32 = 196;
 const N: usize = WORDS as usize;
 type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
 
 /// Whether the probe is on (`VICTORY_MESH_PROBE=wcull`, `wcull:far` or `naninit`).
 pub fn enabled() -> bool {
+    mesh_modes() || loop_limit_count()
+}
+
+/// `VICTORY_LOOP_LIMIT_COUNT=1`: translated loops add to [`LOOP_LIMIT_WORD`] of their program's bucket when a
+/// lane leaves at `VICTORY_LOOP_LIMIT`; the reader logs `loop limit hit: <program> N` (translation-keyed).
+pub fn loop_limit_count() -> bool {
+    std::env::var_os("VICTORY_LOOP_LIMIT_COUNT").is_some_and(|v| v == "1")
+}
+
+/// One of the `VICTORY_MESH_PROBE` modes.
+fn mesh_modes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "wcull" || v == "wcull:far" || v == "naninit" || v == "count"))
 }
@@ -239,6 +253,18 @@ pub fn seeds(w: &[u64]) -> String {
     )
 }
 
+/// `loop limit hit: <program> <cumulative lanes>` for each program whose count grew since `last`.
+fn loop_limit_lines(now: &[(u32, Words)], last: &HashMap<u32, Words>) -> Vec<String> {
+    let n = names().lock();
+    now.iter()
+        .filter(|(b, w)| w[LOOP_LIMIT_WORD] > last.get(b).map_or(0, |l| l[LOOP_LIMIT_WORD]))
+        .map(|(b, w)| {
+            let label = n.get(b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
+            format!("loop limit hit: {label} {} (by loop rank 0/1/2+: {}/{}/{}; ranks by console offset, see the translation line 'loop limit counter')", w[LOOP_LIMIT_WORD], w[LOOP_LIMIT_WORD + 1], w[LOOP_LIMIT_WORD + 2], w[LOOP_LIMIT_WORD + 3])
+        })
+        .collect()
+}
+
 fn reader() {
     let mut last: HashMap<u32, Words> = HashMap::new();
     loop {
@@ -246,6 +272,13 @@ fn reader() {
         let now = read();
         let changed = now.iter().any(|(b, w)| last.get(b) != Some(w));
         if !changed {
+            continue;
+        }
+        for line in loop_limit_lines(&now, &last) {
+            tracing::warn!("{line}");
+        }
+        if !mesh_modes() {
+            last = now.into_iter().collect();
             continue;
         }
         let mut sum: Words = [0u64; N];

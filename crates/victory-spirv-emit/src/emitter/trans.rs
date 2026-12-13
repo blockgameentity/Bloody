@@ -221,7 +221,19 @@ impl<'a> Emitter<'a> {
             }
             "v_cvt_rpi_i32_f32" => {
                 let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                let rounded = b.ext_inst(f32_, self.glsl_set, Glsl::RoundEven as u32, &[value]);
+                let rounded = if rpi_half_up() {
+                    // RDNA2: `floor(x + 0.5)`, halves go up (vodka `round_rpi`, GPL-3.0,
+                    // `larp-shader/src/emit/lower.rs`): the floor plus one where the exact fraction is >= 0.5.
+                    let down = self.glsl(b, f32_, Glsl::Floor, &[value]);
+                    let frac = b.fsub(f32_, value, down);
+                    let half = b.constant_f32(0.5);
+                    let up = b.ford_greater_than_equal(bool_, frac, half);
+                    let one = b.constant_f32(1.0);
+                    let next = b.fadd(f32_, down, one);
+                    b.select(f32_, up, next, down)
+                } else {
+                    b.ext_inst(f32_, self.glsl_set, Glsl::RoundEven as u32, &[value])
+                };
                 b.convert_f_to_s(i32_, rounded)
             }
             "v_sqrt_f32" => {
@@ -285,7 +297,12 @@ impl<'a> Emitter<'a> {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = self.float_of(b, inst, v.src[2], Some(&v), 2)?;
-                self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+                if super::mad_unfused::is_unfused_mad(name) {
+                    // RDNA's MAD rounds the product on its own (`mad_unfused.rs`).
+                    self.mad_separate(b, a, c, d)
+                } else {
+                    self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+                }
             }
             "v_ldexp_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
@@ -391,7 +408,20 @@ impl<'a> Emitter<'a> {
                 let low = self.glsl(b, f32_, Glsl::NMin, &[a, c]);
                 let high = self.glsl(b, f32_, Glsl::NMax, &[a, c]);
                 let middle = self.glsl(b, f32_, Glsl::NMin, &[high, d]);
-                return self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+                let median = self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+                if !nan_minmax() {
+                    return median;
+                }
+                // With a NaN among the three the console's `v_med3_f32` is
+                // `v_min3_f32` (ISA manual; LLVM's `fmed3` fold agrees): the
+                // plain median answers the larger of the other two when the
+                // NaN is `d`. vodka does the same (larp-shader/src/emit/lower.rs `Lower::med3`, GPL-3.0).
+                let bool_ = self.types.bool_;
+                let (na, nc, nd) = (b.isnan(bool_, a), b.isnan(bool_, c), b.isnan(bool_, d));
+                let any = b.logical_or(bool_, na, nc);
+                let any = b.logical_or(bool_, any, nd);
+                let min3 = self.glsl(b, f32_, Glsl::NMin, &[low, d]);
+                return b.select(f32_, any, min3, median);
             }
             let op = if name.contains("min3") {
                 Glsl::NMin
@@ -431,4 +461,16 @@ impl<'a> Emitter<'a> {
         let first = pick(b, min, a, c);
         pick(b, min, first, d)
     }
+}
+
+/// `VICTORY_NAN_MINMAX=0`: `v_med3_f32` with a NaN operand is the plain median (old). Keyed.
+pub(crate) fn nan_minmax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NAN_MINMAX").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `VICTORY_CVT_RPI` (on unless `0`, keyed): `v_cvt_rpi_i32_f32` is `floor(x + 0.5)` as the ISA says, not
+/// round-half-even (0 for 0.5 and 2 for 2.5 where the console gives 1 and 3).
+fn rpi_half_up() -> bool {
+    std::env::var_os("VICTORY_CVT_RPI").is_none_or(|v| v != "0")
 }

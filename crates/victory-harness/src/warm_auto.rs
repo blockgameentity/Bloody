@@ -50,6 +50,28 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Why this warm did not serve its side, if so: stalled, crashed, exited non-zero, printed no summary,
+    /// or more than a tenth of what was asked was refused (or something was refused and nothing built).
+    /// b26c: a warm run outside the dev shell had no Vulkan device and refused 1487 and 3144 pipelines
+    /// with exit 0, so both live sides ran cold.
+    pub fn failure(&self) -> Option<String> {
+        if let Some(note) = self.note.as_deref() {
+            if note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary") {
+                return Some(note.to_owned());
+            }
+        }
+        let asked = self.built + self.refused + self.missing;
+        // A handful of refusals (b37: 1 of 3, the same one known refusal on every warm) is not a broken warm:
+        // only a large share of a real batch, or nothing built at all out of a batch, is.
+        if self.refused > 0 && ((self.built == 0 && asked >= 8) || (self.refused >= 8 && self.refused * 10 > asked)) {
+            return Some(format!(
+                "failed: {} of {asked} pipelines refused ({} built): no Vulkan device (run inside scripts/shell) or a translator/driver refusal, see the warm log",
+                self.refused, self.built
+            ));
+        }
+        None
+    }
+
     pub fn line(&self) -> String {
         let miss = if self.missing > 0 { format!(", {} missing a shader", self.missing) } else { String::new() };
         let note = self.note.as_ref().map_or(String::new(), |n| format!(" ({n})"));
@@ -307,7 +329,9 @@ pub fn hashes_of_token(t: &str) -> Vec<String> {
 /// Switches that change what a warm builds without being in a translation key:
 /// how pipelines are made, which programs exist, and where the compiled code
 /// is kept (`VICTORY_PIPELINE_STORE`: a binary-store side warms its own store).
-const PIPELINE_VARS: [&str; 7] = [
+const PIPELINE_VARS: [&str; 8] = [
+    // A foldable compute pipeline also builds its folded sibling (`victory_vulkan::wg_fold`).
+    "VICTORY_WG_FOLD",
     "VICTORY_GPL",
     "VICTORY_GPL_RELINK",
     "VICTORY_HOST_MAX_WAVE",
@@ -428,10 +452,15 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
         Ok(Some(Built { counts: (_, built, refused, missing), slowest })) => {
             (s.built, s.refused, s.missing) = (built, refused, missing);
             s.slowest = slowest;
-            let mut now = done;
-            now.extend(todo.iter().map(|t| (*t).clone()));
-            if let Some(Err(why)) = translator.as_deref().map(|t| save_index_named(&active, &now, t, &index)) {
-                println!("warm          index not saved: {why:#}");
+            if refused > 0 {
+                // Which entries were refused is not known here: none of them goes into the index.
+                println!("warm          index not updated: {refused} pipelines refused");
+            } else {
+                let mut now = done;
+                now.extend(todo.iter().map(|t| (*t).clone()));
+                if let Some(Err(why)) = translator.as_deref().map(|t| save_index_named(&active, &now, t, &index)) {
+                    println!("warm          index not saved: {why:#}");
+                }
             }
         }
         Ok(None) => s.note = Some("translate printed no pipeline summary; index not updated".into()),
@@ -447,13 +476,15 @@ fn finish(mut s: Summary, began: Instant) -> Option<Summary> {
     Some(s)
 }
 
-/// Warm threads: every core, but at most one per 1.5 GiB of the RSS ceiling
+/// Warm threads: every core, but at most one per 768 MiB of the RSS ceiling (was 1.5 GiB: 13 threads
+/// at 20 GiB on 28 cores; `scripts/warmd` runs 28 jobs under 22 GiB, and compiles are gated by
+/// `warm_memory`'s headroom check anyway). Before that:
 /// (a 24-thread warm reached 21 GB anon).
 pub(crate) fn warm_jobs(cores: usize, max_rss_mib: u64) -> usize {
     if max_rss_mib == 0 {
         return cores.max(1);
     }
-    cores.min((max_rss_mib / 1536).max(1) as usize).max(1)
+    cores.min((max_rss_mib / 768).max(1) as usize).max(1)
 }
 
 /// True when `rss_bytes` is above a ceiling of `max_rss_mib` (0 = off).
@@ -493,11 +524,17 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
     let mut child = cmd.spawn().with_context(|| format!("running {} translate --warm", bin.display()))?;
     crate::run::adopt(&child, 0).context("putting translate --warm in its Job Object")?;
     let stdout = child.stdout.take().context("no stdout")?;
+    let began = Instant::now();
+    let last_line_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_text = std::sync::Arc::new(Mutex::new(String::new()));
+    let (seen_ms, seen_text) = (last_line_ms.clone(), last_text.clone());
     let reader = std::thread::spawn(move || {
         let mut found = None;
         let mut slow = Vec::new();
         for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
             println!("{line}");
+            seen_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            line.clone_into(&mut seen_text.lock());
             if let Some(c) = parse_build_line(&line) {
                 found = Some(c);
             }
@@ -517,6 +554,13 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
             crate::run::end(&mut child);
             let _ = child.wait();
             anyhow::bail!("translate --warm passed --max-rss {} MiB and was stopped", options.max_rss);
+        }
+        let silent = began.elapsed().saturating_sub(Duration::from_millis(last_line_ms.load(std::sync::atomic::Ordering::Relaxed)));
+        let stall = crate::warm_stall::limit();
+        if crate::warm_stall::stalled(silent, stall) {
+            crate::run::end(&mut child);
+            let _ = child.wait();
+            anyhow::bail!("{}", crate::warm_stall::message(stall.unwrap_or_default(), &last_text.lock()));
         }
         if crate::interrupt::requested().is_some() {
             crate::run::end(&mut child);

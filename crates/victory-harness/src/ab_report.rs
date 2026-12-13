@@ -144,6 +144,13 @@ pub fn lines(results: &[SideResult], aborted: Option<&str>) -> Vec<String> {
                 (r.pss_peak as i64 - base.pss_peak as i64) >> 20
             ));
         }
+        if std::env::var("VICTORY_AB_FIXED_WORK").map_or(true, |v| v != "0") {
+            for r in results.iter().skip(1) {
+                if let Some(w) = crate::ab_fixed_work::compare(&base.perf.pipelines, &r.perf.pipelines) {
+                    out.push(w.line(&r.name, &base.name));
+                }
+            }
+        }
     }
     out.push(String::new());
     out.push("warm served the run? (first-bind translations = cache misses; INVALID = deltas against it measure the cache):".to_owned());

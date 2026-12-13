@@ -14,7 +14,7 @@ pub(crate) const STEADY_STATE_OFFSET: u64 = 30;
 const PAGE_SHIFT: u32 = 16; // 64 KiB page buckets
 const MAX_LIST_SHADERS: usize = 1024;
 const MAX_PAGE_BUCKETS: usize = 8192;
-const MAX_INDIRECT_SAMPLES: usize = 4096;
+const MAX_INDIRECT_SAMPLES: usize = 32768; // a frame names ~4k argument slots; 4096 evicted all of them mid-frame
 const MAX_PRODUCER_SPAN: u64 = 1 << 20;
 
 /// Steady-state gate opening `STEADY_STATE_OFFSET` frames after `world_active`.
@@ -60,6 +60,9 @@ pub(crate) struct IndirectSample {
     pub(crate) sample_words: [u32; 3],
     pub(crate) count_word: Option<u32>,
     pub(crate) frame: u64,
+    /// The words were not read (a promoted VRAM granule, `devmem::host_may_read`): `sample_words`
+    /// is zero because nothing was looked at, not because the card wrote zero.
+    pub(crate) unread: bool,
 }
 
 /// Aggregated per-pass summary for one indirect draw kind in a render pass.
@@ -69,6 +72,10 @@ pub(crate) struct PassIndirectSummary {
     pub(crate) kind: &'static str,
     pub(crate) total: usize,
     pub(crate) non_zero: usize,
+    /// Draws whose words were not read (VRAM granule): their zeros say nothing.
+    pub(crate) unread: usize,
+    /// Draws with no sample at all (never noted, or evicted when the table filled).
+    pub(crate) missing: usize,
     pub(crate) sample_words: [u32; 3],
     pub(crate) count_word: Option<u32>,
     pub(crate) addr: Option<u64>,
@@ -130,13 +137,18 @@ impl AuditTracker {
         for &(kind, buf, off) in refs {
             let sample = self.indirect_samples.get(&(buf, off)).copied();
             let entry = by_kind.entry(kind).or_insert_with(|| PassIndirectSummary {
-                pass_idx, kind, total: 0, non_zero: 0,
+                pass_idx, kind, total: 0, non_zero: 0, unread: 0, missing: 0,
                 sample_words: sample.map_or([0; 3], |s| s.sample_words),
                 count_word: sample.and_then(|s| s.count_word),
                 addr: sample.map(|s| s.host_addr),
                 producer: None,
             });
             entry.total += 1;
+            match sample {
+                None => entry.missing += 1,
+                Some(s) if s.unread => entry.unread += 1,
+                Some(_) => {}
+            }
             if let Some(s) = sample {
                 if s.nonzero {
                     entry.non_zero += 1;
@@ -170,7 +182,7 @@ impl AuditTracker {
 
 static TRACKER: OnceLock<Mutex<AuditTracker>> = OnceLock::new();
 fn tracker() -> &'static Mutex<AuditTracker> { TRACKER.get_or_init(|| Mutex::new(AuditTracker::default())) }
-fn active() -> bool { crate::list::indirect_stats::enabled() || crate::frame_dump::enabled() }
+fn active() -> bool { crate::list::indirect_stats::enabled() || crate::frame_dump::enabled() || crate::img_dump::enabled() }
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {
     if !active() || shader_hash.is_empty() { return; }
@@ -208,7 +220,7 @@ fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {
 
 pub(crate) fn note_compute_dispatch(list_id: usize) {
     if !active() { return; }
-    let params = crate::list::roots::parameters(true);
+    let params = crate::list::roots::parameters_in(list_id as crate::object::This, true);
     if let Some((_, label, _)) = current_compute_shader(list_id) {
         crate::args_snap::trace::dispatch(&label, &params);
         crate::args_snap::tex_trace::dispatch(&label, &params);
@@ -228,11 +240,11 @@ pub(crate) fn host_addr_of(buf: Buffer, offset: u64) -> Option<u64> {
     tracker().lock().indirect_samples.get(&(buf, offset)).map(|s| s.host_addr)
 }
 
-pub(crate) fn note_indirect(kind: u32, address: u64, count_word: Option<u32>, words: [u32; 3], nonzero: bool) {
+pub(crate) fn note_indirect(kind: u32, address: u64, count_word: Option<u32>, words: [u32; 3], nonzero: bool, unread: bool) {
     if !active() { return; }
     let buf = crate::resource::device_span(address).map(|(b, off, _)| (buffer(b), off));
     tracker().lock().note_indirect(buf, IndirectSample {
-        host_addr: address, kind, nonzero, sample_words: words, count_word, frame: crate::frame::current(),
+        host_addr: address, kind, nonzero, sample_words: words, count_word, frame: crate::frame::current(), unread,
     });
 }
 
@@ -250,6 +262,8 @@ pub(crate) fn format_audit_line(s: &PassIndirectSummary) -> String {
     }
     let _ = write!(line, " sample=[{},{},{}]", s.sample_words[0], s.sample_words[1], s.sample_words[2]);
     if let Some(c) = s.count_word { let _ = write!(line, " count={c}"); }
+    // A zero of an unread (VRAM) or unsampled draw is not evidence the card wrote zero args.
+    if s.unread > 0 || s.missing > 0 { let _ = write!(line, " unread={} unsampled={}", s.unread, s.missing); }
     match &s.producer {
         Some(p) => { let _ = write!(line, " producer={}", p.display_label()); }
         None => line.push_str(" producer=unknown"),
@@ -288,10 +302,10 @@ mod tests {
 
         let (b0, b1) = (buffer(0x101), buffer(0x102));
         tr.note_indirect(Some((b0, 0)), IndirectSample {
-            host_addr: 0x2_0001_0200, kind: 0, nonzero: false, sample_words: [0, 0, 0], count_word: None, frame: 730,
+            host_addr: 0x2_0001_0200, kind: 0, nonzero: false, sample_words: [0, 0, 0], count_word: None, frame: 730, unread: false,
         });
         tr.note_indirect(Some((b1, 16)), IndirectSample {
-            host_addr: 0x3_0000_4040, kind: 0, nonzero: true, sample_words: [6, 1, 0], count_word: Some(1), frame: 730,
+            host_addr: 0x3_0000_4040, kind: 0, nonzero: true, sample_words: [6, 1, 0], count_word: Some(1), frame: 730, unread: false,
         });
 
         let refs = [("draw_indirect", b0, 0), ("draw_indirect", b1, 16)];
@@ -304,5 +318,23 @@ mod tests {
         let line = format_audit_line(&summaries[0]);
         assert!(line.contains("[INDIRECT AUDIT] draw_indirect nonzero=1/2 (50.0%)"));
         assert!(line.contains("cs:a364ceef01ceb24d(CS_ResetIndirect) compiled"));
+        assert!(!line.contains("unread="), "all read: no caveat");
+    }
+
+    #[test]
+    fn unread_and_unsampled_draws_are_not_counted_as_zero_args() {
+        let _serial = crate::test_serial::lock();
+        let mut tr = AuditTracker::default();
+        let (b0, b1, b2) = (buffer(0x201), buffer(0x202), buffer(0x203));
+        tr.note_indirect(Some((b0, 0)), IndirectSample {
+            host_addr: 0x4_0000_0000, kind: 10, nonzero: false, sample_words: [0, 0, 0], count_word: None, frame: 1, unread: true,
+        });
+        tr.note_indirect(Some((b1, 0)), IndirectSample {
+            host_addr: 0x4_0001_0000, kind: 10, nonzero: false, sample_words: [0, 0, 0], count_word: None, frame: 1, unread: false,
+        });
+        let refs = [("draw_mesh_indirect", b0, 0), ("draw_mesh_indirect", b1, 0), ("draw_mesh_indirect", b2, 0)];
+        let s = tr.summarize_pass(false, 1, 5, &refs);
+        assert_eq!((s[0].total, s[0].non_zero, s[0].unread, s[0].missing), (3, 0, 1, 1));
+        assert!(format_audit_line(&s[0]).contains("unread=1 unsampled=1"));
     }
 }

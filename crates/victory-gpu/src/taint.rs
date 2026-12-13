@@ -194,6 +194,13 @@ struct Roots {
     raw: Vec<(u64, u64)>,
     /// Root SRVs and CBVs, the same way: inputs, not written.
     raw_inputs: Vec<(u64, u64)>,
+    /// The root UAVs of `raw`, to the end of their import (not capped at [`RAW_SPAN`]).
+    raw_full: Vec<(u64, u64)>,
+    /// Placed (resource-less) buffer UAVs of the tables, whole resource: only the clamp planner's
+    /// hint uses them (taint's own rules never did; adding them there would change what it skips).
+    uav_placed: Vec<(u64, u64)>,
+    /// UAV views whose resource is not a buffer (a texture holds no indirect record) or is gone.
+    uav_other: usize,
     /// Every buffer any table view names (SRV, UAV, CBV): the conservative set.
     tables: Vec<(u64, u64)>,
 }
@@ -205,15 +212,15 @@ fn buffer_of(r: usize) -> Option<(u64, u64)> {
     (r != 0).then(|| crate::resource::buffer_bytes(r as _)).flatten().map(|(d, s)| (d as u64, s))
 }
 
-fn roots() -> Roots {
-    roots_of(true)
+fn roots(list: usize) -> Roots {
+    roots_of(list, true)
 }
 
 /// [`roots`] of the compute (`true`) or graphics root signature.
-fn roots_of(compute: bool) -> Roots {
+fn roots_of(list: usize, compute: bool) -> Roots {
     use crate::descriptor::View;
     let mut out = Roots::default();
-    for (slot, addr) in crate::list::roots::parameters(compute) {
+    for (slot, addr) in crate::list::roots::parameters_in(list as crate::object::This, compute) {
         if addr < 0x10000 {
             continue;
         }
@@ -228,11 +235,21 @@ fn roots_of(compute: bool) -> Roots {
                         if let Some(b) = buffer_of(r) {
                             out.uav.push(b);
                             out.tables.push(b);
+                        } else if r != 0 {
+                            out.uav_other += 1;
                         }
                     }
                 }
                 View::Shader(res, _) => out.tables.extend(buffer_of(res)),
                 View::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
+                View::Placed(true, res, d) => {
+                    let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+                    if res[0] == 1 && d[1] == 1 && base >= 0x10000 {
+                        out.uav_placed.push((base, (u64::from(res[4]) | u64::from(res[5]) << 32).max(1)));
+                    } else {
+                        out.uav_other += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -240,6 +257,7 @@ fn roots_of(compute: bool) -> Roots {
             let span = (addr, room.min(RAW_SPAN));
             if raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
                 out.raw.push(span);
+                out.raw_full.push((addr, room));
             } else {
                 out.raw_inputs.push(span);
             }
@@ -288,7 +306,7 @@ pub(crate) fn on_dispatch(list: usize) {
     };
     let Some((label, policy)) = dropped else {
         if any {
-            let uav = roots().uav;
+            let uav = roots(list).uav;
             if uav.is_empty() {
                 // Nothing written through a table: nothing to clear.
             } else if clears {
@@ -307,7 +325,7 @@ pub(crate) fn on_dispatch(list: usize) {
         }
         return;
     };
-    let r = roots();
+    let r = roots(list);
     let n = DROPPED.fetch_add(1, Relaxed) + 1;
     let free = policy.is_some() && policy_free();
     if policy.is_some() {
@@ -418,7 +436,7 @@ pub(crate) fn skip_indirect(
         );
     }
     if kind == 2 || kind == 105 {
-        let r = roots();
+        let r = roots(list);
         let label = format!("{} (via skipped dispatch)", hit.producer);
         let own = book().lock().bound_name(list);
         let (how, ranges) = resolve(&r, own.as_deref().unwrap_or(""));
@@ -444,10 +462,21 @@ pub(crate) fn skip_indirect(
 }
 
 
+/// What a compute dispatch of `list` may write, for the clamp planner's hint
+/// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
+/// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
+pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
+    let r = roots(list);
+    let mut out = r.uav;
+    out.extend(r.raw_full);
+    out.extend(r.uav_placed);
+    (!out.is_empty() || r.uav_other > 0).then_some(out)
+}
+
 /// `VICTORY_DEVMEM` census: what the current roots write (table UAVs, root UAVs)
 /// and only read (table SRV/CBV buffers, root inputs), as `(host address, bytes)`.
-pub(crate) fn written_and_read(compute: bool) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
-    let r = roots_of(compute);
+pub(crate) fn written_and_read(list: usize, compute: bool) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let r = roots_of(list, compute);
     let mut writes = r.uav;
     writes.extend(r.raw);
     let mut reads = r.tables;

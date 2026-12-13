@@ -298,6 +298,10 @@ pub(crate) struct AllocationInfo {
 mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
+#[path = "resource/span_fail.rs"]
+mod span_fail;
+#[path = "resource/span_pool.rs"]
+mod span_pool;
 pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
@@ -495,7 +499,48 @@ pub(crate) fn texture_mode(desc: &ResourceDesc) -> Option<(texture::Dimension, t
 
 /// A texture's layout in console memory, as the console's layout library
 /// gives it, in the mode of [`texture_mode`].
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+///
+/// Memoised per (description, console): the layout (mip chain, pattern tables,
+/// XOR configuration) was rebuilt by every caller, ~100k times in a 150 s load
+/// (`VICTORY_LAYOUT_CACHE=0` = rebuild each time, the old behaviour; counters
+/// `layout_cache.{hit,miss}`).
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, OnceLock};
+    type Key = (ResourceDesc, bool);
+    type Cache = parking_lot::RwLock<HashMap<Key, Option<Arc<texture::Texture>>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
+    static HIT: AtomicU64 = AtomicU64::new(0);
+    static MISS: AtomicU64 = AtomicU64::new(0);
+    const MAX_ENTRIES: usize = 16_384;
+    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_LAYOUT_CACHE").is_some_and(|v| v == "0")) {
+        return build_texture_layout(desc).map(Arc::new);
+    }
+    let key = (*desc, crate::console::current() == crate::console::Console::SeriesS);
+    let cache = CACHE.get_or_init(|| {
+        crate::counters::register_provider(|out| {
+            out.push(("layout_cache.hit".to_owned(), HIT.load(Relaxed)));
+            out.push(("layout_cache.miss".to_owned(), MISS.load(Relaxed)));
+        });
+        Default::default()
+    });
+    if let Some(hit) = cache.read().get(&key) {
+        HIT.fetch_add(1, Relaxed);
+        return hit.clone();
+    }
+    let built = build_texture_layout(desc).map(Arc::new);
+    let mut w = cache.write();
+    if w.len() >= MAX_ENTRIES {
+        w.clear();
+    }
+    w.insert(key, built.clone());
+    MISS.fetch_add(1, Relaxed);
+    built
+}
+
+fn build_texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     let (dimension, swizzle) = texture_mode(desc)?;
     let mut t = texture::Texture::new(&texture::TextureDesc {
         dimension,
@@ -1331,7 +1376,55 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
-    IMPORTS.read().get_key_value(&address).map(|(range, _)| range.end - address)
+    let all = IMPORTS.read();
+    let (range, &(buffer, device, _)) = all.get_key_value(&address)?;
+    // Windows of one chunk buffer that follow each other in title and device address are one
+    // run to the guard table (it merges them): a view across the seam keeps its length.
+    let (mut end, mut dev_end) = (range.end, device + (range.end - range.start));
+    for _ in 0..64 {
+        match all.get_key_value(&end) {
+            Some((next, &(b, d, _))) if d == dev_end && (b == buffer || room_join_buffers()) => {
+                dev_end += next.end - next.start;
+                end = next.end;
+            }
+            _ => break,
+        }
+    }
+    Some(end - address)
+}
+
+/// `VICTORY_ROOM_JOIN=0`: only windows of one buffer join (the old rule). Default: windows of
+/// *different* buffers whose device addresses continue join too. The guard table merges device
+/// ranges whatever buffer they name (`sanitize::ImportTable`) and the device address space is
+/// flat, so such a seam is no seam: under `VICTORY_SPARSE_WINDOW` every window is `K + va - origin`
+/// and consecutive title ranges are device-contiguous across chunk buffers too.
+fn room_join_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_JOIN").is_some_and(|v| v == "0"))
+}
+
+/// What lies at the end of a view's device-contiguous room ([`room_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomEnd {
+    /// Nothing holds the next title address: unmapped, a hole, or not imported yet.
+    Gap,
+    /// Another window starts there at a device address that does not continue, in another buffer
+    /// (scattered chunks / separate imports).
+    OtherBuffer,
+    /// Another window of the same buffer starts there, elsewhere in it (scattered backing pages).
+    SameBuffer,
+}
+
+/// What follows the device-contiguous room of `address`, for the log of a cut view.
+pub(crate) fn room_end(address: u64) -> Option<RoomEnd> {
+    let end = address + device_room(address)?;
+    if MIRRORS.read().contains_key(&end) {
+        return Some(RoomEnd::OtherBuffer);
+    }
+    let all = IMPORTS.read();
+    let Some(&(next, _, _)) = all.get(&end) else { return Some(RoomEnd::Gap) };
+    let same = all.get(&(end - 1)).is_some_and(|&(b, _, _)| b == next);
+    Some(if same { RoomEnd::SameBuffer } else { RoomEnd::OtherBuffer })
 }
 
 /// The *device* address a console address names.
@@ -1557,6 +1650,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return Some(buffer);
     }
     let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    crate::prefault::before_import(base as usize, span);
     let imported = victory_vulkan::mirror::import(queue.device(), base as usize, span);
     vulkan.done();
     let (import, memory, buffer) = match imported {
@@ -1715,6 +1809,10 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
+    // A VRAM pool view over several title runs: every run entered, so it is one device range.
+    if let Some(buffer) = crate::phys::vram_grow::ensure(address, byte_size) {
+        return Some(buffer);
+    }
     if byte_size < MIN_SPAN_IMPORT {
         return import_at(address);
     }
@@ -1759,13 +1857,25 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         }
     } else {
         // Common case 1: a single physical run already covers `target_end`.
-        if let Some(place) = crate::phys::place(address)
+        let first = crate::phys::place(address);
+        if let Some(place) = first
             && place.va_hi >= target_end
         {
             hold_chunk(&place);
             if capped_want > place.va_hi {
                 note_growable_span(base, capped_want);
             }
+            return Some(place.buffer);
+        }
+        // `VICTORY_VRAM_SPARSE`: a view of the VRAM pool that runs past its first placement (scattered
+        // backing pages) cannot be a host import (the pages are protected, their bytes in VRAM): the
+        // placements that follow are bound into the sparse window next to it, device-contiguous.
+        if let Some(place) = first
+            && crate::phys::vram_sparse::on()
+            && crate::devmem::pool::contains(address)
+        {
+            hold_chunk(&place);
+            crate::phys::vram_sparse::extend(&place, target_end, hold_chunk);
             return Some(place.buffer);
         }
         // Common case 2: not a physical-page run (regular VirtualAlloc arena)
@@ -1838,8 +1948,21 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         }
     };
     let span = import_end.saturating_sub(import_base);
+    // A span the driver refused is not asked again at once (`span_fail`): every retry is three to
+    // six kernel `Cannot map memory` lines and, now and then, an NVRM VA-space insert failure.
+    if span_fail::skip(import_base, import_end) {
+        guard.finish(None);
+        return import_at(address);
+    }
+    // Pool pages are protected views while their bytes live in VRAM: the driver cannot pin them, so
+    // the first attempt is not made either (`span_pool`).
+    if span_pool::skip(address, import_base, import_end) {
+        guard.finish(None);
+        return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+    }
 
-    let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    let vulkan =crate::counters::time(crate::counters::Stage::ImportVulkan);
+    crate::prefault::before_import(import_base as usize, span);
     let imported = victory_vulkan::mirror::import(queue.device(), import_base as usize, span);
     vulkan.done();
     let (import, memory, buffer) = match imported {
@@ -1856,10 +1979,12 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
                     "multi-VMA span import failed; falling back to single-run import"
                 );
             }
+            span_fail::refused(import_base, import_end);
             guard.finish(None);
             return import_at(address);
         }
     };
+    span_fail::made(import_base, import_end);
     tracing::info!(
         base = format_args!("{import_base:#x}"),
         span = format_args!("{span:#x}"),
@@ -1867,11 +1992,15 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         device_address = format_args!("{:#x}", import.device_address),
         "imported contiguous buffer span across VMAs"
     );
+    // `VICTORY_SPARSE_WINDOW`: like `import_at`, the span's address is the window's, or a view
+    // across this span and a chunk window would mix two address schemes.
+    let device_va = victory_vulkan::sparse_window::bind(queue.device(), import_base, span, memory, 0)
+        .unwrap_or(import.device_address);
     let displaced = register_import(
         import_base,
         span,
         import.buffer,
-        import.device_address,
+        device_va,
         std::sync::Arc::new(victory_vulkan::mirror::Held::new(
             queue.device(),
             memory,

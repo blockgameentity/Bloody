@@ -38,10 +38,16 @@ pub enum Switch {
     Off,
 }
 
+/// Off by default since 2026-12-13: the title scatters a big GPU buffer's pages over several pool
+/// chunks / backing offsets, so a view reaches only its first device-contiguous run and the rest
+/// reads 0 / drops stores (`stamp_room.clamped_short` 17-42k per load; b38d vs b39d: screen-probe ray
+/// list 15 %, ray directions 26 %, ray radiance 88 % reachable, radiance all zero, lit 0-8 %; pool
+/// off: full views, radiance real, lit 27 % balanced). b37's pool-off side was also the fastest on
+/// the GPU (470 vs 616 ms/frame). `VICTORY_VRAM_POOL=1` (or `auto`) turns it back on.
 pub fn parse_switch(v: Option<&str>) -> Switch {
     match v.map(str::trim) {
-        Some("0" | "off" | "false" | "no") => Switch::Off,
-        _ => Switch::Auto,
+        Some("1" | "on" | "true" | "yes" | "auto") => Switch::Auto,
+        _ => Switch::Off,
     }
 }
 
@@ -58,7 +64,7 @@ pub enum Off {
     NoPhysImport,
     /// `VICTORY_CAPTURE`: a frame capture reads title memory by address.
     Capture,
-    /// `VICTORY_SPARSE_WINDOW`: shaders get window addresses; VRAM chunks are not bound there.
+    /// `VICTORY_SPARSE_WINDOW` without `VICTORY_VRAM_SPARSE`: shaders get window addresses; VRAM chunks are not bound there.
     SparseWindow,
     /// `VICTORY_DEVMEM_POOL=1` with the executor on: it promotes the pool itself.
     ExecutorOwnsPool,
@@ -99,7 +105,8 @@ pub fn configure(get: &dyn Fn(&str) -> Option<String>, uma: Option<bool>, device
     if on(get, "VICTORY_CAPTURE") {
         return Err(Off::Capture);
     }
-    if on(get, "VICTORY_SPARSE_WINDOW") {
+    // `VICTORY_VRAM_SPARSE`: the chunks are bound into the window at their title address, so the two compose.
+    if on(get, "VICTORY_SPARSE_WINDOW") && !on(get, "VICTORY_VRAM_SPARSE") {
         return Err(Off::SparseWindow);
     }
     if get("VICTORY_DEVMEM_POOL").as_deref() == Some("1") && get("VICTORY_DEVMEM_EXEC").as_deref() == Some("1") && on(get, "VICTORY_DEVMEM") {
@@ -504,3 +511,15 @@ pub use snap::{Answer, Snap, TitleReads, answer, parse_title_reads};
 #[cfg(test)]
 #[path = "vram_tests.rs"]
 mod tests;
+
+/// [`Book::readable_end`] over `ranges` (the book's protected granules coalesced and sorted, from
+/// [`Book::owner_ranges`]): the same answer without the book.
+pub fn readable_end_in(ranges: &[(u64, u64)], va: u64, end: u64) -> u64 {
+    let g0 = va / GRANULE * GRANULE;
+    let i = ranges.partition_point(|&(s, l)| s + l <= g0);
+    match ranges.get(i) {
+        Some(&(s, l)) if s <= g0 => (s + l).min(end),
+        Some(&(s, _)) if s < end => s.max(va),
+        _ => end,
+    }
+}

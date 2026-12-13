@@ -1,0 +1,127 @@
+use super::*;
+
+fn inst(op: u32, operands: &[u32]) -> Vec<u32> {
+    let mut v = vec![(((operands.len() + 1) as u32) << 16) | op];
+    v.extend_from_slice(operands);
+    v
+}
+
+fn string(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+/// A compute module with `LocalSize`, reading `WorkgroupId` (builtin 26) and, if asked, a second built-in.
+fn module(local: [u32; 3], extra: Option<u32>, body: &[Vec<u32>]) -> Vec<u8> {
+    // ids: 1 main, 2 void, 3 fn, 4 uint, 5 uvec3, 6 ptr, 7 wid, 8 extra var, 9.. results
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 20, 0];
+    w.extend(inst(17, &[1])); // OpCapability Shader
+    w.extend(inst(14, &[0, 1])); // OpMemoryModel Logical GLSL450
+    let mut ep = vec![5, 1];
+    ep.extend(string("main"));
+    ep.push(7);
+    if extra.is_some() {
+        ep.push(8);
+    }
+    w.extend(inst(15, &ep));
+    w.extend(inst(16, &[1, 17, local[0], local[1], local[2]]));
+    w.extend(inst(71, &[7, 11, 26]));
+    if let Some(b) = extra {
+        w.extend(inst(71, &[8, 11, b]));
+    }
+    w.extend(inst(19, &[2]));
+    w.extend(inst(33, &[3, 2]));
+    w.extend(inst(21, &[4, 32, 0]));
+    w.extend(inst(23, &[5, 4, 3]));
+    w.extend(inst(32, &[6, 1, 5]));
+    w.extend(inst(59, &[6, 7, 1]));
+    if extra.is_some() {
+        w.extend(inst(59, &[6, 8, 1]));
+    }
+    w.extend(inst(54, &[2, 1, 0, 3]));
+    w.extend(inst(248, &[10]));
+    w.extend(inst(61, &[5, 11, 7]));
+    for b in body {
+        w.extend_from_slice(b);
+    }
+    w.extend(inst(253, &[]));
+    w.extend(inst(56, &[]));
+    w[3] = 40;
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn words(m: &[u8]) -> Vec<u32> {
+    m.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+/// Opcodes of the module, in order.
+fn ops(m: &[u8]) -> Vec<u32> {
+    let w = words(m);
+    let mut at = 5;
+    let mut out = Vec::new();
+    while at < w.len() {
+        out.push(w[at] & 0xffff);
+        at += (w[at] >> 16) as usize;
+    }
+    out
+}
+
+#[test]
+fn eight_threads_fold_to_sixty_four() {
+    let m = module([8, 1, 1], None, &[]);
+    let f = fold(&m, 64).expect("folds");
+    assert_eq!((f.k, f.local), (8, [8, 1, 1]));
+    assert_eq!(local_size(&f.spirv), Some([64, 1, 1]));
+    let o = ops(&f.spirv);
+    // The tail guard is a selection with an early return, and the group id load became a remap.
+    assert!(o.contains(&247) && o.contains(&250), "{o:?}");
+    assert_eq!(o.iter().filter(|x| **x == 253).count(), 2, "an early return and the end");
+    assert!(o.contains(&134) && o.contains(&132), "UDiv and IMul of the group id remap: {o:?}");
+    // Every word still parses to the module's end, with the id bound grown.
+    let w = words(&f.spirv);
+    assert!(w[3] > 40);
+    let mut at = 5;
+    while at < w.len() {
+        at += (w[at] >> 16) as usize;
+    }
+    assert_eq!(at, w.len());
+}
+
+#[test]
+fn k_follows_the_threads_and_the_shape() {
+    assert_eq!(fold(&module([8, 4, 1], None, &[]), 64).expect("folds").k, 2);
+    assert_eq!(fold(&module([32, 1, 1], None, &[]), 128).expect("folds").k, 4);
+    assert_eq!(fold(&module([5, 1, 1], None, &[]), 64).expect("folds").k, 13);
+    assert_eq!(fold(&module([8, 8, 1], None, &[]), 64).err(), Some("workgroup already wide"));
+}
+
+#[test]
+fn a_module_that_sees_other_invocations_is_left_alone() {
+    // NumWorkgroups (24), LocalInvocationIndex (29), SubgroupLocalInvocationId (41), loaded.
+    for builtin in [24, 29, 41] {
+        let body = [inst(61, &[5, 12, 8])];
+        let m = module([8, 1, 1], Some(builtin), &body);
+        assert!(fold(&m, 64).is_err(), "builtin {builtin}");
+    }
+    // OpControlBarrier, a subgroup ballot.
+    assert_eq!(fold(&module([8, 1, 1], None, &[inst(224, &[4, 4, 0])]), 64).err(), Some("a workgroup barrier"));
+    assert_eq!(fold(&module([8, 1, 1], None, &[inst(339, &[4, 13, 4, 4])]), 64).err(), Some("a subgroup operation"));
+    // A spin's reads.
+    assert!(fold(&module([8, 1, 1], None, &[inst(227, &[4, 13, 7, 4, 0])]), 64).is_err());
+}
+
+#[test]
+fn the_x_push_sits_in_the_layouts_guard_range() {
+    assert_eq!(X_PUSH_OFFSET, crate::command::POINTER_CHECK_OFFSET);
+}
+
+#[test]
+fn a_big_module_is_not_compiled_twice() {
+    let mut m = module([8, 1, 1], None, &[]);
+    m.resize(MAX_SPIRV_BYTES + 4, 0);
+    assert_eq!(fold(&m, 64).err(), Some("module too large to compile twice"));
+}

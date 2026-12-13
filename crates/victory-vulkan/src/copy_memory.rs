@@ -196,7 +196,12 @@ pub fn region(r: &ImageToBuffer) -> vk::BufferImageCopy {
         .buffer_row_length(r.row_length)
         .buffer_image_height(0)
         .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: crate::format::aspect(r.format),
+            // A buffer copy takes one aspect: the depth of a depth-stencil image.
+            aspect_mask: if crate::format::aspect(r.format).contains(vk::ImageAspectFlags::DEPTH) {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                crate::format::aspect(r.format)
+            },
             mip_level: r.sub.0,
             base_array_layer: r.sub.1,
             layer_count: 1,

@@ -27,6 +27,8 @@ pub(crate) struct Pending {
     pub slices: Vec<(u32, u64)>,
     /// `ExecuteCommandLists` time (Unix us) when the queue timeline is kept.
     pub enter_us: Option<u64>,
+    /// Title time since the previous `ExecuteCommandLists` returned (us), same condition.
+    pub between_us: u64,
 }
 
 /// The lane of index `l` (0 graphics, 1 compute).
@@ -45,7 +47,7 @@ pub(crate) fn issue_released(t: Ticket<Pending>) {
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us } = payload;
+    let Pending { streams, queue_kind, lists, slices, enter_us, between_us } = payload;
     let xq = shared.xq();
     let streams = crate::args_snap::inject(shared.device(), streams);
     let is_compute = lane == QueueLane::Compute;
@@ -62,6 +64,8 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     } else {
         shared.lock().slot_wait(streams.len())
     };
+    // Our own work between the call and the wait for a ring slot (publish, streams, injection).
+    let prep_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
     let waited_at = std::time::Instant::now();
     let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
     let slot_result = pending.map(|p| p.wait());
@@ -112,6 +116,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             crate::texcopy::issued_on(is_compute, value, &streams);
             crate::frame_dump::dispatches::note_value(dump_seq, value);
             crate::args_snap::issued_on(is_compute, value, &streams);
+            crate::img_dump::issued_on(is_compute, value, &streams);
             if let Ok(done) = recorder.completed() {
                 let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
                 let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });
@@ -120,7 +125,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
                 completed = Some(done);
                 if let Some(enter_us) = enter_us {
                     let behind = value.saturating_sub(1).saturating_sub(done);
-                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind);
+                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us);
                     crate::queue_timeline::waited(is_compute, value, waits);
                 }
             }
@@ -138,6 +143,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     if let Some(done) = completed {
         crate::texcopy::completed_on(is_compute, done);
         crate::args_snap::completed_on(is_compute, done);
+        crate::img_dump::completed_on(is_compute, done);
     }
 }
 

@@ -96,6 +96,14 @@ impl<'a> Emitter<'a> {
         let allow_fallback = !storing && rmw.is_none();
         let in_code = matches!(access_base, AccessBase::Direct(a) if a.param == CODE);
         let texbuf = super::texbuf::enabled(self.stage()) && super::texbuf::applies_to(name);
+        // `VICTORY_TYPED_FORMAT`: a MUBUF format access through a table view converts by the view's stamped format
+        // code ([`super::typed_format`]); the tail below branches on it once the address and bounds are done.
+        let typed_fmt = super::typed_format::enabled()
+            && format.is_none()
+            && rmw.is_none()
+            && name.contains("format_")
+            && !texbuf
+            && matches!(access_base, AccessBase::Table(_));
         // `VICTORY_LOAD_BOUNDS`: a load through a stamped table view reads the
         // view's address, stride and byte length in one helper call.
         let bounded_view = match access_base {
@@ -147,6 +155,7 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
+        let mut soffset_add = None;
         let mut offset = match access_base {
             AccessBase::Direct(address) => self.byte_offset(b, address)?,
             AccessBase::Table(_) => b.constant_u32(0),
@@ -157,6 +166,7 @@ impl<'a> Emitter<'a> {
         ) {
             let bits = self.bits_of(b, inst, *soffset);
             let add = b.bitcast(self.types.u32_, bits);
+            soffset_add = Some(add);
             offset = b.iadd(self.types.u32_, offset, add);
         }
         let mut index = None;
@@ -229,6 +239,13 @@ impl<'a> Emitter<'a> {
                 }
             }
         };
+        // RDNA2 leaves `soffset` out of the range check (`victory_isa_ref::buffer`): the stamped length
+        // bounds `rel + span`, the guard range still bounds the whole address.
+        // Likewise an access with no index through a structured view is bounded by the index alone.
+        let view = match view {
+            Some(v) => Some(self.view_console_bound(b, v, soffset_add, *idxen)),
+            None => None,
+        };
         if self.view_direct() && !in_code && bounded_view.is_none() {
             let root = match access_base {
                 AccessBase::Direct(address) => Some(address),
@@ -264,7 +281,8 @@ impl<'a> Emitter<'a> {
             (Some(p), _) => Some(u32::from(p.words()) * DWORD),
             (None, Some(s)) => Some(s.bits / 8),
             _ if d16.is_some() => Some(u32::from(n) * 2),
-            _ if is_mubuf_format => Some(DWORD),
+            // A typed view's element may be narrower than a dword: the range check is on its first byte.
+            _ if is_mubuf_format => Some(if typed_fmt { 1 } else { DWORD }),
             _ => None,
         };
         let mut tail_masks = Vec::new();
@@ -273,10 +291,23 @@ impl<'a> Emitter<'a> {
                 Some(bytes) => self.whole_ok(b, &mut bound, bytes),
                 None => self.dword_ok(b, &mut bound, 0),
             };
-            base_u64 = self.bound_base(b, base_u64, first);
+            base_u64 = match bounded_view {
+                // `VICTORY_VIEW_DIRECT`: the descriptor's range and the guard's reach as one inline bound.
+                Some(view) if self.view_direct() => {
+                    self.bind_bounded_view(b, view, first);
+                    base_u64
+                }
+                _ => self.bound_base(b, base_u64, first),
+            };
             if whole_bytes.is_none() && format_span.is_none() {
                 tail_masks = (1..n).map(|k| (k, self.dword_ok(b, &mut bound, k))).collect();
             }
+        }
+        if let Some(view) = bounded_view
+            && self.view_direct()
+            && self.view_bound.is_none()
+        {
+            self.bind_bounded_view(b, view, None);
         }
         if let Some(sub) = sub {
             return if storing {
@@ -286,6 +317,12 @@ impl<'a> Emitter<'a> {
             };
         }
         if let Some(channels) = d16 {
+            if typed_fmt && let AccessBase::Table(table_addr) = access_base {
+                let a = super::typed_format::Access { base_u64, offset, reg, storing, named: channels, d16: true };
+                return self.buffer_tail_typed(b, inst, table_addr, &a, &mut |s, b| {
+                    s.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing)
+                });
+            }
             return self.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing);
         }
         if let Some(rmw) = rmw {
@@ -306,6 +343,10 @@ impl<'a> Emitter<'a> {
         };
         match access_base {
             AccessBase::Table(table_addr) if texbuf => self.buffer_tail_texbuf(b, inst, table_addr, &tail)?,
+            AccessBase::Table(table_addr) if typed_fmt => {
+                let a = super::typed_format::Access { base_u64, offset, reg, storing, named: n, d16: false };
+                self.buffer_tail_typed(b, inst, table_addr, &a, &mut |s, b| s.buffer_plain_tail(b, inst, &tail))?
+            }
             _ => self.buffer_plain_tail(b, inst, &tail)?,
         }
         self.mask_loaded(b, &tail_masks, |k| Reg::V(reg.wrapping_add(k)));

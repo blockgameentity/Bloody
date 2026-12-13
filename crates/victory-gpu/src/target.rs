@@ -21,6 +21,8 @@ use victory_vulkan::image::{Image, ImageView};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+pub(crate) mod attach;
+pub(crate) mod counted;
 pub(crate) mod detile;
 pub(crate) mod gpu_detile;
 
@@ -45,6 +47,8 @@ pub(crate) struct Target {
     pub(crate) format_views: Vec<(u32, bool, u32, ImageView)>,
     /// Array and cube views (`shaped::shaped_view`), by `ShapedKey`.
     pub(crate) shaped: Vec<(shaped::ShapedKey, ImageView)>,
+    /// Pass attachment views of one mip and slice, by `(mip, slice)` (`attach::attachment`).
+    pub(crate) attach: Vec<(u32, u32, bool, ImageView)>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
@@ -65,7 +69,7 @@ pub(crate) struct Target {
 }
 
 /// The images made so far, by the title resource they stand for.
-static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
+static TARGETS: counted::Counted<Option<HashMap<usize, Target>>> = counted::Counted::new(None, "targets");
 
 /// The description each image was made for. A resource handle can be reused
 /// for another texture: answering with the old image then binds the wrong
@@ -85,7 +89,7 @@ static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(No
 
 pub(crate) mod copied;
 mod describe;
-pub(crate) use describe::{Candidate, candidates, describe, image_of_key};
+pub(crate) use describe::{Candidate, ImageInfo, candidates, describe, image_of_key, info_of_key, twin_info_of_key};
 #[cfg(test)]
 pub(crate) use describe::TwinParts;
 mod depth_twin;
@@ -97,10 +101,32 @@ pub(crate) use depth_twin::{
 };
 mod keep;
 mod level;
+mod inplace;
+pub(crate) use inplace::{
+    enabled as remake_in_place_enabled, mark_pending as mark_remake_pending, remake as remake_in_place,
+    take_pending as take_remake_pending,
+};
+mod content_hash;
+mod dirty;
+/// Benches: marks `keys` dirty / forgets them, and picks the filter mode (`dirty::TEST_MODE`).
+#[cfg(test)]
+pub(crate) mod dirty_bench {
+    use std::sync::atomic::Ordering::Relaxed;
+    pub(crate) fn mark(keys: &[usize]) {
+        super::dirty::mark_at(keys.iter().copied(), 1, super::dirty::now_ms());
+    }
+    pub(crate) fn forget(keys: &[usize]) {
+        keys.iter().for_each(|&k| super::dirty::forget(k));
+    }
+    pub(crate) fn mode(m: u8) {
+        super::dirty::TEST_MODE.store(m, Relaxed);
+    }
+}
 mod made;
 mod mapped;
 mod phys_cache;
 mod placed;
+pub(crate) mod reopen_dead;
 pub(crate) mod prep;
 mod sampled;
 pub(crate) use sampled::sampled_view;
@@ -112,6 +138,7 @@ mod refused;
 mod shaped;
 pub(crate) mod residency;
 pub(crate) mod shown;
+pub(crate) mod shown_async;
 mod storage;
 pub(crate) mod texsrc;
 pub(crate) mod tex_modes;
@@ -133,8 +160,8 @@ pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &Resour
 }
 
 pub(crate) use shown::{
-    RgbaSummary, format_name, key_of_image, last_pass_area, set_last_color,
-    source as shown_source, write_pass_png_summary, write_png, write_png_of, write_png_summary,
+    RgbaSummary, format_name, key_of_image, last_pass_area, set_last_color, set_last_color_sub,
+    source as shown_source,
 };
 
 /// How many were made and how many could not be, for a run's report: a
@@ -187,6 +214,7 @@ fn insert_reused_target(
         firsts: Vec::new(),
         format_views: Vec::new(),
         shaped: Vec::new(),
+        attach: Vec::new(),
         from: 0,
         mip_shift: 0,
         last_used_frame: AtomicU64::new(frame),
@@ -349,6 +377,7 @@ fn image_or_reuse(
             firsts: Vec::new(),
             format_views: Vec::new(),
             shaped: Vec::new(),
+            attach: Vec::new(),
             from: 0,
             mip_shift: 0,
             last_used_frame: AtomicU64::new(frame),

@@ -8,7 +8,7 @@
 //!
 //! Now each worker records when it took its job (`Busy`). A lane whose
 //! every worker has been inside one job for `VICTORY_LANE_BORROW_MS`
-//! (default 1000) is *stuck*; an idle worker of another foreground lane
+//! (default 250, was 1000: `b14`'s 60 borrows came too late) is *stuck*; an idle worker of another foreground lane
 //! ([`is_borrower`]: not `GiantCompute`, whose workers hold giant permits,
 //! nor `Background`/`Warm`, which run at idle priority) looks every [`POLL`]
 //! and takes the best-scored *cheap* job of a stuck graphics lane
@@ -51,8 +51,29 @@ fn stuck_after_ms() -> u64 {
         std::env::var("VICTORY_LANE_BORROW_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1000)
+            .unwrap_or(250)
     })
+}
+
+/// `VICTORY_LANE_BORROW_BACKLOG=<n>` (default 6, 0 = only stuck lanes): a lane
+/// with at least `n` cheap jobs queued is a donor even when its workers are
+/// not stuck. `b15`: 106 `TL_PS_*` hits queued on the 2-worker lighting lane
+/// drained at ~10/s (each job under the 250 ms stuck threshold, so only 3
+/// borrows from it) while ~20 cores idled; the queue emptied 12 s after the
+/// storm ended.
+pub(super) fn backlog_threshold() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_LANE_BORROW_BACKLOG")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(6)
+    })
+}
+
+/// Whether a lane with `cheap` cheap jobs queued is a donor for its backlog alone.
+pub(super) fn backlogged(cheap: usize, threshold: usize) -> bool {
+    threshold > 0 && cheap >= threshold
 }
 
 /// Whether idle workers of `lane` borrow.

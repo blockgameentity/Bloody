@@ -87,6 +87,7 @@ fn insert_aliased_target(
         firsts: Vec::new(),
         format_views: Vec::new(),
         shaped: Vec::new(),
+        attach: Vec::new(),
         from,
         mip_shift,
         last_used_frame: AtomicU64::new(frame),
@@ -157,7 +158,13 @@ pub(crate) fn sampled_placed_view(
             if target.from <= base {
                 target.last_used_frame.store(frame, Ordering::Relaxed);
                 let sro = !target.image.is_general();
-                return view_from(device, target, base, plane, view_dxgi, shape).map(|raw| (raw, sro));
+                // A target already under this address may have been made from another resource's
+                // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
+                // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
+                // SRV must view it as *this* resource's format, as the written-alias branch does, or the
+                // float sample reads the packed bits in red and 0 in green and blue.
+                let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
+                return view_from(device, target, base, plane, dxgi, shape).map(|raw| (raw, sro));
             }
             // Made from a later level than this view reads: make it again.
             drop(targets);
@@ -294,7 +301,16 @@ pub(crate) fn sampled_placed_view(
 fn alias_view_dxgi(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0"));
-    alias_view_dxgi_with(on, view_dxgi, resource_dxgi, plane)
+    let dxgi = alias_view_dxgi_with(on, view_dxgi, resource_dxgi, plane);
+    if dxgi != view_dxgi {
+        // First 16, then powers of two: which formats a null-desc alias SRV inherited.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(n, resource_dxgi, "alias SRV with no view format inherits the placed resource's format (cast view of the GPU-written image)");
+        }
+    }
+    dxgi
 }
 
 fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {

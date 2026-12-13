@@ -14,7 +14,7 @@ use super::{FrameState, PassRecord, PipelineMeta, Slot4Value, dump_path, state};
 
 static LAST_R0: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_stride: Option<u32>) {
+pub(crate) fn record_draw_inputs(this: crate::object::This, indices: u32, first: u32, base: i32, list_stride: Option<u32>) {
     if dump_path().is_none() {
         return;
     }
@@ -29,14 +29,14 @@ pub(crate) fn record_draw_inputs(indices: u32, first: u32, base: i32, list_strid
     st.queued_draw_inputs
         .push((key, Some(crate::list::views::live_draw_bind())));
     st.queued_roots
-        .push(format!(" list_stride={list_stride:?}{}", roots_summary()));
+        .push(format!(" list_stride={list_stride:?}{}", roots_summary(this)));
 }
 
 /// The root arguments in force at record time: per root its first descriptor's
 /// eight words, then each of the next seven 32-byte slots as `tag:texslot`.
-pub(crate) fn roots_summary() -> String {
+pub(crate) fn roots_summary(this: crate::object::This) -> String {
     let mut out = String::new();
-    for (slot, at) in crate::list::roots::parameters(false) {
+    for (slot, at) in crate::list::roots::parameters_in(this, false) {
         if at < 0x10000 {
             continue;
         }
@@ -207,8 +207,8 @@ fn read_u32s_checked(addr: u64, count: usize) -> Option<Vec<u32>> {
 /// for the first `PS_DeferredTextured` draw in the frame.
 pub(super) fn audit_material_chain(
     passes: &[PassRecord],
-    slot4: &HashMap<u64, Slot4Value>,
-    root_tables: &HashMap<u64, [u64; 3]>,
+    slot4: &rustc_hash::FxHashMap<u64, Slot4Value>,
+    root_tables: &rustc_hash::FxHashMap<u64, [u64; 3]>,
     pipes: &HashMap<u64, PipelineMeta>,
 ) -> String {
     let mut out = format!("[GBUFFER AUDIT] heap={:#x}\n", crate::list::heap_roots::start_addr());
@@ -328,6 +328,8 @@ pub(super) fn audit_material_chain(
     }
     if let Some((lbl, off, r012, rc4)) = tl_sample {
         out.push_str(&format!("  TL draw: {lbl} param=+{off} rc4={rc4:?} r0={:#x} r1={:#x} r2={:#x}\n", r012[0], r012[1], r012[2]));
+        // Every view slot the TL program reads, with its stamped length (see `views`).
+        out.push_str(&super::views::describe(&lbl, r012));
         if r012[0] >= 0x10000 {
             for o in [0u64, 128, 672, 768, 1728, 1952, 2336, 3008, 3968, 4000, 4032, 4224, 4288, 4672, 5696] {
                 dump_slot(&mut out, "tl.r0", r012[0], o);

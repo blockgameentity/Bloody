@@ -59,3 +59,15 @@ fn wave_quad_mode_and_find_first() {
     assert_eq!(s(Op::SFf1I32B32, 0x8).scalar, 3);
     assert_eq!(s(Op::SFf1I32B32, 0).scalar, u32::MAX);
 }
+
+/// RDNA2 ISA: `v_cvt_rpi_i32_f32` is `floor(x + 0.5)` (halves go up), `v_cvt_flr_i32_f32` is `floor(x)`.
+#[test]
+fn cvt_rpi_rounds_half_up_and_flr_floors() {
+    let rpi = |x: f32| v1(Op::VCvtRpiI32F32, x.to_bits()) as i32;
+    assert_eq!((rpi(0.5), rpi(1.5), rpi(2.5), rpi(-0.5), rpi(-1.5), rpi(-2.5)), (1, 2, 3, 0, -1, -2));
+    assert_eq!((rpi(0.49999997), rpi(-0.50000006), rpi(8_388_609.0)), (0, -1, 8_388_609));
+    assert_eq!(rpi(f32::NAN), 0);
+    assert_eq!(rpi(1e20), i32::MAX);
+    assert_eq!(v1(Op::VCvtFlrI32F32, (-1.5f32).to_bits()) as i32, -2);
+    assert_eq!(v1(Op::VCvtFlrI32F32, 1e20f32.to_bits()) as i32, i32::MAX);
+}

@@ -43,6 +43,8 @@ pub struct Group {
     pub notes: Vec<String>,
     /// `(variable, BuiltIn)` of every decorated built-in variable.
     pub builtins: Vec<(u32, u32)>,
+    /// Simulator steps (SPIR-V instructions executed) per invocation.
+    pub steps: Vec<u64>,
 }
 
 /// The built-ins of invocation `index` of a workgroup of `local` threads
@@ -164,6 +166,7 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
         emitted: invs.first().map(|i| i.emitted.clone()).unwrap_or_default(),
         mesh: invs.iter().map(|i| i.mesh).collect(),
         stores: invs.iter().map(|i| i.stores.clone()).collect(),
+        steps: invs.iter().map(|i| i.steps).collect(),
         vars: invs.into_iter().map(|i| i.vars).collect(),
         shared,
         notes: notes.into_iter().chain(watch.notes).collect(),

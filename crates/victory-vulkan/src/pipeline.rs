@@ -69,6 +69,15 @@ pub const UINT_IMAGE_BIT: u32 = 1 << 31;
 pub const TEXBUF_BIT: u32 = 1 << 27;
 pub const TEXBUF_DWORDS_SHIFT: u32 = 24;
 
+/// Word `+24` of a typed buffer view (`VICTORY_TYPED_FORMAT=1`): the element stride in bits
+/// `0..24` and a 7-bit format code split around bit 27 ([`TEXBUF_BIT`]): code bits 0..=3 at
+/// [`TYPED_FORMAT_LOW_SHIFT`], bits 4..=6 at [`TYPED_FORMAT_HIGH_SHIFT`]. 0 = whole dwords per
+/// channel / unknown. Must match `victory_spirv_emit::emitter::typed_format`.
+pub const TYPED_FORMAT_LOW_SHIFT: u32 = 28;
+pub const TYPED_FORMAT_HIGH_SHIFT: u32 = 24;
+/// The stride bits of that word.
+pub const TYPED_STRIDE_MASK: u32 = 0x00FF_FFFF;
+
 /// Flag bit 27 of the same word, set only with `VICTORY_SAMPLER_STATE=1`, when
 /// the image view has a depth format: a comparison sampler may only sample
 /// those (`VUID-vkCmdDraw-None-06479`), so `image_sample_c*` tests it.
@@ -380,7 +389,7 @@ impl Layout {
         // title's own inline constants (`command::POINTER_CHECK_OFFSET`), in a
         // range of its own. Declared only when the switch is on, so a layout
         // never carries a range whose shader does not exist.
-        if crate::command::pointer_check_enabled() {
+        if crate::command::guard_range_wanted() {
             ranges.push(
                 vk::PushConstantRange::default()
                     .stage_flags(vk::ShaderStageFlags::ALL)
@@ -389,7 +398,7 @@ impl Layout {
             );
         }
         let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-        if lowered.push_constants > 0 || crate::command::pointer_check_enabled() {
+        if lowered.push_constants > 0 || crate::command::guard_range_wanted() {
             // Vulkan refuses a `size` of zero, so an empty range is omitted
             // rather than declared — which is also what a signature with no
             // inline blocks means.
@@ -1979,6 +1988,7 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         use ash::vk::Handle;
         crate::desc_heap::pipeline::unregister(self.pipeline);
+        crate::wg_fold::forget(self.pipeline);
         mesh_pipelines().write().remove(&self.pipeline.as_raw());
         // SAFETY: this object created the pipeline on this device and holds
         // the clone that keeps the device alive until after this call.

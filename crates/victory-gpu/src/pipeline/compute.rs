@@ -236,6 +236,10 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return;
     };
+    let _unwind = super::unwind::RefuseOnUnwind {
+        id: super::waits::id_of(&slot),
+        set_refused: { let s = Arc::clone(&slot); move || { s.running.store(false, Ordering::Release); s.cell.set(None).is_ok() } },
+    };
     slot.running.store(true, Ordering::Release);
     let began = std::time::Instant::now();
     let built = make(&shaders, shader, lane);
@@ -471,6 +475,7 @@ fn make(
         let ask = || Pipeline::compute_cached(device, layout, &module, cache);
         let hit = super::giant_probe::try_cached(ask, &hash.to_string(), spirv_bytes);
         if let Some(pipeline) = hit {
+            super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
             victory_core::arena::trim_soon();
             return made(device, shader, &translation.spirv, pipeline, began, true);
         }
@@ -521,7 +526,12 @@ fn make(
         victory_core::arena::trim_soon();
     }
     match result {
-        Ok(pipeline) => made(device, shader, &translation.spirv, pipeline, began, false),
+        Ok(pipeline) => {
+            if !heap_form {
+                super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
+            }
+            made(device, shader, &translation.spirv, pipeline, began, false)
+        }
         Err(e) => {
             super::vulkan::compute_refused(shaders, &e);
             Built::Done(None)

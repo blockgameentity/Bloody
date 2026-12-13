@@ -87,7 +87,7 @@ fn shape(program: &NativeProgram) -> Result<([u32; 3], usize, usize), String> {
 
 /// Most back edges any console wave took, by loop head offset; `Err` with what is known when
 /// the reference stops (an instruction it has no rule for, or its step limit).
-fn native_trips(program: &NativeProgram, seed: u64) -> (BTreeMap<usize, u64>, Option<String>) {
+pub(super) fn native_trips(program: &NativeProgram, seed: u64) -> (BTreeMap<usize, u64>, Option<String>) {
     let mut edges = BTreeMap::new();
     let run = (|| {
         let (t, total, width) = shape(program)?;
@@ -132,7 +132,7 @@ impl Hooks for Counting {
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
         // `RT_LOOPS_LOADS=<hex>`: every load of invocation 0 at or above that address.
-        if self.now == 0
+        if self.now == std::env::var("RT_LOOPS_INV").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize)
             && let Some(from) = std::env::var("RT_LOOPS_LOADS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
             && address >= from
         {
@@ -227,7 +227,7 @@ fn loop_headers(module: &[u8]) -> HashMap<u32, String> {
 
 /// Per loop header of the translation, the most times one invocation entered it, and how the
 /// run ended.
-fn translated_trips(program: &NativeProgram, seed: u64) -> Result<(Vec<(u32, String, u64, usize)>, String), String> {
+pub(super) fn translated_trips(program: &NativeProgram, seed: u64) -> Result<(Vec<(u32, String, u64, usize)>, String), String> {
     let (t, total, width) = shape(program)?;
     let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).map_err(|e| format!("ir {e}"))?;
     let io = io::raise(&p, program).map_err(|e| format!("io {e}"))?;
@@ -257,7 +257,7 @@ fn translated_trips(program: &NativeProgram, seed: u64) -> Result<(Vec<(u32, Str
             heads.len(),
             (0..total).map(|k| hooks.entered.keys().filter(|(i, _)| *i == k).count()).max().unwrap_or(0),
             g.notes.len(),
-            g.notes.first().map(|n| format!(": {n}")).unwrap_or_default()
+            { let mut k: Vec<String> = g.notes.iter().map(|n| n.split(" (invocation").next().unwrap_or(n).chars().take(70).collect()).collect(); k.sort(); k.dedup(); if k.is_empty() { String::new() } else { format!(": {}", k.join(" | ")) } }
         ),
         Err(p) => format!("STOPPED: {} (limit {limit} steps per invocation)", panic_text(p)),
     };

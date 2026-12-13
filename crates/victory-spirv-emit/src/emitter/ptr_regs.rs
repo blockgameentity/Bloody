@@ -30,16 +30,18 @@ pub(crate) const FLAG_AT: u32 = 12;
 /// `e67f10d56c96acf3` it was not cheaper than the per-access reads (driver
 /// 1088 ms vs 1065 ms, guard off 856 ms), so the per-access form stays default.
 pub(crate) fn private_form() -> bool {
-    // `VICTORY_GUARD_TABLE_REGS=1`: the same snapshot, named for what it does
-    // (the table pointer, count and hot ranges read once at entry).
-    let regs = std::env::var_os("VICTORY_GUARD_TABLE_REGS").is_some_and(|v| v == "1");
+    // `VICTORY_GUARD_TABLE_REGS` (default on, `=0` = per-access reads; keyed): the table pointer,
+    // count and hot ranges read once at entry.
+    let setting = std::env::var_os("VICTORY_GUARD_TABLE_REGS");
+    let regs = setting.as_ref().is_none_or(|v| v != "0");
     // Unit tests keep the per-access form unless one asks for the snapshot
     // (`forced`) or sets the switch: a `Private` store is an external effect to
     // the optimiser, which would stop it pruning the register variables the
     // simulators read.
     #[cfg(test)]
     {
-        return tests::FORCED.with(std::cell::Cell::get).unwrap_or(regs);
+        // Tests keep the per-access form unless the switch is set to 1 explicitly.
+        return tests::FORCED.with(std::cell::Cell::get).unwrap_or(setting.is_some_and(|v| v == "1"));
     }
     #[cfg(not(test))]
     {

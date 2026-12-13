@@ -170,13 +170,17 @@ fn create(
     };
     let pipelines = created?;
     match pipelines.first() {
-        Some(pipeline) if *pipeline != vk::Pipeline::null() => Ok(Pipeline {
-            device: device.device().clone(),
-            pipeline: *pipeline,
-            layout: layout.handle(),
-            point: vk::PipelineBindPoint::COMPUTE,
-            first_set: PARAMETERS_SET,
-        }),
+        Some(pipeline) if *pipeline != vk::Pipeline::null() => {
+            // `VICTORY_DISPATCH_BARRIERS=exact` asks what a pipeline may write.
+            crate::indirect_clamp::writes::register(vk::Handle::as_raw(*pipeline), module.code());
+            Ok(Pipeline {
+                device: device.device().clone(),
+                pipeline: *pipeline,
+                layout: layout.handle(),
+                point: vk::PipelineBindPoint::COMPUTE,
+                first_set: PARAMETERS_SET,
+            })
+        }
         _ => Err(Failed { why: "vkCreateComputePipelines made nothing".to_owned(), code: None }),
     }
 }

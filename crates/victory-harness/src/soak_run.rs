@@ -521,7 +521,8 @@ pub fn soak_with_env(
         lost.first = device_fault[0].chars().take(160).collect();
     }
 
-    let frame_dump = frame_dump_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|text| text.lines().map(str::to_owned).collect()).unwrap_or_default();
+    // A bounded digest, never the file: a diagnostic dump reaches hundreds of MB.
+    let frame_dump = frame_dump_path.as_deref().map(crate::frame_dump_digest::digest_file).unwrap_or_default();
 
     let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
     crate::footprint::attach(&mut footprint, &idle_probe.done, &vram_watch);

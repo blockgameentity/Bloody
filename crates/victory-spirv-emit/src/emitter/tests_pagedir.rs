@@ -139,8 +139,12 @@ fn module(hi: u32, pagedir: bool) -> Vec<u8> {
         io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let (module, _) = with_pagedir(pagedir, || {
-        with_guard(true, false, || with_register_address(true, || crate::driver::translate_with_registers(&program)))
+    // These tests count per-access table reads; the register snapshot (`GUARD_TABLE_REGS`) reads
+    // the table at entry by design, so they pin the per-access form.
+    let (module, _) = super::ptr_regs::tests::unforced(|| {
+        with_pagedir(pagedir, || {
+            with_guard(true, false, || with_register_address(true, || crate::driver::translate_with_registers(&program)))
+        })
     })
     .expect("it translates");
     if let Some(e) = super::tests::validate(&module) {

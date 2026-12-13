@@ -337,6 +337,8 @@ pub(crate) struct PageWindow {
     within: usize,
     len: usize,
     pages: Vec<PageSlice>,
+    /// Held until the window is finished or dropped (`VICTORY_VRAM_PUNCH`).
+    _writing: Option<victory_gpu::remap::BackingWriteGuard>,
 }
 
 impl PageWindow {
@@ -361,6 +363,7 @@ impl PageWindow {
 /// slice. Returns `None` for an unknown page or a host mapping failure, so a
 /// caller can retain its buffered fallback. An empty output needs no pages.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let writing = victory_gpu::remap::backing_write_guard();
     let slices = physical_slices(pages, offset, len)?;
     let within = offset % PAGE;
     let window = if len == 0 {
@@ -373,6 +376,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         within,
         len,
         pages: slices,
+        _writing: writing,
     })
 }
 
@@ -445,6 +449,7 @@ pub(crate) fn write_virtual(start: usize, data: &[u8]) -> bool {
 }
 
 fn write_slices(slices: &[PageSlice], within: usize, data: &[u8]) -> bool {
+    let _writing = victory_gpu::remap::backing_write_guard();
     let (start_within, mut done, mut i) = (within, 0usize, 0usize);
     let mut within = within;
     while i < slices.len() && done < data.len() {

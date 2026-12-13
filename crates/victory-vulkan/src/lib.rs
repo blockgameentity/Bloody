@@ -38,6 +38,8 @@ pub mod defrag;
 pub mod depth_copy;
 pub mod indirect_clamp;
 mod depth_copy_spv;
+#[cfg(test)]
+mod depth_class_tests;
 pub mod depth_stencil;
 pub mod desc_heap;
 pub mod device_heap;
@@ -75,6 +77,8 @@ pub mod presenter;
 pub mod query;
 pub mod raster;
 pub mod readback;
+pub mod readback_async;
+pub mod readback_grid;
 pub mod resource;
 pub mod robust;
 pub mod rt_alias;
@@ -95,6 +99,7 @@ pub mod slice_carry;
 pub mod staging;
 pub mod stats;
 pub mod stream;
+mod stream_clear;
 pub mod stream_opt;
 pub mod suballoc;
 pub mod subgroup;
@@ -102,17 +107,21 @@ pub mod submit2;
 pub mod surface;
 pub mod swapchain;
 pub mod sync;
+pub mod clear_area;
 pub mod depth_load;
 pub mod open_pass;
 pub mod stencil_copy;
 pub mod target_layout;
+pub mod viewport_trail;
 pub mod tex_cache;
 pub mod texture;
 pub mod timestamps;
 pub mod translate;
 pub mod upload;
+pub mod waitstat;
 /// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
 pub mod warm;
+pub mod wg_fold;
 
 #[cfg(test)]
 mod blocks_tests;

@@ -19,14 +19,22 @@ use crate::emitter::sim::mem::Hooks;
 use crate::emitter::sim::{Val, group};
 
 /// Registers by variable value, and the stored bytes, of one translated side.
-struct Side1 {
+pub(super) struct Side1 {
     regs: Vec<BTreeMap<Reg, (u32, u32)>>,
     stored: BTreeMap<u64, u8>,
-    images: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
+    pub(super) images: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
     notes: Vec<String>,
+    /// Simulator steps per invocation (`ARCHDIFF_PRINT_STEPS=1` prints sum and busiest invocation).
+    steps: Vec<u64>,
 }
 
 fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> Result<Side1, String> {
+    run_side_at(program, seed, host, None, side)
+}
+
+/// `group`: the workgroup id to run in place of the seed's small one (a tile kernel's image
+/// coordinates at a group far from the origin).
+pub(super) fn run_side_at(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3]>, side: &dyn Fn()) -> Result<Side1, String> {
     let t = match &program.io {
         StageIo::Cs(cs) => cs.threads.map(|t| t.max(1)),
         StageIo::Ms(ms) => [ms.threads.max(1), 1, 1],
@@ -36,7 +44,10 @@ fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> R
     let width = if program.wave64 { 64 } else { 32 };
     let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).map_err(|e| format!("ir {e}"))?;
     let io = io::raise(&p, program).map_err(|e| format!("io {e}"))?;
-    let s = setup(program, &p, &io, seed, 0)?;
+    let mut s = setup(program, &p, &io, seed, 0)?;
+    if let Some(g) = group {
+        s.group = g;
+    }
     side();
     let translated = victory_shader::emit::with_host_max_wave(host, || {
         catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
@@ -72,7 +83,7 @@ fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> R
                 .collect()
         })
         .collect();
-    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes })
+    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps })
 }
 
 /// The simulator's scheduling unit: the console wave (`width`), or `ARCHDIFF_UNIT=<n>`
@@ -94,6 +105,10 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
         Ok(b) => b,
         Err(e) => return WgVerdict::Skip(format!("on: {e}")),
     };
+    if std::env::var_os("ARCHDIFF_PRINT_STEPS").is_some() {
+        let f = |s: &[u64]| (s.iter().sum::<u64>(), s.iter().copied().max().unwrap_or(0));
+        println!("    steps off {:?} on {:?} (sum, max per invocation)", f(&a.steps), f(&b.steps));
+    }
     let mut diffs = Vec::new();
     let mut compared = 0;
     let mut dead = 0;
@@ -165,10 +180,10 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
 /// coordinate) in [0, 1), so a program that tests its inputs takes
 /// its real branches (the default zero texel sends `CS_GenerateMaterialMasks` down the sky
 /// path), and every storage-image write is kept by coordinate.
-struct AbHooks {
-    inner: SimHooks,
-    seed: u64,
-    writes: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
+pub(super) struct AbHooks {
+    pub(super) inner: SimHooks,
+    pub(super) seed: u64,
+    pub(super) writes: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
 }
 
 fn mix(mut x: u64) -> u64 {

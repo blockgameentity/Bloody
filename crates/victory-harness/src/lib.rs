@@ -5,6 +5,7 @@
 // `main.rs` keeps its own list: a binary reads as the CLI it is, and the two
 // lists are the same module files either way.
 pub mod ab_live;
+pub mod ab_fixed_work;
 pub mod ab_report;
 pub mod ab_sides;
 pub mod bisect_blank;
@@ -13,6 +14,7 @@ pub mod bisect_world;
 pub mod budget;
 pub mod cli;
 pub mod frame_capture;
+pub mod frame_dump_digest;
 pub mod collector;
 pub mod contact_sheet;
 pub mod data_dir;
@@ -39,6 +41,7 @@ pub mod milestones_report;
 pub mod kernel_events;
 pub mod kernel_fault;
 pub mod footprint;
+pub mod lit_shown;
 pub mod lit_world;
 pub mod pass_channels;
 pub mod srv_mapping;
@@ -99,6 +102,7 @@ pub mod zero_pass_triage;
 pub mod blocker;
 pub mod blocker_parse;
 pub mod warm_auto;
+pub mod warm_stall;
 pub mod interrupt;
 pub mod gpu_lock;
 /// The headless setting to give a child (`1` by default unless caller exported

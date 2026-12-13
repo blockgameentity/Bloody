@@ -96,6 +96,13 @@ pub fn key(salt: &str, state: &str, stages: &[Stage<'_>]) -> String {
         put(&mut h, s.stage.as_bytes());
         put(&mut h, s.spirv);
         put(&mut h, &s.interface);
+        // `VICTORY_WG_FOLD`: a foldable compute module also builds its folded sibling, so it is
+        // another entry (no mark at all while the switch is off: every key stays as it was).
+        if s.stage == "compute"
+            && let Some(f) = victory_vulkan::wg_fold::folded(s.spirv)
+        {
+            put(&mut h, format!("wg-fold-v1 k={}", f.k).as_bytes());
+        }
     }
     hex_of(&h)
 }

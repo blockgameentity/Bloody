@@ -198,3 +198,24 @@ fn the_census_reads_the_fields_of_min_timestep_reduce() {
     }
     assert!(!fields.iter().any(|x| x == "FORMAT" || x == "TYPE"), "{fields:?}");
 }
+
+/// `sky_scattering:CS_AerialPerspectiveVolumes` e484f336e784b54e and `3e525c776ba457c8` read a
+/// T#'s size and then only `image_store` to 3D images: the size query needs the *sampled* 3D
+/// alias, which nothing else in the program declares. Before, its binding was all zeros
+/// ("Id is 0", then the state machine). Every taker dimension must give a valid module.
+#[test]
+fn a_t_sharp_taken_only_by_stores_still_declares_the_queried_alias() {
+    for dim in [0u32, 1, 2, 4, 5, 6, 7] {
+        let mut p = program(dim);
+        // image_load (opcode 0) -> image_store (opcode 8) of the same descriptor.
+        let at = p.code.len() - 12;
+        let w = u32::from_le_bytes(p.code[at..at + 4].try_into().unwrap()) | 0x0020_0000;
+        p.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        let (module, _) = with_switch(true, || crate::driver::translate_with_registers(&p)).expect("it translates");
+        if let Some(error) = super::tests::validate(&module) {
+            panic!("dim {dim}: the module is not valid SPIR-V: {error}");
+        }
+        let q = |op| super::tests::count(&module, op);
+        assert!(q(victory_spirv::ops::Op::ImageQuerySizeLod) + q(victory_spirv::ops::Op::ImageQuerySize) >= 1, "dim {dim}");
+    }
+}

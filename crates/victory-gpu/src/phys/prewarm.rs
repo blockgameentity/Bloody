@@ -95,6 +95,7 @@ pub(crate) fn ensure_chunk(
     };
     super::clip::RESIDENT_BEFORE.fetch_add(super::clip::resident_bytes(view.ptr, len as usize), Relaxed);
     super::clip::IMPORTED.fetch_add(len, Relaxed);
+    crate::prefault::before_import(view.ptr as usize, len);
     let imported = victory_vulkan::mirror::import(queue.device(), view.ptr as usize, len);
     let (import, memory, buffer) = match imported {
         Ok(i) => i,

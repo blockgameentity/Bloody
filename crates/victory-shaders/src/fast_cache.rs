@@ -65,11 +65,14 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
+    "VICTORY_LANE_EXACT_LOOPS",
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
     // `0`: an SGPR lane read stays guarded (`scalar_uniform.rs`); per-lane skips of whole-wave regions (`whole_wave.rs`).
     "VICTORY_SGPR_UNIFORM", "VICTORY_WHOLE_WAVE_SKIP",
+    // `0`: `v_mov vN, sK` + `v_readfirstlane` is a shuffle again (`emitter/readfirst_mov.rs`); `1`: loop-limit hit counter (`emitter/loop_count.rs`).
+    "VICTORY_READFIRST_MOV", "VICTORY_LOOP_LIMIT_COUNT",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
     "VICTORY_EXACT_REGIONS",
     // `0`: every exact exchange keeps its trailing barrier (`emitter/lane_exact.rs`, two banks).
@@ -79,7 +82,9 @@ const PROBE_VARS: &[&str] = &[
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
     // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare / carry-out keeps stale mask bits (`guard`).
+    // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     "VICTORY_GATHER",
+    "VICTORY_NAN_MINMAX",
     "VICTORY_CMP_MASK_ZERO", "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
@@ -90,9 +95,19 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_PTR_COUNT",
     // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
     "VICTORY_UAV_TEX_BUFFER",
+    // `1`: MUBUF typed accesses convert by the stamped format code (`emitter/typed_format.rs`).
+    "VICTORY_TYPED_FORMAT",
+    // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
+    "VICTORY_TYPED_OUTLINE",
+    "VICTORY_TYPED_HOIST",
+    "VICTORY_TYPED_UNSWITCH",
+    "VICTORY_TYPED_UNSWITCH_MAX",
+    "VICTORY_TYPED_UNSWITCH_CODES",
+    "VICTORY_TYPED_UNSWITCH_MIN",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_WIDE",
+    "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
     "VICTORY_DESC_HEAP",
@@ -103,21 +118,31 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",
+    "VICTORY_GUARD_INLINE_LOOPS",
+    "VICTORY_GUARD_INLINE_ABOVE_LOOPS",
+    "VICTORY_NORM_ONCE_L1",
+    "VICTORY_GUARD_SPLIT_SEARCH",
     "VICTORY_DEVMEM_BITMAP",
     "VICTORY_TEX_FEEDBACK",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
+    "VICTORY_GVN_FORMAT",
     "VICTORY_GVN_SMEM",
     "VICTORY_BARRIER_SCALAR_CMP",
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_RESOLVE_WRITE",
-    "VICTORY_LICM_SMEM", "VICTORY_DEAD_CALLS",
+    "VICTORY_LICM_SMEM", "VICTORY_LICM_REGS", "VICTORY_DEAD_CALLS", "VICTORY_EXEC_SSA",
     "VICTORY_SPARSE_DIRECT",
-    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
+    // `0`: an `offen`-only access through a structured view (stamped stride > a dword) is bounded by its byte length too (`emitter/load_bounds.rs`).
+    "VICTORY_BOUNDS_STRUCT_OFFEN",
+    // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
+    "VICTORY_UNTAGGED",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",
+    "VICTORY_SMEM_WHOLE",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
     "VICTORY_SPIRV_OPT",
     "VICTORY_SPIRV_OPT_MIN_KIB",
@@ -167,10 +192,21 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
+    // `0`: v_mad_f32/madak/madmk/mad_legacy are fused (`Fma`), not product rounded then add (`emitter/mad_unfused.rs`).
+    "VICTORY_MAD_UNFUSED",
+    // `0`: v_cvt_rpi_i32_f32 rounds half to even, not `floor(x + 0.5)` (`emitter/trans.rs`).
+    "VICTORY_CVT_RPI",
+    // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
+    "VICTORY_MODE_ROUND",
     // `1`: a load through a table view past its stamped byte length reads 0 (`emitter/memory_guard.rs`).
     "VICTORY_VIEW_BOUNDED_LOADS",
     // `1`: accesses through a stamped view or a root parameter check one inline bound, no guard call (`emitter/view_direct.rs`).
     "VICTORY_VIEW_DIRECT",
+    "VICTORY_SOFFSET_RANGE",
+    // `0`: a load through a root-parameter table resolves it by loaded address, not by slot (`emitter/load_bounds.rs`).
+    "VICTORY_BOUNDS_ROOT",
+    // `1`: a by-slot descriptor resolve checks its table slot against the table's reach, one hoistable call per slot (`emitter/table_reach.rs`).
+    "VICTORY_TABLE_REACH",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
@@ -382,7 +418,14 @@ pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
     {
         return Some(entry);
     }
-    let bytes = std::fs::read(entry_path(&dir, hash)).ok()?;
+    let bytes = {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(entry_path(&dir, hash)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        victory_core::pagecache::drop_file(&file);
+        bytes
+    };
     decode_zstd(&bytes).ok()
 }
 
@@ -459,6 +502,32 @@ pub fn execution_model(spirv: &[u8]) -> Option<u32> {
     None
 }
 
+/// Runs one translation with its program named; a panic inside it becomes
+/// `Error::Panicked("<message>")` (a refusal) instead of killing the calling
+/// worker thread, which left warms and compile lanes waiting on a dead worker
+/// (b25: a 5 h hang). `VICTORY_TRANSLATE_PANIC=1` lets the panic through (old).
+pub fn translate_guarded<T>(
+    program: &str,
+    f: impl FnOnce() -> Result<T, victory_spirv_emit::Error>,
+) -> Result<T, victory_spirv_emit::Error> {
+    let run = || victory_shader::emit::with_program(program, f);
+    if std::env::var_os("VICTORY_TRANSLATE_PANIC").is_some_and(|v| v != "0") {
+        return run();
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(r) => r,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic".to_owned());
+            tracing::warn!(program, %msg, "translator panic: the shader is refused");
+            Err(victory_spirv_emit::Error::Panicked(msg))
+        }
+    }
+}
+
 /// Returns `(entry, cache_hit)` for `container`: loads from `fast_cache` if
 /// present, otherwise translates via `victory_spirv_emit::translate` and saves.
 pub fn translate_or_cached(
@@ -471,9 +540,7 @@ pub fn translate_or_cached(
     // Named while it is translated, as the host path names it
     // (`victory_shader::emit::with_program`): traces and the one-program
     // probes (`VICTORY_FRAGMENT_TEST_ONLY`) read it.
-    let t = victory_shader::emit::with_program(&hash[..hash.len().min(16)], || {
-        victory_spirv_emit::translate(container)
-    })?;
+    let t = translate_guarded(&hash[..hash.len().min(16)], || victory_spirv_emit::translate(container))?;
     let entry = CachedSpirv {
         spirv: t.spirv,
         vertex_inputs: t.vertex_inputs,
@@ -517,6 +584,25 @@ pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, 
     })?;
     let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
     Ok((path, hit))
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_translation_is_a_refusal_not_a_dead_thread() {
+        let r: Result<(), _> = translate_guarded("abc", || panic!("index out of bounds: the len is 39 but the index is 58"));
+        let why = r.unwrap_err().to_string();
+        assert!(why.starts_with("translator panic: index out of bounds"), "{why}");
+        assert_eq!(translate_guarded("abd", || Ok(7)).unwrap(), 7, "the thread goes on");
+    }
+
+    #[test]
+    fn the_program_name_is_cleared_after_a_panic() {
+        let _ = translate_guarded::<()>("deadbeef", || panic!("x"));
+        assert_eq!(victory_shader::emit::program(), "");
+    }
 }
 
 #[cfg(test)]

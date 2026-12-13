@@ -119,7 +119,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 /// A compute dispatch is being recorded on `list`.
-pub(crate) fn on_dispatch(compute: bool) {
+pub(crate) fn on_dispatch(list: usize, compute: bool) {
     if mode() == Mode::Off {
         return;
     }
@@ -127,7 +127,7 @@ pub(crate) fn on_dispatch(compute: bool) {
     ONCE.call_once(|| crate::counters::register_provider(fields));
     exec::start();
     let frame = crate::frame::current();
-    let (writes, reads) = crate::taint::written_and_read(compute);
+    let (writes, reads) = crate::taint::written_and_read(list, compute);
     DISPATCHES.fetch_add(1, Relaxed);
     let mut s = state().lock();
     for (a, n) in writes {
@@ -140,7 +140,7 @@ pub(crate) fn on_dispatch(compute: bool) {
 
 /// A draw is being recorded (roots flushed): one in `VICTORY_DEVMEM_DRAW_SAMPLE` is resolved like a
 /// dispatch and counted with that weight, reads only (a draw's writes are render targets).
-pub(crate) fn on_draw() {
+pub(crate) fn on_draw(list: usize) {
     if mode() == Mode::Off || !hot::sample_draw() {
         return;
     }
@@ -148,7 +148,7 @@ pub(crate) fn on_draw() {
     ONCE.call_once(|| crate::counters::register_provider(fields));
     exec::start();
     let frame = crate::frame::current();
-    let (_, reads) = crate::taint::written_and_read(false);
+    let (_, reads) = crate::taint::written_and_read(list, false);
     let w = hot::draw_sample() as u32;
     let mut s = state().lock();
     for (a, n) in reads {

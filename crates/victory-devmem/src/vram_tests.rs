@@ -6,13 +6,19 @@ use super::*;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
     let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     move |k| m.get(k).cloned()
 }
 
 #[test]
-fn on_by_default_on_a_discrete_gpu_and_never_on_unified_memory() {
+fn on_when_asked_on_a_discrete_gpu_and_never_on_unified_memory() {
+    let env = |p: &[(&str, &str)]| {
+        let mut all = vec![("VICTORY_VRAM_POOL", "1")];
+        all.extend_from_slice(p);
+        self::env(&all)
+    };
+    assert_eq!(configure(&self::env(&[]), Some(false), 24 * GIB), Err(Off::Switch), "off by default");
     let c = configure(&env(&[]), Some(false), 24 * GIB).unwrap();
     assert_eq!(c.budget, 6 * GIB, "a quarter of a 24 GiB card");
     assert_eq!(c.max_demotions, DEFAULT_MAX_DEMOTIONS);
@@ -26,7 +32,11 @@ fn on_by_default_on_a_discrete_gpu_and_never_on_unified_memory() {
 
 #[test]
 fn switches_that_turn_it_off() {
-    let off = |pairs: &[(&str, &str)]| configure(&env(pairs), Some(false), 24 * GIB).err();
+    let off = |pairs: &[(&str, &str)]| {
+        let mut all = vec![("VICTORY_VRAM_POOL", "1")];
+        all.extend_from_slice(pairs);
+        configure(&env(&all), Some(false), 24 * GIB).err()
+    };
     assert_eq!(off(&[("VICTORY_VRAM_POOL", "0")]), Some(Off::Switch));
     assert_eq!(off(&[("VICTORY_VRAM_POOL", "off")]), Some(Off::Switch));
     assert_eq!(off(&[("VICTORY_PHYS_IMPORT", "0")]), Some(Off::NoPhysImport));
@@ -34,10 +44,12 @@ fn switches_that_turn_it_off() {
     assert_eq!(off(&[("VICTORY_CAPTURE", "auto")]), Some(Off::Capture));
     assert_eq!(off(&[("VICTORY_CAPTURE", "0")]), None);
     assert_eq!(off(&[("VICTORY_SPARSE_WINDOW", "1")]), Some(Off::SparseWindow));
+    assert_eq!(off(&[("VICTORY_SPARSE_WINDOW", "1"), ("VICTORY_VRAM_SPARSE", "1")]), None, "VICTORY_VRAM_SPARSE composes the pool with the window");
+    assert_eq!(off(&[("VICTORY_VRAM_SPARSE", "1")]), None);
     let exec = [("VICTORY_DEVMEM", "1"), ("VICTORY_DEVMEM_EXEC", "1"), ("VICTORY_DEVMEM_POOL", "1")];
     assert_eq!(off(&exec), Some(Off::ExecutorOwnsPool));
     assert_eq!(off(&exec[..2]), None, "the executor without the pool switch leaves the pool to us");
-    let c = configure(&env(&[("VICTORY_VRAM_POOL_MAX_MIB", "300"), ("VICTORY_VRAM_POOL_DEMOTIONS", "2")]), Some(false), 24 * GIB).unwrap();
+    let c = configure(&env(&[("VICTORY_VRAM_POOL", "1"), ("VICTORY_VRAM_POOL_MAX_MIB", "300"), ("VICTORY_VRAM_POOL_DEMOTIONS", "2")]), Some(false), 24 * GIB).unwrap();
     assert_eq!((c.budget, c.max_demotions), (300 * MIB, 2));
 }
 
@@ -189,6 +201,25 @@ fn a_readable_span_stops_at_the_edge_of_protected_views() {
     assert_eq!(book.readable_end(base + 7 * g, far), base + 10 * g, "the next view");
     assert_eq!(book.readable_end(base + 11 * g, far), far, "nothing after");
     assert_eq!(book.readable_end(base, base + 2 * g), base + 2 * g, "the asked end wins");
+}
+
+/// The published-ranges form answers exactly as the book does, for every start and end.
+#[test]
+fn the_published_ranges_answer_like_the_book() {
+    let mut book: Book<u32> = Book::default();
+    let g = 64u64 << 10;
+    let base = POOL.0;
+    book.insert((7, 0), 1, MIB);
+    book.add_views((7, 0), &[(base + 4 * g, 3 * g), (base + 10 * g, g), (base + 12 * g, g)]);
+    let ranges = book.owner_ranges();
+    assert_eq!(ranges.len(), 3);
+    for s in (0..20 * g).step_by(g as usize / 4) {
+        for e in [s + 1, s + g, s + 5 * g, 30 * g] {
+            let (va, end) = (base + s, base + e);
+            assert_eq!(readable_end_in(&ranges, va, end), book.readable_end(va, end), "va +{s:#x} end +{e:#x}");
+        }
+    }
+    assert_eq!(readable_end_in(&[], base, base + g), base + g);
 }
 
 #[test]

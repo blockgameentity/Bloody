@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use victory_devmem::park::Fault;
 use victory_devmem::vram::{Answer, Cause, Outcome, TitleReads, answer, demote, parse_title_reads};
 
-use super::vram::{BOOK, LIVE, bump};
+use super::vram::{LIVE, bump, publish};
+use super::vram_lock::{Site, lock, split};
 use super::vram_host::Mover;
 
 static TITLE_IMAGE: OnceLock<fn(u64) -> Option<(u64, String)>> = OnceLock::new();
@@ -89,7 +90,7 @@ fn stack_frames(rsp: u64) -> String {
 
 /// The parked fault at `addr` (`devmem::trap`). `None`: not pool memory, ask the executor.
 pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
-    let mut book = BOOK.lock();
+    let mut book = lock(Site::Fault);
     let Some(key) = book.owner(addr) else {
         if book.was_freed(addr) {
             bump(19, 1);
@@ -97,6 +98,16 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
         }
         return book.is_lost(addr).then_some(false);
     };
+    // A chunk still being made (data pages copying in, outside the lock): wait for the maker, then
+    // look again. A failed make unprotected its views (`was_freed` answers the retry).
+    if split()
+        && let Some(c) = book.get(key).map(|e| e.chunk.clone())
+        && c.ready.is_pending()
+    {
+        drop(book);
+        c.ready.wait();
+        return on_fault(addr, held, f);
+    }
     let known = f.rip != 0;
     let (ours, at) = if known { place_of(f.rip) } else { (false, None) };
     bump(if ours { 30 } else { 29 }, 1);
@@ -123,18 +134,38 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
         }
         if let Some(s) = book.snapshot_span(addr, SNAP_GRANULES) {
             let chunk = book.get(s.key).map(|e| e.chunk.clone());
-            match chunk.map(|c| c.snapshot(s.key.1, &s)) {
-                Some(Ok(_)) => {
-                    book.note_snapshot(&s);
+            let outcome = match chunk.as_ref() {
+                // The GPU wait and the copy-out run without the book's lock (b14: 1,999 snapshots, each
+                // waiting for all issued GPU work, stalled every other thread behind the lock).
+                Some(c) if split() => {
+                    drop(book);
+                    let r = c.snapshot_gated(s.key.1, &s);
+                    book = lock(Site::Fault);
+                    r
+                }
+                Some(c) => c.snapshot(s.key.1, &s).map(Some),
+                None => Ok(None),
+            };
+            match outcome {
+                Ok(Some(_)) => {
+                    // The chunk may have gone home while we copied: the view is then plain memory.
+                    if chunk.as_ref().is_some_and(|c| !c.dead.load(std::sync::atomic::Ordering::SeqCst)) {
+                        book.note_snapshot(&s);
+                        if let Some(c) = chunk.as_ref().filter(|_| super::vram_punch::enabled()) {
+                            c.punch.lock().noted(s.off, s.len);
+                        }
+                    }
                     bump(25, 1);
                     bump(26, s.len);
                     return Some(true);
                 }
-                Some(Err(why)) => {
+                // Went home before we started: the retried access finds ordinary memory.
+                Ok(None) if chunk.is_some() => return Some(true),
+                Ok(None) => {}
+                Err(why) => {
                     bump(28, 1);
                     tracing::warn!(why, "VICTORY_VRAM_POOL: a read could not be served from a snapshot; the chunk goes home");
                 }
-                None => {}
             }
         }
     }
@@ -143,6 +174,7 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
     }
     let out = demote(&mut book, key, Cause::Cpu, held, &Mover);
     LIVE.store(book.len() as u64, Relaxed);
+    publish(&book);
     Some(match out {
         Outcome::Moved { written } => {
             bump(14, 1);

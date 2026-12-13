@@ -20,6 +20,9 @@
 //! reads back on the title's present thread.
 
 mod duty;
+mod dump_async;
+
+pub(crate) use dump_async::{dump_pass_targets, dump_pass_targets_then};
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -105,75 +108,6 @@ fn wants_frame(which: &str, number: u64) -> bool {
     which.parse::<u64>() == Ok(number)
 }
 
-/// Writes every offscreen pass target of the last frame (`frame_dump::last_pass_metas`, which
-/// `VICTORY_PASS_TARGETS=1` records) as `pass-<idx>-<key>.png` into `dir`, and `passes.md` there.
-/// The screenshot path calls it beside a written frame; a frame capture beside its `.vcap`, so a
-/// replay has the live numbers of the frame it replays (`framereplay::fidelity`).
-pub(crate) fn dump_pass_targets(device: &victory_vulkan::device::Device, dir: &std::path::Path, number: u64, shown: Option<usize>) {
-    let mut rows = Vec::new();
-    for meta in crate::frame_dump::last_pass_metas() {
-        let idx = meta.pass_idx;
-        let key = meta.target_key;
-        if shown == Some(key) {
-            continue;
-        }
-        let fname = format!("pass-{idx}-{key:x}.png");
-        let pass_path = dir.join(&fname);
-        if let Ok(s) = crate::target::write_pass_png_summary(device, &pass_path, key) {
-            let fmt_bits = if s.format_bits != 0 { s.format_bits } else { meta.format_bits };
-            let fmt_name = crate::target::format_name(fmt_bits);
-            tracing::info!(
-                frame = number,
-                pass = idx,
-                addr = format_args!("{key:#x}"),
-                width = s.width,
-                height = s.height,
-                format = %fmt_name,
-                non_zero_px = s.non_zero_px,
-                pct = format_args!("{:.2}%", s.non_zero_pct()),
-                nan_px = s.nan_px,
-                inf_px = s.inf_px,
-                neg_px = s.neg_px,
-                luma = format_args!("{:.4}..{:.4}", s.min_luma, s.max_luma),
-                r = format_args!("{}..{}", s.min[0], s.max[0]),
-                g = format_args!("{}..{}", s.min[1], s.max[1]),
-                b = format_args!("{}..{}", s.min[2], s.max[2]),
-                a = format_args!("{}..{}", s.min[3], s.max[3]),
-                path = %pass_path.display(),
-                "pass target summary: pass={idx} addr={key:#x} {}x{} fmt={fmt_name} non_zero_px={} ({:.2}%) nan={} inf={} neg={} luma=[{:.3}..{:.3}] R[{}..{}] G[{}..{}] B[{}..{}] A[{}..{}]",
-                s.width,
-                s.height,
-                s.non_zero_px,
-                s.non_zero_pct(),
-                s.nan_px,
-                s.inf_px,
-                s.neg_px,
-                s.min_luma,
-                s.max_luma,
-                s.min[0],
-                s.max[0],
-                s.min[1],
-                s.max[1],
-                s.min[2],
-                s.max[2],
-                s.min[3],
-                s.max[3],
-            );
-            rows.push(PassMdRow {
-                pass_idx: idx,
-                addr: key,
-                summary: s,
-                format_name: fmt_name,
-                shaders: meta.shaders,
-                png_name: fname,
-            });
-        }
-    }
-    if !rows.is_empty() {
-        let _ = std::fs::write(dir.join("passes.md"), format_passes_md(number, &rows));
-    }
-}
-
 /// The forms that write again and again on a clock (`all`, `last`, `after:N`).
 fn is_periodic(which: &str) -> bool {
     which.eq_ignore_ascii_case("all") || which.eq_ignore_ascii_case("last") || which.starts_with("after:")
@@ -214,51 +148,48 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
     let Some(queue) = crate::record::shared() else {
         return;
     };
-    let _cost = periodic.then(duty::Cost::start);
-    let result = {
-        let res = crate::target::write_png_of(queue.device(), &path, shown);
-        if res.is_ok()
-            && std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
-        {
-            let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            dump_pass_targets(queue.device(), dir, number, shown);
-        }
-        res
-    };
-    // A frame that could not be read is not a frame that was captured: `all`'s
-    // budget is one write a second, and the title's first frames have no pass
-    // open yet, so spending it on frame 1 leaves the run with no picture at
-    // all (measured: a 12 s soak wrote nothing). Giving it back is what makes
-    // the budget count writes rather than attempts.
-    if result.is_err() {
+    // The title's thread only begins the readbacks (bounded lock, no GPU wait); the dump
+    // worker finishes them. A worker still busy with the last dump means this one is skipped.
+    let Some(claim) = dump_async::dumper().try_claim() else {
+        dump_async::note_busy(number);
         give_back(&which);
-    }
-    match result {
-        Ok((width, height)) => {
-            if std::env::var_os("VICTORY_SCREENSHOT_KEEP")
-                .is_some_and(|v| !v.is_empty() && v != "0")
-            {
-                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let _ = std::fs::copy(&path, dir.join(format!("frame-{number:06}.png")));
-            }
-            tracing::info!(
-                frame = number,
-                path = %path.display(),
-                width,
-                height,
-                "a screenshot was written"
-            );
+        return;
+    };
+    let _cost = periodic.then(duty::Cost::start);
+    let begun = crate::target::shown_async::begin_png(queue.device(), &path, shown, true);
+    let frame = match begun {
+        Ok(p) => p,
+        Err(why) => {
+            // A frame that could not be read is not a frame that was captured: give the budget back.
+            give_back(&which);
+            tracing::warn!(frame = number, path = %path.display(), %why, "a screenshot could not be written");
+            return;
         }
-        Err(why) => tracing::warn!(
-            frame = number,
-            path = %path.display(),
-            %why,
-            "a screenshot could not be written"
-        ),
-    }
+    };
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_owned();
+    let passes = if std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0") {
+        dump_async::begin_passes(queue.device(), &dir, shown)
+    } else {
+        Vec::new()
+    };
+    claim.run(move || {
+        match frame.finish() {
+            Ok(s) => {
+                if std::env::var_os("VICTORY_SCREENSHOT_KEEP").is_some_and(|v| !v.is_empty() && v != "0") {
+                    let _ = std::fs::copy(&path, dir.join(format!("frame-{number:06}.png")));
+                }
+                tracing::info!(frame = number, path = %path.display(), width = s.width, height = s.height, "a screenshot was written");
+                dump_async::finish_passes(passes, &dir, number);
+            }
+            Err(why) => {
+                give_back(&which);
+                tracing::warn!(frame = number, path = %path.display(), %why, "a screenshot could not be written");
+            }
+        }
+    });
 }
 
-struct PassMdRow {
+pub(super) struct PassMdRow {
     pass_idx: usize,
     addr: usize,
     summary: crate::target::RgbaSummary,
@@ -267,7 +198,7 @@ struct PassMdRow {
     png_name: String,
 }
 
-fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
+pub(super) fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
     use std::fmt::Write;
     // The channel columns go after `PNG` so readers that index the first nine
     // cells (`contact_sheet`, `zero_pass_triage`, replay fidelity) keep working.
@@ -339,7 +270,10 @@ fn pass_flags(format: &str, s: &crate::target::RgbaSummary) -> String {
     if blue && r > 0 && g == 0 && b == 0 {
         flags.push("RED-ONLY");
     }
-    if alpha && (r | g | b) == 0 && a > 0 && s.min[3] != a {
+    // Same rules as the harness: coverage >= 25 % and not mostly opaque (mean alpha <= 90 % of peak).
+    let total = (u64::from(s.width) * u64::from(s.height)).max(1);
+    let wide = s.alpha_px * 4 >= total && s.sum[3] * 10 <= u64::from(a) * total * 9;
+    if alpha && (r | g | b) == 0 && a > 0 && s.min[3] != a && wide {
         flags.push("ALPHA-ONLY");
     }
     if s.width >= 1280 && s.height >= 720 && s.min == s.max && (r | g | b) != 0 {
@@ -457,7 +391,15 @@ mod tests {
         assert_eq!(pass_flags(hdr, &summary([0, 0, 0, 0], [255, 0, 0, 255], 64)), "RED-ONLY");
         // A single-channel format has no G or B to miss.
         assert_eq!(pass_flags("R16_SFLOAT", &summary([0; 4], [255, 0, 0, 0], 64)), "-");
-        assert_eq!(pass_flags(hdr, &summary([0; 4], [0, 0, 0, 200], 64)), "ALPHA-ONLY");
+        let mut al = summary([0; 4], [0, 0, 0, 200], 64);
+        (al.alpha_px, al.sum[3]) = (64 * 64 / 2, 200 * 64 * 64 / 2);
+        assert_eq!(pass_flags(hdr, &al), "ALPHA-ONLY");
+        // Mostly opaque black (b14 #108: mean alpha 245 of 255) and sparse bars are empty, not alpha-only.
+        al.max[3] = 255;
+        (al.alpha_px, al.sum[3]) = (64 * 64, 245 * 64 * 64);
+        assert_eq!(pass_flags(hdr, &al), "-");
+        (al.alpha_px, al.sum[3]) = (64 * 64 / 10, 255 * 64 * 64 / 10);
+        assert_eq!(pass_flags(hdr, &al), "-");
         // Opaque black everywhere is empty, not alpha-only.
         assert_eq!(pass_flags(hdr, &summary([0, 0, 0, 255], [0, 0, 0, 255], 64)), "-");
         assert_eq!(pass_flags("R8G8B8A8_UNORM", &summary([127; 4], [127; 4], 1280)), "CONSTANT");

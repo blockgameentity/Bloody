@@ -1,6 +1,6 @@
 //! `VICTORY_GUARD_INLINE=auto`: mesh programs get `Inline` guard/load helpers
 //! (as the default), compute programs get them only when the module is small
-//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 256), so the giant culling kernels
+//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 512), so the giant culling kernels
 //! (1-22 MB) keep `DontInline` and the driver's compile time stays bounded.
 //! Inlining roughly halves the sort/scan kernels on the GPU (replay of
 //! `wcap-10`: `CS_SortRayTiles` 1041 -> 454 ms per bind, frame -38 %).
@@ -14,6 +14,8 @@ use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
 const OP_FUNCTION: u32 = 54;
 
 pub(crate) fn is_auto() -> bool {
+    // Unset is `mesh` (compute `DontInline`) again: b16 vs b15, 28 matched pipelines, per-bind GPU time moved by +44 ms/frame
+    // net (lightAtlas +15 %) against ~6 ms gained on the targeted single dispatches. `auto`/`gfx` opt in.
     matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Ok("auto" | "gfx"))
 }
 
@@ -34,12 +36,36 @@ pub(crate) fn gfx_max_bytes() -> usize {
 
 /// Modules up to this many bytes get inlined helpers under `auto`.
 pub(crate) fn max_bytes() -> usize {
-    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 10
+    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 10
+}
+
+/// Ids of the functions that stay `DontInline` whatever the module's size: the guard's one `ptr_check_search`
+/// (the table's binary-search loop; unless `VICTORY_GUARD_SPLIT_SEARCH=1` pins nothing). Found by `OpName`.
+pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    if std::env::var("VICTORY_GUARD_SPLIT_SEARCH").as_deref() != Ok("1") {
+        return out;
+    }
+    let mut at = 20;
+    while at + 8 <= spirv.len() {
+        let word = |i: usize| u32::from_le_bytes(spirv[i..i + 4].try_into().unwrap());
+        let first = word(at);
+        let (count, op) = ((first >> 16) as usize, first & 0xffff);
+        if count == 0 || at + count * 4 > spirv.len() {
+            break;
+        }
+        if op == 5 && spirv[at + 8..at + count * 4].starts_with(b"ptr_check_search\0") {
+            out.insert(word(at + 4));
+        }
+        at += count * 4;
+    }
+    out
 }
 
 /// Rewrites every `DontInline` function of `spirv` to `Inline`; answers how many.
 pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
     let mut n = 0;
+    let pinned = pinned_ids(spirv);
     let mut at = 20; // after the header
     while at + 4 <= spirv.len() {
         let word = |i: usize| u32::from_le_bytes(spirv[i..i + 4].try_into().unwrap());
@@ -48,7 +74,7 @@ pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
         if count == 0 {
             break;
         }
-        if op == OP_FUNCTION && count >= 5 && word(at + 12) == DONT_INLINE {
+        if op == OP_FUNCTION && count >= 5 && word(at + 12) == DONT_INLINE && !pinned.contains(&word(at + 8)) {
             spirv[at + 12..at + 16].copy_from_slice(&INLINE.to_le_bytes());
             n += 1;
         }
@@ -58,14 +84,24 @@ pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
 }
 
 /// The `auto` rule for a finished module of `stage`.
-pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) {
+///
+/// Answers `true` when a compute module stayed above the cap under `auto`: those get the
+/// loop-only inlining of [`super::inline_loops`] (`VICTORY_GUARD_INLINE_ABOVE_LOOPS=0` = off).
+pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) -> bool {
     use crate::module::Stage;
     let cap = match stage {
         Stage::Compute if is_auto() => max_bytes(),
         Stage::Pixel | Stage::Vertex if is_gfx() => gfx_max_bytes(),
-        _ => return,
+        _ => return false,
     };
     if spirv.len() <= cap {
         inline_helpers(spirv);
+        return false;
     }
+    stage == crate::module::Stage::Compute && above_loops()
+}
+
+/// `VICTORY_GUARD_INLINE_ABOVE_LOOPS` (default on): modules above the `auto` cap inline only the calls in loops.
+pub(crate) fn above_loops() -> bool {
+    std::env::var("VICTORY_GUARD_INLINE_ABOVE_LOOPS").as_deref() != Ok("0")
 }

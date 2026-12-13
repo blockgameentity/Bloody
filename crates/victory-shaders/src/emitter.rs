@@ -89,13 +89,19 @@ const KEYED: &[&str] = &[
     "VICTORY_EARLY_DEPTH",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_WIDE",
+    "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
     "VICTORY_PTR_PAGEDIR",
     "VICTORY_VIEW_BOUNDED_LOADS",
     "VICTORY_VIEW_DIRECT",
+    "VICTORY_SOFFSET_RANGE",
+    "VICTORY_BOUNDS_ROOT",
+    // `1`: a by-slot descriptor resolve checks its table slot against the table's reach, one hoistable call per slot (`emitter/table_reach.rs`).
+    "VICTORY_TABLE_REACH",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
+    "VICTORY_GVN_FORMAT",
     "VICTORY_GVN_SMEM",
     "VICTORY_BARRIER_SCALAR_CMP",
     "VICTORY_ROTATED_LOOPS",
@@ -104,11 +110,19 @@ const KEYED: &[&str] = &[
     "VICTORY_RESOLVE_WRITE",
     // `1` (with `VICTORY_RESOLVE_LICM`, `VICTORY_GVN_SMEM`): invariant SMEM reads leave loops (`licm`).
     "VICTORY_LICM_SMEM",
+    // `<n>`/`off`: the per-loop cap of live-in dwords the table-resolve hoist may reach (`licm_pressure`); default 96.
+    "VICTORY_LICM_REGS",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
+    // `0`: lane-condition diagrams keep their `OpSelect` chains and per-use bool loads (`emitter/lanes.rs`).
+    "VICTORY_EXEC_SSA",
     "VICTORY_GUARD_INLINE",
     "VICTORY_GUARD_INLINE_MAX_KIB",
     "VICTORY_GUARD_INLINE_GFX_MAX_KIB",
+    "VICTORY_GUARD_INLINE_LOOPS",
+    "VICTORY_GUARD_INLINE_ABOVE_LOOPS",
+    "VICTORY_NORM_ONCE_L1",
+    "VICTORY_GUARD_SPLIT_SEARCH",
     "VICTORY_DEVMEM_BITMAP",
     "VICTORY_TEX_FEEDBACK",
     "VICTORY_DESC_HEAP",
@@ -116,11 +130,15 @@ const KEYED: &[&str] = &[
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
+    "VICTORY_LANE_EXACT_LOOPS",
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
     // `0`: a lane read into an SGPR stays inside its lane guard (`emitter/scalar_uniform.rs`).
     "VICTORY_SGPR_UNIFORM",
+    // `0`: `v_mov vN, sK` + `v_readfirstlane` is a shuffle again (`emitter/readfirst_mov.rs`); `1`: loop-limit hit counter (`emitter/loop_count.rs`).
+    "VICTORY_READFIRST_MOV",
+    "VICTORY_LOOP_LIMIT_COUNT",
     // `0`: a region switching to whole-wave mode keeps its per-lane `s_cbranch_execz` (`emitter/whole_wave.rs`).
     "VICTORY_WHOLE_WAVE_SKIP",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
@@ -131,10 +149,24 @@ const KEYED: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
+    // `0`: an `offen`-only access through a structured view (stamped stride > a dword) is bounded by its byte length too (`emitter/load_bounds.rs`).
+    "VICTORY_BOUNDS_STRUCT_OFFEN",
+    // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
+    "VICTORY_UNTAGGED",
+    // `1`: MUBUF typed accesses convert by the stamped format code (`emitter/typed_format.rs`).
+    "VICTORY_TYPED_FORMAT",
+    // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
+    "VICTORY_TYPED_OUTLINE",
+    "VICTORY_TYPED_HOIST",
+    "VICTORY_TYPED_UNSWITCH",
+    "VICTORY_TYPED_UNSWITCH_MAX",
+    "VICTORY_TYPED_UNSWITCH_CODES",
+    "VICTORY_TYPED_UNSWITCH_MIN",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",
+    "VICTORY_SMEM_WHOLE",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
     "VICTORY_SPILL_LANES",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
@@ -152,8 +184,16 @@ const KEYED: &[&str] = &[
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
+    // `0`: v_mad_f32/madak/madmk/mad_legacy are fused (`Fma`), not product rounded then add (`emitter/mad_unfused.rs`).
+    "VICTORY_MAD_UNFUSED",
+    // `0`: v_cvt_rpi_i32_f32 rounds half to even, not `floor(x + 0.5)` (`emitter/trans.rs`).
+    "VICTORY_CVT_RPI",
+    // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
+    "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
+    // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     "VICTORY_GATHER",
+    "VICTORY_NAN_MINMAX",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).
     "VICTORY_CMP_MASK_ZERO",
     // `0`: a guarded carry-out (`v_add_co_u32`, `_co_ci_`, `v_mad_u64_u32`) keeps the old mask bit there too.
@@ -244,6 +284,7 @@ fn reason(error: Error) -> String {
     match &error {
         Error::Unsupported { offset, what } => format!("{what} at {offset:#x} has no SPIR-V form"),
         Error::Invalid(why) => format!("spirv-val: {why}"),
+        Error::Panicked(why) => format!("translator panic: {why}"),
         Error::Shader(e) => e.to_string(),
     }
 }

@@ -29,7 +29,7 @@ pub(super) fn uav_first_mip(view: &[u32]) -> u32 {
 /// Computes `(first_byte_offset, view_byte_size, element_stride)` for a D3D12
 /// SRV (`unordered = false`) or UAV (`unordered = true`) buffer view descriptor.
 /// Returns `(0, total_size_u32, 0)` for non-buffer views or unknown formats.
-pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u32, u32) {
+pub(crate) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64) -> (u64, u32, u32) {
     if desc.len() < 9 || desc[1] != 1 {
         return (0, total_size.min(u64::from(u32::MAX)) as u32, 0);
     }
@@ -38,11 +38,14 @@ pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64)
     } else {
         (4usize, desc[6], desc[7], desc[8])
     };
+    let mut typed_dxgi = 0;
     let element = if stride > 0 {
         u64::from(stride)
     } else if flags & 1 != 0 {
         4
     } else {
+        note_typed_format(unordered, desc[0]);
+        typed_dxgi = desc[0];
         crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
     };
     if element == 0 {
@@ -65,6 +68,36 @@ pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64)
     (
         offset,
         byte_size.min(u64::from(u32::MAX)) as u32,
-        element.min(u64::from(u32::MAX)) as u32,
+        // `VICTORY_TYPED_FORMAT=1`: a typed view of sub-dword channels adds its format code.
+        super::typed_format::tag_stride(element.min(u64::from(u32::MAX)) as u32, typed_dxgi),
     )
+}
+
+/// Census of typed buffer views by DXGI format (once per format and side, `info`): the translator
+/// reads every `buffer_load_format_*` as whole dwords per channel (`emitter/buffer_access.rs`), which
+/// is wrong for a view of 16-bit channels (`R16G16_UINT` read by `buffer_load_format_xy` would give
+/// one packed dword and a zero). b13's `PS_Textured_Eight` light-cluster LUT is such a candidate:
+/// read the `typed buffer view: format seen` lines for sub-dword channel formats (DXGI 33..=40,
+/// 54..=59, 61..=65, 85/86 and 115).
+fn note_typed_format(unordered: bool, dxgi: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let (word, bit) = (usize::from(unordered) * 2 + usize::from(dxgi >= 64), 1u64 << (dxgi & 63));
+    if dxgi >= 128 || SEEN[word].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let element = crate::resource::element(dxgi).map(|(bytes, _)| bytes);
+    let code = super::typed_format::code_of_dxgi(dxgi);
+    tracing::info!(dxgi, unordered, element_bytes = ?element, code, stamped = code != 0 && super::typed_format::enabled(), "typed buffer view: format seen");
+}
+
+/// The element stride stamped into a constant-buffer view's `word6` (`VICTORY_CBV_STRIDE`, default 16,
+/// `=0` the old zero). A D3D12 constant buffer is an array of 16-byte vectors; the console's V# says so,
+/// and a shader indexing it with `buffer_load_dword ... idxen` (`CS_MaterialTilesInitial`'s class
+/// table: element `3 * class + 2`, `offset:4`, 48 bytes per class) scales the index by that stride.
+/// With 0 the emitter fell back to the access width (4 bytes for a dword load), so every class read
+/// the wrong dword (b18: the 768-byte table at `+0x16a0` showed `stride=0`).
+pub(crate) fn cbv_stride() -> u32 {
+    static STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STRIDE.get_or_init(|| std::env::var("VICTORY_CBV_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
 }

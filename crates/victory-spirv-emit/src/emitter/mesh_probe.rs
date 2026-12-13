@@ -52,7 +52,7 @@ pub const SLOT: u32 = 61;
 /// Program buckets in the counter buffer.
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
-pub const WORDS: u32 = 192;
+pub const WORDS: u32 = 196;
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.

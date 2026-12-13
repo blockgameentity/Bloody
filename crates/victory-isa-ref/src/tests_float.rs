@@ -341,6 +341,11 @@ fn float_median_of_three() {
     // A NaN is dropped by minNum/maxNum, so it is never the median unless it
     // is in every operand.
     assert_eq!(med3(Op::VMed3F32, f32::from_bits(NAN), 1.0, 2.0), 1.0);
+    // With a NaN the ISA gives `v_min3_f32`, the smallest number, wherever the NaN sits
+    // (vodka `Lower::med3`; a plain median would give 1.0, 2.0 and 1.0 here).
+    assert_eq!(med3(Op::VMed3F32, 0.0, 1.0, f32::from_bits(NAN)), 0.0);
+    assert_eq!(med3(Op::VMed3F32, f32::from_bits(NAN), 2.0, 1.0), 1.0);
+    assert_eq!(med3(Op::VMed3F32, 2.0, f32::from_bits(NAN), 1.0), 1.0);
     assert!(
         med3(
             Op::VMed3F32,
@@ -350,6 +355,11 @@ fn float_median_of_three() {
         )
         .is_nan()
     );
+    // A NaN in any slot makes it min3 of the rest (ISA manual V_MED3_F32).
+    let nan = f32::from_bits(NAN);
+    assert_eq!(med3(Op::VMed3F32, 1.0, 5.0, nan), 1.0);
+    assert_eq!(med3(Op::VMed3F32, 5.0, nan, 1.0), 1.0);
+    assert_eq!(med3(Op::VMed3F32, nan, 5.0, 1.0), 1.0);
     // -0.0 sorts below +0.0 throughout.
     assert_eq!(
         med3(Op::VMed3F32, -0.0, 0.0, 1.0).to_bits(),

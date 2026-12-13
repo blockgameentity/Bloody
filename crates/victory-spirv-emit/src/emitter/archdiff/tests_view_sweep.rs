@@ -53,10 +53,13 @@ fn shape(class: &str) -> String {
     out
 }
 
-/// Runs `f` with the switch forced to `on` on this thread.
+/// Runs `f` with the switch forced to `on` on this thread. `ARCHDIFF_TABLE_REACH=1` also forces
+/// `VICTORY_TABLE_REACH` on the on side (the sweep then compares the guard form with the reach form).
 fn side<T>(on: bool, f: impl FnOnce() -> T) -> T {
     force(Some(on));
+    crate::emitter::table_reach::force(Some(on && std::env::var_os("ARCHDIFF_TABLE_REACH").is_some_and(|v| v == "1")));
     let out = f();
+    crate::emitter::table_reach::force(None);
     force(None);
     out
 }

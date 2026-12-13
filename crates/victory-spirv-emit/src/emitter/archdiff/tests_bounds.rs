@@ -13,7 +13,7 @@ use crate::emitter::smem_bounds::SmemMode;
 use super::run::{self, Verdict};
 
 /// Non-zero data, so a zero in a register can only come from the range check.
-const DATA: [u32; 8] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888];
+pub(super) const DATA: [u32; 8] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888];
 
 fn program(body: &[u32]) -> NativeProgram {
     let mut words = vec![
@@ -51,7 +51,7 @@ fn program(body: &[u32]) -> NativeProgram {
 
 /// `v2 = tid << shift`, then the MUBUF `op` into `v[4:]` at `v2` (offen, or
 /// idxen when `idx`), constant `offset`, `soffset` an inline constant (0x80 = 0).
-fn mubuf(op: u32, shift: u32, idx: bool, offset: u32, soffset: u32) -> NativeProgram {
+pub(super) fn mubuf(op: u32, shift: u32, idx: bool, offset: u32, soffset: u32) -> NativeProgram {
     let mode = if idx { 1 << 13 } else { 1 << 12 };
     program(&[
         0x3404_0080 | shift, // v_lshlrev_b32 v2, shift, v0
@@ -204,7 +204,8 @@ fn view_direct_keeps_every_bounded_answer() {
         assert_eq!(failures_off, failures_on, "load bounds {on} smem {smem:?}");
         assert_eq!(agreed_off, agreed_on);
     }
-    // The default scalar path takes the bound: no guarded call left.
+    // The scalar path takes the bound: no guarded call left (loads unbounded by length).
+    crate::emitter::load_bounds::force(Some(false));
     let cases = [
         ("s_buffer_load_dwordx4", false, true),
         ("s_buffer_load_dwordx4", true, false),
@@ -223,6 +224,7 @@ fn view_direct_keeps_every_bounded_answer() {
         let c = super::tests_view_census::cost(&t.spirv).expect("parses");
         assert_eq!(c.guarded > 0, want, "op {op} view direct {side}: {c:?}");
     }
+    crate::emitter::load_bounds::force(None);
 }
 
 #[test]

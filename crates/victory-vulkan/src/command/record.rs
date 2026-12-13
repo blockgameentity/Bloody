@@ -310,7 +310,7 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
 impl Barrier {
 
     /// The image barrier this states, for the image case.
-    fn image_barrier(self) -> Option<vk::ImageMemoryBarrier2<'static>> {
+    pub(crate) fn image_barrier(self) -> Option<vk::ImageMemoryBarrier2<'static>> {
         match self {
             Barrier::Image {
                 image,
@@ -332,7 +332,11 @@ impl Barrier {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
-                    .subresource_range(whole_of(aspect)),
+                    .subresource_range({
+                        // Passes over sub-views of this image (mips, slices) make its transitions cover them all.
+                        let (mips, layers) = crate::target_layout::barrier_extent(image);
+                        whole_of(aspect).level_count(mips).layer_count(layers)
+                    }),
             ),
             Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => None,
         }
@@ -468,6 +472,7 @@ impl<'a> Pool<'a> {
                 mesh_pipeline: std::cell::Cell::new(false),
                 compute_pipeline: std::cell::Cell::new(false),
                 heap_compute: std::cell::Cell::new(false),
+                fold: std::cell::Cell::new(None),
                 index_buffer: std::cell::Cell::new(false),
             })
             .collect())
@@ -512,6 +517,8 @@ pub struct CommandBuffer<'a> {
     /// Whether the bound compute pipeline is a heap pipeline (no layout; its
     /// block comes by push data, `desc_heap::pipeline`).
     pub(crate) heap_compute: std::cell::Cell<bool>,
+    /// The folded sibling of the bound compute pipeline (`crate::wg_fold`), if it has one.
+    pub(crate) fold: std::cell::Cell<Option<crate::wg_fold::Bound>>,
     /// Whether an index buffer has been bound in this recording.
     pub(crate) index_buffer: std::cell::Cell<bool>,
 }
@@ -530,6 +537,7 @@ impl<'a> CommandBuffer<'a> {
             mesh_pipeline: std::cell::Cell::new(false),
             compute_pipeline: std::cell::Cell::new(false),
                 heap_compute: std::cell::Cell::new(false),
+                fold: std::cell::Cell::new(None),
             index_buffer: std::cell::Cell::new(false),
         }
     }
@@ -576,6 +584,7 @@ impl<'a> CommandBuffer<'a> {
         self.mesh_pipeline.set(false);
         self.compute_pipeline.set(false);
         self.heap_compute.set(false);
+        self.fold.set(None);
         self.index_buffer.set(false);
         Ok(())
     }
@@ -692,6 +701,12 @@ impl CommandBuffer<'_> {
         self.compute_pipeline.set(c);
         if bind_point == vk::PipelineBindPoint::COMPUTE {
             self.heap_compute.set(pipeline != vk::Pipeline::null() && crate::desc_heap::pipeline::is_heap(pipeline));
+            self.fold.set(
+                (pipeline != vk::Pipeline::null() && layout != vk::PipelineLayout::null())
+                    .then(|| crate::wg_fold::lookup(pipeline))
+                    .flatten()
+                    .map(|binding| crate::wg_fold::Bound { binding, base: pipeline, layout, on_folded: false }),
+            );
         }
         if pipeline == vk::Pipeline::null() {
             super::null_bind::bound(bind_point);

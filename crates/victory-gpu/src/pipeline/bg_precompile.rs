@@ -59,7 +59,7 @@ fn worker_count(job_count: usize) -> usize {
         return n.min(job_count.max(1));
     }
     let avail = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (avail / 4).clamp(1, 4).min(job_count.max(1))
+    super::bg_policy::default_threads(avail).min(job_count.max(1))
 }
 
 fn set_idle_priority() {
@@ -146,18 +146,29 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
     // Containers translated or refused (cache hits and duplicates are not counted).
     let done = AtomicUsize::new(0);
     let seen = Mutex::new(FxHashSet::default());
-    // [translated, already_cached, refused, duplicate_or_corrupt]
-    let counts = [const { AtomicUsize::new(0) }; 4];
+    // [translated, already_cached, refused, duplicate_or_corrupt, left_out_by_policy, deferred]
+    let counts = [const { AtomicUsize::new(0) }; 6];
+    let policy = super::bg_policy::policy();
+    let all = policy == super::bg_policy::Policy::All;
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let spec_possible = super::bg_policy::speculation_possible(policy, cores);
+    let book = if all { Default::default() } else { super::bg_policy::load_book() };
+    // Non-book containers (job indexes) waiting for `speculation_now_live`.
+    let deferred = Mutex::new(Vec::<usize>::new());
 
     tracing::info!(
         total,
         threads,
+        policy = ?policy,
+        book = book.len(),
+        speculative = spec_possible,
         archive = %archive.display(),
         "background shader precompilation started"
     );
 
     std::thread::scope(|s| {
         let (next, done, seen, counts, jobs) = (&next, &done, &seen, &counts, &jobs);
+        let (book, deferred) = (&book, &deferred);
         for worker_idx in 0..threads {
             let _ = std::thread::Builder::new()
                 .name(format!("bg-precompile-{worker_idx}"))
@@ -172,7 +183,25 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
                         if super::hot_translate::serve_one() {
                             continue;
                         }
+                        let mut from_deferred = false;
                         let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let idx = if idx < jobs.len() {
+                            idx
+                        } else if let Some(i) = deferred.lock().pop() {
+                            from_deferred = true;
+                            i
+                        } else {
+                            break;
+                        };
+                        if from_deferred {
+                            // Only after the books: wait for a quiet, roomy machine.
+                            while !super::bg_policy::speculation_now_live(policy) {
+                                if status.stop_requested() {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
+                        }
                         let Some(job) = jobs.get(idx) else {
                             break;
                         };
@@ -185,6 +214,17 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
                         if !seen.lock().insert(hash.clone()) {
                             counts[3].fetch_add(1, Ordering::Relaxed);
                             status.advance(1);
+                            continue;
+                        }
+                        if !all && !from_deferred && !book.contains(&hash) {
+                            seen.lock().remove(&hash);
+                            if spec_possible {
+                                counts[5].fetch_add(1, Ordering::Relaxed);
+                                deferred.lock().push(idx);
+                            } else {
+                                counts[4].fetch_add(1, Ordering::Relaxed);
+                                status.advance(1);
+                            }
                             continue;
                         }
                         // Fast path: skip already-cached entries immediately without
@@ -242,6 +282,8 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
         cached = counts[1].load(Ordering::Relaxed),
         refused = counts[2].load(Ordering::Relaxed),
         skipped = counts[3].load(Ordering::Relaxed),
+        left_out_by_policy = counts[4].load(Ordering::Relaxed),
+        deferred = counts[5].load(Ordering::Relaxed),
         stopped_early = status.stop_requested(),
         threads,
         ms = began.elapsed().as_millis() as u64,

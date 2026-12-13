@@ -143,6 +143,7 @@ fn open_pass_close_barriers_and_clear_pre_barrier_avoid_all_commands() {
                 width: 64,
                 height: 64,
             },
+            ..Default::default()
         };
         let closed = open.close_barriers();
         assert_eq!(closed.len(), 1);

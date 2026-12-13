@@ -209,6 +209,8 @@ pub(crate) struct Census {
     pub(crate) layouts: Vec<Layout>,
     /// Raw blocks logged so far (G-buffer-shaped ones).
     shown: u32,
+    /// Distinct pairs taken per layout (`tail_end`): each layout has its own budget of [`MOST`].
+    taken: FxHashMap<usize, usize>,
 }
 
 impl Census {
@@ -242,7 +244,38 @@ impl Census {
     }
 }
 
+impl Census {
+    /// Whether the layout ending at `tail_end` is settled or has used its budget of [`MOST`] pairs.
+    pub(crate) fn layout_done(&self, tail_end: usize) -> bool {
+        self.taken.get(&tail_end).copied().unwrap_or(0) >= MOST
+            || self.layouts.iter().any(|l| l.tail_end == tail_end && l.verdict.is_some())
+    }
+
+    /// This layout will get no more pairs: its verdict is final (a proof, or `Unproven`), the others wait on.
+    pub(crate) fn finish_layout(&mut self, tail_end: usize) -> (Vec<String>, Vec<(usize, Verdict)>) {
+        let Some(layout) = self.layouts.iter_mut().find(|l| l.tail_end == tail_end && l.verdict.is_none()) else {
+            return (Vec::new(), Vec::new());
+        };
+        let verdict = layout.decide(true);
+        let lines = layout.summary();
+        layout.verdict = Some(verdict.clone());
+        (lines, vec![(tail_end, verdict)])
+    }
+}
+
 static CENSUS: parking_lot::Mutex<Option<Census>> = parking_lot::Mutex::new(None);
+
+/// Each block layout has its own budget of [`MOST`] pairs (default). The old single budget of 2048 was
+/// used up at boot by 2044 vertex-layout UI pairs (b21: all before 09:12:37.38, 0 multi-target), so the
+/// mesh layout (`0x170`, every G-buffer pipeline of the title) was never looked at and kept every channel.
+/// `VICTORY_CENSUS_PER_LAYOUT=0` = the old shared budget.
+fn per_layout_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CENSUS_PER_LAYOUT").map_or(true, |v| v != "0"))
+}
+
+/// Pairs over all layouts at most (bounds the boot cost whatever the layouts).
+const TOTAL: usize = 8192;
 
 /// Whether the census runs (`VICTORY_WRITE_MASK_CENSUS=0` turns it off).
 fn census_on() -> bool {
@@ -289,7 +322,12 @@ pub(crate) fn census(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool, 
     let known = {
         let mut guard = CENSUS.lock();
         let census = guard.get_or_insert_with(Census::default);
-        if census.seen.len() >= MOST || !census.seen.insert(key) {
+        if per_layout_on() {
+            if census.seen.len() >= TOTAL || census.layout_done(tail_end) || !census.seen.insert(key) {
+                return;
+            }
+            *census.taken.entry(tail_end).or_default() += 1;
+        } else if census.seen.len() >= MOST || !census.seen.insert(key) {
             return;
         }
         census.masks.get(&ptr).copied()
@@ -301,8 +339,14 @@ pub(crate) fn census(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool, 
     let census = guard.get_or_insert_with(Census::default);
     census.masks.insert(ptr, mask);
     let Some(mask) = mask else { return };
-    let last = census.seen.len() >= MOST;
-    let (lines, verdicts) = census.add(&words, tail_end, mask, last);
+    let per_layout = per_layout_on();
+    let last = !per_layout && census.seen.len() >= MOST;
+    let (mut lines, mut verdicts) = census.add(&words, tail_end, mask, last);
+    if per_layout && census.taken.get(&tail_end).copied().unwrap_or(0) >= MOST {
+        let (more_lines, more_verdicts) = census.finish_layout(tail_end);
+        lines.extend(more_lines);
+        verdicts.extend(more_verdicts);
+    }
     // A few G-buffer-shaped blocks whole (four targets or more): what a reader
     // checks the census against.
     if targets(mask) >= 4 && census.shown < 6 {

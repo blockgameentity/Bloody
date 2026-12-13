@@ -99,6 +99,7 @@ impl<'a> Emitter<'a> {
                         NormKind::Block(ir_idx) => {
                             self.returned = false;
                             self.diagrams.clear();
+                            self.bool_loads.clear();
                             self.block_body(b, ir_idx);
                         }
                         NormKind::SetExitVar { var_idx, val } => {
@@ -158,7 +159,9 @@ impl<'a> Emitter<'a> {
                             let past = b.ugt(self.types.bool_, all, cap);
                             over = b.logical_or(self.types.bool_, over, past);
                         }
-                        let merge_b = b.at(self.target_label(lp.eff_merge));
+                        let eff_merge = lp.eff_merge;
+                        self.count_loop_limit(b, over, h);
+                        let merge_b = b.at(self.target_label(eff_merge));
                         b.branch_conditional(over, merge_b, header_b);
                     } else {
                         b.branch(header_b);

@@ -170,6 +170,30 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             inv.prev = inv.current;
             inv.current = o[0];
             hooks.label(o[0]);
+            // `SIM_LABEL_LOG=<label>:<var>,<var>@<invocation>[#<first>]`: the named variables of that
+            // invocation each time it enters the block (tests only; a loop header's trip values).
+            #[cfg(test)]
+            if let Ok(spec) = std::env::var("SIM_LABEL_LOG") {
+                let parse = |s: &str| -> Option<(u32, Vec<u32>, usize)> {
+                    let (head, at) = s.split_once('@')?;
+                    let (l, vars) = head.split_once(':')?;
+                    Some((l.parse().ok()?, vars.split(',').filter_map(|v| v.parse().ok()).collect(), if at == "*" { usize::MAX } else { at.parse().ok()? }))
+                };
+                if let Some((label, vars, at)) = parse(&spec)
+                    && label == o[0]
+                    && (at == inv.index || at == usize::MAX)
+                {
+                    let shown: Vec<String> = vars
+                        .iter()
+                        .map(|v| match inv.vars.get(v) {
+                            Some(Val::Int(x)) => format!("%{v}={x:#x}"),
+                            Some(Val::Bool(x)) => format!("%{v}={x}"),
+                            _ => format!("%{v}=?"),
+                        })
+                        .collect();
+                    println!("    label {label} inv {} steps {}: {}", inv.index, inv.steps, shown.join(" "));
+                }
+            }
         }
         // Variables inside the function: declared where they are.
         59 => {

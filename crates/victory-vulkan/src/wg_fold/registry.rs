@@ -1,0 +1,64 @@
+//! Which compute pipelines have a folded sibling.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ash::vk::{self, Handle};
+use parking_lot::RwLock;
+
+use crate::pipeline::Pipeline;
+
+struct Entry {
+    k: u32,
+    folded: Pipeline,
+}
+
+static ANY: AtomicBool = AtomicBool::new(false);
+
+fn map() -> &'static RwLock<HashMap<u64, Entry>> {
+    static M: std::sync::OnceLock<RwLock<HashMap<u64, Entry>>> = std::sync::OnceLock::new();
+    M.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// What a bind of a base pipeline needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub k: u32,
+    pub folded: vk::Pipeline,
+}
+
+/// A compute pipeline with a folded sibling, bound in a command buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct Bound {
+    pub binding: Binding,
+    pub base: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    /// Whether the sibling is the pipeline bound now (the base is, at a bind).
+    pub on_folded: bool,
+}
+
+/// Makes `folded` (which runs `k` workgroups of `base` per workgroup) the direct-dispatch form of
+/// `base`. It lives until `base` is dropped ([`forget`]).
+pub fn register(base: vk::Pipeline, folded: Pipeline, k: u32) {
+    super::PIPELINES.fetch_add(1, Ordering::Relaxed);
+    map().write().insert(base.as_raw(), Entry { k, folded });
+    ANY.store(true, Ordering::Release);
+}
+
+/// The folded sibling of `base`, if it has one.
+pub fn lookup(base: vk::Pipeline) -> Option<Binding> {
+    if !ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    map().read().get(&base.as_raw()).map(|e| Binding { k: e.k, folded: e.folded.handle() })
+}
+
+/// Drops `base`'s sibling (its handle may be reused by the driver).
+pub fn forget(base: vk::Pipeline) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    // Dropped after the lock is released: the sibling's own drop comes back here.
+    let gone = map().write().remove(&base.as_raw());
+    drop(gone);
+}

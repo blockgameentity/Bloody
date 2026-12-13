@@ -92,12 +92,16 @@ fn borrow(lane: Lane) -> Option<Job> {
         let Some(pool) = existing(donor) else {
             continue;
         };
-        let Some(stuck_ms) = lane_borrow::stuck_for(donor, now) else {
+        let stuck = lane_borrow::stuck_for(donor, now);
+        let mut queue = pool.queue.lock();
+        if stuck.is_none() && !lane_borrow::backlogged(queue.cheap_len(), lane_borrow::backlog_threshold()) {
+            continue;
+        }
+        let stuck_ms = stuck.unwrap_or(0);
+        let Some(job) = queue.pop_cheap() else {
             continue;
         };
-        let Some(job) = pool.queue.lock().pop_cheap() else {
-            continue;
-        };
+        drop(queue);
         lane_borrow::borrowed(lane, donor, stuck_ms);
         return Some(job);
     }
@@ -131,10 +135,20 @@ fn start(lane: Lane) -> &'static Pool {
                 if matches!(lane, Lane::Warm | Lane::Background) {
                     set_idle_priority();
                 }
+                let mut borrowed_last = false;
                 loop {
                     let job = {
                         let mut queue = pool.queue.lock();
                         loop {
+                            // A backlog is drained without the idle poll between jobs.
+                            if borrowed_last
+                                && borrows
+                                && queue.len() == 0
+                                && let Some(job) = MutexGuard::unlocked(&mut queue, || borrow(lane))
+                            {
+                                break (job, None);
+                            }
+                            borrowed_last = false;
                             if compute_lane && COMPUTE_HOLD.load(Ordering::Acquire) > 0 {
                                 pool.ready
                                     .wait_for(&mut queue, std::time::Duration::from_millis(50));
@@ -168,6 +182,7 @@ fn start(lane: Lane) -> &'static Pool {
                                 && queue.len() == 0
                                 && let Some(job) = MutexGuard::unlocked(&mut queue, || borrow(lane))
                             {
+                                borrowed_last = true;
                                 break (job, None);
                             }
                         }

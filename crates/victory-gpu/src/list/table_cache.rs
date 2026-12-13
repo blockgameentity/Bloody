@@ -86,10 +86,22 @@ pub(crate) fn bump_texture(key: usize) {
     super::table_shared::bump_key(key);
 }
 
+static LOG_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("table_log");
+
+fn keep_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_LOG").is_some_and(|v| v == "1"))
+}
+
 fn log(start: u64, end: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    let mut log = LOG.write();
+    // Only the per-list caches read this log. With the shared cache (default) a write took a global
+    // RwLock write per descriptor the title creates (b15: 3.3M `bump_range`); `VICTORY_TABLE_LOG=1` keeps it.
+    if super::table_shared::enabled() && !keep_log() {
+        return;
+    }
+    let mut log = LOG_LOCK.write(&LOG);
     let g = TABLE_STAMP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if log.len() >= LOG_MOST {
         log.pop_front();
@@ -139,6 +151,11 @@ fn overlaps(log: &VecDeque<(u64, u64, u64)>, table: u64, end: u64, since: u64) -
     if hit { Err(&MISSES_WRITTEN) } else { Ok(()) }
 }
 
+/// Zero slots met by table scans (never written or freed: a shader reading one gets the table's
+/// own bytes unless `VICTORY_UNTAGGED` says otherwise), and scans cut short at foreign data.
+static UNTAGGED_ZERO: AtomicU64 = AtomicU64::new(0);
+static UNTAGGED_FOREIGN: AtomicU64 = AtomicU64::new(0);
+
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("hit", &HITS),
@@ -147,6 +164,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("miss_old", &MISSES_OLD),
         ("bump_range", &BUMPS_RANGE),
         ("bump_all", &BUMPS_ALL),
+        ("untagged_zero_slots", &UNTAGGED_ZERO),
+        ("untagged_foreign_stops", &UNTAGGED_FOREIGN),
     ] {
         out.push((format!("table_cache.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -242,29 +261,35 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     };
     // Check if slot 0..3 looks like a descriptor table before scanning.
     let is_table = (0..max_slots.min(4))
-        .any(|i| crate::descriptor::view(table_host + i * 32).is_some());
+        .any(|i| crate::descriptor::is_view(table_host + i * 32));
     dump_table(table_host, table_host + max_slots * 32);
     if !is_table {
         return Scanned { settled: true, len: max_slots };
     }
     let mut settled = true;
     let mut len = max_slots;
+    let mut zeros = 0u64;
     for i in 0..max_slots {
         let slot_addr = table_host + i * 32;
         // SAFETY: `slot_addr..slot_addr + 32` is readable (`max_slots_at`).
         let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
         if words[0] != 0x4549_5676 {
             if words == [0; 3] {
+                zeros += 1;
                 continue;
             }
             // Stop at the first non-zero non-descriptor slot so a small table
             // never walks into adjacent floats or guest objects.
             len = i + 1;
+            UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
             break;
         }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
         }
+    }
+    if zeros != 0 {
+        UNTAGGED_ZERO.fetch_add(zeros, Ordering::Relaxed);
     }
     Scanned { settled, len }
 }

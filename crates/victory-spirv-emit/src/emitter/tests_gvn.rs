@@ -230,3 +230,13 @@ fn an_smem_read_is_never_numbered_against_a_vector_load() {
     assert_eq!(smem_copies(|_, r2| vec![(r2, r2 + 1)]), 0);
     assert_eq!(smem_copies(|r1, _| vec![(r1, r1 + 1)]), 0);
 }
+
+#[test]
+fn the_typed_format_resolve_is_a_table_call_unless_switched_off() {
+    use super::memory_guard::HelperFns;
+    let h = HelperFns { format_word: Some(Id(900)), ..HelperFns::default() };
+    assert!(Roles::of(&h).table.contains(&900), "numbered and hoisted like resolve_table");
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_GVN_FORMAT", "0") };
+    assert!(!Roles::of(&h).table.contains(&900), "=0 keeps the old numbering");
+}

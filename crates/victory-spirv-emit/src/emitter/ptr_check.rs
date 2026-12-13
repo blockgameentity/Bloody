@@ -222,6 +222,15 @@ impl<'a> Emitter<'a> {
         b.call(self.types.bool_, fn_id, &[base, offset, span_id])
     }
 
+    /// `VICTORY_GUARD_SPLIT_SEARCH=1` (off by default, keyed: the driver-side cost of a rarely taken call is unmeasured; `=0`/unset = the loop inside `ptr_check_admits`): the binary search is
+    /// the module's one `ptr_check_search` function, never inlined ([`super::inline_auto`] and
+    /// [`super::inline_loops`] skip it by name). Not for `Inline` helpers (mesh: a `DontInline` call returned junk
+    /// to host subgroups 1-3 there, see `helper_control`).
+    pub(super) fn split_search(&self) -> bool {
+        use victory_spirv::enums::function_control::DONT_INLINE;
+        self.helper_control() == DONT_INLINE && std::env::var("VICTORY_GUARD_SPLIT_SEARCH").as_deref() == Ok("1")
+    }
+
     /// Emits the body of the per-module `ptr_check_admits` helper `OpFunction`.
     pub(crate) fn emit_ptr_check_admits_fn(&mut self, b: &mut Builder, fn_id: Id) {
         let bool_ = self.types.bool_;
@@ -302,6 +311,41 @@ impl<'a> Emitter<'a> {
 
         b.label(slow_label);
         self.block = slow_label;
+        if self.split_search() {
+            // Only the hot-range miss (a few percent of accesses) calls the one outlined `ptr_check_search`; the
+            // loop is not in this body, so a driver that inlines `ptr_check_admits` at every guarded access
+            // duplicates ~30 instructions there, not the 82-line loop too.
+            let count_at = b.constant_u32(COUNT_AT);
+            let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
+            let count = b.load_aligned(count_ty, count_ptr, 4);
+            let most = b.constant_u32(MAX_RANGES);
+            let over = b.ugt(bool_, count, most);
+            let used = b.select(count_ty, over, most, count);
+            let two = b.constant_u32(2);
+            let has_more = b.ugt(bool_, used, two);
+            let (call_label, call_done) = (b.reserve_label().label, b.reserve_label().label);
+            let (call_block, call_done_block) = (b.at(call_label), b.at(call_done));
+            b.selection_merge(call_done_block, 0);
+            b.branch_conditional(has_more, call_block, call_done_block);
+            b.label(call_label);
+            self.block = call_label;
+            let fn_id = *self.helpers.search.get_or_insert_with(|| b.id());
+            let found = b.call(bool_, fn_id, &[current, addr, end, used]);
+            b.store(admitted, found);
+            b.branch(call_done_block);
+            b.label(call_done);
+            self.block = call_done;
+            b.branch(search_done_block);
+            b.label(search_done_label);
+            self.block = search_done_label;
+            b.branch(merge_block);
+            b.label(merge_label);
+            self.block = merge_label;
+            let result = b.load(bool_, admitted);
+            b.return_value(result);
+            b.end_function(function);
+            return;
+        }
         let count_at = b.constant_u32(COUNT_AT);
         let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
         let count = b.load_aligned(count_ty, count_ptr, 4);

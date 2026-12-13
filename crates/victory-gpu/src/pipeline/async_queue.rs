@@ -72,14 +72,14 @@ impl QueuedJob {
         self.priority >> 24 >= DEFERRED_TIER
     }
 
-    fn score(&self, bound_first: bool, deferred_last: bool) -> (bool, bool, usize, usize, u64) {
+    fn score(&self, bound_first: bool, deferred_last: bool) -> (bool, bool, bool, usize, usize, u64) {
         let tier = self.priority >> 24;
         let size = self.priority & ((1 << 24) - 1);
         let urgency = self
             .urgency
             .as_ref()
             .map_or(0, |b| b.load(Ordering::Relaxed).min(MAX_URGENCY) as usize);
-        (deferred_last && self.deferred(), bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
+        (cheap_first() && !self.cheap, deferred_last && self.deferred(), bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
     }
 }
 
@@ -92,6 +92,15 @@ impl QueuedJob {
 pub(super) fn deferred_last() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DEFERRED_LAST").is_some_and(|v| v == "1"))
+}
+
+/// Two-level priority inside a lane: cache-hit builds (`cheap`: in the book and
+/// not on the slow list) before cold ones, whatever their tier. `b14`: 901
+/// waited pipelines summed 4342 s of queue vs 405 s of work, ms-long hits behind
+/// 4-18 s cold compiles. `VICTORY_CHEAP_FIRST=0` = scored order only.
+pub(super) fn cheap_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_CHEAP_FIRST").is_some_and(|v| v == "0"))
 }
 
 #[derive(Default)]
@@ -153,6 +162,11 @@ impl Queue {
         if let Some(last) = self.jobs.last_mut() {
             last.cheap = cheap;
         }
+    }
+
+    /// Cheap jobs (no permit job) waiting: what an idle worker of another lane could take.
+    pub(super) fn cheap_len(&self) -> usize {
+        self.jobs.iter().filter(|e| e.cheap && !e.needs_permit).count()
     }
 
     /// The best-scored cheap job (no permit job), for a worker of another lane.
@@ -408,6 +422,27 @@ mod tests {
         // The default keeps bound-first over tier for asked-for deferred jobs.
         let default = run(false);
         assert!(default.iter().position(|t| *t == "rt-resolve-bound") < default.iter().position(|t| *t == "lighting-primed"));
+    }
+
+    #[test]
+    fn cheap_hits_are_served_before_cold_builds_of_a_better_tier() {
+        let _serial = crate::test_serial::lock();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut q = Queue::default();
+        let push = |q: &mut Queue, priority: usize, cheap: bool, tag: &str| {
+            let (order, tag) = (Arc::clone(&order), tag.to_owned());
+            q.push_graphics(priority, None, cheap, Box::new(move || order.lock().push(tag)));
+        };
+        push(&mut q, 100, false, "cold-small");
+        push(&mut q, 3_000_000, true, "hit-gbuffer");
+        push(&mut q, 20_000_000, true, "hit-secondary");
+        drain(&mut q);
+        let got = order.lock().clone();
+        if cheap_first() {
+            assert_eq!(got, ["hit-gbuffer", "hit-secondary", "cold-small"]);
+        } else {
+            assert_eq!(got, ["cold-small", "hit-gbuffer", "hit-secondary"]);
+        }
     }
 
     #[test]

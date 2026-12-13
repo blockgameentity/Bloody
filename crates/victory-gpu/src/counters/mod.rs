@@ -20,6 +20,7 @@
 
 mod dump;
 pub mod hist;
+pub mod lockstat;
 pub mod memory;
 mod smaps;
 #[cfg(windows)]
@@ -86,13 +87,27 @@ pub enum Stage {
     /// `table_cache::stamp_table`: one root table scan, every slot (memo hits
     /// included; `stamp` times only the slots that go the whole way).
     TableStamp,
+    /// `gpu_detile::try_detile_gpu`: source resolve, tables, and the `run_detile` call.
+    GpuDetile,
+    /// ... of which `victory_vulkan::detile::run_detile`: the runner lock, views and sets, recording and `vkQueueSubmit2`.
+    DetileRun,
+    /// `placed_texture_cached`: the `PLACED_SLOTS` lookup and its hazard/target checks (b17: ~480 ms/frame of `bind_placed` was in no timer).
+    PlacedCached,
+    /// `make_placed_texture`: `sampled_placed_view`, the image and view of a placed texture (holds `texture`).
+    PlacedView,
+    /// ... `record_slot_view` + `update_sampled_raw`: writing the Set 1 descriptor.
+    SlotBind,
+    /// ... `note_bound_slot` (the owning target's slot list, under `TARGETS`).
+    NoteBound,
+    /// ... the `PLACED_SLOTS` entry insert and `placed_volatile::made`.
+    PlacedMap,
 }
 
-const STAGES: usize = 24;
+const STAGES: usize = 31;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
     "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
-    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp",
+    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run", "placed_cached", "placed_view", "slot_bind", "note_bound", "placed_map",
 ];
 /// Rows of thread names kept; the last row is shared by every thread past the
 /// others and is dumped as [`OVERFLOW_NAME`]. (64 was too few: a world load
@@ -210,6 +225,13 @@ pub fn import_gone(bytes: u64) {
     IMPORTS.gone.fetch_add(1, Relaxed);
     IMPORTS.gone_bytes.fetch_add(bytes, Relaxed);
 }
+/// `n` slices populated before a host-pointer import (`prefault`).
+pub fn prefault(n: u64) {
+    PREFAULT_SLICES.fetch_add(n, Relaxed);
+    PREFAULT_CALLS.fetch_add(1, Relaxed);
+}
+static PREFAULT_SLICES: AtomicU64 = AtomicU64::new(0);
+static PREFAULT_CALLS: AtomicU64 = AtomicU64::new(0);
 pub fn import_hit() {
     IMPORT_HITS.fetch_add(1, Relaxed);
 }
@@ -258,6 +280,15 @@ pub static SAMPLED_RING: Ring = Ring::new((PLACED_BASE - 1) as u64);
 
 static HEAP_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static HEAP_NONZERO: AtomicU64 = AtomicU64::new(0);
+static HEAP_SWEEP_N: AtomicU64 = AtomicU64::new(0);
+static HEAP_SWEEP_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_SWEEP_B: AtomicU64 = AtomicU64::new(0);
+/// The `heap-sweep` thread stamped `n` descriptors in `us` (`VICTORY_HEAP_SWEEP_ASYNC=1`).
+pub fn heap_sweep_async(n: u64, us: u64) {
+    HEAP_SWEEP_N.fetch_add(n, Relaxed);
+    HEAP_SWEEP_US.fetch_add(us, Relaxed);
+    HEAP_SWEEP_B.fetch_add(1, Relaxed);
+}
 static HEAP_COUNT: AtomicU64 = AtomicU64::new(0);
 static HEAP_START: AtomicU64 = AtomicU64::new(0);
 
@@ -308,10 +339,18 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     IMPORTS.fields("import", &mut out);
     out.push(("import.hits".into(), IMPORT_HITS.load(Relaxed)));
+    out.push(("import.prefault_calls".into(), PREFAULT_CALLS.load(Relaxed)));
+    out.push(("import.prefault_slices".into(), PREFAULT_SLICES.load(Relaxed)));
     let null = victory_vulkan::command::null_bind::counts();
     out.push(("null_binds.graphics".into(), null[0]));
     out.push(("null_binds.compute".into(), null[1]));
     out.push(("stamp.calls".into(), STAMP_CALLS.iter().map(|c| c.0.load(Relaxed)).sum()));
+    out.extend(victory_core::pagecache::fields());
+    victory_vulkan::waitstat::fields(&mut out);
+    let (batches, textures, pool_wait_us) = victory_vulkan::detile::batch_stats();
+    out.push(("detile_batch.batches".into(), batches));
+    out.push(("detile_batch.textures".into(), textures));
+    out.push(("detile_batch.pool_wait_us".into(), pool_wait_us));
     IMAGES.fields("image", &mut out);
     PLACED_RING.fields("placed", &mut out);
     SAMPLED_RING.fields("sampled", &mut out);
@@ -319,9 +358,15 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("heap.count".into(), HEAP_COUNT.load(Relaxed)));
     out.push(("heap.written_high".into(), HEAP_WRITTEN.load(Relaxed)));
     out.push(("heap.nonzero_high".into(), HEAP_NONZERO.load(Relaxed)));
+    out.push(("heap.sweep_async.descriptors".into(), HEAP_SWEEP_N.load(Relaxed)));
+    out.push(("heap.sweep_async.us".into(), HEAP_SWEEP_US.load(Relaxed)));
+    out.push(("heap.sweep_async.batches".into(), HEAP_SWEEP_B.load(Relaxed)));
     let (deferred, at_once) = crate::fence_async::counts();
     out.push(("fence_async.deferred".into(), deferred));
     out.push(("fence_async.at_once".into(), at_once));
+    for (name, n) in crate::fence::counts() {
+        out.push((format!("fence.{name}"), n));
+    }
     for (name, n) in crate::record::xqueue::counts() {
         out.push((format!("xqueue.{name}"), n));
     }

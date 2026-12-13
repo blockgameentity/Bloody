@@ -57,7 +57,7 @@ impl Report {
                 Err(Error::Unsupported { what, .. }) => {
                     *self.gaps.entry(what.to_owned()).or_default() += 1;
                 }
-                Err(Error::Invalid(why)) => {
+                Err(Error::Invalid(why)) | Err(Error::Panicked(why)) => {
                     *self.invalid.entry(why).or_default() += 1;
                 }
                 Err(Error::Shader(e)) => {
@@ -117,6 +117,7 @@ pub fn outcome(program: &NativeProgram) -> Outcome {
             Outcome::Unsupported(format!("{what} at {offset:#x}"))
         }
         Err(Error::Invalid(why)) => Outcome::Invalid(why),
+        Err(Error::Panicked(why)) => Outcome::Invalid(format!("translator panic: {why}")),
         Err(Error::Shader(e)) => Outcome::Earlier(e.to_string()),
     }
 }

@@ -404,6 +404,17 @@ impl<P> Model<P> {
         self.queues.get(&queue).is_some_and(Queue::busy)
     }
 
+    /// Where `queue` stands on each lane (what a `Signal` made now would
+    /// follow), or `None` while a submission, a hold or a backlog makes it
+    /// unknown.
+    pub fn position(&self, queue: QueueId) -> Option<Point> {
+        match self.queues.get(&queue) {
+            None => Some([0, 0]),
+            Some(q) if q.busy() => None,
+            Some(q) => Some(q.pos),
+        }
+    }
+
     /// Whether any queue holds or has a backlog.
     pub fn any_backlog(&self) -> bool {
         self.queues.values().any(|q| q.hold.is_some() || !q.backlog.is_empty())

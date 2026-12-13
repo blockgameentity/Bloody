@@ -93,7 +93,13 @@ impl Lane {
             Lane::Background => "background",
             Lane::Warm => "warm",
         };
-        super::async_workers::configured(key).unwrap_or_else(|| self.default_workers())
+        super::async_workers::configured(key).unwrap_or_else(|| {
+            let base = self.default_workers();
+            match self {
+                Lane::FastGraphics | Lane::Graphics | Lane::Compute => super::async_workers::scaled(base),
+                _ => base,
+            }
+        })
     }
 
     fn default_workers(self) -> usize {

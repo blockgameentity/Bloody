@@ -301,6 +301,9 @@ pub fn load(options: &Options, paths: &crate::soak_paths::RunPaths, log_file: &O
 
 /// `VICTORY_DUMP_AT` for `--dump-at`: `settled`, or `t:60,90` for timed dumps.
 fn dump_at_env(options: &Options) -> Option<String> {
+    if options.dump_at_world {
+        return Some("world".to_owned());
+    }
     if options.dump_at_settled {
         return Some("settled".to_owned());
     }

@@ -19,6 +19,9 @@ use parking_lot::Mutex;
 
 use crate::shader::{MAX_FILE, sources};
 
+/// Worker ids are unique across files (a dead worker's `in_flight` entry must not be overwritten).
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
 /// Default time box of one translation, seconds.
 pub const DEFAULT_MAX_S: u64 = 60;
 
@@ -80,10 +83,28 @@ struct Shared {
     in_flight: Mutex<HashMap<usize, (String, Instant)>>,
 }
 
-fn translate(bytes: &[u8]) -> Result<bool, ()> {
-    victory_shaders::fast_cache::precompile_container(bytes)
-        .map(|was_there| !was_there)
-        .map_err(|_| ())
+/// Translates one container; a panic anywhere in it is an `Err` (the reason), never a dead worker.
+pub(crate) fn translate(bytes: &[u8]) -> Result<bool, String> {
+    translate_with(|| victory_shaders::fast_cache::precompile_container(bytes))
+}
+
+pub(crate) fn translate_with(f: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r.map(|was_there| !was_there),
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned());
+            Err(format!("translator panic: {}", msg.unwrap_or_else(|| "non-string panic".into())))
+        }
+    }
+}
+
+/// Decrements the active-worker count however the worker ends (a panic outside `translate` included).
+struct ActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Translates the wanted containers of every file under `paths`.
@@ -112,13 +133,14 @@ pub fn run(paths: &[std::path::PathBuf], s: Settings) -> Outcome {
             let jobs = Arc::new(sources(data));
             let next = Arc::new(AtomicUsize::new(0));
             let workers = s.threads.min(jobs.len());
-            for id in 0..workers {
+            for _ in 0..workers {
                 shared.active.fetch_add(1, Ordering::AcqRel);
                 let (shared, s, jobs, next) =
                     (Arc::clone(&shared), Arc::clone(&s), Arc::clone(&jobs), Arc::clone(&next));
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 std::thread::spawn(move || {
+                    let _active = ActiveGuard(&shared.active);
                     work(id, &shared, &s, &jobs, &next, began);
-                    shared.active.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             wait(&shared, &s, &next, jobs.len(), &mut skipped);
@@ -167,7 +189,10 @@ fn work(
         let which = match translate(&bytes) {
             Ok(true) => 0,
             Ok(false) => 1,
-            Err(()) => 2,
+            Err(why) => {
+                println!("warm-up      refused {hash}: {why}");
+                2
+            }
         };
         let took = sh.in_flight.lock().remove(&id).map_or(0.0, |(_, t)| t.elapsed().as_secs_f64());
         if took >= 10.0 {
@@ -179,6 +204,7 @@ fn work(
 
 fn wait(sh: &Shared, s: &Settings, next: &AtomicUsize, total: usize, skipped: &mut HashSet<String>) {
     let max = Duration::from_secs(s.max_s);
+    let (mut beat, mut beat_at, mut beat_count) = (Instant::now(), 0usize, 0usize);
     loop {
         let taken = next.load(Ordering::Relaxed) >= total || sh.counts[3].load(Ordering::Relaxed) > 0;
         let active = sh.active.load(Ordering::Acquire);
@@ -202,6 +228,14 @@ fn wait(sh: &Shared, s: &Settings, next: &AtomicUsize, total: usize, skipped: &m
             }
             return;
         }
+        // The harness stops a warm that prints nothing for VICTORY_WARM_STALL_MIN: say so while it moves.
+        let done: usize = sh.counts.iter().take(3).map(|c| c.load(Ordering::Relaxed)).sum();
+        if beat.elapsed() >= Duration::from_secs(30) {
+            if done != beat_count || taken != (beat_at != 0) {
+                println!("warm-up      {done} shaders translated so far, {} running", active);
+            }
+            (beat, beat_at, beat_count) = (Instant::now(), usize::from(taken), done);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -216,6 +250,50 @@ mod tests {
         assert!(!may_go_on(true, 3, 2), "one worker is still inside its box");
         assert!(may_go_on(true, 3, 3), "every remaining worker is stuck");
         assert!(may_go_on(true, 0, 0));
+    }
+
+    #[test]
+    fn a_translation_that_panics_is_a_refusal_with_its_message() {
+        let r = translate_with(|| panic!("index out of bounds: the len is 39 but the index is 58"));
+        assert_eq!(r, Err("translator panic: index out of bounds: the len is 39 but the index is 58".to_owned()));
+        assert_eq!(translate_with(|| Ok(false)), Ok(true), "the thread goes on: not there before = translated now");
+    }
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            active: AtomicUsize::new(0),
+            counts: Default::default(),
+            done: Mutex::new(HashSet::new()),
+            kept: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[test]
+    fn a_worker_that_dies_does_not_leave_the_caller_waiting() {
+        let sh = shared();
+        let s = Settings { all: true, wanted: HashSet::new(), needed: Default::default(), limit: None, threads: 2, max_s: 0 };
+        let next = AtomicUsize::new(3);
+        for _ in 0..2 {
+            sh.active.fetch_add(1, Ordering::AcqRel);
+        }
+        // One worker dies holding an in-flight entry, the other finishes: with `max_s == 0`
+        // (no time box) the old code waited for ever on the count the dead one never lowered.
+        let dead = Arc::clone(&sh);
+        let h = std::thread::spawn(move || {
+            let _active = ActiveGuard(&dead.active);
+            dead.in_flight.lock().insert(7, ("dead".into(), Instant::now()));
+            panic!("worker bug outside translate");
+        });
+        assert!(h.join().is_err());
+        sh.active.fetch_sub(1, Ordering::AcqRel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sh2 = Arc::clone(&sh);
+        std::thread::spawn(move || {
+            wait(&sh2, &s, &next, 3, &mut HashSet::new());
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("wait() returned");
     }
 
     #[test]

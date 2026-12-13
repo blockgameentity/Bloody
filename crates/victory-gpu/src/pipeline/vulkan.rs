@@ -280,11 +280,18 @@ pub(crate) fn bind_for(
                     let critical = is_critical_graphics_shaders(&shaders);
                     let class = graphics_class_for_shaders(&shaders);
                     let shaders_bytes: usize = shaders.iter().map(|s| s.container().len()).sum();
+                    // Its parts exist (a prefetch or an earlier pipeline made them): a link, so
+                    // it goes to the front of the fast lane (`VICTORY_STORE_FASTPATH=0` = off).
+                    let parts_ready = super::store_prefetch::fastpath()
+                        && super::linked::parts_ready(&shaders, &super::topology::of(topology), &elements, dual);
+                    if parts_ready {
+                        super::store_prefetch::note_front();
+                    }
                     let job = Box::new(move || {
                         let complete = slot_job.completion();
                         build_async(slot_job, shaders, color, depth, topology, elements, dual, initial_lane, complete);
                     });
-                    if post_or_present || lighting_or_sky || (non_mesh && critical) {
+                    if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready {
                         super::async_make::submit_front(job);
                     } else {
                         // Scored by class and size, and by how many draws the
@@ -373,15 +380,29 @@ fn build_async(
     lane: super::async_make::Lane,
     complete: made::Complete,
 ) {
+    // A worker has it: a submission may wait for it (`Slot::wait_for_mode`).
+    slot.set_running(true);
+    let _unwind = super::unwind::RefuseOnUnwind {
+        id: super::waits::id_of(&slot),
+        set_refused: { let s = Arc::clone(&slot); move || s.cell.set(None).is_ok() },
+    };
     let spirv_bytes = combined_spirv_len(&shaders);
     let is_mesh = shaders
         .iter()
         .any(|s| s.stage == "mesh" || s.stage == "amplification");
     let class = graphics_class_for_shaders(&shaders);
-    if let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class) {
+    let entry = super::hot_pipelines::Entry::graphics(&shaders, &color, depth, topology, &elements, dual);
+    let cheap = super::known_hot::contains(&entry);
+    // Every part is made already: this build is a link, whatever the shaders weigh, so it stays
+    // on the lane it is on instead of queueing again behind the compiles of a bigger tier.
+    let parts_ready = super::store_prefetch::fastpath()
+        && super::linked::parts_ready(&shaders, &super::topology::of(topology), &elements, dual);
+    if !parts_ready
+        && let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class)
+    {
         let priority = super::async_make::graphics_priority(class, spirv_bytes);
         let blocked = Arc::clone(&slot.blocked);
-        let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
+        slot.set_running(false);
         super::async_make::submit_graphics(
             next_lane,
             priority,
@@ -395,12 +416,18 @@ fn build_async(
     }
     let began = std::time::Instant::now();
     // One build at a time while the driver answers `VK_ERROR_UNKNOWN` (`driver_gate`).
-    let gate = super::driver_gate::enter();
+    // Known hits get their own small gate while a storm lasts.
+    let gate = super::driver_gate::enter(cheap);
     super::driver_retry::clear();
+    let compile_began = std::time::Instant::now();
     let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
     drop(gate);
-    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let ok = made.is_some();
+    if ok {
+        // A compile that took seconds is not a cheap hit next run (`slow_list`).
+        super::slow_list::note(&entry.format(), compile_began.elapsed());
+    }
+    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     let mut complete = Some(complete);
     if !ok && made::retry_after_refusal(&slot, &shaders, || drop(complete.take())) {
         // Asked again by the first bind after the backoff (`Slot::begin`).
@@ -613,6 +640,33 @@ pub(super) fn warm(
     dual: bool,
 ) -> bool {
     make(shaders, color, depth, topology, elements, combined_spirv_len(shaders), dual).is_some()
+}
+
+/// Makes the linked parts of one graphics pipeline now, on the calling thread, and keeps them
+/// in the run's part maps without linking anything (`super::store_prefetch`). `true` when
+/// every part exists.
+pub(super) fn prefetch(
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+    elements: &[(u32, u32, u32)],
+    dual: bool,
+) -> bool {
+    let Some(queue) = crate::record::shared() else { return false };
+    let device = queue.device();
+    if !super::linked::enabled() {
+        return false;
+    }
+    let fallback = victory_shader::emit::mesh_fallback();
+    let mesh_enabled = fallback
+        || (device.extensions.mesh_shader && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0"));
+    if unsupported_graphics_stage(shaders, mesh_enabled).is_some() {
+        return false;
+    }
+    let Some(layout) = layout_with_sets(device, shaders) else { return false };
+    let shape = super::topology::of(topology);
+    super::linked::prefetch(device, layout, shaders, color, depth, &shape, elements, dual)
 }
 
 /// The pipeline a title pipeline's containers make, or `None`.

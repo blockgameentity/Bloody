@@ -65,8 +65,18 @@ pub(crate) struct HelperFns {
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
     pub resolve_bounds: Option<Id>,
+    /// `resolve_table_bounds` named by the root parameter block slot, not by a loaded table address
+    /// (`VICTORY_BOUNDS_ROOT`, [`super::load_bounds`]): constant operands, so `gvn` numbers the calls.
+    pub resolve_bounds_root: Option<Id>,
     pub resolve_write: Option<Id>,
     pub texbuf: Option<Id>,
+    pub format_word: Option<Id>,
+    /// `VICTORY_TYPED_FORMAT`: per-channel decode / encode helpers ([`super::typed_format_fns`]).
+    pub typed_dec: Option<Id>,
+    pub typed_enc: Option<Id>,
+    /// `VICTORY_TYPED_OUTLINE`: whole converting accesses, keyed `(bounded, d16, channels)` ([`super::typed_format_outline`]).
+    pub typed_ld: [Option<Id>; 16],
+    pub typed_st: [Option<Id>; 16],
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,
@@ -313,7 +323,8 @@ impl<'a> Emitter<'a> {
         let store_in_bounds = b.logical_and(self.types.bool_, end_nz, len_ok);
         let bounds_ok = if bounded { store_in_bounds } else { b.logical_or(self.types.bool_, allow_fallback, store_in_bounds) };
         let bounded_dev = b.select(u64_, bounds_ok, dev_addr, zero64);
-        let fallback_addr = b.select(u64_, allow_fallback, table_u64, zero64);
+        let untagged = self.untagged_base(b, base, table_off, table_u64);
+        let fallback_addr = b.select(u64_, allow_fallback, untagged, zero64);
         let chosen = b.select(u64_, is_view, bounded_dev, fallback_addr);
         b.store(out_var, chosen);
         b.branch(merge_block);
@@ -327,6 +338,7 @@ impl<'a> Emitter<'a> {
 
     /// Emits whichever helper functions `main` called, after `main` ends.
     pub(crate) fn emit_helper_functions(&mut self, b: &mut Builder) {
+        self.emit_typed_outlined_fns(b);
         // Emit guarded_load / guarded_store first because their bodies may
         // lazily request `admits` and `refused` helpers.
         let loads = self.helpers.guarded_load;
@@ -357,7 +369,10 @@ impl<'a> Emitter<'a> {
             self.emit_resolve_stride_fn(b, id);
         }
         if let Some(id) = self.helpers.resolve_bounds {
-            self.emit_resolve_bounds_fn(b, id);
+            self.emit_resolve_bounds_fn(b, id, false);
+        }
+        if let Some(id) = self.helpers.resolve_bounds_root {
+            self.emit_resolve_bounds_fn(b, id, true);
         }
         if let Some(id) = self.helpers.resolve_load_stride {
             self.emit_resolve_load_stride_fn(b, id);
@@ -366,6 +381,15 @@ impl<'a> Emitter<'a> {
         self.emit_resolve_view_fn(b);
         self.emit_root_reach_fn(b);
         self.emit_ptr_check_reach_fn(b);
+        if let Some(id) = self.helpers.format_word {
+            self.emit_format_fn(b, id);
+        }
+        if let Some(id) = self.helpers.typed_dec {
+            self.emit_typed_dec_fn(b, id);
+        }
+        if let Some(id) = self.helpers.typed_enc {
+            self.emit_typed_enc_fn(b, id);
+        }
         if let Some(id) = self.helpers.texbuf {
             self.emit_texbuf_fn(b, id);
         }
@@ -373,7 +397,7 @@ impl<'a> Emitter<'a> {
         if let Some(id) = helpers.admits {
             self.emit_ptr_check_admits_fn(b, id);
         }
-        if let Some(id) = helpers.search {
+        if let Some(id) = self.helpers.search {
             self.emit_ptr_check_search_fn(b, id);
         }
         if let Some(id) = helpers.refused {

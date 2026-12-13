@@ -88,6 +88,38 @@ fn part(
     got
 }
 
+/// Who is asking for the parts of a pipeline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A build for a bind: the part is made if nobody has (a compile on a miss).
+    Make,
+    /// The boot prefetch: a part is made only from the binary store, on the calling thread. A
+    /// store miss leaves the slot untouched (not a refusal for the run: the bind that needs
+    /// the part makes it), and a made part is entered into the slot only if it is still empty.
+    Prefetch,
+}
+
+/// [`part`] for `mode`.
+fn part_for(
+    mode: Mode,
+    parts: &'static OnceLock<Parts>,
+    key: String,
+    init: impl FnOnce() -> Option<Arc<Part>>,
+) -> Option<Arc<Part>> {
+    if mode == Mode::Make {
+        return part(parts, key, init);
+    }
+    let held = slot(parts, key);
+    if let Some(got) = held.get() {
+        return got.clone();
+    }
+    let made = victory_vulkan::pipeline_binary::store_only(init);
+    if made.is_some() {
+        let _ = held.set(made.clone());
+    }
+    made
+}
+
 /// What a linked pipeline was made from: its parts, kept for an optimised
 /// relink of the same parts, and their stages for the frame dump.
 pub(super) struct Linked {
@@ -156,9 +188,13 @@ fn made(what: &str, shader: &str, part: Result<Part, String>) -> Option<Arc<Part
             "a {what} part was compiled: it was not in the pipeline cache"
         );
     }
+    // A store-only create (the prefetch) that missed is not a refusal: nothing is logged or noted.
+    let missed = part.is_err() && victory_vulkan::pipeline_binary::take_store_miss();
     part.map_err(|e| {
-        super::driver_retry::note(&e);
-        tracing::warn!(%e, shader, "a {what} library was refused")
+        if !missed {
+            super::driver_retry::note(&e);
+            tracing::warn!(%e, shader, "a {what} library was refused");
+        }
     })
     .ok()
     .map(Arc::new)
@@ -179,6 +215,79 @@ pub(super) fn make(
     elements: &[(u32, u32, u32)],
     dual: bool,
 ) -> Option<(Pipeline, Linked)> {
+    let Gathered { parts, pre_idx, frag_idx } = gather(Mode::Make, device, layout, shaders, color, depth, shape, elements, dual)?;
+    link_parts(device, layout, shaders, parts, pre_idx, frag_idx)
+}
+
+/// [`make`] without the link: every part a pipeline of this shape is linked from, made now on
+/// the calling thread (an import from the binary store with `VICTORY_PIPELINE_STORE=binary`)
+/// and kept in the run's part maps, so the bind that needs them only links
+/// (`super::store_prefetch`). `true` when every part exists.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefetch(
+    device: &Device,
+    layout: &Layout,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    shape: &super::topology::Topology,
+    elements: &[(u32, u32, u32)],
+    dual: bool,
+) -> bool {
+    gather(Mode::Prefetch, device, layout, shaders, color, depth, shape, elements, dual).is_some()
+}
+
+/// The keys of the pre-rasterization and fragment parts of a VS+PS (or MS+PS) pipeline, as
+/// [`gather`] looks them up; `None` for a shape that is not linked.
+fn shader_part_keys(shaders: &[Arc<Shader>], shape: &super::topology::Topology, elements: &[(u32, u32, u32)], dual: bool) -> Option<(String, String)> {
+    if shaders.len() != 2 {
+        return None;
+    }
+    let ps = shaders.iter().find(|s| s.stage == "pixel")?;
+    let pre = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
+        format!("mesh|{}", ms.hash())
+    } else {
+        let vs = shaders.iter().find(|s| s.stage == "vertex")?;
+        // Keyed like the whole pipeline on the integer attributes (`vulkan::key_with_vertex`).
+        let ints = super::vertex_layout::integer_inputs(elements);
+        let count = if ints == 0 { 0 } else { elements.len() };
+        format!("{}|{}|{ints:x}|{count}", vs.hash(), shape.rects)
+    };
+    let fragment = if dual { format!("{}|dual", ps.hash()) } else { ps.hash().to_owned() };
+    Some((pre, fragment))
+}
+
+/// Whether the pre-rasterization and fragment parts of this pipeline already exist, so building
+/// the pipeline is a link and not a compile or an import (`VICTORY_STORE_FASTPATH`).
+pub(super) fn parts_ready(shaders: &[Arc<Shader>], shape: &super::topology::Topology, elements: &[(u32, u32, u32)], dual: bool) -> bool {
+    let Some((pre, fragment)) = shader_part_keys(shaders, shape, elements, dual) else { return false };
+    let done = |parts: &'static OnceLock<Parts>, key: &str| {
+        parts
+            .get()
+            .and_then(|m| m.lock().get(key).cloned())
+            .is_some_and(|slot| matches!(slot.get(), Some(Some(_))))
+    };
+    done(&PRE, &pre) && done(&FRAGMENT, &fragment)
+}
+
+struct Gathered {
+    parts: Vec<Arc<Part>>,
+    pre_idx: usize,
+    frag_idx: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather(
+    mode: Mode,
+    device: &Device,
+    layout: &Layout,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    shape: &super::topology::Topology,
+    elements: &[(u32, u32, u32)],
+    dual: bool,
+) -> Option<Gathered> {
     if !library::missing(device).is_empty() {
         return None;
     }
@@ -191,10 +300,11 @@ pub(super) fn make(
         return None;
     }
     let ps = shaders.iter().find(|s| s.stage == "pixel")?;
+    let (pre_key, fragment_key) = shader_part_keys(shaders, shape, elements, dual)?;
     let (vertex_input, pre) = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
         // Mesh graphics pipelines have no vertex-input library (3-part GPL:
         // pre-rasterization mesh + fragment shader + fragment output).
-        let pre = part(&PRE, format!("mesh|{}", ms.hash()), || {
+        let pre = part_for(mode, &PRE, pre_key, || {
             let translation = translation(ms, &[])?;
             made(
                 "pre-rasterization",
@@ -209,20 +319,17 @@ pub(super) fn make(
         // The topology's class, as the whole pipeline names it (`vulkan::make`):
         // a rectangle list is a triangle list into the stage that completes it.
         let class = victory_vulkan::translate::topology(shape.vulkan).ok();
-        let vertex_input = part(&VERTEX_INPUT, format!("{class:?}"), || {
+        let vertex_input = part_for(mode, &VERTEX_INPUT, format!("{class:?}"), || {
             made(
                 "vertex-input",
                 "",
                 library::vertex_input(device, class, cache!(device)).map(Part::bare),
             )
         })?;
-        // Keyed like the whole pipeline on the integer attributes
-        // (`vulkan::key_with_vertex`): a retyped module is another part.
         let ints = super::vertex_layout::integer_inputs(elements);
-        let count = if ints == 0 { 0 } else { elements.len() };
-        let pre = part(
+        let pre = part_for(mode,
             &PRE,
-            format!("{}|{rects}|{ints:x}|{count}", vs.hash()),
+            pre_key,
             || {
                 let translation = translation(vs, elements)?;
                 let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
@@ -239,12 +346,7 @@ pub(super) fn make(
     };
     // The dual-source variant is another module (`super::dual_source`), so another part;
     // every other pixel shader keeps the plain hash as its key.
-    let fragment_key = if dual {
-        format!("{}|dual", ps.hash())
-    } else {
-        ps.hash().to_owned()
-    };
-    let fragment = part(&FRAGMENT, fragment_key, || {
+    let fragment = part_for(mode, &FRAGMENT, fragment_key, || {
         let mut translation = translation(ps, &[])?;
         if let Some(spirv) = dual
             .then(|| super::dual_source::pixel(ps.hash(), &translation.spirv))
@@ -268,7 +370,7 @@ pub(super) fn make(
         .map(|&bits| victory_vulkan::stream::handles::format(bits))
         .collect();
     let depth_format = depth.map(victory_vulkan::stream::handles::format);
-    let output = part(&OUTPUT, format!("{color:?}|{depth:?}"), || {
+    let output = part_for(mode, &OUTPUT, format!("{color:?}|{depth:?}"), || {
         let part = library::fragment_output(device, &formats, depth_format, cache!(device));
         made(
             "fragment-output",
@@ -285,6 +387,18 @@ pub(super) fn make(
     let frag_idx = parts.len();
     parts.push(fragment);
     parts.push(output);
+    Some(Gathered { parts, pre_idx, frag_idx })
+}
+
+/// The pipeline linked from the parts [`gather`] found.
+fn link_parts(
+    device: &Device,
+    layout: &Layout,
+    shaders: &[Arc<Shader>],
+    parts: Vec<Arc<Part>>,
+    pre_idx: usize,
+    frag_idx: usize,
+) -> Option<(Pipeline, Linked)> {
     let part_refs: Vec<&Pipeline> = parts.iter().map(|p| &p.pipeline).collect();
     let big = parts.iter().any(|p| p.big);
     let optimized = library::optimized();
@@ -339,4 +453,62 @@ pub(super) fn make(
 pub(super) fn relinks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !library::optimized() && library::relink_enabled())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shaders(vs_stage: &'static str) -> Vec<Arc<Shader>> {
+        vec![
+            super::super::test_shader_with_hash(vs_stage, "aaaaaaaaaaaaaaaa"),
+            super::super::test_shader_with_hash("pixel", "bbbbbbbbbbbbbbbb"),
+        ]
+    }
+
+    #[test]
+    fn part_keys_name_the_shader_rects_and_the_dual_variant() {
+        let _serial = crate::test_serial::lock();
+        let plain = super::super::topology::of(4);
+        let (pre, frag) = shader_part_keys(&shaders("vertex"), &plain, &[], false).unwrap();
+        assert_eq!((pre.as_str(), frag.as_str()), ("aaaaaaaaaaaaaaaa|false|0|0", "bbbbbbbbbbbbbbbb"));
+        let (_, dual) = shader_part_keys(&shaders("vertex"), &plain, &[], true).unwrap();
+        assert_eq!(dual, "bbbbbbbbbbbbbbbb|dual");
+        let (mesh, _) = shader_part_keys(&shaders("mesh"), &plain, &[], false).unwrap();
+        assert_eq!(mesh, "mesh|aaaaaaaaaaaaaaaa");
+    }
+
+    #[test]
+    fn a_shape_that_is_not_linked_has_no_part_keys_and_is_never_ready() {
+        let _serial = crate::test_serial::lock();
+        let plain = super::super::topology::of(4);
+        let one = vec![super::super::test_shader_with_hash("pixel", "bbbbbbbbbbbbbbbb")];
+        assert!(shader_part_keys(&one, &plain, &[], false).is_none());
+        assert!(!parts_ready(&one, &plain, &[], false));
+        assert!(!parts_ready(&shaders("vertex"), &plain, &[], false), "nothing made yet");
+    }
+
+    #[test]
+    fn a_refused_or_untouched_slot_is_not_a_ready_part() {
+        let _serial = crate::test_serial::lock();
+        let plain = super::super::topology::of(4);
+        let pair = vec![
+            super::super::test_shader_with_hash("vertex", "cccccccccccccccc"),
+            super::super::test_shader_with_hash("pixel", "dddddddddddddddd"),
+        ];
+        let (pre, frag) = shader_part_keys(&pair, &plain, &[], false).unwrap();
+        // A refused part (`None`) is an initialised slot and not a ready part.
+        let _ = slot(&PRE, pre).set(None);
+        let _ = slot(&FRAGMENT, frag).set(None);
+        assert!(!parts_ready(&pair, &plain, &[], false));
+        // A slot a prefetch left alone (a store miss) is empty, not ready either.
+        let other = vec![
+            super::super::test_shader_with_hash("vertex", "eeeeeeeeeeeeeeee"),
+            super::super::test_shader_with_hash("pixel", "ffffffffffffffff"),
+        ];
+        let (pre, frag) = shader_part_keys(&other, &plain, &[], false).unwrap();
+        slot(&PRE, pre);
+        slot(&FRAGMENT, frag);
+        assert!(!parts_ready(&other, &plain, &[], false));
+    }
 }

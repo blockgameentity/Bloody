@@ -257,7 +257,10 @@ pub(crate) fn depth_uav_twin_copy(resource: This) -> Vec<DepthCopy> {
 }
 
 /// Builds a [`DepthCopy`] for a cross-format depth-to-depth copy (e.g.
-/// `D32_SFLOAT_S8_UINT` -> `D32_SFLOAT`, DXGI 19 -> 39) at mip 0 / layer 0.
+/// `D32_SFLOAT_S8_UINT` -> `D32_SFLOAT`, DXGI 19 -> 39) of the given `(mip, slice)`
+/// of each side: the source's depth plane at that subresource is sampled into the
+/// destination's attachment view of its own (`attach::sub_view`).
+/// `VICTORY_TARGET_SUBVIEWS=0` = only mip 0 / slice 0 of single-subresource images.
 pub(crate) fn cross_format_depth_copy(
     src: This,
     dst: This,
@@ -267,27 +270,44 @@ pub(crate) fn cross_format_depth_copy(
     dst_offset: (u32, u32),
     extent: (u32, u32),
 ) -> Option<DepthCopy> {
-    if src_sub != (0, 0) || dst_sub != (0, 0) {
+    let subviews = victory_vulkan::clear_area::subviews_enabled();
+    if !subviews && (src_sub != (0, 0) || dst_sub != (0, 0)) {
         return None;
     }
-    let targets = TARGETS.lock();
-    let map = targets.as_ref()?;
-    let from = map.get(&(src as usize))?;
-    let to = map.get(&(dst as usize))?;
-    if !from.image.is_depth() || !to.image.is_depth() {
+    let queue = crate::record::shared()?;
+    let mut targets = TARGETS.lock();
+    let map = targets.as_mut()?;
+    let (src_image, src_format, src_view) = {
+        let from = map.get_mut(&(src as usize))?;
+        if !from.image.is_depth() {
+            return None;
+        }
+        let view = if src_sub == (0, 0) {
+            from.depth_view.as_ref().unwrap_or(&from.view).raw()
+        } else {
+            super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
+        };
+        (from.image.raw(), from.image.format_bits(), view)
+    };
+    let to = map.get_mut(&(dst as usize))?;
+    if !to.image.is_depth() {
         return None;
     }
     let to_desc = to.image.description();
-    if to_desc.mip_levels() != 1 || to_desc.array_layers() != 1 {
-        return None;
-    }
-    let src_view = from.depth_view.as_ref().unwrap_or(&from.view).raw();
+    let dst_view = if dst_sub == (0, 0) {
+        if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
+            return None;
+        }
+        to.view.raw()
+    } else {
+        super::attach::sub_view(queue.device(), to, dst_sub.0, dst_sub.1, false)?
+    };
     Some(DepthCopy {
-        src_image: handles::image(from.image.raw()),
+        src_image: handles::image(src_image),
         src_view: handles::image_view(src_view),
-        src_format: handles::format(from.image.format_bits()),
+        src_format: handles::format(src_format),
         dst_image: handles::image(to.image.raw()),
-        dst_view: handles::image_view(to.view.raw()),
+        dst_view: handles::image_view(dst_view),
         dst_format: handles::format(to.image.format_bits()),
         src_offset,
         dst_offset,

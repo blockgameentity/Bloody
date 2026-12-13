@@ -50,6 +50,20 @@ Results at `b04b761e` + this branch: all 175 mapped programs translate and valid
 | `ordered_views` (10 builds of `PS_PedTexturedCutOutTint_Zero`) | declares the three glc UAVs of the POPS section rasterizer-ordered | General rule: in a pixel program with `LOAD_COLLISION_WAVEID` (RSRC2 bit 25, these 10 alone), the glc image accesses between the ordered-section entry and `MSG_ORDERED_PS_DONE` go in a fragment-interlock critical section (`VK_EXT_fragment_shader_interlock`, available back to Pascal on NVIDIA). Not built: nothing in the codebase uses interlock yet. | b (pending) | `code_patch/pops.rs` notes the section is unordered today |
 | `whole` (151 programs: `WaveWide`, `LanePairs`, `ConsoleBranches`, `WaveWideMade`, `LocalWaves`) | their per-program choice of a wave64-on-wave32 form | The general equivalent is the exact plan, chosen by program shape (`lane_exact::exact_wanted`). The default gives it to programs the old plan refuses or that have no loop. `VICTORY_LANE_EXACT=all` gives it to every 64-thread program with a collective. | a/b (general, wider coverage behind a switch) | `VICTORY_LANE_EXACT=all ARCHDIFF_VODKA=whole`: 34 of 34 rows; every 64-thread one is "exact" with 0 loops/scalar stores in skip-free regions (e.g. `CS_IrradianceCache_Shade`, `CS_Gather`, `TV_Tiled_LocalLights`, `CS_GenerateShaderBinOffsets` fc788bafe4e1a25e with only 2 lane-count hazards left). The tiled shadows (128/256 threads) keep their skips. `CS_ProjDecalResolve_Scalarized` 05f9df04655dd2d4 is refused under `=all` (a per-lane descriptor) but translates by default. **Live A/B wanted.** |
 
+### Tiled-lighting chain and general rules (vodka HEAD 1891845, 2026-12-13; full notes in the session's `vodka-lighting.md`)
+
+| vodka rule | what theirs does | ours | status | evidence |
+|---|---|---|---|---|
+| `replace:compute` `CS_GenerateMaterialMasks` f0c91b4d (ours 8a807bf7) | speed rewrite; writes the class twin `matClass/65535` (`+30/+60/+90` for wet/water/env when `cb5696+0x3c & 2`), sky store 1.0 when `depth == 0` or the tile flag image (read only if `cb+0x9d8 != 0`) is set | the title's own code, translated; same outputs | a | `mm-bits.md`: archdiff native == translated, alphas 0..0.99 |
+| `replace:vertex` x4 `VS_TiledLighting` | zero-GS rectangle expansion; culled tile = `position.xy` NaN, `z = d * 0x37800080` | the title's VS translated, rect expansion in `rect_gs.rs`; same z and NaN cull | a | `class29.md` / `depth_class_tests.rs` |
+| depth + stencil twin (`resource.rs` `Twin`, `host.rs` `record_plane_pass`, `PLANE_STEPS`) | the D16/S8 class resource the compute pass writes as UAV gets an R16 (depth) and an R8 (stencil) colour twin, copied at the UAV barrier; the depth plane is redrawn from the twin as `float(step) * asfloat(0x37800080)`; TL draws with depth EQUAL against it | `target/depth_twin.rs` + `victory-vulkan/depth_copy.rs` `Steps16`, same constant, same sync points | a | `twin-depth.md`: separate images, equal arithmetic |
+| `formatviews.rs`, `resource::alias_of` (R32_UINT written, R9G9B9E5 read through a placed view) | the placed view is a view of the written texture (also multi-level, array and volume ones) | `hazard::written_alias` / `placed_owner` (needs the writer's Storage bind to have happened) | a | `lit-empty.md` (3 TL E5 inputs alias their writers); watch `hazard.placed_view_aliased` |
+| `indirect.rs` `OVER`/`BOUNDED` ("indirect lighting dispatch limit to cover native 4K") | splits dispatches above D3D12's 65535 groups per dimension | not needed: our clamp keeps 2^31-1 x 65535 x 65535, 4M total (`indirect_clamp/tests.rs`) | c | |
+| `lower.rs` `Lower::med3` | `v_med3_f32` with a NaN operand returns `v_min3_f32` (ISA pseudo-code) | **now ported** as `VICTORY_NAN_MINMAX` (default on, `=0` old; keyed; `emitter/trans.rs`; `victory-isa-ref` `VMed3F32`) | b (ported, default on; needs a re-warm) | `differential_vector_high_risk_opcodes` passes, fails with `=0`; `tests_float::float_median_of_three` |
+| `shader.rs` `USER_ZERO` (LarpCity #2811, NVIDIA) | every user-data row read of a graphics stage adds a host zero so the driver cannot return a stale constant-bank value (black/flashing objects, mesh pipelines) | root constants come from the per-draw parameter slice (storage buffer, `root_constants.rs`), another mechanism; not ported | c (A/B idea: make the slice index non-constant if mesh pipelines still draw black) | |
+| launcher: `Ray Tracing: Off` removed ("RT Off causes broken indoor lighting and blown-out bloom") | the title relies on RTGI/RT reflections | our runs b13..b28d used `VICTORY_RAYTRACING=off` (title-code patch + RT shaders skipped); default is `on`, but the BVH builder is off, so RT consumers miss | open | A/B RT on vs off and count the non-zero texels of the three E5 TL inputs |
+| no `SignedZeroInfNanPreserve` in our SPIR-V (their `strict_fp_insts`, `v_mul_legacy` guards) | keep NaN/Inf/0*Inf as the console | not emitted; candidate keyed switch, not ported | open | `rg SignedZeroInfNanPreserve crates` = 0 |
+
 ## Code patches (`CODE`, 28 entries)
 
 Ported entries live in `crates/victory-shader/src/code_patch.rs` and its submodules
@@ -99,3 +113,35 @@ code, `ARCHDIFF_SURF_SPV=<dir>` writes the SPIR-V).
 | `ordered_views` for the ten `PS_PedTexturedCutOutTint_Zero` (glc UAVs in a POPS section) | POPS wait patched (`code_patch/pops.rs`); no fragment interlock yet: overlapping ped fragments race on the three UAVs | b (pending) |
 | `PS_HairStrandVBuffer`: early discard on the 2x2 mask word, `raw_off = min(max(off,sum),..)` | same dataflow in our translation of the title's code | a |
 | `MS_VS_PedTransformPreSkinD`: exact `SetMeshOutputCounts(vert, prim)`, out-of-range triangle indices -> (0,0,0), pre-skinned vertex `0xffffffff` = killed | counts from `s_sendmsg GS_ALLOC_REQ` (`mesh_alloc.rs`); a killed vertex is a NaN position (console culls the primitive, hardware dependent on NVIDIA) | a / not checkable on the CPU |
+
+## Semantics compared against vodka HEAD 1891845 (2026-12-13)
+
+Source: vodka (D3D12 port of the same title, GPL-3.0), `crates/larp-shader/src/emit/`. Ported behaviour
+carries their attribution in the file headers. Full notes: the session's `vodka-semantics.md`.
+
+| topic | vodka | ours | status |
+|---|---|---|---|
+| `v_mad_f32`, `v_madak/madmk`, `v_mad_legacy` | two roundings (`lower.rs` mad arms; CHANGELOG "Release Polish": EQUAL-depth z-fighting) | was `Fma` (one rounding), contradicting `victory-isa-ref` `VMadF32`. **Now unfused** (`emitter/mad_unfused.rs`, `VICTORY_MAD_UNFUSED`, keyed, `=0` old). Census: 893 CS/4920 PS/169 VS programs hold `v_mad_f32`, 4149 PS `v_mad_legacy_f32`. | a (CPU-proved vs isa-ref) |
+| MODE round bits 3:2 = 3 (f16/f64 toward zero), 390 pixel programs | `round16` dataflow over `s_setreg MODE`, f16 narrowing truncates | ignored. **Now tracked** (`emitter/round16.rs`, `VICTORY_MODE_ROUND`, keyed, `=0` old); `v_cvt_f16_f32`/`pk` paths truncate where the site's mode is 3. | a for the cvt paths, b for `fma_mix` lo/hi and interp results (not covered) |
+| `v_interp_p2_f16` op_sel[3] / clamp / omod (`interphigh.rs`, default live) | omod then clamp before the one f16 rounding; op_sel[3] picks the written half, the other is kept | `interp.rs` stores a plain f32 and ignores these (4776 PS programs hold `v_interp_p2_f16`) | **not ported, open**: check on a GPU frame whether any program uses op_sel[3] or clamp |
+| per-stage loop limit (128 PS / 256 VS+MS / 4096 CS; counted loops exempt) | a shortcut, not console behaviour | `VICTORY_LOOP_LIMIT` 65535 bound, total factor 4 | not ported (not console-correct); no per-hash rule for lightAtlas, `PS_Textured_Eight`, `CS_Primary_Shade`, `CS_IrradianceCache_ShadeVerify` exists in vodka: they rely on null views reading 0 (= our `VICTORY_UNTAGGED=zero`) and the limits above |
+| `helper_reads_own`, reflection `TemporalResolve`/`SpatialFilter` quality patches, `LDS_BYTES` | their lowering faults and quality choices | | c (not applicable) |
+
+Re-warm: yes. Both switches change the SPIR-V of every program with a `v_mad*` or a MODE write, and any
+emitter edit changes the translator fingerprint anyway.
+
+## Family: indirect_diffuse_lighting / indirect_light_probes (CPU, static; 2026-12-13)
+
+Vodka has **no entry of any kind** for `CS_ScreenProbe_RayMiss` (edd83d08), `CS_ScreenProbes_Inject` (ffdf73bd),
+`CS_ScreenProbes_ActivateProbes` (80bde45d), `CS_Primary_Shade`, `CS_Primary_ShadeVerify`,
+`CS_IrradianceCache_ShadeVerify`: no replacement, no rule, no code patch (`rg` over `shaders/replace`, `by_hash*`, `code.rs`, `lower.rs`).
+They run as plain translations there, so vodka is no spec for them. What vodka does say about the rest of the chain:
+
+| program (ours) | vodka | claim | verdict |
+|---|---|---|---|
+| `CS_GenerateRayBinOffsets` c92ddcce890b0838 (`2809db6c31de483d`, `stripped_gone`) | 13 `s_cbranch_execz` skips kept (console takes them when no lane is left, in front of scalar code) | the console runs none of the scalar code behind a skip; a form that strips skips walks it with stale scalars | **fixed upstream of this note**: the real defect is the half-wave scan (ray-chain.md: `VICTORY_LANE_EXACT_LOOPS=1`, opt-in). Skips themselves: c92d is wave64, so a host half with no lane takes the skip alone: part of the same hazard. |
+| `CS_ScreenProbes_GenerateRayBins` 6397c5b9f3ba17cf (`dd411d22d78b3625`, `stripped_gone` + `idle_lds_reads`) | 4 skips kept; LDS reads by lanes outside EXEC must not run | native wave32, 32 threads: no split. Read statically: the two `ds_read_b32` (0x1dc, 0x26c) sit under `exec = vcc (lane < 8)` / `exec = s8 (bin valid)`, the skips at 0x1cc / 0x230 are plain `s_and_saveexec` + `s_cbranch_execz` | already right (general `mask_skip`, LDS index bound + `VICTORY_LDS_EXACT` zero). No barrier is emitted between the lane<8 `ds_write` zeroing and the `ds_add_rtn_u32` (single wave): relies on in-order shared memory within a warp; not checkable on the CPU. |
+| `CS_ScreenProbes_TraceRays_*` x8 (`replace:compute`) | their rewrite uses host ray queries, caps the walk with `T5+0x1c0` byte `0x78` (title sets 0xFFFF); `+0x140` store is written only where the hit shader id is not 0xffff | a no-hit ray writes nothing; hit id starts at 0xffff | already right (ray-chain.md `bvh::miss` returns the console's no-child answer); no per-program action. |
+| `CS_ScreenProbes_FinalGather_0/1` (`replace:compute`) | probe-grid reservoir loops, L2 SH, RGB9E5 pack: a speed rewrite | no semantic difference named | already right (fg-chain.md: native E5 output is 0 / dust on the same inputs). |
+| `CS_IrradianceCache_Shade` / `_ShadeSecondary` (`WHOLE` WaveWide + `ALIKE`) | wave OR over 64 lanes (volume loops, 2 or 8 rounds, bit walks of 33 rounds at most) | both host halves must walk the regions together | covered by the exact plan (wave64); not re-run here. |
+| `CS_Primary_Shade`, `ShadeVerify`, `IrradianceCache_ShadeVerify` | none | n/a | cause of the loop limit is `VICTORY_UNTAGGED` table reads (primary-shade-limit.md), not a vodka rule. |

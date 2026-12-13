@@ -23,12 +23,18 @@
 mod bcnt_site;
 mod bitops;
 pub(crate) mod inline_auto;
+pub(crate) mod inline_loops;
+pub(crate) mod typed_unswitch;
 mod body;
 mod frag_probe;
 mod buffer_access;
 mod gather;
 mod buffer_atomic;
 mod texbuf;
+mod typed_format;
+mod typed_format_conv;
+mod typed_format_fns;
+mod typed_format_outline;
 mod bvh;
 mod bvh_node;
 mod bvh_triangle;
@@ -57,8 +63,15 @@ mod tests_dead_calls;
 pub(crate) mod gvn;
 pub(crate) mod licm;
 mod licm_budget;
+mod licm_pressure;
 #[cfg(test)]
 mod tests_licm;
+#[cfg(test)]
+mod tests_licm_regs;
+#[cfg(test)]
+mod tests_inline_loops;
+#[cfg(test)]
+mod tests_typed_unswitch;
 #[cfg(test)]
 mod tests_gvn;
 mod half;
@@ -70,6 +83,7 @@ pub(crate) mod mesh_alloc;
 mod mesh_defer;
 pub mod mesh_compute;
 pub mod mesh_probe;
+pub mod loop_count;
 mod mesh_probe_seeds;
 mod mesh_probe_sites;
 mod image_dim;
@@ -96,10 +110,15 @@ pub mod whole_wave;
 pub mod split_hazard;
 mod split_uniform;
 mod scalar_uniform;
+mod readfirst_mov;
 pub mod scalar_census;
 mod legacy;
 mod lanes;
 mod load_bounds;
+mod table_reach;
+mod untagged;
+#[cfg(test)]
+mod tests_untagged;
 mod smem_bounds;
 mod lds;
 mod lds_access;
@@ -129,6 +148,7 @@ mod ptr_check;
 mod sparse_direct;
 pub(crate) mod ptr_regs;
 mod ptr_pagedir;
+mod soffset_range;
 mod view_bounds;
 mod view_direct;
 mod ptr_reach;
@@ -150,7 +170,9 @@ mod sdwa;
 pub(crate) mod structure;
 mod trans;
 mod rcp_round;
+mod round16;
 mod mad64;
+mod mad_unfused;
 mod subdword;
 mod typed;
 pub mod udiv;
@@ -235,6 +257,8 @@ mod tests_diff2;
 #[cfg(test)]
 mod tests_diff3;
 #[cfg(test)]
+mod tests_mad_round;
+#[cfg(test)]
 mod tests_diff4;
 #[cfg(test)]
 mod tests_mad64;
@@ -278,6 +302,8 @@ mod tests_ref;
 pub(crate) mod tests_ptr;
 #[cfg(test)]
 mod tests_texbuf;
+#[cfg(test)]
+mod tests_typed_format;
 #[cfg(test)]
 mod tests_sparse;
 #[cfg(test)]
@@ -442,6 +468,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) root_srvs: Vec<u8>,
     /// The SPIR-V boolean each of structurisation's diagrams denotes.
     pub(crate) diagrams: lanes::Diagrams,
+    /// Bool-variable loads of this block (`VICTORY_EXEC_SSA`): one `OpLoad` per variable and block.
+    pub(crate) bool_loads: HashMap<Id, Id>,
     /// The `GLSL.std.450` set, for the instructions core SPIR-V lacks.
     pub(crate) glsl_set: Id,
     /// The first instruction the emitter could not translate.
@@ -489,6 +517,9 @@ pub(crate) struct Emitter<'a> {
     /// The module declares `DenormFlushToZero 32` (`crate::float_controls`):
     /// the driver flushes `f32` denormals as the console's mode does.
     pub(crate) flush32: bool,
+    /// The round mode of 16-bit results before each instruction, for a program that writes `MODE`
+    /// (`round16.rs`).
+    pub(crate) round16: Option<Vec<Vec<Option<u8>>>>,
     /// The instruction being emitted, as the tracer named it: a memory
     /// access's address is looked up by this.
     pub(crate) site: victory_shader::resource::Site,
@@ -606,7 +637,7 @@ impl<'a> Emitter<'a> {
     /// `resolve_*`) are declared. Default (`VICTORY_GUARD_INLINE` unset or `mesh`): `Inline` in mesh
     /// programs, `DontInline` elsewhere; `0`: `DontInline` everywhere (the old form); `1`: `Inline`
     /// everywhere. Keyed in both shader caches.
-    /// `auto`: as the default, and compute modules up to `VICTORY_GUARD_INLINE_MAX_KIB` (256) are
+    /// Unset is `auto` (`mesh` = the old default above): compute modules up to `VICTORY_GUARD_INLINE_MAX_KIB` (512) are
     /// rewritten to `Inline` once emitted ([`inline_auto`]).
     /// The NVIDIA driver answers a `DontInline` helper call in a mesh program differently per host
     /// subgroup (wrong for subgroups 1-3 of a 128-thread workgroup: `rp-seed1`, fixed `rp-seed2`).
@@ -703,6 +734,7 @@ impl<'a> Emitter<'a> {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             diagrams: lanes::Diagrams::default(),
+            bool_loads: HashMap::default(),
             glsl_set: Id(0),
             gap: None,
             hazard_at: 0,
@@ -725,6 +757,7 @@ impl<'a> Emitter<'a> {
             use_machine: false,
             norm_level: 0,
             flush32: false,
+            round16: round16::plan(ir),
             site: (0, 0),
             parameters: None,
             shared: None,
@@ -920,6 +953,18 @@ impl<'a> Emitter<'a> {
                         ImageDim::TwoD => {}
                         ImageDim::ThreeD => samp_3d = true,
                         _ => {}
+                    }
+                }
+            }
+        }
+        // `tsharp.rs` queries the sampled alias of the dimension that takes each T#.
+        for &(_, dim) in self.tsharp_plan() {
+            match ImageDim::for_op(dim, ImageOp::Query) {
+                ImageDim::OneD => samp_1d = true,
+                ImageDim::ThreeD => samp_3d = true,
+                d => {
+                    if let Some(k) = d.ext_index() {
+                        ext_want_sampled[k][0] = true;
                     }
                 }
             }
@@ -1256,6 +1301,7 @@ impl<'a> Emitter<'a> {
                 self.block = label;
                 self.returned = false;
                 self.diagrams.clear();
+                self.bool_loads.clear();
                 self.clear_ssa();
                 self.block_body(b, i);
             }
@@ -1265,8 +1311,11 @@ impl<'a> Emitter<'a> {
                 self.plan_mesh_alloc(b);
                 self.mesh_probe_plan_sites(b);
             }
+            let mut t = crate::phases::Phases::new("run");
             self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level);
+            t.tick("structure::of_with");
             self.emit_structured(b);
+            t.tick("emit_structured");
         }
         // The last block's terminator is already written; a return after it
         // is unreachable but keeps a module valid when a block's exit was a
@@ -1463,3 +1512,5 @@ mod archdiff;
 pub(crate) fn zero_regs() -> bool {
     std::env::var_os("VICTORY_ZERO_REGS").is_some_and(|v| v == "1")
 }
+#[cfg(test)]
+mod tests_nan_minmax;

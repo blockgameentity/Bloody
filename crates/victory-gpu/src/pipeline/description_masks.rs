@@ -42,6 +42,16 @@ use crate::pipeline::Shader;
 #[path = "description_masks_census.rs"]
 mod census_impl;
 pub(crate) use census_impl::census;
+pub(crate) use census_impl::shader_mask;
+
+/// The raw `CB_TARGET_MASK` word where the census has proven (or `VICTORY_TARGET_MASK=<N>` names) its place.
+pub(crate) fn decided_word(words: &[u32], tail_end: usize) -> Option<u32> {
+    let at = match mode() {
+        Mode::At(at) => Some(at),
+        _ => decided(tail_end),
+    }?;
+    word_at(words, tail_end, at)
+}
 
 /// `CB_TARGET_MASK` as eight per-target masks (`RenderTargetWriteMask` bits:
 /// 1 red, 2 green, 4 blue, 8 alpha).

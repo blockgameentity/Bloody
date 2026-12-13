@@ -176,3 +176,23 @@ fn the_g_buffer_program_s_shader_mask_is_six_targets() {
     assert_eq!(victory_core::hash::hash(&container).to_hex()[..16].to_owned(), "01da722b7d53aea2");
     assert_eq!(shader_mask(&container), Some(0x00ff_ffff));
 }
+
+/// b21: 2044 vertex-layout pairs used up the one shared budget of 2048 at boot and the mesh layout (every
+/// G-buffer pipeline) was never counted. A layout that used its own budget is done and says `Unproven`
+/// without settling another layout, which keeps counting.
+#[test]
+fn a_full_layout_is_final_alone_and_the_others_keep_counting() {
+    let mut census = Census::default();
+    for _ in 0..10 {
+        census.add(&block(0xf, 0), END, 0xf, false);
+    }
+    census.add(&vec![0u32; 120], 0x170, 0xf, false);
+    census.taken.insert(END, MOST);
+    assert!(census.layout_done(END));
+    assert!(!census.layout_done(0x170));
+    let (_, verdicts) = census.finish_layout(END);
+    assert_eq!(verdicts, vec![(END, Verdict::Unproven)]);
+    assert!(census.layout_done(END), "a settled layout takes no more pairs");
+    assert!(census.finish_layout(END).1.is_empty(), "and is settled once");
+    assert!(census.layouts[1].verdict.is_none(), "the mesh layout still waits for its pairs");
+}

@@ -516,3 +516,32 @@ fn a_nest_of_endless_loops_is_bounded_in_total_not_per_loop() {
         "inner body ran {trips} times, over the total cap {cap}"
     );
 }
+
+#[test]
+fn the_loop_limit_counter_is_emitted_only_when_asked_and_validates() {
+    // An endless one-block loop (SCC always set). `VICTORY_LOOP_LIMIT_COUNT=1` adds an atomic add to
+    // the mesh probe's buffer (slot 61, null = no count) in the continue block, ahead of the exit.
+    if std::env::var_os("VICTORY_MACHINE_BUDGET").is_some() || std::env::var_os("VICTORY_LOOP_LIMIT").is_some() {
+        return;
+    }
+    let code = [s_mov_imm(2, 0), s_add_imm(0, 0, 1), s_cmp_lt_imm(2, 1), cbranch_scc1(-3), S_ENDPGM];
+    let atomics = |spirv: &[u8]| count_op(spirv, Op::AtomicIAdd);
+    let with_params = || {
+        let mut p = make_cs(&code);
+        p.layout = vec![victory_shader::native::RootParam { root: victory_shader::native::RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }];
+        p
+    };
+    let plain = crate::driver::translate_program(&with_params()).expect("translates").spirv;
+    validate_vk13(&plain);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LOOP_LIMIT_COUNT", "1") };
+    let counted = crate::driver::translate_program(&with_params()).expect("translates").spirv;
+    validate_vk13(&counted);
+    assert_eq!(atomics(&plain), 0, "off: nothing emitted");
+    assert_eq!(atomics(&counted), 2, "on: the total word and the loop's own word, in the continue block");
+    let (spv, regs) = crate::driver::translate_with_registers(&make_cs(&code)).expect("sim emit");
+    validate_vk13(&spv);
+    let outcome = sim::run(&spv);
+    let s0 = regs.iter().find_map(|&(r, id)| (r == Reg::S(0)).then_some(id)).expect("s0");
+    assert!(matches!(outcome.vars.get(&s0), Some(Val::Int(n)) if *n > 0), "the loop still runs to its bound with the count on");
+}

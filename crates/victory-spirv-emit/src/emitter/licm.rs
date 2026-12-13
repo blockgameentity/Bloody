@@ -1,4 +1,5 @@
-//! Loop-invariant hoist of descriptor-table resolves (`VICTORY_RESOLVE_LICM=1`).
+//! Loop-invariant hoist of descriptor-table resolves (on by default as `VICTORY_RESOLVE_LICM=spec` since 2026-12-13; `=1` only
+//! the blocks that run every iteration, `=0` off; per-loop register cap `VICTORY_LICM_REGS`, default 96 dwords, `=off` none).
 //!
 //! The console loads a buffer descriptor into SGPRs once, before a loop; the
 //! translation resolves it again at every use, so a loop body executes
@@ -47,18 +48,18 @@ fn smem_call(i: &Instruction<'_>, roles: &Roles) -> bool {
 /// Whether call `i` (an `OpFunctionCall`) is one this pass may move: a table helper, or an
 /// SMEM read the loop's budget admits (`smem_ok`, `VICTORY_LICM_SMEM`).
 fn movable_call(i: &Instruction<'_>, roles: &Roles, smem_ok: bool) -> bool {
-    roles.table.contains(&i.operands()[2]) || (smem_ok && smem_call(i, roles))
+    smem_ok && (roles.table.contains(&i.operands()[2]) || smem_call(i, roles))
 }
 
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "1" || v == "spec")
+    std::env::var_os("VICTORY_RESOLVE_LICM").is_none_or(|v| v == "1" || v == "spec")
 }
 
 /// `VICTORY_RESOLVE_LICM=spec`: also hoist a resolve that sits in a conditional block of the loop. The
 /// helpers check the table pointer and its range themselves (`ptr_check_admits`, `>= 64 KiB`), so a
 /// resolve that the loop would not have run is harmless: five guarded loads once per loop entry.
 fn speculative() -> bool {
-    std::env::var_os("VICTORY_RESOLVE_LICM").is_some_and(|v| v == "spec")
+    std::env::var_os("VICTORY_RESOLVE_LICM").is_none_or(|v| v == "spec")
 }
 
 /// Hoists until no loop changes (at most four rounds, one nesting level each).
@@ -239,16 +240,25 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     }
     loops.sort_by_key(|l| l.2.len());
 
+    let types = super::licm_pressure::Types::of(&all);
+    if std::env::var_os("VICTORY_LICM_TRACE").is_some() {
+        eprintln!("LICM round");
+    }
     let smem = super::licm_budget::budget();
-    let uses = smem.map(|_| super::licm_budget::Uses::of(body));
+    let regs = super::licm_budget::regs();
+    let uses = (smem.is_some() || regs.is_some()).then(|| super::licm_budget::Uses::of(body));
     let mut moved: HashSet<usize> = HashSet::new();
     let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
-    for (h, latches, members) in &loops {
+    let sets: Vec<HashSet<usize>> = loops.iter().map(|l| l.2.iter().copied().collect()).collect();
+    let lives: Vec<usize> = if regs.is_some() || std::env::var_os("VICTORY_LICM_TRACE").is_some() { sets.iter().map(|s| super::licm_pressure::live_in(body, &block_of, s, &types)).collect() } else { Vec::new() };
+    let mut added = vec![0usize; loops.len()];
+    for (li, (h, latches, members)) in loops.iter().enumerate() {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
         let trace = std::env::var_os("VICTORY_LICM_TRACE").is_some();
-        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, smem.is_some())).count();
+        let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, true)).count();
         if trace {
+            eprintln!("LICM loop header=%{} live_in_words={}", body[blocks[*h].first - 1].operands()[0], super::licm_pressure::live_in(body, &block_of, &in_loop, &types));
             let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
             let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
             eprintln!("LICM loop header=%{} blocks={} latches={} outside_preds={} resolves={} in_dominating_blocks={} writes_sb={}", body[blocks[*h].first - 1].operands()[0], members.len(), latches.len(), outside.len(), total, dom_calls, writes_sb);
@@ -267,33 +277,57 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         }
         let stored_in_loop = |var: u32| stores_at.get(&var).is_some_and(|v| v.iter().any(|&k| in_loop.contains(&block_of[k])));
         let eligible = |bk: usize| speculative() || latches.iter().all(|&l| dominates(&dom, bk, l));
-        // The SMEM reads this loop may move: every invariant one evaluated with all SMEM reads
-        // movable, then the budget picks (`licm_budget::pick`).
-        let allowed: HashSet<usize> = match (smem, &uses) {
-            (Some(budget), Some(uses)) => {
-                let all = |_: usize| true;
-                let mut candidates = Vec::new();
+        // The calls this loop may move under a budget: every invariant one evaluated with the calls
+        // of its kind movable, then the budget picks (`licm_budget::pick`): SMEM reads by their
+        // dwords (`VICTORY_LICM_SMEM`), table resolves by the estimated register pressure left
+        // under `VICTORY_LICM_REGS` (`licm_pressure`).
+        let allowed: HashSet<usize> = match (&uses, smem.is_some() || regs.is_some()) {
+            (Some(uses), true) => {
+                let all = |k: usize| !smem_call(&body[k], roles) || smem.is_some();
+                // What a value hoisted out of this loop adds to sits live across the loops inside it
+                // too: the pressure to beat is the highest of them, with what this round already moved.
+                let room = regs.map(|cap| {
+                    let top = (0..loops.len())
+                        .filter(|&m| sets[m].is_subset(&in_loop))
+                        .map(|m| lives[m] + (0..loops.len()).filter(|&p| sets[m].is_subset(&sets[p])).map(|p| added[p]).sum::<usize>())
+                        .max()
+                        .unwrap_or(0);
+                    cap.saturating_sub(top)
+                });
+                let (mut smem_cands, mut table_cands) = (Vec::new(), Vec::new());
                 for &bk in members.iter().filter(|&&bk| eligible(bk)) {
                     for k in blocks[bk].first..blocks[bk].end {
                         let i = &body[k];
-                        if i.op != Op::FunctionCall as u32 || !smem_call(i, roles) || moved.contains(&k) {
+                        let is_smem = i.op == Op::FunctionCall as u32 && smem_call(i, roles);
+                        if i.op != Op::FunctionCall as u32 || !(is_smem || roles.table.contains(&i.operands()[2])) || moved.contains(&k) {
                             continue;
                         }
                         let (mut chain, mut scratch) = (Vec::new(), HashMap::new());
                         if i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &all, &mut scratch, &mut chain)) {
                             chain.push(k);
-                            chain.retain(|&c| body[c].op == Op::FunctionCall as u32 && smem_call(&body[c], roles));
+                            chain.retain(|&c| body[c].op == Op::FunctionCall as u32 && (!is_smem || smem_call(&body[c], roles)));
                             chain.sort_unstable();
                             chain.dedup();
-                            candidates.push((k, chain));
+                            if is_smem { smem_cands.push((k, chain)) } else { table_cands.push((k, chain)) }
                         }
                     }
                 }
-                super::licm_budget::pick(candidates, |k| uses.words(body, body[k].operands()[1]), budget)
+                let w = |k: usize| uses.words(body, body[k].operands()[1]);
+                let mut picked = smem.map_or_else(HashSet::new, |b| super::licm_budget::pick(smem_cands, w, b));
+                if let Some(room) = room {
+                    if trace {
+                        eprintln!("LICM   register room {room} words, {} table candidates", table_cands.len());
+                    }
+                    picked.extend(super::licm_budget::pick(table_cands, w, room));
+                }
+                picked
             }
             _ => HashSet::new(),
         };
-        let smem_ok = |k: usize| allowed.contains(&k);
+        if let (Some(_), Some(uses)) = (regs, &uses) {
+            added[li] = allowed.iter().filter(|&&k| !smem_call(&body[k], roles)).map(|&k| uses.words(body, body[k].operands()[1])).sum();
+        }
+        let smem_ok = |k: usize| if smem_call(&body[k], roles) { allowed.contains(&k) } else { regs.is_none() || allowed.contains(&k) };
         let mut memo: HashMap<u32, bool> = HashMap::new();
         for &bk in members {
             if !eligible(bk) {
@@ -354,7 +388,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
 }
 
 /// Whether the instruction defines a result id at operand 1 (type first).
-fn has_result(i: &Instruction<'_>) -> bool {
+pub(crate) fn has_result(i: &Instruction<'_>) -> bool {
     // Every result-bearing instruction a loop body holds starts `[type, result, ..]`;
     // statements (stores, branches, merges, barriers) are listed out.
     !matches!(i.op, 0 | 62 | 63 | 99 | 218 | 219 | 224 | 225 | 228 | 246..=255)

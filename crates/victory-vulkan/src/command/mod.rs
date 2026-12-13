@@ -67,6 +67,12 @@ pub fn pointer_check_enabled() -> bool {
     !std::env::var_os("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
 }
 
+/// Whether a layout declares the push range at [`POINTER_CHECK_OFFSET`]: for the guard's
+/// table address, and for a folded workgroup's dispatch X (`crate::wg_fold`).
+pub fn guard_range_wanted() -> bool {
+    pointer_check_enabled() || crate::wg_fold::enabled()
+}
+
 mod compute;
 mod dynamic;
 mod indirect;

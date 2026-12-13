@@ -376,7 +376,7 @@ fn differential_batch6_float_cvt_legacy_and_pk_u8() {
             break;
         }
         let got_rpi = run_emitted(&[mov(0, bits), vop1(0x0c, DST, V0)]);
-        let want_rpi = x.round_ties_even() as i32 as u32;
+        let want_rpi = (f64::from(x) + 0.5).floor() as i32 as u32; // ISA: floor(x + 0.5), halves up
         if got_rpi != want_rpi {
             mismatches.push(format!("v_cvt_rpi_i32_f32({x}): got {got_rpi:#x} want {want_rpi:#x}"));
             break;

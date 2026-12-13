@@ -70,8 +70,24 @@ fn commands() -> Vec<Command> {
             image: img,
             format: vk::Format::D32_SFLOAT,
             value: ClearValue::DepthStencil { depth: Some(1.0), stencil: None },
+            area: None,
         },
         Command::EndRendering,
+        Command::DispatchHint(crate::indirect_clamp::precise::DispatchHint {
+            writes: crate::indirect_clamp::precise::WriteSet::Known(vec![(0x1000, 64), (0x9000, 8)].into()),
+            args: Some((0x2000, 12)),
+            args_in_uav: false,
+        }),
+        Command::DispatchHint(crate::indirect_clamp::precise::DispatchHint {
+            writes: crate::indirect_clamp::precise::WriteSet::Heap(vec![(0x5000, 16)].into()),
+            args: Some((0x2000, 12)),
+            args_in_uav: true,
+        }),
+        Command::DispatchHint(crate::indirect_clamp::precise::DispatchHint {
+            writes: crate::indirect_clamp::precise::WriteSet::Unknown,
+            args: None,
+            args_in_uav: true,
+        }),
         Command::Dispatch { x: 4, y: 1, z: 1 },
     ]
 }

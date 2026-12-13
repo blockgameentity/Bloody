@@ -65,6 +65,12 @@ impl Hooks for SimHooks {
     fn texel(&mut self, _op: u32, channel: u32) -> Option<f32> {
         Some(texel()[channel as usize % 4])
     }
+    fn texel_at(&mut self, op: u32, channel: u32, coord: &[u32]) -> Option<f32> {
+        // A 3D fetch (`knobs.rs`): three coordinate words.
+        match super::knobs::texel3d() {
+            Some(t) if op == 95 && coord.len() == 3 => Some(t[channel as usize % 4]),            _ => self.texel(op, channel),
+        }
+    }
     fn image_query(&mut self, op: u32) -> Option<[u32; 3]> {
         let [w, h, d, levels] = super::fake::TSHARP_SHAPE.with(std::cell::Cell::get)?;
         Some(if op == 106 { [levels; 3] } else { [w, h, d] })
@@ -144,6 +150,7 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
     let mut block = vec![0u64; 128];
     let mut windows = Vec::new();
     let mut constants = 64u64;
+    let mut constant_words: Vec<(usize, usize, usize)> = Vec::new();
     let mut pointers = std::collections::BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
     // Samplers share a root slot with the table ranges beside them; the table wins.
@@ -166,6 +173,7 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
                     let at = (constants + k / 2) as usize;
                     block[at] |= u64::from(word) << (32 * (k % 2));
                 }
+                constant_words.push((first, param.sgprs.min(64) as usize, constants as usize));
                 constants += u64::from(param.sgprs).div_ceil(2);
             }
             RootType::Descriptor => {
@@ -227,6 +235,20 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
         }
     }
     wave.exec = 1u64 << lane;
+    super::knobs::apply_cb(&windows, &wave.sgpr)?;
+    for (n, word) in super::knobs::sgpr_overrides() {
+        if n < wave.sgpr.len() {
+            wave.sgpr[n] = word;
+        }
+        // A root-constant word is also what the translation reads from its block.
+        for &(first, count, at) in &constant_words {
+            if (first..first + count).contains(&n) {
+                let k = n - first;
+                let slot = &mut block[at + k / 2];
+                *slot = *slot & !(0xffff_ffffu64 << (32 * (k % 2))) | u64::from(word) << (32 * (k % 2));
+            }
+        }
+    }
     Ok(Setup { wave, block, windows, lane, group, local, pointers })
 }
 

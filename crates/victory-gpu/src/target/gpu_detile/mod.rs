@@ -142,6 +142,20 @@ pub(crate) fn try_detile_gpu(
     base: u32,
     mip_shift: u32,
 ) -> bool {
+    try_detile_gpu_in(device, image, addr, desc, base, mip_shift, false)
+}
+
+/// [`try_detile_gpu`] into an image that already holds texels (`in_place`:
+/// see `victory_vulkan::detile::run_detile_in_place`).
+pub(crate) fn try_detile_gpu_in(
+    device: &victory_vulkan::device::Device,
+    image: &victory_vulkan::image::Image,
+    addr: u64,
+    desc: &crate::resource::ResourceDesc,
+    base: u32,
+    mip_shift: u32,
+    in_place: bool,
+) -> bool {
     static DONE: AtomicU64 = AtomicU64::new(0);
     static SCATTERED_DONE: AtomicU64 = AtomicU64::new(0);
     static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -153,6 +167,7 @@ pub(crate) fn try_detile_gpu(
     if !enabled() {
         return false;
     }
+    let _gpu_detile = crate::counters::time(crate::counters::Stage::GpuDetile);
     let d = image.description();
     if !d.is_2d() || !d.block_view_compatible {
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
@@ -265,7 +280,13 @@ pub(crate) fn try_detile_gpu(
             (!pins.is_empty()).then(|| Box::new(pins.clone()) as Box<dyn Send>),
         ),
     };
-    match victory_vulkan::detile::run_detile(
+    let running = crate::counters::time(crate::counters::Stage::DetileRun);
+    let run = if in_place {
+        victory_vulkan::detile::run_detile_in_place
+    } else {
+        victory_vulkan::detile::run_detile
+    };
+    let ran = run(
         device,
         image,
         view_format,
@@ -273,7 +294,9 @@ pub(crate) fn try_detile_gpu(
         &dispatches,
         page_bdas,
         keep_alive,
-    ) {
+    );
+    running.done();
+    match ran {
         Ok(()) => {
             let n = DONE.fetch_add(1, Relaxed) + 1;
             let scat = if scattered {
@@ -291,6 +314,8 @@ pub(crate) fn try_detile_gpu(
                     fb_no_layout = FALLBACK_NO_LAYOUT.load(Relaxed),
                     fb_uncovered = FALLBACK_UNCOVERED.load(Relaxed),
                     fb_params = FALLBACK_PARAMS.load(Relaxed),
+                    batches = victory_vulkan::detile::batch_stats().0,
+                    pool_wait_us = victory_vulkan::detile::batch_stats().2,
                     "P5(b) GPU detile: textures detiled directly on GPU"
                 );
             }

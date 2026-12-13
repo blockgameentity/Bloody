@@ -331,6 +331,7 @@ fn json() -> String {
     fields.extend(crate::budget::fields());
     fields.extend(crate::indirect_clamp::fields());
     fields.extend(crate::staging::fields());
+    fields.extend(crate::wg_fold::fields());
     let body: Vec<String> = fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
     format!("{{{}}}", body.join(","))
 }

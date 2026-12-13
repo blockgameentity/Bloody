@@ -211,6 +211,33 @@ pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
     collect_roots(&store::last(which(compute))).to_vec()
 }
 
+/// The root tables `list` itself set at this bind point (`(slot, address)`), falling back to
+/// the global last-set snapshot when the list has none. `parameters` is whichever thread set a
+/// root last: with several recording threads (the Subrender jobs) that is often another list's
+/// (why `VICTORY_DUMP_IMAGES` of compute work found no images).
+pub(crate) fn parameters_of(list: super::This, compute: bool) -> Vec<(u32, u64)> {
+    let w = which(compute);
+    let id = list as usize;
+    let own = with_list(id, |lists| lists.get(&id).map(|e| collect_roots(&e.roots[w]).to_vec())).unwrap_or_default();
+    if own.is_empty() { parameters(compute) } else { own }
+}
+
+/// The roots `list` itself set at this bind point, with no fallback: a list that set nothing
+/// names nothing (a fresh D3D12 list has no root arguments). Consumers that decide what a
+/// dispatch/draw reads or writes (taint, the indirect audit, traces) must use this, not
+/// [`parameters`]: that one is whichever thread set a root last, so with the Subrender jobs
+/// recording side by side it named another list's tables. `VICTORY_ROOTS_GLOBAL=1` restores
+/// the old global snapshot.
+pub(crate) fn parameters_in(list: super::This, compute: bool) -> Vec<(u32, u64)> {
+    static GLOBAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *GLOBAL.get_or_init(|| std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1")) {
+        return parameters(compute);
+    }
+    let w = which(compute);
+    let id = list as usize;
+    with_list(id, |lists| lists.get(&id).map(|e| collect_roots(&e.roots[w]).to_vec())).unwrap_or_default()
+}
+
 /// Stamps one 32-byte descriptor slot (see `table_cache::stamp_table_slots`).
 pub(crate) use super::stamp::stamp_slot;
 
@@ -315,6 +342,11 @@ fn write_and_record(
     let at = if compute {
         let at = victory_vulkan::pipeline::write_compute_parameters(&words);
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
+        // A dispatch's `[VIEWS]` used to read the entry a *graphics* publish left at this ring offset a
+        // lap earlier (b16: CS_GenerateMaterialMasks "slot 110 = BC4 8x4" was another table's slot).
+        if crate::frame_dump::active() {
+            crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
+        }
         at
     } else {
         publish_graphics_words(roots, consts, &words)
@@ -326,6 +358,23 @@ fn write_and_record(
         entry.heap_dev[w] = heap_dev;
     });
     at
+}
+
+/// `[r0, r1, r2]` host addresses of the root tables in force (the frame dump's `[VIEWS]`).
+fn frame_dump_tables(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> [u64; 3] {
+    let r2_val = match roots[2] {
+        Root::Address(a) => a,
+        Root::Constants => consts
+            .iter()
+            .find(|(slot, _, _)| *slot == 2)
+            .map_or(0, |(_, w, _)| u64::from(w[0]) | (u64::from(w[1]) << 32)),
+        Root::None => 0,
+    };
+    [
+        match roots[0] { Root::Address(a) => a, _ => 0 },
+        match roots[1] { Root::Address(a) => a, _ => 0 },
+        r2_val,
+    ]
 }
 
 fn publish_graphics_words(
@@ -353,20 +402,7 @@ fn publish_graphics_words(
     }
     let at = victory_vulkan::pipeline::write_parameters(words);
     if crate::frame_dump::active() {
-        let r2_val = match roots[2] {
-            Root::Address(a) => a,
-            Root::Constants => consts
-                .iter()
-                .find(|(slot, _, _)| *slot == 2)
-                .map_or(0, |(_, w, _)| u64::from(w[0]) | (u64::from(w[1]) << 32)),
-            Root::None => 0,
-        };
-        let r012 = [
-            match roots[0] { Root::Address(a) => a, _ => 0 },
-            match roots[1] { Root::Address(a) => a, _ => 0 },
-            r2_val,
-        ];
-        crate::frame_dump::record_root_tables(at, r012);
+        crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
         if let Some((_, cwords, _)) = consts.iter().find(|(slot, _, _)| *slot == 4) {
             crate::frame_dump::record_root_constants_slot4(at, [cwords[0], cwords[1]]);
         } else if let Root::Address(addr) = roots[4] {

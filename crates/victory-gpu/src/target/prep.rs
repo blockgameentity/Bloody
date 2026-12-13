@@ -69,7 +69,14 @@ fn claims_on() -> bool {
 fn wait_bound() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
     Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("VICTORY_TEX_PREP_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000)
+        std::env::var("VICTORY_TEX_PREP_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)
+    }))
+}
+
+fn dying_bound() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("VICTORY_TEX_DYING_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)
     }))
 }
 
@@ -358,8 +365,10 @@ pub(crate) fn dying(key: usize) {
     if !enabled() {
         return;
     }
-    // Longer than a stamp waits: past it a worker would read a freed resource.
-    if !CLAIMS.dying(key, wait_bound().max(Duration::from_secs(30))) {
+    // A release runs on the title's thread: bounded (`VICTORY_TEX_DYING_MS`, default 250 ms;
+    // it was 30 s = the title's whole hang watchdog). Past it the maker finishes on a resource
+    // that is being released; `expired` counts and logs it.
+    if !CLAIMS.dying(key, dying_bound()) {
         expired(key);
     }
     take_prepared(key);

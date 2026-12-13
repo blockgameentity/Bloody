@@ -41,6 +41,10 @@ pub(crate) struct Storm {
     refusals: u64,
     /// Builds admitted and not yet finished.
     inflight: usize,
+    /// Known store hits admitted and not yet finished (their own small gate in a storm).
+    inflight_cheap: usize,
+    /// When the last storm ended: admission ramps 1, 2, 4 from here.
+    ramp_from: Option<Instant>,
 }
 
 impl Storm {
@@ -51,8 +55,39 @@ impl Storm {
     /// Whether one more build may enter now, `cap` builds at once outside a
     /// storm (0 = no cap) and one inside one.
     pub(crate) fn admits(&self, now: Instant, cap: usize) -> bool {
-        let cap = if self.active(now) { 1 } else { cap };
+        let cap = self.cold_cap(now, cap, ramp_step());
         cap == 0 || self.inflight < cap
+    }
+
+    /// The cap on cold builds at `now`: 1 in a storm, then 1, 2, 4 (one doubling
+    /// per `step`) until [`RAMP_TOP`], then `cap` (0 = none).
+    pub(crate) fn cold_cap(&self, now: Instant, cap: usize, step: Duration) -> usize {
+        if self.active(now) {
+            return 1;
+        }
+        let Some(from) = self.ramp_from.filter(|_| !step.is_zero()) else {
+            return cap;
+        };
+        let steps = (now.saturating_duration_since(from).as_millis() / step.as_millis().max(1)).min(6) as u32;
+        let ramp = 1usize << steps;
+        if ramp >= RAMP_TOP {
+            cap
+        } else if cap == 0 {
+            ramp
+        } else {
+            ramp.min(cap)
+        }
+    }
+
+    /// Whether a known store hit may enter: in a storm `storm_cheap` at once
+    /// (their own small gate, so ms-long imports never queue behind a cold
+    /// compile that is itself waiting out the driver), else as a cold build
+    /// would outside a storm (no ramp: a hit costs the driver nothing to refuse).
+    pub(crate) fn admits_cheap(&self, now: Instant, cap: usize, storm_cheap: usize) -> bool {
+        if self.active(now) {
+            return self.inflight_cheap < storm_cheap;
+        }
+        cap == 0 || self.inflight + self.inflight_cheap < cap
     }
 
     /// A `VK_ERROR_UNKNOWN` refusal at `now`: the storm lasts `hold` past it.
@@ -65,6 +100,7 @@ impl Storm {
         }
         self.refusals += 1;
         self.until = Some(now + hold);
+        self.ramp_from = None;
         began
     }
 
@@ -75,6 +111,7 @@ impl Storm {
         }
         let began = self.began.take()?;
         let until = self.until.take().unwrap_or(now);
+        self.ramp_from = Some(until);
         Some((
             until.saturating_duration_since(began),
             std::mem::take(&mut self.refusals),
@@ -95,6 +132,8 @@ static STATE: Mutex<Storm> = Mutex::new(Storm {
     began: None,
     refusals: 0,
     inflight: 0,
+    inflight_cheap: 0,
+    ramp_from: None,
 });
 static CHANGED: Condvar = Condvar::new();
 static STORMS: AtomicU64 = AtomicU64::new(0);
@@ -131,22 +170,71 @@ fn hold() -> Duration {
     Duration::from_millis(*MS.get_or_init(|| env_u64("VICTORY_DRIVER_STORM_MS").unwrap_or(2000)))
 }
 
+/// Cold builds admitted at once by the ramp stop being a ramp at this count.
+const RAMP_TOP: usize = 8;
+
+/// `VICTORY_DRIVER_RAMP_MS` (default 400, 0 = release at once as before): one
+/// doubling of the cold-build cap per this long after a storm ends.
+fn ramp_step() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| env_u64("VICTORY_DRIVER_RAMP_MS").unwrap_or(400)))
+}
+
+/// `VICTORY_DRIVER_STORM_CHEAP` (default 2, 0 = hits wait like cold builds):
+/// known store hits admitted at once during a storm.
+fn storm_cheap() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| env_u64("VICTORY_DRIVER_STORM_CHEAP").unwrap_or(2) as usize)
+}
+
+/// Bytes asked of `memory.reclaim` when the cgroup is short of room.
+const RECLAIM_BYTES: u64 = 2 << 30;
+
+/// A cold build about to enter the driver with the cgroup within `VICTORY_RELIEVE_HEADROOM_MIB` (3072) of
+/// its limit first asks the kernel to shed file cache (b15: the driver's allocations failed at 23.9-24.5 of
+/// 24.6 GiB). One look per 100 ms (`pagecache::memcg` reads three small files), one reclaim per 500 ms.
+fn relieve() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let floor = env_u64("VICTORY_RELIEVE_HEADROOM_MIB").unwrap_or(3072) << 20;
+    if floor > 0 && victory_core::pagecache::memcg().is_some_and(|m| m.headroom() < floor) {
+        victory_core::pagecache::reclaim(RECLAIM_BYTES);
+    }
+}
+
 /// A build admitted by [`enter`]; leaving lets the next one in.
-pub(crate) struct Pass(());
+pub(crate) struct Pass(bool);
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        STATE.lock().inflight -= 1;
+        let mut state = STATE.lock();
+        if self.0 {
+            state.inflight_cheap -= 1;
+        } else {
+            state.inflight -= 1;
+        }
+        drop(state);
         CHANGED.notify_all();
     }
 }
 
 /// Waits until a graphics build may enter the driver (`None` with the gate off).
-pub(crate) fn enter() -> Option<Pass> {
+/// `cheap` = a known store hit (`known_hot`, not on the slow list).
+pub(crate) fn enter(cheap: bool) -> Option<Pass> {
     if !enabled() {
         return None;
     }
+    let cheap = cheap && storm_cheap() > 0;
     let cap = cap();
+    if !cheap {
+        relieve();
+    }
     let started = Instant::now();
     let mut waited = false;
     let mut state = STATE.lock();
@@ -161,13 +249,22 @@ pub(crate) fn enter() -> Option<Pass> {
                 if cap == 0 { "without a cap".to_owned() } else { format!("{cap} at a time") }
             );
         }
-        if state.admits(now, cap) {
-            state.inflight += 1;
+        let admitted = if cheap {
+            state.admits_cheap(now, cap, storm_cheap())
+        } else {
+            state.admits(now, cap)
+        };
+        if admitted {
+            if cheap {
+                state.inflight_cheap += 1;
+            } else {
+                state.inflight += 1;
+            }
             if waited {
                 WAITS.fetch_add(1, Relaxed);
                 WAIT_MS.fetch_add(started.elapsed().as_millis() as u64, Relaxed);
             }
-            return Some(Pass(()));
+            return Some(Pass(cheap));
         }
         waited = true;
         let look = state.next_look(now);
@@ -198,10 +295,13 @@ pub(crate) fn refused_unknown() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::counters::register_provider(fields));
         let n = STORMS.fetch_add(1, Relaxed) + 1;
+        // The cgroup near its limit is the candidate cause: ask the kernel to shed file cache now.
+        let reclaimed = victory_core::pagecache::reclaim(RECLAIM_BYTES);
         tracing::warn!(
             storm = n,
             inflight,
             hold_ms = hold().as_millis() as u64,
+            reclaimed,
             memcg = %memcg_line(),
             "driver storm begins: a create was refused with VK_ERROR_UNKNOWN; graphics builds enter one at a time"
         );
@@ -238,14 +338,21 @@ fn memcg_line() -> String {
                 let current: u64 = read("memory.current")
                     .and_then(|c| c.trim().parse().ok())
                     .unwrap_or(0);
+                let mut stat = victory_core::pagecache::Memcg::default();
+                if let Some(t) = read("memory.stat") {
+                    victory_core::pagecache::parse_stat(&t, &mut stat);
+                }
                 let (hits, kills) = read("memory.events").map_or((0, 0), |e| events(&e));
                 let name = dir
                     .file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 out.push(format!(
-                    "{name} {}/{} MiB max_events={hits} oom_kill={kills}",
+                    "{name} {}/{} MiB (anon {} file {} shmem {}) max_events={hits} oom_kill={kills}",
                     current >> 20,
-                    max >> 20
+                    max >> 20,
+                    stat.anon >> 20,
+                    stat.file >> 20,
+                    stat.shmem >> 20
                 ));
             }
             if !dir.pop() {
@@ -270,6 +377,7 @@ pub(crate) fn reset_for_tests() {
     state.until = None;
     state.began = None;
     state.refusals = 0;
+    state.ramp_from = None;
 }
 
 #[cfg(test)]
@@ -320,6 +428,41 @@ mod tests {
     }
 
     #[test]
+    fn a_storm_admits_known_hits_through_their_own_small_gate() {
+        let t0 = Instant::now();
+        let mut s = Storm::default();
+        s.refused(t0, Duration::from_millis(2000));
+        s.inflight = 1; // a cold build is in
+        assert!(!s.admits(t0, 0), "cold waits");
+        assert!(s.admits_cheap(t0, 0, 2), "a hit does not wait behind it");
+        s.inflight_cheap = 2;
+        assert!(!s.admits_cheap(t0, 0, 2), "the small gate is full");
+        let after = t0 + Duration::from_secs(3);
+        s.inflight_cheap = 5;
+        assert!(s.admits_cheap(after, 0, 2), "outside a storm hits are not capped");
+    }
+
+    #[test]
+    fn after_a_storm_cold_admission_ramps_1_2_4_then_opens() {
+        let t0 = Instant::now();
+        let step = Duration::from_millis(400);
+        let mut s = Storm::default();
+        s.refused(t0, Duration::from_millis(100));
+        let end = t0 + Duration::from_millis(100);
+        assert_eq!(s.cold_cap(t0, 0, step), 1);
+        assert!(s.ended(end).is_some());
+        let at = |ms: u64| end + Duration::from_millis(ms);
+        assert_eq!(s.cold_cap(at(0), 0, step), 1);
+        assert_eq!(s.cold_cap(at(450), 0, step), 2);
+        assert_eq!(s.cold_cap(at(850), 0, step), 4);
+        assert_eq!(s.cold_cap(at(1300), 0, step), 0, "8 or more = the configured cap (none)");
+        assert_eq!(s.cold_cap(at(450), 1, step), 1, "never above the configured cap");
+        assert_eq!(s.cold_cap(at(0), 0, Duration::ZERO), 0, "ramp off = old");
+        s.refused(at(500), Duration::from_millis(100));
+        assert_eq!(s.cold_cap(at(550), 0, step), 1, "a new refusal restarts it");
+    }
+
+    #[test]
     fn a_waiter_looks_again_at_the_storms_end_or_within_50_ms() {
         let t0 = Instant::now();
         let mut s = Storm::default();
@@ -340,7 +483,7 @@ mod tests {
         let _serial = crate::test_serial::lock();
         reset_for_tests();
         let before = STATE.lock().inflight;
-        let pass = enter();
+        let pass = enter(false);
         if enabled() {
             assert_eq!(STATE.lock().inflight, before + 1);
         }

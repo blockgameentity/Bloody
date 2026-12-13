@@ -1,0 +1,226 @@
+//! The pure half of `VICTORY_VRAM_SPARSE`: mirroring the title's VA -> backing page map onto
+//! device memory. A title page (64 KiB) of the VRAM pool is bound, in the sparse window, to the
+//! `(memory, offset)` of the VRAM chunk that holds its backing page, so a view contiguous in title
+//! VA is device-contiguous whatever order its backing pages have (a chunk is keyed by backing
+//! offset: without this a view is cut at the first device-address jump).
+//!
+//! No device here: [`Piece`] is what one placement (a run's part inside one chunk) asks to bind,
+//! [`merge`] is the bind list handed to `vkQueueBindSparse`, [`resolve`] is the model of what the
+//! hardware does with it (the tests compare it with the title's own map).
+
+use super::Geometry;
+
+/// One placement: title `va .. va + len` is at `memory_offset` of `memory` (a raw handle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub va: u64,
+    pub len: u64,
+    pub memory: u64,
+    pub memory_offset: u64,
+}
+
+/// A `VkSparseMemoryBind` as plain numbers: window offset, length, memory, memory offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind {
+    pub off: u64,
+    pub len: u64,
+    pub memory: u64,
+    pub memory_offset: u64,
+}
+
+/// Why a piece is not bound (the caller keeps the chunk's own device address for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refuse {
+    /// Not wholly inside the window, or `va`/`len` not on a bind page.
+    Window,
+    /// The memory offset is not on a bind page: the page pairing would be shifted.
+    MemoryOffset,
+    /// The memory's type is not one the sparse buffer accepts (`memoryTypeBits`).
+    Type,
+}
+
+/// Whether memory type `memory_type` is in a sparse buffer's `memoryTypeBits`. `None` (a host
+/// import, whose type gate G7 showed NVIDIA accepts outside the letter of the spec) is allowed.
+pub fn type_ok(bits: u32, memory_type: Option<u32>) -> bool {
+    memory_type.is_none_or(|t| t < 32 && bits & (1 << t) != 0)
+}
+
+/// The bind for `piece`, or why not.
+pub fn bind_of(g: &Geometry, piece: &Piece, type_bits: u32, memory_type: Option<u32>) -> Result<Bind, Refuse> {
+    let off = g.offset(piece.va, piece.len).ok_or(Refuse::Window)?;
+    if piece.memory_offset % g.page != 0 {
+        return Err(Refuse::MemoryOffset);
+    }
+    if !type_ok(type_bits, memory_type) {
+        return Err(Refuse::Type);
+    }
+    Ok(Bind { off, len: piece.len, memory: piece.memory, memory_offset: piece.memory_offset })
+}
+
+/// `binds` with neighbours that continue each other (same memory, window offset and memory offset
+/// both contiguous) joined, sorted by window offset: fewer entries per queue call.
+pub fn merge(binds: &[Bind]) -> Vec<Bind> {
+    let mut sorted = binds.to_vec();
+    sorted.sort_by_key(|b| b.off);
+    let mut out: Vec<Bind> = Vec::with_capacity(sorted.len());
+    for b in sorted {
+        match out.last_mut() {
+            Some(l) if l.memory == b.memory && l.off + l.len == b.off && l.memory_offset + l.len == b.memory_offset => l.len += b.len,
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Like [`merge`] but keeps the order given (only list neighbours that continue each other join),
+/// for a batch whose binds are applied in sequence.
+pub fn merge_in_order(binds: &[Bind]) -> Vec<Bind> {
+    let mut out: Vec<Bind> = Vec::with_capacity(binds.len());
+    for &b in binds {
+        match out.last_mut() {
+            Some(l) if l.memory == b.memory && l.off + l.len == b.off && l.memory_offset + l.len == b.memory_offset => l.len += b.len,
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Whether no two binds overlap in window offsets.
+pub fn disjoint(binds: &[Bind]) -> bool {
+    let mut v: Vec<(u64, u64)> = binds.iter().map(|b| (b.off, b.off + b.len)).collect();
+    v.sort_unstable();
+    v.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
+/// What the hardware answers for the title address `va`: the memory and offset bound there, the
+/// later bind of two overlapping ones winning (a rebind replaces).
+pub fn resolve(g: &Geometry, binds: &[Bind], va: u64) -> Option<(u64, u64)> {
+    let off = va.checked_sub(g.origin)?;
+    binds.iter().rev().find(|b| off >= b.off && off < b.off + b.len).map(|b| (b.memory, b.memory_offset + (off - b.off)))
+}
+
+/// How much of `at .. at + len` (a title range, e.g. the alias pool) the window covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Inside,
+    /// Only the part `[from, to)` of it is inside.
+    Partial { from: u64, to: u64 },
+    Outside,
+}
+
+/// Where `at .. at + len` sits against the window `[origin, origin + size)`.
+pub fn coverage(g: &Geometry, at: u64, len: u64) -> Coverage {
+    let end = at.saturating_add(len);
+    let (lo, hi) = (at.max(g.origin), end.min(g.origin.saturating_add(g.size)));
+    if len == 0 || lo >= hi {
+        Coverage::Outside
+    } else if lo == at && hi == end {
+        Coverage::Inside
+    } else {
+        Coverage::Partial { from: lo, to: hi }
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    const G: Geometry = Geometry { origin: 0, size: 0x80_0000_0000, page: 0x1_0000 };
+
+    #[test]
+    fn a_pool_is_inside_straddling_or_outside_the_window() {
+        assert_eq!(coverage(&G, 0x40_0000_0000, 0x1000_0000), Coverage::Inside);
+        assert_eq!(coverage(&G, 0x7f_f000_0000, 0x2000_0000), Coverage::Partial { from: 0x7f_f000_0000, to: 0x80_0000_0000 });
+        assert_eq!(coverage(&G, 0x80_0000_0000, 0x1000), Coverage::Outside);
+        assert_eq!(coverage(&G, 0x1000, 0), Coverage::Outside);
+        assert_eq!(coverage(&G, u64::MAX - 5, 100), Coverage::Outside, "no wrap");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: u64 = 0x1_0000;
+    const G: Geometry = Geometry { origin: 0x80_0000_0000, size: 0x80_0000_0000, page: PAGE };
+    const POOL: u64 = 0x80_0000_0000 + 0x4000_0000;
+
+    fn piece(va_pages: u64, pages: u64, memory: u64, mem_page: u64) -> Piece {
+        Piece { va: POOL + va_pages * PAGE, len: pages * PAGE, memory, memory_offset: mem_page * PAGE }
+    }
+
+    /// A view contiguous in title VA over scattered backing pages (the b15 case: pages 0..2 of
+    /// the view sit at chunk page 9, page 2 at page 1 of the same chunk, 3..5 in another chunk)
+    /// is bound page for page, and the window offset of every view byte is `va - origin`.
+    #[test]
+    fn a_scattered_view_reads_contiguously_through_the_window() {
+        let pieces = [piece(0, 2, 7, 9), piece(2, 1, 7, 1), piece(3, 2, 8, 0)];
+        let binds: Vec<Bind> = pieces.iter().map(|p| bind_of(&G, p, u32::MAX, Some(3)).unwrap()).collect();
+        let merged = merge(&binds);
+        assert_eq!(merged.len(), 3, "three jumps, three binds");
+        for page in 0..5u64 {
+            let want = match page {
+                0 | 1 => (7, (9 + page) * PAGE),
+                2 => (7, PAGE),
+                _ => (8, (page - 3) * PAGE),
+            };
+            for inner in [0, 0x1234, PAGE - 1] {
+                assert_eq!(resolve(&G, &merged, POOL + page * PAGE + inner), Some((want.0, want.1 + inner)));
+            }
+        }
+        // The device address is one constant offset from the title address: base + va - origin.
+        assert_eq!(G.address(0x5e_0000_0000, POOL + 3 * PAGE) - G.address(0x5e_0000_0000, POOL), 3 * PAGE);
+        assert_eq!(resolve(&G, &merged, POOL + 5 * PAGE), None, "past the view: unbound reads zero");
+    }
+
+    #[test]
+    fn neighbours_that_continue_join_and_jumps_do_not() {
+        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, None).unwrap();
+        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, None).unwrap();
+        let c = bind_of(&G, &piece(2, 1, 7, 9), u32::MAX, None).unwrap();
+        let d = bind_of(&G, &piece(3, 1, 8, 10), u32::MAX, None).unwrap();
+        let m = merge(&[d, c, b, a]);
+        assert_eq!(m.len(), 3);
+        assert_eq!((m[0].len, m[0].memory_offset), (2 * PAGE, 4 * PAGE));
+        assert_eq!(m[1].memory_offset, 9 * PAGE);
+        assert_eq!(m[2].memory, 8);
+    }
+
+    #[test]
+    fn a_batch_keeps_its_order_and_overlaps_are_found() {
+        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, None).unwrap();
+        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, None).unwrap();
+        let c = bind_of(&G, &piece(1, 1, 8, 0), u32::MAX, None).unwrap();
+        assert_eq!(merge_in_order(&[a, b]).len(), 1);
+        assert_eq!(merge_in_order(&[b, a]).len(), 2, "not sorted: only neighbours in list order join");
+        assert!(disjoint(&[a, b]));
+        assert!(!disjoint(&[a, b, c]), "page 1 twice");
+    }
+
+    #[test]
+    fn a_rebind_replaces_what_the_page_showed() {
+        // A remap moved title page 1 to chunk page 3: the later bind wins.
+        let first = bind_of(&G, &piece(0, 2, 7, 0), u32::MAX, None).unwrap();
+        let moved = bind_of(&G, &piece(1, 1, 7, 3), u32::MAX, None).unwrap();
+        assert_eq!(resolve(&G, &[first, moved], POOL + PAGE + 5), Some((7, 3 * PAGE + 5)));
+        assert_eq!(resolve(&G, &[first, moved], POOL + 5), Some((7, 5)));
+    }
+
+    #[test]
+    fn pieces_that_cannot_pair_their_pages_are_refused() {
+        let p = |va, len, mo| Piece { va, len, memory: 1, memory_offset: mo };
+        assert_eq!(bind_of(&G, &p(POOL + 0x1000, PAGE, 0), u32::MAX, None), Err(Refuse::Window), "va off a page");
+        assert_eq!(bind_of(&G, &p(POOL, 0x1000, 0), u32::MAX, None), Err(Refuse::Window), "len off a page");
+        assert_eq!(bind_of(&G, &p(POOL, PAGE, 0x1000), u32::MAX, None), Err(Refuse::MemoryOffset));
+        assert_eq!(bind_of(&G, &p(G.origin - PAGE, PAGE, 0), u32::MAX, None), Err(Refuse::Window), "below the window");
+    }
+
+    #[test]
+    fn a_memory_type_the_sparse_buffer_does_not_accept_is_refused() {
+        let p = piece(0, 1, 7, 0);
+        assert_eq!(bind_of(&G, &p, 0b0100, Some(2)).map(|b| b.len), Ok(PAGE));
+        assert_eq!(bind_of(&G, &p, 0b0100, Some(1)), Err(Refuse::Type));
+        assert_eq!(bind_of(&G, &p, 0b0100, Some(40)), Err(Refuse::Type));
+        assert!(type_ok(0, None), "a host import is outside the spec letter but accepted (G7)");
+    }
+}

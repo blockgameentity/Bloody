@@ -10,8 +10,13 @@ pub(crate) const CLASSIFIER: &str = "CS_MaterialTilesInitial";
 const CLASSIFIER_HASH: &str = "9c6a0916b376a83f";
 pub(crate) const TILE_DRAW: &str = "VS_TiledLighting";
 
-/// Most draws snapshotted per point.
-pub(crate) const MAX_DRAWS: usize = 8;
+/// Most draws snapshotted per point: 8 by default (d = 0, 30, 60, 1, 31, 61, 2, 32: classes 0..2 only);
+/// `VICTORY_ARGS_SNAPSHOT_DRAWS=90` reaches every distinct (variant, class) argument entry, class 29 included
+/// (d = 30 * A + B, A = 0..2: the Dir and NoDir pipelines of a material read the same entry).
+pub(crate) fn max_draws() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_ARGS_SNAPSHOT_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+}
 
 /// Bytes of one `draw_indirect` argument structure.
 const DRAW_ARGS: u64 = 16;
@@ -34,7 +39,7 @@ pub(crate) struct Plan {
     pub after_classifier: Option<At>,
     /// The first tiled-lighting indirect draw: copy before it.
     pub before_draw: Option<At>,
-    /// What the tile draws read, first `MAX_DRAWS` distinct.
+    /// What the tile draws read, first `max_draws()` distinct.
     pub ranges: Vec<Range>,
 }
 
@@ -71,7 +76,7 @@ pub(crate) fn plan(streams: &[Stream], label: impl Fn(u64) -> Option<String>) ->
                         plan.before_draw = Some(At { stream: si, index: ci });
                     }
                     let range = (*buffer, *offset, u64::from((*count).max(1)) * DRAW_ARGS);
-                    if plan.ranges.len() < MAX_DRAWS && !plan.ranges.contains(&range) {
+                    if plan.ranges.len() < max_draws() && !plan.ranges.contains(&range) {
                         plan.ranges.push(range);
                     }
                 }

@@ -26,7 +26,10 @@
 //! fall past the device's VA limit (`NV_ERR_INVALID_ARGUMENT`, device lost), so
 //! the default window is 512 GiB.
 
+mod bind;
 mod books;
+pub mod order;
+pub mod plan;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -34,7 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use ash::vk;
 use parking_lot::Mutex;
 
+pub use bind::{batch_begin, batch_end, bind, bind_typed, drain, release, release_memory, release_memory_after_gpu};
 pub use books::{Books, Geometry};
+pub use order::Order;
 
 /// The memory handle type, for callers that do not depend on `ash`.
 pub type Memory = vk::DeviceMemory;
@@ -45,8 +50,16 @@ use crate::device::Device;
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_SPARSE_WINDOW").is_some_and(|v| !v.is_empty() && v != "0")
+        let on = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0");
+        on("VICTORY_SPARSE_WINDOW") || vram_requested()
     })
+}
+
+/// `VICTORY_VRAM_SPARSE=1` (off): the VRAM pool's chunks are bound into the window at their title
+/// address too (a view scattered over backing pages becomes device-contiguous). Implies the window.
+pub fn vram_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SPARSE").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the
@@ -86,9 +99,54 @@ struct Window {
     geometry: Geometry,
     buffer: vk::Buffer,
     base: u64,
+    /// The sparse buffer's `memoryTypeBits`: memory of another type is refused ([`plan::type_ok`]).
+    type_bits: u32,
     fence: vk::Fence,
     raw: ash::Device,
-    inner: Mutex<Books>,
+    inner: Mutex<State>,
+}
+
+/// What the window's lock guards: who owns each bound page, and the unbinds waiting for the GPU.
+#[derive(Default)]
+struct State {
+    books: Books,
+    unbinds: order::Unbinds,
+}
+
+static ORDER: OnceLock<Order> = OnceLock::new();
+
+/// Called once by `victory-gpu` with the title lanes' timelines: binds that replace a live page
+/// and unbinds then wait for the submissions issued before them ([`order`]).
+pub fn set_order(o: Order) {
+    let _ = ORDER.set(o);
+}
+
+static POOLS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The title's alias pool `at .. at + size` (the VRAM pool's range): logged once against the
+/// window, now or when the window is made, so a pool outside it (its chunks then keep their own
+/// device addresses) shows in the log.
+pub fn note_pool(at: u64, size: u64) {
+    if !vram_requested() {
+        return;
+    }
+    POOLS.lock().push((at, size));
+    if let Some(Some(w)) = WINDOW.get() {
+        log_pool(&w.geometry, at, size);
+    }
+}
+
+fn log_pool(g: &Geometry, at: u64, size: u64) {
+    use plan::Coverage::*;
+    let (a, s, o) = (format_args!("{at:#x}"), size, format_args!("{:#x}", g.origin));
+    match plan::coverage(g, at, size) {
+        Inside => tracing::info!(pool = %a, size = s, origin = %o, "VICTORY_VRAM_SPARSE: the alias pool lies inside the sparse window"),
+        Partial { from, to } => tracing::warn!(
+            pool = %a, size = s, origin = %o, from = format_args!("{from:#x}"), to = format_args!("{to:#x}"),
+            "VICTORY_VRAM_SPARSE: only part of the alias pool lies inside the sparse window; the rest keeps chunk addresses"
+        ),
+        Outside => tracing::warn!(pool = %a, size = s, origin = %o, "VICTORY_VRAM_SPARSE: the alias pool lies OUTSIDE the sparse window; nothing of it is bound"),
+    }
 }
 
 // SAFETY: the Vulkan handles are plain ids, and every use of the queue and the
@@ -100,16 +158,28 @@ unsafe impl Sync for Window {}
 static WINDOW: OnceLock<Option<Window>> = OnceLock::new();
 
 /// `(bound, outside, unaligned, failed)` counters.
-static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNT: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+const CALLS: usize = 7;
+const BIND_US: usize = 8;
+const ORDERED: usize = 9;
+const ORDERED_US: usize = 10;
+const DEFERRED: usize = 11;
+const DEFERRED_APPLIED: usize = 12;
+const BATCHED: usize = 13;
 const BOUND: usize = 0;
 const OUTSIDE: usize = 1;
 const UNALIGNED: usize = 2;
 const FAILED: usize = 3;
 const UNBOUND: usize = 4;
+const REPEAT: usize = 5;
+const TYPE_REFUSED: usize = 6;
 
 /// `(name, value)` for the counters dump.
 pub fn counts() -> impl Iterator<Item = (&'static str, u64)> {
-    ["bound", "outside", "unaligned", "failed", "unbound"]
+    [
+        "bound", "outside", "unaligned", "failed", "unbound", "repeat", "type_refused", "calls", "bind_us", "ordered", "ordered_us",
+        "deferred_unbinds", "deferred_applied", "batched",
+    ]
         .into_iter()
         .zip(COUNT.iter().map(|c| c.load(Relaxed)))
         .map(|(n, v)| (n, v))
@@ -158,7 +228,8 @@ fn create(device: &Device) -> Option<Window> {
         }
     };
     // SAFETY: the buffer was just made.
-    let page = unsafe { raw.get_buffer_memory_requirements(buffer) }.alignment;
+    let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
+    let page = req.alignment;
     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: made with SHADER_DEVICE_ADDRESS.
     let base = unsafe { raw.get_buffer_device_address(&address) };
@@ -167,6 +238,9 @@ fn create(device: &Device) -> Option<Window> {
     // An ordinary table range: at 512 GiB it is the widest, so the guard's two
     // branchless hot-range compares (`sanitize::HOT_ENTRIES`) admit it first.
     crate::sanitize::imported(base, size);
+    for &(at, len) in POOLS.lock().iter() {
+        log_pool(&Geometry { origin, size, page }, at, len);
+    }
     tracing::info!(
         size_gib = size >> 30,
         origin = format_args!("{origin:#x}"),
@@ -178,142 +252,15 @@ fn create(device: &Device) -> Option<Window> {
         geometry: Geometry { origin, size, page },
         buffer,
         base,
+        type_bits: req.memory_type_bits,
         fence,
         raw: raw.clone(),
-        inner: Mutex::new(Books::default()),
+        inner: Mutex::new(State::default()),
     })
 }
 
 fn window(device: &Device) -> Option<&'static Window> {
     WINDOW.get_or_init(|| create(device)).as_ref()
-}
-
-impl Window {
-    /// One `vkQueueBindSparse` of `binds`, waited on. Caller holds `inner`.
-    fn submit(&self, binds: &[vk::SparseMemoryBind]) -> Result<(), vk::Result> {
-        let Some(queue) = QUEUE.get() else {
-            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
-        };
-        let raw = &self.raw;
-        let buffer_binds = [vk::SparseBufferMemoryBindInfo::default()
-            .buffer(self.buffer)
-            .binds(binds)];
-        let info = [vk::BindSparseInfo::default().buffer_binds(&buffer_binds)];
-        // SAFETY: the queue is this module's own and `inner` is held; the fence
-        // is reset before use and waited before the lock goes.
-        unsafe {
-            raw.reset_fences(&[self.fence])?;
-            raw.queue_bind_sparse(*queue, &info, self.fence)?;
-            raw.wait_for_fences(&[self.fence], true, 20_000_000_000)
-        }
-    }
-}
-
-/// Binds `len` bytes of `memory` from `memory_offset` at title address `va`
-/// into the window and answers the window's device address of `va`, or `None`
-/// when the range is outside the window, not page aligned, or the bind failed
-/// (the caller keeps the plain import). Waits for the bind: when this returns
-/// `Some`, the GPU sees the memory there.
-pub fn bind(
-    device: &Device,
-    va: u64,
-    len: u64,
-    memory: vk::DeviceMemory,
-    memory_offset: u64,
-) -> Option<u64> {
-    if !requested() {
-        return None;
-    }
-    let w = window(device)?;
-    let Some(off) = w.geometry.offset(va, len) else {
-        let n = COUNT[OUTSIDE].fetch_add(1, Relaxed);
-        if direct_requested() && n < 64 {
-            // A direct-mode shader folds every address into the window: this range
-            // reads 0 (the console would read the title's bytes). Not a valid run.
-            tracing::warn!(
-                va = format_args!("{va:#x}"),
-                len,
-                "VICTORY_SPARSE_DIRECT: a range outside the sparse window is unreachable for shaders"
-            );
-        } else if n < 8 {
-            tracing::info!(
-                va = format_args!("{va:#x}"),
-                len,
-                "a range outside the sparse window keeps its own import"
-            );
-        }
-        return None;
-    };
-    if memory_offset % w.geometry.page != 0 {
-        if direct_requested() {
-            tracing::warn!(va = format_args!("{va:#x}"), "VICTORY_SPARSE_DIRECT: an unaligned import is unreachable for shaders");
-        }
-        COUNT[UNALIGNED].fetch_add(1, Relaxed);
-        return None;
-    }
-    use ash::vk::Handle;
-    let owner = memory.as_raw();
-    let bind = [vk::SparseMemoryBind::default()
-        .resource_offset(off)
-        .size(len)
-        .memory(memory)
-        .memory_offset(memory_offset)];
-    let mut books = w.inner.lock();
-    match w.submit(&bind) {
-        Ok(()) => {
-            books.bind(off, len, owner);
-            COUNT[BOUND].fetch_add(1, Relaxed);
-            Some(w.geometry.address(w.base, va))
-        }
-        Err(e) => {
-            COUNT[FAILED].fetch_add(1, Relaxed);
-            tracing::warn!(%e, va = format_args!("{va:#x}"), len, "a sparse bind failed; the range keeps its own import");
-            None
-        }
-    }
-}
-
-/// Unbinds whatever of `va..va + len` is still `memory`'s. Call before the
-/// memory is freed.
-pub fn release(va: u64, len: u64, memory: vk::DeviceMemory) {
-    let Some(Some(w)) = WINDOW.get() else { return };
-    let Some(off) = w.geometry.offset(va, len) else {
-        return;
-    };
-    use ash::vk::Handle;
-    let mut books = w.inner.lock();
-    let ranges = books.release(off, len, memory.as_raw());
-    unbind(w, &ranges);
-}
-
-/// Unbinds every range `memory` holds (a chunk about to be freed).
-pub fn release_memory(memory: vk::DeviceMemory) {
-    let Some(Some(w)) = WINDOW.get() else { return };
-    use ash::vk::Handle;
-    let mut books = w.inner.lock();
-    let ranges = books.release_all(memory.as_raw());
-    unbind(w, &ranges);
-}
-
-fn unbind(w: &Window, ranges: &[std::ops::Range<u64>]) {
-    if ranges.is_empty() {
-        return;
-    }
-    let binds: Vec<_> = ranges
-        .iter()
-        .map(|r| {
-            vk::SparseMemoryBind::default()
-                .resource_offset(r.start)
-                .size(r.end - r.start)
-                .memory(vk::DeviceMemory::null())
-        })
-        .collect();
-    if let Err(e) = w.submit(&binds) {
-        COUNT[FAILED].fetch_add(1, Relaxed);
-        tracing::warn!(%e, "a sparse unbind failed");
-    } else {
-        COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
-    }
 }
 
 /// Makes the window now and answers its device address (the shaders' fold base).

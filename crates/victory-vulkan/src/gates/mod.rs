@@ -24,6 +24,7 @@ mod g5_view;
 mod g6_import;
 mod g7_sparse;
 mod g7_window;
+mod g11_vram_scatter;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;

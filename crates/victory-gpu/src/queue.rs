@@ -162,6 +162,10 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     if crate::fence_serial::on() {
         // SAFETY: as above.
         crate::fence_serial::submitted(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    } else if crate::overlap::policy().hold_writes {
+        // Held writes (`list::defer_write`) follow the GPU, in order with the fences.
+        // SAFETY: as above.
+        crate::fence_async::submitted(this as usize, unsafe { std::slice::from_raw_parts(lists, count as usize) });
     }
 }
 
@@ -388,6 +392,8 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
 fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let _budget = crate::counters::time(crate::counters::Stage::Submit);
     let enter_us = crate::queue_timeline::on().then(crate::queue_timeline::unix_us);
+    let between_us = enter_us.map_or(0, crate::queue_timeline::between);
+    let _exit = crate::queue_timeline::ExitMark;
     if lists.is_empty() {
         return;
     }
@@ -461,7 +467,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // whatever submission carries them, when it is issued.
     let mut slices = crate::list::roots::carry::of(lists);
     slices.push(crate::list::roots::carry::slice_at(published));
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us };
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us };
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
     if let Some(ticket) = shared.xq().submit(queue_id, lane, value_wait, pending) {
@@ -492,6 +498,7 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    crate::fence::note_signalled(fence, value);
     // The fence is told after the work the queue was given before it: at once
     // (one lane), once the GPU has passed that work (the compute lane,
     // `VICTORY_FENCE_ASYNC`), or, for a queue held behind a `Wait`, when its

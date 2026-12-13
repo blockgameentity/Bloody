@@ -176,7 +176,12 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         }
         VMed3F32 => {
             let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
-            let med = max_num(min_num(x, y), min_num(max_num(x, y), z));
+            // A NaN anywhere makes it `v_min3_f32` (ISA manual, V_MED3_F32; LLVM's `fmed3` fold).
+            let med = if x.is_nan() || y.is_nan() || z.is_nan() {
+                min_num(min_num(x, y), z)
+            } else {
+                max_num(min_num(x, y), min_num(max_num(x, y), z))
+            };
             (finish(operands, med), None)
         }
 
@@ -193,6 +198,10 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VCvtF32I32 => (finish(operands, sa as f32), None),
         VCvtU32F32 => (f32::from_bits(a) as u32, None),
         VCvtI32F32 => (f32::from_bits(a) as i32 as u32, None),
+        // RDNA2 ISA: `D.i = (int)floor(S0.f)` and `D.i = (int)floor(S0.f + 0.5)` (round half up, not to
+        // even; the sum is exact in f64), saturating, NaN -> 0 like the plain conversion.
+        VCvtFlrI32F32 => (f32::from_bits(a).floor() as i32 as u32, None),
+        VCvtRpiI32F32 => ((f64::from(f32::from_bits(a)) + 0.5).floor() as i32 as u32, None),
         VCvtF32Ubyte0 => (finish(operands, (a & 0xff) as f32), None),
         VCvtF32Ubyte1 => (finish(operands, (a >> 8 & 0xff) as f32), None),
         VCvtF32Ubyte2 => (finish(operands, (a >> 16 & 0xff) as f32), None),
@@ -268,6 +277,8 @@ fn reads_f32(op: Op) -> bool {
             | VMed3F32
             | VCvtU32F32
             | VCvtI32F32
+            | VCvtFlrI32F32
+            | VCvtRpiI32F32
             | VTruncF32
             | VFloorF32
             | VCeilF32

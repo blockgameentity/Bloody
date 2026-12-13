@@ -322,3 +322,32 @@ fn alpha_to_coverage_is_its_own_bit_and_not_a_factor() {
         assert_eq!(stream_state::factor(n), None, "factor {n}");
     }
 }
+
+/// `0xe1000504` (the ped overlay `PS_DeferredPedTexturedNC` 703c0f712b48e338): colour
+/// `SRC_ALPHA, INV_SRC_ALPHA, ADD`, alpha `ZERO, ONE, ADD` (separate-alpha bit set) keeps the
+/// target's alpha (the material id of RT0.a). The alpha factors must reach Vulkan unchanged
+/// through the dynamic block a draw is sent (`block_in`), the register decode and the static
+/// pipeline attachment (the non-dynamic fallback).
+#[test]
+fn a_separate_alpha_blend_that_keeps_the_destination_alpha_reaches_every_path() {
+    let _serial = crate::test_serial::lock();
+    const PED_OVERLAY: u32 = 0xe100_0504;
+    let want = (vk::BlendFactor::ZERO, vk::BlendFactor::ONE, vk::BlendOp::ADD);
+    let blend = translate::gfx10_blend(PED_OVERLAY).expect("enabled");
+    assert_eq!((blend.src, blend.dst), (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA));
+    assert_eq!(blend.alpha, Some(want));
+    let a = blend.attachment();
+    assert_eq!((a.src_alpha_blend_factor, a.dst_alpha_blend_factor, a.alpha_blend_op), want);
+    let state = State { blend: Some(PED_OVERLAY), ..bound() };
+    let block = block_in(&state, 6, true).expect("a bound list");
+    let eqs = block
+        .iter()
+        .find_map(|c| match c {
+            DynamicState::ColorBlendEquation { equations, .. } => Some(equations.clone()),
+            _ => None,
+        })
+        .expect("a blend equation call");
+    assert_eq!(eqs.len(), 6);
+    assert_eq!((eqs[0].src_alpha, eqs[0].dst_alpha, eqs[0].alpha_op), want);
+    assert_eq!((eqs[0].src_color, eqs[0].dst_color), (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA));
+}

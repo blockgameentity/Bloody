@@ -132,9 +132,13 @@ impl Native<'_> {
             Fields::Image { .. } if crate::emitter::bvh::is_node_test(name) => self.bvh(name, f).map(|()| true),
             // Textures are not simulated on either side: loads and samples read zero, stores vanish.
             Fields::Image { .. } if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") => {
+                // `tl_oracle`: a dumped image answers its own texels (a model is installed only there).
+                if self.tl_image(name, f)? {
+                    return Ok(true);
+                }
                 self.image_zero(f, name.starts_with("image_gather")).map(|()| true)
             }
-            Fields::Image { .. } if name.starts_with("image_store") => Ok(true),
+            Fields::Image { .. } if name.starts_with("image_store") => self.tl_store(f).map(|()| true),
             Fields::Image { data: Operand::Vector { reg, .. }, dmask, .. } if matches!(name, "image_get_lod" | "image_get_resinfo") => {
                 // A texture's size and the hardware's LOD are not simulated on either side (the
                 // texture descriptors are fakes): the channels become tainted zeros.
@@ -213,7 +217,15 @@ impl Native<'_> {
                 let words = [w(0), w(1), w(2), w(3)];
                 let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
                 let mask = range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole);
-                let at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
+                let mut at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
+                // `ARCHDIFF_MUBUF_ALIGN=1`: a dword access drops the offset's two low bits, as the translation
+                // does (`view_direct::byte_pointer`); without it the reference reads the unaligned bytes.
+                if sub.is_none() && std::env::var_os("ARCHDIFF_MUBUF_ALIGN").is_some() {
+                    at = base.wrapping_add(at.wrapping_sub(base) & !3);
+                }
+                if at & 3 != 0 && sub.is_none() && std::env::var_os("ARCHDIFF_MUBUF_UNALIGNED").is_some() {
+                    eprintln!("unaligned MUBUF dword access {name} at {at:#x} (base {base:#x}, index {index}, stride {stride}, voff {voff:#x}, offset {offset})");
+                }
                 self.tainting = (0..n).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
                 if self.lane_on() {
                     let storing = name.starts_with("buffer_store");

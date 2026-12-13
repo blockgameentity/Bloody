@@ -93,9 +93,17 @@ fn mtime(p: &Path) -> Option<f64> {
 /// before the run ended (a later build's entry is not what the run loaded).
 pub fn spirv_file(facts: &LogFacts, cache_dir: &Path, hash: &str) -> Option<PathBuf> {
     let rel = Path::new(hash.get(..2)?).join(format!("{hash}.zst"));
+    // The folder the log names, when it holds the entry. A log from a build that named the plain
+    // `spirv-<build>` while the run used `spirv-<build>-w32-fc88` (wave and float-control suffixes)
+    // falls through to the sibling search below, restricted to that build.
+    let mut build_only: Option<String> = None;
     if let Some(dir) = &facts.spirv_dir {
         let p = dir.join(&rel);
-        return p.exists().then_some(p);
+        if p.exists() {
+            return Some(p);
+        }
+        let name = dir.file_name()?.to_string_lossy().into_owned();
+        build_only = Some(name.get(.."spirv-".len() + 16)?.to_owned());
     }
     let suffix = match facts.wave.unwrap_or(32) {
         w if w < 64 => format!("-w{w}"),
@@ -105,8 +113,15 @@ pub fn spirv_file(facts: &LogFacts, cache_dir: &Path, hash: &str) -> Option<Path
     for e in std::fs::read_dir(cache_dir).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(build) = name.strip_prefix("spirv-") else { continue };
-        // `spirv-<16 hex><suffix>` exactly: probe (`-p..`) and form (`-mf`, `-f16`) folders are other runs'.
-        if build.len() != 16 + suffix.len() || !build.ends_with(&suffix) {
+        if let Some(b) = &build_only {
+            // Same translator build as the log's folder, same host wave; any form/float-control suffix.
+            let Some(tail) = name.strip_prefix(b.as_str()) else { continue };
+            let wave_ok = if suffix.is_empty() { !tail.starts_with("-w") } else { tail.starts_with(&suffix) };
+            if !wave_ok || tail.contains("-p") {
+                continue;
+            }
+        } else if build.len() != 16 + suffix.len() || !build.ends_with(&suffix) {
+            // `spirv-<16 hex><suffix>` exactly: probe (`-p..`) and form (`-mf`, `-f16`) folders are other runs'.
             continue;
         }
         let p = e.path().join(&rel);
@@ -171,10 +186,15 @@ mod tests {
         // Wave 64: the folder without a suffix.
         let w64 = LogFacts { wave: Some(64), ..LogFacts::default() };
         assert!(spirv_file(&w64, &root, hash).unwrap().to_string_lossy().contains("spirv-dddddddddddddddd/"));
-        // A named folder wins, and a missing entry there is none.
+        // A named folder wins; a missing entry there falls back to the same build's suffixed folders.
         let named = LogFacts { spirv_dir: Some(root.join("spirv-bbbbbbbbbbbbbbbb-w32")), ..LogFacts::default() };
         assert!(spirv_file(&named, &root, hash).unwrap().starts_with(root.join("spirv-bbbbbbbbbbbbbbbb-w32")));
         assert!(spirv_file(&named, &root, "ffff000000000000").is_none());
+        let fc = root.join("spirv-eeeeeeeeeeeeeeee-w32-fc88/34");
+        std::fs::create_dir_all(&fc).unwrap();
+        std::fs::write(fc.join(format!("{hash}.zst")), b"x").unwrap();
+        let plain = LogFacts { wave: Some(32), spirv_dir: Some(root.join("spirv-eeeeeeeeeeeeeeee")), ..LogFacts::default() };
+        assert!(spirv_file(&plain, &root, hash).unwrap().to_string_lossy().contains("eeeeeeeeeeeeeeee-w32-fc88/"));
         assert!(spirv_cost(&got).is_none(), "not a cache entry");
         std::fs::remove_dir_all(&root).ok();
     }

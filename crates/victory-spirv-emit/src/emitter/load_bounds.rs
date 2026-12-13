@@ -1,4 +1,4 @@
-//! `VICTORY_LOAD_BOUNDS`: buffer loads range-checked against their descriptor,
+//! `VICTORY_LOAD_BOUNDS` (default on): buffer loads range-checked against their descriptor,
 //! as the console's hardware does it (`victory_isa_ref::buffer` is the oracle).
 //!
 //! The console answers zero for a load past the end of a buffer, and titles
@@ -44,7 +44,7 @@
 //! +3.0 % over the 15 largest compute programs (1.5-4.2 % each, 7.7 % on
 //! `CS_RaytracingResolve`), +5.4 % over a sample of 200 smaller ones, +3.7 to
 //! +4.9 % on the `InstanceCulling` / `meshlet_culling` batch-cull kernels.
-//! Over the 3 % budget, so the switch is off unless `VICTORY_LOAD_BOUNDS=1`.
+//! On by default since 2026-12-13 (`VICTORY_LOAD_BOUNDS=0` = unchecked): hot programs +0.3..2.9 %.
 
 use std::cell::Cell;
 
@@ -65,12 +65,27 @@ use crate::Error;
 /// The byte length that means "not bounded".
 const UNBOUNDED: u32 = u32::MAX;
 
-/// The default when `VICTORY_LOAD_BOUNDS` is unset: off, because the check
+/// The default when `VICTORY_LOAD_BOUNDS` is unset: on (2026-12-13: +0.3..2.9 % SPIR-V on hot compute, tests match victory_isa_ref); it was off because the check
 /// costs more than the 3 % of instructions it was allowed (see the module doc).
-const DEFAULT_ON: bool = false;
+const DEFAULT_ON: bool = true;
 
 thread_local! {
     static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+thread_local! {
+    static STRUCT_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Tests turn the structured-view rule without touching the process environment.
+#[cfg(test)]
+pub(crate) fn force_structured_offen(on: Option<bool>) {
+    STRUCT_FORCE.with(|f| f.set(on));
+}
+
+/// `VICTORY_BOUNDS_STRUCT_OFFEN=0` turns off the structured-view rule (see `Bound::loose`): on by default.
+pub(crate) fn structured_offen() -> bool {
+    STRUCT_FORCE.with(Cell::get).unwrap_or_else(|| std::env::var("VICTORY_BOUNDS_STRUCT_OFFEN").map_or(true, |v| v != "0"))
 }
 
 /// Tests turn the switch without touching the process environment.
@@ -101,6 +116,9 @@ const FIELD_LEN: u32 = 2;
 const FIELD_LIM: u32 = 3;
 pub(super) const FIELD_LIM4: u32 = 4;
 const FIELD_ELEMS: u32 = 5;
+/// `VICTORY_VIEW_DIRECT` only: how many bytes from the view's address stay inside one guard range
+/// (`ptr_check_reach`), so a load takes its inline bound from the same call.
+pub(super) const FIELD_REACH: u32 = 6;
 
 /// Where a raw bound's byte length comes from.
 #[derive(Clone, Copy, Debug)]
@@ -165,6 +183,9 @@ enum Raw {
 pub(super) struct Bound {
     all: Option<Id>,
     raw: Option<Raw>,
+    /// A table view whose stamped stride is a structure size (> a dword), reached by `offen`
+    /// alone: the console checks only the index there (`OOB_SELECT` 1), so every byte offset is in.
+    loose: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -176,7 +197,14 @@ impl<'a> Emitter<'a> {
     /// How this module checks `s_buffer_load_*` ranges: `VICTORY_LOAD_BOUNDS` is the exact
     /// per-dword rule, else `VICTORY_SMEM_BOUNDS` says.
     pub(super) fn smem_bounds(&self) -> SmemMode {
-        if self.bounds.on { SmemMode::Exact } else { self.bounds.smem }
+        if self.bounds.on {
+            // `VICTORY_SMEM_WHOLE=1`: the whole-access condition (`smem_bounds.rs`) under `VICTORY_LOAD_BOUNDS`
+            // too: 1-3 ops per load instead of ~12 (per-dword compares, selects, masks). Differs only for
+            // a multi-dword load straddling the view end.
+            if super::smem_bounds::whole_under_bounds() { SmemMode::Whole } else { SmemMode::Exact }
+        } else {
+            self.bounds.smem
+        }
     }
 
     /// The view the table slot at `table_addr` holds: one helper call per
@@ -198,18 +226,60 @@ impl<'a> Emitter<'a> {
         }
         let u64_ = b.int(64, false);
         let u32_ = self.types.u32_;
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_, u32_]);
+        let ret_ty = self.bounds_ret_ty(b);
         let stride = default_stride.unwrap_or_else(|| b.constant_u32(DWORD));
-        let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
-        let fn_id = *self.helpers.resolve_bounds.get_or_insert_with(|| b.id());
-        let call = b.call(ret_ty, fn_id, &[table_u64, table_off, stride]);
+        let slot = if root_enabled() && self.view_direct() && self.parameters.is_some() && Self::bounded_root(table_addr) {
+            self.parameter_slot(table_addr.param).ok()
+        } else {
+            None
+        };
+        let call = if let Some(slot) = slot {
+            let fn_id = *self.helpers.resolve_bounds_root.get_or_insert_with(|| b.id());
+            let slot_id = b.constant_u32(slot);
+            if self.table_reach_on() {
+                let reach = self.root_reach(b, slot);
+                b.call(ret_ty, fn_id, &[slot_id, table_off, stride, reach])
+            } else {
+                b.call(ret_ty, fn_id, &[slot_id, table_off, stride])
+            }
+        } else {
+            let table_u64 = self.base_address(b, inst, table_addr)?;
+            let fn_id = *self.helpers.resolve_bounds.get_or_insert_with(|| b.id());
+            b.call(ret_ty, fn_id, &[table_u64, table_off, stride])
+        };
         let addr = b.composite_extract(u64_, call, 0);
         let view = TableView { addr, call };
         if cacheable {
             self.bounds.views.push(((table_addr, stride), view));
         }
         Ok(view)
+    }
+
+    /// `resolve_table_bounds`' result type: the six fields, plus the reach under
+    /// `VICTORY_VIEW_DIRECT`.
+    fn bounds_ret_ty(&mut self, b: &mut Builder) -> Id {
+        let u64_ = b.int(64, false);
+        let u32_ = self.types.u32_;
+        let mut fields = vec![u64_, u32_, u32_, u32_, u32_, u32_];
+        if self.view_direct() {
+            fields.push(u32_);
+        }
+        b.struct_of(&fields)
+    }
+
+    /// The bound of a load through `view` under `VICTORY_VIEW_DIRECT`: the reach, or 0 when
+    /// `ok` (the descriptor's own range check) is false, so the inline access reads zero.
+    pub(super) fn bind_bounded_view(&mut self, b: &mut Builder, view: TableView, ok: Option<Id>) {
+        let reach = self.view_field(b, view, FIELD_REACH);
+        let len = match ok {
+            Some(ok) => {
+                let zero = b.constant_u32(0);
+                b.select(self.types.u32_, ok, reach, zero)
+            }
+            None => reach,
+        };
+        self.view_bound = Some(super::view_direct::ViewBound { base: view.addr, len });
     }
 
     /// Field `k` of the view's helper result, extracted once per block.
@@ -261,10 +331,15 @@ impl<'a> Emitter<'a> {
                 if let Some(index) = inputs.index {
                     let elems = self.view_field(b, view, FIELD_ELEMS);
                     let all = b.ult(bool_, index, elems);
-                    return Some(Bound { all: Some(all), raw: None });
+                    return Some(Bound { all: Some(all), raw: None, loose: None });
                 }
                 let raw = self.raw_of(b, inputs.rel, inputs.rel_const, Len::View(view));
-                Some(Bound { all: None, raw: Some(raw) })
+                let loose = structured_offen().then(|| {
+                    let stride = self.view_stride(b, view);
+                    let dword = b.constant_u32(DWORD);
+                    b.ugt(bool_, stride, dword)
+                });
+                Some(Bound { all: None, raw: Some(raw), loose })
             }
             AccessBase::Direct(_) => {
                 let (stride, records, word3) = self.built_vsharp()?;
@@ -273,9 +348,9 @@ impl<'a> Emitter<'a> {
                 match word3 >> 28 & 3 {
                     0 => {
                         let raw = self.raw_of(b, inputs.rel, inputs.rel_const, Len::Known(stride));
-                        Some(Bound { all: index_in, raw: Some(raw) })
+                        Some(Bound { all: index_in, raw: Some(raw), loose: None })
                     }
-                    1 => index_in.map(|all| Bound { all: Some(all), raw: None }),
+                    1 => index_in.map(|all| Bound { all: Some(all), raw: None, loose: None }),
                     2 => None,
                     _ => {
                         let (rel, rel_const) = match inputs.scaled {
@@ -283,7 +358,7 @@ impl<'a> Emitter<'a> {
                             None => (inputs.rel, inputs.rel_const),
                         };
                         let raw = self.raw_of(b, rel, rel_const, Len::Known(records));
-                        Some(Bound { all: None, raw: Some(raw) })
+                        Some(Bound { all: None, raw: Some(raw), loose: None })
                     }
                 }
             }
@@ -364,6 +439,19 @@ impl<'a> Emitter<'a> {
     /// load, so its own bytes fitting is enough (`rem` is only read when dword 0
     /// is in range, where `lim - rel` does not wrap).
     pub(super) fn dword_ok(&mut self, b: &mut Builder, bound: &mut Bound, k: u8) -> Option<Id> {
+        let ok = self.dword_ok_strict(b, bound, k)?;
+        Some(self.or_loose(b, bound.loose, ok))
+    }
+
+    /// `ok`, or always when the view is a structured one reached by `offen`.
+    fn or_loose(&mut self, b: &mut Builder, loose: Option<Id>, ok: Id) -> Id {
+        match loose {
+            Some(l) => b.logical_or(self.types.bool_, l, ok),
+            None => ok,
+        }
+    }
+
+    fn dword_ok_strict(&mut self, b: &mut Builder, bound: &mut Bound, k: u8) -> Option<Id> {
         if k == 0 {
             let raw = match bound.raw.as_mut() {
                 Some(raw) => Some(self.raw_ok(b, raw, DWORD)),
@@ -384,6 +472,11 @@ impl<'a> Emitter<'a> {
 
     /// Whether the whole `bytes`-byte access is in range (`None`: always).
     pub(super) fn whole_ok(&mut self, b: &mut Builder, bound: &mut Bound, bytes: u32) -> Option<Id> {
+        let ok = self.whole_ok_strict(b, bound, bytes)?;
+        Some(self.or_loose(b, bound.loose, ok))
+    }
+
+    fn whole_ok_strict(&mut self, b: &mut Builder, bound: &mut Bound, bytes: u32) -> Option<Id> {
         let raw = match bound.raw.as_mut() {
             Some(raw) => {
                 let mut r = *raw;
@@ -437,7 +530,12 @@ impl<'a> Emitter<'a> {
         let view = self.table_view(b, inst, table_addr, None)?;
         if self.smem_bounds() == SmemMode::Whole {
             let ok = self.smem_whole_ok(b, view, at, n);
-            let base = self.bound_base(b, view.addr, Some(ok));
+            let base = if self.view_direct() {
+                self.bind_bounded_view(b, view, Some(ok));
+                view.addr
+            } else {
+                self.bound_base(b, view.addr, Some(ok))
+            };
             return self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)));
         }
         // The hardware reads whole dwords: the offset's low two bits do not
@@ -451,9 +549,15 @@ impl<'a> Emitter<'a> {
                 Raw::Dyn { rel: offset, len: Len::Dwords(view), in0, rem: None }
             }
         };
-        let mut bound = Bound { all: None, raw: Some(raw) };
+        let mut bound = Bound { all: None, raw: Some(raw), loose: None };
         let first = self.dword_ok(b, &mut bound, 0);
-        let base = self.bound_base(b, view.addr, first);
+        let base = if self.view_direct() {
+            // One bound for both: the descriptor's range and the guard range (no guard call).
+            self.bind_bounded_view(b, view, first);
+            view.addr
+        } else {
+            self.bound_base(b, view.addr, first)
+        };
         let masks: Vec<_> = (1..n).map(|k| (k, self.dword_ok(b, &mut bound, k))).collect();
         self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)))?;
         self.mask_loaded(b, &masks, |k| Reg::S(code.wrapping_add(k)));
@@ -467,21 +571,29 @@ impl<'a> Emitter<'a> {
     /// (`u32::MAX` when not bounded), the bounds of a dword's first byte
     /// (saturating; and for an offset whose low bits do not count) and the
     /// element count, so a call site pays for none of them.
-    pub(super) fn emit_resolve_bounds_fn(&mut self, b: &mut Builder, fn_id: Id) {
+    pub(super) fn emit_resolve_bounds_fn(&mut self, b: &mut Builder, fn_id: Id, by_slot: bool) {
         let u64_ = b.int(64, false);
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_, u32_]);
-        let (function, params) =
-            b.function_with_params_at(fn_id, "resolve_table_bounds", ret_ty, &[u64_, u32_, u32_], self.helper_control());
+        let ret_ty = self.bounds_ret_ty(b);
+        let (name, first) = if by_slot { ("resolve_table_bounds_root", u32_) } else { ("resolve_table_bounds", u64_) };
+        let with_reach = by_slot && self.table_reach_on();
+        let sig: &[Id] = if with_reach { &[first, u32_, u32_, u32_] } else { &[first, u32_, u32_] };
+        let (function, params) = b.function_with_params_at(fn_id, name, ret_ty, sig, self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
-        let [table_u64, table_off, default_stride] = [params[0], params[1], params[2]];
+        let [table, table_off, default_stride] = [params[0], params[1], params[2]];
+        let table_u64 = if by_slot { self.root_table_value(b, table) } else { table };
         let zero64 = b.constant_u64(0);
         let zero32 = b.constant_u32(0);
         let unb = b.constant_u32(UNBOUNDED);
         let unb_lim = b.constant_u32(UNBOUNDED - 3);
         let unb4 = b.constant_u32(UNBOUNDED & !3);
-        let default_ret = b.composite_construct(ret_ty, &[zero64, default_stride, unb, unb_lim, unb4, unb]);
+        let direct = self.view_direct();
+        let mut default_fields = vec![zero64, default_stride, unb, unb_lim, unb4, unb];
+        if direct {
+            default_fields.push(zero32);
+        }
+        let default_ret = b.composite_construct(ret_ty, &default_fields);
         let out_var = self.new_variable(b, ret_ty);
         b.store(out_var, default_ret);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
@@ -490,7 +602,11 @@ impl<'a> Emitter<'a> {
             None => live,
             Some(check) => {
                 // Tag (+0), byte length (+12), address (+16..+24), stride (+24..+28).
-                let inside = self.ptr_check_admits(b, check, table_u64, table_off, 28);
+                let inside = if with_reach {
+                    self.table_slot_fits(b, table_off, params[3])
+                } else {
+                    self.ptr_check_admits(b, check, table_u64, table_off, 28)
+                };
                 b.logical_and(bool_, live, inside)
             }
         };
@@ -518,16 +634,22 @@ impl<'a> Emitter<'a> {
         let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
         let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
         let stamped = word(self, b, SLOT_STRIDE_OFFSET);
+        let stamped = self.strip(b, stamped);
         let lo64 = b.uconvert(u64_, lo);
         let hi64 = b.uconvert(u64_, hi);
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
-        let addr = b.select(u64_, is_view, dev_addr, table_u64);
+        let untagged = self.untagged_base(b, base, table_off, table_u64);
+        let addr = b.select(u64_, is_view, dev_addr, untagged);
         let has_stride = b.inotequal(bool_, stamped, zero32);
         let stamped_view = b.logical_and(bool_, is_view, has_stride);
         let stride = b.select(u32_, stamped_view, stamped, default_stride);
         let has_len = b.inotequal(bool_, byte_len, zero32);
+        // A length of 4 GiB - 1 is the console's `NUM_RECORDS` all ones (and the stamp's cap for a
+        // bigger buffer): never out of range, so `len / stride` must not become an element bound.
+        let capped = b.inotequal(bool_, byte_len, unb);
+        let has_len = b.logical_and(bool_, has_len, capped);
         let bounded = b.logical_and(bool_, is_view, has_len);
         let len = b.select(u32_, bounded, byte_len, unb);
         let three = b.constant_u32(3);
@@ -538,7 +660,11 @@ impl<'a> Emitter<'a> {
         let lim4 = b.bitwise_and(u32_, len, keep);
         let per = b.udiv(u32_, len, stride);
         let elems = b.select(u32_, bounded, per, unb);
-        let fields = b.composite_construct(ret_ty, &[addr, stride, len, lim, lim4, elems]);
+        let mut out = vec![addr, stride, len, lim, lim4, elems];
+        if direct {
+            out.push(self.ptr_check_reach(b, addr));
+        }
+        let fields = b.composite_construct(ret_ty, &out);
         b.store(out_var, fields);
         b.branch(merge_block);
 
@@ -547,5 +673,39 @@ impl<'a> Emitter<'a> {
         let result = b.load(ret_ty, out_var);
         b.return_value(result);
         b.end_function(function);
+    }
+}
+
+/// `VICTORY_BOUNDS_ROOT` (default on, `0` = the call takes the table's loaded address): a load
+/// through a table that is a root parameter resolves it with `resolve_table_bounds_root(slot, ..)`.
+/// Under `VICTORY_VIEW_DIRECT` + `VICTORY_LOAD_BOUNDS` (both default since 2026-12-13) every load
+/// block called `resolve_table_bounds(loaded address, ..)`, whose operand is a fresh load per block
+/// that `gvn` cannot number, so `ptfx_CS_lightAtlas_Sprite` made 182 resolves (42 in loops) where
+/// the by-slot form of the stores, `resolve_table_view_root(slot, ..)`, made 56 (5 in loops).
+pub(crate) fn root_enabled() -> bool {
+    FORCE_ROOT.with(Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_BOUNDS_ROOT").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    static FORCE_ROOT: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_root(on: Option<bool>) {
+    FORCE_ROOT.with(|f| f.set(on));
+}
+
+impl Emitter<'_> {
+    /// The 64-bit table address stored at parameter block slot `slot` (a `u32` id).
+    pub(super) fn root_table_value(&mut self, b: &mut Builder, slot: Id) -> Id {
+        let u64_ = b.int(64, false);
+        let Some(block) = self.parameters else { return b.constant_u64(0) };
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
+        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
+        let member = b.constant_u32(0);
+        let array = b.access_chain(array_ty, block, &[member]);
+        let at = b.access_chain(ptr_ty, array, &[slot]);
+        b.load(u64_, at)
     }
 }

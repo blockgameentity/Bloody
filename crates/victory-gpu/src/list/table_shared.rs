@@ -1,5 +1,5 @@
 //! One root-table stamp cache for every command list, checked by content
-//! (`VICTORY_TABLE_SHARED=1`, off by default).
+//! (default; `VICTORY_TABLE_SHARED=0` = the per-list caches).
 //!
 //! The per-list cache ([`super::table_cache::TableStampCache`]) misses almost
 //! always on a world frame: `dl1` counted 247k hits against 676k `miss_new`,
@@ -29,13 +29,8 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-const SHARDS: usize = 32;
-/// Tables a shard keeps before it starts over (64k tables over all shards).
-const PER_SHARD: usize = 2048;
 const KEY_BUCKETS: usize = 1 << 16;
 
 /// Whether the shared cache replaces the per-list one.
@@ -45,7 +40,9 @@ pub(crate) fn enabled() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_SHARED").is_ok_and(|v| v == "1"))
+    // Default on (0eb80eda said so, the `== "1"` test had become `!= "0"` on an unset variable: off). Unit tests
+    // keep the per-list cache unless they ask (`TEST_ON`).
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_SHARED").map_or(!cfg!(test), |v| v != "0"))
 }
 
 #[cfg(test)]
@@ -84,10 +81,10 @@ pub(super) fn keys_generation() -> u64 {
 /// A texture a stamp used: its key (and alias owner), and whether its image
 /// is one the CPU may rewrite in place (checked once a frame by a stamp).
 #[derive(Clone, Copy)]
-struct Tex {
-    key: usize,
-    epoch: u32,
-    volatile: bool,
+pub(super) struct Tex {
+    pub(super) key: usize,
+    pub(super) epoch: u32,
+    pub(super) volatile: bool,
 }
 
 thread_local! {
@@ -117,19 +114,14 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
     });
 }
 
-struct Entry {
-    hash: u64,
-    len: u16,
-    max: u16,
-    meaning_gen: u64,
-    frame: u64,
-    tex: SmallVec<[Tex; 4]>,
-}
-
-static TABLES: [Mutex<Option<FxHashMap<u64, Entry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
-
-fn shard(table: u64) -> &'static Mutex<Option<FxHashMap<u64, Entry>>> {
-    &TABLES[((table >> 5).wrapping_mul(0x9E37_79B1) >> 7) as usize % SHARDS]
+#[derive(Clone)]
+pub(super) struct Entry {
+    pub(super) hash: u64,
+    pub(super) len: u16,
+    pub(super) max: u16,
+    pub(super) meaning_gen: u64,
+    pub(super) frame: u64,
+    pub(super) tex: SmallVec<[Tex; 8]>,
 }
 
 fn content_hash(table: u64, slots: u64) -> u64 {
@@ -148,6 +140,7 @@ static MISS_FRAME: AtomicU64 = AtomicU64::new(0);
 static UNCACHED: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    super::table_store::fields(out);
     for (name, v) in [
         ("hit", &HITS),
         ("miss_new", &MISS_NEW),
@@ -199,24 +192,23 @@ pub(crate) fn ensure(table: u64) {
         return;
     };
     let frame = crate::frame::current();
-    {
-        let mut guard = shard(table).lock();
-        let map = guard.get_or_insert_with(FxHashMap::default);
-        match map.get_mut(&table) {
-            Some(e) => match check(e, table, max, frame) {
-                Ok(()) => {
-                    HITS.fetch_add(1, Ordering::Relaxed);
-                    return;
+    if let Some((mut e, home)) = super::table_store::get(table) {
+        let (frame_before, gen_before) = (e.frame, e.meaning_gen);
+        match check(&mut e, table, max, frame) {
+            Ok(()) => {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                if e.frame != frame_before || e.meaning_gen != gen_before {
+                    super::table_store::refresh(table, home, &e);
                 }
-                Err(why) => {
-                    why.fetch_add(1, Ordering::Relaxed);
-                    map.remove(&table);
-                }
-            },
-            None => {
-                MISS_NEW.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(why) => {
+                why.fetch_add(1, Ordering::Relaxed);
+                super::table_store::remove(table, home);
             }
         }
+    } else {
+        MISS_NEW.fetch_add(1, Ordering::Relaxed);
     }
     let meaning_gen = super::table_cache::meaning_generation();
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
@@ -224,7 +216,7 @@ pub(crate) fn ensure(table: u64) {
     RECORDING.with(|r| r.set(true));
     let scanned = super::table_cache::stamp_table(table, max);
     RECORDING.with(|r| r.set(false));
-    let tex: SmallVec<[Tex; 4]> = USED.with(|u| u.borrow_mut().drain(..).collect());
+    let tex: SmallVec<[Tex; 8]> = USED.with(|u| u.borrow_mut().drain(..).collect());
     // A retire during the stamp may have come between a slot's lookup and its
     // epoch's read: such a stamp is used once and not kept.
     if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
@@ -239,14 +231,15 @@ pub(crate) fn ensure(table: u64) {
         frame,
         tex,
     };
-    let mut guard = shard(table).lock();
-    let map = guard.get_or_insert_with(FxHashMap::default);
-    if map.len() >= PER_SHARD {
-        map.clear();
-    }
-    map.insert(table, entry);
+    super::table_store::put(table, entry);
 }
 
 #[cfg(test)]
 #[path = "table_shared_tests.rs"]
 mod tests;
+
+/// Hits, new, content and meaning misses (tests of the store read them).
+#[cfg(test)]
+pub(super) fn counts_for_tests() -> [u64; 4] {
+    [HITS.load(Ordering::Relaxed), MISS_NEW.load(Ordering::Relaxed), MISS_CONTENT.load(Ordering::Relaxed), MISS_MEANING.load(Ordering::Relaxed)]
+}

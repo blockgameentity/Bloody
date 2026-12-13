@@ -97,6 +97,16 @@ pub enum CmdRec {
     MultiDraw { draws: Vec<[u32; 2]>, instance_count: u32, first_instance: u32 },
     MultiDrawIndexed { draws: Vec<[i64; 3]>, instance_count: u32, vertex_offset: i32 },
     Dispatch { x: u32, y: u32, z: u32 },
+    /// `writes` `None` = unknown; ranges are `[start, length]`. `heap`: also whatever UAV descriptors
+    /// name; `args_in_uav` false only when the record lies in no UAV descriptor's memory.
+    DispatchHint {
+        writes: Option<Vec<[u64; 2]>>,
+        args: Option<[u64; 2]>,
+        #[serde(default)]
+        heap: bool,
+        #[serde(default = "yes")]
+        args_in_uav: bool,
+    },
     DispatchIndirect { buffer: u64, offset: u64 },
     CopyBuffer { src: u64, src_offset: u64, dst: u64, dst_offset: u64, size: u64 },
     CopyBufferToImage { src: u64, src_offset: u64, image: u64, extent: [u32; 2] },
@@ -142,6 +152,7 @@ impl CmdRec {
             CmdRec::SetViewport(_) => "set_viewport",
             CmdRec::SetScissor(_) => "set_scissor",
             CmdRec::SetStencilReference(_) => "set_stencil_reference",
+            CmdRec::DispatchHint { .. } => "dispatch_hint",
             CmdRec::Dynamic(_) => "dynamic",
             CmdRec::BindVertexBuffers { .. } => "bind_vertex_buffers",
             CmdRec::BindIndexBuffer { .. } => "bind_index_buffer",
@@ -167,4 +178,8 @@ impl CmdRec {
             CmdRec::EndConditional => "end_conditional",
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }

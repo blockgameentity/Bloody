@@ -129,6 +129,18 @@ fn trim_enabled() -> bool {
 }
 
 static HEAP_PURGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static HEAP_NUMBERS: std::sync::OnceLock<fn() -> (usize, usize)> = std::sync::OnceLock::new();
+
+/// Registers the allocator's `(resident MiB, committed MiB)` reader (mimalloc's
+/// `mi_process_info`), so a test binary that never links mimalloc still builds.
+pub fn register_heap_numbers(f: fn() -> (usize, usize)) {
+    let _ = HEAP_NUMBERS.set(f);
+}
+
+/// The registered allocator's `(resident MiB, committed MiB)`, if one registered.
+pub fn heap_numbers() -> Option<(usize, usize)> {
+    HEAP_NUMBERS.get().map(|f| f())
+}
 
 /// Registers an optional allocator purge callback (such as `mi_collect(true)`)
 /// invoked by [`trim`] alongside `malloc_trim(0)`.

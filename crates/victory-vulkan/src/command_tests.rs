@@ -86,6 +86,24 @@ fn an_image_barrier_to_the_same_layout_is_still_one_barrier() {
     assert_eq!(barrier.image(), Some(image));
 }
 
+/// A barrier covers mip 0 / slice 0 of an image, unless passes draw into sub-views of it: then
+/// every transition covers all its mips and slices, so a re-open from `UNDEFINED` cannot discard
+/// the other slices (`target_layout::widen_barriers`).
+#[test]
+fn barriers_of_an_image_with_sub_views_cover_all_its_subresources() {
+    let plain = vk::Image::from_raw(0x6a01);
+    let cascades = vk::Image::from_raw(0x6a02);
+    crate::target_layout::forget(plain);
+    crate::target_layout::forget(cascades);
+    crate::target_layout::widen_barriers(cascades, 1, 4);
+    let range = |image| to_color_attachment(image).image_barrier().unwrap().subresource_range;
+    let r = range(plain);
+    assert_eq!((r.level_count, r.layer_count), (1, 1));
+    let r = range(cascades);
+    assert_eq!((r.base_mip_level, r.level_count, r.base_array_layer, r.layer_count), (0, 1, 0, 4));
+    crate::target_layout::forget(cascades);
+}
+
 #[test]
 fn the_whole_image_range_covers_one_colour_level_and_layer() {
     let range = whole();
