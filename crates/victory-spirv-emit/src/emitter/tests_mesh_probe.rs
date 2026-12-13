@@ -223,11 +223,22 @@ fn mesh_guard_helpers_are_inline_by_default_and_dont_inline_under_zero() {
 }
 
 #[test]
-fn compute_guard_helpers_stay_dont_inline_by_default() {
+fn compute_guard_helpers_stay_dont_inline_under_mesh() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe {
+        std::env::set_var("VICTORY_PTR_CHECK", "1");
+        std::env::set_var("VICTORY_GUARD_INLINE", "mesh");
+    }
+    let c = helper_controls(&super::tests_ptr::guarded_load_program());
+    assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{c:?}");
+}
+
+#[test]
+fn compute_guard_helpers_inline_by_default_below_the_size_cap() {
     // SAFETY: nextest runs each test in a process of its own.
     unsafe { std::env::set_var("VICTORY_PTR_CHECK", "1") };
     let c = helper_controls(&super::tests_ptr::guarded_load_program());
-    assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::DONT_INLINE), "{c:?}");
+    assert!(!c.is_empty() && c.iter().all(|&c| c == victory_spirv::enums::function_control::INLINE), "{c:?}");
 }
 
 #[test]
@@ -259,6 +270,8 @@ fn gfx_inline_covers_pixel_and_vertex_modules_only_under_gfx() {
     use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
     // SAFETY: nextest runs each test in a process of its own.
     unsafe { std::env::set_var("VICTORY_PTR_CHECK", "1") };
+    // SAFETY: as above. The base module is emitted outlined (`mesh`); `apply` then rewrites it.
+    unsafe { std::env::set_var("VICTORY_GUARD_INLINE", "mesh") };
     let base = super::tests_ptr::guarded_load_program();
     let controls = |stage, mode: &str, gfx_cap: Option<&str>| {
         // SAFETY: as above (single-threaded test body).
