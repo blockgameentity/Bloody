@@ -33,6 +33,12 @@ const NOTE: u64 = 1 << 62;
 /// Jobs logged at most (every submission with a tile draw makes two).
 const MAX_LOGGED: u64 = 400;
 
+/// Snapshot lines logged: 400, or `VICTORY_ARGS_SNAPSHOT_LOG=<n>` (3 lines per frame; 90-draw lines are ~10 KB).
+fn max_logged() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_ARGS_SNAPSHOT_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_LOGGED))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     AfterReset,
@@ -172,7 +178,7 @@ pub(crate) fn completed_on(compute: bool, done: u64) {
         ready.into_iter().map(|(_, _, job)| job).collect()
     };
     for job in ready {
-        if LOGGED.fetch_add(1, Relaxed) < MAX_LOGGED {
+        if LOGGED.fetch_add(1, Relaxed) < max_logged() {
             let len = job.ranges.iter().map(|r| r.2).sum::<u64>() as usize;
             // SAFETY: the queue completed the submission that copied into it.
             let bytes = unsafe { job.staging.bytes(len) };
