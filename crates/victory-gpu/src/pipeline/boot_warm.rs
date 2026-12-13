@@ -58,7 +58,7 @@ fn should_stop(elapsed: Duration, max: Duration) -> bool {
     elapsed >= max
 }
 
-fn hot_shaders_path() -> Option<PathBuf> {
+pub(super) fn hot_shaders_path() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("VICTORY_HOT_SHADERS")
         && !custom.is_empty()
     {

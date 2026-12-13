@@ -899,6 +899,7 @@ mod known_hot;
 mod lane_borrow;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;
+pub mod bg_policy;
 pub mod bg_precompile;
 mod bg_world;
 pub mod boot_warm;
