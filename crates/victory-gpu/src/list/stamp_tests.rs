@@ -468,3 +468,21 @@ fn an_srv_mapping_rides_on_the_shape_only_when_on_and_never_on_a_uav() {
     assert_eq!(with_mapping(plain, false, None, true), plain);
     assert_eq!(with_mapping(plain, true, Some(&srv), true), plain);
 }
+
+/// b18: `CS_MaterialTilesInitial` reads its class table (a 768-byte constant buffer, 16 classes of
+/// three float4s) with `buffer_load_dword ... idxen offset:4`, element `3 * class + 2`. The view was
+/// stamped with stride 0, so the emitter scaled the index by 4 (the access width): class 0 read
+/// `+0x0c` (1.0f) instead of `+0x24` (the integer 1). A constant-buffer view carries 16.
+#[test]
+fn a_constant_buffer_view_is_stamped_with_sixteen_byte_elements() {
+    let _serial = crate::test_serial::lock();
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0);
+    crate::descriptor::test_record(base, crate::descriptor::View::Constant(0x7000_0000_1000, 768));
+    let _ = stamp_slot(base);
+    let word6 = u32::from_le_bytes(mem[at + 24..at + 28].try_into().unwrap());
+    let size = u32::from_le_bytes(mem[at + 12..at + 16].try_into().unwrap());
+    assert_eq!(size, 768, "the length is the view's");
+    assert_eq!(word6, crate::list::stamp_view::cbv_stride());
+    assert_eq!(word6, 16);
+}

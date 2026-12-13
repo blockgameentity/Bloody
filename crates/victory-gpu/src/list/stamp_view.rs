@@ -89,3 +89,14 @@ fn note_typed_format(unordered: bool, dxgi: u32) {
     let element = crate::resource::element(dxgi).map(|(bytes, _)| bytes);
     tracing::info!(dxgi, unordered, element_bytes = ?element, "typed buffer view: format seen");
 }
+
+/// The element stride stamped into a constant-buffer view's `word6` (`VICTORY_CBV_STRIDE`, default 16,
+/// `=0` the old zero). A D3D12 constant buffer is an array of 16-byte vectors; the console's V# says so,
+/// and a shader indexing it with `buffer_load_dword ... idxen` (`CS_MaterialTilesInitial`'s class
+/// table: element `3 * class + 2`, `offset:4`, 48 bytes per class) scales the index by that stride.
+/// With 0 the emitter fell back to the access width (4 bytes for a dword load), so every class read
+/// the wrong dword (b18: the 768-byte table at `+0x16a0` showed `stride=0`).
+pub(crate) fn cbv_stride() -> u32 {
+    static STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STRIDE.get_or_init(|| std::env::var("VICTORY_CBV_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
