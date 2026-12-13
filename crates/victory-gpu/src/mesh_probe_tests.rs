@@ -10,6 +10,7 @@ fn the_mesh_probe_agrees_on_its_slot_and_layout() {
     assert_eq!(emit::SLOT, host::SLOT);
     assert_eq!(emit::BUCKETS, host::BUCKETS);
     assert_eq!(emit::WORDS, host::WORDS);
+    assert_eq!(victory_spirv_emit::emitter::loop_count::WORD as usize, host::LOOP_LIMIT_WORD);
     for h in ["be45bb1201a39982", "17e639cc2b3098a6", "0"] {
         assert_eq!(emit::bucket(h), host::bucket(h));
     }
