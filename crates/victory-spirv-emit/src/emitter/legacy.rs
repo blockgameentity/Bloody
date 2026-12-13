@@ -17,9 +17,9 @@ impl<'a> Emitter<'a> {
     fn lift_for(&self, inst: &Inst, v: &Valu) -> Lift {
         let (a, c) = (self.facts.operand(inst, v, 0), self.facts.operand(inst, v, 1));
         if !finite::wide() {
-            return finite::lift_of(a, c);
+            return finite::assume(finite::lift_of(a, c));
         }
-        finite::lift_wide(a, c, same_source(inst, v))
+        finite::assume(finite::lift_wide(a, c, same_source(inst, v)))
     }
 
     /// `x + 0.0`, which maps `-0.0` to `+0.0` and leaves every other value.
