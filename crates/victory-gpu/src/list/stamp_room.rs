@@ -29,6 +29,8 @@ static CUT_GAP: AtomicU64 = AtomicU64::new(0);
 static CUT_OTHER: AtomicU64 = AtomicU64::new(0);
 static CUT_SAME: AtomicU64 = AtomicU64::new(0);
 static CUT_POOL: AtomicU64 = AtomicU64::new(0);
+/// Short clamps whose cut-off tail is readable title memory (a run/import seam, not unbacked pages).
+static TAIL_READABLE: AtomicU64 = AtomicU64::new(0);
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -37,7 +39,7 @@ fn enabled() -> bool {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in
-        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT), ("cut_gap", &CUT_GAP), ("cut_other_buffer", &CUT_OTHER), ("cut_same_buffer", &CUT_SAME), ("cut_in_pool", &CUT_POOL)]
+        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT), ("cut_gap", &CUT_GAP), ("cut_other_buffer", &CUT_OTHER), ("cut_same_buffer", &CUT_SAME), ("cut_in_pool", &CUT_POOL), ("clamped_short_tail_readable", &TAIL_READABLE)]
     {
         out.push((format!("stamp_room.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -92,11 +94,18 @@ pub(super) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
                 if pool {
                     CUT_POOL.fetch_add(1, Ordering::Relaxed);
                 }
+                // Is the cut-off tail host memory the title can read (a seam between device windows: the
+                // loads past the cut are zeros here but real data) or unbacked pages?
+                let readable = crate::resource::readable_end(host).unwrap_or(0);
+                let tail_readable = readable >= host + u64::from(byte_size);
+                if tail_readable {
+                    TAIL_READABLE.fetch_add(1, Ordering::Relaxed);
+                }
                 // The culling kernels read their instance buffers through such views: a length cut
                 // short is zeros for every load past it (`VICTORY_LOAD_BOUNDS`).
                 if byte_size >= (1 << 20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
                     tracing::info!(
-                        "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}; next: {end:?}, in the VRAM pool: {pool}"
+                        "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}; next: {end:?}, in the VRAM pool: {pool}, tail readable: {tail_readable}"
                     );
                 }
             }

@@ -91,7 +91,18 @@ fn capture_skin_positions() {
 /// descriptor of a root table) holding it, and whether it lies past that view's stamped length.
 fn trace_report(cap: &mut Captured) {
     let Some(trace) = cap.trace.take() else { return };
-    if let Ok(p) = std::env::var("ARCHDIFF_TRACE_OUT") { std::fs::write(p, trace.iter().filter(|t| t.0 == 0).map(|t| format!("{:x} {}\n", t.1, t.2)).collect::<String>()).expect("trace out"); }
+    if let Ok(p) = std::env::var("ARCHDIFF_TRACE_OUT") {
+        // `ARCHDIFF_TRACE_VALUES=1`: the first dword each load read, hex and as f32.
+        let values = std::env::var_os("ARCHDIFF_TRACE_VALUES").is_some();
+        let line = |cap: &mut Captured, t: &(usize, u64, u32)| {
+            let v = if values { cap.bytes_at(t.1, 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())) } else { None };
+            match v {
+                Some(v) => format!("{:x} {} {v:#010x} {:?}\n", t.1, t.2, f32::from_bits(v)),
+                None => format!("{:x} {}\n", t.1, t.2),
+            }
+        };
+        std::fs::write(p, trace.iter().filter(|t| t.0 == 0).map(|t| line(cap, t)).collect::<String>()).expect("trace out");
+    }
     let mut views: Vec<(String, u64, u64, u32)> = Vec::new();
     for (slot, &ptr) in cap.block.clone().iter().enumerate().take(62) {
         if ptr < 0x1_0000 || ptr >> 40 != 0 {
