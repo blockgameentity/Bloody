@@ -17,6 +17,7 @@ mod bisect_world;
 mod budget;
 mod cli;
 mod frame_capture;
+mod frame_dump_digest;
 mod collector;
 mod contact_sheet;
 mod data_dir;

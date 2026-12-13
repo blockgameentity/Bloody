@@ -30,7 +30,12 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         None => out.push("srv mapping   no `an SRV asks for a component mapping` line in the log".to_owned()),
     }
     let prev = vs.map_or_else(|| dir.join("report.json"), |p| if p.is_dir() { p.join("report.json") } else { p.to_path_buf() });
-    if let (Some(l), Ok(text)) = (&lit, std::fs::read_to_string(&prev))
+    // Old reports embedded the whole frame dump (b22d: 1.2 GB of json): never read those whole.
+    let prev_text = std::fs::metadata(&prev).ok().filter(|m| m.len() <= 64 << 20).and_then(|_| std::fs::read_to_string(&prev).ok());
+    if prev.is_file() && prev_text.is_none() {
+        out.push(format!("rereport      {} is over 64 MiB (an old report with the frame dump embedded): not read", prev.display()));
+    }
+    if let (Some(l), Some(text)) = (&lit, prev_text)
         && let Some(line) = lit_world::vs_line(&text, l)
     {
         out.push(format!("{line}   (vs {})", prev.display()));
