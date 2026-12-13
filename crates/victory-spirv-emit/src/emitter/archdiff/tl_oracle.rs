@@ -50,7 +50,7 @@ pub(super) struct Use {
 
 /// `(root table, byte offset)` of every descriptor the program loads (`s_load_dwordx4/x8` from a
 /// table pointer SGPR pair) with the ops that then use it as a resource.
-pub(super) fn census(list: &[Instruction], wave64: bool, tables: [u8; 2]) -> BTreeMap<(u32, u32), Use> {
+pub(super) fn census(list: &[Instruction], wave64: bool, tables: [u8; 2], alias: &[u8]) -> BTreeMap<(u32, u32), Use> {
     let mut at: HashMap<u8, (u32, u32)> = HashMap::new();
     let mut out: BTreeMap<(u32, u32), Use> = BTreeMap::new();
     for i in list {
@@ -61,7 +61,7 @@ pub(super) fn census(list: &[Instruction], wave64: bool, tables: [u8; 2]) -> BTr
                 if matches!(name, "s_load_dwordx4" | "s_load_dwordx8") =>
             {
                 // The program copies table 1's pointer to s10 (`s_mov s10, s9; s_mov s9, 0`).
-                let root = if *b == tables[0] { 0 } else if *b == 10 || *b == tables[1] { 1 } else { continue };
+                let root = if *b == tables[0] { 0 } else if alias.contains(b) || *b == tables[1] { 1 } else { continue };
                 at.insert(*d, (root, *offset as u32));
             }
             Fields::Smem { base: Operand::Scalar { code: b, .. }, .. } if name.starts_with("s_buffer_load") => {
@@ -123,7 +123,7 @@ fn tl_oracle() {
         let t: Vec<u8> = env("ARCHDIFF_TL_TABLES", "8,9".to_owned()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
         [t.first().copied().unwrap_or(8), t.get(1).copied().unwrap_or(9)]
     };
-    let uses = census(&list, e.program.wave64, tables);
+    let uses = census(&list, e.program.wave64, tables, &[10]);
 
     // What the dump holds.
     let root = PathBuf::from(&dir);

@@ -19,6 +19,7 @@ pub(super) struct ImageEntry {
     pub h: u32,
     pub vkfmt: i32,
     pub view_dxgi: u32,
+    pub key: u64,
     pub raw: PathBuf,
     /// The shader the dump was taken for (`CS_GenerateMaterialMasks`, `VS_TiledLighting`).
     pub label: String,
@@ -75,6 +76,7 @@ pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
             h,
             vkfmt: num(detail, "vkfmt=").unwrap_or(0) as i32,
             view_dxgi: num(detail, "view_dxgi=").unwrap_or(0) as u32,
+            key: num(detail, "key=").unwrap_or(0),
             raw: dir.join(format!("{base}.raw")),
             label: head.split(' ').next().unwrap_or("").to_owned(),
         });

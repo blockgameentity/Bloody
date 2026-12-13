@@ -30,6 +30,8 @@ thread_local! {
     pub(super) static MODEL: RefCell<Option<HashMap<u32, Img>>> = const { RefCell::new(None) };
     /// What the model did, by outcome (`load ok`, `sample nearest`, `unmodelled: ...`).
     pub(super) static TL_STATS: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    /// `image_store`s of the program under `cs_oracle`: `(T# id, x, y, dmask channels in order)`.
+    pub(super) static STORES: RefCell<Vec<(u32, u32, u32, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn note(what: impl Into<String>) {
@@ -51,12 +53,21 @@ fn half(h: u16) -> f32 {
 }
 
 impl Img {
+    /// Channels the format holds (what a store to it keeps).
+    pub(super) fn channels(&self) -> usize {
+        match self.vkfmt {
+            16 => 2,
+            37 | 41 | 43 | 44 | 50 | 64 | 97 | 109 => 4,
+            _ => 1,
+        }
+    }
+
     /// `(bytes per texel, label)` of a format the model reads.
     fn bpp(&self) -> Option<usize> {
         Some(match self.vkfmt {
             9 | 13 => 1,
             16 | 70 | 76 => 2,
-            37 | 41 | 43 | 44 | 50 | 98 | 100 | 129 | 130 => 4,
+            37 | 41 | 43 | 44 | 50 | 64 | 98 | 100 | 129 | 130 => 4,
             97 => 8,
             109 => 16,
             _ => return None,
@@ -87,6 +98,8 @@ impl Img {
             (129, _) => [f((w32(0) & 0xff_ffff) as f32 / 16_777_215.0), 0, 0, one],
             (37 | 43, _) => [unorm8(b[0]), unorm8(b[1]), unorm8(b[2]), f(f32::from(b[3]) / 255.0)],
             (44 | 50, _) => [unorm8(b[2]), unorm8(b[1]), unorm8(b[0]), f(f32::from(b[3]) / 255.0)],
+            // A2B10G10R10_UNORM (the title's R10G10B10A2 packed normals).
+            (64, _) => [f((w32(0) & 0x3ff) as f32 / 1023.0), f((w32(0) >> 10 & 0x3ff) as f32 / 1023.0), f((w32(0) >> 20 & 0x3ff) as f32 / 1023.0), f((w32(0) >> 30) as f32 / 3.0)],
             (41, _) => [u32::from(b[0]), u32::from(b[1]), u32::from(b[2]), u32::from(b[3])],
             (9, _) => [f(f32::from(b[0]) / 255.0), 0, 0, one],
             (13, _) => [u32::from(b[0]), 0, 0, 1],
@@ -220,4 +233,34 @@ fn rgba8_srgb_view_linearises() {
     let t = img.texel(0, 0).unwrap();
     assert_eq!(f32::from_bits(t[0]), 1.0);
     assert!((f32::from_bits(t[2]) - 0.2158).abs() < 1e-3);
+}
+
+impl Native<'_> {
+    /// An `image_store` of a 2D image while a model is installed (`cs_oracle`): recorded, not applied.
+    pub(super) fn tl_store(&mut self, f: &Fields) -> Result<(), String> {
+        if MODEL.with(|m| m.borrow().is_none()) || self.wave.exec >> self.lane & 1 == 0 {
+            return Ok(());
+        }
+        let Fields::Image { data: Operand::Vector { reg, .. }, addr, rsrc: Operand::Scalar { code, .. }, dmask, dim, .. } = f else { return Ok(()) };
+        if *dim & 7 != 1 {
+            note("store unmodelled: dim");
+            return Ok(());
+        }
+        let at = |k: usize| -> Result<u32, String> {
+            let op = match addr.as_slice() {
+                [Operand::Vector { reg, .. }] => Operand::Vector { reg: reg.wrapping_add(k as u8), dwords: 1 },
+                [one] => *one,
+                many => many[k.min(many.len() - 1)],
+            };
+            self.read(&op)
+        };
+        let (x, y) = (at(0)?, at(1)?);
+        let mut vals = Vec::new();
+        for (k, _) in (0..4).filter(|c| dmask >> c & 1 != 0).enumerate() {
+            vals.push(self.read(&Operand::Vector { reg: reg + k as u8, dwords: 1 })?);
+        }
+        let id = self.wave.sgpr[*code as usize];
+        STORES.with(|s| s.borrow_mut().push((id, x, y, vals)));
+        Ok(())
+    }
 }

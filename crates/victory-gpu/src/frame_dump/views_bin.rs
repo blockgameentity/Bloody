@@ -11,12 +11,31 @@
 //! post-state (title buffers are host-memory imports, so what the GPU wrote this frame is there once
 //! it finished); a buffer the title rewrites after the draw holds the later bytes.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Write as _;
 
 use parking_lot::Mutex;
 
-static SEEN: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+static SEEN: Mutex<Option<HashMap<(u64, u64), String>>> = Mutex::new(None);
+
+/// The file for `(host, want)`: `made` when it is the first to ask (`true`), else the first one's name.
+fn claim(seen: &mut Option<HashMap<(u64, u64), String>>, host: u64, want: u64, made: String) -> (String, bool) {
+    match seen.get_or_insert_with(HashMap::new).entry((host, want)) {
+        std::collections::hash_map::Entry::Occupied(o) => (o.get().clone(), false),
+        std::collections::hash_map::Entry::Vacant(v) => (v.insert(made).clone(), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_second_block_names_the_first_file() {
+        let mut seen = None;
+        assert_eq!(super::claim(&mut seen, 0x10, 64, "x-t1s3-10.bin".into()), ("x-t1s3-10.bin".into(), true));
+        assert_eq!(super::claim(&mut seen, 0x10, 64, "x-t0s9-10.bin".into()), ("x-t1s3-10.bin".into(), false));
+        assert_eq!(super::claim(&mut seen, 0x10, 128, "x-t0s9-10.bin".into()).1, true);
+    }
+}
 
 /// The target directory, if the dump is on.
 pub(super) fn dir() -> Option<&'static str> {
@@ -45,8 +64,11 @@ pub(super) fn write(dir: &str, label: &str, t: usize, slot: u64, host: u64, full
     if words == 0 {
         return String::new();
     }
-    let first = SEEN.lock().get_or_insert_with(HashSet::new).insert((host, want));
-    let name = format!("{}-t{t}s{slot}-{host:x}.bin", tag(label));
+    let made = format!("{}-t{t}s{slot}-{host:x}.bin", tag(label));
+    // One file per address and length; a later block naming the same address under another table, slot
+    // or program points at the file that was made (the `bin:` line of the dump and the index say so),
+    // instead of at a name nothing wrote (b33d: 3 of 4 `bin:` lines of the 2nd and 3rd program).
+    let (name, first) = claim(&mut SEEN.lock(), host, want, made);
     let Some(data) = super::preview::read_words(host, words) else {
         return format!("        bin: {words} words at {host:#x} unreadable\n");
     };
