@@ -182,7 +182,7 @@ thread_local! {
     static ALIAS_FORMAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+static TRACKER: crate::target::counted::Counted<Option<Tracker>> = crate::target::counted::Counted::new(None, "hazard");
 static STALE_READ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static KEPT: AtomicU64 = AtomicU64::new(0);

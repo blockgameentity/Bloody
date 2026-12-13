@@ -84,6 +84,12 @@ impl Memory {
     }
 }
 
+/// `vkCreateImage`, the whole memory placement (block hit, new block or dedicated) and one
+/// dedicated `vkAllocateMemory` (`dur.*` in `counters-*.json`: the `image_create` tail).
+static CREATE_IMAGE: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("vk_create_image");
+static PLACE_MEMORY: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("image_place_memory");
+static DEDICATED_ALLOC: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("dedicated_alloc");
+
 impl Image {
     /// Creates `description` and binds it to memory.
     ///
@@ -186,7 +192,10 @@ impl Image {
             None
         };
         // SAFETY: as above.
-        let image = unsafe { device.device().create_image(&info, None) }
+        let image = {
+            let _t = CREATE_IMAGE.time();
+            unsafe { device.device().create_image(&info, None) }
+        }
             .map_err(|e| format!("vkCreateImage: {e}"))?;
         // SAFETY: the image was created just above on this device.
         let requirements = sized
@@ -217,6 +226,7 @@ impl Image {
             prefers_dedicated: description.prefers_dedicated,
             dedicated_allocation,
         };
+        let placing = PLACE_MEMORY.time();
         let memory = match crate::image_blocks() {
             // `VICTORY_IMAGE_BLOCKS=0` or a dedicated image: one allocation of
             // its own, which is what every image did before §10.
@@ -231,6 +241,7 @@ impl Image {
                 Err(e) => Err(e),
             },
         };
+        drop(placing);
         let memory = match memory {
             Ok(memory) => memory,
             Err(e) => {
@@ -443,6 +454,7 @@ fn dedicated(
     allocate.p_next = hint.link(std::ptr::null());
     info.p_next = allocate.p_next.cast_mut();
     allocate.p_next = std::ptr::from_ref(&info).cast();
+    let _t = DEDICATED_ALLOC.time();
     // SAFETY: the size and index came from the driver's own requirements for
     // this image, which is the one `info` names.
     unsafe { device.device().allocate_memory(&allocate, None) }

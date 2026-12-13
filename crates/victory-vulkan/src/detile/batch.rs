@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use super::combine::{Combiner, Submitter};
 use super::gens::{Alloc, Gens, Graveyard};
 use super::record::{self, Ctx};
-use super::{DetileDispatch, DetileRunner, DetileShaders, PAGE_RING_BYTES, RUNNER, get_or_init};
+use super::{DetileDispatch, DetileRunner, DetileShaders, PAGE_RING_BYTES, RUNNER, RUNNER_WAIT, get_or_init};
 use crate::device::Device;
 use crate::image::{Image, ImageView};
 use crate::submit2::{self, Sem};
@@ -180,7 +180,7 @@ fn take_page_slot(
     }
     for _ in 0..20_000 {
         let (oldest, timeline) = {
-            let mut g = RUNNER.lock();
+            let mut g = RUNNER_WAIT.lock(&RUNNER);
             let r = get_or_init(&mut g, device, shaders)?;
             r.page_ring.retire(r.timeline.value().unwrap_or(0));
             if let Some(slot) = r.page_ring.alloc(bytes, 8) {
@@ -208,7 +208,7 @@ fn take_page_slot(
 
 fn seal_page(slot: Option<(u64, u64)>, value: u64) {
     if let Some((id, _)) = slot
-        && let Some(r) = RUNNER.lock().as_mut()
+        && let Some(r) = RUNNER_WAIT.lock(&RUNNER).as_mut()
     {
         r.page_ring.seal(id, value);
     }
@@ -338,7 +338,7 @@ pub(super) fn run(
     let raw = device.device().handle().as_raw();
     let need_dev = CTX.with(|c| c.borrow().as_ref().is_none_or(|x| x.device_raw != raw));
     let shared = {
-        let mut g = RUNNER.lock();
+        let mut g = RUNNER_WAIT.lock(&RUNNER);
         let r = get_or_init(&mut g, device, shaders)?;
         Shared {
             pipe: pipe_for(r, view_format)?,

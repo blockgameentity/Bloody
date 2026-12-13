@@ -22,6 +22,7 @@ use crate::object::This;
 use crate::resource::ResourceDesc;
 
 pub(crate) mod attach;
+pub(crate) mod counted;
 pub(crate) mod detile;
 pub(crate) mod gpu_detile;
 
@@ -68,7 +69,7 @@ pub(crate) struct Target {
 }
 
 /// The images made so far, by the title resource they stand for.
-static TARGETS: Mutex<Option<HashMap<usize, Target>>> = Mutex::new(None);
+static TARGETS: counted::Counted<Option<HashMap<usize, Target>>> = counted::Counted::new(None, "targets");
 
 /// The description each image was made for. A resource handle can be reused
 /// for another texture: answering with the old image then binds the wrong

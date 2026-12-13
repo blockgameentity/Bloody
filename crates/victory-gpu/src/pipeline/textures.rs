@@ -286,8 +286,10 @@ pub(crate) fn bind_placed_texture(
     shape: ViewShape,
 ) -> u32 {
     let _t = crate::counters::time(crate::counters::Stage::BindPlaced);
-    placed_texture_cached(addr, desc, first, plane, view_dxgi, shape)
-        .unwrap_or_else(|| make_placed_texture(addr, desc, first, plane, view_dxgi, shape))
+    let cached = crate::counters::time(crate::counters::Stage::PlacedCached);
+    let hit = placed_texture_cached(addr, desc, first, plane, view_dxgi, shape);
+    cached.done();
+    hit.unwrap_or_else(|| make_placed_texture(addr, desc, first, plane, view_dxgi, shape))
 }
 
 /// The image and the slot of [`bind_placed_texture`] when there is none yet:
@@ -335,15 +337,11 @@ pub(crate) fn make_placed_texture(
             crate::target::reopen_dead::reopen(&[addr as usize]);
         }
     }
-    let Some((view_raw, shader_read_only)) = crate::target::sampled_placed_view(
-        recorder.device(),
-        addr,
-        desc,
-        first,
-        plane,
-        cache_dxgi,
-        shape,
-    ) else {
+    let view_timer = crate::counters::time(crate::counters::Stage::PlacedView);
+    let view_made =
+        crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape);
+    view_timer.done();
+    let Some((view_raw, shader_read_only)) = view_made else {
         return 0;
     };
     let raw_slot = NEXT_PLACED.fetch_add(1, Ordering::Relaxed);
@@ -351,12 +349,18 @@ pub(crate) fn make_placed_texture(
     let slot =
         PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE));
     victory_vulkan::stats::slot_rebound(slot);
+    let slot_timer = crate::counters::time(crate::counters::Stage::SlotBind);
     record_slot_view(slot, view_raw);
     bound.update_sampled_raw(slot, view_raw, shader_read_only);
-    if !crate::target::note_bound_slot(crate::hazard::placed_owner(addr, desc), slot, view_raw) {
+    slot_timer.done();
+    let note_timer = crate::counters::time(crate::counters::Stage::NoteBound);
+    let noted = crate::target::note_bound_slot(crate::hazard::placed_owner(addr, desc), slot, view_raw);
+    note_timer.done();
+    if !noted {
         clear_sampled_slot_if(slot, view_raw);
         return 0;
     }
+    let _map_timer = crate::counters::time(crate::counters::Stage::PlacedMap);
     {
         let mut guard = PLACED_SLOTS.lock();
         let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
