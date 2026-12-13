@@ -15,7 +15,9 @@
 //! continues the previous window's (`vram_sparse::continues`), so the whole view is one device
 //! range, no byte held twice, no sparse binds. A piece that does not continue (another chunk,
 //! another backing) ends the growth: that is a real seam (`vram_seam`). Counters `vram_grow.*`.
-//! `VICTORY_POOL_GROW=0` = old.
+//! **Default off** (b41d: 32,946 views, 0 pieces held, 32,910 stopped at a seam: the cut views are real
+//! scatter, `vram_seam` runs=2 over non-continuing backing, so there is nothing contiguous to grow;
+//! and the walk cost ~1 s/frame of stamping). `VICTORY_POOL_GROW=1` = on.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -35,7 +37,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_POOL_GROW").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GROW").is_some_and(|v| v == "1"))
 }
 
 /// Whether `address` is a pool address served from VRAM (a host import needs no growing).
