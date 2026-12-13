@@ -76,6 +76,7 @@ mod capture_slots;
 mod capture_ps;
 mod capture_spirv;
 mod capture_wg;
+mod capture_skin;
 mod capture_cs;
 mod capture_ref;
 mod capture_ref_explain;
