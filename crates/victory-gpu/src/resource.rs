@@ -298,6 +298,8 @@ pub(crate) struct AllocationInfo {
 mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
+#[path = "resource/span_fail.rs"]
+mod span_fail;
 pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
@@ -1940,8 +1942,14 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         }
     };
     let span = import_end.saturating_sub(import_base);
+    // A span the driver refused is not asked again at once (`span_fail`): every retry is three to
+    // six kernel `Cannot map memory` lines and, now and then, an NVRM VA-space insert failure.
+    if span_fail::skip(import_base, import_end) {
+        guard.finish(None);
+        return import_at(address);
+    }
 
-    let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    let vulkan =crate::counters::time(crate::counters::Stage::ImportVulkan);
     crate::prefault::before_import(import_base as usize, span);
     let imported = victory_vulkan::mirror::import(queue.device(), import_base as usize, span);
     vulkan.done();
@@ -1959,10 +1967,12 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
                     "multi-VMA span import failed; falling back to single-run import"
                 );
             }
+            span_fail::refused(import_base, import_end);
             guard.finish(None);
             return import_at(address);
         }
     };
+    span_fail::made(import_base, import_end);
     tracing::info!(
         base = format_args!("{import_base:#x}"),
         span = format_args!("{span:#x}"),
