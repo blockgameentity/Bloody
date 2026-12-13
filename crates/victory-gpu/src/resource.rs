@@ -1331,7 +1331,21 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
-    IMPORTS.read().get_key_value(&address).map(|(range, _)| range.end - address)
+    let all = IMPORTS.read();
+    let (range, &(buffer, device, _)) = all.get_key_value(&address)?;
+    // Windows of one chunk buffer that follow each other in title and device address are one
+    // run to the guard table (it merges them): a view across the seam keeps its length.
+    let (mut end, mut dev_end) = (range.end, device + (range.end - range.start));
+    for _ in 0..64 {
+        match all.get_key_value(&end) {
+            Some((next, &(b, d, _))) if b == buffer && d == dev_end => {
+                dev_end += next.end - next.start;
+                end = next.end;
+            }
+            _ => break,
+        }
+    }
+    Some(end - address)
 }
 
 /// The *device* address a console address names.

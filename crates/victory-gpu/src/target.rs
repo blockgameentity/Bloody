@@ -97,6 +97,7 @@ pub(crate) use depth_twin::{
 };
 mod keep;
 mod level;
+mod dirty;
 mod made;
 mod mapped;
 mod phys_cache;

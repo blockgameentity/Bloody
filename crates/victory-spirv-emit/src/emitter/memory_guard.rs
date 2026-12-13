@@ -65,6 +65,9 @@ pub(crate) struct HelperFns {
     pub resolve_stride: Option<Id>,
     pub resolve_load_stride: Option<Id>,
     pub resolve_bounds: Option<Id>,
+    /// `resolve_table_bounds` named by the root parameter block slot, not by a loaded table address
+    /// (`VICTORY_BOUNDS_ROOT`, [`super::load_bounds`]): constant operands, so `gvn` numbers the calls.
+    pub resolve_bounds_root: Option<Id>,
     pub resolve_write: Option<Id>,
     pub texbuf: Option<Id>,
     pub format_word: Option<Id>,
@@ -359,7 +362,10 @@ impl<'a> Emitter<'a> {
             self.emit_resolve_stride_fn(b, id);
         }
         if let Some(id) = self.helpers.resolve_bounds {
-            self.emit_resolve_bounds_fn(b, id);
+            self.emit_resolve_bounds_fn(b, id, false);
+        }
+        if let Some(id) = self.helpers.resolve_bounds_root {
+            self.emit_resolve_bounds_fn(b, id, true);
         }
         if let Some(id) = self.helpers.resolve_load_stride {
             self.emit_resolve_load_stride_fn(b, id);
