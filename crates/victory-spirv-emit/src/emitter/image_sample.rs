@@ -167,7 +167,7 @@ impl<'a> Emitter<'a> {
 
         // 2. `_b`: 1 float `bias` (never `a16`-packed).
         let bias = if mods.bias {
-            let v = self.image_addr_f32(b, inst, addr, cursor);
+            let v = self.image_bias(b, inst, addr, cursor, *a16);
             cursor += 1;
             Some(v)
         } else {
@@ -181,13 +181,24 @@ impl<'a> Emitter<'a> {
         //    the value is skipped and the depth is returned as a plain sample. With
         //    it, the S# picks a comparison sampler and `OpImageSampleDref*` runs.
         let want_dref = mods.compare && !mods.gather && super::sampler_pick::sampler_state_on();
+        // No comparison sampler: the comparison and the filter are made here (`pcf`), over a
+        // gather of the footprint, for the base-level `_c` forms.
+        let pcf = mods.compare
+            && !mods.gather
+            && !want_dref
+            && !heap
+            && !mods.derivs
+            && !mods.lod
+            && super::pcf::on()
+            && super::gather::fits(img_dim)
+            && matches!(*sampler, Some(Operand::Scalar { .. }));
         let dref = if want_dref {
             let v = self.image_addr_f32(b, inst, addr, cursor);
             cursor += 1;
             Some(v)
         } else {
             if mods.compare {
-                if gather {
+                if gather || pcf {
                     gather_dref = Some(self.image_addr_f32(b, inst, addr, cursor));
                 }
                 cursor += 1;
@@ -215,7 +226,8 @@ impl<'a> Emitter<'a> {
         let coordinate = self.image_addr_for_dim(b, inst, addr, coord_base, coords, img_dim, *a16);
         let coordinate = if img_dim == ImageDim::TwoDArray && (*dim & 7) == super::image_ext::DIM_CUBE
         {
-            self.cube_layer(b, coordinate)
+            let faced = self.cube_face_coords(b, coordinate);
+            self.cube_layer(b, faced)
         } else if img_dim == ImageDim::TwoDArray && (*dim & 7) == DIM_2D {
             // A 2D instruction on a 2D-array view (`with_sample_alias`): its first layer.
             let x = b.composite_extract(self.types.f32_, coordinate, 0);
@@ -237,6 +249,21 @@ impl<'a> Emitter<'a> {
             None
         };
 
+        // A compute program's implicit sample: the console takes the level from the quad's lanes
+        // (`image_cs_grad`); explicit gradients stand in for the derivatives SPIR-V compute lacks.
+        let grad = if grad.is_none()
+            && !mods.lod
+            && !mods.lod_zero
+            && !mods.gather
+            && !pcf
+            && self.stage() == crate::module::Stage::Compute
+            && super::image_cs_grad::on()
+        {
+            self.quad_gradients(b, coordinate, img_dim, bias)
+        } else {
+            grad
+        };
+
         let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
         // Heap form under `VICTORY_SAMPLER_STATE`: this access's sampler is a sampler heap slot.
         let hslot = if self.heap_sampler_state() { self.heap_sampler_slot(b, inst, *sampler) } else { None };
@@ -249,13 +276,21 @@ impl<'a> Emitter<'a> {
             Some(_) => self.dref_guard(b, inst, *rsrc, *sampler),
             None => None,
         };
+        if pcf && let (Some(dref), Some(sampler)) = (gather_dref, *sampler) {
+            let func = self.gather_compare_func(b, inst, Some(sampler));
+            let point = self.sampler_is_point(b, inst, sampler);
+            self.pending_gather =
+                Some(super::gather::Gather { component: 0, offset: None, compare: Some((dref, func)), level: None, pcf: point });
+        }
         if gather {
             let compare = match gather_dref {
                 Some(dref) => Some((dref, self.gather_compare_func(b, inst, *sampler))),
                 None => None,
             };
             let component = super::gather::component(*dmask);
-            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare });
+            // `_l` (not `_lz`): the named level (`gather_level`).
+            let level = if mods.lod && super::gather_level::on() { explicit_lod } else { None };
+            self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare, level, pcf: None });
         }
         let zero_i = b.constant_i32(0);
         let texel = if heap {
@@ -430,7 +465,7 @@ impl<'a> Emitter<'a> {
 
     /// Reads the `dword_idx`-th raw `i32` word from an MIMG `addr` list
     /// (supporting both contiguous register ranges and NSA operand lists).
-    fn image_addr_word(
+    pub(super) fn image_addr_word(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
@@ -457,7 +492,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Reads one 32-bit `f32` operand at `dword_idx`, defaulting to `0.0`.
-    fn image_addr_f32(
+    pub(super) fn image_addr_f32(
         &mut self,
         b: &mut Builder,
         inst: &Inst,

@@ -114,7 +114,7 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> 
     let full = structure::structure_with(p, true);
     // `VICTORY_LANE_EXACT_LOOPS=narrow` takes the regions rule below and makes the wave's skip of
     // each region it must enter (`lane_exact::narrow`).
-    let narrow = super::lane_exact::narrow();
+    let narrow = super::lane_exact::narrow() && !super::lane_exact::several_waves(program);
     if !narrow && std::env::var("VICTORY_EXACT_REGIONS").map_or(true, |v| v != "1") {
         return full.map(|st| exact_wave_skips(program, p, st, &all, false));
     }
@@ -167,6 +167,11 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> 
 /// and a wave with no lane in EXEC no longer runs the whole-wave section. `no_skip`: the
 /// regions `st` enters.
 fn exact_wave_skips(program: &NativeProgram, p: &Program, st: Structured, no_skip: &[bool], narrow: bool) -> Structured {
+    // A workgroup of several console waves: one wave skipping a region while another enters it would
+    // leave an exchange's barrier short (Xid 109), so no wave skips (`lane_exact::waves_wanted`).
+    if super::lane_exact::several_waves(program) {
+        return st;
+    }
     // `narrow`: every region `st` enters is a candidate (it holds an exchange), not only the
     // whole-wave ones: a workgroup with no lane in EXEC skips it after one exchange of counts.
     // Not inside a loop: there the exchange would be paid per trip, and the region is entered by

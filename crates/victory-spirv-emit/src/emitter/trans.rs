@@ -62,6 +62,8 @@ pub enum Glsl {
     /// One `uint` → `vec2<f32>` of its two halves; the low half is component 0.
     UnpackHalf2x16 = 62,
     Fma = 50,
+    SMax = 42,
+    SMin = 39,
     Pow = 26,
     Atan2 = 25,
 }

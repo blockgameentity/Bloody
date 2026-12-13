@@ -255,7 +255,7 @@ fn image_sample_d_emits_grad_and_reads_coords_after_derivatives() {
 #[test]
 fn image_sample_c_lz_and_o_advance_past_leading_dword() {
     for (op, expected_op) in [
-        (0x2f, Op::ImageSampleExplicitLod), // image_sample_c_lz
+        (0x2f, Op::ImageGather), // image_sample_c_lz: no comparison sampler, so the footprint is gathered (`pcf`)
         (0x30, Op::ImageSampleImplicitLod), // image_sample_o
     ] {
         let body = mimg_2d(op, 10, 0, 0xF, false, false);

@@ -67,6 +67,44 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     }
 }
 
+/// Blocks every invocation of a workgroup reaches or none does: not control dependent on a branch that
+/// can send lanes of one workgroup different ways (the analysis `classify` uses). All false when this
+/// pass cannot read the program's exits (the safe side).
+pub(super) fn workgroup_uniform_blocks(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+    let n = p.blocks.len();
+    if st.exits.len() != n || st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return vec![false; n];
+    }
+    let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
+    let ipdom = immediate_post_dominators(n, &succ);
+    divergent_control(program, p, st, &succ, &ipdom).into_iter().map(|c| !c).collect()
+}
+
+/// `VICTORY_LDS_BARRIER_UNIFORM` (on unless `0`, keyed): `lds_barrier.rs` also puts its barriers at
+/// blocks behind workgroup-uniform branches.
+pub(super) fn lds_uniform_branches() -> bool {
+    std::env::var_os("VICTORY_LDS_BARRIER_UNIFORM").is_none_or(|v| v != "0")
+}
+
+/// Blocks reachable from a successor of a block with a guarded early exit.
+pub(super) fn reachable_from_exits(n: usize, successors: &[Vec<usize>], exits: &[bool]) -> Vec<bool> {
+    let mut seen = vec![false; n];
+    let mut q: std::collections::VecDeque<usize> =
+        (0..n).filter(|&b| exits[b]).flat_map(|b| successors[b].iter().copied()).filter(|&t| t < n).collect();
+    for &t in &q {
+        seen[t] = true;
+    }
+    while let Some(u) = q.pop_front() {
+        for &t in &successors[u] {
+            if t < n && !seen[t] {
+                seen[t] = true;
+                q.push_back(t);
+            }
+        }
+    }
+    seen
+}
+
 /// Immediate post-dominator of each block; `n` is the virtual exit.
 fn immediate_post_dominators(n: usize, succ: &[Vec<usize>]) -> Vec<usize> {
     let words = (n + 1).div_ceil(64);

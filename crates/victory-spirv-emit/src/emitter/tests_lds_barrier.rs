@@ -358,3 +358,29 @@ fn state_machine_compute_s_barrier_and_lds_has_zero_barriers_in_switch_cases() {
     );
 }
 
+
+/// An early exit on a workgroup-uniform scalar test (`s_cmp_eq_u32 s2, 0; s_cbranch_scc1 end`) keeps
+/// the blocks behind it from post-dominating the entry. They are still reached by every invocation
+/// or by none, so the write-then-read phases there get their barrier (vodka's lens-flare mip chains,
+/// `CS_GeneratePowerOfTwoMips`: archdiff `ub:race` at host 32 before, none after).
+#[test]
+fn a_uniform_scalar_early_exit_does_not_lose_the_lds_barrier() {
+    let mut w = vec![
+        0xBF06_8002, // 0: s_cmp_eq_u32 s2, 0
+        0xBF85_0006, // 1: s_cbranch_scc1 +6 -> 8 (s_endpgm)
+        0x7E02_0280, // 2: v_mov_b32 v1, 0
+        0x7E04_0280, // 3: v_mov_b32 v2, 0
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 1, 2, 0, 0)); // 4..5: ds_write_b32 v1, v2
+    w.extend(ds(DS_READ_B32, 3, 1, 0, 0, 0)); // 6..7: ds_read_b32 v3, v1
+    w.push(0xBF81_0000); // 8: s_endpgm
+    let mut program = make_cs(&w, [64, 1, 1], true);
+    // Eight user SGPRs: s2 is a workgroup-uniform input.
+    program.io = StageIo::Cs(ComputeIo { rsrc2: RSRC2 | 8 << 1, threads: [64, 1, 1] });
+    let translated = with_host_wave(32, || crate::driver::translate_program(&program).expect("translates"));
+    if let Some(err) = validate(&translated.spirv) {
+        panic!("spirv-val failed: {err}");
+    }
+    assert_eq!(count(&translated.spirv, Op::ControlBarrier), 1, "write and read are one barrier apart");
+    // (It sits inside the selection of the uniform branch, which every invocation takes alike.)
+}
