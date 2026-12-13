@@ -381,6 +381,7 @@ fn plan_fused_clears_fuses_color_and_split_depth_stencil_and_stops_at_draw() {
             image: rt0,
             format: vk::Format::R16G16B16A16_SFLOAT,
             value: ClearValue::Color([0.25, 0.5, 0.75, 1.0]),
+            area: None,
         },
         Command::BindPipeline {
             point: vk::PipelineBindPoint::GRAPHICS,
@@ -395,6 +396,7 @@ fn plan_fused_clears_fuses_color_and_split_depth_stencil_and_stops_at_draw() {
                 depth: Some(0.0),
                 stencil: None,
             },
+            area: None,
         },
         Command::Draw {
             vertex_count: 3,
@@ -407,6 +409,7 @@ fn plan_fused_clears_fuses_color_and_split_depth_stencil_and_stops_at_draw() {
             image: rt1,
             format: vk::Format::R8G8B8A8_UNORM,
             value: ClearValue::Color([1.0, 0.0, 0.0, 1.0]),
+            area: None,
         },
     ];
 
@@ -450,11 +453,13 @@ fn plan_fused_clears_fuses_color_and_split_depth_stencil_and_stops_at_draw() {
             image: other,
             format: vk::Format::R8G8B8A8_UNORM,
             value: ClearValue::Color([1.0; 4]),
+            area: None,
         },
         Command::ClearTarget {
             image: rt0,
             format: vk::Format::R16G16B16A16_SFLOAT,
             value: ClearValue::Color([0.1; 4]),
+            area: None,
         },
     ];
     let fused_other = plan_fused_clears(

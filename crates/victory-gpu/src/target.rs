@@ -21,6 +21,7 @@ use victory_vulkan::image::{Image, ImageView};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+pub(crate) mod attach;
 pub(crate) mod detile;
 pub(crate) mod gpu_detile;
 
@@ -45,6 +46,8 @@ pub(crate) struct Target {
     pub(crate) format_views: Vec<(u32, bool, u32, ImageView)>,
     /// Array and cube views (`shaped::shaped_view`), by `ShapedKey`.
     pub(crate) shaped: Vec<(shaped::ShapedKey, ImageView)>,
+    /// Pass attachment views of one mip and slice, by `(mip, slice)` (`attach::attachment`).
+    pub(crate) attach: Vec<(u32, u32, bool, ImageView)>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
@@ -134,7 +137,7 @@ pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &Resour
 }
 
 pub(crate) use shown::{
-    RgbaSummary, format_name, key_of_image, last_pass_area, set_last_color,
+    RgbaSummary, format_name, key_of_image, last_pass_area, set_last_color, set_last_color_sub,
     source as shown_source, write_pass_png_summary, write_png, write_png_of, write_png_summary,
 };
 
@@ -188,6 +191,7 @@ fn insert_reused_target(
         firsts: Vec::new(),
         format_views: Vec::new(),
         shaped: Vec::new(),
+        attach: Vec::new(),
         from: 0,
         mip_shift: 0,
         last_used_frame: AtomicU64::new(frame),
@@ -350,6 +354,7 @@ fn image_or_reuse(
             firsts: Vec::new(),
             format_views: Vec::new(),
             shaped: Vec::new(),
+            attach: Vec::new(),
             from: 0,
             mip_shift: 0,
             last_used_frame: AtomicU64::new(frame),

@@ -398,6 +398,7 @@ pub fn commit_layouts(maps: &[LayoutMap]) {
 /// `image` is gone: a new image may get its handle, and starts undefined.
 pub fn forget(image: vk::Image) {
     LAYOUTS.lock().entries.remove(&image.as_raw());
+    WIDE.lock().remove(&image.as_raw());
 }
 
 /// What a pass does with an attachment found in `layout`: keep it, or clear
@@ -453,6 +454,33 @@ fn clear_aspect(format: vk::Format, depth: Option<f32>, stencil: Option<u8>) -> 
     aspect
 }
 
+/// The attachment a clear of `value` is, for `vkCmdClearAttachments`, or `None`
+/// when its flags name no plane the format has.
+pub fn clear_attachment(
+    format: vk::Format,
+    value: ClearValue,
+    color_attachment: u32,
+) -> Option<vk::ClearAttachment> {
+    let attachment = match value {
+        ClearValue::Color(color) => vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            color_attachment,
+            clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: color } },
+        },
+        ClearValue::DepthStencil { depth, stencil } => vk::ClearAttachment {
+            aspect_mask: clear_aspect(format, depth, stencil),
+            color_attachment: 0,
+            clear_value: vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: depth.unwrap_or(0.0),
+                    stencil: u32::from(stencil.unwrap_or(0)),
+                },
+            },
+        },
+    };
+    (!attachment.aspect_mask.is_empty()).then_some(attachment)
+}
+
 /// Records a title clear of `image`: inside `open` when the image is one of
 /// its attachments, else outside a pass as a transfer clear in `GENERAL`.
 pub fn record_clear(
@@ -462,44 +490,41 @@ pub fn record_clear(
     value: ClearValue,
     open: &OpenPass,
 ) {
+    record_clear_area(commands, image, format, value, None, open);
+}
+
+/// [`record_clear`] for a clear of the mip/slice and rectangles `area` names:
+/// inside the pass only when the pass draws into that very subresource
+/// (rectangles via `vkCmdClearAttachments`); outside a pass a whole-view
+/// subresource clear (rectangles outside a pass are the stream's business:
+/// it opens a pass over the view).
+pub fn record_clear_area(
+    commands: &crate::command::CommandBuffer<'_>,
+    image: vk::Image,
+    format: vk::Format,
+    value: ClearValue,
+    area: Option<&crate::clear_area::ClearArea>,
+    open: &OpenPass,
+) {
     if commands.pass_is_open() {
-        let attachment = match value {
-            ClearValue::Color(color) => open
-                .color
-                .iter()
-                .position(|(i, _)| *i == image)
-                .map(|index| vk::ClearAttachment {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    color_attachment: index as u32,
-                    clear_value: vk::ClearValue {
-                        color: vk::ClearColorValue { float32: color },
-                    },
-                }),
-            ClearValue::DepthStencil { depth, stencil } => open
-                .depth
-                .filter(|(i, _)| *i == image)
-                .map(|_| vk::ClearAttachment {
-                    aspect_mask: clear_aspect(format, depth, stencil),
-                    color_attachment: 0,
-                    clear_value: vk::ClearValue {
-                        depth_stencil: vk::ClearDepthStencilValue {
-                            depth: depth.unwrap_or(0.0),
-                            stencil: u32::from(stencil.unwrap_or(0)),
-                        },
-                    },
-                }),
+        let index = match value {
+            ClearValue::Color(_) => open.color_slot(image, area),
+            ClearValue::DepthStencil { .. } => open.holds_clear(image, area, value).then_some(0),
         };
-        if let Some(attachment) = attachment
-            && !attachment.aspect_mask.is_empty()
+        if let Some(index) = index
+            && let Some(attachment) = clear_attachment(format, value, index as u32)
         {
-            commands.clear_attachments(&[attachment], open.extent);
+            match area.map(|a| a.rects.as_slice()).filter(|r| !r.is_empty()) {
+                Some(rects) => commands.clear_attachments_rects(&[attachment], rects),
+                None => commands.clear_attachments(&[attachment], open.extent),
+            }
         }
         return;
     }
     if crate::bisect::barriers_enabled() {
         commands.barrier(&[clear_pre_barrier(image, format)]);
     }
-    record_clear_outside_body(commands, image, format, value);
+    record_clear_outside_area(commands, image, format, value, area);
 }
 
 /// Records the transfer clear command (without its pre-barrier) and marks
@@ -510,26 +535,64 @@ pub fn record_clear_outside_body(
     format: vk::Format,
     value: ClearValue,
 ) {
+    record_clear_outside_area(commands, image, format, value, None);
+}
+
+/// [`record_clear_outside_body`] over the mip/slice `area` names (a plain
+/// area or none = the whole image, as before).
+pub fn record_clear_outside_area(
+    commands: &crate::command::CommandBuffer<'_>,
+    image: vk::Image,
+    format: vk::Format,
+    value: ClearValue,
+    area: Option<&crate::clear_area::ClearArea>,
+) {
+    let sub = area.filter(|a| a.mip != 0 || a.layer != 0).map(|a| (a.mip, a.layer));
     match value {
         ClearValue::Color(color) => {
-            commands.clear_color_image(image, vk::ImageLayout::GENERAL, color)
+            let (mip, layer) = sub.unwrap_or((0, 0));
+            commands.clear_color_subresource(image, vk::ImageLayout::GENERAL, color, mip, layer)
         }
         ClearValue::DepthStencil { depth, stencil } => {
             let aspect = clear_aspect(format, depth, stencil);
             if !aspect.is_empty() {
-                commands.clear_depth_image(
-                    image,
-                    vk::ImageLayout::GENERAL,
-                    aspect,
-                    vk::ClearDepthStencilValue {
-                        depth: depth.unwrap_or(0.0),
-                        stencil: u32::from(stencil.unwrap_or(0)),
-                    },
-                );
+                let value = vk::ClearDepthStencilValue {
+                    depth: depth.unwrap_or(0.0),
+                    stencil: u32::from(stencil.unwrap_or(0)),
+                };
+                match sub {
+                    Some((mip, layer)) => commands.clear_depth_subresource(
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        aspect,
+                        value,
+                        mip,
+                        layer,
+                    ),
+                    None => commands.clear_depth_image(image, vk::ImageLayout::GENERAL, aspect, value),
+                }
             }
         }
     }
     set_writer(image, vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
+}
+
+/// Images whose barriers must cover every mip and slice, because passes draw
+/// into sub-views of them (`VICTORY_TARGET_SUBVIEWS`): `image -> (mips, layers)`.
+/// A barrier over mip 0 / slice 0 only would leave the other subresources in
+/// `UNDEFINED`, and a transition from `UNDEFINED` on re-open discards them.
+static WIDE: LazyLock<Mutex<HashMap<u64, (u32, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Makes every later barrier of `image` cover its `mips` x `layers`.
+pub fn widen_barriers(image: vk::Image, mips: u32, layers: u32) {
+    if mips > 1 || layers > 1 {
+        WIDE.lock().insert(image.as_raw(), (mips.max(1), layers.max(1)));
+    }
+}
+
+/// `(mips, layers)` a barrier of `image` covers: `(1, 1)` unless widened.
+pub fn barrier_extent(image: vk::Image) -> (u32, u32) {
+    WIDE.lock().get(&image.as_raw()).copied().unwrap_or((1, 1))
 }
 
 #[cfg(test)]

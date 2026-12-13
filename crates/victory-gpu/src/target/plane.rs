@@ -73,6 +73,7 @@ impl super::Target {
             || self.stencil_view.as_ref().is_some_and(|v| v.raw() == view_raw)
             || self.firsts.iter().any(|(_, _, v)| v.raw() == view_raw)
             || self.shaped.iter().any(|(_, v)| v.raw() == view_raw)
+            || self.attach.iter().any(|(_, _, _, v)| v.raw() == view_raw)
             || self.format_views.iter().any(|(_, _, _, v)| v.raw() == view_raw)
             // A depth or stencil plane UAV is a storage view of its twin, not of this image:
             // without these a twin's bind was refused and its descriptor kept slot 0, so

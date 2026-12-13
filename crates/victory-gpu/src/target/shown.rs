@@ -38,8 +38,32 @@ pub(crate) fn set_last_color(resource: This) {
     }
 }
 
+/// The `(mip, slice)` of each resource the last pass over it drew into (absent = `(0, 0)`): what a
+/// screenshot or pass dump of that resource reads back.
+static SUBS: Mutex<Option<HashMap<usize, (u32, u32)>>> = Mutex::new(None);
+
+/// [`set_last_color`], for a pass over one mip/slice of `resource` (`target::attach`).
+pub(crate) fn set_last_color_sub(resource: This, sub: (u32, u32)) {
+    set_last_color(resource);
+    let mut subs = SUBS.lock();
+    let subs = subs.get_or_insert_with(HashMap::new);
+    if sub == (0, 0) {
+        subs.remove(&(resource as usize));
+    } else {
+        subs.insert(resource as usize, sub);
+    }
+}
+
+/// The subresource a readback of `key` reads.
+pub(crate) fn sub_of(key: usize) -> (u32, u32) {
+    SUBS.lock().as_ref().and_then(|m| m.get(&key).copied()).unwrap_or((0, 0))
+}
+
 /// Clears colour-target tracking when a resource is destroyed.
 pub(super) fn forget(key: usize) {
+    if let Some(subs) = SUBS.lock().as_mut() {
+        subs.remove(&key);
+    }
     if let Some(passed) = PASSED.lock().as_mut() {
         passed.remove(&key);
     }
@@ -370,8 +394,11 @@ fn write_png_summary_inner(
     // so concurrent queues cannot transition the target mid-readback.
     let (width, height, rgba, float_stats) = {
         let _submitting = crate::record::SUBMITTING.lock();
-        victory_vulkan::readback::read_image_rgba_tracked_stats(device, &image)
-            .map_err(|why| format!("read back {key:#x}: {why}"))?
+        let (mip, layer) = sub_of(key);
+        victory_vulkan::readback::with_subresource(mip, layer, || {
+            victory_vulkan::readback::read_image_rgba_tracked_stats(device, &image)
+        })
+        .map_err(|why| format!("read back {key:#x}: {why}"))?
     };
     if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)

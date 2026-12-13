@@ -23,9 +23,48 @@ pub struct OpenPass {
     pub color: Vec<(vk::Image, vk::Format)>,
     pub depth: Option<(vk::Image, vk::Format)>,
     pub extent: vk::Extent2D,
+    /// The attachment views, parallel to `color` / `depth` (empty when not
+    /// known): which mip and slice of the image the pass draws into.
+    pub color_views: Vec<vk::ImageView>,
+    pub depth_view: Option<vk::ImageView>,
+}
+
+/// Whether the attachment view `held` is the subresource a clear's `area` names.
+/// An unknown side (null view, no area) matches: that is the whole-image clear.
+fn same_view(held: Option<vk::ImageView>, area: Option<&crate::clear_area::ClearArea>) -> bool {
+    match (held, area) {
+        (Some(held), Some(area)) => {
+            held == vk::ImageView::null() || area.view == vk::ImageView::null() || held == area.view
+        }
+        _ => true,
+    }
 }
 
 impl OpenPass {
+    /// [`Self::holds`], and the pass's attachment is the very mip and slice the
+    /// clear's `area` names (a clear of slice 2 does not land in a pass over slice 0).
+    pub fn holds_clear(
+        &self,
+        image: vk::Image,
+        area: Option<&crate::clear_area::ClearArea>,
+        value: ClearValue,
+    ) -> bool {
+        match value {
+            ClearValue::Color(_) => self.color_slot(image, area).is_some(),
+            ClearValue::DepthStencil { .. } => {
+                self.depth.is_some_and(|(i, _)| i == image) && same_view(self.depth_view, area)
+            }
+        }
+    }
+
+    /// The colour attachment index drawing into the subresource `area` names of `image`.
+    pub fn color_slot(&self, image: vk::Image, area: Option<&crate::clear_area::ClearArea>) -> Option<usize> {
+        self.color
+            .iter()
+            .enumerate()
+            .position(|(at, (i, _))| *i == image && same_view(self.color_views.get(at).copied(), area))
+    }
+
     /// Whether a clear of `image` with `value` falls on one of the pass's
     /// own attachments, and so can be done inside it.
     pub fn holds(&self, image: vk::Image, value: ClearValue) -> bool {
@@ -46,6 +85,8 @@ impl OpenPass {
     /// (`Stream::trace_layouts`) both close through this, so the planned
     /// snapshot matches what is recorded.
     pub fn take_closing(&mut self) -> Vec<(vk::Image, vk::Format, TargetWriter)> {
+        self.color_views.clear();
+        self.depth_view = None;
         let mut out: Vec<_> = self
             .color
             .drain(..)

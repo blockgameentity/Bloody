@@ -24,6 +24,7 @@ pub(crate) mod heap_roots;
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 pub(crate) mod root_kinds;
+mod rect_clear;
 mod stamp;
 mod stamp_cas;
 mod stamp_memo;
@@ -527,21 +528,14 @@ extern "win64" fn clear_rtv(
 ) {
     {
         // Recorded where the title asked for it: passes load their targets,
-        // so this is what clears one. Rectangles are not kept: the whole
-        // view is cleared (said, bounded, when a title asks for less).
+        // so this is what clears one. Rectangles are kept (`rect_clear`).
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(colour) = (unsafe { color.as_ref() }).copied() else {
             return;
         };
-        if count > 0 && !rects.is_null() {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(clears = n, ?colour, rects = count, "a title colour clear of rectangles clears the whole view");
-            }
-        }
-        state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour));
+        // SAFETY: the title passes `count` rectangles.
+        let rects = unsafe { rect_clear::read_rects(count, rects) };
+        state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour), &rects);
     }
 }
 
@@ -558,17 +552,8 @@ extern "win64" fn clear_dsv(
 ) {
     {
         // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
-        if count > 0 && !rects.is_null() {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                // SAFETY: the title passes `count` rectangles.
-                let first = unsafe { &*rects };
-                tracing::warn!(clears = n, flags, rects = count, first = ?(first.left, first.top, first.right, first.bottom),
-                    "a title depth clear of rectangles clears the whole view (a shadow atlas tile clear wipes its neighbours)");
-            }
-        }
+        // SAFETY: the title passes `count` rectangles.
+        let rects = unsafe { rect_clear::read_rects(count, rects) };
         state::clear_target(
             this,
             handle,
@@ -576,6 +561,7 @@ extern "win64" fn clear_dsv(
                 depth: (flags & 1 != 0).then_some(depth),
                 stencil: (flags & 2 != 0).then_some(stencil),
             },
+            &rects,
         );
     }
 }

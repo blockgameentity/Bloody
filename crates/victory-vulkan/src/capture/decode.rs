@@ -199,6 +199,7 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
                     ClearValue::DepthStencil { depth: *depth, stencil: *stencil }
                 }
             },
+            area: None, // a capture keeps whole-image clears (rectangles and sub-views are not recorded in it)
         },
         CmdRec::BindPipeline { compute, pipeline, layout } => Command::BindPipeline {
             point: bind_point(*compute),

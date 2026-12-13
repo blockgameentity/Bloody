@@ -310,7 +310,7 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
 impl Barrier {
 
     /// The image barrier this states, for the image case.
-    fn image_barrier(self) -> Option<vk::ImageMemoryBarrier2<'static>> {
+    pub(crate) fn image_barrier(self) -> Option<vk::ImageMemoryBarrier2<'static>> {
         match self {
             Barrier::Image {
                 image,
@@ -332,7 +332,11 @@ impl Barrier {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
-                    .subresource_range(whole_of(aspect)),
+                    .subresource_range({
+                        // Passes over sub-views of this image (mips, slices) make its transitions cover them all.
+                        let (mips, layers) = crate::target_layout::barrier_extent(image);
+                        whole_of(aspect).level_count(mips).layer_count(layers)
+                    }),
             ),
             Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => None,
         }

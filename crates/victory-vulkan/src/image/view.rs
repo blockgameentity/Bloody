@@ -79,6 +79,27 @@ impl ImageView {
         })
     }
 
+    /// A view of one mip and one array slice, in the image's own format: every aspect of the
+    /// format (what a rendering pass attaches), or the depth plane alone (`depth_only`, what a
+    /// depth copy samples).
+    pub fn of_subresource(
+        device: &Device,
+        image: &Image,
+        mip: u32,
+        layer: u32,
+        depth_only: bool,
+    ) -> Result<ImageView, String> {
+        let format = image.description().format;
+        let aspect = if depth_only { vk::ImageAspectFlags::DEPTH } else { crate::format::aspect(format) };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .base_mip_level(mip)
+            .level_count(1)
+            .base_array_layer(layer)
+            .layer_count(1);
+        ImageView::with_range(device, image, range, format)
+    }
+
     /// A view with an explicit range, format, and component swizzle.
     pub fn with_range_and_swizzle(
         device: &Device,

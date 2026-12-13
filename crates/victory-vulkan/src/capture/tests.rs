@@ -70,6 +70,7 @@ fn commands() -> Vec<Command> {
             image: img,
             format: vk::Format::D32_SFLOAT,
             value: ClearValue::DepthStencil { depth: Some(1.0), stencil: None },
+            area: None,
         },
         Command::EndRendering,
         Command::Dispatch { x: 4, y: 1, z: 1 },

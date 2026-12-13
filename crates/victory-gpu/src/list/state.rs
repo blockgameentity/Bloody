@@ -318,7 +318,7 @@ pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
 /// the list (`victory_vulkan::stream::Command::ClearTarget`). Passes load
 /// what a target holds (`victory_vulkan::target_layout`), so these clears
 /// are what clears it, as on the console.
-pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream::ClearValue) {
+pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream::ClearValue, rects: &[[i32; 4]]) {
     let Some(queue) = crate::record::shared() else {
         return;
     };
@@ -326,17 +326,30 @@ pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream:
         crate::target::missed(view);
         return;
     };
-    let Some((image, _, format, _, _)) = crate::target::handles(record.resource) else {
+    let depth = matches!(value, victory_vulkan::stream::ClearValue::DepthStencil { .. });
+    let sub = record
+        .desc_words()
+        .map_or(crate::target::attach::ViewSub { mip: 0, first: 0, size: 1 }, |w| {
+            crate::target::attach::view_sub(w, depth)
+        });
+    let Some(at) = crate::target::attach::attachment(queue.device(), record.resource, sub) else {
         return;
     };
+    // The mip and slice the view names, its size, and the rectangles clipped to it.
+    let Some(area) = super::rect_clear::area_for(at.view, (at.width, at.height), (at.mip, at.layer), rects, depth)
+    else {
+        return;
+    };
+    super::rect_clear::say(this, depth, rects, (at.mip, at.layer));
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
     use victory_vulkan::stream::{Command, handles};
     list.stream_mut().push(Command::ClearTarget {
-        image: handles::image(image),
-        format: handles::format(format),
+        image: handles::image(at.image),
+        format: handles::format(at.format),
         value,
+        area: area.map(std::sync::Arc::new),
     });
 }
 /// `OMSetRenderTargets`: counted, and each target names a title resource
@@ -380,6 +393,7 @@ pub(super) extern "win64" fn targets(
     let mut color: smallvec::SmallVec<[(u64, u64, i32); 8]> = smallvec::SmallVec::new();
     let mut depth_pair: Option<(u64, u64, i32)> = None;
     let mut first_color: Option<crate::object::This> = None;
+    let mut first_color_sub = (0u32, 0u32);
     let mut color_formats: Vec<i32> = Vec::new();
     let mut depth_format: Option<i32> = None;
     let mut extent = (0u32, 0u32);
@@ -406,15 +420,26 @@ pub(super) extern "win64" fn targets(
         if crate::target::image(queue.device(), record.resource, &desc).is_none() {
             continue;
         }
-        let Some((image, handle, format, width, height)) =
-            crate::target::handles(record.resource)
-        else {
+        // The view the title's RTV/DSV description names: one mip and slice of
+        // the resource gets an attachment view of its own, sized as the mip
+        // (`target::attach`; `VICTORY_TARGET_SUBVIEWS=0` = the whole-resource view).
+        let sub = record
+            .desc_words()
+            .map_or(crate::target::attach::ViewSub { mip: 0, first: 0, size: 1 }, |w| {
+                crate::target::attach::view_sub(w, at >= last)
+            });
+        let Some(attached) = crate::target::attach::attachment(queue.device(), record.resource, sub) else {
             continue;
         };
+        if attached.mip != 0 || attached.layer != 0 {
+            super::rect_clear::note_named_sub_view();
+            note_slice_view(&attached, at >= last);
+        }
+        let (image, handle, format, width, height) =
+            (attached.image, attached.view, attached.format, attached.width, attached.height);
         if extent.0 == 0 {
             extent = (width, height);
         }
-        note_slice_view(&record, &desc, at >= last);
         // `views` had `count` colour targets, so the handle at `last` is the
         // depth one -- which is how the call itself names it.
         if at >= last {
@@ -423,6 +448,7 @@ pub(super) extern "win64" fn targets(
         } else {
             if first_color.is_none() {
                 first_color = Some(record.resource);
+                first_color_sub = (attached.mip, attached.layer);
             }
             color.push((image, handle, format));
             color_formats.push(format);
@@ -439,7 +465,7 @@ pub(super) extern "win64" fn targets(
     // The frame's colour target, which is what a `Present` shows: the first of
     // the pass's colour attachments is the one a screenshot reads back.
     if let Some(resource) = first_color {
-        crate::target::set_last_color(resource);
+        crate::target::set_last_color_sub(resource, first_color_sub);
     }
     // Flush any pending graphics root arguments before opening the pass so
     // `pipeline::inject::passes` captures the up-to-date descriptor sets.
@@ -601,25 +627,14 @@ pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const [i32
     }
 }
 
-/// The view a pass names is the whole resource (`target::handles`); a title view of one array slice or
-/// mip level of it (cascade or cube-face shadow maps, mip chains) is therefore drawn into the base
-/// slice/level. Said (bounded) with the view's own words: dimension 4 = 2D array, mip, first slice,
-/// slice count, against the resource's layers.
-fn note_slice_view(record: &crate::descriptor::RtvRecord, desc: &crate::resource::ResourceDesc, depth: bool) {
+/// A pass target that names one mip or array slice of its resource is drawn into that mip/slice's own
+/// attachment view (`target::attach`): said (bounded) with where it lands.
+fn note_slice_view(attached: &crate::target::attach::Attach, depth: bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
-    let Some(w) = record.desc_words() else { return };
-    // Depth view: [format, dimension, flags, ...]; colour view: [format, dimension, ...].
-    let f = if depth { &w[3..] } else { &w[2..] };
-    let dim = w[1];
-    let (mip, first, size) = if dim == 4 { (f[0], f[1], f[2]) } else { (f[0], 0, 1) };
-    let layers = desc.array_layers();
-    if mip == 0 && first == 0 && (layers <= 1 || size >= layers) {
-        return;
-    }
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 16 || n.is_power_of_two() {
-        tracing::warn!(depth, dim, mip, first, size, layers, n,
-            "a pass target names a mip or array slice of its resource: it is drawn into the whole-resource view's base slice");
+        tracing::info!(depth, mip = attached.mip, slice = attached.layer, width = attached.width, height = attached.height, n,
+            "a pass target names a mip or array slice of its resource: it is drawn into that subresource's own view");
     }
 }

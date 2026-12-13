@@ -122,7 +122,7 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             extent: [extent.width, extent.height],
             clear: *clear,
         },
-        Command::ClearTarget { image, format, value } => CmdRec::ClearTarget {
+        Command::ClearTarget { image, format, value, .. } => CmdRec::ClearTarget {
             image: image.as_raw(),
             format: format.as_raw(),
             value: match *value {

@@ -83,6 +83,9 @@ pub enum Command {
         format: vk::Format,
         /// A colour clear, or a depth/stencil one.
         value: ClearValue,
+        /// The mip/slice the title's view names and the rectangles it cleared
+        /// (`clear_area`); `None` = the whole image, as it always was.
+        area: Option<std::sync::Arc<crate::clear_area::ClearArea>>,
     },
     /// Binds a pipeline and the layout its later commands use.
     BindPipeline {
@@ -836,15 +839,6 @@ impl Stream {
             }
         };
 
-        let begin_holds = |cmd: &Command, image: vk::Image, value: ClearValue| -> bool {
-            let Command::BeginTarget { color, depth, .. } = cmd else {
-                return false;
-            };
-            match value {
-                ClearValue::Color(_) => color.iter().any(|(i, _, _)| *i == image),
-                ClearValue::DepthStencil { .. } => depth.is_some_and(|(i, _, _)| i == image),
-            }
-        };
 
         for (command_index, command) in self.commands.iter().enumerate() {
             if skipped_clears.get(skip_cursor) == Some(&command_index) {
@@ -866,11 +860,16 @@ impl Stream {
                 image,
                 format,
                 value,
+                area,
             } = command
             {
+                let area = area.as_deref();
+                // A clear of rectangles is never a load op: it is recorded as
+                // clear rectangles inside a pass over its view.
+                let rect = area.is_some_and(|a| !a.is_full());
                 if commands.pass_is_open() {
-                    if open.holds(*image, *value) {
-                        crate::target_layout::record_clear(commands, *image, *format, *value, &open);
+                    if open.holds_clear(*image, area, *value) {
+                        crate::target_layout::record_clear_area(commands, *image, *format, *value, area, &open);
                         dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                     } else {
                         // Close pass lazily for the outside-of-pass clear; do
@@ -879,16 +878,13 @@ impl Stream {
                         pending.push(commands, open.close_barriers(), coalesce);
                         reopen_pending = last_begin;
                         flush_copies(commands, &mut run, &mut pending, &mut dirty);
-                        let pre = crate::target_layout::clear_pre_barrier(*image, *format);
-                        pending.push(commands, vec![pre], coalesce);
-                        pending.flush(commands);
-                        crate::target_layout::record_clear_outside_body(
-                            commands, *image, *format, *value,
+                        crate::stream_clear::clear_outside_pass(
+                            commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                         );
                         dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                     }
                 } else if let Some(begin) = reopen_pending
-                    && begin_holds(begin, *image, *value)
+                    && crate::stream_clear::begin_holds(begin, *image, area, *value)
                 {
                     reopen_pending = None;
                     flush_copies(commands, &mut run, &mut pending, &mut dirty);
@@ -898,12 +894,15 @@ impl Stream {
                         &self.commands,
                         command_index,
                         None,
-                        Some((*image, *format, *value)),
-                        true,
+                        (!rect).then_some((*image, *format, *value, area)),
+                        !rect,
                         &mut open,
                         &mut pending,
                         coalesce,
                     );
+                    if rect {
+                        crate::target_layout::record_clear_area(commands, *image, *format, *value, area, &open);
+                    }
                     if !extra_skips.is_empty() {
                         skipped_clears = extra_skips;
                         skip_cursor = 0;
@@ -923,11 +922,8 @@ impl Stream {
                     dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                 } else {
                     flush_copies(commands, &mut run, &mut pending, &mut dirty);
-                    let pre = crate::target_layout::clear_pre_barrier(*image, *format);
-                    pending.push(commands, vec![pre], coalesce);
-                    pending.flush(commands);
-                    crate::target_layout::record_clear_outside_body(
-                        commands, *image, *format, *value,
+                    crate::stream_clear::clear_outside_pass(
+                        commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                     );
                     dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                 }
@@ -1313,6 +1309,8 @@ impl Stream {
                 {
                     open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
                     open.depth = depth.map(|(i, _, f)| (i, f));
+                    open.color_views = color.iter().map(|(_, v, _)| *v).collect();
+                    open.depth_view = depth.map(|(_, v, _)| v);
                     open.extent = *extent;
                     for (image, _, _) in color {
                         snapshot.touch_writer(
@@ -1332,15 +1330,6 @@ impl Stream {
                     }
                 }
             };
-        let begin_holds = |cmd: &Command, image: vk::Image, value: ClearValue| -> bool {
-            let Command::BeginTarget { color, depth, .. } = cmd else {
-                return false;
-            };
-            match value {
-                ClearValue::Color(_) => color.iter().any(|(i, _, _)| *i == image),
-                ClearValue::DepthStencil { .. } => depth.is_some_and(|(i, _, _)| i == image),
-            }
-        };
         let touch_outside_cmd =
             |cmd: &Command,
              seed: &mut crate::target_layout::LayoutMap,
@@ -1377,32 +1366,33 @@ impl Stream {
             if !crate::bisect::enabled(command, command_index) {
                 continue;
             }
-            if let Command::ClearTarget { image, value, .. } = command {
+            if let Command::ClearTarget { image, value, area, .. } = command {
+                let area = area.as_deref();
+                // What the recorder leaves behind an outside clear: a transfer
+                // clear, or (rectangles) a pass of its own that closes to GENERAL.
+                let outside_writer = if area.is_some_and(|a| !a.is_full() && a.view != vk::ImageView::null()) {
+                    match value {
+                        ClearValue::Color(_) => TargetWriter::COLOR,
+                        ClearValue::DepthStencil { .. } => TargetWriter::DEPTH_STENCIL,
+                    }
+                } else {
+                    TargetWriter::TRANSFER
+                };
                 if pass_open {
-                    if !open.holds(*image, *value) {
+                    if !open.holds_clear(*image, area, *value) {
                         pass_open = false;
                         close_pass(&mut open, &mut seed, snapshot);
                         reopen_pending = last_begin;
-                        snapshot.touch_writer(
-                            &mut seed,
-                            *image,
-                            vk::ImageLayout::GENERAL,
-                            TargetWriter::TRANSFER,
-                        );
+                        snapshot.touch_writer(&mut seed, *image, vk::ImageLayout::GENERAL, outside_writer);
                     }
                 } else if let Some(begin) = reopen_pending
-                    && begin_holds(begin, *image, *value)
+                    && crate::stream_clear::begin_holds(begin, *image, area, *value)
                 {
                     reopen_pending = None;
                     open_begin(begin, &mut open, &mut seed, snapshot);
                     pass_open = true;
                 } else {
-                    snapshot.touch_writer(
-                        &mut seed,
-                        *image,
-                        vk::ImageLayout::GENERAL,
-                        TargetWriter::TRANSFER,
-                    );
+                    snapshot.touch_writer(&mut seed, *image, vk::ImageLayout::GENERAL, outside_writer);
                 }
                 continue;
             }
@@ -1563,13 +1553,13 @@ fn default_depth_clear(compare: Option<vk::CompareOp>) -> f32 {
 /// coalescing its layout barriers into `pending`, and fusing immediately
 /// following full-extent `ClearTarget` commands into `LOAD_OP_CLEAR`.
 #[allow(clippy::too_many_arguments)]
-fn record_begin_target(
+pub(crate) fn record_begin_target(
     command: &Command,
     commands: &CommandBuffer<'_>,
     stream_cmds: &[Command],
     begin_idx: usize,
     depth_compare: Option<vk::CompareOp>,
-    reopen_clear: Option<(vk::Image, vk::Format, ClearValue)>,
+    reopen_clear: Option<(vk::Image, vk::Format, ClearValue, Option<&crate::clear_area::ClearArea>)>,
     allow_fuse: bool,
     open: &mut crate::target_layout::OpenPass,
     pending: &mut crate::stream_opt::PendingBarriers,
@@ -1597,7 +1587,7 @@ fn record_begin_target(
         default_depth_clear(depth_compare),
         allow_fuse,
     );
-    if let Some((img, fmt, val)) = reopen_clear {
+    if let Some((img, fmt, val, img_area)) = reopen_clear {
         // Apply the triggering clear before any subsequent fused clears (so a
         // later clear of the same attachment in `plan_fused_clears` would win,
         // or re-apply in order: apply triggering clear first, then re-scan).
@@ -1612,16 +1602,17 @@ fn record_begin_target(
             default_depth_clear(depth_compare),
             false,
         );
-        crate::stream_opt::apply_clear_to_plan(&mut base, color, *depth, img, fmt, val);
+        crate::stream_opt::apply_clear_to_plan(&mut base, color, *depth, img, fmt, val, img_area);
         for &idx in &fused.skipped_indices {
             if let Command::ClearTarget {
                 image,
                 format,
                 value,
+                area,
             } = &stream_cmds[idx]
             {
                 crate::stream_opt::apply_clear_to_plan(
-                    &mut base, color, *depth, *image, *format, *value,
+                    &mut base, color, *depth, *image, *format, *value, area.as_deref(),
                 );
             }
         }
@@ -1646,6 +1637,8 @@ fn record_begin_target(
     }
     open.color = color.iter().map(|(i, _, f)| (*i, *f)).collect();
     open.depth = depth.map(|(i, _, f)| (i, f));
+    open.color_views = color.iter().map(|(_, v, _)| *v).collect();
+    open.depth_view = depth.map(|(_, v, _)| v);
     open.extent = *extent;
     let views: Vec<(vk::ImageView, vk::AttachmentLoadOp)> = color
         .iter()
@@ -1746,11 +1739,13 @@ impl Command {
                 image,
                 format,
                 value,
-            } => crate::target_layout::record_clear(
+                area,
+            } => crate::target_layout::record_clear_area(
                 commands,
                 *image,
                 *format,
                 *value,
+                area.as_deref(),
                 &crate::target_layout::OpenPass::default(),
             ),
             Command::BeginTarget { .. } => {

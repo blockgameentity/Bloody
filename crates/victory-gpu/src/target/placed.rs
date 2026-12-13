@@ -87,6 +87,7 @@ fn insert_aliased_target(
         firsts: Vec::new(),
         format_views: Vec::new(),
         shaped: Vec::new(),
+        attach: Vec::new(),
         from,
         mip_shift,
         last_used_frame: AtomicU64::new(frame),

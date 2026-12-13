@@ -212,6 +212,43 @@ impl CommandBuffer<'_> {
         };
     }
 
+    /// [`Self::clear_attachments`] over rectangles of the pass area (D3D12 clear
+    /// rectangles: not clipped by the scissor, in texels of the attachment).
+    pub fn clear_attachments_rects(&self, clears: &[vk::ClearAttachment], rects: &[vk::Rect2D]) {
+        let rects: Vec<vk::ClearRect> = rects
+            .iter()
+            .map(|rect| vk::ClearRect { rect: *rect, base_array_layer: 0, layer_count: 1 })
+            .collect();
+        if rects.is_empty() {
+            return;
+        }
+        // SAFETY: a pass is open (the caller checked) and names the attachments.
+        unsafe { self.device().cmd_clear_attachments(self.raw(), clears, &rects) };
+    }
+
+    /// Clears one mip and one slice of a depth/stencil image outside a pass.
+    pub fn clear_depth_subresource(
+        &self,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        aspect: vk::ImageAspectFlags,
+        value: vk::ClearDepthStencilValue,
+        mip: u32,
+        layer: u32,
+    ) {
+        let ranges = [vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .base_mip_level(mip)
+            .level_count(1)
+            .base_array_layer(layer)
+            .layer_count(1)];
+        // SAFETY: recording is open, outside a pass, the image in a layout a clear may write.
+        unsafe {
+            self.device()
+                .cmd_clear_depth_stencil_image(self.raw(), image, layout, &value, &ranges)
+        };
+    }
+
     /// Clears a depth/stencil image outside a pass; `layout` is `GENERAL`
     /// or `TRANSFER_DST_OPTIMAL`, `aspect` the planes the title cleared.
     pub fn clear_depth_image(

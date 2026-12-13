@@ -203,8 +203,20 @@ impl CommandBuffer<'_> {
     /// transfer, so it cannot be recorded inside a rendering pass and the
     /// image must have been transitioned first.
     pub fn clear_color_image(&self, image: vk::Image, layout: vk::ImageLayout, color: [f32; 4]) {
+        self.clear_color_subresource(image, layout, color, 0, 0);
+    }
+
+    /// [`Self::clear_color_image`] over one mip and one array slice.
+    pub fn clear_color_subresource(
+        &self,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        color: [f32; 4],
+        mip: u32,
+        layer: u32,
+    ) {
         let clear = vk::ClearColorValue { float32: color };
-        let ranges = [whole_image()];
+        let ranges = [whole_image().base_mip_level(mip).base_array_layer(layer)];
         // SAFETY: recording is open, the image is in a layout a clear may
         // write, and the range and the colour borrow for the call.
         unsafe {

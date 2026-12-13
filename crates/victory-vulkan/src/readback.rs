@@ -46,6 +46,31 @@ pub struct FloatStats {
     pub neg_px: u64,
 }
 
+thread_local! {
+    /// The `(mip, array slice)` the readers on this thread read (`with_subresource`).
+    static SUB: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The subresource being read back on this thread: `(0, 0)` unless inside [`with_subresource`].
+fn current_sub() -> (u32, u32) {
+    SUB.with(std::cell::Cell::get)
+}
+
+/// The size of the subresource being read.
+fn sub_extent(image: &Image) -> vk::Extent2D {
+    let e = image.extent();
+    crate::clear_area::mip_extent(e.width, e.height, current_sub().0)
+}
+
+/// Runs `f` (a `read_image_*` call) over one mip and array slice of the image instead of
+/// mip 0 / slice 0: what a pass over a sub-view of a resource drew (`VICTORY_TARGET_SUBVIEWS`).
+pub fn with_subresource<R>(mip: u32, layer: u32, f: impl FnOnce() -> R) -> R {
+    let before = SUB.with(|c| c.replace((mip, layer)));
+    let out = f();
+    SUB.with(|c| c.set(before));
+    out
+}
+
 /// The pixels of `image`, as RGBA8 in row-major order, with its size.
 ///
 /// `image` must be in [`vk::ImageLayout::GENERAL`] and have been created
@@ -120,7 +145,7 @@ fn read_image_rgba_in_stats(
     image: &Image,
     current: vk::ImageLayout,
 ) -> Result<(u32, u32, Vec<u8>, FloatStats), String> {
-    let extent = image.extent();
+    let extent = sub_extent(image);
     let (width, height) = (extent.width, extent.height);
     if width == 0 || height == 0 {
         return Err(format!("a {width}x{height} image has no pixels to read"));
@@ -219,7 +244,7 @@ fn host_readback(
         unsafe { device.device().transition_image_layout(&transition) }
             .map_err(|e| format!("vkTransitionImageLayout (readback): {e}"))?;
     }
-    let extent = image.extent();
+    let extent = sub_extent(image);
     let mut out = vec![0u8; size];
     let region = [vk::ImageToMemoryCopy::default()
         .host_pointer(out.as_mut_ptr().cast())
@@ -228,8 +253,8 @@ fn host_readback(
         .image_subresource(
             vk::ImageSubresourceLayers::default()
                 .aspect_mask(image.aspects())
-                .mip_level(0)
-                .base_array_layer(0)
+                .mip_level(current_sub().0)
+                .base_array_layer(current_sub().1)
                 .layer_count(1),
         )
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
@@ -322,6 +347,8 @@ fn staged_readback_aspect(
         // buffer holds the image with no padding, which is what makes the
         // read below a straight `to_vec`.
         let mut copy = [copy_for(width, height)];
+        copy[0].image_subresource.mip_level = current_sub().0;
+        copy[0].image_subresource.base_array_layer = current_sub().1;
         copy[0].image_subresource.aspect_mask = aspect;
         // SAFETY: recording is open; the image is in the transfer source
         // layout the barrier just put it in and asks for `TRANSFER_SRC`

@@ -42,7 +42,7 @@ fn assert_depth_close(b: Barrier, image: vk::Image) {
 fn a_depth_only_pass_close_moves_depth_to_general() {
     let depth = vk::Image::from_raw(0x0b0e_0001);
     let ((), _) = with_local_layouts(LayoutMap::default(), || {
-        let mut open = OpenPass { color: Vec::new(), depth: Some((depth, DS)), extent: EXTENT };
+        let mut open = OpenPass { color: Vec::new(), depth: Some((depth, DS)), extent: EXTENT, ..Default::default() };
         assert!(open.has_attachments());
         let closed = open.close_barriers();
         assert_eq!(closed.len(), 1, "a depth-only pass close emits its depth barrier");
@@ -59,7 +59,7 @@ fn a_colour_and_depth_pass_close_moves_both_to_general() {
     let depth = vk::Image::from_raw(0x0b0e_0003);
     let ((), _) = with_local_layouts(LayoutMap::default(), || {
         let mut open =
-            OpenPass { color: vec![(color, RGBA)], depth: Some((depth, vk::Format::D32_SFLOAT)), extent: EXTENT };
+            OpenPass { color: vec![(color, RGBA)], depth: Some((depth, vk::Format::D32_SFLOAT)), extent: EXTENT, ..Default::default() };
         let closed = open.close_barriers();
         assert_eq!(closed.len(), 2);
         assert!(matches!(
@@ -96,7 +96,7 @@ fn back_to_back_passes_on_one_depth_collapse_the_general_round_trip() {
     let depth = vk::Image::from_raw(0x0b0e_0004);
     let view = vk::ImageView::from_raw(0x0b0e_0100);
     let ((), _) = with_local_layouts(LayoutMap::default(), || {
-        let mut open = OpenPass { color: Vec::new(), depth: Some((depth, DS)), extent: EXTENT };
+        let mut open = OpenPass { color: Vec::new(), depth: Some((depth, DS)), extent: EXTENT, ..Default::default() };
         let mut pending = PendingBarriers::default();
         let mut flushed = 0;
         pending.push_with_flusher(open.close_barriers(), |_| flushed += 1);
@@ -162,7 +162,7 @@ fn trace_layouts_plans_depth_in_general_after_every_kind_of_close() {
 
     // What the recorder's close leaves for the same pass, from the same entry.
     let ((), recorded) = with_local_layouts(LayoutMap::default(), || {
-        OpenPass { color: Vec::new(), depth: Some((d_end, DS)), extent: EXTENT }.close_barriers();
+        OpenPass { color: Vec::new(), depth: Some((d_end, DS)), extent: EXTENT, ..Default::default() }.close_barriers();
     });
     let planned = seeds[1].entries[&d_end.as_raw()];
     let closed = recorded.entries[&d_end.as_raw()];
