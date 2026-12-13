@@ -87,7 +87,8 @@ fn note_typed_format(unordered: bool, dxgi: u32) {
         return;
     }
     let element = crate::resource::element(dxgi).map(|(bytes, _)| bytes);
-    tracing::info!(dxgi, unordered, element_bytes = ?element, "typed buffer view: format seen");
+    let code = super::typed_format::code_of_dxgi(dxgi);
+    tracing::info!(dxgi, unordered, element_bytes = ?element, code, stamped = code != 0 && super::typed_format::enabled(), "typed buffer view: format seen");
 }
 
 /// The element stride stamped into a constant-buffer view's `word6` (`VICTORY_CBV_STRIDE`, default 16,
