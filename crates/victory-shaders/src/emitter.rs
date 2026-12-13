@@ -195,9 +195,9 @@ const KEYED: &[&str] = &[
     "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
-    "VICTORY_GATHER",
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
+    "VICTORY_GATHER", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF",
     "VICTORY_NAN_MINMAX",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).
     "VICTORY_CMP_MASK_ZERO",

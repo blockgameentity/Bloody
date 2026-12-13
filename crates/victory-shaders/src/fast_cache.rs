@@ -86,9 +86,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SAMPLER_STATE",
     // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare / carry-out keeps stale mask bits (`guard`).
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
-    "VICTORY_GATHER",
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
+    "VICTORY_GATHER", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF",
     "VICTORY_NAN_MINMAX",
     "VICTORY_CMP_MASK_ZERO", "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).

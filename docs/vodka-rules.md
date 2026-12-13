@@ -181,3 +181,20 @@ shadows / 16x16 staircase local-light shadows on 32-lane NVIDIA GPUs".
 
 Evidence: `archdiff/tests_exact_waves.rs` (hand-assembled `v_cmp; s_bcnt1_i32_b64; s_cbranch_scc0` and `v_readlane_b32 .., 40` in 128 / 256-thread
 workgroups: match the console with the plan, `=0` differs from it in lanes 0-31).
+
+## Lowering audit part 2: image ops, typed formats, exports (CPU, 2026-12-13)
+
+Source vodka `larp-shader/src/emit/lower.rs` (`image`, `read_bias`, `cube_direction`, `format_load`), GPL-3.0. Report: scratchpad `vodka-images.md`.
+
+| vodka claim | ours | verdict |
+|---|---|---|
+| `image_gather4_l[_o]`: four texel reads at the named level | OpImageGather read level 0 (culling depth pyramid) | **fixed** `VICTORY_GATHER_LEVEL` (`gather_level.rs`), 232 insts / 16 CS, re-warm |
+| `image_sample_c*`: comparison | skipped without `VICTORY_SAMPLER_STATE` (raw depth) | **fixed** `VICTORY_SAMPLE_C_PCF` (`pcf.rs`: gather + per-texel compare + bilinear weights), 15.2k insts / 3.7k programs |
+| CS implicit sample: gradients from quad lanes | level 0 | **fixed** `VICTORY_CS_SAMPLE_GRAD` (`image_cs_grad.rs`), 1.8k insts / 761 CS |
+| a16 `_b` bias is an f16 in a whole dword | read as f32 | **fixed** `VICTORY_A16_BIAS`, 112 insts |
+| cube s,t in [1,2] (+1.5) | passed to the 2D-array alias unchanged | **fixed** `VICTORY_CUBE_FACE_COORD`, 19.6k insts |
+| `format_load` all GFX10 formats | title uses tbuffer 24/50/56/60/69 only; `typed.rs` has them | already right; scaled/float/565 formats not served and not used |
+| compr / null / mrtz exports | no compr in the archive, mrtz depth-only, null stores nothing | already right |
+| rcp/rsq/sqrt/log/exp edges | `rcp_round.rs`, isa-ref fuzzer | already right |
+
+Open: `_cl` min-LOD clamp; sample_c on heap descriptors.
