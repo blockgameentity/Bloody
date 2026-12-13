@@ -1,0 +1,262 @@
+//! Page cache and the cgroup's memory charge (`VICTORY_DROP_READ_CACHE`).
+//!
+//! `b15` (2026-12-13): the driver refused creates with `VK_ERROR_UNKNOWN` ("storms") while the run's
+//! cgroup (`victory-heavy.slice`) sat at 23.9-24.5 of 24.6 GiB and the process's PSS was ~19.7 GiB.
+//! The rest of a cgroup's `memory.current` is file page cache (read-once data: the pipeline binary
+//! store, SPIR-V `.zst` entries, DirectStorage pack reads), kernel memory and the driver's own
+//! allocations. Clean cache is reclaimable, but at `memory.max` the kernel reclaims synchronously and
+//! a driver allocation that cannot wait fails. So read-once data is dropped from the cache once it is
+//! in its destination (the title's memory or the driver already hold the bytes: no byte held twice)
+//! and the cgroup's state is sampled (`cgroup.*` counters) so the next run shows the split.
+//!
+//! * [`drop_file`] / [`drop_range`]: `POSIX_FADV_DONTNEED` (clean pages only; dirty ones stay).
+//! * [`drop_range_pressed`]: the same, only while the cgroup has less than
+//!   `VICTORY_DROP_HEADROOM_MIB` (6144) free, so an unpressed run keeps its cache.
+//! * [`reclaim`]: asks the kernel to reclaim from the own cgroup (`memory.reclaim`, `swappiness=0`);
+//!   best effort, needs the file to be writable.
+//! * [`fields`]: `cgroup.*` (current, max, anon, file, file_mapped, shmem, kernel, headroom) and
+//!   `pagecache.*` (drops, bytes advised, reclaims).
+//!
+//! `VICTORY_DROP_READ_CACHE=0` turns every drop and reclaim off (the old behaviour).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+static DROPS: AtomicU64 = AtomicU64::new(0);
+static DROP_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRESSED_SKIPS: AtomicU64 = AtomicU64::new(0);
+static RECLAIMS: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_FAILS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_DROP_READ_CACHE=0` = nothing is dropped or reclaimed.
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DROP_READ_CACHE").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+/// Headroom below which [`drop_range_pressed`] drops: `VICTORY_DROP_HEADROOM_MIB` (6144).
+fn pressed_below() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DROP_HEADROOM_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144) << 20
+    })
+}
+
+/// A cgroup's memory numbers in bytes (`u64::MAX` limit = none).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Memcg {
+    pub current: u64,
+    pub max: u64,
+    pub anon: u64,
+    pub file: u64,
+    pub file_mapped: u64,
+    pub shmem: u64,
+    pub kernel: u64,
+}
+
+impl Memcg {
+    /// Bytes left before `memory.max` (`u64::MAX` with no limit).
+    pub fn headroom(&self) -> u64 {
+        if self.max == u64::MAX { u64::MAX } else { self.max.saturating_sub(self.current) }
+    }
+}
+
+/// `memory.max` text: a number, or `max` for none.
+pub fn parse_max(text: &str) -> u64 {
+    text.trim().parse().unwrap_or(u64::MAX)
+}
+
+/// Fills the stat fields from `memory.stat` text.
+pub fn parse_stat(text: &str, into: &mut Memcg) {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(k), Some(v)) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) else { continue };
+        match k {
+            "anon" => into.anon = v,
+            "file" => into.file = v,
+            "file_mapped" => into.file_mapped = v,
+            "shmem" => into.shmem = v,
+            "kernel" => into.kernel = v,
+            _ => {}
+        }
+    }
+}
+
+/// The directory of the nearest cgroup level (own, then parents) that has a `memory.max` limit.
+#[cfg(target_os = "linux")]
+fn limited_dir() -> Option<std::path::PathBuf> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        const ROOT: &str = "/sys/fs/cgroup";
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let mut dir = std::path::Path::new(ROOT).join(path.trim().trim_start_matches('/'));
+        while dir.starts_with(ROOT) && dir != std::path::Path::new(ROOT) {
+            let max = std::fs::read_to_string(dir.join("memory.max")).ok().map_or(u64::MAX, |t| parse_max(&t));
+            if max != u64::MAX {
+                return Some(dir);
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        None
+    })
+    .clone()
+}
+
+/// The limited cgroup level's memory state now (`None` off Linux or with no limited level).
+pub fn memcg() -> Option<Memcg> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = limited_dir()?;
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        let mut m = Memcg {
+            current: read("memory.current")?.trim().parse().ok()?,
+            max: parse_max(&read("memory.max")?),
+            ..Memcg::default()
+        };
+        if let Some(t) = read("memory.stat") {
+            parse_stat(&t, &mut m);
+        }
+        Some(m)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Headroom, read at most every 100 ms.
+fn headroom_cached() -> Option<u64> {
+    static LAST: parking_lot::Mutex<Option<(Instant, u64)>> = parking_lot::Mutex::new(None);
+    let mut last = LAST.lock();
+    if let Some((at, h)) = *last
+        && at.elapsed() < Duration::from_millis(100)
+    {
+        return Some(h);
+    }
+    let h = memcg()?.headroom();
+    *last = Some((Instant::now(), h));
+    Some(h)
+}
+
+/// Drops `[offset, offset + len)` of `file` from the page cache (len 0 = to the end).
+pub fn drop_range(file: &std::fs::File, offset: u64, len: u64) {
+    if !enabled() {
+        return;
+    }
+    #[cfg(all(unix, target_env = "gnu"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: advisory call on an open descriptor this function borrows.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset as libc::off_t, len as libc::off_t, libc::POSIX_FADV_DONTNEED) };
+        DROPS.fetch_add(1, Relaxed);
+        DROP_BYTES.fetch_add(len, Relaxed);
+    }
+    #[cfg(not(all(unix, target_env = "gnu")))]
+    let _ = (file, offset, len);
+}
+
+/// Drops the whole file from the page cache.
+pub fn drop_file(file: &std::fs::File) {
+    drop_range(file, 0, 0);
+}
+
+/// [`drop_range`] only while the cgroup is within `VICTORY_DROP_HEADROOM_MIB` of its limit.
+pub fn drop_range_pressed(file: &std::fs::File, offset: u64, len: u64) {
+    if !enabled() {
+        return;
+    }
+    if headroom_cached().is_some_and(|h| h < pressed_below()) {
+        drop_range(file, offset, len);
+    } else {
+        PRESSED_SKIPS.fetch_add(1, Relaxed);
+    }
+}
+
+/// Asks the kernel to reclaim `bytes` from the limited cgroup (`memory.reclaim`, no swapping). Returns
+/// whether the kernel took the request. Rate limited to one per 500 ms across threads.
+pub fn reclaim(bytes: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+        {
+            let mut last = LAST.lock();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+                return false;
+            }
+            *last = Some(Instant::now());
+        }
+        let Some(dir) = limited_dir() else { return false };
+        let ok = std::fs::write(dir.join("memory.reclaim"), format!("{bytes} swappiness=0")).is_ok();
+        if ok { RECLAIMS.fetch_add(1, Relaxed) } else { RECLAIM_FAILS.fetch_add(1, Relaxed) };
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+        false
+    }
+}
+
+/// Counters for the dump.
+pub fn fields() -> Vec<(String, u64)> {
+    let mut out = vec![
+        ("pagecache.drops".to_owned(), DROPS.load(Relaxed)),
+        ("pagecache.drop_bytes".to_owned(), DROP_BYTES.load(Relaxed)),
+        ("pagecache.pressed_skips".to_owned(), PRESSED_SKIPS.load(Relaxed)),
+        ("pagecache.reclaims".to_owned(), RECLAIMS.load(Relaxed)),
+        ("pagecache.reclaim_fails".to_owned(), RECLAIM_FAILS.load(Relaxed)),
+    ];
+    if let Some(m) = memcg() {
+        let h = if m.max == u64::MAX { 0 } else { m.headroom() };
+        for (k, v) in [
+            ("current", m.current),
+            ("max", if m.max == u64::MAX { 0 } else { m.max }),
+            ("headroom", h),
+            ("anon", m.anon),
+            ("file", m.file),
+            ("file_mapped", m.file_mapped),
+            ("shmem", m.shmem),
+            ("kernel", m.kernel),
+        ] {
+            out.push((format!("cgroup.{k}_kb"), v >> 10));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_and_limit_parse() {
+        let mut m = Memcg::default();
+        parse_stat("anon 10\nfile 20\nfile_mapped 5\nshmem 7\nkernel 3\nslab 9\n", &mut m);
+        assert_eq!((m.anon, m.file, m.file_mapped, m.shmem, m.kernel), (10, 20, 5, 7, 3));
+        assert_eq!(parse_max("max\n"), u64::MAX);
+        assert_eq!(parse_max("1024\n"), 1024);
+    }
+
+    #[test]
+    fn headroom_is_limit_minus_current() {
+        let m = Memcg { current: 90, max: 100, ..Memcg::default() };
+        assert_eq!(m.headroom(), 10);
+        assert_eq!(Memcg { current: 5, max: u64::MAX, ..Memcg::default() }.headroom(), u64::MAX);
+    }
+
+    #[cfg(all(unix, target_env = "gnu"))]
+    #[test]
+    fn dropping_a_file_is_counted_and_harmless() {
+        let f = tempfile::tempfile().unwrap();
+        let before = DROPS.load(Relaxed);
+        drop_file(&f);
+        assert!(DROPS.load(Relaxed) > before || !enabled());
+    }
+}

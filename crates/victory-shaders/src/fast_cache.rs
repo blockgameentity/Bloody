@@ -394,7 +394,14 @@ pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
     {
         return Some(entry);
     }
-    let bytes = std::fs::read(entry_path(&dir, hash)).ok()?;
+    let bytes = {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(entry_path(&dir, hash)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        victory_core::pagecache::drop_file(&file);
+        bytes
+    };
     decode_zstd(&bytes).ok()
 }
 

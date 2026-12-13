@@ -325,6 +325,7 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("null_binds.graphics".into(), null[0]));
     out.push(("null_binds.compute".into(), null[1]));
     out.push(("stamp.calls".into(), STAMP_CALLS.iter().map(|c| c.0.load(Relaxed)).sum()));
+    out.extend(victory_core::pagecache::fields());
     IMAGES.fields("image", &mut out);
     PLACED_RING.fields("placed", &mut out);
     SAMPLED_RING.fields("sampled", &mut out);

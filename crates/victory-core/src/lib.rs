@@ -21,6 +21,8 @@ pub mod hash;
 pub mod logging;
 /// O4: AVX2 non-temporal streaming copy for bulk staging/DirectStorage writes.
 pub mod nt_copy;
+/// Page-cache drops of read-once data and the cgroup memory charge (`VICTORY_DROP_READ_CACHE`).
+pub mod pagecache;
 /// O0.2: Lock-free Perfetto / Chrome Trace Event exporter (`VICTORY_TRACE_EXPORT`).
 pub mod perfetto;
 pub mod policy;
