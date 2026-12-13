@@ -102,3 +102,4 @@ mod tests_cascade_oob;
 mod smem_bounds_census;
 mod view_accesses;
 mod tests_tile_groups;
+mod tests_material_masks;
