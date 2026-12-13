@@ -20,6 +20,7 @@ pub(crate) mod dispatches;
 // Image rules of a per-pass dump (PLAN §24 R3); not yet called by `passes::dump_passes`.
 mod dump;
 mod image;
+mod draw_ds;
 mod order;
 mod rects;
 mod view;
@@ -215,6 +216,8 @@ struct DrawRecord {
     param_offset: Option<u64>,
     /// The scissor (x, y, w, h) in force at the draw: where a rect-list draw may write.
     rect: Option<[i32; 4]>,
+    /// The depth/stencil/viewport-z state in force at the draw (`draw_ds::tag`).
+    ds: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,6 +335,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
         let mut cur_stencil_compare: Option<String> = None;
         let mut cur_write_masks: Option<Vec<u8>> = None;
         let mut cur_blend_enable: Option<Vec<bool>> = None;
+        let mut cur_vz: Option<(f32, f32)> = None;
         let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
         let mut trail = victory_vulkan::viewport_trail::Trail::new(victory_vulkan::viewport_trail::Policy::from_env());
         for cmd in stream.commands() {
@@ -459,6 +463,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                     active_rect = Some(trail.effective_scissor((extent.width, extent.height)));
                 }
                 Command::SetViewport(v) => {
+                    cur_vz = v.first().map(|v| (v.min_depth, v.max_depth));
                     trail.set_viewport(v);
                     refresh_view(&mut st, &trail);
                 }
@@ -520,6 +525,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
+                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
                         });
                     }
                 }
@@ -542,6 +548,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
+                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
                         });
                     }
                 }
@@ -563,6 +570,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
+                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
                         });
                     }
                 }
@@ -584,6 +592,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
+                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
                         });
                     }
                 }
@@ -600,6 +609,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
+                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
                         });
                     }
                 }
@@ -621,6 +631,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
+                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
                         });
                     }
                 }

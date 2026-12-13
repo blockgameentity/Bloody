@@ -215,6 +215,7 @@ mod tests {
                 },
                 param_offset: None,
                 rect: None,
+                ds: String::new(),
             });
         }
         record

@@ -127,6 +127,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         ));
 
         out.push_str(&order::order_line(pass, &pipes));
+        out.push_str(&super::draw_ds::lines(pass, &pipes));
         out.push_str(&super::rects::rows_lines(pass, &pipes, idx));
         if let Some(refs) = pass_indirects.get(&idx) {
             for audit in crate::indirect_audit::summarize_pass_indirects(idx, refs) {
