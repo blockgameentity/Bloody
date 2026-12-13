@@ -391,7 +391,19 @@ impl<'a> Emitter<'a> {
                 let low = self.glsl(b, f32_, Glsl::NMin, &[a, c]);
                 let high = self.glsl(b, f32_, Glsl::NMax, &[a, c]);
                 let middle = self.glsl(b, f32_, Glsl::NMin, &[high, d]);
-                return self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+                let median = self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+                if !med3_nan_is_min3() {
+                    return median;
+                }
+                // The ISA's rule: with a NaN among the three the result is `v_min3_f32`
+                // (NaN-ignoring), the smallest number, not the median.
+                // Ported from vodka (larp-shader/src/emit/lower.rs, `Lower::med3`), GPL-3.0.
+                let bool_ = self.types.bool_;
+                let (na, nc, nd) = (b.isnan(bool_, a), b.isnan(bool_, c), b.isnan(bool_, d));
+                let nan = b.logical_or(bool_, na, nc);
+                let nan = b.logical_or(bool_, nan, nd);
+                let least = self.glsl(b, f32_, Glsl::NMin, &[low, d]);
+                return b.select(f32_, nan, least, median);
             }
             let op = if name.contains("min3") {
                 Glsl::NMin
@@ -431,4 +443,12 @@ impl<'a> Emitter<'a> {
         let first = pick(b, min, a, c);
         pick(b, min, first, d)
     }
+}
+
+/// `VICTORY_MED3_NAN` (on unless `0`; keyed): `v_med3_f32` with a NaN operand is `v_min3_f32` of the
+/// three (the RDNA2 ISA pseudo-code), not the median of `minNum`/`maxNum`, which differs for some
+/// operand orders (`med3(0, 1, NaN)` is 0 on the console, 1 as a plain median).
+pub(crate) fn med3_nan_is_min3() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MED3_NAN").map_or(true, |v| v.trim() != "0"))
 }

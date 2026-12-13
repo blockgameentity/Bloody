@@ -176,7 +176,12 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         }
         VMed3F32 => {
             let (x, y, z) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
-            let med = max_num(min_num(x, y), min_num(max_num(x, y), z));
+            // ISA pseudo-code: with a NaN among the three the result is `v_min3_f32`.
+            let med = if x.is_nan() || y.is_nan() || z.is_nan() {
+                min_num(min_num(x, y), z)
+            } else {
+                max_num(min_num(x, y), min_num(max_num(x, y), z))
+            };
             (finish(operands, med), None)
         }
 
