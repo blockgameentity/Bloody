@@ -158,7 +158,9 @@ fn stores(m: &[u8], len: u32, tag: bool, hot: bool, view_at: u64) -> Vec<(u64, u
     let mut mem = Mem::new(len, tag, hot, view_at);
     sim::run_hooked(m, &[], &mut mem);
     let _ = mem.view_at;
-    mem.stores
+    // The snapshot form (`GUARD_TABLE_REGS`) flags a refusal at header+12 (diagnostic only); the
+    // direct path never calls the guard, so compare data stores only.
+    mem.stores.into_iter().filter(|(a, _)| *a != HEADER + 12).collect()
 }
 
 #[test]
@@ -280,7 +282,8 @@ fn a_table_reach_resolve_answers_as_the_scan_does() {
         unsafe { std::env::set_var("VICTORY_VIEW_DIRECT", "1") };
         super::load_bounds::force(Some(bounds));
         super::table_reach::force(Some(reach));
-        let m = with_guard(true, false, || compute_module_with(&program(offset, load, 0), 8, layout()));
+        // Counts `ptr_check_admits` calls: the per-access form (the snapshot has no such helper).
+        let m = super::ptr_regs::tests::unforced(|| with_guard(true, false, || compute_module_with(&program(offset, load, 0), 8, layout())));
         super::table_reach::force(None);
         super::load_bounds::force(None);
         m

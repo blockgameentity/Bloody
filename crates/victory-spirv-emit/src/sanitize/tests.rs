@@ -404,7 +404,8 @@ fn a_guarded_store_is_emitted_and_validates() {
 #[test]
 fn the_switch_on_declares_the_table_and_counts_the_misses() {
     use super::super::emitter::tests_ptr::{guarded_load_program, with_ptr_check};
-    let on = with_ptr_check(true, guarded_load_program);
+    // Pins the per-access form (compare and loop counts); the snapshot form is `tests_guard_regs`.
+    let on = super::super::emitter::ptr_regs::tests::unforced(|| with_ptr_check(true, guarded_load_program));
     let instructions = victory_spirv::parse::parse(&on).expect("it parses");
     let push_constant = victory_spirv::enums::StorageClass::PushConstant as u32;
     let carried = instructions
