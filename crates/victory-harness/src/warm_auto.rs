@@ -476,13 +476,15 @@ fn finish(mut s: Summary, began: Instant) -> Option<Summary> {
     Some(s)
 }
 
-/// Warm threads: every core, but at most one per 1.5 GiB of the RSS ceiling
+/// Warm threads: every core, but at most one per 768 MiB of the RSS ceiling (was 1.5 GiB: 13 threads
+/// at 20 GiB on 28 cores; `scripts/warmd` runs 28 jobs under 22 GiB, and compiles are gated by
+/// `warm_memory`'s headroom check anyway). Before that:
 /// (a 24-thread warm reached 21 GB anon).
 pub(crate) fn warm_jobs(cores: usize, max_rss_mib: u64) -> usize {
     if max_rss_mib == 0 {
         return cores.max(1);
     }
-    cores.min((max_rss_mib / 1536).max(1) as usize).max(1)
+    cores.min((max_rss_mib / 768).max(1) as usize).max(1)
 }
 
 /// True when `rss_bytes` is above a ceiling of `max_rss_mib` (0 = off).

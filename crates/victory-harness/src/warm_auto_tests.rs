@@ -107,7 +107,8 @@ fn translates_summary_line_parses_and_the_report_line_reads() {
 
 #[test]
 fn warm_threads_and_ceiling_follow_max_rss() {
-    assert_eq!(super::warm_jobs(24, 16384), 10);
+    assert_eq!(super::warm_jobs(24, 16384), 21);
+    assert_eq!(super::warm_jobs(28, 20480), 26);
     assert_eq!(super::warm_jobs(8, 16384), 8);
     assert_eq!(super::warm_jobs(24, 100), 1);
     assert_eq!(super::warm_jobs(24, 0), 24);

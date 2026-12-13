@@ -11,7 +11,11 @@
 //! - `all`: the old behaviour, the archive in file order.
 //! - `book`: only containers the books name (`<cache>/hot-shaders.txt` and
 //!   `waited-pipelines.txt`: every 16-hex token), then the workers finish.
-//! - `auto` (default): the books first; the rest of the archive only on a
+//! - `book` is the default since 2026-12-13 (b37: three workers at 55-83 % of a core
+//!   each for the whole load, after a full offline warm had already built every
+//!   booked pipeline; the user saw 4 busy cores and 25 GB in use). Archive-wide
+//!   translation belongs in the offline warm (`scripts/warmd`, every core).
+//! - `auto`: the books first; the rest of the archive only on a
 //!   machine with spare cores ([`speculation_possible`]), and only while the
 //!   title is not drawing world frames and memory is not tight
 //!   ([`speculation_now`]).
@@ -41,8 +45,8 @@ pub enum Policy {
 pub fn parse_policy(v: Option<&str>) -> Policy {
     match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("all" | "1") => Policy::All,
-        Some("book" | "hot") => Policy::Book,
-        _ => Policy::Auto,
+        Some("auto") => Policy::Auto,
+        _ => Policy::Book,
     }
 }
 
@@ -120,12 +124,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policy_parses_and_defaults_to_auto() {
-        assert_eq!(parse_policy(None), Policy::Auto);
-        assert_eq!(parse_policy(Some("")), Policy::Auto);
+    fn policy_parses_and_defaults_to_book() {
+        assert_eq!(parse_policy(None), Policy::Book);
+        assert_eq!(parse_policy(Some("")), Policy::Book);
+        assert_eq!(parse_policy(Some("auto")), Policy::Auto);
         assert_eq!(parse_policy(Some(" ALL ")), Policy::All);
         assert_eq!(parse_policy(Some("book")), Policy::Book);
-        assert_eq!(parse_policy(Some("junk")), Policy::Auto);
+        assert_eq!(parse_policy(Some("junk")), Policy::Book);
     }
 
     #[test]
