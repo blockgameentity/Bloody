@@ -254,7 +254,11 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
-
+    /// The view description's words as the title wrote them (`D3D12_*_VIEW_DESC`: format,
+    /// view dimension, then the dimension's fields; a depth view has a flags word before them).
+    pub(crate) fn desc_words(&self) -> Option<[u32; 6]> {
+        (self.described != 0).then_some(self.desc)
+    }
 
 
 }

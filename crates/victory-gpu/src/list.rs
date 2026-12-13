@@ -558,7 +558,17 @@ extern "win64" fn clear_dsv(
 ) {
     {
         // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
-        let _ = (count, rects);
+        if count > 0 && !rects.is_null() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                // SAFETY: the title passes `count` rectangles.
+                let first = unsafe { &*rects };
+                tracing::warn!(clears = n, flags, rects = count, first = ?(first.left, first.top, first.right, first.bottom),
+                    "a title depth clear of rectangles clears the whole view (a shadow atlas tile clear wipes its neighbours)");
+            }
+        }
         state::clear_target(
             this,
             handle,
