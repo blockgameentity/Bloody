@@ -186,6 +186,8 @@ const KEYED: &[&str] = &[
     "VICTORY_RCP_ROUND",
     // `0`: v_mad_f32/madak/madmk/mad_legacy are fused (`Fma`), not product rounded then add (`emitter/mad_unfused.rs`).
     "VICTORY_MAD_UNFUSED",
+    // `0`: v_cvt_rpi_i32_f32 rounds half to even, not `floor(x + 0.5)` (`emitter/trans.rs`).
+    "VICTORY_CVT_RPI",
     // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
     "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
