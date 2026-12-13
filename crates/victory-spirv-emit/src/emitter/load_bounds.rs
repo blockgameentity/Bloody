@@ -197,7 +197,14 @@ impl<'a> Emitter<'a> {
     /// How this module checks `s_buffer_load_*` ranges: `VICTORY_LOAD_BOUNDS` is the exact
     /// per-dword rule, else `VICTORY_SMEM_BOUNDS` says.
     pub(super) fn smem_bounds(&self) -> SmemMode {
-        if self.bounds.on { SmemMode::Exact } else { self.bounds.smem }
+        if self.bounds.on {
+            // `VICTORY_SMEM_WHOLE=1`: the whole-access condition (`smem_bounds.rs`) under `VICTORY_LOAD_BOUNDS`
+            // too: 1-3 ops per load instead of ~12 (per-dword compares, selects, masks). Differs only for
+            // a multi-dword load straddling the view end.
+            if super::smem_bounds::whole_under_bounds() { SmemMode::Whole } else { SmemMode::Exact }
+        } else {
+            self.bounds.smem
+        }
     }
 
     /// The view the table slot at `table_addr` holds: one helper call per

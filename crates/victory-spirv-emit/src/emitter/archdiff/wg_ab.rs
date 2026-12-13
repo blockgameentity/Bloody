@@ -24,6 +24,8 @@ pub(super) struct Side1 {
     stored: BTreeMap<u64, u8>,
     pub(super) images: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
     notes: Vec<String>,
+    /// Simulator steps per invocation (`ARCHDIFF_PRINT_STEPS=1` prints sum and busiest invocation).
+    steps: Vec<u64>,
 }
 
 fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> Result<Side1, String> {
@@ -81,7 +83,7 @@ pub(super) fn run_side_at(program: &NativeProgram, seed: u64, host: u32, group: 
                 .collect()
         })
         .collect();
-    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes })
+    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps })
 }
 
 /// The simulator's scheduling unit: the console wave (`width`), or `ARCHDIFF_UNIT=<n>`
@@ -103,6 +105,10 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
         Ok(b) => b,
         Err(e) => return WgVerdict::Skip(format!("on: {e}")),
     };
+    if std::env::var_os("ARCHDIFF_PRINT_STEPS").is_some() {
+        let f = |s: &[u64]| (s.iter().sum::<u64>(), s.iter().copied().max().unwrap_or(0));
+        println!("    steps off {:?} on {:?} (sum, max per invocation)", f(&a.steps), f(&b.steps));
+    }
     let mut diffs = Vec::new();
     let mut compared = 0;
     let mut dead = 0;

@@ -136,6 +136,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_UNTAGGED",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",
+    "VICTORY_SMEM_WHOLE",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
     "VICTORY_SPIRV_OPT",
     "VICTORY_SPIRV_OPT_MIN_KIB",
