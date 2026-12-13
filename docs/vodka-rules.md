@@ -76,3 +76,19 @@ checks every `was` word against the archive and validates the patched translatio
   `s_load_dwordx8` at a slot start: synthesise the T# width/height/levels words from the image's
   shape. That needs the shape in the slot (the stamp has it at `+24`'s dimension tag only).
 - **Mesh records as one dimension**: see `CS_CalcChunkOffsets` above.
+
+## Family: indirect_diffuse_lighting / indirect_light_probes (CPU, static; 2026-12-13)
+
+Vodka has **no entry of any kind** for `CS_ScreenProbe_RayMiss` (edd83d08), `CS_ScreenProbes_Inject` (ffdf73bd),
+`CS_ScreenProbes_ActivateProbes` (80bde45d), `CS_Primary_Shade`, `CS_Primary_ShadeVerify`,
+`CS_IrradianceCache_ShadeVerify`: no replacement, no rule, no code patch (`rg` over `shaders/replace`, `by_hash*`, `code.rs`, `lower.rs`).
+They run as plain translations there, so vodka is no spec for them. What vodka does say about the rest of the chain:
+
+| program (ours) | vodka | claim | verdict |
+|---|---|---|---|
+| `CS_GenerateRayBinOffsets` c92ddcce890b0838 (`2809db6c31de483d`, `stripped_gone`) | 13 `s_cbranch_execz` skips kept (console takes them when no lane is left, in front of scalar code) | the console runs none of the scalar code behind a skip; a form that strips skips walks it with stale scalars | **fixed upstream of this note**: the real defect is the half-wave scan (ray-chain.md: `VICTORY_LANE_EXACT_LOOPS=1`, opt-in). Skips themselves: c92d is wave64, so a host half with no lane takes the skip alone: part of the same hazard. |
+| `CS_ScreenProbes_GenerateRayBins` 6397c5b9f3ba17cf (`dd411d22d78b3625`, `stripped_gone` + `idle_lds_reads`) | 4 skips kept; LDS reads by lanes outside EXEC must not run | native wave32, 32 threads: no split. Read statically: the two `ds_read_b32` (0x1dc, 0x26c) sit under `exec = vcc (lane < 8)` / `exec = s8 (bin valid)`, the skips at 0x1cc / 0x230 are plain `s_and_saveexec` + `s_cbranch_execz` | already right (general `mask_skip`, LDS index bound + `VICTORY_LDS_EXACT` zero). No barrier is emitted between the lane<8 `ds_write` zeroing and the `ds_add_rtn_u32` (single wave): relies on in-order shared memory within a warp; not checkable on the CPU. |
+| `CS_ScreenProbes_TraceRays_*` x8 (`replace:compute`) | their rewrite uses host ray queries, caps the walk with `T5+0x1c0` byte `0x78` (title sets 0xFFFF); `+0x140` store is written only where the hit shader id is not 0xffff | a no-hit ray writes nothing; hit id starts at 0xffff | already right (ray-chain.md `bvh::miss` returns the console's no-child answer); no per-program action. |
+| `CS_ScreenProbes_FinalGather_0/1` (`replace:compute`) | probe-grid reservoir loops, L2 SH, RGB9E5 pack: a speed rewrite | no semantic difference named | already right (fg-chain.md: native E5 output is 0 / dust on the same inputs). |
+| `CS_IrradianceCache_Shade` / `_ShadeSecondary` (`WHOLE` WaveWide + `ALIKE`) | wave OR over 64 lanes (volume loops, 2 or 8 rounds, bit walks of 33 rounds at most) | both host halves must walk the regions together | covered by the exact plan (wave64); not re-run here. |
+| `CS_Primary_Shade`, `ShadeVerify`, `IrradianceCache_ShadeVerify` | none | n/a | cause of the loop limit is `VICTORY_UNTAGGED` table reads (primary-shade-limit.md), not a vodka rule. |
