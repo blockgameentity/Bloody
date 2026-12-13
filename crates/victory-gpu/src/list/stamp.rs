@@ -268,7 +268,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     let (target_host, mut byte_size, buf_stride) = match view {
-        View::Constant(buf, size) => (Some(buf), size, 0),
+        View::Constant(buf, size) => (Some(buf), size, super::stamp_view::cbv_stride()),
         View::Placed(unordered, res_words, desc) => {
             let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
             let total_sz = u64::from(crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size());
