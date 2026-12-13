@@ -117,7 +117,7 @@ fit (6 GB), not an assumption of 24 GB.
   images). Plain-VRAM placement cut replay GPU time 41% (tiny dispatches 50x). The pointer guard costs
   ~6 dependent table loads per access, ~300 checks per pixel in `PS_Textured_Eight`; every compute
   declared a 64 KiB LDS array. Replay of wcap-10, 0 px changed: `VICTORY_LDS_EXACT=1` 5386 ms/frame,
-  `+ VICTORY_GUARD_TABLE_REGS=1` 4702, `+ VICTORY_GUARD_INLINE=auto` (compute <= 256 KiB inlined, +15%
+  `+ VICTORY_GUARD_TABLE_REGS=1` 4702 (default on since 2026-12-13, keyed; `=0` = per-access table reads), `+ VICTORY_GUARD_INLINE=auto` (compute <= 256 KiB inlined, +15%
   cold build) 3333 (-38%). The world was ~1.6 fps live, GPU-bound (~340 ms GPU per frame; the title
   waits on us, we wait on the GPU).
 - **One owner per area, one GPU runner.** Agents edit only their own worktree/branch; exactly one agent
