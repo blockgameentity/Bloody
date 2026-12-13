@@ -73,6 +73,8 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
             71 if o.get(1) == Some(&33) => slots.entry(o[0]).or_default().1 = o[2],
             // `OpDecorate %id BuiltIn n`: a built-in a caller may preset.
             71 if o.get(1) == Some(&11) => builtins.push((o[0], o[2])),
+            // `OpDecorate %id Location n`: an interpolant a caller may preset, named `0x10000 + n`.
+            71 if o.get(1) == Some(&30) => builtins.push((o[0], 0x1_0000 + o[2])),
             19 => {
                 types.insert(o[0], Ty::Void);
             }

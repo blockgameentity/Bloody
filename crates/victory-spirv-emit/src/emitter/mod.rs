@@ -291,12 +291,14 @@ mod tests_export_compr;
 #[cfg(test)]
 mod tests_ps_sim;
 #[cfg(test)]
+mod tests_interp_f16;
+#[cfg(test)]
 mod tests_pixel;
 
 #[cfg(test)]
 mod tests_psv;
 #[cfg(test)]
-mod tests_interp_f16;
+mod tests_interp_f16_sim;
 #[cfg(test)]
 mod tests_ref;
 pub(crate) mod tests_ptr;
