@@ -444,6 +444,9 @@ fn mesh_outputs(runs: &[WaveRun], g: &group::Group, width: usize, subgroup: usiz
             }
         }
     }
+    if std::env::var_os("ARCHDIFF_WG_VERBOSE").is_some() {
+        eprintln!("mesh outputs: native counts ({nv}, {np}), {} native position exports, {} primitive exports, {} waves sent", pos.len(), prim.len(), sent.len());
+    }
     let prim_var = g.builtins.iter().find(|b| b.1 == 5296).and_then(|b| g.shared.get(&b.0));
     let vert_var = g.shared.values().find(|v| matches!(v, Val::Comp(items) if items.first().is_some_and(is_vertex_block)));
     if let Some(Val::Comp(verts)) = vert_var {

@@ -68,12 +68,19 @@ fn capture_skin_positions() {
         let counts = g.mesh.first().copied().flatten();
         let pos = super::capture_wg::positions(&g);
         let n = counts.map_or(0, |c| c.0 as usize);
-        let (mut nan, mut wild, mut first) = (0, 0, Vec::new());
+        let (mut nan, mut wild, mut huge, mut first) = (0, 0, 0, Vec::new());
         for (t, p) in pos.iter().enumerate().take(n) {
             let Some(p) = p else { continue };
             let f = p.map(f32::from_bits);
             if f.iter().any(|x| !x.is_finite()) {
                 nan += 1;
+            } else if f.iter().any(|x| x.abs() > 1e7) {
+                // Finite but absurd (a garbage matrix or a half-read vertex): x/w can still look tame when w is as
+                // huge as x (draw 3 of target/loop/id2: w = -1e37), which the test below does not see.
+                huge += 1;
+                if first.len() < 4 {
+                    first.push((t, f));
+                }
             } else if f[3] != 0.0 && ((f[0] / f[3]).abs() > far || (f[1] / f[3]).abs() > far) {
                 wild += 1;
                 if first.len() < 4 {
@@ -83,7 +90,7 @@ fn capture_skin_positions() {
         }
         if gx == 0 { println!("miss pages {:x?}", cap.miss_pages); }
         if env("ARCHDIFF_PRINT", 0) != 0 { for (t, p) in pos.iter().enumerate().take(n) { println!("  v{t}: {:.3?}", p.map(|p| p.map(f32::from_bits))); } }
-        println!("group {gx}: SetMeshOutputs {counts:?}, {} position slots, misses {}, NaN {nan}, wild {wild}; e.g. {first:.3?}", pos.len(), cap.misses - m0);
+        println!("group {gx}: SetMeshOutputs {counts:?}, {} position slots, misses {}, NaN {nan}, huge (> 1e7) {huge}, wild {wild}; e.g. {first:.3?}", pos.len(), cap.misses - m0);
     }
 }
 
