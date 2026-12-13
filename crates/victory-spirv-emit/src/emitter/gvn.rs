@@ -50,6 +50,8 @@ pub(crate) struct Roles {
     /// Id ranges `[lo, hi)` of SMEM loads' guarded reads (`VICTORY_GVN_SMEM=1`, else empty):
     /// their calls stay numbered against each other in a function that stores.
     pub smem: Vec<(u32, u32)>,
+    /// The `format_word` helper (`VICTORY_TYPED_UNSWITCH` finds the typed codes by calls to it).
+    pub format_word: Vec<u32>,
 }
 
 /// One value-number key: opcode, result type, operand ids (mapped).
@@ -338,6 +340,7 @@ impl Roles {
             neutral,
             stores: ids(&h.guarded_store).into_iter().chain(if outline { ids(&h.typed_st) } else { Vec::new() }).collect(),
             smem: Vec::new(),
+            format_word: ids(&[h.format_word]),
         }
     }
 }

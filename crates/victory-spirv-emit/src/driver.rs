@@ -419,6 +419,7 @@ fn assemble<'a>(
     if crate::emitter::licm::enabled() {
         spirv = crate::emitter::licm::run(spirv, &roles);
     }
+    crate::emitter::typed_unswitch::apply(&mut spirv, &roles.format_word);
     if crate::emitter::dead_calls::enabled() {
         spirv = crate::emitter::dead_calls::run(spirv);
     }

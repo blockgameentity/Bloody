@@ -1,0 +1,106 @@
+//! `typed_unswitch::run` on a hand-built loop: its branch on a loop-invariant format code gets a plain copy with no such
+//! branch and no typed block, selected by one `any code != 0` test before the loop; the module stays valid.
+
+use victory_spirv::enums::function_control;
+use victory_spirv::module::Module;
+use victory_spirv::ops::{AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel, Op};
+use victory_spirv::parse::parse;
+
+use super::tests::validate;
+use super::typed_unswitch::run;
+
+/// main: `code = format(1)` (before the loop); loop { if (code != 0) { typed = format(code) } else { } }.
+/// `invariant` false makes the code a call inside the loop, which must stay as it is.
+fn module(invariant: bool) -> (Vec<u8>, u32) {
+    let mut m = Module::new();
+    m.op(Op::Capability, None, None, &[Capability::Shader as u32]);
+    m.op(Op::MemoryModel, None, None, &[AddressingModel::Logical as u32, MemoryModel::Glsl450 as u32]);
+    let main = m.id();
+    m.op_string(Op::EntryPoint, &[ExecutionModel::GlCompute as u32, main.0], "main");
+    m.op(Op::ExecutionMode, None, None, &[main.0, ExecutionMode::LocalSize as u32, 1, 1, 1]);
+    let (void, boolean, u32_, fn_main, fn_helper, yes, zero, one) = (m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+    let format = m.id();
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeBool, None, Some(boolean), &[]);
+    m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+    m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(fn_helper), &[u32_.0, u32_.0]);
+    m.op(Op::ConstantTrue, Some(boolean), Some(yes), &[]);
+    m.op(Op::Constant, Some(u32_), Some(zero), &[0]);
+    m.op(Op::Constant, Some(u32_), Some(one), &[1]);
+    m.op(Op::Function, Some(u32_), Some(format), &[function_control::DONT_INLINE, fn_helper.0]);
+    let (p, l) = (m.id(), m.id());
+    m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
+    m.op(Op::Label, None, Some(l), &[]);
+    m.op(Op::ReturnValue, None, None, &[p.0]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, fn_main.0]);
+    let (entry, header, body, typed, plain, join, cont, merge) = (m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+    let (code, code_in, is_typed, got, sum) = (m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(Op::Label, None, Some(entry), &[]);
+    m.op(Op::FunctionCall, Some(u32_), Some(code), &[format.0, one.0]);
+    m.op(Op::Branch, None, None, &[header.0]);
+    m.op(Op::Label, None, Some(header), &[]);
+    m.op(Op::LoopMerge, None, None, &[merge.0, cont.0, 0]);
+    m.op(Op::Branch, None, None, &[body.0]);
+    m.op(Op::Label, None, Some(body), &[]);
+    let used = if invariant {
+        code
+    } else {
+        m.op(Op::FunctionCall, Some(u32_), Some(code_in), &[format.0, one.0]);
+        code_in
+    };
+    m.op(Op::INotEqual, Some(boolean), Some(is_typed), &[used.0, zero.0]);
+    m.op(Op::SelectionMerge, None, None, &[join.0, 0]);
+    m.op(Op::BranchConditional, None, None, &[is_typed.0, typed.0, plain.0]);
+    m.op(Op::Label, None, Some(typed), &[]);
+    m.op(Op::FunctionCall, Some(u32_), Some(got), &[format.0, used.0]);
+    m.op(Op::IAdd, Some(u32_), Some(sum), &[got.0, got.0]);
+    m.op(Op::Branch, None, None, &[join.0]);
+    m.op(Op::Label, None, Some(plain), &[]);
+    m.op(Op::Branch, None, None, &[join.0]);
+    m.op(Op::Label, None, Some(join), &[]);
+    m.op(Op::Branch, None, None, &[cont.0]);
+    m.op(Op::Label, None, Some(cont), &[]);
+    m.op(Op::BranchConditional, None, None, &[yes.0, header.0, merge.0]);
+    m.op(Op::Label, None, Some(merge), &[]);
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    (m.finish(), format.0)
+}
+
+fn count(spirv: &[u8], op: Op) -> usize {
+    parse(spirv).unwrap().iter().filter(|i| i.op == op as u32).count()
+}
+
+#[test]
+fn a_loop_branching_on_an_invariant_code_gets_a_plain_copy() {
+    let (spirv, format) = module(true);
+    assert_eq!(validate(&spirv), None);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_TYPED_UNSWITCH_MIN", "1") };
+    let (out, report) = run(&spirv, &[format]);
+    assert_eq!((report.loops, report.branches), (1, 1));
+    assert_eq!(validate(&out), None, "the unswitched module is valid");
+    // Two loops; the general one still branches on the code, the plain one does not.
+    assert_eq!(count(&out, Op::LoopMerge), 2);
+    assert_eq!(count(&out, Op::SelectionMerge), 2, "the entry test and the general loop's typed branch");
+    // main: the entry call and the typed call of the general loop only.
+    assert_eq!(count(&out, Op::FunctionCall), 2);
+    assert_eq!(count(&out, Op::INotEqual), 3, "the general loop compare, the plain loop dead one, the entry test");
+}
+
+#[test]
+fn a_code_computed_inside_the_loop_leaves_it_alone() {
+    let (spirv, format) = module(false);
+    let (out, report) = run(&spirv, &[format]);
+    assert_eq!(report.loops, 0);
+    assert_eq!(out, spirv);
+}
+
+#[test]
+fn no_format_helper_means_no_change() {
+    let (spirv, _) = module(true);
+    assert_eq!(run(&spirv, &[1234]).0, spirv);
+}
