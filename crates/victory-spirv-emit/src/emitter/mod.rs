@@ -23,6 +23,7 @@
 mod bcnt_site;
 mod bitops;
 pub(crate) mod inline_auto;
+pub(crate) mod inline_loops;
 mod body;
 mod frag_probe;
 mod buffer_access;
@@ -61,6 +62,8 @@ pub(crate) mod licm;
 mod licm_budget;
 #[cfg(test)]
 mod tests_licm;
+#[cfg(test)]
+mod tests_inline_loops;
 #[cfg(test)]
 mod tests_gvn;
 mod half;

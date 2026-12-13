@@ -101,6 +101,9 @@ const FIELD_LEN: u32 = 2;
 const FIELD_LIM: u32 = 3;
 pub(super) const FIELD_LIM4: u32 = 4;
 const FIELD_ELEMS: u32 = 5;
+/// `VICTORY_VIEW_DIRECT` only: how many bytes from the view's address stay inside one guard range
+/// (`ptr_check_reach`), so a load takes its inline bound from the same call.
+pub(super) const FIELD_REACH: u32 = 6;
 
 /// Where a raw bound's byte length comes from.
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +201,7 @@ impl<'a> Emitter<'a> {
         }
         let u64_ = b.int(64, false);
         let u32_ = self.types.u32_;
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_, u32_]);
+        let ret_ty = self.bounds_ret_ty(b);
         let stride = default_stride.unwrap_or_else(|| b.constant_u32(DWORD));
         let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
@@ -210,6 +213,32 @@ impl<'a> Emitter<'a> {
             self.bounds.views.push(((table_addr, stride), view));
         }
         Ok(view)
+    }
+
+    /// `resolve_table_bounds`' result type: the six fields, plus the reach under
+    /// `VICTORY_VIEW_DIRECT`.
+    fn bounds_ret_ty(&mut self, b: &mut Builder) -> Id {
+        let u64_ = b.int(64, false);
+        let u32_ = self.types.u32_;
+        let mut fields = vec![u64_, u32_, u32_, u32_, u32_, u32_];
+        if self.view_direct() {
+            fields.push(u32_);
+        }
+        b.struct_of(&fields)
+    }
+
+    /// The bound of a load through `view` under `VICTORY_VIEW_DIRECT`: the reach, or 0 when
+    /// `ok` (the descriptor's own range check) is false, so the inline access reads zero.
+    pub(super) fn bind_bounded_view(&mut self, b: &mut Builder, view: TableView, ok: Option<Id>) {
+        let reach = self.view_field(b, view, FIELD_REACH);
+        let len = match ok {
+            Some(ok) => {
+                let zero = b.constant_u32(0);
+                b.select(self.types.u32_, ok, reach, zero)
+            }
+            None => reach,
+        };
+        self.view_bound = Some(super::view_direct::ViewBound { base: view.addr, len });
     }
 
     /// Field `k` of the view's helper result, extracted once per block.
@@ -437,7 +466,12 @@ impl<'a> Emitter<'a> {
         let view = self.table_view(b, inst, table_addr, None)?;
         if self.smem_bounds() == SmemMode::Whole {
             let ok = self.smem_whole_ok(b, view, at, n);
-            let base = self.bound_base(b, view.addr, Some(ok));
+            let base = if self.view_direct() {
+                self.bind_bounded_view(b, view, Some(ok));
+                view.addr
+            } else {
+                self.bound_base(b, view.addr, Some(ok))
+            };
             return self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)));
         }
         // The hardware reads whole dwords: the offset's low two bits do not
@@ -453,7 +487,13 @@ impl<'a> Emitter<'a> {
         };
         let mut bound = Bound { all: None, raw: Some(raw) };
         let first = self.dword_ok(b, &mut bound, 0);
-        let base = self.bound_base(b, view.addr, first);
+        let base = if self.view_direct() {
+            // One bound for both: the descriptor's range and the guard range (no guard call).
+            self.bind_bounded_view(b, view, first);
+            view.addr
+        } else {
+            self.bound_base(b, view.addr, first)
+        };
         let masks: Vec<_> = (1..n).map(|k| (k, self.dword_ok(b, &mut bound, k))).collect();
         self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)))?;
         self.mask_loaded(b, &masks, |k| Reg::S(code.wrapping_add(k)));
@@ -470,7 +510,7 @@ impl<'a> Emitter<'a> {
     pub(super) fn emit_resolve_bounds_fn(&mut self, b: &mut Builder, fn_id: Id) {
         let u64_ = b.int(64, false);
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_, u32_]);
+        let ret_ty = self.bounds_ret_ty(b);
         let (function, params) =
             b.function_with_params_at(fn_id, "resolve_table_bounds", ret_ty, &[u64_, u32_, u32_], self.helper_control());
         self.block = function.entry.label;
@@ -481,7 +521,12 @@ impl<'a> Emitter<'a> {
         let unb = b.constant_u32(UNBOUNDED);
         let unb_lim = b.constant_u32(UNBOUNDED - 3);
         let unb4 = b.constant_u32(UNBOUNDED & !3);
-        let default_ret = b.composite_construct(ret_ty, &[zero64, default_stride, unb, unb_lim, unb4, unb]);
+        let direct = self.view_direct();
+        let mut default_fields = vec![zero64, default_stride, unb, unb_lim, unb4, unb];
+        if direct {
+            default_fields.push(zero32);
+        }
+        let default_ret = b.composite_construct(ret_ty, &default_fields);
         let out_var = self.new_variable(b, ret_ty);
         b.store(out_var, default_ret);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
@@ -543,7 +588,11 @@ impl<'a> Emitter<'a> {
         let lim4 = b.bitwise_and(u32_, len, keep);
         let per = b.udiv(u32_, len, stride);
         let elems = b.select(u32_, bounded, per, unb);
-        let fields = b.composite_construct(ret_ty, &[addr, stride, len, lim, lim4, elems]);
+        let mut out = vec![addr, stride, len, lim, lim4, elems];
+        if direct {
+            out.push(self.ptr_check_reach(b, addr));
+        }
+        let fields = b.composite_construct(ret_ty, &out);
         b.store(out_var, fields);
         b.branch(merge_block);
 

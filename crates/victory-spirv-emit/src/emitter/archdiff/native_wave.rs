@@ -51,8 +51,11 @@ impl Native<'_> {
         if !matches!(f, Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Image { .. } | Fields::Ds { .. }) {
             return Ok(false);
         }
-        // `ARCHDIFF_LANE_MAJOR=1`: every dword of a lane before the next lane (the old order).
-        if let Some(split) = dword_stores(name, f).filter(|_| std::env::var_os("ARCHDIFF_LANE_MAJOR").is_none()) {
+        // `ARCHDIFF_LANE_MAJOR=1`: every dword of a lane before the next lane (the old order). It is
+        // also the translation's under `VICTORY_VIEW_DIRECT`, whose bounded store is one vector
+        // `OpStore` per invocation (`view_direct::view_store`), not one per dword.
+        let lane_major = std::env::var_os("ARCHDIFF_LANE_MAJOR").is_some() || crate::emitter::view_direct::enabled();
+        if let Some(split) = dword_stores(name, f).filter(|_| !lane_major) {
             // Lanes whose elements overlap store in an order the ISA leaves open; the translation
             // stores dword by dword over the wave (one `OpStore` per dword, invocations in step),
             // so the reference does too and a fake stride shorter than the element (4 bytes) does

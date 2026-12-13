@@ -1,4 +1,4 @@
-//! `VICTORY_VIEW_DIRECT` (on by default, `=0` the old guard call per access): accesses
+//! `VICTORY_VIEW_DIRECT` (on by default since 2026-12-13, `=0` the old guard call per access): accesses
 //! through a stamped buffer view or a root parameter check one bound, inline, instead of
 //! calling the pointer guard per access. `s_buffer_load` through a table view under
 //! `VICTORY_SMEM_BOUNDS=whole` (the default) takes the bound too: `min(stamped length, reach)`,
@@ -56,6 +56,14 @@
 //! access read a neighbour's bytes. `VICTORY_PTR_COUNT=1` (the refusal count, a diagnostic)
 //! keeps the guard call so that every refusal is counted.
 //!
+//! # With `VICTORY_LOAD_BOUNDS`
+//!
+//! A buffer load or `s_buffer_load` through a table view takes `resolve_table_bounds`' result
+//! (descriptor range: stamped length, elements) and, under this switch, one more field, the reach
+//! (`FIELD_REACH`). The descriptor's range check `ok` is not folded into a null base any more: the
+//! inline bound is `ok ? reach : 0` (`bind_bounded_view`), so one resolve serves both and no guard
+//! call remains (`821d3abe93c582a1`: 338 guarded calls -> 0 with both on).
+//!
 //! Off, and under `VICTORY_SPARSE_DIRECT` / `VICTORY_PTR_FORM=stub` / `VICTORY_PTR_COUNT=1` / no
 //! guard, nothing changes.
 
@@ -85,7 +93,7 @@ pub(crate) fn force(on: Option<bool>) {
 /// Whether the switch is on: by default, `VICTORY_VIEW_DIRECT=0` turns it off (the guard call per
 /// access). Keyed in both shader caches (`victory-shaders`).
 pub(crate) fn enabled() -> bool {
-    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_some_and(|v| v == "1"))
+    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_VIEW_DIRECT").is_none_or(|v| v != "0"))
 }
 
 /// The base of the access being emitted and its bound in bytes from it.

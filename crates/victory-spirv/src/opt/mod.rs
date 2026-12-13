@@ -368,6 +368,30 @@ fn classify_fn_vars(
     (is_fn_var, simple_var)
 }
 
+/// For a pass outside the optimizer that copies a function body (the emitter's loop inliner):
+/// applies `rewrite` to every id the instruction *uses* (result type and result id excluded;
+/// literal words untouched). `false` when the opcode is unknown here or is an `OpSwitch`
+/// (whose literal width needs the type tables): nothing was rewritten and the caller must
+/// not copy the body.
+pub fn rewrite_uses(op: u16, ops: &mut [u32], rewrite: impl FnMut(u32) -> u32) -> bool {
+    let Some(info) = op_info(op) else { return false };
+    if matches!(info.operands, info::OperandKind::Switch) {
+        return false;
+    }
+    info::rewrite_id_operands(info, ops, &[], &[], rewrite);
+    true
+}
+
+/// Which operand an instruction of a function body defines a result id at: `Some(Some(i))`
+/// (`OpLabel`: 0; value instructions: 1, after the result type), `Some(None)` for one that
+/// defines none, `None` for an opcode this module does not know.
+pub fn defined_id_index(op: u16) -> Option<Option<usize>> {
+    if u32::from(op) == Op::Label as u32 {
+        return Some(Some(0));
+    }
+    op_info(op).map(|i| i.has_res_ty_and_id.then_some(1))
+}
+
 fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
     if section.is_empty() {
         return;
