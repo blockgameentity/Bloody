@@ -22,7 +22,9 @@
 //! Switches: `VICTORY_STORE_PREFETCH=0` no prefetch, `VICTORY_STORE_PREFETCH_MAX=<n>` entries
 //! (default 3000), `VICTORY_STORE_PREFETCH_THREADS=<n>`, `VICTORY_STORE_PREFETCH_IDLE=0` normal
 //! priority, `VICTORY_STORE_PREFETCH_MIN_MIB=<n>` stop below this much available RAM (default
-//! 6144), `VICTORY_STORE_FASTPATH=0` no front-of-queue / no tier hop for ready parts.
+//! 6144), `VICTORY_STORE_PREFETCH_SCOPE=hot` also the hot book (default: the waited book only, b18: 1972
+//! imported, 724 bound, driver host memory ~+1.2 GiB), `VICTORY_STORE_PREFETCH_MAX_PSS_MIB=<n>` stop
+//! importing once our PSS passes it (default 9216, 0 = no cap), `VICTORY_STORE_FASTPATH=0` no front-of-queue / no tier hop for ready parts.
 //! Counters: `store_prefetch.{planned,done,imported,missed,no_container,front,stopped,ms}`.
 
 use std::collections::{HashMap, HashSet};
@@ -84,9 +86,15 @@ fn fields(out: &mut Vec<(String, u64)>) {
 /// binds first), then the hot book's, each once, at most `max`; entries the slow list names
 /// (a build that took seconds is not a store hit) are left out.
 pub(super) fn plan(waited: &str, hot: &str, max: usize, slow: impl Fn(&str) -> bool) -> Vec<Entry> {
+    plan_scope(waited, hot, max, true, slow)
+}
+
+/// [`plan`], with the hot book left out unless `with_hot` (the default scope is the waited book only).
+pub(super) fn plan_scope(waited: &str, hot: &str, max: usize, with_hot: bool, slow: impl Fn(&str) -> bool) -> Vec<Entry> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for entry in parse_text(waited).into_iter().chain(parse_text(hot)) {
+    let hot = if with_hot { parse_text(hot) } else { Vec::new() };
+    for entry in parse_text(waited).into_iter().chain(hot) {
         if out.len() >= max {
             break;
         }
@@ -186,7 +194,10 @@ fn run(archive: &std::path::Path) {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     super::slow_list::load();
     let max = env_num("VICTORY_STORE_PREFETCH_MAX", 3000) as usize;
-    let entries = plan(&read(super::waited_book::FILE), &read("hot-pipelines.txt"), max, super::slow_list::contains);
+    // Scope (b18): the book of every pipeline an earlier run bound imported 1972 libraries of which
+    // 724 were bound, and the driver keeps each imported library in host memory (~+1.2 GiB PSS).
+    let with_hot = std::env::var("VICTORY_STORE_PREFETCH_SCOPE").is_ok_and(|v| v.trim() == "hot");
+    let entries = plan_scope(&read(super::waited_book::FILE), &read("hot-pipelines.txt"), max, with_hot, super::slow_list::contains);
     PLANNED.store(entries.len() as u64, Relaxed);
     if entries.is_empty() {
         return;
@@ -202,6 +213,7 @@ fn run(archive: &std::path::Path) {
         "store prefetch: containers found, importing the book's graphics parts from the binary store"
     );
     let min_mib = env_num("VICTORY_STORE_PREFETCH_MIN_MIB", 6144);
+    let max_pss = env_num("VICTORY_STORE_PREFETCH_MAX_PSS_MIB", 9216);
     let idle = std::env::var("VICTORY_STORE_PREFETCH_IDLE").map_or(true, |v| v.trim() != "0");
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
@@ -213,7 +225,7 @@ fn run(archive: &std::path::Path) {
                 }
                 while let Some(entry) = entries.get(next.fetch_add(1, Relaxed)) {
                     let i = DONE.load(Relaxed);
-                    if i % 32 == 0 && crate::host_os::memory_mib().is_some_and(|(avail, _)| avail < min_mib) {
+                    if i % 32 == 0 && (crate::host_os::memory_mib().is_some_and(|(avail, _)| avail < min_mib) || over_pss(crate::host_os::own_pss_mib(), max_pss)) {
                         STOPPED.store(1, Relaxed);
                         break;
                     }
@@ -224,12 +236,20 @@ fn run(archive: &std::path::Path) {
         }
     });
     MS.store(began.elapsed().as_millis() as u64, Relaxed);
+    // The imports read ~2 MB binaries through glibc; hand the freed pages back before the world loads.
+    victory_core::arena::trim();
     tracing::info!(
         planned = entries.len(), done = DONE.load(Relaxed), imported = IMPORTED.load(Relaxed),
         missed = MISSED.load(Relaxed), no_container = NO_CONTAINER.load(Relaxed),
         stopped_low_memory = STOPPED.load(Relaxed) != 0, ms = MS.load(Relaxed),
         "store prefetch: finished"
     );
+}
+
+/// Whether our own PSS passed `cap` MiB (`0` = no cap): the prefetch stops importing, the driver keeps
+/// every imported library in host memory.
+fn over_pss(pss: Option<u64>, cap: u64) -> bool {
+    cap != 0 && pss.is_some_and(|p| p >= cap)
 }
 
 fn prefetch_one(entry: &Entry, containers: &HashMap<String, Vec<u8>>) {

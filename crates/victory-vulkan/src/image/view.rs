@@ -23,7 +23,7 @@ fn view_subresource_range(
 
 /// A view of an image: what a descriptor and a rendering pass actually name.
 pub struct ImageView {
-    device: ash::Device,
+    device: std::sync::Arc<ash::Device>,
     view: vk::ImageView,
 }
 
@@ -74,7 +74,7 @@ impl ImageView {
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
         crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
-            device: device.device().clone(),
+            device: device.device_shared(),
             view,
         })
     }
@@ -121,7 +121,7 @@ impl ImageView {
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
         crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
-            device: device.device().clone(),
+            device: device.device_shared(),
             view,
         })
     }
@@ -244,7 +244,7 @@ impl ImageView {
             .map_err(|e| format!("vkCreateImageView: {e}"))?;
         crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
-            device: device.device().clone(),
+            device: device.device_shared(),
             view,
         })
     }
@@ -275,7 +275,7 @@ impl ImageView {
             .map_err(|e| format!("vkCreateImageView (min_lod): {e}"))?;
         crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
-            device: device.device().clone(),
+            device: device.device_shared(),
             view,
         })
     }
@@ -352,7 +352,7 @@ impl ImageView {
             .map_err(|e| format!("vkCreateImageView ({view_type:?}): {e}"))?;
         crate::desc_heap::views::note(view, &info);
         Ok(ImageView {
-            device: device.device().clone(),
+            device: device.device_shared(),
             view,
         })
     }
@@ -478,7 +478,7 @@ impl SamplerDescription {
 
 /// A sampler, for a descriptor or a static one the pipeline declares.
 pub struct Sampler {
-    device: ash::Device,
+    device: std::sync::Arc<ash::Device>,
     sampler: vk::Sampler,
 }
 
@@ -490,7 +490,7 @@ impl Sampler {
         let sampler = unsafe { device.device().create_sampler(&info, None) }
             .map_err(|e| format!("vkCreateSampler: {e}"))?;
         Ok(Sampler {
-            device: device.device().clone(),
+            device: device.device_shared(),
             sampler,
         })
     }
@@ -500,7 +500,7 @@ impl Sampler {
         // SAFETY: plain sampler creation on a live device.
         let sampler = unsafe { device.device().create_sampler(info, None) }
             .map_err(|e| format!("vkCreateSampler: {e}"))?;
-        Ok(Sampler { device: device.device().clone(), sampler })
+        Ok(Sampler { device: device.device_shared(), sampler })
     }
 
     /// The handle a descriptor names.
@@ -519,6 +519,13 @@ impl Drop for Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b18: a `Target` held ~15 KiB because every view carried an `ash::Device` (~2 KiB of fn pointers).
+    #[test]
+    fn a_view_and_a_sampler_hold_a_shared_device_not_a_copy() {
+        assert!(std::mem::size_of::<ImageView>() <= 32, "{}", std::mem::size_of::<ImageView>());
+        assert!(std::mem::size_of::<Sampler>() <= 32, "{}", std::mem::size_of::<Sampler>());
+    }
 
     #[test]
     fn view_subresource_range_enforces_vulkan_layer_rules() {

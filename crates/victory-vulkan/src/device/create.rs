@@ -31,7 +31,9 @@ pub struct Device {
     /// Which optional device extensions were enabled.
     pub extensions: Extensions,
     instance: ash::Instance,
-    device: ash::Device,
+    /// Shared: `ash::Device` is ~2 KiB of function pointers; a clone per image, view and sampler cost b18
+    /// ~15 KiB inline per `Target` (4 views + twins).
+    device: std::sync::Arc<ash::Device>,
     physical: vk::PhysicalDevice,
     queue_family: u32,
     queue: vk::Queue,
@@ -62,6 +64,11 @@ impl Device {
     }
 
     /// The logical device, for everything that creates or submits.
+    /// The logical device as a shared handle (same device, one pointer to hold).
+    pub fn device_shared(&self) -> std::sync::Arc<ash::Device> {
+        std::sync::Arc::clone(&self.device)
+    }
+
     pub fn device(&self) -> &ash::Device {
         &self.device
     }
@@ -265,7 +272,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     Ok(Some(Device {
         extensions,
         instance,
-        device: logical,
+        device: std::sync::Arc::new(logical),
         physical: chosen.physical,
         queue_family: chosen.family,
         queue,

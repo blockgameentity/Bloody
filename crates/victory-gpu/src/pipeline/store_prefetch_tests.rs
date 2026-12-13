@@ -39,6 +39,23 @@ fn the_switches_default_on() {
 }
 
 #[test]
+fn the_default_scope_is_the_waited_book_only() {
+    let waited = format!("{C}\n{A}\n");
+    let hot = format!("{A}\n{B}\n");
+    assert_eq!(tokens(&plan_scope(&waited, &hot, 100, false, |_| false)), [C, A]);
+    assert_eq!(tokens(&plan_scope(&waited, &hot, 100, true, |_| false)), [C, A, B]);
+}
+
+#[test]
+fn the_pss_cap_stops_the_import_and_zero_means_no_cap() {
+    assert!(over_pss(Some(9300), 9216));
+    assert!(over_pss(Some(9216), 9216));
+    assert!(!over_pss(Some(9000), 9216));
+    assert!(!over_pss(None, 9216), "an unreadable PSS never stops it");
+    assert!(!over_pss(Some(99999), 0));
+}
+
+#[test]
 fn a_container_is_found_by_the_hash_a_shader_reports() {
     let bytes = b"DXBC-not-really-but-hashable";
     let shader = super::super::shader("pixel", bytes);

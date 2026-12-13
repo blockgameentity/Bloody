@@ -14,8 +14,9 @@ use parking_lot::Mutex;
 
 /// Writes kept per slot.
 const KEEP: usize = 4;
-/// Slots remembered (the title has ~1.2M heap slots; a table page is transient).
-const MAX_SLOTS: usize = 1 << 21;
+/// Slots remembered; the map starts over when it fills (b18: 2M slots held 418 MiB of a 20 GiB-capped run; the
+/// dumps ask about a handful of slots written recently).
+const MAX_SLOTS: usize = 1 << 18;
 /// Slots of one copy that are noted (a heap-wide copy would flood the map).
 const COPY_NOTE_MAX: u32 = 4096;
 

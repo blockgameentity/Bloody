@@ -105,6 +105,21 @@ pub(crate) fn write_own_memory(at: u64, bytes: &[u8]) -> bool {
     }
 }
 
+/// This process's proportional set size in MiB (`/proc/self/smaps_rollup` `Pss:`), the number the
+/// soak's `--max-rss` ceiling judges; `None` off Linux or when unreadable.
+pub(crate) fn own_pss_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+        let kib = text.lines().find_map(|l| l.strip_prefix("Pss:"))?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+        Some(kib / 1024)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// `(available, total)` physical memory in MiB: `MemAvailable` and `MemTotal` of
 /// `/proc/meminfo` on Linux, `GlobalMemoryStatusEx` on Windows (`ullAvailPhys`
 /// counts the standby list as available, as `MemAvailable` counts reclaimable

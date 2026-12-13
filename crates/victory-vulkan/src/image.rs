@@ -42,7 +42,7 @@ use description::supported_usage;
 /// what every image did before §10 and what an image above 64 MiB or with
 /// `prefers_dedicated` still does.
 pub struct Image {
-    device: ash::Device,
+    device: std::sync::Arc<ash::Device>,
     image: vk::Image,
     memory: Memory,
     description: Description,
@@ -272,7 +272,7 @@ impl Image {
             return Err(format!("vkBindImageMemory: {e}"));
         }
         Ok(Image {
-            device: device.device().clone(),
+            device: device.device_shared(),
             image,
             memory,
             description,
