@@ -49,13 +49,16 @@ pub(crate) fn force(mode: Option<Mode>) {
     FORCE.with(|f| f.set(mode));
 }
 
-/// `VICTORY_UNTAGGED=zero|vsharp|auto`; anything else is the table fallback.
+/// `VICTORY_UNTAGGED=zero|vsharp|auto|table`, default `auto` (2026-12-13: b27/b29 live, the table bytes read
+/// as a null V#'s data drove PS_Textured_Eight's clustered-light loop to the 65,535 bound on 777k lanes; the
+/// console's null V# reads 0, and vodka's null views read 0 too). `table` = the old default.
 pub(crate) fn mode() -> Mode {
     FORCE.with(Cell::get).unwrap_or_else(|| match std::env::var("VICTORY_UNTAGGED").as_deref() {
         Ok("zero") => Mode::Zero,
         Ok("auto") => Mode::Auto,
         Ok("vsharp") => Mode::Vsharp,
-        _ => Mode::Table,
+        Ok("table") => Mode::Table,
+        _ => Mode::Auto,
     })
 }
 
