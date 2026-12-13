@@ -194,6 +194,36 @@ mod tests {
         assert!(t.begin((2560, 1440)).viewport);
     }
 
+    /// b14 passes #34..#38: five 512x512 passes, each states the full-atlas viewport and a different
+    /// scissor before its draws (viewport and scissor set before or after the targets): every one keeps both.
+    #[test]
+    fn atlas_passes_with_a_full_viewport_and_tile_scissors_keep_both() {
+        let mut t = Trail::new(Policy::Auto);
+        t.begin((2048, 2048));
+        t.draw();
+        for tile in [(0, 0, 256, 512), (256, 0, 256, 512), (0, 256, 512, 256)] {
+            t.set_viewport(&vp(512.0, 512.0));
+            t.set_scissor(&sc(tile.2, tile.3));
+            let v = t.begin((512, 512));
+            assert!(v.viewport && v.scissor, "tile {tile:?}");
+            assert_eq!(t.effective((512, 512)).0, [0.0, 0.0, 512.0, 512.0]);
+            t.draw();
+            t.draw();
+        }
+    }
+
+    /// Sub-viewports stated between the draws of one pass, then a same-size pass that states nothing.
+    #[test]
+    fn sub_viewports_in_one_pass_carry_to_the_next_same_size_pass() {
+        let mut t = Trail::new(Policy::Auto);
+        t.begin((1024, 4096));
+        for _ in 0..4 {
+            t.set_viewport(&vp(1024.0, 1024.0));
+            t.draw();
+        }
+        assert!(t.begin((1024, 4096)).viewport);
+    }
+
     #[test]
     fn never_drops_even_a_fresh_one() {
         let mut t = Trail::new(Policy::Never);

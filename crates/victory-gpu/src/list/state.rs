@@ -414,6 +414,7 @@ pub(super) extern "win64" fn targets(
         if extent.0 == 0 {
             extent = (width, height);
         }
+        note_slice_view(&record, &desc, at >= last);
         // `views` had `count` colour targets, so the handle at `last` is the
         // depth one -- which is how the call itself names it.
         if at >= last {
@@ -597,5 +598,28 @@ pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const [i32
         list.stream_mut().push(victory_vulkan::stream::Command::SetScissor(vec![
             victory_vulkan::stream::handles::scissor(first),
         ]));
+    }
+}
+
+/// The view a pass names is the whole resource (`target::handles`); a title view of one array slice or
+/// mip level of it (cascade or cube-face shadow maps, mip chains) is therefore drawn into the base
+/// slice/level. Said (bounded) with the view's own words: dimension 4 = 2D array, mip, first slice,
+/// slice count, against the resource's layers.
+fn note_slice_view(record: &crate::descriptor::RtvRecord, desc: &crate::resource::ResourceDesc, depth: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let Some(w) = record.desc_words() else { return };
+    // Depth view: [format, dimension, flags, ...]; colour view: [format, dimension, ...].
+    let f = if depth { &w[3..] } else { &w[2..] };
+    let dim = w[1];
+    let (mip, first, size) = if dim == 4 { (f[0], f[1], f[2]) } else { (f[0], 0, 1) };
+    let layers = desc.array_layers();
+    if mip == 0 && first == 0 && (layers <= 1 || size >= layers) {
+        return;
+    }
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(depth, dim, mip, first, size, layers, n,
+            "a pass target names a mip or array slice of its resource: it is drawn into the whole-resource view's base slice");
     }
 }
