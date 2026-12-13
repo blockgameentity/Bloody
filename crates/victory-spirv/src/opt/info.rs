@@ -104,6 +104,8 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             || x == Op::EmitVertex as u32
             || x == Op::EndPrimitive as u32
             || x == Op::Kill as u32
+            || x == Op::BeginInvocationInterlockEXT as u32
+            || x == Op::EndInvocationInterlockEXT as u32
             || x == Op::Return as u32
             || x == Op::Unreachable as u32
             || x == Op::Label as u32 =>

@@ -48,6 +48,7 @@ mod phys;
 pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_runs};
 pub mod alloc_probe;
 pub mod counters;
+mod interlock_counters;
 pub mod console;
 pub mod descriptor;
 pub mod device;

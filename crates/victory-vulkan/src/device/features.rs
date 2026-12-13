@@ -88,6 +88,9 @@ pub struct Extensions {
     pub mesh_shader: bool,
     /// `shaderFloat16` (1/64 rate on Pascal; `VICTORY_F16=f32` lowers packed f16 ALU to singles).
     pub shader_float16: bool,
+    /// `VK_EXT_fragment_shader_interlock` with `fragmentShaderPixelInterlock` enabled: a primitive-ordered
+    /// pixel program (`victory_shader::interlock`) may be created.
+    pub fragment_shader_interlock: bool,
     /// `dualSrcBlend` enabled: `SRC1_*` blend factors read a pixel shader's `Location 0 Index 1`.
     pub dual_src_blend: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
@@ -228,6 +231,7 @@ impl Extensions {
             pipeline_binary = self.pipeline_binary,
             mesh_shader = self.mesh_shader,
             dual_src_blend = self.dual_src_blend,
+            fragment_shader_interlock = self.fragment_shader_interlock,
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());

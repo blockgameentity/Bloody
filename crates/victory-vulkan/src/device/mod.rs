@@ -18,6 +18,7 @@ mod fault;
 mod fault_khr;
 mod features;
 pub mod float_controls;
+pub mod interlock;
 mod memory;
 mod queue;
 mod ray_tracing;

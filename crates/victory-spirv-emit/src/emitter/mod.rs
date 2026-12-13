@@ -95,6 +95,7 @@ mod image_sample;
 mod sampler_pick;
 mod image_store;
 mod interp;
+pub(crate) mod interlock;
 mod exact_regions;
 mod lane_native;
 mod lane_ops;
@@ -292,6 +293,8 @@ mod tests_export_compr;
 mod tests_ps_sim;
 #[cfg(test)]
 mod tests_interp_f16;
+#[cfg(test)]
+mod tests_interlock;
 #[cfg(test)]
 mod tests_pixel;
 

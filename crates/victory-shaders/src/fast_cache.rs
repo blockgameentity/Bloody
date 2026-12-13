@@ -86,6 +86,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GATHER",
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
+    // `0`: a primitive-ordered pixel program (DB_SHADER_CONTROL bit 16) is not wrapped in the fragment shader interlock
+    // (`emitter/interlock.rs`); the device bit itself is the `-il` folder suffix (`form_suffix`).
+    "VICTORY_INTERLOCK",
     "VICTORY_NAN_MINMAX",
     "VICTORY_CMP_MASK_ZERO", "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
@@ -279,6 +282,7 @@ fn form_suffix() -> String {
         s.push_str("-f16");
     }
     s.push_str(&victory_shader::float_mode::key_suffix()); // the device's float controls
+    s.push_str(victory_shader::interlock::key_suffix()); // POPS programs made with the fragment shader interlock
     s
 }
 

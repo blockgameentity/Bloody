@@ -239,6 +239,7 @@ pub fn precompile(limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
     if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
         victory_shader::emit::set_host_max_wave(subgroup_size);
     }
+    victory_shader::interlock::set_supported(device.extensions.fragment_shader_interlock);
     victory_shader::float_mode::set_float_controls(victory_vulkan::device::float_controls::query(
         device.instance(),
         device.physical(),

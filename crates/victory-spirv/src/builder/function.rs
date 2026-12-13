@@ -274,6 +274,16 @@ impl Builder {
         self.module.op(Op::Unreachable, None, None, &[]);
     }
 
+    /// `OpBeginInvocationInterlockEXT`: enters the fragment shader interlock critical section.
+    pub fn begin_invocation_interlock(&mut self) {
+        self.module.op(Op::BeginInvocationInterlockEXT, None, None, &[]);
+    }
+
+    /// `OpEndInvocationInterlockEXT`: leaves it.
+    pub fn end_invocation_interlock(&mut self) {
+        self.module.op(Op::EndInvocationInterlockEXT, None, None, &[]);
+    }
+
     /// `OpKill`, in a fragment shader.
     pub fn kill(&mut self) {
         self.module.op(Op::Kill, None, None, &[]);

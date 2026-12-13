@@ -100,6 +100,8 @@ pub(super) fn compute_fn_external_effects(
             || op == Op::EndPrimitive as u32
             || op == Op::SetMeshOutputsEXT as u32
             || op == Op::Kill as u32
+            || op == Op::BeginInvocationInterlockEXT as u32
+            || op == Op::EndInvocationInterlockEXT as u32
         {
             has_write[cur_fn] = true;
         } else if op == Op::FunctionCall as u32 && ops.len() >= 3 && (ops[2] as usize) < meta.bound

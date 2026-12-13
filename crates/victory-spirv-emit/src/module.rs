@@ -126,6 +126,8 @@ pub struct Module {
     /// The denormal execution modes and the device bits they were planned for
     /// ([`Module::set_float_plan`], [`crate::float_controls`]).
     float_plan: (victory_shader::float_mode::Plan, u32),
+    /// A primitive-ordered pixel program: `PixelInterlockOrderedEXT` ([`Module::set_interlock`]).
+    interlock: bool,
 }
 
 impl Module {
@@ -226,6 +228,7 @@ impl Module {
             mesh_limits: (256, 256),
             mesh_compute,
             float_plan: Default::default(),
+            interlock: false,
             interface: Vec::new(),
             void,
         }
@@ -235,6 +238,18 @@ impl Module {
     /// device offering float controls `bits`.
     pub fn set_float_plan(&mut self, plan: victory_shader::float_mode::Plan, bits: u32) {
         self.float_plan = (plan, bits);
+    }
+
+    /// Declares the fragment shader interlock (capability, extension, execution mode). The
+    /// Begin/End pair itself is written around the finished entry function by
+    /// `emitter::interlock::wrap`.
+    pub fn set_interlock(&mut self) {
+        if self.interlock || self.stage != Stage::Pixel {
+            return;
+        }
+        self.interlock = true;
+        self.builder.capability(Capability::FragmentShaderPixelInterlockEXT);
+        self.builder.extension("SPV_EXT_fragment_shader_interlock");
     }
 
     /// Declares `GroupNonUniform`, which every subgroup built-in and
@@ -737,6 +752,13 @@ impl Module {
                 victory_spirv::ops::ExecutionMode::OriginUpperLeft,
                 &[],
             );
+            if self.interlock {
+                self.builder.execution_mode(
+                    function.id,
+                    victory_spirv::ops::ExecutionMode::PixelInterlockOrderedEXT,
+                    &[],
+                );
+            }
             if self.depth_replacing {
                 self.builder.execution_mode(
                     function.id,

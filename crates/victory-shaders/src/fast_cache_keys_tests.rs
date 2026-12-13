@@ -100,3 +100,16 @@ fn every_switch_the_translator_reads_keys_the_folder() {
         "read by the translator but not in fast_cache's PROBE_VARS (or NOT_OUTPUT with a reason): {unkeyed:?}"
     );
 }
+
+/// A device with `fragmentShaderPixelInterlock` makes POPS programs with it: its modules are a
+/// different folder from a device without (`victory_shader::interlock`, `-il`).
+#[test]
+fn the_interlock_device_bit_keys_the_folder() {
+    if !victory_shader::interlock::switch_on() {
+        return;
+    }
+    let with = victory_shader::interlock::with_supported(true, super::form_suffix);
+    let without = victory_shader::interlock::with_supported(false, super::form_suffix);
+    assert!(with.ends_with("-il"), "{with}");
+    assert!(!without.contains("-il"), "{without}");
+}
