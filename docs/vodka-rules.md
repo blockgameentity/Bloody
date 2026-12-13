@@ -76,3 +76,26 @@ checks every `was` word against the archive and validates the patched translatio
   `s_load_dwordx8` at a slot start: synthesise the T# width/height/levels words from the image's
   shape. That needs the shape in the slot (the stamp has it at `+24`'s dimension tag only).
 - **Mesh records as one dimension**: see `CS_CalcChunkOffsets` above.
+
+## G-buffer and surface programs (`PS_DeferredTextured*`, `PS_TexturedDeferred*`, `PS_TexturedLit*`, ped PS, `MS_VS_PedTransformPreSkinD`, hair)
+
+Source: vodka `shaders/replace/{43e24028d4a1faef,43fc2af1f70920f1,2d0cace65bc05bb2}.pixel.hlsl` (headers + bodies, read as a
+spec of the console program), `ped_mesh_common.hlsli`, `prop_foliage_gbuffer.hlsli`, `larp-shader/src/emit/interphigh.rs`.
+Census: `ARCHDIFF_STAGE=ps ARCHDIFF_SURF=<name,...> scripts/shell cargo nextest run -p victory-spirv-emit surfaces_census --no-capture`
+(`archdiff/tests_surfaces.rs`: translation + spirv-val at host wave 32, instruction classes per program; `ARCHDIFF_SURF_DIS=1` lists the
+code, `ARCHDIFF_SURF_SPV=<dir>` writes the SPIR-V).
+
+| claim (vodka) | ours | status |
+|---|---|---|
+| `v_interp_p2_f16` result is a half: low half of the dword (high with `op_sel[3]`), clamp and output modifier honoured (`interphigh.rs`) | **was wrong**: the f32 bit pattern was stored, so `v_fma_mix_f32 sel_lo` / `v_cvt_f32_f16` read mantissa noise (PS_DeferredTextured's TBN normal ~0 before the `v_rsq`, ped cut-out and `PS_DeferredPedTexturedNC_Packed` the same). Fixed: `VICTORY_INTERP_F16` (default on, `=0` old, keyed), `tests_interp_f16.rs` (4 tests; all fail with `=0`) | b (fixed, re-warm) |
+| discard = clear the lane's EXEC bit, helper lanes keep deriving ("sample LOD before the discard so derivatives stay valid across quads"; vodka drops two 13-op WQM quad-ballot kill emulations for native `discard`) | the kill sits at the `exp ... vm` of the lanes EXEC lost (`guard.rs` `Shape::Kill`); image samples and cross-lane ops run for every lane of the guard (`Shape::Select`), so a dead lane still feeds its quad | a |
+| `ddx_coarse` / `ddy_coarse` replace `QuadReadLaneAt` (DPP `quad_perm`, `ds_swizzle` quad mode) | same operation by quad swaps (`dpp.rs`, swizzle tests `archdiff/tests_swizzle.rs`); a coarse derivative is `quad[1] - quad[0]` for all four lanes | a |
+| `CalculateLevelOfDetail` = `image_get_lod` (`lodLeZero` picks dither vs alpha-ref cut-out in `PS_DeferredTexturedAlphaClipNC`) | `OpImageQueryLod` x (`image_lod.rs`) | a |
+| `v_cvt_u32_f32` of a float constant buffer value (matId) saturates, NaN -> 0 | `OpConvertFToU` (out of range undefined in SPIR-V; NVIDIA/RADV saturate in hardware, the CPU fuzzer reads the ISA model) | a (hardware-dependent) |
+| 9 x `v_cvt_pkrtz_f16_f32` export `compr` to RGBA8 / R16G16 targets | RTZ f16 pair (`half.rs`), then unpacked into the float output | a |
+| 67 x `v_mul_legacy_f32` (0 * Inf = 0) | `finite.rs` lift / legacy product | a |
+| 32-bit offset carry `(sum < base) ? off : sum` and 2^31-64 clamp of the raw views | `register_address.rs` carry fix + `VICTORY_VIEW_BOUNDED_LOADS` family | a |
+| `chosen_samplers` for `PS_TexturedDeferred`, `_MirrorReflection*`, `_TexturedLit_8/ReflectionMap`, `PS_PuddleDetect` | `VICTORY_SAMPLER_STATE=1` is still **off by default** (needs a live A/B); every program of this family translates with it (census) | b (off) |
+| `ordered_views` for the ten `PS_PedTexturedCutOutTint_Zero` (glc UAVs in a POPS section) | POPS wait patched (`code_patch/pops.rs`); no fragment interlock yet: overlapping ped fragments race on the three UAVs | b (pending) |
+| `PS_HairStrandVBuffer`: early discard on the 2x2 mask word, `raw_off = min(max(off,sum),..)` | same dataflow in our translation of the title's code | a |
+| `MS_VS_PedTransformPreSkinD`: exact `SetMeshOutputCounts(vert, prim)`, out-of-range triangle indices -> (0,0,0), pre-skinned vertex `0xffffffff` = killed | counts from `s_sendmsg GS_ALLOC_REQ` (`mesh_alloc.rs`); a killed vertex is a NaN position (console culls the primitive, hardware dependent on NVIDIA) | a / not checkable on the CPU |
