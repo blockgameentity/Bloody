@@ -202,7 +202,7 @@ pub(crate) fn may_start(running: usize, max: usize, available_mib: Option<u64>, 
     // every one of them raises the bar by `RAMP_MIB`.
     running == 0
         || (running < max
-            && available_mib.is_none_or(|a| a >= min_free_mib + RAMP_MIB * (running as u64 - 1)))
+            && available_mib.is_none_or(|a| a >= min_free_mib + ramp_mib() * (running as u64 - 1)))
 }
 
 /// `VICTORY_GIANT_PERMIT_SIZED=1` (off by default): each compile is charged
@@ -275,7 +275,7 @@ fn start_one(running: &mut Vec<u64>, spirv_bytes: usize) -> Option<Permit> {
     } else {
         host_available_mib()
     };
-    let est = if sized() { estimate_mib(spirv_bytes) } else { RAMP_MIB };
+    let est = if sized() { estimate_mib(spirv_bytes) } else { ramp_mib() };
     let ok = if sized() {
         may_start_sized(running, est, max, available, min_free)
     } else {
@@ -423,4 +423,13 @@ mod tests {
         release_reserved();
         assert_eq!(RUNNING.lock().len(), 0, "an unused reservation is given back");
     }
+}
+
+/// What each running giant compile raises the free-RAM bar by, in MiB:
+/// `VICTORY_GIANT_RAMP_MIB` (default [`RAMP_MIB`]). The flat 3 GiB held a
+/// 22-worker warm to ~4 compiles at once while 4 giants and both caches used
+/// 4.8 GB of the 24 GB heavy slice (2026-12-13).
+fn ramp_mib() -> u64 {
+    static R: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *R.get_or_init(|| env_usize("VICTORY_GIANT_RAMP_MIB", RAMP_MIB as usize) as u64)
 }
