@@ -229,8 +229,13 @@ impl<'a> Emitter<'a> {
         };
         let call = if let Some(slot) = slot {
             let fn_id = *self.helpers.resolve_bounds_root.get_or_insert_with(|| b.id());
-            let slot = b.constant_u32(slot);
-            b.call(ret_ty, fn_id, &[slot, table_off, stride])
+            let slot_id = b.constant_u32(slot);
+            if self.table_reach_on() {
+                let reach = self.root_reach(b, slot);
+                b.call(ret_ty, fn_id, &[slot_id, table_off, stride, reach])
+            } else {
+                b.call(ret_ty, fn_id, &[slot_id, table_off, stride])
+            }
         } else {
             let table_u64 = self.base_address(b, inst, table_addr)?;
             let fn_id = *self.helpers.resolve_bounds.get_or_insert_with(|| b.id());
@@ -564,7 +569,9 @@ impl<'a> Emitter<'a> {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let ret_ty = self.bounds_ret_ty(b);
         let (name, first) = if by_slot { ("resolve_table_bounds_root", u32_) } else { ("resolve_table_bounds", u64_) };
-        let (function, params) = b.function_with_params_at(fn_id, name, ret_ty, &[first, u32_, u32_], self.helper_control());
+        let with_reach = by_slot && self.table_reach_on();
+        let sig: &[Id] = if with_reach { &[first, u32_, u32_, u32_] } else { &[first, u32_, u32_] };
+        let (function, params) = b.function_with_params_at(fn_id, name, ret_ty, sig, self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let [table, table_off, default_stride] = [params[0], params[1], params[2]];
@@ -588,7 +595,11 @@ impl<'a> Emitter<'a> {
             None => live,
             Some(check) => {
                 // Tag (+0), byte length (+12), address (+16..+24), stride (+24..+28).
-                let inside = self.ptr_check_admits(b, check, table_u64, table_off, 28);
+                let inside = if with_reach {
+                    self.table_slot_fits(b, table_off, params[3])
+                } else {
+                    self.ptr_check_admits(b, check, table_u64, table_off, 28)
+                };
                 b.logical_and(bool_, live, inside)
             }
         };

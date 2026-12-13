@@ -136,6 +136,11 @@ fn module(on: bool, offset: u32, load: u32, root_off: u32) -> Vec<u8> {
     m
 }
 
+/// Instructions of opcode `op` in the module.
+fn ops(module: &[u8], op: victory_spirv::ops::Op) -> usize {
+    victory_spirv::parse::parse(module).expect("it parses").iter().filter(|i| i.op == op as u32).count()
+}
+
 /// Calls of the functions whose names start with `prefix`.
 fn calls(module: &[u8], prefix: &str) -> usize {
     use victory_spirv::ops::Op;
@@ -263,4 +268,42 @@ fn a_store_through_soffset_is_checked_without_it() {
     assert_eq!(run(false, 8), vec![], "the old rule counted soffset against the length");
     // Past the imported range (32 bytes) the whole address is still refused: soffset 24 + offset 4 + 4 = 32 fits, 28 + 4 does not.
     assert_eq!(run(true, 64), vec![(DATA + 28, 7)]);
+}
+
+/// `VICTORY_TABLE_REACH` (`table_reach.rs`): the table slot check is `off + 28 <= reach(table)`, the
+/// reach a hoistable per-slot call, not a guard scan in every resolve. Stores and loads agree with the
+/// scan form in every case, and the by-slot helpers take the reach as a further operand.
+#[test]
+fn a_table_reach_resolve_answers_as_the_scan_does() {
+    let build = |reach: bool, bounds: bool, offset: u32, load: u32| {
+        // SAFETY: nextest runs each test in a process of its own.
+        unsafe { std::env::set_var("VICTORY_VIEW_DIRECT", "1") };
+        super::load_bounds::force(Some(bounds));
+        super::table_reach::force(Some(reach));
+        let m = with_guard(true, false, || compute_module_with(&program(offset, load, 0), 8, layout()));
+        super::table_reach::force(None);
+        super::load_bounds::force(None);
+        m
+    };
+    let (mut cases, mut differ) = (0, Vec::new());
+    for bounds in [false, true] {
+        let helper = if bounds { "resolve_table_bounds_root" } else { "resolve_table_view_root" };
+        for load in [1, 2] {
+            for offset in [0, 4, 24, 30, 32, 60] {
+                let (old, new) = (build(false, bounds, offset, load), build(true, bounds, offset, load));
+                assert!(calls(&new, helper) > 0, "{helper} is called");
+                assert!(calls(&new, "ptr_check_admits") < calls(&old, "ptr_check_admits"), "the table slot is no guard scan ({helper}): {} vs {}", calls(&new, "ptr_check_admits"), calls(&old, "ptr_check_admits"));
+                for len in [0, 8, 32, 64] {
+                    for (tag, hot, view_at) in [(true, true, DATA), (true, false, DATA), (false, true, DATA), (true, true, 0x9000_0000)] {
+                        cases += 1;
+                        let (a, b) = (stores(&old, len, tag, hot, view_at), stores(&new, len, tag, hot, view_at));
+                        if a != b {
+                            differ.push(format!("{helper} x{load} +{offset} len {len} tag {tag} hot {hot} at {view_at:#x}: scan {a:x?} reach {b:x?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} of {cases} cases differ:\n{}", differ.len(), differ.join("\n"));
 }
