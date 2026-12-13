@@ -67,6 +67,7 @@ mod tests_heat_haze_exec;
 mod tests_first_lane_loop;
 mod tests_sgpr_uniform;
 mod tests_whole_wave;
+mod tests_exact_waves;
 mod undef_census;
 mod scalar_census_archive;
 mod whole_wave_census;

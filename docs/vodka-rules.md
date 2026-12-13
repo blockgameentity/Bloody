@@ -106,3 +106,21 @@ carries their attribution in the file headers. Full notes: the session's `vodka-
 
 Re-warm: yes. Both switches change the SPIR-V of every program with a `v_mad*` or a MODE write, and any
 emitter edit changes the translator fingerprint anyway.
+
+## Shadows family (2026-12-13: shadowmask, cascadeshadows_rendering/classify, rtdirectionalshadows)
+
+Source: vodka `by_hash/whole.rs` (`LanePairs`: `CS_ShadowRenderTiled*`; `WaveWide`: `CS_GenerateShadowMasks*`), CHANGELOG
+0.7.0 "allocation of local ray-traced shadow samples and shadow masks on 32-lane GPUs" and 0.2.2 "dark square sun/hair
+shadows / 16x16 staircase local-light shadows on 32-lane NVIDIA GPUs".
+
+| program(s) | vodka claim | ours | status |
+|---|---|---|---|
+| 19 `CS_ShadowRenderTiled*` (8x16 / 16x16 threads = 2 / 4 console waves) | `s_bcnt1_i32_b64 vcc` ("some lane of the wave is on a shadow edge", `s_cbranch_scc0`), the first lane's tile word and the flag-word epilogue are the whole console wave's | **Was wrong**: the exact plan covered only a workgroup of exactly 64 threads, so these programs kept half-wave counts (hazards `lane-count` 364-4516 per program) and the two halves of a console wave took different paths. **Fixed**: `VICTORY_LANE_EXACT_WAVES` (default on, keyed) extends the plan to whole numbers of console waves (slots by `index & !63`, partner `index ^ 32`; no per-wave region skips, `exact_regions.rs`). The 8 loop-free ones are exact (Cascades, CascadesAlpha, Misc, MiscAlpha, MiscCB, MiscHair, MiscHairAlpha, ClearRaster); the 12 with loops need `VICTORY_LANE_EXACT_LOOPS=1` (then 6 of 12 hazard-free, the 6 Alpha/Cascades PPPC/CB variants still have mask exchanges outside uniform points). | b (fixed) |
+| `CS_GenerateShadowMasks{,_HairOnly,_Raytraced}` (7e89f4ad, 0c9f3d9e, 48f5bc83) | wave-wide: six reductions, lane-per-list-entry loop, `s_bcnt1` tile paths, first-lane atomics | 8x8 = one console wave, looped, so the default plan keeps half-wave counts (hazards 524-531 `lane-count`). `VICTORY_LANE_EXACT_LOOPS=narrow` is the general answer (candidate default, needs the live A/B). archdiff: fake memory never leaves the early bounds exit (0 registers, 0 stores compared), so this is **not proved either way on the CPU**. | a/b open |
+| `CS_DenoiseShadowMaskPoissonDisc{,Packed}` (7110fafa, 77dce52a) | readlane/readfirstlane of 8 lanes at dx,dy = +-2 (v_readfirstlane/v_cmpx/v_readlane waterfall) | 64 threads, hazards 8 readfirstlane + 8 readlane, kept half-wave plan (loops). Same status as above. | open |
+| `CS_TraceShadowRays_*` (9) and `rtdirectionalshadows:*` (25) | replaced by HLSL with a host ray query | RT consumers; skipped with `VICTORY_RAYTRACING=off`, no Vulkan RT walk here | c |
+| shadow-mask atlas byte layout (issue #2806, `code.rs` `0x40c3_10aa_bce1_82f4`, `0x342a_9848_c7dc_1377`) | their layer stores `round(63 sqrt v) << 2 \| min(class,3)` because TL reads `byte/255` | their own layout choice; we keep the console's (TL here is the title's own code). Not ported. | c |
+| `CS_CalcRasterClassificationListCounts` / `CS_WriteRasterClassificationResults` / `CS_ShadowUnifiedClearRaster` | stripped, LDS reads, 1024-thread console waves exchange counts | classify: 1024 threads, "machine" form, hazards `lane-count` 13-14, not covered by the plan (state machine); ClearRaster: exact now. | open (classify) |
+
+Evidence: `archdiff/tests_exact_waves.rs` (hand-assembled `v_cmp; s_bcnt1_i32_b64; s_cbranch_scc0` and `v_readlane_b32 .., 40` in 128 / 256-thread
+workgroups: match the console with the plan, `=0` differs from it in lanes 0-31).

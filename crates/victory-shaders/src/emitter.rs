@@ -131,6 +131,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
     "VICTORY_LANE_EXACT_LOOPS",
+    "VICTORY_LANE_EXACT_WAVES",
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
