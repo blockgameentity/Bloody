@@ -26,6 +26,7 @@ pub(crate) const FLOAT: u32 = 5;
 /// The parts of a format code, as ids.
 #[derive(Clone, Copy)]
 pub(super) struct Parts {
+    pub code: Id,
     /// Channels in the format (1..=4).
     pub cnt: Id,
     /// 0 = 8-bit, 1 = 16-bit, 2 = 10/10/10/2, 3 = 11/11/10 float.
@@ -52,7 +53,7 @@ impl Emitter<'_> {
         let cls = b.bitwise_and(u32_, shifted, three);
         let k = b.shift_right_logical(u32_, code, four);
         let kind = b.bitwise_and(u32_, k, seven);
-        Parts { cnt, cls, kind }
+        Parts { code, cnt, cls, kind }
     }
 
     /// The constant of `vals[cls]`.
@@ -72,13 +73,25 @@ impl Emitter<'_> {
         b.iequal(self.types.bool_, kind, w)
     }
 
-    /// `(source dword is the second one, bit offset, bit count)` of channel `k`.
-    pub(super) fn field_of(&mut self, b: &mut Builder, p: Parts, k: usize) -> (Id, Id, Id) {
-        let off = self.by_class(b, p.cls, [0, 1, 2, 3].map(|c| FIELDS[c][k].0));
-        let bits = self.by_class(b, p.cls, [0, 1, 2, 3].map(|c| FIELDS[c][k].1));
+    /// `(source dword is the second one, bit offset, bit count)` of channel `k` (a run-time index):
+    /// the per-class table is one packed word per class, a byte per channel.
+    pub(super) fn field_of(&mut self, b: &mut Builder, p: Parts, k: Id) -> (Id, Id, Id) {
+        let u32_ = self.types.u32_;
+        let pack = |f: fn(&(u32, u32)) -> u32, c: usize| (0..4).fold(0u32, |w, k| w | f(&FIELDS[c][k]) << (8 * k));
+        let off_w = self.by_class(b, p.cls, [0, 1, 2, 3].map(|c| pack(|f| f.0, c)));
+        let bits_w = self.by_class(b, p.cls, [0, 1, 2, 3].map(|c| pack(|f| f.1, c)));
+        let three = b.constant_u32(3);
+        let sh = b.shift_left(u32_, k, three);
+        let ff = b.constant_u32(255);
+        let off = b.shift_right_logical(u32_, off_w, sh);
+        let off = b.bitwise_and(u32_, off, ff);
+        let bits = b.shift_right_logical(u32_, bits_w, sh);
+        let bits = b.bitwise_and(u32_, bits, ff);
         let one = b.constant_u32(1);
+        let two = b.constant_u32(2);
         let is16 = b.iequal(self.types.bool_, p.cls, one);
-        let second = if k >= 2 { is16 } else { b.constant_bool(false) };
+        let high = b.uge(self.types.bool_, k, two);
+        let second = b.logical_and(self.types.bool_, is16, high);
         (second, off, bits)
     }
 
@@ -99,7 +112,7 @@ impl Emitter<'_> {
     }
 
     /// Channel `k` of the element (`w0`, `w1` already shifted to the element), as register bits.
-    pub(super) fn typed_decode(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], k: usize) -> Id {
+    pub(super) fn typed_decode(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], k: Id) -> Id {
         let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
         let (second, off, bits) = self.field_of(b, p, k);
         let src = b.select(u32_, second, w[1], w[0]);
@@ -130,7 +143,8 @@ impl Emitter<'_> {
         let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[raw]);
         let half = b.composite_extract(f32_, pair, 0);
         let half = as_f(self, b, half);
-        let small = self.uf_decode(b, raw, if k == 2 { 5 } else { 6 });
+        let mb = self.small_mbits(b, k);
+        let small = self.uf_decode(b, raw, mb);
         let three = b.constant_u32(3);
         let is_small = b.iequal(bool_, p.cls, three);
         let float = b.select(u32_, is_small, small, half);
@@ -140,29 +154,40 @@ impl Emitter<'_> {
             v = b.select(u32_, is, val, v);
         }
         // A channel the format lacks: 0, and 1 for w.
-        let kc = b.constant_u32(k as u32);
-        let present = b.ult(bool_, kc, p.cnt);
-        let missing = if k < 3 {
-            b.constant_u32(0)
-        } else {
+        let present = b.ult(bool_, k, p.cnt);
+        let missing = {
             let is_int_a = self.is_kind(b, p.kind, UINT);
             let is_int_b = self.is_kind(b, p.kind, SINT);
             let is_int = b.logical_or(bool_, is_int_a, is_int_b);
             let (i1, f1) = (b.constant_u32(1), b.constant_u32(0x3F80_0000));
-            b.select(u32_, is_int, i1, f1)
+            let one_ch = b.select(u32_, is_int, i1, f1);
+            let three = b.constant_u32(3);
+            let is_w = b.iequal(bool_, k, three);
+            let zero = b.constant_u32(0);
+            b.select(u32_, is_w, one_ch, zero)
         };
         b.select(u32_, present, v, missing)
     }
 
+    /// Mantissa bits of the 11/10-bit float of channel `k`: 5 for z (10-bit), else 6.
+    fn small_mbits(&mut self, b: &mut Builder, k: Id) -> Id {
+        let two = b.constant_u32(2);
+        let is_z = b.iequal(self.types.bool_, k, two);
+        let (five, six) = (b.constant_u32(5), b.constant_u32(6));
+        b.select(self.types.u32_, is_z, five, six)
+    }
+
     /// An unsigned 11- or 10-bit float (`mbits` mantissa bits, 5 exponent bits) as f32 bits.
-    fn uf_decode(&mut self, b: &mut Builder, raw: Id, mbits: u32) -> Id {
+    fn uf_decode(&mut self, b: &mut Builder, raw: Id, mbits: Id) -> Id {
         let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
         let c = |b: &mut Builder, v: u32| b.constant_u32(v);
-        let e_sh = c(b, mbits);
-        let e_raw = b.shift_right_logical(u32_, raw, e_sh);
-        let m_mask = c(b, (1 << mbits) - 1);
+        let one = c(b, 1);
+        let e_raw = b.shift_right_logical(u32_, raw, mbits);
+        let m_top = b.shift_left(u32_, one, mbits);
+        let m_mask = b.isub(u32_, m_top, one);
         let m = b.bitwise_and(u32_, raw, m_mask);
-        let m_up = c(b, 23 - mbits);
+        let c23 = c(b, 23);
+        let m_up = b.isub(u32_, c23, mbits);
         let mant = b.shift_left(u32_, m, m_up);
         let bias = c(b, 112);
         let e_f = b.iadd(u32_, e_raw, bias);
@@ -171,7 +196,10 @@ impl Emitter<'_> {
         let normal = b.bitwise_or(u32_, e_bits, mant);
         let inf = c(b, 0x7F80_0000);
         let special = b.bitwise_or(u32_, inf, mant);
-        let denorm_scale = b.constant_f32(f32::from_bits(((127 - 14 - mbits as i32) as u32) << 23));
+        let c141 = c(b, 127 - 14);
+        let sc_e = b.isub(u32_, c141, mbits);
+        let sc_e = b.shift_left(u32_, sc_e, c23);
+        let denorm_scale = b.bitcast(f32_, sc_e);
         let mf = b.convert_u_to_f(f32_, m);
         let dn = b.fmul(f32_, mf, denorm_scale);
         let dn = b.bitcast(u32_, dn);
@@ -184,7 +212,7 @@ impl Emitter<'_> {
 
     /// Channel `k`'s field for a store: `(value in place already masked to its bits)`. `f` is the
     /// register as f32 bits, `u` as the integer the UINT/SINT kinds take.
-    pub(super) fn typed_encode(&mut self, b: &mut Builder, p: Parts, fu: [Id; 2], k: usize) -> Id {
+    pub(super) fn typed_encode(&mut self, b: &mut Builder, p: Parts, fu: [Id; 2], k: Id) -> Id {
         let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
         let (_, _, bits) = self.field_of(b, p, k);
         let mask = self.mask_of(b, bits);
@@ -240,7 +268,8 @@ impl Emitter<'_> {
         let h = self.glsl(b, u32_, Glsl::PackHalf2x16, &[both]);
         let ffff = b.constant_u32(0xFFFF);
         let h = b.bitwise_and(u32_, h, ffff);
-        let small = self.uf_encode(b, fu[0], if k == 2 { 5 } else { 6 });
+        let mb = self.small_mbits(b, k);
+        let small = self.uf_encode(b, fu[0], mb);
         let three = b.constant_u32(3);
         let is_small = b.iequal(bool_, p.cls, three);
         let float = b.select(u32_, is_small, small, h);
@@ -253,10 +282,12 @@ impl Emitter<'_> {
     }
 
     /// f32 bits to an unsigned 11/10-bit float field (negatives to 0, NaN to a NaN code).
-    fn uf_encode(&mut self, b: &mut Builder, bits: Id, mbits: u32) -> Id {
+    fn uf_encode(&mut self, b: &mut Builder, bits: Id, mbits: Id) -> Id {
         let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
         let c = |b: &mut Builder, v: u32| b.constant_u32(v);
-        let (abs_m, thirty_one) = (c(b, 0x7FFF_FFFF), (31u32) << mbits);
+        let abs_m = c(b, 0x7FFF_FFFF);
+        let c31 = c(b, 31);
+        let thirty_one = b.shift_left(u32_, c31, mbits);
         let abs = b.bitwise_and(u32_, bits, abs_m);
         let sign_sh = c(b, 31);
         let sign = b.shift_right_logical(u32_, bits, sign_sh);
@@ -266,27 +297,35 @@ impl Emitter<'_> {
         let is_nan = b.ugt(bool_, abs, nan_lim);
         let norm_lim = c(b, 0x3880_0000);
         let is_norm = b.uge(bool_, abs, norm_lim);
-        let sh = c(b, 23 - mbits);
+        let c23 = c(b, 23);
+        let sh = b.isub(u32_, c23, mbits);
         let lsb_s = b.shift_right_logical(u32_, abs, sh);
         let one = c(b, 1);
         let lsb = b.bitwise_and(u32_, lsb_s, one);
-        let half = c(b, (1 << (22 - mbits)) - 1);
+        let c22 = c(b, 22);
+        let h_sh = b.isub(u32_, c22, mbits);
+        let h_top = b.shift_left(u32_, one, h_sh);
+        let half = b.isub(u32_, h_top, one);
         let r = b.iadd(u32_, abs, half);
         let r = b.iadd(u32_, r, lsb);
         let r = b.shift_right_logical(u32_, r, sh);
-        let bias = c(b, 112 << mbits);
+        let c112 = c(b, 112);
+        let bias = b.shift_left(u32_, c112, mbits);
         let normal = b.isub(u32_, r, bias);
         let af = b.bitcast(f32_, abs);
-        let scale = b.constant_f32(f32::from_bits(((127 + 14 + mbits) as u32) << 23));
+        let c141 = c(b, 127 + 14);
+        let sc_e = b.iadd(u32_, c141, mbits);
+        let sc_e = b.shift_left(u32_, sc_e, c23);
+        let scale = b.bitcast(f32_, sc_e);
         let sc = b.fmul(f32_, af, scale);
         let half_f = b.constant_f32(0.5);
         let sc = b.fadd(f32_, sc, half_f);
         let dn = b.convert_f_to_u(u32_, sc);
         let v = b.select(u32_, is_norm, normal, dn);
-        let limit = c(b, thirty_one);
+        let limit = thirty_one;
         let over = b.ugt(bool_, v, limit);
         let v = b.select(u32_, over, limit, v);
-        let nan_code = c(b, thirty_one | 1);
+        let nan_code = b.bitwise_or(u32_, thirty_one, one);
         let v = b.select(u32_, is_nan, nan_code, v);
         b.select(u32_, is_neg, zero, v)
     }

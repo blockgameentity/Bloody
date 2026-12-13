@@ -89,11 +89,14 @@ const KEYED: &[&str] = &[
     "VICTORY_EARLY_DEPTH",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_WIDE",
+    "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
     "VICTORY_PTR_PAGEDIR",
     "VICTORY_VIEW_BOUNDED_LOADS",
     "VICTORY_VIEW_DIRECT",
+    "VICTORY_SOFFSET_RANGE",
+    "VICTORY_BOUNDS_ROOT",
     "VICTORY_LDS_EXACT",
     "VICTORY_GVN_ROOT",
     "VICTORY_GVN_SMEM",
@@ -134,6 +137,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SAMPLER_STATE",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
+    // `0`: an `offen`-only access through a structured view (stamped stride > a dword) is bounded by its byte length too (`emitter/load_bounds.rs`).
+    "VICTORY_BOUNDS_STRUCT_OFFEN",
     // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
     "VICTORY_UNTAGGED",
     // `1`: MUBUF typed accesses convert by the stamped format code (`emitter/typed_format.rs`).

@@ -1,4 +1,4 @@
-//! `VICTORY_TYPED_FORMAT=1`: the format code a typed buffer view stamps beside its stride.
+//! `VICTORY_TYPED_FORMAT` (default on, `=0` off): the format code a typed buffer view stamps beside its stride.
 //!
 //! A MUBUF `buffer_load_format_*` names no format; the console's V# does. The title's SRV/UAV
 //! description does carry it (DXGI), so a view of sub-dword channels (`R16G16_UINT`,
@@ -9,10 +9,10 @@
 
 use victory_vulkan::pipeline::{TYPED_FORMAT_HIGH_SHIFT, TYPED_FORMAT_LOW_SHIFT, TYPED_STRIDE_MASK};
 
-/// Whether stamps carry the code (`VICTORY_TYPED_FORMAT=1`).
+/// Whether stamps carry the code (`VICTORY_TYPED_FORMAT`, default on)
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TYPED_FORMAT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TYPED_FORMAT").is_none_or(|v| v != "0"))
 }
 
 const fn code(channels: u32, class: u32, kind: u32) -> u32 {

@@ -122,17 +122,18 @@ fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
 #[test]
 fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     let _serial = crate::test_serial::lock();
-    assert_eq!(Lane::FastGraphics.workers(), 3);
-    assert_eq!(Lane::Lighting.workers(), 2);
-    assert_eq!(Lane::Graphics.workers(), 3);
-    assert_eq!(Lane::GiantGraphics.workers(), 2);
-    let fg_workers = Lane::FastGraphics.workers()
-        + Lane::Lighting.workers()
-        + Lane::Graphics.workers()
-        + Lane::GiantGraphics.workers()
-        + Lane::Compute.workers()
-        + Lane::BigCompute.workers()
-        + Lane::GiantCompute.workers();
+    // The base counts (`workers()` scales three lanes with the cores, `async_workers::scaled`).
+    assert_eq!(Lane::FastGraphics.default_workers(), 3);
+    assert_eq!(Lane::Lighting.default_workers(), 2);
+    assert_eq!(Lane::Graphics.default_workers(), 3);
+    assert_eq!(Lane::GiantGraphics.default_workers(), 2);
+    let fg_workers = Lane::FastGraphics.default_workers()
+        + Lane::Lighting.default_workers()
+        + Lane::Graphics.default_workers()
+        + Lane::GiantGraphics.default_workers()
+        + Lane::Compute.default_workers()
+        + Lane::BigCompute.default_workers()
+        + Lane::GiantCompute.default_workers();
     assert!(fg_workers <= COMPILE_WORKER_CAP, "fg_workers={fg_workers} > {COMPILE_WORKER_CAP}");
     let sec = GraphicsClass::Secondary;
     let gb = GraphicsClass::GBuffer;

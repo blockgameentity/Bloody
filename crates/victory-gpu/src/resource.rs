@@ -495,7 +495,48 @@ pub(crate) fn texture_mode(desc: &ResourceDesc) -> Option<(texture::Dimension, t
 
 /// A texture's layout in console memory, as the console's layout library
 /// gives it, in the mode of [`texture_mode`].
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+///
+/// Memoised per (description, console): the layout (mip chain, pattern tables,
+/// XOR configuration) was rebuilt by every caller, ~100k times in a 150 s load
+/// (`VICTORY_LAYOUT_CACHE=0` = rebuild each time, the old behaviour; counters
+/// `layout_cache.{hit,miss}`).
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, OnceLock};
+    type Key = (ResourceDesc, bool);
+    type Cache = parking_lot::RwLock<HashMap<Key, Option<Arc<texture::Texture>>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
+    static HIT: AtomicU64 = AtomicU64::new(0);
+    static MISS: AtomicU64 = AtomicU64::new(0);
+    const MAX_ENTRIES: usize = 16_384;
+    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_LAYOUT_CACHE").is_some_and(|v| v == "0")) {
+        return build_texture_layout(desc).map(Arc::new);
+    }
+    let key = (*desc, crate::console::current() == crate::console::Console::SeriesS);
+    let cache = CACHE.get_or_init(|| {
+        crate::counters::register_provider(|out| {
+            out.push(("layout_cache.hit".to_owned(), HIT.load(Relaxed)));
+            out.push(("layout_cache.miss".to_owned(), MISS.load(Relaxed)));
+        });
+        Default::default()
+    });
+    if let Some(hit) = cache.read().get(&key) {
+        HIT.fetch_add(1, Relaxed);
+        return hit.clone();
+    }
+    let built = build_texture_layout(desc).map(Arc::new);
+    let mut w = cache.write();
+    if w.len() >= MAX_ENTRIES {
+        w.clear();
+    }
+    w.insert(key, built.clone());
+    MISS.fetch_add(1, Relaxed);
+    built
+}
+
+fn build_texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     let (dimension, swizzle) = texture_mode(desc)?;
     let mut t = texture::Texture::new(&texture::TextureDesc {
         dimension,
@@ -1331,7 +1372,21 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
-    IMPORTS.read().get_key_value(&address).map(|(range, _)| range.end - address)
+    let all = IMPORTS.read();
+    let (range, &(buffer, device, _)) = all.get_key_value(&address)?;
+    // Windows of one chunk buffer that follow each other in title and device address are one
+    // run to the guard table (it merges them): a view across the seam keeps its length.
+    let (mut end, mut dev_end) = (range.end, device + (range.end - range.start));
+    for _ in 0..64 {
+        match all.get_key_value(&end) {
+            Some((next, &(b, d, _))) if b == buffer && d == dev_end => {
+                dev_end += next.end - next.start;
+                end = next.end;
+            }
+            _ => break,
+        }
+    }
+    Some(end - address)
 }
 
 /// The *device* address a console address names.

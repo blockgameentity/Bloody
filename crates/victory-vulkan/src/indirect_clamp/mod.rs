@@ -48,6 +48,8 @@ mod sim;
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_draw;
+#[cfg(test)]
+mod tests_span;
 
 pub use log::fields;
 
@@ -69,6 +71,28 @@ const MERGE_GAP: u64 = 0;
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// How the clamp orders itself against the title's own work (`VICTORY_DISPATCH_BARRIERS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Barriers {
+    /// Default: one clamp batch per indirect dispatch, drained against *all* earlier work
+    /// (`ALL_COMMANDS` -> compute) and followed by its own barrier.
+    All,
+    /// `title`: the indirect dispatches between two of the title's barriers share one batch,
+    /// and the batch waits only for work recorded since the title's last barrier (nothing when
+    /// the title's barrier was the previous command), or for everything when the ring wrapped.
+    /// The title's barriers say what may overlap; the clamp adds none of its own between them.
+    Title,
+}
+
+/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`).
+pub fn barriers() -> Barriers {
+    static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
+        Ok("title") => Barriers::Title,
+        _ => Barriers::All,
+    })
 }
 
 /// Whether vertex draws are clamped too (`VICTORY_INDIRECT_CLAMP_DRAWS=0` leaves them out).
@@ -235,6 +259,8 @@ struct Run {
     mesh_consumers: Vec<u64>,
     draw: Vec<Item>,
     draw_consumers: Vec<u64>,
+    /// Indirect dispatches of the open span ([`Barriers::Title`] only).
+    disp: Vec<Item>,
 }
 
 fn note_consumer(list: &mut Vec<u64>, bound: u64) {
@@ -283,10 +309,18 @@ fn draw_item(index: usize, command: &Command) -> Option<(Item, bool)> {
 /// predicated batch would be skipped with their draws, but one hoisted over
 /// the block's edge would not be.
 pub fn plan(commands: &[Command]) -> Plan {
+    plan_with(commands, barriers())
+}
+
+/// [`plan`] in an explicit mode. In [`Barriers::Title`] the indirect dispatches of a span with no
+/// barrier, copy, pass boundary or draw between them are one batch in front of the first: the
+/// title promises (by not placing a barrier) that nothing in the span writes another's records.
+pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
     }
+    let spans = mode == Barriers::Title;
     let draws = draws_enabled();
     let mut run = Run::default();
     let mut in_conditional = false;
@@ -295,10 +329,13 @@ pub fn plan(commands: &[Command]) -> Plan {
         if let Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } = command {
             bound = vk::Handle::as_raw(*pipeline);
         }
+        if spans && !run.disp.is_empty() && !continues_span(command) {
+            let disp = std::mem::take(&mut run.disp);
+            emit(&mut plan, Kind::Dispatch, disp, Vec::new());
+        }
         let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
             Command::DispatchIndirect { buffer, offset } if !in_conditional => {
-                flush(&mut plan, &mut run);
                 let item = Item {
                     index,
                     src: *buffer,
@@ -307,7 +344,21 @@ pub fn plan(commands: &[Command]) -> Plan {
                     words: 3,
                     count: None,
                 };
-                emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
+                let disp = std::mem::take(&mut run.disp);
+                flush(&mut plan, &mut run);
+                run.disp = disp;
+                if spans {
+                    run.disp.push(item);
+                } else {
+                    emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
+                }
+            }
+            // A direct dispatch may write what a later draw's records say, but not what the
+            // open dispatch span's say (the title would have put a barrier in between).
+            Command::Dispatch { .. } if spans && !in_conditional => {
+                let disp = std::mem::take(&mut run.disp);
+                flush(&mut plan, &mut run);
+                run.disp = disp;
             }
             _ if drawn.is_some() => {
                 let Some((item, vertex)) = drawn else { continue };
@@ -332,6 +383,10 @@ pub fn plan(commands: &[Command]) -> Plan {
         }
     }
     flush(&mut plan, &mut run);
+    if !run.disp.is_empty() {
+        let disp = std::mem::take(&mut run.disp);
+        emit(&mut plan, Kind::Dispatch, disp, Vec::new());
+    }
     plan
 }
 
@@ -346,8 +401,17 @@ fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
     );
 }
 
+/// Commands an indirect-dispatch span ([`Barriers::Title`]) may contain: other dispatches and
+/// state. A draw, a barrier, a copy, a pass edge, a query: anything else ends it.
+fn continues_span(command: &Command) -> bool {
+    matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. })
+        || crate::stream_opt::is_pure_state(command)
+}
+
 fn flush(plan: &mut Plan, run: &mut Run) {
-    let run = std::mem::take(run);
+    // Mesh and vertex-draw items only: the dispatch span (if any) stays open.
+    let disp = std::mem::take(&mut run.disp);
+    let run = std::mem::replace(run, Run { disp, ..Run::default() });
     if !run.mesh.is_empty() {
         emit(plan, Kind::Mesh, run.mesh, run.mesh_consumers);
     }

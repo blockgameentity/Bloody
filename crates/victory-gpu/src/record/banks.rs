@@ -146,4 +146,72 @@ mod tests {
         let r: Vec<_> = (0..3).map(|b| base_of(b, 8)..base_of(b, 8) + 8).collect();
         assert!(r.windows(2).all(|w| w[0].end <= w[1].start));
     }
+
+    /// The bookkeeping of `Recorder` (`next_wait_value`, `ensure_slots`, `mark_submitted`) over
+    /// an adversarial GPU that finishes only what a wait forces (so as many submissions as the
+    /// ring allows stay in flight), for a deterministic pseudo-random run of list counts.
+    /// The two promises `VICTORY_QUEUE_OVERLAP` rests on:
+    /// 1. a submission never records into a slot whose last submission is not complete;
+    /// 2. at most `depth` submissions are unfinished once one is issued.
+    fn run(depth: usize, seed: u64, submissions: usize, max_lists: usize) {
+        let mut rng = seed | 1;
+        let mut next_rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut width, mut bank, mut next, mut completed) = (2usize, 0usize, 0u64, 0u64);
+        let mut values = vec![0u64; width * depth];
+        for _ in 0..submissions {
+            let lists = 1 + (next_rand() as usize) % max_lists;
+            let wait = wait_value(&values, width, depth, bank, next, lists);
+            // The GPU runs only as far as the wait demands.
+            completed = completed.max(wait);
+            if lists > width {
+                // `ensure_slots`: with banks the caller waited for everything in flight.
+                if depth > 1 {
+                    assert_eq!(completed, next, "a widening of {depth} banks starts with the queue drained");
+                    values.iter_mut().for_each(|v| *v = 0);
+                    bank = 0;
+                }
+                width = lists;
+                values.resize(width * depth, 0);
+            }
+            let range = range_of(width, bank, lists);
+            assert!(
+                values[range.clone()].iter().all(|&v| v <= completed),
+                "depth {depth}: slots {range:?} recorded while their last submission ({:?}) was in flight (completed {completed})",
+                &values[range.clone()]
+            );
+            next += 1;
+            for v in &mut values[range] {
+                *v = next;
+            }
+            bank = (bank + 1) % depth;
+            assert!(next - completed <= depth as u64, "depth {depth}: {} submissions unfinished", next - completed);
+        }
+    }
+
+    #[test]
+    fn no_slot_is_recorded_while_in_flight_and_depth_bounds_the_unfinished() {
+        for depth in 1..=4 {
+            for seed in 1..=24u64 {
+                run(depth, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 400, 9);
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_rings_are_sized_for_the_deepest_overlap() {
+        // `VICTORY_QUEUE_OVERLAP` and `VICTORY_RING_DEPTH` clamp at 4.
+        let deepest = crate::overlap::decide(Some(99), Some(99), None).depth;
+        assert_eq!(deepest, 4);
+        // The guard table's generations: one publish per submission at most, a slot comes back
+        // only this many publishes later, far past any dispatch that read its pointer.
+        assert!(victory_vulkan::sanitize_publish::GENERATIONS >= 8 * deepest);
+        // A retired image or import outlives the submissions in flight and the lists recorded but
+        // not yet issued (`remap::MARGIN`).
+        assert!(crate::remap::MARGIN >= 32 * deepest as u64);
+    }
 }

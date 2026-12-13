@@ -22,6 +22,9 @@ pub(in crate::target) struct Counters {
     pub(in crate::target) skipped_made: AtomicU64,
     pub(in crate::target) skipped_claimed: AtomicU64,
     pub(in crate::target) skipped_other: AtomicU64,
+    pub(in crate::target) skipped_unnamed: AtomicU64,
+    pub(in crate::target) skipped_gpu_written: AtomicU64,
+    pub(in crate::target) skipped_no_span: AtomicU64,
     pub(in crate::target) made: AtomicU64,
     pub(in crate::target) made_us: AtomicU64,
     pub(in crate::target) failed: AtomicU64,
@@ -42,6 +45,9 @@ pub(in crate::target) static C: Counters = Counters {
     skipped_made: ZERO,
     skipped_claimed: ZERO,
     skipped_other: ZERO,
+    skipped_unnamed: ZERO,
+    skipped_gpu_written: ZERO,
+    skipped_no_span: ZERO,
     made: ZERO,
     made_us: ZERO,
     failed: ZERO,
@@ -69,6 +75,9 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("skipped_made", &c.skipped_made),
         ("skipped_claimed", &c.skipped_claimed),
         ("skipped_other", &c.skipped_other),
+        ("skipped_unnamed", &c.skipped_unnamed),
+        ("skipped_gpu_written", &c.skipped_gpu_written),
+        ("skipped_no_span", &c.skipped_no_span),
         ("made", &c.made),
         ("made_us", &c.made_us),
         ("failed", &c.failed),
@@ -189,7 +198,10 @@ fn names(slot: u64) -> Option<usize> {
 }
 
 fn look(slot: u64) {
-    let Some(res) = names(slot) else { return };
+    let Some(res) = names(slot) else {
+        C.skipped_unnamed.fetch_add(1, Relaxed);
+        return;
+    };
     C.looked.fetch_add(1, Relaxed);
     if crate::target::has(res as This) {
         C.skipped_made.fetch_add(1, Relaxed);
@@ -207,11 +219,11 @@ fn look(slot: u64) {
     }
     let readable_only = crate::resource::texture_memory(res as This).is_some_and(|(_, d)| !d.gpu_writable());
     let Some(recorder) = crate::record::shared().filter(|_| readable_only) else {
-        C.skipped_other.fetch_add(1, Relaxed);
+        C.skipped_gpu_written.fetch_add(1, Relaxed);
         return;
     };
     let Some(before) = fingerprint(res as This) else {
-        C.skipped_other.fetch_add(1, Relaxed);
+        C.skipped_no_span.fetch_add(1, Relaxed);
         return;
     };
     let started = Instant::now();

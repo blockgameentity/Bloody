@@ -53,6 +53,32 @@ pub(super) fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize
     merged
 }
 
+/// The parts of the sorted, disjoint `from` that no range of the sorted, disjoint `cut` covers.
+pub(super) fn subtract_ranges(from: Vec<(usize, usize)>, cut: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if cut.is_empty() {
+        return from;
+    }
+    let mut out = Vec::with_capacity(from.len());
+    for (mut lo, hi) in from {
+        for &(c_lo, c_hi) in cut {
+            if c_hi <= lo || c_lo >= hi {
+                continue;
+            }
+            if c_lo > lo {
+                out.push((lo, c_lo));
+            }
+            lo = lo.max(c_hi);
+            if lo >= hi {
+                break;
+            }
+        }
+        if lo < hi {
+            out.push((lo, hi));
+        }
+    }
+    out
+}
+
 #[inline]
 pub(super) fn read_descriptor(start: u64, step: u64, i: usize) -> [u32; 3] {
     // SAFETY: `i` is within the readable descriptor range of the heap starting at `start`.
@@ -159,6 +185,15 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let merged = merge_ranges(vec![(10, 10), (20, 30), (5, 12), (12, 16), (25, 40)]);
         assert_eq!(merged, vec![(5, 16), (20, 40)]);
+    }
+
+    #[test]
+    fn subtract_ranges_cuts_holes_and_ends() {
+        let _serial = crate::test_serial::lock();
+        let from = vec![(0, 10), (20, 30)];
+        assert_eq!(subtract_ranges(from.clone(), &[]), from);
+        assert_eq!(subtract_ranges(from.clone(), &[(3, 5), (8, 22)]), vec![(0, 3), (5, 8), (22, 30)]);
+        assert_eq!(subtract_ranges(from, &[(0, 40)]), vec![]);
     }
 
     #[test]

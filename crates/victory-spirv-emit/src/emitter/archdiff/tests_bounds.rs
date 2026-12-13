@@ -13,7 +13,7 @@ use crate::emitter::smem_bounds::SmemMode;
 use super::run::{self, Verdict};
 
 /// Non-zero data, so a zero in a register can only come from the range check.
-const DATA: [u32; 8] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888];
+pub(super) const DATA: [u32; 8] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888];
 
 fn program(body: &[u32]) -> NativeProgram {
     let mut words = vec![
@@ -51,7 +51,7 @@ fn program(body: &[u32]) -> NativeProgram {
 
 /// `v2 = tid << shift`, then the MUBUF `op` into `v[4:]` at `v2` (offen, or
 /// idxen when `idx`), constant `offset`, `soffset` an inline constant (0x80 = 0).
-fn mubuf(op: u32, shift: u32, idx: bool, offset: u32, soffset: u32) -> NativeProgram {
+pub(super) fn mubuf(op: u32, shift: u32, idx: bool, offset: u32, soffset: u32) -> NativeProgram {
     let mode = if idx { 1 << 13 } else { 1 << 12 };
     program(&[
         0x3404_0080 | shift, // v_lshlrev_b32 v2, shift, v0

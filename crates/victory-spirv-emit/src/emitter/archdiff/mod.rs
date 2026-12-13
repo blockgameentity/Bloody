@@ -92,7 +92,10 @@ mod tests_atomic;
 mod tests_typed;
 mod tests_int_target;
 mod tests_bounds;
+#[cfg(test)]
+mod tests_structured_offen;
 mod tests_bounded;
 mod tests_cascade_oob;
 mod smem_bounds_census;
+mod view_accesses;
 mod tests_tile_groups;

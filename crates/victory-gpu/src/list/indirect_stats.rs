@@ -20,6 +20,7 @@ static WIN_CALLS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static WIN_NONZERO: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static TOT_CALLS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static TOT_NONZERO: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static TOT_UNREAD: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static NEXT_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether periodic `execute_indirect` telemetry is enabled (default ON;
@@ -39,6 +40,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
     for (i, name) in NAMES.iter().enumerate() {
         out.push((format!("indirect.{name}.calls"), TOT_CALLS[i].load(Relaxed)));
         out.push((format!("indirect.{name}.nonzero"), TOT_NONZERO[i].load(Relaxed)));
+        // Calls whose argument words were not read (a VRAM granule): counted zero above, unknown.
+        out.push((format!("indirect.{name}.unread"), TOT_UNREAD[i].load(Relaxed)));
     }
 }
 
@@ -75,7 +78,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u32; 3]) {
+fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u32; 3], bool) {
     let count_word = counter.and_then(|c| {
         (c >= 0x10000
             && crate::devmem::host_may_read(c, 4)
@@ -86,16 +89,18 @@ fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u3
         })
     });
     let mut words = [0u32; 3];
+    let mut read = false;
     let need = match kind {
         2 | 10 | 105 => 12u64,
         0 | 1 => 8u64,
-        _ => return (count_word, words),
+        _ => return (count_word, words, true),
     };
     // A promoted (VRAM) granule is not read: the read would demote it (`devmem::host_may_read`).
     if address >= 0x10000
         && crate::devmem::host_may_read(address, need)
         && crate::resource::readable_end(address).is_some_and(|e| address.saturating_add(need) <= e)
     {
+        read = true;
         if need == 12 {
             // SAFETY: checked `address..address+12` lies in readable memory.
             words = unsafe { (address as *const [u32; 3]).read_unaligned() };
@@ -106,7 +111,7 @@ fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u3
             words[1] = pair[1];
         }
     }
-    (count_word, words)
+    (count_word, words, read)
 }
 
 fn maybe_log() {
@@ -171,11 +176,14 @@ pub(crate) fn note(kind: u32, address: u64, counter: Option<u64>) {
         return;
     }
     register_counters();
-    let (count_word, words) = read_args(kind, address, counter);
+    let (count_word, words, read) = read_args(kind, address, counter);
     let Some((bucket, nonzero)) = classify_args(kind, &words, count_word) else {
         return;
     };
-    crate::indirect_audit::note_indirect(kind, address, count_word, words, nonzero);
+    crate::indirect_audit::note_indirect(kind, address, count_word, words, nonzero, !read);
+    if !read {
+        TOT_UNREAD[bucket].fetch_add(1, Relaxed);
+    }
     WIN_CALLS[bucket].fetch_add(1, Relaxed);
     TOT_CALLS[bucket].fetch_add(1, Relaxed);
     if nonzero {

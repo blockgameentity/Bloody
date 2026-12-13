@@ -19,6 +19,9 @@ static CHECKED: AtomicU64 = AtomicU64::new(0);
 static CLAMPED: AtomicU64 = AtomicU64::new(0);
 static CLAMPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static UNBACKED: AtomicU64 = AtomicU64::new(0);
+/// Clamps that cut a view under 1 GiB to less than half: a short run, not an arena-wide view.
+static SHORT: AtomicU64 = AtomicU64::new(0);
+static LOGGED: AtomicU64 = AtomicU64::new(0);
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -27,7 +30,7 @@ fn enabled() -> bool {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in
-        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED)]
+        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT)]
     {
         out.push((format!("stamp_room.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -69,6 +72,16 @@ pub(super) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
         Room::Clamped => {
             CLAMPED.fetch_add(1, Ordering::Relaxed);
             CLAMPED_BYTES.fetch_add(u64::from(byte_size - len), Ordering::Relaxed);
+            if byte_size < (1 << 30) && u64::from(len) * 2 < u64::from(byte_size) {
+                SHORT.fetch_add(1, Ordering::Relaxed);
+                // The culling kernels read their instance buffers through such views: a length cut
+                // short is zeros for every load past it (`VICTORY_LOAD_BOUNDS`).
+                if byte_size >= (1 << 20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+                    tracing::info!(
+                        "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}"
+                    );
+                }
+            }
         }
         Room::Unbacked => {
             UNBACKED.fetch_add(1, Ordering::Relaxed);
@@ -93,6 +106,18 @@ mod tests {
             let (len, _) = clamp(size, Some(room));
             assert!(u64::from(len) <= room && len <= size);
         }
+    }
+
+    #[test]
+    fn a_view_across_two_device_contiguous_windows_keeps_its_length() {
+        let _serial = crate::test_serial::lock();
+        let (start, dev) = (0x6400_0000_0000u64, 0xd400_0000_0000u64);
+        crate::resource::hold_import(start, 0x1_0000, 9, dev);
+        // The next window: same buffer, device address continues -> one run.
+        crate::resource::hold_import(start + 0x1_0000, 0x1_0000, 9, dev + 0x1_0000);
+        let room = crate::resource::device_room(start + 0xff00);
+        crate::resource::retire_imports(start, start + 0x2_0000);
+        assert_eq!(room, Some(0x1_0100));
     }
 
     #[test]

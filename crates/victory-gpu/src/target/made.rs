@@ -208,12 +208,6 @@ fn made_from() -> &'static RwLock<MadeIndex> {
     MADE_FROM.get_or_init(|| RwLock::new(MadeIndex::default()))
 }
 
-/// Keys whose memory changed since their image was made ([`stale`]), mapped to
-/// the frame they were marked dirty.
-static DIRTY: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
-
-/// Whether [`DIRTY`] may hold anything: the bind path asks every time.
-static ANY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Lock-free bounding box of all ranges in [`MADE_FROM`].
 static MADE_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -238,6 +232,7 @@ pub(super) fn uploaded_with_phys(
         .lock()
         .get_or_insert_with(Default::default)
         .insert(key);
+    super::dirty::note_made(key);
     // A texture the GPU writes is the GPU's: its memory is not what it
     // shows, and making it again from there would undo what was drawn (an
     // R8 target remade from memory every frame turned the picture black).
@@ -310,14 +305,7 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
     let added = if dirty_keys.is_empty() {
         0
     } else {
-        let mut dirty = DIRTY.lock();
-        let dirty = dirty.get_or_insert_with(Default::default);
-        let before = dirty.len();
-        for key in dirty_keys {
-            dirty.entry(key).or_insert(frame);
-        }
-        ANY_DIRTY.store(true, Ordering::Release);
-        (dirty.len() - before) as u64
+        super::dirty::mark_at(dirty_keys, frame, super::dirty::now_ms())
     };
     if !writable_remapped.is_empty() {
         writable_remapped.sort_unstable();
@@ -332,40 +320,19 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
 
 /// [`stale`] without taking the mark (the shared table cache asks once a frame).
 pub(crate) fn is_dirty(key: usize) -> bool {
-    ANY_DIRTY.load(Ordering::Acquire) && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
+    super::dirty::is_dirty(key)
 }
 
 /// Whether the image for `key` has to be made again: its memory changed
 /// ([`memory_changed`]). Taken: answering yes clears the mark.
 pub(crate) fn stale(key: usize) -> bool {
-    if !ANY_DIRTY.load(Ordering::Acquire) {
-        return false;
-    }
-    let mut dirty = DIRTY.lock();
-    let Some(set) = dirty.as_mut() else {
-        return false;
-    };
-    let was = set.remove(&key).is_some();
-    if set.is_empty() {
-        ANY_DIRTY.store(false, Ordering::Release);
-    }
-    was
+    super::dirty::take_at(key, super::dirty::now_ms())
 }
 
 /// Returns all dirty keys marked on or before `max_dirty_frame`
 /// (abandoned remapped/overwritten textures).
 pub(super) fn abandoned_dirty(max_dirty_frame: u64) -> Vec<usize> {
-    if !ANY_DIRTY.load(Ordering::Acquire) {
-        return Vec::new();
-    }
-    let dirty = DIRTY.lock();
-    let Some(map) = dirty.as_ref() else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter(|&(_, &marked_at)| marked_at <= max_dirty_frame)
-        .map(|(&k, _)| k)
-        .collect()
+    super::dirty::abandoned(max_dirty_frame)
 }
 
 /// Samples up to `limit` placed entries in `MADE_FROM` starting at `cursor`
@@ -472,14 +439,7 @@ pub(crate) fn retire(key: usize) {
     if let Some(pk) = made_from().write().remove(key) {
         phys_cache::detach_va(&pk, key, false);
     }
-    if ANY_DIRTY.load(Ordering::Acquire)
-        && let Some(dirty) = DIRTY.lock().as_mut()
-    {
-        dirty.remove(&key);
-        if dirty.is_empty() {
-            ANY_DIRTY.store(false, Ordering::Release);
-        }
-    }
+    super::dirty::forget(key);
     if let Some(descriptions) = super::DESCRIPTIONS.lock().as_mut() {
         descriptions.remove(&key);
     }
@@ -563,6 +523,8 @@ mod tests {
         note_bind(Side::Sampled, written, 0x70_0000, &desc, "test");
         assert_eq!(memory_changed(0x70_0000, 0x70_0100), 1);
         assert_eq!(memory_changed(0x71_0000, 0x71_0100), 1);
+        // Past the dirty quiet time (`target::dirty`, 40 ms): a mark is taken only once writes stop.
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(!hazard_stale(written), "the GPU wrote it: keep the image");
         assert!(hazard_stale(plain), "a CPU-made image is remade");
         crate::hazard::forget(written);
@@ -579,6 +541,7 @@ mod tests {
         assert_eq!(memory_changed(0x2000, 0x3000), 0, "beside both");
         assert!(!stale(7));
         assert_eq!(memory_changed(0x1800, 0x1900), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(stale(7), "marked");
         assert!(!stale(7), "taken once");
         assert!(!stale(8));

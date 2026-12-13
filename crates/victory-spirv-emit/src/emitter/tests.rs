@@ -579,6 +579,7 @@ fn buffer_format_d16_packs_and_unpacks_halves() {
         user_data: 0,
         slot: 0,
     }];
+    super::typed_format::force(Some(false)); // the plain (32-bit element) access, not the converting one
     let module = compute_module_with(
         &[
             0xBE84_0300, // s_mov_b32 s4, s0
@@ -596,6 +597,7 @@ fn buffer_format_d16_packs_and_unpacks_halves() {
         8,
         layout,
     );
+    super::typed_format::force(None);
     // One pack per register of the load; the store unpacks each register it
     // reads once: the two channels of a register share the unpack (the
     // optimizer merges the identical `UnpackHalf2x16`s of a block).

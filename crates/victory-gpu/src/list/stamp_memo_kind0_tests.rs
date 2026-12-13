@@ -119,6 +119,7 @@ fn a_remembered_resource_texture_holds_until_retired_remapped_or_the_frame_ends(
     let ptr = mem.expect("a texture").0 as u64;
     crate::target::test_mark_uploaded(key, ptr, 64 * 64 * 4, &desc);
     assert!(crate::target::memory_changed(ptr, ptr + 4096) > 0);
+    std::thread::sleep(std::time::Duration::from_millis(60)); // past the dirty quiet time (`target::dirty`)
     stamp_slot(s.at(4));
     assert_eq!(word6(s.at(4)), 0, "a remapped texture's old slot is not served");
     assert!(!crate::target::is_dirty(key), "the mark was taken by the whole stamp");

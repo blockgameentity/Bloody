@@ -86,7 +86,9 @@ pub(crate) struct Stats {
     published: AtomicU64,
     corrupt: AtomicU64,
     import_failed: AtomicU64,
+    import_transient: AtomicU64,
     capture_failed: AtomicU64,
+    capture_retried: AtomicU64,
     export_failed: AtomicU64,
     key_failed: AtomicU64,
     bytes_read: AtomicU64,
@@ -185,7 +187,7 @@ fn shared(device: &Device) -> Option<&'static Shared> {
 }
 
 /// `pipeline_binary.*` counters for `counters-*.json` (zeros when off).
-pub fn counts() -> [(&'static str, u64); 13] {
+pub fn counts() -> [(&'static str, u64); 15] {
     let s = SHARED.get().and_then(Option::as_ref).map(|s| &s.stats);
     let n = |f: fn(&Stats) -> &AtomicU64| s.map_or(0, |s| f(s).load(Relaxed));
     [
@@ -195,7 +197,9 @@ pub fn counts() -> [(&'static str, u64); 13] {
         ("published", n(|s| &s.published)),
         ("corrupt", n(|s| &s.corrupt)),
         ("import_failed", n(|s| &s.import_failed)),
+        ("import_transient", n(|s| &s.import_transient)),
         ("capture_failed", n(|s| &s.capture_failed)),
+        ("capture_retried", n(|s| &s.capture_retried)),
         ("export_failed", n(|s| &s.export_failed)),
         ("key_failed", n(|s| &s.key_failed)),
         ("bytes_read", n(|s| &s.bytes_read)),
@@ -263,8 +267,12 @@ pub(crate) fn from_store_only(
         }
         Err(why) => {
             shared.stats.import_failed.fetch_add(1, Relaxed);
-            shared.store.remove(&shared.driver, &key);
-            tracing::debug!(%why, "a stored pipeline binary was refused");
+            note_failure("a stored pipeline binary was refused", &why, &shared.stats.import_failed);
+            if keep_on_transient() && transient(&why) {
+                shared.stats.import_transient.fetch_add(1, Relaxed);
+            } else {
+                shared.store.remove(&shared.driver, &key);
+            }
             Ok(None)
         }
     }
@@ -308,6 +316,49 @@ pub(crate) fn create_in(
     )
 }
 
+/// Whether a driver answer is about the driver's state at that moment, not about
+/// the data it was given: `VK_ERROR_UNKNOWN` (the refusal storms of b11..b14) or an
+/// allocation failure. A stored binary refused this way is still good.
+pub(crate) fn transient(why: &str) -> bool {
+    let why = why.to_ascii_lowercase();
+    why.contains("unknown error")
+        || why.contains("error_unknown")
+        || why.contains("allocation has failed")
+        || why.contains("out_of_host_memory")
+        || why.contains("out_of_device_memory")
+}
+
+/// `VICTORY_BINARY_KEEP_ON_TRANSIENT=0` = the old behaviour: any refused import
+/// drops the stored entry (b14: 29 entries the warm had just built were dropped
+/// and recompiled cold, 4-12 s each, during a storm of `VK_ERROR_UNKNOWN`).
+fn keep_on_transient() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BINARY_KEEP_ON_TRANSIENT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `VICTORY_CAPTURE_RETRIES=<n>` (default 2, 0 = old): how many times a capture
+/// create refused for a transient driver state is asked again.
+fn capture_retries() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_CAPTURE_RETRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// Wait before capture retry `attempt` (1-based): `VICTORY_CAPTURE_RETRY_MS` (250) times it.
+fn capture_backoff(attempt: u32) -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("VICTORY_CAPTURE_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250));
+    std::time::Duration::from_millis(ms * u64::from(attempt))
+}
+
+/// Logs the reason of a store failure (it was a `debug!` nobody saw): the first
+/// eight, then powers of two (`n` is the counter just incremented).
+fn note_failure(what: &str, why: &str, n: &AtomicU64) {
+    let n = n.load(Relaxed);
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(n, transient = transient(why), %why, "pipeline binary store: {what}");
+    }
+}
+
 /// The store's decision, device-independent (the CPU tests drive it):
 /// a hit is imported (a refused import drops the entry and compiles); a miss
 /// or a corrupt entry compiles with capture, exports, publishes and always
@@ -318,7 +369,7 @@ pub(crate) fn flow(
     stats: &Stats,
     import: impl FnOnce(Entry, &mut dyn FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
     forget: impl FnOnce(),
-    capture: impl FnOnce(&mut dyn FnMut(*const c_void) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
+    mut capture: impl FnMut(&mut dyn FnMut(*const c_void) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
     export: impl FnOnce(vk::Pipeline) -> Result<Entry, String>,
     publish: impl FnOnce(&Entry) -> Result<bool, String>,
     release: impl FnOnce(vk::Pipeline),
@@ -336,7 +387,14 @@ pub(crate) fn flow(
                 }
                 Err(why) => {
                     stats.import_failed.fetch_add(1, Relaxed);
-                    tracing::debug!(%why, "a stored pipeline binary was refused; compiling");
+                    note_failure("a stored pipeline binary was refused", &why, &stats.import_failed);
+                    if keep_on_transient() && transient(&why) {
+                        // A driver in a bad moment says nothing about the entry: keep
+                        // it, compile this one plainly (no capture: the store already
+                        // holds it) and let the next run import it.
+                        stats.import_transient.fetch_add(1, Relaxed);
+                        return make(p_next, true).map(|p| (p, Outcome::Plain));
+                    }
                     forget();
                 }
             }
@@ -345,12 +403,26 @@ pub(crate) fn flow(
         Lookup::Miss => {}
     }
     stats.misses.fetch_add(1, Relaxed);
-    let captured = capture(&mut |chain| make(chain, false));
+    let mut captured = capture(&mut |chain| make(chain, false));
+    // A capture create refused for the driver's state (b14: 45 of 67 misses ended
+    // `capture_failed`, every refusal `VK_ERROR_UNKNOWN`, so those pipelines were
+    // built plainly and never stored: the next run compiled them cold again).
+    // Ask again after a short wait before giving up on the store.
+    for attempt in 1..=capture_retries() {
+        match &captured {
+            Err(why) if transient(why) => {
+                stats.capture_retried.fetch_add(1, Relaxed);
+                std::thread::sleep(capture_backoff(attempt));
+                captured = capture(&mut |chain| make(chain, false));
+            }
+            _ => break,
+        }
+    }
     let pipelines = match captured {
         Ok(pipelines) => pipelines,
         Err(why) => {
             stats.capture_failed.fetch_add(1, Relaxed);
-            tracing::debug!(%why, "a capture create was refused; compiling plainly");
+            note_failure("a capture create was refused; compiling plainly", &why, &stats.capture_failed);
             return make(p_next, true).map(|p| (p, Outcome::Plain));
         }
     };

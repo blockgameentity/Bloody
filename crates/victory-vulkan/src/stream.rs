@@ -983,7 +983,7 @@ impl Stream {
                 }
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
                 pending.flush(commands);
-                if clamp.run(commands, command_index) {
+                if clamp.run(commands, command_index, dirty) {
                     // The batch bound its own compute pipeline and push
                     // constants: put the title's back.
                     for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {

@@ -94,6 +94,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_WIDE",
+    "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
     "VICTORY_DESC_HEAP",
@@ -118,6 +119,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SPARSE_DIRECT",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
+    // `0`: an `offen`-only access through a structured view (stamped stride > a dword) is bounded by its byte length too (`emitter/load_bounds.rs`).
+    "VICTORY_BOUNDS_STRUCT_OFFEN",
     // `zero`/`vsharp`: an untagged table slot reads 0 / its raw V# instead of the table own bytes (`emitter/untagged.rs`).
     "VICTORY_UNTAGGED",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
@@ -175,6 +178,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VIEW_BOUNDED_LOADS",
     // `1`: accesses through a stamped view or a root parameter check one inline bound, no guard call (`emitter/view_direct.rs`).
     "VICTORY_VIEW_DIRECT",
+    "VICTORY_SOFFSET_RANGE",
+    // `0`: a load through a root-parameter table resolves it by loaded address, not by slot (`emitter/load_bounds.rs`).
+    "VICTORY_BOUNDS_ROOT",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

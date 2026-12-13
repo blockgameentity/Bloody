@@ -33,6 +33,8 @@ pub(crate) struct Record {
     pub lane: &'static str,
     pub pipeline_raw: u64,
     pub what: What,
+    /// The parameter-ring offset of the root tables bound when it ran.
+    pub param_offset: Option<u64>,
 }
 
 #[derive(Default)]
@@ -53,8 +55,15 @@ static LOG: Mutex<Log> = Mutex::new(Log {
 /// each.
 pub(crate) fn collect(seq: u64, lane: &'static str, commands: &[Command], out: &mut Vec<Record>) {
     let mut bound = 0u64;
+    let mut param_offset = None;
     for command in commands {
         match command {
+            Command::PushDescriptorBuffer { offset, .. } => param_offset = Some(*offset),
+            Command::BindDescriptorSets { dynamic_offsets, .. } => {
+                if let Some(&off) = dynamic_offsets.first() {
+                    param_offset = Some(u64::from(off));
+                }
+            }
             Command::BindPipeline { point, pipeline, .. }
                 if *point == handles::compute() =>
             {
@@ -65,12 +74,14 @@ pub(crate) fn collect(seq: u64, lane: &'static str, commands: &[Command], out: &
                 lane,
                 pipeline_raw: bound,
                 what: What::Direct([*x, *y, *z]),
+                param_offset,
             }),
             Command::DispatchIndirect { buffer, offset } => out.push(Record {
                 seq,
                 lane,
                 pipeline_raw: bound,
                 what: What::Indirect { buffer: *buffer, offset: *offset },
+                param_offset,
             }),
             _ => {}
         }
@@ -168,7 +179,11 @@ pub(crate) fn format_line(
 }
 
 /// The `dispatch order` section for the records taken at present.
-pub(crate) fn format_section(records: &[Record], values: &BTreeMap<u64, u64>) -> String {
+pub(crate) fn format_section(
+    records: &[Record],
+    values: &BTreeMap<u64, u64>,
+    tables: &std::collections::HashMap<u64, [u64; 3]>,
+) -> String {
     let mut out = format!("dispatch order ({}):\n", records.len());
     for (n, rec) in records.iter().enumerate() {
         let label = super::pipeline_label(rec.pipeline_raw);
@@ -178,6 +193,9 @@ pub(crate) fn format_section(records: &[Record], values: &BTreeMap<u64, u64>) ->
             What::Direct(_) => None,
         };
         out.push_str(&format_line(n, rec, label.as_deref(), values.get(&rec.seq).copied(), indirect));
+        if let Some(l) = label.as_deref() {
+            out.push_str(&super::views::for_param(l, rec.param_offset, tables));
+        }
     }
     out
 }
@@ -217,7 +235,7 @@ mod tests {
     #[test]
     fn lines_show_lane_value_label_and_counts() {
         let _serial = crate::test_serial::lock();
-        let rec = Record { seq: 7, lane: "direct", pipeline_raw: 9, what: What::Direct([160, 90, 1]) };
+        let rec = Record { seq: 7, lane: "direct", pipeline_raw: 9, what: What::Direct([160, 90, 1]), param_offset: None };
         assert_eq!(
             format_line(2, &rec, Some("compute:CS_X"), Some(1234), None),
             "  #2 sub=7 lane=direct tl=1234 compute:CS_X 160x90x1\n"
@@ -234,6 +252,7 @@ mod tests {
             lane: "compute",
             pipeline_raw: 1,
             what: What::Indirect { buffer: handles::buffer(0), offset: 0x10 },
+            param_offset: None,
         };
         let known = format_line(0, &rec, Some("c"), Some(5), Some((0xf000, Some([720, 1, 0]))));
         assert!(known.ends_with("off=0x10 addr=0xf000 words=[720,1,0]\n"), "{known}");

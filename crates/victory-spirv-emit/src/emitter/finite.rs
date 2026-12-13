@@ -317,6 +317,34 @@ pub fn wide() -> bool {
     enabled() && std::env::var_os("VICTORY_LIFT_LEGACY_WIDE").is_some_and(|v| v == "1")
 }
 
+/// `VICTORY_LEGACY_ASSUME_FINITE` (default off, keyed in both shader caches): for a legacy
+/// multiply the lattice cannot prove, `1` emits `a * c + 0.0` and `2` the plain `a * c`, as if
+/// neither factor could be an infinity or a NaN. **Not bit-exact**: it differs from the console
+/// only when a zero faces an infinity or a NaN (the console's `+0.0`, here a NaN) and, for a
+/// denormal factor, in the console's flush. `1` keeps the sign of every zero. The exact
+/// expansion costs ~3 extra ALU instructions per multiply on NVIDIA (two compares, an or, a
+/// select); the title's HLSL `*` is `v_mul_legacy_f32` everywhere (873 of them in
+/// `PS_Textured_Eight`, ~650 of which nothing proves), so this is the A/B for what exactness costs.
+pub fn assume_finite() -> u8 {
+    if !enabled() {
+        return 0;
+    }
+    match std::env::var("VICTORY_LEGACY_ASSUME_FINITE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    }
+}
+
+/// [`lift_of`] / [`lift_wide`]'s answer, with [`assume_finite`] applied to what stayed `No`.
+pub(crate) fn assume(lift: Lift) -> Lift {
+    match (lift, assume_finite()) {
+        (Lift::No, 1) => Lift::AddZero,
+        (Lift::No, 2) => Lift::Plain,
+        (other, _) => other,
+    }
+}
+
 /// The two operands of one legacy product read the same register.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Same {

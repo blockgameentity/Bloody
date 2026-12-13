@@ -105,3 +105,30 @@ fn a_blocking_fence_wait_wakes_in_microseconds_and_not_in_a_poll_tick() {
     let median = lat[lat.len() / 2];
     assert!(median < Duration::from_micros(300), "median wake {median:?}");
 }
+
+/// `SetEventOnCompletion` counts the events it must wait for (value not reached) apart from the
+/// ones it can set at once, and the wait of the first is measured when the fence reaches them:
+/// how a run tells whether the title waits on its own fences (`fence.*` in `counters-*.json`).
+#[test]
+fn title_event_waits_are_counted_and_timed() {
+    let _serial = crate::test_serial::lock();
+    let get = |name: &str| counts().iter().find(|(n, _)| *n == name).map(|(_, v)| *v).unwrap();
+    let names = ["event_ready", "event_pending", "event_told", "event_wait_us"];
+    let before = names.map(get);
+    let mut f = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), 2, 0, &FENCE_IIDS[0], &mut f), S_OK);
+    let register = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+    // Already reached: set at once, nothing to wait for.
+    assert_eq!(register(f, 2, 0x10 as *mut c_void), S_OK);
+    // Not reached: parked until the fence moves.
+    assert_eq!(register(f, 5, 0x20 as *mut c_void), S_OK);
+    assert_eq!(register(f, 7, 0x30 as *mut c_void), S_OK);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    set(f, 5);
+    let after = names.map(get);
+    assert_eq!(after[0] - before[0], 1);
+    assert_eq!(after[1] - before[1], 2);
+    assert_eq!(after[2] - before[2], 1, "only the value-5 waiter was reached");
+    assert!(after[3] - before[3] >= 5_000, "its wait is timed from the registration");
+    assert!(get("event_wait_max_us") >= 5_000);
+}

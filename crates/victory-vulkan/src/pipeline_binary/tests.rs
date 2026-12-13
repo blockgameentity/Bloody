@@ -149,6 +149,48 @@ fn a_refused_import_forgets_the_entry_and_recaptures() {
 }
 
 #[test]
+fn a_transient_refusal_is_told_from_a_bad_binary() {
+    assert!(transient("vkCreateGraphicsPipelines: An unknown error has occurred, due to an implementation or application bug"));
+    assert!(transient("vkCreatePipelineBinariesKHR (import): VK_ERROR_UNKNOWN"));
+    assert!(transient("vkCreateGraphicsPipelines: A host memory allocation has failed"));
+    assert!(!transient("import refused"));
+    assert!(!transient("vkCreatePipelineBinariesKHR (import): VK_ERROR_INCOMPATIBLE_DRIVER"));
+}
+
+#[test]
+fn a_transient_import_refusal_keeps_the_entry_and_compiles_plainly() {
+    let steps = RefCell::new(Vec::new());
+    let stats = Stats::default();
+    let mut make = |chain: *const c_void, cached: bool| {
+        steps.borrow_mut().push(Step::Make(chain as usize, cached));
+        if chain == IMPORTED { Err("vkCreateGraphicsPipelines: An unknown error has occurred".to_owned()) } else { Ok(pipe(3)) }
+    };
+    let result = flow(
+        Lookup::Hit(entry()),
+        &stats,
+        |_, make| {
+            steps.borrow_mut().push(Step::Import);
+            make(IMPORTED, false)
+        },
+        || steps.borrow_mut().push(Step::Forget),
+        |capture| capture(CAPTURE),
+        |_| Ok(entry()),
+        |_| Ok(true),
+        |_| {},
+        &mut make,
+        ORIGINAL,
+    );
+    assert_eq!(result, Ok((pipe(3), Outcome::Plain)));
+    assert_eq!(
+        steps.into_inner(),
+        vec![Step::Import, Step::Make(IMPORTED as usize, false), Step::Make(ORIGINAL as usize, true)],
+        "no Forget, no capture: the stored binary stays"
+    );
+    assert_eq!((stats.import_failed.load(Relaxed), stats.import_transient.load(Relaxed)), (1, 1));
+    assert_eq!(stats.misses.load(Relaxed), 0);
+}
+
+#[test]
 fn a_corrupt_entry_counts_and_recaptures() {
     let (result, _, stats) = run(Case {
         lookup: Lookup::Corrupt(Corrupt::Checksum),
@@ -158,6 +200,33 @@ fn a_corrupt_entry_counts_and_recaptures() {
     });
     assert_eq!(result, Ok((pipe(2), Outcome::Published)));
     assert_eq!((stats.corrupt.load(Relaxed), stats.misses.load(Relaxed)), (1, 1));
+}
+
+#[test]
+fn a_transient_capture_refusal_is_asked_again_and_then_published() {
+    let steps = RefCell::new(Vec::new());
+    let stats = Stats::default();
+    let mut calls = 0;
+    let mut make = |chain: *const c_void, cached: bool| {
+        steps.borrow_mut().push(Step::Make(chain as usize, cached));
+        calls += 1;
+        if calls == 1 { Err("vkCreateGraphicsPipelines: An unknown error has occurred".to_owned()) } else { Ok(pipe(2)) }
+    };
+    let result = flow(
+        Lookup::Miss,
+        &stats,
+        |_, _| unreachable!("a miss"),
+        || {},
+        |capture| capture(CAPTURE),
+        |_| Ok(entry()),
+        |_| Ok(true),
+        |_| steps.borrow_mut().push(Step::Release),
+        &mut make,
+        ORIGINAL,
+    );
+    assert_eq!(result, Ok((pipe(2), Outcome::Published)));
+    assert_eq!(stats.capture_retried.load(Relaxed), 1);
+    assert_eq!(stats.capture_failed.load(Relaxed), 0);
 }
 
 #[test]

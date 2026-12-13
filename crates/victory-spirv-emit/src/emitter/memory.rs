@@ -337,7 +337,7 @@ pub(super) enum AccessBase {
 
 /// Resolves a descriptor's source to a direct root-parameter address or a
 /// descriptor-table slot address.
-fn first_access_base(source: &Source, scalar: &[(Site, Address)]) -> Option<AccessBase> {
+pub(super) fn first_access_base(source: &Source, scalar: &[(Site, Address)]) -> Option<AccessBase> {
     source.leaves().into_iter().find_map(|leaf| match leaf {
         Source::Built { address, .. } => Some(AccessBase::Direct(*address)),
         Source::Loaded { load, .. } => scalar

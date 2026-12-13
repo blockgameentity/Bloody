@@ -896,6 +896,7 @@ pub use linked::precompile as library_precompile;
 pub mod async_make;
 mod async_pool;
 mod known_hot;
+pub(crate) mod slow_list;
 mod lane_borrow;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;

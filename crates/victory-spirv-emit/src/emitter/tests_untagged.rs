@@ -128,3 +128,32 @@ fn the_view_direct_path_has_the_untagged_branch_too() {
     assert_ne!(table, vsharp);
     assert_ne!(zero, vsharp);
 }
+
+fn build(mode: Mode, root: RootType) -> Vec<u8> {
+    force(Some(mode));
+    super::load_bounds::force(Some(false));
+    super::smem_bounds::force(Some(super::smem_bounds::SmemMode::Off));
+    let mut l = layout();
+    l[0].root = root;
+    let mut p = program(8, LOAD_OFFEN);
+    if root == RootType::Descriptor {
+        p[3] = 0xBE85_0301; // s5 = s1: a root descriptor's high half is read
+    }
+    let m = super::tests_ptr::with_ptr_check(false, || compute_module_with(&p, 8, l));
+    force(None);
+    m
+}
+
+#[test]
+fn auto_is_zero_for_a_descriptor_table_root() {
+    let mut mem = Mem::new(true, 64, 0);
+    sim::run_hooked(&build(Mode::Auto, RootType::Table), &[], &mut mem);
+    assert_eq!(mem.stores, vec![(SINK, 0)]);
+    assert_eq!(build(Mode::Auto, RootType::Table), build(Mode::Zero, RootType::Table));
+}
+
+#[test]
+fn auto_keeps_the_table_base_when_the_table_is_a_root_descriptor() {
+    assert_eq!(build(Mode::Auto, RootType::Descriptor), build(Mode::Table, RootType::Descriptor));
+    assert_ne!(build(Mode::Auto, RootType::Descriptor), build(Mode::Zero, RootType::Descriptor));
+}

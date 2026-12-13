@@ -64,7 +64,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         "frame={frame} shown={shown_str} passes={} draws={total_draws} dispatches={dispatches}\n",
         passes.len()
     ));
-    out.push_str(&super::dispatches::format_section(&dispatch_log, &dispatch_values));
+    out.push_str(&super::dispatches::format_section(&dispatch_log, &dispatch_values, &st.root_tables));
     out.push_str(&preview::audit_material_chain(
         &passes,
         &st.root_constants_slot4,
@@ -160,6 +160,9 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 "  {}x {}({}x{}{range}) param={off_str}{rc4_str} {pipe_str}\n",
                 times, k.kind, k.count, k.instances
             ));
+            if let Some(meta) = pipes.get(&k.pipeline_raw) {
+                out.push_str(&super::views::for_param(&meta.label, off, &st.root_tables));
+            }
             if k.kind == "draw_indexed"
                 && let Some(preview) = draw_inputs.get(&(k.count, k.first_index, k.vertex_offset))
             {

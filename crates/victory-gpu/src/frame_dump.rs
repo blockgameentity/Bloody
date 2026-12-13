@@ -23,6 +23,7 @@ mod image;
 mod order;
 mod rects;
 mod view;
+mod views;
 use view::{refresh_view, view_note};
 mod passes;
 mod plan;

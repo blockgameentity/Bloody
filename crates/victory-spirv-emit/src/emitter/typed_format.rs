@@ -1,4 +1,4 @@
-//! `VICTORY_TYPED_FORMAT=1`: MUBUF `buffer_{load,store}_format_*` (and the `d16` forms) through a
+//! `VICTORY_TYPED_FORMAT` (default on, `=0` = the old 32-bit element access): MUBUF `buffer_{load,store}_format_*` (and the `d16` forms) through a
 //! table view convert by the view's own data format.
 //!
 //! A MUBUF typed access names no format: the V# does, and the translator used to take every
@@ -48,10 +48,10 @@ pub(crate) fn force(on: Option<bool>) {
     FORCE.with(|f| f.set(on));
 }
 
-/// Whether the switch is on (`VICTORY_TYPED_FORMAT=1`; default off until a live run shows which
-/// formats the title's typed views have).
+/// Whether the switch is on (`VICTORY_TYPED_FORMAT`, default on; `=0` off. The title's typed views include
+/// R8, R16 and R16G16 ones.)
 pub(crate) fn enabled() -> bool {
-    FORCE.with(Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_TYPED_FORMAT").is_some_and(|v| v == "1"))
+    FORCE.with(Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_TYPED_FORMAT").is_none_or(|v| v != "0"))
 }
 
 /// What one typed access does with its register(s).
@@ -166,7 +166,7 @@ impl Emitter<'_> {
         let w1 = self.load_reg_i32(b, Reg::V(reg.wrapping_add(1)));
         let w1 = b.bitcast(u32_, w1);
         let w0 = b.shift_right_logical(u32_, w0, shift);
-        let vals: Vec<Id> = (0..n).map(|k| self.typed_decode(b, p, [w0, w1], k)).collect();
+        let vals: Vec<Id> = (0..n).map(|k| self.call_typed_dec(b, k, p.code, [w0, w1])).collect();
         if !a.d16 {
             for (k, &v) in vals.iter().enumerate() {
                 self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), v);
@@ -228,7 +228,7 @@ impl Emitter<'_> {
         let is_float = self.kind_is(b, p.kind, FLOAT);
         let is_sint = self.kind_is(b, p.kind, SINT);
         let (zero, all) = (b.constant_u32(0), b.constant_u32(!0));
-        let (mut v, mut m) = ([zero; 2], [zero; 2]);
+        let mut acc = b.composite_construct(self.types.u32_4, &[zero; 4]);
         for k in 0..n {
             let reg = Reg::V(a.reg.wrapping_add(if a.d16 { (k / 2) as u8 } else { k as u8 }));
             let raw = self.load_reg_i32(b, reg);
@@ -252,41 +252,62 @@ impl Emitter<'_> {
                 [raw, raw]
             };
             let _ = is_float;
-            let field = self.typed_encode(b, p, fu, k);
-            let (second, off, bits) = self.field_of(b, p, k);
-            let kc = b.constant_u32(k as u32);
-            let present = b.ult(bool_, kc, p.cnt);
-            let mask = self.mask_of(b, bits);
-            let (placed, mplaced) = (b.shift_left(u32_, field, off), b.shift_left(u32_, mask, off));
-            let not_second = b.logical_not(bool_, second);
-            for (d, here) in [(0, b.logical_and(bool_, present, not_second)), (1, b.logical_and(bool_, present, second))] {
-                let add_v = b.select(u32_, here, placed, zero);
-                let add_m = b.select(u32_, here, mplaced, zero);
-                v[d] = b.bitwise_or(u32_, v[d], add_v);
-                m[d] = b.bitwise_or(u32_, m[d], add_m);
-            }
+            acc = self.call_typed_enc(b, k, p.code, fu, acc);
         }
+        let [v0, m0, v1, m1] = [0, 1, 2, 3].map(|i| b.composite_extract(u32_, acc, i));
+        let (mut v, mut m) = ([v0, v1], [m0, m1]);
         let _ = all;
         v[0] = b.shift_left(u32_, v[0], shift);
         m[0] = b.shift_left(u32_, m[0], shift);
-        self.typed_store_dword(b, a.base_u64, aligned, m[0], v[0])?;
-        // Dword 1 of an 8-byte element, when a named channel reaches it.
-        let has = b.inotequal(bool_, m[1], zero);
-        let go_if = b.logical_and(bool_, is8, has);
+        // One store body for both element dwords (a loop of at most two rounds keeps one copy of
+        // the guarded store / atomic code); dword 1 only for an 8-byte element a named channel reaches.
+        let index = self.new_variable(b, u32_);
+        b.store(index, zero);
+        self.flush_and_clear_ssa(b);
+        let (header, body, cont, done) =
+            (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+        let (header_at, body_at, cont_at, done_at) = (b.at(header), b.at(body), b.at(cont), b.at(done));
+        b.branch(header_at);
+        b.label(header);
+        self.block = header;
+        let i = b.load(u32_, index);
+        let two = b.constant_u32(2);
+        let more = b.ult(bool_, i, two);
+        b.loop_merge(done_at, cont_at, 0);
+        b.branch_conditional(more, body_at, done_at);
+        b.label(body);
+        self.block = body;
+        let one = b.constant_u32(1);
+        let second = b.iequal(bool_, i, one);
+        let mask = b.select(u32_, second, m[1], m[0]);
+        let val = b.select(u32_, second, v[1], v[0]);
+        let four = b.constant_u32(4);
+        let step = b.shift_left(u32_, i, two);
+        let at = b.iadd(u32_, aligned, step);
+        let has = b.inotequal(bool_, mask, zero);
+        let first = b.logical_not(bool_, second);
+        let reach = b.logical_or(bool_, first, is8);
+        let active = b.logical_and(bool_, has, reach);
         self.flush_and_clear_ssa(b);
         let (go, skip) = (b.reserve_label().label, b.reserve_label().label);
         let (go_at, skip_at) = (b.at(go), b.at(skip));
         b.selection_merge(skip_at, 0);
-        b.branch_conditional(go_if, go_at, skip_at);
+        b.branch_conditional(active, go_at, skip_at);
         b.label(go);
         self.block = go;
-        let four = b.constant_u32(4);
-        let next = b.iadd(u32_, aligned, four);
-        self.typed_store_dword(b, a.base_u64, next, m[1], v[1])?;
+        self.typed_store_dword(b, a.base_u64, at, mask, val)?;
         self.flush_and_clear_ssa(b);
         b.branch(skip_at);
         b.label(skip);
         self.block = skip;
+        b.branch(cont_at);
+        b.label(cont);
+        self.block = cont;
+        let next = b.iadd(u32_, i, one);
+        b.store(index, next);
+        b.branch(header_at);
+        b.label(done);
+        self.block = done;
         let _ = inst;
         Ok(())
     }

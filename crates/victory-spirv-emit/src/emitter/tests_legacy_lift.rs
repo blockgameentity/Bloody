@@ -379,3 +379,59 @@ fn wide_lift_still_refuses_what_it_cannot_prove() {
         assert!(float_bits_eq(got, expansion(fa, fc).to_bits()), "{a:?} * {c:?}: got {got:#x}");
     }
 }
+
+/// `VICTORY_LEGACY_ASSUME_FINITE=<mode>` on for the rest of this test's process.
+fn assume_on(mode: &str) {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LEGACY_ASSUME_FINITE", mode) };
+}
+
+/// A zero facing an infinity or a NaN: the one pair the assumption gets wrong.
+fn zero_meets_nonfinite(a: f32, c: f32) -> bool {
+    (a == 0.0 && !c.is_finite()) || (c == 0.0 && !a.is_finite())
+}
+
+#[test]
+fn assume_finite_one_matches_the_reference_where_the_assumption_holds() {
+    assume_on("1");
+    let vals = values();
+    let (mut bad, mut lifted) = (Vec::new(), 0);
+    for &x in &vals {
+        for &y in &vals {
+            let (got, plain, fa, fc) = run_mul(Kind::Unknown(x), Kind::Unknown(y));
+            lifted += usize::from(plain);
+            if !plain {
+                bad.push(format!("{x:#x} * {y:#x}: nothing proven, not lifted"));
+            }
+            let want = mul_legacy(fa, fc).to_bits();
+            if !zero_meets_nonfinite(fa, fc) && !denormal_involved(fa, fc) && !float_bits_eq(got, want) {
+                bad.push(format!("{x:#x} * {y:#x}: got {got:#x} want {want:#x}"));
+            }
+        }
+    }
+    assert!(lifted > 100, "unknown products lift: {lifted}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn assume_finite_two_is_the_plain_product() {
+    assume_on("2");
+    let vals = values();
+    let mut bad = Vec::new();
+    for &x in &vals {
+        for &y in &vals {
+            let (got, plain, fa, fc) = run_mul(Kind::Unknown(x), Kind::Unknown(y));
+            if !plain || !float_bits_eq(got, (fa * fc).to_bits()) {
+                bad.push(format!("{x:#x} * {y:#x}: plain={plain} got {got:#x} want {:#x}", (fa * fc).to_bits()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn assume_finite_unset_keeps_the_expansion_for_unknown_operands() {
+    let (got, plain, fa, fc) = run_mul(Kind::Unknown(0x7f80_0000), Kind::Unknown(0));
+    assert!(!plain);
+    assert_eq!(got, expansion(fa, fc).to_bits());
+}
