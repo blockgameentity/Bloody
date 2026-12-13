@@ -136,6 +136,8 @@ fn a_region_no_lane_enters_is_skipped() {
 fn a_split_wave64_workgroup_skips_only_when_the_whole_wave_is_outside() {
     // SAFETY: as `set_switch`.
     unsafe { std::env::set_var("ARCHDIFF_NO_UB", "1") };
+    // The old split plan: the narrow lane plan (default since 2026-12-14) has its own skip rule.
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT_LOOPS", "0") };
     for lanes in [20u32, 40] {
         let program = program(true, lanes, 64);
         set_switch(true);

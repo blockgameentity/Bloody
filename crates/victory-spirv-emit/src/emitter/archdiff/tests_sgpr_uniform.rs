@@ -154,6 +154,9 @@ fn a_wave64_bit_loop_matches_on_a_64_lane_host() {
 #[test]
 fn a_split_wave64_bit_loop() {
     no_ub();
+    // The old split plan: the narrow lane plan (default since 2026-12-14) covers this loop.
+    // SAFETY: as `set_switch`.
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT_LOOPS", "0") };
     set_switch(true);
     let both = wave64_loop(40);
     spirv_val(&both, 32);

@@ -83,6 +83,8 @@ fn a_half_with_no_lane_in_exec_leaves_a_scalar_bit_loop() {
 fn without_the_peephole_the_empty_half_does_not_leave() {
     // SAFETY: as above.
     unsafe { std::env::set_var("VICTORY_READFIRST_MOV", "0") };
+    // The narrow lane plan (default since 2026-12-14) fixes the empty half on its own: test the old plan.
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT_LOOPS", "0") };
     let v = verdict(32);
     assert!(!matches!(v, WgVerdict::Match { .. }), "{v:?}");
 }

@@ -98,12 +98,14 @@ pub(crate) fn several_waves(program: &NativeProgram) -> bool {
     matches!(&program.io, StageIo::Cs(cs) if cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() > wave::CONSOLE_WAVE)
 }
 
-/// `VICTORY_LANE_EXACT_LOOPS=1` (keyed, off): a program with loops gets the exact plan too, its
+/// `VICTORY_LANE_EXACT_LOOPS=1|narrow` (keyed, default `narrow` since 2026-12-14; `=0` = old): a program
+/// with loops gets the exact plan too (b39d/b43: the only runs with a lit HDR target had it; b42 without
+/// it: tiled lighting ambient-only, ~1e-4). Its
 /// exchange sites judged by control dependence ([`control_uniform`]) instead of "outside every
 /// cycle". `tests_ray_chain.rs`: `CS_GenerateRayBinOffsets` (c92d, d523) is an 8-trip uniform loop
 /// around divergent inner loops; the old default gave it half-wave sums and scans.
 pub fn loops_wanted() -> bool {
-    std::env::var("VICTORY_LANE_EXACT_LOOPS").is_ok_and(|v| matches!(v.as_str(), "1" | "narrow"))
+    !matches!(std::env::var("VICTORY_LANE_EXACT_LOOPS").as_deref(), Ok("0" | "off"))
 }
 
 /// `VICTORY_LANE_EXACT_LOOPS=narrow` (keyed): the loops plan, but the whole workgroup enters a
@@ -112,7 +114,7 @@ pub fn loops_wanted() -> bool {
 /// it after one exchange of the halves' counts, as the console's wave does. `=1` enters every
 /// region with every invocation, so a workgroup past the end of the work walks the whole program.
 pub fn narrow() -> bool {
-    std::env::var("VICTORY_LANE_EXACT_LOOPS").is_ok_and(|v| v == "narrow")
+    !matches!(std::env::var("VICTORY_LANE_EXACT_LOOPS").as_deref(), Ok("0" | "off" | "1"))
 }
 
 /// Per block: every invocation of the workgroup runs it the same number of times, in the same
