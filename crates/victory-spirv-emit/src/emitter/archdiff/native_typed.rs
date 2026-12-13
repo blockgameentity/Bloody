@@ -165,6 +165,9 @@ impl Native<'_> {
         if let Ok(true) = self.half_lane(name, v) {
             return Ok(true);
         }
+        if let Ok(true) = self.fma_mix_lane(name, v) {
+            return Ok(true);
+        }
         if super::native_cube::CUBE.contains(&name) && self.cube_lane(name, v)? {
             return Ok(true);
         }

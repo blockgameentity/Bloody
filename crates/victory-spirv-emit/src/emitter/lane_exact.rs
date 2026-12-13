@@ -72,7 +72,16 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
 /// cycle". `tests_ray_chain.rs`: `CS_GenerateRayBinOffsets` (c92d, d523) is an 8-trip uniform loop
 /// around divergent inner loops; the old default gave it half-wave sums and scans.
 pub fn loops_wanted() -> bool {
-    std::env::var("VICTORY_LANE_EXACT_LOOPS").is_ok_and(|v| v == "1")
+    std::env::var("VICTORY_LANE_EXACT_LOOPS").is_ok_and(|v| matches!(v.as_str(), "1" | "narrow"))
+}
+
+/// `VICTORY_LANE_EXACT_LOOPS=narrow` (keyed): the loops plan, but the whole workgroup enters a
+/// `s_cbranch_execz` region only where the region holds an exchange (or a whole-wave section),
+/// and there the branch is the wave's (`exact_regions`): a workgroup with no lane in EXEC skips
+/// it after one exchange of the halves' counts, as the console's wave does. `=1` enters every
+/// region with every invocation, so a workgroup past the end of the work walks the whole program.
+pub fn narrow() -> bool {
+    std::env::var("VICTORY_LANE_EXACT_LOOPS").is_ok_and(|v| v == "narrow")
 }
 
 /// Per block: every invocation of the workgroup runs it the same number of times, in the same

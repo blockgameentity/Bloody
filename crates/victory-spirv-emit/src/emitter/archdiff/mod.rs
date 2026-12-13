@@ -44,6 +44,8 @@ mod tests_ref_modifiers;
 mod tests_ref_more;
 mod tests_hazard;
 mod tests_ray_chain;
+mod tests_exact_cost;
+mod tests_exact_ab;
 mod tests_wave_split;
 mod tests_xchg_banks;
 mod tests_cfg_ab;

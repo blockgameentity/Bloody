@@ -115,25 +115,52 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> 
     }
     let all = vec![true; p.blocks.len()];
     let full = structure::structure_with(p, true);
-    if std::env::var("VICTORY_EXACT_REGIONS").map_or(true, |v| v != "1") {
-        return full.map(|st| exact_wave_skips(program, p, st, &all));
+    // `VICTORY_LANE_EXACT_LOOPS=narrow` takes the regions rule below and makes the wave's skip of
+    // each region it must enter (`lane_exact::narrow`).
+    let narrow = super::lane_exact::narrow();
+    if !narrow && std::env::var("VICTORY_EXACT_REGIONS").map_or(true, |v| v != "1") {
+        return full.map(|st| exact_wave_skips(program, p, st, &all, false));
     }
     let Ok(full) = full else { return full };
-    let sites = exchange_sites(p, io);
+    let was = LaneXchg::analyze_exact(program, p, &full, 0, false).uniform;
+    let mut sites = exchange_sites(p, io);
+    // `narrow`: a site outside every uniform point makes no exchange at all (the old answer
+    // stands there), so it does not need its region entered by the whole workgroup.
+    if narrow {
+        sites.retain(|&(b, _)| was.get(b).copied().unwrap_or(false));
+    }
+    // A region that switches to whole-wave mode is entered (or skipped by the wave) as well.
+    let ww = if narrow { super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip } else { Vec::new() };
     let no_skip: Vec<bool> = (0..p.blocks.len())
         .map(|b| {
             structure::mask_skip(p, b) && {
                 let victory_shader::ir::Exit::Branch { taken, .. } = p.blocks[b].exit else { return false };
                 let (from, to) = (p.blocks[b].offset, p.blocks[taken].offset);
-                sites.iter().any(|&(_, at)| at > from && at < to)
+                ww.get(b).copied().unwrap_or(false) || sites.iter().any(|&(_, at)| at > from && at < to)
             }
         })
         .collect();
-    let Ok(partial) = structure::structure_keeping(p, no_skip.clone()) else { return Ok(exact_wave_skips(program, p, full, &all)) };
-    let was = LaneXchg::analyze_exact(program, p, &full, 0, false).uniform;
-    let now = LaneXchg::analyze_exact(program, p, &partial, 0, false).uniform;
+    let Ok(partial) = structure::structure_keeping(p, no_skip.clone()) else { return Ok(exact_wave_skips(program, p, full, &all, false)) };
+    let now =LaneXchg::analyze_exact(program, p, &partial, 0, false).uniform;
     let kept = sites.iter().all(|&(b, _)| !was.get(b).copied().unwrap_or(false) || now.get(b).copied().unwrap_or(false));
-    Ok(if kept { exact_wave_skips(program, p, partial, &no_skip) } else { exact_wave_skips(program, p, full, &all) })
+    if std::env::var_os("VICTORY_LANE_EXACT_TRACE").is_some() {
+        let lost: Vec<String> = sites
+            .iter()
+            .filter(|&&(b, _)| was.get(b).copied().unwrap_or(false) && !now.get(b).copied().unwrap_or(false))
+            .map(|&(b, at)| format!("block {b} @{at:#x}"))
+            .collect();
+        eprintln!(
+            "lane-exact regions: {} sites, {} regions entered of {} skips, kept={kept}, sites no longer uniform: {lost:?}",
+            sites.len(),
+            no_skip.iter().filter(|&&n| n).count(),
+            (0..p.blocks.len()).filter(|&b| structure::mask_skip(p, b)).count()
+        );
+    }
+    Ok(if kept {
+        exact_wave_skips(program, p, partial, &no_skip, narrow)
+    } else {
+        exact_wave_skips(program, p, full, &all, false)
+    })
 }
 
 /// The exact plan's entered regions that switch to whole-wave mode (`whole_wave.rs`), skipped
@@ -142,8 +169,21 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> 
 /// uniform as when every invocation entered it (`analyze_exact` reads such a branch as uniform),
 /// and a wave with no lane in EXEC no longer runs the whole-wave section. `no_skip`: the
 /// regions `st` enters.
-fn exact_wave_skips(program: &NativeProgram, p: &Program, st: Structured, no_skip: &[bool]) -> Structured {
-    let plan = super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip;
+fn exact_wave_skips(program: &NativeProgram, p: &Program, st: Structured, no_skip: &[bool], narrow: bool) -> Structured {
+    // `narrow`: every region `st` enters is a candidate (it holds an exchange), not only the
+    // whole-wave ones: a workgroup with no lane in EXEC skips it after one exchange of counts.
+    // Not inside a loop: there the exchange would be paid per trip, and the region is entered by
+    // the workgroups that reached the loop anyway.
+    let whole = super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip;
+    let plan = if narrow {
+        let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
+        let cyc = super::lds_barrier::blocks_in_cycles(succ.len(), &succ);
+        (0..p.blocks.len())
+            .map(|b| whole.get(b).copied().unwrap_or(false) || (no_skip.get(b).copied().unwrap_or(false) && !cyc[b]))
+            .collect()
+    } else {
+        whole
+    };
     if !plan.iter().any(|&w| w) {
         return st;
     }

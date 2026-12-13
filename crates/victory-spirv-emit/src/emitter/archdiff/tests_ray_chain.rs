@@ -49,7 +49,11 @@ fn lane_exact_loops_census() {
     let (Some(data), Some(max)) = (archive::open(), std::env::var("ARCHDIFF_LOOPS_CENSUS").ok().and_then(|v| v.parse::<usize>().ok())) else { return };
     let set = |on: bool| {
         // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("VICTORY_LANE_EXACT_LOOPS", if on { "1" } else { "0" }) }
+        unsafe {
+            // `ARCHDIFF_LOOPS_MODE=narrow` censuses the narrow plan instead.
+            let mode = std::env::var("ARCHDIFF_LOOPS_MODE").unwrap_or_else(|_| "1".into());
+            std::env::set_var("VICTORY_LANE_EXACT_LOOPS", if on { mode.as_str() } else { "0" })
+        }
     };
     let (mut total, mut changed, mut bad) = (0, 0, 0);
     for e in archive::compute(&data, "", usize::MAX) {
