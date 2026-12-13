@@ -706,6 +706,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // on a Vulkan target, and a bisect with it measured nothing.
         let skipped = crate::pipeline::is_skipped(pipeline);
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
+        crate::settled_movie::note_bind_for_movie(shaders.iter().map(|s| (s.stage, s.hash())));
         // `VICTORY_LOOP_LIMIT_COUNT=1`: name every bound program's bucket for `loop limit hit: <hash> <name> N`.
         if victory_vulkan::mesh_probe::loop_limit_count() {
             for s in shaders.iter() {

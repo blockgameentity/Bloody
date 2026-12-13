@@ -38,6 +38,11 @@ pub struct LitWorld {
     pub degenerate: Vec<String>,
     /// `--dump-at 60,90`: `(at-60, its score line)` per timed dump folder.
     pub at: Vec<(String, String)>,
+    /// A Bink movie frame (`PS_Bink*` drawn, G-buffer empty): the numbers are not the world's.
+    pub movie: bool,
+    /// `final` is the largest target because the presented one is not a dumped pass (it is the
+    /// swapchain source; `shown.png` holds it): read `final` as the UI composite then.
+    pub final_is_largest: bool,
 }
 
 fn has(row: &Row, needles: &[&str]) -> bool {
@@ -84,14 +89,22 @@ fn fallback(rows: &[Row], found: &mut Vec<(&'static str, usize)>) {
 }
 
 pub fn from_rows(frame: Option<u64>, rows: &[Row]) -> Option<LitWorld> {
+    from_rows_shown(frame, rows, &[])
+}
+
+/// [`from_rows`] with the addresses the run showed: `final` is the presented target when a row
+/// writes one, else the largest.
+pub fn from_rows_shown(frame: Option<u64>, rows: &[Row], shown: &[String]) -> Option<LitWorld> {
     if rows.is_empty() {
         return None;
     }
     let max_area = rows.iter().map(area).max()?;
-    let final_idx = rows.iter().rev().find(|r| area(r) == max_area)?.idx;
+    let largest = rows.iter().rev().find(|r| area(r) == max_area)?.idx;
+    let presented = crate::lit_shown::presented_idx(rows, shown, MIN_AREA);
+    let final_idx = presented.unwrap_or(largest);
     let mut found: Vec<(&'static str, usize)> = rows.iter().filter_map(|r| class(r, final_idx).map(|c| (c, r.idx))).collect();
     fallback(rows, &mut found);
-    let scores = ["gbuffer", "lit", "post", "composite", "final"]
+    let scores: Vec<Score> = ["gbuffer", "lit", "post", "composite", "final"]
         .into_iter()
         .map(|name| {
             let mine: Vec<&Row> = found.iter().filter(|f| f.0 == name).filter_map(|f| rows.iter().find(|r| r.idx == f.1)).collect();
@@ -117,7 +130,9 @@ pub fn from_rows(frame: Option<u64>, rows: &[Row]) -> Option<LitWorld> {
             (!d.is_empty()).then(|| format!("#{} {}", r.idx, pass_channels::names(&d)))
         })
         .collect();
-    Some(LitWorld { frame, scores, first_empty: first_empty(rows), lit_balance, first_degenerate: first_degenerate(rows), degenerate, at: Vec::new() })
+    let gb = scores.iter().find(|s: &&Score| s.name == "gbuffer").and_then(|s| s.pct);
+    let movie = crate::lit_shown::is_movie(rows, gb, EMPTY_PCT);
+    Some(LitWorld { frame, scores, first_empty: first_empty(rows), lit_balance, first_degenerate: first_degenerate(rows), degenerate, at: Vec::new(), movie, final_is_largest: !shown.is_empty() && presented.is_none() })
 }
 
 fn with_defects(balance: String, d: &[pass_channels::Defect]) -> String {
@@ -162,17 +177,18 @@ fn pct(v: f64) -> String {
 
 impl LitWorld {
     pub fn load(out: &Path) -> Option<LitWorld> {
-        let at = timed(out);
+        let shown = crate::lit_shown::shown_addrs(out);
+        let at = timed(out, &shown);
         let text = ["passes.md", "capture/passes.md"].iter().find_map(|p| {
             let path = out.join(p);
             Some((std::fs::read_to_string(&path).ok()?, path.parent()?.to_path_buf()))
         });
         // Only timed dumps: the latest stands for the run.
         let mut lit = match text {
-            Some((t, dir)) => Self::parse_in(&t, Some(&dir))?,
+            Some((t, dir)) => Self::parse_with(&t, Some(&dir), &shown)?,
             None => {
                 let dir = out.join(&at.last()?.0);
-                Self::parse_in(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir))?
+                Self::parse_with(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir), &shown)?
             }
         };
         lit.at = at.into_iter().filter_map(|(dir, l)| Some((dir, format!("{}{}", l.score_line(), l.frame.map_or(String::new(), |f| format!(" (frame {f})")))))).collect();
@@ -186,11 +202,15 @@ impl LitWorld {
     /// [`Self::parse`] of a `passes.md` in `dir`: rows written before the channel columns get
     /// them from their PNGs there (big targets only, the ones a check looks at).
     pub fn parse_in(text: &str, dir: Option<&Path>) -> Option<LitWorld> {
+        Self::parse_with(text, dir, &[])
+    }
+
+    pub fn parse_with(text: &str, dir: Option<&Path>, shown: &[String]) -> Option<LitWorld> {
         let (frame, mut rows) = passes_md(text);
         if let Some(dir) = dir {
             pass_channels::fill_from_pngs(dir, &mut rows, |r| area(r) >= MIN_AREA);
         }
-        from_rows(frame, &rows)
+        from_rows_shown(frame, &rows, shown)
     }
 
     pub fn get(&self, name: &str) -> Option<f64> {
@@ -208,10 +228,12 @@ impl LitWorld {
                 (Some(p), "lit") if self.lit_balance.is_some() => {
                     format!("{} {} {}", s.name, pct(p), self.lit_balance.as_deref().unwrap_or_default())
                 }
+                (Some(p), "final") if self.final_is_largest => format!("final {} (largest target; the presented one is not a dumped pass)", pct(p)),
                 (Some(p), _) => format!("{} {}", s.name, pct(p)),
             })
             .collect();
-        format!("lit-world: {}", cells.join(" | "))
+        let movie = if self.movie { "movie frame, not the world: " } else { "" };
+        format!("lit-world: {movie}{}", cells.join(" | "))
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -244,13 +266,14 @@ impl LitWorld {
         let n = |name: &str| self.get(name).map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"));
         let s = |v: &Option<String>| v.as_deref().map_or_else(|| "null".to_owned(), json_quoted);
         format!(
-            "{{\"frame\":{},\"gbuffer\":{},\"lit\":{},\"post\":{},\"composite\":{},\"final\":{},\"first_empty\":{},\"lit_balance\":{},\"first_degenerate\":{},\"degenerate\":[{}],\"line\":{}}}",
+            "{{\"frame\":{},\"gbuffer\":{},\"lit\":{},\"post\":{},\"composite\":{},\"final\":{},\"movie\":{},\"first_empty\":{},\"lit_balance\":{},\"first_degenerate\":{},\"degenerate\":[{}],\"line\":{}}}",
             self.frame.map_or_else(|| "null".to_owned(), |f| f.to_string()),
             n("gbuffer"),
             n("lit"),
             n("post"),
             n("composite"),
             n("final"),
+            self.movie,
             s(&self.first_empty),
             s(&self.lit_balance),
             s(&self.first_degenerate),
@@ -395,14 +418,14 @@ mod tests {
 }
 
 /// The `at-<s>/passes.md` folders of a `--dump-at 60,90` run, by time.
-fn timed(out: &Path) -> Vec<(String, LitWorld)> {
+fn timed(out: &Path, shown: &[String]) -> Vec<(String, LitWorld)> {
     let Ok(dir) = std::fs::read_dir(out) else { return Vec::new() };
     let mut at: Vec<(f64, String, LitWorld)> = dir
         .filter_map(|e| {
             let name = e.ok()?.file_name().into_string().ok()?;
             let secs: f64 = name.strip_prefix("at-")?.parse().ok()?;
             let dir = out.join(&name);
-            let lit = LitWorld::parse_in(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir))?;
+            let lit = LitWorld::parse_with(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir), shown)?;
             Some((secs, name, lit))
         })
         .collect();

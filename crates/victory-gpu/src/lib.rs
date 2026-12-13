@@ -110,6 +110,7 @@ pub mod root;
 // `victory_shader`'s translation, neither of which is host D3D12.
 pub mod screenshot;
 mod settled;
+mod settled_movie;
 pub mod target;
 pub mod window;
 mod root_portable;

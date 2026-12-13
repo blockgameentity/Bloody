@@ -133,6 +133,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 out.push_str(&crate::indirect_audit::format_audit_line(&audit));
             }
         }
+        let mut blend_dumped: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut grouped: BTreeMap<DrawKey, (usize, Option<u64>)> = BTreeMap::new();
         for d in &pass.draws {
             if d.key.pipeline_raw != 0 {
@@ -166,6 +167,15 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
                 times, k.kind, k.count, k.instances
             ));
             if let Some(meta) = pipes.get(&k.pipeline_raw) {
+                // `VICTORY_DUMP_BLEND`: the pixel program's colour-output state, once per pass.
+                let pixel = meta.label.split('+').find_map(|s| s.strip_prefix("pixel:")).and_then(|s| s.split('(').next());
+                if let Some(lines) = pixel.and_then(crate::pipeline::description_dump_blend::lines_for)
+                    && blend_dumped.insert(pixel.unwrap_or_default().to_owned())
+                {
+                    for l in lines.iter() {
+                        out.push_str(&format!("    blend-dump {}: {l}\n", pixel.unwrap_or_default()));
+                    }
+                }
                 out.push_str(&super::views::for_param(&meta.label, off, &st.root_tables));
             }
             if k.kind == "draw_indexed"
