@@ -163,3 +163,43 @@ fn capture_barrier_elision() {
         println!("  {v:5} dropped {k}");
     }
 }
+
+/// What the indirect clamp costs in commands on a real frame, per `VICTORY_DISPATCH_BARRIERS` mode:
+/// batches (each one a dispatch and a COMPUTE -> DRAW_INDIRECT barrier, and in `all` mode also an
+/// ALL_COMMANDS drain in front) against the title's own barriers.
+#[test]
+#[ignore = "needs VICTORY_GRAPH_CAPTURE=<frame.vcap>"]
+fn capture_clamp_batches() {
+    use crate::indirect_clamp::{Barriers, Kind, plan_with};
+    let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let streams = streams(&open.submissions);
+    let (mut title, mut indirect_dispatch, mut indirect_draw) = (0usize, 0usize, 0usize);
+    let (mut all, mut span) = ([0usize; 3], [0usize; 3]);
+    for s in &streams {
+        for c in s.commands() {
+            match c {
+                Command::Barrier(b) => title += b.len(),
+                Command::DispatchIndirect { .. } => indirect_dispatch += 1,
+                Command::DrawIndirect { .. }
+                | Command::DrawIndexedIndirect { .. }
+                | Command::DrawIndirectCount { .. }
+                | Command::DrawIndexedIndirectCount { .. }
+                | Command::DrawMeshTasksIndirect { .. }
+                | Command::DrawMeshTasksIndirectCount { .. } => indirect_draw += 1,
+                _ => {}
+            }
+        }
+        for (mode, out) in [(Barriers::All, &mut all), (Barriers::Title, &mut span)] {
+            for b in &plan_with(s.commands(), mode).batches {
+                out[match b.kind {
+                    Kind::Dispatch => 0,
+                    Kind::Mesh => 1,
+                    Kind::Draw => 2,
+                }] += 1;
+            }
+        }
+    }
+    println!("title barrier entries {title}; indirect dispatches {indirect_dispatch}, indirect draws {indirect_draw}");
+    println!("clamp batches [dispatch, mesh, draw]: all {all:?} (2 barriers each, one an ALL_COMMANDS drain), title {span:?}");
+}
