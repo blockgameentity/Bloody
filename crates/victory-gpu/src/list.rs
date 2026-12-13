@@ -28,7 +28,7 @@ mod rect_clear;
 mod stamp;
 mod stamp_cas;
 mod stamp_memo;
-mod stamp_room;
+pub(crate) mod stamp_room;
 mod table_fill;
 /// The host side of `victory_loader::table_fill` (`VICTORY_TABLE_FILL_HOOK=1`).
 pub use table_fill::note as table_fill_note;

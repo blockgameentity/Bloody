@@ -67,7 +67,7 @@ pub(super) fn clamp(byte_size: u32, room: Option<u64>) -> (u32, Room) {
 }
 
 /// [`clamp`] of the view at title address `host` stamped with `dev_addr` (0: no address, unchanged).
-pub(super) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u32 {
+pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u32 {
     let Some(host) = host else { return byte_size };
     if dev_addr == 0 || byte_size == 0 || !enabled() {
         return byte_size;
