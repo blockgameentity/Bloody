@@ -111,6 +111,7 @@ pub(super) extern "win64" fn draw_indexed(
     count_draw();
     if crate::frame_dump::active() {
         crate::frame_dump::record_draw_inputs(
+            this,
             indices,
             first,
             base,

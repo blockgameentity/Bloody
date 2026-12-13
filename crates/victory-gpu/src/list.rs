@@ -994,7 +994,7 @@ mod record_call {
             return;
         }
         super::state::flush_roots(this, false);
-        crate::devmem::on_draw();
+        crate::devmem::on_draw(this as usize);
         record(
             this,
             Command::Draw {
@@ -1021,7 +1021,7 @@ mod record_call {
             return;
         }
         super::state::flush_roots(this, false);
-        crate::devmem::on_draw();
+        crate::devmem::on_draw(this as usize);
         record(
             this,
             Command::DrawIndexed {
@@ -1039,7 +1039,7 @@ mod record_call {
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::state::flush_roots(this, true);
         crate::indirect_audit::note_compute_dispatch(this as usize);
-        crate::devmem::on_dispatch(true);
+        crate::devmem::on_dispatch(this as usize, true);
         crate::taint::on_dispatch(this as usize);
         record(this, Command::Dispatch { x, y, z });
         crate::img_dump::after_work(this, true, record);

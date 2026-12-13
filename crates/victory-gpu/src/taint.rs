@@ -205,15 +205,15 @@ fn buffer_of(r: usize) -> Option<(u64, u64)> {
     (r != 0).then(|| crate::resource::buffer_bytes(r as _)).flatten().map(|(d, s)| (d as u64, s))
 }
 
-fn roots() -> Roots {
-    roots_of(true)
+fn roots(list: usize) -> Roots {
+    roots_of(list, true)
 }
 
 /// [`roots`] of the compute (`true`) or graphics root signature.
-fn roots_of(compute: bool) -> Roots {
+fn roots_of(list: usize, compute: bool) -> Roots {
     use crate::descriptor::View;
     let mut out = Roots::default();
-    for (slot, addr) in crate::list::roots::parameters(compute) {
+    for (slot, addr) in crate::list::roots::parameters_in(list as crate::object::This, compute) {
         if addr < 0x10000 {
             continue;
         }
@@ -288,7 +288,7 @@ pub(crate) fn on_dispatch(list: usize) {
     };
     let Some((label, policy)) = dropped else {
         if any {
-            let uav = roots().uav;
+            let uav = roots(list).uav;
             if uav.is_empty() {
                 // Nothing written through a table: nothing to clear.
             } else if clears {
@@ -307,7 +307,7 @@ pub(crate) fn on_dispatch(list: usize) {
         }
         return;
     };
-    let r = roots();
+    let r = roots(list);
     let n = DROPPED.fetch_add(1, Relaxed) + 1;
     let free = policy.is_some() && policy_free();
     if policy.is_some() {
@@ -418,7 +418,7 @@ pub(crate) fn skip_indirect(
         );
     }
     if kind == 2 || kind == 105 {
-        let r = roots();
+        let r = roots(list);
         let label = format!("{} (via skipped dispatch)", hit.producer);
         let own = book().lock().bound_name(list);
         let (how, ranges) = resolve(&r, own.as_deref().unwrap_or(""));
@@ -446,8 +446,8 @@ pub(crate) fn skip_indirect(
 
 /// `VICTORY_DEVMEM` census: what the current roots write (table UAVs, root UAVs)
 /// and only read (table SRV/CBV buffers, root inputs), as `(host address, bytes)`.
-pub(crate) fn written_and_read(compute: bool) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
-    let r = roots_of(compute);
+pub(crate) fn written_and_read(list: usize, compute: bool) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let r = roots_of(list, compute);
     let mut writes = r.uav;
     writes.extend(r.raw);
     let mut reads = r.tables;

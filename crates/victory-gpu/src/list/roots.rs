@@ -222,6 +222,22 @@ pub(crate) fn parameters_of(list: super::This, compute: bool) -> Vec<(u32, u64)>
     if own.is_empty() { parameters(compute) } else { own }
 }
 
+/// The roots `list` itself set at this bind point, with no fallback: a list that set nothing
+/// names nothing (a fresh D3D12 list has no root arguments). Consumers that decide what a
+/// dispatch/draw reads or writes (taint, the indirect audit, traces) must use this, not
+/// [`parameters`]: that one is whichever thread set a root last, so with the Subrender jobs
+/// recording side by side it named another list's tables. `VICTORY_ROOTS_GLOBAL=1` restores
+/// the old global snapshot.
+pub(crate) fn parameters_in(list: super::This, compute: bool) -> Vec<(u32, u64)> {
+    static GLOBAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *GLOBAL.get_or_init(|| std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1")) {
+        return parameters(compute);
+    }
+    let w = which(compute);
+    let id = list as usize;
+    with_list(id, |lists| lists.get(&id).map(|e| collect_roots(&e.roots[w]).to_vec())).unwrap_or_default()
+}
+
 /// Stamps one 32-byte descriptor slot (see `table_cache::stamp_table_slots`).
 pub(crate) use super::stamp::stamp_slot;
 
