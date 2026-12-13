@@ -109,3 +109,22 @@ fn vsharp_takes_the_stride_from_word_one() {
     assert_eq!(read(Mode::Vsharp, 1, LOAD_IDXEN, Mem::new(true, 64, 8)), vec![(SINK, 0x3333_3333)]);
     assert_eq!(read(Mode::Zero, 1, LOAD_IDXEN, Mem::new(true, 64, 8)), vec![(SINK, 0)]);
 }
+
+#[test]
+fn the_view_direct_path_has_the_untagged_branch_too() {
+    // Under the guard with `VICTORY_VIEW_DIRECT` (default) the resolve is `resolve_table_view`;
+    // its untagged answer follows the mode: three different modules.
+    let build = |mode: Mode| {
+        force(Some(mode));
+        super::view_direct::force(Some(true));
+        super::load_bounds::force(Some(false));
+        let m = super::tests_ptr::with_ptr_check(true, || compute_module_with(&program(8, LOAD_OFFEN), 8, layout()));
+        force(None);
+        super::view_direct::force(None);
+        m
+    };
+    let (table, zero, vsharp) = (build(Mode::Table), build(Mode::Zero), build(Mode::Vsharp));
+    assert_ne!(table, zero);
+    assert_ne!(table, vsharp);
+    assert_ne!(zero, vsharp);
+}

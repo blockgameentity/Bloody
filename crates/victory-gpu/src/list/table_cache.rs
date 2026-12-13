@@ -139,6 +139,11 @@ fn overlaps(log: &VecDeque<(u64, u64, u64)>, table: u64, end: u64, since: u64) -
     if hit { Err(&MISSES_WRITTEN) } else { Ok(()) }
 }
 
+/// Zero slots met by table scans (never written or freed: a shader reading one gets the table's
+/// own bytes unless `VICTORY_UNTAGGED` says otherwise), and scans cut short at foreign data.
+static UNTAGGED_ZERO: AtomicU64 = AtomicU64::new(0);
+static UNTAGGED_FOREIGN: AtomicU64 = AtomicU64::new(0);
+
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("hit", &HITS),
@@ -147,6 +152,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("miss_old", &MISSES_OLD),
         ("bump_range", &BUMPS_RANGE),
         ("bump_all", &BUMPS_ALL),
+        ("untagged_zero_slots", &UNTAGGED_ZERO),
+        ("untagged_foreign_stops", &UNTAGGED_FOREIGN),
     ] {
         out.push((format!("table_cache.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -255,11 +262,13 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
         let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
         if words[0] != 0x4549_5676 {
             if words == [0; 3] {
+                UNTAGGED_ZERO.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             // Stop at the first non-zero non-descriptor slot so a small table
             // never walks into adjacent floats or guest objects.
             len = i + 1;
+            UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
             break;
         }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
