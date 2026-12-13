@@ -79,7 +79,7 @@ fn exact_ab() {
                     println!(
                         "  native seed {seed} side {}: {}",
                         if on { "B" } else { "A" },
-                        format!("{v:?}").chars().take(600).collect::<String>()
+                        format!("{v:?}").chars().take(60000).collect::<String>()
                     );
                 }
             }

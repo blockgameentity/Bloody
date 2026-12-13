@@ -44,8 +44,7 @@ fn mask_op(name: &str) -> bool {
 }
 
 /// `(block, instruction offset)` of every exchange site of `p`.
-fn exchange_sites(p: &Program, io: &Io) -> Vec<(usize, usize)> {
-    let uniform = super::split_uniform::Uniform::analyze(p, io);
+fn exchange_sites(p: &Program, _io: &Io) -> Vec<(usize, usize)> {
     let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
     let mut phis: HashMap<Value, Vec<Value>> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -69,13 +68,11 @@ fn exchange_sites(p: &Program, io: &Io) -> Vec<(usize, usize)> {
             if !is_collective_kind(inst) {
                 continue;
             }
-            if name == "v_readfirstlane_b32"
-                && let Fields::Valu(v) = &inst.fields
-                && matches!(v.src[0], Operand::Vector { .. })
-                && uniform.is_uniform(inst, &v.src[0])
-            {
-                continue;
-            }
+            // A `v_readfirstlane` of a wave-uniform value is a site too: the emitter still
+            // exchanges it (a half with no active lane must get the other half's word, or its
+            // SGPR goes stale), with a workgroup barrier. Leaving it out let a region that holds
+            // one be skipped per lane: `CS_DefragHeap_Defrag` (e5c0e520) waited at that barrier
+            // with 63 of 64 invocations gone (`exact_ab`, "barrier 1: 1 invocations wait").
             sites.insert((b, i));
         }
     }
