@@ -184,17 +184,17 @@ pub(crate) fn finish_passes(items: Vec<PassItem>, dir: &std::path::Path, number:
 /// Writes every offscreen pass target of the last frame (`frame_dump::last_pass_metas`, which
 /// `VICTORY_PASS_TARGETS=1` records) as `pass-<idx>-<key>.png` into `dir`, and `passes.md`
 /// there, on the dump worker; `done` runs after the files are written. Returns at once; a dump
-/// the worker has no room for is skipped.
+/// the worker has no room for is skipped (returns false, so a timed dump can ask again).
 pub(crate) fn dump_pass_targets_then(
     device: &Device,
     dir: &std::path::Path,
     number: u64,
     shown: Option<usize>,
     done: impl FnOnce() + Send + 'static,
-) {
+) -> bool {
     let Some(claim) = dumper().try_claim() else {
         note_busy(number);
-        return;
+        return false;
     };
     let items = begin_passes(device, dir, shown);
     let dir = dir.to_owned();
@@ -202,11 +202,12 @@ pub(crate) fn dump_pass_targets_then(
         finish_passes(items, &dir, number);
         done();
     });
+    true
 }
 
 /// [`dump_pass_targets_then`] with nothing to do afterwards.
 pub(crate) fn dump_pass_targets(device: &Device, dir: &std::path::Path, number: u64, shown: Option<usize>) {
-    dump_pass_targets_then(device, dir, number, shown, || {});
+    let _ = dump_pass_targets_then(device, dir, number, shown, || {});
 }
 
 

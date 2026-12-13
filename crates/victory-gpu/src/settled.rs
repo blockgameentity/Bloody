@@ -167,10 +167,16 @@ fn on_present_timed(frame: u64, shown: Option<usize>) {
     let dir = base.join(format!("at-{due:.0}"));
     let _ = std::fs::create_dir_all(&dir);
     let shown_dir = dir.clone();
-    crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
+    let started = crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
         tracing::info!(frame, at_s = format_args!("{now:.1}"), dir = %shown_dir.display(), "VICTORY_DUMP_AT: pass targets written");
     });
-    pending_line("dump", frame);
+    if started {
+        pending_line("dump", frame);
+    } else {
+        // The dump worker was busy (b20: a periodic screenshot's readback ate both rounds):
+        // the round is not consumed, the next present asks again.
+        let _ = NEXT.compare_exchange(next, i, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 /// Called at every present, before the capture latch. Cheap when nothing asked for "settled".
@@ -202,10 +208,14 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         drop(guard);
         if let Some(queue) = crate::record::shared() {
             let dir = std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
-            crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
+            let started = crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
                 tracing::info!(frame, "VICTORY_DUMP_AT=settled: pass targets written");
             });
-            pending_line("dump", frame);
+            if started {
+                pending_line("dump", frame);
+            } else if let Some(st) = STATE.lock().as_mut() {
+                st.dumped = false; // worker busy: ask again at the next present
+            }
         }
     }
 }

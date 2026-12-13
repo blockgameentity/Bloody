@@ -21,7 +21,7 @@
 //! written, and `index.txt` lists every image with its decoded view (`views::ImageView`).
 //! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word).
 //!
-//! Caps: `VICTORY_DUMP_IMAGES_MAX` images (48), 64 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
+//! Caps: `VICTORY_DUMP_IMAGES_MAX` images per round (160), 64 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
 //! per cell side (0/unset: 20 columns), `VICTORY_DUMP_IMAGES_FRAMES` frames a round stays open (3: a round
 //! opens mid-frame at the first matching work, so a shader earlier in that frame would be missed).
 //! Off, and free, when unset.
@@ -99,7 +99,7 @@ fn config() -> &'static Option<Config> {
         let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         (!specs.is_empty()).then(|| Config {
             specs,
-            max_images: num("VICTORY_DUMP_IMAGES_MAX", 48),
+            max_images: num("VICTORY_DUMP_IMAGES_MAX", 160),
             cell: num("VICTORY_DUMP_IMAGES_CELL", 0) as usize,
             rounds: num("VICTORY_DUMP_IMAGES_ROUNDS", 1),
             window: num("VICTORY_DUMP_IMAGES_FRAMES", 3).max(1),
@@ -161,6 +161,8 @@ static DUE: Mutex<Vec<(bool, u64, Job)>> = Mutex::new(Vec::new());
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static IMAGES: AtomicU64 = AtomicU64::new(0);
+/// First frame after the open round (the cap applies until then); a new round resets `IMAGES`.
+static ROUND_END: AtomicU64 = AtomicU64::new(0);
 
 fn base_dir() -> PathBuf {
     std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from)
@@ -202,6 +204,8 @@ fn round_dir(st: &mut State, cfg: &Config, frame: u64) -> Option<()> {
         }
         (None, base_dir().join("images"))
     };
+    IMAGES.store(0, Relaxed);
+    ROUND_END.store(frame + cfg.window, Relaxed);
     st.round = Some(Round { frame, due, dir, ..Round::default() });
     Some(())
 }
@@ -219,7 +223,9 @@ fn draw_label(this: This) -> Option<String> {
 /// command to the list's stream.
 pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
     let Some(cfg) = config() else { return };
-    if IMAGES.load(Relaxed) >= cfg.max_images {
+    // The cap is per round (b20: a global cap of 64 let one 79-image MaterialTilesInitial dump starve
+    // VS_TiledLighting and the 105 s round).
+    if IMAGES.load(Relaxed) >= cfg.max_images && crate::frame::current() < ROUND_END.load(Relaxed) {
         return;
     }
     let label = if compute { crate::indirect_audit::current_compute_shader(this as usize).map(|t| t.1) } else { draw_label(this) };
