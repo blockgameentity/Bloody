@@ -1,0 +1,219 @@
+//! Which images were made from memory the title has since written, and how settled that memory is.
+//!
+//! b14 (2026-12-13): `bind_placed` cost 3033 ms/frame, 100k textures made in 150 s, 62k of the
+//! makes asked for by `residency::reclaim_dead_targets` + `reopen_dead` (`reopen_dead.keys` 73k). A
+//! texture the title streams into is written in many DirectStorage chunks; the old mark kept the
+//! frame of the *first* write, so 16 frames later (16 s at 1 fps) the texture was "abandoned",
+//! retired and its descriptors re-stamped while chunks were still landing, and the image made from
+//! the half-written memory was dirty again. Here a mark remembers the *last* write too:
+//!
+//! - [`abandoned`] needs the writes to have been quiet for the age limit (`VICTORY_DIRTY_QUIET=0`
+//!   = the old first-write age);
+//! - [`take`] (the bind path's "make it again") keeps serving the old image while the memory is
+//!   still being written, at most `VICTORY_DIRTY_QUIET_MS` (default 40) after the last write and
+//!   `MAX_DEFER_MS` after the first one, so a burst of chunks is one remake, not one per frame.
+//!
+//! `VICTORY_DIRTY_QUIET=0` turns both off. Counters `dirty.*` (`counters-*.json`): `marks`,
+//! `coalesced` (a mark on a key that was already dirty), `deferred`, `taken`, `made_again` (a
+//! texture made at an address that already had an image made earlier in the run).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::time::Instant;
+
+use parking_lot::Mutex;
+
+/// A texture rewritten again and again is remade anyway after this long since its first write.
+const MAX_DEFER_MS: u64 = 400;
+const DEFAULT_QUIET_MS: u64 = 40;
+
+#[derive(Clone, Copy)]
+struct Mark {
+    first_ms: u64,
+    last_ms: u64,
+    first_frame: u64,
+    last_frame: u64,
+}
+
+static DIRTY: Mutex<Option<HashMap<usize, Mark>>> = Mutex::new(None);
+/// Whether [`DIRTY`] may hold anything: the bind path asks every time.
+static ANY: AtomicBool = AtomicBool::new(false);
+static MADE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static MARKS: AtomicU64 = AtomicU64::new(0);
+static COALESCED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+static MADE_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// The quiet time, ms (0 = old behaviour).
+fn quiet_ms() -> u64 {
+    static Q: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| match std::env::var("VICTORY_DIRTY_QUIET_MS") {
+        Ok(v) => v.trim().parse().unwrap_or(DEFAULT_QUIET_MS),
+        Err(_) if std::env::var_os("VICTORY_DIRTY_QUIET").is_some_and(|v| v == "0") => 0,
+        Err(_) => DEFAULT_QUIET_MS,
+    })
+}
+
+fn quiet_frames_enabled() -> bool {
+    static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| !std::env::var_os("VICTORY_DIRTY_QUIET").is_some_and(|v| v == "0"))
+}
+
+pub(super) fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn register() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::counters::register_provider(|out| {
+            for (n, c) in [
+                ("marks", &MARKS),
+                ("coalesced", &COALESCED),
+                ("deferred", &DEFERRED),
+                ("taken", &TAKEN),
+                ("made_again", &MADE_AGAIN),
+            ] {
+                out.push((format!("dirty.{n}"), c.load(Relaxed)));
+            }
+        });
+    });
+}
+
+/// The memory of each of `keys` was written (at `frame`, `now` ms).
+pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u64) -> u64 {
+    register();
+    let mut guard = DIRTY.lock();
+    let map = guard.get_or_insert_with(Default::default);
+    let before = map.len();
+    for key in keys {
+        MARKS.fetch_add(1, Relaxed);
+        map.entry(key)
+            .and_modify(|m| {
+                COALESCED.fetch_add(1, Relaxed);
+                m.last_ms = now;
+                m.last_frame = frame;
+            })
+            .or_insert(Mark { first_ms: now, last_ms: now, first_frame: frame, last_frame: frame });
+    }
+    ANY.store(true, Release);
+    (map.len() - before) as u64
+}
+
+pub(super) fn is_dirty(key: usize) -> bool {
+    ANY.load(Acquire) && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
+}
+
+/// Whether the image for `key` has to be made again; yes clears the mark. A mark whose memory was
+/// written within the quiet time (and not for `MAX_DEFER_MS` yet) answers no and stays.
+pub(super) fn take_at(key: usize, now: u64) -> bool {
+    if !ANY.load(Acquire) {
+        return false;
+    }
+    let mut guard = DIRTY.lock();
+    let Some(map) = guard.as_mut() else { return false };
+    let Some(m) = map.get(&key).copied() else { return false };
+    let q = quiet_ms();
+    if q > 0 && now.saturating_sub(m.last_ms) < q && now.saturating_sub(m.first_ms) < MAX_DEFER_MS {
+        DEFERRED.fetch_add(1, Relaxed);
+        return false;
+    }
+    map.remove(&key);
+    if map.is_empty() {
+        ANY.store(false, Release);
+    }
+    TAKEN.fetch_add(1, Relaxed);
+    true
+}
+
+/// Marks settled enough to give up on: untouched for `age_frames` frames (the first write counts
+/// when the quiet rule is off).
+pub(super) fn abandoned(max_frame: u64) -> Vec<usize> {
+    if !ANY.load(Acquire) {
+        return Vec::new();
+    }
+    let guard = DIRTY.lock();
+    let Some(map) = guard.as_ref() else { return Vec::new() };
+    let by_last = quiet_frames_enabled();
+    map.iter()
+        .filter(|(_, m)| if by_last { m.last_frame } else { m.first_frame } <= max_frame)
+        .map(|(&k, _)| k)
+        .collect()
+}
+
+pub(super) fn forget(key: usize) {
+    if ANY.load(Acquire)
+        && let Some(map) = DIRTY.lock().as_mut()
+    {
+        map.remove(&key);
+        if map.is_empty() {
+            ANY.store(false, Release);
+        }
+    }
+}
+
+/// An image was made for `key`: counts a make at an address that had one before.
+pub(super) fn note_made(key: usize) {
+    register();
+    if !MADE.lock().get_or_insert_with(Default::default).insert(key) {
+        MADE_AGAIN.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clear() {
+        *DIRTY.lock() = None;
+        ANY.store(false, Release);
+    }
+
+    #[test]
+    fn chunked_writes_are_one_remake_and_the_texture_is_not_abandoned_mid_stream() {
+        let _serial = crate::test_serial::lock();
+        clear();
+        let key = 0xD1D1_0000usize;
+        // Ten chunks, 5 ms and one frame apart.
+        for i in 0..10u64 {
+            mark_at([key], 100 + i, 1000 + i * 5);
+        }
+        assert!(is_dirty(key));
+        // Mid-stream and just after the last chunk: the old image is served.
+        assert!(!take_at(key, 1030));
+        assert!(!take_at(key, 1045 + quiet_ms() - 1));
+        assert!(is_dirty(key), "a deferred take keeps the mark");
+        if quiet_frames_enabled() {
+            assert!(!abandoned(108).contains(&key), "writes were still landing");
+            assert!(abandoned(109).contains(&key), "quiet since the last chunk");
+        }
+        // Quiet: one remake, then clean.
+        assert!(take_at(key, 1045 + quiet_ms()));
+        assert!(!take_at(key, 1045 + quiet_ms() + 1));
+        assert!(!is_dirty(key));
+    }
+
+    #[test]
+    fn a_texture_rewritten_forever_is_still_remade_after_the_defer_cap() {
+        let _serial = crate::test_serial::lock();
+        clear();
+        let key = 0xD1D2_0000usize;
+        for i in 0..200u64 {
+            mark_at([key], 10, 2000 + i * 5);
+        }
+        assert!(take_at(key, 2000 + MAX_DEFER_MS), "past the cap it is made again");
+    }
+
+    #[test]
+    fn marks_count_new_keys_and_forget_clears() {
+        let _serial = crate::test_serial::lock();
+        clear();
+        assert_eq!(mark_at([1, 2, 2], 5, 5), 2);
+        forget(1);
+        forget(2);
+        assert!(!is_dirty(2));
+        assert!(!ANY.load(Acquire));
+    }
+}
