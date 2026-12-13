@@ -61,14 +61,24 @@ impl Emitter<'_> {
         if n != 8 || !tsharp_fields() {
             return None;
         }
-        let plan = self.tsharp.get_or_init(|| {
+        self.tsharp_plan().iter().find(|(at, _)| *at == inst.machine.offset).map(|(_, dim)| *dim)
+    }
+
+    /// Every site `synthesize_tsharp` will query (empty when the switch is off). `declare`
+    /// reads it too: the query goes through the *sampled* alias of the taker's dimension, which
+    /// a program that only stores to such images would not otherwise declare (an
+    /// `OpAccessChain` on id 0, "Id is 0", and the program fell back to the state machine).
+    pub(super) fn tsharp_plan(&self) -> &Plan {
+        self.tsharp.get_or_init(|| {
+            if !tsharp_fields() {
+                return Vec::new();
+            }
             analyse(self.ir)
                 .into_iter()
                 .filter(|l| l.dwords == 8 && l.is_tsharp() && l.numeric_words() & SYNTH_WORDS != 0)
                 .map(|l| (l.offset, l.image_dim.unwrap_or(1)))
                 .collect()
-        });
-        plan.iter().find(|(at, _)| *at == inst.machine.offset).map(|(_, dim)| *dim)
+        })
     }
 
     /// Rewrites `s[code + 1..=code + 5]`, just loaded, as the T# fields of the image the slot
