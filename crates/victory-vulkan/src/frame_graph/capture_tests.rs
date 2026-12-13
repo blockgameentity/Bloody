@@ -203,3 +203,150 @@ fn capture_clamp_batches() {
     println!("title barrier entries {title}; indirect dispatches {indirect_dispatch}, indirect draws {indirect_draw}");
     println!("clamp batches [dispatch, mesh, draw]: all {all:?} (2 barriers each, one an ALL_COMMANDS drain), title {span:?}");
 }
+
+/// Indirect dispatches per compute pipeline bind of a frame, by pipeline label: the GPU
+/// timestamps charge one bind interval with every clamp batch recorded inside it, so a pipeline
+/// that dispatches many times per bind pays the clamp's fixed cost that many times.
+#[test]
+#[ignore = "needs VICTORY_GRAPH_CAPTURE=<frame.vcap>"]
+fn capture_indirect_dispatches_per_bind() {
+    use ash::vk::Handle as _;
+    let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let labels: BTreeMap<u64, String> = open.meta.pipelines.iter().map(|p| (p.handle, p.label.clone())).collect();
+    let mut by: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for s in &streams(&open.submissions) {
+        let mut cur: Option<u64> = None;
+        for c in s.commands() {
+            match c {
+                Command::BindPipeline { point: ash::vk::PipelineBindPoint::COMPUTE, pipeline, .. } => {
+                    cur = Some(pipeline.as_raw());
+                    by.entry(labels.get(&pipeline.as_raw()).cloned().unwrap_or_default()).or_default().0 += 1;
+                }
+                Command::DispatchIndirect { .. } => {
+                    if let Some(p) = cur {
+                        by.entry(labels.get(&p).cloned().unwrap_or_default()).or_default().1 += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut rows: Vec<_> = by.into_iter().filter(|(_, (_, d))| *d > 0).collect();
+    rows.sort_by_key(|(_, (_, d))| std::cmp::Reverse(*d));
+    for (label, (binds, disp)) in rows.iter().filter(|(l, _)| std::env::var("CLAMP_LABEL").is_ok_and(|w| l.contains(&w))).chain(rows.iter().take(8)) {
+        println!("ind-per-bind {disp:5} indirect dispatches in {binds:4} binds ({:.1}/bind) {label}", *disp as f64 / (*binds).max(1) as f64);
+    }
+}
+
+/// For every `title`-mode dispatch batch: does the title barrier governing it (the last barrier
+/// command before it, as the replay would narrow it) make the writes of earlier work visible to a
+/// compute shader's storage read, which is how the clamp reads the records? Prints how many do
+/// and the scopes of those that do not.
+#[test]
+#[ignore = "needs VICTORY_GRAPH_CAPTURE=<frame.vcap>"]
+fn capture_title_barrier_covers_clamp_read() {
+    use crate::indirect_clamp::{Barriers, Kind, covers_clamp_read, plan_with};
+    let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let (mut batches, mut covered, mut none_before) = (0, 0, 0);
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bad: BTreeMap<String, usize> = BTreeMap::new();
+    for s in &streams(&open.submissions) {
+        let cmds = s.commands();
+        for c in cmds {
+            if let Command::Barrier(bs) = c {
+                for b in bs {
+                    let k = match b {
+                        Barrier::Memory { .. } => "memory (generic)".to_owned(),
+                        Barrier::MemoryScoped { src_stage, dst_stage, .. } => format!("scoped {src_stage:?} -> {dst_stage:?}"),
+                        Barrier::Image { .. } => "image".to_owned(),
+                    };
+                    *kinds.entry(k).or_default() += 1;
+                }
+            }
+        }
+        for b in plan_with(cmds, Barriers::Title).batches.iter().filter(|b| b.kind == Kind::Dispatch) {
+            batches += 1;
+            let governing = cmds[..b.start].iter().rev().find_map(|c| match c {
+                Command::Barrier(bs) => Some(bs),
+                _ => None,
+            });
+            let Some(bs) = governing else {
+                none_before += 1;
+                continue;
+            };
+            if bs.iter().any(covers_clamp_read) {
+                covered += 1;
+            } else {
+                *bad.entry(format!("{bs:?}")).or_default() += 1;
+            }
+        }
+    }
+    println!("title dispatch batches {batches}: governing barrier covers the clamp's read {covered}, no barrier before {none_before}, not covered {}", batches - covered - none_before);
+    for (k, v) in &bad {
+        println!("  {v:4} x {k}");
+    }
+    let mut top: Vec<_> = kinds.iter().collect();
+    top.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+    for (k, n) in top.iter().take(8) {
+        println!("  barrier entries {n:4}: {}", &k[..k.len().min(150)]);
+    }
+}
+
+/// What `VICTORY_DISPATCH_BARRIERS=title` assumes, counted on a real frame: an indirect dispatch
+/// recorded after another dispatch of its span (no title barrier between) reads its record from
+/// the batch at the span's first indirect dispatch, i.e. *before* that other dispatch ran. If
+/// that dispatch wrote the record, the title raced; `all` mode's drain would have hidden it.
+/// Prints how many dispatches are exposed that way and the distinct pipeline pairs involved.
+#[test]
+#[ignore = "needs VICTORY_GRAPH_CAPTURE=<frame.vcap>"]
+fn capture_span_exposure() {
+    use crate::indirect_clamp::{Barriers, Kind, plan_with};
+    use ash::vk::Handle as _;
+    use std::collections::BTreeSet;
+    let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
+    let open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let (mut ind, mut first, mut exposed, mut by_ind, mut by_direct) = (0, 0, 0, 0, 0);
+    let mut pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for s in &streams(&open.submissions) {
+        let cmds = s.commands();
+        let p = plan_with(cmds, Barriers::Title);
+        let mut compute = 0u64;
+        // Compute pipelines of the dispatches since the batch point.
+        let mut seen: Vec<u64> = Vec::new();
+        let mut in_span = false;
+        for (i, c) in cmds.iter().enumerate() {
+            if let Command::BindPipeline { point: ash::vk::PipelineBindPoint::COMPUTE, pipeline, .. } = c {
+                compute = pipeline.as_raw();
+            }
+            let is_d = matches!(c, Command::Dispatch { .. } | Command::DispatchIndirect { .. });
+            if p.batch_at(i).is_some_and(|(_, b)| b.kind == Kind::Dispatch) {
+                in_span = true;
+                seen.clear();
+            } else if in_span && !is_d && !crate::stream_opt::is_pure_state(c) {
+                in_span = false;
+                seen.clear();
+            }
+            if in_span && matches!(c, Command::DispatchIndirect { .. }) && p.redirect(i).is_some() {
+                ind += 1;
+                if seen.is_empty() {
+                    first += 1;
+                } else {
+                    exposed += 1;
+                    pairs.extend(seen.iter().filter(|&&w| w != compute).map(|&w| (w, compute)));
+                }
+            }
+            if in_span && is_d {
+                seen.push(compute);
+                if matches!(c, Command::DispatchIndirect { .. }) {
+                    by_ind += 1;
+                } else {
+                    by_direct += 1;
+                }
+            }
+        }
+    }
+    println!("span indirect dispatches {ind}: {first} at their batch's point, {exposed} after an earlier dispatch of the span");
+    println!("span dispatches: {by_ind} indirect, {by_direct} direct; distinct (earlier pipeline, consumer pipeline) pairs: {}", pairs.len());
+}

@@ -950,6 +950,7 @@ impl Stream {
                 if barriers.is_empty() {
                     continue;
                 }
+                clamp.note_barriers(barriers);
                 if commands.pass_is_open() {
                     if last_begin.is_some() {
                         commands.end_rendering();

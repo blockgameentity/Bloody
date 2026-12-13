@@ -76,22 +76,23 @@ pub fn enabled() -> bool {
 /// How the clamp orders itself against the title's own work (`VICTORY_DISPATCH_BARRIERS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Barriers {
-    /// Default: one clamp batch per indirect dispatch, drained against *all* earlier work
+    /// `all` (`VICTORY_DISPATCH_BARRIERS=all`, the old default): one clamp batch per indirect dispatch, drained against *all* earlier work
     /// (`ALL_COMMANDS` -> compute) and followed by its own barrier.
     All,
-    /// `title`: the indirect dispatches between two of the title's barriers share one batch,
+    /// `title` (default since b23): the indirect dispatches between two of the title's barriers share one batch,
     /// and the batch waits only for work recorded since the title's last barrier (nothing when
-    /// the title's barrier was the previous command), or for everything when the ring wrapped.
+    /// the title's barrier was the previous command), or for everything when the ring wrapped or
+    /// the title's last memory barrier does not cover a compute storage read ([`covers_clamp_read`]).
     /// The title's barriers say what may overlap; the clamp adds none of its own between them.
     Title,
 }
 
-/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`).
+/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `title`).
 pub fn barriers() -> Barriers {
     static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
-        Ok("title") => Barriers::Title,
-        _ => Barriers::All,
+        Ok("all") => Barriers::All,
+        _ => Barriers::Title,
     })
 }
 
@@ -388,6 +389,24 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
         emit(&mut plan, Kind::Dispatch, disp, Vec::new());
     }
     plan
+}
+
+/// Whether `barrier` makes earlier writes visible to a *compute shader's storage read*, which is
+/// how the clamp reads the records. [`Barriers::Title`] relies on the title's barrier in front of
+/// a batch for that (a title barrier that only names `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` as
+/// its consumer, as for an `ExecuteIndirect`, would not cover it). Image barriers carry no buffer
+/// memory dependency.
+pub fn covers_clamp_read(barrier: &crate::command::Barrier) -> bool {
+    use crate::command::Barrier;
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let reads = A::SHADER_READ | A::SHADER_STORAGE_READ | A::MEMORY_READ;
+    match *barrier {
+        Barrier::Memory { dst_access, .. } => dst_access.intersects(reads),
+        Barrier::MemoryScoped { dst_stage, dst_access, .. } => {
+            dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_COMMANDS) && dst_access.intersects(reads)
+        }
+        Barrier::Image { .. } => false,
+    }
 }
 
 fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {

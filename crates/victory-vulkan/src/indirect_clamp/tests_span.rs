@@ -86,17 +86,70 @@ fn a_mesh_run_is_still_ended_by_a_dispatch() {
 }
 
 #[test]
+fn only_a_barrier_a_compute_storage_read_waits_on_covers_the_clamp() {
+    use super::covers_clamp_read;
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let scoped = |dst_stage, dst_access| Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER,
+        dst_stage,
+        src_access: A::SHADER_WRITE,
+        dst_access,
+    };
+    let generic = Barrier::Memory {
+        src_access: crate::command::ALL_WRITES,
+        dst_access: crate::command::ALL_READS | crate::command::ALL_WRITES,
+    };
+    assert!(covers_clamp_read(&generic));
+    assert!(covers_clamp_read(&scoped(S::COMPUTE_SHADER | S::DRAW_INDIRECT, A::SHADER_READ)));
+    assert!(covers_clamp_read(&scoped(S::ALL_COMMANDS, A::MEMORY_READ)));
+    // A title barrier before an `ExecuteIndirect` names only the indirect stage (found on a real
+    // capture, `capture_title_barrier_covers_clamp_read`): the clamp's compute read is not covered.
+    assert!(!covers_clamp_read(&scoped(S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ)));
+    assert!(!covers_clamp_read(&scoped(S::COMPUTE_SHADER, A::INDIRECT_COMMAND_READ)));
+}
+
+#[test]
+fn an_uncovered_title_barrier_makes_the_batch_drain_everything() {
+    // Title mode, nothing dirty, no wrap: no barrier when the title's barrier covers the read,
+    // the full drain when it does not.
+    assert!(pre_barrier(Barriers::Title, false, WorkStages::EMPTY, true).is_none());
+    assert!(matches!(
+        pre_barrier(Barriers::Title, false, WorkStages::EMPTY, false),
+        Some(Barrier::MemoryScoped { src_stage, .. }) if src_stage == vk::PipelineStageFlags2::ALL_COMMANDS
+    ));
+}
+
+#[test]
+fn the_replay_tracks_which_title_barrier_covers() {
+    use super::gpu::Replay;
+    let plan = plan_with(&[], Barriers::Title);
+    let mut r = Replay::new(&plan);
+    let generic = Barrier::Memory { src_access: crate::command::ALL_WRITES, dst_access: crate::command::ALL_READS };
+    let indirect_only = Barrier::MemoryScoped {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        dst_stage: vk::PipelineStageFlags2::DRAW_INDIRECT,
+        src_access: vk::AccessFlags2::SHADER_WRITE,
+        dst_access: vk::AccessFlags2::INDIRECT_COMMAND_READ,
+    };
+    assert!(!r.covered());
+    r.note_barriers(&[generic]);
+    assert!(r.covered());
+    r.note_barriers(&[indirect_only]);
+    assert!(!r.covered(), "a later barrier that does not cover replaces the one before it");
+}
+
+#[test]
 fn the_pre_barrier_is_what_the_mode_says() {
     // Default: everything, whatever was recorded.
     assert!(matches!(
-        pre_barrier(Barriers::All, false, WorkStages::EMPTY),
+        pre_barrier(Barriers::All, false, WorkStages::EMPTY, true),
         Some(Barrier::MemoryScoped { src_stage, .. }) if src_stage == vk::PipelineStageFlags2::ALL_COMMANDS
     ));
     // Title: the title's barrier was the previous command, so none.
-    assert!(pre_barrier(Barriers::Title, false, WorkStages::EMPTY).is_none());
+    assert!(pre_barrier(Barriers::Title, false, WorkStages::EMPTY, true).is_none());
     // Title: only the work since that barrier, in its own stages.
     let Some(Barrier::MemoryScoped { src_stage, dst_stage, .. }) =
-        pre_barrier(Barriers::Title, false, WorkStages::COMPUTE)
+        pre_barrier(Barriers::Title, false, WorkStages::COMPUTE, true)
     else {
         panic!("compute work since the last barrier is waited for");
     };
@@ -104,7 +157,7 @@ fn the_pre_barrier_is_what_the_mode_says() {
     assert_eq!(dst_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
     // Title: a ring that wrapped may still be read by the previous lap: everything.
     assert!(matches!(
-        pre_barrier(Barriers::Title, true, WorkStages::EMPTY),
+        pre_barrier(Barriers::Title, true, WorkStages::EMPTY, true),
         Some(Barrier::MemoryScoped { src_stage, .. }) if src_stage == vk::PipelineStageFlags2::ALL_COMMANDS
     ));
 }
