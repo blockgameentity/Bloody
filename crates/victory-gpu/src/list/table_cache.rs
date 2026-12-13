@@ -86,10 +86,22 @@ pub(crate) fn bump_texture(key: usize) {
     super::table_shared::bump_key(key);
 }
 
+static LOG_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("table_log");
+
+fn keep_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_LOG").is_some_and(|v| v == "1"))
+}
+
 fn log(start: u64, end: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    let mut log = LOG.write();
+    // Only the per-list caches read this log. With the shared cache (default) a write took a global
+    // RwLock write per descriptor the title creates (b15: 3.3M `bump_range`); `VICTORY_TABLE_LOG=1` keeps it.
+    if super::table_shared::enabled() && !keep_log() {
+        return;
+    }
+    let mut log = LOG_LOCK.write(&LOG);
     let g = TABLE_STAMP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if log.len() >= LOG_MOST {
         log.pop_front();
@@ -249,7 +261,7 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     };
     // Check if slot 0..3 looks like a descriptor table before scanning.
     let is_table = (0..max_slots.min(4))
-        .any(|i| crate::descriptor::view(table_host + i * 32).is_some());
+        .any(|i| crate::descriptor::is_view(table_host + i * 32));
     dump_table(table_host, table_host + max_slots * 32);
     if !is_table {
         return Scanned { settled: true, len: max_slots };

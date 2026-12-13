@@ -16,23 +16,23 @@ use super::*;
 use crate::descriptor::View;
 use crate::resource::{ResourceDesc, hold_import, retire_imports};
 
-const HEAP: usize = 32 * 1024;
-const PAGE: usize = 64 * 1024;
+pub(super) const HEAP: usize = 32 * 1024;
+pub(super) const PAGE: usize = 64 * 1024;
 const TABLES: usize = 7_900;
 const SCAN: u64 = 54;
-const TEXTURES: u64 = 512;
+pub(super) const TEXTURES: u64 = 512;
 const FRAMES: usize = 4;
 
-struct Slots(Vec<[u64; 4]>, u64);
+pub(super) struct Slots(Vec<[u64; 4]>, u64);
 
 impl Slots {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         let v = vec![[0u64; 4]; n + 1];
         let base = (v.as_ptr() as u64 + 31) & !31;
         Slots(v, base)
     }
     /// At a fixed address below 2^40, as the title's transient page is (`table_fill` notes only those).
-    fn low(n: usize, at: u64) -> Self {
+    pub(super) fn low(n: usize, at: u64) -> Self {
         // SAFETY: a fresh anonymous mapping at an address nothing else holds.
         let p = unsafe {
             libc::mmap(at as *mut libc::c_void, n * 32, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0)
@@ -40,26 +40,26 @@ impl Slots {
         assert_eq!(p as u64, at);
         Slots(Vec::new(), at)
     }
-    fn at(&self, i: usize) -> u64 {
+    pub(super) fn at(&self, i: usize) -> u64 {
         self.1 + i as u64 * 32
     }
 }
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
 /// ms per frame of the frames after the first, and the slots stamped per frame.
-fn frames(memo: bool, counted: bool, heap: &Slots, page: &Slots) -> (f64, u64) {
+pub(super) fn frames(memo: bool, counted: bool, heap: &Slots, page: &Slots) -> (f64, u64) {
     TEST_ON.with(|t| t.set(Some(memo)));
     clear();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);

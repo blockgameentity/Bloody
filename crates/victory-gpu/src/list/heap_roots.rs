@@ -99,6 +99,7 @@ struct Heap {
     rescan: bool,
 }
 
+static HEAP_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_roots");
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
     start: 0,
     count: 0,
@@ -236,7 +237,7 @@ pub(crate) fn wrote(at: u64, count: u32) {
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
     }
-    let mut heap = HEAP.lock();
+    let mut heap = HEAP_LOCK.lock(&HEAP);
     let end = (at - heap.start) / heap.step.max(1) + u64::from(count);
     crate::counters::heap_written(end);
     heap.high_written = heap.high_written.max(end as usize);
@@ -459,7 +460,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
     let deferred;
     let (start, count, step, mut jobs, looked, imported) = {
-        let mut heap = HEAP.lock();
+        let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == 0 || heap.count == 0 {
             FAST_NEEDS_WORK.store(false, Ordering::Release);
             return None;
@@ -485,7 +486,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     let deferred_n = deferred.len();
     if let Err(back) = heap_sweep::submit(start, count, step, deferred) {
         // Backlog full: this publish stamps them itself.
-        let mut heap = HEAP.lock();
+        let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == start && heap.seen.len() == count as usize {
             for job in &back {
                 heap.seen[job.i].1 = State::Open;

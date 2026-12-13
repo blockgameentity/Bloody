@@ -106,6 +106,20 @@ pub(crate) use inplace::{
     take_pending as take_remake_pending,
 };
 mod dirty;
+/// Benches: marks `keys` dirty / forgets them, and picks the filter mode (`dirty::TEST_MODE`).
+#[cfg(test)]
+pub(crate) mod dirty_bench {
+    use std::sync::atomic::Ordering::Relaxed;
+    pub(crate) fn mark(keys: &[usize]) {
+        super::dirty::mark_at(keys.iter().copied(), 1, super::dirty::now_ms());
+    }
+    pub(crate) fn forget(keys: &[usize]) {
+        keys.iter().for_each(|&k| super::dirty::forget(k));
+    }
+    pub(crate) fn mode(m: u8) {
+        super::dirty::TEST_MODE.store(m, Relaxed);
+    }
+}
 mod made;
 mod mapped;
 mod phys_cache;

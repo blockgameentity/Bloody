@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 /// Per texture, at most this many slots are remembered (a texture is rarely in more descriptors).
 const PER_TEXTURE: usize = 16;
 const SHARDS: usize = 64;
+static OWNER_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_owners");
 
 static OWNERS: [Mutex<BTreeMap<u64, Vec<u64>>>; SHARDS] = [const { Mutex::new(BTreeMap::new()) }; SHARDS];
 
@@ -22,7 +23,7 @@ fn shard(tex_addr: u64) -> &'static Mutex<BTreeMap<u64, Vec<u64>>> {
 
 /// Slot `slot_addr` was stamped for the placed texture at `tex_addr`.
 pub(crate) fn note(slot_addr: u64, tex_addr: u64) {
-    let mut m = shard(tex_addr).lock();
+    let mut m = OWNER_LOCK.lock(shard(tex_addr));
     let v = m.entry(tex_addr).or_default();
     if !v.contains(&slot_addr) && v.len() < PER_TEXTURE {
         v.push(slot_addr);
