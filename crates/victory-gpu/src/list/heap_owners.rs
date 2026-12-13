@@ -21,7 +21,7 @@ fn shard(tex_addr: u64) -> &'static Mutex<BTreeMap<u64, Vec<u64>>> {
 }
 
 /// Slot `slot_addr` was stamped for the placed texture at `tex_addr`.
-pub(super) fn note(slot_addr: u64, tex_addr: u64) {
+pub(crate) fn note(slot_addr: u64, tex_addr: u64) {
     let mut m = shard(tex_addr).lock();
     let v = m.entry(tex_addr).or_default();
     if !v.contains(&slot_addr) && v.len() < PER_TEXTURE {

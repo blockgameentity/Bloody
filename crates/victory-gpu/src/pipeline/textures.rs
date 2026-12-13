@@ -218,6 +218,9 @@ pub(crate) fn placed_texture_cached(
         drop(map);
         crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
         crate::target::retire(addr as usize);
+        // Retiring set every Set 1 slot of the old image to the stand-in: the texture's
+        // other descriptors are stamped again too (this one is making its own).
+        crate::target::reopen_dead::reopen(&[addr as usize]);
         return None;
     }
     let Some(&(_, _, _, slot, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) else {
