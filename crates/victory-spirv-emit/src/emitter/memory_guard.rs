@@ -313,7 +313,8 @@ impl<'a> Emitter<'a> {
         let store_in_bounds = b.logical_and(self.types.bool_, end_nz, len_ok);
         let bounds_ok = if bounded { store_in_bounds } else { b.logical_or(self.types.bool_, allow_fallback, store_in_bounds) };
         let bounded_dev = b.select(u64_, bounds_ok, dev_addr, zero64);
-        let fallback_addr = b.select(u64_, allow_fallback, table_u64, zero64);
+        let untagged = self.untagged_base(b, base, table_off, table_u64);
+        let fallback_addr = b.select(u64_, allow_fallback, untagged, zero64);
         let chosen = b.select(u64_, is_view, bounded_dev, fallback_addr);
         b.store(out_var, chosen);
         b.branch(merge_block);

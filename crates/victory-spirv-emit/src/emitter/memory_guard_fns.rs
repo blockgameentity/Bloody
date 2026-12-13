@@ -251,7 +251,8 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
-        let chosen_addr = b.select(u64_, is_view, dev_addr, table_u64);
+        let untagged = self.untagged_base(b, base, table_off, table_u64);
+        let chosen_addr = b.select(u64_, is_view, dev_addr, untagged);
 
         let off24 = b.constant_u32(SLOT_STRIDE_OFFSET);
         let at24 = b.iadd(u32_, table_off, off24);
@@ -259,7 +260,8 @@ impl<'a> Emitter<'a> {
         let stride = b.load_aligned(u32_, stride_ptr, DWORD);
         let nonzero = b.inotequal(self.types.bool_, stride, zero32);
         let use_stamped = b.logical_and(self.types.bool_, is_view, nonzero);
-        let chosen_stride = b.select(u32_, use_stamped, stride, default_stride);
+        let raw_stride = self.untagged_stride(b, base, table_off, default_stride);
+        let chosen_stride = b.select(u32_, use_stamped, stride, raw_stride);
 
         let pair = b.composite_construct(ret_ty, &[chosen_addr, chosen_stride]);
         b.store(out_var, pair);
@@ -320,7 +322,8 @@ impl<'a> Emitter<'a> {
         let stride = b.load_aligned(self.types.u32_, stride_ptr, DWORD);
         let nonzero = b.inotequal(self.types.bool_, stride, zero32);
         let use_stamped = b.logical_and(self.types.bool_, is_view, nonzero);
-        let chosen = b.select(self.types.u32_, use_stamped, stride, default_stride);
+        let raw_stride = self.untagged_stride(b, base, table_off, default_stride);
+        let chosen = b.select(self.types.u32_, use_stamped, stride, raw_stride);
         b.store(out_var, chosen);
         b.branch(merge_block);
 

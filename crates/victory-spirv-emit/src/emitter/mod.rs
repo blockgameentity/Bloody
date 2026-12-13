@@ -100,6 +100,9 @@ pub mod scalar_census;
 mod legacy;
 mod lanes;
 mod load_bounds;
+mod untagged;
+#[cfg(test)]
+mod tests_untagged;
 mod smem_bounds;
 mod lds;
 mod lds_access;

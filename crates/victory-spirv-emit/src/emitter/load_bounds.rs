@@ -523,7 +523,8 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
-        let addr = b.select(u64_, is_view, dev_addr, table_u64);
+        let untagged = self.untagged_base(b, base, table_off, table_u64);
+        let addr = b.select(u64_, is_view, dev_addr, untagged);
         let has_stride = b.inotequal(bool_, stamped, zero32);
         let stamped_view = b.logical_and(bool_, is_view, has_stride);
         let stride = b.select(u32_, stamped_view, stamped, default_stride);
