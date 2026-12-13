@@ -88,7 +88,7 @@ static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(No
 
 pub(crate) mod copied;
 mod describe;
-pub(crate) use describe::{Candidate, candidates, describe, image_of_key};
+pub(crate) use describe::{Candidate, ImageInfo, candidates, describe, image_of_key, info_of_key};
 #[cfg(test)]
 pub(crate) use describe::TwinParts;
 mod depth_twin;

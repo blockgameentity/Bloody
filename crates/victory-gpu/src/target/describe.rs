@@ -74,6 +74,26 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
     (out_images, out_views)
 }
 
+/// What an image dump needs of a target's image.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageInfo {
+    pub raw: u64,
+    /// The Vulkan format number.
+    pub bits: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub layers: u32,
+}
+
+/// The image of the target `key` stands for, with its shape.
+pub(crate) fn info_of_key(key: usize) -> Option<ImageInfo> {
+    let guard = TARGETS.lock();
+    let t = guard.as_ref()?.get(&key)?;
+    let d = t.image.description();
+    Some(ImageInfo { raw: t.image.raw(), bits: t.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers })
+}
+
 /// The raw image of the target `key` stands for.
 pub(crate) fn image_of_key(key: usize) -> Option<u64> {
     TARGETS.lock().as_ref()?.get(&key).map(|t| t.image.raw())

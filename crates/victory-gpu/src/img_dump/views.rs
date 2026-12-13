@@ -1,0 +1,211 @@
+//! Image view descriptors, decoded (`VICTORY_DUMP_VIEWS` and `VICTORY_DUMP_IMAGES` share this).
+//!
+//! A tagged 32-byte slot (`stamp`) holds `[tag, _, _, len, dev_lo, dev_hi, enc, _]`. For a buffer
+//! view word 6 is the element stride (plus typed-format bits); for an *image* view it is the
+//! sampled-slot encoding the shaders read (`victory_vulkan::pipeline`): bits 0..18 the slot, bit 27
+//! the depth flag, bits 28..=30 the dimension tag, bit 31 the UINT flag. Printed as a stride it is
+//! garbage like `1392508932`.
+
+use std::fmt::Write as _;
+
+use victory_vulkan::pipeline::{DEPTH_IMAGE_BIT, IMAGE_DIM_MASK, IMAGE_DIM_SHIFT, SAMPLED_COUNT, UINT_IMAGE_BIT};
+
+use crate::descriptor::View;
+use crate::target::ImageInfo;
+
+/// Word 6 of an image view's slot, split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Enc {
+    pub slot: u32,
+    /// `0` 2D, `1` 1D, `2` 3D, `3` 2D array, `4` 1D array, `5` 2D MS, `6` 2D MS array.
+    pub dim: u32,
+    pub uint: bool,
+    pub depth: bool,
+}
+
+pub(crate) fn decode_enc(w6: u32) -> Enc {
+    Enc {
+        slot: w6 & (SAMPLED_COUNT - 1),
+        dim: (w6 & IMAGE_DIM_MASK) >> IMAGE_DIM_SHIFT,
+        uint: w6 & UINT_IMAGE_BIT != 0,
+        depth: w6 & DEPTH_IMAGE_BIT != 0,
+    }
+}
+
+pub(crate) fn dim_name(dim: u32) -> &'static str {
+    ["2d", "1d", "3d", "2d-array", "1d-array", "2d-ms", "2d-ms-array", "?7"][(dim & 7) as usize]
+}
+
+/// A texture view found in a root table.
+#[derive(Clone, Debug)]
+pub(crate) struct ImageView {
+    pub uav: bool,
+    /// A view of memory with no resource object (`View::Placed`).
+    pub placed: bool,
+    /// D3D12 resource dimension (2 = 1D, 3 = 2D, 4 = 3D), DXGI format, size, mips, flags.
+    pub dim: u32,
+    pub fmt: u32,
+    pub width: u64,
+    pub height: u32,
+    pub mips: u16,
+    pub flags: u32,
+    /// The DXGI format the view itself says (0 = the resource's).
+    pub view_fmt: u32,
+    /// Title memory the view shows (placed) or the resource's memory.
+    pub mem: u64,
+    /// The key the GPU image is kept under: the placed owner (an alias of another image when it
+    /// differs from `mem`), or the resource.
+    pub key: usize,
+    pub aliased: bool,
+    /// The image was written through a storage bind (`hazard::gpu_written`).
+    pub gpu_written: bool,
+    pub image: Option<ImageInfo>,
+    pub enc: Enc,
+}
+
+/// The texture view at `at` (a 32-byte table slot), or `None` for anything else.
+pub(crate) fn image_view(at: u64) -> Option<ImageView> {
+    let view = crate::descriptor::view(at)?;
+    let w6 = super::record_words(at).map_or(0, |w| w[6]);
+    let enc = decode_enc(w6);
+    match view {
+        View::Placed(uav, res, d) => {
+            let desc = crate::resource::ResourceDesc::from_words(res);
+            let (dim, fmt, width, height, mips, flags) = desc.shape_summary();
+            if dim == 1 || res[0] == 1 {
+                return None;
+            }
+            let mem = u64::from(d[10]) | (u64::from(d[11]) << 32);
+            let (key, written) = crate::hazard::placed_owner_written(mem, &desc);
+            Some(ImageView {
+                uav,
+                placed: true,
+                dim,
+                fmt,
+                width,
+                height,
+                mips,
+                flags,
+                view_fmt: d[0],
+                mem,
+                key,
+                aliased: key as u64 != mem,
+                gpu_written: written,
+                image: crate::target::info_of_key(key),
+                enc,
+            })
+        }
+        View::Shader(r, d) | View::Unordered(r, _, d) => {
+            if crate::resource::buffer_address(r as _).is_some() {
+                return None;
+            }
+            let (ptr, desc) = crate::resource::texture_memory(r as _)?;
+            let (dim, fmt, width, height, mips, flags) = desc.shape_summary();
+            let uav = matches!(view, View::Unordered(..));
+            Some(ImageView {
+                uav,
+                placed: false,
+                dim,
+                fmt,
+                width,
+                height,
+                mips,
+                flags,
+                view_fmt: d.map_or(0, |d| d[0]),
+                mem: ptr as u64,
+                key: r,
+                aliased: false,
+                gpu_written: false,
+                image: crate::target::info_of_key(r),
+                enc,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl ImageView {
+    /// One line for `[VIEWS]` and the dump index.
+    pub(crate) fn describe(&self) -> String {
+        let mut s = format!(
+            "IMAGE {}{} dim={} dxgi={} {}x{} mips={} flags={:#x} view_dxgi={} mem={:#x}",
+            if self.uav { "uav" } else { "srv" },
+            if self.placed { " placed" } else { "" },
+            self.dim,
+            self.fmt,
+            self.width,
+            self.height,
+            self.mips,
+            self.flags,
+            self.view_fmt,
+            self.mem
+        );
+        let _ = write!(
+            s,
+            " key={:#x}{} gpu_written={} enc[slot={} dim={} uint={} depth={}]",
+            self.key,
+            if self.aliased { " (alias owner)" } else { "" },
+            self.gpu_written,
+            self.enc.slot,
+            dim_name(self.enc.dim),
+            self.enc.uint,
+            self.enc.depth
+        );
+        match &self.image {
+            Some(i) => {
+                let _ = write!(s, " vk_image={:#x} vkfmt={} {}x{} mips={} layers={}", i.raw, i.bits, i.width, i.height, i.mips, i.layers);
+            }
+            None => s.push_str(" vk_image=none"),
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_six_of_an_image_view_splits_into_slot_dimension_and_flags() {
+        let _serial = crate::test_serial::lock();
+        // The garbage a stride print gave: 1392508932 = 0x5300_0004.
+        let e = decode_enc(1_392_508_932);
+        assert_eq!(e.slot, 4);
+        assert_eq!(e.dim, 5);
+        assert!(!e.uint);
+        assert!(!e.depth);
+        assert!(decode_enc(DEPTH_IMAGE_BIT).depth);
+        let e = decode_enc(UINT_IMAGE_BIT | (3 << IMAGE_DIM_SHIFT) | 77);
+        assert_eq!((e.slot, e.dim, e.uint, e.depth), (77, 3, true, false));
+        assert_eq!(dim_name(e.dim), "2d-array");
+        let e = decode_enc(262_143);
+        assert_eq!((e.slot, e.dim), (262_143, 0));
+    }
+
+    #[test]
+    fn a_described_view_names_shape_owner_and_image() {
+        let _serial = crate::test_serial::lock();
+        let v = ImageView {
+            uav: true,
+            placed: true,
+            dim: 3,
+            fmt: 98,
+            width: 160,
+            height: 90,
+            mips: 1,
+            flags: 0x8,
+            view_fmt: 0,
+            mem: 0x1000,
+            key: 0x2000,
+            aliased: true,
+            gpu_written: true,
+            image: Some(ImageInfo { raw: 0xabc, bits: 98, width: 160, height: 90, mips: 1, layers: 1 }),
+            enc: decode_enc(UINT_IMAGE_BIT | 5),
+        };
+        let line = v.describe();
+        assert!(line.contains("IMAGE uav placed dim=3 dxgi=98 160x90"), "{line}");
+        assert!(line.contains("key=0x2000 (alias owner) gpu_written=true"), "{line}");
+        assert!(line.contains("enc[slot=5 dim=2d uint=true depth=false]"), "{line}");
+        assert!(line.contains("vk_image=0xabc vkfmt=98 160x90 mips=1 layers=1"), "{line}");
+    }
+}

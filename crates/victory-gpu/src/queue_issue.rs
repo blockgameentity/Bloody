@@ -112,6 +112,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             crate::texcopy::issued_on(is_compute, value, &streams);
             crate::frame_dump::dispatches::note_value(dump_seq, value);
             crate::args_snap::issued_on(is_compute, value, &streams);
+            crate::img_dump::issued_on(is_compute, value, &streams);
             if let Ok(done) = recorder.completed() {
                 let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
                 let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });
@@ -138,6 +139,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     if let Some(done) = completed {
         crate::texcopy::completed_on(is_compute, done);
         crate::args_snap::completed_on(is_compute, done);
+        crate::img_dump::completed_on(is_compute, done);
     }
 }
 
