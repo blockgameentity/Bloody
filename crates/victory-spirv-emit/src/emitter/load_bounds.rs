@@ -1,4 +1,4 @@
-//! `VICTORY_LOAD_BOUNDS`: buffer loads range-checked against their descriptor,
+//! `VICTORY_LOAD_BOUNDS` (default on): buffer loads range-checked against their descriptor,
 //! as the console's hardware does it (`victory_isa_ref::buffer` is the oracle).
 //!
 //! The console answers zero for a load past the end of a buffer, and titles
@@ -44,7 +44,7 @@
 //! +3.0 % over the 15 largest compute programs (1.5-4.2 % each, 7.7 % on
 //! `CS_RaytracingResolve`), +5.4 % over a sample of 200 smaller ones, +3.7 to
 //! +4.9 % on the `InstanceCulling` / `meshlet_culling` batch-cull kernels.
-//! Over the 3 % budget, so the switch is off unless `VICTORY_LOAD_BOUNDS=1`.
+//! On by default since 2026-12-13 (`VICTORY_LOAD_BOUNDS=0` = unchecked): hot programs +0.3..2.9 %.
 
 use std::cell::Cell;
 
@@ -65,9 +65,9 @@ use crate::Error;
 /// The byte length that means "not bounded".
 const UNBOUNDED: u32 = u32::MAX;
 
-/// The default when `VICTORY_LOAD_BOUNDS` is unset: off, because the check
+/// The default when `VICTORY_LOAD_BOUNDS` is unset: on (2026-12-13: +0.3..2.9 % SPIR-V on hot compute, tests match victory_isa_ref); it was off because the check
 /// costs more than the 3 % of instructions it was allowed (see the module doc).
-const DEFAULT_ON: bool = false;
+const DEFAULT_ON: bool = true;
 
 thread_local! {
     static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -528,6 +528,10 @@ impl<'a> Emitter<'a> {
         let stamped_view = b.logical_and(bool_, is_view, has_stride);
         let stride = b.select(u32_, stamped_view, stamped, default_stride);
         let has_len = b.inotequal(bool_, byte_len, zero32);
+        // A length of 4 GiB - 1 is the console's `NUM_RECORDS` all ones (and the stamp's cap for a
+        // bigger buffer): never out of range, so `len / stride` must not become an element bound.
+        let capped = b.inotequal(bool_, byte_len, unb);
+        let has_len = b.logical_and(bool_, has_len, capped);
         let bounded = b.logical_and(bool_, is_view, has_len);
         let len = b.select(u32_, bounded, byte_len, unb);
         let three = b.constant_u32(3);

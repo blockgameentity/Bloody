@@ -204,7 +204,8 @@ fn view_direct_keeps_every_bounded_answer() {
         assert_eq!(failures_off, failures_on, "load bounds {on} smem {smem:?}");
         assert_eq!(agreed_off, agreed_on);
     }
-    // The default scalar path takes the bound: no guarded call left.
+    // The scalar path takes the bound: no guarded call left (loads unbounded by length).
+    crate::emitter::load_bounds::force(Some(false));
     let cases = [
         ("s_buffer_load_dwordx4", false, true),
         ("s_buffer_load_dwordx4", true, false),
@@ -223,6 +224,7 @@ fn view_direct_keeps_every_bounded_answer() {
         let c = super::tests_view_census::cost(&t.spirv).expect("parses");
         assert_eq!(c.guarded > 0, want, "op {op} view direct {side}: {c:?}");
     }
+    crate::emitter::load_bounds::force(None);
 }
 
 #[test]
