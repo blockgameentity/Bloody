@@ -203,10 +203,21 @@ impl<'a> Emitter<'a> {
         let u32_ = self.types.u32_;
         let ret_ty = self.bounds_ret_ty(b);
         let stride = default_stride.unwrap_or_else(|| b.constant_u32(DWORD));
-        let table_u64 = self.base_address(b, inst, table_addr)?;
         let table_off = self.byte_offset(b, table_addr)?;
-        let fn_id = *self.helpers.resolve_bounds.get_or_insert_with(|| b.id());
-        let call = b.call(ret_ty, fn_id, &[table_u64, table_off, stride]);
+        let slot = if root_enabled() && self.view_direct() && self.parameters.is_some() && Self::bounded_root(table_addr) {
+            self.parameter_slot(table_addr.param).ok()
+        } else {
+            None
+        };
+        let call = if let Some(slot) = slot {
+            let fn_id = *self.helpers.resolve_bounds_root.get_or_insert_with(|| b.id());
+            let slot = b.constant_u32(slot);
+            b.call(ret_ty, fn_id, &[slot, table_off, stride])
+        } else {
+            let table_u64 = self.base_address(b, inst, table_addr)?;
+            let fn_id = *self.helpers.resolve_bounds.get_or_insert_with(|| b.id());
+            b.call(ret_ty, fn_id, &[table_u64, table_off, stride])
+        };
         let addr = b.composite_extract(u64_, call, 0);
         let view = TableView { addr, call };
         if cacheable {
@@ -507,15 +518,16 @@ impl<'a> Emitter<'a> {
     /// (`u32::MAX` when not bounded), the bounds of a dword's first byte
     /// (saturating; and for an offset whose low bits do not count) and the
     /// element count, so a call site pays for none of them.
-    pub(super) fn emit_resolve_bounds_fn(&mut self, b: &mut Builder, fn_id: Id) {
+    pub(super) fn emit_resolve_bounds_fn(&mut self, b: &mut Builder, fn_id: Id, by_slot: bool) {
         let u64_ = b.int(64, false);
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let ret_ty = self.bounds_ret_ty(b);
-        let (function, params) =
-            b.function_with_params_at(fn_id, "resolve_table_bounds", ret_ty, &[u64_, u32_, u32_], self.helper_control());
+        let (name, first) = if by_slot { ("resolve_table_bounds_root", u32_) } else { ("resolve_table_bounds", u64_) };
+        let (function, params) = b.function_with_params_at(fn_id, name, ret_ty, &[first, u32_, u32_], self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
-        let [table_u64, table_off, default_stride] = [params[0], params[1], params[2]];
+        let [table, table_off, default_stride] = [params[0], params[1], params[2]];
+        let table_u64 = if by_slot { self.root_table_value(b, table) } else { table };
         let zero64 = b.constant_u64(0);
         let zero32 = b.constant_u32(0);
         let unb = b.constant_u32(UNBOUNDED);
@@ -602,5 +614,39 @@ impl<'a> Emitter<'a> {
         let result = b.load(ret_ty, out_var);
         b.return_value(result);
         b.end_function(function);
+    }
+}
+
+/// `VICTORY_BOUNDS_ROOT` (default on, `0` = the call takes the table's loaded address): a load
+/// through a table that is a root parameter resolves it with `resolve_table_bounds_root(slot, ..)`.
+/// Under `VICTORY_VIEW_DIRECT` + `VICTORY_LOAD_BOUNDS` (both default since 2026-12-13) every load
+/// block called `resolve_table_bounds(loaded address, ..)`, whose operand is a fresh load per block
+/// that `gvn` cannot number, so `ptfx_CS_lightAtlas_Sprite` made 182 resolves (42 in loops) where
+/// the by-slot form of the stores, `resolve_table_view_root(slot, ..)`, made 56 (5 in loops).
+pub(crate) fn root_enabled() -> bool {
+    FORCE_ROOT.with(Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_BOUNDS_ROOT").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    static FORCE_ROOT: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_root(on: Option<bool>) {
+    FORCE_ROOT.with(|f| f.set(on));
+}
+
+impl Emitter<'_> {
+    /// The 64-bit table address stored at parameter block slot `slot` (a `u32` id).
+    pub(super) fn root_table_value(&mut self, b: &mut Builder, slot: Id) -> Id {
+        let u64_ = b.int(64, false);
+        let Some(block) = self.parameters else { return b.constant_u64(0) };
+        let ptr_ty = b.pointer(StorageClass::StorageBuffer, u64_);
+        let array = b.runtime_array(u64_);
+        let array_ty = b.pointer(StorageClass::StorageBuffer, array);
+        let member = b.constant_u32(0);
+        let array = b.access_chain(array_ty, block, &[member]);
+        let at = b.access_chain(ptr_ty, array, &[slot]);
+        b.load(u64_, at)
     }
 }
