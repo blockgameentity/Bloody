@@ -325,12 +325,12 @@ impl Roles {
     }
 }
 
-/// `VICTORY_GVN_ROOT=1` (off by default): a store never invalidates the
+/// `VICTORY_GVN_ROOT` (on by default since 2026-12-13, `=0` the old numbering): a store never invalidates the
 /// numbering of the root-parameter block's loads. The block is the host's ring
 /// slice, no admitted range contains it, and a guarded store to its address is
 /// refused, so a dispatch cannot change what its root parameters read.
 pub(crate) fn root_block_read_only() -> bool {
-    std::env::var_os("VICTORY_GVN_ROOT").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_GVN_ROOT").is_none_or(|v| v != "0")
 }
 
 impl Roles {

@@ -61,8 +61,11 @@ mod tests_dead_calls;
 pub(crate) mod gvn;
 pub(crate) mod licm;
 mod licm_budget;
+mod licm_pressure;
 #[cfg(test)]
 mod tests_licm;
+#[cfg(test)]
+mod tests_licm_regs;
 #[cfg(test)]
 mod tests_inline_loops;
 #[cfg(test)]

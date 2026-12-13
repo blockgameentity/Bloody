@@ -109,6 +109,8 @@ const KEYED: &[&str] = &[
     "VICTORY_RESOLVE_WRITE",
     // `1` (with `VICTORY_RESOLVE_LICM`, `VICTORY_GVN_SMEM`): invariant SMEM reads leave loops (`licm`).
     "VICTORY_LICM_SMEM",
+    // `<n>`/`off`: the per-loop cap of live-in dwords the table-resolve hoist may reach (`licm_pressure`); default 96.
+    "VICTORY_LICM_REGS",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
     "VICTORY_GUARD_INLINE",
