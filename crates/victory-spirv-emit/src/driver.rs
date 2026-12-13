@@ -410,6 +410,7 @@ fn assemble<'a>(
         spirv = crate::emitter::dead_calls::run(spirv);
     }
     crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
+    crate::emitter::inline_loops::apply(&mut spirv);
     (spirv, emitter)
 }
 
