@@ -105,3 +105,4 @@ mod tests_tile_groups;
 mod tests_material_masks;
 mod tests_lightatlas;
 mod tests_readfirst_mov;
+mod tests_untagged_probe;
