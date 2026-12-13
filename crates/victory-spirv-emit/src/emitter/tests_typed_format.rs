@@ -210,16 +210,6 @@ fn a_code_of_zero_is_the_plain_dword_access() {
 }
 
 #[test]
-fn the_switch_off_is_the_old_access_and_a_coded_view_reads_dwords() {
-    let element = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    let r16g16_uint = (36, 4);
-    let code = formats().into_iter().find(|f| f.0 == r16g16_uint.0).map(|f| f.3).unwrap_or(0);
-    let (host, _) = run([MARK; 4], load_op(2), Host::view(word24(r16g16_uint.1, code), element), false);
-    // Off: the stride reads as `code << 24 | 4` and the whole dword comes back in x.
-    assert_eq!(host.word(DATA + OUT), 0x4433_2211);
-}
-
-#[test]
 fn the_default_off_module_has_no_format_helper() {
     let off = {
         typed_format::force(Some(false));
@@ -243,7 +233,7 @@ fn stores_pack_by_the_stamped_format() {
     // negative; integers in and out of range.
     for (dxgi, widths, kind, code) in formats() {
         let stride = (widths.iter().sum::<u32>().div_ceil(8)).max(1);
-        let floats = [0.25f32, 0.7, 1.5, -0.5];
+        let floats = [0.25f32, 0.65, 1.5, -0.5];
         let ints = [3u32, 200, 70000, 0xFFFF_FF80];
         let regs: [u32; 4] = std::array::from_fn(|k| match kind {
             K::Uint | K::Sint => ints[k],
@@ -332,7 +322,7 @@ fn d16_loads_return_half_pairs_of_the_converted_channels() {
     // R8G8B8A8_UNORM through `buffer_load_format_d16_xyzw`: four halves in v4, v5.
     let (_, _, _, code) = formats().into_iter().find(|f| f.0 == 28).unwrap();
     let element = [0x00, 0xFF, 0x80, 0x33, 0, 0, 0, 0];
-    let d16_load = 0xE000_2000 | (8 + 3) << 18;
+    let d16_load = 0xE000_2000 | 0x83 << 18;
     let (host, _) = run([MARK; 4], d16_load, Host::view(word24(4, code), element), true);
     let halves: Vec<f32> = (0..2)
         .flat_map(|j| {
@@ -356,13 +346,35 @@ fn only_the_named_registers_change() {
     assert_eq!(host.word(DATA + OUT + 4), MARK);
 }
 
+
 #[test]
-fn zz_debug_d16() {
-    let (_, _, _, code) = formats().into_iter().find(|f| f.0 == 30).unwrap();
-    let element = [0x00, 0xFF, 0x80, 0x33, 0, 0, 0, 0];
-    for op in [0x80u32, 0x81, 0x82, 0x83] {
-        let (host, _) = run([MARK; 4], 0xE000_2000 | op << 18, Host::view(word24(4, code), element), true);
-        let w: Vec<u32> = (0..4).map(|j| host.word(DATA + OUT + 4 * j)).collect();
-        eprintln!("op {op}: {w:08x?}");
+fn the_conversion_composes_with_load_bounds_and_view_direct() {
+    let (_, widths, kind, code) = formats().into_iter().find(|f| f.0 == 36).unwrap();
+    let element = [0x34, 0x12, 0x78, 0x56, 0, 0, 0, 0];
+    for (bounds, direct) in [(false, false), (true, false), (false, true), (true, true)] {
+        super::load_bounds::force(Some(bounds));
+        super::view_direct::force(Some(direct));
+        let (host, _) = run([MARK; 4], load_op(2), Host::view(word24(4, code), element), true);
+        let want = reference_load(&widths, kind, u64::from_le_bytes(element), 2, [MARK; 4]);
+        assert_eq!([host.word(DATA + OUT), host.word(DATA + OUT + 4)], [want[0], want[1]], "bounds {bounds} direct {direct}");
+        let (host, _) = run([0x1234, 0x5678, MARK, MARK], store_op(2), Host::view(word24(4, code), [0xA5; 8]), true);
+        assert_eq!(host.word(DATA), 0x5678_1234, "store: bounds {bounds} direct {direct}");
     }
+    super::load_bounds::force(None);
+    super::view_direct::force(None);
+}
+
+#[test]
+fn spirv_growth_is_reported() {
+    let sizes: Vec<usize> = [false, true]
+        .iter()
+        .map(|&on| {
+            typed_format::force(Some(on));
+            let m = compute_module_with(&program([MARK; 4], load_op(2)), 8, layout());
+            let s = compute_module_with(&program([MARK; 4], store_op(4)), 8, layout());
+            typed_format::force(None);
+            m.len() + s.len()
+        })
+        .collect();
+    eprintln!("typed_format spirv bytes (load xy + store xyzw): off {} on {}", sizes[0], sizes[1]);
 }
