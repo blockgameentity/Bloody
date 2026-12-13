@@ -30,6 +30,7 @@ pub mod mesh_pull;
 pub mod opt;
 pub mod module;
 pub mod float_controls;
+pub mod spv_features;
 pub(crate) mod psv_rows;
 pub mod rect_gs;
 pub mod report;

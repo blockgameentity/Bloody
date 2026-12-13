@@ -64,16 +64,42 @@ pub fn of_best_adapter() -> Option<u32> {
     bits
 }
 
+/// The best adapter's float controls and SPIR-V feature bits (`spv_features`).
+pub fn of_best_adapter_both() -> Option<(u32, u32)> {
+    let entry = crate::loader::entry().ok()?;
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"victory-float-controls")
+        .engine_name(c"victory")
+        .api_version(crate::instance::requested_version());
+    let info = vk::InstanceCreateInfo::default().application_info(&app);
+    // SAFETY: a valid create info whose strings outlive the call; the loader is open.
+    let instance = unsafe { entry.create_instance(&info, None) }.ok()?;
+    let bits = super::adapter::pick(&instance).ok().flatten().map(|chosen| {
+        let available = super::features::available_extensions(&instance, chosen.physical);
+        let extras = super::extras::query(&instance, chosen.physical, &available, &[]);
+        (query(&instance, chosen.physical), extras.spv_feature_bits())
+    });
+    super::adapter::close(&instance);
+    bits
+}
+
 /// States the best adapter's float controls to the translator unless something
 /// (a device, `VICTORY_FLOAT_CONTROLS`) already did: what an offline translation
 /// (`translate --warm`, `precompile`, the shader gate) runs before anything
 /// else, so its modules and cache folder are the ones a run on this machine
 /// asks for. Returns the bits in force.
 pub fn state_from_adapter() -> u32 {
-    if !victory_shader::float_mode::float_controls_stated()
-        && let Some(bits) = of_best_adapter()
+    let fc_stated = victory_shader::float_mode::float_controls_stated();
+    let spv_stated = victory_shader::spv_features::stated();
+    if (!fc_stated || !spv_stated)
+        && let Some((fc, spv)) = of_best_adapter_both()
     {
-        victory_shader::float_mode::set_float_controls(bits);
+        if !fc_stated {
+            victory_shader::float_mode::set_float_controls(fc);
+        }
+        if !spv_stated {
+            victory_shader::spv_features::set_device(spv);
+        }
     }
     victory_shader::float_mode::float_controls()
 }

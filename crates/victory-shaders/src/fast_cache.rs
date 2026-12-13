@@ -50,6 +50,10 @@ pub fn key_vars() -> &'static [&'static str] {
 
 const PROBE_VARS: &[&str] = &[
     "VICTORY_FLOAT_CONTROLS", // `float_mode`: `0` declares no denormal execution mode
+    "VICTORY_SPV_FEATURES",   // `spv_features`: `0` declares none of the reconvergence / quad / derivative modes
+    "VICTORY_MAX_RECONV",
+    "VICTORY_QUAD_CONTROL",
+    "VICTORY_COMPUTE_DERIV",
     // `emitter::image_ext::array_as_2d`: a 2D sample of a 2D-array view.
     "VICTORY_ARRAY_AS_2D",
     "VICTORY_FRAGMENT_TEST",
@@ -279,6 +283,7 @@ fn form_suffix() -> String {
         s.push_str("-f16");
     }
     s.push_str(&victory_shader::float_mode::key_suffix()); // the device's float controls
+    s.push_str(&victory_shader::spv_features::key_suffix()); // maximal reconvergence, quad control, compute derivatives
     s
 }
 

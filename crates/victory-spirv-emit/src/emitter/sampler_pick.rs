@@ -280,7 +280,7 @@ impl Emitter<'_> {
     ) -> Id {
         use victory_spirv::builder::ImageOperands;
         let f32_ = self.types.f32_;
-        let pixel = self.stage() == crate::module::Stage::Pixel;
+        let pixel = self.stage() == crate::module::Stage::Pixel || self.compute_derivs;
         let r = if let Some((ddx, ddy)) = grad {
             b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x4, &[ddx, ddy]))
         } else if let Some(lod) = explicit_lod {

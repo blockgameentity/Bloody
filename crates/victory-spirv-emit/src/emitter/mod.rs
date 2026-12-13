@@ -287,6 +287,8 @@ mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_float_controls;
 #[cfg(test)]
+mod tests_spv_features;
+#[cfg(test)]
 mod tests_export_compr;
 #[cfg(test)]
 mod tests_ps_sim;
@@ -519,6 +521,8 @@ pub(crate) struct Emitter<'a> {
     /// The module declares `DenormFlushToZero 32` (`crate::float_controls`):
     /// the driver flushes `f32` denormals as the console's mode does.
     pub(crate) flush32: bool,
+    /// A compute program whose implicit-LOD samples use the linear derivative group (`spv_features`).
+    pub(crate) compute_derivs: bool,
     /// The round mode of 16-bit results before each instruction, for a program that writes `MODE`
     /// (`round16.rs`).
     pub(crate) round16: Option<Vec<Vec<Option<u8>>>>,
@@ -759,6 +763,7 @@ impl<'a> Emitter<'a> {
             use_machine: false,
             norm_level: 0,
             flush32: false,
+            compute_derivs: false,
             round16: round16::plan(ir),
             site: (0, 0),
             parameters: None,

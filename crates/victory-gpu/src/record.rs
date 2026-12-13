@@ -230,6 +230,14 @@ impl Recorder {
             key = %victory_shader::float_mode::key_suffix(),
             "float controls reported to shader translator"
         );
+        // The reconvergence / quad-control / compute-derivative SPIR-V features the device enabled
+        // (`victory_shader::spv_features`), stated before translation like the float controls.
+        victory_shader::spv_features::set_device(device.extensions.extras.spv_feature_bits());
+        tracing::info!(
+            bits = format_args!("{:#x}", victory_shader::spv_features::features()),
+            key = %victory_shader::spv_features::key_suffix(),
+            "SPIR-V features reported to shader translator"
+        );
         let subgroup_size = device.subgroup_size();
         if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
             let override_wave = std::env::var("VICTORY_HOST_MAX_WAVE")

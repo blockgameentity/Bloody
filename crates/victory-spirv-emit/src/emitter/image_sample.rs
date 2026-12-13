@@ -401,7 +401,7 @@ impl<'a> Emitter<'a> {
                 coordinate,
                 ImageOperands::Some(IMG_OP_LOD, &[lod]),
             )
-        } else if self.stage() == crate::module::Stage::Pixel {
+        } else if self.stage() == crate::module::Stage::Pixel || self.compute_derivs {
             if let Some(bias_val) = bias {
                 b.image_sample_implicit_lod(
                     self.types.f32_4,

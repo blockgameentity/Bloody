@@ -54,16 +54,38 @@ pub struct Extras {
     /// `VK_AMD_buffer_marker` (unless `VICTORY_BREADCRUMBS=0`): the started/finished markers
     /// that name the command a stuck submission is in (`crate::breadcrumbs`).
     pub buffer_marker: bool,
+    /// `VK_KHR_shader_maximal_reconvergence`: `MaximallyReconvergesKHR` (see
+    /// `victory_shader::spv_features`).
+    pub maximal_reconvergence: bool,
+    /// `VK_KHR_shader_quad_control` (needs maximal reconvergence).
+    pub quad_control: bool,
+    /// `VK_KHR_compute_shader_derivatives`, linear group.
+    pub compute_derivative_linear: bool,
+    /// `VK_KHR_compute_shader_derivatives`, 2x2 group.
+    pub compute_derivative_quads: bool,
 }
 
 impl Extras {
+    /// The SPIR-V features this device takes, as the translator's bits
+    /// (`victory_shader::spv_features`).
+    pub fn spv_feature_bits(&self) -> u32 {
+        use victory_shader::spv_features::support as s;
+        let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+        s::STATED
+            | flag(self.maximal_reconvergence, s::MAXIMAL_RECONVERGENCE)
+            | flag(self.quad_control, s::QUAD_CONTROL)
+            | flag(self.compute_derivative_linear, s::DERIVATIVES_LINEAR)
+            | flag(self.compute_derivative_quads, s::DERIVATIVES_QUADS)
+    }
+
     /// The line the device logs.
     pub fn describe(&self) -> String {
         let f = |on: bool| if on { "yes" } else { "NO" };
         format!(
             "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={}{} \
              address_binding_report={} swapchain_maintenance1={} robust_image_access2={} present_id2={} \
-             present_wait2={} fifo_latest_ready={} buffer_marker={}",
+             present_wait2={} fifo_latest_ready={} buffer_marker={} maximal_reconvergence={} quad_control={} \
+             compute_derivatives={}/{}",
             f(self.memory_budget),
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
@@ -80,6 +102,10 @@ impl Extras {
             f(self.present_wait2),
             f(self.fifo_latest_ready),
             f(self.buffer_marker),
+            f(self.maximal_reconvergence),
+            f(self.quad_control),
+            f(self.compute_derivative_linear),
+            f(self.compute_derivative_quads),
         )
     }
 }
@@ -174,6 +200,9 @@ pub(super) fn query(
     let mut wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
     let mut latest = vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::default();
     let mut exec = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+    let mut reconv = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+    let mut quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
+    let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
     macro_rules! link {
         ($on:expr, $node:ident) => {
@@ -216,6 +245,9 @@ pub(super) fn query(
     let stats_asked = std::env::var_os("VICTORY_SHADER_STATS").is_some_and(|v| v == "1")
         && has(vk::KHR_PIPELINE_EXECUTABLE_PROPERTIES_NAME);
     link!(stats_asked, exec);
+    link!(has(vk::KHR_SHADER_MAXIMAL_RECONVERGENCE_NAME), reconv);
+    link!(has(vk::KHR_SHADER_QUAD_CONTROL_NAME) && has(vk::KHR_SHADER_MAXIMAL_RECONVERGENCE_NAME), quad);
+    link!(has(vk::KHR_COMPUTE_SHADER_DERIVATIVES_NAME), deriv);
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
     // SAFETY: a physical device the caller's instance listed; the chain is
@@ -241,6 +273,10 @@ pub(super) fn query(
         robust_image_access2: false,
         shader_stats: stats_asked && on(exec.pipeline_executable_info),
         buffer_marker: has(vk::AMD_BUFFER_MARKER_NAME) && crate::breadcrumbs::enabled(),
+        maximal_reconvergence: on(reconv.shader_maximal_reconvergence),
+        quad_control: on(quad.shader_quad_control) && on(reconv.shader_maximal_reconvergence),
+        compute_derivative_linear: on(deriv.compute_derivative_group_linear),
+        compute_derivative_quads: on(deriv.compute_derivative_group_quads),
     }
 }
 
@@ -283,6 +319,12 @@ impl Extras {
         );
         add(self.shader_stats, vk::KHR_PIPELINE_EXECUTABLE_PROPERTIES_NAME);
         add(self.buffer_marker, vk::AMD_BUFFER_MARKER_NAME);
+        add(self.maximal_reconvergence || self.quad_control, vk::KHR_SHADER_MAXIMAL_RECONVERGENCE_NAME);
+        add(self.quad_control, vk::KHR_SHADER_QUAD_CONTROL_NAME);
+        add(
+            self.compute_derivative_linear || self.compute_derivative_quads,
+            vk::KHR_COMPUTE_SHADER_DERIVATIVES_NAME,
+        );
         names
     }
 }
@@ -301,6 +343,9 @@ pub(super) struct Chain {
     wait2: vk::PhysicalDevicePresentWait2FeaturesKHR<'static>,
     latest: vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR<'static>,
     exec: vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>,
+    reconv: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
+    quad: vk::PhysicalDeviceShaderQuadControlFeaturesKHR<'static>,
+    deriv: vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR<'static>,
 }
 
 impl Chain {
@@ -335,6 +380,13 @@ impl Chain {
         link!(o.fifo_latest_ready, latest);
         self.exec.pipeline_executable_info = vk::Bool32::from(o.shader_stats);
         link!(o.shader_stats, exec);
+        self.reconv.shader_maximal_reconvergence = vk::Bool32::from(o.maximal_reconvergence || o.quad_control);
+        self.quad.shader_quad_control = vk::Bool32::from(o.quad_control);
+        self.deriv.compute_derivative_group_linear = vk::Bool32::from(o.compute_derivative_linear);
+        self.deriv.compute_derivative_group_quads = vk::Bool32::from(o.compute_derivative_quads);
+        link!(o.maximal_reconvergence || o.quad_control, reconv);
+        link!(o.quad_control, quad);
+        link!(o.compute_derivative_linear || o.compute_derivative_quads, deriv);
         tail
     }
 }

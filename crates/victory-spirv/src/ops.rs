@@ -345,6 +345,10 @@ pub enum Capability {
     /// `SPV_KHR_float_controls` (core in SPIR-V 1.4): the denormal execution modes.
     DenormPreserve = 4464,
     DenormFlushToZero = 4465,
+    /// `SPV_KHR_quad_control`: `QuadDerivativesKHR` / `RequireFullQuadsKHR`, `OpGroupNonUniformQuadAllKHR`.
+    QuadControlKHR = 5087,
+    /// `SPV_KHR_compute_shader_derivatives`: `DerivativeGroupLinearKHR`.
+    ComputeDerivativeGroupLinearKHR = 5350,
 }
 
 /// The address model the module assumes.
@@ -415,4 +419,11 @@ pub enum ExecutionMode {
     /// to zero (the literal is the width).
     DenormPreserve = 4459,
     DenormFlushToZero = 4460,
+    /// `SPV_KHR_quad_control` (the derivative group is the quad / helper lanes spawned so every quad is full).
+    QuadDerivativesKHR = 5088,
+    RequireFullQuadsKHR = 5089,
+    /// `SPV_KHR_compute_shader_derivatives`: derivatives over four consecutive `LocalInvocationIndex`.
+    DerivativeGroupLinearKHR = 5290,
+    /// `SPV_KHR_maximal_reconvergence`.
+    MaximallyReconvergesKHR = 6023,
 }

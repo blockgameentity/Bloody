@@ -49,6 +49,10 @@ pub fn key_vars() -> &'static [&'static str] {
 }
 
 const KEYED: &[&str] = &[
+    "VICTORY_SPV_FEATURES",
+    "VICTORY_MAX_RECONV",
+    "VICTORY_QUAD_CONTROL",
+    "VICTORY_COMPUTE_DERIV",
     "VICTORY_ARRAY_AS_2D",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
@@ -272,6 +276,7 @@ pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<
     hasher.update(adapter.unwrap_or("-").as_bytes());
     // The device's float controls (the denormal execution modes a module declares).
     hasher.update(victory_shader::float_mode::key_suffix().as_bytes());
+    hasher.update(victory_shader::spv_features::key_suffix().as_bytes());
     *hasher.finalize().as_bytes()
 }
 

@@ -39,7 +39,7 @@ impl Emitter<'_> {
         if self.heap_sample().is_some() {
             return self.image_sample(b, inst);
         }
-        if self.stage() != super::Stage::Pixel {
+        if self.stage() != super::Stage::Pixel && !self.compute_derivs {
             let zero = b.constant_f32(0.0);
             return self.store_lod_pair(b, inst, [zero, zero]);
         }

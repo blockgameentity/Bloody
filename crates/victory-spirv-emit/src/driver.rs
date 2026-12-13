@@ -419,6 +419,9 @@ fn assemble<'a>(
     emitter.use_machine = use_machine;
     emitter.norm_level = level;
     emitter.flush32 = flush32;
+    if let StageIo::Cs(cs) = &program.io {
+        emitter.compute_derivs = crate::spv_features::compute_derivatives(victory_shader::spv_features::features(), cs.threads);
+    }
     // The emitter declares into this module and then writes its function
     // into the same one: two id spaces shared nothing but their numbers.
     let mut t = Phases::new("assemble");

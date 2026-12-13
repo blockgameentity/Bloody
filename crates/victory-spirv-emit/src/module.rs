@@ -778,6 +778,15 @@ impl Module {
         }
         body(&mut self.builder, function);
         crate::float_controls::declare(&mut self.builder, function.id, &self.float_plan.0, self.float_plan.1);
+        let compute = self.stage == Stage::Compute || self.mesh_compute;
+        crate::spv_features::declare(
+            &mut self.builder,
+            function.id,
+            self.stage,
+            compute,
+            self.local_size.unwrap_or([1, 1, 1]),
+            victory_shader::spv_features::features(),
+        );
         // LDS and other non-I/O globals are declared lazily while the body is
         // emitted. The builder tracks them for SPIR-V 1.4+'s expanded
         // entry-point interface rule.
