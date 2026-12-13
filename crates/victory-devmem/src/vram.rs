@@ -38,10 +38,16 @@ pub enum Switch {
     Off,
 }
 
+/// Off by default since 2026-12-13: the title scatters a big GPU buffer's pages over several pool
+/// chunks / backing offsets, so a view reaches only its first device-contiguous run and the rest
+/// reads 0 / drops stores (`stamp_room.clamped_short` 17-42k per load; b38d vs b39d: screen-probe ray
+/// list 15 %, ray directions 26 %, ray radiance 88 % reachable, radiance all zero, lit 0-8 %; pool
+/// off: full views, radiance real, lit 27 % balanced). b37's pool-off side was also the fastest on
+/// the GPU (470 vs 616 ms/frame). `VICTORY_VRAM_POOL=1` (or `auto`) turns it back on.
 pub fn parse_switch(v: Option<&str>) -> Switch {
     match v.map(str::trim) {
-        Some("0" | "off" | "false" | "no") => Switch::Off,
-        _ => Switch::Auto,
+        Some("1" | "on" | "true" | "yes" | "auto") => Switch::Auto,
+        _ => Switch::Off,
     }
 }
 

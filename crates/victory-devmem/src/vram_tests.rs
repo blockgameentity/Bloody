@@ -6,13 +6,19 @@ use super::*;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
     let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     move |k| m.get(k).cloned()
 }
 
 #[test]
-fn on_by_default_on_a_discrete_gpu_and_never_on_unified_memory() {
+fn on_when_asked_on_a_discrete_gpu_and_never_on_unified_memory() {
+    let env = |p: &[(&str, &str)]| {
+        let mut all = vec![("VICTORY_VRAM_POOL", "1")];
+        all.extend_from_slice(p);
+        self::env(&all)
+    };
+    assert_eq!(configure(&self::env(&[]), Some(false), 24 * GIB), Err(Off::Switch), "off by default");
     let c = configure(&env(&[]), Some(false), 24 * GIB).unwrap();
     assert_eq!(c.budget, 6 * GIB, "a quarter of a 24 GiB card");
     assert_eq!(c.max_demotions, DEFAULT_MAX_DEMOTIONS);
@@ -26,7 +32,11 @@ fn on_by_default_on_a_discrete_gpu_and_never_on_unified_memory() {
 
 #[test]
 fn switches_that_turn_it_off() {
-    let off = |pairs: &[(&str, &str)]| configure(&env(pairs), Some(false), 24 * GIB).err();
+    let off = |pairs: &[(&str, &str)]| {
+        let mut all = vec![("VICTORY_VRAM_POOL", "1")];
+        all.extend_from_slice(pairs);
+        configure(&env(&all), Some(false), 24 * GIB).err()
+    };
     assert_eq!(off(&[("VICTORY_VRAM_POOL", "0")]), Some(Off::Switch));
     assert_eq!(off(&[("VICTORY_VRAM_POOL", "off")]), Some(Off::Switch));
     assert_eq!(off(&[("VICTORY_PHYS_IMPORT", "0")]), Some(Off::NoPhysImport));
@@ -39,7 +49,7 @@ fn switches_that_turn_it_off() {
     let exec = [("VICTORY_DEVMEM", "1"), ("VICTORY_DEVMEM_EXEC", "1"), ("VICTORY_DEVMEM_POOL", "1")];
     assert_eq!(off(&exec), Some(Off::ExecutorOwnsPool));
     assert_eq!(off(&exec[..2]), None, "the executor without the pool switch leaves the pool to us");
-    let c = configure(&env(&[("VICTORY_VRAM_POOL_MAX_MIB", "300"), ("VICTORY_VRAM_POOL_DEMOTIONS", "2")]), Some(false), 24 * GIB).unwrap();
+    let c = configure(&env(&[("VICTORY_VRAM_POOL", "1"), ("VICTORY_VRAM_POOL_MAX_MIB", "300"), ("VICTORY_VRAM_POOL_DEMOTIONS", "2")]), Some(false), 24 * GIB).unwrap();
     assert_eq!((c.budget, c.max_demotions), (300 * MIB, 2));
 }
 
