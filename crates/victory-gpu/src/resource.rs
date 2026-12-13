@@ -300,6 +300,8 @@ mod snapshot;
 mod import_cache;
 #[path = "resource/span_fail.rs"]
 mod span_fail;
+#[path = "resource/span_pool.rs"]
+mod span_pool;
 pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
@@ -1947,6 +1949,12 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
     if span_fail::skip(import_base, import_end) {
         guard.finish(None);
         return import_at(address);
+    }
+    // Pool pages are protected views while their bytes live in VRAM: the driver cannot pin them, so
+    // the first attempt is not made either (`span_pool`).
+    if span_pool::skip(address, import_base, import_end) {
+        guard.finish(None);
+        return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
     }
 
     let vulkan =crate::counters::time(crate::counters::Stage::ImportVulkan);
