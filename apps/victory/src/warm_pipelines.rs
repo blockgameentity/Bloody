@@ -74,7 +74,7 @@ pub fn without_rt_when_off(
         .into_iter()
         .filter(|e| match e {
             Entry::Compute { hash } => !victory_shaders::names::name_of(hash)
-                .is_some_and(|n| victory_gpu::pipeline::pc_graphics::is_raytracing_shader_name(&n)),
+                .is_some_and(|n| victory_gpu::pipeline::pc_graphics::is_skipped_when_rt_off(&n)),
             _ => true,
         })
         .collect();

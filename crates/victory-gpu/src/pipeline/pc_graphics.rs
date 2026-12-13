@@ -73,6 +73,26 @@ pub fn is_raytracing_shader_name(name: &str) -> bool {
         || name.to_ascii_lowercase().contains("cs_gatherraymarchedlocallights")
 }
 
+/// Whether `name` is a screen-probe BVH trace (`CS_ScreenProbes_TraceRays*BVH*`: the GI probe rays walk
+/// the title's ray-tracing BVH). With `VICTORY_RAYTRACING=off` the BVH is never built here
+/// (`XboxBvhBuilder.dll` programs are off, `binary_shaders_enabled`), so the traversal reads empty or
+/// garbage nodes: b20 measured 66 ms/bind for `..._WithFar` (b19: 29 ms). The `_Voxels`/`_Fallback`
+/// variants are the title's own non-BVH trace and are never matched.
+pub fn is_bvh_probe_trace_name(name: &str) -> bool {
+    name.contains("CS_ScreenProbes_TraceRays") && name.contains("_BVH_")
+}
+
+/// `VICTORY_SKIP_BVH_TRACE=1` (off by default): with ray tracing off, drop the screen-probe BVH traces.
+pub fn skip_bvh_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SKIP_BVH_TRACE").is_ok_and(|v| v == "1"))
+}
+
+/// A compute shader `name` that a run with ray tracing off never dispatches.
+pub fn is_skipped_when_rt_off(name: &str) -> bool {
+    is_raytracing_shader_name(name) || (skip_bvh_trace() && is_bvh_probe_trace_name(name))
+}
+
 /// Caches `shader` if its 16-hex hash matches one of the 6 non-vignette twin targets.
 pub(crate) fn note_shader(shader: &Arc<Shader>) {
     let h = shader.hash();
@@ -158,7 +178,7 @@ pub(crate) fn is_rt_shader_skipped(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         s.stage == "compute"
             && victory_shaders::names::name_of(s.hash())
-                .is_some_and(|name| is_raytracing_shader_name(&name))
+                .is_some_and(|name| is_skipped_when_rt_off(&name))
     })
 }
 
@@ -225,6 +245,19 @@ mod tests {
         assert!(is_raytracing_shader_name(full));
         assert!(is_raytracing_shader_name(victory_shaders::names::short(full)));
         assert!(!is_raytracing_shader_name("CS_Lighting_Tiled"));
+        for n in [
+            "indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92_Wrapped",
+            "indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_1b4df702_Wrapped",
+        ] {
+            assert!(is_bvh_probe_trace_name(n), "{n}");
+        }
+        for n in [
+            "indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_Fallback_edd71083_Wrapped",
+            "indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_Voxels_edd71083_Wrapped",
+            "indirect_diffuse_lighting:CS_ScreenProbe_RayMiss_80a88544_Wrapped",
+        ] {
+            assert!(!is_bvh_probe_trace_name(n), "{n}");
+        }
 
         set_raytracing_enabled(false);
         assert!(!raytracing_enabled());
