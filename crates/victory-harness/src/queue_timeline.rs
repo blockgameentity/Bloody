@@ -38,6 +38,13 @@ pub struct QueueCost {
     /// Submissions handed over with nothing earlier left on the GPU.
     pub dry: usize,
     pub wait_ms: f64,
+    /// Over all submissions: our work before the slot wait, and the title's time between calls.
+    pub prep_ms: f64,
+    pub between_ms: f64,
+    /// The same two and the record+submit time, over the submissions that followed a starved gap.
+    pub starved_prep_ms: f64,
+    pub starved_between_ms: f64,
+    pub starved_exec_ms: f64,
     pub exec_ms: Vec<f64>,
     /// The compute lane (async compute runs; `submits` 0 otherwise).
     pub compute: overlap::Overlap,
@@ -58,6 +65,8 @@ struct Sub {
     exec_us: u64,
     lists: usize,
     behind: u64,
+    prep_us: u64,
+    between_us: u64,
 }
 
 /// Reads `path` and costs the graphics lane between `t0` and `t1` (Unix s).
@@ -118,6 +127,8 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
                     exec_us: num(5).unwrap_or(0),
                     lists: num(6).unwrap_or(0) as usize,
                     behind: num(7).unwrap_or(0),
+                    prep_us: num(8).unwrap_or(0),
+                    between_us: num(9).unwrap_or(0),
                 };
                 subs.push((value, sub));
             }
@@ -146,6 +157,8 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
     for (i, (value, s)) in subs.iter().enumerate() {
         q.lists += s.lists;
         q.wait_ms += s.wait_us as f64 / 1e3;
+        q.prep_ms += s.prep_us as f64 / 1e3;
+        q.between_ms += s.between_us as f64 / 1e3;
         q.exec_ms.push(s.exec_us as f64 / 1e3);
         q.dry += usize::from(s.behind == 0);
         let Some(&(first, last, timed)) = gpu.get(value) else { continue };
@@ -164,6 +177,9 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
             q.serial_gaps += 1;
         } else {
             q.starved_gap_ms += gap;
+            q.starved_prep_ms += s.prep_us as f64 / 1e3;
+            q.starved_between_ms += s.between_us as f64 / 1e3;
+            q.starved_exec_ms += s.exec_us as f64 / 1e3;
             q.starved_gaps += 1;
         }
     }
@@ -205,6 +221,17 @@ impl QueueCost {
             self.starved_gaps,
             100.0 * self.with_gpu as f64 / n,
         ));
+        if self.prep_ms + self.between_ms > 0.0 {
+            out.push(format!(
+                "perf queue    who holds the GPU idle: title time between calls {} ms/frame and our prep before the slot wait {} ms/frame (all submits); before starved gaps: title {} + prep {} + record/submit {} ms/frame against {} ms/frame of starved gap",
+                self.per_frame(self.between_ms),
+                self.per_frame(self.prep_ms),
+                self.per_frame(self.starved_between_ms),
+                self.per_frame(self.starved_prep_ms),
+                self.per_frame(self.starved_exec_ms),
+                self.per_frame(self.starved_gap_ms),
+            ));
+        }
         let c = &self.compute;
         if c.submits > 0 {
             out.push(format!(
@@ -284,6 +311,18 @@ S c 9 1003000 0 1 1 0
         assert!(lines.contains("0.5 ms/frame serial"), "{lines}");
         assert!(lines.contains("4.0 ms/frame starved"), "{lines}");
         assert!(lines.contains("compute lane 0.5 submits/frame, GPU 0.0 ms/frame"), "compute 9 has no marks: {lines}");
+    }
+
+    #[test]
+    fn prep_and_between_fields_are_read_when_present_and_optional_when_not() {
+        let t = "S g 1 1000000 0 100 1 0 300 900\nG g 1 0 1000 2000 1\nS g 2 1100000 0 100 1 0 2500 40000\nG g 2 0 9000000 9001000 1\n";
+        let q = compute(t, 1.0, 2.0, Some(1.0)).unwrap();
+        assert!((q.prep_ms - 2.8).abs() < 1e-9 && (q.between_ms - 40.9).abs() < 1e-9, "{q:?}");
+        // only the second submission follows a starved gap
+        assert!((q.starved_between_ms - 40.0).abs() < 1e-9 && (q.starved_prep_ms - 2.5).abs() < 1e-9, "{q:?}");
+        assert!(q.lines().join("\n").contains("title time between calls 40.9 ms/frame"));
+        let old = compute(T, 1.0, 2.0, None).unwrap();
+        assert_eq!((old.prep_ms, old.between_ms), (0.0, 0.0));
     }
 
     #[test]

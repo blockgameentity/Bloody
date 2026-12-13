@@ -392,6 +392,8 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
 fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let _budget = crate::counters::time(crate::counters::Stage::Submit);
     let enter_us = crate::queue_timeline::on().then(crate::queue_timeline::unix_us);
+    let between_us = enter_us.map_or(0, crate::queue_timeline::between);
+    let _exit = crate::queue_timeline::ExitMark;
     if lists.is_empty() {
         return;
     }
@@ -465,7 +467,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // whatever submission carries them, when it is issued.
     let mut slices = crate::list::roots::carry::of(lists);
     slices.push(crate::list::roots::carry::slice_at(published));
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us };
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us };
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
     if let Some(ticket) = shared.xq().submit(queue_id, lane, value_wait, pending) {

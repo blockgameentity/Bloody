@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use victory_core::scenario;
 
 mod ab_live;
+mod ab_fixed_work;
 mod ab_report;
 mod ab_sides;
 mod bisect_blank;
