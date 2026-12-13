@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 /// Submissions a retired thing outlives the last one issued when it was
 /// retired: lists recorded before a remap may sit through bursts of compute or
 /// copy submissions before `ExecuteCommandLists`, so keep a 256-submission margin.
-const MARGIN: u64 = 256;
+pub(crate) const MARGIN: u64 = 256;
 
 /// The last timeline value the primary graphics queue issued ([`note_issued`]).
 static ISSUED: AtomicU64 = AtomicU64::new(0);
