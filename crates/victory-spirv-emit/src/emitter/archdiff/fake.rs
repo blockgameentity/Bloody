@@ -222,7 +222,7 @@ impl Mem {
                     (_, 0) => base as u32,
                     (Side::Native, 1) => (base >> 32) as u32 | 4 << 16,
                     (Side::Stamped, 1) => (base >> 32) as u32,
-                    (Side::Stamped, 2) => 4,
+                    (Side::Stamped, 2) => super::knobs::stamped_slot_word(rel).unwrap_or(4),
                     (Side::Native, 2) => u32::MAX,
                     // `OOB_SELECT` 1 with `NUM_RECORDS` all ones: never out of range, as
                     // the stamp's length of 4 GiB - 1 says. Not 0: a program that reads
@@ -246,6 +246,9 @@ impl Mem {
         }
         if in_fake_dir(address) {
             return 0x55;
+        }
+        if let Some(b) = super::knobs::byte(address) {
+            return b;
         }
         if let Some(w) = backing_word(self.side, address & !3) {
             return (w >> (8 * (address & 3))) as u8;

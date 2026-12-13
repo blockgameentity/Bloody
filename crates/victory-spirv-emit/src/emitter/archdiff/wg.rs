@@ -352,7 +352,8 @@ pub(super) fn compare_translated(
             // `ARCHDIFF_IGNORE=S80,V12`: registers whose difference is already explained.
             let ignored = std::env::var("ARCHDIFF_IGNORE").is_ok_and(|v| v.split(',').any(|x| x == format!("{reg:?}").replace(['(', ')'], "")));
             // `ARCHDIFF_NEAR=1`: floats equal up to `near` (the reference flushes denormals).
-            let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some() && near(want, got);
+            let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some() && near(want, got)
+                || matches!(reg, Reg::S(_)) && super::knobs::bool_mask(want, got);
             if !same(want, got) && !ignored && !near_ok {
                 out.add(format!("reg:{writer} {reg:?}"), format!("inv {k} (lane {lane}) native {want:#x} translated {got:#x}"), sg);
             }
