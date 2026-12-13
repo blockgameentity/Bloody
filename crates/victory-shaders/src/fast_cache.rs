@@ -89,6 +89,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_PTR_COUNT",
     // Buffer-form UAV access to a texture becomes an image access (`emitter/texbuf.rs`).
     "VICTORY_UAV_TEX_BUFFER",
+    // `1`: MUBUF typed accesses convert by the stamped format code (`emitter/typed_format.rs`).
+    "VICTORY_TYPED_FORMAT",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_WIDE",

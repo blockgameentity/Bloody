@@ -69,6 +69,15 @@ pub const UINT_IMAGE_BIT: u32 = 1 << 31;
 pub const TEXBUF_BIT: u32 = 1 << 27;
 pub const TEXBUF_DWORDS_SHIFT: u32 = 24;
 
+/// Word `+24` of a typed buffer view (`VICTORY_TYPED_FORMAT=1`): the element stride in bits
+/// `0..24` and a 7-bit format code split around bit 27 ([`TEXBUF_BIT`]): code bits 0..=3 at
+/// [`TYPED_FORMAT_LOW_SHIFT`], bits 4..=6 at [`TYPED_FORMAT_HIGH_SHIFT`]. 0 = whole dwords per
+/// channel / unknown. Must match `victory_spirv_emit::emitter::typed_format`.
+pub const TYPED_FORMAT_LOW_SHIFT: u32 = 28;
+pub const TYPED_FORMAT_HIGH_SHIFT: u32 = 24;
+/// The stride bits of that word.
+pub const TYPED_STRIDE_MASK: u32 = 0x00FF_FFFF;
+
 /// Flag bit 27 of the same word, set only with `VICTORY_SAMPLER_STATE=1`, when
 /// the image view has a depth format: a comparison sampler may only sample
 /// those (`VUID-vkCmdDraw-None-06479`), so `image_sample_c*` tests it.

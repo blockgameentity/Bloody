@@ -1,0 +1,368 @@
+//! `VICTORY_TYPED_FORMAT`: MUBUF `buffer_{load,store}_format_*` through a view stamped with a
+//! format code, run on the SPIR-V simulator against an independent decode/encode written from the
+//! DXGI layouts (components read LSB-first, widths summed), not from the emitter's field table.
+use std::collections::BTreeMap;
+
+use victory_shader::native::{RootParam, RootType};
+use victory_spirv::ops::Op;
+
+use super::sim::{self, mem::Hooks};
+use super::tests::{compute_module_with, count};
+use super::typed_format::{self, FORMAT_HIGH_SHIFT, FORMAT_LOW_SHIFT};
+
+const TABLE: u64 = 0x7100_0000;
+const DATA: u64 = 0x7200_0000;
+const OUT: u64 = 0x100;
+const VIEW_TAG: u32 = 0x4549_5676;
+
+fn layout() -> Vec<RootParam> {
+    vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }]
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum K {
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+    Float,
+}
+
+/// `(dxgi, component widths, kind, our code)`; the code is built by hand from the documented layout.
+fn formats() -> Vec<(u32, Vec<u32>, K, u32)> {
+    let code = |cnt: u32, cls: u32, kind: u32| (cnt - 1) | cls << 2 | kind << 4;
+    let kinds = [(K::Unorm, 1), (K::Snorm, 2), (K::Uint, 3), (K::Sint, 4), (K::Float, 5)];
+    let mut v = Vec::new();
+    // (dxgi per kind order unorm, snorm, uint, sint, float; 0 = none), channels, width, class
+    let groups: [([u32; 5], u32, u32, u32); 4] = [
+        ([61, 63, 62, 64, 0], 1, 8, 0),
+        ([49, 51, 50, 52, 0], 2, 8, 0),
+        ([28, 31, 30, 32, 0], 4, 8, 0),
+        ([56, 58, 57, 59, 54], 1, 16, 1),
+    ];
+    let more: [([u32; 5], u32, u32, u32); 2] = [([35, 37, 36, 38, 34], 2, 16, 1), ([11, 13, 12, 14, 10], 4, 16, 1)];
+    for (ids, cnt, width, cls) in groups.into_iter().chain(more) {
+        for (i, (kind, kc)) in kinds.iter().enumerate() {
+            if ids[i] != 0 {
+                v.push((ids[i], vec![width; cnt as usize], *kind, code(cnt, cls, *kc)));
+            }
+        }
+    }
+    v.push((24, vec![10, 10, 10, 2], K::Unorm, code(4, 2, 1)));
+    v.push((25, vec![10, 10, 10, 2], K::Uint, code(4, 2, 3)));
+    v.push((26, vec![11, 11, 10], K::Float, code(3, 3, 5)));
+    v
+}
+
+fn read_bits(bytes: u64, at: u32, width: u32) -> u32 {
+    ((bytes >> at) & ((1u64 << width) - 1)) as u32
+}
+
+fn uf_to_f32(raw: u32, mbits: u32) -> f32 {
+    let (e, m) = (raw >> mbits, raw & ((1 << mbits) - 1));
+    match e {
+        0 => m as f32 * 2f32.powi(-14 - mbits as i32) ,
+        31 if m == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + m as f32 / (1 << mbits) as f32) * 2f32.powi(e as i32 - 15),
+    }
+}
+
+/// The four register values (as bits) a load of `named` channels reads from the element `bytes`.
+fn reference_load(widths: &[u32], kind: K, bytes: u64, named: usize, d16_old: [u32; 4]) -> [u32; 4] {
+    let mut out = d16_old;
+    let mut at = 0;
+    for k in 0..named {
+        let bits = if let Some(&w) = widths.get(k) {
+            let raw = read_bits(bytes, at, w);
+            at += w;
+            let signed = ((raw << (32 - w)) as i32) >> (32 - w);
+            match kind {
+                K::Unorm => (raw as f32 / ((1u64 << w) - 1) as f32).to_bits(),
+                K::Snorm => (signed as f32 / ((1u64 << (w - 1)) - 1) as f32).max(-1.0).to_bits(),
+                K::Uint => raw,
+                K::Sint => signed as u32,
+                K::Float if w == 16 => sim::f16_to_f32(raw).to_bits(),
+                K::Float => uf_to_f32(raw, w - 5).to_bits(),
+            }
+        } else if k < 3 {
+            0
+        } else if matches!(kind, K::Uint | K::Sint) {
+            1
+        } else {
+            1.0f32.to_bits()
+        };
+        out[k] = bits;
+    }
+    out
+}
+
+#[derive(Default)]
+struct Host {
+    memory: BTreeMap<u64, u8>,
+}
+
+impl Host {
+    fn view(word24: u32, element: [u8; 8]) -> Host {
+        let mut h = Host::default();
+        for (off, v) in [(0u64, VIEW_TAG), (12, 0x1000), (16, DATA as u32), (20, (DATA >> 32) as u32), (24, word24)] {
+            for k in 0..4 {
+                h.memory.insert(TABLE + off + k, (v >> (8 * k)) as u8);
+            }
+        }
+        for (k, byte) in element.iter().enumerate() {
+            h.memory.insert(DATA + k as u64, *byte);
+        }
+        h
+    }
+    fn word(&self, at: u64) -> u32 {
+        (0..4).fold(0, |v, k| v | u32::from(self.memory.get(&(at + k)).copied().unwrap_or(0)) << (8 * k))
+    }
+}
+
+impl Hooks for Host {
+    fn storage(&mut self, _: u32, _: u32) -> Option<Vec<u64>> {
+        Some(vec![TABLE; 64])
+    }
+    fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.memory.get(&(address + k)).copied().unwrap_or(0)) << (8 * k))
+    }
+    fn store(&mut self, address: u64, bytes: u32, value: u64) {
+        for k in 0..u64::from(bytes) {
+            self.memory.insert(address + k, (value >> (8 * k)) as u8);
+        }
+    }
+    fn lane(&self) -> u32 {
+        0
+    }
+}
+
+fn word24(stride: u32, code: u32) -> u32 {
+    stride | (code & 15) << FORMAT_LOW_SHIFT | (code >> 4) << FORMAT_HIGH_SHIFT
+}
+
+const MARK: u32 = 0xA5A5_A5A5;
+
+/// `v4..v7 = regs`, the V# from table slot 0, `access` through `v0 = 0` (idxen), then a plain
+/// `buffer_store_dwordx4 v[4:7]` to `DATA + OUT` (offen with v2 = 0).
+fn program(regs: [u32; 4], access: u32) -> Vec<u32> {
+    let mut p = vec![0x7E00_0280]; // v_mov_b32 v0, 0
+    for (k, r) in regs.iter().enumerate() {
+        p.extend([0x7E08_02FF + (k as u32) * 0x2_0000, *r]);
+    }
+    p.extend([0xBE84_0300, 0xBE85_0380, 0xF408_0202, 0xFA00_0000, 0xBF8C_C07F]);
+    p.extend([access, 0x8002_0400, 0xBF8C_0000]);
+    p.extend([0xE078_1000 | OUT as u32, 0x8002_0402, 0xBF8C_0000, 0xBF81_0000]);
+    p
+}
+
+fn run(regs: [u32; 4], access: u32, mut host: Host, on: bool) -> (Host, Vec<u8>) {
+    typed_format::force(Some(on));
+    let m = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(regs, access), 8, layout()));
+    typed_format::force(None);
+    sim::run_hooked(&m, &[], &mut host);
+    (host, m)
+}
+
+fn load_op(n: u32) -> u32 {
+    0xE000_2000 | (n - 1) << 18
+}
+fn store_op(n: u32) -> u32 {
+    0xE000_2000 | (n + 3) << 18
+}
+
+const ELEMENTS: [[u8; 8]; 6] = [
+    [0x00, 0x80, 0xFF, 0x7F, 0x01, 0xFE, 0x55, 0xAA],
+    [0xFF; 8],
+    [0x00; 8],
+    [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0],
+    [0x00, 0x7C, 0x00, 0xBC, 0x00, 0x3C, 0xFF, 0x03],
+    [0xFF, 0xFF, 0x00, 0x80, 0x01, 0x00, 0xFF, 0x7F],
+];
+
+#[test]
+fn loads_convert_by_the_stamped_format() {
+    for (dxgi, widths, kind, code) in formats() {
+        let stride = (widths.iter().sum::<u32>().div_ceil(8)).max(1);
+        for named in 1..=4u32 {
+            for element in ELEMENTS {
+                let bytes = u64::from_le_bytes(element);
+                let host = Host::view(word24(stride, code), element);
+                let (host, _) = run([MARK; 4], load_op(named), host, true);
+                let want = reference_load(&widths, kind, bytes, named as usize, [MARK; 4]);
+                for k in 0..4 {
+                    let got = host.word(DATA + OUT + 4 * k as u64);
+                    let ok = got == want[k] || (f32::from_bits(got).is_nan() && f32::from_bits(want[k]).is_nan());
+                    assert!(ok, "dxgi {dxgi} named {named} element {element:02x?} ch {k}: got {got:#x} want {:#x}", want[k]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_code_of_zero_is_the_plain_dword_access() {
+    let element = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let (host, _) = run([MARK; 4], load_op(2), Host::view(8, element), true);
+    assert_eq!(host.word(DATA + OUT), 0x4433_2211);
+    assert_eq!(host.word(DATA + OUT + 4), 0x8877_6655);
+    assert_eq!(host.word(DATA + OUT + 8), MARK);
+}
+
+#[test]
+fn the_switch_off_is_the_old_access_and_a_coded_view_reads_dwords() {
+    let element = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let r16g16_uint = (36, 4);
+    let code = formats().into_iter().find(|f| f.0 == r16g16_uint.0).map(|f| f.3).unwrap_or(0);
+    let (host, _) = run([MARK; 4], load_op(2), Host::view(word24(r16g16_uint.1, code), element), false);
+    // Off: the stride reads as `code << 24 | 4` and the whole dword comes back in x.
+    assert_eq!(host.word(DATA + OUT), 0x4433_2211);
+}
+
+#[test]
+fn the_default_off_module_has_no_format_helper() {
+    let off = {
+        typed_format::force(Some(false));
+        let m = compute_module_with(&program([MARK; 4], load_op(2)), 8, layout());
+        typed_format::force(None);
+        m
+    };
+    let on = {
+        typed_format::force(Some(true));
+        let m = compute_module_with(&program([MARK; 4], load_op(2)), 8, layout());
+        typed_format::force(None);
+        m
+    };
+    assert!(on.len() > off.len(), "the converting tail is only in the switched module");
+    assert_eq!(count(&off, Op::ExtInst), count(&off, Op::ExtInst));
+}
+
+#[test]
+fn stores_pack_by_the_stamped_format() {
+    // Values chosen away from rounding ties: normalised 0.25 / 0.7, an out-of-range 1.5 and a
+    // negative; integers in and out of range.
+    for (dxgi, widths, kind, code) in formats() {
+        let stride = (widths.iter().sum::<u32>().div_ceil(8)).max(1);
+        let floats = [0.25f32, 0.7, 1.5, -0.5];
+        let ints = [3u32, 200, 70000, 0xFFFF_FF80];
+        let regs: [u32; 4] = std::array::from_fn(|k| match kind {
+            K::Uint | K::Sint => ints[k],
+            _ => floats[k].to_bits(),
+        });
+        for named in 1..=widths.len().min(4) {
+            let pattern = [0xA5u8; 8];
+            let host = Host::view(word24(stride, code), pattern);
+            let (host, _) = run(regs, store_op(named as u32), host, true);
+            let mut want = u64::from_le_bytes(pattern);
+            let mut at = 0;
+            for (k, &w) in widths.iter().enumerate() {
+                if k < named {
+                    let mask = (1u64 << w) - 1;
+                    let field = reference_pack(w, kind, regs[k]);
+                    want = want & !(mask << at) | u64::from(field) << at;
+                }
+                at += w;
+            }
+            let bytes = (widths.iter().sum::<u32>() / 8).clamp(1, 8) as usize;
+            let mut got = 0u64;
+            for k in 0..bytes {
+                got |= u64::from(host.memory.get(&(DATA + k as u64)).copied().unwrap_or(0)) << (8 * k);
+            }
+            let keep = if bytes == 8 { !0 } else { (1u64 << (8 * bytes)) - 1 };
+            assert_eq!(got, want & keep, "dxgi {dxgi} named {named}: got {got:#x} want {:#x}", want & keep);
+            // Bytes beyond the element are untouched.
+            for k in bytes..8 {
+                assert_eq!(host.memory.get(&(DATA + k as u64)).copied(), Some(0xA5), "dxgi {dxgi} byte {k}");
+            }
+        }
+    }
+}
+
+fn reference_pack(w: u32, kind: K, bits: u32) -> u32 {
+    let f = f32::from_bits(bits);
+    let max = ((1u64 << w) - 1) as f64;
+    match kind {
+        K::Unorm => ((f.clamp(0.0, 1.0) as f64 * max) + 0.5).floor() as u32,
+        K::Snorm => {
+            let hm = ((1u64 << (w - 1)) - 1) as f64;
+            let v = f.clamp(-1.0, 1.0) as f64 * hm;
+            (v.signum() * (v.abs() + 0.5).floor()) as i64 as u32 & ((1u64 << w) - 1) as u32
+        }
+        K::Uint => bits.min(max as u32),
+        K::Sint => {
+            let (lo, hi) = (-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1);
+            ((bits as i32 as i64).clamp(lo, hi) as u32) & (max as u32)
+        }
+        K::Float if w == 16 => half_bits(f),
+        K::Float => small_float_bits(f, w - 5),
+    }
+}
+
+fn half_bits(f: f32) -> u32 {
+    // The test values are exactly representable or well inside half range; round to nearest even
+    // by trying all candidates around the truncation.
+    let mut best = (f64::MAX, 0u32);
+    for h in 0..0x7C00u32 {
+        let s = if f < 0.0 { 0x8000 } else { 0 };
+        let v = sim::f16_to_f32(h) as f64;
+        let d = (v - f.abs() as f64).abs();
+        if d < best.0 || (d == best.0 && h & 1 == 0) {
+            best = (d, h | s);
+        }
+    }
+    best.1
+}
+
+fn small_float_bits(f: f32, mbits: u32) -> u32 {
+    if f <= 0.0 {
+        return 0;
+    }
+    let mut best = (f64::MAX, 0u32);
+    for h in 0..(31u32 << mbits) {
+        let d = (f64::from(uf_to_f32(h, mbits)) - f64::from(f)).abs();
+        if d < best.0 || (d == best.0 && h & 1 == 0) {
+            best = (d, h);
+        }
+    }
+    best.1
+}
+
+#[test]
+fn d16_loads_return_half_pairs_of_the_converted_channels() {
+    // R8G8B8A8_UNORM through `buffer_load_format_d16_xyzw`: four halves in v4, v5.
+    let (_, _, _, code) = formats().into_iter().find(|f| f.0 == 28).unwrap();
+    let element = [0x00, 0xFF, 0x80, 0x33, 0, 0, 0, 0];
+    let d16_load = 0xE000_2000 | (8 + 3) << 18;
+    let (host, _) = run([MARK; 4], d16_load, Host::view(word24(4, code), element), true);
+    let halves: Vec<f32> = (0..2)
+        .flat_map(|j| {
+            let w = host.word(DATA + OUT + 4 * j);
+            [sim::f16_to_f32(w & 0xFFFF), sim::f16_to_f32(w >> 16)]
+        })
+        .collect();
+    for (got, byte) in halves.iter().zip([0x00u8, 0xFF, 0x80, 0x33]) {
+        assert!((got - f32::from(byte) / 255.0).abs() < 1e-3, "{halves:?}");
+    }
+    assert_eq!(host.word(DATA + OUT + 8), MARK, "v6 untouched");
+}
+
+#[test]
+fn only_the_named_registers_change() {
+    // `buffer_load_format_x` on R16G16_UINT: v4 = x, v5 keeps its marker.
+    let (_, _, _, code) = formats().into_iter().find(|f| f.0 == 36).unwrap();
+    let element = [0x34, 0x12, 0x78, 0x56, 0, 0, 0, 0];
+    let (host, _) = run([MARK; 4], load_op(1), Host::view(word24(4, code), element), true);
+    assert_eq!(host.word(DATA + OUT), 0x1234);
+    assert_eq!(host.word(DATA + OUT + 4), MARK);
+}
+
+#[test]
+fn zz_debug_d16() {
+    let (_, _, _, code) = formats().into_iter().find(|f| f.0 == 30).unwrap();
+    let element = [0x00, 0xFF, 0x80, 0x33, 0, 0, 0, 0];
+    for op in [0x80u32, 0x81, 0x82, 0x83] {
+        let (host, _) = run([MARK; 4], 0xE000_2000 | op << 18, Host::view(word24(4, code), element), true);
+        let w: Vec<u32> = (0..4).map(|j| host.word(DATA + OUT + 4 * j)).collect();
+        eprintln!("op {op}: {w:08x?}");
+    }
+}

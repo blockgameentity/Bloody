@@ -38,12 +38,14 @@ pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64)
     } else {
         (4usize, desc[6], desc[7], desc[8])
     };
+    let mut typed_dxgi = 0;
     let element = if stride > 0 {
         u64::from(stride)
     } else if flags & 1 != 0 {
         4
     } else {
         note_typed_format(unordered, desc[0]);
+        typed_dxgi = desc[0];
         crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
     };
     if element == 0 {
@@ -66,7 +68,8 @@ pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64)
     (
         offset,
         byte_size.min(u64::from(u32::MAX)) as u32,
-        element.min(u64::from(u32::MAX)) as u32,
+        // `VICTORY_TYPED_FORMAT=1`: a typed view of sub-dword channels adds its format code.
+        super::typed_format::tag_stride(element.min(u64::from(u32::MAX)) as u32, typed_dxgi),
     )
 }
 

@@ -67,6 +67,7 @@ pub(crate) struct HelperFns {
     pub resolve_bounds: Option<Id>,
     pub resolve_write: Option<Id>,
     pub texbuf: Option<Id>,
+    pub format_word: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,
@@ -366,6 +367,9 @@ impl<'a> Emitter<'a> {
         self.emit_resolve_view_fn(b);
         self.emit_root_reach_fn(b);
         self.emit_ptr_check_reach_fn(b);
+        if let Some(id) = self.helpers.format_word {
+            self.emit_format_fn(b, id);
+        }
         if let Some(id) = self.helpers.texbuf {
             self.emit_texbuf_fn(b, id);
         }
