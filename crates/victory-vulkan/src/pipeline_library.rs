@@ -289,6 +289,7 @@ fn create(
                 && feedback
                     .flags
                     .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+            let hit = hit || (through_store && crate::pipeline_binary::last_create_was_store_hit());
             LAST_HIT.set(hit);
             if hit {
                 HITS[at].fetch_add(1, Ordering::Relaxed);

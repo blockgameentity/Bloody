@@ -216,6 +216,18 @@ pub fn capture_flags(flags: vk::PipelineCreateFlags) -> vk::PipelineCreateFlags2
     vk::PipelineCreateFlags2::from_raw(u64::from(flags.as_raw())) | vk::PipelineCreateFlags2::CAPTURE_DATA_KHR
 }
 
+thread_local! {
+    static LAST_STORE_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread's last [`create`] was served by the store (imported, nothing
+/// compiled). The driver's `APPLICATION_PIPELINE_CACHE_HIT` feedback flag is never set
+/// for an import (the run's cache handle is null), so a library made from the store
+/// read as a "miss" (b17: 1186 false misses, `pipeline_binary.misses` 1).
+pub fn last_create_was_store_hit() -> bool {
+    LAST_STORE_HIT.get()
+}
+
 /// What a create through the store came to (for the counters and the tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -244,7 +256,13 @@ pub(crate) fn create(
 ) -> Result<Vec<vk::Pipeline>, String> {
     let mut make = make;
     match shared(device) {
-        Some(shared) => create_in(device, shared, create_info, flags, p_next, &mut make).map(|(p, _)| p),
+        Some(shared) => {
+            LAST_STORE_HIT.set(false);
+            create_in(device, shared, create_info, flags, p_next, &mut make).map(|(p, outcome)| {
+                LAST_STORE_HIT.set(outcome == Outcome::Hit);
+                p
+            })
+        }
         None => make(p_next, true),
     }
 }
