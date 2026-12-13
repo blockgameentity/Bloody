@@ -32,10 +32,11 @@ impl Emitter<'_> {
         // Words 193..195 split the hits by loop: the loop's rank among this program's bounded loops by
         // console offset (rank 2 and up share word 195); the mapping is logged at translation.
         let mut heads: Vec<usize> = self.loop_steps.keys().copied().collect();
-        heads.sort_by_key(|h| self.ir.blocks[*h].offset);
+        let off = |h: usize| self.ir.blocks.get(h).map_or(u32::MAX as _, |b| b.offset);
+        heads.sort_by_key(|h| off(*h));
         let rank = heads.iter().position(|h| *h == header).unwrap_or(0);
         let own = WORD + 1 + (rank as u32).min(2);
-        tracing::info!(program = %victory_shader::emit::program(), loop_offset = format_args!("{:#x}", self.ir.blocks[header].offset), rank, word = own, "loop limit counter: this loop adds to the word");
+        tracing::info!(program = %victory_shader::emit::program(), loop_offset = format_args!("{:#x}", off(header)), rank, word = own, "loop limit counter: this loop adds to the word");
         self.mesh_probe_if(b, over, |b, e| {
             let one = b.constant_u32(1);
             e.mesh_probe_add(b, &[(Word::At(WORD), one), (Word::At(own), one)]);
