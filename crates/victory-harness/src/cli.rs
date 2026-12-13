@@ -483,6 +483,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--lit-threshold" => options.lit_threshold = value("--lit-threshold")?.trim().parse().context("--lit-threshold wants a percentage")?,
             "--ab-live" => options.ab.sides = crate::ab_sides::parse_sides(&value("--ab-live")?)?,
             "--ab-skip-warm" => options.ab.skip_warm = true,
+            "--ab-allow-cold" => options.ab.allow_cold = true,
             "--ab-warm-only" => options.ab.warm_only = true,
             "--ab-passes" => options.ab.passes = true,
             "--ab-need-gib" => options.ab.need_gib = value("--ab-need-gib")?.trim().parse().context("--ab-need-gib wants whole GiB")?,

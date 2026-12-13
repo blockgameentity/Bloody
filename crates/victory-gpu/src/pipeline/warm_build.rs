@@ -105,6 +105,28 @@ fn save_caches() {
     }
 }
 
+/// One entry's compile outcome (0 made, 1 refused, 2 missing); a panic in it
+/// is a refusal logged with its message, so the worker goes on to the next entry.
+fn catch_outcome(entry: &Entry, f: impl FnOnce() -> usize) -> usize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let msg = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned());
+        tracing::warn!(entry = %entry.format(), "translator panic: {}: the warm goes on", msg.unwrap_or_default());
+        1
+    })
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_compile_is_counted_refused_and_the_worker_lives() {
+        let e = Entry::Compute { hash: "00".into() };
+        assert_eq!(catch_outcome(&e, || panic!("boom")), 1);
+        assert_eq!(catch_outcome(&e, || 0), 0);
+    }
+}
+
 /// Opens both caches (so the memory they hold is counted before the compile
 /// workers are sized) and returns the larger one's loaded size in MiB: what a
 /// checkpoint's save holds once more while it writes.
@@ -148,10 +170,17 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                         if i >= entries.len() {
                             break;
                         }
+                        let key = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let key = warm_index::entry_key(&entries[i], containers, translator, |hash, c| {
                             let (t, _) = victory_shaders::fast_cache::translate_or_cached(hash, c).ok()?;
                             let iface = interface_bytes(&t);
                             Some((t.spirv, iface))
+                        });
+                            key
+                        }))
+                        .unwrap_or_else(|_| {
+                            tracing::warn!(entry = %entries[i].format(), "translator panic while keying a warm entry: left to the compile phase");
+                            None
                         });
                         *keys[i].lock() = match key {
                             Some(Ok(k)) => Some(k),
@@ -205,6 +234,24 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
         Some(super::shader(stage_static(stage)?, bytes))
     };
     std::thread::scope(|s| {
+        // A line whenever the counts moved: the harness stops a warm that prints nothing for 20 min.
+        s.spawn(|| {
+            let mut last = (usize::MAX, 0);
+            let mut waited = 0;
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                waited += 1;
+                if waited % 60 != 0 {
+                    continue;
+                }
+                let now = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<usize>();
+                let started = next.load(Ordering::Relaxed).min(todo.len());
+                if (now, started) != last {
+                    println!("warm-up      {now} of {} pipelines compiled so far, {} started", todo.len(), started);
+                    last = (now, started);
+                }
+            }
+        });
         if let Some(dir) = dir.as_deref() {
             let (completed, finished, done) = (&completed, &finished, &done);
             s.spawn(move || {
@@ -230,7 +277,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                         let entry = &entries[i];
                         let _admitted = gate.enter();
                         let started = Instant::now();
-                        let outcome = match entry {
+                        let outcome = catch_outcome(entry, || match entry {
                             Entry::Compute { hash } => match shader_of("compute", hash) {
                                 Some(sh) => usize::from(!super::compute::warm(vec![sh])),
                                 None => 2,
@@ -242,7 +289,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                                     None => 2,
                                 }
                             }
-                        };
+                        });
                         if outcome == 0 {
                             super::slow_list::note(&entry.format(), started.elapsed());
                         }

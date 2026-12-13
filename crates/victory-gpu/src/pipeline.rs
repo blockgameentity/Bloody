@@ -925,6 +925,7 @@ pub(crate) mod inject;
 /// Why a bind became a bind of no pipeline.
 pub(crate) mod unbound;
 pub(crate) mod waits;
+pub(crate) mod unwind;
 mod waited_book;
 mod hot_translate;
 mod producer_wait;

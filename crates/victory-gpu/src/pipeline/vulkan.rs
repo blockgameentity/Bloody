@@ -382,6 +382,10 @@ fn build_async(
 ) {
     // A worker has it: a submission may wait for it (`Slot::wait_for_mode`).
     slot.set_running(true);
+    let _unwind = super::unwind::RefuseOnUnwind {
+        id: super::waits::id_of(&slot),
+        set_refused: { let s = Arc::clone(&slot); move || s.cell.set(None).is_ok() },
+    };
     let spirv_bytes = combined_spirv_len(&shaders);
     let is_mesh = shaders
         .iter()

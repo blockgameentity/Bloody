@@ -26,6 +26,7 @@ pub fn note(error: &victory_spirv_emit::Error) {
     match error {
         victory_spirv_emit::Error::Unsupported { what, .. } => record(what),
         victory_spirv_emit::Error::Invalid(why) => record(&format!("spirv-val: {why}")),
+        victory_spirv_emit::Error::Panicked(_) => record("translator panic"),
         victory_spirv_emit::Error::Shader(e) => record(&shader_reason(e)),
     }
 }
