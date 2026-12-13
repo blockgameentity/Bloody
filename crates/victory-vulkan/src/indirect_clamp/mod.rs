@@ -41,6 +41,7 @@ use crate::stream::Command;
 pub mod draw;
 pub mod gpu;
 mod log;
+pub mod precise;
 pub mod shader;
 pub mod writes;
 #[cfg(test)]
@@ -91,6 +92,10 @@ pub enum Barriers {
     /// ([`writes`]): each record is then read after everything that could have written it, as in
     /// `all`, while spans of dispatches that only read stay one batch.
     Exact,
+    /// `precise` (`VICTORY_DISPATCH_BARRIERS=precise`): [`Barriers::Exact`] with the recorder's
+    /// per-dispatch write sets and record addresses ([`precise`]): a span ends only when an
+    /// earlier dispatch's writes overlap a later indirect dispatch's record.
+    Precise,
 }
 
 /// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`: a bs3 replay A/B moved 101k px in 6 pass targets with
@@ -100,6 +105,7 @@ pub fn barriers() -> Barriers {
     *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
         Ok("title") => Barriers::Title,
         Ok("exact") => Barriers::Exact,
+        Ok("precise") => Barriers::Precise,
         _ => Barriers::All,
     })
 }
@@ -337,6 +343,9 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
     }
     let spans = mode != Barriers::All;
     let exact = mode == Barriers::Exact;
+    let precise = mode == Barriers::Precise;
+    let mut wr = precise::Writers::default();
+    let mut hint: Option<&precise::DispatchHint> = None;
     // The compute pipeline bound, and whether a dispatch of the open span may have written.
     let (mut compute, mut writers) = (0u64, Vec::<u64>::new());
     let self_ok = exact && writes::same_pipeline_ok();
@@ -357,6 +366,7 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
         }
         if run.disp.is_empty() {
             writers.clear();
+            wr.clear();
         }
         let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
@@ -371,14 +381,24 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
                 };
                 let mut disp = std::mem::take(&mut run.disp);
                 flush(&mut plan, &mut run);
+                let h = hint.take();
                 // An earlier dispatch of the span may have written this record.
-                if exact && !disp.is_empty() && writers.iter().any(|&w| w != compute || !self_ok) {
+                let conflict = if precise {
+                    !disp.is_empty() && wr.conflicts(h.and_then(|h| h.args))
+                } else {
+                    exact && !disp.is_empty() && writers.iter().any(|&w| w != compute || !self_ok)
+                };
+                if conflict {
                     emit(&mut plan, Kind::Dispatch, std::mem::take(&mut disp), Vec::new());
                     writers.clear();
+                    wr.clear();
                 }
                 run.disp = disp;
                 if spans {
                     writes::note_writer(&mut writers, exact && may_write(compute), compute);
+                    if precise {
+                        wr.note(may_write(compute), h);
+                    }
                     run.disp.push(item);
                 } else {
                     emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
@@ -388,6 +408,10 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
             // open dispatch span's say (the title would have put a barrier in between).
             Command::Dispatch { .. } if spans && !in_conditional => {
                 writes::note_writer(&mut writers, exact && !run.disp.is_empty() && may_write(compute), compute);
+                if precise && !run.disp.is_empty() {
+                    wr.note(may_write(compute), hint);
+                }
+                hint = None;
                 let disp = std::mem::take(&mut run.disp);
                 flush(&mut plan, &mut run);
                 run.disp = disp;
@@ -402,6 +426,7 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
                     note_consumer(&mut run.draw_consumers, bound);
                 }
             }
+            Command::DispatchHint(h) => hint = Some(h),
             Command::BeginConditional { .. } => {
                 flush(&mut plan, &mut run);
                 in_conditional = true;

@@ -134,6 +134,7 @@ pub fn is_pure_state(command: &Command) -> bool {
             | Command::SetViewport(_)
             | Command::SetScissor(_)
             | Command::SetStencilReference(_)
+            | Command::DispatchHint(_)
             | Command::Dynamic(_)
             | Command::BindVertexBuffers { .. }
             | Command::BindIndexBuffer { .. }

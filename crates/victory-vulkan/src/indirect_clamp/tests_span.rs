@@ -206,3 +206,64 @@ fn exact_forgets_a_writer_at_the_title_barrier() {
     let cmds = [bind(1), ind(0), title_barrier(), bind(9), ind(12), ind(24)];
     assert_eq!(plan_oracle(&cmds, Barriers::Exact, &oracle).batches.len(), 2);
 }
+
+fn hint(writes: Option<&[(u64, u64)]>, args: Option<(u64, u64)>) -> Command {
+    use super::precise::{DispatchHint, WriteSet};
+    Command::DispatchHint(DispatchHint {
+        writes: writes.map_or(WriteSet::Unknown, |w| WriteSet::Known(w.into())),
+        args,
+    })
+}
+
+/// The `CS_BatchCull*Meshlets*` -> `CS_BatchCullInitArgs` shape: the cull kernel writes the buffer
+/// the next indirect dispatch's record lives in.
+#[test]
+fn precise_ends_the_span_only_for_a_writer_of_the_record() {
+    use super::plan_oracle;
+    let cull = [(0x10_0000, 0x1000)];
+    let cmds = [
+        bind(1), hint(Some(&cull), Some((0x20_0000, 12))), ind(0), // reads 0x200000, writes the cull buffer
+        bind(2), hint(Some(&[(0x30_0000, 64)]), Some((0x20_000c, 12))), ind(12), // disjoint record: same batch
+        bind(3), hint(Some(&[]), Some((0x10_0040, 12))), ind(24), // its record is in the cull buffer: new batch
+        bind(9), hint(Some(&[]), Some((0x40_0000, 12))), ind(36), // reader of an unrelated record
+    ];
+    let p = plan_oracle(&cmds, Barriers::Precise, &oracle);
+    assert_eq!(p.batches.len(), 2);
+    assert_eq!(p.redirect(2).unwrap().batch, p.redirect(5).unwrap().batch);
+    assert_ne!(p.redirect(5).unwrap().batch, p.redirect(8).unwrap().batch);
+    assert_eq!(p.redirect(8).unwrap().batch, p.redirect(11).unwrap().batch);
+    // `exact` splits at every writer; `title` never.
+    assert_eq!(plan_oracle(&cmds, Barriers::Exact, &oracle).batches.len(), 4);
+    assert_eq!(plan_oracle(&cmds, Barriers::Title, &oracle).batches.len(), 1);
+}
+
+#[test]
+fn precise_without_a_hint_is_exact() {
+    use super::plan_oracle;
+    let cmds = [bind(1), ind(0), bind(2), ind(12), bind(9), ind(24), ind(36)];
+    let e = plan_oracle(&cmds, Barriers::Exact, &oracle).batches.len();
+    assert_eq!(plan_oracle(&cmds, Barriers::Precise, &oracle).batches.len(), e);
+    // An unknown write set, or an unresolved record, is conservative too.
+    let unknown = [bind(1), hint(None, Some((0x10, 12))), ind(0), bind(2), hint(Some(&[]), Some((0x9000, 12))), ind(12)];
+    assert_eq!(plan_oracle(&unknown, Barriers::Precise, &oracle).batches.len(), 2);
+    let no_args = [bind(1), hint(Some(&[(0x10, 4)]), None), ind(0), bind(2), hint(Some(&[]), None), ind(12)];
+    assert_eq!(plan_oracle(&no_args, Barriers::Precise, &oracle).batches.len(), 2);
+}
+
+#[test]
+fn precise_counts_direct_dispatches_and_forgets_at_a_barrier() {
+    use super::plan_oracle;
+    let w = [(0x500, 16)];
+    let cmds = [
+        bind(9), hint(Some(&[]), Some((0x500, 12))), ind(0),
+        bind(1), hint(Some(&w), None), direct(), // a direct writer inside the span
+        bind(9), hint(Some(&[]), Some((0x508, 12))), ind(12), // reads what it wrote
+        title_barrier(),
+        bind(9), hint(Some(&[]), Some((0x500, 12))), ind(24), // new span, writer forgotten
+    ];
+    let p = plan_oracle(&cmds, Barriers::Precise, &oracle);
+    assert_eq!(p.batches.len(), 3);
+    // A pipeline that cannot write is ignored whatever the hint says.
+    let ro = [bind(9), hint(None, Some((0, 12))), ind(0), bind(9), hint(None, Some((0, 12))), ind(12)];
+    assert_eq!(plan_oracle(&ro, Barriers::Precise, &oracle).batches.len(), 1);
+}

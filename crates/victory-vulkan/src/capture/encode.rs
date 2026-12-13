@@ -260,6 +260,13 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             vertex_offset: *vertex_offset,
         },
         Command::Dispatch { x, y, z } => CmdRec::Dispatch { x: *x, y: *y, z: *z },
+        Command::DispatchHint(h) => CmdRec::DispatchHint {
+            writes: match &h.writes {
+                crate::indirect_clamp::precise::WriteSet::Unknown => None,
+                crate::indirect_clamp::precise::WriteSet::Known(r) => Some(r.iter().map(|&(a, b)| [a, b]).collect()),
+            },
+            args: h.args.map(|(a, b)| [a, b]),
+        },
         Command::DispatchIndirect { buffer, offset } => {
             CmdRec::DispatchIndirect { buffer: buffer.as_raw(), offset: *offset }
         }

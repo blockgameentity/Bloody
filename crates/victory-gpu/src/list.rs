@@ -735,6 +735,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 };
                 crate::target::note_compute_bound(&cs.hash().to_string());
                 crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container(), bound);
+                crate::dispatch_hint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container());
                 crate::indirect_audit::note_compute_pipeline(
                     this as usize,
                     cs.hash(),
@@ -1049,6 +1050,9 @@ mod record_call {
         crate::indirect_audit::note_compute_dispatch(this as usize);
         crate::devmem::on_dispatch(this as usize, true);
         crate::taint::on_dispatch(this as usize);
+        if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {
+            record(this, hint);
+        }
         record(this, Command::Dispatch { x, y, z });
         crate::img_dump::after_work(this, true, record);
     }
@@ -1152,6 +1156,12 @@ mod record_call {
             2 | 105 if count_span.is_none() && (max == 1 || stride >= 12 && stride % 4 == 0) => {
                 super::state::flush_roots(this, true);
                 for i in 0..max {
+                    if let Some(hint) = crate::dispatch_hint::hint(
+                        this as usize,
+                        Some(address + u64::from(i) * u64::from(stride)),
+                    ) {
+                        record(this, hint);
+                    }
                     record(
                         this,
                         Command::DispatchIndirect {

@@ -73,6 +73,7 @@ pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
 mod taint;
+mod dispatch_hint;
 mod devmem;
 // There is no host D3D12 layer on any host (decision 0004): this is the stub
 // that reports "no host device" to the few callers that still ask.

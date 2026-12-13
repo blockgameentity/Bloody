@@ -112,6 +112,7 @@ fn command_is_compute_eligible(command: &Command) -> bool {
         | Command::SetViewport(_)
         | Command::SetScissor(_)
         | Command::SetStencilReference(_)
+        | Command::DispatchHint(_)
         | Command::Dynamic(_)
         | Command::BindVertexBuffers { .. }
         | Command::BindIndexBuffer { .. }

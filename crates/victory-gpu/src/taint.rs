@@ -194,6 +194,10 @@ struct Roots {
     raw: Vec<(u64, u64)>,
     /// Root SRVs and CBVs, the same way: inputs, not written.
     raw_inputs: Vec<(u64, u64)>,
+    /// The root UAVs of `raw`, to the end of their import (not capped at [`RAW_SPAN`]).
+    raw_full: Vec<(u64, u64)>,
+    /// UAV views whose resource is not a buffer (a texture holds no indirect record) or is gone.
+    uav_other: usize,
     /// Every buffer any table view names (SRV, UAV, CBV): the conservative set.
     tables: Vec<(u64, u64)>,
 }
@@ -228,6 +232,8 @@ fn roots_of(list: usize, compute: bool) -> Roots {
                         if let Some(b) = buffer_of(r) {
                             out.uav.push(b);
                             out.tables.push(b);
+                        } else if r != 0 {
+                            out.uav_other += 1;
                         }
                     }
                 }
@@ -240,6 +246,7 @@ fn roots_of(list: usize, compute: bool) -> Roots {
             let span = (addr, room.min(RAW_SPAN));
             if raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
                 out.raw.push(span);
+                out.raw_full.push((addr, room));
             } else {
                 out.raw_inputs.push(span);
             }
@@ -443,6 +450,16 @@ pub(crate) fn skip_indirect(
     true
 }
 
+
+/// What a compute dispatch of `list` may write, for the clamp planner's hint
+/// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
+/// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
+pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
+    let r = roots(list);
+    let mut out = r.uav;
+    out.extend(r.raw_full);
+    (!out.is_empty() || r.uav_other > 0).then_some(out)
+}
 
 /// `VICTORY_DEVMEM` census: what the current roots write (table UAVs, root UAVs)
 /// and only read (table SRV/CBV buffers, root inputs), as `(host address, bytes)`.

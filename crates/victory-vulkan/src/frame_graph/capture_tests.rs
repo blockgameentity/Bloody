@@ -432,3 +432,82 @@ fn capture_exact_batches() {
         println!("  {n:4} x {w} -> {c}");
     }
 }
+
+/// `VICTORY_DISPATCH_BARRIERS=precise` on a real frame. The captures made before the hint existed
+/// carry no write sets, so this prints batch counts for `all` / `title` / `exact` / `precise`
+/// twice: as captured (no hints: precise = exact), and with *surrogate* hints, where a dispatch of
+/// an unlabelled pipeline or of an args-producing family (`meshlet_culling`, `instancecull`,
+/// `indirectargs`) writes "unknown" and every other pipeline writes nothing a later record lives
+/// in. The second row is the best case if only those families write records (inferred from
+/// names, not proof); a capture made with hints in it counts from its own hints in the first row.
+#[test]
+#[ignore = "needs VICTORY_GRAPH_CAPTURE=<frame.vcap>"]
+fn capture_precise_batches() {
+    use crate::indirect_clamp::precise::{DispatchHint, WriteSet};
+    use crate::indirect_clamp::{Barriers, Kind, plan_oracle, writes};
+    use std::collections::HashMap;
+    let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let mut writing: HashMap<u64, bool> = HashMap::new();
+    let mut producer: HashMap<u64, bool> = HashMap::new();
+    // hash -> lowercase name, from the shader-names table beside the cache.
+    let names: HashMap<String, String> = std::env::var("HOME")
+        .ok()
+        .and_then(|h| std::fs::read_to_string(format!("{h}/.cache/victory/cache/shader-names/shaders.names")).ok())
+        .map(|t| t.lines().filter_map(|l| l.split_once(' ')).map(|(h, n)| (h.to_owned(), n.to_ascii_lowercase())).collect())
+        .unwrap_or_default();
+    for p in open.meta.pipelines.iter().filter(|p| p.compute).cloned().collect::<Vec<_>>() {
+        let Some(st) = p.stages.first() else { continue };
+        let Ok(bytes) = open.blob(&st.spirv) else { continue };
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        writing.insert(p.handle, writes::scan(&words).any());
+        let l = names.get(p.label.trim_start_matches("compute:")).cloned().unwrap_or_default();
+        producer.insert(p.handle, l.is_empty() || l.contains("meshlet_culling") || l.contains("instanceculling") || l.contains("indirectargs"));
+    }
+    for p in open.meta.pipelines.iter().filter(|p| p.compute).take(3) {
+        println!("label sample: {:?}", p.label);
+    }
+    println!(
+        "compute pipelines {}, surrogate producers {} (label has cull / indirectargs / initargs, or no label)",
+        producer.len(),
+        producer.values().filter(|&&p| p).count()
+    );
+    let oracle = |h: u64| writing.get(&h).copied().unwrap_or(true);
+    let streams = streams(&open.submissions);
+    let hinted = streams.iter().flat_map(|s| s.commands()).filter(|c| matches!(c, Command::DispatchHint(_))).count();
+    let count = |cmds: &[&[Command]], mode| -> usize {
+        cmds.iter().map(|c| plan_oracle(c, mode, &oracle).batches.iter().filter(|b| b.kind == Kind::Dispatch).count()).sum()
+    };
+    let plain: Vec<&[Command]> = streams.iter().map(|s| s.commands()).collect();
+    let row = |name: &str, cmds: &[&[Command]]| {
+        println!(
+            "{name}: all {}, title {}, exact {}, precise {}",
+            count(cmds, Barriers::All),
+            count(cmds, Barriers::Title),
+            count(cmds, Barriers::Exact),
+            count(cmds, Barriers::Precise)
+        );
+    };
+    println!("hints in the capture: {hinted}");
+    row("as captured", &plain);
+    let mut owned: Vec<Vec<Command>> = Vec::new();
+    for s in &streams {
+        let mut out = Vec::with_capacity(s.len() * 2);
+        let mut cur = 0u64;
+        for c in s.commands() {
+            use ash::vk::Handle as _;
+            if let Command::BindPipeline { point: ash::vk::PipelineBindPoint::COMPUTE, pipeline, .. } = c {
+                cur = pipeline.as_raw();
+            }
+            if matches!(c, Command::Dispatch { .. } | Command::DispatchIndirect { .. }) {
+                let unknown = producer.get(&cur).copied().unwrap_or(true);
+                let writes = if unknown { WriteSet::Unknown } else { WriteSet::Known(Vec::new().into()) };
+                out.push(Command::DispatchHint(DispatchHint { writes, args: None }));
+            }
+            out.push(c.clone());
+        }
+        owned.push(out);
+    }
+    let surrogate: Vec<&[Command]> = owned.iter().map(|v| v.as_slice()).collect();
+    row("surrogate hints (producer families unknown, the rest write no record)", &surrogate);
+}

@@ -305,6 +305,10 @@ pub enum Command {
         /// Workgroups in z.
         z: u32,
     },
+    /// No GPU work: what the recorder knows about the dispatch that follows (what it may write,
+    /// where an indirect one's record is). Read by the clamp planner only
+    /// (`VICTORY_DISPATCH_BARRIERS=precise`).
+    DispatchHint(crate::indirect_clamp::precise::DispatchHint),
     /// A dispatch whose workgroup counts are in memory.
     DispatchIndirect {
         /// The argument buffer.
@@ -1852,6 +1856,7 @@ impl Command {
             Command::SetViewport(viewports) => commands.set_viewport(viewports),
             Command::SetScissor(scissors) => commands.set_scissor(scissors),
             Command::SetStencilReference(reference) => commands.set_stencil_reference(*reference),
+            Command::DispatchHint(_) => {}
             Command::Dynamic(state) => state.record(commands)?,
             Command::BindVertexBuffers { first, buffers } => {
                 commands.bind_vertex_buffers(*first, buffers);
@@ -2061,6 +2066,7 @@ pub(crate) fn name_of(command: &Command) -> &'static str {
         Command::SetViewport(_) => "set_viewport",
         Command::SetScissor(_) => "set_scissor",
         Command::SetStencilReference(_) => "set_stencil_reference",
+        Command::DispatchHint(_) => "dispatch_hint",
         Command::Dynamic(state) => state.name(),
         Command::BindVertexBuffers { .. } => "bind_vertex_buffers",
         Command::BindIndexBuffer { .. } => "bind_index_buffer",
