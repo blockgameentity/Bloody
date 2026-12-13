@@ -110,6 +110,10 @@ pub(crate) struct View {
     pub base: Id,
     pub len: Id,
     pub stride: Id,
+    /// The stamped length alone (`u32::MAX`: none or not used), before the `min` with `reach`.
+    pub want: Id,
+    /// Bytes from `base` inside the guard range holding it.
+    pub reach: Id,
 }
 
 impl Emitter<'_> {
@@ -170,7 +174,7 @@ impl Emitter<'_> {
         let by_len = b.constant_bool(by_len);
         let fallback = b.constant_bool(fallback);
         let (u64_, u32_) = (b.int(64, false), self.types.u32_);
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_]);
+        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
         // The default stride is applied here, not in the helper, so every width's access
         // through one view shares one call (`gvn` numbers calls by their operands).
         let r = b.call(ret_ty, fn_id, &[table, table_off, fallback, by_len]);
@@ -181,6 +185,8 @@ impl Emitter<'_> {
             base: b.composite_extract(u64_, r, 0),
             len: b.composite_extract(u32_, r, 1),
             stride: b.select(u32_, none, default_stride, stamped),
+            want: b.composite_extract(u32_, r, 3),
+            reach: b.composite_extract(u32_, r, 4),
         })
     }
 
@@ -369,11 +375,11 @@ impl Emitter<'_> {
         }
     }
 
-    /// `(table, off, fallback, by_len) -> { u64 base, u32 bound, u32 stride }` (stride 0 = none
+    /// `(table, off, fallback, by_len) -> { u64 base, u32 bound, u32 stride, u32 want, u32 reach }` (stride 0 = none
     /// stamped); `by_slot`: `table` is the parameter-block slot holding the table's address.
     fn emit_resolve_view_body(&mut self, b: &mut Builder, fn_id: Id, by_slot: bool) {
         let (bool_, u32_, u64_) = (self.types.bool_, self.types.u32_, b.int(64, false));
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_]);
+        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
         let (name, first) = if by_slot { ("resolve_table_view_root", u32_) } else { ("resolve_table_view", u64_) };
         let (function, params) =
             b.function_with_params_at(fn_id, name, ret_ty, &[first, u32_, bool_, bool_], self.helper_control());
@@ -394,7 +400,7 @@ impl Emitter<'_> {
             (false, _) => table,
         };
         let (zero64, zero32) = (b.constant_u64(0), b.constant_u32(0));
-        let none = b.composite_construct(ret_ty, &[zero64, zero32, zero32]);
+        let none = b.composite_construct(ret_ty, &[zero64, zero32, zero32, zero32, zero32]);
         let out = self.new_variable(b, ret_ty);
         b.store(out, none);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
@@ -444,7 +450,7 @@ impl Emitter<'_> {
         let shorter = b.ult(bool_, want, reach);
         let len = b.select(u32_, shorter, want, reach);
         let stride = b.select(u32_, is_view, stride, zero32);
-        let view = b.composite_construct(ret_ty, &[addr, len, stride]);
+        let view = b.composite_construct(ret_ty, &[addr, len, stride, want, reach]);
         b.store(out, view);
         b.branch(merge_block);
 

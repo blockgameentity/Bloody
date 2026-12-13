@@ -110,6 +110,19 @@ pub fn translate_full(
     Ok(t)
 }
 
+/// The program's blocks and the resources the tracer found, as a translation sees them (static
+/// tools: `archdiff/view_accesses.rs`).
+#[cfg(test)]
+pub(crate) fn tracked(
+    program: &NativeProgram,
+) -> Result<(victory_shader::ir::Program, resource::Resources), Error> {
+    let p = victory_shader::spill::build(program)?;
+    let io = io::raise(&p, program)?;
+    let st = crate::emitter::exact_structure(program, &p, &io);
+    let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
+    Ok((p, res))
+}
+
 fn translate_once(
     program: &NativeProgram,
     force_machine: bool,

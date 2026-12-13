@@ -175,6 +175,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VIEW_BOUNDED_LOADS",
     // `1`: accesses through a stamped view or a root parameter check one inline bound, no guard call (`emitter/view_direct.rs`).
     "VICTORY_VIEW_DIRECT",
+    "VICTORY_SOFFSET_RANGE",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

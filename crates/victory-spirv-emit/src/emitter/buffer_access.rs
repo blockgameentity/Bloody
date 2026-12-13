@@ -155,6 +155,7 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
+        let mut soffset_add = None;
         let mut offset = match access_base {
             AccessBase::Direct(address) => self.byte_offset(b, address)?,
             AccessBase::Table(_) => b.constant_u32(0),
@@ -165,6 +166,7 @@ impl<'a> Emitter<'a> {
         ) {
             let bits = self.bits_of(b, inst, *soffset);
             let add = b.bitcast(self.types.u32_, bits);
+            soffset_add = Some(add);
             offset = b.iadd(self.types.u32_, offset, add);
         }
         let mut index = None;
@@ -236,6 +238,12 @@ impl<'a> Emitter<'a> {
                     self.resolve_store_base(b, inst, table_addr, allow_fallback, access_end)?
                 }
             }
+        };
+        // RDNA2 leaves `soffset` out of the range check (`victory_isa_ref::buffer`): the stamped length
+        // bounds `rel + span`, the guard range still bounds the whole address.
+        let view = match (view, soffset_add) {
+            (Some(v), Some(soff)) if super::soffset_range::enabled() => Some(self.view_excluding_soffset(b, v, soff)),
+            (v, _) => v,
         };
         if self.view_direct() && !in_code && bounded_view.is_none() {
             let root = match access_base {
