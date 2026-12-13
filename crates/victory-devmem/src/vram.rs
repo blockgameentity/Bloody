@@ -504,3 +504,15 @@ pub use snap::{Answer, Snap, TitleReads, answer, parse_title_reads};
 #[cfg(test)]
 #[path = "vram_tests.rs"]
 mod tests;
+
+/// [`Book::readable_end`] over `ranges` (the book's protected granules coalesced and sorted, from
+/// [`Book::owner_ranges`]): the same answer without the book.
+pub fn readable_end_in(ranges: &[(u64, u64)], va: u64, end: u64) -> u64 {
+    let g0 = va / GRANULE * GRANULE;
+    let i = ranges.partition_point(|&(s, l)| s + l <= g0);
+    match ranges.get(i) {
+        Some(&(s, l)) if s <= g0 => (s + l).min(end),
+        Some(&(s, _)) if s < end => s.max(va),
+        _ => end,
+    }
+}

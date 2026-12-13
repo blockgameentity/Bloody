@@ -191,6 +191,25 @@ fn a_readable_span_stops_at_the_edge_of_protected_views() {
     assert_eq!(book.readable_end(base, base + 2 * g), base + 2 * g, "the asked end wins");
 }
 
+/// The published-ranges form answers exactly as the book does, for every start and end.
+#[test]
+fn the_published_ranges_answer_like_the_book() {
+    let mut book: Book<u32> = Book::default();
+    let g = 64u64 << 10;
+    let base = POOL.0;
+    book.insert((7, 0), 1, MIB);
+    book.add_views((7, 0), &[(base + 4 * g, 3 * g), (base + 10 * g, g), (base + 12 * g, g)]);
+    let ranges = book.owner_ranges();
+    assert_eq!(ranges.len(), 3);
+    for s in (0..20 * g).step_by(g as usize / 4) {
+        for e in [s + 1, s + g, s + 5 * g, 30 * g] {
+            let (va, end) = (base + s, base + e);
+            assert_eq!(readable_end_in(&ranges, va, end), book.readable_end(va, end), "va +{s:#x} end +{e:#x}");
+        }
+    }
+    assert_eq!(readable_end_in(&[], base, base + g), base + g);
+}
+
 #[test]
 fn an_aborted_chunk_gives_its_views_back_without_touching_the_backing() {
     let mut book: Book<u32> = Book::default();

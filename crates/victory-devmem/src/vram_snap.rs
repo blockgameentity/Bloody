@@ -98,6 +98,27 @@ impl<C> Book<C> {
         self.snaps.extend(granules(&[(s.va, s.len)]).filter(|g| self.owner.contains_key(g)));
     }
 
+    /// Every protected granule as coalesced `(start, len)` ranges, sorted: what a lock-free reader of
+    /// `readable_end` needs (see [`super::readable_end_in`]).
+    pub fn owner_ranges(&self) -> Vec<(u64, u64)> {
+        ranges_of(self.owner.keys().copied())
+    }
+
+    /// The live chunks as `(key, len, chunk)`, sorted by key: a published copy for lock-free lookups.
+    pub fn chunk_list(&self) -> Vec<(Key, u64, C)>
+    where
+        C: Clone,
+    {
+        self.chunks.iter().map(|(&k, e)| (k, e.len, e.chunk.clone())).collect()
+    }
+
+    /// Raises a chunk's last-use stamp (placements that never took the book's lock report here).
+    pub fn set_last_use(&mut self, key: Key, at: u64) {
+        if let Some(e) = self.chunks.get_mut(&key) {
+            e.last_use = e.last_use.max(at);
+        }
+    }
+
     pub fn is_snapshot(&self, va: u64) -> bool {
         self.snaps.contains(&(va / GRANULE * GRANULE))
     }

@@ -32,6 +32,15 @@ pub(crate) struct Chunk {
     fd: Arc<Held>,
     /// Title windows published through this chunk: `va_lo -> va_hi` (retracted on demotion).
     windows: Mutex<BTreeMap<u64, u64>>,
+    /// Made (data copied in) or still being made outside the book's lock (`vram_ready`).
+    pub(super) ready: super::vram_ready::Ready,
+    /// Set (under `gate`) once a demotion started: nobody may use the chunk's views or VRAM after.
+    pub(super) dead: std::sync::atomic::AtomicBool,
+    /// Held by a snapshot or an upload outside the book's lock; a demotion takes it first, so it
+    /// never reads back (or unprotects) under one in flight.
+    pub(super) gate: Mutex<()>,
+    /// Frame of the last lock-free placement (the book's `last_use` catches up once a second).
+    pub(super) used: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: the heap is `Class::Device` (never mapped: no pointer inside); its Vulkan handles are
@@ -54,7 +63,13 @@ impl Chunk {
         let heap = DeviceHeap::new_all_queues(dev, len)?;
         heap.fill_zero(dev, Lane::Transfer)?;
         let (buffer, device, _) = heap.placement();
-        Ok(Chunk { heap, buffer, device, len, keep: Arc::downgrade(&run.keep), fd: Held::of(run)?, windows: Mutex::new(BTreeMap::new()) })
+        Ok(Chunk { heap, buffer, device, len, keep: Arc::downgrade(&run.keep), fd: Held::of(run)?,
+            windows: Mutex::new(BTreeMap::new()),
+            ready: super::vram_ready::Ready::pending(),
+            dead: Default::default(),
+            gate: Mutex::new(()),
+            used: Default::default(),
+        })
     }
 
     /// Copies the backing's data pages (`SEEK_DATA`) of the chunk at backing offset `start` into
@@ -225,6 +240,25 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    /// [`Chunk::snapshot`] without the book's lock: under the chunk's gate, so a demotion waits for
+    /// it (and re-protecting the view cannot land after the demotion unprotected it). `Ok(None)`:
+    /// the chunk went home first, nothing was done.
+    pub(super) fn snapshot_gated(&self, key_start: u64, s: &victory_devmem::vram::Snap) -> Result<Option<u64>, String> {
+        let _gate = self.gate.lock();
+        if self.dead.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.snapshot(key_start, s).map(Some)
+    }
+
+    /// [`Chunk::upload_range`] without the book's lock, under the gate. `false`: the chunk is gone.
+    pub(super) fn upload_range_gated(&self, start: u64, off: u64, n: u64) -> bool {
+        let _gate = self.gate.lock();
+        !self.dead.load(std::sync::atomic::Ordering::SeqCst) && self.upload_range(start, off, n).is_ok()
+    }
+}
+
 /// Staged readback piece.
 const PIECE: u64 = 64 << 20;
 
@@ -232,6 +266,10 @@ pub(super) struct Mover;
 
 impl victory_devmem::vram::Mover<Arc<Chunk>> for Mover {
     fn retract(&self, chunk: &Arc<Chunk>, _held: bool) {
+        {
+            let _gate = chunk.gate.lock();
+            chunk.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // Never waits for the import table (the parked thread may hold it): a busy table takes
         // the change at its next release (`resource::apply_deferred_retracts`).
         let windows = std::mem::take(&mut *chunk.windows.lock());
