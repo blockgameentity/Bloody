@@ -109,6 +109,12 @@ impl<'a> Emitter<'a> {
         }
         let i32_ = self.types.i32_;
         let group = b.constant_u32(3);
+        // `v_mov vN, sK` + this read: the SGPR (`readfirst_mov.rs`).
+        if let Operand::Vector { .. } = v.src[0]
+            && let Some(word) = self.readfirst_of_mov(b, inst)
+        {
+            return Ok(word);
+        }
         let value = self.bits_of(b, inst, v.src[0]);
         // A scalar operand is already every lane's copy; a vector one is the
         // broadcast.

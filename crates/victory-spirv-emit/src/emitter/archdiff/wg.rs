@@ -91,7 +91,12 @@ pub(super) fn native_group(
                     // `ARCHDIFF_PCS_SGPR=<n>`: also the SGPR pair n, n+1 and SCC before the instruction.
                     let s = std::env::var("ARCHDIFF_PCS_SGPR").ok().and_then(|v| v.parse::<usize>().ok());
                     let pair = s.map(|s| format!(" s[{s}:{}] {:#x}:{:#x} scc {}", s + 1, n.wave.sgpr[s], n.wave.sgpr[s + 1], n.wave.scc));
-                    println!("    pc w{w} {:#06x} {} exec {:#x}{}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec, pair.unwrap_or_default());
+                    // `ARCHDIFF_PCS_V=<n,n,..>`: those VGPRs of the first and last active lane.
+                    let vs = std::env::var("ARCHDIFF_PCS_V").ok().map(|l| {
+                        let (lo, hi) = (n.wave.exec.trailing_zeros() as usize, 63usize.saturating_sub(n.wave.exec.leading_zeros() as usize));
+                        l.split(',').filter_map(|v| v.trim().parse::<usize>().ok()).map(|v| format!(" v{v}={:#x}/{:#x}", n.wave.vgpr[v][lo.min(63)], n.wave.vgpr[v][hi])).collect::<String>()
+                    });
+                    println!("    pc w{w} {:#06x} {} exec {:#x}{}{}", list[r.pc].offset, list[r.pc].name().unwrap_or("?"), n.wave.exec, pair.unwrap_or_default(), vs.unwrap_or_default());
                 }
                 match n.step(list, &at, r.pc) {
                     Ok(Flow::Next(p)) => {
