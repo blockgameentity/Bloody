@@ -50,10 +50,24 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Why this warm did not serve its side (stalled, crashed, exited non-zero, printed no summary), if so.
-    pub fn failure(&self) -> Option<&str> {
-        let note = self.note.as_deref()?;
-        (note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary")).then_some(note)
+    /// Why this warm did not serve its side, if so: stalled, crashed, exited non-zero, printed no summary,
+    /// or more than a tenth of what was asked was refused (or something was refused and nothing built).
+    /// b26c: a warm run outside the dev shell had no Vulkan device and refused 1487 and 3144 pipelines
+    /// with exit 0, so both live sides ran cold.
+    pub fn failure(&self) -> Option<String> {
+        if let Some(note) = self.note.as_deref() {
+            if note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary") {
+                return Some(note.to_owned());
+            }
+        }
+        let asked = self.built + self.refused + self.missing;
+        if self.refused > 0 && (self.built == 0 || self.refused * 10 > asked) {
+            return Some(format!(
+                "failed: {} of {asked} pipelines refused ({} built): no Vulkan device (run inside scripts/shell) or a translator/driver refusal, see the warm log",
+                self.refused, self.built
+            ));
+        }
+        None
     }
 
     pub fn line(&self) -> String {
@@ -436,10 +450,15 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
         Ok(Some(Built { counts: (_, built, refused, missing), slowest })) => {
             (s.built, s.refused, s.missing) = (built, refused, missing);
             s.slowest = slowest;
-            let mut now = done;
-            now.extend(todo.iter().map(|t| (*t).clone()));
-            if let Some(Err(why)) = translator.as_deref().map(|t| save_index_named(&active, &now, t, &index)) {
-                println!("warm          index not saved: {why:#}");
+            if refused > 0 {
+                // Which entries were refused is not known here: none of them goes into the index.
+                println!("warm          index not updated: {refused} pipelines refused");
+            } else {
+                let mut now = done;
+                now.extend(todo.iter().map(|t| (*t).clone()));
+                if let Some(Err(why)) = translator.as_deref().map(|t| save_index_named(&active, &now, t, &index)) {
+                    println!("warm          index not saved: {why:#}");
+                }
             }
         }
         Ok(None) => s.note = Some("translate printed no pipeline summary; index not updated".into()),

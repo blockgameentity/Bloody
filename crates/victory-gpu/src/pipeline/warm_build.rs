@@ -197,6 +197,11 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
     let translate_seconds = began.elapsed().as_secs();
     tracing::info!(entries = entries.len(), unchanged, todo = todo.len(), translate_seconds, "warm: keys computed");
 
+    if !todo.is_empty() && crate::record::shared().is_none() {
+        // b26c: outside `scripts/shell` every compile below is refused at once, exit 0.
+        println!("warm-up      no Vulkan device: all {} compiles will be refused (run inside scripts/shell)", todo.len());
+    }
+
     // Phase 2: compile what the index does not cover, on as many workers as
     // the memory left with both caches open holds.
     let job_mib = super::warm_memory::job_mib();

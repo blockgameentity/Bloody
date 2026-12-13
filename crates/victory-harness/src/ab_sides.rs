@@ -174,7 +174,7 @@ pub fn card_level<'a>(lines: impl Iterator<Item = &'a str>, xid: Option<&str>, l
 pub fn warm_failure(warmed: &Result<Option<crate::warm_auto::Summary>>) -> Option<String> {
     match warmed {
         Err(why) => Some(format!("{why:#}")),
-        Ok(Some(s)) => s.failure().map(str::to_owned),
+        Ok(Some(s)) => s.failure(),
         Ok(None) => None,
     }
 }
@@ -198,6 +198,12 @@ mod tests {
         let stalled = Summary { note: Some("failed: translate --warm printed nothing for 20 min".into()), ..Summary::default() };
         assert!(warm_failure(&Ok(Some(stalled))).unwrap().contains("20 min"));
         assert!(warm_failure(&Err(anyhow::anyhow!("no disk"))).unwrap().contains("no disk"));
+        let cold = Summary { built: 0, refused: 1487, ..Summary::default() };
+        assert!(warm_failure(&Ok(Some(cold))).unwrap().contains("1487 of 1487"));
+        let few = Summary { built: 500, refused: 10, ..Summary::default() };
+        assert_eq!(warm_failure(&Ok(Some(few))), None);
+        let many = Summary { built: 100, refused: 20, ..Summary::default() };
+        assert!(warm_failure(&Ok(Some(many))).is_some());
         assert!(!AbOptions::default().allow_cold, "a failed warm refuses its side unless --ab-allow-cold");
     }
 
