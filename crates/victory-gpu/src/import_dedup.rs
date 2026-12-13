@@ -8,8 +8,29 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+
+/// Joiners that gave up on a leader.
+static JOIN_EXPIRED: AtomicU64 = AtomicU64::new(0);
+
+/// How many joins ran past [`join_bound`] so far.
+pub(crate) fn join_expired() -> u64 {
+    JOIN_EXPIRED.load(Ordering::Relaxed)
+}
+
+/// How long a joiner waits for the leader of an import (default 100 ms: a 256 MiB
+/// import is ~52 ms); `VICTORY_IMPORT_JOIN_MS=0` = unbounded (the old behaviour).
+fn join_bound() -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    match *MS.get_or_init(|| std::env::var("VICTORY_IMPORT_JOIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
+}
 
 struct Slot<V> {
     state: Mutex<Option<Option<V>>>,
@@ -24,13 +45,30 @@ impl<V: Clone> Slot<V> {
         }
     }
 
+    /// Waits for the leader up to [`join_bound`]; past it the answer is `None`
+    /// (every caller treats a joined `None` as "not served here", and tries
+    /// again or falls back), so a leader stuck in the driver never parks a
+    /// title thread. `VICTORY_IMPORT_JOIN_MS=0` waits without bound.
     fn wait(&self) -> Option<V> {
+        let bound = join_bound();
+        let deadline = bound.map(|b| Instant::now() + b);
         let mut guard = self.state.lock();
         loop {
             if let Some(ref res) = *guard {
                 return res.clone();
             }
-            self.done.wait(&mut guard);
+            match deadline {
+                None => self.done.wait(&mut guard),
+                Some(d) => {
+                    if self.done.wait_until(&mut guard, d).timed_out() && guard.is_none() {
+                        let n = JOIN_EXPIRED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::warn!(n, bound_ms = bound.map_or(0, |b| b.as_millis() as u64), "an import leader was still at it past the join bound: the joiner goes on without it");
+                        }
+                        return None;
+                    }
+                }
+            }
         }
     }
 
@@ -175,6 +213,23 @@ mod tests {
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(leaders.load(Ordering::Relaxed), 1);
         assert!(results.iter().all(|&r| r == Some(0xDEAD_BEEF)));
+    }
+
+    /// A leader that never finishes (a driver call that does not return) parks a joiner for
+    /// the join bound only, and the joiner gets `None` (b19: the title's 30 s watchdog).
+    #[test]
+    fn a_joiner_gives_up_on_a_stuck_leader_within_the_bound() {
+        let _serial = crate::test_serial::lock();
+        let sf = SingleFlight::<(u64, u64), u64>::new();
+        let key = (0x3000_0000, 0x10_0000);
+        let Flight::Leader(_stuck) = sf.acquire_key(key) else { panic!("expected leader") };
+        let before = join_expired();
+        let t = Instant::now();
+        let Flight::Joined(res) = sf.acquire_key(key) else { panic!("expected a joiner") };
+        let took = t.elapsed();
+        assert_eq!(res, None);
+        assert!(took >= Duration::from_millis(90) && took < Duration::from_millis(1500), "{took:?}");
+        assert!(join_expired() > before);
     }
 
     #[test]
