@@ -43,6 +43,7 @@ pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64)
     } else if flags & 1 != 0 {
         4
     } else {
+        note_typed_format(unordered, desc[0]);
         crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
     };
     if element == 0 {
@@ -67,4 +68,21 @@ pub(super) fn buffer_view_window(unordered: bool, desc: &[u32], total_size: u64)
         byte_size.min(u64::from(u32::MAX)) as u32,
         element.min(u64::from(u32::MAX)) as u32,
     )
+}
+
+/// Census of typed buffer views by DXGI format (once per format and side, `info`): the translator
+/// reads every `buffer_load_format_*` as whole dwords per channel (`emitter/buffer_access.rs`), which
+/// is wrong for a view of 16-bit channels (`R16G16_UINT` read by `buffer_load_format_xy` would give
+/// one packed dword and a zero). b13's `PS_Textured_Eight` light-cluster LUT is such a candidate:
+/// read the `typed buffer view: format seen` lines for sub-dword channel formats (DXGI 33..=40,
+/// 54..=59, 61..=65, 85/86 and 115).
+fn note_typed_format(unordered: bool, dxgi: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let (word, bit) = (usize::from(unordered) * 2 + usize::from(dxgi >= 64), 1u64 << (dxgi & 63));
+    if dxgi >= 128 || SEEN[word].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let element = crate::resource::element(dxgi).map(|(bytes, _)| bytes);
+    tracing::info!(dxgi, unordered, element_bytes = ?element, "typed buffer view: format seen");
 }
