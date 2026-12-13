@@ -304,8 +304,7 @@ impl Roles {
         let ids = |v: &[Option<victory_spirv::Id>]| v.iter().flatten().map(|i| i.0).collect::<Vec<_>>();
         let mut loads = ids(&h.guarded_load);
         loads.extend(ids(&[h.guarded_load_8, h.guarded_load_16]));
-        Roles {
-            table: ids(&[
+        let mut table = ids(&[
                 h.resolve_table,
                 h.resolve_stride,
                 h.resolve_load_stride,
@@ -316,9 +315,17 @@ impl Roles {
                 h.resolve_view_root,
                 h.reach,
                 h.root_reach,
-            ]),
+        ]);
+        let mut neutral = ids(&[h.admits, h.refused]);
+        if format_enabled() {
+            table.extend(ids(&[h.format_word]));
+            // Pure arithmetic over their arguments: no memory access, so no write for the loads around them to fear.
+            neutral.extend(ids(&[h.typed_dec, h.typed_enc]));
+        }
+        Roles {
+            table,
             loads,
-            neutral: ids(&[h.admits, h.refused]),
+            neutral,
             stores: ids(&h.guarded_store),
             smem: Vec::new(),
         }
@@ -350,4 +357,11 @@ impl Roles {
 pub(crate) fn smem_enabled(program: &victory_shader::ir::Program) -> bool {
     std::env::var_os("VICTORY_GVN_SMEM").is_some_and(|v| v == "1")
         && !program.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_dcache_inv"))
+}
+
+/// `VICTORY_GVN_FORMAT` (on by default, `=0` the old numbering): `resolve_table_format` (the typed MUBUF access's format code, a read of
+/// the view slot like `resolve_table`) is a table call, so GVN numbers repeats and `VICTORY_RESOLVE_LICM` hoists it out of a loop.
+/// `CS_lightAtlas_Sprite` called it once per light-mask chunk of its hot loop (a `DontInline` call NVIDIA cannot hoist).
+pub(crate) fn format_enabled() -> bool {
+    std::env::var_os("VICTORY_GVN_FORMAT").is_none_or(|v| v != "0")
 }
