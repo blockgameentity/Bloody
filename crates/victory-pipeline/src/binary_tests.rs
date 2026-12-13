@@ -192,3 +192,22 @@ fn a_store_inside_the_repo_is_refused() {
     let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
     assert!(BinaryStore::open(inside).is_err());
 }
+
+#[test]
+fn decoding_an_owned_buffer_gives_the_same_entry_as_copying() {
+    for sizes in [vec![10usize], vec![3, 40, 7], vec![40, 3], vec![5, 5]] {
+        let e = Entry {
+            pipeline_key: KEY.to_vec(),
+            binaries: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Binary { key: vec![i as u8 + 1; 9], data: (0..*n).map(|b| (b * 7 + i) as u8).collect() })
+                .collect(),
+        };
+        let bytes = e.encode();
+        let copied = Entry::decode(&bytes, KEY).unwrap();
+        assert_eq!(copied, e);
+        assert_eq!(Entry::decode_owned(bytes.clone(), KEY).unwrap(), e, "{sizes:?}");
+        assert_eq!(Entry::decode_owned(bytes, &[0xcd; 20]), Err(Corrupt::OtherKey));
+    }
+}
