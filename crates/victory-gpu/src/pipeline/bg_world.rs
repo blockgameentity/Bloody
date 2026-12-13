@@ -45,7 +45,7 @@ struct Window {
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 
 /// Whether the last sampling window held world-sized frames (re-sampled at most every 500 ms).
-fn world_now() -> bool {
+pub(super) fn world_now() -> bool {
     let mut guard = WINDOW.lock();
     let frames = crate::queue::frame_count();
     let work = victory_vulkan::command::issued::draws().0 + victory_vulkan::command::issued::dispatches().0;
