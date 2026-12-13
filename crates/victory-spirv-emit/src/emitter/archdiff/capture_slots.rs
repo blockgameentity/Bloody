@@ -102,6 +102,22 @@ fn capture_slots() {
         }
         cache[&section].get((at - base) as usize..(at - base) as usize + n).map(<[u8]>::to_vec)
     };
+    // `ARCHDIFF_RAW=<device address hex>:<bytes>,...`: the words at device addresses (a stamped
+    // constant buffer's address is word 4 of its table entry, its byte size word 3).
+    for entry in std::env::var("ARCHDIFF_RAW").unwrap_or_default().split(',').filter(|e| !e.is_empty()) {
+        let (a, n) = entry.split_once(':').expect("addr:bytes");
+        let at = u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex address");
+        let n: usize = n.parse().expect("bytes");
+        match read(at, n) {
+            Some(b) => {
+                let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                for (i, row) in w.chunks(8).enumerate() {
+                    println!("  raw {:#x}: {row:08x?}", at + i as u64 * 32);
+                }
+            }
+            None => println!("  raw {at:#x}: not in a captured range"),
+        }
+    }
     let sampled: HashMap<u32, (u64, i32)> = meta.sampled_slots.iter().map(|(s, v, l)| (*s, (*v, *l))).collect();
     let storage: HashMap<u32, u64> = meta.storage_slots.iter().map(|(s, v)| (*s, *v)).collect();
     for entry in table.split(',') {
