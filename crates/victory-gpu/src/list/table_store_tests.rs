@@ -112,3 +112,25 @@ fn store_big_entries_and_stale_homes() {
     remove(0x7100_0000, old);
     assert_eq!(get(0x7100_0000).unwrap().0.tex.len(), 2);
 }
+
+/// One frame's worth of root tables (b17: ~8.5k published per frame) all survive in the store until the
+/// next frame; the old 2^14 direct-mapped array lost ~20-40 % of them to collisions.
+#[test]
+fn a_frames_tables_mostly_stay_in_the_store() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let e = || Entry { hash: 1, len: 4, max: 8, meaning_gen: 0, frame: 1, tex: Default::default() };
+    let tables: Vec<u64> = (0..8500u64).map(|k| 0x7f00_0000_0000 + k * 0x340 + 0x20).collect();
+    for &t in &tables {
+        put(t, e());
+    }
+    let kept = tables.iter().filter(|&&t| get(t).is_some()).count();
+    let floor = if log2_slots() >= 17 { 8000 } else { 0 };
+    assert!(kept >= floor, "kept {kept} of {}", tables.len());
+    // An eviction is counted.
+    let before = EVICTED.load(Relaxed);
+    let i = index(tables[0]);
+    let other = (1u64..).map(|k| tables[0] + k * 0x20).find(|&t| index(t) == i).unwrap();
+    put(other, e());
+    assert_eq!(EVICTED.load(Relaxed), before + 1);
+}

@@ -17,13 +17,30 @@ use rustc_hash::FxHashMap;
 
 use super::table_shared::{Entry, Tex};
 
-/// Slots (a power of two; 192 B each).
-const SLOTS: usize = 1 << 14;
+/// Default slots, log2 (192 B each): 2^17 = 25 MiB. b17: 8.5k root tables published per frame against 2^14
+/// slots (direct-mapped, so ~40% of tables lost their entry to another table before the next frame) and
+/// `table_shared.miss_new` 716k of 1.03M asks; `VICTORY_TABLE_STORE_LOG2=14` = the old size.
+const DEFAULT_LOG2: u32 = 17;
+
+fn log2_slots() -> u32 {
+    static L: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *L.get_or_init(|| std::env::var("VICTORY_TABLE_STORE_LOG2").ok().and_then(|v| v.trim().parse().ok()).map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 22)))
+}
+
+/// Slots replaced by another table (a collision of the direct-mapped array), and map shards started over.
+static EVICTED: AtomicU64 = AtomicU64::new(0);
+static MAP_CLEARED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn fields(out: &mut Vec<(String, u64)>) {
+    out.push(("table_store.slots".to_owned(), 1u64 << log2_slots()));
+    out.push(("table_store.evicted".to_owned(), EVICTED.load(Relaxed)));
+    out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.load(Relaxed)));
+}
 /// Textures a slot holds.
 pub(super) const INLINE_TEX: usize = 8;
 const MAP_SHARDS: usize = 8;
 /// Entries a map shard keeps before it starts over.
-const MAP_MOST: usize = 1024;
+const MAP_MOST: usize = 4096;
 
 #[repr(align(64))]
 struct Slot {
@@ -77,11 +94,11 @@ impl Slot {
 static SLOT_ARRAY: std::sync::OnceLock<Box<[Slot]>> = std::sync::OnceLock::new();
 
 fn slots() -> &'static [Slot] {
-    SLOT_ARRAY.get_or_init(|| (0..SLOTS).map(|_| Slot::new()).collect())
+    SLOT_ARRAY.get_or_init(|| (0..1usize << log2_slots()).map(|_| Slot::new()).collect())
 }
 
 fn index(table: u64) -> usize {
-    (((table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 40) as usize & (SLOTS - 1)
+    (((table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 40) as usize & ((1usize << log2_slots()) - 1)
 }
 
 static MAPS: [Mutex<Option<FxHashMap<u64, Entry>>>; MAP_SHARDS] = [const { Mutex::new(None) }; MAP_SHARDS];
@@ -176,6 +193,7 @@ pub(super) fn put(table: u64, e: Entry) {
         let m = g.get_or_insert_with(FxHashMap::default);
         if m.len() >= MAP_MOST {
             IN_MAPS.fetch_sub(m.len() as u64, Relaxed);
+            MAP_CLEARED.fetch_add(1, Relaxed);
             m.clear();
         }
         if m.insert(table, e).is_none() {
@@ -185,6 +203,10 @@ pub(super) fn put(table: u64, e: Entry) {
     }
     let s = &slots()[index(table)];
     if let Some(k) = s.lock() {
+        let was = s.table.load(Relaxed);
+        if was != 0 && was != table {
+            EVICTED.fetch_add(1, Relaxed);
+        }
         s.write(table, &e);
         s.unlock(k);
     }
