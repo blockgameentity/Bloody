@@ -1004,6 +1004,7 @@ mod record_call {
                 first_instance,
             },
         );
+        crate::img_dump::after_work(this, false, record);
     }
 
     /// `DrawIndexed(indices, instances, first, base, first_instance)`.
@@ -1031,6 +1032,7 @@ mod record_call {
                 first_instance,
             },
         );
+        crate::img_dump::after_work(this, false, record);
     }
 
     /// `Dispatch(x, y, z)`.
@@ -1040,6 +1042,7 @@ mod record_call {
         crate::devmem::on_dispatch(true);
         crate::taint::on_dispatch(this as usize);
         record(this, Command::Dispatch { x, y, z });
+        crate::img_dump::after_work(this, true, record);
     }
 
     /// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
@@ -1367,6 +1370,9 @@ extern "win64" fn execute_indirect(
         }
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
             && record_call::execute_indirect(this, *kind, stride, max, address, counter);
+        if ran {
+            crate::img_dump::after_work(this, *kind == 2 || *kind == 105, record);
+        }
     }
     if ran {
         return;

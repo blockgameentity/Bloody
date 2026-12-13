@@ -182,7 +182,7 @@ impl AuditTracker {
 
 static TRACKER: OnceLock<Mutex<AuditTracker>> = OnceLock::new();
 fn tracker() -> &'static Mutex<AuditTracker> { TRACKER.get_or_init(|| Mutex::new(AuditTracker::default())) }
-fn active() -> bool { crate::list::indirect_stats::enabled() || crate::frame_dump::enabled() }
+fn active() -> bool { crate::list::indirect_stats::enabled() || crate::frame_dump::enabled() || crate::img_dump::enabled() }
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {
     if !active() || shader_hash.is_empty() { return; }

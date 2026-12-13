@@ -1,0 +1,412 @@
+//! `VICTORY_DUMP_IMAGES=<shader substring>:<slots>[,...]`: the contents of the GPU-written images
+//! a named shader's root tables hold, read back right after that dispatch or draw.
+//!
+//! * `<shader substring>` is matched against the shader label (`<hash>(<name>)`; a draw's label
+//!   joins its stages with `+`): `CS_MaterialTiles`, `25aa0b52c18f84be`, `TL_PS_`.
+//! * `<slots>` is `all` or `+`-separated table slots: a hex number is the byte offset in the table
+//!   (`0x60` = slot 3, the way `archdiff` and the notes print them), a decimal one the slot index.
+//!   Every root table is searched. `CS_MaterialTiles:0+0x20+0x60+0x80` is the two bit images
+//!   and the two cell images.
+//! * When: with `VICTORY_DUMP_AT=t:75,105` once at each time (the first matching work after it,
+//!   into `<VICTORY_SCREENSHOT_DIR>/at-<s>/images/`), with `VICTORY_DUMP_AT=settled` once the
+//!   compile queue settled, else on the first `VICTORY_DUMP_IMAGES_ROUNDS` (1) frames that have
+//!   matching work (`<VICTORY_SCREENSHOT_DIR>/images/`). Each spec fires once per round.
+//!
+//! The recording pushes a `CopyImageToBuffer` of mip 0 / layer 0 of every matching image into a
+//! staging buffer, in the stream right after the work (the image is whatever the GPU left: the
+//! snapshot is *after* that dispatch, like `args_snap`), plus a tagged 8-byte copy past the images the
+//! submission path finds again; once the queue completed it, `<seq>-<shader>-r<root>s<slot>-<srv|uav>`
+//! `.raw` (bytes as copied), `.png` (opaque, scaled by the maximum, small images enlarged) and
+//! `.cells.txt` (ranges, value histogram, bit census, per-cell grids; `texels::report`) are
+//! written, and `index.txt` lists every image with its decoded view (`views::ImageView`).
+//! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word).
+//!
+//! Caps: `VICTORY_DUMP_IMAGES_MAX` images (48), 64 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
+//! per cell side (0/unset: 20 columns). Off, and free, when unset.
+
+mod texels;
+mod views;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::Mutex;
+use victory_vulkan::copy_memory::{ImageToBuffer, MemoryCopy, Staging};
+use victory_vulkan::stream::{Command, Stream, handles};
+
+pub(crate) use views::image_view;
+
+use crate::object::This;
+
+/// Set in a tagged copy's `note` (`args_snap` uses bit 62).
+const NOTE: u64 = 1 << 61;
+const MAX_IMAGE_BYTES: u64 = 64 << 20;
+const MAX_TABLE_SLOTS: u64 = 256;
+/// Jobs recorded and never issued (a reset list) are dropped past this.
+const KEPT: usize = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Spec {
+    needle: String,
+    /// Table slots; `None` = every image slot.
+    slots: Option<Vec<u64>>,
+}
+
+/// `name:slots,name:slots` (see the module docs).
+fn parse(raw: &str) -> Vec<Spec> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (needle, tail) = match part.rsplit_once(':') {
+            Some((n, t)) if t == "all" || t.split('+').all(|s| slot_of(s).is_some()) => (n, Some(t)),
+            _ => (part, None),
+        };
+        let slots = match tail {
+            None | Some("all") => None,
+            Some(t) => Some(t.split('+').filter_map(slot_of).collect()),
+        };
+        if !needle.is_empty() {
+            out.push(Spec { needle: needle.to_owned(), slots });
+        }
+    }
+    out
+}
+
+/// A table slot from `0x60` (byte offset) or `3` (index).
+fn slot_of(tok: &str) -> Option<u64> {
+    match tok.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16).ok().map(|o| o / 32),
+        None => tok.parse().ok(),
+    }
+}
+
+struct Config {
+    specs: Vec<Spec>,
+    max_images: u64,
+    cell: usize,
+    rounds: u64,
+}
+
+fn config() -> &'static Option<Config> {
+    static C: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DUMP_IMAGES").ok().filter(|v| !v.is_empty() && v != "0")?;
+        let specs = parse(&raw);
+        let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        (!specs.is_empty()).then(|| Config {
+            specs,
+            max_images: num("VICTORY_DUMP_IMAGES_MAX", 48),
+            cell: num("VICTORY_DUMP_IMAGES_CELL", 0) as usize,
+            rounds: num("VICTORY_DUMP_IMAGES_ROUNDS", 1),
+        })
+    })
+}
+
+/// Whether `VICTORY_DUMP_IMAGES` is set.
+pub(crate) fn enabled() -> bool {
+    config().is_some()
+}
+
+pub(super) fn record_words(at: u64) -> Option<[u32; 8]> {
+    let end = crate::resource::readable_end(at)?;
+    // SAFETY: 32 readable bytes, checked against the readable end.
+    (at + 32 <= end).then(|| unsafe { (at as *const [u32; 8]).read_unaligned() })
+}
+
+struct Entry {
+    name: String,
+    width: u32,
+    height: u32,
+    fmt: texels::Fmt,
+    /// `(raw image, vk format number)`.
+    image: (u64, i32),
+    offset: u64,
+    bytes: u64,
+    desc: String,
+}
+
+struct Job {
+    frame: u64,
+    dir: PathBuf,
+    label: String,
+    entries: Vec<Entry>,
+    staging: Staging,
+}
+
+#[derive(Default)]
+struct Round {
+    frame: u64,
+    /// Index into `settled::timed()` that opened it.
+    due: Option<usize>,
+    dir: PathBuf,
+    fired: HashSet<usize>,
+}
+
+#[derive(Default)]
+struct State {
+    round: Option<Round>,
+    next_due: usize,
+    plain_rounds: u64,
+    settled_done: bool,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { round: None, next_due: 0, plain_rounds: 0, settled_done: false });
+static TABLE: Mutex<Option<(HashMap<u64, Job>, Vec<u64>)>> = Mutex::new(None);
+static DUE: Mutex<Vec<(bool, u64, Job)>> = Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(1);
+static IMAGES: AtomicU64 = AtomicU64::new(0);
+
+fn base_dir() -> PathBuf {
+    std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// The directory for the round that work at `frame` belongs to, opening one when it is time.
+fn round_dir(st: &mut State, cfg: &Config, frame: u64) -> Option<()> {
+    if st.round.as_ref().is_some_and(|r| frame > r.frame) {
+        let r = st.round.take()?;
+        match r.due {
+            Some(_) => {
+                let now = crate::settled::since_first_present().unwrap_or(0.0);
+                let timed = crate::settled::timed();
+                st.next_due = timed.iter().position(|&t| t > now).unwrap_or(timed.len());
+            }
+            None if std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "settled") => st.settled_done = true,
+            None => st.plain_rounds += 1,
+        }
+    }
+    if st.round.is_some() {
+        return Some(());
+    }
+    let timed = crate::settled::timed();
+    let (due, dir) = if !timed.is_empty() {
+        let now = crate::settled::since_first_present()?;
+        let at = *timed.get(st.next_due)?;
+        if now < at {
+            return None;
+        }
+        (Some(st.next_due), base_dir().join(format!("at-{at:.0}")).join("images"))
+    } else if std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "settled") {
+        if st.settled_done || !crate::settled::is_settled() {
+            return None;
+        }
+        (None, base_dir().join("images"))
+    } else {
+        if st.plain_rounds >= cfg.rounds {
+            return None;
+        }
+        (None, base_dir().join("images"))
+    };
+    st.round = Some(Round { frame, due, dir, ..Round::default() });
+    Some(())
+}
+
+/// The label of the bound draw: its stages' `hash(name)` joined with `+`.
+fn draw_label(this: This) -> Option<String> {
+    let state = crate::pipeline::draw_state::snapshot(this);
+    let (_, shaders) = state.bind.as_ref()?;
+    let parts: Vec<String> = shaders.iter().map(|s| victory_shaders::names::label(s.hash())).collect();
+    Some(parts.join("+"))
+}
+
+/// The work the title just recorded on `this` (a dispatch when `compute`): when its shader is
+/// asked for and a round is open, snapshots the images its root tables name. `push` appends a
+/// command to the list's stream.
+pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
+    let Some(cfg) = config() else { return };
+    if IMAGES.load(Relaxed) >= cfg.max_images {
+        return;
+    }
+    let label = if compute { crate::indirect_audit::current_compute_shader(this as usize).map(|t| t.1) } else { draw_label(this) };
+    let Some(label) = label else { return };
+    let wanted: Vec<usize> = (0..cfg.specs.len()).filter(|&i| label.contains(cfg.specs[i].needle.as_str())).collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let (dir, hit) = {
+        let mut st = STATE.lock();
+        if round_dir(&mut st, cfg, frame).is_none() {
+            return;
+        }
+        let Some(r) = st.round.as_mut() else { return };
+        let hit: Vec<usize> = wanted.into_iter().filter(|i| r.fired.insert(*i)).collect();
+        if hit.is_empty() {
+            return;
+        }
+        (r.dir.clone(), hit)
+    };
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for (root, table) in crate::list::roots::parameters(compute) {
+        let Some(end) = crate::resource::readable_end(table) else { continue };
+        for slot in 0..(end.saturating_sub(table) / 32).min(MAX_TABLE_SLOTS) {
+            if !hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_none_or(|s| s.contains(&slot))) {
+                continue;
+            }
+            let Some(v) = image_view(table + slot * 32) else { continue };
+            let Some(info) = v.image else { continue };
+            let Some(fmt) = texels::classify(info.bits) else { continue };
+            let bytes = u64::from(info.width) * u64::from(info.height) * fmt.bytes() as u64;
+            if !seen.insert(info.raw) || bytes == 0 || bytes > MAX_IMAGE_BYTES {
+                continue;
+            }
+            let off = total.next_multiple_of(16);
+            total = off + bytes;
+            entries.push(Entry {
+                name: format!("r{root}s{slot}-{}", if v.uav { "uav" } else { "srv" }),
+                width: info.width,
+                height: info.height,
+                fmt,
+                image: (info.raw, info.bits),
+                offset: off,
+                bytes,
+                desc: format!("table+{:#x} {}", slot * 32, v.describe()),
+            });
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let Some(queue) = crate::record::shared() else { return };
+    let Ok(staging) = crate::texcopy::take(queue.device(), total + 16) else { return };
+    let id = NEXT.fetch_add(1, Relaxed);
+    for e in &entries {
+        push(
+            this,
+            Command::CopyImageToBuffer(ImageToBuffer {
+                image: handles::image(e.image.0),
+                format: handles::format(e.image.1),
+                sub: (0, 0),
+                offset: (0, 0),
+                extent: (e.width, e.height),
+                buffer: staging.buffer(),
+                buffer_offset: e.offset,
+                row_length: e.width,
+            }),
+        );
+    }
+    push(
+        this,
+        Command::CopyMemory(MemoryCopy {
+            src: staging.buffer(),
+            src_offset: total,
+            dst: staging.buffer(),
+            dst_offset: total + 8,
+            size: 8,
+            note: NOTE | id,
+        }),
+    );
+    IMAGES.fetch_add(entries.len() as u64, Relaxed);
+    let job = Job { frame, dir, label, entries, staging };
+    let mut table = TABLE.lock();
+    let (jobs, order) = table.get_or_insert_with(|| (HashMap::new(), Vec::new()));
+    jobs.insert(id, job);
+    order.push(id);
+    while order.len() > KEPT {
+        let old = order.remove(0);
+        if let Some(j) = jobs.remove(&old) {
+            crate::texcopy::give(j.staging);
+        }
+    }
+}
+
+/// `streams` went out as `value` on a lane: their tagged copies are due once it completes.
+pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
+    if !enabled() {
+        return;
+    }
+    let mut table = TABLE.lock();
+    let Some((jobs, order)) = table.as_mut() else { return };
+    let mut due = DUE.lock();
+    for stream in streams {
+        for command in stream.commands() {
+            if let Command::CopyMemory(copy) = command
+                && copy.note & NOTE != 0
+                && copy.note & (1 << 62) == 0
+                && let Some(job) = jobs.remove(&(copy.note & !NOTE))
+            {
+                order.retain(|&i| i != copy.note & !NOTE);
+                due.push((compute, value, job));
+            }
+        }
+    }
+}
+
+/// The lane completed everything up to `done`: writes the files of the jobs it ran.
+pub(crate) fn completed_on(compute: bool, done: u64) {
+    if !enabled() {
+        return;
+    }
+    let ready: Vec<Job> = {
+        let mut due = DUE.lock();
+        if due.is_empty() {
+            return;
+        }
+        let (ready, kept): (Vec<_>, Vec<_>) = due.drain(..).partition(|(lane, at, _)| *lane == compute && *at <= done);
+        *due = kept;
+        ready.into_iter().map(|(_, _, j)| j).collect()
+    };
+    let cell = config().as_ref().map_or(0, |c| c.cell);
+    for job in ready {
+        write_job(&job, cell);
+        crate::texcopy::give(job.staging);
+    }
+}
+
+fn write_job(job: &Job, cell: usize) {
+    let total = job.entries.last().map_or(0, |e| e.offset + e.bytes) as usize;
+    // SAFETY: the queue completed the submission that copied into it.
+    let all = unsafe { job.staging.bytes(total) };
+    if let Err(e) = std::fs::create_dir_all(&job.dir) {
+        tracing::warn!("image dump: {}: {e}", job.dir.display());
+        return;
+    }
+    let short: String = job
+        .label
+        .rsplit(['(', ':'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(40)
+        .collect();
+    let short = if short.is_empty() { "work".into() } else { short };
+    let seq = std::fs::read_dir(&job.dir).map_or(0, |d| d.count() / 3);
+    let mut index = String::new();
+    for (n, e) in job.entries.iter().enumerate() {
+        let bytes = &all[e.offset as usize..(e.offset + e.bytes) as usize];
+        let base = job.dir.join(format!("{:03}-{short}-{}", seq + n, e.name));
+        let (w, h) = (e.width as usize, e.height as usize);
+        let title = format!("{} frame {} {}\n{}", job.label, job.frame, e.name, e.desc);
+        let _ = std::fs::write(base.with_extension("raw"), bytes);
+        let _ = std::fs::write(base.with_extension("cells.txt"), texels::report(&title, e.fmt, bytes, w, h, cell));
+        let k = (320 / w.max(1)).clamp(1, 32);
+        let (px, pw, ph) = texels::enlarge(&texels::rgba(e.fmt, bytes, w, h), w, h, k);
+        let _ = std::fs::write(base.with_extension("png"), victory_vulkan::png::rgba_png(pw as u32, ph as u32, &px));
+        index.push_str(&format!("{} frame={} {} {}x{} -> {}\n  {}\n", job.label, job.frame, e.name, w, h, base.display(), e.desc));
+    }
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(job.dir.join("index.txt")) {
+        let _ = f.write_all(index.as_bytes());
+    }
+    tracing::info!("image dump: {} image(s) of {} at frame {} -> {}", job.entries.len(), job.label, job.frame, job.dir.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specs_split_shader_and_slots() {
+        let _serial = crate::test_serial::lock();
+        let s = parse("CS_MaterialTiles:0+0x20+0x60+0x80, TL_PS_:all,8a807bf7cf216f60");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0], Spec { needle: "CS_MaterialTiles".into(), slots: Some(vec![0, 1, 3, 4]) });
+        assert_eq!(s[1], Spec { needle: "TL_PS_".into(), slots: None });
+        assert_eq!(s[2], Spec { needle: "8a807bf7cf216f60".into(), slots: None });
+        // A label with its own colons is still a shader name.
+        assert_eq!(parse("compute:tiled:CS_X:0x20")[0], Spec { needle: "compute:tiled:CS_X".into(), slots: Some(vec![1]) });
+        assert!(parse(":all").is_empty());
+    }
+}

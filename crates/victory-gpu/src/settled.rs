@@ -71,9 +71,15 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static SETTLED: AtomicBool = AtomicBool::new(false);
 
+static START_CELL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 fn start() -> Instant {
-    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *AT.get_or_init(Instant::now)
+    *START_CELL.get_or_init(Instant::now)
+}
+
+/// Seconds since the first present (`None` before it): the clock `VICTORY_DUMP_AT=t:..` counts.
+pub(crate) fn since_first_present() -> Option<f64> {
+    START_CELL.get().map(|t| t.elapsed().as_secs_f64())
 }
 
 fn env_f(key: &str, default: f64) -> f64 {
@@ -132,7 +138,7 @@ fn dump_ready(settled: bool, frame_work: u64, min_work: u64) -> bool {
 /// `VICTORY_DUMP_AT=t:60,90,120`: pass targets at these seconds after the first present, each into
 /// `<VICTORY_SCREENSHOT_DIR>/at-<s>/` (the run goes on; `--dump-at 60,90` in the soak). One load
 /// then shows how the passes evolve, without a capture or a needle that latches an early frame.
-fn timed() -> &'static [f64] {
+pub(crate) fn timed() -> &'static [f64] {
     static AT: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
     AT.get_or_init(|| {
         let v = std::env::var("VICTORY_DUMP_AT").unwrap_or_default();

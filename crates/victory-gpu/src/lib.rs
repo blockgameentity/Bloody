@@ -129,6 +129,7 @@ mod switch;
 mod state_conformance;
 pub mod remap;
 mod args_snap;
+mod img_dump;
 mod texcopy;
 pub mod present_timeline;
 pub mod queue_timeline;

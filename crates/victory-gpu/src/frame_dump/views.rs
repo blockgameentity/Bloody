@@ -73,6 +73,11 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             if w[0] != VIEW_TAG {
                 continue;
             }
+            // An image view's word 6 is the shader's slot encoding, not a stride.
+            if let Some(v) = crate::img_dump::image_view(at) {
+                let _ = writeln!(out, "      table{t}+{:#x} slot {i}: {}", i * 32, v.describe());
+                continue;
+            }
             let (host, full) = host_and_full(crate::descriptor::view(at));
             let dev = u64::from(w[4]) | (u64::from(w[5]) << 32);
             let room = host.and_then(crate::resource::device_room);
