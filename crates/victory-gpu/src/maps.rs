@@ -186,6 +186,12 @@ fn file_end(address: u64) -> Option<u64> {
 #[cfg(unix)]
 fn file_end(address: u64) -> Option<u64> {
     ASKED[1].fetch_add(1, Relaxed);
+    if procmap_on() {
+        // One kernel lookup, no snapshot, no lock (`procmap`); an old kernel falls through.
+        if let Ok(answer) = crate::procmap::readable_end_live(address) {
+            return answer;
+        }
+    }
     let mut snap = SNAP.lock();
     let mut fresh = false;
     if snap.0.is_none_or(|at| at.elapsed() > TTL) {
@@ -200,6 +206,13 @@ fn file_end(address: u64) -> Option<u64> {
     found
 }
 
+/// `VICTORY_READABLE_PROCMAP=0` reads the `/proc/self/maps` snapshot again (the old path).
+#[cfg(unix)]
+fn procmap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_READABLE_PROCMAP").map_or(true, |v| v != "0"))
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 fn refresh(snap: &mut (Option<Instant>, Rows)) {
     if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
@@ -210,6 +223,79 @@ fn refresh(snap: &mut (Option<Instant>, Rows)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Maps `n` pages and gives every other page a different protection, so the process has
+    /// `n` adjacent-but-separate VMAs; returns the base. Leaked on purpose (the test process ends).
+    #[cfg(target_os = "linux")]
+    fn striped(n: usize, none_every: usize) -> u64 {
+        const PAGE: usize = 4096;
+        // SAFETY: an anonymous private mapping of `n` pages, then `mprotect` of single pages inside it.
+        unsafe {
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                n * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            for i in (1..n).step_by(2) {
+                let prot = if none_every != 0 && (i / 2) % none_every == 0 { libc::PROT_NONE } else { libc::PROT_READ };
+                assert_eq!(libc::mprotect(base.cast::<u8>().add(i * PAGE).cast(), PAGE, prot), 0);
+            }
+            base as u64
+        }
+    }
+
+    /// `PROCMAP_QUERY` and the parsed file agree on every page of a mapping striped with `rw`, `r` and
+    /// `---` pages (the extents differ only in which VMAs a kernel merges, never in the answer).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn procmap_agrees_with_the_file_page_by_page() {
+        let _serial = crate::test_serial::lock();
+        if crate::procmap::readable_end_live(0x1000).is_err() {
+            eprintln!("no PROCMAP_QUERY on this kernel: nothing to compare");
+            return;
+        }
+        let base = striped(64, 3);
+        let rows = parse(&std::fs::read_to_string("/proc/self/maps").unwrap());
+        for page in 0..66u64 {
+            let at = base + page * 4096 + 17;
+            assert_eq!(
+                crate::procmap::readable_end_live(at).unwrap(),
+                end_in(&rows, at),
+                "page {page} of the striped mapping"
+            );
+        }
+        // Past the end of every mapping and the null page are unreadable too.
+        assert_eq!(crate::procmap::readable_end_live(0).unwrap(), None);
+        assert_eq!(crate::procmap::readable_end_live(0x0000_7fff_ffff_f000 + 0x10_0000_0000).unwrap(), None);
+    }
+
+    /// Cost per question with a loaded title's 27k mappings: the snapshot refresh (read + parse the
+    /// file, paid once per 20 ms and by every question that misses) against one `PROCMAP_QUERY`.
+    /// `cargo nextest run -p victory-gpu --run-ignored all procmap_costs --no-capture`.
+    #[test]
+    #[ignore = "timing"]
+    #[cfg(target_os = "linux")]
+    fn procmap_costs() {
+        let _serial = crate::test_serial::lock();
+        let base = striped(54_000, 1);
+        let t = Instant::now();
+        let mut lines = 0;
+        for _ in 0..20 {
+            lines = parse(&std::fs::read_to_string("/proc/self/maps").unwrap()).len();
+        }
+        let snapshot = t.elapsed() / 20;
+        let t = Instant::now();
+        let mut hits = 0u64;
+        for i in 0..200_000u64 {
+            hits += u64::from(crate::procmap::readable_end_live(base + (i % 27_000) * 8192).unwrap().is_some());
+        }
+        let query = t.elapsed() / 200_000;
+        eprintln!("maps lines {lines}: snapshot refresh {snapshot:?}, PROCMAP_QUERY {query:?} per question ({hits} hits)");
+    }
 
     #[test]
     fn adjacent_readable_mappings_extend_and_others_stop() {

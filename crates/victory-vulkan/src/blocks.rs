@@ -414,26 +414,35 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
 /// Gives a placement back, and a block with no live range left with it: a
 /// title that drops its last texture has to see the memory again.
 pub fn release(device: &ash::Device, placed: Placed) {
-    let mut pool = POOL.lock();
-    let Some(block) = pool.blocks.get_mut(&placed.key) else {
-        return;
+    // `vkFreeMemory` of a 256 MiB block takes the driver milliseconds: it runs after `POOL` is
+    // released, so a placement or another image's drop is not stuck behind it (`image_create`
+    // p99 8 ms and max 3 s in `b13` while its p50 was 26 us).
+    let emptied = {
+        let mut pool = POOL.lock();
+        let Some(block) = pool.blocks.get_mut(&placed.key) else {
+            return;
+        };
+        if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
+            tracing::warn!(?placed, "an image block free was refused");
+            return;
+        }
+        if !block.is_empty() {
+            return;
+        }
+        let removed = pool.blocks.remove(&placed.key);
+        if removed.is_some() {
+            tracing::debug!(
+                key = ?placed.key,
+                bytes = pool.bytes(),
+                blocks = pool.blocks.len(),
+                "image block given back"
+            );
+        }
+        removed
     };
-    if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
-        tracing::warn!(?placed, "an image block free was refused");
-        return;
-    }
-    if !block.is_empty() {
-        return;
-    }
-    if let Some(block) = pool.blocks.remove(&placed.key) {
+    if let Some(block) = emptied {
         // SAFETY: no live range is left in it, so no image is bound to it.
         unsafe { device.free_memory(block.memory, None) };
-        tracing::debug!(
-            key = ?placed.key,
-            bytes = pool.bytes(),
-            blocks = pool.blocks.len(),
-            "image block given back"
-        );
     }
 }
 

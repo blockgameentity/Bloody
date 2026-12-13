@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::queue::Written;
 use crate::record::QueueLane;
 
 /// Whether the switch is on.
@@ -46,12 +47,15 @@ pub(crate) fn on() -> bool {
 }
 
 /// A fence to set once the graphics and compute timelines reach their values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Due {
     fence: usize,
     value: u64,
     graphics: u64,
     compute: u64,
+    /// Bottom-of-pipe writes of a submission (`fence` is 0 then): done in
+    /// order with the fences once the GPU has passed it.
+    writes: Vec<(u64, Written, usize)>,
 }
 
 static QUEUE: Mutex<VecDeque<Due>> = Mutex::new(VecDeque::new());
@@ -73,6 +77,10 @@ pub(crate) fn wanted() -> bool {
     if env == Some(true) {
         let _ = on();
     }
+    // More than one submission in flight (`crate::overlap`): never early.
+    if crate::overlap::policy().fence_async {
+        return true;
+    }
     env.unwrap_or_else(|| crate::record::shared_if_open().is_some_and(|s| s.has_async_compute()))
 }
 
@@ -88,7 +96,7 @@ pub(crate) fn defer_point(fence: usize, value: u64, point: [u64; 2]) -> bool {
         return false;
     }
     start_worker();
-    QUEUE.lock().push_back(Due { fence, value, graphics, compute });
+    QUEUE.lock().push_back(Due { fence, value, graphics, compute, writes: Vec::new() });
     READY.notify_one();
     let n = DEFERRED.fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() && n >= 64 {
@@ -123,11 +131,65 @@ fn worker() {
             shared.wait_lane_value(QueueLane::Graphics, due.graphics);
             shared.wait_lane_value(QueueLane::Compute, due.compute);
         }
-        crate::fence::set_if_live(due.fence, due.value);
+        if due.writes.is_empty() {
+            crate::fence::set_if_live(due.fence, due.value);
+        }
+        write_now(due.writes);
     }
 }
 
 /// `(deferred, at once)` so far, for the counters.
 pub(crate) fn counts() -> (u64, u64) {
     (DEFERRED.load(Relaxed), AT_ONCE.load(Relaxed))
+}
+
+/// After the title's `ExecuteCommandLists(lists)` returned: the lists' held
+/// bottom-of-pipe writes (`list::defer_write` under `crate::overlap`) are done
+/// once the GPU has passed the queue's work so far, in order with the fences
+/// (one worker, one FIFO). A queue held behind a `Wait` has no point yet: its
+/// writes are done at once, as without the switch.
+pub(crate) fn submitted(queue: usize, lists: &[crate::object::This]) {
+    let writes = crate::fence_serial::take(lists);
+    if writes.is_empty() {
+        return;
+    }
+    let point = crate::record::shared_if_open().and_then(|s| s.xq().position(queue));
+    let Some([graphics, compute]) = point else {
+        write_now(writes);
+        return;
+    };
+    let done = |lane, v: u64| {
+        v == 0 || crate::record::shared_if_open().is_none_or(|s| s.completed_for(lane).is_none_or(|c| c >= v))
+    };
+    if done(QueueLane::Graphics, graphics) && done(QueueLane::Compute, compute) {
+        write_now(writes);
+        return;
+    }
+    start_worker();
+    QUEUE.lock().push_back(Due { fence: 0, value: 0, graphics, compute, writes });
+    READY.notify_one();
+}
+
+fn write_now(writes: Vec<(u64, Written, usize)>) {
+    for (at, what, bytes) in writes {
+        what.write(at as *mut u8, bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_due_carries_its_writes_and_no_fence() {
+        let d = Due { fence: 0, value: 0, graphics: 3, compute: 0, writes: vec![(8, Written::Value(1), 4)] };
+        assert!(d.fence == 0 && !d.writes.is_empty());
+    }
+
+    #[test]
+    fn writes_are_stored_in_order_and_only_when_called() {
+        let mut word = [0u32; 1];
+        write_now(vec![(word.as_mut_ptr() as u64, Written::Value(5), 4), (word.as_mut_ptr() as u64, Written::Value(9), 4)]);
+        assert_eq!(word[0], 9);
+    }
 }

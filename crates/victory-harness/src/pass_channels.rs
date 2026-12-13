@@ -139,6 +139,9 @@ fn names_blue_alpha(format: &str) -> (bool, bool) {
     (has(b'B'), has(b'A'))
 }
 
+/// Alpha coverage below which an RGB-black target is bars or a mask, not a lost colour.
+const ALPHA_ONLY_MIN_PCT: f64 = 25.0;
+
 /// The defects of one row from its channels and its NaN/Inf counts.
 pub fn defects(row: &Row) -> Vec<Defect> {
     let mut out = Vec::new();
@@ -148,7 +151,9 @@ pub fn defects(row: &Row) -> Vec<Defect> {
         if blue && r > 0 && g == 0 && b == 0 {
             out.push(Defect::RedOnly);
         }
-        if alpha && (r | g | b) == 0 && a > 0 && ch.alpha_varies {
+        // A pass that only draws opaque black bars (b13 #108 `PS_BlitDiffuse`: letterbox quads,
+        // vertex colour 0/0/0/1, alpha on 11 % of the frame) is right, not alpha-only.
+        if alpha && (r | g | b) == 0 && a > 0 && ch.alpha_varies && ch.alpha_pct >= ALPHA_ONLY_MIN_PCT {
             out.push(Defect::AlphaOnly);
         }
         if frame_sized(row.w, row.h) && ch.constant && (r | g | b) != 0 {
@@ -206,6 +211,10 @@ mod tests {
         let alpha = Channels::of_rgba(&[0, 0, 0, 0, 0, 0, 0, 200]);
         assert_eq!(defects(&row("R8G8B8A8_UNORM", Some(alpha))), vec![Defect::AlphaOnly]);
         assert_eq!(alpha.balance(), "RGB max 0/0/0 A 0.78");
+        // Letterbox bars: black quads on 1 pixel of 8 (12.5 %) are not alpha-only.
+        let mut bars = vec![0u8; 8 * 4];
+        bars[3] = 255;
+        assert!(defects(&row("R8G8B8A8_UNORM", Some(Channels::of_rgba(&bars)))).is_empty());
         // Opaque black is empty, not alpha-only.
         let black = Channels::of_rgba(&[0, 0, 0, 255, 0, 0, 0, 255]);
         assert!(defects(&row("R8G8B8A8_UNORM", Some(black))).is_empty());

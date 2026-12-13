@@ -294,7 +294,16 @@ pub(crate) fn sampled_placed_view(
 fn alias_view_dxgi(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0"));
-    alias_view_dxgi_with(on, view_dxgi, resource_dxgi, plane)
+    let dxgi = alias_view_dxgi_with(on, view_dxgi, resource_dxgi, plane);
+    if dxgi != view_dxgi {
+        // First 16, then powers of two: which formats a null-desc alias SRV inherited.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(n, resource_dxgi, "alias SRV with no view format inherits the placed resource's format (cast view of the GPU-written image)");
+        }
+    }
+    dxgi
 }
 
 fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {

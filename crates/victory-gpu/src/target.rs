@@ -101,6 +101,7 @@ mod made;
 mod mapped;
 mod phys_cache;
 mod placed;
+pub(crate) mod reopen_dead;
 pub(crate) mod prep;
 mod sampled;
 pub(crate) use sampled::sampled_view;

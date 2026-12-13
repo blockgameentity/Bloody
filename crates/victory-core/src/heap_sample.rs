@@ -159,7 +159,9 @@ unsafe extern "C" {
     );
 }
 
-fn mi_numbers() -> (usize, usize) {
+/// mimalloc's own resident and committed MiB (what `other.mimalloc` of smaps
+/// should be compared with the live bytes the sampler finds).
+pub fn mi_numbers() -> (usize, usize) {
     let mut z = [0usize; 8];
     // SAFETY: eight valid out-pointers; mimalloc is linked into every binary that installs `Sampling`.
     unsafe {
