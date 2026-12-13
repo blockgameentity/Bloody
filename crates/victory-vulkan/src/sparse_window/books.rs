@@ -58,6 +58,15 @@ impl Books {
         len > 0 && self.owned.gaps(&(off..off + len)).next().is_none() && self.owned.overlapping(&(off..off + len)).all(|(_, v)| *v == want)
     }
 
+    /// Whether binding `owner` at `memory_offset` over `off..off + len` would replace a live binding
+    /// that is something else (another memory, or the same memory at another offset): the GPU may
+    /// still be reading the old page, so such a bind is ordered after the submissions in flight.
+    /// Unbound gaps and repeats are not hazards.
+    pub fn would_replace(&self, off: u64, len: u64, owner: u64, memory_offset: u64) -> bool {
+        let want = (owner, memory_offset.wrapping_sub(off));
+        self.owned.overlapping(&(off..off + len)).any(|(_, v)| *v != want)
+    }
+
     /// The parts of `off..off + len` still owned by `owner`, forgotten: the
     /// ranges a caller must unbind. A part another memory has since taken over
     /// is not returned, so retiring an old import never unmaps a new one.
@@ -182,6 +191,16 @@ mod tests {
         assert!(!b.is_bound(0x1_0000, 0x2_0000, 5, 0x40_0000), "same memory, another offset (a remap)");
         assert!(!b.is_bound(0x1_0000, 0x2_0000, 6, 0x30_0000), "another memory");
         assert!(!b.is_bound(0x1_0000, 0x3_0000, 5, 0x30_0000), "runs past the bound part");
+    }
+
+    #[test]
+    fn only_a_changed_live_binding_is_a_hazard() {
+        let mut b = Books::default();
+        b.bind(0x1_0000, 0x2_0000, 5, 0x30_0000);
+        assert!(!b.would_replace(0x4_0000, 0x1_0000, 6, 0), "a gap: nothing could read it");
+        assert!(!b.would_replace(0x1_0000, 0x2_0000, 5, 0x30_0000), "a repeat");
+        assert!(b.would_replace(0x1_0000, 0x2_0000, 5, 0x40_0000), "same memory, moved");
+        assert!(b.would_replace(0x2_0000, 0x4_0000, 6, 0), "another memory over part of it");
     }
 
     #[test]
