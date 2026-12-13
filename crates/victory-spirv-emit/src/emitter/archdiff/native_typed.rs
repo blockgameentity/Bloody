@@ -108,7 +108,7 @@ impl Native<'_> {
         };
         if self.wave.exec >> self.lane & 1 != 0
             && !*d16
-            && let Some(t) = super::run::texel_constant()
+            && let Some(t) = super::knobs::texel_for_dim(*dim)
         {
             // The channels the mask enables, in order, from the shared constant texel
             // (zero on a lane `ARCHDIFF_TEXEL_LANES` leaves out).
@@ -163,6 +163,9 @@ impl Native<'_> {
         // The conversions `native_half.rs` computes exactly; a modifier it refuses leaves the
         // old opaque answer (a tainted zero) rather than stopping the run.
         if let Ok(true) = self.half_lane(name, v) {
+            return Ok(true);
+        }
+        if super::native_cube::CUBE.contains(&name) && self.cube_lane(name, v)? {
             return Ok(true);
         }
         if let Some(word) = self.unfused_mad(name, v, dst)? {
