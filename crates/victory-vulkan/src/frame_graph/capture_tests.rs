@@ -350,3 +350,85 @@ fn capture_span_exposure() {
     println!("span indirect dispatches {ind}: {first} at their batch's point, {exposed} after an earlier dispatch of the span");
     println!("span dispatches: {by_ind} indirect, {by_direct} direct; distinct (earlier pipeline, consumer pipeline) pairs: {}", pairs.len());
 }
+
+/// `VICTORY_DISPATCH_BARRIERS=exact` on a real frame: clamp dispatch batches under `all`,
+/// `title` and `exact` (the module scan of each captured compute pipeline decides which may
+/// write), plus how many compute pipelines the scan found writing.
+#[test]
+#[ignore = "needs VICTORY_GRAPH_CAPTURE=<frame.vcap>"]
+fn capture_exact_batches() {
+    use crate::indirect_clamp::{Barriers, Kind, plan_oracle, writes};
+    use std::collections::HashMap;
+    let Ok(path) = std::env::var("VICTORY_GRAPH_CAPTURE") else { return };
+    let mut open = Opened::open(File::open(&path).expect("capture")).expect("open");
+    let mut writing: HashMap<u64, bool> = HashMap::new();
+    let (mut ptr_only, mut img_only, mut both, mut none) = (0, 0, 0, 0);
+    let pipes: Vec<_> = open.meta.pipelines.iter().filter(|p| p.compute).cloned().collect();
+    for p in &pipes {
+        let Some(st) = p.stages.first() else { continue };
+        let Ok(bytes) = open.blob(&st.spirv) else { continue };
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w = writes::scan(&words);
+        match (w.pointer, w.image) {
+            (true, true) => both += 1,
+            (true, false) => ptr_only += 1,
+            (false, true) => img_only += 1,
+            _ => none += 1,
+        }
+        writing.insert(p.handle, w.any());
+    }
+    println!("compute pipelines {}: pointer+image {both}, pointer only {ptr_only}, image only {img_only}, no write {none}", pipes.len());
+    let oracle = |h: u64| writing.get(&h).copied().unwrap_or(true);
+    let streams = streams(&open.submissions);
+    let count = |mode| -> usize {
+        streams.iter().map(|s| plan_oracle(s.commands(), mode, &oracle).batches.iter().filter(|b| b.kind == Kind::Dispatch).count()).sum()
+    };
+    println!("dispatch batches: all {}, title {}, exact {}", count(Barriers::All), count(Barriers::Title), count(Barriers::Exact));
+    // Who `exact` separates: for every indirect dispatch that follows a possible writer inside a
+    // `title` span, the (writer label -> consumer label) pairs, most frequent first.
+    let labels: HashMap<u64, String> = open.meta.pipelines.iter().map(|p| (p.handle, p.label.clone())).collect();
+    let name = |h: u64| labels.get(&h).filter(|l| !l.is_empty()).cloned().unwrap_or_else(|| format!("{h:#x}"));
+    let mut pairs: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let (mut split, mut self_only) = (0usize, 0usize);
+    for s in &streams {
+        let cmds = s.commands();
+        let plan = plan_oracle(cmds, Barriers::Title, &oracle);
+        let (mut cur, mut in_span, mut seen): (u64, bool, Vec<u64>) = (0, false, Vec::new());
+        for (i, c) in cmds.iter().enumerate() {
+            use ash::vk::Handle as _;
+            if let Command::BindPipeline { point: ash::vk::PipelineBindPoint::COMPUTE, pipeline, .. } = c {
+                cur = pipeline.as_raw();
+            }
+            let is_d = matches!(c, Command::Dispatch { .. } | Command::DispatchIndirect { .. });
+            if plan.batch_at(i).is_some_and(|(_, b)| b.kind == Kind::Dispatch) {
+                in_span = true;
+                seen.clear();
+            } else if in_span && !is_d && !crate::stream_opt::is_pure_state(c) {
+                in_span = false;
+            }
+            if in_span && matches!(c, Command::DispatchIndirect { .. }) && plan.redirect(i).is_some() {
+                let mut writers: Vec<u64> = seen.iter().copied().filter(|&w| oracle(w)).collect();
+                writers.sort_unstable();
+                writers.dedup();
+                if !writers.is_empty() {
+                    split += 1;
+                    if writers.iter().all(|&w| w == cur) {
+                        self_only += 1;
+                    }
+                    for w in writers {
+                        *pairs.entry((name(w), name(cur))).or_default() += 1;
+                    }
+                }
+            }
+            if in_span && is_d {
+                seen.push(cur);
+            }
+        }
+    }
+    println!("indirect dispatches behind a possible writer in their span: {split} ({self_only} only behind their own pipeline)");
+    let mut rows: Vec<_> = pairs.into_iter().collect();
+    rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for ((w, c), n) in rows.iter().take(25) {
+        println!("  {n:4} x {w} -> {c}");
+    }
+}

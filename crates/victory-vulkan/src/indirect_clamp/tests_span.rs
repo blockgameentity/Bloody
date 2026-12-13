@@ -161,3 +161,48 @@ fn the_pre_barrier_is_what_the_mode_says() {
         Some(Barrier::MemoryScoped { src_stage, .. }) if src_stage == vk::PipelineStageFlags2::ALL_COMMANDS
     ));
 }
+
+fn bind(n: u64) -> Command {
+    Command::BindPipeline {
+        point: vk::PipelineBindPoint::COMPUTE,
+        pipeline: vk::Pipeline::from_raw(n),
+        layout: vk::PipelineLayout::null(),
+    }
+}
+
+/// Pipelines 1 and 2 write, pipeline 9 only reads.
+fn oracle(p: u64) -> bool {
+    p != 9
+}
+
+#[test]
+fn exact_ends_the_span_in_front_of_a_dispatch_after_a_writer() {
+    use super::plan_oracle;
+    let cmds = [bind(1), ind(0), bind(2), ind(12), bind(9), ind(24), ind(36)];
+    assert_eq!(plan_oracle(&cmds, Barriers::Title, &oracle).batches.len(), 1);
+    // Pipeline 1 ran before ind(12), pipeline 2 before ind(24); 9 only reads, so ind(36) stays.
+    let p = plan_oracle(&cmds, Barriers::Exact, &oracle);
+    assert_eq!(p.batches.len(), 3);
+    assert_eq!(p.redirect(5).unwrap().batch, p.redirect(6).unwrap().batch, "a reader does not end it");
+    assert_ne!(p.redirect(1).unwrap().batch, p.redirect(3).unwrap().batch);
+    assert_ne!(p.redirect(3).unwrap().batch, p.redirect(5).unwrap().batch);
+}
+
+#[test]
+fn exact_counts_direct_dispatches_and_keeps_read_only_spans_whole() {
+    use super::plan_oracle;
+    let readers = [bind(9), ind(0), direct(), ind(12), direct(), ind(24)];
+    assert_eq!(plan_oracle(&readers, Barriers::Exact, &oracle).batches.len(), 1);
+    let writer_between = [bind(9), ind(0), bind(1), direct(), bind(9), ind(12)];
+    assert_eq!(plan_oracle(&writer_between, Barriers::Exact, &oracle).batches.len(), 2);
+    // A writer before the span's first indirect dispatch is not in the span.
+    let before = [bind(1), direct(), bind(9), ind(0), ind(12)];
+    assert_eq!(plan_oracle(&before, Barriers::Exact, &oracle).batches.len(), 1);
+}
+
+#[test]
+fn exact_forgets_a_writer_at_the_title_barrier() {
+    use super::plan_oracle;
+    let cmds = [bind(1), ind(0), title_barrier(), bind(9), ind(12), ind(24)];
+    assert_eq!(plan_oracle(&cmds, Barriers::Exact, &oracle).batches.len(), 2);
+}

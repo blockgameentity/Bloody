@@ -42,6 +42,7 @@ pub mod draw;
 pub mod gpu;
 mod log;
 pub mod shader;
+pub mod writes;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
@@ -85,6 +86,11 @@ pub enum Barriers {
     /// the title's last memory barrier does not cover a compute storage read ([`covers_clamp_read`]).
     /// The title's barriers say what may overlap; the clamp adds none of its own between them.
     Title,
+    /// `exact` (`VICTORY_DISPATCH_BARRIERS=exact`): [`Barriers::Title`] with the span ended in front of
+    /// any indirect dispatch that follows a dispatch whose pipeline may write memory
+    /// ([`writes`]): each record is then read after everything that could have written it, as in
+    /// `all`, while spans of dispatches that only read stay one batch.
+    Exact,
 }
 
 /// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`: a bs3 replay A/B moved 101k px in 6 pass targets with
@@ -93,6 +99,7 @@ pub fn barriers() -> Barriers {
     static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
         Ok("title") => Barriers::Title,
+        Ok("exact") => Barriers::Exact,
         _ => Barriers::All,
     })
 }
@@ -318,11 +325,21 @@ pub fn plan(commands: &[Command]) -> Plan {
 /// barrier, copy, pass boundary or draw between them are one batch in front of the first: the
 /// title promises (by not placing a barrier) that nothing in the span writes another's records.
 pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
+    plan_oracle(commands, mode, &|pipeline| writes::of(pipeline).any())
+}
+
+/// [`plan_with`] with the answer to "may the compute pipeline with this raw handle write
+/// memory" given ([`Barriers::Exact`] asks it).
+pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
     }
-    let spans = mode == Barriers::Title;
+    let spans = mode != Barriers::All;
+    let exact = mode == Barriers::Exact;
+    // The compute pipeline bound, and whether a dispatch of the open span may have written.
+    let (mut compute, mut writers) = (0u64, Vec::<u64>::new());
+    let self_ok = exact && writes::same_pipeline_ok();
     let draws = draws_enabled();
     let mut run = Run::default();
     let mut in_conditional = false;
@@ -331,9 +348,15 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
         if let Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } = command {
             bound = vk::Handle::as_raw(*pipeline);
         }
+        if let Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } = command {
+            compute = vk::Handle::as_raw(*pipeline);
+        }
         if spans && !run.disp.is_empty() && !continues_span(command) {
             let disp = std::mem::take(&mut run.disp);
             emit(&mut plan, Kind::Dispatch, disp, Vec::new());
+        }
+        if run.disp.is_empty() {
+            writers.clear();
         }
         let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
@@ -346,10 +369,16 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
                     words: 3,
                     count: None,
                 };
-                let disp = std::mem::take(&mut run.disp);
+                let mut disp = std::mem::take(&mut run.disp);
                 flush(&mut plan, &mut run);
+                // An earlier dispatch of the span may have written this record.
+                if exact && !disp.is_empty() && writers.iter().any(|&w| w != compute || !self_ok) {
+                    emit(&mut plan, Kind::Dispatch, std::mem::take(&mut disp), Vec::new());
+                    writers.clear();
+                }
                 run.disp = disp;
                 if spans {
+                    writes::note_writer(&mut writers, exact && may_write(compute), compute);
                     run.disp.push(item);
                 } else {
                     emit(&mut plan, Kind::Dispatch, vec![item], Vec::new());
@@ -358,6 +387,7 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
             // A direct dispatch may write what a later draw's records say, but not what the
             // open dispatch span's say (the title would have put a barrier in between).
             Command::Dispatch { .. } if spans && !in_conditional => {
+                writes::note_writer(&mut writers, exact && !run.disp.is_empty() && may_write(compute), compute);
                 let disp = std::mem::take(&mut run.disp);
                 flush(&mut plan, &mut run);
                 run.disp = disp;
