@@ -100,7 +100,32 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
         let mut guard = SLOTS.lock();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&resource)) {
             let mem_matches = entries.iter().all(|(_, _, _, then)| *then == now);
-            if !mem_matches || crate::hazard::stale(resource) {
+            let stale = mem_matches && crate::hazard::stale(resource);
+            // The same description over rewritten memory: the image is written
+            // again in place (`VICTORY_REMAKE_IN_PLACE=1`) and its slots stay.
+            let slot_now = entries.iter().find(|&&(p, f, _, _)| p == plane && f == view_key).map(|e| e.2);
+            if stale && crate::target::remake_in_place_enabled() {
+                // Not under the lock: it submits GPU work.
+                drop(guard);
+                let remade = now.as_ref().is_some_and(|(addr, desc)| {
+                    crate::record::shared().is_some_and(|r| {
+                        crate::target::remake_in_place(r.device(), resource, *addr as u64, desc, 0, 0, false)
+                    })
+                });
+                if remade {
+                    if let Some(slot) = slot_now {
+                        crate::target::touch(resource);
+                        victory_vulkan::stats::slot_named(slot);
+                        return slot;
+                    }
+                } else {
+                    if let Some(m) = SLOTS.lock().as_mut() {
+                        m.remove(&resource);
+                    }
+                    crate::hazard::retiring(resource, crate::hazard::Reason::Stale);
+                    crate::target::retire(resource);
+                }
+            } else if !mem_matches || stale {
                 if let Some(m) = guard.as_mut() {
                     m.remove(&resource);
                 }
@@ -208,6 +233,14 @@ pub(crate) fn placed_texture_cached(
     let stale = crate::hazard::stale(addr as usize);
     let (owner, written) =
         if desc_matches && !stale { crate::hazard::placed_owner_written(addr, desc) } else { (addr as usize, false) };
+    if desc_matches && stale && crate::target::remake_in_place_enabled() {
+        // This is the guest thread: nothing is made here. The image and the
+        // slots stay; `make_placed_texture` (a worker) writes the image again
+        // and, when it cannot, retires it then.
+        drop(map);
+        crate::target::mark_remake_pending(addr as usize);
+        return None;
+    }
     let rewritten = || owner == addr as usize && !written && super::placed_volatile::rewritten(addr, desc);
     if !desc_matches || stale || rewritten() {
         cache_miss(if !desc_matches { &MISS_DESC } else if stale { &MISS_STALE } else { &MISS_REWRITTEN });
@@ -279,6 +312,29 @@ pub(crate) fn make_placed_texture(
     let Some(recorder) = crate::record::shared() else {
         return 0;
     };
+    // A stale texture whose image is written again (`VICTORY_REMAKE_IN_PLACE=1`):
+    // its slots are still the cached ones.
+    if crate::target::take_remake_pending(addr as usize) {
+        let remade = crate::target::remake_in_place(recorder.device(), addr as usize, addr, desc, 0, 0, true);
+        if remade {
+            let slot_now = PLACED_SLOTS.lock().as_ref().and_then(|m| m.get(&addr)).and_then(|entries| {
+                entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key).map(|e| e.3)
+            });
+            if let Some(slot) = slot_now {
+                crate::target::touch(addr as usize);
+                victory_vulkan::stats::slot_named(slot);
+                return slot;
+            }
+        } else {
+            super::placed_volatile::forget(addr);
+            if let Some(m) = PLACED_SLOTS.lock().as_mut() {
+                m.remove(&addr);
+            }
+            crate::hazard::retiring(addr as usize, crate::hazard::Reason::Stale);
+            crate::target::retire(addr as usize);
+            crate::target::reopen_dead::reopen(&[addr as usize]);
+        }
+    }
     let Some((view_raw, shader_read_only)) = crate::target::sampled_placed_view(
         recorder.device(),
         addr,

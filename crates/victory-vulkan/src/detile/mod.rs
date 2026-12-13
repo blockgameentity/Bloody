@@ -103,9 +103,26 @@ pub fn upload_pattern_table(
     shaders: DetileShaders<'_>,
     words: &[u32],
 ) -> Result<u64, String> {
+    // Read-mostly fast path: a table already uploaded is answered from a
+    // shared map, without the global `RUNNER` lock (which a serial detile
+    // holds across its queue submit). `VICTORY_TABLE_FAST=0` = old.
+    use ash::vk::Handle as _;
+    let raw = device.device().handle().as_raw();
+    let fast = table_fast();
+    if fast {
+        let seen = SEEN_TABLES.read();
+        if seen.0 == raw
+            && let Some(&bda) = seen.1.get(words)
+        {
+            return Ok(bda);
+        }
+    }
     let mut guard = RUNNER.lock();
     let runner = get_or_init(&mut guard, device, shaders)?;
     if let Some(&bda) = runner.tables.get(words) {
+        if fast {
+            publish_table(raw, words, bda);
+        }
         return Ok(bda);
     }
     let bytes = std::mem::size_of_val(words) as u64;
@@ -125,7 +142,28 @@ pub fn upload_pattern_table(
     let bda = runner.table.bda + aligned;
     runner.table_cursor = aligned + bytes;
     runner.tables.insert(words.to_vec(), bda);
+    if fast {
+        publish_table(raw, words, bda);
+    }
     Ok(bda)
+}
+
+/// `(device, table words -> device address)`, a copy of `DetileRunner::tables`
+/// readable without the runner lock.
+static SEEN_TABLES: std::sync::LazyLock<parking_lot::RwLock<(u64, HashMap<Vec<u32>, u64>)>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new((0, HashMap::new())));
+
+fn table_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_TABLE_FAST").is_some_and(|v| v == "0"))
+}
+
+fn publish_table(raw: u64, words: &[u32], bda: u64) {
+    let mut seen = SEEN_TABLES.write();
+    if seen.0 != raw {
+        *seen = (raw, HashMap::new());
+    }
+    seen.1.insert(words.to_vec(), bda);
 }
 
 /// Dispatches all `dispatches` for `image` in a single async command buffer,
@@ -143,11 +181,43 @@ pub fn run_detile(
     page_bdas: &[u64],
     keep_alive: Option<Box<dyn Send>>,
 ) -> Result<(), String> {
+    run_inner(device, image, view_format, shaders, dispatches, page_bdas, keep_alive, false)
+}
+
+/// [`run_detile`] into an image that already holds texels (it is in
+/// `SHADER_READ_ONLY_OPTIMAL`, the last detile or upload of it done): its first
+/// barrier waits for every earlier submission (they may still sample it) and
+/// keeps the layout, and the image ends as before. The remake of a stale
+/// texture without a new `VkImage`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_detile_in_place(
+    device: &Device,
+    image: &Image,
+    view_format: vk::Format,
+    shaders: DetileShaders<'_>,
+    dispatches: &[DetileDispatch],
+    page_bdas: &[u64],
+    keep_alive: Option<Box<dyn Send>>,
+) -> Result<(), String> {
+    run_inner(device, image, view_format, shaders, dispatches, page_bdas, keep_alive, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    device: &Device,
+    image: &Image,
+    view_format: vk::Format,
+    shaders: DetileShaders<'_>,
+    dispatches: &[DetileDispatch],
+    page_bdas: &[u64],
+    keep_alive: Option<Box<dyn Send>>,
+    in_place: bool,
+) -> Result<(), String> {
     if dispatches.is_empty() {
         return Ok(());
     }
     if batch::enabled() {
-        return batch::run(device, image, view_format, shaders, dispatches, page_bdas, keep_alive);
+        return batch::run(device, image, view_format, shaders, dispatches, page_bdas, keep_alive, in_place);
     }
     let mut guard = RUNNER.lock();
     let runner = get_or_init(&mut guard, device, shaders)?;
@@ -215,6 +285,7 @@ pub fn run_detile(
         dev: &runner.device,
         pipe_layout: runner.pipe_layout,
         pipe,
+        in_place,
     };
     let layouts = [runner.set_layout];
     let (dev, pool) = (&runner.device, runner.desc_pool);
