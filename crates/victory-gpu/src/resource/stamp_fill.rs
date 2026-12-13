@@ -94,7 +94,7 @@ pub(super) enum Fill {
     /// Step 1 made it one device range, in this buffer.
     Done(u64),
     /// Step 2: the caller makes the host span import over the view.
-    Span,
+    Span(u64, u64),
 }
 
 static FAILED: parking_lot::Mutex<Option<HashMap<(u64, u64), Instant>>> = parking_lot::Mutex::new(None);
@@ -162,18 +162,26 @@ pub(super) fn wants(address: u64, size: u64) -> Fill {
             return Fill::Done(first.buffer);
         }
     }
-    // Step 2: one host import of the view's (host-contiguous) range.
-    if SPAN_BYTES.load(Relaxed).saturating_add(size) > cap_bytes() {
+    // Step 2: one host import of the view rounded out to a grid cell (`stamp_fill_window`).
+    let live = || super::stamp_fill_window::live_bytes(|b, e| super::import_range(b) == Some((b, e)));
+    let existing = super::import_range(address)
+        .or_else(|| super::import_range((address & !4095).saturating_sub(1)))
+        .filter(|&(_, e)| e >= address & !4095);
+    let (lo, hi) = super::stamp_fill_window::window(address, size, super::stamp_fill_window::grid(), existing, super::readable_end);
+    if live().saturating_add(hi - lo) > cap_bytes() {
         SKIP_CAP.fetch_add(1, Relaxed);
         return Fill::No;
     }
     SPANS.fetch_add(1, Relaxed);
-    SPAN_BYTES.fetch_add(size, Relaxed);
-    Fill::Span
+    SPAN_BYTES.fetch_add(hi - lo, Relaxed);
+    Fill::Span(lo, hi)
 }
 
 /// After the span import: whether the view is one device range now.
 pub(super) fn after(address: u64, size: u64) {
+    if let Some((b, e)) = super::import_range(address) {
+        super::stamp_fill_window::note(b, e);
+    }
     if super::device_room(address).is_some_and(|r| r >= size) {
         SPAN_WHOLE.fetch_add(1, Relaxed);
     } else {

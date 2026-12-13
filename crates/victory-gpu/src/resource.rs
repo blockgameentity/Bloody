@@ -304,6 +304,8 @@ mod span_fail;
 mod span_pool;
 #[path = "resource/stamp_fill.rs"]
 mod stamp_fill;
+#[path = "resource/stamp_fill_window.rs"]
+mod stamp_fill_window;
 pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
@@ -1258,6 +1260,9 @@ fn register_import(
                 suffix = Some((end..r.end, (old_buf, old_dev + delta, old_into + delta)));
             }
             if r.start == base {
+                if r.end <= end && held.contains_key(&base) {
+                    crate::counters::import_gone(r.end - r.start);
+                }
                 // The old import at `base` is replaced below (`held.insert(base, ..)`), but a
                 // tail of it past `end` stays in the table as the suffix: it keeps the memory
                 // alive, or that suffix names freed memory once the old one is released.
@@ -1270,6 +1275,9 @@ fn register_import(
             }
             if r.start > base {
                 if let Some(old_h) = held.remove(&r.start) {
+                    if r.end <= end {
+                        crate::counters::import_gone(r.end - r.start);
+                    }
                     if r.end > end {
                         held.insert(end, std::sync::Arc::clone(&old_h));
                     }
@@ -1370,6 +1378,11 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
         .read()
         .get_key_value(&address)
         .map(|(range, &(_, _, into))| range.start - into)
+}
+
+/// The `IMPORTS` range holding `address`, as `(start, end)`.
+pub(crate) fn import_range(address: u64) -> Option<(u64, u64)> {
+    IMPORTS.read().get_key_value(&address).map(|(r, _)| (r.start, r.end))
 }
 
 /// Bytes from `address` to the end of the mirror or import that [`device_address_of`] answers it
@@ -1804,22 +1817,22 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
-    let mut fill = false;
+    let mut fill = None;
     if byte_size < MIN_SPAN_IMPORT {
         match stamp_fill::wants(address, byte_size) {
             stamp_fill::Fill::Done(buffer) => return Some(buffer),
-            stamp_fill::Fill::Span => fill = true,
+            stamp_fill::Fill::Span(lo, hi) => fill = Some((lo, hi)),
             stamp_fill::Fill::No => {}
         }
     }
     let got = import_span_in(address, byte_size, fill);
-    if fill {
+    if fill.is_some() {
         stamp_fill::after(address, byte_size);
     }
     got
 }
 
-fn import_span_in(address: u64, byte_size: u64, fill: bool) -> Option<u64> {
+fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Option<u64> {
     #[cfg(test)]
     if NO_IMPORT_TEST.with(std::cell::Cell::get) {
         return None;
@@ -1831,7 +1844,7 @@ fn import_span_in(address: u64, byte_size: u64, fill: bool) -> Option<u64> {
     if let Some(buffer) = crate::phys::vram_grow::ensure(address, byte_size) {
         return Some(buffer);
     }
-    if byte_size < MIN_SPAN_IMPORT && !fill {
+    if byte_size < MIN_SPAN_IMPORT && fill.is_none() {
         return import_at(address);
     }
     if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address)
@@ -1840,12 +1853,12 @@ fn import_span_in(address: u64, byte_size: u64, fill: bool) -> Option<u64> {
         return Some(buffer);
     }
     const ALIGN: u64 = 4096;
-    let base = address & !(ALIGN - 1);
+    let base = fill.map_or(address & !(ALIGN - 1), |(lo, _)| lo);
     let max_end = base.saturating_add(MAX_SPAN_IMPORT);
-    let want_end = address
-        .saturating_add(byte_size)
-        .saturating_add(ALIGN - 1)
-        & !(ALIGN - 1);
+    let want_end = fill.map_or(
+        address.saturating_add(byte_size).saturating_add(ALIGN - 1) & !(ALIGN - 1),
+        |(_, hi)| hi,
+    );
     let capped_want = want_end.min(max_end);
 
     // Fast path: an existing import already covers the full requested span.
@@ -1901,7 +1914,7 @@ fn import_span_in(address: u64, byte_size: u64, fill: bool) -> Option<u64> {
         // Delegate to `import_at` so thousands of small buffers share one chunk
         // instead of fragmenting `IMPORTS` into tiny per-buffer allocations.
         const CHUNK: u64 = 64 << 20;
-        if let Some((map_start, map_end)) = mapped_range(address).filter(|_| !fill) {
+        if let Some((map_start, map_end)) = mapped_range(address).filter(|_| fill.is_none()) {
             let rel = address.saturating_sub(map_start);
             let chunk_base = (map_start + (rel / CHUNK) * CHUNK) & !(ALIGN - 1);
             let chunk_end = map_end.min(chunk_base.saturating_add(CHUNK)) & !(ALIGN - 1);
