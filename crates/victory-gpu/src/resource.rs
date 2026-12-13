@@ -1379,7 +1379,7 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     let (mut end, mut dev_end) = (range.end, device + (range.end - range.start));
     for _ in 0..64 {
         match all.get_key_value(&end) {
-            Some((next, &(b, d, _))) if b == buffer && d == dev_end => {
+            Some((next, &(b, d, _))) if d == dev_end && (b == buffer || room_join_buffers()) => {
                 dev_end += next.end - next.start;
                 end = next.end;
             }
@@ -1387,6 +1387,40 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
         }
     }
     Some(end - address)
+}
+
+/// `VICTORY_ROOM_JOIN=0`: only windows of one buffer join (the old rule). Default: windows of
+/// *different* buffers whose device addresses continue join too. The guard table merges device
+/// ranges whatever buffer they name (`sanitize::ImportTable`) and the device address space is
+/// flat, so such a seam is no seam: under `VICTORY_SPARSE_WINDOW` every window is `K + va - origin`
+/// and consecutive title ranges are device-contiguous across chunk buffers too.
+fn room_join_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_JOIN").is_some_and(|v| v == "0"))
+}
+
+/// What lies at the end of a view's device-contiguous room ([`room_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomEnd {
+    /// Nothing holds the next title address: unmapped, a hole, or not imported yet.
+    Gap,
+    /// Another window starts there at a device address that does not continue, in another buffer
+    /// (scattered chunks / separate imports).
+    OtherBuffer,
+    /// Another window of the same buffer starts there, elsewhere in it (scattered backing pages).
+    SameBuffer,
+}
+
+/// What follows the device-contiguous room of `address`, for the log of a cut view.
+pub(crate) fn room_end(address: u64) -> Option<RoomEnd> {
+    let end = address + device_room(address)?;
+    if MIRRORS.read().contains_key(&end) {
+        return Some(RoomEnd::OtherBuffer);
+    }
+    let all = IMPORTS.read();
+    let Some(&(next, _, _)) = all.get(&end) else { return Some(RoomEnd::Gap) };
+    let same = all.get(&(end - 1)).is_some_and(|&(b, _, _)| b == next);
+    Some(if same { RoomEnd::SameBuffer } else { RoomEnd::OtherBuffer })
 }
 
 /// The *device* address a console address names.
@@ -1922,11 +1956,15 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
         device_address = format_args!("{:#x}", import.device_address),
         "imported contiguous buffer span across VMAs"
     );
+    // `VICTORY_SPARSE_WINDOW`: like `import_at`, the span's address is the window's, or a view
+    // across this span and a chunk window would mix two address schemes.
+    let device_va = victory_vulkan::sparse_window::bind(queue.device(), import_base, span, memory, 0)
+        .unwrap_or(import.device_address);
     let displaced = register_import(
         import_base,
         span,
         import.buffer,
-        import.device_address,
+        device_va,
         std::sync::Arc::new(victory_vulkan::mirror::Held::new(
             queue.device(),
             memory,
