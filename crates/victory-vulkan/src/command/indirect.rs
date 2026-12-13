@@ -300,6 +300,12 @@ impl CommandBuffer<'_> {
         if !ok {
             return;
         }
+        // `VICTORY_WG_FOLD`: the counts are in GPU memory, so an indirect dispatch runs the
+        // unfolded pipeline (`crate::wg_fold`), put back if a direct one had bound the sibling.
+        if self.fold.get().is_some() {
+            self.use_folded(false);
+            crate::wg_fold::INDIRECT_UNFOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // SAFETY: recording is open with a compute pipeline bound and
         // `buffer` holds one `VkDispatchIndirectCommand` at `offset`.
         unsafe {

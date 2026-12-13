@@ -113,6 +113,7 @@ pub mod translate;
 pub mod upload;
 /// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
 pub mod warm;
+pub mod wg_fold;
 
 #[cfg(test)]
 mod blocks_tests;

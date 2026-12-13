@@ -380,7 +380,7 @@ impl Layout {
         // title's own inline constants (`command::POINTER_CHECK_OFFSET`), in a
         // range of its own. Declared only when the switch is on, so a layout
         // never carries a range whose shader does not exist.
-        if crate::command::pointer_check_enabled() {
+        if crate::command::guard_range_wanted() {
             ranges.push(
                 vk::PushConstantRange::default()
                     .stage_flags(vk::ShaderStageFlags::ALL)
@@ -389,7 +389,7 @@ impl Layout {
             );
         }
         let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-        if lowered.push_constants > 0 || crate::command::pointer_check_enabled() {
+        if lowered.push_constants > 0 || crate::command::guard_range_wanted() {
             // Vulkan refuses a `size` of zero, so an empty range is omitted
             // rather than declared — which is also what a signature with no
             // inline blocks means.
@@ -1979,6 +1979,7 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         use ash::vk::Handle;
         crate::desc_heap::pipeline::unregister(self.pipeline);
+        crate::wg_fold::forget(self.pipeline);
         mesh_pipelines().write().remove(&self.pipeline.as_raw());
         // SAFETY: this object created the pipeline on this device and holds
         // the clone that keeps the device alive until after this call.
