@@ -459,6 +459,7 @@ pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
     let lut = srgb_lut();
     let mut out = Vec::with_capacity((bytes.len() / per) * 4);
     let mut stats = FloatStats::default();
+    let mut grid = crate::readback_grid::Collector::start();
     let encode_rgb = |v: f32| -> u8 {
         if v.is_finite() {
             lut[(v.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize]
@@ -489,6 +490,7 @@ pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
             let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
             let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
             record(r, g, b, a);
+            grid.add(r, g, b, a);
             out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
         }
     } else {
@@ -498,9 +500,11 @@ pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
             let b = half_to_float(u16::from_le_bytes([px[4], px[5]]));
             let a = half_to_float(u16::from_le_bytes([px[6], px[7]]));
             record(r, g, b, a);
+            grid.add(r, g, b, a);
             out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
         }
     }
+    grid.finish();
     (out, stats)
 }
 

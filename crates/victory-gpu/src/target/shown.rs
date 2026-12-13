@@ -395,11 +395,17 @@ fn write_png_summary_inner(
     let (width, height, rgba, float_stats) = {
         let _submitting = crate::record::SUBMITTING.lock();
         let (mip, layer) = sub_of(key);
+        if !allow_fallback && victory_vulkan::readback_grid::enabled() {
+            let e = image.extent();
+            victory_vulkan::readback_grid::request((e.width >> mip).max(1), (e.height >> mip).max(1));
+        }
         victory_vulkan::readback::with_subresource(mip, layer, || {
             victory_vulkan::readback::read_image_rgba_tracked_stats(device, &image)
         })
         .map_err(|why| format!("read back {key:#x}: {why}"))?
     };
+    // Raw floats per cell of an HDR pass target: its PNG is clamped and sRGB encoded.
+    let cells = victory_vulkan::readback_grid::take();
     if let Some(parent) = png.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
@@ -452,6 +458,9 @@ fn write_png_summary_inner(
     }
     std::fs::write(png, victory_vulkan::png::rgba_png(width, height, &rgba))
         .map_err(|why| format!("cannot write {}: {why}", png.display()))?;
+    if let Some(grid) = cells {
+        let _ = std::fs::write(png.with_extension("cells.txt"), grid.report());
+    }
     Ok(summarize_rgba_with_format(
         width,
         height,
