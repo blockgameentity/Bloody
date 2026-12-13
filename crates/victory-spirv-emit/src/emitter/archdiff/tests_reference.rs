@@ -12,6 +12,11 @@
 //!   open, so the reference now takes the translation's (`native_wave::dword_stores`).
 //! * Buffer byte offsets past 4 GiB (random words as indices): wrapped on both sides
 //!   (`native_mem::buffer_at`).
+//! * Overlapping multi-dword stores under `VICTORY_VIEW_DIRECT=1` (`lens_flares:CS_MergeQuads`
+//!   5c96e78cf0a30e09, seed 7: `buffer_store_dwordx2/x4` differed): the bounded store is one vector
+//!   `OpStore` per invocation, so lane-major is the translation's order there, not the
+//!   dword-major one of the guard call. Not a translation fault: the ISA leaves the order open and
+//!   only the fake descriptors' 4-byte stride makes lanes overlap.
 //! * A mask op's SCC (`s_*_saveexec_*`, `s_andn2_b64 vcc, exec, ...`) is not compared: the
 //!   translation keeps it in its branches, not in a register (`native_wave::scc_written`).
 //! * The stamped views' length was 0 ("not bounded") beside a native `NUM_RECORDS` of all ones:
@@ -94,6 +99,19 @@ fn wrapped_buffer_offsets_stay_in_the_view() {
 /// 5c96 seed 8), a wave-reduction question left to its owner. Skips without `shaders.rpf`.
 #[test]
 fn archive_programs_the_reference_got_wrong_now_match() {
+    archive_programs_match();
+}
+
+/// The same programs with `VICTORY_VIEW_DIRECT` forced on (the bounded inline accesses): the one
+/// that differed was `5c96e78cf0a30e09`, whose overlapping stores the reference ordered per dword.
+#[test]
+fn archive_programs_match_under_view_direct() {
+    crate::emitter::view_direct::force(Some(true));
+    archive_programs_match();
+    crate::emitter::view_direct::force(None);
+}
+
+fn archive_programs_match() {
     let Some(data) = archive::open() else { return };
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("ARCHDIFF_HASH", "9c6a0916b376a83f,fc788bafe4e1a25e,5c96e78cf0a30e09,f154ff533f1f3b6c,4af2ea470b24d1b9") };
