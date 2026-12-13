@@ -184,6 +184,7 @@ const KEYED: &[&str] = &[
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
+    // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     "VICTORY_GATHER",
     "VICTORY_NAN_MINMAX",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).

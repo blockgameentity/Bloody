@@ -398,7 +398,7 @@ impl<'a> Emitter<'a> {
                 // With a NaN among the three the console's `v_med3_f32` is
                 // `v_min3_f32` (ISA manual; LLVM's `fmed3` fold agrees): the
                 // plain median answers the larger of the other two when the
-                // NaN is `d`.
+                // NaN is `d`. vodka does the same (larp-shader/src/emit/lower.rs `Lower::med3`, GPL-3.0).
                 let bool_ = self.types.bool_;
                 let (na, nc, nd) = (b.isnan(bool_, a), b.isnan(bool_, c), b.isnan(bool_, d));
                 let any = b.logical_or(bool_, na, nc);
