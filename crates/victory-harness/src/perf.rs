@@ -102,15 +102,36 @@ pub fn compute(i: &Inputs) -> Perf {
     if !(t1 > t0) {
         return p;
     }
+    let frames = series(i);
+    let t1 = live_end(&frames, t0, t1);
     let steady = t0 + (t1 - t0) * 0.5;
     p.steady_s = t1 - steady;
     p.steady_window = Some((steady, t1));
-    let frames = series(i);
     p.steady_frames = between(&frames, steady, t1);
     gpu(&mut p, i, &frames, steady);
     threads(&mut p, i, &frames, steady);
     budget(&mut p, i, &frames, steady);
     p
+}
+
+/// A tail with no frame progress longer than this is a dead title (a crash, the
+/// watchdog), not a slow world.
+const DEAD_TAIL_S: f64 = 10.0;
+
+/// The end of the run's *live* part: `t1`, or the last instant the frame count
+/// rose when nothing was presented for the last `DEAD_TAIL_S`. b19: the title
+/// died at ~94 s of a 129 s run, so the "second half" steady window held 35 s
+/// of a dead process and read 1.17 fps / GPU busy 34 % where the live world ran
+/// ~2.1 fps with the GPU 78-90 % busy. `VICTORY_PERF_DEAD_TAIL=0` = old window.
+fn live_end(frames: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
+    if std::env::var("VICTORY_PERF_DEAD_TAIL").is_ok_and(|v| v.trim() == "0") {
+        return t1;
+    }
+    let last_rise = frames.windows(2).rev().find(|w| w[1].1 > w[0].1).map(|w| w[1].0);
+    match last_rise {
+        Some(t) if t > t0 + 2.0 * DEAD_TAIL_S && t1 - t > DEAD_TAIL_S => t,
+        _ => t1,
+    }
 }
 
 /// First and last timestamp of the log.
@@ -375,6 +396,16 @@ mod tests {
             Snap { unix: t + 50.0, frames: Some(1000.0), threads: th(2000, 1000), stages: vec![("t.submit.all.sum_us".into(), 0), ("t.submit.all.count".into(), 0)] },
             Snap { unix: t + 100.0, frames: Some(2000.0), threads: th(4000, 1500), stages: vec![("t.submit.all.sum_us".into(), 10_000_000), ("t.submit.all.count".into(), 2000), ("t.submit.guest-19.sum_us".into(), 10_000_000)] },
         ]
+    }
+
+    #[test]
+    fn a_dead_tail_does_not_dilute_the_steady_window() {
+        // Frames rise to t=60, then nothing until t=100.
+        let f: Vec<(f64, f64)> = (0..=20).map(|k| (k as f64 * 5.0, (k.min(12) * 10) as f64)).collect();
+        assert_eq!(live_end(&f, 0.0, 100.0), 60.0);
+        // A short stall at the end is not a dead tail.
+        let g: Vec<(f64, f64)> = (0..=20).map(|k| (k as f64 * 5.0, (k.min(19) * 10) as f64)).collect();
+        assert_eq!(live_end(&g, 0.0, 100.0), 100.0);
     }
 
     #[test]
