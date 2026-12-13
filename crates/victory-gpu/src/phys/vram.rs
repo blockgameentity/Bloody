@@ -248,6 +248,7 @@ pub(super) fn start_tick() {
 
 /// Once a second: chunks of freed backings go; under driver pressure the coldest chunk goes home.
 fn tick() {
+    super::vram_sparse::drain();
     let Ok(cfg) = config() else { return };
     let mut punch_chunks = Vec::new();
     let mut book = lock(Site::Tick);

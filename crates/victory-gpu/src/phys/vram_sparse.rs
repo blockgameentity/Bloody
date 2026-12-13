@@ -27,6 +27,7 @@ static BOUND: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static EXTENDED: AtomicU64 = AtomicU64::new(0);
 static EXTEND_STOPPED: AtomicU64 = AtomicU64::new(0);
+static BATCH_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `VICTORY_VRAM_SPARSE` is on (and so the window exists to bind into).
 pub(crate) fn on() -> bool {
@@ -34,8 +35,55 @@ pub(crate) fn on() -> bool {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    for (n, v) in [("bound", &BOUND), ("kept_chunk_address", &KEPT), ("extended", &EXTENDED), ("extend_stopped", &EXTEND_STOPPED)] {
+    for (n, v) in [("bound", &BOUND), ("kept_chunk_address", &KEPT), ("extended", &EXTENDED), ("extend_stopped", &EXTEND_STOPPED), ("batch_failed", &BATCH_FAILED)] {
         out.push((format!("vram_sparse.{n}"), v.load(Relaxed)));
+    }
+}
+
+fn order_mark() -> [u64; 2] {
+    crate::devmem::issued()
+}
+
+fn order_completed() -> [u64; 2] {
+    use crate::record::QueueLane;
+    // A lane that does not exist has nothing in flight.
+    let at = |lane| crate::record::shared().and_then(|q| q.completed_for(lane)).unwrap_or(u64::MAX);
+    [at(QueueLane::Graphics), at(QueueLane::Compute)]
+}
+
+fn order_semaphores() -> [u64; 2] {
+    use crate::record::QueueLane;
+    crate::record::shared().map_or([0, 0], |q| [q.lane_semaphore_raw(QueueLane::Graphics), q.lane_semaphore_raw(QueueLane::Compute)])
+}
+
+/// Hands the sparse window the title lanes' timelines, so a rebind of a live page and an unbind are
+/// ordered after the submissions that can still read it (`sparse_window::order`).
+fn register_order() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        victory_vulkan::sparse_window::set_order(victory_vulkan::sparse_window::Order {
+            mark: order_mark,
+            completed: order_completed,
+            semaphores: order_semaphores,
+        });
+    });
+}
+
+/// A chunk was demoted (its title views are host memory again): its window pages are unbound once
+/// the GPU is past the submissions issued so far (no wait here), so nothing reads the old VRAM
+/// through the window afterwards.
+pub(super) fn retract(chunk: &Chunk) {
+    if !on() {
+        return;
+    }
+    register_order();
+    victory_vulkan::sparse_window::release_memory_after_gpu(chunk.memory().0);
+}
+
+/// Applies the unbinds the GPU has passed (the pool's once-a-second tick).
+pub(super) fn drain() {
+    if on() {
+        victory_vulkan::sparse_window::drain();
     }
 }
 
@@ -46,6 +94,7 @@ pub(super) fn windowed(mut place: Place, chunk: &Chunk) -> Place {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
+    register_order();
     let Some(queue) = crate::record::shared() else { return place };
     let (memory, memory_type) = chunk.memory();
     match victory_vulkan::sparse_window::bind_typed(queue.device(), place.va_lo, place.va_hi - place.va_lo, memory, Some(memory_type), place.into) {
@@ -70,20 +119,30 @@ pub(crate) fn continues(prev: &Place, next: &Place) -> bool {
 /// does `first`. Stops at the first piece that is not placed or does not continue the window (the
 /// view is then cut there as before). Answers the pieces held.
 pub(crate) fn extend(first: &Place, end: u64, mut hold: impl FnMut(&Place)) -> u32 {
+    let Some(queue) = crate::record::shared() else { return 0 };
+    // The pieces' binds are collected and made in one queue call (G7: 0.3-0.5 ms per call), and
+    // nothing is published (`hold`) before they are bound.
+    victory_vulkan::sparse_window::batch_begin();
+    let mut found: Vec<Place> = Vec::new();
     let mut prev = *first;
-    let mut n = 0;
-    while prev.va_hi < end && n < 256 {
+    while prev.va_hi < end && found.len() < 256 {
         let Some(next) = super::place(prev.va_hi) else { break };
         if !continues(&prev, &next) {
             EXTEND_STOPPED.fetch_add(1, Relaxed);
             break;
         }
-        hold(&next);
-        EXTENDED.fetch_add(1, Relaxed);
         prev = next;
-        n += 1;
+        found.push(next);
     }
-    n
+    if !victory_vulkan::sparse_window::batch_end(queue.device()) {
+        BATCH_FAILED.fetch_add(1, Relaxed);
+        return 0;
+    }
+    for p in &found {
+        hold(p);
+        EXTENDED.fetch_add(1, Relaxed);
+    }
+    found.len() as u32
 }
 
 #[cfg(test)]

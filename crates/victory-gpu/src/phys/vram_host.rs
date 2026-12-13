@@ -287,6 +287,7 @@ impl victory_devmem::vram::Mover<Arc<Chunk>> for Mover {
         }
         // Never waits for the import table (the parked thread may hold it): a busy table takes
         // the change at its next release (`resource::apply_deferred_retracts`).
+        super::vram_sparse::retract(chunk);
         let windows = std::mem::take(&mut *chunk.windows.lock());
         for (lo, hi) in windows {
             crate::resource::devmem_retract(lo, hi - lo, false);

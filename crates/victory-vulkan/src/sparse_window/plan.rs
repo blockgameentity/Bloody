@@ -72,11 +72,69 @@ pub fn merge(binds: &[Bind]) -> Vec<Bind> {
     out
 }
 
+/// Like [`merge`] but keeps the order given (only list neighbours that continue each other join),
+/// for a batch whose binds are applied in sequence.
+pub fn merge_in_order(binds: &[Bind]) -> Vec<Bind> {
+    let mut out: Vec<Bind> = Vec::with_capacity(binds.len());
+    for &b in binds {
+        match out.last_mut() {
+            Some(l) if l.memory == b.memory && l.off + l.len == b.off && l.memory_offset + l.len == b.memory_offset => l.len += b.len,
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Whether no two binds overlap in window offsets.
+pub fn disjoint(binds: &[Bind]) -> bool {
+    let mut v: Vec<(u64, u64)> = binds.iter().map(|b| (b.off, b.off + b.len)).collect();
+    v.sort_unstable();
+    v.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
 /// What the hardware answers for the title address `va`: the memory and offset bound there, the
 /// later bind of two overlapping ones winning (a rebind replaces).
 pub fn resolve(g: &Geometry, binds: &[Bind], va: u64) -> Option<(u64, u64)> {
     let off = va.checked_sub(g.origin)?;
     binds.iter().rev().find(|b| off >= b.off && off < b.off + b.len).map(|b| (b.memory, b.memory_offset + (off - b.off)))
+}
+
+/// How much of `at .. at + len` (a title range, e.g. the alias pool) the window covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Inside,
+    /// Only the part `[from, to)` of it is inside.
+    Partial { from: u64, to: u64 },
+    Outside,
+}
+
+/// Where `at .. at + len` sits against the window `[origin, origin + size)`.
+pub fn coverage(g: &Geometry, at: u64, len: u64) -> Coverage {
+    let end = at.saturating_add(len);
+    let (lo, hi) = (at.max(g.origin), end.min(g.origin.saturating_add(g.size)));
+    if len == 0 || lo >= hi {
+        Coverage::Outside
+    } else if lo == at && hi == end {
+        Coverage::Inside
+    } else {
+        Coverage::Partial { from: lo, to: hi }
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    const G: Geometry = Geometry { origin: 0, size: 0x80_0000_0000, page: 0x1_0000 };
+
+    #[test]
+    fn a_pool_is_inside_straddling_or_outside_the_window() {
+        assert_eq!(coverage(&G, 0x40_0000_0000, 0x1000_0000), Coverage::Inside);
+        assert_eq!(coverage(&G, 0x7f_f000_0000, 0x2000_0000), Coverage::Partial { from: 0x7f_f000_0000, to: 0x80_0000_0000 });
+        assert_eq!(coverage(&G, 0x80_0000_0000, 0x1000), Coverage::Outside);
+        assert_eq!(coverage(&G, 0x1000, 0), Coverage::Outside);
+        assert_eq!(coverage(&G, u64::MAX - 5, 100), Coverage::Outside, "no wrap");
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +184,17 @@ mod tests {
         assert_eq!((m[0].len, m[0].memory_offset), (2 * PAGE, 4 * PAGE));
         assert_eq!(m[1].memory_offset, 9 * PAGE);
         assert_eq!(m[2].memory, 8);
+    }
+
+    #[test]
+    fn a_batch_keeps_its_order_and_overlaps_are_found() {
+        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, None).unwrap();
+        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, None).unwrap();
+        let c = bind_of(&G, &piece(1, 1, 8, 0), u32::MAX, None).unwrap();
+        assert_eq!(merge_in_order(&[a, b]).len(), 1);
+        assert_eq!(merge_in_order(&[b, a]).len(), 2, "not sorted: only neighbours in list order join");
+        assert!(disjoint(&[a, b]));
+        assert!(!disjoint(&[a, b, c]), "page 1 twice");
     }
 
     #[test]
