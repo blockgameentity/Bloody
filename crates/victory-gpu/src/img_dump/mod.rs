@@ -22,7 +22,9 @@
 //! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word).
 //!
 //! Caps: `VICTORY_DUMP_IMAGES_MAX` images (48), 64 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
-//! per cell side (0/unset: 20 columns). Off, and free, when unset.
+//! per cell side (0/unset: 20 columns), `VICTORY_DUMP_IMAGES_FRAMES` frames a round stays open (3: a round
+//! opens mid-frame at the first matching work, so a shader earlier in that frame would be missed).
+//! Off, and free, when unset.
 
 mod texels;
 mod views;
@@ -85,6 +87,8 @@ struct Config {
     max_images: u64,
     cell: usize,
     rounds: u64,
+    /// Frames a round stays open (`VICTORY_DUMP_IMAGES_FRAMES`, 3; 1 = the frame it opened in).
+    window: u64,
 }
 
 fn config() -> &'static Option<Config> {
@@ -98,6 +102,7 @@ fn config() -> &'static Option<Config> {
             max_images: num("VICTORY_DUMP_IMAGES_MAX", 48),
             cell: num("VICTORY_DUMP_IMAGES_CELL", 0) as usize,
             rounds: num("VICTORY_DUMP_IMAGES_ROUNDS", 1),
+            window: num("VICTORY_DUMP_IMAGES_FRAMES", 3).max(1),
         })
     })
 }
@@ -153,15 +158,6 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State { round: None, next_due: 0, plain_rounds: 0, settled_done: false });
 static TABLE: Mutex<Option<(HashMap<u64, Job>, Vec<u64>)>> = Mutex::new(None);
 static DUE: Mutex<Vec<(bool, u64, Job)>> = Mutex::new(Vec::new());
-static MISSES: AtomicU64 = AtomicU64::new(0);
-
-/// Why a table slot a spec asked for gave no image.
-#[derive(Debug, Default)]
-struct Misses {
-    not_view: u32,
-    no_image: u32,
-    unreadable_format: u32,
-}
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static IMAGES: AtomicU64 = AtomicU64::new(0);
@@ -172,7 +168,7 @@ fn base_dir() -> PathBuf {
 
 /// The directory for the round that work at `frame` belongs to, opening one when it is time.
 fn round_dir(st: &mut State, cfg: &Config, frame: u64) -> Option<()> {
-    if st.round.as_ref().is_some_and(|r| frame > r.frame) {
+    if st.round.as_ref().is_some_and(|r| frame >= r.frame + cfg.window) {
         let r = st.round.take()?;
         match r.due {
             Some(_) => {
@@ -239,16 +235,16 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
             return;
         }
         let Some(r) = st.round.as_mut() else { return };
-        let hit: Vec<usize> = wanted.into_iter().filter(|i| r.fired.insert(*i)).collect();
+        let hit: Vec<usize> = wanted.into_iter().filter(|i| !r.fired.contains(i)).collect();
         if hit.is_empty() {
             return;
         }
         (r.dir.clone(), hit)
     };
+    let mut skipped: Vec<String> = Vec::new();
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
-    let mut miss = Misses::default();
     let tables = crate::list::roots::parameters_of(this, compute);
     for &(root, table) in &tables {
         let Some(end) = crate::resource::readable_end(table) else { continue };
@@ -257,15 +253,15 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
                 continue;
             }
             let Some(v) = image_view(table + slot * 32) else {
-                miss.not_view += 1;
+                skipped.push(format!("r{root}s{slot}: not an image view"));
                 continue;
             };
             let Some(info) = v.image else {
-                miss.no_image += 1;
+                skipped.push(format!("r{root}s{slot}: no GPU image (key {:#x})", v.key));
                 continue;
             };
             let Some(fmt) = texels::classify(info.bits) else {
-                miss.unreadable_format += 1;
+                skipped.push(format!("r{root}s{slot}: format {} not readable", info.bits));
                 continue;
             };
             let bytes = u64::from(info.width) * u64::from(info.height) * fmt.bytes() as u64;
@@ -287,17 +283,12 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         }
     }
     if entries.is_empty() {
-        // Not consumed: a later dispatch of the same shader in this round may hold the images
-        // (b17: the first attempt used up the spec and the round).
-        if let Some(r) = STATE.lock().round.as_mut() {
-            for i in &hit {
-                r.fired.remove(i);
-            }
-        }
-        if MISSES.fetch_add(1, Relaxed).is_power_of_two() {
-            tracing::info!("image dump: {label} frame {frame}: no image to dump ({miss:?}, tables {:?})", tables);
-        }
+        // The spec stays armed: a later frame of the round may have its images.
+        skip_note(&label, &skipped);
         return;
+    }
+    if let Some(r) = STATE.lock().round.as_mut() {
+        r.fired.extend(hit.iter().copied());
     }
     let Some(queue) = crate::record::shared() else { return };
     let Ok(staging) = crate::texcopy::take(queue.device(), total + 16) else { return };
@@ -339,6 +330,16 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         if let Some(j) = jobs.remove(&old) {
             crate::texcopy::give(j.staging);
         }
+    }
+}
+
+/// Why a matching shader produced no dump, logged for the first few (a spec that never fires was
+/// the b17 question: nothing said whether the shader was not seen or its slots held no image).
+fn skip_note(label: &str, skipped: &[String]) {
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Relaxed) < 24 {
+        let shown: Vec<&str> = skipped.iter().take(8).map(String::as_str).collect();
+        tracing::info!("image dump: nothing to dump for {label} at frame {}: {}", crate::frame::current(), shown.join("; "));
     }
 }
 
