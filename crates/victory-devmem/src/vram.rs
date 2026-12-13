@@ -58,7 +58,7 @@ pub enum Off {
     NoPhysImport,
     /// `VICTORY_CAPTURE`: a frame capture reads title memory by address.
     Capture,
-    /// `VICTORY_SPARSE_WINDOW`: shaders get window addresses; VRAM chunks are not bound there.
+    /// `VICTORY_SPARSE_WINDOW` without `VICTORY_VRAM_SPARSE`: shaders get window addresses; VRAM chunks are not bound there.
     SparseWindow,
     /// `VICTORY_DEVMEM_POOL=1` with the executor on: it promotes the pool itself.
     ExecutorOwnsPool,
@@ -99,7 +99,8 @@ pub fn configure(get: &dyn Fn(&str) -> Option<String>, uma: Option<bool>, device
     if on(get, "VICTORY_CAPTURE") {
         return Err(Off::Capture);
     }
-    if on(get, "VICTORY_SPARSE_WINDOW") {
+    // `VICTORY_VRAM_SPARSE`: the chunks are bound into the window at their title address, so the two compose.
+    if on(get, "VICTORY_SPARSE_WINDOW") && !on(get, "VICTORY_VRAM_SPARSE") {
         return Err(Off::SparseWindow);
     }
     if get("VICTORY_DEVMEM_POOL").as_deref() == Some("1") && get("VICTORY_DEVMEM_EXEC").as_deref() == Some("1") && on(get, "VICTORY_DEVMEM") {

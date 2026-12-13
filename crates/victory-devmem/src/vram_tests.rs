@@ -34,6 +34,8 @@ fn switches_that_turn_it_off() {
     assert_eq!(off(&[("VICTORY_CAPTURE", "auto")]), Some(Off::Capture));
     assert_eq!(off(&[("VICTORY_CAPTURE", "0")]), None);
     assert_eq!(off(&[("VICTORY_SPARSE_WINDOW", "1")]), Some(Off::SparseWindow));
+    assert_eq!(off(&[("VICTORY_SPARSE_WINDOW", "1"), ("VICTORY_VRAM_SPARSE", "1")]), None, "VICTORY_VRAM_SPARSE composes the pool with the window");
+    assert_eq!(off(&[("VICTORY_VRAM_SPARSE", "1")]), None);
     let exec = [("VICTORY_DEVMEM", "1"), ("VICTORY_DEVMEM_EXEC", "1"), ("VICTORY_DEVMEM_POOL", "1")];
     assert_eq!(off(&exec), Some(Off::ExecutorOwnsPool));
     assert_eq!(off(&exec[..2]), None, "the executor without the pool switch leaves the pool to us");
