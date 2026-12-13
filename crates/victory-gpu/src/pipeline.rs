@@ -898,6 +898,7 @@ mod async_pool;
 mod known_hot;
 pub(crate) mod slow_list;
 mod lane_borrow;
+mod store_prefetch;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;
 pub mod bg_policy;
@@ -952,6 +953,7 @@ pub mod native_index;
 pub fn use_shader_archive(archive: std::path::PathBuf, saved: Option<std::path::PathBuf>) {
     {
         boot_warm::start(archive.clone());
+        store_prefetch::start(archive.clone());
         if let Some(dir) = warm_book::default_book_dir() {
             warm_book::start_warm_from_dir(dir);
         }

@@ -228,6 +228,28 @@ pub fn last_create_was_store_hit() -> bool {
     LAST_STORE_HIT.get()
 }
 
+thread_local! {
+    static STORE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STORE_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every [`create`] on this thread answered from the store or refused: a pipeline
+/// the store does not hold is not compiled (`Err`, and [`take_store_miss`] says why). The
+/// boot prefetch (`victory-gpu` `store_prefetch`) uses it so a speculative import never turns
+/// into a multi-second compile on the idle threads that do it.
+pub fn store_only<R>(f: impl FnOnce() -> R) -> R {
+    let before = STORE_ONLY.replace(true);
+    let out = f();
+    STORE_ONLY.set(before);
+    out
+}
+
+/// Whether this thread's last [`store_only`] create was refused because the store did not hold
+/// the pipeline (cleared by the call).
+pub fn take_store_miss() -> bool {
+    STORE_MISS.replace(false)
+}
+
 /// What a create through the store came to (for the counters and the tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -313,7 +335,11 @@ pub(crate) fn create_in(
         }
     };
     let lookup = shared.store.read(&shared.driver, &key);
-    let flags2 = vk::PipelineCreateFlags2CreateInfo { p_next, ..Default::default() }.flags(capture_flags(flags));
+    if STORE_ONLY.get() && !matches!(lookup, Lookup::Hit(_)) {
+        STORE_MISS.set(true);
+        return Err("not in the pipeline binary store (store-only create)".to_owned());
+    }
+    let flags2 =vk::PipelineCreateFlags2CreateInfo { p_next, ..Default::default() }.flags(capture_flags(flags));
     let flags2_ptr = std::ptr::from_ref(&flags2).cast::<c_void>();
     flow(
         lookup,

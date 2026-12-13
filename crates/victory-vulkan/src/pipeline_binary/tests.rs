@@ -253,3 +253,21 @@ fn a_key_round_trips_through_the_vulkan_struct() {
     let short = import::key_of(&[1, 2, 3]);
     assert_eq!((short.key_size, &short.key[..3]), (3, &[1u8, 2, 3][..]));
 }
+
+#[test]
+fn store_only_is_scoped_to_the_closure_and_the_miss_flag_is_taken_once() {
+    assert!(!STORE_ONLY.get());
+    let inside = store_only(|| {
+        STORE_MISS.set(true);
+        STORE_ONLY.get()
+    });
+    assert!(inside && !STORE_ONLY.get(), "set inside, restored after");
+    assert!(take_store_miss(), "the miss is reported");
+    assert!(!take_store_miss(), "and cleared by the read");
+    // Nested scopes restore the outer one.
+    store_only(|| {
+        store_only(|| assert!(STORE_ONLY.get()));
+        assert!(STORE_ONLY.get());
+    });
+    assert!(!STORE_ONLY.get());
+}
