@@ -187,6 +187,20 @@ pub(crate) fn before_stamp(address: u64, byte_size: u64) {
     }
 }
 
+/// Whether every chunk under `address..address+size` is marked host for the run (a seamed view
+/// whose chunks were marked or demoted): the pool pages are plain host pages again, so a span
+/// import over them works and joins the view in one device range (`span_pool` must not refuse it).
+pub(crate) fn all_host(address: u64, size: u64) -> bool {
+    if mode() == Mode::Off || super::vram::config().is_err() {
+        return false;
+    }
+    let Some((chunk, _)) = super::chunk_geometry() else { return false };
+    let Some(segs) = segs_in(&|a| super::run_at(a), address, size) else { return false };
+    let Verdict::Seamed(keys) = verdict(&segs, chunk) else { return false };
+    let book = super::vram_lock::lock(super::vram_lock::Site::Tick);
+    keys.iter().all(|&(b, s)| book.is_host(b, s, chunk) && book.chunk_for(b, s).is_none())
+}
+
 /// Marks the chunks host for the run, and in [`Mode::Demote`] brings the made ones home.
 /// Returns `(newly marked, demoted)`.
 pub(crate) fn act(keys: &[(u64, u64)], chunk: u64, mode: Mode) -> (u64, u64) {

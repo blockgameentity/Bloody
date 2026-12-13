@@ -1809,6 +1809,10 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
+    // A VRAM pool view over several title runs: every run entered, so it is one device range.
+    if let Some(buffer) = crate::phys::vram_grow::ensure(address, byte_size) {
+        return Some(buffer);
+    }
     if byte_size < MIN_SPAN_IMPORT {
         return import_at(address);
     }

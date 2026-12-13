@@ -38,6 +38,10 @@ pub(crate) fn skip(address: u64, start: u64, end: u64) -> bool {
     let pool_vram = (touches_pool(address) || touches_pool(start) || touches_pool(end.saturating_sub(1)))
         && crate::phys::vram::config().is_ok();
     let protected = crate::phys::vram::owns(start, end.saturating_sub(start));
+    // A seamed view whose chunks `VICTORY_VRAM_SEAM` marked or demoted to the host is plain host
+    // memory: the span import is how the view becomes one device range (b38d: demote alone did not
+    // lift the cut because this refused the span).
+    let pool_vram = pool_vram && (protected || !crate::phys::vram_seam::all_host(address, end.saturating_sub(address)));
     if !refuses(pool_vram, protected) {
         return false;
     }
