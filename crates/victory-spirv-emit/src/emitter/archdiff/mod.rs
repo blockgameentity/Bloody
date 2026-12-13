@@ -109,3 +109,6 @@ mod tests_lightatlas;
 mod tests_lightatlas_pre;
 mod tests_readfirst_mov;
 mod tests_untagged_probe;
+mod tl_dump;
+mod tl_image;
+mod tl_oracle;

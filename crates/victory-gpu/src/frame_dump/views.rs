@@ -204,6 +204,9 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             }
             out.push_str(&line);
             out.push('\n');
+            if let (Some(h), Some(dir)) = (host, super::views_bin::dir()) {
+                out.push_str(&super::views_bin::write(dir, label, t, i, h, full, &[w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
+            }
             if let (Some(h), Some(n)) = (host, cb_words()) {
                 let n = n.min(full.map_or(n, |f| (f / 4) as usize)).min(2048);
                 let plan = CAPS.lock().get_or_insert_with(Caps::default).plan_cb(h, n, n * 30, budget("VICTORY_DUMP_CB_BUDGET_KIB", 4096));
@@ -232,6 +235,7 @@ pub(crate) static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub(super) fn begin_dump() {
     *MEMO.lock() = None;
     *CAPS.lock() = None;
+    super::views_bin::begin_dump();
     DESCRIBED.store(0, std::sync::atomic::Ordering::Relaxed);
     MEMO_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
     crate::desc_trace::begin_dump();

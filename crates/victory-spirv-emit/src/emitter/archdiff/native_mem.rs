@@ -132,6 +132,10 @@ impl Native<'_> {
             Fields::Image { .. } if crate::emitter::bvh::is_node_test(name) => self.bvh(name, f).map(|()| true),
             // Textures are not simulated on either side: loads and samples read zero, stores vanish.
             Fields::Image { .. } if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") => {
+                // `tl_oracle`: a dumped image answers its own texels (a model is installed only there).
+                if self.tl_image(name, f)? {
+                    return Ok(true);
+                }
                 self.image_zero(f, name.starts_with("image_gather")).map(|()| true)
             }
             Fields::Image { .. } if name.starts_with("image_store") => Ok(true),

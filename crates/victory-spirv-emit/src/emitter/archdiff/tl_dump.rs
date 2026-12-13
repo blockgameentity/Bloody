@@ -1,0 +1,154 @@
+//! The input side of `ARCHDIFF_TL` (`tl_oracle.rs`): what a live load dumped for a tiled-lighting
+//! draw, parsed. Two sources, both written by the title's own run:
+//!
+//! * images: `VICTORY_DUMP_IMAGES` -> `<at-dir>/images/index.txt` + `.raw` (`img_dump`);
+//! * buffers: `VICTORY_DUMP_VIEW_BIN=<dir>` (`victory-gpu` `frame_dump/views_bin.rs`) -> `<dir>/index.txt` + `.bin`.
+//!
+//! Both are keyed by the root table and slot the program reads (`table<t>+0x<slot * 32>`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::fake::{Backing, Side};
+
+/// A dumped image: its table slot and the file.
+pub(super) struct ImageEntry {
+    pub root: u32,
+    pub slot: u32,
+    pub w: u32,
+    pub h: u32,
+    pub vkfmt: i32,
+    pub view_dxgi: u32,
+    pub raw: PathBuf,
+    /// The shader the dump was taken for (`CS_GenerateMaterialMasks`, `VS_TiledLighting`).
+    pub label: String,
+}
+
+/// A dumped buffer view.
+pub(super) struct BufEntry {
+    pub root: u32,
+    pub slot: u32,
+    pub stride: u32,
+    pub full: u64,
+    pub file: PathBuf,
+}
+
+/// `key<number>` inside `line` (decimal or `0x` hex).
+fn num(line: &str, key: &str) -> Option<u64> {
+    let at = line.find(key)? + key.len();
+    let rest = &line[at..];
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
+    let t = &rest[..end];
+    t.strip_prefix("0x").map_or_else(|| t.parse().ok(), |h| u64::from_str_radix(h, 16).ok())
+}
+
+/// The directory holding an `img_dump` `index.txt`: `dir` itself, `<dir>/images`, or the newest `<dir>/at-*/images`.
+pub(super) fn images_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.join("index.txt").exists() {
+        return Some(dir.to_owned());
+    }
+    if dir.join("images/index.txt").exists() {
+        return Some(dir.join("images"));
+    }
+    let mut ats: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.join("images/index.txt").exists()).collect();
+    ats.sort();
+    ats.pop().map(|p| p.join("images"))
+}
+
+/// Every image of an `img_dump` index, in file order.
+pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
+    let text = std::fs::read_to_string(dir.join("index.txt")).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut lines = text.lines();
+    while let Some(head) = lines.next() {
+        let Some(detail) = lines.next() else { break };
+        let (Some(rs), Some(arrow)) = (head.find(" r").map(|i| &head[i + 2..]), head.find(" -> ")) else { continue };
+        let (root, rest) = rs.split_once('s').unwrap_or(("0", "0"));
+        let slot = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("0");
+        let size = head[..arrow].rsplit(' ').next().unwrap_or("");
+        let (w, h) = size.split_once('x').map_or((0, 0), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0)));
+        let base = head[arrow + 4..].rsplit('/').next().unwrap_or("").trim();
+        out.push(ImageEntry {
+            root: root.parse().unwrap_or(0),
+            slot: slot.parse().unwrap_or(0),
+            w,
+            h,
+            vkfmt: num(detail, "vkfmt=").unwrap_or(0) as i32,
+            view_dxgi: num(detail, "view_dxgi=").unwrap_or(0) as u32,
+            raw: dir.join(format!("{base}.raw")),
+            label: head.split(' ').next().unwrap_or("").to_owned(),
+        });
+    }
+    out
+}
+
+/// Every buffer of a `views_bin` index.
+pub(super) fn parse_buffers(dir: &Path) -> Vec<BufEntry> {
+    let text = std::fs::read_to_string(dir.join("index.txt")).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let after = |k: &str| w.iter().position(|x| *x == k).and_then(|i| w.get(i + 1)).copied();
+            Some(BufEntry {
+                root: w.first()?.strip_prefix('t')?.parse().ok()?,
+                slot: after("slot")?.parse().ok()?,
+                stride: after("stride")?.parse().ok()?,
+                full: after("full")?.parse().ok()?,
+                file: dir.join(after("file")?),
+            })
+        })
+        .collect()
+}
+
+/// The words the console reference reads: descriptors laid in the table windows (the native side
+/// only) and the dumped buffers' bytes; everything else falls through to the seeded fake memory.
+#[derive(Default)]
+pub(super) struct TlBacking {
+    pub desc: BTreeMap<u64, u32>,
+    /// `(start, bytes)` sorted by start.
+    pub regions: Vec<(u64, Vec<u8>)>,
+}
+
+impl TlBacking {
+    pub fn region(&mut self, start: u64, bytes: Vec<u8>) {
+        self.regions.push((start, bytes));
+        self.regions.sort_by_key(|r| r.0);
+    }
+}
+
+impl Backing for TlBacking {
+    fn word(&mut self, side: Side, a: u64) -> Option<u32> {
+        if side == Side::Native
+            && let Some(w) = self.desc.get(&a)
+        {
+            return Some(*w);
+        }
+        let i = self.regions.partition_point(|r| r.0 <= a).checked_sub(1)?;
+        let (start, bytes) = &self.regions[i];
+        let o = (a - start) as usize;
+        let b = bytes.get(o..o + 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    }
+}
+
+#[test]
+fn index_lines_parse() {
+    let dir = std::env::temp_dir().join(format!("tl_dump_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("index.txt"),
+        "8a(CS_X) frame=9240 r0s54-srv 2560x1440 -> some/dir/images/092-X-r0s54-srv\n  table+0x6c0 IMAGE srv dim=3 dxgi=19 2560x1440 view_dxgi=22 vk_image=0x1 vkfmt=130 2560x1440\n",
+    )
+    .unwrap();
+    let v = parse_images(&dir);
+    assert_eq!((v[0].root, v[0].slot, v[0].w, v[0].h, v[0].vkfmt, v[0].view_dxgi), (0, 54, 2560, 1440, 130, 22));
+    assert!(v[0].raw.ends_with("092-X-r0s54-srv.raw"));
+    std::fs::write(dir.join("index.txt"), "t0 slot 2 off 0x40 stride 416 len 998400 full 998400 host 0x351ba360 bytes 4096 file a-t0s2-x.bin TRUNCATED\n").unwrap();
+    let b = parse_buffers(&dir);
+    assert_eq!((b[0].root, b[0].slot, b[0].stride, b[0].full), (0, 2, 416, 998400));
+    let mut bk = TlBacking::default();
+    bk.region(0x1000, vec![1, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(bk.word(Side::Native, 0x1004), Some(2));
+    assert_eq!(bk.word(Side::Native, 0x2000), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

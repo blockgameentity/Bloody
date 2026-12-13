@@ -43,7 +43,7 @@ pub(super) struct WaveRun {
     taint: BTreeSet<Key>,
     masks: BTreeSet<Key>,
     written: BTreeMap<Key, u64>,
-    exports: Vec<(usize, u8, [Option<u32>; 4])>,
+    pub(super) exports: Vec<(usize, u8, [Option<u32>; 4])>,
     sent: Option<u32>,
     state: u8,
 }

@@ -24,6 +24,7 @@ mod order;
 mod rects;
 mod view;
 mod views;
+mod views_bin;
 use view::{refresh_view, view_note};
 mod passes;
 mod plan;
