@@ -94,6 +94,10 @@ const PROBE_VARS: &[&str] = &[
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_HOIST",
+    "VICTORY_TYPED_UNSWITCH",
+    "VICTORY_TYPED_UNSWITCH_MAX",
+    "VICTORY_TYPED_UNSWITCH_CODES",
+    "VICTORY_TYPED_UNSWITCH_MIN",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_WIDE",

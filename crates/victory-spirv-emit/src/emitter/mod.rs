@@ -24,6 +24,7 @@ mod bcnt_site;
 mod bitops;
 pub(crate) mod inline_auto;
 pub(crate) mod inline_loops;
+pub(crate) mod typed_unswitch;
 mod body;
 mod frag_probe;
 mod buffer_access;
@@ -69,6 +70,8 @@ mod tests_licm;
 mod tests_licm_regs;
 #[cfg(test)]
 mod tests_inline_loops;
+#[cfg(test)]
+mod tests_typed_unswitch;
 #[cfg(test)]
 mod tests_gvn;
 mod half;

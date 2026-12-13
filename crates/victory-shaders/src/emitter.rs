@@ -151,6 +151,10 @@ const KEYED: &[&str] = &[
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_HOIST",
+    "VICTORY_TYPED_UNSWITCH",
+    "VICTORY_TYPED_UNSWITCH_MAX",
+    "VICTORY_TYPED_UNSWITCH_CODES",
+    "VICTORY_TYPED_UNSWITCH_MIN",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
