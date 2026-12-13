@@ -131,7 +131,7 @@ const KEYED: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default off (+3-5 % SPIR-V).
+    // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",

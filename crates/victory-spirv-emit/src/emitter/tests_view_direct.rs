@@ -128,6 +128,8 @@ fn program(offset: u32, load: u32, root_off: u32) -> Vec<u32> {
 fn module(on: bool, offset: u32, load: u32, root_off: u32) -> Vec<u8> {
     // SAFETY: nextest runs each test in a process of its own.
     unsafe { std::env::set_var("VICTORY_VIEW_DIRECT", if on { "1" } else { "0" }) };
+    // These cases are the guard-vs-direct comparison of unbounded-by-length loads.
+    super::load_bounds::force(Some(false));
     let m = with_guard(true, false, || compute_module_with(&program(offset, load, root_off), 8, layout()));
     // SAFETY: as above.
     unsafe { std::env::remove_var("VICTORY_VIEW_DIRECT") };
