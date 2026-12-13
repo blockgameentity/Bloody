@@ -18,7 +18,7 @@
 //! texture made at an address that already had an image made earlier in the run).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -38,6 +38,11 @@ struct Mark {
 static DIRTY: Mutex<Option<HashMap<usize, Mark>>> = Mutex::new(None);
 /// Whether [`DIRTY`] may hold anything: the bind path asks every time.
 static ANY: AtomicBool = AtomicBool::new(false);
+/// How many marked keys hash to each bucket: a lock-free "no" in front of [`DIRTY`] for
+/// [`is_dirty`], which every memoised stamp of a texture slot asks (b15: 59M memo hits over five
+/// recording threads, all through the one mutex while any mark existed).
+const FILTER_BUCKETS: usize = 1 << 16;
+static FILTER: [AtomicU16; FILTER_BUCKETS] = [const { AtomicU16::new(0) }; FILTER_BUCKETS];
 static MADE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static MARKS: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +70,24 @@ pub(super) fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+fn bucket(key: usize) -> usize {
+    ((key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & (FILTER_BUCKETS - 1)
+}
+
+/// `VICTORY_DIRTY_FILTER=0`: every [`is_dirty`] takes the lock (the old behaviour).
+fn filter_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_DIRTY_FILTER").is_some_and(|v| v == "0"))
+}
+
+fn filter_add(key: usize) {
+    let _ = FILTER[bucket(key)].fetch_update(Release, Relaxed, |n| n.checked_add(1));
+}
+
+fn filter_sub(key: usize) {
+    let _ = FILTER[bucket(key)].fetch_update(Release, Relaxed, |n| n.checked_sub(1));
+}
+
 fn register() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -90,20 +113,27 @@ pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u6
     let before = map.len();
     for key in keys {
         MARKS.fetch_add(1, Relaxed);
-        map.entry(key)
-            .and_modify(|m| {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
                 COALESCED.fetch_add(1, Relaxed);
+                let m = e.get_mut();
                 m.last_ms = now;
                 m.last_frame = frame;
-            })
-            .or_insert(Mark { first_ms: now, last_ms: now, first_frame: frame, last_frame: frame });
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                filter_add(key);
+                e.insert(Mark { first_ms: now, last_ms: now, first_frame: frame, last_frame: frame });
+            }
+        }
     }
     ANY.store(true, Release);
     (map.len() - before) as u64
 }
 
 pub(super) fn is_dirty(key: usize) -> bool {
-    ANY.load(Acquire) && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
+    ANY.load(Acquire)
+        && (!filter_enabled() || FILTER[bucket(key)].load(Acquire) != 0)
+        && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
 }
 
 /// Whether the image for `key` has to be made again; yes clears the mark. A mark whose memory was
@@ -120,7 +150,9 @@ pub(super) fn take_at(key: usize, now: u64) -> bool {
         DEFERRED.fetch_add(1, Relaxed);
         return false;
     }
-    map.remove(&key);
+    if map.remove(&key).is_some() {
+        filter_sub(key);
+    }
     if map.is_empty() {
         ANY.store(false, Release);
     }
@@ -147,7 +179,9 @@ pub(super) fn forget(key: usize) {
     if ANY.load(Acquire)
         && let Some(map) = DIRTY.lock().as_mut()
     {
-        map.remove(&key);
+        if map.remove(&key).is_some() {
+            filter_sub(key);
+        }
         if map.is_empty() {
             ANY.store(false, Release);
         }
@@ -169,6 +203,35 @@ mod tests {
     fn clear() {
         *DIRTY.lock() = None;
         ANY.store(false, Release);
+        for c in &FILTER {
+            c.store(0, Relaxed);
+        }
+    }
+
+    #[test]
+    fn the_filter_answers_no_without_the_lock_and_never_hides_a_mark() {
+        let _serial = crate::test_serial::lock();
+        clear();
+        let (a, b) = (0xF1F1_0000usize, 0xF1F2_0000usize);
+        assert_ne!(bucket(a), bucket(b));
+        mark_at([a, a], 1, 1);
+        assert_eq!(FILTER[bucket(a)].load(Relaxed), 1, "a repeat mark is one key");
+        assert!(is_dirty(a));
+        assert!(!is_dirty(b), "another bucket: no lock needed");
+        mark_at([b], 1, 1);
+        assert!(is_dirty(b));
+        forget(a);
+        assert_eq!(FILTER[bucket(a)].load(Relaxed), 0);
+        assert!(!is_dirty(a));
+        assert!(take_at(b, 1 + MAX_DEFER_MS + quiet_ms()));
+        assert_eq!(FILTER[bucket(b)].load(Relaxed), 0);
+        assert!(!is_dirty(b));
+        // A key sharing a bucket with a mark is told apart by the map.
+        mark_at([a], 2, 2);
+        let c = (1..).map(|i| 0xF2_0000usize + i * 16).find(|&k| bucket(k) == bucket(a) && k != a).unwrap();
+        assert!(is_dirty(a));
+        assert!(!is_dirty(c));
+        forget(a);
     }
 
     #[test]
