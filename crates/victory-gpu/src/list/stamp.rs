@@ -488,8 +488,9 @@ pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u6
     // stamps a run); a shard that fills starts over, so a pair is looked at again.
     const PER_SHARD: usize = 1 << 14;
     let shard = &SAID[((slot_addr >> 5) as usize) & (SHARDS - 1)];
+    static SAID_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("said");
     {
-        let mut guard = shard.lock();
+        let mut guard = SAID_LOCK.lock(shard);
         let set = guard.get_or_insert_with(HashSet::default);
         if set.contains(&(slot_addr, dev_addr)) {
             return;

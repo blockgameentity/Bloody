@@ -31,8 +31,16 @@ pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::
 pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
     let other = usize::from(!IN_TEXTURE_PASS.get());
     let ns = started.elapsed().as_nanos() as u64;
-    LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    ns
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::counters::register_provider(|out| {
+            for (i, v) in LOCK_WAITS.iter().enumerate() {
+                let (what, who) = (["queue", "views"][i / 2], ["texture_pass", "other"][i % 2]);
+                out.push((format!("lock.{what}.{who}.wait_us"), v.load(std::sync::atomic::Ordering::Relaxed) / 1000));
+            }
+        });
+    });
+    LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);    ns
 }
 
 /// The places that take the lock of the queue of textures picked by index
@@ -761,6 +769,21 @@ pub(crate) fn view_of_record(words: [u32; 3]) -> Option<View> {
 #[cfg(test)]
 pub(crate) fn test_record(handle: u64, view: View) {
     record(handle, view);
+}
+
+/// Whether `handle` holds a record of a live view, without taking the table of views for the kinds
+/// that name their view whole (constant, placed): the table scan asks up to four slots per table, on
+/// every recording thread (`VICTORY_RECORD_PROBE=view` = look the view up as before).
+pub(crate) fn is_view(handle: u64) -> bool {
+    static LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(words) = record_at(handle) else { return false };
+    if !*LOOKUP.get_or_init(|| std::env::var("VICTORY_RECORD_PROBE").is_ok_and(|v| v == "view")) && inline() {
+        let kind = words[2] >> KIND_SHIFT;
+        if kind == CONSTANT || kind == PLACED {
+            return true;
+        }
+    }
+    view_of_record(words).is_some()
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

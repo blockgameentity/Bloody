@@ -41,8 +41,14 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// How many marked keys hash to each bucket: a lock-free "no" in front of [`DIRTY`] for
 /// [`is_dirty`], which every memoised stamp of a texture slot asks (b15: 59M memo hits over five
 /// recording threads, all through the one mutex while any mark existed).
-const FILTER_BUCKETS: usize = 1 << 16;
+///
+/// 2^20 buckets (b15 had ~40k live marks: 2^16 buckets answered "maybe" for a third of the keys, each
+/// then taking the mutex). The counts are only touched under the [`DIRTY`] lock; readers ask the
+/// bitmap (128 KiB, cache-resident) that the 0 <-> 1 transitions keep.
+const FILTER_BUCKETS: usize = 1 << 20;
 static FILTER: [AtomicU16; FILTER_BUCKETS] = [const { AtomicU16::new(0) }; FILTER_BUCKETS];
+static BITS: [AtomicU64; FILTER_BUCKETS / 64] = [const { AtomicU64::new(0) }; FILTER_BUCKETS / 64];
+static LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("dirty");
 static MADE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static MARKS: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
@@ -71,21 +77,46 @@ pub(super) fn now_ms() -> u64 {
 }
 
 fn bucket(key: usize) -> usize {
-    ((key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & (FILTER_BUCKETS - 1)
+    // A full avalanche (strided texture addresses are Weyl sequences under a single multiply: 27% collisions at 20k keys).
+    let mut x = key as u64 >> 4;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    (x >> 32) as usize & (FILTER_BUCKETS - 1)
 }
+
+/// Benches: 0 = the switch, 1 = no filter (every ask locks), 2 = the filter, 3 = the 2^16-bucket filter of
+/// `f01dc2c4` (a bucket answers yes when any of the 16 exact buckets folded onto it does).
+#[cfg(test)]
+pub(crate) static TEST_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `VICTORY_DIRTY_FILTER=0`: every [`is_dirty`] takes the lock (the old behaviour).
 fn filter_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_MODE.load(Relaxed) {
+        1 => return false,
+        2 | 3 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_DIRTY_FILTER").is_some_and(|v| v == "0"))
 }
 
+/// Called with the [`DIRTY`] lock held (the transitions of a bucket are serial).
 fn filter_add(key: usize) {
-    let _ = FILTER[bucket(key)].fetch_update(Release, Relaxed, |n| n.checked_add(1));
+    let b = bucket(key);
+    if let Ok(0) = FILTER[b].fetch_update(Release, Relaxed, |n| n.checked_add(1)) {
+        BITS[b >> 6].fetch_or(1 << (b & 63), Release);
+    }
 }
 
+/// Called with the [`DIRTY`] lock held.
 fn filter_sub(key: usize) {
-    let _ = FILTER[bucket(key)].fetch_update(Release, Relaxed, |n| n.checked_sub(1));
+    let b = bucket(key);
+    if let Ok(1) = FILTER[b].fetch_update(Release, Relaxed, |n| n.checked_sub(1)) {
+        BITS[b >> 6].fetch_and(!(1 << (b & 63)), Release);
+    }
 }
 
 fn register() {
@@ -108,7 +139,7 @@ fn register() {
 /// The memory of each of `keys` was written (at `frame`, `now` ms).
 pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u64) -> u64 {
     register();
-    let mut guard = DIRTY.lock();
+    let mut guard = LOCK.lock(&DIRTY);
     let map = guard.get_or_insert_with(Default::default);
     let before = map.len();
     for key in keys {
@@ -132,8 +163,22 @@ pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u6
 
 pub(super) fn is_dirty(key: usize) -> bool {
     ANY.load(Acquire)
-        && (!filter_enabled() || FILTER[bucket(key)].load(Acquire) != 0)
-        && DIRTY.lock().as_ref().is_some_and(|s| s.contains_key(&key))
+        && (!filter_enabled() || maybe(key))
+        && LOCK.lock(&DIRTY).as_ref().is_some_and(|s| s.contains_key(&key))
+}
+
+/// Whether any marked key hashes where `key` does (no lock).
+#[inline]
+fn maybe(key: usize) -> bool {
+    let b = bucket(key);
+    #[cfg(test)]
+    if TEST_MODE.load(Relaxed) == 3 {
+        return (0..16).any(|k| {
+            let b = (b & 0xffff) | k << 16;
+            BITS[b >> 6].load(Acquire) & (1 << (b & 63)) != 0
+        });
+    }
+    BITS[b >> 6].load(Acquire) & (1 << (b & 63)) != 0
 }
 
 /// Whether the image for `key` has to be made again; yes clears the mark. A mark whose memory was
@@ -142,7 +187,7 @@ pub(super) fn take_at(key: usize, now: u64) -> bool {
     if !ANY.load(Acquire) {
         return false;
     }
-    let mut guard = DIRTY.lock();
+    let mut guard = LOCK.lock(&DIRTY);
     let Some(map) = guard.as_mut() else { return false };
     let Some(m) = map.get(&key).copied() else { return false };
     let q = quiet_ms();
@@ -166,7 +211,7 @@ pub(super) fn abandoned(max_frame: u64) -> Vec<usize> {
     if !ANY.load(Acquire) {
         return Vec::new();
     }
-    let guard = DIRTY.lock();
+    let guard = LOCK.lock(&DIRTY);
     let Some(map) = guard.as_ref() else { return Vec::new() };
     let by_last = quiet_frames_enabled();
     map.iter()
@@ -177,7 +222,7 @@ pub(super) fn abandoned(max_frame: u64) -> Vec<usize> {
 
 pub(super) fn forget(key: usize) {
     if ANY.load(Acquire)
-        && let Some(map) = DIRTY.lock().as_mut()
+        && let Some(map) = LOCK.lock(&DIRTY).as_mut()
     {
         if map.remove(&key).is_some() {
             filter_sub(key);
@@ -206,6 +251,9 @@ mod tests {
         for c in &FILTER {
             c.store(0, Relaxed);
         }
+        for b in &BITS {
+            b.store(0, Relaxed);
+        }
     }
 
     #[test]
@@ -232,6 +280,21 @@ mod tests {
         assert!(is_dirty(a));
         assert!(!is_dirty(c));
         forget(a);
+    }
+
+    #[test]
+    fn the_bitmap_follows_the_counts_over_many_keys_and_clears_when_the_last_key_goes() {
+        let _serial = crate::test_serial::lock();
+        clear();
+        let keys: Vec<usize> = (0..20_000).map(|i| 0x4000_0000usize + i * 0x1000).collect();
+        mark_at(keys.iter().copied(), 1, 1);
+        assert!(keys.iter().all(|&k| maybe(k) && is_dirty(k)), "no mark is ever hidden");
+        let others = (0..20_000usize).map(|i| 0x9000_0000usize + i * 0x1000);
+        let false_yes = others.filter(|&k| maybe(k)).count();
+        assert!(false_yes < 2_000, "{false_yes} of 20000 absent keys said maybe (2^20 buckets, 20k keys: ~2%)");
+        keys.iter().for_each(|&k| forget(k));
+        assert!(BITS.iter().all(|b| b.load(Relaxed) == 0), "every bit cleared with its last key");
+        assert!(!is_dirty(keys[0]));
     }
 
     #[test]

@@ -40,7 +40,9 @@ pub(crate) fn enabled() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_SHARED").is_ok_and(|v| v != "0"))
+    // Default on (0eb80eda said so, the `== "1"` test had become `!= "0"` on an unset variable: off). Unit tests
+    // keep the per-list cache unless they ask (`TEST_ON`).
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_SHARED").map_or(!cfg!(test), |v| v != "0"))
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@
 
 mod dump;
 pub mod hist;
+pub mod lockstat;
 pub mod memory;
 mod smaps;
 #[cfg(windows)]
