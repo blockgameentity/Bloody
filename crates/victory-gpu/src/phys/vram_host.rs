@@ -41,6 +41,8 @@ pub(crate) struct Chunk {
     pub(super) gate: Mutex<()>,
     /// Frame of the last lock-free placement (the book's `last_use` catches up once a second).
     pub(super) used: std::sync::atomic::AtomicU64,
+    /// Snapshots whose host pages `VICTORY_VRAM_PUNCH` may give back (`vram_punch`).
+    pub(super) punch: Mutex<super::vram_punch::Ledger>,
 }
 
 // SAFETY: the heap is `Class::Device` (never mapped: no pointer inside); its Vulkan handles are
@@ -69,6 +71,7 @@ impl Chunk {
             dead: Default::default(),
             gate: Mutex::new(()),
             used: Default::default(),
+            punch: Mutex::new(Default::default()),
         })
     }
 
@@ -92,6 +95,10 @@ impl Chunk {
         // SAFETY: the view maps `(at - page) + n` bytes of the backing, shared.
         let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
         self.heap.upload_on(device()?, Lane::Transfer, off, bytes)
+    }
+
+    pub(super) fn backing_fd(&self) -> i32 {
+        self.fd.fd()
     }
 
     pub(super) fn note_window(&self, lo: u64, hi: u64) {
@@ -236,6 +243,9 @@ impl Chunk {
             written += l as u64;
         }
         reprotect(&[(s.va, s.len)], true)?;
+        if super::vram_punch::enabled() {
+            self.punch.lock().snapshotted(s.off, s.len);
+        }
         Ok(written)
     }
 }

@@ -79,6 +79,14 @@ pub fn backing_written(backing: u64, offset: u64, len: u64) {
     crate::phys::vram::on_backing_written(backing, offset, len);
 }
 
+/// Held by a writer of title backing bytes from before its first host write to after
+/// [`backing_written`] (`VICTORY_VRAM_PUNCH`: a punch of stale snapshot pages waits for none in flight).
+pub use crate::phys::vram_punch::WriteGuard as BackingWriteGuard;
+
+pub fn backing_write_guard() -> Option<BackingWriteGuard> {
+    crate::phys::vram_punch::write_guard()
+}
+
 /// Whether a writer of ours must write title range `start..start+len` through its backing rather
 /// than by address: part of it is a protected view of a VRAM pool chunk (a write there would send
 /// the chunk home).
