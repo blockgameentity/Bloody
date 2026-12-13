@@ -279,6 +279,9 @@ pub enum Op {
     MemoryBarrier = 225,
     /// `SPV_EXT_mesh_shader`: `OpSetMeshOutputsEXT` (spirv-as: 5295).
     SetMeshOutputsEXT = 5295,
+    /// `SPV_EXT_fragment_shader_interlock`: the critical section of a fragment shader.
+    BeginInvocationInterlockEXT = 5364,
+    EndInvocationInterlockEXT = 5365,
 }
 /// A capability the module declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +341,9 @@ pub enum Capability {
     ImageRobustAccess = 4484,
     /// `SPV_EXT_mesh_shader` (spirv-as: 5283).
     MeshShadingEXT = 5283,
+    /// `SPV_EXT_fragment_shader_interlock`.
+    FragmentShaderSampleInterlockEXT = 5363,
+    FragmentShaderPixelInterlockEXT = 5378,
     /// `SPV_KHR_ray_query`.
     RayQueryKHR = 4472,
     /// `SPV_KHR_ray_tracing_position_fetch`, for a ray query.
@@ -415,6 +421,9 @@ pub enum ExecutionMode {
     /// `SPV_EXT_mesh_shader` (spirv-as: 5270, 5298).
     OutputPrimitivesEXT = 5270,
     OutputTrianglesEXT = 5298,
+    /// `SPV_EXT_fragment_shader_interlock`: fragments of one pixel (sample) enter the section in primitive order.
+    PixelInterlockOrderedEXT = 5366,
+    SampleInterlockOrderedEXT = 5368,
     /// `SPV_KHR_float_controls`: denormals of one bit width kept, or flushed
     /// to zero (the literal is the width).
     DenormPreserve = 4459,

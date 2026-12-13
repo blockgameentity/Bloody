@@ -386,6 +386,9 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     enabled.extend(extras_offered.extensions());
     // SAFETY: `chosen.physical` was enumerated from `instance`.
     let vendor_id = unsafe { instance.get_physical_device_properties(chosen.physical) }.vendor_id;
+    // The interlock: the console's primitive-ordered pixel programs (`device/interlock.rs`).
+    let interlock_offered = super::interlock::query(instance, chosen.physical, &available);
+    enabled.extend(super::interlock::extension(&interlock_offered));
     let ngx_offered = ngx::query(instance, chosen.physical, vendor_id, &available);
     enabled.extend(ngx_offered.extensions());
     let offered = available_features(instance, chosen.physical);
@@ -522,6 +525,8 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     chain = dynamic_chain.link(&dynamic_offered, chain);
     let mut extras_chain = extras::Chain::default();
     chain = extras_chain.link(&extras_offered, chain);
+    let mut interlock_chain = super::interlock::Chain::default();
+    chain = interlock_chain.link(&interlock_offered, chain);
     let mut ngx_chain = ngx::Chain::default();
     chain = ngx_chain.link(&ngx_offered, chain);
     let mut ray_chain = ray_tracing::Chain::default();
@@ -583,7 +588,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         shader_subgroup_rotate: offered.shader_subgroup_rotate,
         pipeline_robustness: offered.pipeline_robustness,
         pipeline_binary: offered.pipeline_binary && enabled.contains(&vk::KHR_PIPELINE_BINARY_NAME),
-        mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME), shader_float16: offered.shader_float16,
+        mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME), shader_float16: offered.shader_float16, fragment_shader_interlock: interlock_offered.pixel,
         ray_tracing: offered.ray_tracing,
         dual_src_blend: offered.dual_src_blend,
         ..Extensions::default()

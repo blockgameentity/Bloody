@@ -395,6 +395,11 @@ fn assemble<'a>(
         _ => Stage::Vertex,
     };
     let mut module = Module::new(stage);
+    // A primitive-ordered pixel program runs its UAV section in primitive order (`emitter::interlock`).
+    let interlock = crate::emitter::interlock::wanted(program);
+    if interlock {
+        module.set_interlock();
+    }
     // A compute or mesh program's workgroup is the console's thread group.
     match &program.io {
         StageIo::Cs(cs) => {
@@ -449,6 +454,12 @@ fn assemble<'a>(
     t.tick("dead_calls");
     let above_cap = crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
     crate::emitter::inline_loops::apply(&mut spirv, above_cap);
+    if interlock {
+        match crate::emitter::interlock::wrap(&spirv) {
+            Some(wrapped) => spirv = wrapped,
+            None => tracing::warn!("a primitive-ordered pixel program has no entry function to put the interlock around"),
+        }
+    }
     t.tick("inline");
     (spirv, emitter)
 }

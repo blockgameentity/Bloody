@@ -202,6 +202,9 @@ const KEYED: &[&str] = &[
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
     "VICTORY_GATHER", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF",
+    // `0`: a primitive-ordered pixel program (DB_SHADER_CONTROL bit 16) is not wrapped in the fragment shader interlock
+    // (`emitter/interlock.rs`); the device bit itself is the `-il` folder suffix (`form_suffix`).
+    "VICTORY_INTERLOCK",
     "VICTORY_NAN_MINMAX",
     // `0`: a guarded compare keeps the old mask bit in lanes EXEC leaves out, not 0 (`emitter/guard.rs`).
     "VICTORY_CMP_MASK_ZERO",

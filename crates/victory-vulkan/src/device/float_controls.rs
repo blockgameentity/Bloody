@@ -89,6 +89,8 @@ pub fn of_best_adapter_both() -> Option<(u32, u32)> {
 /// else, so its modules and cache folder are the ones a run on this machine
 /// asks for. Returns the bits in force.
 pub fn state_from_adapter() -> u32 {
+    // The interlock answer rides along: every offline translation states both (`interlock.rs`).
+    super::interlock::state_from_adapter();
     let fc_stated = victory_shader::float_mode::float_controls_stated();
     let spv_stated = victory_shader::spv_features::stated();
     if (!fc_stated || !spv_stated)
