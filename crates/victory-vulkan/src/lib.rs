@@ -38,6 +38,8 @@ pub mod defrag;
 pub mod depth_copy;
 pub mod indirect_clamp;
 mod depth_copy_spv;
+#[cfg(test)]
+mod depth_class_tests;
 pub mod depth_stencil;
 pub mod desc_heap;
 pub mod device_heap;
