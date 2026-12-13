@@ -51,7 +51,7 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     } else {
         Default::default()
     };
-    let shape = cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
+    let shape = group_size_ok(cs.threads.iter().map(|t| (*t).max(1)).product::<u32>())
         && ir.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| is_collective_kind(i) && !super::spill_lanes::reads_slot(i, &slots))
         });
@@ -65,6 +65,37 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     // 250-390 ms a dispatch), `=refused` keeps the old default.
     let mode = std::env::var("VICTORY_LANE_EXACT").unwrap_or_default();
     shape && (FORCED.with(|f| f.get()) || mode == "all" || (mode != "refused" && (loop_free(ir) || loops_wanted())))
+}
+
+/// Largest workgroup the plan covers when it is not one console wave (`waves_wanted`).
+const MAX_GROUP: u32 = 1024;
+
+/// Whether a workgroup of `size` invocations is one the exact plan covers: one console wave, or
+/// (`waves_wanted`) a whole number of them, each console wave being 64 consecutive invocations
+/// of `LocalInvocationIndex` (two host subgroups) that exchange among themselves.
+fn group_size_ok(size: u32) -> bool {
+    size == wave::CONSOLE_WAVE || (waves_wanted() && size % wave::CONSOLE_WAVE == 0 && size <= MAX_GROUP)
+}
+
+/// `VICTORY_LANE_EXACT_WAVES` (keyed, default on, `=0` = old): the exact plan also covers wave64
+/// programs whose workgroup is several console waves (128 / 256 / 1024 threads). The tiled
+/// shadow writers (`cascadeshadows_rendering:CS_ShadowRenderTiled*`, 8 x 16 and 16 x 16
+/// threads) take `s_bcnt1_i32_b64 vcc` of "some lane is on a shadow edge" and branch the whole
+/// console wave on it (`s_cbranch_scc0`): a host subgroup counted only its own 32 lanes, so the
+/// two halves of a console wave took different paths (vodka: "dark square sun/hair shadows on
+/// 32-lane GPUs", `by_hash/whole.rs` `LanePairs`, skuza-oss/vodka GPL-3.0). Every barrier of the
+/// plan is workgroup-wide and sits where every invocation of the workgroup arrives; the exchange
+/// slots are those of the invocation's own console wave (`index & !63`, partner `index ^ 32`),
+/// so waves do not mix. A wave never skips a region over a mask test here (`exact_regions`: a
+/// skip by one wave while another enters a region with an exchange would leave the barrier
+/// short).
+pub fn waves_wanted() -> bool {
+    !std::env::var("VICTORY_LANE_EXACT_WAVES").is_ok_and(|v| v == "0")
+}
+
+/// Whether the workgroup of `program` is more than one console wave.
+pub(crate) fn several_waves(program: &NativeProgram) -> bool {
+    matches!(&program.io, StageIo::Cs(cs) if cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() > wave::CONSOLE_WAVE)
 }
 
 /// `VICTORY_LANE_EXACT_LOOPS=1` (keyed, off): a program with loops gets the exact plan too, its
@@ -273,7 +304,11 @@ impl LaneXchg {
                 );
             }
         }
-        Self { size: Some(wave::CONSOLE_WAVE), uniform, exact: true, banks: banks_enabled(), ..Self::default() }
+        let size = match &program.io {
+            StageIo::Cs(cs) => cs.threads.iter().map(|t| (*t).max(1)).product::<u32>(),
+            _ => wave::CONSOLE_WAVE,
+        };
+        Self { size: Some(size), uniform, exact: true, banks: banks_enabled(), ..Self::default() }
     }
 }
 

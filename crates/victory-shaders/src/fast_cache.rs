@@ -68,6 +68,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_EXACT_LOOPS",
     // `0`: LDS barriers only at blocks post-dominating the entry (`emitter/lds_barrier.rs`).
     "VICTORY_LDS_BARRIER_UNIFORM",
+    "VICTORY_LANE_EXACT_WAVES",
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
