@@ -97,4 +97,5 @@ mod tests_structured_offen;
 mod tests_bounded;
 mod tests_cascade_oob;
 mod smem_bounds_census;
+mod view_accesses;
 mod tests_tile_groups;

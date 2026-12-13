@@ -137,6 +137,7 @@ mod ptr_check;
 mod sparse_direct;
 pub(crate) mod ptr_regs;
 mod ptr_pagedir;
+mod soffset_range;
 mod view_bounds;
 mod view_direct;
 mod ptr_reach;

@@ -328,6 +328,8 @@ pub(super) fn audit_material_chain(
     }
     if let Some((lbl, off, r012, rc4)) = tl_sample {
         out.push_str(&format!("  TL draw: {lbl} param=+{off} rc4={rc4:?} r0={:#x} r1={:#x} r2={:#x}\n", r012[0], r012[1], r012[2]));
+        // Every view slot the TL program reads, with its stamped length (see `views`).
+        out.push_str(&super::views::describe(&lbl, r012));
         if r012[0] >= 0x10000 {
             for o in [0u64, 128, 672, 768, 1728, 1952, 2336, 3008, 3968, 4000, 4032, 4224, 4288, 4672, 5696] {
                 dump_slot(&mut out, "tl.r0", r012[0], o);

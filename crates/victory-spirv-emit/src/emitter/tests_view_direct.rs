@@ -237,3 +237,30 @@ fn a_root_table_load_resolves_by_slot_and_answers_as_before() {
     }
     assert!(differ.is_empty(), "{} of {cases} cases differ:\n{}", differ.len(), differ.join("\n"));
 }
+
+/// `buffer_store_dword v6, off, s[8:11], s13 offset:4` with `s13 = 24` through slot 0: the console's
+/// range check leaves `soffset` out, so a view stamped 8 bytes long still takes the store at byte 28
+/// (inside the imported range); `VICTORY_SOFFSET_RANGE=0` keeps the old drop (24 + 4 + 4 > 8).
+#[test]
+fn a_store_through_soffset_is_checked_without_it() {
+    let prog = vec![
+        0xBE84_0300, 0xBE85_0380, // s4 = s0, s5 = 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xBF8C_C07F,
+        0xBE8D_0398,              // s_mov_b32 s13, 24
+        0x7E0C_0287,              // v_mov_b32 v6, 7
+        0xE070_0004, 0x0D02_0600, // buffer_store_dword v6, off, s[8:11], s13 offset:4
+        0xBF8C_0000,
+        0xBF81_0000,
+    ];
+    let run = |on: bool, len: u32| {
+        super::soffset_range::force(Some(on));
+        let m = with_guard(true, false, || compute_module_with(&prog, 8, layout()));
+        super::soffset_range::force(None);
+        stores(&m, len, true, true, DATA)
+    };
+    assert_eq!(run(true, 8), vec![(DATA + 28, 7)]);
+    assert_eq!(run(false, 8), vec![], "the old rule counted soffset against the length");
+    // Past the imported range (32 bytes) the whole address is still refused: soffset 24 + offset 4 + 4 = 32 fits, 28 + 4 does not.
+    assert_eq!(run(true, 64), vec![(DATA + 28, 7)]);
+}
