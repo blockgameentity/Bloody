@@ -96,6 +96,18 @@ mod tests {
     }
 
     #[test]
+    fn a_view_across_two_device_contiguous_windows_keeps_its_length() {
+        let _serial = crate::test_serial::lock();
+        let (start, dev) = (0x6400_0000_0000u64, 0xd400_0000_0000u64);
+        crate::resource::hold_import(start, 0x1_0000, 9, dev);
+        // The next window: same buffer, device address continues -> one run.
+        crate::resource::hold_import(start + 0x1_0000, 0x1_0000, 9, dev + 0x1_0000);
+        let room = crate::resource::device_room(start + 0xff00);
+        crate::resource::retire_imports(start, start + 0x2_0000);
+        assert_eq!(room, Some(0x1_0100));
+    }
+
+    #[test]
     fn a_stamp_against_a_real_import_is_cut_to_its_room() {
         let _serial = crate::test_serial::lock();
         // A 64 KiB import window (the table only; no device needed).

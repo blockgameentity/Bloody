@@ -5,7 +5,7 @@
 //! `ARCHDIFF_CAPTURE=<frame.vcap> ARCHDIFF_MESH=<hash> [ARCHDIFF_DRAW=n] [ARCHDIFF_PALETTE_AT=0xa0]
 //! [ARCHDIFF_PALETTE_N=12] cargo nextest run -p victory-spirv-emit capture_skin --run-ignored all --no-capture`.
 
-use super::capture::open_draw;
+use super::capture::{Captured, open_draw};
 use super::capture_wg::env;
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -41,7 +41,15 @@ fn capture_skin() {
 fn capture_skin_positions() {
     use crate::emitter::sim::{Val, group};
     let (Ok(path), Ok(mesh)) = (std::env::var("ARCHDIFF_CAPTURE"), std::env::var("ARCHDIFF_MESH")) else { return };
-    let (mut cap, module, groups) = open_draw(&path, &mesh, env("ARCHDIFF_DRAW", 0) as usize);
+    let (mut cap, mut module, groups) = open_draw(&path, &mesh, env("ARCHDIFF_DRAW", 0) as usize);
+    // `ARCHDIFF_RETRANSLATE=1`: this build's translation (this process's switches) of the program.
+    if env("ARCHDIFF_RETRANSLATE", 0) != 0 {
+        let wanted = std::iter::once(mesh.clone()).collect();
+        module = super::capture_cs::retranslate_hashes(&wanted, victory_shader::native::HwStage::Ms)
+            .remove(&mesh)
+            .unwrap_or_else(|| panic!("{mesh}: no mesh program in shaders.rpf"));
+        println!("retranslated {mesh}: {} bytes", module.len());
+    }
     let header = 0x7000_0000;
     if cap.block.len() > 62 {
         cap.block[62] = header;
@@ -54,7 +62,9 @@ fn capture_skin_positions() {
     for gx in 0..count {
         let invs: Vec<Vec<(u32, Val)>> = (0..threads).map(|i| group::builtins(i, [threads, 1, 1], [gx, 0, 0], 32)).collect();
         let m0 = cap.misses;
+        if env("ARCHDIFF_TRACE", 0) != 0 { cap.trace = Some(Vec::new()); }
         let g = group::run_group(&module, &invs, 32, 64, &mut cap);
+        trace_report(&mut cap);
         let counts = g.mesh.first().copied().flatten();
         let pos = super::capture_wg::positions(&g);
         let n = counts.map_or(0, |c| c.0 as usize);
@@ -72,6 +82,44 @@ fn capture_skin_positions() {
             }
         }
         if gx == 0 { println!("miss pages {:x?}", cap.miss_pages); }
+        if env("ARCHDIFF_PRINT", 0) != 0 { for (t, p) in pos.iter().enumerate().take(n) { println!("  v{t}: {:.3?}", p.map(|p| p.map(f32::from_bits))); } }
         println!("group {gx}: SetMeshOutputs {counts:?}, {} position slots, misses {}, NaN {nan}, wild {wild}; e.g. {first:.3?}", pos.len(), cap.misses - m0);
+    }
+}
+
+/// `ARCHDIFF_TRACE=1`: every data load of the group, attributed to the stamped view (`vVIE`
+/// descriptor of a root table) holding it, and whether it lies past that view's stamped length.
+fn trace_report(cap: &mut Captured) {
+    let Some(trace) = cap.trace.take() else { return };
+    if let Ok(p) = std::env::var("ARCHDIFF_TRACE_OUT") { std::fs::write(p, trace.iter().filter(|t| t.0 == 0).map(|t| format!("{:x} {}\n", t.1, t.2)).collect::<String>()).expect("trace out"); }
+    let mut views: Vec<(String, u64, u64, u32)> = Vec::new();
+    for (slot, &ptr) in cap.block.clone().iter().enumerate().take(62) {
+        if ptr < 0x1_0000 || ptr >> 40 != 0 {
+            continue;
+        }
+        let Some(b) = cap.bytes_at(ptr, 0x1000).or_else(|| cap.bytes_at(ptr, 0x400)).or_else(|| cap.bytes_at(ptr, 0x100)) else { continue };
+        for (k, d) in words(&b).chunks_exact(8).enumerate() {
+            if d[0] == 0x4549_5676 {
+                views.push((format!("slot{slot}+{:#x}", k * 32), u64::from(d[4]) | u64::from(d[5]) << 32, u64::from(d[3]), d[6]));
+            }
+        }
+    }
+    let mut tally: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
+    for &(_, addr, bytes) in &trace {
+        let v = views.iter().filter(|v| v.2 > 0 && (v.0.starts_with("slot0") || v.0.starts_with("slot1")) && addr >= v.1 && addr < v.1 + v.2 + (64 << 20)).min_by_key(|v| addr - v.1);
+        let key = match v {
+            Some(v) => format!("{} len {:#x} stride {:#x}{}", v.0, v.2, v.3, if addr + u64::from(bytes) > v.1 + v.2 { "  PAST LENGTH" } else { "" }),
+            None => "no stamped view".into(),
+        };
+        let e = tally.entry(key).or_default();
+        e.0 += 1;
+        e.1 = e.1.max(addr);
+        e.2 += u64::from(bytes);
+    }
+    if let Ok(v) = std::env::var("ARCHDIFF_NEAR") { let a = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); for w in views.iter().filter(|w| w.1 <= a && a < w.1 + w.2 + (1 << 28)) { println!("  near: {} addr {:#x} len {:#x} stride {:#x}", w.0, w.1, w.2, w.3); } }
+    if std::env::var_os("ARCHDIFF_VIEWS").is_some() { for w in &views { if w.0.starts_with("slot0") || w.0.starts_with("slot1") { println!("  view {} addr {:#x} len {:#x} stride {:#x}", w.0, w.1, w.2, w.3); } } }
+    println!("{} views stamped in the block's tables; loads by view:", views.len());
+    for (k, (n, hi, bytes)) in tally {
+        println!("  {k}: {n} loads, {bytes} B, highest {hi:#x}");
     }
 }

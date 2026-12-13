@@ -73,6 +73,21 @@ thread_local! {
     static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    static STRUCT_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Tests turn the structured-view rule without touching the process environment.
+#[cfg(test)]
+pub(crate) fn force_structured_offen(on: Option<bool>) {
+    STRUCT_FORCE.with(|f| f.set(on));
+}
+
+/// `VICTORY_BOUNDS_STRUCT_OFFEN=0` turns off the structured-view rule (see `Bound::loose`): on by default.
+pub(crate) fn structured_offen() -> bool {
+    STRUCT_FORCE.with(Cell::get).unwrap_or_else(|| std::env::var("VICTORY_BOUNDS_STRUCT_OFFEN").map_or(true, |v| v != "0"))
+}
+
 /// Tests turn the switch without touching the process environment.
 #[cfg(test)]
 pub(crate) fn force(on: Option<bool>) {
@@ -168,6 +183,9 @@ enum Raw {
 pub(super) struct Bound {
     all: Option<Id>,
     raw: Option<Raw>,
+    /// A table view whose stamped stride is a structure size (> a dword), reached by `offen`
+    /// alone: the console checks only the index there (`OOB_SELECT` 1), so every byte offset is in.
+    loose: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -290,10 +308,15 @@ impl<'a> Emitter<'a> {
                 if let Some(index) = inputs.index {
                     let elems = self.view_field(b, view, FIELD_ELEMS);
                     let all = b.ult(bool_, index, elems);
-                    return Some(Bound { all: Some(all), raw: None });
+                    return Some(Bound { all: Some(all), raw: None, loose: None });
                 }
                 let raw = self.raw_of(b, inputs.rel, inputs.rel_const, Len::View(view));
-                Some(Bound { all: None, raw: Some(raw) })
+                let loose = structured_offen().then(|| {
+                    let stride = self.view_stride(b, view);
+                    let dword = b.constant_u32(DWORD);
+                    b.ugt(bool_, stride, dword)
+                });
+                Some(Bound { all: None, raw: Some(raw), loose })
             }
             AccessBase::Direct(_) => {
                 let (stride, records, word3) = self.built_vsharp()?;
@@ -302,9 +325,9 @@ impl<'a> Emitter<'a> {
                 match word3 >> 28 & 3 {
                     0 => {
                         let raw = self.raw_of(b, inputs.rel, inputs.rel_const, Len::Known(stride));
-                        Some(Bound { all: index_in, raw: Some(raw) })
+                        Some(Bound { all: index_in, raw: Some(raw), loose: None })
                     }
-                    1 => index_in.map(|all| Bound { all: Some(all), raw: None }),
+                    1 => index_in.map(|all| Bound { all: Some(all), raw: None, loose: None }),
                     2 => None,
                     _ => {
                         let (rel, rel_const) = match inputs.scaled {
@@ -312,7 +335,7 @@ impl<'a> Emitter<'a> {
                             None => (inputs.rel, inputs.rel_const),
                         };
                         let raw = self.raw_of(b, rel, rel_const, Len::Known(records));
-                        Some(Bound { all: None, raw: Some(raw) })
+                        Some(Bound { all: None, raw: Some(raw), loose: None })
                     }
                 }
             }
@@ -393,6 +416,19 @@ impl<'a> Emitter<'a> {
     /// load, so its own bytes fitting is enough (`rem` is only read when dword 0
     /// is in range, where `lim - rel` does not wrap).
     pub(super) fn dword_ok(&mut self, b: &mut Builder, bound: &mut Bound, k: u8) -> Option<Id> {
+        let ok = self.dword_ok_strict(b, bound, k)?;
+        Some(self.or_loose(b, bound.loose, ok))
+    }
+
+    /// `ok`, or always when the view is a structured one reached by `offen`.
+    fn or_loose(&mut self, b: &mut Builder, loose: Option<Id>, ok: Id) -> Id {
+        match loose {
+            Some(l) => b.logical_or(self.types.bool_, l, ok),
+            None => ok,
+        }
+    }
+
+    fn dword_ok_strict(&mut self, b: &mut Builder, bound: &mut Bound, k: u8) -> Option<Id> {
         if k == 0 {
             let raw = match bound.raw.as_mut() {
                 Some(raw) => Some(self.raw_ok(b, raw, DWORD)),
@@ -413,6 +449,11 @@ impl<'a> Emitter<'a> {
 
     /// Whether the whole `bytes`-byte access is in range (`None`: always).
     pub(super) fn whole_ok(&mut self, b: &mut Builder, bound: &mut Bound, bytes: u32) -> Option<Id> {
+        let ok = self.whole_ok_strict(b, bound, bytes)?;
+        Some(self.or_loose(b, bound.loose, ok))
+    }
+
+    fn whole_ok_strict(&mut self, b: &mut Builder, bound: &mut Bound, bytes: u32) -> Option<Id> {
         let raw = match bound.raw.as_mut() {
             Some(raw) => {
                 let mut r = *raw;
@@ -485,7 +526,7 @@ impl<'a> Emitter<'a> {
                 Raw::Dyn { rel: offset, len: Len::Dwords(view), in0, rem: None }
             }
         };
-        let mut bound = Bound { all: None, raw: Some(raw) };
+        let mut bound = Bound { all: None, raw: Some(raw), loose: None };
         let first = self.dword_ok(b, &mut bound, 0);
         let base = if self.view_direct() {
             // One bound for both: the descriptor's range and the guard range (no guard call).
