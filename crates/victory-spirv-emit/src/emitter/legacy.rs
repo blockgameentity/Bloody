@@ -52,13 +52,19 @@ impl<'a> Emitter<'a> {
 
     /// `v_mul_legacy_f32` with the VOP3 output modifier and clamp.
     pub(super) fn legacy_mul(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
-        let f32_ = self.types.f32_;
-        let bool_ = self.types.bool_;
         let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
         let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
         finite::count(0);
         let lift = self.lift_for(inst, v);
-        let out = if lift == Lift::No {
+        let out = self.legacy_product(b, a, c, lift);
+        self.output_modifier(b, out, v)
+    }
+
+    /// The DX9 product of `a` and `c` (`+0.0` when either is zero), by what `finite` proved.
+    fn legacy_product(&mut self, b: &mut Builder, a: Id, c: Id, lift: Lift) -> Id {
+        let f32_ = self.types.f32_;
+        let bool_ = self.types.bool_;
+        if lift == Lift::No {
             let zero = b.constant_f32(0.0);
             let a_zero = self.flushed_zero(b, a);
             let c_zero = self.flushed_zero(b, c);
@@ -71,11 +77,11 @@ impl<'a> Emitter<'a> {
             // The console rounds the product on its own: `fmul` is decorated
             // `NoContraction` by the builder, so no driver fuses it with an add.
             if lift == Lift::AddZero { self.add_plus_zero(b, product) } else { product }
-        };
-        self.output_modifier(b, out, v)
+        }
     }
 
-    /// `v_mad_legacy_f32`: `a * c + d` fused, `0 + d` when a factor is zero.
+    /// `v_mad_legacy_f32`: the legacy product rounded on its own, then the add (RDNA's MAD is not
+    /// fused, `VICTORY_MAD_UNFUSED`); with `=0`, `a * c + d` fused, `0 + d` when a factor is zero.
     pub(super) fn legacy_mad(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
         let bool_ = self.types.bool_;
@@ -87,6 +93,14 @@ impl<'a> Emitter<'a> {
         };
         finite::count(2);
         let lift = self.lift_for(inst, v);
+        if super::mad_unfused::enabled() {
+            let product = self.legacy_product(b, a, c, lift);
+            if lift != Lift::No {
+                finite::count(3);
+            }
+            let out = b.fadd(f32_, product, d);
+            return self.output_modifier(b, out, v);
+        }
         let out = if lift == Lift::No {
             let zero = b.constant_f32(0.0);
             let a_zero = self.flushed_zero(b, a);

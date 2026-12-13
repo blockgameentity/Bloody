@@ -76,3 +76,19 @@ checks every `was` word against the archive and validates the patched translatio
   `s_load_dwordx8` at a slot start: synthesise the T# width/height/levels words from the image's
   shape. That needs the shape in the slot (the stamp has it at `+24`'s dimension tag only).
 - **Mesh records as one dimension**: see `CS_CalcChunkOffsets` above.
+
+## Semantics compared against vodka HEAD 1891845 (2026-12-13)
+
+Source: vodka (D3D12 port of the same title, GPL-3.0), `crates/larp-shader/src/emit/`. Ported behaviour
+carries their attribution in the file headers. Full notes: the session's `vodka-semantics.md`.
+
+| topic | vodka | ours | status |
+|---|---|---|---|
+| `v_mad_f32`, `v_madak/madmk`, `v_mad_legacy` | two roundings (`lower.rs` mad arms; CHANGELOG "Release Polish": EQUAL-depth z-fighting) | was `Fma` (one rounding), contradicting `victory-isa-ref` `VMadF32`. **Now unfused** (`emitter/mad_unfused.rs`, `VICTORY_MAD_UNFUSED`, keyed, `=0` old). Census: 893 CS/4920 PS/169 VS programs hold `v_mad_f32`, 4149 PS `v_mad_legacy_f32`. | a (CPU-proved vs isa-ref) |
+| MODE round bits 3:2 = 3 (f16/f64 toward zero), 390 pixel programs | `round16` dataflow over `s_setreg MODE`, f16 narrowing truncates | ignored. **Now tracked** (`emitter/round16.rs`, `VICTORY_MODE_ROUND`, keyed, `=0` old); `v_cvt_f16_f32`/`pk` paths truncate where the site's mode is 3. | a for the cvt paths, b for `fma_mix` lo/hi and interp results (not covered) |
+| `v_interp_p2_f16` op_sel[3] / clamp / omod (`interphigh.rs`, default live) | omod then clamp before the one f16 rounding; op_sel[3] picks the written half, the other is kept | `interp.rs` stores a plain f32 and ignores these (4776 PS programs hold `v_interp_p2_f16`) | **not ported, open**: check on a GPU frame whether any program uses op_sel[3] or clamp |
+| per-stage loop limit (128 PS / 256 VS+MS / 4096 CS; counted loops exempt) | a shortcut, not console behaviour | `VICTORY_LOOP_LIMIT` 65535 bound, total factor 4 | not ported (not console-correct); no per-hash rule for lightAtlas, `PS_Textured_Eight`, `CS_Primary_Shade`, `CS_IrradianceCache_ShadeVerify` exists in vodka: they rely on null views reading 0 (= our `VICTORY_UNTAGGED=zero`) and the limits above |
+| `helper_reads_own`, reflection `TemporalResolve`/`SpatialFilter` quality patches, `LDS_BYTES` | their lowering faults and quality choices | | c (not applicable) |
+
+Re-warm: yes. Both switches change the SPIR-V of every program with a `v_mad*` or a MODE write, and any
+emitter edit changes the translator fingerprint anyway.

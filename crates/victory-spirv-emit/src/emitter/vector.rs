@@ -291,7 +291,12 @@ impl<'a> Emitter<'a> {
                 // which is why every module with a fused multiply-add in it
                 // failed `spirv-val` with "End of input reached while
                 // decoding OpGroupAsyncCopy".
-                let out = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
+                let out = if super::mad_unfused::is_unfused_mad(name) {
+                    // RDNA's MAD rounds the product on its own (`mad_unfused.rs`).
+                    self.mad_separate(b, a, c, d)
+                } else {
+                    self.glsl(b, f32_, Glsl::Fma, &[a, c, d])
+                };
                 self.output_modifier(b, out, &v)?
             }
             "v_mac_f32" => {

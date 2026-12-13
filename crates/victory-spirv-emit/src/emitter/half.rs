@@ -241,8 +241,22 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    /// Two singles as two halves of one `u32`, `low` in the low half.
+    /// Two singles as two halves of one `u32`, `low` in the low half, rounded as the console's `MODE`
+    /// says at this instruction (`round16.rs`: toward zero where the program set it, else nearest even).
     pub(super) fn pack_halves(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
+        if !self.rounds_16_toward_zero() {
+            return self.pack_halves_rne(b, low, high);
+        }
+        let u32_ = self.types.u32_;
+        let lo = self.half_rtz_of_f32(b, low);
+        let hi = self.half_rtz_of_f32(b, high);
+        let sixteen = b.constant_u32(16);
+        let hi = b.shift_left(u32_, hi, sixteen);
+        b.bitwise_or(u32_, lo, hi)
+    }
+
+    /// Two singles as two halves of one `u32`, rounded to nearest even (`PackHalf2x16`).
+    fn pack_halves_rne(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
         let pair = b.composite_construct(self.types.f32_2, &[low, high]);
         self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair])
     }
@@ -256,7 +270,8 @@ impl<'a> Emitter<'a> {
     /// A single rounded toward zero to a half in the low 16 bits of a `u32`.
     fn half_rtz_of_f32(&mut self, b: &mut Builder, value: Id) -> Id {
         let (f32_, u32_, bool_) = (self.types.f32_, self.types.u32_, self.types.bool_);
-        let h = self.half_of_f32(b, value);
+        let zero = b.constant_f32(0.0);
+        let h = self.pack_halves_rne(b, value, zero);
         let back = self.unpack_half(b, h);
         let abs_back = self.glsl(b, f32_, Glsl::FAbs, &[back]);
         let abs_val = self.glsl(b, f32_, Glsl::FAbs, &[value]);

@@ -233,8 +233,8 @@ fn lifted_mads_match_the_expansion_and_fma() {
                     let got = run_emitted(&prog);
                     let plain = local_counts()[3] - before[3] == 1;
                     let fd = f32::from_bits(d);
-                    // The legacy mad: `0 + d` when a factor is zero, else fused.
-                    let want = if fa == 0.0 || fc == 0.0 { 0.0 + fd } else { fa.mul_add(fc, fd) };
+                    // The legacy mad: `0 + d` when a factor is zero, else the product rounded, then the add (RDNA's MAD is not fused).
+                    let want = if fa == 0.0 || fc == 0.0 { 0.0 + fd } else { fa * fc + fd };
                     lifted += usize::from(plain);
                     if !float_bits_eq(got, want.to_bits()) {
                         bad.push(format!("{a:?} * {c:?} + {d:#x} plain={plain}: got {got:#x} want {:#x}", want.to_bits()));
@@ -350,7 +350,7 @@ fn wide_lift_mads_match_the_legacy_mad() {
                     let got = run_emitted(&prog);
                     lifted += usize::from(local_counts()[3] - before[3] == 1);
                     let fd = f32::from_bits(d);
-                    let want = if fa == 0.0 || fc == 0.0 { 0.0 + fd } else { fa.mul_add(fc, fd) };
+                    let want = if fa == 0.0 || fc == 0.0 { 0.0 + fd } else { fa * fc + fd };
                     if !underflows(fa, fc) && !float_bits_eq(got, want.to_bits()) {
                         bad.push(format!("{a:?} * {c:?} + {d:#x}: got {got:#x} want {:#x}", want.to_bits()));
                     }

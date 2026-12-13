@@ -9,6 +9,7 @@
 mod archive;
 mod float_env;
 mod tests_float_mode;
+mod tests_vodka_semantics;
 mod fake;
 mod knobs;
 mod mesh;
