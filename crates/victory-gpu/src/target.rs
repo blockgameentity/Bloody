@@ -105,6 +105,7 @@ pub(crate) use inplace::{
     enabled as remake_in_place_enabled, mark_pending as mark_remake_pending, remake as remake_in_place,
     take_pending as take_remake_pending,
 };
+mod content_hash;
 mod dirty;
 /// Benches: marks `keys` dirty / forgets them, and picks the filter mode (`dirty::TEST_MODE`).
 #[cfg(test)]

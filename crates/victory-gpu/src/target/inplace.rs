@@ -32,7 +32,10 @@ use crate::resource::ResourceDesc;
 /// `VICTORY_REMAKE_IN_PLACE=1` turns it on.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAKE_IN_PLACE").is_some_and(|v| v == "1"))
+    // Its first barrier covers the graphics queue only: not with a compute lane that may sample the image.
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_REMAKE_IN_PLACE").is_some_and(|v| v == "1") && !crate::record::submit2::async_compute_enabled()
+    })
 }
 
 /// Keys whose cached bind found them stale and left the image for a worker to

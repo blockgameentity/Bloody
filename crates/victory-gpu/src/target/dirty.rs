@@ -33,6 +33,8 @@ struct Mark {
     last_ms: u64,
     first_frame: u64,
     last_frame: u64,
+    /// Bumped by every mark: a check that found the bytes unchanged drops the mark only if no write came since.
+    seq: u64,
 }
 
 static DIRTY: Mutex<Option<HashMap<usize, Mark>>> = Mutex::new(None);
@@ -51,6 +53,7 @@ static BITS: [AtomicU64; FILTER_BUCKETS / 64] = [const { AtomicU64::new(0) }; FI
 static LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("dirty");
 static MADE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static MARKS: AtomicU64 = AtomicU64::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -150,10 +153,11 @@ pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u6
                 let m = e.get_mut();
                 m.last_ms = now;
                 m.last_frame = frame;
+                m.seq = SEQ.fetch_add(1, Relaxed);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 filter_add(key);
-                e.insert(Mark { first_ms: now, last_ms: now, first_frame: frame, last_frame: frame });
+                e.insert(Mark { first_ms: now, last_ms: now, first_frame: frame, last_frame: frame, seq: SEQ.fetch_add(1, Relaxed) });
             }
         }
     }
@@ -218,6 +222,38 @@ pub(super) fn abandoned(max_frame: u64) -> Vec<usize> {
         .filter(|(_, m)| if by_last { m.last_frame } else { m.first_frame } <= max_frame)
         .map(|(&k, _)| k)
         .collect()
+}
+
+/// [`abandoned`] with each mark's last write frame and sequence number.
+pub(super) fn abandoned_marks(max_frame: u64) -> Vec<(usize, u64, u64)> {
+    if !ANY.load(Acquire) {
+        return Vec::new();
+    }
+    let guard = DIRTY.lock();
+    let Some(map) = guard.as_ref() else { return Vec::new() };
+    let by_last = quiet_frames_enabled();
+    map.iter()
+        .filter(|(_, m)| if by_last { m.last_frame } else { m.first_frame } <= max_frame)
+        .map(|(&k, m)| (k, m.last_frame, m.seq))
+        .collect()
+}
+
+/// Drops the mark of `key` if no write marked it again since `seq` was read.
+pub(super) fn forget_if_quiet(key: usize, seq: u64) -> bool {
+    if !ANY.load(Acquire) {
+        return false;
+    }
+    let mut guard = DIRTY.lock();
+    let Some(map) = guard.as_mut() else { return false };
+    if map.get(&key).is_none_or(|m| m.seq != seq) {
+        return false;
+    }
+    map.remove(&key);
+    filter_sub(key);
+    if map.is_empty() {
+        ANY.store(false, Release);
+    }
+    true
 }
 
 pub(super) fn forget(key: usize) {
