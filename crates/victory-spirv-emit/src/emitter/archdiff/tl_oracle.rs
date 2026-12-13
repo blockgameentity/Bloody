@@ -145,7 +145,8 @@ fn tl_oracle() {
         let slot = off / 32;
         let kinds = u.kinds.iter().cloned().collect::<Vec<_>>().join(", ");
         let desc_at = table_base(*rt) + u64::from(*off);
-        let is_image = u.kinds.iter().any(|k| k.starts_with("image"));
+        // A slot read by a buffer op too is a buffer (the census attributes a neighbouring sampler load to it).
+        let is_image = u.kinds.iter().any(|k| k.starts_with("image")) && !u.kinds.iter().any(|k| k.contains("buffer_load"));
         if is_image {
             let found = images.iter().rev().find(|i| i.root == *rt && i.slot == slot && i.raw.exists());
             match found {
@@ -247,7 +248,8 @@ fn tl_oracle() {
         let f = |c: &Option<u32>| c.map_or(f32::NAN, f32::from_bits);
         let mrt0 = by_lane.get(&l).and_then(|v| v.iter().find(|(t, _)| *t == 0)).map(|(_, c)| c.iter().map(f).collect::<Vec<_>>());
         let dumped = lit.as_ref().and_then(|(raw, w)| lit_at(raw, *w, px, py));
-        println!("{l:4}  ({px:4},{py:4})  {mrt0:.4?}  {dumped:.4?}");
+        let sci = |v: &Option<Vec<f32>>| v.as_ref().map(|c| c.iter().map(|x| format!("{x:.3e}")).collect::<Vec<_>>().join(" "));
+        println!("{l:4}  ({px:4},{py:4})  native {}  dumped {}", sci(&mrt0).unwrap_or_default(), sci(&dumped.map(|d| d.to_vec())).unwrap_or_default());
     }
 }
 

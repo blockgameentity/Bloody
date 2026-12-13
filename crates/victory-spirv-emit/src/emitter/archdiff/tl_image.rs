@@ -116,6 +116,24 @@ impl Native<'_> {
         if self.wave.exec >> self.lane & 1 == 0 {
             return Ok(true);
         }
+        // `ARCHDIFF_TL_GRID=<layer 0>:<other layers>` (hex u32 words; `<layer 0>:<layer>:<mask>` = only that layer): the light-cluster 3D grid (t1+0x140), which
+        // no dump holds yet, as one value for every cell: layer 0 = `min | max << 16` of the cell's mask layers
+        // (`-1` = no lights), layer z >= 1 = the mask of lights (bit b of layer z = light (z - 1) * 32 + b).
+        if *dim & 7 == 2 && name.starts_with("image_load") && let Ok(spec) = std::env::var("ARCHDIFF_TL_GRID") {
+            let words: Vec<u32> = spec.split(':').filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()).collect();
+            if let Some((first, zsel, rest)) = match words[..] { [f, r] => Some((f, None, r)), [f, z, r] => Some((f, Some(z), r)), _ => None } {
+                let z = match addr.as_slice() {
+                    [Operand::Vector { reg: r, .. }] => self.read(&Operand::Vector { reg: r.wrapping_add(2), dwords: 1 })?,
+                    [_, _, third, ..] => self.read(third)?,
+                    _ => return Ok(false),
+                };
+                if self.wave.exec >> self.lane & 1 != 0 {
+                    self.write32(&Operand::Vector { reg: *reg, dwords: 1 }, if z == 0 { first } else if zsel.is_none_or(|s| s == z) { rest } else { 0 })?;
+                }
+                note("grid seeded");
+                return Ok(true);
+            }
+        }
         if !matches!(*dim & 7, 1 | 5) {
             note(format!("unmodelled: {name} dim {dim}"));
             return Ok(false);
