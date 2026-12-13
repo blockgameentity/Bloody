@@ -157,3 +157,12 @@ fn auto_keeps_the_table_base_when_the_table_is_a_root_descriptor() {
     assert_eq!(build(Mode::Auto, RootType::Descriptor), build(Mode::Table, RootType::Descriptor));
     assert_ne!(build(Mode::Auto, RootType::Descriptor), build(Mode::Zero, RootType::Descriptor));
 }
+
+#[test]
+fn auto_is_zero_for_a_bindless_heap_root_too() {
+    // b27: the PS_Textured_Eight family declares a SamplerHeap parameter; `auto` kept `table` for it.
+    for root in [RootType::ResourceHeap, RootType::SamplerHeap] {
+        assert_eq!(build(Mode::Auto, root), build(Mode::Zero, root), "{root:?}");
+        assert_ne!(build(Mode::Auto, root), build(Mode::Table, root), "{root:?}");
+    }
+}

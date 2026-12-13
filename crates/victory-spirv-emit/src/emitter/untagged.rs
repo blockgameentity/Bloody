@@ -13,7 +13,8 @@
 //! - `zero`: no base. The shader reads the console's answer for an unbound buffer (0) and a
 //!   store is discarded.
 //! - `auto`: `zero` when every table access of the program goes through a root parameter the root
-//!   signature declares a descriptor table (`RootType::Table` or `ResourceHeap` (SM 6.6 bindless; the heap slot of a view the title made through the API too): its slots are views the title made
+//!   signature declares a descriptor table (`RootType::Table`, `SamplerHeap` (b27: the `PS_Textured_Eight` family
+//!   has one and `auto` kept `table` for it) or `ResourceHeap` (SM 6.6 bindless; the heap slot of a view the title made through the API too): its slots are views the title made
 //!   through the API, so an untagged one was never written or was freed and the console reads a null
 //!   V#), else `table` (a root descriptor, a register address or an unknown parameter may be a direct
 //!   buffer). Decided per program, so the helpers need no extra argument.
@@ -72,7 +73,7 @@ impl Emitter<'_> {
     fn all_table_accesses_are_root_tables(&self) -> bool {
         use super::memory::{AccessBase, first_access_base};
         let bad = self.res.descriptors.iter().find_map(|d| match first_access_base(&d.source, &self.res.scalar) {
-            Some(AccessBase::Table(a)) if a.register.is_some() || self.program.layout.get(a.param).is_none_or(|p| !matches!(p.root, RootType::Table | RootType::ResourceHeap)) => Some(a),
+            Some(AccessBase::Table(a)) if a.register.is_some() || self.program.layout.get(a.param).is_none_or(|p| !matches!(p.root, RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => Some(a),
             _ => None,
         });
         if let Some(a) = bad {
