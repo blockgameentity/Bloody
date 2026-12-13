@@ -16,11 +16,10 @@ const PROGRAMS: [&str; 2] = ["fdf8e3c65718362c", "8abddb04204f3383"];
 fn bounded_calls(module: &[u8]) -> usize {
     let list = parse(module).expect("it parses");
     let name = victory_spirv::module::literal_string("resolve_table_bounded");
-    let Some(id) = list.iter().find(|i| i.op == Op::Name as u32 && i.operands()[1..] == name[..]).map(|i| i.operands()[0])
-    else {
-        return 0;
-    };
-    list.iter().filter(|i| i.op == Op::FunctionCall as u32 && i.operands()[2] == id).count()
+    // Every function of that name: `VICTORY_GUARD_INLINE_LOOPS` adds `Inline` copies under it.
+    let ids: Vec<u32> =
+        list.iter().filter(|i| i.op == Op::Name as u32 && i.operands()[1..] == name[..]).map(|i| i.operands()[0]).collect();
+    list.iter().filter(|i| i.op == Op::FunctionCall as u32 && ids.contains(&i.operands()[2])).count()
 }
 
 fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
