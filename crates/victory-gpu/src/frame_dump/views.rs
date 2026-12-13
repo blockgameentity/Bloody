@@ -28,6 +28,16 @@ fn spec() -> &'static Option<Vec<String>> {
     })
 }
 
+/// `VICTORY_DUMP_VIEWS_RAW=<slot,...|all>`: slots whose raw words, record, write history (create / copy
+/// source / stamp route) and heap twins are printed under their `[VIEWS]` line (`desc_trace`).
+fn raw_wanted(slot: u64) -> bool {
+    static RAW: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = RAW.get_or_init(|| {
+        std::env::var("VICTORY_DUMP_VIEWS_RAW").map(|v| v.split(',').map(|s| s.trim().to_owned()).collect()).unwrap_or_default()
+    });
+    list.iter().any(|s| s == "all" || s.parse::<u64>().is_ok_and(|n| n == slot))
+}
+
 /// Whether the pipeline labelled `label` is one `VICTORY_DUMP_VIEWS` asks for.
 pub(super) fn wanted(label: &str) -> bool {
     match spec() {
@@ -76,7 +86,13 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             // An image view's word 6 is the shader's slot encoding, not a stride.
             if let Some(v) = crate::img_dump::image_view(at) {
                 let _ = writeln!(out, "      table{t}+{:#x} slot {i}: {}", i * 32, v.describe());
+                if raw_wanted(i) {
+                    let _ = writeln!(out, "{}", crate::desc_trace::describe(at));
+                }
                 continue;
+            }
+            if raw_wanted(i) {
+                let _ = writeln!(out, "      table{t}+{:#x} slot {i} (not an image view):\n{}", i * 32, crate::desc_trace::describe(at));
             }
             let (host, full) = host_and_full(crate::descriptor::view(at));
             let dev = u64::from(w[4]) | (u64::from(w[5]) << 32);

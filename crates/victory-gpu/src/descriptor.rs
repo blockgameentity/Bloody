@@ -681,7 +681,16 @@ fn record(handle: u64, view: View) {
     }
     // A sampler slot is 16 bytes (`increment`): `+28` is the next sampler's.
     let resource_slot = !matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    let name = match &view {
+        View::Shader(..) => "srv",
+        View::Unordered(..) => "uav",
+        View::Placed(false, ..) => "placed_srv",
+        View::Placed(true, ..) => "placed_uav",
+        View::Constant(..) => "cbv",
+        _ => "other",
+    };
     let [i, generation] = words_for(view);
+    crate::desc_trace::note_create(handle, name, [i, generation]);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     if resource_slot {
@@ -991,6 +1000,9 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
     };
     let len = u64::from(count) * step;
     crate::list::heap_roots::wrote(dst, count);
+    if src != 0 {
+        crate::desc_trace::note_copy(dst, src, count, step);
+    }
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         // SAFETY: as above.

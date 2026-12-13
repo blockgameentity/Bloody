@@ -230,6 +230,19 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
 /// Stamps one 32-byte descriptor slot if it still carries `expected` (when
 /// given) and remains unchanged across resource resolution.
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
+    let stamp = stamp_slot_inner(slot_addr, expected);
+    if crate::desc_trace::enabled() {
+        crate::desc_trace::note_stamp(slot_addr, ROUTE.with(|r| r.replace("full")));
+    }
+    stamp
+}
+
+thread_local! {
+    /// How the last stamp of this thread was answered (`desc_trace`): `memo` or the whole way.
+    static ROUTE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("full") };
+}
+
+fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
     let Some(words) = crate::descriptor::record_at(slot_addr) else {
@@ -243,6 +256,7 @@ pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Sta
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
     if let Some(stamp) = super::stamp_memo::hit(slot_addr, words) {
+        ROUTE.with(|r| r.set("memo"));
         return stamp;
     }
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
