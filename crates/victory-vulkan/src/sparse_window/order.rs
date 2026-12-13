@@ -61,6 +61,14 @@ impl Unbinds {
         ready.into_iter().map(|(o, _)| o).collect()
     }
 
+    /// Takes `owner`'s pending release out of the queue, answering its mark: the memory is about to be
+    /// bound again, so the old pages must go first (the caller unbinds them after that mark) or the
+    /// deferred release would later unbind the new pages.
+    pub fn take(&mut self, owner: u64) -> Option<Mark> {
+        let i = self.list.iter().position(|(o, _)| *o == owner)?;
+        Some(self.list.remove(i).1)
+    }
+
     /// Forgets `owner` (its memory is being freed: a handle may be reused).
     pub fn forget(&mut self, owner: u64) {
         self.list.retain(|(o, _)| *o != owner);
@@ -166,6 +174,15 @@ mod tests {
         assert_eq!(u.take_ready([9, 1]), Vec::<u64>::new());
         assert_eq!(u.take_ready([9, 2]), vec![8]);
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn a_rebound_owner_takes_its_pending_release_out_so_it_cannot_unbind_the_new_pages() {
+        let mut u = Unbinds::default();
+        u.push(7, [5, 2]);
+        assert_eq!(u.take(7), Some([5, 2]));
+        assert_eq!(u.take(7), None);
+        assert!(u.take_ready([99, 99]).is_empty(), "nothing left to unbind later");
     }
 
     #[test]
