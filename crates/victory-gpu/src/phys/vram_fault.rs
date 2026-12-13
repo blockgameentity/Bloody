@@ -151,6 +151,9 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
                     // The chunk may have gone home while we copied: the view is then plain memory.
                     if chunk.as_ref().is_some_and(|c| !c.dead.load(std::sync::atomic::Ordering::SeqCst)) {
                         book.note_snapshot(&s);
+                        if let Some(c) = chunk.as_ref().filter(|_| super::vram_punch::enabled()) {
+                            c.punch.lock().noted(s.off, s.len);
+                        }
                     }
                     bump(25, 1);
                     bump(26, s.len);

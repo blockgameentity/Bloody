@@ -249,6 +249,7 @@ pub(super) fn start_tick() {
 /// Once a second: chunks of freed backings go; under driver pressure the coldest chunk goes home.
 fn tick() {
     let Ok(cfg) = config() else { return };
+    let mut punch_chunks = Vec::new();
     let mut book = lock(Site::Tick);
     book.tick = crate::frame::current();
     // Placements that never took this lock (`vram_place::fast`) report their frame here.
@@ -266,6 +267,12 @@ fn tick() {
         if super::vram_host::rearm(&snaps).is_err() {
             // Left readable: a later read sees the old copy, a write still faults (read-only).
             bump(28, 1);
+        } else if super::vram_punch::enabled() {
+            // Under the book's lock, as `note_snapshot` is: every noted snapshot is in `snaps`.
+            for (key, _, c) in book.chunk_list() {
+                c.punch.lock().rearmed();
+                punch_chunks.push((key.1, c));
+            }
         }
     }
     victory_vulkan::budget::refresh();
@@ -282,6 +289,11 @@ fn tick() {
     }
     publish(&book);
     LIVE.store(book.len() as u64, Relaxed);
+    drop(book);
+    // Outside the book's lock: the punch only tries the chunk's gate and the writers' lock.
+    for (start, c) in punch_chunks {
+        c.punch_rearmed(start);
+    }
 }
 
 /// `(name, value)` for `phys.vram.*`.
@@ -302,6 +314,7 @@ pub(crate) fn counts() -> Vec<(String, u64)> {
         .collect();
     let cfg = CFG.get().copied();
     super::vram_lock::counts(&mut out);
+    super::vram_punch::counts(&mut out);
     out.push(("vram.enabled".into(), u64::from(matches!(cfg, Some(Ok(_))))));
     out.push(("vram.off_reason".into(), cfg.and_then(|c| c.err()).map_or(0, Off::code)));
     out.push(("vram.budget_bytes".into(), cfg.and_then(|c| c.ok()).map_or(0, |c| c.budget)));

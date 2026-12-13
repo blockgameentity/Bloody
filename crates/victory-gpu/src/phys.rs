@@ -319,6 +319,7 @@ mod vram_fault;
 mod vram_host;
 mod vram_lock;
 mod vram_place;
+pub(crate) mod vram_punch;
 mod vram_ready;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
