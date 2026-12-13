@@ -64,7 +64,72 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     // in a skip-free region runs for all lanes: the BatchCull kernels took
     // 250-390 ms a dispatch), `=refused` keeps the old default.
     let mode = std::env::var("VICTORY_LANE_EXACT").unwrap_or_default();
-    shape && (FORCED.with(|f| f.get()) || mode == "all" || (mode != "refused" && loop_free(ir)))
+    shape && (FORCED.with(|f| f.get()) || mode == "all" || (mode != "refused" && (loop_free(ir) || loops_wanted())))
+}
+
+/// `VICTORY_LANE_EXACT_LOOPS=1` (keyed, off): a program with loops gets the exact plan too, its
+/// exchange sites judged by control dependence ([`control_uniform`]) instead of "outside every
+/// cycle". `tests_ray_chain.rs`: `CS_GenerateRayBinOffsets` (c92d, d523) is an 8-trip uniform loop
+/// around divergent inner loops; the old default gave it half-wave sums and scans.
+pub fn loops_wanted() -> bool {
+    std::env::var("VICTORY_LANE_EXACT_LOOPS").is_ok_and(|v| v == "1")
+}
+
+/// Per block: every invocation of the workgroup runs it the same number of times, in the same
+/// order among the exchanges. That holds when no divergent branch (or guarded exit) decides
+/// whether the block runs: the block is not control-dependent on one. A block postdominating a
+/// divergent loop's exit (the code after the loop) is not, so it stays a site; a block inside a
+/// loop whose back edge is uniform (`s_cmp s26, 8`) is not either. `succ`: the graph as lanes run
+/// it; `leaves[b]`: lanes may leave the program at `b` (it also reaches the exit).
+fn control_uniform(succ: &[Vec<usize>], divergent: &[bool], leaves: &[bool], reach: &[bool]) -> Vec<bool> {
+    let n = succ.len();
+    let exit = n;
+    let words = (n + 1).div_ceil(64);
+    let full = vec![u64::MAX; words];
+    let set = |s: &mut [u64], b: usize| s[b / 64] |= 1 << (b % 64);
+    let has = |s: &[u64], b: usize| s[b / 64] >> (b % 64) & 1 == 1;
+    let next = |b: usize| -> Vec<usize> {
+        let mut v = succ[b].clone();
+        if succ[b].is_empty() || leaves[b] {
+            v.push(exit);
+        }
+        v
+    };
+    let mut pdom: Vec<Vec<u64>> = vec![full; n + 1];
+    pdom[exit] = vec![0; words];
+    set(&mut pdom[exit], exit);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let mut acc: Option<Vec<u64>> = None;
+            for s in next(b) {
+                acc = Some(match acc {
+                    None => pdom[s].clone(),
+                    Some(a) => a.iter().zip(&pdom[s]).map(|(x, y)| x & y).collect(),
+                });
+            }
+            let mut mine = acc.unwrap_or_else(|| vec![0; words]);
+            set(&mut mine, b);
+            if mine != pdom[b] {
+                pdom[b] = mine;
+                changed = true;
+            }
+        }
+    }
+    (0..n)
+        .map(|blk| {
+            reach[blk]
+                && !leaves[blk]
+                && (0..n).all(|x| {
+                    // `blk` is control-dependent on `x`: it postdominates a successor of `x`
+                    // and does not strictly postdominate `x` itself.
+                    !(divergent[x] || leaves[x])
+                        || (has(&pdom[x], blk) && blk != x)
+                        || !next(x).iter().any(|&s| has(&pdom[s], blk))
+                })
+        })
+        .collect()
 }
 
 /// Whether no block of `ir` is on a cycle.
@@ -170,14 +235,35 @@ impl LaneXchg {
             }
             false
         };
-        let uniform = (0..n)
-            .map(|blk| {
-                reach[blk]
-                    && !cyc[blk]
-                    && !early[blk]
-                    && (0..n).all(|x| !divergent[x] || x == blk || !reaches(x, blk) || !escapes(x, blk))
-            })
-            .collect();
+        let uniform: Vec<bool> = if loops_wanted() {
+            control_uniform(&succ, &divergent, &early, &reach)
+        } else {
+            (0..n)
+                .map(|blk| {
+                    reach[blk]
+                        && !cyc[blk]
+                        && !early[blk]
+                        && (0..n).all(|x| !divergent[x] || x == blk || !reaches(x, blk) || !escapes(x, blk))
+                })
+                .collect()
+        };
+        // `VICTORY_LANE_EXACT_TRACE=1`: why each block is or is not a uniform point (census aid).
+        if std::env::var_os("VICTORY_LANE_EXACT_TRACE").is_some() {
+            for blk in 0..n {
+                let blockers: Vec<usize> =
+                    (0..n).filter(|&x| divergent[x] && x != blk && reaches(x, blk) && escapes(x, blk)).collect();
+                eprintln!(
+                    "lane-exact block {blk} @{:#x}: uniform={} reach={} cyc={} early={} blocked-by {:?} (offsets {:?})",
+                    ir.blocks[blk].offset,
+                    uniform[blk],
+                    reach[blk],
+                    cyc[blk],
+                    early[blk],
+                    blockers,
+                    blockers.iter().map(|&x| format!("{:#x}", ir.blocks[x].offset)).collect::<Vec<_>>()
+                );
+            }
+        }
         Self { size: Some(wave::CONSOLE_WAVE), uniform, exact: true, banks: banks_enabled(), ..Self::default() }
     }
 }
@@ -255,5 +341,41 @@ impl super::Emitter<'_> {
         }
         self.emit_workgroup_lds_barrier(b);
         Some([b.load(u32_, holds[0]), b.load(u32_, holds[1])])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::control_uniform;
+
+    /// `CS_GenerateRayBinOffsets` in miniature: an outer loop with a uniform back edge (3 -> 1)
+    /// around a site (1) and a divergent inner loop (2 -> 2).
+    #[test]
+    fn a_site_in_a_uniform_loop_is_a_site_and_a_divergent_loop_is_not() {
+        let succ = vec![vec![1], vec![2], vec![2, 3], vec![1, 4], vec![]];
+        let divergent = [false, false, true, false, false];
+        let leaves = [false; 5];
+        let reach = [true; 5];
+        let got = control_uniform(&succ, &divergent, &leaves, &reach);
+        // The inner loop's blocks are not sites; the site before it, the join after it and the
+        // outer loop's own branch are.
+        assert_eq!(got, vec![true, true, false, true, true]);
+    }
+
+    /// A divergent back edge on the outer loop makes the whole body per-lane.
+    #[test]
+    fn a_divergent_outer_loop_has_no_sites() {
+        let succ = vec![vec![1], vec![2], vec![1, 3], vec![]];
+        let got = control_uniform(&succ, &[false, false, true, false], &[false; 4], &[true; 4]);
+        assert_eq!(got, vec![true, false, false, true]);
+    }
+
+    /// A guarded exit (some lanes leave) makes every block after it per-lane.
+    #[test]
+    fn a_guarded_exit_ends_the_sites() {
+        let succ = vec![vec![1], vec![2], vec![3], vec![]];
+        let leaves = [false, true, false, false];
+        let got = control_uniform(&succ, &[false, true, false, false], &leaves, &[true; 4]);
+        assert_eq!(got, vec![true, false, false, false]);
     }
 }

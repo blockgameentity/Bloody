@@ -65,6 +65,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LIFT_UDIV",
     "VICTORY_LANE_XCHG",
     "VICTORY_LANE_EXACT",
+    "VICTORY_LANE_EXACT_LOOPS",
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
