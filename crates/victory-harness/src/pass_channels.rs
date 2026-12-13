@@ -141,6 +141,9 @@ fn names_blue_alpha(format: &str) -> (bool, bool) {
 
 /// Alpha coverage below which an RGB-black target is bars or a mask, not a lost colour.
 const ALPHA_ONLY_MIN_PCT: f64 = 25.0;
+/// Mean alpha above this fraction of the peak means a mostly opaque black target (b14 #108/#109,
+/// `PS_GaussianPyramidAnalysis` of a black input: mean alpha 245 of 255): empty, not alpha-only.
+const ALPHA_ONLY_MAX_MEAN: f64 = 0.9;
 
 /// The defects of one row from its channels and its NaN/Inf counts.
 pub fn defects(row: &Row) -> Vec<Defect> {
@@ -153,7 +156,10 @@ pub fn defects(row: &Row) -> Vec<Defect> {
         }
         // A pass that only draws opaque black bars (b13 #108 `PS_BlitDiffuse`: letterbox quads,
         // vertex colour 0/0/0/1, alpha on 11 % of the frame) is right, not alpha-only.
-        if alpha && (r | g | b) == 0 && a > 0 && ch.alpha_varies && ch.alpha_pct >= ALPHA_ONLY_MIN_PCT {
+        if alpha && (r | g | b) == 0 && a > 0 && ch.alpha_varies
+            && ch.alpha_pct >= ALPHA_ONLY_MIN_PCT
+            && ch.mean[3] <= ALPHA_ONLY_MAX_MEAN * f64::from(a)
+        {
             out.push(Defect::AlphaOnly);
         }
         if frame_sized(row.w, row.h) && ch.constant && (r | g | b) != 0 {
@@ -215,6 +221,12 @@ mod tests {
         let mut bars = vec![0u8; 8 * 4];
         bars[3] = 255;
         assert!(defects(&row("R8G8B8A8_UNORM", Some(Channels::of_rgba(&bars)))).is_empty());
+        // Black with alpha 255 on 96 % of pixels (2-bit alpha steps) is opaque black.
+        let mut mostly = vec![0u8; 100 * 4];
+        for i in 0..100 {
+            mostly[i * 4 + 3] = if i < 4 { 170 } else { 255 };
+        }
+        assert!(defects(&row("A2B10G10R10_UNORM", Some(Channels::of_rgba(&mostly)))).is_empty());
         // Opaque black is empty, not alpha-only.
         let black = Channels::of_rgba(&[0, 0, 0, 255, 0, 0, 0, 255]);
         assert!(defects(&row("R8G8B8A8_UNORM", Some(black))).is_empty());

@@ -339,7 +339,10 @@ fn pass_flags(format: &str, s: &crate::target::RgbaSummary) -> String {
     if blue && r > 0 && g == 0 && b == 0 {
         flags.push("RED-ONLY");
     }
-    if alpha && (r | g | b) == 0 && a > 0 && s.min[3] != a {
+    // Same rules as the harness: coverage >= 25 % and not mostly opaque (mean alpha <= 90 % of peak).
+    let total = (u64::from(s.width) * u64::from(s.height)).max(1);
+    let wide = s.alpha_px * 4 >= total && s.sum[3] * 10 <= u64::from(a) * total * 9;
+    if alpha && (r | g | b) == 0 && a > 0 && s.min[3] != a && wide {
         flags.push("ALPHA-ONLY");
     }
     if s.width >= 1280 && s.height >= 720 && s.min == s.max && (r | g | b) != 0 {
@@ -457,7 +460,15 @@ mod tests {
         assert_eq!(pass_flags(hdr, &summary([0, 0, 0, 0], [255, 0, 0, 255], 64)), "RED-ONLY");
         // A single-channel format has no G or B to miss.
         assert_eq!(pass_flags("R16_SFLOAT", &summary([0; 4], [255, 0, 0, 0], 64)), "-");
-        assert_eq!(pass_flags(hdr, &summary([0; 4], [0, 0, 0, 200], 64)), "ALPHA-ONLY");
+        let mut al = summary([0; 4], [0, 0, 0, 200], 64);
+        (al.alpha_px, al.sum[3]) = (64 * 64 / 2, 200 * 64 * 64 / 2);
+        assert_eq!(pass_flags(hdr, &al), "ALPHA-ONLY");
+        // Mostly opaque black (b14 #108: mean alpha 245 of 255) and sparse bars are empty, not alpha-only.
+        al.max[3] = 255;
+        (al.alpha_px, al.sum[3]) = (64 * 64, 245 * 64 * 64);
+        assert_eq!(pass_flags(hdr, &al), "-");
+        (al.alpha_px, al.sum[3]) = (64 * 64 / 10, 255 * 64 * 64 / 10);
+        assert_eq!(pass_flags(hdr, &al), "-");
         // Opaque black everywhere is empty, not alpha-only.
         assert_eq!(pass_flags(hdr, &summary([0, 0, 0, 255], [0, 0, 0, 255], 64)), "-");
         assert_eq!(pass_flags("R8G8B8A8_UNORM", &summary([127; 4], [127; 4], 1280)), "CONSTANT");
