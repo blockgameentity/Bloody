@@ -243,6 +243,9 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                                 }
                             }
                         };
+                        if outcome == 0 {
+                            super::slow_list::note(&entry.format(), started.elapsed());
+                        }
                         timed.lock().push((started.elapsed().as_millis() as u64, entry_label(entry)));
                         // 0 made, 1 refused, 2 missing
                         counts[outcome].fetch_add(1, Ordering::Relaxed);

@@ -88,6 +88,7 @@ pub(crate) struct Stats {
     import_failed: AtomicU64,
     import_transient: AtomicU64,
     capture_failed: AtomicU64,
+    capture_retried: AtomicU64,
     export_failed: AtomicU64,
     key_failed: AtomicU64,
     bytes_read: AtomicU64,
@@ -186,7 +187,7 @@ fn shared(device: &Device) -> Option<&'static Shared> {
 }
 
 /// `pipeline_binary.*` counters for `counters-*.json` (zeros when off).
-pub fn counts() -> [(&'static str, u64); 14] {
+pub fn counts() -> [(&'static str, u64); 15] {
     let s = SHARED.get().and_then(Option::as_ref).map(|s| &s.stats);
     let n = |f: fn(&Stats) -> &AtomicU64| s.map_or(0, |s| f(s).load(Relaxed));
     [
@@ -198,6 +199,7 @@ pub fn counts() -> [(&'static str, u64); 14] {
         ("import_failed", n(|s| &s.import_failed)),
         ("import_transient", n(|s| &s.import_transient)),
         ("capture_failed", n(|s| &s.capture_failed)),
+        ("capture_retried", n(|s| &s.capture_retried)),
         ("export_failed", n(|s| &s.export_failed)),
         ("key_failed", n(|s| &s.key_failed)),
         ("bytes_read", n(|s| &s.bytes_read)),
@@ -334,6 +336,20 @@ fn keep_on_transient() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_BINARY_KEEP_ON_TRANSIENT").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_CAPTURE_RETRIES=<n>` (default 2, 0 = old): how many times a capture
+/// create refused for a transient driver state is asked again.
+fn capture_retries() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_CAPTURE_RETRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// Wait before capture retry `attempt` (1-based): `VICTORY_CAPTURE_RETRY_MS` (250) times it.
+fn capture_backoff(attempt: u32) -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("VICTORY_CAPTURE_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250));
+    std::time::Duration::from_millis(ms * u64::from(attempt))
+}
+
 /// Logs the reason of a store failure (it was a `debug!` nobody saw): the first
 /// eight, then powers of two (`n` is the counter just incremented).
 fn note_failure(what: &str, why: &str, n: &AtomicU64) {
@@ -353,7 +369,7 @@ pub(crate) fn flow(
     stats: &Stats,
     import: impl FnOnce(Entry, &mut dyn FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
     forget: impl FnOnce(),
-    capture: impl FnOnce(&mut dyn FnMut(*const c_void) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
+    mut capture: impl FnMut(&mut dyn FnMut(*const c_void) -> Result<Vec<vk::Pipeline>, String>) -> Result<Vec<vk::Pipeline>, String>,
     export: impl FnOnce(vk::Pipeline) -> Result<Entry, String>,
     publish: impl FnOnce(&Entry) -> Result<bool, String>,
     release: impl FnOnce(vk::Pipeline),
@@ -387,7 +403,21 @@ pub(crate) fn flow(
         Lookup::Miss => {}
     }
     stats.misses.fetch_add(1, Relaxed);
-    let captured = capture(&mut |chain| make(chain, false));
+    let mut captured = capture(&mut |chain| make(chain, false));
+    // A capture create refused for the driver's state (b14: 45 of 67 misses ended
+    // `capture_failed`, every refusal `VK_ERROR_UNKNOWN`, so those pipelines were
+    // built plainly and never stored: the next run compiled them cold again).
+    // Ask again after a short wait before giving up on the store.
+    for attempt in 1..=capture_retries() {
+        match &captured {
+            Err(why) if transient(why) => {
+                stats.capture_retried.fetch_add(1, Relaxed);
+                std::thread::sleep(capture_backoff(attempt));
+                captured = capture(&mut |chain| make(chain, false));
+            }
+            _ => break,
+        }
+    }
     let pipelines = match captured {
         Ok(pipelines) => pipelines,
         Err(why) => {

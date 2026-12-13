@@ -196,7 +196,7 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
             let Some(queue) = crate::record::shared() else { return };
             let device = queue.device();
             let Some(layout) = layout_with_sets(device, &[]) else { return };
-            let _gate = super::super::driver_gate::enter();
+            let _gate = super::super::driver_gate::enter(false);
             match linked.optimized(device, layout) {
                 Ok(better) => {
                     crate::frame_dump::register_pipeline(
