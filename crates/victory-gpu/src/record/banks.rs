@@ -29,9 +29,9 @@
 
 use super::Recorder;
 
-/// Banks wanted (`VICTORY_RING_DEPTH`), clamped to 1..=4.
+/// Banks wanted (`VICTORY_RING_DEPTH` / `VICTORY_QUEUE_OVERLAP`, `crate::overlap`), 1..=4.
 pub(super) fn depth_from_env() -> usize {
-    std::env::var("VICTORY_RING_DEPTH").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |d| d.clamp(1, 4))
+    crate::overlap::policy().depth
 }
 
 /// The first slot of `bank` for banks `width` wide.
