@@ -274,6 +274,7 @@ fn reason(error: Error) -> String {
     match &error {
         Error::Unsupported { offset, what } => format!("{what} at {offset:#x} has no SPIR-V form"),
         Error::Invalid(why) => format!("spirv-val: {why}"),
+        Error::Panicked(why) => format!("translator panic: {why}"),
         Error::Shader(e) => e.to_string(),
     }
 }

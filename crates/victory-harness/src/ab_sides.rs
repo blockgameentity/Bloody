@@ -19,6 +19,8 @@ pub struct AbOptions {
     pub sides: Vec<Side>,
     /// Do not warm (the pipelines were warmed by an earlier `--ab-warm-only`).
     pub skip_warm: bool,
+    /// Run a side whose warm failed (stalled, crashed, exited non-zero) anyway, cold.
+    pub allow_cold: bool,
     /// Warm every side, load nothing (CPU only: no GPU lock needed).
     pub warm_only: bool,
     /// Also dump pass targets (`passes.md`, for the lit-world coverage); costs frame time on both sides.
@@ -33,7 +35,7 @@ pub struct AbOptions {
 
 impl Default for AbOptions {
     fn default() -> Self {
-        AbOptions { sides: Vec::new(), skip_warm: false, warm_only: false, passes: false, need_gib: 14, max_misses: 50, ram_wait: Duration::from_secs(900) }
+        AbOptions { sides: Vec::new(), skip_warm: false, allow_cold: false, warm_only: false, passes: false, need_gib: 14, max_misses: 50, ram_wait: Duration::from_secs(900) }
     }
 }
 
@@ -167,12 +169,36 @@ pub fn card_level<'a>(lines: impl Iterator<Item = &'a str>, xid: Option<&str>, l
     None
 }
 
+/// Why a side's warm did not serve it, or `None` when it did (or nothing needed warming):
+/// an error, a stall/crash/non-zero exit (`Summary::failure`).
+pub fn warm_failure(warmed: &Result<Option<crate::warm_auto::Summary>>) -> Option<String> {
+    match warmed {
+        Err(why) => Some(format!("{why:#}")),
+        Ok(Some(s)) => s.failure().map(str::to_owned),
+        Ok(None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn names(s: &[Side]) -> Vec<&str> {
         s.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_failed_warm_is_named_and_a_good_or_absent_one_is_not() {
+        use crate::warm_auto::Summary;
+        let ok = Summary { built: 3, ..Summary::default() };
+        assert_eq!(warm_failure(&Ok(Some(ok))), None);
+        assert_eq!(warm_failure(&Ok(None)), None);
+        let cached = Summary { note: Some("1 entries, all in the built index".into()), ..Summary::default() };
+        assert_eq!(warm_failure(&Ok(Some(cached))), None);
+        let stalled = Summary { note: Some("failed: translate --warm printed nothing for 20 min".into()), ..Summary::default() };
+        assert!(warm_failure(&Ok(Some(stalled))).unwrap().contains("20 min"));
+        assert!(warm_failure(&Err(anyhow::anyhow!("no disk"))).unwrap().contains("no disk"));
+        assert!(!AbOptions::default().allow_cold, "a failed warm refuses its side unless --ab-allow-cold");
     }
 
     #[test]

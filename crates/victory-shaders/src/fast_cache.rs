@@ -492,6 +492,32 @@ pub fn execution_model(spirv: &[u8]) -> Option<u32> {
     None
 }
 
+/// Runs one translation with its program named; a panic inside it becomes
+/// `Error::Panicked("<message>")` (a refusal) instead of killing the calling
+/// worker thread, which left warms and compile lanes waiting on a dead worker
+/// (b25: a 5 h hang). `VICTORY_TRANSLATE_PANIC=1` lets the panic through (old).
+pub fn translate_guarded<T>(
+    program: &str,
+    f: impl FnOnce() -> Result<T, victory_spirv_emit::Error>,
+) -> Result<T, victory_spirv_emit::Error> {
+    let run = || victory_shader::emit::with_program(program, f);
+    if std::env::var_os("VICTORY_TRANSLATE_PANIC").is_some_and(|v| v != "0") {
+        return run();
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(r) => r,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic".to_owned());
+            tracing::warn!(program, %msg, "translator panic: the shader is refused");
+            Err(victory_spirv_emit::Error::Panicked(msg))
+        }
+    }
+}
+
 /// Returns `(entry, cache_hit)` for `container`: loads from `fast_cache` if
 /// present, otherwise translates via `victory_spirv_emit::translate` and saves.
 pub fn translate_or_cached(
@@ -504,9 +530,7 @@ pub fn translate_or_cached(
     // Named while it is translated, as the host path names it
     // (`victory_shader::emit::with_program`): traces and the one-program
     // probes (`VICTORY_FRAGMENT_TEST_ONLY`) read it.
-    let t = victory_shader::emit::with_program(&hash[..hash.len().min(16)], || {
-        victory_spirv_emit::translate(container)
-    })?;
+    let t = translate_guarded(&hash[..hash.len().min(16)], || victory_spirv_emit::translate(container))?;
     let entry = CachedSpirv {
         spirv: t.spirv,
         vertex_inputs: t.vertex_inputs,
@@ -550,6 +574,25 @@ pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, 
     })?;
     let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
     Ok((path, hit))
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_translation_is_a_refusal_not_a_dead_thread() {
+        let r: Result<(), _> = translate_guarded("abc", || panic!("index out of bounds: the len is 39 but the index is 58"));
+        let why = r.unwrap_err().to_string();
+        assert!(why.starts_with("translator panic: index out of bounds"), "{why}");
+        assert_eq!(translate_guarded("abd", || Ok(7)).unwrap(), 7, "the thread goes on");
+    }
+
+    #[test]
+    fn the_program_name_is_cleared_after_a_panic() {
+        let _ = translate_guarded::<()>("deadbeef", || panic!("x"));
+        assert_eq!(victory_shader::emit::program(), "");
+    }
 }
 
 #[cfg(test)]

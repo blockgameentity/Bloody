@@ -62,6 +62,10 @@ pub enum Error {
     /// finding). A module Vulkan refuses is not a translation.
     #[error("spirv-val: {0}")]
     Invalid(String),
+    /// The translator panicked on this program (a bug of ours, caught per
+    /// translation so one shader cannot take a warm or a compile lane down).
+    #[error("translator panic: {0}")]
+    Panicked(String),
     /// The translation stages before this one failed.
     #[error(transparent)]
     Shader(#[from] ShaderError),

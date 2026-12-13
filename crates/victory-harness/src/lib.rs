@@ -102,6 +102,7 @@ pub mod zero_pass_triage;
 pub mod blocker;
 pub mod blocker_parse;
 pub mod warm_auto;
+pub mod warm_stall;
 pub mod interrupt;
 pub mod gpu_lock;
 /// The headless setting to give a child (`1` by default unless caller exported

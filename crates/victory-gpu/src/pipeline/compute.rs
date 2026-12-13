@@ -236,6 +236,10 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return;
     };
+    let _unwind = super::unwind::RefuseOnUnwind {
+        id: super::waits::id_of(&slot),
+        set_refused: { let s = Arc::clone(&slot); move || { s.running.store(false, Ordering::Release); s.cell.set(None).is_ok() } },
+    };
     slot.running.store(true, Ordering::Release);
     let began = std::time::Instant::now();
     let built = make(&shaders, shader, lane);

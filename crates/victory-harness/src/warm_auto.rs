@@ -50,6 +50,12 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Why this warm did not serve its side (stalled, crashed, exited non-zero, printed no summary), if so.
+    pub fn failure(&self) -> Option<&str> {
+        let note = self.note.as_deref()?;
+        (note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary")).then_some(note)
+    }
+
     pub fn line(&self) -> String {
         let miss = if self.missing > 0 { format!(", {} missing a shader", self.missing) } else { String::new() };
         let note = self.note.as_ref().map_or(String::new(), |n| format!(" ({n})"));
@@ -495,11 +501,17 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
     let mut child = cmd.spawn().with_context(|| format!("running {} translate --warm", bin.display()))?;
     crate::run::adopt(&child, 0).context("putting translate --warm in its Job Object")?;
     let stdout = child.stdout.take().context("no stdout")?;
+    let began = Instant::now();
+    let last_line_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_text = std::sync::Arc::new(Mutex::new(String::new()));
+    let (seen_ms, seen_text) = (last_line_ms.clone(), last_text.clone());
     let reader = std::thread::spawn(move || {
         let mut found = None;
         let mut slow = Vec::new();
         for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
             println!("{line}");
+            seen_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            line.clone_into(&mut seen_text.lock());
             if let Some(c) = parse_build_line(&line) {
                 found = Some(c);
             }
@@ -519,6 +531,13 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
             crate::run::end(&mut child);
             let _ = child.wait();
             anyhow::bail!("translate --warm passed --max-rss {} MiB and was stopped", options.max_rss);
+        }
+        let silent = began.elapsed().saturating_sub(Duration::from_millis(last_line_ms.load(std::sync::atomic::Ordering::Relaxed)));
+        let stall = crate::warm_stall::limit();
+        if crate::warm_stall::stalled(silent, stall) {
+            crate::run::end(&mut child);
+            let _ = child.wait();
+            anyhow::bail!("{}", crate::warm_stall::message(stall.unwrap_or_default(), &last_text.lock()));
         }
         if crate::interrupt::requested().is_some() {
             crate::run::end(&mut child);

@@ -106,6 +106,7 @@ mod zero_pass_triage;
 mod blocker;
 mod blocker_parse;
 mod warm_auto;
+mod warm_stall;
 mod interrupt;
 mod gpu_lock;
 
