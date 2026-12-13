@@ -397,7 +397,7 @@ impl<'a> Emitter<'a> {
         if let Some(id) = helpers.admits {
             self.emit_ptr_check_admits_fn(b, id);
         }
-        if let Some(id) = helpers.search {
+        if let Some(id) = self.helpers.search {
             self.emit_ptr_check_search_fn(b, id);
         }
         if let Some(id) = helpers.refused {
