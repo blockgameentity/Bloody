@@ -67,7 +67,7 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 /// `Some(plan inputs)` when the shape is one the release can reproduce; counts the refusal otherwise.
-fn plan_for(desc: &ResourceDesc, image: &Image, from: u32, mip_shift: u32) -> Option<victory_formats::texture::Texture> {
+fn plan_for(desc: &ResourceDesc, image: &Image, from: u32, mip_shift: u32) -> Option<std::sync::Arc<victory_formats::texture::Texture>> {
     if from != 0 {
         REFUSED_SHAPE.fetch_add(1, Relaxed);
         return None;

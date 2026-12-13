@@ -14,6 +14,9 @@ pub(super) struct Ctx<'a> {
     pub dev: &'a ash::Device,
     pub pipe_layout: vk::PipelineLayout,
     pub pipe: vk::Pipeline,
+    /// The image already holds texels (`SHADER_READ_ONLY_OPTIMAL`) that earlier
+    /// submissions may still sample: wait for them, then overwrite in place.
+    pub in_place: bool,
 }
 
 /// Records `dispatches` into `cb` (not begun yet). Every view and set made is
@@ -39,12 +42,13 @@ pub(super) fn record(
         .map_err(|e| format!("vkBeginCommandBuffer (detile): {e}"))?;
 
     let whole = image.whole();
+    let (src_stage, src_access, old_layout) = barrier_in(c.in_place);
     let to_general = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::NONE)
-        .src_access_mask(vk::AccessFlags2::NONE)
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-        .old_layout(vk::ImageLayout::UNDEFINED)
+        .old_layout(old_layout)
         .new_layout(vk::ImageLayout::GENERAL)
         .image(image.handle())
         .subresource_range(whole)];
@@ -133,4 +137,45 @@ pub(super) fn record(
             .map_err(|e| format!("vkEndCommandBuffer (detile): {e}"))?;
     }
     Ok(())
+}
+
+/// The first barrier's source scope and old layout. A fresh image has nothing
+/// before it (`UNDEFINED`, nothing to wait for). An image remade in place holds
+/// texels earlier submissions (and ones recorded before this) still sample: the
+/// barrier takes every earlier command in submission order as its source (write
+/// after read), and the old layout is the one the last detile left, so the
+/// texels are kept until the dispatches overwrite them (they all do).
+pub(super) fn barrier_in(
+    in_place: bool,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout) {
+    if in_place {
+        (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags2::NONE,
+            vk::AccessFlags2::NONE,
+            vk::ImageLayout::UNDEFINED,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_image_waits_for_nothing_and_a_remade_one_for_everything() {
+        let (stage, access, layout) = barrier_in(false);
+        assert_eq!(stage, vk::PipelineStageFlags2::NONE);
+        assert_eq!(access, vk::AccessFlags2::NONE);
+        assert_eq!(layout, vk::ImageLayout::UNDEFINED);
+        let (stage, access, layout) = barrier_in(true);
+        assert_eq!(stage, vk::PipelineStageFlags2::ALL_COMMANDS);
+        assert!(access.contains(vk::AccessFlags2::MEMORY_READ));
+        assert_eq!(layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
 }

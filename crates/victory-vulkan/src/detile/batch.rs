@@ -321,6 +321,7 @@ impl ThreadCtx {
 }
 
 /// The batched twin of `run_detile`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     device: &Device,
     image: &Image,
@@ -329,6 +330,7 @@ pub(super) fn run(
     dispatches: &[DetileDispatch],
     page_bdas: &[u64],
     keep_alive: Option<Box<dyn Send>>,
+    in_place: bool,
 ) -> Result<(), String> {
     if dispatches.is_empty() {
         return Ok(());
@@ -362,6 +364,7 @@ pub(super) fn run(
             dispatches,
             page_slot.map(|(_, b)| b),
             keep_alive,
+            in_place,
         )
     });
     match out {
@@ -387,6 +390,7 @@ fn record_and_submit(
     dispatches: &[DetileDispatch],
     page_table_bda: Option<u64>,
     keep_alive: Option<Box<dyn Send>>,
+    in_place: bool,
 ) -> Result<u64, String> {
     if !GRAVE.lock().is_empty() {
         let done = shared.timeline.value().unwrap_or(0);
@@ -418,6 +422,7 @@ fn record_and_submit(
         dev: &ctx.dev,
         pipe_layout: shared.pipe_layout,
         pipe: shared.pipe,
+        in_place,
     };
     let mut views = Vec::with_capacity(dispatches.len());
     let mut sets = Vec::with_capacity(dispatches.len());

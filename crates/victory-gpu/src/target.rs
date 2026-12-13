@@ -97,6 +97,11 @@ pub(crate) use depth_twin::{
 };
 mod keep;
 mod level;
+mod inplace;
+pub(crate) use inplace::{
+    enabled as remake_in_place_enabled, mark_pending as mark_remake_pending, remake as remake_in_place,
+    take_pending as take_remake_pending,
+};
 mod dirty;
 mod made;
 mod mapped;

@@ -142,6 +142,20 @@ pub(crate) fn try_detile_gpu(
     base: u32,
     mip_shift: u32,
 ) -> bool {
+    try_detile_gpu_in(device, image, addr, desc, base, mip_shift, false)
+}
+
+/// [`try_detile_gpu`] into an image that already holds texels (`in_place`:
+/// see `victory_vulkan::detile::run_detile_in_place`).
+pub(crate) fn try_detile_gpu_in(
+    device: &victory_vulkan::device::Device,
+    image: &victory_vulkan::image::Image,
+    addr: u64,
+    desc: &crate::resource::ResourceDesc,
+    base: u32,
+    mip_shift: u32,
+    in_place: bool,
+) -> bool {
     static DONE: AtomicU64 = AtomicU64::new(0);
     static SCATTERED_DONE: AtomicU64 = AtomicU64::new(0);
     static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +281,12 @@ pub(crate) fn try_detile_gpu(
         ),
     };
     let running = crate::counters::time(crate::counters::Stage::DetileRun);
-    let ran = victory_vulkan::detile::run_detile(
+    let run = if in_place {
+        victory_vulkan::detile::run_detile_in_place
+    } else {
+        victory_vulkan::detile::run_detile
+    };
+    let ran = run(
         device,
         image,
         view_format,
