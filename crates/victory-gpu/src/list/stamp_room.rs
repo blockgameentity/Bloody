@@ -32,6 +32,15 @@ static CUT_POOL: AtomicU64 = AtomicU64::new(0);
 /// Short clamps whose cut-off tail is readable title memory (a run/import seam, not unbacked pages).
 static TAIL_READABLE: AtomicU64 = AtomicU64::new(0);
 
+/// Distinct short-cut views already logged: the same view is stamped again and again, and the first 64
+/// lines of b18 were all boot-time repeats of 13 views (the cut views at frame time never showed).
+fn first_time(host: u64, byte_size: u32) -> bool {
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u32)>>> = parking_lot::Mutex::new(None);
+    let mut seen = SEEN.lock();
+    let set = seen.get_or_insert_with(Default::default);
+    set.len() < 4096 && set.insert((host, byte_size))
+}
+
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_ROOM").is_some_and(|v| v == "0"))
@@ -101,9 +110,9 @@ pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
                 if tail_readable {
                     TAIL_READABLE.fetch_add(1, Ordering::Relaxed);
                 }
-                // The culling kernels read their instance buffers through such views: a length cut
+                // Once per distinct view, 64 KiB and up. The culling kernels read their instance buffers through such views: a length cut
                 // short is zeros for every load past it (`VICTORY_LOAD_BOUNDS`).
-                if byte_size >= (1 << 20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+                if byte_size >= (1 << 16) && first_time(host, byte_size) && LOGGED.fetch_add(1, Ordering::Relaxed) < 1024 {
                     tracing::info!(
                         "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}; next: {end:?}, in the VRAM pool: {pool}, tail readable: {tail_readable}"
                     );
