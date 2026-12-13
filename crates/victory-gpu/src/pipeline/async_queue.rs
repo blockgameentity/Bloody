@@ -164,6 +164,11 @@ impl Queue {
         }
     }
 
+    /// Cheap jobs (no permit job) waiting: what an idle worker of another lane could take.
+    pub(super) fn cheap_len(&self) -> usize {
+        self.jobs.iter().filter(|e| e.cheap && !e.needs_permit).count()
+    }
+
     /// The best-scored cheap job (no permit job), for a worker of another lane.
     pub(super) fn pop_cheap(&mut self) -> Option<Job> {
         let best = self

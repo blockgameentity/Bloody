@@ -181,3 +181,28 @@ fn the_warm_book_gives_graphics_tokens_only() {
     assert_eq!(set.len(), 1);
     assert!(set.contains(&g.format()));
 }
+
+/// `b15`: 106 cheap `TL_PS_*` hits on a lane whose two workers each took ~200 ms
+/// (under the stuck threshold) were never borrowed. A deep cheap queue alone
+/// makes the lane a donor; cold jobs and shallow queues do not.
+#[test]
+fn a_deep_cheap_queue_is_a_donor_without_stuck_workers() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut q = Queue::default();
+    for _ in 0..5 {
+        q.push_graphics(1_000, None, true, tagged(&order, "hit"));
+    }
+    for _ in 0..40 {
+        q.push_graphics(1_000, None, false, tagged(&order, "cold"));
+    }
+    assert_eq!(q.cheap_len(), 5);
+    assert!(!backlogged(q.cheap_len(), 6), "5 hits are served by the lane itself");
+    q.push_graphics(1_000, None, true, tagged(&order, "hit"));
+    assert!(backlogged(q.cheap_len(), 6));
+    assert!(!backlogged(1_000, 0), "0 = only stuck lanes");
+    assert_eq!(all_stuck([4_000u64, 4_000], 4_200, 250), None, "200 ms into a job: not stuck");
+    while backlogged(q.cheap_len(), 3) {
+        q.pop_cheap().expect("a hit")();
+    }
+    assert_eq!(q.cheap_len(), 2);
+}
