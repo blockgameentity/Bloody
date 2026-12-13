@@ -45,6 +45,7 @@ mod tests_switch_ab;
 mod tests_legacy_census;
 mod tests_spill;
 mod tests_swizzle;
+mod tests_surfaces;
 mod tests_vodka;
 mod tests_gather_sweep;
 mod tests_lane_native;

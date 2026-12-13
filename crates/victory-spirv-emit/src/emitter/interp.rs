@@ -60,12 +60,33 @@ impl<'a> Emitter<'a> {
         let channel = u32::from(attribute.channel.min(3));
         let f32_ = self.types.f32_;
         let scalar = b.composite_extract(f32_, vector, channel);
-        // The register file holds bit patterns, and a half-precision input
-        // is a 32-bit float here: the console's f16 pair is the host's f32.
+        // `v_interp_p2_f16` makes a *half*: rounded to 16 bits with the instruction's output
+        // modifier and clamp, into the low half of `dst` (the high one with `op_sel[3]`, the other
+        // half kept). Its consumers read halves (`v_fma_mix_f32 ... sel_lo(v)`, `v_cvt_f32_f16`,
+        // packed math), so the host's f32 cannot stand in for the pair: its low 16 bits are
+        // mantissa noise (PS_DeferredTextured's TBN normal came out as ~0). Field semantics from
+        // vodka (GPL-3.0, `larp-shader/src/emit/interphigh.rs`: "the lowering wrote the low half
+        // whatever op_sel said, and ignored the clamp and the output modifier").
+        // `VICTORY_INTERP_F16=0` = the old f32.
+        if inst.name() == "v_interp_p2_f16" && interp_f16_on() {
+            if let Fields::Valu(v) = &inst.fields {
+                let dword = self.finish_half_float(b, inst, v, dst, scalar)?;
+                self.store_i32(b, dst, dword);
+                return Ok(());
+            }
+        }
+        // The register file holds bit patterns: the old reading stores the host's f32.
         let bits = b.bitcast(self.types.i32_, scalar);
         self.store_i32(b, dst, bits);
         Ok(())
     }
+}
+
+/// `VICTORY_INTERP_F16=0`: `v_interp_p2_f16` stores the interpolated f32 where the console holds a
+/// half (translation-keyed: `fast_cache`, `emitter`). On by default.
+pub(crate) fn interp_f16_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INTERP_F16").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The register an interpolation writes.

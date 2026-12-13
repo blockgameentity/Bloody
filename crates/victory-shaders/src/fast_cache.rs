@@ -84,6 +84,7 @@ const PROBE_VARS: &[&str] = &[
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",
+    "VICTORY_INTERP_F16",
     // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).
     "VICTORY_OFFSET_CLAMP",
     "VICTORY_PTR_COUNT",

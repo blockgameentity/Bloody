@@ -161,6 +161,7 @@ const KEYED: &[&str] = &[
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
     "VICTORY_IMAGE_LOD",
+    "VICTORY_INTERP_F16",
 ];
 
 /// The console's shaders, translated to SPIR-V.

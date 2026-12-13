@@ -268,7 +268,7 @@ impl<'a> Emitter<'a> {
 
     /// A float result: the output modifier and clamp, rounded to a half and
     /// placed where the destination wants it.
-    fn finish_half_float(
+    pub(super) fn finish_half_float(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
