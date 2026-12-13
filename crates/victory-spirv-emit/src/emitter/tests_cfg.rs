@@ -538,7 +538,7 @@ fn the_loop_limit_counter_is_emitted_only_when_asked_and_validates() {
     let counted = crate::driver::translate_program(&with_params()).expect("translates").spirv;
     validate_vk13(&counted);
     assert_eq!(atomics(&plain), 0, "off: nothing emitted");
-    assert_eq!(atomics(&counted), 1, "on: one add, in the continue block");
+    assert_eq!(atomics(&counted), 2, "on: the total word and the loop's own word, in the continue block");
     let (spv, regs) = crate::driver::translate_with_registers(&make_cs(&code)).expect("sim emit");
     validate_vk13(&spv);
     let outcome = sim::run(&spv);

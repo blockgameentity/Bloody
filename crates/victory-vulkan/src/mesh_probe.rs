@@ -260,7 +260,7 @@ fn loop_limit_lines(now: &[(u32, Words)], last: &HashMap<u32, Words>) -> Vec<Str
         .filter(|(b, w)| w[LOOP_LIMIT_WORD] > last.get(b).map_or(0, |l| l[LOOP_LIMIT_WORD]))
         .map(|(b, w)| {
             let label = n.get(b).map(|s| s.iter().cloned().collect::<Vec<_>>().join("|")).unwrap_or_else(|| format!("bucket {b}"));
-            format!("loop limit hit: {label} {}", w[LOOP_LIMIT_WORD])
+            format!("loop limit hit: {label} {} (by loop rank 0/1/2+: {}/{}/{}; ranks by console offset, see the translation line 'loop limit counter')", w[LOOP_LIMIT_WORD], w[LOOP_LIMIT_WORD + 1], w[LOOP_LIMIT_WORD + 2], w[LOOP_LIMIT_WORD + 3])
         })
         .collect()
 }
