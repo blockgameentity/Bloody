@@ -230,6 +230,17 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   previous submission). A live A/B (`rr1`): steady fps 2.2 -> 2.3 (noise) and the rotating side ended
   `GPU TIMELINE FROZEN` (8 s, no Xid). The frame is GPU-bound, so overlap buys nothing yet; don't retry it
   before the GPU cost is down.
+- **Heavy-loop cost, CPU-proved only (2026-12-13, b13 outliers `5b5e531f` lightAtlas_Sprite, `298a2e62` SkyRadianceCache,
+  `70cd2610` CloudMultiScatteringCache, `7638ef47` PS_BakeDecorations).** Their hot loops make 78 / 67 / 21 / 27 serial
+  `DontInline` guarded loads per trip (a call boundary the driver cannot schedule loads across; the console issues the
+  `s_buffer_load`s back to back and waits once). `VICTORY_GUARD_INLINE_LOOPS=1` (off, keyed; `emitter/inline_loops.rs`) makes
+  the calls *inside entry-point loops* reach `Inline` copies of the helpers (closure, fresh ids, `NoContraction` copied) and
+  leaves every other call outlined: loop `DontInline` calls -> 0, expanded size lightAtlas 28.9k -> 39.9k instrs
+  (`VICTORY_GUARD_INLINE=1`: 76.7k), Sky 6.8k -> 18.7k (full: 23.8k). Composes with `auto`/`gfx` (they inline small
+  modules whole first). With `VICTORY_RESOLVE_LICM=spec VICTORY_GVN_ROOT=1 VICTORY_GVN_SMEM=1 VICTORY_LICM_SMEM=1`
+  (all four exist, off) the *invariant* loads leave the loops: Sky 67 -> 13 calls per trip (`=all`: 0), Cloud 21 -> 2 (`=all`: 1),
+  lightAtlas 78 -> 46, BakeDecorations 27 -> 26 (its loads depend on the loop index: inherent). `LICM_SMEM=all` took
+  `CS_Gather_Classified_0` to 255 regs, so the default budget stays 32. Live A/B: `--ab-live` with those switches.
 - **Warm after an emitter change**: `scripts/warmd` took ~80 min on 24 jobs; ~15 giant computes (InstanceCulling,
   lighting) take 15-21 min each to compile, one 33 min. Any translator source edit (even a comment) changes the
   translator hash and needs this again: batch emitter changes.
