@@ -213,7 +213,15 @@ impl Native<'_> {
                 let words = [w(0), w(1), w(2), w(3)];
                 let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
                 let mask = range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole);
-                let at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
+                let mut at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
+                // `ARCHDIFF_MUBUF_ALIGN=1`: a dword access drops the offset's two low bits, as the translation
+                // does (`view_direct::byte_pointer`); without it the reference reads the unaligned bytes.
+                if sub.is_none() && std::env::var_os("ARCHDIFF_MUBUF_ALIGN").is_some() {
+                    at = base.wrapping_add(at.wrapping_sub(base) & !3);
+                }
+                if at & 3 != 0 && sub.is_none() && std::env::var_os("ARCHDIFF_MUBUF_UNALIGNED").is_some() {
+                    eprintln!("unaligned MUBUF dword access {name} at {at:#x} (base {base:#x}, index {index}, stride {stride}, voff {voff:#x}, offset {offset})");
+                }
                 self.tainting = (0..n).any(|k| self.mem.in_window(at + 4 * u64::from(k)));
                 if self.lane_on() {
                     let storing = name.starts_with("buffer_store");

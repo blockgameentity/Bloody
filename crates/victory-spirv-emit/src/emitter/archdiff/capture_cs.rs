@@ -404,6 +404,10 @@ fn capture_cs() {
         }
     }
     println!("{} stores in {} pages", rec.stores.len(), pages.len());
+    // `ARCHDIFF_STORE_LIST=<n>`: the first n stores of the chain, `address value (as f32)`.
+    for &(_, a, _, v) in rec.stores.iter().take(env("ARCHDIFF_STORE_LIST", 0) as usize) {
+        println!("  store {a:#x} {v:#x} {:?}", f32::from_bits(v as u32));
+    }
     for (p, (n, some)) in pages.iter().take(env("ARCHDIFF_STORES", 40) as usize) {
         println!("  page {p:#x}: {n} stores, e.g. {some:x?}");
     }

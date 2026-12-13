@@ -22,6 +22,8 @@ static UNBACKED: AtomicU64 = AtomicU64::new(0);
 /// Clamps that cut a view under 1 GiB to less than half: a short run, not an arena-wide view.
 static SHORT: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Short clamps whose cut-off tail is readable title memory (a run/import seam, not unbacked pages).
+static TAIL_READABLE: AtomicU64 = AtomicU64::new(0);
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -30,7 +32,7 @@ fn enabled() -> bool {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in
-        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT)]
+        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT), ("clamped_short_tail_readable", &TAIL_READABLE)]
     {
         out.push((format!("stamp_room.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -74,11 +76,18 @@ pub(super) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
             CLAMPED_BYTES.fetch_add(u64::from(byte_size - len), Ordering::Relaxed);
             if byte_size < (1 << 30) && u64::from(len) * 2 < u64::from(byte_size) {
                 SHORT.fetch_add(1, Ordering::Relaxed);
+                // Is the cut-off tail host memory the title can read (a seam between device windows: the
+                // loads past the cut are zeros here but real data) or unbacked pages?
+                let readable = crate::resource::readable_end(host).unwrap_or(0);
+                let tail_readable = readable >= host + u64::from(byte_size);
+                if tail_readable {
+                    TAIL_READABLE.fetch_add(1, Ordering::Relaxed);
+                }
                 // The culling kernels read their instance buffers through such views: a length cut
                 // short is zeros for every load past it (`VICTORY_LOAD_BOUNDS`).
                 if byte_size >= (1 << 20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
                     tracing::info!(
-                        "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}"
+                        "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}, tail readable: {tail_readable}"
                     );
                 }
             }

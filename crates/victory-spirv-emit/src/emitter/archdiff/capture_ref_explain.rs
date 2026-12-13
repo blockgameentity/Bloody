@@ -42,7 +42,9 @@ pub(super) fn explain(program: &NativeProgram, list: &[Instruction], block: &[u6
     // `ARCHDIFF_REF_MEM=1` only memory counts: the emitter drops a write nothing reads after the
     // cut, so a register compared at the cut's end can show its older value (an artefact).
     let mem_only = std::env::var("ARCHDIFF_REF_MEM").is_ok_and(|v| v == "1");
-    let counts = |c: &str| if mem_only { c.starts_with("mem:") } else { !c.starts_with("ub:") };
+    // `ARCHDIFF_REF_MEM=v`: memory and vector registers only (a scalar mask is represented differently by design).
+    let v_only = std::env::var("ARCHDIFF_REF_MEM").is_ok_and(|v| v == "v");
+    let counts = |c: &str| if mem_only { c.starts_with("mem:") } else if v_only { c.starts_with("mem:") || c.contains(" V(") } else { !c.starts_with("ub:") };
     let bad = |k: usize| matches!(cut(program, list, k, block, group, host), WgVerdict::Mismatch(m) if m.iter().any(|c| counts(&c.0)));
     let last = list.len() - 1;
     // `ARCHDIFF_REF_CUT=<k>`: that cut, compared as is (with `ARCHDIFF_SHOW=1` its live registers).
