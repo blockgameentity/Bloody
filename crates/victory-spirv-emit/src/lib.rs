@@ -21,6 +21,7 @@
 
 pub mod disasm;
 pub mod driver;
+pub(crate) mod phases;
 pub mod emitter;
 pub mod integer_inputs;
 pub mod interface;

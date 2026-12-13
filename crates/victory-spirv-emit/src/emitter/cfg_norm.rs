@@ -156,7 +156,7 @@ impl NormCfg {
             num_exit_vars: 0,
             cap: if extended { node_cap(n) } else { MAX_NORM_NODES },
             passes: if extended { MAX_LOOP_PASSES } else { 16 },
-            once: level >= 2,
+            once: level >= 2 || (extended && once_at_level1()),
             clone_loops: level >= 2,
         };
         let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
@@ -460,4 +460,13 @@ fn collect_clone_region(
         }
     }
     Some((region, cost))
+}
+
+/// `VICTORY_NORM_ONCE_L1` (default on, `=0` = old): retry level 1 normalizes each multi-exit loop once, like
+/// level 2. Before, a loop kept its (setter) exits after normalization, so the first loop in size order was
+/// re-normalized in every one of the 512 passes (+3 nodes and a fresh exit variable each: `19f092b5c239b260`
+/// spent 45 s of an 83 s translation in 512 whole-graph dominator passes over one 2-node loop) and no other
+/// loop was ever reached.
+fn once_at_level1() -> bool {
+    std::env::var("VICTORY_NORM_ONCE_L1").as_deref() != Ok("0")
 }

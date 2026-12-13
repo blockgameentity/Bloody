@@ -1279,8 +1279,11 @@ impl<'a> Emitter<'a> {
                 self.plan_mesh_alloc(b);
                 self.mesh_probe_plan_sites(b);
             }
+            let mut t = crate::phases::Phases::new("run");
             self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level);
+            t.tick("structure::of_with");
             self.emit_structured(b);
+            t.tick("emit_structured");
         }
         // The last block's terminator is already written; a return after it
         // is unreachable but keeps a module valid when a block's exit was a

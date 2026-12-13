@@ -20,24 +20,24 @@ use victory_spirv::det::{HashMap};
 
 use super::{NormCfg, NormKind, NormNode};
 use crate::emitter::cfg_graph::{
-    bit_is_set, dominators, immediate_postdom, is_reducible, natural_loops, popcount,
+    bit_is_set, dominators_with_idom, immediate_postdom, is_reducible, natural_loops,
     post_dominators, reachable_from_entry, reachable_preds, strictly_dom,
 };
 
-/// Immediate dominator of `t` (the strict dominator dominated by all others).
-fn idom(dom: &[Vec<u64>], t: usize) -> Option<usize> {
-    (0..dom.len())
-        .filter(|&x| x != t && bit_is_set(&dom[t], x))
-        .max_by_key(|&x| popcount(&dom[x]))
-}
-
-/// The header of the innermost natural loop holding `x`, if any.
-fn innermost(loops: &HashMap<usize, BTreeSet<usize>>, x: usize) -> Option<usize> {
-    loops
-        .iter()
-        .filter(|(_, body)| body.contains(&x))
-        .min_by_key(|(_, body)| body.len())
-        .map(|(&h, _)| h)
+/// For every node below `n`, the header of the innermost natural loop holding it (one table per pass: asking the
+/// loop map per node was a scan of every loop body, thousands of times a pass).
+fn innermost_table(loops: &HashMap<usize, BTreeSet<usize>>, n: usize) -> Vec<Option<usize>> {
+    let mut order: Vec<(usize, usize)> = loops.iter().map(|(&h, body)| (body.len(), h)).collect();
+    order.sort_unstable();
+    let mut out = vec![None; n];
+    for (_, h) in order {
+        for &x in &loops[&h] {
+            if x < n && out[x].is_none() {
+                out[x] = Some(h);
+            }
+        }
+    }
+    out
 }
 
 impl NormCfg {
@@ -56,7 +56,7 @@ impl NormCfg {
         let n = succs.len();
         let reach = reachable_from_entry(&succs);
         let preds = reachable_preds(&succs, &reach);
-        let dom = dominators(&reach, &preds);
+        let (dom, idoms) = dominators_with_idom(&reach, &preds);
         if !is_reducible(&succs, &reach, &dom) {
             return false;
         }
@@ -73,6 +73,9 @@ impl NormCfg {
         let mut groups: HashMap<(usize, usize), usize> = HashMap::default();
         let mut pending: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         let mut owned = vec![false; n];
+        let inner = innermost_table(&loops, n);
+        let mut mark = vec![usize::MAX; n];
+        let mut no_join: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
         let mut changed = false;
         for t in 0..n {
             if !reach[t]
@@ -83,14 +86,17 @@ impl NormCfg {
             {
                 continue;
             }
-            let Some(d) = idom(&dom, t) else { continue };
+            if t == 0 {
+                continue;
+            }
+            let d = idoms[t];
             let Some(p) = immediate_postdom(&post, d, None) else {
                 continue;
             };
             if p == t || !bit_is_set(&post[t], p) {
                 continue;
             }
-            let region: Vec<usize> = (0..n).filter(|&u| reach[u] && (u == d || strictly_dom(&dom, d, u))).collect();
+            let region = || -> Vec<usize> { (0..n).filter(|&u| reach[u] && (u == d || strictly_dom(&dom, d, u))).collect() };
             let grouped = groups.contains_key(&(d, p));
             if !grouped && (touched[p] || touched[t]) {
                 continue;
@@ -98,33 +104,40 @@ impl NormCfg {
             if !strictly_dom(&dom, d, p) {
                 // `p` also has predecessors outside `d`'s region: give the region
                 // a join of its own to merge at (next pass sinks behind it).
-                if self.join_before(d, p, &region, &loops) {
+                if no_join.contains(&(d, p)) {
+                    continue;
+                }
+                if self.join_before(d, p, &region(), &loops, &inner) {
                     touched[p] = true;
                     changed = true;
+                } else {
+                    // The answer depends on (d, p) alone (and the cap): asking again per tail rebuilt the region each time.
+                    no_join.insert((d, p));
                 }
                 continue;
             }
-            let lp = innermost(&loops, d);
-            if innermost(&loops, t) != lp || innermost(&loops, p) != lp {
+            let lp = inner[d];
+            if inner[t] != lp || inner[p] != lp {
                 continue;
             }
             // The tail's own region (from `t` up to `p`) must be `t`'s alone:
             // a block it shares with the rest of `d`'s region would then be
             // reached both before and after `test`.
-            let mut seen = vec![false; n];
+            let mut visited: Vec<usize> = Vec::new();
             let mut stack = vec![t];
             let mut closed = true;
             while let Some(u) = stack.pop() {
-                if seen[u] {
+                if mark[u] == t {
                     continue;
                 }
-                seen[u] = true;
+                mark[u] = t;
+                visited.push(u);
                 if owned[u] || (u != t && !strictly_dom(&dom, t, u)) {
                     closed = false;
                     break;
                 }
                 for &s in &succs[u] {
-                    if s != p && !seen[s] {
+                    if s != p && mark[s] != t {
                         stack.push(s);
                     }
                 }
@@ -137,8 +150,8 @@ impl NormCfg {
                 pending.len() - 1
             });
             pending[g].2.push(t);
-            for (u, &s) in seen.iter().enumerate() {
-                owned[u] |= s;
+            for &u in &visited {
+                owned[u] = true;
             }
             touched[p] = true;
             touched[t] = true;
@@ -161,8 +174,9 @@ impl NormCfg {
         p: usize,
         region: &[usize],
         loops: &HashMap<usize, BTreeSet<usize>>,
+        inner: &[Option<usize>],
     ) -> bool {
-        if loops.contains_key(&p) || innermost(loops, d) != innermost(loops, p) || self.nodes.len() + 1 > self.cap {
+        if loops.contains_key(&p) || inner[d] != inner[p] || self.nodes.len() + 1 > self.cap {
             return false;
         }
         if !region.iter().any(|&u| self.nodes[u].succs.contains(&p)) {

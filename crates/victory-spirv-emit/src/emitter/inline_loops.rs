@@ -58,8 +58,8 @@ struct Func {
 }
 
 /// Rewrites `spirv` in place when the pass is on and finds something to do.
-pub(crate) fn apply(spirv: &mut Vec<u8>) {
-    if !enabled() {
+pub(crate) fn apply(spirv: &mut Vec<u8>, above_cap: bool) {
+    if !enabled() && !above_cap {
         return;
     }
     if let Some((out, report)) = run(spirv) {
@@ -102,6 +102,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Report)> {
         }
     }
     let main = funcs.get(&entry?)?;
+    let pinned = super::inline_auto::pinned_ids(spirv);
 
     // Calls of the entry point inside a loop: (instruction index, callee).
     let mut label_at: HashMap<u32, usize> = HashMap::new();
@@ -127,7 +128,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Report)> {
     let sites: Vec<(usize, u32)> = (main.first..main.end)
         .filter(|&i| op(i) == OP_FUNCTION_CALL && in_loop(i))
         .map(|i| (i, ops(i)[2]))
-        .filter(|(_, f)| funcs.get(f).is_some_and(|f| f.control & DONT_INLINE != 0))
+        .filter(|(_, f)| funcs.get(f).is_some_and(|f| f.control & DONT_INLINE != 0) && !pinned.contains(f))
         .collect();
     if sites.is_empty() {
         return None;
@@ -146,7 +147,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Report)> {
         for i in func.first..func.end {
             if op(i) == OP_FUNCTION_CALL {
                 let callee = ops(i)[2];
-                if funcs.get(&callee).is_some_and(|c| c.control & DONT_INLINE != 0) {
+                if funcs.get(&callee).is_some_and(|c| c.control & DONT_INLINE != 0) && !pinned.contains(&callee) {
                     work.push(callee);
                 }
             }
