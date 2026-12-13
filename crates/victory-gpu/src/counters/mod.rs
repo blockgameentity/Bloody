@@ -262,6 +262,15 @@ pub static SAMPLED_RING: Ring = Ring::new((PLACED_BASE - 1) as u64);
 
 static HEAP_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static HEAP_NONZERO: AtomicU64 = AtomicU64::new(0);
+static HEAP_SWEEP_N: AtomicU64 = AtomicU64::new(0);
+static HEAP_SWEEP_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_SWEEP_B: AtomicU64 = AtomicU64::new(0);
+/// The `heap-sweep` thread stamped `n` descriptors in `us` (`VICTORY_HEAP_SWEEP_ASYNC=1`).
+pub fn heap_sweep_async(n: u64, us: u64) {
+    HEAP_SWEEP_N.fetch_add(n, Relaxed);
+    HEAP_SWEEP_US.fetch_add(us, Relaxed);
+    HEAP_SWEEP_B.fetch_add(1, Relaxed);
+}
 static HEAP_COUNT: AtomicU64 = AtomicU64::new(0);
 static HEAP_START: AtomicU64 = AtomicU64::new(0);
 
@@ -323,6 +332,9 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("heap.count".into(), HEAP_COUNT.load(Relaxed)));
     out.push(("heap.written_high".into(), HEAP_WRITTEN.load(Relaxed)));
     out.push(("heap.nonzero_high".into(), HEAP_NONZERO.load(Relaxed)));
+    out.push(("heap.sweep_async.descriptors".into(), HEAP_SWEEP_N.load(Relaxed)));
+    out.push(("heap.sweep_async.us".into(), HEAP_SWEEP_US.load(Relaxed)));
+    out.push(("heap.sweep_async.batches".into(), HEAP_SWEEP_B.load(Relaxed)));
     let (deferred, at_once) = crate::fence_async::counts();
     out.push(("fence_async.deferred".into(), deferred));
     out.push(("fence_async.at_once".into(), at_once));
