@@ -34,6 +34,10 @@ pub(super) struct Slot {
     attempts: AtomicU32,
     /// No new build before this ([`now_ms`]); 0 = none waiting.
     retry_at_ms: AtomicU64,
+    /// A worker is on this compile now (not merely queued behind others).
+    running: std::sync::atomic::AtomicBool,
+    /// A submission found it queued and did not wait ([`Slot::wait_for_mode`]).
+    skipped_queued: std::sync::atomic::AtomicBool,
 }
 
 /// Milliseconds since the first call, plus one (0 stays "never").
@@ -60,6 +64,8 @@ impl Slot {
             self.started.store(false, Ordering::Release);
             return false;
         }
+        self.running.store(false, Ordering::Release);
+        self.skipped_queued.store(false, Ordering::Release);
         if self.attempts.load(Ordering::Acquire) > 0 {
             *self.done.lock() = false;
         }
@@ -90,19 +96,58 @@ impl Slot {
     /// submitting thread in this wait at both `--stacks-at 42,52`, `pipeline-0`
     /// inside `create_compute_pipelines`).
     pub(super) fn wait(&self) {
-        self.wait_for(wait_limit());
+        self.wait_for_mode(wait_limit(), queued_wait());
+    }
+
+    /// A worker takes the compile up (`true`), or it goes back to a queue
+    /// (`false`, a re-queue onto another lane). Wakes a waiting submission.
+    pub(super) fn set_running(&self, running: bool) {
+        let _done = self.done.lock();
+        self.running.store(running, Ordering::Release);
+        self.finished.notify_all();
     }
 
     /// Waits for a started compile up to `limit`.
     pub(super) fn wait_for(&self, limit: std::time::Duration) {
+        self.wait_for_mode(limit, true)
+    }
+
+    /// [`Self::wait_for`] with the policy named. A compile still *queued*
+    /// behind other jobs is not waited for (`queued_ok == false`) beyond
+    /// [`QUEUED_GRACE`]: b15 measured bind->made p50 1.06 s of which queue
+    /// 1.00 s and work 0.03 s, so a 20 ms (submission) or 500 ms (post pass)
+    /// wait on the title's thread for a job no worker had taken up only held
+    /// the card idle (`pipe_wait` p50 18.9 ms, 424 waits, 14 s). A compile a
+    /// worker is on is waited for as before.
+    pub(super) fn wait_for_mode(&self, limit: std::time::Duration, queued_ok: bool) {
         if !self.started.load(Ordering::Acquire) || self.gave_up.load(Ordering::Acquire) {
             return;
         }
+        if !queued_ok && self.skipped_queued.load(Ordering::Acquire) && !self.running.load(Ordering::Acquire) {
+            return;
+        }
         let _budget = crate::counters::time(crate::counters::Stage::PipeWait);
-        let deadline = std::time::Instant::now() + limit;
+        let began = std::time::Instant::now();
+        let deadline = began + limit;
+        let grace = began + QUEUED_GRACE.min(limit);
         let mut done = self.done.lock();
         while !*done {
-            if self.finished.wait_until(&mut done, deadline).timed_out() && !*done {
+            let until = if queued_ok || self.running.load(Ordering::Acquire) { deadline } else { grace };
+            if self.finished.wait_until(&mut done, until).timed_out() && !*done {
+                if until != deadline {
+                    if self.running.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    self.skipped_queued.store(true, Ordering::Release);
+                    let n = QUEUED_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        tracing::info!(
+                            queued_skips = n,
+                            "a submission did not wait for a pipeline compile no worker had started: its draws are dropped until it lands"
+                        );
+                    }
+                    return;
+                }
                 self.gave_up.store(true, Ordering::Release);
                 let n = GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 4 || n.is_power_of_two() {
@@ -173,6 +218,19 @@ pub(super) fn retry_after_refusal(slot: &Slot, shaders: &[Arc<Shader>], release:
 /// Submission-time waits that gave up on a compile ([`Slot::wait`]).
 pub(crate) static GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Waits skipped because the compile was still queued ([`Slot::wait_for_mode`]).
+pub(crate) static QUEUED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long a wait lets a queued compile get taken up by a worker.
+const QUEUED_GRACE: std::time::Duration = std::time::Duration::from_micros(500);
+
+/// `VICTORY_PIPE_WAIT_QUEUED=1`: the old policy, waiting the full limit for a
+/// compile that is only queued. Default: wait only for one a worker is on.
+fn queued_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PIPE_WAIT_QUEUED").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// How long one submission waits for a started compile:
 /// `VICTORY_SUBMIT_PIPELINE_WAIT_MS` (default 20, `0` = never wait).
 fn wait_limit() -> std::time::Duration {
@@ -236,6 +294,7 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let slot = Slot::default();
         slot.started.store(true, Ordering::Release);
+        slot.set_running(true);
         let first = std::time::Instant::now();
         slot.wait();
         let took = first.elapsed();
@@ -244,6 +303,59 @@ mod tests {
         let again = std::time::Instant::now();
         slot.wait();
         assert!(again.elapsed() < std::time::Duration::from_millis(5), "a given-up slot is not waited for");
+    }
+
+    /// A compile no worker has taken up costs a submission the grace, once;
+    /// `queued_ok` (VICTORY_PIPE_WAIT_QUEUED=1) restores the full wait.
+    #[test]
+    fn a_queued_compile_is_not_waited_for() {
+        let _serial = crate::test_serial::lock();
+        let limit = std::time::Duration::from_millis(200);
+        let slot = Slot::default();
+        slot.started.store(true, Ordering::Release);
+        let at = std::time::Instant::now();
+        slot.wait_for_mode(limit, false);
+        assert!(at.elapsed() < limit / 2, "queued: only the grace, took {:?}", at.elapsed());
+        assert!(!slot.gave_up.load(Ordering::Acquire), "not a give-up: a worker may still take it up");
+        let again = std::time::Instant::now();
+        slot.wait_for_mode(limit, false);
+        assert!(again.elapsed() < std::time::Duration::from_micros(300), "the skip is remembered");
+        let old = std::time::Instant::now();
+        slot.wait_for_mode(std::time::Duration::from_millis(40), true);
+        assert!(old.elapsed() >= std::time::Duration::from_millis(40), "the old policy waits for a queued job");
+    }
+
+    /// A queued compile a worker takes up inside the grace is waited for.
+    #[test]
+    fn a_compile_that_starts_during_the_grace_is_waited_for_to_its_end() {
+        let _serial = crate::test_serial::lock();
+        let slot = Arc::new(Slot::default());
+        slot.started.store(true, Ordering::Release);
+        let worker_slot = Arc::clone(&slot);
+        let worker = std::thread::spawn(move || {
+            let complete = worker_slot.completion();
+            worker_slot.set_running(true);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(complete);
+        });
+        let at = std::time::Instant::now();
+        // Give the worker its start, then wait with a grace-sized queue wait.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        slot.wait_for_mode(std::time::Duration::from_millis(500), false);
+        assert!(at.elapsed() >= std::time::Duration::from_millis(55), "waited to the end: {:?}", at.elapsed());
+        assert!(*slot.done.lock());
+        worker.join().unwrap();
+    }
+
+    /// A job put back in a queue (a re-queue onto another lane) is queued again.
+    #[test]
+    fn a_requeued_compile_stops_counting_as_running() {
+        let slot = Slot::default();
+        slot.set_running(true);
+        slot.set_running(false);
+        assert!(!slot.running.load(Ordering::Acquire));
+        assert!(slot.begin(), "restart");
+        assert!(!slot.running.load(Ordering::Acquire));
     }
 
     #[test]
