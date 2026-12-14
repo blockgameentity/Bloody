@@ -185,8 +185,15 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     killed console vertex is `(x, y, -1, 1)`, beyond the far plane in reverse-Z.
   - Suspects: input data (wrong view/offset), or the console's primitive assembler discarding non-finite vertices
     where NVIDIA rasterises them.
-  - `b45` (A/B plain vs `VICTORY_MESH_PROBE=wcull:far`, `--dump-at 60,75,90`) was started at the end of the session:
-    read `target/loop/b45/ab-live.txt`.
+  - **b45, A/B plain vs `VICTORY_MESH_PROBE=wcull:far` (`--dump-at 60,75,90`, `target/loop/b45/ab-live.txt`):**
+    - Plain: G-buffer RT0 at 75 s is only wedges, flat brown/grey planes. Lit is 23 / 0 / 32 % at 60 / 75 / 90 s.
+    - wcull:far: RT0 at 75 s shows the real scene (faces, hands, a cap, buildings, palms;
+      `docs/status/b45-wcull-gbuffer.png`). One red wedge remains, fanning out of a mouth, so some broken vertices are
+      finite and inside the FAR bound.
+    - wcull:far lit: 8 / 18 / 1 %, not better. The cull alone does not restore lighting.
+    - wcull:far GPU time: -18 %, mostly lightAtlas, -52 ms/frame.
+    - Conclusion: discarding broken vertices removes most wedges. The source is still a bad position, likely bad input.
+      Next, find why the skinned mesh reads those words before making a cull the default.
   - An uncommitted, unreviewed WIP of a mesh NaN-cull switch is in the worktree `.claude/worktrees/agent-aa0be070e6073c5c0`.
     Re-derive it; don't merge it blind.
 - **Also open:**
