@@ -553,7 +553,11 @@ pub fn translate_or_cached(
     // Named while it is translated, as the host path names it
     // (`victory_shader::emit::with_program`): traces and the one-program
     // probes (`VICTORY_FRAGMENT_TEST_ONLY`) read it.
-    let t = translate_guarded(&hash[..hash.len().min(16)], || victory_spirv_emit::translate(container))?;
+    let began = std::time::Instant::now();
+    let result = translate_guarded(&hash[..hash.len().min(16)], || victory_spirv_emit::translate(container));
+    tracing::info!(hash, translate_ms = began.elapsed().as_secs_f64() * 1e3,
+        spirv_bytes = result.as_ref().map_or(0, |t| t.spirv.len()), ok = result.is_ok(), "shader translation time");
+    let t = result?;
     let entry = CachedSpirv {
         spirv: t.spirv,
         vertex_inputs: t.vertex_inputs,

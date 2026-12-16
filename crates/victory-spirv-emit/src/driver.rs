@@ -220,6 +220,15 @@ pub fn emit(
     emit_with(program, p, st, io, res, false)
 }
 
+use crate::emitter::structure::SINK_FIRST;
+
+/// A very large graph already exceeds level zero's node cap. Route shared
+/// tails directly before paying for up to 64 full graph rebuilds to clone
+/// individual arms. All standard plans remain available if validation fails.
+fn nesting_order(blocks: usize) -> &'static [u8] {
+    if blocks >= 8192 { &[SINK_FIRST, 0, 1, 2] } else { &[0, 1, 2] }
+}
+
 /// [`emit`], optionally forcing the state machine.
 pub fn emit_with(
     program: &NativeProgram,
@@ -244,30 +253,16 @@ pub fn emit_with(
         // Structured first: it is what Vulkan likes best and what most programs
         // take. A module nothing has checked is only known to be a module; the
         // validator is what makes "emitted" mean "Vulkan will take it".
-        // The default nesting, then the extended loop normalization (every
-        // multi-exit loop of a large program, `cfg_norm::build_with`): a
-        // retry only, since as the first attempt it refused ~370 more programs.
-        match nested(program, p, st, io, res, 0) {
-            Ok(done) => return Ok(done),
-            Err(Err(e)) => return Err(e),
-            Err(Ok(first)) => {
-                // Retries over the extended normalization, then over the one
-                // that also routes every loop exit once and ends a selection
-                // headed inside a loop at the loop (`cfg_norm`, `structure`).
-                let mut last = first;
-                for level in 1..=2 {
-                    match nested(program, p, st, io, res, level) {
-                        Ok(done) => {
-                            tracing::debug!(stage = ?program.stage, blocks = p.blocks.len(), level, "nested only with a retry normalization");
-                            return Ok(done);
-                        }
-                        Err(Err(e)) => return Err(e),
-                        Err(Ok(why)) => last = why,
-                    }
-                }
-                last
+        let mut last = String::new();
+        for &level in nesting_order(p.blocks.len()) {
+            match nested(program, p, st, io, res, level) {
+                Ok(done) => return Ok(done),
+                Err(Err(_)) if level == SINK_FIRST => continue,
+                Err(Err(e)) => return Err(e),
+                Err(Ok(why)) => last = why,
             }
         }
+        last
     };
     // The console's CFG is often not something SPIR-V can nest, and no
     // amount of merge analysis makes an irreducible graph legal. The retry
@@ -520,10 +515,11 @@ fn registers_once(
     let st = crate::emitter::exact_structure(program, &p, &io);
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let st = st?;
-    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, 0);
+    let levels = nesting_order(p.blocks.len());
+    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, levels[0]);
     // As `emit`: the extended nesting is the retry when the default one is
     // refused, so a test simulates the module a run would get.
-    for level in 1..=2 {
+    for &level in &levels[1..] {
         if emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none() {
             break;
         }
@@ -543,7 +539,7 @@ fn registers_once(
 }
 
 /// Which shape `emit` gives a program: `Some(level)` for the structured
-/// retry level that succeeded (0 = default nesting, 2 = loop-exit routing),
+/// retry level that succeeded (0 = default nesting, 2 = loop-exit routing, 3 = sink first),
 /// `None` for the per-lane state machine. A census tool, not a hot path.
 pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
     let p = victory_shader::spill::build(program)?;
@@ -554,9 +550,10 @@ pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
     if requires_machine_sync(program, &p, &st) {
         return Ok(None);
     }
-    for level in 0..=2 {
+    for &level in nesting_order(p.blocks.len()) {
         match nested(program, &p, &st, &io, &res, level) {
             Ok(_) => return Ok(Some(level)),
+            Err(Err(_)) if level == SINK_FIRST => continue,
             Err(Err(e)) => return Err(e),
             Err(Ok(_)) => {}
         }

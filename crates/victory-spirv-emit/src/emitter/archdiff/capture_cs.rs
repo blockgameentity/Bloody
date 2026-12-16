@@ -24,6 +24,7 @@ use std::time::Instant;
 use victory_vulkan::capture::model::memory_section;
 use victory_vulkan::capture::{CmdRec, Meta, Opened};
 
+mod saved;
 use super::capture::Captured;
 use super::capture_wg::env;
 use crate::emitter::sim::{Val, group, mem::Hooks};
@@ -44,6 +45,7 @@ struct Recording {
     skewed: u64,
     written: HashMap<u64, u8>,
     stores: Vec<(usize, u64, u32, u64)>,
+    images: Option<Vec<(usize, [u32; 2], [u32; 4])>>,
 }
 
 impl Hooks for Recording {
@@ -102,6 +104,11 @@ impl Hooks for Recording {
     /// `ARCHDIFF_TEXEL=<f32>`: every sampled or fetched texel channel (a depth pyramid answered as one value).
     fn texel(&mut self, _op: u32, _channel: u32) -> Option<f32> {
         std::env::var("ARCHDIFF_TEXEL").ok().and_then(|v| v.parse().ok())
+    }
+    fn image_write(&mut self, coord: [u32; 2], value: [u32; 4]) {
+        if let Some(images) = &mut self.images {
+            images.push((self.cap.current, coord, value));
+        }
     }
     fn image_read(&mut self, _coord: [u32; 2]) -> Option<[u32; 4]> {
         self.texel(98, 0).map(|x| [x.to_bits(); 4])
@@ -280,7 +287,7 @@ fn capture_cs() {
         open.meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
     ranges.sort();
     println!("submission {si}: {} dispatches in the chain, {} indirect mesh draws after it", jobs.len(), draws.len());
-    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), kept: Default::default(), kept_wins: Vec::new(), skewed: 0, written: HashMap::new(), stores: Vec::new() };
+    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), kept: Default::default(), kept_wins: Vec::new(), skewed: 0, written: HashMap::new(), stores: Vec::new(), images: None };
     // Root targets as they were at submission (`Meta::host_data`, what a replay writes back): the
     // memory sections were read after the frame, when the title may have rewritten them.
     let meta = rec.cap.open.meta.clone();

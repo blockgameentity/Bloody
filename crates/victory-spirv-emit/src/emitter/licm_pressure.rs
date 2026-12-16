@@ -51,27 +51,25 @@ impl Types {
 }
 
 /// Dwords of the values a loop reads that are defined in the function body outside it.
-pub(crate) fn live_in(body: &[Instruction<'_>], block_of: &[usize], in_loop: &HashSet<usize>, types: &Types) -> usize {
-    let mut def: HashMap<u32, (usize, u32)> = HashMap::new(); // id -> (body index, type)
-    for (k, i) in body.iter().enumerate() {
-        let o = i.operands();
-        if i.op != Op::Label as u32 && i.op != Op::Store as u32 && o.len() >= 2 && types.words.contains_key(&o[0]) && super::licm::has_result(i) {
-            def.insert(o[1], (k, o[0]));
-        }
-    }
+pub(crate) fn live_in(
+    body: &[Instruction<'_>],
+    block_of: &[usize],
+    in_loop: &HashSet<usize>,
+    types: &Types,
+    def: &HashMap<u32, usize>,
+    indices: impl Iterator<Item = usize>,
+) -> usize {
     // id -> None (read whole) or the member indices extracted.
     let mut used: HashMap<u32, Option<HashSet<u32>>> = HashMap::new();
-    for (k, i) in body.iter().enumerate() {
-        if !in_loop.contains(&block_of[k]) || i.op == Op::Label as u32 {
-            continue;
-        }
+    for k in indices {
+        let i = &body[k];
         let o = i.operands();
         let from = if i.op == Op::Store as u32 { 0 } else { 2.min(o.len()) };
         let extract = i.op == Op::CompositeExtract as u32 && o.len() >= 4;
         let to = if extract { 3 } else { o.len() };
         for w in &o[from..to] {
-            let Some(&(d, _)) = def.get(w) else { continue };
-            if in_loop.contains(&block_of[d]) {
+            let Some(&d) = def.get(w) else { continue };
+            if in_loop.contains(&block_of[d]) || !types.words.contains_key(&body[d].operands()[0]) {
                 continue;
             }
             match (extract, used.entry(*w).or_insert_with(|| Some(HashSet::new()))) {
@@ -84,7 +82,7 @@ pub(crate) fn live_in(body: &[Instruction<'_>], block_of: &[usize], in_loop: &Ha
     }
     used.iter()
         .map(|(id, part)| {
-            let ty = def[id].1;
+            let ty = body[def[id]].operands()[0];
             match (part, types.members.get(&ty)) {
                 (Some(set), Some(m)) => set.iter().map(|&x| m.get(x as usize).copied().unwrap_or(1)).sum(),
                 _ => types.words[&ty],

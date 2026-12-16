@@ -60,7 +60,11 @@ pub(crate) fn run_counted(spirv: Vec<u8>) -> (Vec<u8>, usize) {
 
 /// `spirv` without its dead pure instructions (unchanged when nothing is dead).
 pub(crate) fn run(spirv: Vec<u8>) -> Vec<u8> {
-    run_counted(spirv).0
+    let cleaned = run_counted(spirv).0;
+    if cleaned.len() >= 512 * 1024 && let Some(folded) = super::dead_branches::fold(&cleaned) {
+        return run_counted(folded).0;
+    }
+    cleaned
 }
 
 /// A value instruction with no side effect: conversions, arithmetic, relational and
@@ -143,46 +147,56 @@ fn removed(spirv: &[u8]) -> Option<(Vec<u8>, usize)> {
         }
         v
     };
-    let mut gone = vec![false; all.len()];
-    loop {
-        // Uses: every operand word of every live instruction outside names and
-        // decorations, but not the result id of a removable instruction itself.
-        let mut uses: HashMap<u32, u32> = HashMap::new();
-        for (k, i) in all.iter().enumerate() {
-            if gone[k] || matches!(i.op, OP_NAME | OP_MEMBER_NAME | OP_DECORATE | OP_MEMBER_DECORATE | OP_DECORATE_STRING) {
-                continue;
+    // Count once, then propagate zero-use results backwards. Rebuilding a
+    // hash table for every link in a dead arithmetic chain was particularly
+    // costly for the bounds checks exposed by folding empty selections.
+    let bound = u32::from_le_bytes(spirv[12..16].try_into().ok()?) as usize;
+    let mut uses = vec![0u32; bound];
+    let mut def = vec![usize::MAX; bound];
+    for (k, i) in all.iter().enumerate() {
+        if matches!(i.op, OP_NAME | OP_MEMBER_NAME | OP_DECORATE | OP_MEMBER_DECORATE | OP_DECORATE_STRING) {
+            continue;
+        }
+        let o = i.operands();
+        // Keep the conservative operand rule of the fixed-point scan:
+        // only constant data, annotations and the defining id are excluded.
+        let o = if matches!(i.op, OP_CONSTANT | OP_SPEC_CONSTANT) { &o[..1] } else { o };
+        let candidate = in_body[k] && o.len() >= 2 && removable(i);
+        if candidate {
+            *def.get_mut(o[1] as usize)? = k;
+        }
+        for (n, &w) in o.iter().enumerate() {
+            if !(candidate && n == 1) && let Some(count) = uses.get_mut(w as usize) {
+                *count += 1;
             }
-            let o = i.operands();
-            // A constant's value words are literals, not ids (a value equal to a dead
-            // call's id kept the call alive).
-            let o = if matches!(i.op, OP_CONSTANT | OP_SPEC_CONSTANT) { &o[..1] } else { o };
-            let skip = (in_body[k] && removable(i) && o.len() >= 2).then_some(1);
-            for (n, w) in o.iter().enumerate() {
-                if Some(n) != skip {
-                    *uses.entry(*w).or_default() += 1;
+        }
+    }
+    let mut pending = Vec::new();
+    for (&k, &count) in def.iter().zip(&uses) {
+        if k != usize::MAX && count == 0 { pending.push(k); }
+    }
+    if pending.is_empty() { return None; }
+    let mut gone = vec![false; all.len()];
+    let mut removed = 0;
+    while let Some(k) = pending.pop() {
+        gone[k] = true;
+        removed += 1;
+        for (n, &w) in all[k].operands().iter().enumerate() {
+            if n == 1 { continue; }
+            let id = w as usize;
+            if let Some(count) = uses.get_mut(id) {
+                *count -= 1;
+                if *count == 0 && def[id] != usize::MAX {
+                    pending.push(def[id]);
                 }
             }
         }
-        let mut changed = false;
-        for (k, i) in all.iter().enumerate() {
-            if !gone[k] && in_body[k] && removable(i) && i.operands().len() >= 2 && !uses.contains_key(&i.operands()[1]) {
-                gone[k] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let dead: HashSet<u32> = all.iter().enumerate().filter(|(k, _)| gone[*k]).map(|(_, i)| i.operands()[1]).collect();
-    if dead.is_empty() {
-        return None;
     }
     let mut out = Vec::with_capacity(spirv.len());
     out.extend_from_slice(&spirv[..20]);
     for (k, i) in all.iter().enumerate() {
         let names_dead = matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_STRING | OP_MEMBER_NAME | OP_MEMBER_DECORATE)
-            && dead.contains(&i.operands()[0]);
+            && def.get(i.operands()[0] as usize).is_some_and(|&idx| idx != usize::MAX && gone[idx]);
         if gone[k] || names_dead {
             continue;
         }
@@ -191,5 +205,5 @@ fn removed(spirv: &[u8]) -> Option<(Vec<u8>, usize)> {
             out.extend_from_slice(&w.to_le_bytes());
         }
     }
-    Some((out, dead.len()))
+    Some((out, removed))
 }

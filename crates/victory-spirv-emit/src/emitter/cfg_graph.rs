@@ -63,7 +63,7 @@ pub(crate) fn reachable_preds(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
     preds
 }
 
-pub(crate) use super::cfg_dom::{dom_children, dominated_by, dominators, dominators_with_idom};
+pub(crate) use super::cfg_dom::{dom_children, dominated_by, dominators_with_idom};
 
 /// Greatest-fixpoint dominator bitsets over reachable blocks: the definition
 /// [`dominators`] is checked against.
@@ -115,7 +115,7 @@ pub(crate) fn dominators_fixpoint(reachable: &[bool], preds: &[Vec<usize>]) -> V
 
 /// Returns `true` iff the reachable CFG is reducible (acyclic once dominating
 /// back-edges are removed).
-pub(crate) fn is_reducible(succs: &[Vec<usize>], reachable: &[bool], dom: &[Vec<u64>]) -> bool {
+pub(crate) fn reducible_by(succs: &[Vec<usize>], reachable: &[bool], dominates: impl Fn(usize, usize) -> bool) -> bool {
     let n = succs.len();
     if n == 0 {
         return true;
@@ -128,7 +128,7 @@ pub(crate) fn is_reducible(succs: &[Vec<usize>], reachable: &[bool], dom: &[Vec<
         if *idx < succs[uv].len() {
             let v = succs[uv][*idx];
             *idx += 1;
-            if !reachable[v] || bit_is_set(&dom[uv], v) {
+            if !reachable[v] || dominates(v, uv) {
                 continue;
             }
             if state[v] == 1 {
@@ -153,13 +153,20 @@ pub(crate) fn natural_loops(
     preds: &[Vec<usize>],
     dom: &[Vec<u64>],
 ) -> HashMap<usize, BTreeSet<usize>> {
+    loops_by(succs, reachable, preds, |h, u| bit_is_set(&dom[u], h))
+}
+
+pub(crate) fn loops_by(
+    succs: &[Vec<usize>], reachable: &[bool], preds: &[Vec<usize>],
+    dominates: impl Fn(usize, usize) -> bool,
+) -> HashMap<usize, BTreeSet<usize>> {
     let mut back: HashMap<usize, Vec<usize>> = HashMap::default();
     for (u, targets) in succs.iter().enumerate() {
         if !reachable[u] {
             continue;
         }
         for &v in targets {
-            if reachable[v] && bit_is_set(&dom[u], v) {
+            if reachable[v] && dominates(v, u) {
                 back.entry(v).or_default().push(u);
             }
         }
@@ -324,17 +331,16 @@ pub(crate) fn common_postdom(post: &[Vec<u64>], nodes: &BTreeSet<usize>) -> Opti
 /// excluding structured exits of `enc_loop` (if any).
 pub(crate) fn dom_subtree_exits(
     h: usize,
-    reachable: &[bool],
+    children: &[Vec<usize>],
     dom: &[Vec<u64>],
     succs: &[Vec<usize>],
     enc_loop: Option<usize>,
     loop_bodies: &HashMap<usize, BTreeSet<usize>>,
 ) -> BTreeSet<usize> {
     let mut exits = BTreeSet::new();
-    for u in 0..succs.len() {
-        if !reachable[u] || !bit_is_set(&dom[u], h) {
-            continue;
-        }
+    let mut stack = vec![h];
+    while let Some(u) = stack.pop() {
+        stack.extend_from_slice(&children[u]);
         for &t in &succs[u] {
             if bit_is_set(&dom[t], h) {
                 continue;

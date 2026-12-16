@@ -545,3 +545,43 @@ fn the_loop_limit_counter_is_emitted_only_when_asked_and_validates() {
     let s0 = regs.iter().find_map(|&(r, id)| (r == Reg::S(0)).then_some(id)).expect("s0");
     assert!(matches!(outcome.vars.get(&s0), Some(Val::Int(n)) if *n > 0), "the loop still runs to its bound with the count on");
 }
+
+#[test]
+fn shared_tail_selector_runs_only_the_chosen_tail() {
+    // Both arms can enter either large tail or bypass both. They share
+    // a region head and merge, so the sink can use one selector.
+    for arm in 0..2 {
+        for choice in 0..3 {
+            let mut code = vec![
+                s_mov_imm(0, arm), s_mov_imm(1, choice), s_mov_imm(2, 0),
+                s_cmp_eq_imm(0, 1), cbranch_scc1(6),
+            ];
+            let mut jumps = Vec::new();
+            for delta in [1, 2] {
+                code.push(s_add_imm(2, 2, delta));
+                for value in [1, 2] {
+                    code.push(s_cmp_eq_imm(1, value));
+                    jumps.push((code.len(), value as usize));
+                    code.push(0);
+                }
+                jumps.push((code.len(), 0));
+                code.push(0);
+            }
+            let mut targets = [0; 3];
+            for index in 1..=2 {
+                targets[index] = code.len();
+                code.extend(std::iter::repeat_n(s_add_imm(2, 2, index as u32), 200));
+                jumps.push((code.len(), 0));
+                code.push(0);
+            }
+            targets[0] = code.len();
+            code.extend([s_add_imm(2, 2, 10), S_ENDPGM]);
+            for (pc, target) in jumps {
+                let rel = (targets[target] - pc - 1) as i16;
+                code[pc] = if target == 0 { s_branch(rel) } else { cbranch_scc1(rel) };
+            }
+            let (_, result) = run_structured_s(&code, 2);
+            assert_eq!(result, arm + 11 + choice * 200);
+        }
+    }
+}

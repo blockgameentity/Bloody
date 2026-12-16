@@ -14,9 +14,9 @@
 //! #3251), the same rule and constants. `VICTORY_RCP_ROUND=0` = the plain
 //! division everywhere (keyed in the shader caches).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use victory_shader::ir::{Inst, Reg, Value};
+use victory_shader::ir::{Inst, Program, Reg, Value};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
@@ -92,52 +92,67 @@ pub fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
 }
 
-impl Emitter<'_> {
-    /// Whether a rounding ([`QUANTIZERS`]) reads what `inst` writes after at most
-    /// [`DEPTH`] [`CARRIERS`]; moves, selects and phis count none.
-    pub(crate) fn rcp_quantized(&self, inst: &Inst) -> bool {
-        if !enabled() || inst.name() != "v_rcp_f32" {
-            return false;
+/// Trace rounding operands back to their definitions once per program. Every
+/// SSA value has one definition, so even a loop of phis costs at most DEPTH+1
+/// visits per value. A shorter path must be allowed to revisit a definition.
+fn quantized_inputs(ir: &Program) -> HashSet<Value> {
+    enum Source<'a> {
+        Phi(&'a [Value]),
+        Op(&'a Inst, u32),
+    }
+    fn inputs(inst: &Inst) -> impl Iterator<Item = Value> + '_ {
+        inst.reads.iter().filter(|(r, _)| *r != Reg::Scc).map(|&(_, v)| v)
+    }
+    let mut defs = HashMap::new();
+    let mut work = Vec::new();
+    for block in &ir.blocks {
+        for phi in &block.phis {
+            defs.insert(phi.value, Source::Phi(&phi.args));
         }
-        let blocks = &self.ir.blocks;
-        let mut best: HashMap<Value, u32> = HashMap::new();
-        let mut work: Vec<(Value, u32)> =
-            inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
-        while let Some((val, depth)) = work.pop() {
-            if best.get(&val).is_some_and(|&d| d <= depth) {
+        for inst in &block.insts {
+            let name = inst.name();
+            if QUANTIZERS.contains(&name) {
+                work.extend(inputs(inst).map(|v| (v, 0)));
                 continue;
             }
-            best.insert(val, depth);
-            for block in blocks {
-                for phi in &block.phis {
-                    if phi.args.contains(&val) {
-                        work.push((phi.value, depth));
-                    }
-                }
-                for u in &block.insts {
-                    if !u.reads.iter().any(|r| r.1 == val && !matches!(r.0, Reg::Scc)) {
-                        continue;
-                    }
-                    let name = u.name();
-                    if QUANTIZERS.contains(&name) {
-                        return true;
-                    }
-                    let next = if PASSTHROUGH.contains(&name) {
-                        depth
-                    } else if CARRIERS.contains(&name) && depth < DEPTH {
-                        depth + 1
-                    } else {
-                        continue;
-                    };
-                    for &(wr, w) in &u.writes {
-                        if matches!(wr, Reg::V(_) | Reg::S(_)) {
-                            work.push((w, next));
-                        }
-                    }
+            let cost = if PASSTHROUGH.contains(&name) {
+                0
+            } else if CARRIERS.contains(&name) {
+                1
+            } else {
+                continue;
+            };
+            for &(reg, value) in &inst.writes {
+                if matches!(reg, Reg::V(_) | Reg::S(_)) {
+                    defs.insert(value, Source::Op(inst, cost));
                 }
             }
         }
-        false
+    }
+    let mut best = HashMap::new();
+    while let Some((value, depth)) = work.pop() {
+        if best.get(&value).is_some_and(|&old| old <= depth) {
+            continue;
+        }
+        best.insert(value, depth);
+        match defs.get(&value) {
+            Some(Source::Phi(args)) => work.extend(args.iter().map(|&v| (v, depth))),
+            Some(Source::Op(inst, cost)) if depth + cost <= DEPTH => {
+                work.extend(inputs(inst).map(|v| (v, depth + cost)));
+            }
+            _ => {}
+        }
+    }
+    best.into_keys().collect()
+}
+
+impl Emitter<'_> {
+    pub(crate) fn rcp_quantized(&self, inst: &Inst) -> bool {
+        if inst.name() != "v_rcp_f32" || !enabled() {
+            return false;
+        }
+        let needed = self.quantized.get_or_init(|| quantized_inputs(self.ir));
+        inst.writes.iter().any(|(reg, v)| matches!(reg, Reg::V(_)) && needed.contains(v))
     }
 
     /// `r` (an `f32`, the host's `1 / a`) moved to the reciprocal rounded to
@@ -197,6 +212,35 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::rcp_rounded_bits;
+    #[test]
+    fn quantizer_walk_crosses_phi_cycles_but_only_one_arithmetic_op() {
+        use super::{Reg, Value, quantized_inputs};
+        use crate::emitter::tests_valu::{V0, V1, vop1, vop2};
+        use victory_shader::ir::{Phi, build};
+
+        let words = [
+            vop1(0x2a, 1, V0),          // reciprocal
+            vop2(0x08, 2, 244, V1),    // multiply
+            vop2(0x08, 3, 244, 258),   // multiply again
+            vop1(0x22, 4, 259),        // ceiling
+            vec![0xbf81_0000],
+        ];
+        let bytes = words.into_iter().flatten().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut ir = build(&bytes, true, 16).unwrap();
+        let reciprocal = ir.blocks[0].insts[0].write(Reg::V(1)).unwrap();
+        let product = ir.blocks[0].insts[1].write(Reg::V(2)).unwrap();
+        let needed = quantized_inputs(&ir);
+        assert!(needed.contains(&product));
+        assert!(!needed.contains(&reciprocal));
+
+        // Two paths reach the first product. The shorter one runs through a
+        // loop-carried phi and still has its arithmetic step available.
+        let phi = Value(10000);
+        ir.blocks[0].phis.push(Phi { reg: Reg::V(5), value: phi, args: vec![product, phi] });
+        ir.blocks[0].insts[3].reads.insert(0, (Reg::V(5), phi));
+        assert!(quantized_inputs(&ir).contains(&reciprocal));
+    }
+
 
     fn rounded(a: f32) -> u32 {
         ((1.0 / f64::from(a)) as f32).to_bits()

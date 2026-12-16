@@ -250,15 +250,21 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     let mut moved: HashSet<usize> = HashSet::new();
     let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
     let sets: Vec<HashSet<usize>> = loops.iter().map(|l| l.2.iter().copied().collect()).collect();
-    let lives: Vec<usize> = if regs.is_some() || std::env::var_os("VICTORY_LICM_TRACE").is_some() { sets.iter().map(|s| super::licm_pressure::live_in(body, &block_of, s, &types)).collect() } else { Vec::new() };
-    let mut added = vec![0usize; loops.len()];
+    // Reuse the function definition index and visit only instructions in
+    // this loop. Disjoint loops used to rescan the entire function twice each.
+    let mut lives: Vec<usize> = if regs.is_some() || std::env::var_os("VICTORY_LICM_TRACE").is_some() {
+        sets.iter().zip(&loops).map(|(set, (_, _, members))| {
+            let indices = members.iter().flat_map(|&b| blocks[b].first..blocks[b].end);
+            super::licm_pressure::live_in(body, &block_of, set, &types, &def, indices)
+        }).collect()
+    } else { Vec::new() };
     for (li, (h, latches, members)) in loops.iter().enumerate() {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
         let trace = std::env::var_os("VICTORY_LICM_TRACE").is_some();
         let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, true)).count();
         if trace {
-            eprintln!("LICM loop header=%{} live_in_words={}", body[blocks[*h].first - 1].operands()[0], super::licm_pressure::live_in(body, &block_of, &in_loop, &types));
+            eprintln!("LICM loop header=%{} live_in_words={}", body[blocks[*h].first - 1].operands()[0], lives[li]);
             let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
             let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
             eprintln!("LICM loop header=%{} blocks={} latches={} outside_preds={} resolves={} in_dominating_blocks={} writes_sb={}", body[blocks[*h].first - 1].operands()[0], members.len(), latches.len(), outside.len(), total, dom_calls, writes_sb);
@@ -289,7 +295,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                 let room = regs.map(|cap| {
                     let top = (0..loops.len())
                         .filter(|&m| sets[m].is_subset(&in_loop))
-                        .map(|m| lives[m] + (0..loops.len()).filter(|&p| sets[m].is_subset(&sets[p])).map(|p| added[p]).sum::<usize>())
+                        .map(|m| lives[m])
                         .max()
                         .unwrap_or(0);
                     cap.saturating_sub(top)
@@ -325,7 +331,15 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             _ => HashSet::new(),
         };
         if let (Some(_), Some(uses)) = (regs, &uses) {
-            added[li] = allowed.iter().filter(|&&k| !smem_call(&body[k], roles)).map(|&k| uses.words(body, body[k].operands()[1])).sum();
+            let added: usize = allowed.iter().filter(|&&k| !smem_call(&body[k], roles)).map(|&k| uses.words(body, body[k].operands()[1])).sum();
+            // The hoist increases pressure in this loop and all nested loops.
+            if added != 0 {
+                for (m, set) in sets.iter().enumerate() {
+                    if set.is_subset(&in_loop) {
+                        lives[m] += added;
+                    }
+                }
+            }
         }
         let smem_ok = |k: usize| if smem_call(&body[k], roles) { allowed.contains(&k) } else { regs.is_none() || allowed.contains(&k) };
         let mut memo: HashMap<u32, bool> = HashMap::new();

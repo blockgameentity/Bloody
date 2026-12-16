@@ -157,6 +157,37 @@ impl<'a> Emitter<'a> {
         b.select(f32_, over, k, r)
     }
 
+    /// RDNA and Vodka's D3D conversions saturate and return zero for NaN
+    /// (skuza-oss/vodka, larp-shader/emit/lower.rs). SPIR-V leaves overflow
+    /// undefined. Keep the conversion itself in range, even on an unselected
+    /// path. Neither integer maximum is exactly representable in f32.
+    fn saturating_int(&self, b: &mut Builder, value: Id, signed: bool) -> Id {
+        let (f, i, flag) = (self.types.f32_, self.types.i32_, self.types.bool_);
+        let zero = b.constant_f32(0.0);
+        let limit = b.constant_f32(if signed { 2147483648.0 } else { 4294967296.0 });
+        let high = b.ford_greater_than_equal(flag, value, limit);
+        let bounded = if signed {
+            let min = b.constant_f32(-2147483648.0);
+            let low = b.ford_less_than(flag, value, min);
+            let number = b.ford_equal(flag, value, value);
+            let clean = b.select(f, number, value, zero);
+            b.select(f, low, min, clean)
+        } else {
+            // Ordered comparison rejects both negative values and NaNs.
+            let nonnegative = b.ford_greater_than_equal(flag, value, zero);
+            b.select(f, nonnegative, value, zero)
+        };
+        let safe = b.select(f, high, zero, bounded);
+        let bits = if signed {
+            b.convert_f_to_s(i, safe)
+        } else {
+            let u = b.convert_f_to_u(self.types.u32_, safe);
+            b.bitcast(i, u)
+        };
+        let max = b.constant_i32(if signed { i32::MAX } else { -1 });
+        b.select(i, high, max, bits)
+    }
+
     /// One instruction of the families above.
     pub(crate) fn trans(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         let victory_shader::gfx10::Fields::Valu(v) = inst.fields.clone() else {
@@ -165,7 +196,6 @@ impl<'a> Emitter<'a> {
         let name = inst.name();
         let f32_ = self.types.f32_;
         let i32_ = self.types.i32_;
-        let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
         let dst = match v.dst {
             Some(operand) => register_of(operand),
@@ -201,17 +231,9 @@ impl<'a> Emitter<'a> {
                 let bits = self.src_bits(b, inst, &v, 0);
                 b.convert_u_to_f(f32_, bits)
             }
-            "v_cvt_i32_f32" => {
+            "v_cvt_i32_f32" | "v_cvt_u32_f32" => {
                 let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                b.convert_f_to_s(i32_, value)
-            }
-            "v_cvt_u32_f32" => {
-                let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
-                // The result type of `OpConvertFToU` must be unsigned;
-                // passing the signed type is what `spirv-val` reports as
-                // "expected unsigned int scalar or vector type". This is a
-                // 32-bit unsigned convert, so the bits match either way.
-                b.convert_f_to_u(u32_, value)
+                self.saturating_int(b, value, name == "v_cvt_i32_f32")
             }
             // Rounds toward -inf / to nearest before converting, which is
             // what these two mnemonics mean and what a plain convert does
@@ -219,7 +241,7 @@ impl<'a> Emitter<'a> {
             "v_cvt_flr_i32_f32" => {
                 let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let floored = b.ext_inst(f32_, self.glsl_set, Glsl::Floor as u32, &[value]);
-                b.convert_f_to_s(i32_, floored)
+                self.saturating_int(b, floored, true)
             }
             "v_cvt_rpi_i32_f32" => {
                 let value = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
@@ -236,7 +258,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     b.ext_inst(f32_, self.glsl_set, Glsl::RoundEven as u32, &[value])
                 };
-                b.convert_f_to_s(i32_, rounded)
+                self.saturating_int(b, rounded, true)
             }
             "v_sqrt_f32" => {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;

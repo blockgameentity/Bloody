@@ -20,8 +20,8 @@ use victory_spirv::det::{HashMap};
 
 use super::{NormCfg, NormKind, NormNode};
 use crate::emitter::cfg_graph::{
-    bit_is_set, dominators_with_idom, immediate_postdom, is_reducible, natural_loops,
-    post_dominators, reachable_from_entry, reachable_preds, strictly_dom,
+    dominated_by, reducible_by, loops_by,
+    reachable_from_entry, reachable_preds,
 };
 
 /// For every node below `n`, the header of the innermost natural loop holding it (one table per pass: asking the
@@ -56,23 +56,25 @@ impl NormCfg {
         let n = succs.len();
         let reach = reachable_from_entry(&succs);
         let preds = reachable_preds(&succs, &reach);
-        let (dom, idoms) = dominators_with_idom(&reach, &preds);
-        if !is_reducible(&succs, &reach, &dom) {
+        let (dom, children, idoms) = crate::emitter::cfg_dom::Intervals::build(&reach, &preds);
+        if !reducible_by(&succs, &reach, |h, u| dom.contains(h, u)) {
             return false;
         }
-        let post = post_dominators(&succs, &reach);
-        let loops = natural_loops(&succs, &reach, &preds, &dom);
+        let (post, parents) = crate::emitter::cfg_dom::Post::build(&succs, &reach);
+        let loops = loops_by(&succs, &reach, &preds, |h, u| dom.contains(h, u));
         // A join that is some selection's own merge nests already.
         let merges: BTreeSet<usize> = (0..n)
             .filter(|&h| reach[h] && succs[h].len() >= 2)
-            .filter_map(|h| immediate_postdom(&post, h, None).filter(|&m| strictly_dom(&dom, h, m)))
+            .filter_map(|h| parents[h].filter(|&m| h != m && dom.contains(h, m)))
             .collect();
         let mut touched = vec![false; n];
         // Sinks of one pass that share a region head and merge have disjoint tails: they are applied together (one test chain, so a
         // tail still flows straight to `p`). A region holds hundreds of them in a big shader.
         let mut groups: HashMap<(usize, usize), usize> = HashMap::default();
         let mut pending: Vec<(usize, usize, Vec<usize>)> = Vec::new();
-        let mut owned = vec![false; n];
+        // Keep the group and selector of each accepted tail. The closure
+        // walk below already visits every node of the tail up to p.
+        let mut owner = vec![(usize::MAX, 0usize); n];
         let inner = innermost_table(&loops, n);
         let mut mark = vec![usize::MAX; n];
         let mut no_join: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
@@ -90,24 +92,23 @@ impl NormCfg {
                 continue;
             }
             let d = idoms[t];
-            let Some(p) = immediate_postdom(&post, d, None) else {
+            let Some(p) = parents[d] else {
                 continue;
             };
-            if p == t || !bit_is_set(&post[t], p) {
+            if p == t || !post.contains(p, t) {
                 continue;
             }
-            let region = || -> Vec<usize> { (0..n).filter(|&u| reach[u] && (u == d || strictly_dom(&dom, d, u))).collect() };
             let grouped = groups.contains_key(&(d, p));
             if !grouped && (touched[p] || touched[t]) {
                 continue;
             }
-            if !strictly_dom(&dom, d, p) {
+            if d == p || !dom.contains(d, p) {
                 // `p` also has predecessors outside `d`'s region: give the region
                 // a join of its own to merge at (next pass sinks behind it).
                 if no_join.contains(&(d, p)) {
                     continue;
                 }
-                if self.join_before(d, p, &region(), &loops, &inner) {
+                if self.join_before(d, p, &children, &loops, &inner) {
                     touched[p] = true;
                     changed = true;
                 } else {
@@ -132,7 +133,7 @@ impl NormCfg {
                 }
                 mark[u] = t;
                 visited.push(u);
-                if owned[u] || (u != t && !strictly_dom(&dom, t, u)) {
+                if owner[u].0 != usize::MAX || (u != t && !dom.contains(t, u)) {
                     closed = false;
                     break;
                 }
@@ -149,16 +150,18 @@ impl NormCfg {
                 pending.push((d, p, Vec::new()));
                 pending.len() - 1
             });
+            let k = pending[g].2.len();
             pending[g].2.push(t);
             for &u in &visited {
-                owned[u] = true;
+                owner[u] = (g, k);
             }
             touched[p] = true;
             touched[t] = true;
             changed = true;
         }
-        for (d, p, ts) in pending {
-            self.sink(&ts, d, p, &dom, &reach);
+        for (g, (d, p, ts)) in pending.into_iter().enumerate() {
+            let tail_of = |u: usize| owner.get(u).and_then(|&(group, k)| (group == g).then_some(k));
+            self.sink(&ts, &dominated_by(&children, d), p, tail_of);
         }
         changed
     }
@@ -172,13 +175,14 @@ impl NormCfg {
         &mut self,
         d: usize,
         p: usize,
-        region: &[usize],
+        children: &[Vec<usize>],
         loops: &HashMap<usize, BTreeSet<usize>>,
         inner: &[Option<usize>],
     ) -> bool {
         if loops.contains_key(&p) || inner[d] != inner[p] || self.nodes.len() + 1 > self.cap {
             return false;
         }
+        let region = dominated_by(children, d);
         if !region.iter().any(|&u| self.nodes[u].succs.contains(&p)) {
             return false;
         }
@@ -193,7 +197,7 @@ impl NormCfg {
         let var_idx = self.num_exit_vars;
         self.num_exit_vars += 1;
         self.nodes.push(NormNode { kind: NormKind::SetExitVar { var_idx, val: 0 }, succs: vec![p], inst_cost: 1, has_barrier: false });
-        for &u in region {
+        for u in region {
             for s in self.nodes[u].succs.iter_mut() {
                 if *s == p {
                     *s = join;
@@ -206,31 +210,27 @@ impl NormCfg {
     /// Rewrites the graph for the cross-arm joins `ts` of one region head `d`
     /// and merge `p` (checked by [`Self::sink_one`]; their tails are disjoint
     /// and each flows only into itself or `p`, so a path runs at most one).
-    /// One flag per tail and a chain of tests: `test_1: if f1 { f1 = 0; t1 }
-    /// else test_2 ... else p`; a tail ends in the next test, so every flag is an `if` merging at the next. Every edge of the region that is not inside a
-    /// tail goes to `test_1` (an edge into `t_k` sets `f_k` first).
-    fn sink(&mut self, ts: &[usize], d: usize, p: usize, dom: &[Vec<u64>], reach: &[bool]) {
+    /// One selector per group suffices: every incoming edge selects at
+    /// most one disjoint tail. Zero means no tail. Clear the selector
+    /// before entering the selected tail so the next trip starts at zero.
+    fn sink(&mut self, ts: &[usize], region: &[usize], p: usize, tail_of: impl Fn(usize) -> Option<usize>) {
         let node = |kind, succs| NormNode { kind, succs, inst_cost: 1, has_barrier: false };
         let base = self.num_exit_vars;
-        self.num_exit_vars += ts.len();
+        self.num_exit_vars += 1;
         // test_k = tests + k; the chain ends at `p`.
         let tests = self.nodes.len();
         for k in 0..ts.len() {
             let reset = tests + ts.len() + k;
             let next = if k + 1 < ts.len() { tests + k + 1 } else { p };
-            self.nodes.push(node(NormKind::TestExitVar { var_idx: base + k, val: 1 }, vec![reset, next]));
+            self.nodes.push(node(NormKind::TestExitVar { var_idx: base, val: (k + 1) as i32 }, vec![reset, next]));
         }
         // The reset nodes follow the tests.
-        for (k, &t) in ts.iter().enumerate() {
-            self.nodes.push(node(NormKind::SetExitVar { var_idx: base + k, val: 0 }, vec![t]));
+        for &t in ts {
+            self.nodes.push(node(NormKind::SetExitVar { var_idx: base, val: 0 }, vec![t]));
         }
-        let tail_of = |u: usize| ts.iter().position(|&t| u == t || strictly_dom(dom, t, u));
-        for u in 0..reach.len() {
-            if !(reach[u] && (u == d || strictly_dom(dom, d, u))) {
-                continue;
-            }
+        for &u in region {
             if let Some(k) = tail_of(u) {
-                // A tail ends in the tests after its own, so each flag is an `if` that merges at the next.
+                // A tail ends in the tests after its own, so each test is an `if` that merges at the next.
                 if k + 1 < ts.len() {
                     for s in self.nodes[u].succs.iter_mut().filter(|s| **s == p) {
                         *s = tests + k + 1;
@@ -242,9 +242,9 @@ impl NormCfg {
                 let s = self.nodes[u].succs[slot];
                 if s == p {
                     self.nodes[u].succs[slot] = tests;
-                } else if let Some(k) = ts.iter().position(|&t| t == s) {
+                } else if let Some(k) = tail_of(s).filter(|&k| ts[k] == s) {
                     let set = self.nodes.len();
-                    self.nodes.push(node(NormKind::SetExitVar { var_idx: base + k, val: 1 }, vec![tests]));
+                    self.nodes.push(node(NormKind::SetExitVar { var_idx: base, val: (k + 1) as i32 }, vec![tests]));
                     self.nodes[u].succs[slot] = set;
                 }
             }

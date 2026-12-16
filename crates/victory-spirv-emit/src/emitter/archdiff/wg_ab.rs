@@ -28,13 +28,13 @@ pub(super) struct Side1 {
     steps: Vec<u64>,
 }
 
-fn run_side(program: &NativeProgram, seed: u64, host: u32, side: &dyn Fn()) -> Result<Side1, String> {
-    run_side_at(program, seed, host, None, side)
-}
-
 /// `group`: the workgroup id to run in place of the seed's small one (a tile kernel's image
 /// coordinates at a group far from the origin).
 pub(super) fn run_side_at(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3]>, side: &dyn Fn()) -> Result<Side1, String> {
+    simulate(program, seed, host, group, side, None)
+}
+
+fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3]>, side: &dyn Fn(), saved: Option<&[u8]>) -> Result<Side1, String> {
     let t = match &program.io {
         StageIo::Cs(cs) => cs.threads.map(|t| t.max(1)),
         StageIo::Ms(ms) => [ms.threads.max(1), 1, 1],
@@ -49,12 +49,18 @@ pub(super) fn run_side_at(program: &NativeProgram, seed: u64, host: u32, group: 
         s.group = g;
     }
     side();
-    let translated = victory_shader::emit::with_host_max_wave(host, || {
-        catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
-    });
-    let (module, registers) = translated
-        .map_err(|p| format!("translate: panic {}", panic_text(p)))?
-        .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?;
+    // Compare the actual production binaries across translator revisions.
+    // These have no register map, so compare memory and image writes only.
+    let (module, registers) = if let Some(bytes) = saved {
+        (bytes.to_vec(), Vec::new())
+    } else {
+        let translated = victory_shader::emit::with_host_max_wave(host, || {
+            catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
+        });
+        translated
+            .map_err(|p| format!("translate: panic {}", panic_text(p)))?
+            .map_err(|e| format!("translate: {}", e.to_string().chars().take(240).collect::<String>()))?
+    };
     let subgroup = host.min(width as u32);
     let invocations: Vec<Vec<(u32, Val)>> = (0..total as u32).map(|i| group::builtins(i, t, s.group, subgroup)).collect();
     let mut hooks = SimHooks { mem: Mem::new(seed, Side::Stamped, s.windows.clone()), block: s.block.clone(), lane: 0, sync: None };
@@ -96,12 +102,16 @@ pub fn sched_unit(width: usize) -> usize {
 
 /// Side `a` (`set(false)` before translating) against side `b` (`set(true)`).
 pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool)) -> WgVerdict {
+    compare_sides(program, seed, host, set, [None, None])
+}
+
+fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<&[u8]>; 2]) -> WgVerdict {
     silence_panics();
-    let a = match run_side(program, seed, host, &|| set(false)) {
+    let a = match simulate(program, seed, host, None, &|| set(false), modules[0]) {
         Ok(a) => a,
         Err(e) => return WgVerdict::Skip(format!("off: {e}")),
     };
-    let b = match run_side(program, seed, host, &|| set(true)) {
+    let b = match simulate(program, seed, host, None, &|| set(true), modules[1]) {
         Ok(b) => b,
         Err(e) => return WgVerdict::Skip(format!("on: {e}")),
     };
@@ -225,5 +235,34 @@ impl Hooks for AbHooks {
     }
     fn step_limit(&self) -> u64 {
         self.inner.step_limit()
+    }
+}
+
+/// Run two dumped SPIR-V files on identical workgroups without rebuilding
+/// either shader. A single hash binds both files to the same input layout.
+#[test]
+fn saved_modules_match() {
+    let (Some(a), Some(b)) = (std::env::var_os("ARCHDIFF_SPV_A"), std::env::var_os("ARCHDIFF_SPV_B")) else { return };
+    let hash = std::env::var("ARCHDIFF_HASH").expect("one shader hash");
+    let archive = super::archive::open().expect("shaders.rpf");
+    let entries = super::archive::compute(&archive, "", 2);
+    assert_eq!(entries.len(), 1, "expected one program matching {hash}");
+    let program = &entries[0].program;
+    let seeds = std::env::var("ARCHDIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let a = std::fs::read(a).unwrap();
+    let b = std::fs::read(b).unwrap();
+    assert!(seeds > 0);
+    for seed in 7..7 + seeds {
+        // A random floating-point bit pattern used as a loop trip count
+        // can exceed the simulator budget. Exercise bounded integer inputs
+        // without changing the execution limit or either shader.
+        if std::env::var_os("ARCHDIFF_SMALL_COUNTS").is_some() {
+            const INPUTS: [&[u32]; 3] = [&[1], &[0, 1, 2, 3], &[4, 2, 1, 8]];
+            super::fake::PATTERN.with(|p| p.set(Some(INPUTS[(seed as usize - 7) % INPUTS.len()])));
+        }
+        let v = compare_sides(program, seed, 32, &|_| {}, [Some(&a), Some(&b)]);
+        super::fake::PATTERN.with(|p| p.set(None));
+        println!("{} seed={seed} {v:?}", entries[0].hash);
+        assert!(matches!(v, WgVerdict::Match { .. }));
     }
 }

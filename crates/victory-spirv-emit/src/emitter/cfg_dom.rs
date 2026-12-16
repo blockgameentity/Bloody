@@ -17,6 +17,7 @@ use super::cfg_graph::set_bit;
 /// Dominator bitsets over the reachable nodes of the graph whose reachable
 /// predecessor lists are `preds` (entry node `0`). Unreachable nodes get an
 /// empty set; node `0` dominates itself only.
+#[cfg(test)]
 pub(crate) fn dominators(reachable: &[bool], preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     dominators_with_idom(reachable, preds).0
 }
@@ -27,12 +28,30 @@ pub(crate) fn dominators_with_idom(
     reachable: &[bool],
     preds: &[Vec<usize>],
 ) -> (Vec<Vec<u64>>, Vec<usize>) {
+    let (idom, order) = forward_tree(reachable, preds);
     let n = reachable.len();
     let words = n.div_ceil(64);
     let mut dom: Vec<Vec<u64>> = vec![Vec::new(); n];
-    if n == 0 {
-        return (dom, Vec::new());
+    if n == 0 { return (dom, idom); }
+    let mut entry = vec![0u64; words];
+    set_bit(&mut entry, 0);
+    dom[0] = entry;
+    for &v in order.iter().skip(1) {
+        let mut s = dom[idom[v]].clone();
+        set_bit(&mut s, v);
+        dom[v] = s;
     }
+    for (i, d) in dom.iter_mut().enumerate() {
+        if !reachable[i] || d.is_empty() {
+            *d = vec![0u64; words];
+        }
+    }
+    (dom, idom)
+}
+
+fn forward_tree(reachable: &[bool], preds: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
+    let n = reachable.len();
+    if n == 0 { return (Vec::new(), Vec::new()); }
     // Successors of the reachable subgraph, from the predecessor lists.
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (v, ps) in preds.iter().enumerate() {
@@ -91,20 +110,42 @@ pub(crate) fn dominators_with_idom(
             }
         }
     }
-    let mut entry = vec![0u64; words];
-    set_bit(&mut entry, 0);
-    dom[0] = entry;
-    for &v in order.iter().skip(1) {
-        let mut s = dom[idom[v]].clone();
-        set_bit(&mut s, v);
-        dom[v] = s;
+    (idom, order)
+}
+
+/// Half-open DFS intervals represent an entire dominance relation in O(n)
+/// space. Split retries only query membership, never the full ancestor sets.
+pub(crate) struct Intervals(Vec<(usize, usize)>);
+
+impl Intervals {
+    pub(crate) fn build(reach: &[bool], preds: &[Vec<usize>]) -> (Self, Vec<Vec<usize>>, Vec<usize>) {
+        let (idom, _) = forward_tree(reach, preds);
+        let children = dom_children(&idom);
+        (Self::from_root(&children, 0), children, idom)
     }
-    for (i, d) in dom.iter_mut().enumerate() {
-        if !reachable[i] || d.is_empty() {
-            *d = vec![0u64; words];
+
+    fn from_root(children: &[Vec<usize>], root: usize) -> Self {
+        let mut spans = vec![(usize::MAX, usize::MAX); children.len()];
+        let mut stack = Vec::new();
+        if !children.is_empty() { stack.push((root, false)); }
+        let mut next = 0;
+        while let Some((u, closing)) = stack.pop() {
+            if closing {
+                spans[u].1 = next;
+            } else {
+                spans[u].0 = next;
+                next += 1;
+                stack.push((u, true));
+                stack.extend(children[u].iter().map(|&v| (v, false)));
+            }
         }
+        Self(spans)
     }
-    (dom, idom)
+
+    pub(crate) fn contains(&self, h: usize, u: usize) -> bool {
+        let (start, end) = self.0[h];
+        (start..end).contains(&self.0[u].0)
+    }
 }
 
 /// The dominator tree's child lists, from [`dominators_with_idom`]'s `idom`.
@@ -148,6 +189,49 @@ fn intersect(idom: &[usize], rpo: &[usize], mut a: usize, mut b: usize) -> usize
 /// cannot reach the exit (an endless loop) has no such tree, so a graph with
 /// one takes the greatest fixpoint ([`super::cfg_graph::post_dominators_fixpoint`]).
 pub(crate) fn post_dominators(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<Vec<u64>> {
+    post_with_parents(succs, reachable).0
+}
+
+/// Keep the reverse tree for direct merge queries. Scanning a whole
+/// post-dominator set for every branch is quadratic on long chains.
+pub(crate) fn post_with_parents(
+    succs: &[Vec<usize>], reachable: &[bool],
+) -> (Vec<Vec<u64>>, Vec<Option<usize>>) {
+    reverse_tree(succs, reachable, true)
+}
+
+pub(crate) fn merge_parents(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<Option<usize>> {
+    reverse_tree(succs, reachable, false).1
+}
+
+/// A non-terminating region has no reverse tree. Keep its exact fixpoint
+/// sets rather than treating an endless loop as a path to the virtual exit.
+pub(crate) enum Post {
+    Tree(Intervals),
+    Sets(Vec<Vec<u64>>),
+}
+
+impl Post {
+    pub(crate) fn build(succs: &[Vec<usize>], reach: &[bool]) -> (Self, Vec<Option<usize>>) {
+        let (sets, parents) = reverse_tree(succs, reach, false);
+        if !sets.is_empty() { return (Self::Sets(sets), parents); }
+        let exit = parents.len();
+        let mut children = vec![Vec::new(); exit + 1];
+        for (u, parent) in parents.iter().enumerate() {
+            if reach[u] { children[parent.unwrap_or(exit)].push(u); }
+        }
+        (Self::Tree(Intervals::from_root(&children, exit)), parents)
+    }
+
+    pub(crate) fn contains(&self, h: usize, u: usize) -> bool {
+        match self {
+            Self::Tree(tree) => tree.contains(h, u),
+            Self::Sets(sets) => super::cfg_graph::bit_is_set(&sets[u], h),
+        }
+    }
+}
+
+fn reverse_tree(succs: &[Vec<usize>], reachable: &[bool], sets_needed: bool) -> (Vec<Vec<u64>>, Vec<Option<usize>>) {
     let n = succs.len();
     let words = (n + 1).div_ceil(64);
     // Reverse-graph DFS from the exit: its successors are forward predecessors.
@@ -181,7 +265,11 @@ pub(crate) fn post_dominators(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
         }
     }
     if (0..n).any(|i| reachable[i] && !seen[i]) {
-        return super::cfg_graph::post_dominators_fixpoint(succs, reachable);
+        let post = super::cfg_graph::post_dominators_fixpoint(succs, reachable);
+        let parents = (0..n).map(|i| {
+            if reachable[i] { super::cfg_graph::immediate_postdom(&post, i, None) } else { None }
+        }).collect();
+        return (post, parents);
     }
     order.reverse();
     let mut rpo = vec![usize::MAX; n + 1];
@@ -211,6 +299,8 @@ pub(crate) fn post_dominators(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
             }
         }
     }
+    let parents = ipdom[..n].iter().map(|&p| (p < n).then_some(p)).collect();
+    if !sets_needed { return (Vec::new(), parents); }
     let mut all = vec![u64::MAX; words];
     let spare = words * 64 - (n + 1);
     if spare > 0 {
@@ -236,7 +326,7 @@ pub(crate) fn post_dominators(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
             *p = all.clone();
         }
     }
-    post
+    (post, parents)
 }
 
 #[cfg(test)]
@@ -279,6 +369,12 @@ mod tests {
             );
             let (dom, idom) = super::dominators_with_idom(&reach, &preds);
             let children = super::dom_children(&idom);
+            let (intervals, _, _) = super::Intervals::build(&reach, &preds);
+            for (u, bits) in dom.iter().enumerate() {
+                for h in 0..n {
+                    assert_eq!(intervals.contains(h, u), super::super::cfg_graph::bit_is_set(bits, h));
+                }
+            }
             for h in (0..n).filter(|&h| reach[h]) {
                 let old: Vec<usize> = (0..n).filter(|&u| reach[u] && super::super::cfg_graph::bit_is_set(&dom[u], h)).collect();
                 assert_eq!(super::dominated_by(&children, h), old, "subtree round {round}, n {n}, h {h}");
@@ -289,7 +385,16 @@ mod tests {
                 post,
                 "post round {round}, n {n}"
             );
+            let (_, parents) = super::post_with_parents(&succs, &reach);
+            assert_eq!(parents, super::merge_parents(&succs, &reach));
+            let (tree, _) = super::Post::build(&succs, &reach);
+            for u in (0..n).filter(|&u| reach[u]) {
+                for h in 0..n {
+                    assert_eq!(tree.contains(h, u), super::super::cfg_graph::bit_is_set(&post[u], h));
+                }
+            }
             for i in (0..n).filter(|&i| reach[i]) {
+                assert_eq!(parents[i], immediate_postdom(&post, i, None), "round {round}, node {i}");
                 let excl: BTreeSet<usize> = (0..n).filter(|_| next(&mut seed) % 7 == 0).collect();
                 for ex in [None, Some(&excl)] {
                     assert_eq!(

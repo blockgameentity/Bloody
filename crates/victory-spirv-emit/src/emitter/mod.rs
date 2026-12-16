@@ -60,6 +60,7 @@ pub mod finite;
 mod flat;
 mod flow;
 mod guard;
+mod dead_branches;
 pub(crate) mod dead_calls;
 #[cfg(test)]
 mod tests_dead_calls;
@@ -534,6 +535,7 @@ pub(crate) struct Emitter<'a> {
     /// The round mode of 16-bit results before each instruction, for a program that writes `MODE`
     /// (`round16.rs`).
     pub(crate) round16: Option<Vec<Vec<Option<u8>>>>,
+    pub(crate) quantized: std::cell::OnceCell<std::collections::HashSet<Value>>,
     /// The instruction being emitted, as the tracer named it: a memory
     /// access's address is looked up by this.
     pub(crate) site: victory_shader::resource::Site,
@@ -773,6 +775,7 @@ impl<'a> Emitter<'a> {
             flush32: false,
             compute_derivs: false,
             round16: round16::plan(ir),
+            quantized: std::cell::OnceCell::new(),
             site: (0, 0),
             parameters: None,
             shared: None,

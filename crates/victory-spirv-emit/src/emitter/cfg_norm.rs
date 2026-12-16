@@ -23,7 +23,7 @@ use victory_shader::structure::LaneExit;
 mod sink;
 
 use super::cfg_graph::{
-    bit_is_set, dom_children, dominated_by, dominators, dominators_with_idom, immediate_postdom, is_reducible, natural_loops, post_dominators,
+    bit_is_set, loops_by, reducible_by, post_dominators,
     reachable_from_entry, reachable_preds,
 };
 
@@ -110,6 +110,8 @@ impl NormCfg {
         exits: &[LaneExit],
         level: u8,
     ) -> Self {
+        let sink_first = level == super::structure::SINK_FIRST;
+        let level = if sink_first { 1 } else { level };
         let extended = level >= 1;
         let n = blocks.len();
         if n == 0 {
@@ -165,9 +167,16 @@ impl NormCfg {
         // A program with a barrier keeps what the earlier levels decided: cloning a
         // loop would run its code under another path of the workgroup.
         cfg.clone_loops &= !cfg.nodes.iter().any(|n| n.has_barrier);
+        // Each of the next three transforms must add at least one node.
+        // On large first attempts even the input already exceeds the cap.
+        if cfg.nodes.len() >= cfg.cap && !extended {
+            return cfg;
+        }
         cfg.normalize_multi_exit_loops();
         cfg.clone_shared_terminators(&mut cloned_insts, clone_budget);
-        cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
+        if !sink_first {
+            cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
+        }
         if extended {
             cfg.sink_shared_tails();
         }
@@ -189,11 +198,11 @@ impl NormCfg {
             let succs = self.succs_vec();
             let reach = reachable_from_entry(&succs);
             let preds = reachable_preds(&succs, &reach);
-            let dom = dominators(&reach, &preds);
-            if !is_reducible(&succs, &reach, &dom) {
+            let (dom, _, _) = super::cfg_dom::Intervals::build(&reach, &preds);
+            if !reducible_by(&succs, &reach, |h, u| dom.contains(h, u)) {
                 return;
             }
-            let loops = natural_loops(&succs, &reach, &preds, &dom);
+            let loops = loops_by(&succs, &reach, &preds, |h, u| dom.contains(h, u));
             let mut ordered: Vec<(usize, BTreeSet<usize>)> = loops.into_iter().collect();
             ordered.sort_by_key(|(h, body)| (body.len(), *h));
 
@@ -309,13 +318,12 @@ impl NormCfg {
             let succs = self.succs_vec();
             let reach = reachable_from_entry(&succs);
             let preds = reachable_preds(&succs, &reach);
-            let (dom, idom) = dominators_with_idom(&reach, &preds);
-            let children = dom_children(&idom);
-            if !is_reducible(&succs, &reach, &dom) {
+            let (dom, children, _) = super::cfg_dom::Intervals::build(&reach, &preds);
+            if !reducible_by(&succs, &reach, |h, u| dom.contains(h, u)) {
                 return;
             }
-            let post = post_dominators(&succs, &reach);
-            let loops = natural_loops(&succs, &reach, &preds, &dom);
+            let sel_merge = super::cfg_dom::merge_parents(&succs, &reach);
+            let loops = loops_by(&succs, &reach, &preds, |h, u| dom.contains(h, u));
             let n = self.nodes.len();
 
             let mut loop_order: Vec<usize> = loops.keys().copied().collect();
@@ -336,30 +344,34 @@ impl NormCfg {
                 loop_exit.insert(h, ex);
             }
 
-            let sel_merge: Vec<Option<usize>> = (0..n)
-                .map(|h| {
-                    (reach[h] && self.nodes[h].succs.len() >= 2)
-                        .then(|| immediate_postdom(&post, h, None))
-                        .flatten()
-                })
-                .collect();
-
             let mut best: Option<(usize, usize, usize, Vec<usize>)> = None;
+            let mut region_nodes = Vec::new();
             for h in 0..n {
                 if !reach[h] || self.nodes[h].succs.len() < 2 {
                     continue;
                 }
                 let m_h = sel_merge[h];
                 let enc = inner_loop[h];
-                for u in dominated_by(&children, h) {
-                    if m_h.is_some_and(|m| bit_is_set(&dom[u], m))
+                // Never visit the remainder of the function past this
+                // selection's merge. Its whole subtree was discarded below.
+                region_nodes.clear();
+                region_nodes.push(h);
+                let mut cursor = 0;
+                while cursor < region_nodes.len() {
+                    let u = region_nodes[cursor];
+                    cursor += 1;
+                    region_nodes.extend(children[u].iter().copied().filter(|&v| Some(v) != m_h));
+                }
+                region_nodes.sort_unstable();
+                for &u in &region_nodes {
+                    if m_h.is_some_and(|m| dom.contains(m, u))
                         || enc.is_some_and(|lh| !loops[&lh].contains(&u))
                     {
                         continue;
                     }
                     for &x in &self.nodes[u].succs {
                         if Some(x) == m_h
-                            || bit_is_set(&dom[x], h)
+                            || dom.contains(h, x)
                             || enc.is_some_and(|lh| {
                                 x == lh || loop_exit.get(&lh).copied().flatten() == Some(x)
                             })
@@ -421,7 +433,7 @@ impl NormCfg {
 fn collect_clone_region(
     nodes: &[NormNode],
     reach: &[bool],
-    dom: &[Vec<u64>],
+    dom: &super::cfg_dom::Intervals,
     loops: &HashMap<usize, BTreeSet<usize>>,
     x: usize,
     stop_at: Option<usize>,
@@ -449,12 +461,12 @@ fn collect_clone_region(
         for &t in &nodes[u].succs {
             if !reach[t]
                 || Some(t) == stop_at
-                || stop_at.is_some_and(|m| bit_is_set(&dom[t], m))
+                || stop_at.is_some_and(|m| dom.contains(m, t))
                 || enc_loop.is_some_and(|lh| !loops[&lh].contains(&t))
             {
                 continue;
             }
-            if bit_is_set(&dom[t], x) && seen.insert(t) {
+            if dom.contains(x, t) && seen.insert(t) {
                 q.push_back(t);
             }
         }

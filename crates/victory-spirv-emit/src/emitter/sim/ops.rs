@@ -268,6 +268,13 @@ pub(super) fn exec(
                 Val::Double(d) => d,
                 other => f64::from(other.f()),
             };
+            // Rust casts saturate, hiding undefined SPIR-V conversions in differential tests.
+            if let Some(mut seed) = super::poison_seed(id, 0) {
+                let valid = if op == 109 { 0.0..4294967296.0 } else { -2147483648.0..2147483648.0 };
+                if !valid.contains(&f.trunc()) {
+                    return out(super::poison_of(types, ty, &mut seed));
+                }
+            }
             out(int(if op == 109 { f as u32 } else { f as i32 as u32 }))
         }
         111 => out(match &types[&ty] {

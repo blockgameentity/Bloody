@@ -491,3 +491,21 @@ fn lux_compression_mul_legacy_clamp_and_log_zero() {
     ]);
     assert!((f32::from_bits(got_pos) - 0.5).abs() < 1e-5, "got {}", f32::from_bits(got_pos));
 }
+
+#[test]
+fn float_to_dword_saturates_at_both_powers_of_two() {
+    for bits in [
+        0xffc0_0001, 0x7f80_0001, 0xff80_0000, 0x7f80_0000,
+        0xcf00_0001, 0xcf00_0000, 0xceff_ffff, 0x4eff_ffff,
+        0x4f00_0000, 0x4f00_0001, 0x4f7f_ffff, 0x4f80_0000,
+        0x4f80_0001, 0x8000_0000, 0, (-1.5f32).to_bits(), 2.5f32.to_bits(),
+    ] {
+        for (opcode, op) in [
+            (7, Op::VCvtU32F32), (8, Op::VCvtI32F32),
+            (12, Op::VCvtRpiI32F32), (13, Op::VCvtFlrI32F32),
+        ] {
+            let got = sim::with_poison(42, || run_emitted(&[mov(0, bits), vop1(opcode, DST, V0)]));
+            assert_eq!(got, oracle_vec(op, &[bits]), "opcode={opcode} bits={bits:#010x}");
+        }
+    }
+}

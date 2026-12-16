@@ -27,11 +27,15 @@ use victory_spirv::det::{HashMap, HashSet};
 use victory_shader::structure::LaneExit;
 
 use super::cfg_graph::{
-    bit_is_set, common_postdom, dom_subtree_exits, dominators, immediate_postdom, natural_loops,
-    popcount, post_dominators, reachable_from_entry, reachable_preds, strictly_dom,
+    bit_is_set, common_postdom, dom_subtree_exits, dom_children, dominators_with_idom, immediate_postdom, natural_loops,
+    popcount, reachable_from_entry, reachable_preds, strictly_dom,
     subtree_only_returns,
 };
 use super::cfg_norm::{NormCfg, NormKind};
+
+/// Extended normalization without cloning cross-arm joins. The ordinary
+/// plans remain available if a large graph needs the clones to validate.
+pub(crate) const SINK_FIRST: u8 = 3;
 
 mod order;
 use order::compute_emit_order;
@@ -144,7 +148,8 @@ impl Structured {
         let succs: Vec<Vec<usize>> = norm.nodes.iter().map(|node| node.succs.clone()).collect();
         let reachable = reachable_from_entry(&succs);
         let preds = reachable_preds(&succs, &reachable);
-        let dom = dominators(&reachable, &preds);
+        let (dom, idom) = dominators_with_idom(&reachable, &preds);
+        let children = dom_children(&idom);
         let dom_depth: Vec<usize> = (0..n)
             .map(|i| {
                 if reachable[i] {
@@ -185,7 +190,7 @@ impl Structured {
             }
         }
 
-        let post = post_dominators(&succs, &reachable);
+        let (post, parents) = super::cfg_dom::post_with_parents(&succs, &reachable);
 
         // Compute logical merges for loops and selections.
         let mut loop_logical: HashMap<usize, Option<usize>> = HashMap::default();
@@ -241,7 +246,7 @@ impl Structured {
                 continue;
             }
 
-            if let Some(m) = immediate_postdom(&post, i, None) {
+            if let Some(m) = parents[i] {
                 let valid_in_loop = match enc {
                     None => true,
                     Some(lh) => {
@@ -255,7 +260,7 @@ impl Structured {
                 // exit put the break behind the trampoline of each selection it
                 // sat in (spirv-val: "exits the selection ... not via a
                 // structured exit").
-                if level >= 2
+                if level >= 2 && level != SINK_FIRST
                     && enc.is_some_and(|lh| {
                         !loop_bodies[&lh].contains(&m)
                             && loop_logical.get(&lh).copied().flatten() == Some(m)
@@ -270,7 +275,7 @@ impl Structured {
                 }
             }
 
-            let subtree_exits = dom_subtree_exits(i, &reachable, &dom, &succs, enc, &loop_bodies);
+            let subtree_exits = dom_subtree_exits(i, &children, &dom, &succs, enc, &loop_bodies);
             if subtree_exits.is_empty() {
                 sel_logical.insert(i, None);
             } else if subtree_exits.len() == 1 {
@@ -303,6 +308,14 @@ impl Structured {
             (dom_depth[c.header()], is_sel, c.header())
         });
 
+        // A redirection can only use a construct that claims this target.
+        // Preserve the outermost-first order within each bucket.
+        let mut owners = vec![Vec::new(); n];
+        for &(c, m) in &all_constructs {
+            if let Some(m) = m {
+                owners[m].push(c);
+            }
+        }
         let mut claimed_real: HashSet<usize> = HashSet::default();
         let mut eff_merge: HashMap<Construct, Target> = HashMap::default();
         let mut trampolines: Vec<TrampolinePlan> = Vec::new();
@@ -389,8 +402,8 @@ impl Structured {
 
         for (idx, &(owner, m)) in trampoline_owner.iter().enumerate() {
             let mut best_parent: Option<Construct> = None;
-            for &(cand, cand_lm) in &all_constructs {
-                if cand_lm == Some(m) && strictly_encloses_construct(cand, owner) {
+            for &cand in &owners[m] {
+                if strictly_encloses_construct(cand, owner) {
                     best_parent = Some(cand);
                 }
             }
@@ -452,35 +465,29 @@ impl Structured {
                 {
                     sp.eff_merge
                 } else {
-                    let innermost_sel = all_constructs
-                        .iter()
-                        .rev()
-                        .find(|&&(c, _)| {
-                            matches!(c, Construct::Selection(_)) && construct_contains_body(c, u)
-                        })
-                        .copied();
-                    let skipping_inner_sel =
-                        innermost_sel.is_some_and(|(_, sel_lm)| sel_lm != Some(t));
-                    let enclosing_loop_match = all_constructs
-                        .iter()
-                        .rev()
-                        .find(|&&(c, cand_lm)| {
-                            matches!(c, Construct::Loop(_))
-                                && cand_lm == Some(t)
-                                && construct_contains_body(c, u)
-                        })
-                        .map(|&(c, _)| eff_merge[&c]);
-                    let chosen = if skipping_inner_sel && enclosing_loop_match.is_some() {
-                        enclosing_loop_match
-                    } else {
-                        let mut c_best = None;
-                        for &(cand, cand_lm) in &all_constructs {
-                            if cand_lm == Some(t) && construct_contains_body(cand, u) {
-                                c_best = Some(eff_merge[&cand]);
+                    let mut matches = owners[t].iter().rev().copied()
+                        .filter(|&c| construct_contains_body(c, u));
+                    let chosen = matches.next().map(|nearest| {
+                        // Only a competing loop merge needs the selection check.
+                        if matches!(nearest, Construct::Selection(_))
+                            && let Some(lp) = matches.find(|c| matches!(c, Construct::Loop(_)))
+                        {
+                            let mut ancestor = idom[u];
+                            while ancestor != u && ancestor < n {
+                                if let Some(&lm) = sel_logical.get(&ancestor)
+                                    && construct_contains_body(Construct::Selection(ancestor), u)
+                                {
+                                    if lm != Some(t) {
+                                        return eff_merge[&lp];
+                                    }
+                                    break;
+                                }
+                                if ancestor == idom[ancestor] { break; }
+                                ancestor = idom[ancestor];
                             }
                         }
-                        c_best
-                    };
+                        eff_merge[&nearest]
+                    });
                     chosen.unwrap_or(Target::Block(t))
                 };
 
