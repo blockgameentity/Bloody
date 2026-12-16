@@ -26,6 +26,9 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         None => out.push(format!("lit-world     no passes.md in {} (nor capture/, at-*/)", dir.display())),
     }
     let log = newest_log(dir);
+    if let Some(times) = log.as_deref().and_then(crate::shader_times::Times::load) {
+        out.extend(times.lines(5));
+    }
     if let Some(file) = log.as_ref().and_then(|path| std::fs::File::open(path).ok()) {
         use std::io::BufRead;
         let lines = std::io::BufReader::new(file).lines().map_while(Result::ok);

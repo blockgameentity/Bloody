@@ -80,6 +80,7 @@ mod report_diff;
 mod report_extra;
 mod report_gpu;
 mod report_pipelines;
+mod shader_times;
 mod report_progress;
 mod report_range_probe;
 mod report_stuck;

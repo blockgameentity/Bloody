@@ -516,6 +516,7 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
         }
     }
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    let timings = crate::shader_times::warm_log(&mut cmd, &options.out);
     cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
     // It must not outlive a soak killed during the warm: it inherits scripts/gpu's flock (fd 9).
     // (Linux PDEATHSIG; Windows a kill-on-close Job Object, joined right after the spawn.)
@@ -545,6 +546,7 @@ fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String
     loop {
         if let Some(status) = child.try_wait()? {
             let found = reader.join().ok().flatten();
+            crate::shader_times::show_warm(timings.as_deref());
             anyhow::ensure!(status.success(), "translate --warm exited {status}");
             return Ok(found);
         }

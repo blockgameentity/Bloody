@@ -19,6 +19,7 @@ fn root_of(report: &Report) -> Option<Value> {
 
 /// After the run: the scoreboard and the tax (reads the log and the caches; the run is over).
 pub fn attach(report: &mut Report, log: &Path) {
+    report.shader_times = crate::shader_times::Times::load(log);
     report.score = root_of(report).as_ref().and_then(Scoreboard::from_json);
     report.tax = crate::tax::after_run(report.perf.as_ref(), log);
 }
@@ -90,6 +91,7 @@ pub fn tax_offline(dir: &Path, top: usize, vs: Option<&Path>) -> anyhow::Result<
 pub fn dispatch() -> Option<anyhow::Result<()>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first()?.as_str() {
+        "--shader-times" => Some(crate::shader_times::offline(&args)),
         "--history" | "--history-add" => Some(crate::history::main(&args)),
         "--tax" => Some((|| {
             let dir = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: victory-soak --tax DIR [--top N] [--vs PREV]"))?;

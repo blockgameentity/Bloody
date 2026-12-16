@@ -143,13 +143,23 @@ Automated runs use `victory-soak` to enforce wall-clock, PSS, VRAM, and GPU time
 
 ```sh
 VICTORY_GPU_TIMESTAMPS=1 VICTORY_PASS_TARGETS=1 scripts/gpu ./target/release/victory-soak \
-    --for 180 --stall 25 --frozen-after 25 --max-pss 24576 --vram 20000 \
+    --for 180 --stall 25 --frozen-after 25 --max-pss 20480 --vram 20000 \
     --seed-data /path/to/saved-profile --warm-from latest --vs latest \
     --screenshot last --frame-dump --out target/loop/run-1 \
     -- ./target/release/victory run /path/to/game_scarlett_master.exe --execute
 ```
 
 Key flags: `--warm-from <path|latest>`, `--seed-data <dir>`, `--validate` (Khronos validation + deduplicated VUID summary), `--vs <dir|latest>` (3-line delta scoreboard), `--max-pss MiB`, `--window`, `--screenshot last`, `--frame-dump`, `--golden <ref.png>`, `--bisect-blank`, `--bisect-hidden`, `VICTORY_PASS_TARGETS=1` (`passes.md`), `VICTORY_GPU_TIMESTAMPS=1` (Top-10 slowest-shader triage), and `VICTORY_SKIP_SHADERS` / `VICTORY_STOP_AFTER_PASS`.
+
+The soak report shows the five shaders or graphics stage sets with the most measured build work. The full ranking is in `report.json` under `shader_times`. To inspect an existing run, a soak warm, or a redirected warm log offline, use
+
+```sh
+target/release/victory-soak --shader-times target/loop/run-1 --top 20
+target/release/victory-soak --shader-times target/loop/run-1/warm-shader-times.log --sort translate
+target/release/victory-soak --shader-times warm.log --sort compile --json
+```
+
+The default `work` ranking sums fresh translation and compute driver time by shader hash. Slow graphics builds stay grouped by stage set (`--sort graphics`). Precompile waits and cache probes appear separately under `--sort queue`. Times accumulate across attempts and parallel workers, so they can exceed elapsed time. A dash means no measurement, and `~` marks rounded translations from older logs. A directory selects its newest run log, falling back to the warm log. An explicit `VICTORY_LOG_FILE` keeps its own destination. Timing events require INFO logging.
 
 Static inspection:
 

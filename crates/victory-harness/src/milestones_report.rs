@@ -40,7 +40,8 @@ impl Milestones {
             .map(|h| format!("\"{}\":{{\"t\":{:.2},\"frame\":{},\"via\":\"{}\"}}", h.key, h.t, h.frame, h.via))
             .collect();
         let series: Vec<String> = self.series.iter().map(Sample::json).collect();
-        format!("{{\"span\":{:.2},{},\"series\":[{}]}}", self.span, hits.join(","), series.join(","))
+        let sep = if hits.is_empty() { "" } else { "," };
+        format!("{{\"span\":{:.2}{sep}{},\"series\":[{}]}}", self.span, hits.join(","), series.join(","))
     }
 
     /// Rebuilds the milestones (not the series) from a `report.json`.

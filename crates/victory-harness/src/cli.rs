@@ -538,7 +538,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
-                     [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--rereport DIR] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
+                     [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--rereport DIR] [--shader-times LOG|DIR [--sort work|translate|compile|graphics|queue] [--top N] [--json]] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;... | --bisect-world] \
                      -- COMMAND [ARGS...]"
                 );

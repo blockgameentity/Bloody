@@ -186,6 +186,7 @@ pub struct Report {
     pub pending_at: Option<crate::pending_at::PendingAt>,
     /// Pipelines the frames waited on (`report_waits`).
     pub waits: Option<crate::report_waits::Waits>,
+    pub shader_times: Option<crate::shader_times::Times>,
     /// `--profile-threads` result.
     pub profile: Option<crate::profiler::Profile>,
     /// How long `scripts/gpu` made this run wait for the GPU lock.
@@ -265,6 +266,7 @@ impl Report {
             frame_capture: None,
             blocker: None,
             pending_at: None,
+            shader_times: None,
             waits: None,
             profile: None,
             gpu_lock: None,

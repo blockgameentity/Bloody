@@ -120,7 +120,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"shader_refusal_examples\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"srv_mapping\":{},\"footprint\":{},\"pending_at\":{},\"waits\":{},\"profile\":{},\"host_notes\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"shader_refusal_examples\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"srv_mapping\":{},\"footprint\":{},\"pending_at\":{},\"shader_times\":{},\"waits\":{},\"profile\":{},\"host_notes\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -191,6 +191,7 @@ impl Report {
             self.srv_mapping.as_ref().map_or_else(|| "null".to_owned(), crate::srv_mapping::SrvMapping::json),
             self.footprint.as_ref().map_or_else(|| "null".to_owned(), crate::footprint::Footprint::json),
             self.pending_at.as_ref().map_or_else(|| "null".to_owned(), |p| p.json(self.blocker.as_ref().map(|b| b.unbound_dispatches))),
+            self.shader_times.as_ref().map_or_else(|| "null".to_owned(), |t| t.json(usize::MAX).to_string()),
             self.waits.as_ref().map_or_else(|| "null".to_owned(), crate::report_waits::Waits::json),
             self.profile.as_ref().map_or_else(|| "null".to_owned(), crate::profiler::Profile::json),
             json_list(&self.host_notes),

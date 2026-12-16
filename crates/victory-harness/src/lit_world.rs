@@ -7,6 +7,9 @@
 
 use std::path::Path;
 
+#[path = "lit_pixels.rs"]
+mod pixels;
+
 use crate::blocker_parse::{Row, passes_md};
 use crate::pass_channels;
 use crate::report::json_quoted;
@@ -28,6 +31,8 @@ pub struct Score {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LitWorld {
     pub frame: Option<u64>,
+    pixels: Option<pixels::Pixels>,
+    timed_pixels: Vec<(String, pixels::Pixels)>,
     pub scores: Vec<Score>,
     pub first_empty: Option<String>,
     /// Channel balance of the lit HDR target: `RGB max 1/0/0 RED-ONLY`.
@@ -137,7 +142,7 @@ pub fn from_rows_shown(frame: Option<u64>, rows: &[Row], shown: &[String]) -> Op
     let movie = crate::lit_shown::is_movie(rows, gb, EMPTY_PCT);
     let mixed_movie = !movie && rows.iter().any(|r| r.shaders.contains("PS_Bink"));
     Some(LitWorld {
-        frame, scores, first_empty: first_empty(rows), lit_balance, first_degenerate: first_degenerate(rows),
+        frame, scores, pixels: None, timed_pixels: Vec::new(), first_empty: first_empty(rows), lit_balance, first_degenerate: first_degenerate(rows),
         degenerate, at: Vec::new(), movie, mixed_movie, final_is_largest: !shown.is_empty() && presented.is_none(),
     })
 }
@@ -193,11 +198,9 @@ impl LitWorld {
         // Only timed dumps: the latest stands for the run.
         let mut lit = match text {
             Some((t, dir)) => Self::parse_with(&t, Some(&dir), &shown)?,
-            None => {
-                let dir = out.join(&at.last()?.0);
-                Self::parse_with(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir), &shown)?
-            }
+            None => at.last()?.1.clone(),
         };
+        lit.timed_pixels = at.iter().filter_map(|(dir, l)| Some((dir.clone(), l.pixels.clone()?))).collect();
         lit.at = at.into_iter().filter_map(|(dir, l)| Some((dir, format!("{}{}", l.score_line(), l.frame.map_or(String::new(), |f| format!(" (frame {f})")))))).collect();
         Some(lit)
     }
@@ -218,6 +221,9 @@ impl LitWorld {
             pass_channels::fill_from_pngs(dir, &mut rows, |r| area(r) >= MIN_AREA);
         }
         let mut world = from_rows_shown(frame, &rows, shown)?;
+        if let Some(dir) = dir.filter(|_| !world.movie) {
+            world.pixels = pixels::measure(dir, &rows);
+        }
         // The frame-local presented readback wins over every offscreen row,
         // including a larger UI surface or an address reused in another frame.
         if let Some(pct) = text.lines().find_map(|line| {
@@ -252,7 +258,8 @@ impl LitWorld {
             })
             .collect();
         let movie = if self.movie { "movie frame, not the world: " } else if self.mixed_movie { "Bink + world | " } else { "" };
-        format!("lit-world: {movie}{}", cells.join(" | "))
+        let detail = self.pixels.as_ref().map(pixels::Pixels::line).unwrap_or_default();
+        format!("lit-world: {movie}{}{detail}", cells.join(" | "))
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -285,7 +292,7 @@ impl LitWorld {
         let n = |name: &str| self.get(name).map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"));
         let s = |v: &Option<String>| v.as_deref().map_or_else(|| "null".to_owned(), json_quoted);
         format!(
-            "{{\"frame\":{},\"gbuffer\":{},\"lit\":{},\"post\":{},\"composite\":{},\"final\":{},\"movie\":{},\"mixed_movie\":{},\"first_empty\":{},\"lit_balance\":{},\"first_degenerate\":{},\"degenerate\":[{}],\"line\":{}}}",
+            "{{\"frame\":{},\"gbuffer\":{},\"lit\":{},\"post\":{},\"composite\":{},\"final\":{},\"movie\":{},\"mixed_movie\":{},\"first_empty\":{},\"lit_balance\":{},\"first_degenerate\":{},\"degenerate\":[{}],\"pixels\":{},\"timed_pixels\":{},\"line\":{}}}",
             self.frame.map_or_else(|| "null".to_owned(), |f| f.to_string()),
             n("gbuffer"),
             n("lit"),
@@ -298,6 +305,8 @@ impl LitWorld {
             s(&self.lit_balance),
             s(&self.first_degenerate),
             self.degenerate.iter().map(|d| json_quoted(d)).collect::<Vec<_>>().join(","),
+            self.pixels.as_ref().map(pixels::Pixels::json).unwrap_or_default(),
+            serde_json::Value::Object(self.timed_pixels.iter().map(|(dir,p)| (dir.clone(),p.json())).collect()),
             json_quoted(&self.score_line())
         )
     }

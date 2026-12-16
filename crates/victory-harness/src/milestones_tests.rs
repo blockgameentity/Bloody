@@ -1,6 +1,14 @@
 use crate::milestones::*;
 use std::path::Path;
 
+#[test]
+fn timing_only_log_has_valid_milestones_json() {
+    let m = feed(&[(1, "shader translation time hash=0123456789abcdef translate_ms=1.5")]);
+    assert!(m.hits.is_empty());
+    let data: serde_json::Value = serde_json::from_str(&m.json()).unwrap();
+    assert_eq!(data["span"], 0.0);
+}
+
 fn ts(sec: u32, ms: u32) -> String {
     format!("2026-12-09T03:{:02}:{:02}.{ms:03}000Z", sec / 60, sec % 60)
 }

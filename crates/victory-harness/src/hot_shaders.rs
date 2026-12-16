@@ -254,6 +254,7 @@ pub fn run_translate_warm_with(
     // `translate --warm` must not outlive a soak killed during the warm: it
     // inherits `scripts/gpu`'s flock (fd 9) and would hold every later GPU run.
     // (Linux PDEATHSIG; Windows a kill-on-close Job Object, joined right after the spawn.)
+    let timings = crate::shader_times::warm_log(&mut cmd, &options.out);
     crate::run::die_with_soak(&mut cmd, false);
     println!(
         "warm-from     {} ({jobs} threads via {})",
@@ -269,6 +270,7 @@ pub fn run_translate_warm_with(
         .with_context(|| format!("waiting for {} translate --warm", bin.display()))?;
     #[cfg(windows)]
     crate::winhost::job::release(child.id());
+    crate::shader_times::show_warm(timings.as_deref());
     anyhow::ensure!(
         status.success(),
         "--warm-from failed ({status}) running {} translate --warm {}",
