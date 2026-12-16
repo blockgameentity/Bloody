@@ -31,7 +31,15 @@ use crate::emitter::split_hazard::collect;
 
 /// (ours, rules, name) of every `docs/vodka-map.md` row that names a rule, a code patch or a
 /// lowering table (replacement-only rows are another path's).
+///
+/// `ARCHDIFF_VODKA_LIST=<file>`: the rows of that file instead, `<hash> <name>` a line as `victory
+/// shader-names` prints them (a run's `hot-shaders.txt` through it: what a frame really ran).
 fn rows() -> Vec<(String, String, String)> {
+    if let Some(list) = std::env::var_os("ARCHDIFF_VODKA_LIST") {
+        let text = std::fs::read_to_string(list).expect("ARCHDIFF_VODKA_LIST");
+        let row = |l: &str| l.split_once(char::is_whitespace).map(|(h, n)| (h.to_owned(), "listed".to_owned(), n.trim().to_owned()));
+        return text.lines().filter_map(row).filter(|r| r.0.len() == 16).collect();
+    }
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/vodka-map.md");
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut out = Vec::new();

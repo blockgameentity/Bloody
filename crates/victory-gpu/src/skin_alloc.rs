@@ -139,10 +139,18 @@ fn job_cbv(hash: &str) -> u64 {
     if matches!(hash, "1d0180fc0ce5d640" | "bd164a8e17a12647") { 0x40 } else { 0x100 }
 }
 
-/// Bytes per vertex after the positions: with job bit 30 the allocation also holds 16 bytes of
-/// normal, tangent and the like per vertex (c4: the ring's next allocation starts 28 bytes a vertex on).
-fn attributes(job: u32) -> u64 {
-    if job & 0x4000_0000 != 0 { 16 } else { 0 }
+/// Bytes per vertex of a job's two streams, as `CS_PedStandardSkinning_*` computes them (`043bea6c`,
+/// `+0x100..0x138`): positions (12 with bit 29, 4 with bit 28, else 8), then with bit 30 a packed normal
+/// and the previous position.
+fn strides(job: u32) -> (u64, u64) {
+    let position = if job & 0x2000_0000 != 0 {
+        12
+    } else if job & 0x1000_0000 != 0 {
+        4
+    } else {
+        8
+    };
+    (position, if job & 0x4000_0000 != 0 { position + 4 } else { 0 })
 }
 
 /// A dispatch is being recorded on `list`.
@@ -178,15 +186,9 @@ pub(crate) fn on_dispatch(list: usize) {
         }
         return;
     };
-    let stride = if job & 0x2000_0000 != 0 {
-        12
-    } else if job & 0x1000_0000 != 0 {
-        4
-    } else {
-        8
-    };
+    let (stride, attributes) = strides(job);
     let start = base + u64::from(job << 4 & 0x0fff_fff0);
-    let end = start + 32 + u64::from(count) * (stride + attributes(job));
+    let end = start + 32 + u64::from(count) * (stride + attributes);
     let present = PRESENTS.load(Relaxed);
     let mut tag = [0u8; 8];
     tag.copy_from_slice(&hash.as_bytes()[..8]);
@@ -252,6 +254,15 @@ pub(crate) fn writer_of(start: u64) -> Option<Writer> {
     Some(Writer { hash, job: r.job, count: r.count, stride: r.stride, inputs: r.inputs, seq: r.seq })
 }
 
+/// The skinning dispatch just recorded on `list`, and the title address it writes.
+pub(crate) fn dispatched(list: usize) -> Option<(Writer, u64)> {
+    if !BOUND.lock().as_ref()?.contains_key(&list) {
+        return None;
+    }
+    let start = RANGES.lock().iter().rev().find(|r| r.list == list)?.host;
+    Some((writer_of(start)?, start))
+}
+
 /// The allocation (title address) a pre-skinned ped draw reads; `None` for another draw,
 /// `Some(None)` when its record could not be read.
 pub(crate) fn allocation_of(this: crate::object::This) -> Option<Option<u64>> {
@@ -282,5 +293,16 @@ pub(crate) fn on_draw(this: crate::object::This) {
         None => {
             UNREAD_DRAWS.fetch_add(1, Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_job_word_states_both_streams() {
+        assert_eq!(super::strides(0x6100_96cc), (12, 16));
+        assert_eq!(super::strides(0x4001_b0c1), (8, 12));
+        assert_eq!(super::strides(0x5000_0000), (4, 8));
+        assert_eq!(super::strides(0x0101_b904), (8, 0));
     }
 }

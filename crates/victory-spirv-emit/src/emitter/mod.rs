@@ -121,6 +121,9 @@ mod legacy;
 mod lanes;
 mod load_bounds;
 mod table_reach;
+mod merged_slot;
+#[cfg(test)]
+mod tests_merged_slot;
 mod untagged;
 #[cfg(test)]
 mod tests_untagged;
@@ -616,6 +619,8 @@ pub(crate) struct Emitter<'a> {
     /// `VICTORY_DESC_HEAP=1`: the accesses read through the heap by index.
     pub(crate) heap_plan: heap_image::HeapPlan,
     pub(crate) heap_img: Option<heap_image::HeapImg>,
+    /// Buffer descriptors control flow chooses between table slots.
+    pub(crate) merged_slots: merged_slot::MergedSlots,
     /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
     /// `s_bcnt1_i32_b64` ([`masks::WaveMaskBcnt`]).
     pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
@@ -818,6 +823,7 @@ impl<'a> Emitter<'a> {
                 heap_image::HeapPlan::default()
             },
             heap_img: None,
+            merged_slots: merged_slot::MergedSlots::collect(ir, res),
             wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
             bcnt_sites: Default::default(),
             ssa_cache: registers::SsaCache::new(),

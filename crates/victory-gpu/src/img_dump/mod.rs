@@ -256,7 +256,9 @@ fn draw_label(this: This) -> Option<String> {
 /// asked for and a round is open, snapshots the images its root tables name. `push` appends a
 /// command to the list's stream.
 pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
-    if !compute {
+    if compute {
+        coverage::after_dispatch(this, push);
+    } else {
         coverage::after_draw(this, push);
     }
     let Some(cfg) = config() else { return };

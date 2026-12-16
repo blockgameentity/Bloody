@@ -82,6 +82,7 @@ impl<'a> Emitter<'a> {
     /// A scalar load, then the T# fields a program reads as numbers (`tsharp.rs`).
     fn smem(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
         self.smem_load(b, inst)?;
+        self.leave_merged_slots(b, inst)?;
         if let Fields::Smem { data: Some(Operand::Scalar { code, .. }), .. } = &inst.fields
             && let Some(dim) = dwords(inst.name()).and_then(|n| self.tsharp_site(inst, n))
             && !self.heap_skips_load()
@@ -214,6 +215,9 @@ impl<'a> Emitter<'a> {
         let site = self.site;
         if let Some((_, address)) = self.res.scalar.iter().find(|(at, _)| *at == site) {
             return Ok(AccessBase::Direct(*address));
+        }
+        if let Some(slot) = self.merged_slots.access(site) {
+            return Ok(AccessBase::Table(slot));
         }
         if let Some(d) = self.res.descriptors.iter().find(|d| d.site == site) {
             if let Some(base) = first_access_base(&d.source, &self.res.scalar) {

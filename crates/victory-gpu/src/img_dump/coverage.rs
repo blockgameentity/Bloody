@@ -13,6 +13,8 @@
 //! With `VICTORY_SKIN_ALLOC=1` a pre-skinned ped draw's line ends with the skinning output it read: the program
 //! that wrote it, its job and input addresses, and the runs of vertices that are far away, zero or killed. The
 //! bytes themselves (32-byte header, then positions) are `at-<s>/skin/f<frame>-<order>-<address>-<program>.bin`.
+//! Beside them, `....out` is the same allocation right after each skinning dispatch, then the 16 bytes of the job
+//! record (`b7` +0x30) as the GPU had them: `<order>` counts both, so it says what came between.
 //!
 //! A draw smaller than a cell (53 texels at 2560) can be missed, and a draw that writes the value already there
 //! is. Each copy ends the rendering pass and reopens it, so frame times of such a run mean nothing.
@@ -79,6 +81,8 @@ struct Skin {
     start: u64,
     offset: u64,
     bytes: u64,
+    /// Right after the dispatch, with the job record behind the positions.
+    dispatched: bool,
 }
 
 struct Sample {
@@ -214,7 +218,7 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
         let offset = need.next_multiple_of(16);
         let bytes = 32 + u64::from(writer.count) * writer.stride;
         need = offset + bytes;
-        (Skin { writer, start, offset, bytes }, source)
+        (Skin { writer, start, offset, bytes, dispatched: false }, source)
     });
     let (mut skin, source) = skin.map_or((None, None), |(s, at)| (Some(s), Some(at)));
     let tag = need.next_multiple_of(16);
@@ -223,33 +227,16 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
     }
     let tables = format!("{:x?}", crate::list::roots::parameters_of(this, false));
     let label = super::draw_label(this).unwrap_or_default();
-    let (id, chunk, base) = {
-        let mut st = STATE.lock();
-        if st.chunk.as_ref().is_none_or(|(_, used)| used + tag + 16 > CHUNK) {
-            match crate::texcopy::take(queue.device(), CHUNK) {
-                Ok(s) => st.chunk = Some((Arc::new(Chunk(Some(s))), 0)),
-                Err(why) => {
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| tracing::warn!("draw coverage: {why}; the rest of the frame is missing"));
-                    return;
-                }
-            }
-        }
-        let Some((chunk, used)) = st.chunk.as_mut() else { return };
-        let (chunk, base) = (chunk.clone(), *used);
-        *used += tag + 16;
-        st.id += 1;
+    let sample = |chunk, base| {
         for p in [&mut color, &mut depth].into_iter().flatten() {
             p.offset += base;
         }
         if let Some(s) = skin.as_mut() {
             s.offset += base;
         }
-        let id = st.id;
-        let sample = Sample { skin: skin.clone(), chunk: chunk.clone(), color, depth, first: draws == 1, draw, label, tables };
-        st.recorded.insert(id, sample);
-        (id, chunk, base)
+        Sample { skin: skin.clone(), chunk, color, depth, first: draws == 1, draw, label, tables }
     };
+    let Some((id, chunk, base)) = keep(queue, tag, sample) else { return };
     let buffer = chunk.staging().buffer();
     for p in [color, depth].into_iter().flatten() {
         push(
@@ -272,6 +259,63 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
     }
     let at = base + tag;
     push(this, Command::CopyMemory(MemoryCopy { src: buffer, src_offset: at, dst: buffer, dst_offset: at + 8, size: 8, note: NOTE | id }));
+}
+
+/// Room for `tag + 16` bytes in the open chunk, and the sample `make` builds over them.
+fn keep(queue: &crate::record::Shared, tag: u64, make: impl FnOnce(Arc<Chunk>, u64) -> Sample) -> Option<(u64, Arc<Chunk>, u64)> {
+    let mut st = STATE.lock();
+    if st.chunk.as_ref().is_none_or(|(_, used)| used + tag + 16 > CHUNK) {
+        match crate::texcopy::take(queue.device(), CHUNK) {
+            Ok(s) => st.chunk = Some((Arc::new(Chunk(Some(s))), 0)),
+            Err(why) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("draw coverage: {why}; the rest of the frame is missing"));
+                return None;
+            }
+        }
+    }
+    let (chunk, used) = st.chunk.as_mut()?;
+    let (chunk, base) = (chunk.clone(), *used);
+    *used += tag + 16;
+    st.id += 1;
+    let id = st.id;
+    st.recorded.insert(id, make(chunk.clone(), base));
+    Some((id, chunk, base))
+}
+
+/// A dispatch was just recorded on `this`: a skinning one's output and job record are copied.
+pub(super) fn after_dispatch(this: This, push: fn(This, Command)) {
+    if !enabled() || !open(&mut STATE.lock(), crate::frame::current()) {
+        return;
+    }
+    let Some((writer, start)) = crate::skin_alloc::dispatched(this as usize) else { return };
+    let (Some(queue), Some((src, src_offset, room)), Some((job, job_offset, _))) =
+        (crate::record::shared(), crate::resource::device_span(start), crate::resource::device_span(writer.inputs[2] + 0x30))
+    else {
+        return;
+    };
+    let positions = 32 + u64::from(writer.count) * writer.stride;
+    let bytes = positions + 16;
+    let tag = bytes.next_multiple_of(16);
+    if positions > room || tag + 16 > CHUNK {
+        return;
+    }
+    let sample = |chunk, base| Sample {
+        skin: Some(Skin { writer, start, offset: base, bytes, dispatched: true }),
+        chunk,
+        color: None,
+        depth: None,
+        first: false,
+        draw: String::new(),
+        label: String::new(),
+        tables: String::new(),
+    };
+    let Some((id, chunk, base)) = keep(queue, tag, sample) else { return };
+    let dst = chunk.staging().buffer();
+    let copy = |src, src_offset, at, size, note| Command::CopyMemory(MemoryCopy { src, src_offset, dst, dst_offset: at, size, note });
+    push(this, copy(handles::buffer(src), src_offset, base, positions, 0));
+    push(this, copy(handles::buffer(job), job_offset, base + positions, 16, 0));
+    push(this, copy(dst, base + tag, base + tag + 8, 8, NOTE | id));
 }
 
 pub(super) fn issued(compute: bool, value: u64, streams: &[Stream]) {
@@ -333,7 +377,7 @@ pub(super) fn completed(compute: bool, done: u64) {
             if let Some((k, bytes)) = &s.skin {
                 let at = dir.join("skin");
                 let _ = std::fs::create_dir_all(&at);
-                let _ = std::fs::write(at.join(format!("f{frame}-{order}-{:x}-{}.bin", k.start, k.writer.hash)), bytes);
+                let _ = std::fs::write(at.join(format!("f{frame}-{order}-{:x}-{}.{}", k.start, k.writer.hash, if k.dispatched { "out" } else { "bin" })), bytes);
             }
         }
         let draws: Vec<&Seen> = group.iter().map(|g| &g.2).collect();
