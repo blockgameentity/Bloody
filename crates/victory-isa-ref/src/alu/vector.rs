@@ -202,6 +202,12 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         // even; the sum is exact in f64), saturating, NaN -> 0 like the plain conversion.
         VCvtFlrI32F32 => (f32::from_bits(a).floor() as i32 as u32, None),
         VCvtRpiI32F32 => ((f64::from(f32::from_bits(a)) + 0.5).floor() as i32 as u32, None),
+        VCvtPkU8F32 => {
+            // Only A is float. Denormals round to zero even with flushing disabled.
+            let mut bytes = c.to_le_bytes();
+            bytes[(b & 3) as usize] = f32::from_bits(a).round_ties_even() as u8;
+            (u32::from_le_bytes(bytes), None)
+        }
         VCvtF32Ubyte0 => (finish(operands, (a & 0xff) as f32), None),
         VCvtF32Ubyte1 => (finish(operands, (a >> 8 & 0xff) as f32), None),
         VCvtF32Ubyte2 => (finish(operands, (a >> 16 & 0xff) as f32), None),

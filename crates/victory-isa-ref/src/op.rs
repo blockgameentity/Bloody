@@ -315,6 +315,7 @@ ops! {
     VCvtI32F32    => "v_cvt_i32_f32", Vgpr, 1;
     VCvtFlrI32F32 => "v_cvt_flr_i32_f32", Vgpr, 1;
     VCvtRpiI32F32 => "v_cvt_rpi_i32_f32", Vgpr, 1;
+    VCvtPkU8F32   => "v_cvt_pk_u8_f32", Vgpr, 3;
     VCvtF32Ubyte0 => "v_cvt_f32_ubyte0", Vgpr, 1;
     VCvtF32Ubyte1 => "v_cvt_f32_ubyte1", Vgpr, 1;
     VCvtF32Ubyte2 => "v_cvt_f32_ubyte2", Vgpr, 1;

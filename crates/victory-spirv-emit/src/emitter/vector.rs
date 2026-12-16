@@ -140,9 +140,8 @@ impl<'a> Emitter<'a> {
             // `v_permlanex16_b32`: cross-16-lane nibble permutation of `src0`
             // using 4-bit selectors from `src1` (lanes 0..7) and `src2` (8..15).
             "v_permlanex16_b32" => self.permlanex16(b, inst, &v)?,
-            // `v_cvt_pk_u8_f32`: one f32 clamped to `0.0..=1.0`, scaled to
-            // 0..=255 and placed in byte `(S1 & 3)` of the destination, keeping
-            // the other bytes.
+            // S0 is already in byte units. A UNORM source is scaled by the
+            // guest before packing, including packed shared-exponent colors.
             "v_cvt_pk_u8_f32" => {
                 let f32_ = self.types.f32_;
                 let u32_ = self.types.u32_;
@@ -150,16 +149,13 @@ impl<'a> Emitter<'a> {
                 let byte = self.src_bits(b, inst, &v, 1);
                 let previous = self.src_bits(b, inst, &v, 2);
                 let zero = b.constant_f32(0.0);
-                let one = b.constant_f32(1.0);
+                let max_byte = b.constant_f32(255.0);
                 // Clamp with IEEE minNum/maxNum so NaN safely becomes 0.0 before FToU.
                 let clamped = self.glsl(b, f32_, Glsl::NMax, &[value, zero]);
-                let clamped = self.glsl(b, f32_, Glsl::NMin, &[clamped, one]);
-                let scale = b.constant_f32(255.0);
-                let scaled = b.fmul(f32_, clamped, scale);
-                let rounded = self.glsl(b, f32_, Glsl::RoundEven, &[scaled]);
-                let number = b.convert_f_to_u(u32_, rounded);
+                let clamped = self.glsl(b, f32_, Glsl::NMin, &[clamped, max_byte]);
+                let rounded = self.glsl(b, f32_, Glsl::RoundEven, &[clamped]);
+                let bits = b.convert_f_to_u(u32_, rounded);
                 let mask = b.constant_u32(0xFF);
-                let bits = b.bitwise_and(u32_, number, mask);
                 // Byte index `S1[1:0]` scales by 8 bits (`at << 3`), not 3.
                 let three = b.constant_u32(3);
                 let byte_bits = b.bitcast(u32_, byte);

@@ -25,6 +25,19 @@ fn conversions_round_and_saturate() {
 }
 
 #[test]
+fn packed_byte_rounds_in_byte_units_and_preserves_other_bits() {
+    let pack = |x: f32, index| {
+        let inputs = [x.to_bits(), index, 0x1234_5678].map(Source::of);
+        run_one(Op::VCvtPkU8F32, &Operands::with(&inputs)).vector[0]
+    };
+    assert_eq!(pack(1.0, 0), 0x1234_5601);
+    assert_eq!(pack(2.5, 5), 0x1234_0278);
+    assert_eq!(pack(3.5, 2), 0x1204_5678);
+    assert_eq!(pack(256.0, 3), 0xff34_5678);
+    assert_eq!(pack(f32::NAN, 1), 0x1234_0078);
+}
+
+#[test]
 fn rounding_and_transcendentals() {
     assert_eq!(v1(Op::VFloorF32, (-1.5f32).to_bits()), (-2f32).to_bits());
     assert_eq!(v1(Op::VCeilF32, 1.2f32.to_bits()), 2f32.to_bits());

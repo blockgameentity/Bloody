@@ -395,13 +395,17 @@ fn differential_batch6_float_cvt_legacy_and_pk_u8() {
         }
     }
 
-    // 6. v_cvt_pk_u8_f32 (VOP3 0x15e): clamp [0..1] -> round(x * 255) into byte (idx & 3) * 8!
+    // 6. v_cvt_pk_u8_f32 takes a float in byte units.
     for &(f_bits, byte_idx, prev) in &[
         (1.0f32.to_bits(), 0u32, 0x1122_3344u32),
         (1.0f32.to_bits(), 1u32, 0x1122_3344u32),
         (0.5f32.to_bits(), 2u32, 0x1122_3344u32),
         ((-0.25f32).to_bits(), 3u32, 0x1122_3344u32),
         (2.0f32.to_bits(), 5u32, 0xAABB_CCDDu32), // 5 & 3 == byte 1
+        (127.5f32.to_bits(), 2, 0x1122_3344),
+        (128.5f32.to_bits(), 3, 0x1122_3344),
+        (256.0f32.to_bits(), 0, 0x1122_3344),
+        (f32::INFINITY.to_bits(), 1, 0x1122_3344),
         (f32::NAN.to_bits(), 2u32, 0x1122_3344u32),
     ] {
         let got = run_emitted(&[
@@ -411,10 +415,8 @@ fn differential_batch6_float_cvt_legacy_and_pk_u8() {
             vop3(0x15e, DST, [V0, V1, V2]),
         ]);
         let x = f32::from_bits(f_bits);
-        let clamped = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
-        let val = (clamped * 255.0).round_ties_even() as u32 & 0xff;
-        let shift = (byte_idx & 3) * 8;
-        let want = (prev & !(0xff << shift)) | (val << shift);
+        let operands = Operands::with(&[Source::of(f_bits), Source::of(byte_idx), Source::of(prev)]);
+        let want = run_one(Op::VCvtPkU8F32, &operands).vector[0];
         if got != want {
             mismatches.push(format!(
                 "v_cvt_pk_u8_f32({x}, idx={byte_idx}, prev={prev:#010x}): got {got:#010x} want {want:#010x}"
@@ -427,6 +429,19 @@ fn differential_batch6_float_cvt_legacy_and_pk_u8() {
         "Batch 6 float/cvt/legacy/pk_u8 mismatches:\n{}",
         mismatches.join("\n")
     );
+}
+
+/// Emissive lighting reconstructs RGB9E5 from an RGBA8 UNORM G-buffer.
+/// A second normalization in the pack would turn every nonzero byte into 255.
+#[test]
+fn pk_u8_preserves_emissive_mantissas_and_shared_exponent() {
+    let mut code = vec![mov(DST, 0), mov(1, 255.0f32.to_bits())];
+    for (index, byte) in [0x82u8, 0x41, 0x20, 0x68].into_iter().enumerate() {
+        code.push(mov(0, (f32::from(byte) / 255.0).to_bits()));
+        code.push(vop2(0x07, 0, V1, V0));
+        code.push(vop3(0x15e, DST, [V0, 128 + index as u32, 256 + DST]));
+    }
+    assert_eq!(run_emitted(&code), 0x6820_4182);
 }
 
 /// Regression for `ComputeLuxCompressionInfo` (`c112edc0eb599dcb`):
