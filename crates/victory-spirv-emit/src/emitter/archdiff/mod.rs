@@ -94,6 +94,8 @@ mod capture_ref;
 mod capture_ref_explain;
 mod capture_gbuf;
 mod capture_draws;
+mod capture_order;
+mod capture_skin_cs;
 mod capture_miss;
 mod capture_cull;
 mod pagedir_proof;

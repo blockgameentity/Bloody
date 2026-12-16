@@ -196,6 +196,29 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       Next, find why the skinned mesh reads those words before making a cull the default.
   - An uncommitted, unreviewed WIP of a mesh NaN-cull switch is in the worktree `.claude/worktrees/agent-aa0be070e6073c5c0`.
     Re-derive it; don't merge it blind.
+  - **2026-12-16, ruled out as the wedge cause (runs b86-b97, `--dump-at 55..95`, streak = draw-local ped RT0 rows with
+    skin id 29 wider than 75 %).** Plain b86: 2 of 8 snapshots streak. Early fences (`VICTORY_FENCE_SERIALIZE=1`, b87):
+    2 of 8. Value-wait ordering (`VICTORY_VALUE_WAIT_HOLD=1`, b96): 4 of 8. Skipping the skinning programs found only in
+    the second skin batch (`VICTORY_SKIP_SHADERS=32763db3,296a6bf9,043bea6c`, b97): 6 of 8.
+  - **On Linux `host::read_into` is a stub that always says "not readable"**, and a value wait counted that as met, so
+    every in-list `WaitOnValue` looked met. Waits now read through `process_vm_readv`. Measured with real reads
+    (b92, serialized): 1,899 waits unmet at submit, all met later by a list not submitted yet.
+  - **The title orders its five queues with in-list value waits** (`value_wait.*` counters; `value wait events of a list`
+    log lines; queue `Wait` is never called). One graphics queue and four rotating compute queues. Per frame, the
+    compute list waits for labels `fb10`/`fb68`/`fbe8`, writes `fb18` after 5 commands and `fbf0` at its end. The
+    graphics lists wait for `fbf0`/`fb08` and write `fbf8`. Labels hold the frame number.
+  - **`VICTORY_VALUE_WAIT_HOLD=1` (off, runtime, no warm): console order for those waits.** A submission is cut at lists
+    whose wait is not met. Each list's label writes go out at issue, in recorded order between its waits, so a write
+    recorded before a wait is not held behind it. The queue holds through `record::xqueue`, and label fences are read
+    by its poll.
+    - Whole-submission holds (b93): 0.44 fps, 61 holds hit the 2 s limit (cycles).
+    - List cuts only (b95): 66 hit the limit.
+    - Ordered write segments (b96): 1.78 fps steady, 2,366 holds, 9 hit the limit.
+    - Streaks unchanged, so it stays off.
+    - shortcut: a mid-list wait holds its whole list's commands.
+  - **`VICTORY_SKIN_ALLOC=1` (off) logs each ped skinning dispatch's output range** at record time (`skin alloc overlap`,
+    `skin_alloc.*`). The title records frame N+1's skinning before frame N's present, and packs ranges tightly in a
+    ring. So present-count "same frame" overlaps are not evidence of a clobber.
 - **Also open:**
   - **Skin and hair unlit:** class 29/6 pixels 0 while cloth (class 7) is lit. The skin/hair TL pipelines are made; tile
     classification or their inputs are the suspects. Dump `TL_PS_PBR_MATERIAL_SKIN/HAIR` with the TL args snapshot.

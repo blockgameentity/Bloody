@@ -33,12 +33,26 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Writes held per list (the title's list pointer), done after its submission completes.
-static HELD: Mutex<Option<HashMap<usize, Vec<(u64, Written, usize)>>>> = Mutex::new(None);
+/// Writes held per list (the title's list pointer), done after its submission completes, with
+/// their recording order ([`next_seq`]).
+static HELD: Mutex<Option<HashMap<usize, Vec<(u64, Written, usize, u64)>>>> = Mutex::new(None);
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The next number in the recording order of held writes and value waits.
+pub(crate) fn next_seq() -> u64 {
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Holds list `list`'s bottom-of-pipe write.
 pub(crate) fn hold(list: This, at: u64, what: Written, bytes: usize) {
-    HELD.lock().get_or_insert_with(HashMap::new).entry(list as usize).or_default().push((at, what, bytes));
+    let seq = next_seq();
+    HELD.lock().get_or_insert_with(HashMap::new).entry(list as usize).or_default().push((at, what, bytes, seq));
+}
+
+/// The writes held for `list` with their recording order (they leave the hold).
+pub(crate) fn take_ordered(list: This) -> Vec<(u64, Written, usize, u64)> {
+    HELD.lock().as_mut().and_then(|m| m.remove(&(list as usize))).unwrap_or_default()
 }
 
 /// A list reset: what it held goes with the recording.
@@ -90,7 +104,7 @@ pub(crate) fn take(lists: &[This]) -> Vec<(u64, Written, usize)> {
     let mut writes = Vec::new();
     if let Some(m) = HELD.lock().as_mut() {
         for l in lists {
-            writes.extend(m.remove(&(*l as usize)).unwrap_or_default());
+            writes.extend(m.remove(&(*l as usize)).unwrap_or_default().into_iter().map(|(a, w, b, _)| (a, w, b)));
         }
     }
     writes
@@ -104,6 +118,27 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     drain();
     for (at, what, bytes) in writes {
+        if let Written::Value(v) = what {
+            crate::list::value_wait_diag::wrote(at, v);
+        }
         what.write(at as *mut u8, bytes);
     }
+}
+
+/// The held 64-bit values for `at` (`Written::Value` only), with the list that holds each
+/// (diagnostics: `list::value_wait_diag`).
+pub(crate) fn held_values_at(at: u64) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    if let Some(m) = HELD.lock().as_ref() {
+        for (list, writes) in m {
+            for &(a, what, _, _) in writes {
+                if a == at {
+                    if let Written::Value(v) = what {
+                        out.push((*list, v));
+                    }
+                }
+            }
+        }
+    }
+    out
 }

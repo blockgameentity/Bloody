@@ -241,7 +241,7 @@ impl<P: Send + 'static> Live<P> {
     fn poll(&self, st: &mut MutexGuard<'_, State<P>>) {
         let holds = st.model.holds();
         let read: Vec<(QueueId, FenceId, u64, Option<u64>)> =
-            MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::fence::value_if_live(f))).collect());
+            MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::list::label_value(f).or_else(|| crate::fence::value_if_live(f)))).collect());
         let now = Instant::now();
         for (q, f, v, cur) in read {
             let since = *st.since.entry(q).or_insert(now);

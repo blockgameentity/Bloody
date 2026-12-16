@@ -62,6 +62,6 @@ pub fn holds_wanted(compute_lane: bool) -> bool {
     match std::env::var("VICTORY_QUEUE_HOLDS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => compute_lane,
+        _ => compute_lane || crate::list::value_wait_hold(),
     }
 }

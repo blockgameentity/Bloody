@@ -462,12 +462,29 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     crate::list::views::capture_draw_bind();
     crate::record::contention_line();
     let lane = crate::record::submit2::select_lane(queue_kind, shared.has_async_compute(), &streams);
-    let value_wait = crate::list::take_value_waits_any(lists);
+    let (value_wait, holds) = crate::list::take_value_waits(queue_id, lists);
     // The slices the lists wrote (and the one published here) are stamped with
     // whatever submission carries them, when it is issued.
     let mut slices = crate::list::roots::carry::of(lists);
     slices.push(crate::list::roots::carry::slice_at(published));
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us };
+    if crate::list::value_wait_hold() {
+        // Cut at the lists that wait for a value not written yet (`crate::value_hold`).
+        let s = crate::value_hold::Submission {
+            queue: queue_id,
+            queue_kind,
+            lane,
+            value_wait,
+            lists,
+            streams,
+            holds,
+            slices,
+            enter_us,
+            between_us,
+        };
+        crate::value_hold::submit(shared, s);
+        return;
+    }
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, writes: Vec::new() };
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
     if let Some(ticket) = shared.xq().submit(queue_id, lane, value_wait, pending) {
@@ -757,6 +774,7 @@ extern "win64" fn present(
         shared.sync_present_compute(this as usize);
     }
     crate::isolator::on_present();
+    crate::skin_alloc::on_present();
     crate::queue_timeline::presented(frame);
     crate::frame_dump::on_present(frame, shown_resource);
     crate::settled::on_present(frame, shown_resource);

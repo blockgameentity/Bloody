@@ -23,6 +23,7 @@ pub(crate) mod heap_index;
 pub(crate) mod heap_roots;
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
+pub(crate) mod value_wait_diag;
 pub(crate) mod root_kinds;
 mod rect_clear;
 mod stamp;
@@ -322,6 +323,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     }
     let _called = crate::timeline::span("the title's list Reset");
     crate::fence_serial::forget(this);
+    value_wait_diag::forget(this);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()
@@ -736,6 +738,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 crate::target::note_compute_bound(&cs.hash().to_string());
                 crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container(), bound);
                 crate::dispatch_hint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container());
+                crate::skin_alloc::set_pipeline(this as usize, &cs.hash().to_string());
                 crate::indirect_audit::note_compute_pipeline(
                     this as usize,
                     cs.hash(),
@@ -1051,6 +1054,7 @@ mod record_call {
         crate::indirect_audit::note_compute_dispatch(this as usize);
         crate::devmem::on_dispatch(this as usize, true);
         crate::taint::on_dispatch(this as usize);
+        crate::skin_alloc::on_dispatch(this as usize);
         if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {
             record(this, hint);
         }
@@ -1438,6 +1442,8 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// the 32 or 64 bits at `address` compare as asked with `reference`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
+    /// Recording order among the waits and held writes of all lists (`crate::value_hold`).
+    pub(crate) seq: u64,
     address: u64,
     comparison: u32,
     reference: u64,
@@ -1467,6 +1473,14 @@ impl ValueWait {
         met
     }
 
+    /// The value at the address now (its low half for a 32-bit wait), if mapped.
+    pub(crate) fn current(&self) -> Option<u64> {
+        let bytes = if self.wide { 8 } else { 4 };
+        let mut raw = [0u8; 8];
+        (self.address != 0 && crate::host_os::read_own_memory(self.address, &mut raw[..bytes]))
+            .then(|| u64::from_le_bytes(raw))
+    }
+
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
@@ -1477,7 +1491,7 @@ impl ValueWait {
         // target with no host copy has nothing to ask.)
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+        if !crate::host_os::read_own_memory(self.address, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
@@ -1531,29 +1545,95 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
     unmet
 }
 
+/// `VICTORY_VALUE_WAIT_HOLD=1` (off): a submission whose lists wait for a value (`>=`) that no
+/// submitted work has written yet is held behind it (`crate::record::xqueue`, as a queue `Wait`),
+/// and every list's bottom-of-pipe writes are done when the list is issued, so the lane runs the
+/// waiting work after the work that writes its value, as the console's GPU does. Not with
+/// `VICTORY_FENCE_SERIALIZE` (which does the writes at completion and never holds).
+pub(crate) fn value_wait_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VALUE_WAIT_HOLD").is_ok_and(|v| v.trim() == "1") && !crate::fence_serial::on();
+        if on {
+            tracing::warn!("VICTORY_VALUE_WAIT_HOLD=1: in-list value waits hold their submission until the value is written");
+        }
+        on
+    })
+}
+
+/// The xqueue fence that stands for the label at `address` (bit 63 set; bit 62 for a 32-bit one).
+pub(crate) fn label_fence(address: u64, wide: bool) -> usize {
+    (address | 1 << 63 | if wide { 0 } else { 1 << 62 }) as usize
+}
+
+/// The value of a label fence ([`label_fence`]) now; `None` for any other fence.
+pub(crate) fn label_value(fence: usize) -> Option<u64> {
+    let f = fence as u64;
+    if f >> 63 == 0 {
+        return None;
+    }
+    let wide = f >> 62 & 1 == 0;
+    let mut raw = [0u8; 8];
+    let bytes = if wide { 8 } else { 4 };
+    crate::host_os::read_own_memory(f & !(3 << 62), &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
+}
+
+impl ValueWait {
+    /// The xqueue fence and value a hold for this wait names (`>=` only).
+    pub(crate) fn hold(&self) -> (usize, u64, u64) {
+        let mask = if self.wide { u64::MAX } else { 0xFFFF_FFFF };
+        (label_fence(self.address, self.wide), self.reference & mask, self.current().unwrap_or(0) & mask)
+    }
+}
+
 /// Drains any console `WaitOnValue` records attached to `lists` and returns
 /// `true` if at least one wait was recorded (used on Linux to insert a GPU
 /// cross-queue timeline wait between graphics and async compute).
-pub(crate) fn take_value_waits_any(lists: &[This]) -> bool {
+pub(crate) fn take_value_waits_any(queue: usize, lists: &[This]) -> bool {
+    take_value_waits(queue, lists).0
+}
+
+/// As [`take_value_waits_any`], with, per list, the waits a hold needs (`crate::value_hold`):
+/// `>=` waits not met now and not met by a write the same list holds.
+pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<ValueWait>>) {
+    value_wait_diag::submission();
+    let mut per = vec![Vec::new(); lists.len()];
     let mut waits = VALUE_WAITS.lock();
     if waits.is_empty() {
-        return false;
+        return (false, per);
     }
     let mut found = false;
-    waits.retain(|&(list, _)| {
-        if lists.iter().any(|&l| l as usize == list) {
+    let mut unmet = Vec::new();
+    waits.retain(|&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
+        Some(i) => {
             found = true;
+            if !wait.met() {
+                unmet.push((i, wait));
+            }
             false
-        } else {
-            true
         }
+        None => true,
     });
-    found
+    drop(waits);
+    if !unmet.is_empty() {
+        let all: Vec<ValueWait> = unmet.iter().map(|u| u.1).collect();
+        value_wait_diag::unmet_at_submit(queue, lists, &all);
+        for (i, wait) in unmet {
+            let own = crate::fence_serial::held_values_at(wait.address)
+                .iter()
+                .any(|&(l, v)| l == lists[i] as usize && wait.holds_for(v));
+            if wait.comparison == 7 && !own {
+                per[i].push(wait);
+            }
+        }
+    }
+    (found, per)
 }
 
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     let wait = ValueWait {
+        seq: crate::fence_serial::next_seq(),
         address,
         comparison,
         reference,
@@ -1571,6 +1651,8 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         );
     }
     // The list is cut here, and the wait stands before what follows.
+    let at = vulkan(this).map_or(0, |l| l.stream().len());
+    value_wait_diag::event(this, at, 'W', address, reference);
     VALUE_WAITS.lock().push((this as usize, wait));
 }
 extern "win64" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
@@ -1810,11 +1892,18 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    if crate::fence_serial::on() || crate::overlap::policy().hold_writes {
+    if let Written::Value(v) = what {
+        let at = vulkan(this).map_or(0, |l| l.stream().len());
+        value_wait_diag::event(this, at, 'S', address, v);
+    }
+    if crate::fence_serial::on() || crate::overlap::policy().hold_writes || value_wait_hold() {
         crate::fence_serial::hold(this, address, what, bytes);
         return;
     }
     let _ = this;
+    if let Written::Value(v) = what {
+        value_wait_diag::wrote(address, v);
+    }
     // Without a host GPU nothing runs later: write now.
     what.write(address as *mut u8, bytes);
 }
