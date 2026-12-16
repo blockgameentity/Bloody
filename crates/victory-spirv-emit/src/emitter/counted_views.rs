@@ -14,10 +14,10 @@
 //! no empty-view exit was ever taken and every buffer `GetDimensions` returned a
 //! generation. With this switch a 4-dword scalar load from the start of a table
 //! slot (the only shape a V# load has) puts the record count in dword 2 when the
-//! slot carries the tag: `size / stride` for a stride in `1..=2048` (D3D12's
-//! largest structure stride), else `size` (raw/constant views store stride 0, a
-//! texel buffer's `+24` carries flag bits and its `+12` is already its width in
-//! texels). An untagged slot keeps what memory holds.
+//! slot carries the tag. Removing the typed-buffer format bits gives the byte
+//! stride. For strides in `1..=2048` the count is `size / stride`. A zero
+//! stride or a tagged texture keeps `size` (already in texels for the latter).
+//! An untagged slot keeps what memory holds.
 //!
 //! Ported from vodka/larp (GPL-3.0): `crates/larp-shader/src/emit/by_hash/counted_views.rs`
 //! and `Lowering::counted_view` in `crates/larp-shader/src/emit/lower.rs`, where it
@@ -90,6 +90,15 @@ impl Emitter<'_> {
         let zero = b.constant_u32(0);
         let one = b.constant_u32(1);
         let most = b.constant_u32(MAX_STRIDE);
+        // Typed views have a nonzero kind in bits 24..26. Image dimension
+        // and UINT flags alone are not a format. Preserve TEXBUF_BIT so
+        // a tagged texture's slot index never divides its texel count.
+        let kinds = b.constant_u32(7 << super::typed_format::FORMAT_HIGH_SHIFT);
+        let kind = b.bitwise_and(u32_, w6, kinds);
+        let typed = b.inotequal(bool_, kind, zero);
+        let mask = b.constant_u32(super::typed_format::STRIDE_MASK | super::texbuf::TEXBUF_BIT);
+        let bytes = b.bitwise_and(u32_, w6, mask);
+        let w6 = b.select(u32_, typed, bytes, w6);
         let nonzero = b.inotequal(bool_, w6, zero);
         let small = b.ule(bool_, w6, most);
         let stride = b.logical_and(bool_, nonzero, small);

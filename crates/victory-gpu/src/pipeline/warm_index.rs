@@ -52,6 +52,11 @@ fn salt() -> String {
 /// [`salt`] for a host wave width and an environment.
 pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
     let mut s = format!("{STATE_VERSION} wave={wave}");
+    // Set 1 gains a sampler binding even for modules without image samples.
+    // Keep existing default-layout keys valid.
+    if get("VICTORY_SAMPLER_STATE").as_deref() == Some("1") {
+        s.push_str(" VICTORY_SAMPLER_STATE=1");
+    }
     for name in SALT_VARS {
         let value = get(name).unwrap_or_default();
         // Only whether a dump directory is set changes the flags, not its path.
@@ -306,6 +311,9 @@ mod tests {
         let plain = salt_of(32, |_| None);
         assert_eq!(plain, salt_of(32, |_| None));
         assert_ne!(plain, salt_of(64, |_| None), "wave width");
+        let samplers = |value: &str| salt_of(32, |k| (k == "VICTORY_SAMPLER_STATE").then(|| value.into()));
+        assert_eq!(plain, samplers("0"));
+        assert_ne!(plain, samplers("1"), "Set 1 changes even for identical SPIR-V");
         let stats = salt_of(32, |k| (k == "VICTORY_SHADER_STATS").then(|| "1".into()));
         assert_ne!(plain, stats, "capture-statistics flag is in the driver's key");
         let d1 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/a".into()));

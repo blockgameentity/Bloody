@@ -87,6 +87,7 @@ fn translate(p: &NativeProgram, hash: &str) -> Result<bool, String> {
     match t {
         Ok(Ok(t)) => match crate::validate::validate(&t.spirv) {
             crate::validate::Validity::Invalid(e) => Err(format!("invalid SPIR-V: {e}")),
+            crate::validate::Validity::Unavailable if strict() => Err("spirv-val unavailable".into()),
             _ => Ok(t.machine),
         },
         Ok(Err(e)) => Err(e.to_string()),
@@ -104,10 +105,20 @@ fn set(var: &str, value: Option<&str>) {
     }
 }
 
+/// Opt in to a failing gate while retaining the diagnostic census for partial archives.
+fn strict() -> bool {
+    std::env::var_os("ARCHDIFF_VODKA_STRICT").is_some_and(|v| v == "1")
+}
+
 #[test]
 fn vodka_census() {
-    let (Some(data), Ok(want)) = (archive::open(), std::env::var("ARCHDIFF_VODKA")) else { return };
-    let rows: Vec<_> = rows().into_iter().filter(|(_, w, n)| want == "1" || w.contains(&want) || n.contains(&want)).collect();
+    let Ok(want) = std::env::var("ARCHDIFF_VODKA") else { return };
+    let Some(data) = archive::open() else {
+        assert!(!strict(), "cannot open shaders.rpf (set ARCHDIFF_ARCHIVE)");
+        return;
+    };
+    let mut failures = Vec::new();
+    let rows: Vec<_> = rows().into_iter().filter(|(h, w, n)| want == "1" || h.contains(&want) || w.contains(&want) || n.contains(&want)).collect();
     let by_hash: HashMap<&str, (&str, &str)> = rows.iter().map(|(h, w, n)| (h.as_str(), (w.as_str(), n.as_str()))).collect();
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     // A run's own `VICTORY_LANE_EXACT` (e.g. `all`) is the plain side; `0` only asks whether it was forced.
@@ -119,6 +130,7 @@ fn vodka_census() {
         let Ok(c) = Container::parse(&bytes) else { continue };
         let Some(dxil) = c.part(FourCC::DXIL) else { continue };
         let Ok(programs) = native_programs(dxil.data) else { continue };
+        if programs.is_empty() { continue; }
         let mut line = format!("{hash} {name} [{what}]");
         for p in &programs {
             let threads = match &p.io {
@@ -140,6 +152,9 @@ fn vodka_census() {
             }
             set("VICTORY_LANE_EXACT", plain.as_deref());
             let (tr, hz) = collect(|| translate(p, &hash));
+            if let Err(e) = &tr {
+                failures.push(format!("{hash} {:?}: {e}", p.stage));
+            }
             line.push_str(&match &tr {
                 Ok(machine) => format!(" tr ok{}", if *machine { " machine" } else { "" }),
                 Err(e) => format!(" tr REFUSED: {}", e.lines().next().unwrap_or("")),
@@ -156,7 +171,9 @@ fn vodka_census() {
                 }
             }
             let Ok(ir) = victory_shader::spill::build(p) else { continue };
-            let wanted = victory_shader::emit::with_host_max_wave(32, || crate::emitter::lane_exact_wanted(p, &ir));
+            let kept = crate::emitter::lane_exact::KEPT_DESCRIPTOR_BRANCHES.get();
+            if kept { line.push_str(" descriptor-branches"); }
+            let wanted = !kept && victory_shader::emit::with_host_max_wave(32, || crate::emitter::lane_exact_wanted(p, &ir));
             let forced = !wanted && {
                 set("VICTORY_LANE_EXACT", Some("0"));
                 let off = translate(p, &hash);
@@ -179,6 +196,11 @@ fn vodka_census() {
     }
     let missing: Vec<&str> = rows.iter().map(|r| r.0.as_str()).filter(|h| !seen.contains_key(*h)).collect();
     println!("vodka census: {} of {} rows found; missing {missing:?}", seen.len(), rows.len());
+    if strict() {
+        assert!(!rows.is_empty(), "no mapped shaders matched {want:?}");
+        assert!(missing.is_empty(), "missing shaders: {missing:?}");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
 
 /// `ARCHDIFF_VODKA_SKIPS=1`: over every compute program of the archive, the ones the exact plan

@@ -76,11 +76,13 @@ fn kv(rest: &str, key: &str) -> Option<u64> {
 impl Waits {
     pub fn parse(log: &str) -> Option<Waits> {
         let mut done: Vec<Wait> = Vec::new();
+        let mut batch_start = 0;
         let mut open: Vec<Wait> = Vec::new();
         let (mut open_total, mut open_dropped, mut any) = (0, 0, false);
         for line in log.lines() {
             if let Some(rest) = rest_after(line, "pipeline-wait-open-batch|") {
                 (open_total, open_dropped) = (kv(rest, "open=").unwrap_or(0), kv(rest, "dropped=").unwrap_or(0));
+                batch_start = done.len();
                 open.clear();
                 any = true;
             } else if let Some(rest) = rest_after(line, "pipeline-wait-open|") {
@@ -115,8 +117,17 @@ impl Waits {
             }
         }
         // A pipeline made after the last batch is not open any more.
-        let made: HashSet<&str> = done.iter().map(|w| w.token.as_str()).collect();
-        open.retain(|w| !made.contains(w.token.as_str()));
+        let made: HashSet<&str> = done[batch_start..].iter().map(|w| w.token.as_str()).collect();
+        // Preserve the unlisted tail of a truncated snapshot. Subtract the drops
+        // at snapshot time, since a completed wait may include later binds.
+        open.retain(|w| {
+            if !made.contains(w.token.as_str()) {
+                return true;
+            }
+            open_total = open_total.saturating_sub(1);
+            open_dropped = open_dropped.saturating_sub(w.dropped);
+            false
+        });
         done.extend(open);
         any.then_some(Waits { waits: done, open_total, open_dropped })
     }

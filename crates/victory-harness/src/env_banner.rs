@@ -47,6 +47,15 @@ pub fn collect(options: &Options) -> Vec<String> {
     collect_from(options, std::env::vars())
 }
 
+/// Include the trace path chosen for this run by the harness.
+pub fn for_run(options: &Options, trace: Option<&std::path::Path>) -> Vec<String> {
+    let mut entries = collect(options);
+    entries.extend(trace_dt_entry(trace));
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
 /// Pure testable implementation of [`collect`].
 pub fn collect_from(
     options: &Options,

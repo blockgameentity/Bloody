@@ -1,6 +1,7 @@
 //! The survey's pure halves: the opcode scan and the refusal histogram.
 //! Nothing here reads the pack.
 use super::*;
+use victory_spirv_emit::Error;
 
 fn inst(offset: usize, encoding: Encoding, opcode: u16) -> Instruction {
     Instruction {
@@ -37,6 +38,9 @@ fn a_reason_is_the_instruction_or_the_validators_finding() {
     let invalid = refusal_of(&Error::Invalid("bad module".to_owned()));
     assert_eq!(invalid.reason, "spirv-val: bad module");
     assert_eq!(invalid.offset, None);
+    let panic = refusal_of(&Error::Panicked("unexpected opcode".into()));
+    assert_eq!(panic.reason, "translator panic: unexpected opcode");
+    assert_eq!(panic.offset, None);
 }
 
 #[test]

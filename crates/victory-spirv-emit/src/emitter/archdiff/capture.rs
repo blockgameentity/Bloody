@@ -4,6 +4,8 @@
 //! run -p victory-spirv-emit capture_mesh --run-ignored all --no-capture`.
 //! Memory is read from the capture's ranges by device address (the stamped
 //! descriptors name those); an address in none reads zero and is counted.
+//! Mesh draws restore the bytes kept up to submission. ARCHDIFF_KEPT=after
+//! uses post-frame bytes alone to diagnose transient buffer reuse.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,6 +17,7 @@ use crate::emitter::sim::{self, Val, mem::Hooks};
 
 pub(super) struct Captured {
     pub(super) open: Opened<File>,
+    kept: Kept,
     /// `(device address, len, section)` sorted by address.
     pub(super) ranges: Vec<(u64, u64, String)>,
     pub(super) cache: HashMap<String, Vec<u8>>,
@@ -42,7 +45,7 @@ pub(super) struct Captured {
 impl Captured {
     /// Captured memory `ranges` of `open`, with the root parameter `block`.
     pub(super) fn new(open: Opened<File>, ranges: Vec<(u64, u64, String)>, block: Vec<u64>) -> Self {
-        Captured { open, ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, miss_pages: Default::default(), sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0, pd: Default::default() }
+        Captured { open, kept: Kept::default(), ranges, cache: HashMap::new(), block, lane: 0, misses: 0, reads: 0, first_miss: None, miss_pages: Default::default(), sync: None, pokes: HashMap::new(), current: 0, trace: None, refused: HashMap::new(), header: 0, pd: Default::default() }
     }
 
     /// A guard table at `header` that admits every address from 0x1_0000 up (as `fake::Mem::install_guard`):
@@ -87,6 +90,32 @@ impl Captured {
         }
     }
 
+    /// Advance the mesh replay in stream order. Reapply only new spans to
+    /// cached sections. A section first loaded later receives all prior spans.
+    pub(super) fn at_submission(&mut self, submission: usize) {
+        if self.open.meta.host_data.is_empty() || std::env::var("ARCHDIFF_KEPT").as_deref() == Ok("after") {
+            return;
+        }
+        if self.kept.spans.is_empty() {
+            let name = self.open.meta.host_data_section.clone();
+            self.kept.bytes = self.open.blob(&name).expect("kept root data");
+            for m in self.open.meta.memory.iter().filter(|m| m.device_address.is_some()) {
+                self.kept.bases.insert(memory_section(m.base), m.base);
+            }
+            self.kept.spans = self.open.meta.host_data.clone();
+            self.kept.spans.sort_by_key(|h| h.submission);
+        }
+        let first = self.kept.active;
+        self.kept.active = self.kept.spans.partition_point(|h| h.submission as usize <= submission);
+        assert!(first <= self.kept.active, "mesh submissions must advance in order");
+        if first != self.kept.active {
+            for (section, data) in &mut self.cache {
+                self.kept.restore(section, data, first);
+            }
+            println!("{} kept spans through submission {submission}", self.kept.active);
+        }
+    }
+
     pub(super) fn bytes_at(&mut self, address: u64, n: usize) -> Option<Vec<u8>> {
         let i = self.ranges.partition_point(|r| r.0 <= address).checked_sub(1)?;
         let (base, len, section) = self.ranges[i].clone();
@@ -94,7 +123,8 @@ impl Captured {
             return None;
         }
         if !self.cache.contains_key(&section) {
-            let b = self.open.blob(&section).ok()?;
+            let mut b = self.open.blob(&section).ok()?;
+            self.kept.restore(&section, &mut b, 0);
             self.cache.insert(section.clone(), b);
         }
         let blob = &self.cache[&section];
@@ -207,7 +237,7 @@ pub(super) fn open_draw(path: &str, mesh: &str, want: usize) -> (Captured, Vec<u
                         if seen == want {
                             println!("submission {si} command {ci} {}: bind dyn {last_dyn:x?} offsets {last_off:x?} ring push {ring:x?}", c.name());
                             ring = ring.or(last_off.as_ref().and_then(|o| o.1.first().copied())).or(last_dyn.as_ref().and_then(|d| d.1.first().map(|v| u64::from(*v))));
-                            chosen = Some((p.unwrap().clone(), ring, [x, y, z]));
+                            chosen = Some((p.unwrap().clone(), ring, [x, y, z], si));
                             break 'subs;
                         }
                         seen += 1;
@@ -217,7 +247,7 @@ pub(super) fn open_draw(path: &str, mesh: &str, want: usize) -> (Captured, Vec<u
             }
         }
     }
-    let Some((pipeline, ring, groups)) = chosen else {
+    let Some((pipeline, ring, groups, submission)) = chosen else {
         let some: std::collections::BTreeSet<&str> = meta.pipelines.iter().flat_map(|p| p.stages.iter().map(|s| s.hash.as_str())).collect();
         panic!("no such draw (found {seen}); {} pipelines, stage hashes e.g. {:?}", meta.pipelines.len(), some.iter().take(400).collect::<Vec<_>>())
     };
@@ -232,7 +262,8 @@ pub(super) fn open_draw(path: &str, mesh: &str, want: usize) -> (Captured, Vec<u
     println!("ring slice {} bytes; slots 0..16: {:x?}", bytes.len(), &block[..block.len().min(16)]);
     let stage = pipeline.stages.iter().find(|s| s.hash == *mesh).expect("mesh stage");
     let module = open.blob(&stage.spirv).expect("module");
-    let cap = Captured::new(open, ranges, block);
+    let mut cap = Captured::new(open, ranges, block);
+    cap.at_submission(submission);
     (cap, module, groups)
 }
 
@@ -316,4 +347,52 @@ fn capture_buffers() {
         println!("buffer {:#x} {} size {:#x} content {:?}", b.handle, b.kind, b.size, b.content);
     }
     println!("ring recs {} sets {:?}", open.meta.ring.len(), open.meta.sets.iter().take(6).collect::<Vec<_>>());
+}
+
+/// Apply spans only when a section is first read. Overlaps are resolved
+/// in submission order, including spans split across memory sections.
+#[derive(Default)]
+struct Kept {
+    active: usize,
+    bytes: Vec<u8>,
+    bases: HashMap<String, u64>,
+    spans: Vec<victory_vulkan::capture::model::HostData>,
+}
+
+impl Kept {
+    fn restore(&self, section: &str, data: &mut [u8], first: usize) {
+        let Some(&base) = self.bases.get(section) else { return };
+        for span in &self.spans[first..self.active] {
+            let start = span.title.max(base);
+            let end = span.title.saturating_add(span.len).min(base.saturating_add(data.len() as u64));
+            if start >= end { continue; }
+            let at = span.at.checked_add(start - span.title).expect("kept offset") as usize;
+            let len = (end - start) as usize;
+            let offset = (start - base) as usize;
+            data[offset..offset + len].copy_from_slice(&self.bytes[at..][..len]);
+        }
+    }
+}
+
+#[test]
+fn submission_overlays_clip_to_sections_and_last_write_wins() {
+    use victory_vulkan::capture::model::HostData;
+    let mut kept = Kept {
+        active: 1,
+        bytes: vec![1, 2, 3, 4, 5, 6, 7],
+        bases: HashMap::from([("a".into(), 100), ("b".into(), 104)]),
+        spans: vec![
+            HostData { title: 99, len: 5, ..Default::default() },
+            HostData { title: 103, len: 2, at: 5, submission: 1, ..Default::default() },
+        ],
+    };
+    let mut a = [0; 4];
+    let mut b = [0; 4];
+    kept.restore("a", &mut a, 0);
+    assert_eq!(a, [2, 3, 4, 5]);
+    kept.active = 2;
+    kept.restore("a", &mut a, 1);
+    kept.restore("b", &mut b, 0);
+    assert_eq!(a, [2, 3, 4, 6]);
+    assert_eq!(b, [7, 0, 0, 0]);
 }

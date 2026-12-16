@@ -219,12 +219,17 @@ pub fn use_archive(saved: Option<PathBuf>, archive: PathBuf) {
 
 /// The title's name for `hash16`, short form, if the table has one yet.
 pub fn name_of(hash: &str) -> Option<String> {
+    short_ref(hash).map(str::to_owned)
+}
+
+/// Borrow the immutable archive name without allocating on each pipeline bind.
+pub fn short_ref(hash: &str) -> Option<&'static str> {
     INDEX
         .get()
         .as_ref()?
         .as_ref()?
         .get(hash)
-        .map(|n| short(n).to_owned())
+        .map(|n| short(n))
 }
 
 /// Whether the table is loaded and the title gave `hash16` no name: a container

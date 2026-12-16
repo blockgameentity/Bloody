@@ -79,12 +79,8 @@ impl<'a> Emitter<'a> {
                     });
                 }
             },
-            // MUBUF's typed loads carry no format at all: the descriptor's
-            // data format converts them, and every `Buffer<T>` this title
-            // declares is a buffer of 32-bit elements, so the register holds
-            // the buffer's own dword and the access is the dword one. A
-            // `T` that is not a dword would need the conversion the MTBUF
-            // forms are refused for, and this path cannot tell the two apart.
+            // MUBUF names the register count. The descriptor supplies the
+            // element format and byte stride independently.
             (None, None) if name.contains("format_") => {
                 typed_dwords(name, WHOLE_DWORD).ok_or_else(|| unsupported(inst))?
             }
@@ -102,12 +98,11 @@ impl<'a> Emitter<'a> {
             && format.is_none()
             && rmw.is_none()
             && name.contains("format_")
-            && !texbuf
             && matches!(access_base, AccessBase::Table(_));
         // `VICTORY_LOAD_BOUNDS`: a load through a stamped table view reads the
         // view's address, stride and byte length in one helper call.
         let bounded_view = match access_base {
-            AccessBase::Table(table_addr) if allow_fallback && !texbuf && self.load_bounds_on() => {
+            AccessBase::Table(table_addr) if allow_fallback && self.load_bounds_on() => {
                 let stride_used = *idxen || is_mubuf_format;
                 Some(self.table_view(b, inst, table_addr, stride_used.then_some(default_stride))?)
             }
@@ -268,7 +263,7 @@ impl<'a> Emitter<'a> {
         // The load's range check: a whole-access condition folds into the
         // base (a null base reads zero on every path below), the per-dword
         // tail of a plain `dwordxN` masks the registers after the load.
-        let bound = if !allow_fallback || texbuf {
+        let bound = if !allow_fallback {
             None
         } else {
             let inputs = BoundInputs { rel, rel_const, index, scaled, view: bounded_view };
@@ -342,10 +337,19 @@ impl<'a> Emitter<'a> {
             offset,
         };
         match access_base {
-            AccessBase::Table(table_addr) if texbuf => self.buffer_tail_texbuf(b, inst, table_addr, &tail)?,
-            AccessBase::Table(table_addr) if typed_fmt => {
-                let a = super::typed_format::Access { base_u64, offset, reg, storing, named: n, d16: false };
-                self.buffer_tail_typed(b, inst, table_addr, &a, &mut |s, b| s.buffer_plain_tail(b, inst, &tail))?
+            AccessBase::Table(table_addr) if texbuf || typed_fmt => {
+                let memory = |s: &mut Self, b: &mut Builder| {
+                    if !typed_fmt {
+                        return s.buffer_plain_tail(b, inst, &tail);
+                    }
+                    let a = super::typed_format::Access { base_u64, offset, reg, storing, named: n, d16: false };
+                    s.buffer_tail_typed(b, inst, table_addr, &a, &mut |s, b| s.buffer_plain_tail(b, inst, &tail))
+                };
+                if texbuf {
+                    self.buffer_tail_texbuf(b, inst, table_addr, &tail, memory)?;
+                } else {
+                    memory(self, b)?;
+                }
             }
             _ => self.buffer_plain_tail(b, inst, &tail)?,
         }

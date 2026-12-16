@@ -55,7 +55,7 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
         && ir.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| is_collective_kind(i) && !super::spill_lanes::reads_slot(i, &slots))
         });
-    // Default: a program the old plan refuses (`retrying` sets FORCED for its
+    // Default: a program the old plan refuses (`retrying` forces the plan for its
     // second try), and a loop-free one: its exchanges cost a few barriers per
     // dispatch, while `readlane 32` read as 0 halves a wave64 sum and the
     // compaction after it (`tiled_lighting:CS_MaterialTilesInitial`: each half
@@ -64,7 +64,7 @@ pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
     // in a skip-free region runs for all lanes: the BatchCull kernels took
     // 250-390 ms a dispatch), `=refused` keeps the old default.
     let mode = std::env::var("VICTORY_LANE_EXACT").unwrap_or_default();
-    shape && (FORCED.with(|f| f.get()) || mode == "all" || (mode != "refused" && (loop_free(ir) || loops_wanted())))
+    shape && OVERRIDE.get().unwrap_or_else(|| mode == "all" || (mode != "refused" && (loop_free(ir) || loops_wanted())))
 }
 
 /// Largest workgroup the plan covers when it is not one console wave (`waves_wanted`).
@@ -181,23 +181,36 @@ fn loop_free(ir: &Program) -> bool {
 }
 
 thread_local! {
-    static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    pub(super) static KEPT_DESCRIPTOR_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` as today; when it is refused for a lane exchange across the two
-/// host waves, runs it again with the exact plan. A program that translates
-/// today keeps today's code (no new barriers in a shader that renders).
+/// Retry a cross-half refusal with exchanges. Conversely, walking both arms of a
+/// descriptor waterfall can hide the proof that every participating lane writes
+/// the descriptor. Retry with the original lane branches and rerun all checks,
+/// including the cross-half refusal. Never weaken the descriptor proof itself.
 pub fn retrying<T>(f: impl Fn() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
+    #[cfg(test)]
+    KEPT_DESCRIPTOR_BRANCHES.set(false);
     let first = f();
-    match &first {
-        Err(e) if e.to_string().contains("is two host waves") => {
-            FORCED.with(|c| c.set(true));
-            let second = f();
-            FORCED.with(|c| c.set(false));
-            if second.is_ok() { second } else { first }
-        }
-        _ => first,
+    let exact = match &first {
+        Err(crate::Error::Shader(victory_shader::ShaderError::Unsupported {
+            what: "a per-lane descriptor written where some lanes may keep the old one", ..
+        })) => false,
+        Err(e) if e.to_string().contains("is two host waves") => true,
+        _ => return first,
+    };
+    // A worker survives a translator panic. Restore its plan even on unwind.
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) { OVERRIDE.set(self.0); }
     }
+    let _restore = Restore(OVERRIDE.replace(Some(exact)));
+    let second = f();
+    #[cfg(test)]
+    KEPT_DESCRIPTOR_BRANCHES.set(!exact && second.is_ok());
+    if second.is_ok() { second } else { first }
 }
 
 impl LaneXchg {

@@ -254,6 +254,14 @@ pub(crate) fn bind_for(
             None => {
                 // The first bind starts the compile; every bind until it is
                 // done is a bind of no pipeline, and its draws wait a frame.
+                let first = slot.begin();
+                if first {
+                    super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
+                    super::counters::miss(draw, shaders, color, depth, topology);
+                    if let Some(command) = prelink::consume(&slot, topology, shaders) {
+                        return Some(command);
+                    }
+                }
                 PENDING.fetch_add(1, Ordering::Relaxed);
                 let non_mesh = shaders
                     .iter()
@@ -265,9 +273,7 @@ pub(crate) fn bind_for(
                 // HDR scene lighting reaches the presented frame through the
                 // composite, so its dropped draws weigh like a present pass.
                 super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
-                if slot.begin() {
-                    super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
-                    super::counters::miss(draw, shaders, color, depth, topology);
+                if first {
                     let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                     // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
                     let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
@@ -317,10 +323,19 @@ pub(crate) fn bind_for(
                         return Some(p.bind_command());
                     }
                 }
-                let _ = super::waits::blocked(super::waits::id_of(&slot), || {
+                if slot.cell.get().is_some() {
+                    return slot.current().map(|p| p.bind_command());
+                }
+                let id = super::waits::id_of(&slot);
+                let _ = super::waits::blocked(id, || {
                     let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements, dual);
                     (entry.format(), super::waits::name_order(shaders))
                 });
+                // A concurrent first bind can finish while this wait is being registered.
+                if let Some(result) = slot.cell.get() {
+                    super::waits::finished(id, result.is_some());
+                    return slot.current().map(|p| p.bind_command());
+                }
                 None
             }
         };
@@ -642,32 +657,9 @@ pub(super) fn warm(
     make(shaders, color, depth, topology, elements, combined_spirv_len(shaders), dual).is_some()
 }
 
-/// Makes the linked parts of one graphics pipeline now, on the calling thread, and keeps them
-/// in the run's part maps without linking anything (`super::store_prefetch`). `true` when
-/// every part exists.
-pub(super) fn prefetch(
-    shaders: &[Arc<Shader>],
-    color: &[i32],
-    depth: Option<i32>,
-    topology: u32,
-    elements: &[(u32, u32, u32)],
-    dual: bool,
-) -> bool {
-    let Some(queue) = crate::record::shared() else { return false };
-    let device = queue.device();
-    if !super::linked::enabled() {
-        return false;
-    }
-    let fallback = victory_shader::emit::mesh_fallback();
-    let mesh_enabled = fallback
-        || (device.extensions.mesh_shader && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0"));
-    if unsupported_graphics_stage(shaders, mesh_enabled).is_some() {
-        return false;
-    }
-    let Some(layout) = layout_with_sets(device, shaders) else { return false };
-    let shape = super::topology::of(topology);
-    super::linked::prefetch(device, layout, shaders, color, depth, &shape, elements, dual)
-}
+mod whole;
+mod prelink;
+pub(super) use prelink::prefetch;
 
 /// The pipeline a title pipeline's containers make, or `None`.
 /// `elements` is the title's input layout, for the vertex attributes it fetches
@@ -701,10 +693,6 @@ fn make(
         );
         return None;
     }
-    let mut modules = Vec::new();
-    let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut outputs: Option<Vec<u32>> = None;
-    let mut max_spirv_bytes = 0usize;
     let shape = super::topology::of(topology);
     // Linked libraries (the default, `VICTORY_GPL=0` off): the vertex and pixel shader are each
     // compiled once however many keys they appear in, and the pipeline is the
@@ -726,196 +714,9 @@ fn make(
             return None;
         }
     }
-    for shader in shaders {
-        // The console's graphics stages that Vulkan takes as they are. A
-        // domain, hull or geometry shader is not made here: its stage needs
-        // state this module has no way to state yet, and a pipeline built
-        // without it would draw the wrong thing rather than nothing.
-        let stage = match shader.stage {
-            "vertex" => 0u8,
-            "pixel" => 1,
-            "mesh" => 6,
-            _ => continue,
-        };
-        let hash = shader.hash();
-        let (translation, cached) =
-            match victory_shaders::fast_cache::translate_or_cached(hash, shader.container())
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    refused(
-                        shaders,
-                        &format!("{} {hash} does not translate: {e}", shader.stage),
-                    );
-                    return None;
-                }
-            };
-        // The mesh stage of the compute fallback is a vertex stage that pulls the records the
-        // compute form stored (`victory_spirv_emit::mesh_pull`).
-        let (mut translation, stage) = (translation, stage);
-        let stage = if fallback && stage == 6 {
-            if victory_spirv_emit::mesh_pull::SlotLayout::of(&translation.mesh_pull).is_none() {
-                refused(shaders, &format!("mesh {hash} has no compute form to pull from"));
-                return None;
-            }
-            translation.spirv = victory_spirv_emit::mesh_pull::pull_vertex_shader(&translation.mesh_pull[2..]);
-            0u8
-        } else {
-            stage
-        };
-        crate::shader_traits::note(hash, &translation.spirv);
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if stage == 0 {
-                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 6 || n.is_power_of_two() {
-                    tracing::info!(
-                        vertex_shaders = n,
-                        hash = %hash,
-                        cached,
-                        attributes = translation.vertex_inputs.len(),
-                        locations = ?translation.vertex_inputs,
-                        root_cbvs = ?translation.root_cbvs,
-                        root_srvs = ?translation.root_srvs,
-                        "what a vertex shader reads"
-                    );
-                }
-            }
-        }
-        // `VICTORY_SPIRV_DUMP=dir` writes every emitted module there: the
-        // remaining question -- a picture that never appears with every state
-        // and every number correct -- is a question about the module, and
-        // `spirv-dis`/`spirv-val` are what answer it.
-        if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
-            let dir = std::path::PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(format!("{}-{hash}.spv", shader.stage));
-            let _ = std::fs::write(&path, &translation.spirv);
-        }
-        // A vertex attribute the title fetches as integers is read as such.
-        let retyped = (stage == 0)
-            .then(|| super::integer_inputs::retyped(elements, &translation.vertex_inputs, &translation.spirv))
-            .flatten();
-        let spirv: std::borrow::Cow<'_, [u8]> = match retyped {
-            Some((_, spirv)) => {
-                if let Some(dir) = std::env::var_os("VICTORY_SPIRV_DUMP") {
-                    let name = format!("{}-{hash}-uint.spv", shader.stage);
-                    let _ = std::fs::write(std::path::Path::new(&dir).join(name), &spirv);
-                }
-                std::borrow::Cow::Owned(spirv)
-            }
-            None => std::borrow::Cow::Borrowed(&translation.spirv),
-        };
-        // The dual-source variant: `mrt1` is the second input of target 0's blend.
-        let spirv = match (dual && stage == 1).then(|| super::dual_source::pixel(hash, &spirv)).flatten() {
-            Some(dual_spirv) => std::borrow::Cow::Owned(dual_spirv),
-            None => spirv,
-        };
-        // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
-        // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
-        let spirv = super::spirv_override::apply(shader.stage, &hash.to_string(), &spirv);
-        if stage == 1 {
-            // Its outputs against the attachment formats (`super::output_kinds`).
-            super::output_kinds::check_module(hash, &spirv, color);
-        }
-        max_spirv_bytes = max_spirv_bytes.max(spirv.len());
-        let module = match device.shader_module(&spirv) {
-            Ok(module) => module,
-            Err(e) => {
-                refused(shaders, &format!("{} {hash} is not a module: {e}", shader.stage));
-                return None;
-            }
-        };
-        let flags = match victory_vulkan::warm::stage_of(stage) {
-            Ok(flags) => flags,
-            Err(e) => {
-                refused(shaders, &e);
-                return None;
-            }
-        };
-        // The vertex attributes this stage declares: the list names exactly
-        // these locations when it states the vertex input (`super::dynamic`).
-        if stage == 0 {
-            shader.set_inputs(&translation.vertex_inputs);
-        }
-        if stage == 0 {
-            outputs = Some(translation.vertex_outputs.clone());
-        }
-        dump_stages.push((
-            shader.stage.to_owned(),
-            hash.to_string(),
-            super::linked::parts::kept_bytes(&spirv),
-        ));
-        modules.push((flags, module));
-    }
-    // A rectangle list: the stage that completes each rectangle's fourth
-    // corner from the vertex shader's outputs (`super::topology`).
-    // With no vertex stage there is nothing to complete, and the pipeline is
-    // refused below for that.
-    if let (true, Some(outputs)) = (shape.rects, outputs) {
-        let spirv = victory_spirv_emit::rect_gs::rect_list_gs(&outputs);
-        let made = device.shader_module(&spirv).and_then(|module| {
-            victory_vulkan::warm::stage_of(4).map(|flags| (flags, module))
-        });
-        match made {
-            Ok(stage) => {
-                dump_stages.push(("rect".to_owned(), String::new(), super::linked::parts::kept_bytes(&spirv)));
-                modules.push(stage);
-            }
-            Err(e) => {
-                refused(shaders, &format!("the rectangle stage is not a module: {e}"));
-                return None;
-            }
-        }
-    }
-    if modules.is_empty() {
-        refused(shaders, "no vertex or pixel stage to build a graphics pipeline from");
-        return None;
-    }
-    let stages: Vec<Stage<'_>> = modules
-        .iter()
-        .map(|(stage, module)| Stage {
-            stage: *stage,
-            module,
-        })
-        .collect();
-    use victory_vulkan::stream::handles::format;
-    let color: Vec<_> = color.iter().map(|bits| format(*bits)).collect();
-    let depth = depth.map(format);
-    let began = std::time::Instant::now();
-    let _big_guard = super::async_make::graphics_compile_lock(graphics_class_for_shaders(shaders), max_spirv_bytes);
-    let result = Pipeline::graphics(
-        device,
-        layout,
-        &stages,
-        &color,
-        depth,
-        Graphics {
-            // The class of the title's primitive: a rectangle list is a
-            // triangle list into the stage above. The primitive itself, the
-            // vertex input, the blend and the depth/stencil are dynamic state
-            // the list sets (`super::dynamic`), not part of this pipeline.
-            topology: victory_vulkan::translate::topology(shape.vulkan).ok(),
-            ..Default::default()
-        },
-        super::vk_cache::cache(device).map_or_else(Default::default, victory_vulkan::cache::Cache::handle),
-    );
-    drop(_big_guard);
-    if max_spirv_bytes > 64 * 1024 {
-        victory_core::arena::trim();
-    } else {
-        victory_core::arena::trim_soon();
-    }
-    match result {
-        Ok(pipeline) => Some((made_ok(pipeline, topology, dump_stages, shaders, spirv_bytes, began), None)),
-        Err(e) => {
-            refused(shaders, &e);
-            None
-        }
-    }
+    let (pipeline, stages, began) = whole::build(device, layout, shaders, color, depth, topology, elements, dual, false)?;
+    Some((made_ok(pipeline, topology, stages, shaders, spirv_bytes, began), None))
 }
-
 
 /// What makes two binds the same host pipeline: the stages and their hashes,
 /// the pass's formats (a pipeline is fixed to them: two draws of one title
@@ -936,6 +737,13 @@ pub(super) fn key_with_vertex(
     depth: Option<i32>,
     topology: u32,
     draw: &State,
+) -> u128 {
+    graphics_key(shaders, color, depth, topology, draw.int_inputs, draw.elements.len(), super::dual_source::wanted(draw))
+}
+
+fn graphics_key(
+    shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32,
+    int_inputs: u32, element_count: usize, dual: bool,
 ) -> u128 {
     use xxhash_rust::xxh3::Xxh3;
     let mut h = Xxh3::new();
@@ -960,11 +768,11 @@ pub(super) fn key_with_vertex(
     // two layouts that differ in which inputs are integers are two modules,
     // and the retype happens only when the layout has as many elements as the
     // shader has inputs, so with integers in it the count is part of it too.
-    word(&mut h, draw.int_inputs);
-    word(&mut h, if draw.int_inputs == 0 { 0 } else { draw.elements.len() as u32 });
+    word(&mut h, int_inputs);
+    word(&mut h, if int_inputs == 0 { 0 } else { element_count as u32 });
     // The dual-source variant (`super::dual_source`) is another pixel module. Only it streams
     // a word, so every other key is the digest it was before.
-    if super::dual_source::wanted(draw) {
+    if dual {
         h.update(b"dual-source");
     }
     h.digest128()

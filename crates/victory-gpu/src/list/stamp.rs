@@ -72,9 +72,14 @@ pub(crate) enum Stamp {
     /// Carries its device address (or CPU-readable placed texture) and the
     /// stand-in texture slot `0`: a placed texture whose image a worker owes.
     Owed,
-    /// A placed texture whose valid host address is not yet mapped/committed
-    /// (or whose lazy worker is in retry cooldown): schedule a bounded retry.
+    /// An unresolved buffer or texture binding. Schedule a bounded retry.
     Retry,
+}
+
+/// A raw title pointer has a stamp-index entry that is reopened on import.
+/// A zero device address has no such entry, so a nonempty buffer must retry.
+pub(super) fn missing_buffer(host: u64, dev: u64, size: u32, tex: u32) -> bool {
+    dev == 0 && size != 0 && tex == 0 && host >= 0x10000
 }
 
 /// Writes the buffer byte size at `+12` and device address at `+16` of the slot
@@ -329,7 +334,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
         None => dev_addr,
     };
     let mut owed = None;
-    let mut retry_placed = false;
+    let mut retry_binding = false;
     let mut placed_owner = None;
     let mut texbuf_width = 0u32;
     let tex_slot = match view {
@@ -341,6 +346,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
             let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
             super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);
+            retry_binding = slot == 0 && desc.is_some_and(|d| d.vulkan_image().is_ok());
             memo.resource_texture(res, slot);
             encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
         }
@@ -380,7 +386,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
             } else if !tex_lazy::enabled() {
                 let bound = crate::pipeline::vulkan::bind_placed_texture(addr, &desc, first, plane, view_dxgi, shape);
                 if bound == 0 && addr >= 0x10000 {
-                    retry_placed = true;
+                    retry_binding = true;
                 }
                 bound
             } else if let Some(slot) =
@@ -427,6 +433,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     if texbuf_width != 0 && dev_addr == 0 {
         byte_size = texbuf_width;
     }
+    retry_binding |= missing_buffer(target_host.unwrap_or(0), dev_addr, byte_size, tex_slot);
     memo.buffer(target_host, byte_size, dev_addr);
     // Eliminate TOCTOU clobbers: if the guest overwrote the slot while
     // `import_at` / texture lookup ran, do not write stamped words into it.
@@ -466,12 +473,12 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
             REFUSED_UNSEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Stamp::Nothing;
         }
-        if !retry_placed {
+        if !retry_binding {
             memo.keep(word6, tex_slot, placed_owner);
         }
     }
     note_stamped(slot_addr, dev_addr, target_host, since);
-    if retry_placed {
+    if retry_binding {
         Stamp::Retry
     } else if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {
         Stamp::Done

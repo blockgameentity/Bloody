@@ -25,6 +25,7 @@ mod order;
 mod rects;
 mod view;
 mod views;
+pub(crate) use views::host_and_full;
 mod views_bin;
 use view::{refresh_view, view_note};
 mod passes;
@@ -163,13 +164,13 @@ fn pass_targets_enabled() -> bool {
     })
 }
 
-/// Metadata for each unique offscreen render pass target in the most recent frame.
 #[derive(Clone, Debug)]
 pub(crate) struct PassTargetMeta {
     pub(crate) pass_idx: usize,
     pub(crate) target_key: usize,
     pub(crate) format_bits: i32,
     pub(crate) shaders: String,
+    pub(crate) later_passes: Vec<(usize, String)>,
 }
 
 /// Unique render-target metadata from the most recent frame, for `VICTORY_PASS_TARGETS`.

@@ -15,6 +15,7 @@ use super::{COUNTS, MADE_US, layout_with_sets};
 /// been started for it (`super::async_make`).
 #[derive(Default)]
 pub(super) struct Slot {
+    pub(super) ready: Mutex<Option<Box<super::prelink::Ready>>>,
     pub(super) cell: OnceLock<Option<Arc<Pipeline>>>,
     pub(super) started: std::sync::atomic::AtomicBool,
     /// Weighted count of binds that found this pipeline not made

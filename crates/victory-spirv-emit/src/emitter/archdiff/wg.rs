@@ -463,11 +463,11 @@ fn mesh_outputs(runs: &[WaveRun], g: &group::Group, width: usize, subgroup: usiz
         }
     }
     if let Some(Val::Comp(tris)) = prim_var {
-        let last = (nv as u32).saturating_sub(1);
+        let written_limit = nv.min(g.mesh.len()).min(128) as u32;
         for t in 0..np.min(tris.len()) {
             let Some(&raw) = prim.get(&t) else { continue };
-            let idx = |k: u32| if raw >> 31 != 0 { 0 } else { (raw >> (10 * k) & 0x1ff).min(last) };
-            let want = [idx(0), idx(1), idx(2)];
+            let indices = [0, 10, 20].map(|shift| (raw >> shift) & 0x1ffu32);
+            let want = if raw >> 31 != 0 || indices.iter().any(|&i| i >= written_limit) { [0; 3] } else { indices };
             let got: Vec<u32> = match &tris[t] {
                 Val::Comp(c) => c.iter().map(|x| if let Val::Int(i) = x { *i } else { u32::MAX }).collect(),
                 _ => vec![],

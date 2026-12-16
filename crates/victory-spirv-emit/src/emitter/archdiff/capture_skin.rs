@@ -3,7 +3,7 @@
 //! as floats, past the stamped length too, with the clip position each vertex of group 0 gets.
 //!
 //! `ARCHDIFF_CAPTURE=<frame.vcap> ARCHDIFF_MESH=<hash> [ARCHDIFF_DRAW=n] [ARCHDIFF_PALETTE_AT=0xa0]
-//! [ARCHDIFF_PALETTE_N=12] cargo nextest run -p victory-spirv-emit capture_skin --run-ignored all --no-capture`.
+//! [ARCHDIFF_PALETTE_N=12] [ARCHDIFF_VIEW_OFFSET=0x0] cargo nextest run -p victory-spirv-emit capture_skin --run-ignored all --no-capture`.
 
 use super::capture::{Captured, open_draw};
 use super::capture_wg::env;
@@ -19,16 +19,42 @@ fn capture_skin() {
     let (mut cap, _module, _groups) = open_draw(&path, &mesh, env("ARCHDIFF_DRAW", 0) as usize);
     let at = std::env::var("ARCHDIFF_PALETTE_AT").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0xa0);
     let n = env("ARCHDIFF_PALETTE_N", 12) as usize;
+    let offset = std::env::var("ARCHDIFF_VIEW_OFFSET").ok()
+        .map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex view offset"))
+        .unwrap_or(0);
     let table = cap.block[0];
     let Some(desc) = cap.bytes_at(table + at, 32) else { return println!("descriptor at {:#x} not in the capture", table + at) };
     let w = words(&desc);
     println!("table {table:#x} +{at:#x}: {w:08x?}");
     let (tag, len, addr, stride) = (w[0], w[3], u64::from(w[4]) | u64::from(w[5]) << 32, w[6]);
     println!("tag {tag:#x} (vVIE = 0x45495676) stamped len {len:#x} ({len} B) address {addr:#x} stride-word@24 {stride:#x}");
+    if offset != 0 && let Some(start) = addr.checked_add(offset) {
+        // A draw can see a different generation of the same view at submission
+        // and at frame end. Show which snapshots cover the inspected interval.
+        if let Some((base, title)) = cap.open.meta.memory.iter().find_map(|m| {
+            let base = m.device_address?;
+            (start >= base && start - base < m.len).then_some((base, m.base))
+        }) {
+            let lo = title.saturating_add(start - base);
+            let hi = lo.saturating_add((n as u64).saturating_mul(48));
+            for h in &cap.open.meta.host_data {
+                let end = h.title.saturating_add(h.len);
+                if h.title < hi && end > lo {
+                    println!("view span submission {} title {:#x}..{end:#x} covers {:#x}..{:#x} of request",
+                        h.submission, h.title, h.title.saturating_sub(lo), end.min(hi) - lo);
+                }
+            }
+        }
+    }
     for k in 0..n {
-        let Some(b) = cap.bytes_at(addr + 48 * k as u64, 48) else { println!("matrix {k}: not in the capture"); continue };
+        let Some(start) = offset.checked_add(48 * k as u64).and_then(|o| addr.checked_add(o)) else { break };
+        let Some(b) = cap.bytes_at(start, 48) else { println!("matrix {k}: not in the capture"); continue };
         let f: Vec<f32> = words(&b).into_iter().map(f32::from_bits).collect();
-        let tag = if (48 * (k as u32 + 1)) > len { " <- past the stamped length" } else { "" };
+        let tag = if (start - addr).saturating_add(48) > u64::from(len) { " <- past the stamped length" } else { "" };
+        if offset != 0 {
+            println!("{start:#x}: {:08x?}{tag}", words(&b));
+            continue;
+        }
         println!("matrix {k}: {:.3?} | {:.3?} | {:.3?}{tag}", &f[0..4], &f[4..8], &f[8..12]);
     }
 }
@@ -108,7 +134,9 @@ fn trace_report(cap: &mut Captured) {
                 None => format!("{:x} {}\n", t.1, t.2),
             }
         };
-        std::fs::write(p, trace.iter().filter(|t| t.0 == 0).map(|t| line(cap, t)).collect::<String>()).expect("trace out");
+        // Inspect the exact vertex reported by the clipped triangle census.
+        let lane = env("ARCHDIFF_TRACE_LANE", 0) as usize;
+        std::fs::write(p, trace.iter().filter(|t| t.0 == lane).map(|t| line(cap, t)).collect::<String>()).expect("trace out");
     }
     let mut views: Vec<(String, u64, u64, u32)> = Vec::new();
     for (slot, &ptr) in cap.block.clone().iter().enumerate().take(62) {

@@ -276,6 +276,21 @@ pub(crate) fn create(
     p_next: *const c_void,
     make: impl FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
 ) -> Result<Vec<vk::Pipeline>, String> {
+    if STORE_ONLY.get() {
+        LAST_STORE_HIT.set(false);
+        STORE_MISS.set(false);
+        // Neither a failed key query nor a rejected import may fall back to compilation.
+        return match from_store_only(device, create_info, p_next, make) {
+            Ok(Some(pipelines)) => {
+                LAST_STORE_HIT.set(true);
+                Ok(pipelines)
+            }
+            miss => {
+                STORE_MISS.set(true);
+                Err(miss.err().unwrap_or_else(|| "not in the pipeline binary store (store-only create)".to_owned()))
+            }
+        };
+    }
     let mut make = make;
     match shared(device) {
         Some(shared) => {
@@ -335,10 +350,6 @@ pub(crate) fn create_in(
         }
     };
     let lookup = shared.store.read(&shared.driver, &key);
-    if STORE_ONLY.get() && !matches!(lookup, Lookup::Hit(_)) {
-        STORE_MISS.set(true);
-        return Err("not in the pipeline binary store (store-only create)".to_owned());
-    }
     let flags2 =vk::PipelineCreateFlags2CreateInfo { p_next, ..Default::default() }.flags(capture_flags(flags));
     let flags2_ptr = std::ptr::from_ref(&flags2).cast::<c_void>();
     flow(

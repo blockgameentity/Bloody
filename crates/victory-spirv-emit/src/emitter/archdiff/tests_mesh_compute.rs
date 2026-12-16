@@ -66,9 +66,9 @@ fn run_form(program: &NativeProgram, seed: u64, host: u32, compute: bool, slot: 
         hooks.block[MESH_INDEX_SLOT as usize] = IDX;
         hooks.block[MESH_VERTEX_SLOT as usize] = VTX;
         hooks.block[MESH_CAP_SLOT as usize] = 3;
-        // Unwritten slots read zero, as the mesh form's zeroed output arrays do.
+        // A reused index area can hold valid triangles from the previous draw.
         for (base, len) in [(CMD, 64u64), (IDX, 3 * 256 * 12), (VTX, 3 * 256 * 16 * 24)] {
-            (0..len / 4).for_each(|k| hooks.mem.poke(base + 4 * k, 4, 0));
+            (0..len / 4).for_each(|k| hooks.mem.poke(base + 4 * k, 4, if base == IDX { k % 3 + 1 } else { 0 }));
         }
     }
     let group = catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, width, &mut hooks)))
@@ -251,4 +251,37 @@ fn the_compute_form_of_a_minimal_mesh_program_validates() {
     let (sets, model, pull) = ops(true);
     assert_eq!((sets, model), (0, Some(5)), "compute form: GLCompute, no mesh ops");
     assert_eq!(&pull[..2], &[64, 64]);
+}
+
+#[test]
+fn allocated_but_unexported_primitives_are_degenerate() {
+    // 64 lanes export one triangle each. Lane 0 must also clear primitive 64,
+    // leaving the first unallocated triangle (65) and adjacent groups intact.
+    let code = [
+        0xBEFC_03FFu32, (65 << 12) | 4, 0xBF90_0009, 0xBF8A_0000,
+        0x7E00_02FF, 1 | (2 << 10) | (3 << 20), 0xF800_0941, 0, 0xBF81_0000,
+    ];
+    let prog = NativeProgram {
+        float_mode: None,
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![victory_shader::native::RootParam {
+            root: victory_shader::native::RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Ms(victory_shader::native::MeshIo {
+            outputs: vec![], clip_cntl: 0, threads: 64, max_vertices: 64,
+            max_primitives: 96, topology: 2, lds_bytes: 0,
+        }),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let run = run_form(&prog, 7, 32, true, 1).expect("compute form");
+    let triangle = |n: u64| [0, 4, 8].map(|off| word(&run.mem, IDX + 12 * n + off));
+    assert_eq!(word(&run.mem, CMD + COMMAND_BYTES), 65 * 3);
+    assert_eq!(triangle(95), [1, 2, 3]);
+    assert_eq!(triangle(96 + 63), [1, 2, 3]);
+    assert_eq!(triangle(96 + 64), [0; 3]);
+    assert_eq!(triangle(96 + 65), [1, 2, 3]);
+    assert_eq!(compare_one(&prog, 7, 32).unwrap(), Some((4, 65)));
 }

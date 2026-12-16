@@ -29,11 +29,13 @@ pub mod support {
     pub const DERIVATIVES_LINEAR: u32 = 1 << 2;
     /// `computeDerivativeGroupQuads`.
     pub const DERIVATIVES_QUADS: u32 = 1 << 3;
+    /// Core Vulkan shaderResourceMinLod for the MIMG _cl operand.
+    pub const MIN_LOD: u32 = 1 << 4;
     /// Set whenever a backend stated the support ("stated: nothing" differs from "never stated").
     pub const STATED: u32 = 1 << 31;
-    /// RTX 4090, driver 620.73 (`vulkaninfo`, 2026-12-13): everything.
+    /// RTX 4090, device features (`vulkaninfo`, 2026-12-16): everything.
     pub const NVIDIA_4090: u32 =
-        STATED | MAXIMAL_RECONVERGENCE | QUAD_CONTROL | DERIVATIVES_LINEAR | DERIVATIVES_QUADS;
+        STATED | MAXIMAL_RECONVERGENCE | QUAD_CONTROL | DERIVATIVES_LINEAR | DERIVATIVES_QUADS | MIN_LOD;
 }
 
 static DEVICE: AtomicU32 = AtomicU32::new(0);
@@ -114,7 +116,8 @@ mod tests {
 
     #[test]
     fn the_key_names_the_bits() {
-        assert_eq!(with_features(NVIDIA_4090, key_suffix), "-sff");
+        assert_eq!(with_features(NVIDIA_4090, key_suffix), "-sf1f");
+        assert_eq!(with_features(STATED | MIN_LOD, key_suffix), "-sf10");
         assert_ne!(
             with_features(NVIDIA_4090, key_suffix),
             with_features(STATED | MAXIMAL_RECONVERGENCE, key_suffix)

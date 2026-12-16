@@ -54,13 +54,15 @@ impl PendingAt {
         };
         let verdict = if self.complete() && pipe0.unwrap_or(0) == 0 {
             "picture complete"
-        } else if self.queued > 0 && self.deferred == Some(self.queued) && pipe0.unwrap_or(0) == 0 {
+        } else if self.complete() {
+            "PICTURE INCOMPLETE (unbound dispatches, empty compile queue)"
+        } else if self.deferred == Some(self.queued) && pipe0.unwrap_or(0) == 0 {
             "PICTURE INCOMPLETE (only deferred-tier work pending)"
         } else {
             "PICTURE INCOMPLETE (work was pending)"
         };
         format!(
-            "pending at {}  frame {}: {} queued{split}, {} binds waited on a worker, {} null binds so far{p0} -> {verdict}",
+            "pending at {}  frame {}: {} queued{split}, {} binds waited on a worker so far, {} null binds so far{p0} -> {verdict}",
             self.what,
             self.frame,
             self.queued,
@@ -96,7 +98,7 @@ mod tests {
         let p = PendingAt::parse(log).unwrap();
         assert_eq!((p.frame, p.queued, p.null_binds), (1200, 0, 12));
         assert!(p.line(None).ends_with("picture complete"));
-        assert!(p.line(Some(5657)).contains("INCOMPLETE"));
+        assert!(p.line(Some(5657)).contains("unbound dispatches, empty compile queue"));
         assert!(p.json(Some(3)).contains("\"complete\":false"));
         assert!(PendingAt::parse("nothing here").is_none());
         assert_eq!((p.wanted, p.deferred), (None, None), "an older child has no split");

@@ -7,6 +7,8 @@
 //!   (`0x60` = slot 3, the way `archdiff` and the notes print them), a decimal one the slot index.
 //!   Every root table is searched. `CS_MaterialTiles:0+0x20+0x60+0x80` is the two bit images
 //!   and the two cell images.
+//! * `<draw>:rt0` copies the first color attachment immediately after that draw.
+//!   The end-of-frame PNG can include later writers to the same image.
 //! * When: with `VICTORY_DUMP_AT=t:75,105` once at each time (the first matching work after it,
 //!   into `<VICTORY_SCREENSHOT_DIR>/at-<s>/images/`), with `VICTORY_DUMP_AT=settled` once the
 //!   compile queue settled, else on the first `VICTORY_DUMP_IMAGES_ROUNDS` (1) frames that have
@@ -26,6 +28,8 @@
 //! opens mid-frame at the first matching work, so a shader earlier in that frame would be missed).
 //! Off, and free, when unset.
 
+mod attachment;
+mod constants;
 mod texels;
 mod views;
 
@@ -76,6 +80,7 @@ fn parse(raw: &str) -> Vec<Spec> {
 
 /// A table slot from `0x60` (byte offset) or `3` (index).
 fn slot_of(tok: &str) -> Option<u64> {
+    if tok == "rt0" { return Some(attachment::RT0); }
     match tok.strip_prefix("0x") {
         Some(h) => u64::from_str_radix(h, 16).ok().map(|o| o / 32),
         None => tok.parse().ok(),
@@ -135,6 +140,7 @@ struct Job {
     dir: PathBuf,
     label: String,
     entries: Vec<Entry>,
+    constants: Option<constants::Snapshot>,
     staging: Staging,
 }
 
@@ -257,7 +263,16 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
-    let tables = crate::list::roots::parameters_of(this, compute);
+    if !compute && hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_some_and(|s| s.contains(&attachment::RT0))) {
+        if let Some(entry) = attachment::first_color(this) {
+            total = entry.bytes;
+            entries.push(entry);
+        } else {
+            skipped.push("rt0: no readable single-layer base attachment".into());
+        }
+    }
+    let needs_tables = hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_none_or(|s| s.iter().any(|&v| v < MAX_TABLE_SLOTS)));
+    let tables = if needs_tables { crate::list::roots::parameters_of(this, compute) } else { Default::default() };
     for &(root, table) in &tables {
         let Some(end) = crate::resource::readable_end(table) else { continue };
         for slot in 0..(end.saturating_sub(table) / 32).min(MAX_TABLE_SLOTS) {
@@ -301,6 +316,10 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         return;
     }
     let Some(queue) = crate::record::shared() else { return };
+    let constants = constants::snapshot(this, compute, total.next_multiple_of(16));
+    if let Some(cb) = &constants {
+        total = cb.end();
+    }
     // Taken before the spec counts as fired: b31d marked the TL spec fired, then lost the job
     // silently because the MM job still held 512 MiB of the 768 MiB staging budget (a buffer
     // returns to the pool only once its files are written). A refused buffer retries next draw.
@@ -316,6 +335,9 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         r.fired.extend(hit.iter().copied());
     }
     let id = NEXT.fetch_add(1, Relaxed);
+    if let Some(cb) = &constants {
+        push(this, cb.copy(staging.buffer()));
+    }
     for e in &entries {
         push(
             this,
@@ -343,7 +365,7 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         }),
     );
     IMAGES.fetch_add(entries.len() as u64, Relaxed);
-    let job = Job { frame, dir, label, entries, staging };
+    let job = Job { frame, dir, label, entries, staging, constants };
     let mut table = TABLE.lock();
     let (jobs, order) = table.get_or_insert_with(|| (HashMap::new(), Vec::new()));
     jobs.insert(id, job);
@@ -422,7 +444,10 @@ pub(crate) fn completed_on(compute: bool, done: u64) {
 }
 
 fn write_job(job: &Job, cell: usize) {
-    let total = job.entries.last().map_or(0, |e| e.offset + e.bytes) as usize;
+    let total = job.constants.as_ref().map_or_else(
+        || job.entries.last().map_or(0, |e| e.offset + e.bytes),
+        constants::Snapshot::end,
+    ) as usize;
     // SAFETY: the queue completed the submission that copied into it.
     let all = unsafe { job.staging.bytes(total) };
     if let Err(e) = std::fs::create_dir_all(&job.dir) {
@@ -441,6 +466,9 @@ fn write_job(job: &Job, cell: usize) {
     let short = if short.is_empty() { "work".into() } else { short };
     let seq = std::fs::read_dir(&job.dir).map_or(0, |d| d.count() / 3);
     let mut index = String::new();
+    if let Some(cb) = &job.constants {
+        index.push_str(&cb.write(&job.dir, seq, all));
+    }
     for (n, e) in job.entries.iter().enumerate() {
         let bytes = &all[e.offset as usize..(e.offset + e.bytes) as usize];
         let base = job.dir.join(format!("{:03}-{short}-{}", seq + n, e.name));
@@ -475,5 +503,6 @@ mod tests {
         // A label with its own colons is still a shader name.
         assert_eq!(parse("compute:tiled:CS_X:0x20")[0], Spec { needle: "compute:tiled:CS_X".into(), slots: Some(vec![1]) });
         assert!(parse(":all").is_empty());
+        assert_eq!(parse("PS_Material:rt0+0x40")[0].slots, Some(vec![attachment::RT0, 2]));
     }
 }

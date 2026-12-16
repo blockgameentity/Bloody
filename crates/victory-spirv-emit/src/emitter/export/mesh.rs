@@ -2,7 +2,6 @@
 //! mesh stage that stands in for a vertex shader.
 
 use victory_spirv::builder::Builder;
-use victory_spirv::module::Id;
 
 use super::super::Emitter;
 use crate::Error;
@@ -112,19 +111,29 @@ impl<'a> Emitter<'a> {
             let null_and = b.bitwise_and(u32_, raw, null_bit);
             let zero = b.constant_u32(0);
             let is_null = b.inotequal(bool_, null_and, zero);
-            let clamp_v = |b: &mut Builder, x: Id| {
-                let over = b.ugt(bool_, x, last_v);
-                let x = b.select(u32_, over, last_v, x);
-                b.select(u32_, is_null, zero, x)
-            };
-            let i0 = b.bitwise_and(u32_, raw, mask10);
-            let i0 = clamp_v(b, i0);
             let t1 = b.shift_right_logical(u32_, raw, sh10);
-            let i1 = b.bitwise_and(u32_, t1, mask10);
-            let i1 = clamp_v(b, i1);
             let t2 = b.shift_right_logical(u32_, raw, sh20);
-            let i2 = b.bitwise_and(u32_, t2, mask10);
-            let i2 = clamp_v(b, i2);
+            // Clamping one invalid corner to the last vertex invents a triangle.
+            // Degenerate the whole primitive instead, including when a declared
+            // vertex has no invocation to write it (one vertex per mesh lane).
+            let writers = match &self.program.io {
+                victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 128),
+                _ => max_v,
+            };
+            let last_writer = b.constant_u32(writers - 1);
+            let mut reject = is_null;
+            let indices = [raw, t1, t2].map(|word| {
+                let x = b.bitwise_and(u32_, word, mask10);
+                let over = b.ugt(bool_, x, last_v);
+                reject = b.logical_or(bool_, reject, over);
+                if writers < max_v {
+                    let unwritten = b.ugt(bool_, x, last_writer);
+                    reject = b.logical_or(bool_, reject, unwritten);
+                }
+                // Keep the per-index bound independently provable by mesh_verify.
+                b.select(u32_, over, last_v, x)
+            });
+            let [i0, i1, i2] = indices.map(|x| b.select(u32_, reject, zero, x));
             let uvec3 = b.vector(u32_, 3);
             let tri = b.composite_construct(uvec3, &[i0, i1, i2]);
             if compute {

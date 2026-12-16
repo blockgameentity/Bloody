@@ -1,0 +1,194 @@
+//! Optional fast links of successfully imported graphics libraries.
+use super::*;
+use crate::pipeline::{
+    async_make, driver_gate, driver_retry, dual_source, linked, store_prefetch, topology,
+    vertex_layout,
+};
+
+enum Source {
+    Libraries(linked::Linked),
+    Whole(whole::Stages),
+}
+
+pub(super) struct Ready(
+    Pipeline,
+    Source,
+    std::time::Duration,
+    Option<Arc<[(u32, u8)]>>,
+);
+
+// Only the first real bind publishes diagnostics and schedules an optimized relink.
+pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Option<Command> {
+    let Ready(pipeline, source, elapsed, inputs) = *slot.ready.lock().take()?;
+    // Archive-backed shaders and the book's owned containers can be separate objects.
+    if let Some(inputs) = inputs
+        && let Some(vs) = shaders.iter().find(|s| s.stage == "vertex")
+    {
+        vs.set_inputs(&inputs);
+    }
+    let _complete = slot.completion();
+    let began = std::time::Instant::now() - elapsed;
+    let (stages, parts) = match source {
+        Source::Libraries(parts) => (parts.stages.clone(), Some(parts)),
+        Source::Whole(stages) => (stages, None),
+    };
+    let pipeline = made_ok(pipeline, topology, stages, shaders, 0, began);
+    let made = settle(slot, topology, Some((pipeline, parts)));
+    let _ = slot.cell.set(made);
+    crate::pipeline::waits::finished(crate::pipeline::waits::id_of(slot), true);
+    store_prefetch::REUSED.fetch_add(1, Ordering::Relaxed);
+    // Keep file I/O off the recording thread and coalesce bursts of first binds.
+    static PUBLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !PUBLISH.swap(true, Ordering::AcqRel) {
+        async_make::submit_to(async_make::Lane::Background, Box::new(|| {
+            PUBLISH.store(false, Ordering::Release);
+            crate::pipeline::counters::publish();
+        }));
+    }
+    slot.current().map(|pipeline| pipeline.bind_command())
+}
+
+fn depth_only(shaders: &[Arc<Shader>], color: &[i32], dual: bool) -> bool {
+    matches!(shaders, [s] if matches!(s.stage, "mesh" | "vertex")) && color.is_empty() && !dual
+}
+
+/// Makes the linked parts of one graphics pipeline now, on the calling thread, and keeps them
+/// in the run's part maps with optional fast linking (`super::store_prefetch`). `true` when
+/// every part exists.
+pub(in crate::pipeline) fn prefetch(
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+    elements: &[(u32, u32, u32)],
+    dual: bool,
+) -> bool {
+    let Some(queue) = crate::record::shared() else {
+        return false;
+    };
+    let device = queue.device();
+    if !linked::enabled() {
+        return false;
+    }
+    let fallback = victory_shader::emit::mesh_fallback();
+    let mesh_enabled = fallback
+        || (device.extensions.mesh_shader
+            && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0"));
+    if unsupported_graphics_stage(shaders, mesh_enabled).is_some() {
+        return false;
+    }
+    let Some(layout) = layout_with_sets(device, shaders) else {
+        return false;
+    };
+    let shape = topology::of(topology);
+    if dual && !dual_source::supported() {
+        return false;
+    }
+    let single = depth_only(shaders, color, dual);
+    let prelink =
+        store_prefetch::prelink_enabled();
+    if single && !prelink {
+        return false;
+    }
+    if !single
+        && !linked::prefetch(
+            device, layout, shaders, color, depth, &shape, elements, dual,
+        )
+    {
+        return false;
+    }
+    if !prelink {
+        return true;
+    }
+    let ints = vertex_layout::integer_inputs(elements);
+    let key = graphics_key(shaders, color, depth, topology, ints, elements.len(), dual);
+    let slot = MADE
+        .get_or_init(|| Mutex::new(HashMap::default()))
+        .lock()
+        .entry(key)
+        .or_default()
+        .clone();
+    if slot.started.load(Ordering::Acquire) || slot.ready.lock().is_some() {
+        return true;
+    }
+    // A racing bind can proceed normally. Never claim the slot or publish a refusal.
+    let gate = driver_gate::enter(true);
+    let began = std::time::Instant::now();
+    let (result, _) = driver_retry::scoped(|| {
+        if single {
+            victory_vulkan::pipeline_binary::store_only(|| {
+                let (pipeline, stages, _) = whole::build(
+                    device, layout, shaders, color, depth, topology, elements, dual, true,
+                )?;
+                Some((pipeline, Source::Whole(stages)))
+            })
+        } else {
+            linked::make(
+                device, layout, shaders, color, depth, &shape, elements, dual,
+            )
+            .map(|(pipeline, parts)| (pipeline, Source::Libraries(parts)))
+        }
+    });
+    drop(gate);
+    if single && result.is_none() {
+        // A later library lookup must not inherit this thread's monolithic miss.
+        let _ = victory_vulkan::pipeline_binary::take_store_miss();
+        return false;
+    }
+    if let Some((pipeline, parts)) = result {
+        let mut ready = slot.ready.lock();
+        if !slot.started.load(Ordering::Acquire) && ready.is_none() {
+            let inputs = shaders
+                .iter()
+                .find(|s| s.stage == "vertex")
+                .map(|s| s.inputs());
+            *ready = Some(Box::new(Ready(pipeline, parts, began.elapsed(), inputs)));
+            store_prefetch::PRELINKED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_key_matches_live_integer_layout_and_separates_variants() {
+        let _serial = crate::test_serial::lock();
+        let elements = [(6, 0, 0), (30, 12, 0)];
+        let draw = State {
+            elements: elements.into(),
+            int_inputs: 2,
+            ..State::default()
+        };
+        let ints = vertex_layout::integer_inputs(&elements);
+        let live = key_with_vertex(&[], &[97], Some(126), 17, &draw);
+        let book = |count, dual| graphics_key(&[], &[97], Some(126), 17, ints, count, dual);
+        assert_eq!(live, book(elements.len(), false));
+        assert_ne!(live, book(elements.len(), true));
+        assert_ne!(live, book(elements.len() + 1, false));
+    }
+
+    #[test]
+    fn only_a_single_pre_raster_stage_can_import_as_depth_only() {
+        let vs = crate::pipeline::shader("vertex", b"depth-only-vs");
+        let ms = crate::pipeline::shader("mesh", b"depth-only-ms");
+        let ps = crate::pipeline::shader("pixel", b"depth-only-ps");
+        assert!(depth_only(std::slice::from_ref(&vs), &[], false));
+        assert!(depth_only(std::slice::from_ref(&ms), &[], false));
+        assert!(!depth_only(std::slice::from_ref(&ps), &[], false));
+        assert!(!depth_only(std::slice::from_ref(&vs), &[97], false));
+        assert!(!depth_only(&[ms], &[], true));
+        assert!(!depth_only(&[vs, ps], &[], false));
+    }
+
+    #[test]
+    fn absent_prelink_leaves_the_claimed_slot_for_the_worker() {
+        let slot = Made::default();
+        assert!(slot.begin());
+        assert!(consume(&slot, 4, &[]).is_none());
+        assert!(slot.cell.get().is_none());
+        assert!(!slot.begin());
+    }
+}

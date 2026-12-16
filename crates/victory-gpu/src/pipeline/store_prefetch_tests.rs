@@ -61,3 +61,12 @@ fn a_container_is_found_by_the_hash_a_shader_reports() {
     let shader = super::super::shader("pixel", bytes);
     assert_eq!(hash16(bytes), shader.hash());
 }
+
+#[test]
+fn the_slow_list_exception_only_covers_depth_imports() {
+    assert!(depth_import("hot-pipeline|g||124|4|-|mesh:5555555555555555"));
+    assert!(depth_import("hot-pipeline|g||124|4|-|vertex:5555555555555555"));
+    for token in [A, B, C, COMPUTE, "hot-pipeline|g|97|124|4|-|mesh:5555555555555555"] {
+        assert!(!depth_import(token));
+    }
+}

@@ -99,7 +99,14 @@ impl Emitter<'_> {
         b.branch_conditional(typed, t_at, p_at);
         b.label(t_lbl);
         self.block = t_lbl;
-        self.typed_access(b, inst, a, code)?;
+        // A byte or halfword view may start inside a dword. Physical loads
+        // and atomic updates promise Aligned 4. Move the prefix into the
+        // field offset after indexing, preserving the view's exclusive end.
+        let saved = self.view_bound;
+        let aligned = self.align_typed_view(b, a);
+        let result = self.typed_access(b, inst, &aligned, code);
+        self.view_bound = saved;
+        result?;
         self.flush_and_clear_ssa(b);
         b.branch(m_at);
         b.label(p_lbl);
@@ -110,6 +117,31 @@ impl Emitter<'_> {
         b.label(m_lbl);
         self.block = m_lbl;
         Ok(())
+    }
+
+    fn align_typed_view(&mut self, b: &mut Builder, a: &Access) -> Access {
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let u64_ = b.int(64, false);
+        let lo = b.uconvert(u32_, a.base_u64);
+        let three = b.constant_u32(3);
+        let prefix = b.bitwise_and(u32_, lo, three);
+        let mask = b.constant_u64(!3);
+        let aligned = b.bitwise_and(u64_, a.base_u64, mask);
+        let offset = b.iadd(u32_, a.offset, prefix);
+        // A wrapped offset must never alias the beginning of the view.
+        let fits = b.uge(bool_, offset, a.offset);
+        let null = b.constant_u64(0);
+        let base_u64 = b.select(u64_, fits, aligned, null);
+        if let Some(len) = self.bound_for(a.base_u64) {
+            let extended = b.iadd(u32_, len, prefix);
+            let overflow = b.ult(bool_, extended, len);
+            let max = b.constant_u32(u32::MAX);
+            let end = b.select(u32_, overflow, max, extended);
+            let zero = b.constant_u32(0);
+            let len = b.select(u32_, fits, end, zero);
+            self.view_bound = Some(super::view_direct::ViewBound { base: base_u64, len });
+        }
+        Access { base_u64, offset, ..*a }
     }
 
     fn typed_access(&mut self, b: &mut Builder, inst: &Inst, a: &Access, code: Id) -> Result<(), Error> {

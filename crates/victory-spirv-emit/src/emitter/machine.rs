@@ -427,7 +427,6 @@ impl<'a> Emitter<'a> {
         let verts = b.load(u32_, p0);
         let prims = b.load(u32_, p1);
         self.set_mesh_outputs(b, verts, prims);
-        self.mesh_naninit(b, verts, prims);
         let mark_blk = b.reserve_label();
         let mark_done = b.reserve_label();
         b.selection_merge(mark_done, 0);

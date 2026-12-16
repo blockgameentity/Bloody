@@ -111,7 +111,8 @@ pub(crate) fn image_view(at: u64) -> Option<ImageView> {
                 mem,
                 key,
                 aliased: key as u64 != mem,
-                gpu_written: written,
+                // An alias owner is selected only from written images.
+                gpu_written: written || key as u64 != mem,
                 image: crate::target::info_of_key(key),
                 enc,
             })

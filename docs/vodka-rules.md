@@ -31,6 +31,246 @@ Evidence tool: `archdiff/tests_vodka.rs`, which runs on the CPU with no device.
 
 Results at `b04b761e` + this branch: all 175 mapped programs translate and validate at host wave 32.
 
+## Rendering parity review, 2026-12-16
+
+Compared with [Vodka 0f331e0](https://github.com/skuza-oss/vodka/tree/0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc).
+The strict census found all 175 mapped rows and validated their translations on the RTX 4090
+feature mask. This checks generated SPIR-V only. The first run exposed a refusal in
+`CS_ProjDecalResolve_Scalarized` at 0x23bc because the exact plan removed descriptor branches.
+On that specific class of tracking error, translation retries with lane branches intact and all
+safety checks enabled. The successful retry still reports split-wave hazards, so it needs
+a picture check.
+Run the strict check with the local archive and the RTX 4090 feature mask after checking available RAM.
+
+```sh
+HEAVY_EXCLUSIVE=1 CARGO_BUILD_JOBS=8 ARCHDIFF_VODKA=1 ARCHDIFF_VODKA_STRICT=1 VICTORY_SPV_FEATURES=1f \
+  scripts/heavy nice -n 19 scripts/shell cargo test -p victory-spirv-emit --lib vodka_census -- --nocapture
+```
+
+- Vodka's `emit_indices` rejects a whole triangle when one index is invalid. The mesh and compute
+  paths now degenerate all three indices together. Following upstream `mesh_pre_cull`,
+  each invocation also initializes its allocated primitive slots to (0, 0, 0)
+  before any deferred export. A 64-lane simulator test allocates 65 triangles
+  over nonzero index memory and checks the unexported slot and both boundaries.
+- [Upstream descriptor fixes](https://github.com/skuza-oss/vodka/commit/b3fd722) prompted tests for
+  missing committed SRV slots and zero buffer addresses. Those results now request a retry.
+  The stamp index already invalidates cached host pointers on import.
+- The b45 lightAtlas LUT does carry format 53. Its 4,100-byte view should report 1,025 elements.
+  The translator now removes the packed format bits before dividing. View dumps use the actual
+  SRV or UAV offset and preserve the packed stride for the replay parser.
+- Vodka's sun-tile workaround disables its promoted D3D12 bindings. Its Phase 11 synchronization
+  change targets its own split renderer. Neither change maps directly to this Vulkan backend.
+
+### Live checks after the typed buffer fix
+
+The b45 skinned mesh used an R16_UINT view at a device address ending in
+`dd2`. Typed loads and atomic updates now include the low address bits in
+the field offset before accessing an aligned dword. The simulator checks
+three consecutive halfwords against a sentinel prefix. The strict census
+passed again on all 175 mapped rows.
+
+In `target/loop/b47` the pipeline queue drained and all 973 requested keys
+were built by shutdown. There were 120,442 null binds over the run. At 75 s
+the G-buffer shows the characters and street, but large wedges still obscure
+the scene at 60 and 90 s. The tiled lighting image has blue stripes at 75 s
+and is nearly white at 90 and 105 s. Nonzero coverage alone overstates progress.
+
+The frame dump now includes `post.r0+128` for the composite draw. In b47 the
+first four floats were 218.5725, 0.004575142, 8 and 0.125. Compare these
+reciprocal pairs across consecutive frames before changing exposure math.
+Use `--frame-dump` alongside `--dump-at` for descriptor data, and
+`VICTORY_ARGS_SNAPSHOT=1 VICTORY_ARGS_SNAPSHOT_DRAWS=90` for all three
+sets of tiled lighting arguments.
+
+The b47 before-draw snapshots include 127 complete sets. Count argument
+slots by 16-byte offset from the buffer range start, not draw order. Skin
+(29, 59, 89) had nonzero counts in 74, 61, 0 sets and hair (6, 36, 66)
+in 65, 59, 0. Both first and second variants were nonempty throughout
+frames 8961–8970. A nonzero indirect command still needs tile coverage
+and passing depth tests to shade pixels.
+
+In b48 (`--skip-movie 0`), at 125 s, the luminance, reset and composite
+snapshots all name the same 5x1 image and have identical bytes. Texel 0
+is approximately (209.678, 0.106, 214.719, 1), texel 1 is zero. At 155 s
+blue stripes persist with decoding enabled. Mixed Bink and world frames
+are now marked separately in the soak report.
+
+Old timed dumps excluded the presented image. The log treated every
+offscreen read as a present, so the final percentage could describe the
+4K UI layer. For example, b48 frame 10315 presents 0x20001ec0800 in
+passes 113 and 115, while pass 114 writes the UI layer at 0x200783c5800.
+Use the frame-local `Presented RGB` measurement and `shown.png` in new
+timed dumps. A black UI texture alone does not establish a black screen.
+
+### Sampler state on Vulkan
+
+With `VICTORY_SAMPLER_STATE=1`, a sampler with no mip filter pins both LOD
+limits to the console minimum, as in vodka's `larp-gpu/src/sampler.rs`.
+Plain minimum and maximum filters use Vulkan sampler reduction when the
+device enables it. Comparison samplers retain weighted averaging. Mirror
+clamp now requires the enabled feature and falls back to mirrored repeat.
+
+The RTX 4090 reported both features and created the plain and comparison
+variants under Vulkan validation. Reproduce with `VICTORY_SAMPLER_STATE=1
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test -p victory-vulkan
+--lib device_creates_reduction -- --ignored --nocapture`. Cached modules now publish literal sampler
+words during both graphics and compute pipeline creation. Plain and
+comparison objects have distinct keys even when the comparison is NEVER.
+The warm b56 run created 71 samplers, learned 14 literals and reported
+zero collisions or pending entries. Both sampler settings still produced
+dark frames in b56–b58, so the sampler path remains opt-in.
+
+### Reading a writable image
+
+A stamped UAV has one slot number. The translator uses Set 1 for
+`OpImageFetch` and Set 2 for `OpImageWrite`. Both slots now refer to the
+same image and mip in GENERAL layout. A shared allocator protects sampled
+textures from collisions with these pairs. Retirement clears both views
+before returning a slot. `VICTORY_UAV_READ_ALIAS=0` restores separate rings.
+
+For a draw-local check, set
+`VICTORY_DUMP_IMAGES=ps_stars:rt0,4de1ae2668d2d882:6,PS_DistantLights:rt0`.
+Check the frame and Vulkan image in `images/index.txt` before comparing raw
+FP16 data. In b60, HDR writes went to storage slot 3 while sampled slot 3
+held an unrelated alpha texture. At 55 s, the fraction of sampled pixels
+with mean RGB above 0.01 fell from 23.32% to 1.90% across
+`CS_ApplyCombinedDeferred`. With paired slots in b61 at 55 s it went from
+2.79% to 2.80%. Those are within-frame comparisons sampled every 67 pixels.
+The scene varies between runs and final exposure remains unstable.
+
+The default b63 warm built 3,245 pipelines with zero refusals. No compute
+bind waited for compilation during the run. In frames 5580 and 5614 the
+fraction above 0.01 stayed at 1.40% and 0.57% respectively across the
+dispatch. Most pixels were already dark at the stars draw. The 85 s dump
+spans two frames, so it cannot establish a before/after pair. Check the
+presented key as well as the frame number when comparing an upscaled image
+with `shown.png`. At 70 s the keys differ. Leave `VICTORY_SAMPLER_STATE`
+unset for the default warm. An explicit `0` selects a separate SPIR-V cache.
+
+### Separating movie overlays from world rendering
+
+With `--skip-movie all`, the Bink player can submit a conversion draw even
+though it never decoded the YUV planes. The renderer now skips those
+`PS_Bink*` draws when the player confirms that all movies are disabled.
+Normal playback and playlists with looping movies keep their conversion
+draws. Decoded video uploads still need separate verification.
+
+The blue stripes disappeared in all four b71 captures. The binary store
+loaded 2,061 pipelines and compiled none. At 85 s the image still had a
+horizontal wedge and bright bloom. The HDR target reached 65,280 in red
+before presentation. Check the reused targets in `passes.md` before
+attributing an end-of-frame image to its first draw.
+
+The b68 CPU sample covered 16,292 primitives across 174 workgroups with
+no missing reads. All 74 primitives touching a far vertex clipped to zero
+area. The largest clipped triangle covered 1.60% of the viewport. This
+sample does not establish the cause of the wedge in a different frame.
+
+### HDR peaks at the emissive material draw
+
+In b72 frame 4702, the G-buffer and the draw-local HDR snapshot after
+`PS_SSSResolve` agree on pixel coordinates. Of 17,277 pixels with finite
+red at least 57,344, all had material ID 4 in the low five bits of RT0
+alpha (17,248 bytes of 4 and 29 of 36). The peaks line up with windows.
+
+To isolate the writer, use `VICTORY_DUMP_IMAGES_FRAMES=1` and
+`VICTORY_DUMP_IMAGES=4c0d189a10266e1e:rt0,e9fcae9326c3e9bf:rt0,135e925c2acdf721:rt0,edcdace060c6f5d6:rt0,PS_SSSResolve:rt0`.
+In b73 frame 7760, the red maximum was 29.03125 after the ordinary
+emissive draw. Immediately after `TL_PS_NoDir_PBR_MATERIAL_EMISSIVE`
+(`135e925c2acdf721`), 61,995 red samples were exactly 65,280. Both copies
+used the same Vulkan image. Frame 7719 also gained 331 samples at or
+above 57,344 in this draw. The 79 s presentation dump was frame 7759,
+so its exposure cannot be paired with frame 7760. Check the draw's own
+inputs before changing exposure or clamping emissive output.
+
+### Packed emissive color correction
+
+The native program loads table 0 slot 158 at PC `0x184`, scales its four
+UNORM components by 255 at `0x514..0x534`, and packs them into a dword
+with four `v_cvt_pk_u8_f32` instructions. The instruction rounds a float in
+byte units to nearest even and saturates to 0..255. The old emitter scaled
+it again, so any source with four nonzero bytes became `0xffffffff`.
+The shader masks each mantissa with 510 and uses the top five bits for
+the exponent. That gives `510 * 2^(31 - 24) = 65,280` for all three colors.
+The emitter and CPU reference now preserve byte units. The regression
+test reconstructs `0x68204182` through the full multiply and pack sequence.
+
+In b74, `VICTORY_DUMP_IMAGES=e9fcae9326c3e9bf:rt0,135e925c2acdf721:rt0+158+73,PS_SSSResolve:rt0`
+captured zero red samples at or above 57,344 on the NoDir draw in all four
+frames. In frame 7415, pixel (108, 673) had source `0xd9151f35`. Its
+decoded RGB and the GPU result were both (2464, 1136, 544). No exposure
+or bloom adjustments were made. Frame 7443 still presented black despite
+50.41% nonzero RGB in the composite target at pass 139. Pass 152 was a
+separate 3840x2160 image with zero RGB and opaque alpha.
+
+### Opaque overlays from skipped movies
+
+In b76 frame 8197, skipping the Bink conversion left its initialized
+2560x1440 sRGB output opaque black. The source of `ps_srgb_write` was
+that same image (key `0x200baa62000`). Its 3840x2160 UI output and the
+final `default_ps_tex` draw both had zero RGB and alpha 1 everywhere.
+
+With `--skip-movie all`, a skipped movie quad now clears the conversion
+surface to transparent black. The check requires a single sRGB color
+attachment without depth and three R8 planes in the conversion table.
+In b77 frames 6254 and 6274 the conversion and UI both had zero alpha,
+and the final draw retained scene color. Frame 6298 used a 512x512
+surface for the same 2560x1440 planes and stayed opaque. The check now
+compares chroma dimensions to luma and allows downscaled output.
+
+With movie-frame deferral disabled, all ten b78 screenshots contained
+scene color. Frame 6093 confirmed zero alpha on the 512x512 output.
+The UI sampled a different, opaque 2560x1440 image that frame. The
+draw-local final target (`0x2000c001000`) was black while the presented
+buffer (`0x2000c000800`) contained color. Match the image handles as
+well as the frame labels before concluding a black draw was presented.
+
+The horizontal streak in b77 frame 6281 is present in G-buffer pass 10.
+All 144,000 pixels in the 960x150 rectangle at (1250, 530) have material
+ID 29 (skin). This artifact precedes lighting and UI composition.
+
+### Horizontal skin streaks
+
+The streak was already present at the first sampled `MSNC_VS_TransformSkinD`
+draws in b79. In b80, compare the draw-local RT0 raw images at 49 and 58 s
+using `(alpha & 31) == 29`. Both rounds captured the character's body on
+`44b57380d8c21435` (`MS_VS_PedTransformPreSkinD`) with `7620bbb6b693aec1`
+(`PS_DeferredPedTexturedNC`). In frame 7367 the widest skin row went from
+527 to 1,190 pixels. In frame 7376 it went from 399 to 2,502 pixels, and
+137 rows exceeded 1,920 pixels. The latter image shows strips running from
+the character's shoulders to the screen edge. Each snapshot is the first
+match for its shader in that round. Intervening draws are still possible.
+
+The mesh census reports clipped horizontal span alongside projected area.
+Set `CENSUS_MESH=44b57380d8c21435` and raise `CENSUS_GROUPS` to cover the
+entire draw. A triangle spanning at least half the viewport is reported even
+when its area is below 5%. This is diagnostic only and never culls geometry.
+
+In b82 frame 8810, the snapshot at `7620bbb6` already contained 2,952,328
+skin pixels. All three of its indirect draws had zero groups in both the
+submission records and the frame-end bytes (`CENSUS_POST_ARGS=1` with
+`CENSUS_MESH` compares them). The snapshot alone cannot identify the writer.
+
+Submission 60 command 280, mesh `2eb961c49a94f0ba`, reproduced a triangle
+covering 20.69% of the viewport in the CPU simulator with zero missing reads.
+Its indices were 30, 32, 31. To trace a vertex, run `capture_skin_positions`
+with `ARCHDIFF_DRAW=1 ARCHDIFF_GROUPS=1 ARCHDIFF_TRACE=1 ARCHDIFF_TRACE_VALUES=1`,
+that mesh hash in `ARCHDIFF_MESH`, a file in `ARCHDIFF_TRACE_OUT` and the
+vertex number in `ARCHDIFF_TRACE_LANE`.
+
+The draw record at +84 contained `0x61024a72`. Following the layout in
+vodka's `ped_mesh_common.hlsli`, the current positions start at table 0
+slot 84 plus `0x24a720 + 32`, with 12 bytes per vertex. The trace confirmed
+that vertex 31 read `0xd2760076` for X and vertex 32 read `0xd482d489` for Y.
+Both values were already extreme before projection. Inspect the buffer with
+`capture_skin` and `ARCHDIFF_PALETTE_AT=0xa80 ARCHDIFF_VIEW_OFFSET=0x24a720`.
+The 4,238-vertex range contains another allocation header at offset
+`0x24eea0`, inside its positions. The next two headers at `0x25b190` and
+`0x25c640` exactly follow 1,781 and 188 records of 28 bytes, aligned to 16.
+With `ARCHDIFF_KEPT=after`, the original header is gone and the same draw
+has zero extreme positions. Frame-end data cannot establish which bytes the
+GPU read. Check the producer and draw on the GPU before changing skin math.
+
 ## Rules (`by_hash/*.rs`)
 
 | vodka rule | what theirs does | ours | status | evidence |
@@ -39,16 +279,16 @@ Results at `b04b761e` + this branch: all 175 mapped programs translate and valid
 | `idle_lds_reads` (46) | bounds LDS reads of lanes outside EXEC | General: the LDS index is bounded inside the declared array (`c12c7c07`), and with `VICTORY_LDS_EXACT` (default) a read past the allocation returns 0 | a | `c12c7c07`, `lds_size.rs` |
 | `swizzle_exec` (table) | `ds_swizzle`/`ds_bpermute` read 0 from a source lane outside EXEC | General, `VICTORY_SWIZZLE_EXEC` (on by default) | a | `9123f6c0`, `archdiff/tests_swizzle.rs` |
 | `unread` edges (table: `CS_RaytracingResolve` x7, `CS_PrescalarizeLightLoop`) | their structuriser refused join edges whose values nothing reads | Ours translates them unchanged | c | `vodka_census` rows: tr ok |
-| `chosen_samplers` (47) | treats a sampler the branch picks from literal S#s as the S# itself | General: `VICTORY_SAMPLER_STATE=1` (host Set 1 sampler array + `sampler_pick.rs`). A hash list would not work because the host side has to change too. | b (ported, off) | `8dc0a389`; all 40 of their programs validate. **Default not proven without a GPU: needs a live A/B.** |
-| `bounded_scalar_reads` (Gaussian decoration blur) | an `s_buffer_load` past a 16-byte raw view reads 0, as the console's range check does | General: `VICTORY_VIEW_BOUNDED_LOADS=1` reads 0 past a table view's stamped length, for every program. It is on branch `pagedir2` (`488d1eb8`, `fa95a564`, with an archdiff test of the blur's weight loads) and **not merged to main**. | b (ported on a branch, off) | `pagedir2` |
-| `counted_views` (`CS_MinTimestepReduce` f85a2c1918c69d74) | dword 2 of a buffer view loaded from table `+0` is its record count, so `s_cmp_eq_u32 s2, 0` exits on an empty view | **General now**: `VICTORY_COUNTED_VIEWS` (on unless `0`, keyed). Any 4-dword scalar load from the start of a table slot carrying our view tag gets console `num_records` in dword 2: `+12 size / +24 stride` for a stride in 1..=2048, else the size. A null view stamps size 0. Before, dword 2 was the record's generation, never 0, so empty-view exits never fired and buffer `GetDimensions` returned a generation. | b (ported, default on) | `emitter/counted_views.rs`. `tests_counted_views.rs` runs on the interpreter: empty view takes the exit (old reading does not), structured view counts elements, raw/texel views count bytes or texels, untagged slot unchanged. 175 of 175 mapped programs still translate and validate. Not covered: this program also reads image width/height bits straight from a T# (`s9`/`s10`/`s11` at 0x7c-0xa8); our image record has no such fields (see "Open"). |
+| `chosen_samplers` (47) | treats a sampler the branch picks from literal S#s as the S# itself | General: `VICTORY_SAMPLER_STATE=1` (host Set 1 sampler array + `sampler_pick.rs`). A hash list would not work because the host side has to change too. | b (ported, off) | `8dc0a389`; all 40 of their programs validate. The warm b56–b58 runs did not establish a consistent visual improvement. |
+| `bounded_scalar_reads` (Gaussian decoration blur) | out-of-range scalar buffer reads return zero | `VICTORY_SMEM_BOUNDS=whole` by default, `exact` for individual dwords across a view boundary | b (ported) | `smem_bounds.rs`, `archdiff/tests_bounded.rs` |
+| `counted_views` (`CS_MinTimestepReduce` f85a2c1918c69d74) | dword 2 of a buffer view loaded from table `+0` is its record count, so `s_cmp_eq_u32 s2, 0` exits on an empty view | **General now**: `VICTORY_COUNTED_VIEWS` (on unless `0`, keyed). Any 4-dword scalar load from the start of a table slot carrying our view tag gets console `num_records` in dword 2: `+12 size / decoded +24 stride` for a stride in 1..=2048, else the size. A null view stamps size 0. Before, dword 2 was the record's generation, never 0, so empty-view exits never fired and buffer `GetDimensions` returned a generation. | b (ported, default on) | `emitter/counted_views.rs`. `tests_counted_views.rs` runs on the interpreter: empty view takes the exit (old reading does not), structured view counts elements, raw/texel views count bytes or texels, untagged slot unchanged. 175 of 175 mapped programs still translate and validate. Not covered: this program also reads image width/height bits straight from a T# (`s9`/`s10`/`s11` at 0x7c-0xa8); our image record has no such fields (see "Open"). |
 | `own_barriers` (`CS_CollectTriangles_Meshlets`, `BuildProjDecalTrail*`) | their per-program barrier placement for 1024-thread groups | Ours translates both. The append idiom (`s_ff1` + `mbcnt` + `ds_add_rtn` on dword 1) is correct per host half: each kept triangle still gets its own slot, in a different order among waves, which vodka's own comment allows. The other LDS traffic is atomics or behind the title's barriers. | a | `vodka_census` rows: tr ok (CollectTriangles 32 KiB LDS; BuildProjDecalTrail on the state machine) |
 | `exchanged_adds` (`CS_BeginUpdate` b3bb432f8a0102ab) | rewrites an LDS `atomicrmw add` of a negated operand because NVIDIA's **D3D12** driver refused the pipeline (0x8007000E) | Ours emits a SPIR-V atomic (`lds_rmw.rs`, with a CAS fallback). That driver refusal is a DXIL/D3D12 matter, and no Vulkan run has logged it. | c | `vodka_census`: tr ok; no run log names b3bb |
 | `half_wave_lds` (`CS_IrradianceCache_IntegrateIrradianceSH` 4aca98a22d97d995) | proves one LDS reduction needs no barrier because every lane of each round is below 32 | Ours emits the title's code per lane. Every reading and writing lane of each round (K = 32..2, then lane 0) is in host subgroup 0, so the order the console has is the order we have. The rule exists for vodka's "halves meet" lowering. | c | disassembly 0x1114-0x2760 (`ARCHDIFF_VODKA_AT`) |
 | `batched_lane_reads` (same program) | 27 x `v_readlane_b32 s, v, 0` done in 2 barriers instead of 54 | A speed rule for their exchange form, so it is not ported (policy: no per-program speed rules). The general path is the exact lane plan (`lane_exact.rs`), which exchanges cross-half reads wherever its graph conditions hold. Under `VICTORY_LANE_EXACT=all` this program is "exact" (skip-free, no loop, no scalar store). | c (general alternative: `VICTORY_LANE_EXACT=all`) | `ARCHDIFF_VODKA_HZ=1`: 31 readlane (27 of lane 0 at 0x2878-0x2a3c, 4 after cross-row min reductions), 3 readfirstlane (addresses from the loop counter v45) |
 | `alike` (IntegrateIrradianceSH, `CS_IrradianceCache_Shade`, `_ShadeSecondary`) | asserts that some `v_readfirstlane_b32` values are the same in every lane | The general form is our uniformity analysis (`split_hazard`'s `uniform`). It already clears the scalar-made ones. The 3 left read addresses built from a loop counter through a phi ("input or phi"), which the analysis cannot follow yet. | b (general extension pending) | census hazard lists. A loop-counter-through-phi uniformity rule would clear them for every program. |
-| `ordered_views` (10 builds of `PS_PedTexturedCutOutTint_Zero`) | declares the three glc UAVs of the POPS section rasterizer-ordered | General rule: in a pixel program with `LOAD_COLLISION_WAVEID` (RSRC2 bit 25, these 10 alone), the glc image accesses between the ordered-section entry and `MSG_ORDERED_PS_DONE` go in a fragment-interlock critical section (`VK_EXT_fragment_shader_interlock`, available back to Pascal on NVIDIA). Not built: nothing in the codebase uses interlock yet. | b (pending) | `code_patch/pops.rs` notes the section is unordered today |
-| `whole` (151 programs: `WaveWide`, `LanePairs`, `ConsoleBranches`, `WaveWideMade`, `LocalWaves`) | their per-program choice of a wave64-on-wave32 form | The general equivalent is the exact plan, chosen by program shape (`lane_exact::exact_wanted`). The default gives it to programs the old plan refuses or that have no loop. `VICTORY_LANE_EXACT=all` gives it to every 64-thread program with a collective. | a/b (general, wider coverage behind a switch) | `VICTORY_LANE_EXACT=all ARCHDIFF_VODKA=whole`: 34 of 34 rows; every 64-thread one is "exact" with 0 loops/scalar stores in skip-free regions (e.g. `CS_IrradianceCache_Shade`, `CS_Gather`, `TV_Tiled_LocalLights`, `CS_GenerateShaderBinOffsets` fc788bafe4e1a25e with only 2 lane-count hazards left). The tiled shadows (128/256 threads) keep their skips. `CS_ProjDecalResolve_Scalarized` 05f9df04655dd2d4 is refused under `=all` (a per-lane descriptor) but translates by default. **Live A/B wanted.** |
+| `ordered_views` (10 builds of `PS_PedTexturedCutOutTint_Zero`) | rasterizer-ordered UAVs | `DB_SHADER_CONTROL` bit 16 selects pixel interlock for the entire invocation on supported devices | b (ported) | `interlock.rs`, `tests_interlock.rs` |
+| `whole` (151 programs: `WaveWide`, `LanePairs`, `ConsoleBranches`, `WaveWideMade`, `LocalWaves`) | their per-program choice of a wave64-on-wave32 form | The general equivalent is the exact plan, chosen by program shape (`lane_exact::exact_wanted`). The default includes loops with narrow exchange regions. `VICTORY_LANE_EXACT=all` gives it to every 64-thread program with a collective. | a/b (general, wider coverage behind a switch) | `VICTORY_LANE_EXACT=all ARCHDIFF_VODKA=whole`: 34 of 34 rows; every 64-thread one is "exact" with 0 loops/scalar stores in skip-free regions (e.g. `CS_IrradianceCache_Shade`, `CS_Gather`, `TV_Tiled_LocalLights`, `CS_GenerateShaderBinOffsets` fc788bafe4e1a25e with only 2 lane-count hazards left). The tiled shadows (128/256 threads) keep their skips. `CS_ProjDecalResolve_Scalarized` 05f9df04655dd2d4 uses the descriptor-branch retry. **Live A/B wanted.** |
 
 ### Tiled-lighting chain and general rules (vodka HEAD 1891845, 2026-12-13; full notes in the session's `vodka-lighting.md`)
 
@@ -109,10 +349,10 @@ code, `ARCHDIFF_SURF_SPV=<dir>` writes the SPIR-V).
 | 9 x `v_cvt_pkrtz_f16_f32` export `compr` to RGBA8 / R16G16 targets | RTZ f16 pair (`half.rs`), then unpacked into the float output | a |
 | 67 x `v_mul_legacy_f32` (0 * Inf = 0) | `finite.rs` lift / legacy product | a |
 | 32-bit offset carry `(sum < base) ? off : sum` and 2^31-64 clamp of the raw views | `register_address.rs` carry fix + `VICTORY_VIEW_BOUNDED_LOADS` family | a |
-| `chosen_samplers` for `PS_TexturedDeferred`, `_MirrorReflection*`, `_TexturedLit_8/ReflectionMap`, `PS_PuddleDetect` | `VICTORY_SAMPLER_STATE=1` is still **off by default** (needs a live A/B); every program of this family translates with it (census) | b (off) |
-| `ordered_views` for the ten `PS_PedTexturedCutOutTint_Zero` (glc UAVs in a POPS section) | POPS wait patched (`code_patch/pops.rs`); no fragment interlock yet: overlapping ped fragments race on the three UAVs | b (pending) |
+| `chosen_samplers` for `PS_TexturedDeferred`, `_MirrorReflection*`, `_TexturedLit_8/ReflectionMap`, `PS_PuddleDetect` | `VICTORY_SAMPLER_STATE=1` is still **off by default** (b56–b58 were inconclusive); every program of this family translates with it (census) | b (off) |
+| `ordered_views` for the ten `PS_PedTexturedCutOutTint_Zero` | POPS wait patch and device-gated fragment interlock | b (ported) |
 | `PS_HairStrandVBuffer`: early discard on the 2x2 mask word, `raw_off = min(max(off,sum),..)` | same dataflow in our translation of the title's code | a |
-| `MS_VS_PedTransformPreSkinD`: exact `SetMeshOutputCounts(vert, prim)`, out-of-range triangle indices -> (0,0,0), pre-skinned vertex `0xffffffff` = killed | counts from `s_sendmsg GS_ALLOC_REQ` (`mesh_alloc.rs`); a killed vertex is a NaN position (console culls the primitive, hardware dependent on NVIDIA) | a / not checkable on the CPU |
+| `MS_VS_PedTransformPreSkinD` | `mesh_alloc.rs` supplies counts. Invalid indices give (0,0,0) in both mesh export paths. Finite bad positions still need a live check. | CPU tested |
 
 ## Semantics compared against vodka HEAD 1891845 (2026-12-13)
 
@@ -159,7 +399,7 @@ Values at default seeds: all programs that can be run match at host 32 except th
 |---|---|---|---|
 | lens_flares `CS_GeneratePowerOfTwoMips` d66b15a0, `CS_GenerateNonPowerOfTwoAlongYMips` dd820b6c (and the same shape in `CS_ScanMip*`/`MergeQuads`: no race) | `idle_lds_reads`: the mip chain writes LDS and reads it back across lanes 0-63 in one wave | **Was a real race**: `ds_write` by lane 32, `ds_read` by lane 0 with no barrier (host 32 `ub:race %1896[160]`, none at host 64). `lds_barrier.rs` only placed barriers at blocks post-dominating the entry, and the program's early `s_cbranch_scc1` to `s_endpgm` (uniform: s16 from the constants) made every later block "not uniform". **Fixed**: blocks that are not control dependent on a workgroup-uniform-divergent branch (`barrier_flow::workgroup_uniform_blocks`, the taint analysis `classify` already uses) and sit behind no guarded exit are uniform points too. `VICTORY_LDS_BARRIER_UNIFORM=0` = old (keyed). Race gone at host 32 in both programs; 602 `victory-spirv-emit` tests pass, new test `a_uniform_scalar_early_exit_does_not_lose_the_lds_barrier`. | b (fixed, default on, re-warm) |
 | vfx_proj_decal_vbuffer `CS_ProjDecalReduceClassification_Vectorized` 679f9d1b | one real inter-thread dependence: LDS word 4 zeroed, each in-target lane `ds_add`s its hit, thread 0 reads the sum (0x16a0-0x16b8) and stores -1 to the tile word when 0; one barrier | **Still a race at host 32** (`ub:race %863[4] written by invocation 63, read by 0`, `ds_write; ds_add; ds_read` back to back with no barrier). The blocks stay "not uniform": the group-level early exits are tests on a `v_readfirstlane` of lane-derived values (tile word, "lane 0 outside"), which the taint analysis must treat as per-subgroup (host half 2's first lane is lane 32). Proof needed to clear them: the readfirstlane source is a buffer load at a workgroup-uniform address (the tile word) or a function of group ids only. | open (the exact plan / a readfirstlane-of-uniform-load rule would do it) |
-| vfx_proj_decal_vbuffer `ProjDecalReduceClassification_Scalarized` 8d6cc102, `Resolve_*` 05f9df04/4a83c5f4, `Classify` 0ec65b01 | waterfall loops = one descriptor per pass; wave sums as a pairwise tree (DPP8, row_mirror, permlanex16, readlane 32); barriers only for the hit mask | Match at host 32 (seeds 7-10); `Scalarized` has readlane/readfirstlane hazards but its sums matched at default seeds. `Resolve_Scalarized` is refused only under `VICTORY_LANE_EXACT_LOOPS=narrow` ("a per-lane descriptor written where some lanes may not run") and translates by default. | a (default); narrow refuses one |
+| vfx_proj_decal_vbuffer `ProjDecalReduceClassification_Scalarized` 8d6cc102, `Resolve_*` 05f9df04/4a83c5f4, `Classify` 0ec65b01 | waterfall loops = one descriptor per pass; wave sums as a pairwise tree (DPP8, row_mirror, permlanex16, readlane 32); barriers only for the hit mask | Match at host 32 (seeds 7-10); `Scalarized` has readlane/readfirstlane hazards but its sums matched at default seeds. `Resolve_Scalarized` now translates after the descriptor-branch retry. | translation verified, picture open |
 | scattering `CS_Gather*`, `GatherDiffusion` d7ad61fc, `GatherDensityAreaForReadBack` 6128837e, `SortRayTiles` bece2cf6, `DensityShadowMapMips` | wave ORs of the lights' masks (`meet[pass%3]`), 64-thread LDS radix sort with console LDS bounds | `GatherDiffusion`, `SortRayTiles` (seeds 7-9), `DensityShadowMapMips` match; `CS_Gather*` (29-30 KB) and `TV_Tiled*` are over archdiff's 16,000-byte bound (census only: hazards readlane 150/128, loops, not exact). `GatherDensityAreaForReadBack` differs by value at host 64 as well as 32 (model limit: the native loop does not stop on the fake inputs), so not a split result. `SortRayTiles` LDS reads past 2560 B return 0 via `VICTORY_LDS_EXACT` (default). | a / not checkable (size, model) |
 | sr_tracing `GenerateRayBins`, `RayPrePass_*`, `RayBudgeting_Cull_RayBinning`, `Tiling_Generate_Opaque`, `CS_GenerateRayBinOffsets` d523a49e | rules `stripped_gone`, `idle_lds_reads`; `Tiling_Generate_Opaque` quality patch for the reflection filters | all match at host 32 except `GenerateRayBinOffsets` (native does not stop at default seeds): its half-wave scan/readlane bug is the ray-chain finding (`VICTORY_LANE_EXACT_LOOPS`). The `CODE` entries for the reflection filters are their quality choice (c). The RT trace/shadow replacements (`RaytraceVBuffer_*`, `RaytraceShadows_*`) are host ray-query rewrites of walks we do not build (BVH builder off). | a / c |
 | water `CS_TransmissionVolumetrics*`, `GenerateTiles`, `CS_Transmission`, `ClassifyTiles*`, `CombineFacingCount*` | per-wave slot reservation, thread-0 LDS identities (patched), T# size reads | `GenerateTiles`, `Tiled`, `CS_Transmission` match at host 32; the big `TransmissionVolumetrics`/`VolumePortalsOnly`/`Tiled_LocalLights` are over the size bound (census: readlane 62-182, loops). The T# numeric reads are already served (`VICTORY_TSHARP_FIELDS`). `ClassifyTiles*`, `CombineFacingCount*`, `WindNew:CS_ProjectionIteration`, `CS_CloudDensityField`, `CS_Gather_Classified_4`: replacement-only in vodka (speed/DXIL), not in the rule census. | a / not checkable |
@@ -197,4 +437,4 @@ Source vodka `larp-shader/src/emit/lower.rs` (`image`, `read_bias`, `cube_direct
 | compr / null / mrtz exports | no compr in the archive, mrtz depth-only, null stores nothing | already right |
 | rcp/rsq/sqrt/log/exp edges | `rcp_round.rs`, isa-ref fuzzer | already right |
 
-Open: `_cl` min-LOD clamp; sample_c on heap descriptors.
+The `_cl` minimum mip now uses `shaderResourceMinLod` for ordinary and native depth-comparison samples on supporting devices. Software PCF, gathers and heap comparison sampling remain open.

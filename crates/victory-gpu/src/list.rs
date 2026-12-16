@@ -984,8 +984,7 @@ mod record_call {
     /// `Draw(vertices, instances, first, first_instance)`.
     pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
         crate::screen::note_draw();
-        // The area a draw lands in, once: a draw into a zero-area pass covers
-        // nothing and looks exactly like a draw whose shader writes nothing.
+        // A zero-area pass looks like a draw whose shader writes nothing.
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1013,6 +1012,7 @@ mod record_call {
                 first_instance,
             },
         );
+        crate::settled_movie::after_quad(this, vertices, instances);
         crate::img_dump::after_work(this, false, record);
     }
 
@@ -1041,6 +1041,7 @@ mod record_call {
                 first_instance,
             },
         );
+        crate::settled_movie::after_quad(this, indices, instances);
         crate::img_dump::after_work(this, false, record);
     }
 
@@ -1067,6 +1068,7 @@ mod record_call {
             return;
         }
         record(this, Command::DrawMeshTasks { x, y, z });
+        crate::img_dump::after_work(this, false, record);
     }
 
     /// `ExecuteIndirect` on Vulkan for single-argument `Draw` (0), `DrawIndexed`

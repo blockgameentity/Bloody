@@ -186,3 +186,26 @@ pub(crate) fn storage_placed_view(
     let rel = first.saturating_sub(target.mip_shift);
     cast_or_default_view(device, target, rel, view_dxgi, true, shape)
 }
+
+/// Resolve a sampled alias on the exact image used for a storage operation.
+/// Cast and shaped storage views may restrict usage to STORAGE, so ask the
+/// same target for its sampled variant. Twin views inherit both usages.
+pub(crate) fn storage_read_view(
+    device: &Device,
+    key: usize,
+    first: u32,
+    view_dxgi: u32,
+    shape: ViewShape,
+    storage: u64,
+) -> Option<u64> {
+    let mut targets = TARGETS.lock();
+    let target = targets.as_mut()?.get_mut(&key)?;
+    if !target.owns_view(storage) {
+        return None;
+    }
+    if !target.image.supports_storage() {
+        return Some(storage);
+    }
+    let rel = first.saturating_sub(target.mip_shift);
+    cast_or_default_view(device, target, rel, view_dxgi, false, shape.with_swizzle(0))
+}

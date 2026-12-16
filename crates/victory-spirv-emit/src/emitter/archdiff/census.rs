@@ -7,11 +7,13 @@
 //! [CENSUS_GROUPS=2] [CENSUS_MESH=<hash>] cargo nextest run -p victory-spirv-emit
 //! capture_mesh_census --run-ignored all --no-capture`.
 //!
-//! One invocation per run (the simulator's limit): lane 0 runs first and its
-//! counts are the workgroup's (as `run.rs` does); each lane then writes its own
-//! vertex and primitive slot. Workgroup memory a lane would read from another
-//! lane reads as zero, so "far" counts are an upper bound for programs that
-//! share vertices through LDS.
+//! CENSUS_POST_ARGS=1 with CENSUS_MESH checks GPU-written argument records
+//! in end-of-frame memory. A later write can change these, so compare both.
+//! Run all lanes together so LDS, barriers and allocation counts are shared.
+//! ARCHDIFF_RETRANSLATE=1 uses the current translator (ARCHDIFF_HOST=32)
+//! with the inputs and guard ranges from the captured draw.
+
+mod clip;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -19,7 +21,7 @@ use std::fs::File;
 use victory_vulkan::capture::model::memory_section;
 use victory_vulkan::capture::{CmdRec, Opened};
 
-use super::capture::{Captured, vec3};
+use super::capture::Captured;
 use crate::emitter::sim::{self, Val};
 
 /// What the module calls its outputs.
@@ -96,6 +98,12 @@ struct Tally {
     to_unwritten: u64,
     far_verts: u64,
     to_far: u64,
+    far_visible: u64,
+    invalid_clip: u64,
+    large: u64,
+    max_area: f64,
+    max_width: f64,
+    wide: u64,
     misses: u64,
     panics: u64,
 }
@@ -109,6 +117,7 @@ struct Draw {
 }
 
 fn draws(open: &Opened<File>, streams: (usize, usize), only: Option<&str>) -> Vec<Draw> {
+    let post = only.is_some() && env_num("CENSUS_POST_ARGS", 0) == 1;
     let meta = &open.meta;
     let mut out = Vec::new();
     let (mut bound, mut ring, mut last_off, mut last_dyn) = (None::<u64>, None::<u64>, None::<u64>, None::<u64>);
@@ -152,7 +161,7 @@ fn draws(open: &Opened<File>, streams: (usize, usize), only: Option<&str>) -> Ve
                 continue;
             };
             let Some(st) = p.stages.iter().find(|s| s.stage == "mesh") else { continue };
-            if only.is_some_and(|h| h != st.hash) || groups[0] == 0 {
+            if only.is_some_and(|h| h != st.hash) || (groups[0] == 0 && !post) {
                 skips[2] += 1;
                 continue;
             }
@@ -175,58 +184,46 @@ fn group(cap: &mut Captured, module: &[u8], ids: &Ids, g: u32, t: &mut Tally) {
     t.groups += 1;
     cap.sync = None;
     cap.lane = 0;
-    let lane0 = [(41, Val::Int(0)), (29, Val::Int(0)), (26, vec3([g, 0, 0])), (27, vec3([0, 0, 0]))];
-    let o = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim::run_hooked(module, &lane0, cap))) {
-        Ok(o) => o,
-        Err(p) => {
-            t.panics += 1;
-            let text = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned())).unwrap_or_default();
-            if t.panics == 1 {
-                println!("  lane 0 of meshlet {g}: the simulator stopped: {}", text.chars().take(200).collect::<String>());
-            }
-            return;
-        }
+    let local = [ids.local, 1, 1];
+    let invs: Vec<_> = (0..ids.local).map(|i| sim::group::builtins(i, local, [g, 0, 0], 32)).collect();
+    let before = cap.misses;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sim::group::run_group(module, &invs, 32, 64, cap)
+    }));
+    t.misses += cap.misses - before;
+    let Ok(out) = result else {
+        t.panics += 1;
+        return;
     };
-    let counts = o.vars.values().find_map(|v| match v {
-        Val::Comp(i) if i.len() == 5 && i.iter().all(|x| matches!(x, Val::Int(_))) => {
-            Some(i.iter().map(|x| if let Val::Int(n) = x { *n } else { 0 }).collect::<Vec<u32>>())
-        }
-        _ => None,
-    });
-    let Some(mut c) = counts.filter(|c| c[2] != 0) else {
+    let Some((verts, prims)) = out.mesh.iter().flatten().next().copied() else {
         t.no_alloc += 1;
         return;
     };
-    c[2] = 2;
-    let (verts, prims) = (c[0], c[1]);
     let verbose = std::env::var_os("CENSUS_VERBOSE").is_some();
     if verbose {
-        println!("  meshlet {g}: mesh_sync {c:?}, reads {} misses {}", cap.reads, cap.misses);
+        println!("  meshlet {g}: {verts} vertices {prims} primitives, notes {:?}", out.notes);
     }
-    cap.sync = Some(c);
+    let mut positions = HashMap::new();
     let mut written = BTreeSet::new();
     let mut far_set = BTreeSet::new();
     let mut tris = Vec::new();
-    for lane in 0..ids.local.max(verts).max(prims) {
-        cap.lane = lane % 32;
-        let b = [(41, Val::Int(lane % 32)), (29, Val::Int(lane)), (26, vec3([g, 0, 0])), (27, vec3([lane, 0, 0]))];
-        let m0 = cap.misses;
-        let Ok(o) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim::run_hooked(module, &b, cap))) else { continue };
-        t.misses += cap.misses - m0;
-        if o.stores.get(&ids.position).copied().unwrap_or(0) > 0 && lane < verts {
-            written.insert(lane);
-            let p = o.vars.get(&ids.position).and_then(|v| item(v, lane as usize)).and_then(|s| item(s, 0)).and_then(floats);
-            if verbose && lane < 4 {
-                println!("    lane {lane}: position {p:?}");
-            }
-            if p.is_some_and(far) {
-                far_set.insert(lane);
+    for (i, stores) in out.stores.iter().enumerate() {
+        let lane = i as u32;
+        if lane < verts && stores.get(&ids.position).copied().unwrap_or(0) > 0 {
+            let p = out.shared.get(&ids.position).and_then(|v| item(v, i)).and_then(|s| item(s, 0)).and_then(floats);
+            if let Some(p) = p {
+                positions.insert(lane, p);
+                written.insert(lane);
+                if verbose && (lane < 4 || far(p)) {
+                    println!("    lane {lane}: position {p:?}");
+                }
+                if far(p) { far_set.insert(lane); }
             }
         }
-        if o.stores.get(&ids.prims).copied().unwrap_or(0) > 0 && lane < prims {
-            if let Some(tri) = o.vars.get(&ids.prims).and_then(|v| item(v, lane as usize)).and_then(ints) {
-                tris.push(tri);
-            }
+        if lane < prims && stores.get(&ids.prims).copied().unwrap_or(0) > 0
+            && let Some(tri) = out.shared.get(&ids.prims).and_then(|v| item(v, i)).and_then(ints)
+        {
+            tris.push(tri);
         }
     }
     t.slots += u64::from(verts);
@@ -234,15 +231,35 @@ fn group(cap: &mut Captured, module: &[u8], ids: &Ids, g: u32, t: &mut Tally) {
     t.far_verts += far_set.len() as u64;
     for tri in tris {
         t.prims += 1;
-        if tri[0] == tri[1] && tri[1] == tri[2] {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
             t.degenerate += 1;
             continue;
         }
         if tri.iter().any(|i| !written.contains(i)) {
             t.to_unwritten += 1;
+            continue;
         }
-        if tri.iter().any(|i| far_set.contains(i)) {
-            t.to_far += 1;
+        let touches_far = tri.iter().any(|i| far_set.contains(i));
+        t.to_far += u64::from(touches_far);
+        let points = tri.map(|i| positions[&i]);
+        let Some((area, width)) = clip::footprint(points) else {
+            t.invalid_clip += 1;
+            continue;
+        };
+        t.far_visible += u64::from(touches_far && area > 0.0);
+        t.max_area = t.max_area.max(area);
+        t.max_width = t.max_width.max(width);
+        if width >= 0.5 {
+            if t.wide == 0 || (verbose && width == t.max_width) {
+                println!("  wide triangle group {g} indices {tri:?} width {width:.5} area {area:.7} clip {points:?}");
+            }
+            t.wide += 1;
+        }
+        if area >= 0.05 {
+            if t.large == 0 || (verbose && area == t.max_area) {
+                println!("  large triangle group {g} indices {tri:?} area {area:.5} clip {points:?}");
+            }
+            t.large += 1;
         }
     }
 }
@@ -257,7 +274,24 @@ fn capture_mesh_census() {
         .and_then(|v| v.split_once("..").and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
         .unwrap_or((0, usize::MAX));
     let only = std::env::var("CENSUS_MESH").ok();
-    let all = draws(&open, streams, only.as_deref());
+    let mut all = draws(&open, streams, only.as_deref());
+    if only.is_some() && env_num("CENSUS_POST_ARGS", 0) == 1 {
+        let mut blobs = HashMap::new();
+        for d in &mut all {
+            let Some(a) = open.meta.host_args.iter().find(|a| (a.submission as usize, a.command as usize) == d.at) else { continue };
+            let addr = a.title;
+            let Some(m) = open.meta.memory.iter().find(|m| addr >= m.base && addr - m.base < m.len) else { continue };
+            let base = m.base;
+            let bytes = blobs.entry(base).or_insert_with(|| open.blob(&memory_section(base)).ok());
+            let Some(w) = bytes.as_ref().and_then(|b| b.get((addr - base) as usize..)?.get(..12)) else { continue };
+            let end = [0, 4, 8].map(|i| u32::from_le_bytes(w[i..i+4].try_into().unwrap()));
+            println!("  {:?} args {addr:#x} submission {:?} post {end:?}", d.at, d.groups);
+            if matches!(end, [0..=65535, 1, 1] | [0, 0, 0]) {
+                d.groups = end;
+            }
+        }
+        all.retain(|d| d.groups[0] > 0);
+    }
     let want = env_num("CENSUS_DRAWS", 24).max(1);
     let step = (all.len() / want).max(1);
     let picked: Vec<&Draw> = all.iter().step_by(step).take(want).collect();
@@ -274,26 +308,19 @@ fn capture_mesh_census() {
             modules.insert(d.module_blob.clone(), open.blob(&d.module_blob).expect("module"));
         }
     }
-    let mut cap = Captured {
-        open,
-        ranges,
-        cache: HashMap::new(),
-        block: Vec::new(),
-        lane: 0,
-        misses: 0,
-        reads: 0,
-        first_miss: None,
-        miss_pages: Default::default(),
-        sync: None,
-        pokes: HashMap::new(),
-        current: 0,
-        trace: None,
-        refused: HashMap::new(),
-        header: 0,
-        pd: Default::default(),
-    };
+    if env_num("ARCHDIFF_RETRANSLATE", 0) != 0 {
+        let wanted = picked.iter().map(|d| d.mesh.clone()).collect();
+        let translated = super::capture_cs::retranslate_hashes(&wanted, victory_shader::native::HwStage::Ms);
+        for d in &picked {
+            modules.insert(d.module_blob.clone(), translated[&d.mesh].clone());
+        }
+    }
+    let mut cap = Captured::new(open, ranges, Vec::new());
+    let header = 0x7000_0000;
+    cap.install_real(header);
     let mut total = Tally::default();
     for d in picked {
+        cap.at_submission(d.at.0);
         let module = &modules[&d.module_blob];
         if let Ok(dir) = std::env::var("CENSUS_DUMP") {
             let _ = std::fs::write(format!("{dir}/{}.spv", d.mesh), module);
@@ -304,10 +331,10 @@ fn capture_mesh_census() {
         };
         let at = d.ring as usize;
         cap.block = whole[at..(at + 4096).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        if let Some(&header) = cap.block.get(62).filter(|h| **h != 0) {
-            cap.pokes.clear();
-            cap.install_guard(header);
+        if let Some(slot) = cap.block.get_mut(62) {
+            *slot = header;
         }
+        cap.first_miss = None;
         let mut t = Tally::default();
         for g in 0..d.groups[0].min(max_groups) {
             group(&mut cap, module, &ids, g, &mut t);
@@ -316,7 +343,15 @@ fn capture_mesh_census() {
             "{:?} {} groups {:?}: {} meshlets ({} no alloc, {} sim stopped), slots {} unwritten {}, prims {} (degenerate {}) to unwritten {}, far verts {} prims to far {}, misses {} first miss {:#x?} block[0..4] {:x?}",
             d.at, d.mesh, d.groups, t.groups, t.no_alloc, t.panics, t.slots, t.unwritten, t.prims, t.degenerate, t.to_unwritten, t.far_verts, t.to_far, t.misses, cap.first_miss, &cap.block[..4.min(cap.block.len())]
         );
+        println!("  projected {:?}: largest {:.5}%, >=5% {}, far with area {}, invalid {}", d.at, t.max_area * 100., t.large, t.far_visible, t.invalid_clip);
+        println!("  horizontal span {:.3}%, >=50% {}", t.max_width * 100., t.wide);
+        total.max_width = total.max_width.max(t.max_width);
+        total.wide += t.wide;
+        total.max_area = total.max_area.max(t.max_area);
         for (a, b) in [
+            (&mut total.large, t.large),
+            (&mut total.far_visible, t.far_visible),
+            (&mut total.invalid_clip, t.invalid_clip),
             (&mut total.groups, t.groups),
             (&mut total.no_alloc, t.no_alloc),
             (&mut total.slots, t.slots),

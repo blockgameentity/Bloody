@@ -169,6 +169,13 @@ fn vop3s(op: u32, vdst: u32, opsel: u32, src: [u32; 3]) -> [u32; 2] {
     [0x35 << 26 | op << 16 | opsel << 11 | vdst, src[0] | src[1] << 9 | src[2] << 18]
 }
 
+#[test]
+fn packed_byte_is_compared_instead_of_tainted() {
+    let op = vop3s(0x15e, 2, 0, [0x100, 130, 0x101]);
+    let wave = pk_wave(42.5f32.to_bits(), 0x1357_9bdf);
+    assert_eq!(run(&op, false, wave, 0, false).unwrap().vgpr[2][0], 0x132a_9bdf);
+}
+
 /// The 16-bit float ALU: low half in, low half out with the high half zeroed; `op_sel` picks a
 /// source's high half and with bit 3 writes the high half, keeping the low one.
 #[test]

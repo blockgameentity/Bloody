@@ -7,7 +7,7 @@
 //! readback) is deliberately not here: see [`dump_passes`] and the plan's own
 //! module documentation for the four steps it still needs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -20,8 +20,8 @@ pub(super) fn collect_pass_metas(
     passes: &[PassRecord],
     labels: Option<&HashMap<u64, String>>,
 ) -> Vec<PassTargetMeta> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut out: Vec<PassTargetMeta> = Vec::new();
+    let mut seen = HashMap::<usize, usize>::new();
     for (pass_idx, p) in passes.iter().enumerate() {
         let mut shaders = Vec::new();
         for d in &p.draws {
@@ -33,33 +33,27 @@ pub(super) fn collect_pass_metas(
             }
         }
         let shaders_str = shaders.join(", ");
-        if p.color_keys.is_empty() {
-            let Some(k) = p.target_key else { continue };
-            if !seen.insert(k) {
-                continue;
-            }
-            out.push(PassTargetMeta {
-                pass_idx,
-                target_key: k,
-                format_bits: p.formats.first().copied().or(p.depth_format.map(|d| d.0)).unwrap_or(0),
-                shaders: shaders_str,
-            });
-        } else {
-            for (rt_i, &(k, fmt)) in p.color_keys.iter().enumerate() {
-                if !seen.insert(k) {
-                    continue;
-                }
-                let lbl = if rt_i == 0 {
-                    shaders_str.clone()
-                } else {
-                    format!("RT{rt_i}: {shaders_str}")
-                };
+        let mut record = |key, format_bits, label: String| {
+            if let Some(&index) = seen.get(&key) {
+                out[index].later_passes.push((pass_idx, label));
+            } else {
+                seen.insert(key, out.len());
                 out.push(PassTargetMeta {
                     pass_idx,
-                    target_key: k,
-                    format_bits: fmt,
-                    shaders: lbl,
+                    target_key: key,
+                    format_bits,
+                    shaders: label,
+                    later_passes: Vec::new(),
                 });
+            }
+        };
+        if p.color_keys.is_empty() {
+            let Some(k) = p.target_key else { continue };
+            let fmt = p.formats.first().copied().or(p.depth_format.map(|d| d.0)).unwrap_or(0);
+            record(k, fmt, shaders_str);
+        } else {
+            for (rt_i, &(key, fmt)) in p.color_keys.iter().enumerate() {
+                record(key, fmt, if rt_i == 0 { shaders_str.clone() } else { format!("RT{rt_i}: {shaders_str}") });
             }
         }
     }
@@ -219,6 +213,18 @@ mod tests {
             });
         }
         record
+    }
+
+    #[test]
+    fn a_shared_target_keeps_later_passes_without_changing_its_first_label() {
+        let mut second = pass(2, 1);
+        second.color_keys.push((1, 97));
+        let labels = HashMap::from([(0x9a, "pixel:later".to_owned())]);
+        let rows = collect_pass_metas(&[pass(1, 0), second, pass(1, 1)], Some(&labels));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].shaders.is_empty());
+        assert_eq!(rows[0].later_passes, [(1, "RT1: pixel:later".into()), (2, "pixel:later".into())]);
+        assert!(rows[1].later_passes.is_empty());
     }
 
     #[test]

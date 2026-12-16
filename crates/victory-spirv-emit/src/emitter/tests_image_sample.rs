@@ -31,7 +31,7 @@ fn mimg_2d(op: u8, vdata: u8, vaddr: u8, dmask: u8, a16: bool, d16: bool) -> [u3
 }
 
 /// Preamble loading a descriptor table slot into `s[8:15]` and seeding
-/// `v0..=v5` with distinct constants `0..=5` so each register has a distinct
+/// `v0..=v6` with distinct constants `0..=6` so each register has a distinct
 /// `OpVariable` id.
 fn preamble() -> Vec<u32> {
     vec![
@@ -46,6 +46,7 @@ fn preamble() -> Vec<u32> {
         0x7E06_0283, // v_mov_b32 v3, 3
         0x7E08_0284, // v_mov_b32 v4, 4
         0x7E0A_0285, // v_mov_b32 v5, 5
+        0x7E0C_0286, // v_mov_b32 v6, 6
     ]
 }
 
@@ -470,4 +471,38 @@ fn the_texture_feedback_marks_a_sampled_slot_with_one_test_and_one_atomic_or() {
     assert_eq!(count(&off, Op::AtomicOr), 0);
     assert_eq!(count(&on, Op::AtomicOr), 1, "one mark per sample");
     assert_eq!(count(&on, Op::AtomicLoad), 1, "tested before the atomic");
+}
+
+#[test]
+fn sample_clamp_follows_the_coordinates_and_preserves_bias_or_grad() {
+    use victory_shader::spv_features::{support, with_features};
+    for (op, mask, reg, stage) in [
+        (0x21, 0x80, 2, HwStage::Ps), // cl
+        (0x26, 0x81, 3, HwStage::Ps), // b_cl
+        (0x23, 0x84, 6, HwStage::Cs), // d_cl
+    ] {
+        let body = mimg_2d(op, 10, 0, 0xf, false, false);
+        let (module, regs) = with_features(support::STATED | support::MIN_LOD, || {
+            translate_stage(stage, &body)
+        });
+        let insts = parse(&module).unwrap();
+        let kind = if op == 0x23 { Op::ImageSampleExplicitLod } else { Op::ImageSampleImplicitLod };
+        let sample = insts.iter().find(|i| i.op == kind as u32).unwrap();
+        assert_eq!(sample.operands[4], mask);
+        assert_eq!(
+            trace_loaded_var(&insts, &regs, *sample.operands.last().unwrap()),
+            Some(reg_id(&regs, Reg::V(reg)))
+        );
+    }
+}
+
+#[test]
+fn sample_clamp_requires_device_support() {
+    use victory_shader::spv_features::{support, with_features};
+    let body = mimg_2d(0x21, 10, 0, 0xf, false, false);
+    let (module, _) = with_features(support::STATED, || translate_stage(HwStage::Ps, &body));
+    let insts = parse(&module).unwrap();
+    let sample = insts.iter().find(|i| i.op == Op::ImageSampleImplicitLod as u32).unwrap();
+    assert_eq!(sample.operands.len(), 4);
+    assert!(!insts.iter().any(|i| i.op == Op::Capability as u32 && i.operands.first() == Some(&42)));
 }

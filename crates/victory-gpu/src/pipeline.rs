@@ -169,22 +169,11 @@ pub(super) fn test_shader_with_hash(stage: &'static str, hex16: &str) -> Arc<Sha
     })
 }
 
-
-
-
-
-
-
-
-
-
-
 /// `VICTORY_BVH_BUILDER=1`.
 pub(crate) fn builder_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
 }
-
 
 
 
@@ -365,11 +354,14 @@ mod binary_opt_in_tests {
     }
 }
 
-/// The hash of the first of `shaders` named by `VICTORY_SKIP_PIPELINES`.
+/// The first shader excluded by the player, rendering policy or `VICTORY_SKIP_PIPELINES`.
 /// Every path that makes a bind from shaders (re-binds on a topology or
 /// stride change, injection into a submitted list) asks this, so a skipped
 /// pipeline cannot come back through one that kept only its shaders.
 pub(crate) fn skipped_among(shaders: &[Arc<Shader>]) -> Option<String> {
+    if let Some(hash) = crate::settled_movie::skipped_movie(shaders) {
+        return Some(hash.to_owned());
+    }
     if !binary_shaders_enabled() {
         if let Some(s) = shaders.iter().find(|s| s.stage == "compute" && victory_shaders::names::is_unnamed(s.hash())) {
             return Some(s.hash().to_string());
@@ -413,6 +405,9 @@ pub(crate) fn skip_reason(this: This) -> Option<&'static str> {
     }
     if pc_graphics::is_rt_shader_skipped(shaders) {
         return Some("ray tracing off");
+    }
+    if crate::settled_movie::skipped_movie(shaders).is_some() {
+        return Some("movie decoding disabled by skip-all policy");
     }
     skipped_among(shaders).map(|_| "VICTORY_SKIP_PIPELINES")
 }

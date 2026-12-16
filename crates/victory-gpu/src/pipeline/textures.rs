@@ -10,10 +10,14 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use super::vulkan::BOUND;
+
 use crate::target::Plane;
 use victory_vulkan::view_shape::ViewShape;
 
-/// Set 1 is split in two disjoint rings: ordinary textures take `1..PLACED_BASE`,
+#[path = "texture_slots.rs"]
+pub(super) mod slots;
+
+/// Set 1 is split in two disjoint ranges: ordinary textures take `1..PLACED_BASE`,
 /// `View::Placed` ones `PLACED_BASE..SAMPLED_COUNT`. They used to overlap on
 /// 128..255 and wrap onto slots a recorded draw still named once more than
 /// 255 textures were bound between submissions (`docs/vulkan-1.4.md` step 5;
@@ -69,6 +73,7 @@ pub(crate) fn clear_sampled_slot_if(slot: u32, view_raw: u64) {
         && let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
     {
         bound.clear_sampled(slot);
+        slots::release(slot);
     }
 }
 
@@ -162,12 +167,14 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
     ) else {
         return 0;
     };
-    let raw_slot = {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    };
     crate::counters::SAMPLED_RING.bind();
-    let slot = 1 + ((raw_slot - 1) % (PLACED_BASE - 1));
+    let slot = if slots::enabled() {
+        let Some(slot) = slots::reserve(false) else { return 0 };
+        slot
+    } else {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        1 + NEXT.fetch_add(1, Ordering::Relaxed) % (PLACED_BASE - 1)
+    };
     crate::target::probe_dump(resource);
     victory_vulkan::stats::slot_rebound(slot);
     record_slot_view(slot, view_raw);
@@ -344,10 +351,14 @@ pub(crate) fn make_placed_texture(
     let Some((view_raw, shader_read_only)) = view_made else {
         return 0;
     };
-    let raw_slot = NEXT_PLACED.fetch_add(1, Ordering::Relaxed);
     crate::counters::PLACED_RING.bind();
-    let slot =
-        PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE));
+    let slot = if slots::enabled() {
+        let Some(slot) = slots::reserve(true) else { return 0 };
+        slot
+    } else {
+        let raw_slot = NEXT_PLACED.fetch_add(1, Ordering::Relaxed);
+        PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE))
+    };
     victory_vulkan::stats::slot_rebound(slot);
     let slot_timer = crate::counters::time(crate::counters::Stage::SlotBind);
     record_slot_view(slot, view_raw);

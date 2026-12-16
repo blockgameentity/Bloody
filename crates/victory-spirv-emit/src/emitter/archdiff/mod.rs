@@ -89,6 +89,7 @@ mod capture_spirv;
 mod capture_wg;
 mod capture_skin;
 mod capture_cs;
+mod kept_pages;
 mod capture_ref;
 mod capture_ref_explain;
 mod capture_gbuf;

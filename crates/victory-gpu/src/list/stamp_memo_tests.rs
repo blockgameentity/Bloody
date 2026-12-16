@@ -336,3 +336,26 @@ fn a_table_slot_left_out_of_the_index_still_makes_its_table_stale_on_a_retire() 
     assert_eq!(addr_of(table), 0xdb00_0000_0200, "the new import's address");
     retire_imports(base, base + (1 << 20));
 }
+
+#[test]
+fn table_retries_zero_device_addresses_on_first_bind_and_memo_hits() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new(true);
+    let base = 0x6300_dead_0000;
+    let s = Slots::new(1);
+    let slot = s.at(0);
+    crate::descriptor::test_record(slot, View::Constant(base, 256));
+    let settled = || super::super::table_cache::stamp_table(slot, 1).settled;
+    hold_import(base, 4096, 0, 0);
+    assert!(!settled(), "a zero device address is not a usable binding");
+    hold_import(base, 4096, 3, 0xd300_0000_0000);
+    assert!(settled());
+    assert_eq!(addr_of(slot), 0xd300_0000_0000);
+    retire_imports(base, base + 4096);
+    hold_import(base, 4096, 0, 0);
+    assert!(!settled(), "memo readdressing must also report a missing import");
+    hold_import(base, 4096, 4, 0xd400_0000_0000);
+    assert!(settled());
+    assert_eq!(addr_of(slot), 0xd400_0000_0000);
+    retire_imports(base, base + 4096);
+}

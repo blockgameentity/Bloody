@@ -25,7 +25,9 @@
 //! 6144), `VICTORY_STORE_PREFETCH_SCOPE=hot` also the hot book (default: the waited book only, b18: 1972
 //! imported, 724 bound, driver host memory ~+1.2 GiB), `VICTORY_STORE_PREFETCH_MAX_PSS_MIB=<n>` stop
 //! importing once our PSS passes it (default 9216, 0 = no cap), `VICTORY_STORE_FASTPATH=0` no front-of-queue / no tier hop for ready parts.
-//! Counters: `store_prefetch.{planned,done,imported,missed,no_container,front,stopped,ms}`.
+//! VICTORY_STORE_PRELINK=0 disables early fast links and single-stage depth imports.
+//! Both use the existing binary-store prefetch budget.
+//! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,front,stopped,ms}`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -49,10 +51,27 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_STORE_PREFETCH").map_or(true, |v| v.trim() != "0"))
 }
 
+pub(super) fn prelink_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STORE_PRELINK").map_or(true, |v| v.trim() != "0"))
+        && !victory_vulkan::pipeline_library::optimized()
+        && super::async_make::enabled()
+}
+
+// A slow cold compile tells us nothing about the cost of importing its binary.
+// This exception is limited to the path that requires both cached SPIR-V and a binary.
+fn depth_import(token: &str) -> bool {
+    matches!(super::hot_pipelines::parse_line(token),
+        Some(Entry::Graphics { color, shaders, dual: false, .. })
+        if color.is_empty() && matches!(shaders.as_slice(), [(stage, _)] if matches!(stage.as_str(), "vertex" | "mesh")))
+}
+
 fn env_num(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
+pub(super) static PRELINKED: AtomicU64 = AtomicU64::new(0);
+pub(super) static REUSED: AtomicU64 = AtomicU64::new(0);
 static PLANNED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 static IMPORTED: AtomicU64 = AtomicU64::new(0);
@@ -69,6 +88,8 @@ pub(super) fn note_front() {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, cell) in [
+        ("prelinked", &PRELINKED),
+        ("reused", &REUSED),
         ("planned", &PLANNED),
         ("done", &DONE),
         ("imported", &IMPORTED),
@@ -197,7 +218,9 @@ fn run(archive: &std::path::Path) {
     // Scope (b18): the book of every pipeline an earlier run bound imported 1972 libraries of which
     // 724 were bound, and the driver keeps each imported library in host memory (~+1.2 GiB PSS).
     let with_hot = std::env::var("VICTORY_STORE_PREFETCH_SCOPE").is_ok_and(|v| v.trim() == "hot");
-    let entries = plan_scope(&read(super::waited_book::FILE), &read("hot-pipelines.txt"), max, with_hot, super::slow_list::contains);
+    let entries = plan_scope(&read(super::waited_book::FILE), &read("hot-pipelines.txt"), max, with_hot, |token| {
+        super::slow_list::contains(token) && !(prelink_enabled() && depth_import(token))
+    });
     PLANNED.store(entries.len() as u64, Relaxed);
     if entries.is_empty() {
         return;
@@ -240,6 +263,7 @@ fn run(archive: &std::path::Path) {
     victory_core::arena::trim();
     tracing::info!(
         planned = entries.len(), done = DONE.load(Relaxed), imported = IMPORTED.load(Relaxed),
+        prelinked = PRELINKED.load(Relaxed), reused = REUSED.load(Relaxed),
         missed = MISSED.load(Relaxed), no_container = NO_CONTAINER.load(Relaxed),
         stopped_low_memory = STOPPED.load(Relaxed) != 0, ms = MS.load(Relaxed),
         "store prefetch: finished"

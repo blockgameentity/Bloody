@@ -54,9 +54,7 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// The captured frame as both sides' memory.
 pub(super) struct CapMem {
     pub(super) cap: Captured,
-    /// Spans kept at submission `(device address, bytes)`, later ones win, and per 4 KiB page the spans touching it.
-    kept: Vec<(u64, Vec<u8>)>,
-    kept_pages: HashMap<u64, Vec<u32>>,
+    kept: super::kept_pages::KeptPages,
     /// Bytes the chain stored so far (the fed side's).
     pub(super) stored: HashMap<u64, u8>,
     /// Descriptors the reference read as V#s: `[structured, raw, address 0]`.
@@ -65,28 +63,19 @@ pub(super) struct CapMem {
 
 impl CapMem {
     pub(super) fn new(cap: Captured) -> CapMem {
-        CapMem { cap, kept: Vec::new(), kept_pages: HashMap::new(), stored: HashMap::new(), synth: [0; 3] }
+        CapMem { cap, kept: Default::default(), stored: HashMap::new(), synth: [0; 3] }
     }
 
     pub(super) fn keep(&mut self, at: u64, bytes: Vec<u8>) {
-        let i = self.kept.len() as u32;
-        for page in (at >> 12)..=((at + bytes.len().max(1) as u64 - 1) >> 12) {
-            self.kept_pages.entry(page).or_default().push(i);
-        }
-        self.kept.push((at, bytes));
+        self.kept.keep(at, bytes);
     }
 
     fn byte(&mut self, at: u64) -> u8 {
         if let Some(b) = self.stored.get(&at) {
             return *b;
         }
-        if let Some(list) = self.kept_pages.get(&(at >> 12)) {
-            for &i in list.iter().rev() {
-                let (start, bytes) = &self.kept[i as usize];
-                if let Some(b) = at.checked_sub(*start).and_then(|o| bytes.get(o as usize)) {
-                    return *b;
-                }
-            }
+        if let Some(b) = self.kept.byte(at) {
+            return b;
         }
         match self.cap.bytes_at(at, 1) {
             Some(b) => b[0],

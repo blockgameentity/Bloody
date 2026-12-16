@@ -20,7 +20,7 @@
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::Id;
-use victory_spirv::builder::{Builder, ImageOperands};
+use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
 
 use super::body::unsupported;
@@ -42,10 +42,9 @@ const DIM_LAYOUT: [(usize, usize); 8] = [
     (4, 2),
 ];
 
-/// SPIR-V `ImageOperands` bitmask values.
-const IMG_OP_BIAS: u32 = 0x1;
-const IMG_OP_LOD: u32 = 0x2;
-const IMG_OP_GRAD: u32 = 0x4;
+#[path = "sample_lod.rs"]
+mod sample_lod;
+pub(super) use sample_lod::SampleLod;
 
 /// Parsed MIMG modifier flags for `image_sample*` / `image_gather4*`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,8 +238,7 @@ impl<'a> Emitter<'a> {
         };
 
         // 6. Trailing `_l` (explicit LOD) or `_lz` (LOD 0.0).
-        //    `_cl` (min_lod) is trailing after coords; `shaderResourceMinLod`
-        //    is not enabled on the Vulkan device so we do not emit `MinLod`.
+        // `_cl` occupies the same trailing component as `_l`, including a16 packing.
         let explicit_lod = if mods.lod {
             Some(self.image_addr_float(b, inst, addr, coord_base, coords, *a16))
         } else if mods.lod_zero {
@@ -265,6 +263,12 @@ impl<'a> Emitter<'a> {
             grad
         };
 
+        let min_lod = if mods.clamp && !mods.gather && !pcf && sample_lod::supported() {
+            Some(self.image_addr_float(b, inst, addr, coord_base, coords, *a16))
+        } else {
+            None
+        };
+        let lod = SampleLod { grad, explicit_lod, bias, min_lod };
         let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
         // Heap form under `VICTORY_SAMPLER_STATE`: this access's sampler is a sampler heap slot.
         let hslot = if self.heap_sampler_state() { self.heap_sampler_slot(b, inst, *sampler) } else { None };
@@ -296,10 +300,10 @@ impl<'a> Emitter<'a> {
         let zero_i = b.constant_i32(0);
         let texel = if heap {
             let sampled = self.heap_sampled(b, img_dim, hslot)?;
-            self.emit_sample_with(b, sampled, coordinate, grad, explicit_lod, bias)
+            self.emit_sample_with(b, sampled, coordinate, lod, None)
         } else if img_dim == ImageDim::TwoD && dref.is_none() {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
-            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref, guard)
+            self.emit_sample_call(b, index, img_dim, coordinate, lod, pick, dref, guard)
         } else {
             // 1D/3D descriptors must never sample the 2D StandIn (slot 0) or a
             // mismatched-dimension view (`VUID-vkCmdDispatch-viewType-07752`).
@@ -318,7 +322,7 @@ impl<'a> Emitter<'a> {
             b.label(then_lbl);
             self.block = then_lbl;
             let sampled_texel =
-                self.emit_sample_call(b, raw_index, img_dim, coordinate, grad, explicit_lod, bias, pick, dref, guard);
+                self.emit_sample_call(b, raw_index, img_dim, coordinate, lod, pick, dref, guard);
             b.store(texel_var, sampled_texel);
             b.branch(merge_at);
 
@@ -379,15 +383,13 @@ impl<'a> Emitter<'a> {
         index: Id,
         img_dim: ImageDim,
         coordinate: Id,
-        grad: Option<(Id, Id)>,
-        explicit_lod: Option<Id>,
-        bias: Option<Id>,
+        lod: SampleLod,
         pick: Option<Id>,
         dref: Option<Id>,
         guard: Option<super::sampler_pick::DrefGuard>,
     ) -> Id {
         if let (Some(dref), Some(guard)) = (dref, guard) {
-            let args = (index, img_dim, coordinate, grad, explicit_lod, bias);
+            let args = (index, img_dim, coordinate, lod);
             return self.dref_guarded(b, args, pick, dref, guard);
         }
         let binding = self.types.sampled_binding(img_dim, false);
@@ -407,61 +409,7 @@ impl<'a> Emitter<'a> {
         if let Some(g) = self.pending_gather.take() {
             return self.gather_with(b, binding.image, sampled, img_dim, coordinate, g);
         }
-        if let Some(dref) = dref {
-            return self.sample_dref(b, sampled, coordinate, dref, grad, explicit_lod, bias);
-        }
-        self.emit_sample_with(b, sampled, coordinate, grad, explicit_lod, bias)
-    }
-
-    /// The sample op of an already loaded `sampled` image (Set 1 or the heap's).
-    fn emit_sample_with(
-        &mut self,
-        b: &mut Builder,
-        sampled: Id,
-        coordinate: Id,
-        grad: Option<(Id, Id)>,
-        explicit_lod: Option<Id>,
-        bias: Option<Id>,
-    ) -> Id {
-        if let Some((ddx, ddy)) = grad {
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                ImageOperands::Some(IMG_OP_GRAD, &[ddx, ddy]),
-            )
-        } else if let Some(lod) = explicit_lod {
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                ImageOperands::Some(IMG_OP_LOD, &[lod]),
-            )
-        } else if self.stage() == crate::module::Stage::Pixel || self.compute_derivs {
-            if let Some(bias_val) = bias {
-                b.image_sample_implicit_lod(
-                    self.types.f32_4,
-                    sampled,
-                    coordinate,
-                    ImageOperands::Some(IMG_OP_BIAS, &[bias_val]),
-                )
-            } else {
-                b.image_sample_implicit_lod(
-                    self.types.f32_4,
-                    sampled,
-                    coordinate,
-                    ImageOperands::None,
-                )
-            }
-        } else {
-            let lod = b.constant_f32(0.0);
-            b.image_sample_explicit_lod(
-                self.types.f32_4,
-                sampled,
-                coordinate,
-                ImageOperands::Some(IMG_OP_LOD, &[lod]),
-            )
-        }
+        self.emit_sample_with(b, sampled, coordinate, lod, dref)
     }
 
     /// Reads the `dword_idx`-th raw `i32` word from an MIMG `addr` list

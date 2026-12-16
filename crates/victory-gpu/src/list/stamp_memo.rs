@@ -314,6 +314,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     if kind0 {
         count(C::Kind0Hit);
     }
+    if super::stamp::missing_buffer(m.target, dev, size, m.tex) {
+        return Some(Stamp::Retry);
+    }
     Some(if dev != 0 || m.tex != 0 || !m.has_target { Stamp::Done } else { Stamp::Nothing })
 }
 

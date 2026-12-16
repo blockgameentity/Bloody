@@ -167,10 +167,81 @@ impl<'a> Emitter<'a> {
 
     /// `OpSetMeshOutputsEXT`, or in the compute form thread 0's draw command.
     pub(crate) fn set_mesh_outputs(&mut self, b: &mut Builder, verts: Id, prims: Id) {
-        let Some(out) = self.mesh_out.filter(|_| self.mesh_compute()) else {
+        if self.mesh_compute() {
+            let Some(out) = self.mesh_out else { return };
+            self.mesh_draw_command(b, out, verts, prims);
+        } else {
             b.set_mesh_outputs(verts, prims);
+            self.mesh_naninit(b, verts, prims);
+        }
+        self.mesh_pre_cull(b, verts, prims);
+    }
+
+    /// The host draws every allocated triangle, even if its lane skips exp prim.
+    /// Each lane initializes its own slot before export, plus slots beyond the
+    /// workgroup in local-size steps. No other lane writes these indices.
+    fn mesh_pre_cull(&mut self, b: &mut Builder, verts: Id, prims: Id) {
+        let Some(idx_row) = self.interface.builtin(BuiltIn::LocalInvocationIndex).copied() else { return };
+        let victory_shader::native::StageIo::Ms(ms) = &self.program.io else { return };
+        let threads = ms.threads.clamp(1, 128);
+        let (max_v, max_p) = self.mesh_limits;
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let compute = self.mesh_compute();
+        let row = self.interface.output(&victory_shader::io::Target::Primitive).copied();
+        if !compute && row.is_none() {
             return;
+        }
+        self.flush_and_clear_ssa(b);
+        let lid = b.load(u32_, idx_row.variable.id);
+        // Index 0, in the shape the export clamps its indices to (the
+        // last vertex, zero when null): `mesh_verify` holds every
+        // primitive store to it. Only with a vertex allocated, as the
+        // export: an index past the allocated vertices is Xid 32.
+        // (The builder folds a constant condition, so the terms are not.)
+        let uvec3 = b.vector(u32_, 3);
+        let zero = b.constant_u32(0);
+        let last = match self.mesh_sync {
+            Some(sync) => {
+                let wg = b.pointer(StorageClass::Workgroup, u32_);
+                let p = b.access_chain(wg, sync, &[zero]);
+                let v = b.load(u32_, p);
+                let one = b.constant_u32(1);
+                b.isub(u32_, v, one)
+            }
+            None => b.constant_u32(max_v.saturating_sub(1)),
         };
+        let over = b.ugt(bool_, zero, last);
+        let clamped = b.select(u32_, over, last, zero);
+        let all = b.constant_u32(u32::MAX);
+        let never = b.ugt(bool_, lid, all);
+        let index = b.select(u32_, never, zero, clamped);
+        let tri = b.composite_construct(uvec3, &[index, index, index]);
+        let ptr = b.pointer(StorageClass::Output, uvec3);
+        let has_verts = b.ugt(bool_, verts, zero);
+        for k in 0..max_p.div_ceil(threads) {
+            let off = b.constant_u32(k * threads);
+            let slot = b.iadd(u32_, lid, off);
+            let below = b.ult(bool_, slot, prims);
+            let mut ok = b.logical_and(bool_, below, has_verts);
+            if compute {
+                let Some(out) = self.mesh_out else { return };
+                let limit = b.constant_u32(max_p);
+                let fits = b.ult(bool_, slot, limit);
+                let valid = b.logical_and(bool_, fits, out.ok);
+                ok = b.logical_and(bool_, ok, valid);
+            }
+            self.mesh_probe_if(b, ok, |b, e| {
+                if compute {
+                    e.mesh_store_triangle(b, slot, [zero; 3]);
+                } else if let Some(row) = row {
+                    let at = b.access_chain(ptr, row.variable.id, &[slot]);
+                    b.store(at, tri);
+                }
+            });
+        }
+    }
+
+    fn mesh_draw_command(&mut self, b: &mut Builder, out: MeshOut, verts: Id, prims: Id) {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
         let u64_ = b.int(64, false);

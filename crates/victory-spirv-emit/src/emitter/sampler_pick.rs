@@ -264,40 +264,6 @@ impl Emitter<'_> {
     }
 }
 
-impl Emitter<'_> {
-    /// `image_sample_c*`: the comparison of `dref` against the depth texture,
-    /// returned in all four channels (a scalar in hardware's `x`).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sample_dref(
-        &mut self,
-        b: &mut Builder,
-        sampled: Id,
-        coordinate: Id,
-        dref: Id,
-        grad: Option<(Id, Id)>,
-        explicit_lod: Option<Id>,
-        bias: Option<Id>,
-    ) -> Id {
-        use victory_spirv::builder::ImageOperands;
-        let f32_ = self.types.f32_;
-        let pixel = self.stage() == crate::module::Stage::Pixel || self.compute_derivs;
-        let r = if let Some((ddx, ddy)) = grad {
-            b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x4, &[ddx, ddy]))
-        } else if let Some(lod) = explicit_lod {
-            b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x2, &[lod]))
-        } else if pixel {
-            match bias {
-                Some(bias) => b.image_sample_dref_implicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x1, &[bias])),
-                None => b.image_sample_dref_implicit_lod(f32_, sampled, coordinate, dref, ImageOperands::None),
-            }
-        } else {
-            let lod = b.constant_f32(0.0);
-            b.image_sample_dref_explicit_lod(f32_, sampled, coordinate, dref, ImageOperands::Some(0x2, &[lod]))
-        };
-        b.composite_construct(self.types.f32_4, &[r, r, r, r])
-    }
-}
-
 /// What a comparison sample needs to be safe on any image: whether the view is
 /// a depth one (`DEPTH_IMAGE_BIT` of the T#'s stamped word), the plain
 /// sampler's index and the S#'s compare function (word 0, bits 12-14).
@@ -308,7 +274,7 @@ pub(crate) struct DrefGuard {
     func: Id,
 }
 
-type SampleArgs = (Id, super::ImageDim, Id, Option<(Id, Id)>, Option<Id>, Option<Id>);
+type SampleArgs = (Id, super::ImageDim, Id, super::image_sample::SampleLod);
 
 impl Emitter<'_> {
     /// The guard of an `image_sample_c*` through `rsrc` and `sampler`.
@@ -357,7 +323,7 @@ impl Emitter<'_> {
         dref: Id,
         guard: DrefGuard,
     ) -> Id {
-        let (index, img_dim, coordinate, grad, explicit_lod, bias) = args;
+        let (index, img_dim, coordinate, lod) = args;
         let f4 = self.types.f32_4;
         let out = self.new_variable(b, f4);
         let (depth_lbl, other_lbl, merge_lbl) =
@@ -368,14 +334,14 @@ impl Emitter<'_> {
 
         b.label(depth_lbl);
         self.block = depth_lbl;
-        let r = self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, pick, Some(dref), None);
+        let r = self.emit_sample_call(b, index, img_dim, coordinate, lod, pick, Some(dref), None);
         b.store(out, r);
         b.branch(merge_at);
 
         b.label(other_lbl);
         self.block = other_lbl;
         let texel =
-            self.emit_sample_call(b, index, img_dim, coordinate, grad, explicit_lod, bias, Some(guard.plain), None, None);
+            self.emit_sample_call(b, index, img_dim, coordinate, lod, Some(guard.plain), None, None);
         let x = b.composite_extract(self.types.f32_, texel, 0);
         let pass = self.compare_by_func(b, dref, x, guard.func);
         let one = b.constant_f32(1.0);

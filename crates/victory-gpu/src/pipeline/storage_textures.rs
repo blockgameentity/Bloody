@@ -1,5 +1,5 @@
-//! Title UAV textures into Descriptor Set 2 (`STORAGE_IMAGE`): dedicated slot
-//! allocator and retirement cleanup mirroring Set 1 (`textures.rs`), keeping
+//! Title UAV textures into Descriptor Set 2 (`STORAGE_IMAGE`): paired
+//! sampled views for image loads, keeping
 //! slot 0 reserved for unbound/skipped `OpImageWrite`s.
 
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use super::vulkan::BOUND;
+use super::textures::slots;
 use crate::resource::ResourceDesc;
 use victory_vulkan::view_shape::ViewShape;
 
@@ -61,6 +62,10 @@ pub(crate) fn clear_storage_slot_if(slot: u32, view_raw: u64) {
         && let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
     {
         bound.clear_storage(slot);
+        if slots::enabled() {
+            bound.clear_sampled(slot);
+            slots::release(slot);
+        }
     }
 }
 
@@ -72,6 +77,39 @@ pub(crate) fn forget_storage_slots(key: usize) {
     if let Some(m) = STORAGE_PLACED_SLOTS.lock().as_mut() {
         m.remove(&(key as u64));
     }
+}
+
+/// Publish both halves before a descriptor can be stamped. The storage
+/// view owns the pair, including cleanup if retirement won the race.
+fn publish(
+    bound: &victory_vulkan::pipeline::Bound,
+    key: usize,
+    view: u64,
+    placed: bool,
+    sampled: impl FnOnce() -> Option<u64>,
+) -> Option<u32> {
+    let slot = if slots::enabled() {
+        let read = sampled()?;
+        let slot = slots::reserve(placed)?;
+        victory_vulkan::stats::slot_rebound(slot);
+        bound.update_sampled_raw(slot, read, false);
+        slot
+    } else {
+        static NEXT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        let offset = NEXT[usize::from(placed)].fetch_add(1, Ordering::Relaxed);
+        if placed {
+            STORAGE_PLACED_BASE + offset % (victory_vulkan::pipeline::SAMPLED_COUNT - STORAGE_PLACED_BASE)
+        } else {
+            1 + offset % (STORAGE_PLACED_BASE - 1)
+        }
+    };
+    record_storage_slot_view(slot, view);
+    bound.update_storage_raw(slot, view);
+    if !crate::target::note_bound_storage_slot(key, slot, view) {
+        clear_storage_slot_if(slot, view);
+        return None;
+    }
+    Some(slot)
 }
 
 /// Binds a real title UAV texture (`resource`, `view_dxgi`) into Descriptor
@@ -113,15 +151,11 @@ pub(crate) fn bind_storage_texture(resource: usize, first: u32, view_dxgi: u32, 
     else {
         return 0;
     };
-    static NEXT_STORAGE: AtomicU32 = AtomicU32::new(1);
-    let raw_slot = NEXT_STORAGE.fetch_add(1, Ordering::Relaxed);
-    let slot = 1 + ((raw_slot - 1) % (STORAGE_PLACED_BASE - 1));
-    record_storage_slot_view(slot, view_raw);
-    bound.update_storage_raw(slot, view_raw);
-    if !crate::target::note_bound_storage_slot(resource, slot, view_raw) {
-        clear_storage_slot_if(slot, view_raw);
+    let Some(slot) = publish(bound, resource, view_raw, false, || {
+        crate::target::storage_read_view(recorder.device(), resource, first, view_dxgi, shape, view_raw)
+    }) else {
         return 0;
-    }
+    };
     {
         let mut guard = STORAGE_SLOTS.lock();
         let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
@@ -187,17 +221,11 @@ pub(crate) fn bind_storage_placed(
     else {
         return 0;
     };
-    static NEXT_STORAGE_PLACED: AtomicU32 = AtomicU32::new(STORAGE_PLACED_BASE);
-    let raw_slot = NEXT_STORAGE_PLACED.fetch_add(1, Ordering::Relaxed);
-    let slot = STORAGE_PLACED_BASE
-        + ((raw_slot - STORAGE_PLACED_BASE)
-            % (victory_vulkan::pipeline::SAMPLED_COUNT - STORAGE_PLACED_BASE));
-    record_storage_slot_view(slot, view_raw);
-    bound.update_storage_raw(slot, view_raw);
-    if !crate::target::note_bound_storage_slot(addr as usize, slot, view_raw) {
-        clear_storage_slot_if(slot, view_raw);
+    let Some(slot) = publish(bound, addr as usize, view_raw, true, || {
+        crate::target::storage_read_view(recorder.device(), addr as usize, first, view_dxgi, shape, view_raw)
+    }) else {
         return 0;
-    }
+    };
     {
         let mut guard = STORAGE_PLACED_SLOTS.lock();
         let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();

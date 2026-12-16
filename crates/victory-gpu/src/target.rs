@@ -144,7 +144,7 @@ pub(crate) mod texsrc;
 pub(crate) mod tex_modes;
 #[cfg(test)]
 mod xor_tests;
-pub(crate) use storage::{storage_placed_view, storage_view};
+pub(crate) use storage::{storage_placed_view, storage_read_view, storage_view};
 pub(crate) mod warm_list;
 pub(crate) use level::{Level, refresh as refresh_level};
 use made::{linear_mip0, span, track_writable_phys, uploaded_with_phys};

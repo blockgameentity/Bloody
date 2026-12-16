@@ -211,3 +211,23 @@ fn a_slot_recreated_or_copied_over_is_stamped_for_the_record_it_holds_now() {
     assert_eq!(stamp_slot(twin), Stamp::Nothing);
     crate::pipeline::vulkan::forget_texture_slots(key);
 }
+
+#[test]
+fn table_retries_a_committed_srv_until_the_sampled_slot_exists() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    let tex = crate::resource::test_committed(ResourceDesc::sampled(28, 64, 64));
+    let key = tex as usize;
+    let s = Slots::new(1);
+    let slot = s.at(0);
+    crate::descriptor::test_record(slot, View::Shader(key, None));
+    let settled = || super::super::table_cache::stamp_table(slot, 1).settled;
+    assert!(!settled());
+    assert_eq!(word6(slot), 0);
+    let mem = crate::resource::texture_memory(tex).map(|(p, d)| (p as usize, d));
+    crate::pipeline::vulkan::test_seed_sampled_slot_with(key, Plane::Default, 0, 77, mem);
+    assert!(settled());
+    assert_eq!(word6(slot) & 0xffff, 77);
+    crate::descriptor::forget(key);
+    crate::pipeline::vulkan::forget_texture_slots(key);
+}

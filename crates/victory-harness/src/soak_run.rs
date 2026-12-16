@@ -488,6 +488,7 @@ pub fn soak_with_env(
     let golden = crate::soak_setup::artefacts(options, &log_file, picture.as_ref());
     let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
     let presented_log = crate::report::presented_in(log_text.lines());
+    let refusals = crate::report::Refusals::from_run(&log_text, &tail);
     lit_clock.poll(child_began.elapsed().as_secs_f64());
     let mut perf = {
         let mut names = std::collections::HashMap::new();
@@ -556,19 +557,13 @@ pub fn soak_with_env(
         lost,
         picture,
         capture,
-        overrides: {
-            // The trace's path is decided here (not by an option), so its banner entry is added here.
-            let mut overrides = crate::env_banner::collect(options);
-            overrides.extend(crate::env_banner::trace_dt_entry(trace_dt_path.as_deref()));
-            overrides.sort();
-            overrides.dedup();
-            overrides
-        },
+        overrides: crate::env_banner::for_run(options, trace_dt_path.as_deref()),
         frame_dump,
         pipelines,
         gpu_stats,
         counters,
         presented_log,
+        refusals,
         stuck_log,
         window,
         range_probe: range_probe_path.as_deref().and_then(crate::report_range_probe::RangeProbe::load),

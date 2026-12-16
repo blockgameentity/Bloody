@@ -138,11 +138,9 @@ impl<'a> Emitter<'a> {
                             .is_some_and(|a| a.kind == AllocKind::Message)
                         {
                             self.set_mesh_outputs(b, verts, prims);
-                            self.mesh_naninit(b, verts, prims);
                         }
                     } else {
                         self.set_mesh_outputs(b, verts, prims);
-                        self.mesh_naninit(b, verts, prims);
                     }
                 }
                 Ok(())

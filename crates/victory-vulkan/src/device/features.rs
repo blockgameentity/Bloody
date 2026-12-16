@@ -43,6 +43,8 @@ pub struct Extensions {
     /// `VkPhysicalDeviceVulkan12Features::descriptorIndexing` and the four
     /// rules the console's heaps need.
     pub descriptor_indexing: bool,
+    pub mirror_clamp: bool,
+    pub filter_minmax: bool,
     /// `VK_EXT_external_memory_dma_buf` with `VK_KHR_external_memory_fd`.
     pub dma_buf: bool,
     /// `VK_EXT_external_memory_host`: a page of the title's own memory can be
@@ -250,8 +252,11 @@ pub(super) struct Offered {
     pub(super) shader_int64: bool,
     /// `shaderFloat64`: a translated shader that computes in doubles (`v_add_f64`).
     pub(super) shader_float64: bool,
+    shader_resource_min_lod: bool,
     /// `samplerAnisotropy`: a console S# with an anisotropic filter (`VICTORY_SAMPLER_STATE`).
     pub(super) sampler_anisotropy: bool,
+    pub(super) mirror_clamp: bool,
+    pub(super) filter_minmax: bool,
     /// `shaderFloat16` (Vulkan 1.2): native `OpCapability Float16` (`vec2<f16>`).
     pub(super) shader_float16: bool,
     pub(super) storage_write_without_format: bool,
@@ -341,12 +346,10 @@ impl Offered {
         if self.independent_blend {
             core = core.independent_blend(true);
         }
-        if self.sampler_anisotropy {
-            core = core.sampler_anisotropy(true);
-        }
-        if self.shader_float64 {
-            core = core.shader_float64(true);
-        }
+        core = core
+            .sampler_anisotropy(self.sampler_anisotropy)
+            .shader_float64(self.shader_float64)
+            .shader_resource_min_lod(self.shader_resource_min_lod);
         if self.shader_int64 {
             core = core.shader_int64(true);
         } else {
@@ -516,8 +519,11 @@ pub(super) fn available_features(
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         shader_float64: core.shader_float64 == vk::TRUE,
+        shader_resource_min_lod: core.shader_resource_min_lod == vk::TRUE,
         // Only with the switch: the device is otherwise exactly main's.
         sampler_anisotropy: crate::sampler_state::enabled() && core.sampler_anisotropy == vk::TRUE,
+        mirror_clamp: crate::sampler_state::enabled() && twelve.sampler_mirror_clamp_to_edge == vk::TRUE,
+        filter_minmax: crate::sampler_state::enabled() && twelve.sampler_filter_minmax == vk::TRUE,
         shader_float16: twelve.shader_float16 == vk::TRUE,
         storage_write_without_format: core.shader_storage_image_write_without_format == vk::TRUE,
         storage_read_without_format: core.shader_storage_image_read_without_format == vk::TRUE,
@@ -588,13 +594,6 @@ pub(super) fn available_extensions(
     };
     props
         .into_iter()
-        .filter_map(|p| {
-            Some(
-                p.extension_name_as_c_str()
-                    .ok()?
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        })
+        .filter_map(|p| p.extension_name_as_c_str().ok().map(|name| name.to_string_lossy().into_owned()))
         .collect()
 }

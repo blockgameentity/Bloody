@@ -39,6 +39,7 @@ struct Recording {
     /// Device ranges of the captured windows that hold a span kept at submission, sorted, and the
     /// loads of bytes in them that were *not* kept: read after the frame, when the title may have
     /// refilled the buffer for the next one (a time-skewed input).
+    kept: super::kept_pages::KeptPages,
     kept_wins: Vec<(u64, u64)>,
     skewed: u64,
     written: HashMap<u64, u8>,
@@ -51,15 +52,15 @@ impl Hooks for Recording {
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
         let base = self.cap.load(address, bytes);
-        let over = (0..u64::from(bytes)).any(|k| self.written.contains_key(&(address + k)));
-        let v = if over {
-            (0..u64::from(bytes)).fold(0, |v, k| {
-                let b = self.written.get(&(address + k)).copied().unwrap_or((base >> (8 * k)) as u8);
-                v | u64::from(b) << (8 * k)
-            })
-        } else {
-            base
-        };
+        let mut over = false;
+        let mut v = base;
+        for k in 0..u64::from(bytes) {
+            let at = address + k;
+            if let Some(b) = self.written.get(&at).copied().or_else(|| self.kept.byte(at)) {
+                over = true;
+                v = (v & !(0xff_u64 << (8 * k))) | (u64::from(b) << (8 * k));
+            }
+        }
         if self.trace_left > 0 && self.cap.current == env("ARCHDIFF_TRACE_INV", 0) as usize && !(0x7000_0000..0x7002_0000).contains(&address) {
             self.trace_left -= 1;
             let after = if over && v != base { format!(" (after the frame {base:#x})") } else { String::new() };
@@ -279,28 +280,24 @@ fn capture_cs() {
         open.meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len, memory_section(m.base)))).collect();
     ranges.sort();
     println!("submission {si}: {} dispatches in the chain, {} indirect mesh draws after it", jobs.len(), draws.len());
-    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), kept_wins: Vec::new(), skewed: 0, written: HashMap::new(), stores: Vec::new() };
+    let mut rec = Recording { cap: Captured::new(open, ranges, Vec::new()), trace_left: 0, recent: Default::default(), miss_said: Default::default(), kept: Default::default(), kept_wins: Vec::new(), skewed: 0, written: HashMap::new(), stores: Vec::new() };
     // Root targets as they were at submission (`Meta::host_data`, what a replay writes back): the
     // memory sections were read after the frame, when the title may have rewritten them.
     let meta = rec.cap.open.meta.clone();
     let kept = rec.cap.open.blob(&meta.host_data_section).unwrap_or_default();
-    let (mut spans, mut bytes, mut differ) = (0usize, 0usize, 0usize);
+    let (mut spans, mut bytes) = (0usize, 0usize);
     for h in meta.host_data.iter().filter(|h| h.submission as usize <= si) {
         let Some(m) = meta.memory.iter().find(|m| (m.base..m.base + m.len).contains(&h.title)) else { continue };
         let Some(dev) = m.device_address.map(|d| d + h.title - m.base) else { continue };
         rec.kept_wins.push((m.device_address.unwrap(), m.device_address.unwrap() + m.len));
         let Some(src) = kept.get(h.at as usize..(h.at + h.len) as usize) else { continue };
-        for (k, &byte) in src.iter().enumerate() {
-            let at = dev + k as u64;
-            differ += usize::from(rec.cap.load(at, 1) as u8 != byte);
-            rec.written.insert(at, byte);
-        }
+        rec.kept.keep(dev, src.to_vec());
         spans += 1;
         bytes += src.len();
     }
     rec.kept_wins.sort_unstable();
     rec.kept_wins.dedup();
-    println!("kept at submission: {spans} spans, {bytes} bytes written back ({differ} differ from the memory read after the frame)");
+    println!("kept at submission: {spans} spans, {bytes} bytes indexed");
     // `ARCHDIFF_POKE=<device address>:<u32>,...`: words to serve in place of the captured ones (a
     // descriptor's stamp corrected, to see what the chain does with it).
     for poke in std::env::var("ARCHDIFF_POKE").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {

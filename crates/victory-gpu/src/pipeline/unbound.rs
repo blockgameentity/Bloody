@@ -59,6 +59,8 @@ static TOTAL: AtomicU64 = AtomicU64::new(0);
 fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
     if shaders.is_empty() {
         "the pipeline has no shader container"
+    } else if crate::settled_movie::skipped_movie(shaders).is_some() {
+        "movie decoding disabled by skip-all policy"
     } else if skipped || super::skipped_among(shaders).is_some() {
         "skipped by VICTORY_SKIP_PIPELINES"
     } else if draw.formats.is_none() {

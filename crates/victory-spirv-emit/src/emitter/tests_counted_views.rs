@@ -103,9 +103,19 @@ fn a_structured_view_counts_elements() {
 }
 
 #[test]
+fn typed_views_count_elements_despite_format_bits() {
+    // 1024 R16G16_UINT pairs plus the sentinel in the light atlas LUT.
+    // Also cover R16_UINT (2 bytes) and R16G16B16A16_FLOAT (8 bytes).
+    for (size, word) in [(4100, 0x5300_0004), (2050, 0x4300_0002), (8200, 0x7500_0008)] {
+        let regs = run(true, record(TAG, size, word));
+        assert!(regs.contains(&1025), "w6 {word:#x}: {regs:x?}");
+    }
+}
+
+#[test]
 fn a_raw_view_or_flagged_word_counts_bytes() {
     // Stride 0 (raw / constant buffer) and a texel-buffer word with flag bits: `+12` as is.
-    for w6 in [0, 7 | (1 << 27) | (4 << 24)] {
+    for w6 in [0, 0x8000_0007, 7 | (1 << 27) | (4 << 24)] {
         let regs = run(true, record(TAG, 0x2_3450, w6));
         assert!(regs.contains(&0x2_3450), "w6 {w6:#x}: {regs:x?}");
     }

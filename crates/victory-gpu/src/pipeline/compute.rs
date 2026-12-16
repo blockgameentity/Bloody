@@ -469,6 +469,7 @@ fn make(
             return Built::Done(None);
         }
     };
+    crate::pipeline::sampler_state::learn_module(&module);
     let cache = super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let began = std::time::Instant::now();
     if probe {

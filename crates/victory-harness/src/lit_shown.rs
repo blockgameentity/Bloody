@@ -72,6 +72,37 @@ mod tests {
     }
 
     #[test]
+    fn frame_local_present_beats_a_black_ui_pass_and_old_log_addresses() {
+        let passes = include_str!("../fixtures/passes-wcap-10.md");
+        let read = |footer: &str| {
+            crate::lit_world::LitWorld::parse_with(&format!("{passes}\n{footer}"), None, &["0xdead".into()]).unwrap()
+        };
+        let frame = read("Presented RGB 42.3750% on `0xcafe` ([shown.png](shown.png))");
+        assert_eq!(frame.get("final"), Some(42.375));
+        assert!(!frame.final_is_largest);
+        assert_eq!(read("Presented RGB 0.0000% on `0xcafe`").get("final"), Some(0.0));
+        assert_eq!(read("Presented RGB NaN% on `0xcafe`"), read(""));
+    }
+
+    #[test]
+    fn a_movie_overlay_keeps_the_world_scores_separate() {
+        let mut rows = vec![
+            row(2, "0x1", 2560, "PS_BinkNoAlpha"),
+            row(6, "0x2", 2560, "PS_DeferredTextured"),
+            row(82, "0x3", 2560, "PS_DeferredLighting"),
+            row(140, "0x4", 3840, "PS_BlitDiffuse"),
+        ];
+        rows[1].nonzero = 41.0;
+        rows[2].nonzero = 87.0;
+        let w = crate::lit_world::from_rows(None, &rows).unwrap();
+        assert!(w.mixed_movie && !w.movie);
+        assert_eq!(w.get("gbuffer"), Some(41.0));
+        assert_eq!(w.get("lit"), Some(87.0));
+        assert!(w.score_line().contains("Bink + world"));
+        assert!(w.json().contains("\"mixed_movie\":true"));
+    }
+
+    #[test]
     fn the_presented_target_beats_the_largest_and_bink_is_a_movie() {
         let rows = vec![row(1, "0x1", 3840, "PS_Bink"), row(2, "0x2", 2560, "PS_TAA2"), row(3, "0x3", 3840, "default_ps_tex")];
         let w = crate::lit_world::from_rows_shown(None, &rows, &["0x2".to_owned()]).unwrap();

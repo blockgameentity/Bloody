@@ -8,8 +8,8 @@
 //! - `count`: the counters of `naninit` below, without its writes (the program draws as it
 //!   would).
 //! - `naninit`: at the allocation (`OpSetMeshOutputsEXT`) every vertex slot
-//!   below the allocated count gets a NaN position and every primitive slot
-//!   below its count the degenerate triangle `(0, 0, 0)`; a real export later
+//!   below the allocated count gets a NaN position. Primitive slots always
+//!   start with a degenerate triangle. A real export later
 //!   in the same invocation overwrites its own slot (a slot is written only by
 //!   the invocation of that index), so no barrier is needed. A slot that no
 //!   export wrote then draws nothing instead of whatever the output memory
@@ -189,8 +189,7 @@ impl Emitter<'_> {
     }
 
     /// `naninit`, right after `OpSetMeshOutputsEXT(verts, prims)`: a NaN
-    /// position in every vertex slot `< verts` and `(0, 0, 0)` in every
-    /// primitive slot `< prims` this invocation owns (`LocalInvocationIndex +
+    /// position in every vertex slot this invocation owns (`LocalInvocationIndex +
     /// k * threads`), and invocation 0 counts the allocation.
     pub(crate) fn mesh_naninit(&mut self, b: &mut Builder, verts: Id, prims: Id) {
         if !counting() {
@@ -201,10 +200,10 @@ impl Emitter<'_> {
             return;
         };
         let threads = match &self.program.io {
-            victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 255) as u32,
+            victory_shader::native::StageIo::Ms(ms) => ms.threads.clamp(1, 128),
             _ => 64,
         };
-        let (max_v, max_p) = self.mesh_limits;
+        let (max_v, _) = self.mesh_limits;
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
         self.flush_and_clear_ssa(b);
@@ -221,43 +220,6 @@ impl Emitter<'_> {
                     let zero = b.constant_u32(0);
                     let at = b.access_chain(ptr, pos.variable.id, &[slot, zero]);
                     b.store(at, v);
-                });
-            }
-        }
-        if write && let Some(row) = self.interface.output(&victory_shader::io::Target::Primitive).copied() {
-            // Index 0, in the shape the export clamps its indices to (the
-            // last vertex, zero when null): `mesh_verify` holds every
-            // primitive store to it. Only with a vertex allocated, as the
-            // export: an index past the allocated vertices is Xid 32.
-            // (The builder folds a constant condition, so the terms are not.)
-            let uvec3 = b.vector(u32_, 3);
-            let zero = b.constant_u32(0);
-            let last = match self.mesh_sync {
-                Some(sync) => {
-                    let wg = b.pointer(StorageClass::Workgroup, u32_);
-                    let p = b.access_chain(wg, sync, &[zero]);
-                    let v = b.load(u32_, p);
-                    let one = b.constant_u32(1);
-                    b.isub(u32_, v, one)
-                }
-                None => b.constant_u32(max_v.saturating_sub(1)),
-            };
-            let over = b.ugt(bool_, zero, last);
-            let clamped = b.select(u32_, over, last, zero);
-            let all = b.constant_u32(u32::MAX);
-            let never = b.ugt(bool_, lid, all);
-            let index = b.select(u32_, never, zero, clamped);
-            let tri = b.composite_construct(uvec3, &[index, index, index]);
-            let ptr = b.pointer(StorageClass::Output, uvec3);
-            let has_verts = b.ugt(bool_, verts, zero);
-            for k in 0..max_p.div_ceil(threads) {
-                let off = b.constant_u32(k * threads);
-                let slot = b.iadd(u32_, lid, off);
-                let below = b.ult(bool_, slot, prims);
-                let ok = b.logical_and(bool_, below, has_verts);
-                self.mesh_probe_if(b, ok, |b, _| {
-                    let at = b.access_chain(ptr, row.variable.id, &[slot]);
-                    b.store(at, tri);
                 });
             }
         }

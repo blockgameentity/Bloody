@@ -40,6 +40,8 @@ pub struct LitWorld {
     pub at: Vec<(String, String)>,
     /// A Bink movie frame (`PS_Bink*` drawn, G-buffer empty): the numbers are not the world's.
     pub movie: bool,
+    /// Both video and world passes ran. The final image can contain a movie overlay.
+    pub mixed_movie: bool,
     /// `final` is the largest target because the presented one is not a dumped pass (it is the
     /// swapchain source; `shown.png` holds it): read `final` as the UI composite then.
     pub final_is_largest: bool,
@@ -56,10 +58,11 @@ fn area(r: &Row) -> u64 {
 /// The classes, in the order a frame is built.
 fn class(row: &Row, final_idx: usize) -> Option<&'static str> {
     let big = area(row) >= MIN_AREA;
-    if has(row, &["PS_Deferred", "_VS_Transform", "GBuffer"]) {
-        Some("gbuffer")
-    } else if has(row, &["TL_PS_", "VS_TiledLighting", "PS_Lighting", "PS_DeferredLighting"]) {
+    // PS_DeferredLighting also matches the broader PS_Deferred prefix.
+    if has(row, &["TL_PS_", "VS_TiledLighting", "PS_Lighting", "PS_DeferredLighting"]) {
         Some("lit")
+    } else if has(row, &["PS_Deferred", "_VS_Transform", "GBuffer"]) {
+        Some("gbuffer")
     } else if row.idx == final_idx {
         Some("final")
     } else if has(row, &["PS_Composite"]) {
@@ -132,7 +135,11 @@ pub fn from_rows_shown(frame: Option<u64>, rows: &[Row], shown: &[String]) -> Op
         .collect();
     let gb = scores.iter().find(|s: &&Score| s.name == "gbuffer").and_then(|s| s.pct);
     let movie = crate::lit_shown::is_movie(rows, gb, EMPTY_PCT);
-    Some(LitWorld { frame, scores, first_empty: first_empty(rows), lit_balance, first_degenerate: first_degenerate(rows), degenerate, at: Vec::new(), movie, final_is_largest: !shown.is_empty() && presented.is_none() })
+    let mixed_movie = !movie && rows.iter().any(|r| r.shaders.contains("PS_Bink"));
+    Some(LitWorld {
+        frame, scores, first_empty: first_empty(rows), lit_balance, first_degenerate: first_degenerate(rows),
+        degenerate, at: Vec::new(), movie, mixed_movie, final_is_largest: !shown.is_empty() && presented.is_none(),
+    })
 }
 
 fn with_defects(balance: String, d: &[pass_channels::Defect]) -> String {
@@ -210,7 +217,19 @@ impl LitWorld {
         if let Some(dir) = dir {
             pass_channels::fill_from_pngs(dir, &mut rows, |r| area(r) >= MIN_AREA);
         }
-        from_rows_shown(frame, &rows, shown)
+        let mut world = from_rows_shown(frame, &rows, shown)?;
+        // The frame-local presented readback wins over every offscreen row,
+        // including a larger UI surface or an address reused in another frame.
+        if let Some(pct) = text.lines().find_map(|line| {
+            let value = line.strip_prefix("Presented RGB ")?.split_once('%')?.0.parse::<f64>().ok()?;
+            (0.0..=100.0).contains(&value).then_some(value)
+        }) && let Some(score) = world.scores.iter_mut().find(|s| s.name == "final") {
+            score.pct = Some(pct);
+            score.total = 1;
+            score.filled = usize::from(pct >= EMPTY_PCT);
+            world.final_is_largest = false;
+        }
+        Some(world)
     }
 
     pub fn get(&self, name: &str) -> Option<f64> {
@@ -232,7 +251,7 @@ impl LitWorld {
                 (Some(p), _) => format!("{} {}", s.name, pct(p)),
             })
             .collect();
-        let movie = if self.movie { "movie frame, not the world: " } else { "" };
+        let movie = if self.movie { "movie frame, not the world: " } else if self.mixed_movie { "Bink + world | " } else { "" };
         format!("lit-world: {movie}{}", cells.join(" | "))
     }
 
@@ -266,7 +285,7 @@ impl LitWorld {
         let n = |name: &str| self.get(name).map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"));
         let s = |v: &Option<String>| v.as_deref().map_or_else(|| "null".to_owned(), json_quoted);
         format!(
-            "{{\"frame\":{},\"gbuffer\":{},\"lit\":{},\"post\":{},\"composite\":{},\"final\":{},\"movie\":{},\"first_empty\":{},\"lit_balance\":{},\"first_degenerate\":{},\"degenerate\":[{}],\"line\":{}}}",
+            "{{\"frame\":{},\"gbuffer\":{},\"lit\":{},\"post\":{},\"composite\":{},\"final\":{},\"movie\":{},\"mixed_movie\":{},\"first_empty\":{},\"lit_balance\":{},\"first_degenerate\":{},\"degenerate\":[{}],\"line\":{}}}",
             self.frame.map_or_else(|| "null".to_owned(), |f| f.to_string()),
             n("gbuffer"),
             n("lit"),
@@ -274,6 +293,7 @@ impl LitWorld {
             n("composite"),
             n("final"),
             self.movie,
+            self.mixed_movie,
             s(&self.first_empty),
             s(&self.lit_balance),
             s(&self.first_degenerate),

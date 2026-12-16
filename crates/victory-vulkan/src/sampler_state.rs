@@ -29,6 +29,7 @@ pub struct Caps {
     pub max_anisotropy: f32,
     pub max_lod_bias: f32,
     pub mirror_clamp: bool,
+    pub filter_minmax: bool,
 }
 
 impl Caps {
@@ -44,9 +45,8 @@ impl Caps {
             anisotropy: f.sampler_anisotropy == vk::TRUE,
             max_anisotropy: p.limits.max_sampler_anisotropy,
             max_lod_bias: p.limits.max_sampler_lod_bias,
-            // Core 1.2 `samplerMirrorClampToEdge`; NVIDIA has it, and a
-            // device without it gets the mirrored repeat.
-            mirror_clamp: true,
+            mirror_clamp: device.extensions.mirror_clamp,
+            filter_minmax: device.extensions.filter_minmax,
         }
     }
 }
@@ -77,14 +77,14 @@ fn compare_op(func: u8) -> vk::CompareOp {
 
 /// The `VkSamplerCreateInfo` of S# `w`: `compare` makes the comparison
 /// variant (with the S#'s function). Not expressed: `FORCE_UNNORMALIZED`,
-/// min/max `FILTER_MODE` (needs `samplerFilterMinmax`), custom border colours.
+/// custom border colours. The registry chains reduction state separately.
 pub fn create_info(w: [u32; 4], compare: bool, caps: Caps) -> vk::SamplerCreateInfo<'static> {
     let s = Sharp::decode(w);
     let linear = |f: u8| if f == 1 || f == 3 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
     let aniso = (s.mag >= 2 || s.min >= 2) && caps.anisotropy && s.aniso_log2 > 0;
-    // No mip filter: the base level only.
+    // No mip filter pins the sample to the first level allowed by the S# minimum.
     let (min_lod, max_lod) = if s.mip == 0 {
-        (0.0, 0.0)
+        (s.min_lod, s.min_lod)
     } else {
         (s.min_lod, s.max_lod.max(s.min_lod))
     };
@@ -127,6 +127,18 @@ pub fn default_info(compare: bool, caps: Caps) -> vk::SamplerCreateInfo<'static>
     create_info(w, compare, caps)
 }
 
+// Comparison samplers require weighted averaging. Unsupported devices keep that default too.
+fn reduction_mode(w: [u32; 4], compare: bool, caps: Caps) -> Option<vk::SamplerReductionMode> {
+    if compare || !caps.filter_minmax {
+        return None;
+    }
+    match Sharp::decode(w).reduction {
+        1 => Some(vk::SamplerReductionMode::MIN),
+        2 => Some(vk::SamplerReductionMode::MAX),
+        _ => None,
+    }
+}
+
 /// The samplers made for the S# seen so far.
 pub struct Registry {
     device: ash::Device,
@@ -136,11 +148,10 @@ pub struct Registry {
 
 #[derive(Default)]
 struct State {
-    /// Canonical words -> the sampler made for them (one per S#, whatever
-    /// indices it is written to).
-    made: HashMap<[u32; 4], vk::Sampler>,
-    /// Index -> the canonical words it holds. A dense index is the S#'s alone;
-    /// a hash bucket may be wanted by two.
+    /// NEVER has zero comparison bits, exactly like a plain sample. The
+    /// Vulkan compareEnable flag must therefore be part of the object key.
+    made: HashMap<([u32; 4], bool), vk::Sampler>,
+    /// Indices already include the comparison half.
     slots: HashMap<u32, [u32; 4]>,
     collisions: u32,
 }
@@ -162,40 +173,35 @@ impl Registry {
         self.caps
     }
 
-    /// Learns S# `w`: makes its two samplers (plain and comparison) and hands
-    /// each `(index, sampler)` to `write`: at the hash bucket (what a shader
-    /// computing the index at run time reads) and, when `literal` (a shader
-    /// holds these words as constants), at its dense index. Returns how many
-    /// samplers were made. Two S# on one hash bucket keep the first and count a
-    /// collision (the second then samples as the first); dense indices cannot
-    /// collide.
+    /// Populate the dense slots named by specialization constants, or the
+    /// hashed slots addressed by dynamic sampler words. Keep the two separate:
+    /// literal metadata can omit comparison bits irrelevant to a plain sample.
     pub fn learn(&self, w: [u32; 4], literal: bool, mut write: impl FnMut(u32, vk::Sampler)) -> u32 {
         let mut fresh = 0;
         let mut st = self.made.lock();
         for compare in [false, true] {
             let key = canonical(w, compare);
-            let mut at = Vec::<u32>::with_capacity(2);
-            if !st.slots.contains_key(&index(w, compare)) || st.slots.get(&index(w, compare)) != Some(&key) {
-                at.push(index(w, compare));
-            }
-            if literal {
-                let d = dense_index(w, compare);
-                if st.slots.get(&d) != Some(&key) {
-                    at.push(d);
+            let slot = if literal { dense_index(w, compare) } else { index(w, compare) };
+            if let Some(have) = st.slots.get(&slot) {
+                if *have != key {
+                    st.collisions += 1;
                 }
-            }
-            if at.is_empty() {
                 continue;
             }
-            let sampler = match st.made.get(&key) {
+            let sampler = match st.made.get(&(key, compare)) {
                 Some(s) => *s,
                 None if st.made.len() >= MAX_MADE => continue,
                 None => {
-                    let info = create_info(w, compare, self.caps);
-                    // SAFETY: plain sampler creation on a live device.
+                    let mut info = create_info(w, compare, self.caps);
+                    let mut reduction = vk::SamplerReductionModeCreateInfo::default();
+                    if let Some(mode) = reduction_mode(w, compare, self.caps) {
+                        reduction.reduction_mode = mode;
+                        info.p_next = std::ptr::from_ref(&reduction).cast();
+                    }
+                    // SAFETY: the optional reduction node lives through creation on this device.
                     match unsafe { self.device.create_sampler(&info, None) } {
                         Ok(s) => {
-                            st.made.insert(key, s);
+                            st.made.insert((key, compare), s);
                             fresh += 1;
                             s
                         }
@@ -206,15 +212,8 @@ impl Registry {
                     }
                 }
             };
-            for i in at {
-                match st.slots.get(&i) {
-                    Some(have) if *have != key => st.collisions += 1,
-                    _ => {
-                        st.slots.insert(i, key);
-                        write(i, sampler);
-                    }
-                }
-            }
+            st.slots.insert(slot, key);
+            write(slot, sampler);
         }
         fresh
     }

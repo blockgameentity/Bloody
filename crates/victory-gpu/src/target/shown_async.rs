@@ -54,12 +54,16 @@ pub(crate) fn begin_png(
     allow_fallback: bool,
 ) -> Result<PendingPng, String> {
     let (key, was_presented) = resolve_target_key(shown, allow_fallback)?;
-    tracing::info!(
-        shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
-        read = format_args!("{key:#x}"),
-        presented = was_presented,
-        "a screenshot reads the frame"
-    );
+    // An exact offscreen read also resolves to the requested key. It says
+    // nothing about which resource the swapchain presented.
+    if allow_fallback {
+        tracing::info!(
+            shown = shown.map_or_else(|| "none".to_owned(), |key| format!("{key:#x}")),
+            read = format_args!("{key:#x}"),
+            presented = was_presented,
+            "a screenshot reads the frame"
+        );
+    }
     // Clone the `Arc<Image>` and drop `TARGETS` at once: uploads and retirements must not stall.
     let image = {
         let targets = TARGETS.lock();
@@ -104,7 +108,17 @@ impl PendingPng {
 
     /// Waits (polling) for the copy, then decodes, summarises and writes the PNG.
     /// Call off the title's threads, or with a copy known to be [`ready`](Self::ready).
-    pub(crate) fn finish(mut self) -> Result<RgbaSummary, String> {
+    pub(crate) fn finish(self) -> Result<RgbaSummary, String> {
+        self.write_png(false)
+    }
+
+    /// The window presents RGB opaquely. Alpha in the game's final target is
+    /// still useful in the corresponding raw pass dump.
+    pub(crate) fn finish_presented(self) -> Result<RgbaSummary, String> {
+        self.write_png(true)
+    }
+
+    fn write_png(mut self, presented: bool) -> Result<RgbaSummary, String> {
         let key = self.key;
         let (pending, width, height) = self.copy.take().ok_or("readback already finished")?;
         let copied = match pending {
@@ -114,7 +128,7 @@ impl PendingPng {
         if let Some((w, h)) = self.grid {
             victory_vulkan::readback_grid::request(w, h);
         }
-        let (rgba, float_stats) = if copied.is_empty() {
+        let (mut rgba, float_stats) = if copied.is_empty() {
             (vec![0u8; width as usize * height as usize * 4], FloatStats::default())
         } else {
             victory_vulkan::readback::decode_copied(self.format, copied)?
@@ -124,12 +138,16 @@ impl PendingPng {
             std::fs::create_dir_all(parent).map_err(|why| format!("cannot make {}: {why}", parent.display()))?;
         }
         log_colours(key, width, height, &rgba);
+        let summary = summarize_rgba_with_format(width, height, self.format_bits, &rgba, float_stats);
+        if presented {
+            opaque_rgb(&mut rgba);
+        }
         std::fs::write(&self.png, victory_vulkan::png::rgba_png(width, height, &rgba))
             .map_err(|why| format!("cannot write {}: {why}", self.png.display()))?;
         if let Some(grid) = cells {
             let _ = std::fs::write(self.png.with_extension("cells.txt"), grid.report());
         }
-        Ok(summarize_rgba_with_format(width, height, self.format_bits, &rgba, float_stats))
+        Ok(summary)
     }
 }
 
@@ -159,3 +177,16 @@ fn log_colours(key: usize, width: u32, height: u32, rgba: &[u8]) {
     );
 }
 
+
+fn opaque_rgb(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+}
+
+#[test]
+fn presentation_ignores_alpha_without_premultiplying_rgb() {
+    let mut pixels = [0, 0, 0, 0, 137, 33, 1, 9, 0, 0, 230, 255];
+    opaque_rgb(&mut pixels);
+    assert_eq!(pixels, [0, 0, 0, 255, 137, 33, 1, 255, 0, 0, 230, 255]);
+}

@@ -35,24 +35,10 @@ fn program(index: u32, access: [u32; 2]) -> Vec<u32> {
 const STORE_XYZW_IDXEN: [u32; 2] = [0xE01C_2000, 0x8002_0400]; // buffer_store_format_xyzw v[4:7], v0, s[8:11], 0 idxen
 const LOAD_XYZW_IDXEN: [u32; 2] = [0xE00C_2000, 0x8002_0400]; // buffer_load_format_xyzw v[4:7], v0, s[8:11], 0 idxen
 
-fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
-    let before = std::env::var_os("VICTORY_UAV_TEX_BUFFER");
-    // SAFETY: the emitter reads the variable; tests that set it emit through here.
-    unsafe {
-        if on {
-            std::env::set_var("VICTORY_UAV_TEX_BUFFER", "1");
-        } else {
-            std::env::remove_var("VICTORY_UAV_TEX_BUFFER");
-        }
-    }
+pub(super) fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
+    let before = super::texbuf::FORCE.with(|f| f.replace(Some(on)));
     let out = super::tests_ptr::with_ptr_check(false, body);
-    // SAFETY: as above.
-    unsafe {
-        match before {
-            Some(v) => std::env::set_var("VICTORY_UAV_TEX_BUFFER", v),
-            None => std::env::remove_var("VICTORY_UAV_TEX_BUFFER"),
-        }
-    }
+    super::texbuf::FORCE.with(|f| f.set(before));
     out
 }
 

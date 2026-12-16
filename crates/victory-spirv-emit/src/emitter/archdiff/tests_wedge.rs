@@ -24,3 +24,40 @@ fn mesh_hazards() {
         }
     }
 }
+
+/// The console ABI uses a group pitch in v5. Compare the rounded hardware
+/// group size with the source group and output bounds before changing it.
+#[test]
+#[ignore = "reads shaders.rpf"]
+fn mesh_group_pitch_census() {
+    use victory_shader::{Container, FourCC, native::{StageIo, native_programs}, psv::Psv};
+    let data = archive::open().expect("ARCHDIFF_ARCHIVE");
+    let mut counts = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for record in victory_game::sgd5::records(&data) {
+        let Some(bytes) = record.unpack() else { continue };
+        let Ok(container) = Container::parse(&bytes) else { continue };
+        let Some(dxil) = container.part(FourCC::DXIL) else { continue };
+        let Ok(programs) = native_programs(dxil.data) else { continue };
+        for program in programs {
+            let StageIo::Ms(ms) = &program.io else { continue };
+            let hash = archive::hash16(&bytes);
+            if !seen.insert(hash.clone()) { continue; }
+            let source = container.part(FourCC::PSV0)
+                .and_then(|part| Psv::parse(part.data).ok())
+                .filter(|p| p.is_stage(program.stage))
+                .map_or(0, |p| p.threads[0]);
+            let pitch = if source == 0 { ms.threads } else {
+                source.max(ms.max_vertices).max(ms.max_primitives)
+            };
+            let key = (ms.threads, source, ms.max_vertices, ms.max_primitives, pitch);
+            let n = counts.entry(key).or_insert(0usize);
+            *n += 1;
+            if (pitch != ms.threads && *n == 1) || hash == "b9adf17360a237a7" {
+                println!("mesh {hash} {:?} {key:?}", record.name);
+            }
+        }
+    }
+    assert!(!counts.is_empty());
+    for (key, n) in counts { println!("pitch {key:?} x{n}"); }
+}

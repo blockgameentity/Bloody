@@ -116,6 +116,16 @@ fn yield_if_busy(status: &PrecompileStatus) -> bool {
     !status.stop_requested()
 }
 
+/// Only book mode has a closed set of work. Auto may still need the rest
+/// of the archive even when every previously bound shader is cached.
+fn book_is_warm(
+    policy: super::bg_policy::Policy,
+    book: &FxHashSet<String>,
+    cached: impl FnMut(&str) -> bool,
+) -> bool {
+    policy == super::bg_policy::Policy::Book && book.iter().map(String::as_str).all(cached)
+}
+
 fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
     set_idle_priority();
     victory_core::topology::pin_background_worker();
@@ -124,6 +134,15 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
         return;
     }
     if victory_shaders::fast_cache::spirv_cache_dir().is_none() {
+        return;
+    }
+    let policy = super::bg_policy::policy();
+    let all = policy == super::bg_policy::Policy::All;
+    let book = if all { Default::default() } else { super::bg_policy::load_book() };
+    // Check the device-specific cache before mapping or decompressing the
+    // archive and before publishing progress to the HUD.
+    if book_is_warm(policy, &book, victory_shaders::fast_cache::is_cached) {
+        tracing::info!(cached = book.len(), "background shader precompilation skipped: warm book fully cached");
         return;
     }
     let Ok(file) = std::fs::File::open(&archive) else {
@@ -148,11 +167,8 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
     let seen = Mutex::new(FxHashSet::default());
     // [translated, already_cached, refused, duplicate_or_corrupt, left_out_by_policy, deferred]
     let counts = [const { AtomicUsize::new(0) }; 6];
-    let policy = super::bg_policy::policy();
-    let all = policy == super::bg_policy::Policy::All;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let spec_possible = super::bg_policy::speculation_possible(policy, cores);
-    let book = if all { Default::default() } else { super::bg_policy::load_book() };
     // Non-book containers (job indexes) waiting for `speculation_now_live`.
     let deferred = Mutex::new(Vec::<usize>::new());
 
@@ -294,6 +310,18 @@ fn run_precompile(archive: PathBuf, status: &PrecompileStatus) {
 #[cfg(test)]
 mod tests {
     use super::enabled_with;
+
+    #[test]
+    fn a_warm_book_skips_the_archive_only_for_book_policy() {
+        use super::super::bg_policy::Policy;
+        let book = ["cached".into(), "other".into()].into_iter().collect();
+        assert!(super::book_is_warm(Policy::Book, &book, |_| true));
+        assert!(!super::book_is_warm(Policy::Book, &book, |h| h == "cached"));
+        assert!(super::book_is_warm(Policy::Book, &Default::default(), |_| unreachable!()));
+        for policy in [Policy::All, Policy::Auto] {
+            assert!(!super::book_is_warm(policy, &book, |_| unreachable!()));
+        }
+    }
 
     #[test]
     fn enabled_policy_defaults_on_for_windowed_and_off_for_headless() {

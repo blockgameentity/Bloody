@@ -244,6 +244,9 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
 #[test]
 fn parameters_of_reads_the_lists_own_roots_not_the_last_thread_to_set_one() {
     let _serial = crate::test_serial::lock();
+    // clear_list intentionally leaves the process-wide fallback intact.
+    let saved = store::last(which(true));
+    store::set_last_all(which(true), &[Root::None; store::SLOTS]);
     let a = 0x2001 as super::super::This;
     let b = 0x2002 as super::super::This;
     set_for(a, true, 0, 0xAAAA_0000, false);
@@ -254,6 +257,9 @@ fn parameters_of_reads_the_lists_own_roots_not_the_last_thread_to_set_one() {
     assert_eq!(parameters_of(b, true), vec![(0, 0xBBBB_0000)]);
     // A list that set nothing falls back to the snapshot.
     assert_eq!(parameters_of(0x2003 as super::super::This, true), vec![(0, 0xBBBB_0000)]);
+    clear_list(a);
+    clear_list(b);
+    store::set_last_all(which(true), &saved);
 }
 
 /// Two lists recorded interleaved (the Subrender jobs): every consumer that asks per list

@@ -155,13 +155,7 @@ impl Report {
 
     /// Count of shader translation refusals (`not translated:` or `no Vulkan pipeline`).
     pub fn shader_refusals(&self) -> u64 {
-        self.tail
-            .iter()
-            .filter(|raw| {
-                let line = strip_ansi(raw);
-                line.contains("not translated:") || line.contains("no Vulkan pipeline for a title")
-            })
-            .count() as u64
+        self.refusals.total
     }
 
     /// Count of GPU readback timeouts (`the readback's submission has not finished`).

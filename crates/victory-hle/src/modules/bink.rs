@@ -178,6 +178,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
         return address;
     }
     MODE.store(mode as u8, Ordering::Relaxed);
+    victory_gpu::set_skip_all_movies(mode == Mode::All);
     WRAPPERS[i] as usize
 }
 

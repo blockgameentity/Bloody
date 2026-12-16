@@ -80,3 +80,42 @@ fn gather_sweep() {
     }
     assert!(invalid.is_empty(), "{} gathering programs translate to invalid SPIR-V", invalid.len());
 }
+
+/// Check every offset sample against the archive census. Disable the optional array
+/// alias so each console instruction maps to exactly one SPIR-V sample.
+#[test]
+#[ignore = "reads the title's shader archive"]
+fn sample_offset_sweep() {
+    use victory_spirv::{Op, parse::parse};
+    let Some(data) = archive::open() else { return };
+    // SAFETY: this test runs alone under nextest.
+    unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "0") };
+    let mut done = std::collections::HashSet::new();
+    let mut totals = (0, 0, 0);
+    for record in sgd5::records(&data) {
+        let Some(name) = record.name else { continue };
+        let Some(bytes) = record.unpack() else { continue };
+        let hash = archive::hash16(&bytes);
+        if !done.insert(hash.clone()) { continue; }
+        let Ok(container) = Container::parse(&bytes) else { continue };
+        let Some(dxil) = container.part(FourCC::DXIL) else { continue };
+        let Ok(programs) = native_programs(dxil.data) else { continue };
+        for program in programs.iter().filter(|p| p.stage == HwStage::Ps) {
+            let Ok(list) = victory_shader::gfx10::decode(&program.code) else { continue };
+            let count = list.iter().filter(|i| i.name() == Some("image_sample_o")).count();
+            if count == 0 { continue; }
+            let module = crate::driver::translate_program(program).unwrap().spirv;
+            if let Some(error) = super::super::tests::validate(&module) {
+                panic!("{hash} {name}: {error}");
+            }
+            let emitted = parse(&module).unwrap().iter().filter(|i| {
+                i.op == Op::ImageSampleImplicitLod as u32 && i.operands.get(4) == Some(&8)
+            }).count();
+            println!("{hash} {name}: {emitted}/{count} offset samples");
+            totals.0 += 1;
+            totals.1 += count;
+            totals.2 += emitted;
+        }
+    }
+    assert_eq!(totals, (4, 31, 31));
+}

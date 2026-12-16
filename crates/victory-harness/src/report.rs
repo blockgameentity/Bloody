@@ -9,6 +9,9 @@ use anyhow::Result;
 
 use crate::gpu_lines::GpuSummary;
 use crate::sample;
+#[path = "report_refusals.rs"]
+mod report_refusals;
+pub use report_refusals::Refusals;
 
 pub use crate::report_text::{contains_uncoloured, json_list, json_quoted, strip_ansi, strip_ansi_into};
 
@@ -144,6 +147,7 @@ pub struct Report {
     /// log (`VICTORY_LOG_FILE`): the tail alone misses them once a run stops
     /// presenting long before it ends.
     pub presented_log: u64,
+    pub refusals: Refusals,
     /// The first non-empty submission a timeline wait named in the whole log:
     /// the 2000-line tail has lost it by the time a long run ends.
     pub stuck_log: Option<String>,
@@ -245,6 +249,7 @@ impl Report {
             gpu_stats: None,
             counters: None,
             presented_log: 0,
+            refusals: Refusals::default(),
             stuck_log: None,
             window: None,
             range_probe: None,

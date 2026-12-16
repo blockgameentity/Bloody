@@ -4,19 +4,25 @@
 //! Two sources: the sampler heap entries the title makes (`CreateSampler`,
 //! words written into the heap slot, see `descriptor::create_sampler`), which
 //! a shader reads at run time and names by hash, and the literal S# its
-//! shaders build in SGPRs (`Shader::samplers`, found at translation), which
+//! shaders build in SGPRs (read from SPIR-V specialization names), which
 //! a shader names by a dense constant index. A source seen before the
 //! descriptor sets exist waits here.
 
-use super::vulkan::BOUND;
+use std::sync::{Arc, LazyLock, Weak};
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use victory_vulkan::pipeline::Bound;
 
 type Entry = ([u32; 4], bool);
 
-static PENDING: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-static SEEN: Mutex<Option<FxHashSet<Entry>>> = Mutex::new(None);
+#[derive(Default)]
+struct Learned {
+    seen: FxHashSet<Entry>,
+    pending: Vec<Entry>,
+    bound: Weak<Bound>,
+}
+
+static LEARNED: LazyLock<Mutex<Learned>> = LazyLock::new(Default::default);
 
 /// Whether the switch is on.
 pub(crate) fn enabled() -> bool {
@@ -24,15 +30,19 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn learn_one(words: [u32; 4], literal: bool) {
-    if !enabled() || !SEEN.lock().get_or_insert_with(Default::default).insert((words, literal)) {
+    if !enabled() {
         return;
     }
-    match BOUND.get().and_then(|b| b.as_ref()) {
-        Some(bound) => {
-            flush(bound);
-            bound.learn_sampler(words, literal);
-        }
-        None => PENDING.lock().push((words, literal)),
+    // A concurrent pipeline must not observe a word as seen until the descriptor
+    // write is complete. Both can finish before either pipeline is submitted.
+    let mut state = LEARNED.lock();
+    if !state.seen.insert((words, literal)) {
+        return;
+    }
+    if let Some(bound) = state.bound.upgrade() {
+        bound.learn_sampler(words, literal);
+    } else {
+        state.pending.push((words, literal));
     }
 }
 
@@ -42,15 +52,19 @@ pub(crate) fn learn(words: [u32; 4]) {
 }
 
 /// Learns the literal S# of a translated shader.
-pub(crate) fn learn_all(words: &[[u32; 4]]) {
-    for w in words {
+pub(crate) fn learn_module(module: &victory_vulkan::device::ShaderModule) {
+    for w in module.literal_samplers() {
         learn_one(*w, true);
     }
 }
 
 /// Hands what waited to `bound`.
-pub(super) fn flush(bound: &Bound) {
-    for (w, literal) in std::mem::take(&mut *PENDING.lock()) {
+pub(super) fn flush(bound: &Arc<Bound>) {
+    // Called inside BOUND.get_or_init. Publish the destination under the same
+    // lock as the drain so a concurrent sampler cannot miss both.
+    let mut state = LEARNED.lock();
+    state.bound = Arc::downgrade(bound);
+    for (w, literal) in state.pending.drain(..) {
         bound.learn_sampler(w, literal);
     }
 }
@@ -62,17 +76,19 @@ pub(crate) fn log_stats() {
     if !enabled() {
         return;
     }
-    let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
+    let state = LEARNED.lock();
+    let Some(bound) = state.bound.upgrade() else {
         return;
     };
     let (made, collisions) = bound.sampler_stats();
-    let seen = SEEN.lock().as_ref().map_or(0, FxHashSet::len);
+    let literals = state.seen.iter().filter(|(_, literal)| *literal).count();
     tracing::info!(
         frame = crate::frame::current(),
         made,
         collisions,
-        learned = seen,
-        pending = PENDING.lock().len(),
+        learned = state.seen.len(),
+        literals,
+        pending = state.pending.len(),
         "sampler_stats"
     );
 }

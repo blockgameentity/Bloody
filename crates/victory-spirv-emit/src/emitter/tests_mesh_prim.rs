@@ -19,9 +19,13 @@ const LOCAL_INVOCATION_INDEX: u32 = 29;
 /// exports `word` as lane 0's primitive, runs it as invocation 0 and returns
 /// every `uvec3` the module left in a variable (the primitive index row).
 fn exported(word: u32) -> Vec<[u32; 3]> {
+    exported_with_limits(word, 4, 64)
+}
+
+fn exported_with_limits(word: u32, vertices: u32, threads: u32) -> Vec<[u32; 3]> {
     let code = [
         0xBEFC_03FF, // s_mov_b32 m0, literal
-        (1 << 12) | 4,
+        (1 << 12) | vertices,
         SENDMSG_ALLOC,
         0x7E00_02FF, // v_mov_b32 v0, literal
         word,
@@ -39,7 +43,7 @@ fn exported(word: u32) -> Vec<[u32; 3]> {
         io: StageIo::Ms(MeshIo {
             outputs: vec![],
             clip_cntl: 0,
-            threads: 64,
+            threads,
             max_vertices: 64,
             max_primitives: 64,
             topology: 2,
@@ -93,4 +97,22 @@ fn a_null_primitive_is_degenerate() {
     assert_eq!(rows.len(), 1);
     let [a, b, c] = rows[0];
     assert!(a == b && b == c, "null primitive drawn as {:?}", rows[0]);
+}
+
+#[test]
+fn one_invalid_corner_discards_the_whole_primitive() {
+    for invalid in [4, 511] {
+        for corner in 0..3 {
+            let mut indices = [0, 1, 2];
+            indices[corner] = invalid;
+            assert_eq!(exported(pack(indices, 0b101, false)), vec![[0; 3]]);
+        }
+    }
+}
+
+#[test]
+fn a_vertex_without_a_writer_cannot_form_a_triangle() {
+    let draw = |i| exported_with_limits(pack([0, 1, i], 0, false), 64, 32);
+    assert_eq!(draw(31), vec![[0, 1, 31]]);
+    assert_eq!(draw(32), vec![[0; 3]]);
 }

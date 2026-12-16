@@ -63,6 +63,8 @@ pub struct Extras {
     pub compute_derivative_linear: bool,
     /// `VK_KHR_compute_shader_derivatives`, 2x2 group.
     pub compute_derivative_quads: bool,
+    /// Core Vulkan shaderResourceMinLod, enabled in Offered::core_features.
+    pub shader_resource_min_lod: bool,
 }
 
 impl Extras {
@@ -73,6 +75,7 @@ impl Extras {
         let flag = |on: bool, bit: u32| if on { bit } else { 0 };
         s::STATED
             | flag(self.maximal_reconvergence, s::MAXIMAL_RECONVERGENCE)
+            | flag(self.shader_resource_min_lod, s::MIN_LOD)
             | flag(self.quad_control, s::QUAD_CONTROL)
             | flag(self.compute_derivative_linear, s::DERIVATIVES_LINEAR)
             | flag(self.compute_derivative_quads, s::DERIVATIVES_QUADS)
@@ -255,6 +258,7 @@ pub(super) fn query(
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     let on = |b: vk::Bool32| b == vk::TRUE;
     Extras {
+        shader_resource_min_lod: on(query.features.shader_resource_min_lod),
         memory_budget: has(vk::EXT_MEMORY_BUDGET_NAME),
         memory_priority: on(priority.memory_priority),
         pageable_device_local_memory: on(pageable.pageable_device_local_memory)

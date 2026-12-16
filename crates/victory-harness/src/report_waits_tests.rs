@@ -103,3 +103,11 @@ fn short_names_stages_and_the_dual_source_variant() {
     assert_eq!(short(g), "vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353");
     assert_eq!(short(&format!("{g}|dual")), "vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353 dual");
 }
+
+#[test]
+fn finishing_after_the_last_snapshot_also_updates_open_totals() {
+    let log = format!("{LOG}INFO pipeline-wait|made|12000|9|13|CS_Late|hot-pipeline|c|00000000000000ad\n");
+    let w = Waits::parse(&log).unwrap();
+    assert_eq!((w.open_total, w.open_dropped), (1, 20));
+    assert_eq!(w.waits.iter().filter(|w| w.open).count(), 1);
+}

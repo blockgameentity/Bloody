@@ -38,10 +38,21 @@ pub(crate) const TEXBUF_BIT: u32 = 1 << 27;
 /// `victory_vulkan::pipeline::TEXBUF_DWORDS_SHIFT`.
 pub(crate) const TEXBUF_DWORDS_SHIFT: u32 = 24;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the switch is on for `stage` (images are written from compute and pixel programs).
 pub(crate) fn enabled(stage: Stage) -> bool {
-    matches!(stage, Stage::Compute | Stage::Pixel)
-        && std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some_and(|v| v == "1")
+    if !matches!(stage, Stage::Compute | Stage::Pixel) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = FORCE.with(std::cell::Cell::get) {
+        return on;
+    }
+    std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some_and(|v| v == "1")
 }
 
 /// Whether `name` is an access the tagged-texture form applies to: the typed `*_format_*`
@@ -131,13 +142,14 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The tail with a run-time branch on the slot's tag: tagged -> storage image, else plain.
+    /// The slot's tag selects a storage image or the usual buffer conversion.
     pub(super) fn buffer_tail_texbuf(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         table_addr: Address,
         t: &Tail,
+        memory: impl FnOnce(&mut Self, &mut Builder) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let table_u64 = self.base_address(b, inst, table_addr)?;
@@ -167,7 +179,8 @@ impl<'a> Emitter<'a> {
 
         b.label(plain_lbl);
         self.block = plain_lbl;
-        self.buffer_plain_tail(b, inst, t)?;
+        // A non-image slot may still carry a typed buffer format.
+        memory(self, b)?;
         self.flush_and_clear_ssa(b);
         b.branch(merge_at);
 

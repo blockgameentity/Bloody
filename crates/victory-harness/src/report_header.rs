@@ -81,6 +81,7 @@ impl Report {
                 ));
             }
         }
+        lines.extend(self.refusals.lines());
         if let Some(frames) = sample::frame_line(&self.frames) {
             lines.push(format!("frames        {frames}"));
         }
@@ -152,6 +153,24 @@ impl Report {
         }
         if let Some(zero_pass) = &self.zero_pass {
             lines.extend(zero_pass.lines());
+        }
+        if let Some(c) = &self.counters
+            && c.get("store_prefetch.prelinked") != 0
+        {
+            lines.push(format!(
+                "prelink       {} graphics pipelines ready before first use, {} reused, {} of {} entries checked{}",
+                c.get("store_prefetch.prelinked"), c.get("store_prefetch.reused"),
+                c.get("store_prefetch.done"), c.get("store_prefetch.planned"),
+                if c.get("store_prefetch.stopped") != 0 { " (memory limit)" } else { "" },
+            ));
+        }
+        if let Some(c) = &self.counters
+            && c.get("taint.dropped_dispatches") != 0
+        {
+            lines.push(format!(
+                "compute       {} direct drops across the run ({} by policy), {} additional cascaded skips",
+                c.get("taint.dropped_dispatches"), c.get("taint.dropped_by_policy"), c.get("taint.cascaded_dispatches"),
+            ));
         }
         if let Some(p) = &self.pending_at {
             lines.push(p.line(self.blocker.as_ref().map(|b| b.unbound_dispatches)));

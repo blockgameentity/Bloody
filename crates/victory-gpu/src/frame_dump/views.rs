@@ -47,28 +47,46 @@ pub(super) fn wanted(label: &str) -> bool {
     }
 }
 
-/// `(title address of the view's first byte, the view's / resource's full bytes)`.
-fn host_and_full(view: Option<View>) -> (Option<u64>, Option<u64>) {
+/// Use the same SRV/UAV union layout and first element as the stamp. Otherwise a
+/// dump of a subview shows the resource's first words instead of the shader's.
+fn buffer_window(base: u64, total: u64, unordered: bool, d: &[u32]) -> (Option<u64>, Option<u64>) {
+    let (off, sz, _) = crate::list::stamp_view::buffer_view_window(unordered, d, total);
+    (Some(base.wrapping_add(off)), Some(u64::from(sz)))
+}
+
+pub(crate) fn host_and_full(view: Option<View>) -> (Option<u64>, Option<u64>) {
     match view {
         Some(View::Constant(buf, size)) => (Some(buf), Some(u64::from(size))),
-        Some(View::Placed(_, res, d)) => {
+        Some(View::Placed(unordered, res, d)) => {
             let buf = u64::from(d[10]) | (u64::from(d[11]) << 32);
             let total = u64::from(crate::resource::ResourceDesc::from_words(res).buffer_byte_size());
             if res[0] == 1 && d[1] == 1 {
-                let (off, sz, _) = crate::list::stamp_view::buffer_view_window(false, &d, total);
-                (Some(buf.wrapping_add(off)), Some(u64::from(sz)))
+                buffer_window(buf, total, unordered, &d)
             } else {
                 (Some(buf), Some(total))
             }
         }
-        Some(View::Shader(res, _)) | Some(View::Unordered(res, _, _)) => {
-            match crate::resource::buffer_bytes(res as crate::object::This) {
-                Some((p, sz)) => (Some(p as u64), Some(sz)),
-                None => (None, None),
+        Some(View::Shader(res, d)) | Some(View::Unordered(res, _, d)) => {
+            match (crate::resource::buffer_bytes(res as crate::object::This), d) {
+                (Some((p, sz)), Some(d)) if d[1] == 1 => {
+                    buffer_window(p as u64, sz, matches!(view, Some(View::Unordered(..))), &d)
+                }
+                (Some((p, sz)), _) => (Some(p as u64), Some(sz)),
+                (None, _) => (None, None),
             }
         }
         _ => (None, None),
     }
+}
+
+/// Separate the actual format from the stride in a stamped buffer word.
+fn stride_and_code(word: u32) -> (u32, u32) {
+    use victory_vulkan::pipeline::{TEXBUF_BIT, TYPED_FORMAT_HIGH_SHIFT, TYPED_FORMAT_LOW_SHIFT, TYPED_STRIDE_MASK};
+    let kind = (word >> TYPED_FORMAT_HIGH_SHIFT) & 7;
+    if kind == 0 || word & TEXBUF_BIT != 0 {
+        return (word, 0);
+    }
+    (word & TYPED_STRIDE_MASK, (kind << 4) | (word >> TYPED_FORMAT_LOW_SHIFT))
 }
 
 /// `VICTORY_DUMP_CB_WORDS=<n>`: under each non-image view line of a `VICTORY_DUMP_VIEWS` program, the first
@@ -187,7 +205,12 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             let (host, full) = host_and_full(crate::descriptor::view(at));
             let dev = u64::from(w[4]) | (u64::from(w[5]) << 32);
             let room = host.and_then(crate::resource::device_room);
+            let (stride, code) = stride_and_code(w[6]);
+            // archdiff rebuilds word 6 from "stride=", so keep the raw encoding there.
             let mut line = format!("      table{t}+{:#x} slot {i}: len={} stride={} dev={dev:#x}", i * 32, w[3], w[6]);
+            if code != 0 {
+                let _ = write!(line, " element_bytes={stride} code={code}");
+            }
             if let Some(f) = full {
                 let _ = write!(line, " full={f}");
             }
@@ -291,6 +314,18 @@ pub(super) fn for_param(label: &str, off: Option<u64>, tables: &FxHashMap<u64, [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_subviews_use_their_own_first_element_and_count() {
+        let srv = [36, 1, 0, 0, 7, 0, 1025, 0, 0, 0];
+        let uav = [36, 1, 7, 0, 1025, 0, 0, 0, 0, 0];
+        for (unordered, d) in [(false, srv), (true, uav)] {
+            assert_eq!(buffer_window(0x10000, 8192, unordered, &d), (Some(0x1001c), Some(4100)));
+        }
+        assert_eq!(stride_and_code(0x5300_0004), (4, 53));
+        assert_eq!(stride_and_code(64), (64, 0));
+        assert_eq!(stride_and_code(0x0c00_0007), (0x0c00_0007, 0));
+    }
 
     #[test]
     fn the_cb_words_are_printed_once_per_buffer_and_stop_at_the_budget() {

@@ -195,6 +195,7 @@ pub(super) struct PassMdRow {
     summary: crate::target::RgbaSummary,
     format_name: String,
     shaders: String,
+    later_passes: Vec<(usize, String)>,
     png_name: String,
 }
 
@@ -246,6 +247,15 @@ pub(super) fn format_passes_md(frame: u64, rows: &[PassMdRow]) -> String {
             mean[3],
             pass_flags(&row.format_name, &s),
         );
+    }
+    if rows.iter().any(|row| !row.later_passes.is_empty()) {
+        out.push_str("\n## Reused targets\n\nPNGs show end-of-frame contents. The table names the first pass. Later attachments are listed below. A bind alone does not establish a pixel write.\n");
+        for row in rows.iter().filter(|row| !row.later_passes.is_empty()) {
+            let _ = writeln!(out, "\n- #{} `{:#x}`", row.pass_idx, row.addr);
+            for (idx, label) in &row.later_passes {
+                let _ = writeln!(out, "  - #{idx} {}", if label.is_empty() { "no shader recorded" } else { label });
+            }
+        }
     }
     out
 }
@@ -355,9 +365,11 @@ mod tests {
             },
             format_name: "R16G16B16A16_SFLOAT".into(),
             shaders: "vertex:1234(VS_Main)+pixel:5678(PS_DeferredTextured)".into(),
+            later_passes: vec![(12, "pixel:5678(PS_Blit)".into())],
             png_name: "pass-5-2004cb82800.png".into(),
         };
         let md = format_passes_md(18264, &[row]);
+        assert!(md.contains("  - #12 pixel:5678(PS_Blit)"));
         assert!(md.contains("| #5 | `0x2004cb82800` | 2560x1440 | `R16G16B16A16_SFLOAT` |"));
         assert!(md.contains("5.00%"));
         assert!(md.contains("0.000..0.620"));

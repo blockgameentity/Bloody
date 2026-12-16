@@ -380,6 +380,19 @@ pub(super) fn audit_material_chain(
     }
     if let Some((lbl, off, r012)) = post_sample {
         out.push_str(&format!("  POST draw: {lbl} param=+{off} r0={:#x} r1={:#x} r2={:#x}\n", r012[0], r012[1], r012[2]));
+        if r012[0] >= 0x10000 {
+            // Compare the composite's scalar input with the separate r1 image.
+            dump_slot(&mut out, "post.r0", r012[0], 128);
+            let slot = crate::descriptor::view(r012[0].wrapping_add(128));
+            if let (Some(host), Some(16..)) = super::views::host_and_full(slot)
+                && let Some(w) = read_u32s_checked(host, 4)
+            {
+                out.push_str(&format!(
+                    "    post.r0+128@{host:#x}: f32=[{:.6e}, {:.6e}, {:.6e}, {:.6e}]\n",
+                    f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), f32::from_bits(w[3]),
+                ));
+            }
+        }
         if r012[1] >= 0x10000 {
             for o in [0u64, 128, 256, 448, 608, 672, 896, 928, 1024, 1152, 1184, 1216, 1344] {
                 dump_slot(&mut out, "post.r1", r012[1], o);

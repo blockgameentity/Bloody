@@ -77,6 +77,7 @@ pub(crate) fn pre_raster(
     let vertex = spirv_override::apply("vertex", hash, &translation.spirv);
     let spirv_bytes = vertex.len();
     let module = device.shader_module(&vertex)?;
+    super::super::sampler_state::learn_module(&module);
     let flags = victory_vulkan::warm::stage_of(0)?;
     let mut stages = vec![("vertex".to_owned(), hash.to_owned(), kept_bytes(&vertex))];
     let rect = if rects {
@@ -120,6 +121,7 @@ pub(crate) fn pre_raster_mesh(
     let mesh = spirv_override::apply("mesh", hash, &translation.spirv);
     let spirv_bytes = mesh.len();
     let module = device.shader_module(&mesh)?;
+    super::super::sampler_state::learn_module(&module);
     let stage = Stage {
         stage: victory_vulkan::warm::stage_of(6)?,
         module: &module,
@@ -153,6 +155,7 @@ pub(crate) fn fragment(
     let pixel = spirv_override::apply("pixel", hash, &translation.spirv);
     let spirv_bytes = pixel.len();
     let module = device.shader_module(&pixel)?;
+    super::super::sampler_state::learn_module(&module);
     let stage = Stage {
         stage: victory_vulkan::warm::stage_of(1)?,
         module: &module,

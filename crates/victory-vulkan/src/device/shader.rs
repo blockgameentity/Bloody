@@ -29,6 +29,7 @@ pub struct ShaderModule {
 struct Spec {
     entries: Vec<vk::SpecializationMapEntry>,
     data: Vec<u32>,
+    literals: Vec<[u32; 4]>,
     info: vk::SpecializationInfo<'static>,
 }
 
@@ -58,7 +59,10 @@ impl Spec {
             .map(|(i, (id, _))| vk::SpecializationMapEntry { constant_id: *id, offset: (i * 4) as u32, size: 4 })
             .collect::<Vec<_>>();
         let data = values.iter().map(|(_, v)| *v).collect::<Vec<_>>();
-        let mut spec = Box::new(Spec { entries, data, info: vk::SpecializationInfo::default() });
+        // Heap literals were installed by slot_of. Set 1 literals still need their
+        // descriptors populated, including on a binary pipeline cache hit.
+        let literals = if heap { Vec::new() } else { found.iter().map(|e| e.canonical).collect() };
+        let mut spec = Box::new(Spec { entries, data, literals, info: vk::SpecializationInfo::default() });
         spec.info.map_entry_count = spec.entries.len() as u32;
         spec.info.p_map_entries = spec.entries.as_ptr();
         spec.info.data_size = spec.data.len() * 4;
@@ -136,6 +140,11 @@ impl ShaderModule {
         &self.words
     }
 
+    /// Set 1 sampler words recovered from the module, including cached SPIR-V.
+    pub fn literal_samplers(&self) -> &[[u32; 4]] {
+        self.spec.as_ref().map_or(&[], |s| s.literals.as_slice())
+    }
+
     /// The specialization values (`(constant id, value)`) a stage of this module
     /// carries, empty for a module with none. Part of a pipeline's identity: two
     /// pipelines of one SPIR-V with other values are different pipelines.
@@ -197,6 +206,7 @@ mod tests {
         let w = [0x77, 0x88, 0x99, 0xAA];
         let spec = Spec::of(&module(&[(0, false, w), (1, true, [1, 2, 3, 4])])).expect("two entries");
         assert_eq!(spec.entries.len(), 2);
+        assert_eq!(spec.literals, [w, [1, 2, 3, 4]]);
         assert_eq!(spec.info.map_entry_count, 2);
         assert_eq!(spec.info.data_size, 8);
         let dense = victory_shader::sampler_state::DENSE_BASE;

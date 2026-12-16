@@ -97,6 +97,7 @@ pub(crate) struct PassItem {
     fname: String,
     format_bits: i32,
     shaders: String,
+    later_passes: Vec<(usize, String)>,
     pending: PendingPng,
 }
 
@@ -117,6 +118,7 @@ pub(crate) fn begin_passes(device: &Device, dir: &std::path::Path, shown: Option
                 fname,
                 format_bits: meta.format_bits,
                 shaders: meta.shaders,
+                later_passes: meta.later_passes,
                 pending,
             }),
             Err(why) if why.contains("submit lock was busy") => {
@@ -131,9 +133,13 @@ pub(crate) fn begin_passes(device: &Device, dir: &std::path::Path, shown: Option
 
 /// Reads the submitted copies back, writes the PNGs, the log lines and `passes.md`.
 pub(crate) fn finish_passes(items: Vec<PassItem>, dir: &std::path::Path, number: u64) {
+    finish_with_present(items, dir, number, None);
+}
+
+fn finish_with_present(items: Vec<PassItem>, dir: &std::path::Path, number: u64, present: Option<(usize, f64)>) {
     let mut rows = Vec::new();
     for item in items {
-        let PassItem { idx, key, fname, format_bits, shaders, pending } = item;
+        let PassItem { idx, key, fname, format_bits, shaders, later_passes, pending } = item;
         let Ok(s) = pending.finish() else { continue };
         let fmt_bits = if s.format_bits != 0 { s.format_bits } else { format_bits };
         let fmt_name = crate::target::format_name(fmt_bits);
@@ -174,10 +180,14 @@ pub(crate) fn finish_passes(items: Vec<PassItem>, dir: &std::path::Path, number:
             s.min[3],
             s.max[3],
         );
-        rows.push(PassMdRow { pass_idx: idx, addr: key, summary: s, format_name: fmt_name, shaders, png_name: fname });
+        rows.push(PassMdRow { pass_idx: idx, addr: key, summary: s, format_name: fmt_name, shaders, later_passes, png_name: fname });
     }
     if !rows.is_empty() {
-        let _ = std::fs::write(dir.join("passes.md"), format_passes_md(number, &rows));
+        let mut md = format_passes_md(number, &rows);
+        if let Some((key, pct)) = present {
+            md.push_str(&format!("\nPresented RGB {pct:.4}% on `{key:#x}` ([shown.png](shown.png))\n"));
+        }
+        let _ = std::fs::write(dir.join("passes.md"), md);
     }
 }
 
@@ -196,10 +206,24 @@ pub(crate) fn dump_pass_targets_then(
         note_busy(number);
         return false;
     };
+    // A timed dump otherwise excludes the one image the user actually saw.
+    // Never substitute the last UI target when the presented image is gone.
+    let present = shown.and_then(|key| {
+        begin_png(device, &dir.join("shown.png"), Some(key), false).map_err(|why| {
+            tracing::warn!(frame = number, %why, "presented target unavailable for dump");
+        }).ok().map(|png| (key, png))
+    });
     let items = begin_passes(device, dir, shown);
     let dir = dir.to_owned();
     claim.run(move || {
-        finish_passes(items, &dir, number);
+        let summary = present.and_then(|(key, png)| match png.finish_presented() {
+            Ok(s) => Some((key, s.non_zero_pct())),
+            Err(why) => {
+                tracing::warn!(frame = number, %why, "presented image readback failed");
+                None
+            }
+        });
+        finish_with_present(items, &dir, number, summary);
         done();
     });
     true

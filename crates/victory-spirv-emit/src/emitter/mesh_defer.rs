@@ -70,7 +70,6 @@ impl<'a> Emitter<'a> {
         let verts = b.load(u32_, p0);
         let prims = b.load(u32_, p1);
         self.set_mesh_outputs(b, verts, prims);
-        self.mesh_naninit(b, verts, prims);
         self.mesh_probe_compare_sites(b);
         for d in self.mesh_deferred.clone() {
             self.flush_and_clear_ssa(b);

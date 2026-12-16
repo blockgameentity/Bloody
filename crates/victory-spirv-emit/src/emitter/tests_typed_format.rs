@@ -125,6 +125,9 @@ impl Hooks for Host {
         Some(vec![TABLE; 64])
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        if bytes == 4 {
+            assert_eq!(address & 3, 0, "unaligned dword read at {address:#x}");
+        }
         (0..u64::from(bytes)).fold(0, |v, k| v | u64::from(self.memory.get(&(address + k)).copied().unwrap_or(0)) << (8 * k))
     }
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
@@ -441,5 +444,43 @@ fn the_outlined_and_the_per_site_forms_agree() {
                 assert_eq!(outs[0], outs[1], "code {code:#x} op {op:#x} element {element:02x?}");
             }
         }
+    }
+}
+
+#[test]
+fn texture_branch_preserves_indexed_typed_buffer_loads_and_stores() {
+    // The light atlas LUT is R16G16_UINT. Each packed pair occupies four bytes.
+    let mut host = Host::view(0x5300_0004, [0xAA, 0xBB, 0xCC, 0xDD, 0x34, 0x12, 0x78, 0x56]);
+    typed_format::force(Some(true));
+    let emit = |regs, op| super::tests_texbuf::with_switch(true, || {
+        compute_module_with(&program_at(regs, op, 1), 8, layout())
+    });
+    let load = emit([MARK; 4], load_op(2));
+    let store = emit([0x4321, 0x8765, MARK, MARK], store_op(2));
+    typed_format::force(None);
+    assert_ne!(count(&load, Op::ImageRead), 0);
+    assert_ne!(count(&store, Op::ImageWrite), 0);
+    sim::run_hooked(&load, &[], &mut host);
+    assert_eq!(host.word(DATA + OUT), 0x1234);
+    assert_eq!(host.word(DATA + OUT + 4), 0x5678);
+    sim::run_hooked(&store, &[], &mut host);
+    assert_eq!(host.word(DATA + 4), 0x8765_4321);
+    assert_eq!(host.word(DATA), 0xDDCC_BBAA);
+}
+
+#[test]
+fn halfword_view_base_contributes_to_the_typed_field_offset() {
+    // b45 skinned mesh slot 7, R16_UINT at a device address ending in dd2.
+    for direct in [false, true] {
+        super::view_direct::force(Some(direct));
+        for (index, want) in [0x1234, 0x5678, 0x9abc].into_iter().enumerate() {
+            let mut host = Host::view(0x4300_0002, [0xde, 0xad, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a]);
+            host.memory.insert(TABLE + 16, 2);
+            let program = program_at([MARK; 4], load_op(1), index as u32);
+            let module = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program, 8, layout()));
+            sim::run_hooked(&module, &[], &mut host);
+            assert_eq!(host.word(DATA + OUT + 2), want, "index {index} direct {direct}");
+        }
+        super::view_direct::force(None);
     }
 }
