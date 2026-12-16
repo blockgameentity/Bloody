@@ -318,7 +318,9 @@ impl<'a> Emitter<'a> {
         b.branch_conditional(condition, then_at, other_at);
         b.label(then);
         self.block = then;
+        self.hold_mask_words(true);
         self.instruction(b, inst);
+        self.hold_mask_words(false);
         self.flush_and_clear_ssa(b);
         b.branch(merge_at);
         b.label(other);
@@ -329,6 +331,7 @@ impl<'a> Emitter<'a> {
         b.branch(merge_at);
         b.label(merge);
         self.block = merge;
+        self.mask_words_after(b, inst);
     }
 
     /// Runs `inst` in every lane and keeps its vector results only where

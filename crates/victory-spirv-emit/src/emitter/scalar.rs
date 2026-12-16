@@ -41,9 +41,6 @@ impl<'a> Emitter<'a> {
                 Some(operand) => self.scalar_operand(b, inst, *operand),
                 None => b.constant_i32(0),
             };
-            let mask_update = src
-                .first()
-                .and_then(|&first| self.prepare_wave_mask_from_scalar(b, name, dst, a, first, None));
             self.store_i32(b, dst, a);
             if name == "s_wqm_b64"
                 && let Reg::S(code) = dst
@@ -54,7 +51,6 @@ impl<'a> Emitter<'a> {
                 };
                 self.store_i32(b, Reg::S(code.wrapping_add(1)), hi);
             }
-            self.apply_wave_mask_update(b, mask_update);
             return Ok(());
         }
         // `s_addk_i32` / `s_mulk_i32`: the *destination* is the accumulator and
@@ -535,14 +531,11 @@ impl<'a> Emitter<'a> {
                     let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
                     let count = self.wave_count_total(b, count);
                     b.bitcast(i32_, count)
-                } else if let Some(count) = self.bcnt_at_site(b) {
-                    count
                 } else {
                     let c = self.high_dword(b, inst, a_reg);
                     let low = b.bit_count(i32_, a);
                     let high = b.bit_count(i32_, c);
-                    let int_cnt = b.iadd(i32_, low, high);
-                    self.select_wave_mask_bcnt(b, a_reg, int_cnt)
+                    b.iadd(i32_, low, high)
                 }
             }
             // `s_addc_u32` / `s_subb_u32`: the add or subtract with SCC as the
@@ -703,8 +696,6 @@ impl<'a> Emitter<'a> {
             a,
             c: src.get(1).map(|&o| self.scalar_operand(b, inst, o)),
         };
-        let mask_update =
-            self.prepare_wave_mask_from_scalar(b, name, dst, result, a_reg, src.get(1).copied());
         self.store_i32(b, dst, result);
         // 64-bit scalar moves, bitwise ops, and `s_cselect_b64` write both
         // `dst` and `dst + 1` (whether `dst` is `EXEC` or a regular SGPR pair).
@@ -725,7 +716,6 @@ impl<'a> Emitter<'a> {
         if let Some(scc) = super::scalar_scc::scc_of(self, b, name, scc_in, result, wide) {
             self.store_bit(b, Reg::Scc, scc);
         }
-        self.apply_wave_mask_update(b, mask_update);
         Ok(())
     }
 
@@ -885,6 +875,9 @@ impl<'a> Emitter<'a> {
             }
             other => {
                 let reg = super::operands::register_of(other);
+                if let Some(word) = self.mask_word_of(reg) {
+                    return word;
+                }
                 let value = inst.read(reg);
                 match value.and_then(|v| self.load_i32(b, v)) {
                     Some(id) => id,

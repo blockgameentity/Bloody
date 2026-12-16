@@ -23,6 +23,7 @@ impl<'a> Emitter<'a> {
         let block = self.ir.blocks[i].clone();
         self.lds_barrier_on_block_enter(b, i);
         // The phis: one store per edge from each predecessor.
+        self.mask_words_at_phis(true);
         for phi in &block.phis {
             let args: Vec<(usize, Value)> = block
                 .preds
@@ -44,6 +45,7 @@ impl<'a> Emitter<'a> {
                 self.store_i32(b, reg, value);
             }
         }
+        self.mask_words_at_phis(false);
         // A phi that a lane condition tests is captured as the block starts.
         let made: Vec<_> = block.phis.iter().map(|p| (p.reg, p.value)).collect();
         self.capture_atoms(b, &made);
@@ -110,6 +112,7 @@ impl<'a> Emitter<'a> {
         if self.udiv_instruction(b) {
             return;
         }
+        self.mask_words_before(b, inst);
         let result = match &inst.fields {
             // The transcendental and three-input families have no core
             // opcode, so they are dispatched before the arithmetic arms.
@@ -126,6 +129,7 @@ impl<'a> Emitter<'a> {
             | Fields::Ds { .. } => self.memory(b, inst),
             Fields::Vintrp { .. } => self.interp(b, inst),
         };
+        self.mask_words_after(b, inst);
         self.probe_after(b, inst);
         // Two nested `if`s rather than a let-chain: `self.gap.is_none()`
         // borrows immutably while the body assigns through it.

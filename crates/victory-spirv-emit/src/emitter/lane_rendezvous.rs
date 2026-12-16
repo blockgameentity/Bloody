@@ -252,6 +252,19 @@ impl Emitter<'_> {
         }
     }
 
+    /// The other half's word of a mask, `None` where the halves cannot meet (a recorded hazard).
+    pub(crate) fn wave_other_word(&mut self, b: &mut Builder, own: Id) -> Option<Id> {
+        if !self.can_exchange() {
+            self.split_hazard("lane-count", false);
+            return None;
+        }
+        let u32_ = self.types.u32_;
+        let (index, _, _) = self.wave_slots(b)?;
+        let c32 = b.constant_u32(32);
+        let partner = b.bitwise_xor(u32_, index, c32);
+        self.wave_exchange(b, [own, own], partner).map(|[other, _]| other)
+    }
+
     /// `s_ff1_i32_b64 s, exec` of the console wave: `own` is this half's first active lane as a
     /// console lane (`0..63`, -1 when the half has none). The answer is the lower half's when
     /// it has one, else the upper half's. Each half alone answered its own first lane, so the
@@ -358,7 +371,7 @@ impl Emitter<'_> {
             return true;
         }
         inst.name().starts_with("v_cmp_")
-            && matches!(v.dst, Some(Operand::Scalar { code, .. }) if self.wave_mask_tracks(code))
+            && matches!(v.dst, Some(Operand::Scalar { code, .. }) if self.keeps_mask_words(inst, code))
     }
 
     /// A collective instruction's vector result for the lanes that are active,

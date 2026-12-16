@@ -122,3 +122,25 @@ fn the_mode_drops_the_magnitude_test_of_each_legacy_operand() {
     assert_eq!(fabs_count(&nv) - fabs_count(&radv), 2, "one FAbs per operand");
     assert!(radv.len() < nv.len() + 16, "the mode costs no more than its declarations");
 }
+
+/// A device offering `shaderSignedZeroInfNanPreserveFloat32` (the RTX 4090 does) gets the mode and its
+/// capability, and the module validates; one that does not gets neither.
+#[test]
+fn a_device_that_keeps_nan_and_inf_declares_it() {
+    let declares = |words: &[u32]| {
+        let all = instructions(words);
+        let mode = all.iter().any(|&(op, rest)| {
+            op == OP_EXECUTION_MODE
+                && rest.get(1) == Some(&(ExecutionMode::SignedZeroInfNanPreserve as u32))
+                && rest.get(2) == Some(&32)
+        });
+        let cap = all.iter().any(|&(op, rest)| op == OP_CAPABILITY && rest == [Capability::SignedZeroInfNanPreserve as u32]);
+        mode && cap
+    };
+    let code = legacy_mul(1.0f32.to_bits(), 2.0f32.to_bits());
+    let (with, got) = translate(&code, NVIDIA | support::INFNAN32);
+    assert!(declares(&with));
+    assert_eq!(got, 2.0f32.to_bits());
+    let (without, _) = translate(&code, NVIDIA);
+    assert!(!declares(&without));
+}

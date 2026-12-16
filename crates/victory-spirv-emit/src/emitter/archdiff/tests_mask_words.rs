@@ -1,0 +1,173 @@
+//! Lane masks read as data (`emitter::mask_words`) against the console reference (`wg::compare`).
+//!
+//! Each program switches lanes 0-4 off (the old translation answered lane 0, a count of one or the
+//! lane's own SCC) and puts what it read into `v3` of every lane.
+
+use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+
+use super::wg::{self, WgVerdict};
+
+const VCC: u32 = 106;
+const EXEC: u32 = 126;
+fn int(n: u32) -> u32 {
+    128 + n
+}
+fn sop1(op: u32, dst: u32, src: u32) -> u32 {
+    0xBE80_0000 | dst << 16 | op << 8 | src
+}
+fn sop2(op: u32, dst: u32, a: u32, b: u32) -> u32 {
+    0x8000_0000 | op << 23 | dst << 16 | b << 8 | a
+}
+fn vopc(op: u32, src0: u32, v: u32) -> u32 {
+    0x7C00_0000 | op << 17 | v << 9 | src0
+}
+fn mov(dst: u32, src: u32) -> u32 {
+    0x7E00_0000 | dst << 17 | 1 << 9 | src
+}
+const LT: u32 = 0xC1;
+const GT: u32 = 0xC4;
+const CMPX_EQ: u32 = 0xD2;
+const END: u32 = 0xBF81_0000;
+
+/// The mask opcodes of one wave width.
+struct Ops {
+    mov: u32,
+    and_save: u32,
+    ff1: u32,
+    bcnt: u32,
+    and: u32,
+    or: u32,
+    xor: u32,
+}
+const W32: Ops = Ops { mov: 0x03, and_save: 0x3C, ff1: 0x13, bcnt: 0x0F, and: 0x0E, or: 0x10, xor: 0x12 };
+const W64: Ops = Ops { mov: 0x04, and_save: 0x24, ff1: 0x14, bcnt: 0x10, and: 0x0F, or: 0x11, xor: 0x13 };
+
+fn make(words: &[u32], wave64: bool) -> NativeProgram {
+    NativeProgram {
+        float_mode: None,
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [if wave64 { 64 } else { 32 }, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn programs(o: &Ops) -> Vec<(&'static str, Vec<u32>)> {
+    vec![
+        // WaveIsFirstLane's election: the first lane of EXEC.
+        (
+            "first lane of exec",
+            vec![vopc(LT, int(4), 0), sop1(o.and_save, 8, VCC), sop1(o.ff1, 2, EXEC), sop1(o.mov, EXEC, 8), mov(3, 2), END],
+        ),
+        // A waterfall's: the first lane left in a saved mask, then that lane's value.
+        (
+            "first lane of a saved mask, read",
+            vec![
+                vopc(LT, int(4), 0),
+                sop2(o.and, 4, VCC, EXEC),
+                sop1(o.ff1, 2, 4),
+                0xD760_0003,
+                2 << 9 | 256, // v_readlane_b32 s3, v0, s2
+                mov(3, 3),
+                END,
+            ],
+        ),
+        // `if (WaveIsFirstLane()) n = WaveActiveCountBits(true)`, in lane 5 alone.
+        (
+            "count of a saved exec in one lane",
+            vec![
+                mov(3, int(0)),
+                vopc(LT, int(4), 0),
+                sop1(o.and_save, 8, VCC),
+                sop1(o.mov, 4, EXEC),
+                vopc(CMPX_EQ, int(5), 0),
+                0xBF88_0002, // s_cbranch_execz +2
+                sop1(o.bcnt, 2, 4),
+                mov(3, 2),
+                sop1(o.mov, EXEC, 8),
+                END,
+            ],
+        ),
+        // A mask operation's SCC picks a value: "some lane", the same in all.
+        (
+            "scc of a mask as data",
+            vec![vopc(LT, int(4), 0), sop2(o.and, 4, VCC, EXEC), sop2(0x0A, 2, int(7), int(3)), mov(3, 2), END],
+        ),
+        // Two masks combined, then counted: lanes 5..20 of either kind.
+        (
+            "count of combined masks",
+            vec![
+                vopc(LT, int(4), 0),
+                sop1(o.mov, 4, VCC),
+                vopc(GT, int(20), 0),
+                sop2(o.and, 4, 4, VCC),
+                sop2(o.xor, 4, 4, EXEC),
+                sop1(o.bcnt, 2, 4),
+                mov(3, 2),
+                END,
+            ],
+        ),
+        // A mask through a join: kept across the block's phis.
+        (
+            "count after a branch",
+            vec![
+                vopc(LT, int(4), 0),
+                sop1(o.mov, 4, VCC),
+                vopc(GT, int(20), 0),
+                sop1(o.and_save, 8, VCC),
+                0xBF88_0002, // s_cbranch_execz +2
+                sop2(o.or, 4, 4, EXEC),
+                mov(1, int(1)),
+                sop1(o.mov, EXEC, 8),
+                sop1(o.bcnt, 2, 4),
+                mov(3, 2),
+                END,
+            ],
+        ),
+        // A scalar word written inside a region that lanes outside EXEC skip, read by all.
+        (
+            "scalar word of a skipped region",
+            vec![
+                sop1(W32.mov, 2, int(9)),
+                vopc(GT, int(20), 0),
+                sop1(o.and_save, 8, VCC),
+                0xBF88_0002, // s_cbranch_execz +2
+                sop1(W32.mov, 2, int(33)),
+                mov(1, int(1)),
+                sop1(o.mov, EXEC, 8),
+                mov(3, 2),
+                END,
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn masks_read_as_data_are_the_waves() {
+    // SAFETY: nextest runs each test in its own process; this test is single-threaded.
+    unsafe { std::env::set_var("ARCHDIFF_NO_UB", "1") };
+    // How a mask is stored (the lane's own bit, not the wave's word) is not its value: `v3` is.
+    // SAFETY: as above.
+    unsafe { std::env::set_var("ARCHDIFF_IGNORE", "S4,S5,Scc") };
+    let mut bad = Vec::new();
+    for (ops, wave64, hosts) in [(&W32, false, &[32u32][..]), (&W64, true, &[32, 64][..])] {
+        for (what, words) in programs(ops) {
+            let program = make(&words, wave64);
+            for &host in hosts {
+                let m = victory_shader::emit::with_host_max_wave(host, || crate::driver::translate_program(&program)).expect("translates");
+                if let Some(reason) = crate::validate::validate(&m.spirv).reason() {
+                    bad.push(format!("{what}: spirv-val: {reason}"));
+                }
+                let v = wg::compare(&program, 7, host, None);
+                println!("wave64 {wave64} host {host} {what}: {v:?}");
+                if !matches!(v, WgVerdict::Match { registers: 1.., .. }) {
+                    bad.push(format!("wave64 {wave64} host {host} {what}: {v:?}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

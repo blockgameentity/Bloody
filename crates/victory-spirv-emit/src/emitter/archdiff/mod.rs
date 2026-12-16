@@ -115,6 +115,8 @@ mod tests_tile_groups;
 mod tests_material_masks;
 mod tests_lightatlas;
 #[cfg(test)]
+mod tests_mask_words;
+#[cfg(test)]
 mod tests_lightatlas_pre;
 mod tests_readfirst_mov;
 mod tests_untagged_probe;

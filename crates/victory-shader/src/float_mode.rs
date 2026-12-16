@@ -97,11 +97,15 @@ pub mod support {
     pub const INDEPENDENT_32: u32 = 1 << 6;
     /// `denormBehaviorIndependence`: `ALL` (every width on its own).
     pub const INDEPENDENT_ALL: u32 = 1 << 7;
+    /// `shaderSignedZeroInfNanPreserveFloat16/32/64`.
+    pub const INFNAN16: u32 = 1 << 8;
+    pub const INFNAN32: u32 = 1 << 9;
+    pub const INFNAN64: u32 = 1 << 10;
     /// Set whenever a backend stated the support, so "stated: nothing" differs
     /// from "never stated".
     pub const STATED: u32 = 1 << 31;
     /// An AMD-like device (RADV on RDNA2, the Steam Deck): every mode, 16 and 64 sharing one.
-    pub const RADV_LIKE: u32 = STATED | FTZ16 | FTZ32 | FTZ64 | PRESERVE16 | PRESERVE32 | PRESERVE64 | INDEPENDENT_32;
+    pub const RADV_LIKE: u32 = STATED | FTZ16 | FTZ32 | FTZ64 | PRESERVE16 | PRESERVE32 | PRESERVE64 | INDEPENDENT_32 | INFNAN16 | INFNAN32 | INFNAN64;
 }
 
 /// The execution modes a module declares: `(execution mode, bit width)`.

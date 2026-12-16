@@ -352,6 +352,8 @@ pub enum Capability {
     /// `SPV_KHR_float_controls` (core in SPIR-V 1.4): the denormal execution modes.
     DenormPreserve = 4464,
     DenormFlushToZero = 4465,
+    /// `SPV_KHR_float_controls`: NaN, infinity and the sign of zero kept (no fast-math folds).
+    SignedZeroInfNanPreserve = 4466,
     /// `SPV_KHR_quad_control`: `QuadDerivativesKHR` / `RequireFullQuadsKHR`, `OpGroupNonUniformQuadAllKHR`.
     QuadControlKHR = 5087,
     /// `SPV_KHR_compute_shader_derivatives`: `DerivativeGroupLinearKHR`.
@@ -429,6 +431,8 @@ pub enum ExecutionMode {
     /// to zero (the literal is the width).
     DenormPreserve = 4459,
     DenormFlushToZero = 4460,
+    /// `SPV_KHR_float_controls`: NaN, infinity and signed zero of one bit width kept as IEEE says.
+    SignedZeroInfNanPreserve = 4461,
     /// `SPV_KHR_quad_control` (the derivative group is the quad / helper lanes spawned so every quad is full).
     QuadDerivativesKHR = 5088,
     RequireFullQuadsKHR = 5089,

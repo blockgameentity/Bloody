@@ -493,8 +493,10 @@ fn s_bcnt1_on_saved_exec_uses_pre_narrowed_ballot() {
     if let Some(error) = validate(&module) {
         panic!("s_bcnt1 on saved exec failed spirv-val: {error}");
     }
+    // The wave's word is balloted once where the mask is written (`mask_words.rs`) and
+    // counted by its two dwords.
     assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
-    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+    assert_eq!(count(&module, Op::BitCount), 2);
 }
 
 /// `v_cmp_ne_u32 vcc, 0, v0` followed by `s_bcnt1_i32_b64 s46, vcc` (used by
@@ -514,8 +516,10 @@ fn s_bcnt1_on_v_cmp_vcc_uses_subgroup_ballot() {
     if let Some(error) = validate(&module) {
         panic!("s_bcnt1 on v_cmp vcc failed spirv-val: {error}");
     }
+    // The wave's word is balloted once where the mask is written (`mask_words.rs`) and
+    // counted by its two dwords.
     assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
-    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+    assert_eq!(count(&module, Op::BitCount), 2);
 }
 
 /// An `s_load_dwordx8` emits a single `guarded_load_8` helper call (one
@@ -553,3 +557,4 @@ fn s_load_dwordx8_uses_single_guarded_load_8_call() {
     // 1 call to `guarded_load_8` in main + 1 call to `ptr_check_admits` + 1 call to `ptr_check_refused` = 3.
     assert_eq!(count(&on, Op::FunctionCall), 3);
 }
+

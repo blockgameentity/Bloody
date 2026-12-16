@@ -211,7 +211,7 @@ impl<'a> Emitter<'a> {
         // because a register holds bits: no arm has to remember.
         let value = self.to_dword(b, value);
         self.ssa_cache.set_dirty(reg, value);
-        self.clear_wave_mask(b, reg);
+        self.clear_mask_words(b, reg);
     }
 
     /// `value` as an `i32` dword: bitcast when its result type is another

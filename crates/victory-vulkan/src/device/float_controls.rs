@@ -28,6 +28,9 @@ pub fn bits_of(p: &vk::PhysicalDeviceVulkan12Properties<'_>) -> u32 {
         | flag(p.shader_denorm_preserve_float16, support::PRESERVE16)
         | flag(p.shader_denorm_preserve_float32, support::PRESERVE32)
         | flag(p.shader_denorm_preserve_float64, support::PRESERVE64)
+        | flag(p.shader_signed_zero_inf_nan_preserve_float16, support::INFNAN16)
+        | flag(p.shader_signed_zero_inf_nan_preserve_float32, support::INFNAN32)
+        | flag(p.shader_signed_zero_inf_nan_preserve_float64, support::INFNAN64)
 }
 
 /// The support bits of `physical`, queried from the driver.
@@ -130,6 +133,9 @@ mod tests {
             shader_denorm_preserve_float16: vk::TRUE,
             shader_denorm_preserve_float32: vk::TRUE,
             shader_denorm_preserve_float64: vk::TRUE,
+            shader_signed_zero_inf_nan_preserve_float16: vk::TRUE,
+            shader_signed_zero_inf_nan_preserve_float32: vk::TRUE,
+            shader_signed_zero_inf_nan_preserve_float64: vk::TRUE,
             ..Default::default()
         };
         assert_eq!(bits_of(&p), support::RADV_LIKE);

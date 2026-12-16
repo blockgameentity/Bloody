@@ -101,6 +101,44 @@ fn exchange_sites(p: &Program, _io: &Io) -> Vec<(usize, usize)> {
 /// The per-lane form of `p` for the exact plan (`lane_exact::exact_wanted`), or the plain
 /// one when the plan does not apply.
 pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> Result<Structured, ShaderError> {
+    let st = planned_structure(program, p, io)?;
+    Ok(if super::whole_wave::enabled() { fresh_scalars(program, p, st) } else { st })
+}
+
+/// `st` with the regions entered by every lane whose scalar writes a lane that skipped them goes on
+/// to use ([`structure::stale`]): the console's scalar code runs for the wave. The wave's own test
+/// skips such a region (`whole_wave.rs`). In the exact plan that test is an exchange, legal at a uniform
+/// point only; elsewhere the region is always entered.
+fn fresh_scalars(program: &NativeProgram, p: &Program, st: Structured) -> Structured {
+    let words = super::mask_words::read_as_words(p, &st);
+    let stale = structure::stale::stale_skips(p, &st, &|v| words.contains(&v));
+    if stale.is_empty() {
+        return st;
+    }
+    let mut wave: Vec<bool> = (0..p.blocks.len()).map(|b| st.wave_skips.contains_key(&b)).collect();
+    let mut enter: Vec<bool> = (0..p.blocks.len())
+        .map(|b| {
+            structure::mask_skip(p, b)
+                && matches!(st.exits[b], victory_shader::structure::LaneExit::Branch { when: structure::Bool::FALSE, .. })
+        })
+        .collect();
+    let exact = super::lane_exact::exact_wanted(program, p);
+    let uniform = if exact && !super::lane_exact::several_waves(program) {
+        LaneXchg::analyze_exact(program, p, &st, 0, false).uniform
+    } else {
+        Vec::new()
+    };
+    for s in &stale {
+        let by_wave = !exact || uniform.get(s.block).copied().unwrap_or(false);
+        wave[s.block] = by_wave;
+        enter[s.block] = !by_wave;
+    }
+    // Lane conditions too large with the regions entered: the per-lane skips, as before.
+    structure::structure_plan(p, enter, wave).unwrap_or(st)
+}
+
+/// The exact plan's structure before [`fresh_scalars`].
+fn planned_structure(program: &NativeProgram, p: &Program, io: &Io) -> Result<Structured, ShaderError> {
     if !super::lane_exact::exact_wanted(program, p) {
         // A region switching to whole-wave mode is skipped by the wave, not per lane (`whole_wave.rs`).
         let wave_skip = super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip;

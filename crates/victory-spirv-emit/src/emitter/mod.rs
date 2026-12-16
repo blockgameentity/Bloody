@@ -20,7 +20,6 @@
 //! shader either translates or says which instruction stopped it, so a gap
 //! can never render wrongly in silence.
 
-mod bcnt_site;
 mod bitops;
 pub(crate) mod inline_auto;
 pub(crate) mod inline_loops;
@@ -141,6 +140,7 @@ mod tests_counted_views;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
+mod mask_words;
 mod masks;
 mod memory;
 mod addr_cache;
@@ -621,11 +621,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) heap_img: Option<heap_image::HeapImg>,
     /// Buffer descriptors control flow chooses between table slots.
     pub(crate) merged_slots: merged_slot::MergedSlots,
-    /// Shadow `(popcnt, is_wave_mask)` tracking for SGPR pairs read by
-    /// `s_bcnt1_i32_b64` ([`masks::WaveMaskBcnt`]).
-    pub(crate) wave_mask_bcnt: masks::WaveMaskBcnt,
-    /// Counts made where they stand ([`bcnt_site`]), by `(block, instruction)`.
-    pub(crate) bcnt_sites: victory_spirv::det::HashSet<(usize, usize)>,
+    /// Lane masks read as data ([`mask_words`]).
+    pub(crate) mask_words: mask_words::MaskWords,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
     pub(crate) ssa_cache: registers::SsaCache,
     /// What is known of each float value (`finite`).
@@ -824,8 +821,7 @@ impl<'a> Emitter<'a> {
             },
             heap_img: None,
             merged_slots: merged_slot::MergedSlots::collect(ir, res),
-            wave_mask_bcnt: masks::WaveMaskBcnt::from_program(ir),
-            bcnt_sites: Default::default(),
+            mask_words: Default::default(),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             smem_ids: Vec::new(),
@@ -1267,8 +1263,8 @@ impl<'a> Emitter<'a> {
         self.decls_at = Some(b.function_len());
         self.init_addr_vars(b);
         self.init_hi_lane_spills(b);
-        self.plan_bcnt_sites();
-        self.init_wave_mask_bcnt(b);
+        self.plan_mask_words();
+        self.init_mask_words(b);
         self.init_lane_rendezvous(b);
         self.init_exact_banks(b);
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one

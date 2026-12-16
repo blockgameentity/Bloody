@@ -22,6 +22,9 @@
 //! the halves' counts exchanged), elsewhere it stays entered.
 //! `VICTORY_WHOLE_WAVE_SKIP=0` = all of the old behaviour (keyed).
 //!
+//! The same wave test stands where a region only writes a scalar word that lanes outside EXEC use
+//! after it (`exact_regions::fresh_scalars`).
+//!
 //! Where the wave's answer cannot be formed, each half decides alone: a split wave64
 //! with no exchange (recorded as a `lane-count` split hazard; the opt-in rendezvous
 //! answers for the wave), and the per-lane state machine, where invocations are not
@@ -102,7 +105,10 @@ impl Emitter<'_> {
             let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
             let count = self.wave_count_total(b, count);
             let zero = b.constant_u32(0);
-            b.iequal(bool_, count, zero)
+            let none = b.iequal(bool_, count, zero);
+            // A helper invocation may be left out of a ballot; it enters with its own quad.
+            let away = b.logical_not(bool_, mine);
+            b.logical_and(bool_, none, away)
         };
         let var = self.wave_none_var(b, block);
         b.store(var, none);

@@ -203,6 +203,9 @@ impl<'a> Emitter<'a> {
             Reg::S(code) => Reg::S(code.wrapping_add(1)),
             other => other,
         };
+        if let Some(word) = self.mask_word_of(next) {
+            return word;
+        }
         match inst.read(next).and_then(|v| self.load_i32(b, v)) {
             Some(id) => id,
             None => b.constant_i32(0),
