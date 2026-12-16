@@ -147,6 +147,10 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
   - **Cache folder:** the device's SPIR-V feature bits and the interlock bit are part of the SPIR-V cache folder name
     (`-sf<hex>`, `-il`). A new driver or GPU means a cold warm.
   - **Warming:**
+    - **`scripts/warmd` must run with the load's own `VICTORY_CACHE_DIR`, `VICTORY_PIPELINE_STORE` and
+      `VICTORY_RAYTRACING`** (2026-12-16: a warm into the config's `~/gta6/cache` left the load on
+      `~/.cache/victory/cache` with 788 queued, 114k null binds and a black world). With them it takes 7 min
+      after a translator change (`WARMD_JOBS=28 WARMD_MAX=22G WARMD_RAMP_MIB=384`: 25-28 compiles at once).
     - `scripts/warmd` ignores keyed opt-in switches ("up to date"). A non-default keyed switch needs
       `--ab-live ... --ab-warm-only` inside `scripts/heavy scripts/shell`.
     - A/B top-up warms now run one translate thread per 768 MiB of the ceiling (26 at 20 GiB).
