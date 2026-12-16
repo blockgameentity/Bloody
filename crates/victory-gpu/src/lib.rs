@@ -115,6 +115,7 @@ pub mod screenshot;
 mod settled;
 mod settled_movie;
 mod skin_alloc;
+mod skin_order;
 mod value_hold;
 pub use settled_movie::set_skip_all_movies;
 pub mod target;

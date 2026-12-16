@@ -29,7 +29,10 @@ fn hold_limit() -> Duration {
 }
 
 /// How long a present waits for its queue's backlog (then presents anyway).
-const PRESENT_WAIT: Duration = Duration::from_millis(100);
+fn present_wait() -> Duration {
+    // In-list holds keep most of a frame in the backlog; a frame is hundreds of ms of GPU today.
+    Duration::from_millis(if crate::list::value_wait_hold() { 2000 } else { 100 })
+}
 
 /// Holds open now (read without the lock by the fence hooks).
 static HOLDING: AtomicU64 = AtomicU64::new(0);
@@ -173,7 +176,7 @@ impl<P: Send + 'static> Live<P> {
         let mut st = self.state.lock();
         if st.model.busy(queue) {
             PRESENT_WAITS.fetch_add(1, Relaxed);
-            let deadline = Instant::now() + PRESENT_WAIT;
+            let deadline = Instant::now() + present_wait();
             while st.model.busy(queue) {
                 if self.drained.wait_until(&mut st, deadline).timed_out() {
                     PRESENT_TIMEOUTS.fetch_add(1, Relaxed);

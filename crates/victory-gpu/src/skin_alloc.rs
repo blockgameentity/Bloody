@@ -36,6 +36,7 @@ fn hashes() -> Option<&'static HashSet<String>> {
             return None;
         }
         crate::counters::register_provider(fields);
+        crate::counters::register_provider(crate::skin_order::fields);
         let list = std::env::var("VICTORY_SKIN_ALLOC_HASHES").unwrap_or_else(|_| DEFAULT_HASHES.into());
         tracing::warn!("VICTORY_SKIN_ALLOC=1: ped skinning output ranges are read at every dispatch (diagnostics)");
         Some(list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
@@ -45,6 +46,7 @@ fn hashes() -> Option<&'static HashSet<String>> {
 
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static UNREAD: AtomicU64 = AtomicU64::new(0);
+static UNREAD_DRAWS: AtomicU64 = AtomicU64::new(0);
 static OVERLAPS: AtomicU64 = AtomicU64::new(0);
 static SAME_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Same-frame overlaps of two different ranges (not the same job recorded twice).
@@ -52,13 +54,13 @@ static SAME_FRAME_OTHER: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    for (name, n) in [("dispatches", &DISPATCHES), ("unread", &UNREAD), ("overlaps", &OVERLAPS), ("overlaps_same_frame", &SAME_FRAME), ("overlaps_same_frame_other", &SAME_FRAME_OTHER)] {
+    for (name, n) in [("dispatches", &DISPATCHES), ("unread", &UNREAD), ("unread_draws", &UNREAD_DRAWS), ("overlaps", &OVERLAPS), ("overlaps_same_frame", &SAME_FRAME), ("overlaps_same_frame_other", &SAME_FRAME_OTHER)] {
         out.push((format!("skin_alloc.{name}"), n.load(Relaxed)));
     }
 }
 
 /// The skinning program bound on each list (others are not kept).
-static BOUND: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+static BOUND: Mutex<Option<HashMap<usize, (String, bool)>>> = Mutex::new(None);
 
 struct Range {
     buffer: String,
@@ -81,13 +83,13 @@ pub(crate) fn on_present() {
     }
 }
 
-/// A compute program was bound on `list`.
-pub(crate) fn set_pipeline(list: usize, hash: &str) {
+/// A compute program was bound on `list` (`ready`: with a pipeline).
+pub(crate) fn set_pipeline(list: usize, hash: &str, ready: bool) {
     let Some(set) = hashes() else { return };
     let mut bound = BOUND.lock();
     let map = bound.get_or_insert_with(HashMap::new);
     if set.contains(hash) {
-        map.insert(list, hash.to_owned());
+        map.insert(list, (hash.to_owned(), ready));
     } else {
         map.remove(&list);
     }
@@ -131,7 +133,7 @@ pub(crate) fn on_dispatch(list: usize) {
     if hashes().is_none() {
         return;
     }
-    let Some(hash) = BOUND.lock().as_ref().and_then(|m| m.get(&list).cloned()) else { return };
+    let Some((hash, ran)) = BOUND.lock().as_ref().and_then(|m| m.get(&list).cloned()) else { return };
     let seq = DISPATCHES.fetch_add(1, Relaxed) + 1;
     let params = crate::list::roots::parameters_of(list as crate::object::This, true);
     let param = |slot: u32| params.iter().find(|p| p.0 == slot).map(|p| p.1);
@@ -140,10 +142,10 @@ pub(crate) fn on_dispatch(list: usize) {
         let crate::descriptor::View::Constant(cbv, _) = crate::descriptor::view(t1 + 0x100)? else { return None };
         let rec = words::<4>(cbv + 0x30)?;
         let (job, count) = (rec[1], rec[2]);
-        let out = output(t0 + if job >> 24 & 3 == 0 { 0x300 } else { 0x320 })?;
-        Some((job, count, out))
+        let at = t0 + if job >> 24 & 3 == 0 { 0x300 } else { 0x320 };
+        Some((job, count, output(at)?, crate::frame_dump::host_and_full(crate::descriptor::view(at)).0))
     })();
-    let Some((job, count, (buffer, base))) = read else {
+    let Some((job, count, (buffer, base), host)) = read else {
         let n = UNREAD.fetch_add(1, Relaxed) + 1;
         if n <= 8 {
             let at = |slot: u32, off: u64| param(slot).map(|t| (crate::descriptor::view(t + off), crate::descriptor::record_at(t + off)));
@@ -171,6 +173,10 @@ pub(crate) fn on_dispatch(list: usize) {
     let present = PRESENTS.load(Relaxed);
     let mut tag = [0u8; 8];
     tag.copy_from_slice(&hash.as_bytes()[..8]);
+    if let Some(host) = host {
+        let at = host + (start - base);
+        crate::skin_order::record(list, crate::skin_order::Event::Write { start: at, end: at + (end - start), count, hash: tag, present, ran });
+    }
     let me = Range { buffer: buffer.clone(), start, end, seq, present, list, hash: tag, job, count };
     if seq <= 24 {
         tracing::info!(seq, hash, buffer, job = format_args!("{job:#010x}"), count, start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), "skin alloc");
@@ -207,4 +213,31 @@ pub(crate) fn on_dispatch(list: usize) {
         ranges.pop_front();
     }
     ranges.push_back(me);
+}
+
+/// A draw was recorded on `list`: a pre-skinned ped draw notes the allocation it reads
+/// (`crate::skin_order`). The draw record is root table 1, descriptor 0; word +84 selects.
+pub(crate) fn on_draw(this: crate::object::This) {
+    if hashes().is_none() {
+        return;
+    }
+    let state = crate::pipeline::draw_state::snapshot(this);
+    let Some((_, shaders)) = state.bind.as_ref() else { return };
+    if !shaders.iter().any(|s| victory_shaders::names::label(s.hash()).contains("PreSkin")) {
+        return;
+    }
+    let params = crate::list::roots::parameters_in(this, false);
+    let param = |slot: u32| params.iter().find(|p| p.0 == slot).map(|p| p.1);
+    let host = |at: u64| crate::frame_dump::host_and_full(crate::descriptor::view(at)).0;
+    let start = (|| {
+        let word = words::<1>(host(param(1)?)? + 84)?[0];
+        let slot = if word & 0x0300_0000 == 0 { 33 } else { 84 };
+        Some(host(param(0)? + slot * 32)? + (u64::from(word & 0x00ff_ffff) << 4))
+    })();
+    match start {
+        Some(start) => crate::skin_order::record(this as usize, crate::skin_order::Event::Read { start, present: PRESENTS.load(Relaxed) }),
+        None => {
+            UNREAD_DRAWS.fetch_add(1, Relaxed);
+        }
+    }
 }

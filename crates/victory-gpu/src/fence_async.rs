@@ -1,5 +1,5 @@
-//! `VICTORY_FENCE_ASYNC=1` (off by default on one lane, on by default with the
-//! async compute lane; `=0` forces it off): a queue's `Signal` is told to the
+//! `VICTORY_FENCE_ASYNC` (on by default with `VICTORY_VALUE_WAIT_HOLD`, itself on by default, and
+//! with the async compute lane; `=0` forces it off): a queue's `Signal` is told to the
 //! title when the GPU has passed the work before it, without blocking the call.
 //! "The work before it" is the signal's point (`crate::record::xqueue`): the
 //! queue's own submissions and what it waited for, on each lane.
@@ -82,7 +82,8 @@ fn push(due: Due) {
 }
 
 /// Whether queue `Signal`s are told late: `VICTORY_FENCE_ASYNC=1`, or, unless
-/// it is `0`, whenever the async compute lane is running (two lanes in flight:
+/// it is `0`, whenever submissions are held for in-list waits (`crate::value_hold`: the title counts
+/// on its labels and fences to recycle the skinning output and other rings) or the async compute lane is running (two lanes in flight:
 /// the one-in-flight slot wait no longer keeps the title off memory the other
 /// lane still reads).
 pub(crate) fn wanted() -> bool {
@@ -99,7 +100,7 @@ pub(crate) fn wanted() -> bool {
     if crate::overlap::policy().fence_async {
         return true;
     }
-    env.unwrap_or_else(|| crate::record::shared_if_open().is_some_and(|s| s.has_async_compute()))
+    env.unwrap_or_else(|| crate::list::value_wait_hold() || crate::record::shared_if_open().is_some_and(|s| s.has_async_compute()))
 }
 
 /// Queues `fence := value` until the GPU has passed `point` (the signal's work
@@ -173,10 +174,14 @@ pub(crate) fn submitted(queue: usize, lists: &[crate::object::This]) {
         return;
     }
     let point = crate::record::shared_if_open().and_then(|s| s.xq().position(queue));
-    let Some([graphics, compute]) = point else {
-        write_now(writes);
-        return;
-    };
+    match point {
+        Some(point) => write_after(point, writes),
+        None => write_now(writes),
+    }
+}
+
+/// Does `writes` once the GPU has passed `point` (a value per lane), in order with the fences.
+pub(crate) fn write_after([graphics, compute]: [u64; 2], writes: Vec<(u64, Written, usize)>) {
     let done = |lane, v: u64| {
         v == 0 || crate::record::shared_if_open().is_none_or(|s| s.completed_for(lane).is_none_or(|c| c >= v))
     };
@@ -189,9 +194,38 @@ pub(crate) fn submitted(queue: usize, lists: &[crate::object::This]) {
     push(Due { fence: 0, value: 0, graphics, compute, writes });
 }
 
+/// Label values the lane was given a write of and the title is not told yet, by address: the GPU's
+/// side of a label, for in-list waits (`crate::list::ValueWait`).
+static IN_FLIGHT: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn note_in_flight(writes: &[(u64, Written, usize)]) {
+    let mut m = IN_FLIGHT.lock();
+    for &(at, what, _) in writes {
+        if let Written::Value(v) = what {
+            m.insert(at, v);
+        }
+    }
+}
+
+/// The newest value on its way to `at`, if one is.
+pub(crate) fn in_flight(at: u64) -> Option<u64> {
+    IN_FLIGHT.lock().get(&at).copied()
+}
+
+/// `v` is in memory at `at` now (a newer value on its way stays).
+fn landed(at: u64, v: u64) {
+    let mut m = IN_FLIGHT.lock();
+    if m.get(&at) == Some(&v) {
+        m.remove(&at);
+    }
+}
+
 fn write_now(writes: Vec<(u64, Written, usize)>) {
     for (at, what, bytes) in writes {
         what.write(at as *mut u8, bytes);
+        if let Written::Value(v) = what {
+            landed(at, v);
+        }
     }
 }
 
@@ -223,6 +257,19 @@ mod tests {
             write_now(w);
         }
         assert_eq!(word[0], 2);
+    }
+
+    #[test]
+    fn a_label_on_its_way_is_seen_until_its_value_lands() {
+        let mut word = [0u32; 1];
+        let at = word.as_mut_ptr() as u64;
+        note_in_flight(&[(at, Written::Value(7), 4)]);
+        note_in_flight(&[(at, Written::Value(8), 4)]);
+        assert_eq!(in_flight(at), Some(8));
+        write_now(vec![(at, Written::Value(7), 4)]);
+        assert_eq!((word[0], in_flight(at)), (7, Some(8)));
+        write_now(vec![(at, Written::Value(8), 4)]);
+        assert_eq!((word[0], in_flight(at)), (8, None));
     }
 
     #[test]

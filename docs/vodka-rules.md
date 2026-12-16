@@ -271,6 +271,30 @@ With `ARCHDIFF_KEPT=after`, the original header is gone and the same draw
 has zero extreme positions. Frame-end data cannot establish which bytes the
 GPU read. Check the producer and draw on the GPU before changing skin math.
 
+### Isolating a G-buffer writer
+
+Use `VICTORY_DUMP_IMAGES=2eb961c49a94f0ba:rt0pair,44b57380d8c21435:rt0pair`
+with `VICTORY_DUMP_IMAGES_REPEAT=8 VICTORY_DUMP_IMAGES_FRAMES=1` for up to eight
+pairs per shader per round. Each `rt0` file is followed by its own `rt0-before`
+file. Compare these two files, since other draws can run between matches.
+The index counts changed pixels and the most changed pixels on any row.
+An equal write is invisible to this test.
+
+For these pre-skinned meshes, `VICTORY_DUMP_IMAGE_PRESKIN=1` saves the draw
+record and up to 1 MiB starting at the selected allocation in `constants/`.
+The index compares CPU and GPU selectors at +84 before interpreting the
+window. For float positions it counts non-finite components or magnitudes
+above 512 as suspect vertices, excluding the three-word kill sentinel.
+This threshold is diagnostic only. The renderer never rejects a vertex on
+that basis. A missing header alone does not establish that a draw ran.
+
+In b100 frame 7144, the 2,912,067 skin pixels at snapshot 008 were already
+in 009, its before-image. Across 16 pairs in that round only one pixel
+changed. The ten pairs in frame 7165 changed up to 90,851 pixels per draw
+and added no skin pixels. The two selected mesh hashes did not produce the
+large streak in these samples. Other shaders between matches still need
+to be checked.
+
 ## Rules (`by_hash/*.rs`)
 
 | vodka rule | what theirs does | ours | status | evidence |
@@ -345,7 +369,7 @@ code, `ARCHDIFF_SURF_SPV=<dir>` writes the SPIR-V).
 | discard = clear the lane's EXEC bit, helper lanes keep deriving ("sample LOD before the discard so derivatives stay valid across quads"; vodka drops two 13-op WQM quad-ballot kill emulations for native `discard`) | the kill sits at the `exp ... vm` of the lanes EXEC lost (`guard.rs` `Shape::Kill`); image samples and cross-lane ops run for every lane of the guard (`Shape::Select`), so a dead lane still feeds its quad | a |
 | `ddx_coarse` / `ddy_coarse` replace `QuadReadLaneAt` (DPP `quad_perm`, `ds_swizzle` quad mode) | same operation by quad swaps (`dpp.rs`, swizzle tests `archdiff/tests_swizzle.rs`); a coarse derivative is `quad[1] - quad[0]` for all four lanes | a |
 | `CalculateLevelOfDetail` = `image_get_lod` (`lodLeZero` picks dither vs alpha-ref cut-out in `PS_DeferredTexturedAlphaClipNC`) | `OpImageQueryLod` x (`image_lod.rs`) | a |
-| `v_cvt_u32_f32` of a float constant buffer value (matId) saturates, NaN -> 0 | `OpConvertFToU` (out of range undefined in SPIR-V; NVIDIA/RADV saturate in hardware, the CPU fuzzer reads the ISA model) | a (hardware-dependent) |
+| `v_cvt_u32_f32` of a float constant buffer value (matId) saturates, NaN -> 0 | `trans.rs` bounds the input before conversion and selects the exact integer maximum on overflow. Signed, floor and RPI conversions use the same rule. The differential test poisons undefined conversions in the simulator. | b (ported) |
 | 9 x `v_cvt_pkrtz_f16_f32` export `compr` to RGBA8 / R16G16 targets | RTZ f16 pair (`half.rs`), then unpacked into the float output | a |
 | 67 x `v_mul_legacy_f32` (0 * Inf = 0) | `finite.rs` lift / legacy product | a |
 | 32-bit offset carry `(sum < base) ? off : sum` and 2^31-64 clamp of the raw views | `register_address.rs` carry fix + `VICTORY_VIEW_BOUNDED_LOADS` family | a |
@@ -362,8 +386,8 @@ carries their attribution in the file headers. Full notes: the session's `vodka-
 | topic | vodka | ours | status |
 |---|---|---|---|
 | `v_mad_f32`, `v_madak/madmk`, `v_mad_legacy` | two roundings (`lower.rs` mad arms; CHANGELOG "Release Polish": EQUAL-depth z-fighting) | was `Fma` (one rounding), contradicting `victory-isa-ref` `VMadF32`. **Now unfused** (`emitter/mad_unfused.rs`, `VICTORY_MAD_UNFUSED`, keyed, `=0` old). Census: 893 CS/4920 PS/169 VS programs hold `v_mad_f32`, 4149 PS `v_mad_legacy_f32`. | a (CPU-proved vs isa-ref) |
-| MODE round bits 3:2 = 3 (f16/f64 toward zero), 390 pixel programs | `round16` dataflow over `s_setreg MODE`, f16 narrowing truncates | ignored. **Now tracked** (`emitter/round16.rs`, `VICTORY_MODE_ROUND`, keyed, `=0` old); `v_cvt_f16_f32`/`pk` paths truncate where the site's mode is 3. | a for the cvt paths, b for `fma_mix` lo/hi and interp results (not covered) |
-| `v_interp_p2_f16` op_sel[3] / clamp / omod (`interphigh.rs`, default live) | omod then clamp before the one f16 rounding; op_sel[3] picks the written half, the other is kept | `interp.rs` stores a plain f32 and ignores these (4776 PS programs hold `v_interp_p2_f16`) | **not ported, open**: check on a GPU frame whether any program uses op_sel[3] or clamp |
+| MODE round bits 3:2 = 3 (f16/f64 toward zero), 390 pixel programs | `round16` dataflow over `s_setreg MODE`, f16 narrowing truncates | ignored. **Now tracked** (`emitter/round16.rs`, `VICTORY_MODE_ROUND`, keyed, `=0` old); `v_cvt_f16_f32`/`pk` paths truncate where the site's mode is 3. | The cvt, mixlo/mixhi and interpolation paths all use MODE-aware `pack_halves` directly or through `half_of_f32` |
+| `v_interp_p2_f16` op_sel[3] / clamp / omod (`interphigh.rs`, default live) | omod then clamp before the one f16 rounding; op_sel[3] picks the written half, the other is kept | `interp.rs` applies output modifiers before `half_of_f32`, then `finish_half_field` merges the selected half | b (ported, see G-buffer table above) |
 | per-stage loop limit (128 PS / 256 VS+MS / 4096 CS; counted loops exempt) | a shortcut, not console behaviour | `VICTORY_LOOP_LIMIT` 65535 bound, total factor 4 | not ported (not console-correct); no per-hash rule for lightAtlas, `PS_Textured_Eight`, `CS_Primary_Shade`, `CS_IrradianceCache_ShadeVerify` exists in vodka: they rely on null views reading 0 (= our `VICTORY_UNTAGGED=zero`) and the limits above |
 | `helper_reads_own`, reflection `TemporalResolve`/`SpatialFilter` quality patches, `LDS_BYTES` | their lowering faults and quality choices | | c (not applicable) |
 

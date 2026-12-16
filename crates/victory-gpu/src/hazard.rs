@@ -62,6 +62,9 @@ pub(crate) struct Found {
 pub(crate) struct Tracker {
     by_start: BTreeMap<u64, Vec<Entry>>,
     starts: HashMap<usize, u64>,
+    // High-water mark, including retired images. An overestimate only
+    // widens the search. No deletion needs to rescan the interval map.
+    max_span: u64,
 }
 
 impl Tracker {
@@ -71,7 +74,11 @@ impl Tracker {
     pub(crate) fn bind(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> Vec<Found> {
         let end = start.saturating_add(size.max(1));
         let mut found = Vec::new();
-        'scan: for (&s, list) in self.by_start.range(..end) {
+        // An earlier image overlaps only if s + span > start. Bound both
+        // ends before walking the tree under the shared tracker lock.
+        let lower = start.saturating_sub(self.max_span.saturating_sub(1));
+        self.max_span = self.max_span.max(end - start);
+        for (&s, list) in self.by_start.range(lower..end) {
             for e in list {
                 if e.key != key && e.end > start && (side == Side::Storage || e.written) {
                     found.push(Found {
@@ -81,9 +88,6 @@ impl Tracker {
                         other_written: e.written,
                         other_storage_frame: e.last_storage_frame,
                     });
-                    if found.len() >= 4 {
-                        break 'scan;
-                    }
                 }
             }
         }
@@ -236,7 +240,8 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
     if side == Side::Storage && key as u64 != addr {
         supersede(&found);
     }
-    for f in found {
+    // Only the diagnostics are capped. supersede needs every stale image.
+    for f in found.into_iter().take(4) {
         let n = STALE_READ[side as usize].fetch_add(1, Relaxed);
         if n < LOG_FIRST {
             let (dim, fmt, w, h, mips, flags) = shape;
@@ -398,6 +403,62 @@ mod tests {
     use super::*;
 
     const SH: Shape = (3, 42, 64, 64, 1, 0x4);
+
+    #[test]
+    fn bounded_overlap_search_matches_a_full_scan_after_rebinds() {
+        let mut t = Tracker::default();
+        let mut seed = 41_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for frame in 0..2048 {
+            let key = (next() % 128) as usize;
+            if next() % 7 == 0 {
+                t.forget(key);
+                continue;
+            }
+            let start = next() % 1024;
+            let size = next() % 128;
+            let side = if next() & 1 == 0 { Side::Sampled } else { Side::Storage };
+            let mut expected = Vec::new();
+            for (&s, list) in &t.by_start {
+                for e in list {
+                    if e.key != key && s < start + size.max(1) && e.end > start
+                        && (side == Side::Storage || e.written)
+                    {
+                        expected.push(e.key);
+                    }
+                }
+            }
+            let hits = t.bind(side, key, start, size, SH, frame);
+            assert_eq!(hits.iter().map(|h| h.other_key).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn storage_finds_all_placed_images_beyond_the_diagnostic_limit() {
+        let mut t = Tracker::default();
+        for i in 0..7 {
+            let addr = 0x10000 + i * 0x1000;
+            t.bind(Side::Sampled, addr as usize, addr, 0x1000, SH, 1);
+        }
+        let hits = t.bind(Side::Storage, 1, 0x10fff, 0x5001, SH, 2);
+        assert_eq!(hits.len(), 6);
+        assert_eq!(hits[0].other_start, 0x10000);
+        assert_eq!(hits[5].other_start, 0x15000);
+    }
+
+    #[test]
+    fn moving_the_longest_image_keeps_exact_overlap_boundaries() {
+        let mut t = Tracker::default();
+        t.bind(Side::Storage, 1, 0, 0x10000, SH, 1);
+        t.bind(Side::Storage, 1, 0x100, 4, SH, 2);
+        assert!(t.bind(Side::Sampled, 2, 0x104, 0, SH, 3).is_empty());
+        assert_eq!(t.bind(Side::Sampled, 2, 0x103, 0, SH, 4).len(), 1);
+        t.bind(Side::Storage, 3, u64::MAX - 2, 32, SH, 5);
+        assert_eq!(t.bind(Side::Sampled, 4, u64::MAX - 1, 1, SH, 6).len(), 1);
+    }
 
     #[test]
     fn an_srv_over_a_uav_written_range_of_another_key_is_found() {

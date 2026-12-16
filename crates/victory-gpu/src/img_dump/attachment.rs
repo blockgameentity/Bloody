@@ -3,6 +3,37 @@ use super::{Command, Entry, MAX_IMAGE_BYTES, This, handles, texels};
 
 /// Outside the range of table slots. Only an explicit rt0 asks for this copy.
 pub(super) const RT0: u64 = u64::MAX;
+pub(super) const PAIR: u64 = RT0 - 1;
+
+pub(super) fn ends_in_draw(stream: &super::Stream) -> bool {
+    matches!(stream.commands().last(), Some(
+        Command::Draw { .. } | Command::DrawIndexed { .. }
+        | Command::DrawIndirect { .. } | Command::DrawIndexedIndirect { .. }
+        | Command::DrawIndirectCount { .. } | Command::DrawIndexedIndirectCount { .. }
+        | Command::DrawMeshTasks { .. } | Command::DrawMeshTasksIndirect { .. }
+        | Command::DrawMeshTasksIndirectCount { .. }
+    ))
+}
+
+/// Only the final draw moves. The title records a list on one thread.
+pub(super) fn before_draw(stream: &mut super::Stream, copy: Command) {
+    debug_assert!(ends_in_draw(stream));
+    let mut commands = std::mem::take(stream).into_commands();
+    commands.insert(commands.len() - 1, copy);
+    *stream = super::Stream::from_commands(commands);
+}
+
+/// Only changed pixels are attributable to this draw. Equal writes are invisible.
+pub(super) fn changes(after: &[u8], before: &[u8], width: usize, stride: usize) -> (usize, usize) {
+    let mut total = 0;
+    let mut widest = 0;
+    for (a, b) in after.chunks_exact(width * stride).zip(before.chunks_exact(width * stride)) {
+        let n = a.chunks_exact(stride).zip(b.chunks_exact(stride)).filter(|(x, y)| x != y).count();
+        total += n;
+        widest = widest.max(n);
+    }
+    (total, widest)
+}
 
 fn current(commands: &[Command]) -> Option<(u64, u32, u32)> {
     for command in commands.iter().rev() {
@@ -48,6 +79,26 @@ pub(super) fn first_color(this: This) -> Option<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_counts_each_changed_pixel_once_within_its_row() {
+        let a = [0; 8];
+        let b = [1, 1, 0, 0, 1, 0, 0, 1];
+        assert_eq!(changes(&a, &b, 2, 2), (3, 2));
+        assert_eq!(changes(&a, &a, 2, 2), (0, 0));
+    }
+
+    #[test]
+    fn pair_precedes_only_the_last_draw() {
+        let mut stream = super::super::Stream::new();
+        assert!(!ends_in_draw(&stream));
+        stream.push(Command::DrawMeshTasks { x: 1, y: 1, z: 1 });
+        stream.push(Command::DrawMeshTasks { x: 2, y: 1, z: 1 });
+        before_draw(&mut stream, Command::EndRendering);
+        assert!(matches!(stream.commands(), [
+            Command::DrawMeshTasks { x: 1, .. }, Command::EndRendering, Command::DrawMeshTasks { x: 2, .. }
+        ]));
+    }
 
     #[test]
     fn only_the_current_lists_open_color_is_copied() {

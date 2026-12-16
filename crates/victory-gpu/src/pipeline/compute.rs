@@ -509,18 +509,15 @@ fn make(
     } else {
         Pipeline::compute(device, layout, &module, cache)
     };
+    let compile_ms = compiling.elapsed().as_secs_f64() * 1e3;
     drop(_flight);
     drop(_big_guard);
-    if spirv_bytes > SERIALIZED_SPIRV {
-        tracing::info!(
-            hash = %hash,
-            spirv_bytes,
-            queued_ms = compiling.duration_since(began).as_secs_f64() * 1e3,
-            compile_ms = compiling.elapsed().as_secs_f64() * 1e3,
-            ok = result.is_ok(),
-            "giant compute: driver compile time"
-        );
-    }
+    tracing::info!(
+        hash = %hash, spirv_bytes,
+        queued_ms = compiling.duration_since(began).as_secs_f64() * 1e3,
+        compile_ms, ok = result.is_ok(),
+        "{}compute: driver compile time", if spirv_bytes > SERIALIZED_SPIRV { "giant " } else { "" }
+    );
     if spirv_bytes > 64 * 1024 {
         victory_core::arena::trim();
     } else {

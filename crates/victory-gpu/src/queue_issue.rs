@@ -31,6 +31,8 @@ pub(crate) struct Pending {
     pub between_us: u64,
     /// Bottom-of-pipe writes of its lists, done once it is issued (`VICTORY_VALUE_WAIT_HOLD`).
     pub writes: Vec<(u64, crate::queue::Written, usize)>,
+    /// What its lists do with the ped skinning output (`crate::skin_order`, diagnostics).
+    pub skin: Vec<crate::skin_order::Event>,
 }
 
 /// The lane of index `l` (0 graphics, 1 compute).
@@ -49,7 +51,7 @@ pub(crate) fn issue_released(t: Ticket<Pending>) {
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, writes } = payload;
+    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, writes, skin } = payload;
     let xq = shared.xq();
     let streams = crate::args_snap::inject(shared.device(), streams);
     let is_compute = lane == QueueLane::Compute;
@@ -96,6 +98,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;
+    let mut issued_at = None;
     let exec_at = std::time::Instant::now();
     let executing = crate::counters::time(crate::counters::Stage::Execute);
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
@@ -112,6 +115,8 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             }
             victory_vulkan::slice_carry::carried(&slices, lane.index(), value);
             xq.issued(queue, lane, epoch, waits, Some(value));
+            crate::skin_order::issued(skin, value);
+            issued_at = Some(value);
             if let Some(w) = table_watch {
                 crate::table_watch::issued(w, value);
             }
@@ -144,8 +149,17 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     drop(_submitting);
     // Its lists' values, now that what precedes them on the lane is issued: a queue held for
     // one of them runs on (`VICTORY_VALUE_WAIT_HOLD`).
+    // The title sees them in memory then too, or, with fences told after the GPU
+    // (`VICTORY_FENCE_ASYNC`), when the card has passed this submission: it recycles memory by them.
+    let later = issued_at.filter(|_| !writes.is_empty() && crate::fence_async::wanted());
+    if let Some(value) = later {
+        crate::fence_async::note_in_flight(&writes);
+        crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes.clone());
+    }
     for (at, what, bytes) in writes {
-        what.write(at as *mut u8, bytes);
+        if later.is_none() {
+            what.write(at as *mut u8, bytes);
+        }
         if let crate::queue::Written::Value(v) = what {
             crate::list::value_wait_diag::wrote(at, v);
             let mask = if bytes == 8 { u64::MAX } else { 0xFFFF_FFFF };

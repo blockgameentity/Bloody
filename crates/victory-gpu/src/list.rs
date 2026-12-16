@@ -323,6 +323,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     }
     let _called = crate::timeline::span("the title's list Reset");
     crate::fence_serial::forget(this);
+    crate::skin_order::forget(this);
     value_wait_diag::forget(this);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
@@ -738,7 +739,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 crate::target::note_compute_bound(&cs.hash().to_string());
                 crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container(), bound);
                 crate::dispatch_hint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container());
-                crate::skin_alloc::set_pipeline(this as usize, &cs.hash().to_string());
+                crate::skin_alloc::set_pipeline(this as usize, &cs.hash().to_string(), command.is_some());
                 crate::indirect_audit::note_compute_pipeline(
                     this as usize,
                     cs.hash(),
@@ -1016,6 +1017,7 @@ mod record_call {
             },
         );
         crate::settled_movie::after_quad(this, vertices, instances);
+        crate::skin_alloc::on_draw(this);
         crate::img_dump::after_work(this, false, record);
     }
 
@@ -1045,6 +1047,7 @@ mod record_call {
             },
         );
         crate::settled_movie::after_quad(this, indices, instances);
+        crate::skin_alloc::on_draw(this);
         crate::img_dump::after_work(this, false, record);
     }
 
@@ -1072,6 +1075,7 @@ mod record_call {
             return;
         }
         record(this, Command::DrawMeshTasks { x, y, z });
+        crate::skin_alloc::on_draw(this);
         crate::img_dump::after_work(this, false, record);
     }
 
@@ -1383,6 +1387,7 @@ extern "win64" fn execute_indirect(
         if *kind == 2 || *kind == 105 {
             crate::indirect_audit::note_compute_dispatch(this as usize);
             crate::taint::on_dispatch(this as usize);
+            crate::skin_alloc::on_dispatch(this as usize);
         } else {
             crate::args_snap::tex_trace::draw(this);
         }
@@ -1395,6 +1400,9 @@ extern "win64" fn execute_indirect(
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
             && record_call::execute_indirect(this, *kind, stride, max, address, counter);
         if ran {
+            if !matches!(*kind, 2 | 105) {
+                crate::skin_alloc::on_draw(this);
+            }
             crate::img_dump::after_work(this, *kind == 2 || *kind == 105, record);
         }
     }
@@ -1473,8 +1481,13 @@ impl ValueWait {
         met
     }
 
-    /// The value at the address now (its low half for a 32-bit wait), if mapped.
+    /// The value at the address now (its low half for a 32-bit wait), if mapped: what the lane has
+    /// issued a write of, though the title is not told it yet (`crate::fence_async::in_flight`),
+    /// else what the memory holds.
     pub(crate) fn current(&self) -> Option<u64> {
+        if let Some(v) = crate::fence_async::in_flight(self.address) {
+            return Some(v);
+        }
         let bytes = if self.wide { 8 } else { 4 };
         let mut raw = [0u8; 8];
         (self.address != 0 && crate::host_os::read_own_memory(self.address, &mut raw[..bytes]))
@@ -1482,19 +1495,7 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
-        if self.address == 0 {
-            return true;
-        }
-        static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // (A host copy's committed pages: a Windows-only question, since a
-        // target with no host copy has nothing to ask.)
-        // The low `bytes` bytes; the rest stays zero.
-        let mut raw = [0u8; 8];
-        if !crate::host_os::read_own_memory(self.address, &mut raw[..bytes]) {
-            return true;
-        }
-        self.holds_for(u64::from_le_bytes(raw))
+        self.address == 0 || self.current().is_none_or(|v| self.holds_for(v))
     }
 
 
@@ -1545,7 +1546,7 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
     unmet
 }
 
-/// `VICTORY_VALUE_WAIT_HOLD=1` (off): a submission whose lists wait for a value (`>=`) that no
+/// `VICTORY_VALUE_WAIT_HOLD` (on; `=0` runs everything in call order): a submission whose lists wait for a value (`>=`) that no
 /// submitted work has written yet is held behind it (`crate::record::xqueue`, as a queue `Wait`),
 /// and every list's bottom-of-pipe writes are done when the list is issued, so the lane runs the
 /// waiting work after the work that writes its value, as the console's GPU does. Not with
@@ -1553,9 +1554,9 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 pub(crate) fn value_wait_hold() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VALUE_WAIT_HOLD").is_ok_and(|v| v.trim() == "1") && !crate::fence_serial::on();
-        if on {
-            tracing::warn!("VICTORY_VALUE_WAIT_HOLD=1: in-list value waits hold their submission until the value is written");
+        let on = !std::env::var("VICTORY_VALUE_WAIT_HOLD").is_ok_and(|v| v.trim() == "0") && !crate::fence_serial::on();
+        if !on {
+            tracing::warn!("VICTORY_VALUE_WAIT_HOLD=0: in-list value waits order nothing; queues run in call order");
         }
         on
     })
@@ -1573,6 +1574,9 @@ pub(crate) fn label_value(fence: usize) -> Option<u64> {
         return None;
     }
     let wide = f >> 62 & 1 == 0;
+    if let Some(v) = crate::fence_async::in_flight(f & !(3 << 62)) {
+        return Some(if wide { v } else { v & 0xFFFF_FFFF });
+    }
     let mut raw = [0u8; 8];
     let bytes = if wide { 8 } else { 4 };
     crate::host_os::read_own_memory(f & !(3 << 62), &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))

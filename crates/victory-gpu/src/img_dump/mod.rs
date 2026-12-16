@@ -8,11 +8,14 @@
 //!   Every root table is searched. `CS_MaterialTiles:0+0x20+0x60+0x80` is the two bit images
 //!   and the two cell images.
 //! * `<draw>:rt0` copies the first color attachment immediately after that draw.
+//!   `<draw>:rt0pair` also copies RT0 immediately before the recorded draw.
 //!   The end-of-frame PNG can include later writers to the same image.
 //! * When: with `VICTORY_DUMP_AT=t:75,105` once at each time (the first matching work after it,
 //!   into `<VICTORY_SCREENSHOT_DIR>/at-<s>/images/`), with `VICTORY_DUMP_AT=settled` once the
 //!   compile queue settled, else on the first `VICTORY_DUMP_IMAGES_ROUNDS` (1) frames that have
-//!   matching work (`<VICTORY_SCREENSHOT_DIR>/images/`). Each spec fires once per round.
+//!   matching work (`<VICTORY_SCREENSHOT_DIR>/images/`). Each spec fires once per round by default.
+//!   Set `VICTORY_DUMP_IMAGES_REPEAT=N` to capture up to N matching draws or dispatches per
+//!   spec per round, still subject to the image and staging budgets.
 //!
 //! The recording pushes a `CopyImageToBuffer` of mip 0 / layer 0 of every matching image into a
 //! staging buffer, in the stream right after the work (the image is whatever the GPU left: the
@@ -80,6 +83,7 @@ fn parse(raw: &str) -> Vec<Spec> {
 
 /// A table slot from `0x60` (byte offset) or `3` (index).
 fn slot_of(tok: &str) -> Option<u64> {
+    if tok == "rt0pair" { return Some(attachment::PAIR); }
     if tok == "rt0" { return Some(attachment::RT0); }
     match tok.strip_prefix("0x") {
         Some(h) => u64::from_str_radix(h, 16).ok().map(|o| o / 32),
@@ -90,6 +94,7 @@ fn slot_of(tok: &str) -> Option<u64> {
 struct Config {
     specs: Vec<Spec>,
     max_images: u64,
+    repeat: u64,
     cell: usize,
     rounds: u64,
     /// Frames a round stays open (`VICTORY_DUMP_IMAGES_FRAMES`, 3; 1 = the frame it opened in).
@@ -104,6 +109,7 @@ fn config() -> &'static Option<Config> {
         let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         (!specs.is_empty()).then(|| Config {
             specs,
+            repeat: num("VICTORY_DUMP_IMAGES_REPEAT", 1).max(1),
             max_images: num("VICTORY_DUMP_IMAGES_MAX", 160),
             cell: num("VICTORY_DUMP_IMAGES_CELL", 0) as usize,
             rounds: num("VICTORY_DUMP_IMAGES_ROUNDS", 1),
@@ -123,6 +129,7 @@ pub(super) fn record_words(at: u64) -> Option<[u32; 8]> {
     (at + 32 <= end).then(|| unsafe { (at as *const [u32; 8]).read_unaligned() })
 }
 
+#[derive(Clone)]
 struct Entry {
     name: String,
     width: u32,
@@ -150,7 +157,25 @@ struct Round {
     /// Index into `settled::timed()` that opened it.
     due: Option<usize>,
     dir: PathBuf,
-    fired: HashSet<usize>,
+    fired: HashMap<usize, u64>,
+}
+
+impl Round {
+    fn available(&self, spec: usize, limit: u64) -> bool {
+        self.fired.get(&spec).copied().unwrap_or(0) < limit
+    }
+
+    fn claim(&mut self, hit: &[usize], limit: u64) -> bool {
+        // Other lists can finish recording while we allocate staging. Don't emit a
+        // partial match with slots from an already exhausted spec.
+        if !hit.iter().all(|&i| self.available(i, limit)) {
+            return false;
+        }
+        for &i in hit {
+            *self.fired.entry(i).or_default() += 1;
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -245,28 +270,42 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         return;
     }
     let frame = crate::frame::current();
-    let (dir, hit) = {
+    let (dir, opened, hit) = {
         let mut st = STATE.lock();
         if round_dir(&mut st, cfg, frame).is_none() {
             census(2, "no round open (dump time not reached or round closed)");
             return;
         }
         let Some(r) = st.round.as_mut() else { return };
-        let hit: Vec<usize> = wanted.into_iter().filter(|i| !r.fired.contains(i)).collect();
+        let hit: Vec<usize> = wanted.into_iter().filter(|i| r.available(*i, cfg.repeat)).collect();
         if hit.is_empty() {
             census(3, "every matching spec already fired this round");
             return;
         }
-        (r.dir.clone(), hit)
+        (r.dir.clone(), r.frame, hit)
     };
     let mut skipped: Vec<String> = Vec::new();
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
-    if !compute && hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_some_and(|s| s.contains(&attachment::RT0))) {
+    let asks = |slot| hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_some_and(|s| s.contains(&slot)));
+    let paired = !compute && asks(attachment::PAIR);
+    if !compute && (paired || asks(attachment::RT0)) {
         if let Some(entry) = attachment::first_color(this) {
             total = entry.bytes;
-            entries.push(entry);
+            if paired {
+                if !crate::list::vulkan(this).is_some_and(|l| attachment::ends_in_draw(l.stream())) {
+                    return;
+                }
+                let mut before = entry.clone();
+                before.name = "rt0-before".into();
+                before.offset = total.next_multiple_of(16);
+                total = before.offset + before.bytes;
+                entries.push(entry);
+                entries.push(before);
+            } else {
+                entries.push(entry);
+            }
         } else {
             skipped.push("rt0: no readable single-layer base attachment".into());
         }
@@ -331,27 +370,36 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
             return;
         }
     };
-    if let Some(r) = STATE.lock().round.as_mut() {
-        r.fired.extend(hit.iter().copied());
+    let claimed = STATE.lock().round.as_mut().is_some_and(|r| r.frame == opened && r.claim(&hit, cfg.repeat));
+    if !claimed {
+        crate::texcopy::give(staging);
+        return;
     }
     let id = NEXT.fetch_add(1, Relaxed);
-    if let Some(cb) = &constants {
-        push(this, cb.copy(staging.buffer()));
+    // Record the before-copy first while the draw is still the last command.
+    let before = entries.get(1).filter(|e| e.name == "rt0-before");
+    for e in before.into_iter().chain(entries.iter().filter(|e| e.name != "rt0-before")) {
+        let copy = Command::CopyImageToBuffer(ImageToBuffer {
+            image: handles::image(e.image.0),
+            format: handles::format(e.image.1),
+            sub: (0, 0),
+            offset: (0, 0),
+            extent: (e.width, e.height),
+            buffer: staging.buffer(),
+            buffer_offset: e.offset,
+            row_length: e.width,
+        });
+        if e.name == "rt0-before" {
+            let mut list = crate::list::vulkan(this).expect("recording list");
+            attachment::before_draw(list.stream_mut(), copy);
+        } else {
+            push(this, copy);
+        }
     }
-    for e in &entries {
-        push(
-            this,
-            Command::CopyImageToBuffer(ImageToBuffer {
-                image: handles::image(e.image.0),
-                format: handles::format(e.image.1),
-                sub: (0, 0),
-                offset: (0, 0),
-                extent: (e.width, e.height),
-                buffer: staging.buffer(),
-                buffer_offset: e.offset,
-                row_length: e.width,
-            }),
-        );
+    if let Some(cb) = &constants {
+        for copy in cb.copies(staging.buffer()) {
+            push(this, copy);
+        }
     }
     push(
         this,
@@ -469,6 +517,11 @@ fn write_job(job: &Job, cell: usize) {
     if let Some(cb) = &job.constants {
         index.push_str(&cb.write(&job.dir, seq, all));
     }
+    if let [after, before, ..] = &job.entries[..] && before.name == "rt0-before" {
+        let data = |e: &Entry| &all[e.offset as usize..(e.offset + e.bytes) as usize];
+        let (changed, widest) = attachment::changes(data(after), data(before), after.width as usize, after.fmt.bytes());
+        index.push_str(&format!("RT0 pair {seq:03} changed_pixels={changed} max_changed_in_row={widest}\n"));
+    }
     for (n, e) in job.entries.iter().enumerate() {
         let bytes = &all[e.offset as usize..(e.offset + e.bytes) as usize];
         let base = job.dir.join(format!("{:03}-{short}-{}", seq + n, e.name));
@@ -491,6 +544,17 @@ fn write_job(job: &Job, cell: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_counts_successful_matches_per_spec_and_round() {
+        let mut r = Round::default();
+        assert!(r.claim(&[0, 1], 2));
+        assert!(r.claim(&[0], 2));
+        assert!(!r.claim(&[1, 0], 2));
+        assert!(r.claim(&[1], 2));
+        assert!(!r.available(1, 2));
+        assert!(Round::default().claim(&[0], 1));
+    }
 
     #[test]
     fn specs_split_shader_and_slots() {
