@@ -131,8 +131,18 @@ pub(crate) fn decide(tail_end: usize, at: Option<usize>) {
     }
 }
 
-/// The census's answer for the layout ending at `tail_end`, if it has one.
+/// Where the mask is in the title's two layouts, as every run's census found it since 2026-12-12:
+/// proven for mesh blocks (`0x170`); in vertex blocks (`0x11c`) the same word equalled the program's
+/// mask in 2044 of 2044 boot pairs, all single-target, so the census alone never settled it.
+fn known(tail_end: usize) -> Option<usize> {
+    matches!(tail_end, 0x11c | 0x170).then_some(164)
+}
+
+/// The known place for the layout ending at `tail_end`, else the census's answer if it has one.
 pub(crate) fn verdict(tail_end: usize) -> Option<Option<usize>> {
+    if let Some(at) = known(tail_end) {
+        return Some(Some(at));
+    }
     DECIDED.read().iter().find(|&&(end, _)| end == tail_end).map(|&(_, at)| at)
 }
 
@@ -184,6 +194,22 @@ impl Writes {
     }
 }
 
+/// Bytes before `tail_end` of the channels the pipeline's render-target formats have, four bits per
+/// target like the mask (`0x3ffff` for the G-buffer, `0` for a pipeline made without colour targets).
+const FORMAT_CHANNELS: usize = 80;
+
+/// `mask` without the targets the pipeline was made without: D3D12 drops writes to a bound target past
+/// `NumRenderTargets`. The occlusion-query boxes (`sga_dr_ps`) keep `RenderTargetWriteMask` 0xf and have
+/// no colour target, and painted black boxes over the lit scene (c3 and c4, 2026-12-16).
+fn made_targets(mut mask: u32, words: &[u32], tail_end: usize) -> u32 {
+    if known(tail_end).is_some() && let Some(channels) = word_at(words, tail_end, FORMAT_CHANNELS) {
+        for nibble in (0..8).map(|t| 0xf << (4 * t)).filter(|n| channels & n == 0) {
+            mask &= !nibble;
+        }
+    }
+    mask
+}
+
 /// Every target's write mask of a native description under [`mode`].
 pub(crate) fn write_masks(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool, shaders: &[Arc<Shader>]) -> Writes {
     let mode = mode();
@@ -202,6 +228,7 @@ pub(crate) fn write_masks(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> b
         Some(None) => [0xf; 8].into(),
         Some(Some(at)) => match word_at(&words, tail_end, at) {
             Some(word) => {
+                let word = made_targets(word, &words, tail_end);
                 report::note(word, pixel.map(|p| &**p));
                 split(word).into()
             }

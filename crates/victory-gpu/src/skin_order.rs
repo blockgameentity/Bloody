@@ -137,11 +137,27 @@ pub(crate) fn take(list: This) -> Vec<Event> {
     EVENTS.lock().as_mut().and_then(|m| m.remove(&(list as usize))).unwrap_or_default()
 }
 
+/// Bytes a vertex takes past its position differ by job (16, or 8 without the history half), and the
+/// recording side states the most. Allocations of one submission live together, so each ends where the
+/// next one starts at the latest.
+fn clip(events: &mut [Event]) {
+    let mut starts: Vec<u64> = events.iter().filter_map(|e| if let Event::Write { start, .. } = e { Some(*start) } else { None }).collect();
+    starts.sort_unstable();
+    for e in events {
+        if let Event::Write { start, end, .. } = e
+            && let Some(&next) = starts.get(starts.partition_point(|s| s <= start))
+        {
+            *end = next.min(*end);
+        }
+    }
+}
+
 /// A submission with `events` was issued as `sub` on its lane.
-pub(crate) fn issued(events: Vec<Event>, sub: u64) {
+pub(crate) fn issued(mut events: Vec<Event>, sub: u64) {
     if events.is_empty() {
         return;
     }
+    clip(&mut events);
     let mut guard = MODEL.lock();
     let model = guard.get_or_insert_with(Model::default);
     let mut bad: Vec<String> = Vec::new();
@@ -189,6 +205,15 @@ mod tests {
 
     fn live(end: u64, present: u64, sub: u64) -> Live {
         Live { end, count: 1, present, sub, ran: true }
+    }
+
+    #[test]
+    fn allocations_of_one_submission_do_not_reach_into_each_other() {
+        let write = |start, end| Event::Write { start, end, count: 1, hash: [0; 8], present: 0, ran: true };
+        let mut events = vec![write(0x200, 0x400), Event::Read { start: 0x210, present: 0 }, write(0x100, 0x280)];
+        clip(&mut events);
+        let ends: Vec<u64> = events.iter().filter_map(|e| if let Event::Write { end, .. } = e { Some(*end) } else { None }).collect();
+        assert_eq!(ends, [0x400, 0x200]);
     }
 
     #[test]

@@ -138,12 +138,12 @@ fn write_masks_follow_the_census_in_auto_mode() {
         assert!(state_words(&blocks, &read).is_some());
         write_masks(&blocks, &read, std::slice::from_ref(&pixel))
     };
-    let undecided = masks_of(&block(0x11c, 0x00ff_fff7));
+    let undecided = masks_of(&block(0x120, 0x00ff_fff7));
     assert!(undecided.pending.is_some(), "kept until the census decides");
     assert_eq!(undecided.current(), [0xf; 8]);
-    decide(0x11c, Some(44));
+    decide(0x120, Some(44));
     assert_eq!(undecided.current(), [0x7, 0xf, 0xf, 0xf, 0xf, 0xf, 0, 0], "resolved at its next bind");
-    let decided_now = masks_of(&block(0x11c, 0x0000_00ff));
+    let decided_now = masks_of(&block(0x120, 0x0000_00ff));
     assert!(decided_now.pending.is_none());
     assert_eq!(decided_now.current(), [0xf, 0xf, 0, 0, 0, 0, 0, 0]);
     // A layout the census gave up on: every channel, no block kept.
@@ -151,4 +151,21 @@ fn write_masks_follow_the_census_in_auto_mode() {
     let given_up = masks_of(&block(0x118, 0x0000_00f7));
     assert!(given_up.pending.is_none());
     assert_eq!(given_up.current(), [0xf; 8]);
+}
+
+#[test]
+fn the_title_s_two_layouts_need_no_census() {
+    assert_eq!(verdict(0x11c), Some(Some(164)));
+    assert_eq!(verdict(0x170), Some(Some(164)));
+    assert_eq!(verdict(0x1234), None);
+}
+
+#[test]
+fn a_pipeline_made_without_a_target_does_not_write_it() {
+    let mut words = vec![0u32; 0x170 / 4];
+    let at = |end: usize| (end - FORMAT_CHANNELS) / 4;
+    assert_eq!(made_targets(0xf, &words, 0x11c), 0, "no colour target");
+    words[at(0x170)] = 0x3_f71f;
+    assert_eq!(made_targets(0x00ff_fff7, &words, 0x170), 0x000f_fff7, "targets past the format list go, masks stay");
+    assert_eq!(made_targets(0xf, &words, 0x118), 0xf, "a layout nobody has read is left alone");
 }

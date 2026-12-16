@@ -89,6 +89,7 @@ pub(super) fn record(
         buffer: buffer(place.0),
         buffer_offset: place.1,
         row_length: row,
+        grid: (0, 0),
     };
     super::vulkan(list).ok_or("no list")?.stream_mut().push(Command::CopyImageToBuffer(copy));
     Ok(())

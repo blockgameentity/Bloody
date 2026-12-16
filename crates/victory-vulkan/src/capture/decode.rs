@@ -382,6 +382,7 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
                 buffer: c.buffer(*buffer)?,
                 buffer_offset: *buffer_offset,
                 row_length: *row_length,
+                grid: (0, 0),
             })
         }
         CmdRec::CopyDepthFromImage {

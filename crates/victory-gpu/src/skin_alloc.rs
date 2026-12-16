@@ -2,7 +2,7 @@
 //! and every pair of output ranges that overlap.
 //!
 //! `ped_skinning_cs:CS_PedStandardSkinning_*` (and its siblings) take a job word from CBV `b7`
-//! (root table 1 `+0x100`, record `+0x34`): bits 0-23 the output offset in 16-byte units,
+//! (root table 1 `+0x100`, position-only programs `+0x40`; record `+0x34`): bits 0-23 the output offset in 16-byte units,
 //! bits 24-25 the output view (0: root table 0 `+0x300`, else `+0x320`), bits 28-30 the position
 //! format; `+0x38` the vertex count. The output is a 32-byte header `{count, 0xdeadbeef, 0, 0}`,
 //! then the positions (taken here at the lower bound `count * stride`, stride 12, 4 or 8 by the
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use parking_lot::Mutex;
 
 const DEFAULT_HASHES: &str = "043bea6cf0fba4c9,120d128596b86238,1d0180fc0ce5d640,26ca23b3f1490d6b,296a6bf9814a8d98,\
-32763db3bd41f5f8,5fa5215d921cf7a9,76e0c352155bad1e,8df13f178f238e11,a5dbc51c92c38f03,a6e9e407473e7d9f,\
+32763db3bd41f5f8,5fa5215d921cf7a9,8df13f178f238e11,a5dbc51c92c38f03,a6e9e407473e7d9f,\
 a9cbd4978131938c,bd164a8e17a12647,d296ec86f929151f,d7641fedf77f4150,f4dabcf4e3d04083";
 
 /// Ranges kept for the overlap test.
@@ -63,6 +63,11 @@ fn fields(out: &mut Vec<(String, u64)>) {
 static BOUND: Mutex<Option<HashMap<usize, (String, bool)>>> = Mutex::new(None);
 
 struct Range {
+    /// Title address of the allocation, 0 when the view names none.
+    host: u64,
+    /// Root tables 0 and 1 and the job record's address, for a reader who wants the inputs.
+    inputs: [u64; 3],
+    stride: u64,
     buffer: String,
     start: u64,
     end: u64,
@@ -128,6 +133,18 @@ fn output(handle: u64) -> Option<(String, u64)> {
     }
 }
 
+/// Where a program keeps `b7` in root table 1 (its container's root parameters): the two
+/// position-only LOD programs at `+0x40`, every `CS_PedStandardSkinning_*` at `+0x100`.
+fn job_cbv(hash: &str) -> u64 {
+    if matches!(hash, "1d0180fc0ce5d640" | "bd164a8e17a12647") { 0x40 } else { 0x100 }
+}
+
+/// Bytes per vertex after the positions: with job bit 30 the allocation also holds 16 bytes of
+/// normal, tangent and the like per vertex (c4: the ring's next allocation starts 28 bytes a vertex on).
+fn attributes(job: u32) -> u64 {
+    if job & 0x4000_0000 != 0 { 16 } else { 0 }
+}
+
 /// A dispatch is being recorded on `list`.
 pub(crate) fn on_dispatch(list: usize) {
     if hashes().is_none() {
@@ -139,13 +156,13 @@ pub(crate) fn on_dispatch(list: usize) {
     let param = |slot: u32| params.iter().find(|p| p.0 == slot).map(|p| p.1);
     let read = (|| {
         let (t0, t1) = (param(0)?, param(1)?);
-        let crate::descriptor::View::Constant(cbv, _) = crate::descriptor::view(t1 + 0x100)? else { return None };
+        let crate::descriptor::View::Constant(cbv, _) = crate::descriptor::view(t1 + job_cbv(&hash))? else { return None };
         let rec = words::<4>(cbv + 0x30)?;
         let (job, count) = (rec[1], rec[2]);
         let at = t0 + if job >> 24 & 3 == 0 { 0x300 } else { 0x320 };
-        Some((job, count, output(at)?, crate::frame_dump::host_and_full(crate::descriptor::view(at)).0))
+        Some((job, count, output(at)?, crate::frame_dump::host_and_full(crate::descriptor::view(at)).0, [t0, t1, cbv]))
     })();
-    let Some((job, count, (buffer, base), host)) = read else {
+    let Some((job, count, (buffer, base), host, inputs)) = read else {
         let n = UNREAD.fetch_add(1, Relaxed) + 1;
         if n <= 8 {
             let at = |slot: u32, off: u64| param(slot).map(|t| (crate::descriptor::view(t + off), crate::descriptor::record_at(t + off)));
@@ -153,7 +170,7 @@ pub(crate) fn on_dispatch(list: usize) {
                 n,
                 hash,
                 params = format_args!("{params:x?}"),
-                cbv = format_args!("{:x?}", at(1, 0x100)),
+                cbv = format_args!("{:x?}", at(1, job_cbv(&hash))),
                 out0 = format_args!("{:x?}", at(0, 0x300)),
                 out1 = format_args!("{:x?}", at(0, 0x320)),
                 "skin alloc: the job word could not be read"
@@ -169,7 +186,7 @@ pub(crate) fn on_dispatch(list: usize) {
         8
     };
     let start = base + u64::from(job << 4 & 0x0fff_fff0);
-    let end = start + 32 + u64::from(count) * stride;
+    let end = start + 32 + u64::from(count) * (stride + attributes(job));
     let present = PRESENTS.load(Relaxed);
     let mut tag = [0u8; 8];
     tag.copy_from_slice(&hash.as_bytes()[..8]);
@@ -177,7 +194,7 @@ pub(crate) fn on_dispatch(list: usize) {
         let at = host + (start - base);
         crate::skin_order::record(list, crate::skin_order::Event::Write { start: at, end: at + (end - start), count, hash: tag, present, ran });
     }
-    let me = Range { buffer: buffer.clone(), start, end, seq, present, list, hash: tag, job, count };
+    let me = Range { host: host.map_or(0, |h| h + (start - base)), inputs, stride, buffer: buffer.clone(), start, end, seq, present, list, hash: tag, job, count };
     if seq <= 24 {
         tracing::info!(seq, hash, buffer, job = format_args!("{job:#010x}"), count, start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), "skin alloc");
     }
@@ -215,25 +232,51 @@ pub(crate) fn on_dispatch(list: usize) {
     ranges.push_back(me);
 }
 
+/// The newest skinning dispatch recorded for an allocation.
+#[derive(Clone)]
+pub(crate) struct Writer {
+    pub hash: String,
+    pub job: u32,
+    pub count: u32,
+    /// Bytes a position takes: 12 (three floats), 8 or 4 (packed).
+    pub stride: u64,
+    pub inputs: [u64; 3],
+    pub seq: u64,
+}
+
+/// Who writes the allocation that starts at title address `start`.
+pub(crate) fn writer_of(start: u64) -> Option<Writer> {
+    let ranges = RANGES.lock();
+    let r = ranges.iter().rev().find(|r| r.host == start)?;
+    let hash = String::from_utf8_lossy(&r.hash).into_owned();
+    Some(Writer { hash, job: r.job, count: r.count, stride: r.stride, inputs: r.inputs, seq: r.seq })
+}
+
+/// The allocation (title address) a pre-skinned ped draw reads; `None` for another draw,
+/// `Some(None)` when its record could not be read.
+pub(crate) fn allocation_of(this: crate::object::This) -> Option<Option<u64>> {
+    let state = crate::pipeline::draw_state::snapshot(this);
+    let (_, shaders) = state.bind.as_ref()?;
+    if !shaders.iter().any(|s| victory_shaders::names::label(s.hash()).contains("PreSkin")) {
+        return None;
+    }
+    let params = crate::list::roots::parameters_in(this, false);
+    let param = |slot: u32| params.iter().find(|p| p.0 == slot).map(|p| p.1);
+    let host = |at: u64| crate::frame_dump::host_and_full(crate::descriptor::view(at)).0;
+    Some((|| {
+        let word = words::<1>(host(param(1)?)? + 84)?[0];
+        let slot = if word & 0x0300_0000 == 0 { 33 } else { 84 };
+        Some(host(param(0)? + slot * 32)? + (u64::from(word & 0x00ff_ffff) << 4))
+    })())
+}
+
 /// A draw was recorded on `list`: a pre-skinned ped draw notes the allocation it reads
 /// (`crate::skin_order`). The draw record is root table 1, descriptor 0; word +84 selects.
 pub(crate) fn on_draw(this: crate::object::This) {
     if hashes().is_none() {
         return;
     }
-    let state = crate::pipeline::draw_state::snapshot(this);
-    let Some((_, shaders)) = state.bind.as_ref() else { return };
-    if !shaders.iter().any(|s| victory_shaders::names::label(s.hash()).contains("PreSkin")) {
-        return;
-    }
-    let params = crate::list::roots::parameters_in(this, false);
-    let param = |slot: u32| params.iter().find(|p| p.0 == slot).map(|p| p.1);
-    let host = |at: u64| crate::frame_dump::host_and_full(crate::descriptor::view(at)).0;
-    let start = (|| {
-        let word = words::<1>(host(param(1)?)? + 84)?[0];
-        let slot = if word & 0x0300_0000 == 0 { 33 } else { 84 };
-        Some(host(param(0)? + slot * 32)? + (u64::from(word & 0x00ff_ffff) << 4))
-    })();
+    let Some(start) = allocation_of(this) else { return };
     match start {
         Some(start) => crate::skin_order::record(this as usize, crate::skin_order::Event::Read { start, present: PRESENTS.load(Relaxed) }),
         None => {

@@ -5,14 +5,18 @@ use super::{Command, Entry, MAX_IMAGE_BYTES, This, handles, texels};
 pub(super) const RT0: u64 = u64::MAX;
 pub(super) const PAIR: u64 = RT0 - 1;
 
-pub(super) fn ends_in_draw(stream: &super::Stream) -> bool {
-    matches!(stream.commands().last(), Some(
+pub(super) fn is_draw(command: &Command) -> bool {
+    matches!(command,
         Command::Draw { .. } | Command::DrawIndexed { .. }
         | Command::DrawIndirect { .. } | Command::DrawIndexedIndirect { .. }
         | Command::DrawIndirectCount { .. } | Command::DrawIndexedIndirectCount { .. }
         | Command::DrawMeshTasks { .. } | Command::DrawMeshTasksIndirect { .. }
         | Command::DrawMeshTasksIndirectCount { .. }
-    ))
+    )
+}
+
+pub(super) fn ends_in_draw(stream: &super::Stream) -> bool {
+    stream.commands().last().is_some_and(is_draw)
 }
 
 /// Only the final draw moves. The title records a list on one thread.

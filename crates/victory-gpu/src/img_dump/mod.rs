@@ -30,9 +30,12 @@
 //! per cell side (0/unset: 20 columns), `VICTORY_DUMP_IMAGES_FRAMES` frames a round stays open (3: a round
 //! opens mid-frame at the first matching work, so a shader earlier in that frame would be missed).
 //! Off, and free, when unset.
+//!
+//! `VICTORY_DRAW_COVERAGE=1` (`coverage`) says which draw wrote which part of a frame.
 
 mod attachment;
 mod constants;
+mod coverage;
 mod texels;
 mod views;
 
@@ -253,6 +256,9 @@ fn draw_label(this: This) -> Option<String> {
 /// asked for and a round is open, snapshots the images its root tables name. `push` appends a
 /// command to the list's stream.
 pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
+    if !compute {
+        coverage::after_draw(this, push);
+    }
     let Some(cfg) = config() else { return };
     // The cap is per round (b20: a global cap of 64 let one 79-image MaterialTilesInitial dump starve
     // VS_TiledLighting and the 105 s round).
@@ -388,6 +394,7 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
             buffer: staging.buffer(),
             buffer_offset: e.offset,
             row_length: e.width,
+            grid: (0, 0),
         });
         if e.name == "rt0-before" {
             let mut list = crate::list::vulkan(this).expect("recording list");
@@ -450,6 +457,7 @@ fn skip_note(label: &str, skipped: &[String]) {
 
 /// `streams` went out as `value` on a lane: their tagged copies are due once it completes.
 pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
+    coverage::issued(compute, value, streams);
     if !enabled() {
         return;
     }
@@ -472,6 +480,7 @@ pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
 
 /// The lane completed everything up to `done`: writes the files of the jobs it ran.
 pub(crate) fn completed_on(compute: bool, done: u64) {
+    coverage::completed(compute, done);
     if !enabled() {
         return;
     }

@@ -277,10 +277,10 @@ fn per_layout_on() -> bool {
 /// Pairs over all layouts at most (bounds the boot cost whatever the layouts).
 const TOTAL: usize = 8192;
 
-/// Whether the census runs (`VICTORY_WRITE_MASK_CENSUS=0` turns it off).
-fn census_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WRITE_MASK_CENSUS").map_or(true, |v| v != "0"))
+/// Whether the census looks at a layout: those of unknown mask place; `VICTORY_WRITE_MASK_CENSUS=1` all, `=0` none.
+fn census_on(tail_end: usize) -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("VICTORY_WRITE_MASK_CENSUS").ok().map(|v| v != "0")).unwrap_or(super::known(tail_end).is_none())
 }
 
 /// `VICTORY_DESCRIPTION_LOG`: shader hashes whose descriptions are logged whole.
@@ -300,16 +300,13 @@ fn hex(words: &[u32]) -> String {
 /// Looks at one archive-built description with `shaders` (see the module notes).
 pub(crate) fn census(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool, shaders: &[Arc<Shader>]) {
     let named = logged_hashes();
-    if !census_on() && named.is_empty() {
-        return;
-    }
     let Some(pixel) = shaders.iter().find(|s| s.stage == "pixel") else { return };
     let Some((words, tail_end)) = state_words(blocks, read) else { return };
     let stages = || shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash())).collect::<Vec<_>>().join(",");
     if !named.is_empty() && shaders.iter().any(|s| named.iter().any(|h| s.hash().starts_with(h.as_str()))) {
         tracing::info!(shaders = %stages(), tail_end, words = %hex(&words), "a logged description's state block (VICTORY_DESCRIPTION_LOG)");
     }
-    if !census_on() {
+    if !census_on(tail_end) {
         return;
     }
     let mut key = xxhash_rust::xxh3::Xxh3::new();

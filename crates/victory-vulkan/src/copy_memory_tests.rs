@@ -153,6 +153,7 @@ fn a_read_back_lands_the_rows_where_the_footprint_puts_them() {
         buffer: staging.buffer(),
         buffer_offset: 256,
         row_length: 8,
+        grid: (0, 0),
     }));
     // The image was left in `SHADER_READ_ONLY_OPTIMAL` by the upload; the
     // title's targets are in `GENERAL`, which is what the copy states.

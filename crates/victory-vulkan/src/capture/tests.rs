@@ -220,6 +220,7 @@ fn the_two_copies_that_had_no_record_form_round_trip() {
         buffer: vk::Buffer::from_raw(0x40),
         buffer_offset: 512,
         row_length: 64,
+        grid: (0, 0),
     });
     let depth = |mode| {
         Command::CopyDepthFromImage(DepthCopy {

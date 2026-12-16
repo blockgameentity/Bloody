@@ -187,6 +187,9 @@ pub struct ImageToBuffer {
     pub buffer_offset: vk::DeviceSize,
     /// Texels (not bytes) between the starts of two rows in the buffer.
     pub row_length: u32,
+    /// `(columns, rows)`: instead of the whole rectangle, one texel from the middle of each cell of
+    /// that grid over it, packed row by row (`row_length` is not used). `(0, 0)`: the rectangle.
+    pub grid: (u32, u32),
 }
 
 /// The `vkCmdCopyImageToBuffer` region this states.
@@ -216,6 +219,38 @@ pub fn region(r: &ImageToBuffer) -> vk::BufferImageCopy {
             height: r.extent.1,
             depth: 1,
         })
+}
+
+/// Bytes between two cells of a grid copy: a texel, at least the 4 a depth copy is aligned to.
+pub fn grid_stride(format: vk::Format) -> u64 {
+    use vk::Format as F;
+    match format {
+        // The depth aspect alone, as a 32-bit word.
+        F::D32_SFLOAT_S8_UINT | F::D24_UNORM_S8_UINT | F::D16_UNORM_S8_UINT => 4,
+        _ => crate::format::byte_size(format, 1, 1).unwrap_or(16).max(4),
+    }
+}
+
+/// The regions the copy is made of: the rectangle, or one texel per grid cell.
+pub fn regions(r: &ImageToBuffer) -> Vec<vk::BufferImageCopy> {
+    let (cols, rows) = r.grid;
+    if cols == 0 || rows == 0 {
+        return vec![region(r)];
+    }
+    let texel = grid_stride(r.format);
+    let at = |i: u32, n: u32, size: u32| ((u64::from(i) * 2 + 1) * u64::from(size) / (u64::from(n) * 2)) as u32;
+    (0..rows)
+        .flat_map(|y| (0..cols).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            region(&ImageToBuffer {
+                offset: (r.offset.0 + at(x, cols, r.extent.0), r.offset.1 + at(y, rows, r.extent.1)),
+                extent: (1, 1),
+                buffer_offset: r.buffer_offset + u64::from(y * cols + x) * texel,
+                row_length: 0,
+                ..*r
+            })
+        })
+        .collect()
 }
 
 /// The row length, in texels, that puts rows `pitch_bytes` apart for a
@@ -261,7 +296,7 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
         writer.union(crate::target_layout::TargetWriter::TRANSFER)
     };
     crate::target_layout::set_writer(r.image, L::GENERAL, next_writer);
-    let regions = [region(r)];
+    let regions = regions(r);
     // SAFETY: recording is open outside a pass, the image is in `GENERAL`
     // (the barrier above), `buffer` is an import of the title's memory made
     // with `TRANSFER_DST` (the caller found it with `device_span`), and the
@@ -301,6 +336,7 @@ mod tests {
             buffer: vk::Buffer::from_raw(2),
             buffer_offset: 512,
             row_length: 16,
+            grid: (0, 0),
         };
         let c = region(&r);
         assert_eq!(
