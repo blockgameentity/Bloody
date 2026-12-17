@@ -42,6 +42,44 @@ static MISSES_OLD: AtomicU64 = AtomicU64::new(0);
 static BUMPS_RANGE: AtomicU64 = AtomicU64::new(0);
 static BUMPS_ALL: AtomicU64 = AtomicU64::new(0);
 
+const WRITE_PAGE_BUCKETS: usize = 4096;
+static WRITE_PAGE_GEN: [AtomicU64; WRITE_PAGE_BUCKETS] = [const { AtomicU64::new(0) }; WRITE_PAGE_BUCKETS];
+static ALL_WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn bump_write_pages(start: u64, end: u64) {
+    if start == 0 && end == u64::MAX {
+        ALL_WRITE_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if end <= start {
+        return;
+    }
+    let first_page = start >> 12;
+    let last_page = end.saturating_sub(1) >> 12;
+    if last_page - first_page >= 64 {
+        ALL_WRITE_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    for page in first_page..=last_page {
+        WRITE_PAGE_GEN[(page as usize) & (WRITE_PAGE_BUCKETS - 1)].fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Lock-free 32-bit descriptor-write generation digest for `table..table+bytes`.
+#[inline]
+pub(super) fn write_gen_for(table: u64, bytes: u64) -> u32 {
+    let mut acc = ALL_WRITE_GEN.load(Ordering::Acquire);
+    if bytes != 0 {
+        let first = table >> 12;
+        let last = table.saturating_add(bytes.saturating_sub(1)) >> 12;
+        for page in first..=last.min(first + 16) {
+            let g = WRITE_PAGE_GEN[(page as usize) & (WRITE_PAGE_BUCKETS - 1)].load(Ordering::Acquire);
+            acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ g;
+        }
+    }
+    (acc ^ (acc >> 32)) as u32
+}
+
 /// Current global descriptor-table generation.
 #[inline]
 pub(crate) fn generation() -> u64 {
@@ -53,6 +91,7 @@ pub(crate) fn generation() -> u64 {
 #[inline]
 pub(crate) fn bump_generation() {
     BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
+    bump_write_pages(0, u64::MAX);
     log(0, u64::MAX);
     meaning_log(0, u64::MAX);
 }
@@ -62,6 +101,7 @@ pub(crate) fn bump_generation() {
 #[inline]
 pub(crate) fn bump_range(start: u64, end: u64) {
     BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
+    bump_write_pages(start, end);
     log(start, end);
 }
 
@@ -71,6 +111,7 @@ pub(crate) fn bump_range(start: u64, end: u64) {
 #[inline]
 pub(crate) fn bump_meaning_range(start: u64, end: u64) {
     BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
+    bump_write_pages(start, end);
     log(start, end);
     meaning_log(start, end);
 }

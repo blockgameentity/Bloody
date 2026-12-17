@@ -63,6 +63,11 @@ fn fast_scan() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_SCAN_FAST").is_some_and(|v| v == "0"))
 }
 
+fn async_publish() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_ASYNC_PUBLISH").is_some_and(|v| v == "0"))
+}
+
 /// Dirty ranges kept before the next publish rescans the whole heap instead.
 const DIRTY_MOST: usize = 1 << 15;
 
@@ -82,48 +87,81 @@ struct Heap {
     start: u64,
     count: u32,
     step: u64,
-    /// Per descriptor: the record's words when last looked at, and the result.
     seen: Vec<([u32; 3], State)>,
-    /// Where the round-robin goes on from.
     cursor: usize,
-    /// Highest descriptor index announced by `wrote` or observed non-zero.
     high_written: usize,
-    /// Last time the background round-robin sweep ran (O17 throttle).
     last_sweep: Option<std::time::Instant>,
-    /// Descriptor ranges written since the last publish, `(address, count)`.
     dirty: Vec<(u64, u32)>,
-    /// Bounded delayed retries for placed textures not yet mapped or in cooldown:
-    /// `slot_index -> (words, attempts, due_at)`.
     retries: Option<rustc_hash::FxHashMap<usize, ([u32; 3], u8, std::time::Instant)>>,
-    /// Too many writes to list: everything is looked at.
     rescan: bool,
 }
 
+impl Heap {
+    const fn empty(start: u64, count: u32, step: u64, rescan: bool) -> Self {
+        Self {
+            start, count, step, seen: Vec::new(), cursor: 0, high_written: 0,
+            last_sweep: None, dirty: Vec::new(), retries: None, rescan,
+        }
+    }
+}
+
 static HEAP_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_roots");
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
-    start: 0,
-    count: 0,
-    step: 32,
-    seen: Vec::new(),
-    cursor: 0,
-    high_written: 0,
-    last_sweep: None,
-    dirty: Vec::new(),
-    retries: None,
-    rescan: false,
-});
+static HEAP: Mutex<Heap> = Mutex::new(Heap::empty(0, 0, 32, false));
 
 /// The heap's address range, for the cheap test in [`wrote`].
 static RANGE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
-/// Serializes [`word`] publishes so two recording threads never race on the
-/// same descriptor slots or commit stale `seen` entries.
+/// Serializes [`word`] / worker publishes so two threads never race on the same slots.
 static PUBLISH: Mutex<()> = Mutex::new(());
-/// Lock-free fast-path state for [`word`]: avoids taking `PUBLISH`/`HEAP` locks
-/// and re-calling `import_at` on the 99%+ of calls where no descriptors changed
-/// since the last publish and the background sweep is not yet due.
 static FAST_DEV_ADDR: AtomicU64 = AtomicU64::new(0);
 static FAST_NEEDS_WORK: AtomicBool = AtomicBool::new(true);
 static FAST_NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+static WORKER_WOKEN: AtomicBool = AtomicBool::new(false);
+static WORKER_PENDING: Mutex<bool> = Mutex::new(false);
+static WORKER_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+static WORKER_START: std::sync::Once = std::sync::Once::new();
+
+fn worker_ensure_started() {
+    WORKER_START.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("heap-publish".into()).spawn(worker_loop) {
+            tracing::warn!(%e, "no heap-publish thread");
+        }
+    });
+}
+
+fn worker_wake() {
+    worker_ensure_started();
+    if !WORKER_WOKEN.swap(true, Ordering::AcqRel) {
+        *WORKER_PENDING.lock() = true;
+        WORKER_CV.notify_one();
+    }
+}
+
+fn worker_loop() {
+    loop {
+        {
+            let mut g = WORKER_PENDING.lock();
+            if !*g && !FAST_NEEDS_WORK.load(Ordering::Acquire) {
+                if RANGE.1.load(Ordering::Acquire) == 0 {
+                    WORKER_CV.wait(&mut g);
+                } else {
+                    WORKER_CV.wait_for(&mut g, SWEEP_INTERVAL);
+                }
+            }
+            *g = false;
+            WORKER_WOKEN.store(false, Ordering::Release);
+        }
+        if fast_scan()
+            && async_publish()
+            && RANGE.1.load(Ordering::Acquire) > 0
+            && (FAST_DEV_ADDR.load(Ordering::Acquire) == 0
+                || FAST_NEEDS_WORK.load(Ordering::Acquire)
+                || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed))
+        {
+            let _ = publish_once(false);
+        }
+    }
+}
 
 fn fast_now_ms() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -141,12 +179,9 @@ pub(crate) fn start_addr() -> u64 {
     HEAP.lock().start
 }
 
-/// The import covering title addresses `start..end` was retired or replaced:
-/// drops the cached heap device address when the heap is in it, and reopens
-/// every heap or table slot stamped with an address from it
-/// ([`super::stamp_index::retired`]). Callers pass the whole range whose device
-/// mapping changed (every removed import's own range, not only the remap).
+/// The import covering title addresses `start..end` was retired or replaced.
 pub(crate) fn on_import_retired(start: u64, end: u64) {
+    super::stamp_memo::note_import_retired();
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     if hi > lo && start < hi && end > lo {
@@ -156,10 +191,7 @@ pub(crate) fn on_import_retired(start: u64, end: u64) {
     super::stamp_index::retired(start, end);
 }
 
-/// Title addresses `start..end`, which no import covered, are imported now:
-/// every slot stamped from them holds the title's own pointer
-/// (`device_address_of`'s answer while nothing covered them) and is stamped
-/// again ([`super::stamp_index::covered`]).
+/// Title addresses `start..end`, which no import covered, are imported now.
 pub(crate) fn on_import_covered(start: u64, end: u64) {
     super::stamp_index::covered(start, end);
 }
@@ -170,32 +202,16 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
         return;
     };
     let mut heap = HEAP.lock();
-    if heap.start == start && heap.count == count.min(MOST) {
+    let count = count.min(MOST);
+    if heap.start == start && heap.count == count {
         return;
     }
-    tracing::info!(
-        start = format_args!("{start:#x}"),
-        count,
-        step,
-        "the resource heap a bindless shader indexes"
-    );
-    let count = count.min(MOST);
+    FAST_DEV_ADDR.store(0, Ordering::SeqCst);
+    tracing::info!(start = format_args!("{start:#x}"), count, step, "the resource heap a bindless shader indexes");
     crate::counters::heap_set(start, count);
-    *heap = Heap {
-        start,
-        count,
-        step,
-        seen: Vec::new(),
-        cursor: 0,
-        high_written: 0,
-        last_sweep: None,
-        dirty: Vec::new(),
-        retries: None,
-        rescan: true,
-    };
+    *heap = Heap::empty(start, count, step, true);
     RANGE.0.store(start, Ordering::Relaxed);
-    RANGE.1.store(start + u64::from(count) * step, Ordering::Relaxed);
-    FAST_DEV_ADDR.store(0, Ordering::Release);
+    RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
     FAST_NEEDS_WORK.store(true, Ordering::Release);
 }
 
@@ -205,21 +221,10 @@ pub(crate) fn retire(start: u64, count: u32) {
     super::stamp_index::forget_slots(start, start.saturating_add(u64::from(count) * 32));
     let mut heap = HEAP.lock();
     if heap.start == start && heap.count == count.min(MOST) {
-        *heap = Heap {
-            start: 0,
-            count: 0,
-            step: 32,
-            seen: Vec::new(),
-            cursor: 0,
-            high_written: 0,
-            last_sweep: None,
-            dirty: Vec::new(),
-            retries: None,
-            rescan: false,
-        };
+        FAST_DEV_ADDR.store(0, Ordering::SeqCst);
+        *heap = Heap::empty(0, 0, 32, false);
         RANGE.0.store(0, Ordering::Relaxed);
-        RANGE.1.store(0, Ordering::Relaxed);
-        FAST_DEV_ADDR.store(0, Ordering::Release);
+        RANGE.1.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
 }
@@ -232,7 +237,6 @@ pub(super) fn in_heap(at: u64) -> bool {
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
-    // Only tables over this range go stale; 128 is the largest increment (`descriptor::increment`).
     super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 128));
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
@@ -249,29 +253,25 @@ pub(crate) fn wrote(at: u64, count: u32) {
     FAST_NEEDS_WORK.store(true, Ordering::Release);
     let step = heap.step;
     drop(heap);
-    // Stamped at the next publish: its committed texture can be made now.
     crate::target::prep::wrote(at, count, step);
 }
 
-/// Descriptor slots whose texture the `tex-make-N` threads dropped or could
-/// not make: looked at again by the next [`Heap::gather`].
+/// Descriptor slots whose texture the `tex-make-N` threads dropped or could not make.
 static RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// The texture wanted by the descriptor slot at `at` was not made (dropped,
-/// failed, or the record changed under it): its descriptor is looked at again
-/// at the next publish instead of staying marked as owed.
 pub(crate) fn retry(at: u64) {
     retry_many(&[at]);
 }
 
-/// [`retry`] of each of `slots` under one lock (slots outside the heap are
-/// ignored: a table's are restamped through `table_cache`).
 pub(crate) fn retry_many(slots: &[u64]) {
     let (lo, hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
     let mut inside = slots.iter().copied().filter(|&at| at >= lo && at < hi).peekable();
     if inside.peek().is_some() {
         RETRY.lock().extend(inside);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
+        if fast_scan() && async_publish() && FAST_DEV_ADDR.load(Ordering::Relaxed) != 0 {
+            worker_wake();
+        }
     }
 }
 
@@ -433,29 +433,55 @@ pub(crate) fn needs_publish(last_dev_addr: u64) -> bool {
     if !fast_scan() {
         return true;
     }
-    if FAST_NEEDS_WORK.load(Ordering::Acquire) {
-        return true;
-    }
     let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
-    if dev != last_dev_addr {
+    if async_publish() {
+        if dev != 0 {
+            if FAST_NEEDS_WORK.load(Ordering::Relaxed) || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed) {
+                worker_wake();
+            }
+            return dev != last_dev_addr;
+        }
+        return if RANGE.1.load(Ordering::Relaxed) == 0 { last_dev_addr != 0 } else { true };
+    }
+    if FAST_NEEDS_WORK.load(Ordering::Acquire) || dev != last_dev_addr {
         return true;
     }
     dev != 0 && fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
 }
 
-/// The block word for the resource heap, after stamping the descriptors the
-/// title wrote since the last call. `None` before the title set a heap.
+/// The block word for the resource heap, without blocking guest threads on
+/// `PUBLISH` once the active heap's device address is published.
 pub(crate) fn word() -> Option<(u32, u64)> {
     if fast_scan() {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
-        if dev != 0
+        if async_publish() {
+            if dev != 0 {
+                if FAST_NEEDS_WORK.load(Ordering::Relaxed) || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed) {
+                    worker_wake();
+                }
+                return Some((RESOURCE_HEAP_SLOT, dev));
+            }
+            if RANGE.1.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+        } else if dev != 0
             && !FAST_NEEDS_WORK.load(Ordering::Acquire)
             && fast_now_ms() < FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
         {
             return Some((RESOURCE_HEAP_SLOT, dev));
         }
     }
+    publish_once(fast_scan() && async_publish())
+}
+
+fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     let _serial = PUBLISH.lock();
+    if allow_cached {
+        let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
+        if dev != 0 {
+            return Some((RESOURCE_HEAP_SLOT, dev));
+        }
+    }
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
     let deferred;
@@ -466,12 +492,8 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             return None;
         }
         FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
-        let imported =
-            crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
-        let split = heap_sweep::enabled();
-        let (mut jobs, later, looked) = heap.gather_split(std::time::Instant::now(), split);
-        // The sweep's finds that are not unordered-access views are stamped by the `heap-sweep`
-        // thread: marked `Deferred` meanwhile, so no scan queues them a second time.
+        let imported = crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
+        let (mut jobs, later, looked) = heap.gather_split(std::time::Instant::now(), heap_sweep::enabled());
         let (mut later_now, mut later_soon) = (Vec::new(), Vec::new());
         for job in later {
             if heap_sweep::deferrable(job.words) { later_soon.push(job) } else { later_now.push(job) }
@@ -485,7 +507,6 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     };
     let deferred_n = deferred.len();
     if let Err(back) = heap_sweep::submit(start, count, step, deferred) {
-        // Backlog full: this publish stamps them itself.
         let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == start && heap.seen.len() == count as usize {
             for job in &back {
@@ -496,8 +517,6 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         jobs.extend(back);
     }
     let gather_us = began.elapsed().as_micros() as u64;
-    // `HEAP` is free from here: `SetDescriptorHeaps` and `wrote` go on, while
-    // `PUBLISH` keeps a second publish thread from racing on the same slots.
     let results = stamp_jobs(start, step, &jobs);
     let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
     let stamped = results.iter().filter(|r| r.2 != State::Open).count();
@@ -507,38 +526,60 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() || began.elapsed().as_millis() >= 20 {
             tracing::info!(
-                n,
-                count,
-                looked,
-                stamped,
-                jobs = jobs.len(),
-                owed,
-                deferred = deferred_n,
-                us = began.elapsed().as_micros() as u64,
-                gather_us,
-                imported = imported.is_some(),
+                n, count, looked, stamped, jobs = jobs.len(), owed, deferred = deferred_n,
+                us = began.elapsed().as_micros() as u64, gather_us, imported = imported.is_some(),
                 "the resource heap's descriptors stamped"
             );
         }
     }
     let dev_addr = crate::resource::device_address_of(start);
     if dev_addr != 0 && fast_scan() {
-        FAST_NEXT_SWEEP_MS.store(
-            fast_now_ms().saturating_add(SWEEP_INTERVAL.as_millis() as u64),
-            Ordering::Relaxed,
-        );
+        FAST_NEXT_SWEEP_MS.store(fast_now_ms().saturating_add(SWEEP_INTERVAL.as_millis() as u64), Ordering::Relaxed);
         FAST_DEV_ADDR.store(dev_addr, Ordering::Release);
+        if async_publish() {
+            worker_ensure_started();
+        }
     }
     Some((RESOURCE_HEAP_SLOT, dev_addr))
 }
 
-/// Tests and benches: the steady state of a run whose heap was published at device address
-/// `dev` (0: back to "nothing published"), so [`word`] answers from the fast path.
+/// Tests and benches: the steady state of a run whose heap was published at device address `dev`.
 #[cfg(test)]
 pub(crate) fn test_published(dev: u64) {
     FAST_DEV_ADDR.store(dev, Ordering::Release);
     FAST_NEEDS_WORK.store(dev == 0, Ordering::Release);
     FAST_NEXT_SWEEP_MS.store(if dev == 0 { 0 } else { u64::MAX }, Ordering::Relaxed);
+    WORKER_PENDING.lock().clone_from(&false);
+    WORKER_WOKEN.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod async_publish_tests {
+    use super::*;
+
+    #[test]
+    fn word_and_needs_publish_stay_lock_free_while_publish_lock_is_held() {
+        let _serial = crate::test_serial::lock();
+        let held = PUBLISH.lock();
+        FAST_DEV_ADDR.store(0xD000_0000, Ordering::Release);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+        FAST_NEXT_SWEEP_MS.store(0, Ordering::Relaxed);
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let done_t = done.clone();
+        let handle = std::thread::spawn(move || {
+            assert!(!needs_publish(0xD000_0000));
+            assert!(needs_publish(0xC000_0000));
+            assert_eq!(word(), Some((RESOURCE_HEAP_SLOT, 0xD000_0000)));
+            done_t.store(true, Ordering::Release);
+        });
+        handle.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+
+        test_published(0);
+        FAST_NEEDS_WORK.store(false, Ordering::Release);
+        drop(held);
+    }
 }
 
 #[cfg(test)]

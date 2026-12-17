@@ -209,12 +209,7 @@ const REASONS: [Reason; 4] = [Reason::Stale, Reason::DescChanged, Reason::MipBas
 
 impl Reason {
     fn name(self) -> &'static str {
-        match self {
-            Reason::Stale => "stale",
-            Reason::DescChanged => "desc_changed",
-            Reason::MipBase => "mip_base",
-            Reason::Remap => "remap",
-        }
+        ["stale", "desc_changed", "mip_base", "remap"][self as usize]
     }
 }
 
@@ -222,20 +217,72 @@ fn span(desc: &ResourceDesc) -> u64 {
     crate::resource::texture_layout(desc).map_or(1, |t| t.size.max(1))
 }
 
+const BLOOM_WORDS: usize = 256;
+static WRITTEN_COUNT: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_GEN: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_BLOOM: [AtomicU64; BLOOM_WORDS] = [const { AtomicU64::new(0) }; BLOOM_WORDS];
+
+#[inline]
+fn bloom_bit(v: u64) -> (usize, u64) {
+    let bit = ((v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize) & (BLOOM_WORDS * 64 - 1);
+    (bit >> 6, 1u64 << (bit & 63))
+}
+
+#[inline]
+fn bloom_insert(v: u64) {
+    let (w, b) = bloom_bit(v);
+    if WRITTEN_BLOOM[w].load(Relaxed) & b == 0 {
+        WRITTEN_BLOOM[w].fetch_or(b, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn rebuild_written_bloom(t: &Tracker) {
+    let g = WRITTEN_GEN.load(Relaxed);
+    WRITTEN_GEN.store(g.wrapping_add(1), std::sync::atomic::Ordering::SeqCst);
+    WRITTEN_BLOOM.iter().for_each(|w| w.store(0, Relaxed));
+    let mut count = 0u64;
+    for (&start, list) in &t.by_start {
+        for e in list.iter().filter(|e| e.written) {
+            count += 1;
+            bloom_insert(start);
+            bloom_insert(e.key as u64);
+        }
+    }
+    WRITTEN_COUNT.store(count, std::sync::atomic::Ordering::Release);
+    WRITTEN_GEN.store(g.wrapping_add(2), std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn maybe_written(v: u64) -> bool {
+    let g1 = WRITTEN_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if g1 & 1 != 0 { return true; }
+    if WRITTEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 { return false; }
+    let (w, b) = bloom_bit(v);
+    let hit = WRITTEN_BLOOM[w].load(std::sync::atomic::Ordering::Acquire) & b != 0;
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    WRITTEN_GEN.load(Relaxed) != g1 || hit
+}
+
 /// A title-texture image was bound as `side` (a Set 1 sampled view or a Set 2
 /// storage view). `key` is the target key, `addr` the title memory it shows.
 pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, via: &str) {
-    if addr < 0x10000 {
-        return;
-    }
+    if addr < 0x10000 { return; }
     ONCE.call_once(|| crate::counters::register_provider(fields));
     BINDS[side as usize].fetch_add(1, Relaxed);
-    let size = span(desc);
-    let frame = crate::frame::current();
-    let shape = desc.shape_summary();
+    let (size, frame, shape) = (span(desc), crate::frame::current(), desc.shape_summary());
     let found = {
         let mut g = TRACKER.lock();
-        g.get_or_insert_with(Tracker::default).bind(side, key, addr, size, shape, frame)
+        let t = g.get_or_insert_with(Tracker::default);
+        let prev = t.is_written(key);
+        let found = t.bind(side, key, addr, size, shape, frame);
+        if t.is_written(key) {
+            bloom_insert(addr);
+            bloom_insert(key as u64);
+            if !prev { WRITTEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
+        } else if prev {
+            rebuild_written_bloom(t);
+        }
+        found
     };
     if side == Side::Storage && key as u64 != addr {
         supersede(&found);
@@ -265,12 +312,12 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
 /// `addr` must show instead of an image made from title memory; counted once
 /// per placed view made through it (`hazard.placed_view_aliased`).
 pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
+    if !maybe_written(addr) { return None; }
     let shape = desc.shape_summary();
     let (key, refused) = {
         let tracker = TRACKER.lock();
         let t = tracker.as_ref()?;
         let key = t.written_alias(addr, shape);
-        // A writer of another texel size the old pick would have shown (`VICTORY_ALIAS_FORMAT`).
         let refused = t.by_start.get(&addr).filter(|_| alias_format()).and_then(|list| {
             list.iter().find(|e| {
                 e.written && e.key != addr as usize && (e.shape.0, e.shape.2, e.shape.3) == (shape.0, shape.2, shape.3) && !texels_alike(e.shape.1, shape.1)
@@ -283,12 +330,8 @@ pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
         let n = ALIAS_REFUSED.fetch_add(1, Relaxed) + 1;
         if n <= LOG_FIRST || n.is_power_of_two() {
             tracing::info!(
-                n,
-                addr = format_args!("{addr:#x}"),
-                view = ?shape,
-                refused = format_args!("{other:#x}"),
-                refused_format = format,
-                shown = ?key.map(|k| format_args!("{k:#x}").to_string()),
+                n, addr = format_args!("{addr:#x}"), view = ?shape, refused = format_args!("{other:#x}"),
+                refused_format = format, shown = ?key.map(|k| format_args!("{k:#x}").to_string()),
                 "hazard: a placed view's GPU-written alias has another texel size; not shown (VICTORY_ALIAS_FORMAT=0 shows it)"
             );
         }
@@ -300,27 +343,20 @@ pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
 
 /// The key whose image backs a placed view at `addr` (an alias, or `addr`), without counting.
 pub(crate) fn placed_owner(addr: u64, desc: &ResourceDesc) -> usize {
-    TRACKER
-        .lock()
-        .as_ref()
-        .and_then(|t| t.written_alias(addr, desc.shape_summary()))
-        .unwrap_or(addr as usize)
+    if !maybe_written(addr) { return addr as usize; }
+    TRACKER.lock().as_ref().and_then(|t| t.written_alias(addr, desc.shape_summary())).unwrap_or(addr as usize)
 }
 
 /// [`placed_owner`] and whether `addr`'s own image was written through a
 /// storage bind ([`gpu_written`]), under one lock: a placed-texture stamp hit
 /// asked the tracker three times, from every recording thread.
 pub(crate) fn placed_owner_written(addr: u64, desc: &ResourceDesc) -> (usize, bool) {
+    if !maybe_written(addr) { return (addr as usize, false); }
     let tracker = TRACKER.lock();
-    let Some(t) = tracker.as_ref() else {
-        return (addr as usize, false);
-    };
+    let Some(t) = tracker.as_ref() else { return (addr as usize, false); };
     (t.written_alias(addr, desc.shape_summary()).unwrap_or(addr as usize), t.is_written(addr as usize))
 }
 
-/// Placed images (key = their address) a storage bind of another key now
-/// writes over: their content is memory's, the GPU's is in the writer's image,
-/// so they are retired and the next placed bind takes [`written_alias`].
 fn supersede(found: &[Found]) {
     for f in found {
         if f.other_key as u64 == f.other_start && !f.other_written {
@@ -333,28 +369,20 @@ fn supersede(found: &[Found]) {
 /// `key` is about to be retired (and made again from title memory); counts it
 /// when the image was GPU-written. The caller still retires.
 pub(crate) fn retiring(key: usize, reason: Reason) {
-    let (written, shape) = {
-        let g = TRACKER.lock();
-        g.as_ref().and_then(|t| t.entry(key)).map_or((false, None), |e| (e.written, Some(e.shape)))
-    };
-    if !written {
-        return;
-    }
+    if !maybe_written(key as u64) { return; }
+    let (written, shape) = TRACKER.lock().as_ref().and_then(|t| t.entry(key)).map_or((false, None), |e| (e.written, Some(e.shape)));
+    if !written { return; }
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let n = RETIRED[reason as usize].fetch_add(1, Relaxed);
     if n < LOG_FIRST {
-        tracing::warn!(
-            "hazard: gpu_written_retired reason={} key={key:#x} frame={} shape={shape:?}",
-            reason.name(),
-            crate::frame::current(),
-        );
+        tracing::warn!("hazard: gpu_written_retired reason={} key={key:#x} frame={} shape={shape:?}", reason.name(), crate::frame::current());
     }
 }
 
 /// `key` has no image any more.
 pub(crate) fn forget(key: usize) {
-    if let Some(t) = TRACKER.lock().as_mut() {
-        t.forget(key);
+    if let Some(t) = TRACKER.lock().as_mut() && let Some((true, _, _)) = t.forget(key) {
+        rebuild_written_bloom(t);
     }
 }
 
@@ -372,7 +400,7 @@ pub(crate) fn stale(key: usize) -> bool {
 
 /// Whether `key`'s image was written through a storage bind.
 pub(crate) fn gpu_written(key: usize) -> bool {
-    TRACKER.lock().as_ref().is_some_and(|t| t.is_written(key))
+    maybe_written(key as u64) && TRACKER.lock().as_ref().is_some_and(|t| t.is_written(key))
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -546,5 +574,23 @@ mod tests {
         assert_eq!(t.written_alias(addr, view), Some(0x2005_4cc8_000));
         t.bind(Side::Storage, 0x2005_4cc4_800, addr, 0x70_8000, (3, 9, 1280, 720, 1, 0x4), 8);
         assert_eq!(t.written_alias(addr, view), Some(0x2005_4cc4_800));
+    }
+
+    #[test]
+    fn written_bloom_fast_path_tracks_storage_bind_and_forget() {
+        let _serial = crate::test_serial::lock();
+        let desc = ResourceDesc::sampled(42, 64, 64);
+        let (ro_key, rw_key, addr) = (0x2000_0010, 0x2000_0020, 0xf4_1000_0000);
+        note_bind(Side::Sampled, ro_key, addr, &desc, "ro");
+        assert!(!maybe_written(addr) && !gpu_written(ro_key));
+        assert_eq!(placed_owner_written(addr, &desc), (addr as usize, false));
+        note_bind(Side::Storage, rw_key, addr, &desc, "rw");
+        assert!(maybe_written(addr) && maybe_written(rw_key as u64) && gpu_written(rw_key));
+        assert_eq!(placed_owner_written(addr, &desc), (rw_key, false));
+        assert_eq!(placed_owner(addr, &desc), rw_key);
+        forget(rw_key);
+        forget(ro_key);
+        assert!(!gpu_written(rw_key) && !maybe_written(addr));
+        assert_eq!(placed_owner_written(addr, &desc), (addr as usize, false));
     }
 }

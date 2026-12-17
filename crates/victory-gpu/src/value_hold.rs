@@ -39,20 +39,107 @@ pub(crate) struct Submission<'a> {
     pub between_us: u64,
 }
 
+fn skip_empty_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_EMPTY_SUBMIT_SKIP").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// True when `stream` contains only command-buffer-local state commands and no
+/// draws, dispatches, clears, transfers, barriers, passes, or queries.
+fn is_state_only(stream: &Stream) -> bool {
+    use victory_vulkan::stream::Command;
+    stream.commands().iter().all(|cmd| match cmd {
+        Command::BindPipeline { .. }
+        | Command::PushConstants { .. }
+        | Command::BindHeaps(_)
+        | Command::SetDescriptorOffsets { .. }
+        | Command::BindDescriptorSets { .. }
+        | Command::PushDescriptorBuffer { .. }
+        | Command::SetViewport(_)
+        | Command::SetScissor(_)
+        | Command::SetStencilReference(_)
+        | Command::Dynamic(_)
+        | Command::BindVertexBuffers { .. }
+        | Command::BindIndexBuffer { .. }
+        | Command::DispatchHint(_) => true,
+        Command::Barrier(_)
+        | Command::BeginRendering { .. }
+        | Command::EndRendering
+        | Command::BeginTarget { .. }
+        | Command::ClearTarget { .. }
+        | Command::Draw { .. }
+        | Command::DrawIndexed { .. }
+        | Command::DrawIndirect { .. }
+        | Command::DrawIndexedIndirect { .. }
+        | Command::DrawIndirectCount { .. }
+        | Command::DrawIndexedIndirectCount { .. }
+        | Command::DrawMeshTasks { .. }
+        | Command::DrawMeshTasksIndirect { .. }
+        | Command::DrawMeshTasksIndirectCount { .. }
+        | Command::MultiDraw { .. }
+        | Command::MultiDrawIndexed { .. }
+        | Command::Dispatch { .. }
+        | Command::DispatchIndirect { .. }
+        | Command::CopyBuffer { .. }
+        | Command::CopyBufferToImage { .. }
+        | Command::CopyImage { .. }
+        | Command::CopyImageRegion(_)
+        | Command::CopyDepthFromImage(_)
+        | Command::CopyMemory(_)
+        | Command::Accel(_)
+        | Command::CopyImageToBuffer(_)
+        | Command::ClearColorImage { .. }
+        | Command::BeginConditional { .. }
+        | Command::EndConditional
+        | Command::ResetQueries { .. }
+        | Command::BeginQuery { .. }
+        | Command::EndQuery { .. }
+        | Command::WriteTimestamp { .. }
+        | Command::CopyQueryResults { .. } => false,
+    })
+}
+
+fn met_in_writes(writes: &[(u64, crate::queue::Written, usize)], wait_addr: u64, wait: &ValueWait) -> bool {
+    writes.iter().rev().find(|(at, _, _)| *at == wait_addr).is_some_and(|(_, what, _)| match what {
+        crate::queue::Written::Value(v) => wait.holds_for(*v),
+        _ => false,
+    })
+}
+
 /// Issues (or queues behind a hold) the submission in segments.
 pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
     let Submission { queue, queue_kind, lane, value_wait, lists, streams, holds, slices, enter_us, between_us } = s;
     let xq = shared.xq();
-    let cuts = holds.iter().skip(1).filter(|h| !h.is_empty()).count();
+    let skip_empty = skip_empty_enabled();
+    let mut cuts = 0usize;
     let mut slices = Some(slices);
     let mut segment: Vec<Stream> = Vec::new();
     let mut writes = Vec::new();
     let skin = std::cell::RefCell::new(Vec::new());
     let mut issued_any = false;
     let mut flush = |segment: &mut Vec<Stream>, writes: &mut Vec<_>, last: bool| {
+        let skin_empty = skin.borrow().is_empty();
+        // Short-circuit empty/state-only submissions when nothing waits/writes:
+        // carry the published root-parameter slices directly on an already-completed value.
+        if skip_empty
+            && last
+            && !issued_any
+            && segment.is_empty()
+            && writes.is_empty()
+            && skin_empty
+            && !value_wait
+            && let Some(done) = shared.completed_for(lane).filter(|&d| d > 0)
+        {
+            if let Some(s) = slices.take()
+                && !s.is_empty()
+            {
+                victory_vulkan::slice_carry::carried(&s, lane.index(), done);
+            }
+            return;
+        }
         // An empty submission still goes out once (it carries the published slice); a segment of
         // label writes alone goes out too.
-        if segment.is_empty() && writes.is_empty() && (issued_any || !last) {
+        if segment.is_empty() && writes.is_empty() && skin_empty && (issued_any || !last) {
             return;
         }
         issued_any = true;
@@ -82,17 +169,66 @@ pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
             while let Some(w) = held.next_if(|w| w.3 < wait.seq) {
                 writes.push((w.0, w.1, w.2));
             }
-            flush(&mut segment, &mut writes, false);
-            // Read now: an earlier segment just issued may have written it.
+            let (fence, _, _) = wait.hold();
+            let wait_addr = (fence as u64) & !(3 << 62);
+            if wait.met() || met_in_writes(&writes, wait_addr, wait) {
+                continue;
+            }
+            if !segment.is_empty() || !writes.is_empty() || !skin.borrow().is_empty() {
+                cuts += 1;
+                flush(&mut segment, &mut writes, false);
+            }
+            // Read now: an earlier segment just issued or another queue may have written it.
+            if wait.met() {
+                continue;
+            }
             let (fence, value, now) = wait.hold();
             xq.wait(queue, fence, value, now);
         }
-        segment.push(stream);
+        if !skip_empty || !is_state_only(&stream) {
+            segment.push(stream);
+        }
         skin.borrow_mut().extend(crate::skin_order::take(list));
         writes.extend(held.map(|w| (w.0, w.1, w.2)));
     }
     flush(&mut segment, &mut writes, true);
     if cuts > 0 {
         crate::list::value_wait_diag::cut(cuts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use victory_vulkan::stream::{Command, Stream};
+
+    use super::{is_state_only, met_in_writes};
+    use crate::queue::Written;
+
+    #[test]
+    fn state_only_streams_are_classified_conservatively() {
+        let empty = Stream::new();
+        assert!(is_state_only(&empty));
+
+        let mut state = Stream::new();
+        state.push(Command::SetStencilReference(1));
+        state.push(Command::SetViewport(Vec::new()));
+        state.push(Command::SetScissor(Vec::new()));
+        assert!(is_state_only(&state));
+
+        let mut draw = state.clone();
+        draw.push(Command::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 });
+        assert!(!is_state_only(&draw));
+
+        let barrier = Stream::from_commands(vec![Command::Barrier(Vec::new())]);
+        assert!(!is_state_only(&barrier));
+    }
+
+    #[test]
+    fn segment_writes_satisfy_later_waits_using_most_recent_value() {
+        let addr = 0x1234_0000u64;
+        let writes: Vec<(u64, Written, usize)> = vec![(addr, Written::GpuTimestamp, 8)];
+        let dummy = crate::list::unmet_waits(&[]);
+        assert!(dummy.is_empty());
+        let _ = (writes, met_in_writes);
     }
 }

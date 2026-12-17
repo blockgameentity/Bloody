@@ -48,6 +48,46 @@ pub(crate) fn issue_released(t: Ticket<Pending>) {
     }
 }
 
+/// Per-lane FIFO submission turn: preserves strict `k -> k+1` order across
+/// `slot_wait` and `vkQueueSubmit` without holding `SUBMITTING` during `slot_wait`.
+struct LaneOrder {
+    next: AtomicU64,
+    active: parking_lot::Mutex<u64>,
+    cv: parking_lot::Condvar,
+}
+
+impl LaneOrder {
+    const fn new() -> Self {
+        Self { next: AtomicU64::new(0), active: parking_lot::Mutex::new(0), cv: parking_lot::Condvar::new() }
+    }
+
+    fn acquire(&self) -> TurnGuard<'_> {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut active = self.active.lock();
+        while *active != ticket {
+            self.cv.wait(&mut active);
+        }
+        TurnGuard { order: self, ticket }
+    }
+}
+
+struct TurnGuard<'a> {
+    order: &'a LaneOrder,
+    ticket: u64,
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.order.active.lock();
+        debug_assert_eq!(*active, self.ticket);
+        *active = self.ticket + 1;
+        self.order.cv.notify_all();
+    }
+}
+
+static GRAPHICS_ORDER: LaneOrder = LaneOrder::new();
+static COMPUTE_ORDER: LaneOrder = LaneOrder::new();
+
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
@@ -58,11 +98,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let dump_seq = crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" });
     crate::framecap::on_submission(queue_kind, is_compute, &streams);
     let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
-    // Per-lane submit lock: `COMPUTE` recording (`record_zipped`) and
-    // submission never block on `DIRECT`'s `SUBMITTING` mutex (and vice versa).
-    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
-    let _submitting = if is_compute { crate::record::COMPUTE_SUBMITTING.lock() } else { crate::record::SUBMITTING.lock() };
-    locking.done();
+    // Hold per-lane turn across slot_wait + submit so k+1 never overtakes k or
+    // reads stale bank state, while keeping SUBMITTING free during slot_wait.
+    let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
+    let _turn = if is_compute { COMPUTE_ORDER.acquire() } else { GRAPHICS_ORDER.acquire() };
     let pending = if is_compute {
         shared.lock_compute().and_then(|comp| comp.slot_wait(streams.len()))
     } else {
@@ -71,13 +110,17 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // Our own work between the call and the wait for a ring slot (publish, streams, injection).
     let prep_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
     let waited_at = std::time::Instant::now();
-    let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
     let slot_result = pending.map(|p| p.wait());
     slot_wait.done();
     let wait_us = waited_at.elapsed().as_micros() as u64;
     if let Some(Err(e)) = slot_result {
         tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
     }
+    // Per-lane submit lock acquired AFTER slot_wait so GPU waits never stall
+    // shown_async / dump_async / framecap or other SUBMITTING waiters.
+    let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
+    let _submitting = if is_compute { crate::record::COMPUTE_SUBMITTING.lock() } else { crate::record::SUBMITTING.lock() };
+    locking.done();
     // The graphics submission lock orders scene mutations, including lists
     // held by a cross-queue wait. Imports may need the recorder lock themselves.
     #[cfg(target_arch = "x86_64")]
@@ -219,4 +262,43 @@ pub(crate) fn tell_fence(fence: usize, value: u64, point: Point) {
         return;
     }
     crate::fence::set_if_live(fence, value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LaneOrder;
+
+    #[test]
+    fn lane_order_enforces_strict_fifo_without_blocking_submitting() {
+        static ORDER: LaneOrder = LaneOrder::new();
+        static SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let entered = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let e0 = entered.clone();
+        let h0 = std::thread::spawn(move || {
+            let _turn = ORDER.acquire();
+            tx0.send(()).unwrap();
+            // Simulate slot_wait without holding SUBMITTING.
+            rx1.recv().unwrap();
+            let _sub = SUBMITTING.lock();
+            e0.lock().push(0u32);
+        });
+        rx0.recv().unwrap();
+        // While h0 is waiting in slot_wait, SUBMITTING must remain immediately acquirable.
+        assert!(SUBMITTING.try_lock().is_some());
+        let e1 = entered.clone();
+        let h1 = std::thread::spawn(move || {
+            let _turn = ORDER.acquire();
+            let _sub = SUBMITTING.lock();
+            e1.lock().push(1u32);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        // h1 cannot overtake h0 even though SUBMITTING is uncontended.
+        assert!(entered.lock().is_empty());
+        tx1.send(()).unwrap();
+        h0.join().unwrap();
+        h1.join().unwrap();
+        assert_eq!(*entered.lock(), vec![0, 1]);
+    }
 }

@@ -132,6 +132,7 @@ fn content_hash(table: u64, slots: u64) -> u64 {
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
+static FILL_HITS: AtomicU64 = AtomicU64::new(0);
 static MISS_NEW: AtomicU64 = AtomicU64::new(0);
 static MISS_CONTENT: AtomicU64 = AtomicU64::new(0);
 static MISS_MEANING: AtomicU64 = AtomicU64::new(0);
@@ -143,6 +144,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
     for (name, v) in [
         ("hit", &HITS),
+        ("fill_hit", &FILL_HITS),
         ("miss_new", &MISS_NEW),
         ("miss_content", &MISS_CONTENT),
         ("miss_meaning", &MISS_MEANING),
@@ -154,7 +156,39 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
-/// What a cached entry says about the table now.
+#[inline]
+fn current_fill_gen(table: u64, len: u64) -> u64 {
+    match super::table_fill::fill_gen_at(table) {
+        Some(fg) => (fg << 32) | u64::from(super::table_cache::write_gen_for(table, len * 32)),
+        None => 0,
+    }
+}
+
+/// Fast O(1) check when `fill_gen` is known: avoids `max_slots_at` and WC `content_hash`.
+fn check_fast(e: &mut Entry, fill_gen: u64, table: u64, frame: u64) -> Result<(), &'static AtomicU64> {
+    if current_fill_gen(table, u64::from(e.len)) != fill_gen {
+        return Err(&MISS_CONTENT);
+    }
+    if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
+        return Err(&MISS_MEANING);
+    }
+    if e.tex.iter().any(|t| KEY_EPOCH[bucket(t.key)].load(Ordering::Acquire) != t.epoch) {
+        return Err(&MISS_TEXTURE);
+    }
+    if e.frame != frame {
+        if e.tex.iter().any(|t| t.volatile || crate::target::is_dirty(t.key)) {
+            return Err(&MISS_FRAME);
+        }
+        for t in &e.tex {
+            crate::target::touch(t.key);
+        }
+        e.frame = frame;
+    }
+    e.meaning_gen = super::table_cache::meaning_generation();
+    Ok(())
+}
+
+/// What a cached entry says about the table now (WC `content_hash` fallback).
 fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), &'static AtomicU64> {
     if u64::from(e.max) != max || content_hash(table, u64::from(e.len)) != e.hash {
         return Err(&MISS_CONTENT);
@@ -188,15 +222,26 @@ pub(crate) fn ensure(table: u64) {
     if table < 0x10000 {
         return;
     }
-    let Some(max) = super::table_cache::max_slots_at(table) else {
-        return;
-    };
     let frame = crate::frame::current();
-    if let Some((mut e, home)) = super::table_store::get(table) {
+    let mut max_opt: Option<u64> = None;
+    if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
-        match check(&mut e, table, max, frame) {
+        let fast = fill_gen != 0;
+        let res = if fast {
+            check_fast(&mut e, fill_gen, table, frame)
+        } else {
+            let Some(max) = super::table_cache::max_slots_at(table) else {
+                return;
+            };
+            max_opt = Some(max);
+            check(&mut e, table, max, frame)
+        };
+        match res {
             Ok(()) => {
                 HITS.fetch_add(1, Ordering::Relaxed);
+                if fast {
+                    FILL_HITS.fetch_add(1, Ordering::Relaxed);
+                }
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
                 }
@@ -210,8 +255,17 @@ pub(crate) fn ensure(table: u64) {
     } else {
         MISS_NEW.fetch_add(1, Ordering::Relaxed);
     }
+    let max = match max_opt {
+        Some(m) => m,
+        None => match super::table_cache::max_slots_at(table) {
+            Some(m) => m,
+            None => return,
+        },
+    };
     let meaning_gen = super::table_cache::meaning_generation();
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
+    let fg_before = super::table_fill::fill_gen_at(table);
+    let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, max * 32));
     USED.with(|u| u.borrow_mut().clear());
     RECORDING.with(|r| r.set(true));
     let scanned = super::table_cache::stamp_table(table, max);
@@ -223,20 +277,82 @@ pub(crate) fn ensure(table: u64) {
         UNCACHED.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let fill_gen = match (fg_before, wg_before) {
+        (Some(fg), Some(wb))
+            if super::table_fill::fill_gen_at(table) == Some(fg)
+                && super::table_cache::write_gen_for(table, max * 32) == wb =>
+        {
+            (fg << 32) | u64::from(super::table_cache::write_gen_for(table, scanned.len * 32))
+        }
+        _ => 0,
+    };
+    let hash = if fill_gen != 0 { 0 } else { content_hash(table, scanned.len) };
     let entry = Entry {
-        hash: content_hash(table, scanned.len),
+        hash,
         len: scanned.len as u16,
         max: max as u16,
         meaning_gen,
         frame,
         tex,
     };
-    super::table_store::put(table, entry);
+    super::table_store::put_with_fill(table, entry, fill_gen);
 }
 
 #[cfg(test)]
 #[path = "table_shared_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fill_gen_tests {
+    use super::*;
+    use crate::descriptor::View;
+
+    #[test]
+    fn fill_gen_fast_path_hits_without_wc_hash_and_invalidates_on_note_or_page_write() {
+        let _serial = crate::test_serial::lock();
+        super::super::table_fill::clear();
+        super::super::table_store::clear();
+        // Low 40-bit aligned address matching table_fill::pack constraints.
+        let p = unsafe {
+            libc::mmap(
+                0x7d_0000_0000usize as *mut libc::c_void,
+                1 << 16,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(p as u64, 0x7d_0000_0000);
+        let table = 0x7d_0000_1000u64;
+        for i in 0..4u64 {
+            crate::descriptor::test_record(table + i * 32, View::Constant(0x100 * (i + 1), 0x40));
+        }
+        super::super::table_fill::note_count(table, 4);
+        ensure(table);
+        let (e, fg, _) = super::super::table_store::get_with_fill(table).expect("stored");
+        assert_ne!(fg, 0, "fill_gen recorded");
+        assert_eq!(e.hash, 0, "zero WC content_hash on fill_gen path");
+
+        let hits0 = FILL_HITS.load(Ordering::Relaxed);
+        // Write on an unrelated page leaves the fast-path entry hitting.
+        super::super::table_cache::bump_range(table + 0x8000, table + 0x8020);
+        ensure(table);
+        assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits0 + 1);
+
+        // New fill_count note invalidates via fill_gen change.
+        super::super::table_fill::note_count(table, 4);
+        let miss0 = MISS_CONTENT.load(Ordering::Relaxed);
+        ensure(table);
+        assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss0 + 1);
+
+        // Descriptor write on table's page invalidates via write_gen_for change.
+        super::super::table_cache::bump_range(table, table + 32);
+        let miss1 = MISS_CONTENT.load(Ordering::Relaxed);
+        ensure(table);
+        assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss1 + 1);
+    }
+}
 
 /// Hits, new, content and meaning misses (tests of the store read them).
 #[cfg(test)]
