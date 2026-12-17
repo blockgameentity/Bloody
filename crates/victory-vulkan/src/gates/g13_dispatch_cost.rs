@@ -1,13 +1,13 @@
-//! G13: what one small dispatch costs the GPU on its own, the floor under a frame made of
-//! thousands of them.
+//! G13: measure launch and recording costs for several compute command streams.
 //!
 //! The title's world frame issues ~4,500 draws and ~3,600 dispatches (`c17`, frame 8,115), most of
 //! them small and many separated by barriers. However fast each shader is made, the command
 //! processor still has to launch every one of them, and a barrier makes the next launch wait for
-//! the previous grid to drain. This gate measures that floor with GPU timestamps around N
-//! dispatches of a one-workgroup (64-thread) kernel that writes nothing, in four shapes:
+//! the previous grid to drain. GPU timestamps bracket N dispatches of a one-workgroup
+//! (64-thread) kernel that writes nothing. This does not measure graphics draws.
 //!
-//! - `back-to-back`: no barrier between dispatches (the best case: launches overlap);
+//! - `shared push`: one push for the entire batch;
+//! - `back-to-back`: a fresh push for each dispatch without a barrier;
 //! - `indirect`: back-to-back `vkCmdDispatchIndirect` (the title's culling/mesh chains are indirect);
 //! - `barrier`: a compute->compute memory barrier between every pair (the title's usual shape);
 //! - `rebind`: a barrier plus a pipeline bind between every pair (a different program each time).
@@ -66,7 +66,7 @@ fn g13_dispatch_cost() {
     let props = unsafe { g.instance.get_physical_device_properties(g.physical) };
     let period = f64::from(props.limits.timestamp_period);
     let (a, layout) = g.compute(&words, 4, &[], None);
-    let (b, _) = g.compute(&words, 4, &[], None);
+    let (b, layout_b) = g.compute(&words, 4, &[], None);
     // Indirect arguments (1,1,1) in host-visible memory, as the title's indirect commands read them.
     let (args, args_mem) = g.buffer_with_memory(
         16,
@@ -131,15 +131,17 @@ fn g13_dispatch_cost() {
         }
         best / f64::from(N)
     };
-    // The same for push + dispatch alone (one bind up front): the least any recorded command costs.
-    let record_min_ns = {
+    // Isolate the per-dispatch cost of changing push constants.
+    let record_direct = |shared: bool| {
         let mut best = f64::MAX;
         for _ in 0..5 {
             g.submit_wait(|cb| {
                 let t = std::time::Instant::now();
                 bind(cb, a);
                 for i in 0..N {
-                    push(cb, i);
+                    if !shared || i == 0 {
+                        push(cb, i);
+                    }
                     go(cb);
                 }
                 best = best.min(t.elapsed().as_nanos() as f64);
@@ -148,7 +150,16 @@ fn g13_dispatch_cost() {
         }
         best / f64::from(N)
     };
+    let record_min_ns = record_direct(false);
+    let record_shared_ns = record_direct(true);
     let empty = timed(&g, period, &|_| {});
+    let shared = timed(&g, period, &|cb| {
+        bind(cb, a);
+        push(cb, 0);
+        for _ in 0..N {
+            go(cb);
+        }
+    });
     let back = timed(&g, period, &|cb| {
         bind(cb, a);
         for i in 0..N {
@@ -184,6 +195,7 @@ fn g13_dispatch_cost() {
         g.device.destroy_pipeline(a, None);
         g.device.destroy_pipeline(b, None);
         g.device.destroy_pipeline_layout(layout, None);
+        g.device.destroy_pipeline_layout(layout_b, None);
         g.device.destroy_buffer(args, None);
         g.device.free_memory(args_mem, None);
     }
@@ -194,7 +206,7 @@ fn g13_dispatch_cost() {
         "PASS",
         &format!(
             "{} N={N}: per dispatch back-to-back {:.3} us, indirect back-to-back {:.3} us, \
-             with a barrier {:.3} us, barrier+rebind {:.3} us (empty submission {:.1} us); CPU recording push+dispatch {:.0} ns, bind+push+dispatch+barrier {:.0} ns per dispatch",
+             with a barrier {:.3} us, barrier+rebind {:.3} us (empty submission {:.1} us); CPU recording push+dispatch {:.0} ns, bind+push+dispatch+barrier {:.0} ns per dispatch; shared push GPU {:.3} us, CPU {:.0} ns",
             String::from_utf8_lossy(&name),
             per(back),
             per(indirect),
@@ -203,6 +215,8 @@ fn g13_dispatch_cost() {
             empty / 1000.0,
             record_min_ns,
             record_ns,
+            per(shared),
+            record_shared_ns,
         ),
     );
 }

@@ -85,6 +85,7 @@ pub(super) fn create_slab(device: &Device, required_type_bits: u32) -> Result<Sl
 
 pub(super) fn upload_batch(
     staging: &parking_lot::Mutex<Option<(HostBuffer, u64)>>,
+    cache: &CopyCache,
     device: &Device,
     items: &[BatchTileUpload<'_>],
 ) -> Result<(), String> {
@@ -132,7 +133,7 @@ pub(super) fn upload_batch(
                 }
             }
             let stg_buf = stg.buffer();
-            submit_copy(device, |d, cb| {
+            submit_copy(cache, device, |d, cb| {
                 // SAFETY: inside one-time command buffer; all offsets/sizes are 4-byte aligned.
                 unsafe {
                     for &(buf, off, sz) in &fills {
@@ -144,7 +145,7 @@ pub(super) fn upload_batch(
             drop(guard);
         } else {
             drop(guard);
-            submit_copy(device, |d, cb| {
+            submit_copy(cache, device, |d, cb| {
                 // SAFETY: inside one-time command buffer; all offsets/sizes are 64 KiB aligned.
                 unsafe {
                     for item in chunk {
@@ -178,37 +179,82 @@ unsafe fn record_grouped_copies(
     }
 }
 
+/// Keep one completed submission per slab pool. Take it out of the mutex
+/// during recording and waiting so other copies can still make progress.
+#[derive(Default)]
+pub(super) struct CopyCache(parking_lot::Mutex<Option<CopyCommands>>);
+
+struct CopyCommands {
+    raw: ash::Device,
+    family: u32,
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+impl Drop for CopyCommands {
+    fn drop(&mut self) {
+        // SAFETY: only unsubmitted or fence-complete commands are dropped.
+        unsafe {
+            self.raw.destroy_fence(self.fence, None);
+            self.raw.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+impl CopyCommands {
+    fn new(d: &ash::Device, family: u32) -> Result<Self, vk::Result> {
+        // SAFETY: the pool belongs to the selected queue family. A partially
+        // initialized allocation owns its pool and has a null fence.
+        unsafe {
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None)?;
+            let mut slot = Self {
+                raw: d.clone(), family, pool, cb: vk::CommandBuffer::null(), fence: vk::Fence::null(),
+            };
+            slot.cb = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
+            )?[0];
+            slot.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            Ok(slot)
+        }
+    }
+
+    fn reset(self) -> Result<Self, vk::Result> {
+        // SAFETY: cache insertion follows a successful fence wait. The slot
+        // is exclusively owned until the next successful wait.
+        unsafe {
+            self.raw.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
+            self.raw.reset_fences(&[self.fence])?;
+        }
+        Ok(self)
+    }
+}
+
 pub(super) fn submit_copy(
+    cache: &CopyCache,
     device: &Device,
     record: impl FnOnce(&ash::Device, vk::CommandBuffer),
 ) -> Result<(), String> {
     let d = device.device();
-    let (use_transfer, queue_guard) = match device.try_transfer_access_for(TRANSFER_LOCK_WAIT) {
-        Some(g) => (true, Some(g)),
-        None => (false, None),
-    };
-    let (family, queue, main_guard) = if use_transfer {
+    let queue_guard = device.try_transfer_access_for(TRANSFER_LOCK_WAIT);
+    let (family, queue, main_guard) = if queue_guard.is_some() {
         (device.transfer_family(), device.transfer_queue(), None)
     } else {
         (device.queue_family(), device.queue(), Some(device.queue_access()))
     };
-    // SAFETY: one-shot pool/cb/fence; `queue` locked for submission below.
+    let idle = cache.0.lock().take();
+    let slot = match idle {
+        Some(slot) if slot.family == family => slot.reset(),
+        _ => CopyCommands::new(d, family),
+    }.map_err(|e| e.to_string())?;
+    let cb = slot.cb;
+    // SAFETY: exclusive command pool, matching queue family, queue locked
+    // through submission. A pending slot cannot be reset or destroyed.
     unsafe {
-        let pool = d
-            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None)
-            .map_err(|e| e.to_string())?;
-        let cb = d
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .command_buffer_count(1),
-            )
-            .map_err(|e| e.to_string())?[0];
         d.begin_command_buffer(
             cb,
             &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-        )
-        .map_err(|e| e.to_string())?;
+        ).map_err(|e| e.to_string())?;
         let full = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -217,22 +263,61 @@ pub(super) fn submit_copy(
         record(d, cb);
         d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
         d.end_command_buffer(cb).map_err(|e| e.to_string())?;
-        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
         let cbs = [cb];
-        let submitted = d
-            .queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)
-            .map_err(|e| e.to_string());
+        d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], slot.fence)
+            .map_err(|e| e.to_string())?;
         drop(queue_guard);
         drop(main_guard);
-        let never = submitted.is_err();
-        let waited = submitted.and_then(|()| {
-            d.wait_for_fences(&[fence], true, FENCE_WAIT_NS)
-                .map_err(|e| format!("tile copy wait: {e}"))
-        });
-        if waited.is_ok() || never {
-            d.destroy_fence(fence, None);
-            d.destroy_command_pool(pool, None);
+        if let Err(e) = d.wait_for_fences(&[slot.fence], true, FENCE_WAIT_NS) {
+            // As with the one-shot path, the driver may still use these objects.
+            std::mem::forget(slot);
+            return Err(format!("tile copy wait: {e}"));
         }
-        waited
     }
+    let previous = cache.0.lock().replace(slot);
+    drop(previous);
+    Ok(())
+}
+
+/// Alternate cold and reused commands on the same queue and allocation. Verify
+/// every batch's last fill via the production readback path.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn g13_tile_copy_reuse() {
+    use super::slabs::TileSlabPool;
+    if !crate::gates::opted_in("G13") {
+        return;
+    }
+    let Some(device) = crate::device::create(c"tile-copy", &[]).unwrap() else { return };
+    let pool = TileSlabPool::new(&device);
+    let Ok(tile) = pool.alloc_tile(&device, u32::MAX) else {
+        eprintln!("G13 tile copy skipped: no dedicated VRAM type");
+        return;
+    };
+    let cache = CopyCache::default();
+    let mut timings = [Vec::new(), Vec::new()];
+    let mut bytes = vec![0; TILE_SIZE as usize];
+    for round in 0..12u32 {
+        let mode = (round % 2) as usize;
+        let begin = std::time::Instant::now();
+        for n in 0..128 {
+            if mode == 0 {
+                drop(cache.0.lock().take());
+            }
+            submit_copy(&cache, &device, |d, cb| {
+                // SAFETY: the live slot covers TILE_SIZE bytes of a transfer destination.
+                unsafe { d.cmd_fill_buffer(cb, tile.buffer, tile.memory_offset, TILE_SIZE, round * 128 + n) };
+            }).unwrap();
+        }
+        let ns = begin.elapsed().as_nanos() / 128;
+        if round >= 2 {
+            timings[mode].push(ns);
+        }
+        pool.readback_tile(&device, &tile, &mut bytes).unwrap();
+        let expected = (round * 128 + 127).to_ne_bytes();
+        assert!(bytes.chunks_exact(4).all(|word| word == expected));
+    }
+    pool.free_tile(tile.slab_id, tile.slot_idx);
+    let [cold, reused] = timings.map(|mut v| { v.sort_unstable(); v[2] });
+    eprintln!("GATE G13 PASS tile fill + fence median ns/copy fresh={cold} reused={reused}");
 }

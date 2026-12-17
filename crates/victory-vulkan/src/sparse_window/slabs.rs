@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use ash::vk;
 use parking_lot::Mutex;
 
-use super::slabs_copy::{create_slab, ensure_staging, submit_copy, upload_batch};
+use super::slabs_copy::{CopyCache, create_slab, ensure_staging, submit_copy, upload_batch};
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
 
@@ -146,6 +146,7 @@ pub struct TileSlabPool {
     raw: ash::Device,
     table: Mutex<SlabTable<SlabGpu>>,
     staging: Mutex<Option<(HostBuffer, u64)>>,
+    copies: CopyCache,
     bytes_allocated: std::sync::atomic::AtomicU64,
     slabs_made: std::sync::atomic::AtomicU64,
     slabs_freed: std::sync::atomic::AtomicU64,
@@ -168,6 +169,7 @@ impl TileSlabPool {
             raw: device.device().clone(),
             table: Mutex::new(SlabTable::new(TILES_PER_SLAB)),
             staging: Mutex::new(None),
+            copies: CopyCache::default(),
             bytes_allocated: std::sync::atomic::AtomicU64::new(0),
             slabs_made: std::sync::atomic::AtomicU64::new(0),
             slabs_freed: std::sync::atomic::AtomicU64::new(0),
@@ -242,7 +244,7 @@ impl TileSlabPool {
 
     /// Batched GPU upload & zero-fill for up to 128 tiles per Vulkan fence wait.
     pub fn init_tiles_batch(&self, device: &Device, items: &[BatchTileUpload<'_>]) -> Result<(), String> {
-        upload_batch(&self.staging, device, items)
+        upload_batch(&self.staging, &self.copies, device, items)
     }
 
     /// Zeroes `slot` and optionally uploads `data` (`len <= TILE_SIZE`) at `0`.
@@ -252,7 +254,7 @@ impl TileSlabPool {
 
     /// Fills the 64 KiB tile slot with zeros on the GPU.
     pub fn zero_tile(&self, device: &Device, slot: &TileSlot) -> Result<(), String> {
-        submit_copy(device, |d, cb| {
+        submit_copy(&self.copies, device, |d, cb| {
             // SAFETY: inside one-time command buffer; range is aligned to 4 bytes.
             unsafe { d.cmd_fill_buffer(cb, slot.buffer, slot.memory_offset, TILE_SIZE, 0) };
         })
@@ -279,7 +281,7 @@ impl TileSlabPool {
         let dst = unsafe { stg.bytes_mut(0, n) }.ok_or("staging not mapped")?;
         dst.copy_from_slice(bytes);
         let stg_buf = stg.buffer();
-        submit_copy(device, |d, cb| {
+        submit_copy(&self.copies, device, |d, cb| {
             // SAFETY: inside one-time command buffer.
             unsafe {
                 d.cmd_copy_buffer(
@@ -313,7 +315,7 @@ impl TileSlabPool {
         let mut guard = self.staging.lock();
         let stg = ensure_staging(&mut guard, device, TILE_SIZE)?;
         let stg_buf = stg.buffer();
-        submit_copy(device, |d, cb| {
+        submit_copy(&self.copies, device, |d, cb| {
             // SAFETY: inside one-time command buffer.
             unsafe {
                 d.cmd_copy_buffer(
