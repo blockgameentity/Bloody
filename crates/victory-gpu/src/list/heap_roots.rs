@@ -205,6 +205,34 @@ pub(crate) fn on_import_retired(start: u64, end: u64) {
     super::stamp_index::retired(start, end);
 }
 
+/// [`on_import_retired`] for many ranges, with one stamp-memo generation bump for all of them
+/// (each bump makes every memoized descriptor miss once).
+pub(crate) fn on_imports_retired(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    super::stamp_memo::note_import_retired();
+    let lo = RANGE.0.load(Ordering::Relaxed);
+    let hi = RANGE.1.load(Ordering::Relaxed);
+    if hi > lo && ranges.iter().any(|&(s, e)| s < hi && e > lo) {
+        IMPORTED_START.store(0, Ordering::Release);
+        FAST_DEV_ADDR.store(0, Ordering::Release);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    for (s, e) in merged {
+        super::stamp_index::retired(s, e);
+    }
+}
+
 /// Title addresses `start..end`, which no import covered, are imported now.
 pub(crate) fn on_import_covered(start: u64, end: u64) {
     super::stamp_index::covered(start, end);

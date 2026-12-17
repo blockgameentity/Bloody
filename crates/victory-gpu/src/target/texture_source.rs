@@ -12,6 +12,7 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn new(addr: u64, span: u64) -> Self {
+        keep_out_of_tiles(addr, span);
         Self {
             addr,
             span,
@@ -48,6 +49,30 @@ impl Source {
         // A failed snapshot must never become a cached zero image, nor a
         // linear upload of tiled bytes when only the packed mip fits.
         self.covers(self.span)
+    }
+}
+
+/// A texture's bytes become a VRAM image of their own: promoting the same memory to tiles holds it
+/// twice and turns every later image build or content hash into a GPU readback (`w36-tiles8`:
+/// 4,768 tile snapshots, 268 MB read back, heap publishes 51.7 s). The first build from a 64 KiB
+/// page keeps its range out of promotion (a live tile there is demoted once); repeats are skipped.
+fn keep_out_of_tiles(addr: u64, span: u64) {
+    if !victory_vulkan::sparse_window::tiles_requested() || span == 0 {
+        return;
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
+    }
+    let key = (addr >> 16, span.div_ceil(1 << 16));
+    let fresh = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() >= 16384 {
+            s.clear();
+        }
+        s.insert(key)
+    });
+    if fresh {
+        vram_tiles::exclude_host_range(addr, span);
     }
 }
 

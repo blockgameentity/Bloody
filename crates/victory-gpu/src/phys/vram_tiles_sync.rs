@@ -342,13 +342,34 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
     if LIVE.load(Relaxed) == 0 {
         return;
     }
+    // At most one GPU wait for the whole range rather than one per tile read back: the range is
+    // excluded already, so no new promotion binds it (w38-tiles1: 7,621 demotions, each waiting).
+    // The retirements go out together at the end: each one bumps the stamp memo's generation,
+    // which makes every memoized descriptor miss once.
+    let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
     for key in live_keys {
-        let _ = demote_key(key, true, false);
+        let _ = demote_key_waited(key, true, false, &mut batch);
+    }
+    if let Some(ranges) = batch.retired.filter(|r| !r.is_empty()) {
+        crate::list::heap_roots::on_imports_retired(&ranges);
     }
 }
 
 /// Demotes `key` back to host memory under `tile.gate` -> `REG` lock ordering.
 fn demote_key(key: PageKey, mark_host: bool, cooldown: bool) -> bool {
+    demote_key_waited(key, mark_host, cooldown, &mut DemoteBatch { waited: false, retired: None })
+}
+
+/// What a caller demoting many tiles shares between them.
+struct DemoteBatch {
+    /// The GPU work issued before the batch was waited for (set by the first tile that waits).
+    waited: bool,
+    /// `Some`: the ranges to retire are collected here for one retirement at the end.
+    retired: Option<Vec<(u64, u64)>>,
+}
+
+/// [`demote_key`] as part of `batch`.
+fn demote_key_waited(key: PageKey, mark_host: bool, cooldown: bool, batch: &mut DemoteBatch) -> bool {
     let fast = fast::fast_enabled();
     let tile = loop {
         let t = {
@@ -378,7 +399,10 @@ fn demote_key(key: PageKey, mark_host: bool, cooldown: bool) -> bool {
         if !restored && (tile.gpu_writable.load(SeqCst) || e.prot_none
             || e.aliases.iter().any(|&va| crate::devmem::pool::contains(va))) {
             drop(reg);
-            Mover.wait_gpu();
+            if !batch.waited {
+                Mover.wait_gpu();
+                batch.waited = true;
+            }
             match readback_tile_to_fd(key, &tile) {
                 Ok(written) => { READBACK_BYTES.fetch_add(written, Relaxed); }
                 Err(why) => {
@@ -420,8 +444,13 @@ fn demote_key(key: PageKey, mark_host: bool, cooldown: bool) -> bool {
             slot_idx: tile.slot.slot_idx,
         }));
     }
-    for &(va, l) in &ranges {
-        crate::list::heap_roots::on_import_retired(va, va + l);
+    match batch.retired.as_mut() {
+        Some(all) => all.extend(ranges.iter().map(|&(va, l)| (va, va + l))),
+        None => {
+            for &(va, l) in &ranges {
+                crate::list::heap_roots::on_import_retired(va, va + l);
+            }
+        }
     }
     DEMOTED.fetch_add(1, Relaxed);
     true

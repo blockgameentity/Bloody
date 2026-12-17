@@ -11,6 +11,8 @@
 //! - Opt-in `VICTORY_VRAM_TILES_PUNCH=1` reclaims duplicate host RAM via `FALLOC_FL_PUNCH_HOLE`
 //!   strictly on `PROT_NONE` tiles outside active `phys::CHUNKS`.
 
+#[path = "vram_tiles_async.rs"]
+mod promote;
 #[path = "vram_tiles_batch.rs"]
 mod batch;
 #[path = "vram_tiles_fast.rs"]
@@ -72,6 +74,27 @@ static MAKE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static TICKING: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Set while a texture's source is imported (`without_promotion`): such an import reads
+    /// already-published tiles but never promotes. A texture source is excluded from tiles
+    /// (`texture_source::keep_out_of_tiles`), and promoting the 8 MiB window around it pulled
+    /// neighbouring textures into VRAM only to demote them when they were made (w38-tiles1: 7,621
+    /// demotions, 111 MB read back, `gpu_detile` 164 s summed vs 7.5 s with tiles off).
+    static NO_PROMOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with promotion off on this thread (texture-source imports).
+pub(crate) fn without_promotion<R>(f: impl FnOnce() -> R) -> R {
+    let old = NO_PROMOTE.replace(true);
+    let r = f();
+    NO_PROMOTE.set(old);
+    r
+}
+
+fn promotion_off() -> bool {
+    NO_PROMOTE.get()
+}
 static WIN_INFO: OnceLock<Option<(u64, victory_vulkan::sparse_window::Geometry, u32)>> = OnceLock::new();
 static BUDGET: OnceLock<u64> = OnceLock::new();
 
@@ -176,6 +199,10 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> 
             return None;
         }
     }
+    if promote::enabled() {
+        promote::request(address, want);
+        return None;
+    }
     batch::ensure_span(address, want);
     let snap = PUBLISHED.load();
     snap.device_room(address)
@@ -219,6 +246,13 @@ pub(crate) fn place_address(address: u64) -> Option<super::Place> {
         return None;
     }
     if PUBLISHED.load().span_at(address).is_none() {
+        if promotion_off() {
+            return None;
+        }
+        if promote::enabled() {
+            promote::request(address, PROMOTE_WINDOW);
+            return None;
+        }
         batch::ensure_span(address, PROMOTE_WINDOW);
     }
     let q = crate::record::shared()?;
@@ -248,6 +282,9 @@ pub(crate) fn import_address(address: u64) -> Option<u64> {
         FAST_HITS.fetch_add(1, Relaxed);
         return Some(buf);
     }
+    if promotion_off() {
+        return None;
+    }
     if let Some(run) = super::run_at(address) {
         let span = PROMOTE_WINDOW.min(run.va.saturating_add(run.len).saturating_sub(address)).max(1);
         if fast::fast_enabled() {
@@ -259,6 +296,10 @@ pub(crate) fn import_address(address: u64) -> Option<u64> {
             if fast::skip_cache_hit(start_page, end_page) {
                 return None;
             }
+        }
+        if promote::enabled() {
+            promote::request(address, span);
+            return None;
         }
         batch::ensure_span(address, span);
         if PUBLISHED.load().device_address(address).is_some() {
@@ -381,6 +422,9 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
+    out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
+    out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));
+    out.push(("vram_tiles.async_retires".into(), promote::RETIRES.load(Relaxed)));
     out.push(("vram_tiles.demoted".into(), DEMOTED.load(Relaxed)));
     out.push(("vram_tiles.evicted".into(), EVICTED.load(Relaxed)));
     out.push(("vram_tiles.alias_binds".into(), ALIAS_BINDS.load(Relaxed)));

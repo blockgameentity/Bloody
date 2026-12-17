@@ -155,3 +155,66 @@ fn view_rejection_clears_only_for_remapped_backing_slice() {
     assert!(!reg.has_rejected_views());
     assert!(reg.is_host((3, 8)), "unmapping an alias must not lift a CPU-write ban");
 }
+
+/// Cost of one `snapshot_map` at the size of a world load (w38-tiles2: 12k tiles, 61k aliases).
+/// Prints the time; run with `--release --no-capture` to measure.
+#[test]
+fn snapshot_map_cost_at_world_size() {
+    let mut reg = TileRegistry::default();
+    for i in 0..12_000u64 {
+        let base = 0x10_0000_0000 + i * 5 * P;
+        let vas: Vec<u64> = (0..5).map(|k| base + k * P + (k * 0x1_0000_0000)).collect();
+        reg.insert_tile((1, i), i, &vas, i % 3 == 0);
+    }
+    let t = std::time::Instant::now();
+    let n = 20;
+    for _ in 0..n {
+        std::hint::black_box(reg.snapshot_map(0x5e_0000_0000, 0, 1 << 47));
+    }
+    eprintln!("snapshot_map: {:?} each", t.elapsed() / n);
+}
+
+/// `snapshot_map` (kept from `pn_vas`) equals the per-alias lookup through every mutation:
+/// insert, alias add/overwrite, prot flips, view drops, demotions.
+#[test]
+fn snapshot_map_matches_reference_through_mutations() {
+    let mut reg = TileRegistry::default();
+    let check = |reg: &TileRegistry<u64>| {
+        assert_eq!(reg.snapshot_map(7, 0, 1 << 47), reg.snapshot_map_reference(7, 0, 1 << 47));
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for step in 0..4000u64 {
+        let key = (1, rnd(64));
+        let va = 0x1000_0000 + rnd(256) * P;
+        match rnd(6) {
+            0 => {
+                if reg.get_mut(key).is_none() {
+                    let extra = 0x1000_0000 + rnd(256) * P;
+                    reg.insert_tile(key, step, &[va, extra], rnd(2) == 0);
+                }
+            }
+            1 => {
+                reg.add_alias(key, va);
+            }
+            2 => {
+                reg.set_prot_none(key, rnd(2) == 0);
+            }
+            3 => {
+                reg.drop_views_in(va, va + rnd(4) * P);
+            }
+            4 => {
+                reg.demote_page(key, false, rnd(2) == 0);
+            }
+            _ => {
+                reg.demote_page_cooldown(key, step, 2, 3, false);
+            }
+        }
+        check(&reg);
+    }
+}

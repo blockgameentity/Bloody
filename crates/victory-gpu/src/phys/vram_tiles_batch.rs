@@ -49,6 +49,7 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         & !(GRANULE - 1);
     let mut at = start_page;
     let mut can_cache = fast;
+    let mut retries = 0;
     while at < end_page {
         if let Some(room) = super::PUBLISHED.load().device_room(at) {
             can_cache = false;
@@ -74,6 +75,13 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         if !batch_cacheable {
             can_cache = false;
         }
+        // 0 = `at` itself was a pending tile, now waited for: look at it again (its alias may
+        // still need binding) rather than stepping over it.
+        if promoted_or_skipped == 0 && retries < 4 {
+            retries += 1;
+            continue;
+        }
+        retries = 0;
         at = at.saturating_add(promoted_or_skipped.max(GRANULE));
     }
     // An unmapped gap can end the walk before we inspect later pages.
@@ -154,7 +162,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         }
     }
 
-    let _making = MAKE.lock();
+    let making = MAKE.lock();
 
     let mut cands = Vec::new();
     let mut wait_tile: Option<Arc<TileState>> = None;
@@ -312,7 +320,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         }
     }
     if let Some(t) = wait_tile {
-        drop(_making);
+        drop(making);
         let _ = t.ready.wait();
         return (va.saturating_sub(start_va), false);
     }
@@ -398,6 +406,10 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     for bad in failed_protect {
         pool.free_tile(bad.slot.slab_id, bad.slot.slot_idx);
     }
+    // The tiles are reserved (pending, published): other makers wait on their `ready`, and
+    // pages they do not share need not queue behind this batch's upload and fence wait
+    // (`MAKE` held across `init_tiles_batch` made a stamp 750 us on average, `w35-fasttiles`).
+    drop(making);
     if created.is_empty() {
         return (walked, false);
     }

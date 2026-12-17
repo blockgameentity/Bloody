@@ -314,7 +314,9 @@ pub(crate) fn try_detile_gpu_in(
     } else {
         texture.size
     };
-    let Some(source) = resolve_gpu_source(addr, reads, expected_elem) else {
+    let Some(source) = crate::phys::vram_tiles::without_promotion(|| {
+        resolve_gpu_source(addr, reads, expected_elem)
+    }) else {
         FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
         return false;
     };

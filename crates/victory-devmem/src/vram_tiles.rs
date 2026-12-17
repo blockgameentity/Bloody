@@ -151,6 +151,10 @@ impl TileMap {
 pub struct TileRegistry<T> {
     tiles: BTreeMap<PageKey, TileEntry<T>>,
     va_to_page: BTreeMap<u64, PageKey>,
+    /// The `va_to_page` pages whose owning tile is `prot_none`, kept beside it so `snapshot_map`
+    /// walks two ordered sets instead of looking up the tile of every alias (3 ms per publish
+    /// at 12k tiles / 61k aliases, under the registry lock).
+    pn_vas: BTreeSet<u64>,
     host_pages: BTreeSet<PageKey>,
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
     view_rejected: BTreeSet<PageKey>,
@@ -168,6 +172,7 @@ impl<T> Default for TileRegistry<T> {
         Self {
             tiles: BTreeMap::new(),
             va_to_page: BTreeMap::new(),
+            pn_vas: BTreeSet::new(),
             host_pages: BTreeSet::new(),
             host_cooldowns: BTreeMap::new(),
             view_rejected: BTreeSet::new(),
@@ -334,6 +339,11 @@ impl<T> TileRegistry<T> {
             && e.prot_none != prot_none
         {
             e.prot_none = prot_none;
+            for &va in &e.aliases {
+                if self.va_to_page.get(&va) == Some(&key) {
+                    if prot_none { self.pn_vas.insert(va); } else { self.pn_vas.remove(&va); }
+                }
+            }
             return true;
         }
         false
@@ -348,6 +358,7 @@ impl<T> TileRegistry<T> {
             self.freed_vas.remove(&va_page);
             self.lost_vas.remove(&va_page);
             self.va_to_page.insert(va_page, key);
+            if prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
         }
         let added: Vec<u64> = aliases.iter().copied().collect();
         let tick = self.tick;
@@ -368,6 +379,7 @@ impl<T> TileRegistry<T> {
         self.freed_vas.remove(&va_page);
         self.lost_vas.remove(&va_page);
         self.va_to_page.insert(va_page, key);
+        if entry.prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
         true
     }
 
@@ -387,6 +399,7 @@ impl<T> TileRegistry<T> {
         let mut out = Vec::with_capacity(gone.len());
         for (va, key) in gone {
             self.va_to_page.remove(&va);
+            self.pn_vas.remove(&va);
             if let Some(entry) = self.tiles.get_mut(&key) {
                 entry.aliases.remove(&va);
             }
@@ -408,6 +421,7 @@ impl<T> TileRegistry<T> {
         for &va in &aliases {
             if self.va_to_page.get(&va) == Some(&key) {
                 self.va_to_page.remove(&va);
+                self.pn_vas.remove(&va);
             }
             if lost {
                 self.lost_vas.insert(va);
@@ -528,16 +542,27 @@ impl<T> TileRegistry<T> {
         self.tiles.iter().map(|(&k, e)| (k, &e.tile)).collect()
     }
 
-    pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
+    /// [`Self::snapshot_map`] the slow way (a tile lookup per alias): the reference in tests.
+    #[cfg(test)]
+    pub(crate) fn snapshot_map_reference(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
         TileMap::build(
-            self.va_to_page.iter().map(|(&va, &key)| {
-                let prot_none = self.tiles.get(&key).is_some_and(|e| e.prot_none);
-                (va, prot_none)
-            }),
+            self.va_to_page.iter().map(|(&va, &key)| (va, self.tiles.get(&key).is_some_and(|e| e.prot_none))),
             window_base,
             window_origin,
             window_size,
         )
+    }
+
+    pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(self.va_to_page.len() / 4);
+        for &va in self.va_to_page.keys() {
+            push_span(&mut spans, va);
+        }
+        let mut prot_none_spans: Vec<(u64, u64)> = Vec::new();
+        for &va in &self.pn_vas {
+            push_span(&mut prot_none_spans, va);
+        }
+        TileMap { spans, prot_none_spans, window_base, window_origin, window_size }
     }
 }
 
