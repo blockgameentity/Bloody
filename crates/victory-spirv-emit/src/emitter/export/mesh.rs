@@ -144,6 +144,11 @@ impl<'a> Emitter<'a> {
                 b.store(at, tri);
                 self.mesh_probe_primitive(b);
             }
+        } else if let victory_shader::io::Target::Position(n @ 1..) = export.target {
+            // shortcut: a mesh program made as compute has no room for distances, so it is not clipped.
+            if !compute {
+                self.export_distances(b, export, n, Some(local_idx));
+            }
         } else if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
             let (lo_val, hi_val) = self.unpack_fp16_export(b, export);
             if compute {

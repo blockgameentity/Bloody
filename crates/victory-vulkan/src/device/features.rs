@@ -267,6 +267,9 @@ pub(super) struct Offered {
     pub(super) geometry_shader: bool,
     /// `dualSrcBlend`: `VK_BLEND_FACTOR_SRC1_*` in `vkCmdSetColorBlendEquationEXT`.
     pub(super) dual_src_blend: bool,
+    /// `shaderClipDistance`, `shaderCullDistance`: what `exp pos1..` becomes.
+    pub(super) clip_distance: bool,
+    pub(super) cull_distance: bool,
     /// `independentBlend`: distinct blend state per MRT attachment.
     pub(super) independent_blend: bool,
     pub(super) vulkan_1_4: bool,
@@ -343,6 +346,7 @@ impl Offered {
         if self.dual_src_blend {
             core = core.dual_src_blend(true);
         }
+        core = core.shader_clip_distance(self.clip_distance).shader_cull_distance(self.cull_distance);
         if self.independent_blend {
             core = core.independent_blend(true);
         }
@@ -531,6 +535,8 @@ pub(super) fn available_features(
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
         geometry_shader: core.geometry_shader == vk::TRUE,
         dual_src_blend: core.dual_src_blend == vk::TRUE,
+        clip_distance: core.shader_clip_distance == vk::TRUE,
+        cull_distance: core.shader_cull_distance == vk::TRUE,
         independent_blend: core.independent_blend == vk::TRUE,
         descriptor_indexing,
         vulkan_1_4: api_1_4,

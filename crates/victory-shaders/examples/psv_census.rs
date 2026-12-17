@@ -93,7 +93,7 @@ fn one(bytes: &[u8]) -> Tally {
         let st = format!("{:?}", prog.stage);
         bump(&mut t, format!("{st} programs"));
         match &prog.io {
-            StageIo::Vs { inputs, outputs } => {
+            StageIo::Vs { inputs, outputs, .. } => {
                 for i in inputs {
                     match psv.input_at(u32::from(i.row)) {
                         Some(e) => bump(&mut t, format!("VS input row type {:?}", e.component)),

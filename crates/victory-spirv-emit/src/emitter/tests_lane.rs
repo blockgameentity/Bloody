@@ -334,6 +334,7 @@ fn pack2_fp16_output_adjacent_to_explicit_row_does_not_duplicate_location() {
         layout: vec![],
         used: vec![],
         io: StageIo::Vs {
+            clip_cntl: 0,
             inputs: vec![],
             outputs: vec![
                 VsOutput { usage: Usage::Generic, row: 8, param: 0, fp16: true, pack2: true },
@@ -470,6 +471,7 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
         layout: vec![],
         used: vec![],
         io: StageIo::Vs {
+            clip_cntl: 0,
             inputs: vec![],
             outputs: vec![],
         },
@@ -542,6 +544,7 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
         layout: vec![],
         used: vec![],
         io: StageIo::Vs {
+            clip_cntl: 0,
             inputs: vec![VsInput {
                 usage: Usage::Generic,
                 row: 0,

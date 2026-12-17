@@ -54,6 +54,8 @@ pub struct Interface {
     pub subgroup_lane_id: Option<Row>,
     /// `gl_Position`.
     pub position: Option<Row>,
+    /// Clip and cull distances (`exp pos1..`).
+    pub(crate) distances: crate::distances::Distances,
     /// `gl_FragCoord`.
     pub frag_coord: Option<Row>,
     /// `gl_FragDepth`.
@@ -337,7 +339,9 @@ impl Interface {
         };
         let v4 = module.vec(module.f32_ty, 4);
         let (max_v, max_p) = module.mesh_limits();
+        self.distances = crate::distances::Distances::of(stage_io, io);
         if stage == Stage::Vertex {
+            self.distances.declare(module);
             let row = module.builtin(BuiltIn::Position, v4);
             self.position = Some(Row {
                 location: None,
@@ -346,7 +350,7 @@ impl Interface {
                 components: 4,
             });
         } else if stage == Stage::Mesh {
-            let row = module.mesh_vertices(max_v);
+            let row = module.mesh_vertices(max_v, self.distances.clip_count(), self.distances.cull_count());
             self.position = Some(Row {
                 location: None,
                 builtin: Some(BuiltIn::Position),

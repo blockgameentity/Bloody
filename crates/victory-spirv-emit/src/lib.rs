@@ -20,6 +20,7 @@
 //! three translation stages and hands back a finished module.
 
 pub mod disasm;
+pub(crate) mod distances;
 pub mod driver;
 pub(crate) mod phases;
 pub mod emitter;

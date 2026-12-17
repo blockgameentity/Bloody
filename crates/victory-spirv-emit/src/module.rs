@@ -302,19 +302,28 @@ impl Module {
     }
 
     /// `gl_MeshVerticesEXT`: `Output` array of `{ BuiltIn Position vec4 }` structs.
-    pub fn mesh_vertices(&mut self, max_vertices: u32) -> Variable {
+    ///
+    /// `clip` and `cull` distances follow the position as `float[n]` members, where the program exports any.
+    pub fn mesh_vertices(&mut self, max_vertices: u32, clip: u32, cull: u32) -> Variable {
         if self.mesh_compute {
             return self.mesh_dummy();
         }
         let v4 = self.vec(self.f32_ty, 4);
-        let block = self.builder.struct_of(&[v4]);
+        let mut members = vec![v4];
+        let mut builtins = vec![BuiltIn::Position];
+        for (n, builtin) in [(clip, BuiltIn::ClipDistance), (cull, BuiltIn::CullDistance)] {
+            if n > 0 {
+                self.distance_capability(builtin);
+                members.push(self.builder.array(self.f32_ty, n));
+                builtins.push(builtin);
+            }
+        }
+        let block = self.builder.struct_of(&members);
         self.builder.decorate(block, Decoration::Block, &[]);
-        self.builder.member_decorate(
-            block,
-            0,
-            Decoration::BuiltIn,
-            &[BuiltIn::Position as u32],
-        );
+        for (k, builtin) in (0u32..).zip(builtins) {
+            self.builder
+                .member_decorate(block, k, Decoration::BuiltIn, &[builtin as u32]);
+        }
         let array = self.builder.array(block, max_vertices.max(1));
         let id = self.builder.variable(array, StorageClass::Output, None);
         self.interface.push(id);
@@ -323,6 +332,24 @@ impl Module {
             ty: array,
             space: StorageClass::Output,
         }
+    }
+
+    fn distance_capability(&mut self, builtin: BuiltIn) {
+        use victory_spirv::ops::Capability;
+        self.builder.capability(match builtin {
+            BuiltIn::CullDistance => Capability::CullDistance,
+            _ => Capability::ClipDistance,
+        });
+    }
+
+    /// `gl_ClipDistance` or `gl_CullDistance` of a vertex shader: an `Output` `float[n]`.
+    pub fn distances(&mut self, builtin: BuiltIn, n: u32) -> Variable {
+        self.distance_capability(builtin);
+        let ty = self.builder.array(self.f32_ty, n);
+        let id = self.builder.variable(ty, StorageClass::Output, None);
+        self.builder.decorate_builtin(id, builtin);
+        self.interface.push(id);
+        Variable { id, ty, space: StorageClass::Output }
     }
 
     /// `gl_PrimitiveTriangleIndicesEXT`: `Output` array of `uvec3`.

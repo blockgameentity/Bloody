@@ -18,6 +18,7 @@ use victory_spirv::module::Id;
 use super::{Emitter, unsupported};
 use crate::Error;
 
+mod distances;
 mod mesh;
 
 impl<'a> Emitter<'a> {
@@ -57,6 +58,10 @@ impl<'a> Emitter<'a> {
         };
         if self.stage() == crate::module::Stage::Mesh {
             return self.export_mesh(b, &export, &row);
+        }
+        if let victory_shader::io::Target::Position(n @ 1..) = export.target {
+            self.export_distances(b, &export, n, None);
+            return Ok(());
         }
         if let victory_shader::io::Target::Color(c) = export.target
             && let Some(kind) = crate::psv_rows::color_kind(self.io, c)

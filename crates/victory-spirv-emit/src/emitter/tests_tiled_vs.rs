@@ -97,7 +97,7 @@ fn program(code: &[u32]) -> NativeProgram {
         vgprs: 16,
         layout: vec![],
         used: vec![],
-        io: StageIo::Vs { inputs: vec![], outputs: vec![] },
+        io: StageIo::Vs { inputs: vec![], outputs: vec![], clip_cntl: 0 },
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     }
 }

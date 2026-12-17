@@ -212,7 +212,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             let loaded = ps_registers.iter().map(|&(r, i)| (Reg::V(r), i)).collect();
             (loaded, &inputs[..], &[][..])
         }
-        (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
+        (StageIo::Vs { inputs, outputs, .. }, HwStage::Vs) => {
             // The console's vertex system values (vertex, primitive and
             // instance index) live in SGPRs, not in the attribute VGPRs: a
             // fetched attribute's dword is `vgpr + channel`, so pre-loading

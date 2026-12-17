@@ -240,6 +240,8 @@ mod tests_mesh_alloc;
 #[cfg(test)]
 mod tests_mesh_prim;
 #[cfg(test)]
+mod tests_distances;
+#[cfg(test)]
 mod tests_mesh_probe;
 #[cfg(test)]
 mod tests_diff_scc;

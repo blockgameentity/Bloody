@@ -76,6 +76,7 @@ fn vertex() -> NativeProgram {
         layout: vec![],
         used: vec![],
         io: StageIo::Vs {
+            clip_cntl: 0,
             inputs: vec![],
             outputs: vec![
                 VsOutput { usage: Usage::Generic, row: 8, param: 0, fp16: false, pack2: false },
