@@ -116,6 +116,35 @@ impl TileMap {
             _ => end,
         }
     }
+
+    /// Min/max bounds of active `PROT_NONE` tile spans, or `(u64::MAX, 0)` when empty.
+    pub fn prot_none_bounds(&self) -> (u64, u64) {
+        match (self.prot_none_spans.first(), self.prot_none_spans.last()) {
+            (Some(&(lo, _)), Some(&(_, hi))) => (lo, hi),
+            _ => (u64::MAX, 0),
+        }
+    }
+
+    /// Zero-allocation O(log N) lookup of the uncovered sub-interval of `[lo, hi)` containing
+    /// `address`, or `None` if `address` is covered by `self.spans` or outside `[lo, hi)`.
+    pub fn gap_for(&self, address: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+        if hi <= lo || address < lo || address >= hi {
+            return None;
+        }
+        let idx = self.spans.partition_point(|&(_, s_hi)| s_hi <= address);
+        let prev_hi = idx.checked_sub(1).map_or(lo, |i| self.spans[i].1);
+        if let Some(&(s_lo, _)) = self.spans.get(idx) {
+            if s_lo <= address {
+                return None;
+            }
+            let gap_lo = lo.max(prev_hi);
+            let gap_hi = hi.min(s_lo);
+            (address >= gap_lo && address < gap_hi).then_some((gap_lo, gap_hi))
+        } else {
+            let gap_lo = lo.max(prev_hi);
+            (address >= gap_lo && address < hi).then_some((gap_lo, hi))
+        }
+    }
 }
 
 /// Mutable registry of promoted 64 KiB `(backing, page_idx)` VRAM tiles and their VA aliases.
@@ -123,6 +152,9 @@ pub struct TileRegistry<T> {
     tiles: BTreeMap<PageKey, TileEntry<T>>,
     va_to_page: BTreeMap<u64, PageKey>,
     host_pages: BTreeSet<PageKey>,
+    host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
+    view_rejected: BTreeSet<PageKey>,
+    next_cooldown_frame: u64,
     excluded_vas: BTreeSet<u64>,
     freed_vas: BTreeSet<u64>,
     lost_vas: BTreeSet<u64>,
@@ -137,6 +169,9 @@ impl<T> Default for TileRegistry<T> {
             tiles: BTreeMap::new(),
             va_to_page: BTreeMap::new(),
             host_pages: BTreeSet::new(),
+            host_cooldowns: BTreeMap::new(),
+            view_rejected: BTreeSet::new(),
+            next_cooldown_frame: u64::MAX,
             excluded_vas: BTreeSet::new(),
             freed_vas: BTreeSet::new(),
             lost_vas: BTreeSet::new(),
@@ -166,6 +201,42 @@ impl<T> TileRegistry<T> {
 
     pub fn mark_host(&mut self, key: PageKey) {
         self.host_pages.insert(key);
+    }
+
+    pub fn is_host_or_cooling(&self, key: PageKey, now_frame: u64) -> bool {
+        self.host_pages.contains(&key)
+            || self
+                .host_cooldowns
+                .get(&key)
+                .is_some_and(|&(until, _)| now_frame < until)
+    }
+
+    pub fn has_rejected_views(&self) -> bool {
+        !self.view_rejected.is_empty()
+    }
+
+    pub fn is_view_rejected(&self, key: PageKey) -> bool {
+        self.view_rejected.contains(&key)
+    }
+
+    pub fn mark_view_rejected(&mut self, key: PageKey) {
+        self.view_rejected.insert(key);
+    }
+
+    pub fn clear_view_rejected_in(&mut self, backing: u64, start_page: u64, end_page: u64) -> bool {
+        if self.view_rejected.is_empty() || start_page >= end_page {
+            return false;
+        }
+        let gone: Vec<PageKey> = self
+            .view_rejected
+            .range((backing, start_page)..(backing, end_page))
+            .copied()
+            .collect();
+        let any = !gone.is_empty();
+        for k in gone {
+            self.view_rejected.remove(&k);
+        }
+        any
     }
 
     pub fn is_va_excluded(&self, va_page: u64) -> bool {
@@ -332,6 +403,51 @@ impl<T> TileRegistry<T> {
         Some((entry, aliases))
     }
 
+    /// Demotes `key` with exponential cooldown backoff instead of an immediate permanent host ban.
+    /// Strikes `1..=max_strikes` cool off for `base_frames << (strike - 1)` frames; exceeding
+    /// `max_strikes` marks the page permanently host-only (`host_pages`).
+    pub fn demote_page_cooldown(
+        &mut self,
+        key: PageKey,
+        now_frame: u64,
+        base_frames: u64,
+        max_strikes: u32,
+        lost: bool,
+    ) -> Option<(TileEntry<T>, Vec<u64>)> {
+        let strike = self.host_cooldowns.get(&key).map_or(1, |&(_, s)| s.saturating_add(1));
+        if strike > max_strikes {
+            self.host_cooldowns.remove(&key);
+            return self.demote_page(key, true, lost);
+        }
+        let out = self.demote_page(key, false, lost)?;
+        let shift = (strike - 1).min(16);
+        let delay = base_frames.saturating_mul(1u64 << shift);
+        let until = now_frame.saturating_add(delay);
+        self.host_cooldowns.insert(key, (until, strike));
+        self.next_cooldown_frame = self.next_cooldown_frame.min(until);
+        self.cpu_demotions = self.cpu_demotions.saturating_add(1);
+        Some(out)
+    }
+
+    /// Returns `true` if any cooldown deadline expired at `now_frame`, advancing `next_cooldown_frame`
+    /// to the earliest future deadline (`u64::MAX` when none remain pending).
+    pub fn has_expired_cooldown(&mut self, now_frame: u64) -> bool {
+        if now_frame < self.next_cooldown_frame {
+            return false;
+        }
+        let mut any_expired = false;
+        let mut next = u64::MAX;
+        for &(until, _) in self.host_cooldowns.values() {
+            if now_frame >= until {
+                any_expired = true;
+            } else {
+                next = next.min(until);
+            }
+        }
+        self.next_cooldown_frame = next;
+        any_expired
+    }
+
     /// Returns all keys in `backing` overlapping byte range `[offset, offset + len)`.
     pub fn overlapping(&self, backing: u64, offset: u64, len: u64) -> Vec<(PageKey, u64, u64)> {
         if len == 0 {
@@ -406,96 +522,5 @@ impl<T> TileRegistry<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const P: u64 = GRANULE;
-
-    #[test]
-    fn alias_coherent_promotion_coalesces_contiguous_vas_and_survives_single_fault() {
-        let mut reg = TileRegistry::default();
-        // Scattered physical pages (backing=1, page 9 and page 2) mapped at contiguous VAs.
-        let va0 = 0x1000_0000;
-        let va1 = va0 + P;
-        let alias = 0x2000_0000; // Alias of page 9 at another virtual address.
-        reg.insert_tile((1, 9), "tile_A", &[va0, alias], true);
-        reg.insert_tile((1, 2), "tile_B", &[va1], true);
-
-        let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
-        // Contiguous VA pages va0..va1 coalesce into one 128 KiB span!
-        assert_eq!(map.device_address(va0), Some(0x5e_0000_0000 + va0));
-        assert_eq!(map.device_room(va0), Some(2 * P));
-        assert_eq!(map.device_address(alias + 0x100), Some(0x5e_0000_0000 + alias + 0x100));
-        assert!(map.owns_any(va0 + 0x1000, 16));
-        assert!(map.owns_prot_none(va0 + 0x1000, 16));
-        assert_eq!(map.readable_end(va0 - P, va0 + P), va0);
-
-        // CPU faults on `alias` -> demotes (1, 9), removing both `va0` and `alias`, leaving `va1`.
-        let (entry, aliases) = reg.demote_page((1, 9), true, false).unwrap();
-        assert_eq!(entry.tile, "tile_A");
-        assert_eq!(aliases, vec![va0, alias]);
-        assert!(reg.is_host((1, 9)));
-        assert_eq!(reg.owner(va0), None);
-        assert_eq!(reg.owner(alias), None);
-        assert_eq!(reg.owner(va1), Some((1, 2)));
-        assert!(reg.was_freed(va0) && reg.was_freed(alias));
-    }
-
-    #[test]
-    fn prot_read_tiles_remain_cpu_readable_while_owned_for_writes() {
-        let mut reg = TileRegistry::default();
-        let va0 = 0x3000_0000;
-        let va1 = va0 + P;
-        reg.insert_tile((2, 0), "ro_tile", &[va0], false);
-        reg.insert_tile((2, 1), "rw_tile", &[va1], true);
-
-        let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
-        assert!(map.owns_any(va0, P));
-        assert!(!map.owns_prot_none(va0, P));
-        assert!(map.owns_prot_none(va1, P));
-        // Readable probe crosses `PROT_READ` tile `va0` and stops only at `PROT_NONE` tile `va1`.
-        assert_eq!(map.readable_end(va0, va1 + P), va1);
-
-        assert!(reg.set_prot_none((2, 1), false));
-        let map2 = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
-        assert_eq!(map2.readable_end(va0, va1 + P), va1 + P);
-        assert!(!map2.owns_prot_none(va0, 2 * P));
-    }
-
-    #[test]
-    fn exclude_va_range_and_coldest_n() {
-        let mut reg = TileRegistry::default();
-        reg.tick = 10;
-        reg.insert_tile((1, 0), "a", &[0x1000_0000], true);
-        reg.tick = 5;
-        reg.insert_tile((1, 1), "b", &[0x1001_0000], false);
-        reg.tick = 20;
-        reg.insert_tile((1, 2), "c", &[0x1002_0000], true);
-
-        assert_eq!(reg.coldest_n(2, &|_| true), vec![(1, 1), (1, 0)]);
-        let live_hit = reg.exclude_va_range(0x1001_1000, 8192);
-        assert_eq!(live_hit, vec![(1, 1)]);
-        assert!(reg.is_va_excluded(0x1001_0000));
-        assert!(!reg.is_va_excluded(0x1002_0000));
-    }
-
-    #[test]
-    fn drop_views_in_keeps_physical_tile_alive_for_later_remap() {
-        let mut reg = TileRegistry::default();
-        reg.insert_tile((7, 3), "tile_3", &[0x4000_0000], true);
-        let dropped = reg.drop_views_in(0x4000_0000, 0x4001_0000);
-        assert_eq!(dropped, vec![0x4000_0000]);
-        assert_eq!(reg.len(), 1, "physical tile stays alive");
-        assert_eq!(reg.owner(0x4000_0000), None);
-        assert!(reg.add_alias((7, 3), 0x5000_0000));
-        assert_eq!(reg.owner(0x5000_0000), Some((7, 3)));
-    }
-
-    #[test]
-    fn overlapping_finds_partial_writes_inside_single_tile() {
-        let mut reg = TileRegistry::default();
-        reg.insert_tile((5, 2), "tile_2", &[0x1000_0000], true);
-        let hits = reg.overlapping(5, 2 * P + 0x2000, 0x8000);
-        assert_eq!(hits, vec![((5, 2), 0x2000, 0x8000)]);
-    }
-}
+#[path = "vram_tiles_tests.rs"]
+mod tests;

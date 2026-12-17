@@ -100,7 +100,16 @@ impl PendingQueue {
             let shift = s - b.off;
             PendingBind { off: s, len: e - s, memory_offset: b.memory_offset + shift, ..b }
         });
-        self.queued_binds.push(req);
+        if let Some(last) = self.queued_binds.last_mut()
+            && last.owner == req.owner
+            && last.typed == req.typed
+            && last.off + last.len == req.off
+            && last.memory_offset + last.len == req.memory_offset
+        {
+            last.len += req.len;
+        } else {
+            self.queued_binds.push(req);
+        }
     }
 
     /// Queues a range unbind for `(off, len, owner)` after `mark` completes.
@@ -379,5 +388,21 @@ mod tests {
         assert_eq!(p3.unbind_ranges, vec![0..2 * P]);
         q.commit_flush(&p3);
         assert_eq!(q.books.bound_bytes(), 0);
+    }
+
+    #[test]
+    fn push_bind_coalesces_contiguous_same_owner_runs() {
+        let mut q = PendingQueue::default();
+        q.push_bind(pb(0, 1, 7, 10));
+        q.push_bind(pb(1, 1, 7, 11));
+        q.push_bind(pb(2, 1, 7, 12));
+        // Disjoint memory_offset stays separate.
+        q.push_bind(pb(3, 1, 7, 20));
+        // Different owner stays separate.
+        q.push_bind(pb(4, 1, 8, 21));
+        assert_eq!(q.queued_binds.len(), 3);
+        assert_eq!((q.queued_binds[0].off, q.queued_binds[0].len, q.queued_binds[0].memory_offset), (0, 3 * P, 10 * P));
+        assert_eq!((q.queued_binds[1].off, q.queued_binds[1].len, q.queued_binds[1].memory_offset), (3 * P, P, 20 * P));
+        assert_eq!((q.queued_binds[2].off, q.queued_binds[2].len, q.queued_binds[2].owner), (4 * P, P, 8));
     }
 }

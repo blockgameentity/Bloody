@@ -309,6 +309,33 @@ pub fn enqueue_bind(
     Some(w.geometry.address(w.base, va))
 }
 
+/// Queues a batch of asynchronous binds under a single `Window::inner` lock, returning the
+/// count accepted.
+pub fn enqueue_binds(
+    device: &Device,
+    reqs: &[(u64, u64, vk::DeviceMemory, Option<u32>, u64)],
+) -> usize {
+    if !requested() || reqs.is_empty() {
+        return 0;
+    }
+    let Some(w) = window(device) else { return 0 };
+    let mut valid = Vec::with_capacity(reqs.len());
+    for &(va, len, memory, memory_type, memory_offset) in reqs {
+        if let Some(req) = w.validate_req(va, len, memory, memory_type, memory_offset) {
+            valid.push(req);
+        }
+    }
+    let count = valid.len();
+    if count > 0 {
+        let mut st = w.inner.lock();
+        for req in valid {
+            st.push_bind(req);
+        }
+        w.pending_hint.store(true, Release);
+    }
+    count
+}
+
 /// Queues an unbind of `va..va+len` owned by `memory` once the title GPU lanes pass `mark`.
 pub fn enqueue_unbind_after(va: u64, len: u64, memory: vk::DeviceMemory, mark: Mark) {
     let Some(Some(w)) = super::WINDOW.get() else { return };

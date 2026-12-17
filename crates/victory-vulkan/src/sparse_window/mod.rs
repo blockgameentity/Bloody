@@ -29,7 +29,7 @@ use parking_lot::Mutex;
 
 pub use bind::{
     batch_begin, batch_end, bind, bind_typed, buffer_info, covers_va, drain,
-    enqueue_bind, enqueue_unbind_after, flush_for_submit, release, release_memory,
+    enqueue_bind, enqueue_binds, enqueue_unbind_after, flush_for_submit, release, release_memory,
     release_memory_after_gpu, type_bits, window_info,
 };
 pub use books::{Books, Geometry};
@@ -43,11 +43,20 @@ pub type Memory = vk::DeviceMemory;
 use crate::device::{Device, SparseCaps};
 use crate::sync::Timeline;
 
-/// Whether `VICTORY_VRAM_TILES=1` is on (64 KiB `(backing, page_idx)` tile-backed VRAM).
+/// Whether `VICTORY_VRAM_TILES_FAST=1` is on (opt-in fast path for 64 KiB tile-backed sparse VRAM).
+pub fn tiles_fast_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_VRAM_TILES_FAST").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Whether `VICTORY_VRAM_TILES=1` (or `VICTORY_VRAM_TILES_FAST=1`) is on (64 KiB `(backing, page_idx)` tile-backed VRAM).
 pub fn tiles_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_VRAM_TILES").is_some_and(|v| !v.is_empty() && v != "0")
+        tiles_fast_requested()
+            || std::env::var_os("VICTORY_VRAM_TILES").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 

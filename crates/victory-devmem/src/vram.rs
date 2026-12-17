@@ -91,7 +91,8 @@ fn on(get: &dyn Fn(&str) -> Option<String>, key: &str) -> bool {
 /// The run's configuration, or why the pool stays on the host. `uma`: `None` = no device;
 /// `device_local`: the largest DEVICE_LOCAL heap in bytes.
 pub fn configure(get: &dyn Fn(&str) -> Option<String>, uma: Option<bool>, device_local: u64) -> Result<Config, Off> {
-    if parse_switch(get("VICTORY_VRAM_POOL").as_deref()) == Switch::Off && !on(get, "VICTORY_VRAM_TILES") {
+    let tiles_on = on(get, "VICTORY_VRAM_TILES") || on(get, "VICTORY_VRAM_TILES_FAST");
+    if parse_switch(get("VICTORY_VRAM_POOL").as_deref()) == Switch::Off && !tiles_on {
         return Err(Off::Switch);
     }
     match uma {
@@ -106,7 +107,7 @@ pub fn configure(get: &dyn Fn(&str) -> Option<String>, uma: Option<bool>, device
         return Err(Off::Capture);
     }
     // `VICTORY_VRAM_SPARSE` / `VICTORY_VRAM_TILES`: bound into the window at their title address, so they compose.
-    if on(get, "VICTORY_SPARSE_WINDOW") && !on(get, "VICTORY_VRAM_SPARSE") && !on(get, "VICTORY_VRAM_TILES") {
+    if on(get, "VICTORY_SPARSE_WINDOW") && !on(get, "VICTORY_VRAM_SPARSE") && !tiles_on {
         return Err(Off::SparseWindow);
     }
     if get("VICTORY_DEVMEM_POOL").as_deref() == Some("1") && get("VICTORY_DEVMEM_EXEC").as_deref() == Some("1") && on(get, "VICTORY_DEVMEM") {

@@ -1,0 +1,153 @@
+use super::*;
+
+const P: u64 = GRANULE;
+
+#[test]
+fn alias_coherent_promotion_coalesces_contiguous_vas_and_survives_single_fault() {
+    let mut reg = TileRegistry::default();
+    // Scattered physical pages (backing=1, page 9 and page 2) mapped at contiguous VAs.
+    let va0 = 0x1000_0000;
+    let va1 = va0 + P;
+    let alias = 0x2000_0000; // Alias of page 9 at another virtual address.
+    reg.insert_tile((1, 9), "tile_A", &[va0, alias], true);
+    reg.insert_tile((1, 2), "tile_B", &[va1], true);
+
+    let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+    // Contiguous VA pages va0..va1 coalesce into one 128 KiB span!
+    assert_eq!(map.device_address(va0), Some(0x5e_0000_0000 + va0));
+    assert_eq!(map.device_room(va0), Some(2 * P));
+    assert_eq!(map.device_address(alias + 0x100), Some(0x5e_0000_0000 + alias + 0x100));
+    assert!(map.owns_any(va0 + 0x1000, 16));
+    assert!(map.owns_prot_none(va0 + 0x1000, 16));
+    assert_eq!(map.readable_end(va0 - P, va0 + P), va0);
+
+    // CPU faults on `alias` -> demotes (1, 9), removing both `va0` and `alias`, leaving `va1`.
+    let (entry, aliases) = reg.demote_page((1, 9), true, false).unwrap();
+    assert_eq!(entry.tile, "tile_A");
+    assert_eq!(aliases, vec![va0, alias]);
+    assert!(reg.is_host((1, 9)));
+    assert_eq!(reg.owner(va0), None);
+    assert_eq!(reg.owner(alias), None);
+    assert_eq!(reg.owner(va1), Some((1, 2)));
+    assert!(reg.was_freed(va0) && reg.was_freed(alias));
+}
+
+#[test]
+fn prot_read_tiles_remain_cpu_readable_while_owned_for_writes() {
+    let mut reg = TileRegistry::default();
+    let va0 = 0x3000_0000;
+    let va1 = va0 + P;
+    reg.insert_tile((2, 0), "ro_tile", &[va0], false);
+    reg.insert_tile((2, 1), "rw_tile", &[va1], true);
+
+    let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+    assert!(map.owns_any(va0, P));
+    assert!(!map.owns_prot_none(va0, P));
+    assert!(map.owns_prot_none(va1, P));
+    assert_eq!(map.prot_none_bounds(), (va1, va1 + P));
+    // Readable probe crosses `PROT_READ` tile `va0` and stops only at `PROT_NONE` tile `va1`.
+    assert_eq!(map.readable_end(va0, va1 + P), va1);
+
+    assert!(reg.set_prot_none((2, 1), false));
+    let map2 = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+    assert_eq!(map2.readable_end(va0, va1 + P), va1 + P);
+    assert!(!map2.owns_prot_none(va0, 2 * P));
+    assert_eq!(map2.prot_none_bounds(), (u64::MAX, 0));
+}
+
+#[test]
+fn exclude_va_range_and_coldest_n() {
+    let mut reg = TileRegistry::default();
+    reg.tick = 10;
+    reg.insert_tile((1, 0), "a", &[0x1000_0000], true);
+    reg.tick = 5;
+    reg.insert_tile((1, 1), "b", &[0x1001_0000], false);
+    reg.tick = 20;
+    reg.insert_tile((1, 2), "c", &[0x1002_0000], true);
+
+    assert_eq!(reg.coldest_n(2, &|_| true), vec![(1, 1), (1, 0)]);
+    let live_hit = reg.exclude_va_range(0x1001_1000, 8192);
+    assert_eq!(live_hit, vec![(1, 1)]);
+    assert!(reg.is_va_excluded(0x1001_0000));
+    assert!(!reg.is_va_excluded(0x1002_0000));
+}
+
+#[test]
+fn drop_views_in_keeps_physical_tile_alive_for_later_remap() {
+    let mut reg = TileRegistry::default();
+    reg.insert_tile((7, 3), "tile_3", &[0x4000_0000], true);
+    let dropped = reg.drop_views_in(0x4000_0000, 0x4001_0000);
+    assert_eq!(dropped, vec![0x4000_0000]);
+    assert_eq!(reg.len(), 1, "physical tile stays alive");
+    assert_eq!(reg.owner(0x4000_0000), None);
+    assert!(reg.add_alias((7, 3), 0x5000_0000));
+    assert_eq!(reg.owner(0x5000_0000), Some((7, 3)));
+}
+
+#[test]
+fn overlapping_finds_partial_writes_inside_single_tile() {
+    let mut reg = TileRegistry::default();
+    reg.insert_tile((5, 2), "tile_2", &[0x1000_0000], true);
+    let hits = reg.overlapping(5, 2 * P + 0x2000, 0x8000);
+    assert_eq!(hits, vec![((5, 2), 0x2000, 0x8000)]);
+}
+
+#[test]
+fn zero_alloc_gap_for_matches_uncovered_host_intervals() {
+    let mut reg = TileRegistry::default();
+    reg.insert_tile((1, 0), "a", &[0x2000_0000], false);
+    reg.insert_tile((1, 1), "b", &[0x2002_0000], false);
+    let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+
+    let lo = 0x1fff_0000;
+    let hi = 0x2004_0000;
+    assert_eq!(map.gap_for(0x1fff_1000, lo, hi), Some((0x1fff_0000, 0x2000_0000)));
+    assert_eq!(map.gap_for(0x2000_0000, lo, hi), None);
+    assert_eq!(map.gap_for(0x2001_0000, lo, hi), Some((0x2001_0000, 0x2002_0000)));
+    assert_eq!(map.gap_for(0x2002_1000, lo, hi), None);
+    assert_eq!(map.gap_for(0x2003_0000, lo, hi), Some((0x2003_0000, 0x2004_0000)));
+    assert_eq!(map.gap_for(hi, lo, hi), None);
+}
+
+#[test]
+fn cooldown_demotion_allows_repromotion_after_backoff_then_bans_permanently() {
+    let mut reg = TileRegistry::default();
+    let key = (9, 4);
+
+    // Strike 1 at frame 10 -> cooldown until frame 10 + 30 = 40.
+    reg.insert_tile(key, "t1", &[0x1000_0000], false);
+    assert!(reg.demote_page_cooldown(key, 10, 30, 2, false).is_some());
+    assert!(!reg.is_host(key));
+    assert!(reg.is_host_or_cooling(key, 10));
+    assert!(reg.is_host_or_cooling(key, 39));
+    assert!(!reg.has_expired_cooldown(39));
+    assert!(!reg.is_host_or_cooling(key, 40));
+    assert!(reg.has_expired_cooldown(40));
+
+    // Strike 2 at frame 50 -> doubled cooldown until 50 + 60 = 110.
+    reg.insert_tile(key, "t2", &[0x1000_0000], false);
+    assert!(reg.demote_page_cooldown(key, 50, 30, 2, false).is_some());
+    assert!(reg.is_host_or_cooling(key, 109));
+    assert!(!reg.is_host_or_cooling(key, 110));
+
+    // Strike 3 (> max_strikes=2) -> permanent host ban.
+    reg.insert_tile(key, "t3", &[0x1000_0000], false);
+    assert!(reg.demote_page_cooldown(key, 120, 30, 2, false).is_some());
+    assert!(reg.is_host(key));
+    assert!(reg.is_host_or_cooling(key, 1_000_000));
+}
+
+#[test]
+fn view_rejection_clears_only_for_remapped_backing_slice() {
+    let mut reg = TileRegistry::<()>::default();
+    reg.mark_view_rejected((3, 5));
+    reg.mark_view_rejected((3, 8));
+    reg.mark_view_rejected((4, 5));
+    assert!(reg.is_view_rejected((3, 5)));
+
+    assert!(reg.clear_view_rejected_in(3, 5, 7));
+    assert!(!reg.is_view_rejected((3, 5)));
+    assert!(reg.is_view_rejected((3, 8)));
+    assert!(reg.is_view_rejected((4, 5)));
+    assert!(!reg.clear_view_rejected_in(3, 5, 7));
+}

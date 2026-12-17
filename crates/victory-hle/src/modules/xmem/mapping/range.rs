@@ -28,9 +28,15 @@ pub(super) fn address_range(attributes: u64) -> (usize, usize) {
 /// `VICTORY_VRAM_SPARSE`, `VICTORY_VRAM_TILES`: the sparse window covers `[0, 2^39)`, so all
 /// title GPU reservations must lie below 512 GiB), else 47 (no cap).
 fn window_bits() -> u64 {
-    let active = ["VICTORY_SPARSE_DIRECT", "VICTORY_SPARSE_WINDOW", "VICTORY_VRAM_SPARSE", "VICTORY_VRAM_TILES"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"));
+    let active = [
+        "VICTORY_SPARSE_DIRECT",
+        "VICTORY_SPARSE_WINDOW",
+        "VICTORY_VRAM_SPARSE",
+        "VICTORY_VRAM_TILES",
+        "VICTORY_VRAM_TILES_FAST",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"));
     if active { 39 } else { 47 }
 }
 

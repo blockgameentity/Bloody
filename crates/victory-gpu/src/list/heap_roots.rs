@@ -226,6 +226,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
     FAST_NEEDS_WORK.store(true, Ordering::Release);
+    crate::phys::vram_tiles::note_heap_changed();
 }
 
 /// Drops the tracked heap when its `ID3D12DescriptorHeap` is released.
@@ -241,6 +242,7 @@ pub(crate) fn retire(start: u64, count: u32) {
         RANGE.0.store(0, Ordering::Relaxed);
         RANGE.1.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
+        crate::phys::vram_tiles::note_heap_changed();
     }
 }
 

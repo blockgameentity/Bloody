@@ -13,6 +13,8 @@
 
 #[path = "vram_tiles_batch.rs"]
 mod batch;
+#[path = "vram_tiles_fast.rs"]
+mod fast;
 #[path = "vram_tiles_punch.rs"]
 mod punch;
 #[path = "vram_tiles_sync.rs"]
@@ -121,8 +123,18 @@ pub(super) fn slab_pool() -> Option<&'static Arc<TileSlabPool>> {
 
 pub(super) fn publish(reg: &TileRegistry<Arc<TileState>>) {
     let Some((base, geom, _)) = win_info() else { return };
-    PUBLISHED.store(Arc::new(reg.snapshot_map(base, geom.origin, geom.size)));
-    LIVE.store(reg.len() as u64, Relaxed);
+    let map = reg.snapshot_map(base, geom.origin, geom.size);
+    if fast::fast_enabled() {
+        let (pn_lo, pn_hi) = map.prot_none_bounds();
+        let packed = fast::pack_pn_bounds(pn_lo, pn_hi);
+        fast::pn_widen_before_publish(packed);
+        PUBLISHED.store(Arc::new(map));
+        LIVE.store(reg.len() as u64, Relaxed);
+        fast::pn_publish_exact(packed);
+    } else {
+        PUBLISHED.store(Arc::new(map));
+        LIVE.store(reg.len() as u64, Relaxed);
+    }
 }
 
 pub(super) fn start_tick() {
@@ -131,6 +143,13 @@ pub(super) fn start_tick() {
             std::thread::sleep(std::time::Duration::from_secs(1));
             sync::tick();
         });
+    }
+}
+
+/// Invalidates per-thread negative promotion caches when descriptor heap bounds change.
+pub(crate) fn note_heap_changed() {
+    if fast::fast_enabled() {
+        fast::bump_skip_epoch();
     }
 }
 
@@ -147,6 +166,16 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> 
         return snap.device_address(address);
     }
     drop(snap);
+    if fast::fast_enabled() {
+        let start_page = address & !(GRANULE - 1);
+        let end_page = address
+            .saturating_add(want.min(MAX_ENSURE_SPAN))
+            .saturating_add(GRANULE - 1)
+            & !(GRANULE - 1);
+        if fast::skip_cache_hit(start_page, end_page) {
+            return None;
+        }
+    }
     batch::ensure_span(address, want);
     let snap = PUBLISHED.load();
     snap.device_room(address)
@@ -221,6 +250,16 @@ pub(crate) fn import_address(address: u64) -> Option<u64> {
     }
     if let Some(run) = super::run_at(address) {
         let span = PROMOTE_WINDOW.min(run.va.saturating_add(run.len).saturating_sub(address)).max(1);
+        if fast::fast_enabled() {
+            let start_page = address & !(GRANULE - 1);
+            let end_page = address
+                .saturating_add(span.min(MAX_ENSURE_SPAN))
+                .saturating_add(GRANULE - 1)
+                & !(GRANULE - 1);
+            if fast::skip_cache_hit(start_page, end_page) {
+                return None;
+            }
+        }
         batch::ensure_span(address, span);
         if PUBLISHED.load().device_address(address).is_some() {
             return Some(buf);
@@ -267,6 +306,15 @@ pub(crate) fn host_gaps(lo: u64, hi: u64) -> Vec<(u64, u64)> {
 
 /// The single uncovered host sub-interval of `[lo, hi)` containing `address` (`None` if inside `vram_tiles`).
 pub(crate) fn host_gap_for(address: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    if fast::fast_enabled() {
+        if hi <= lo || address < lo || address >= hi {
+            return None;
+        }
+        if !enabled() || LIVE.load(Relaxed) == 0 {
+            return Some((lo, hi));
+        }
+        return PUBLISHED.load().gap_for(address, lo, hi);
+    }
     host_gaps(lo, hi).into_iter().find(|&(a, b)| address >= a && address < b)
 }
 
@@ -307,6 +355,17 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;
     if LIVE.load(Relaxed) == 0 {
         return Some(end);
+    }
+    if fast::fast_enabled() {
+        if address >= end || !fast::pn_may_overlap_live(address, end) {
+            return Some(end);
+        }
+        if crate::devmem::host::TRAP
+            .get()
+            .is_some_and(|trap| !super::vram::span_watched(trap, address, end))
+        {
+            return Some(end);
+        }
     }
     Some(PUBLISHED.load().readable_end(address, end))
 }
