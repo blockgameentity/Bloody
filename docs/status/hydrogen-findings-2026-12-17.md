@@ -59,3 +59,23 @@ Everything else (16 branches) is already in `main` patch-for-patch.
 - **VRAM placement design:** why `VICTORY_VRAM_POOL` cut views (backing-keyed 256 MiB chunks break VA contiguity) and the tile-backed sparse-VA design now in `main` (`394cd047`, `976922c4`).
 - **Shader forensics:** table of emitter perf switches and defaults; fed W1-A/W2-B.
 - Implementation waves W1-A..D and W2-A..D: merged (`bd77d869`, `394cd047`, `a03205cc`, `2c3703ad`, `976922c4`, `9a86924c`, `aad7fa59`, `a4ce6b8d`).
+
+## 4. "Sparse loading stall" (completed after recovery; `w35-fasttiles` vs `w35-nobg`, base `6bd6aae5`)
+
+`VICTORY_VRAM_TILES` stalls on the loading screen (17 pipelines, streaming stops at `reads=24576`);
+`t.stamp.all` 750 us/call vs 23.5 us; the title's `+0x2215ea0` workers never get past their first wait.
+Already fixed on `main` (`d77eec6a`, `7ce26535`): publish on every remap, per-granule `run_at`,
+one-view-per-page books, per-tile snapshot drain, snapshot before CPU texture reads
+(`texture_source.rs`). **Still open, from its report:**
+
+- `promote_batch` holds the process-wide `MAKE.lock()` across `data_ranges`, `map_view`, staging
+  copies and `init_tiles_batch` (`vkQueueSubmit` + `vkWaitForFences`): every stamping thread
+  serialises behind a GPU fence. Reserve tiles (`insert_tile` Pending) under the lock, upload outside it.
+- Non-pool views are promoted `PROT_READ`; the title's streaming writes then fault page by page
+  (566 demotions of `0xfe580000..0xfe730000`, each `wait_gpu` + readback). Promote pool ranges only, or
+  skip ranges with recent CPU-write faults. `w36-tiles8` adds: texture memory must stay out of promotion
+  (4.8k snapshot reads, heap publishes 51.7 s, watchdog before the loading art).
+- `gpu_detile` submits with no wait on pending sparse binds (`enqueue_binds` is async): a detile can
+  read an unbound page (zeros). Flush or wait on the sparse-bind semaphore before a detile of a window BDA.
+- `ensure_span`: `Precheck::Wait(t, 0)` at `start_va` advances by `GRANULE` without rechecking it, so
+  that page's alias is never bound.
