@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -38,30 +39,31 @@ pub fn enabled() -> bool {
 struct Recorder {
     started: Instant,
     entries: Vec<WarmEntry>,
-    flushed: bool,
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+// Recording ends permanently at the first flush. A stale early check only
+// takes the lock, where a racing recorder must check again.
+static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Records one placed texture requested during the first 15 s of boot.
 pub fn record(entry: WarmEntry) {
-    if !enabled() || entry.addr == 0 {
+    if !enabled() || entry.addr == 0 || FINISHED.load(Ordering::Relaxed) {
         return;
     }
     let mut guard = RECORDER.lock();
+    if FINISHED.load(Ordering::Relaxed) {
+        return;
+    }
     let rec = guard.get_or_insert_with(|| Recorder {
         started: Instant::now(),
         entries: Vec::with_capacity(512),
-        flushed: false,
     });
-    if rec.flushed {
-        return;
-    }
     if rec.started.elapsed() <= RECORD_WINDOW && rec.entries.len() < MAX_ENTRIES {
         rec.entries.push(entry);
         return;
     }
-    rec.flushed = true;
+    FINISHED.store(true, Ordering::Relaxed);
     let snapshot = std::mem::take(&mut rec.entries);
     drop(guard);
     if !snapshot.is_empty()

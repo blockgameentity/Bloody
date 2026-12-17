@@ -321,8 +321,8 @@ pub(crate) fn try_detile_gpu_in(
 
     let tables = layout.pattern_tables();
     let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
-    let table_words: Vec<u32> = if is_linear {
-        vec![0, 0]
+    let table_words: smallvec::SmallVec<[u32; 128]> = if is_linear {
+        smallvec::smallvec![0, 0]
     } else {
         let bw = layout.block[0].max(1) as usize;
         let bh = layout.block[1].max(1) as usize;
@@ -330,7 +330,7 @@ pub(crate) fn try_detile_gpu_in(
             FALLBACK_PARAMS.fetch_add(1, Relaxed);
             return false;
         }
-        let mut v = Vec::with_capacity(bw + bh);
+        let mut v = smallvec::SmallVec::with_capacity(bw + bh);
         v.extend_from_slice(&tables[0][..bw]);
         v.extend_from_slice(&tables[1][..bh]);
         v
@@ -348,7 +348,8 @@ pub(crate) fn try_detile_gpu_in(
     };
 
     let orig_mips = d.mips + mip_shift;
-    let mut dispatches = Vec::with_capacity(((orig_mips.saturating_sub(base)) * d.layers) as usize);
+    let count = orig_mips.saturating_sub(base) as usize * d.layers as usize;
+    let mut dispatches = smallvec::SmallVec::<[victory_vulkan::detile::DetileDispatch; 8]>::with_capacity(count);
     for layer in 0..d.layers {
         for mip in base..orig_mips {
             let Some(p) = layout.detile_params(mip, layer) else {
