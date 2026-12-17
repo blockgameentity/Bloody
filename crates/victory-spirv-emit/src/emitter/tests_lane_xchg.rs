@@ -352,3 +352,24 @@ fn ff1_of_exec_exchanges_by_default_on_a_split_wave() {
     assert!(count(&split, Op::ControlBarrier) >= 1, "the halves meet");
     assert_eq!(count(&whole, Op::ControlBarrier), 0);
 }
+
+#[test]
+fn adjacent_readlanes_share_one_exact_barrier() {
+    let _guard = WAVE.lock();
+    // SAFETY: the lock is held; nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("VICTORY_LANE_XCHG");
+        std::env::remove_var("VICTORY_LANE_EXACT");
+    }
+    victory_shader::emit::set_host_max_wave(32);
+    let mut words = Vec::new();
+    words.extend(vop3(0x360, 2, [V0 + 8, 128 + 32, 0]));
+    words.extend(vop3(0x360, 3, [V0 + 9, 128 + 33, 0]));
+    words.extend(vop3(0x360, 4, [V0 + 10, 128 + 40, 0]));
+    words.push(0xBF81_0000);
+    let module = compute_module(&words, 16);
+    victory_shader::emit::set_host_max_wave(0);
+    assert_eq!(count(&module, Op::ControlBarrier), 1);
+    assert_eq!(count(&module, Op::AtomicIAdd), 0);
+}
+

@@ -502,40 +502,25 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
         entry.operands.contains(&inst_id),
         "OpEntryPoint must list BuiltIn::InstanceIndex (%{inst_id})"
     );
-    // Find the load -> bitcast -> store of `InstanceIndex` and `VertexIndex`.
-    let seed_var = |builtin_var: u32| -> (usize, u32) {
-        let load = parsed
-            .iter()
-            .find(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&builtin_var))
-            .expect("OpLoad of builtin");
-        let loaded = load.operands[1];
-        let cast = parsed
-            .iter()
-            .find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&loaded))
-            .expect("OpBitcast of builtin to i32");
-        let bits = cast.operands[1];
-        let (idx, store) = parsed
-            .iter()
-            .enumerate()
-            .find(|(_, i)| i.op == Op::Store as u32 && i.operands.get(1) == Some(&bits))
-            .expect("OpStore of seeded register");
-        (idx, store.operands[0])
+    // Case 1: `v0` (VertexIndex) and `v3` (InstanceIndex) stay distinct and reach `exp pos0`.
+    let seed_bits = |b_var: u32| -> u32 {
+        let ld = parsed.iter().find(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&b_var)).expect("OpLoad builtin");
+        parsed.iter().find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&ld.operands[1])).expect("OpBitcast i32").operands[1]
     };
-    let (_, v0_var) = seed_var(vtx_id);
-    let (v3_seed_idx, v3_var) = seed_var(inst_id);
-    assert_ne!(v0_var, v3_var, "VertexIndex (v0) and InstanceIndex (v3) must seed distinct vars");
-    let first_v3_load = parsed
-        .iter()
-        .enumerate()
-        .find(|(_, i)| i.op == Op::Load as u32 && i.operands.get(2) == Some(&v3_var))
-        .map(|(idx, _)| idx)
-        .expect("v3 is read by exp pos0");
-    assert!(
-        v3_seed_idx < first_v3_load,
-        "v3 must be seeded from InstanceIndex before body reads it"
-    );
+    let (vtx_bits, inst_bits) = (seed_bits(vtx_id), seed_bits(inst_id));
+    assert_ne!(vtx_bits, inst_bits, "VertexIndex and InstanceIndex must stay distinct");
+    let store_of = |v: u32| parsed.iter().enumerate().find(|(_, i)| i.op == Op::Store as u32 && i.operands.get(1) == Some(&v)).map(|(i, s)| (i, s.operands[0]));
+    if let (Some((_, v0_var)), Some((seed_idx, v3_var))) = (store_of(vtx_bits), store_of(inst_bits)) {
+        assert_ne!(v0_var, v3_var, "VertexIndex (v0) and InstanceIndex (v3) must seed distinct vars");
+        let load_idx = parsed.iter().enumerate().find(|(_, i)| i.op == Op::Load as u32 && i.operands.get(2) == Some(&v3_var)).map(|(i, _)| i).expect("v3 read");
+        assert!(seed_idx < load_idx, "v3 must be seeded from InstanceIndex before body reads it");
+    } else {
+        let f32_from = |b: u32| parsed.iter().find(|i| i.op == Op::Bitcast as u32 && i.operands.get(2) == Some(&b)).expect("export OpBitcast").operands[1];
+        let (v0_f, v3_f) = (f32_from(vtx_bits), f32_from(inst_bits));
+        assert!(parsed.iter().any(|i| i.op == Op::CompositeConstruct as u32 && i.operands.get(2) == Some(&v0_f) && i.operands.get(5) == Some(&v3_f)), "exp pos0 receives v0/v3");
+    }
 
-    // Case 2: explicit 4-channel vertex attribute in v0..v3 — attribute store must follow seed.
+    // Case 2: explicit 4-channel vertex attribute in v0..v3 — attribute overrides InstanceIndex.
     let with_attr = NativeProgram {
         float_mode: None,
         stage: HwStage::Vs,
@@ -545,12 +530,7 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
         used: vec![],
         io: StageIo::Vs {
             clip_cntl: 0,
-            inputs: vec![VsInput {
-                usage: Usage::Generic,
-                row: 0,
-                mask: 0xf,
-                vgpr: 0,
-            }],
+            inputs: vec![VsInput { usage: Usage::Generic, row: 0, mask: 0xf, vgpr: 0 }],
             outputs: vec![],
         },
         code,
@@ -562,38 +542,22 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
     let parsed_attr = victory_spirv::parse::parse(&tr_attr.spirv).expect("valid SPIR-V");
     let inst_id_attr = parsed_attr
         .iter()
-        .find(|i| {
-            i.op == Op::Decorate as u32
-                && i.operands.get(1) == Some(&(Decoration::BuiltIn as u32))
-                && i.operands.get(2) == Some(&(BuiltIn::InstanceIndex as u32))
-        })
+        .find(|i| i.op == Op::Decorate as u32 && i.operands.get(1) == Some(&(Decoration::BuiltIn as u32)) && i.operands.get(2) == Some(&(BuiltIn::InstanceIndex as u32)))
         .map(|i| i.operands[0])
         .expect("BuiltIn::InstanceIndex declared");
-    // With intra-block SSA + post-emit SPIR-V DCE, the overwritten `InstanceIndex`
-    // seed store AND its now-dead `OpLoad` are both eliminated, leaving only the
-    // explicit attribute channel 3 (from `Location 0` `vec4`) for `v3`.
-    let dead_inst_load = parsed_attr
-        .iter()
-        .any(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&inst_id_attr));
-    assert!(
-        !dead_inst_load,
-        "overwritten InstanceIndex seed load should be eliminated by SSA + SPIR-V DCE"
-    );
-    let attr_ch3_stored = parsed_attr
-        .iter()
-        .any(|i| {
-            i.op == Op::CompositeExtract as u32
-                && i.operands.get(3) == Some(&3)
-                && parsed_attr.iter().any(|c| {
-                    c.op == Op::Bitcast as u32
-                        && c.operands.get(2) == i.operands.get(1)
-                        && parsed_attr.iter().any(|s| {
-                            s.op == Op::Store as u32 && s.operands.get(1) == c.operands.get(1)
-                        })
+    // Overwritten `InstanceIndex` seed store AND its `OpLoad` are eliminated; attribute ch3 reaches v3 / `exp pos0`.
+    let dead_inst_load = parsed_attr.iter().any(|i| i.op == Op::Load as u32 && i.operands.get(2) == Some(&inst_id_attr));
+    assert!(!dead_inst_load, "overwritten InstanceIndex seed load should be eliminated");
+    let attr_ch3_used = parsed_attr.iter().any(|i| {
+        i.op == Op::CompositeExtract as u32 && i.operands.get(3) == Some(&3) && parsed_attr.iter().any(|c| {
+            c.op == Op::Bitcast as u32 && c.operands.get(2) == i.operands.get(1) && (
+                parsed_attr.iter().any(|s| s.op == Op::Store as u32 && s.operands.get(1) == c.operands.get(1))
+                || parsed_attr.iter().any(|f| {
+                    f.op == Op::Bitcast as u32 && f.operands.get(2) == c.operands.get(1)
+                        && parsed_attr.iter().any(|o| o.op == Op::CompositeConstruct as u32 && o.operands.get(5) == f.operands.get(1))
                 })
-        });
-    assert!(
-        attr_ch3_stored,
-        "explicit vertex attribute channel 3 must be stored to v3"
-    );
+            )
+        })
+    });
+    assert!(attr_ch3_used, "explicit vertex attribute channel 3 must feed v3 / exp pos0");
 }

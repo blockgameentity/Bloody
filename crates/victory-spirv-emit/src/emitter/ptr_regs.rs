@@ -62,9 +62,9 @@ pub(crate) struct GuardRegs {
 }
 
 impl<'a> Emitter<'a> {
-    /// Declares the seven `Private` variables (guard on, private form).
+    /// Declares the seven `Private` variables (guard on, private form, non-sparse).
     pub(crate) fn declare_guard_regs(&mut self, module: &mut Module) {
-        if self.ptr_check.is_none() || !private_form() {
+        if self.ptr_check.is_none() || self.sparse_direct() || !private_form() {
             return;
         }
         let u64_ = module.builder().int(64, false);

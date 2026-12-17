@@ -500,6 +500,13 @@ impl<'a> Emitter<'a> {
                 // (`lane_xchg.rs`).
                 if let Some(word) = self.take_wave_reduce(b) {
                     word
+                } else if let Some(&(site, word)) = self.lane_xchg.read_words.last()
+                    && site == self.site
+                {
+                    self.lane_xchg.read_words.pop();
+                    word
+                } else if let Some(word) = self.exact_readlane_words(b) {
+                    word
                 } else if let Some(word) = self.take_lane_xchg(b, inst) {
                     word
                 } else {

@@ -114,9 +114,9 @@ impl<'a> Emitter<'a> {
             return address;
         };
         let u64_ = b.int(64, false);
-        let k = match mode.base {
-            Base::Fixed(k) => b.constant_u64(k),
-            Base::Header => self.window_base(b, check),
+        let (k, cached_pad) = match mode.base {
+            Base::Fixed(k) => (b.constant_u64(k), None),
+            Base::Header => (self.window_base(b, check), self.sparse_pad_ssa),
         };
         let rel = b.isub(u64_, address, k);
         match mode.form {
@@ -128,14 +128,75 @@ impl<'a> Emitter<'a> {
             Form::Select => {
                 let size = b.constant_u64(SPARSE_WINDOW_BYTES);
                 let inside = b.ult(self.types.bool_, rel, size);
-                let pad = b.iadd(u64_, k, size);
+                let pad = cached_pad.unwrap_or_else(|| match mode.base {
+                    Base::Fixed(c) => b.constant_u64(c.wrapping_add(SPARSE_WINDOW_BYTES)),
+                    Base::Header => b.iadd(u64_, k, size),
+                });
                 b.select(u64_, inside, address, pad)
             }
         }
     }
 
+    /// Declares the `Private` copy of the window base header word (`+24`) when reading it from the header.
+    pub(crate) fn declare_sparse_base(&mut self, module: &mut crate::module::Module) {
+        if !self.sparse_direct() || self.parameters.is_none() {
+            return;
+        }
+        if !matches!(mode(), Some(Mode { base: Base::Header, .. })) {
+            return;
+        }
+        let b = module.builder();
+        let u64_ = b.int(64, false);
+        let zero = b.constant_u64(0);
+        let id = b.variable(u64_, StorageClass::Private, Some(zero));
+        module.include_global(id);
+        self.sparse_base = Some(id);
+    }
+
+    /// `main`'s entry block: reads the window base (`+24`) from the guard header once.
+    pub(crate) fn init_sparse_base(&mut self, b: &mut Builder) {
+        let Some(var) = self.sparse_base else { return };
+        let u64_ = b.int(64, false);
+        let bool_ = self.types.bool_;
+        let zero64 = b.constant_u64(0);
+        let table = self.table_address(b, PtrCheck);
+        let has = b.inotequal(bool_, table, zero64);
+        let before_block = b.at(b.current_label().expect("init_sparse_base in entry block"));
+        let then_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(has, then_block, merge_block);
+
+        b.label(then_label);
+        self.block = then_label;
+        let array = self.physical_array(b);
+        let ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let header = b.convert_u_to_ptr(ptr, table);
+        let at = b.constant_u32(SPARSE_HEADER_BASE_AT);
+        let word = self.word_at(b, header, at);
+        b.store(var, word);
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+        let val = b.phi(u64_, &[(word, then_block), (zero64, before_block)]);
+        self.sparse_base_ssa = Some(val);
+        if matches!(mode(), Some(Mode { form: Form::Select, .. })) {
+            let size = b.constant_u64(SPARSE_WINDOW_BYTES);
+            self.sparse_pad_ssa = Some(b.iadd(u64_, val, size));
+        }
+    }
+
     /// The window base from the guard header (`+24`).
     fn window_base(&mut self, b: &mut Builder, check: PtrCheck) -> Id {
+        if let Some(val) = self.sparse_base_ssa {
+            return val;
+        }
+        if let Some(var) = self.sparse_base {
+            let u64_ = b.int(64, false);
+            return b.load(u64_, var);
+        }
         let table = self.table_address(b, check);
         let array = self.physical_array(b);
         let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);

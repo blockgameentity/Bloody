@@ -124,3 +124,97 @@ fn an_inline_helper_is_not_copied() {
     }
     assert!(run(&spirv).is_none());
 }
+
+#[test]
+fn inline_expand_replaces_nested_inline_loop_calls_and_prunes_dead_helpers() {
+    let spirv = module(true);
+    let (copied, _) = run(&spirv).expect("loop copies");
+    let (expanded, count) = super::inline_expand::run(&copied).expect("expands inline calls in loop");
+    assert_eq!(count, 2, "both copy_outer and nested copy_inner expanded");
+    assert_eq!(validate(&expanded), None, "expanded module validates");
+    let fns = controls(&expanded);
+    // Only inner, outer (still called outside the loop), and main remain.
+    assert_eq!(fns.len(), 3);
+    let all = parse(&expanded).unwrap();
+    let calls_in_main = all
+        .iter()
+        .skip_while(|i| !(i.op == Op::Function as u32 && i.operands()[1] == fns[2].0))
+        .filter(|i| i.op == Op::FunctionCall as u32)
+        .count();
+    assert_eq!(calls_in_main, 1, "only the pre-loop call stays in main");
+}
+
+#[test]
+fn inline_expand_handles_branching_helper_and_local_var_in_loop() {
+    let mut m = Module::new();
+    m.op(Op::Capability, None, None, &[Capability::Shader as u32]);
+    m.op(Op::MemoryModel, None, None, &[AddressingModel::Logical as u32, MemoryModel::Glsl450 as u32]);
+    let main = m.id();
+    m.op_string(Op::EntryPoint, &[ExecutionModel::GlCompute as u32, main.0], "main");
+    m.op(Op::ExecutionMode, None, None, &[main.0, ExecutionMode::LocalSize as u32, 1, 1, 1]);
+    let (void, boolean, f32_, ptr_fn, fn_main, fn_helper, yes, one, two) =
+        (m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeBool, None, Some(boolean), &[]);
+    m.op(Op::TypeFloat, None, Some(f32_), &[32]);
+    m.op(Op::TypePointer, None, Some(ptr_fn), &[StorageClass::Function as u32, f32_.0]);
+    m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(fn_helper), &[f32_.0, boolean.0, f32_.0]);
+    m.op(Op::ConstantTrue, Some(boolean), Some(yes), &[]);
+    m.op(Op::Constant, Some(f32_), Some(one), &[0x3f80_0000]);
+    m.op(Op::Constant, Some(f32_), Some(two), &[0x4000_0000]);
+
+    // Multi-block Inline helper with a local Function variable + branch + OpPhi.
+    let helper = m.id();
+    m.op(Op::Function, Some(f32_), Some(helper), &[function_control::INLINE, fn_helper.0]);
+    let (cond, arg) = (m.id(), m.id());
+    m.op(Op::FunctionParameter, Some(boolean), Some(cond), &[]);
+    m.op(Op::FunctionParameter, Some(f32_), Some(arg), &[]);
+    let (h_entry, h_then, h_merge) = (m.id(), m.id(), m.id());
+    let (h_var, h_add, h_phi, h_loaded) = (m.id(), m.id(), m.id(), m.id());
+    m.op(Op::Label, None, Some(h_entry), &[]);
+    m.op_in_function(Op::Variable, Some(ptr_fn), Some(h_var), &[StorageClass::Function as u32]);
+    m.op(Op::Store, None, None, &[h_var.0, one.0]);
+    m.op(Op::SelectionMerge, None, None, &[h_merge.0, 0]);
+    m.op(Op::BranchConditional, None, None, &[cond.0, h_then.0, h_merge.0]);
+    m.op(Op::Label, None, Some(h_then), &[]);
+    m.op(Op::FAdd, Some(f32_), Some(h_add), &[arg.0, two.0]);
+    m.op(Op::Store, None, None, &[h_var.0, h_add.0]);
+    m.op(Op::Branch, None, None, &[h_merge.0]);
+    m.op(Op::Label, None, Some(h_merge), &[]);
+    m.op(Op::Phi, Some(f32_), Some(h_phi), &[two.0, h_then.0, one.0, h_entry.0]);
+    m.op(Op::Load, Some(f32_), Some(h_loaded), &[h_var.0]);
+    let h_sum = m.id();
+    m.op(Op::FAdd, Some(f32_), Some(h_sum), &[h_phi.0, h_loaded.0]);
+    m.op(Op::ReturnValue, None, None, &[h_sum.0]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, fn_main.0]);
+    let (entry, header, body, cont, merge) = (m.id(), m.id(), m.id(), m.id(), m.id());
+    let (acc_phi, r1, next_phi) = (m.id(), m.id(), m.id());
+    m.op(Op::Label, None, Some(entry), &[]);
+    m.op(Op::Branch, None, None, &[header.0]);
+    m.op(Op::Label, None, Some(header), &[]);
+    m.op(Op::Phi, Some(f32_), Some(acc_phi), &[one.0, entry.0, r1.0, cont.0]);
+    m.op(Op::LoopMerge, None, None, &[merge.0, cont.0, 0]);
+    m.op(Op::Branch, None, None, &[body.0]);
+    m.op(Op::Label, None, Some(body), &[]);
+    m.op(Op::FunctionCall, Some(f32_), Some(r1), &[helper.0, yes.0, acc_phi.0]);
+    m.op(Op::Branch, None, None, &[cont.0]);
+    m.op(Op::Label, None, Some(cont), &[]);
+    m.op(Op::BranchConditional, None, None, &[yes.0, header.0, merge.0]);
+    m.op(Op::Label, None, Some(merge), &[]);
+    m.op(Op::Phi, Some(f32_), Some(next_phi), &[r1.0, cont.0]);
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    let spirv = m.finish();
+
+    assert_eq!(validate(&spirv), None);
+    let (expanded, count) = super::inline_expand::run(&spirv).expect("expands loop-header call");
+    assert_eq!(count, 1);
+    assert_eq!(validate(&expanded), None, "expanded multi-block loop-header module validates");
+    let fns = controls(&expanded);
+    assert_eq!(fns.len(), 1, "dead Inline helper pruned");
+    let calls = parse(&expanded).unwrap().iter().filter(|i| i.op == Op::FunctionCall as u32).count();
+    assert_eq!(calls, 0);
+}

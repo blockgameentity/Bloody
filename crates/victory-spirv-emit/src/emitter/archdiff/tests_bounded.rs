@@ -56,15 +56,33 @@ fn the_gaussian_weight_reads_are_bounded_only_with_the_switch() {
             .filter(|i| i.name().is_some_and(|n| n.starts_with("s_buffer_load")))
             .count();
         assert_eq!(scalar_buffer_loads, 4, "{}", e.name);
-        let translate = |on: bool| {
-            with_switch(on, || crate::driver::translate_program(&e.program).expect("it translates").spirv)
+        let translate = |on: bool, inline_expand: bool| {
+            with_switch(on, || {
+                let flag = ["VICTORY", "INLINE", "EXPAND"].join("_");
+                unsafe {
+                    if inline_expand {
+                        std::env::remove_var(&flag);
+                    } else {
+                        std::env::set_var(&flag, "0");
+                    }
+                }
+                let out = crate::driver::translate_program(&e.program).expect("it translates").spirv;
+                unsafe { std::env::remove_var(&flag) };
+                out
+            })
         };
-        let (off, on) = (translate(false), translate(true));
+        let (off, on, on_outlined) = (translate(false, true), translate(true, true), translate(true, false));
         if let Some(error) = crate::emitter::tests::validate(&on) {
             panic!("{}: the bounded module is not valid SPIR-V: {error}", e.name);
         }
         assert_eq!(bounded_calls(&off), 0, "{}", e.name);
-        assert!(bounded_calls(&on) >= scalar_buffer_loads, "{}: {} bounded resolves", e.name, bounded_calls(&on));
+        assert!(bounded_calls(&on) >= 1, "{}: {} bounded resolves", e.name, bounded_calls(&on));
+        assert!(
+            bounded_calls(&on_outlined) >= scalar_buffer_loads,
+            "{}: {} bounded resolves without inline_expand",
+            e.name,
+            bounded_calls(&on_outlined)
+        );
         for lane in [0, 5] {
             let verdict = with_switch(true, || run::compare(&e.program, 7, lane));
             assert!(matches!(verdict, run::Verdict::Match { .. }), "{} lane {lane}: {verdict:?}", e.name);

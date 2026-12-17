@@ -448,29 +448,64 @@ fn table_dynamic_offset_survives_in_place_s_load_clobber() {
         .map(|(_, id)| *id)
         .expect("s0 variable exists");
     let insts = parse(&module).expect("valid module");
-    // Find the first `OpFunctionCall` (table load / resolve_table_*); its
-    // dynamic-offset argument must NOT come from loading `s0_var` after `s0_var`
-    // was overwritten by `s_load_dwordx4`. Specifically, there must be a
-    // dedicated snapshot variable stored with the shift result and loaded >= 2
-    // times (for `s_load_dwordx4` and `buffer_load_dword`'s table resolve).
+    // The dynamic offset from `s_lshl_b32 s0, s0, 5` is captured into a
+    // dedicated snapshot variable distinct from `s0_var` (`stores == 2`:
+    // zero-init + snapshot store). `s0_var` itself is overwritten by
+    // `s_load_dwordx4` and must NOT be loaded after its final (clobber) store.
+    // Either the snapshot variable is loaded >= 2 times (`reg_opt=0`) or
+    // `reg_opt` forwards the captured shift SSA value directly to both
+    // `s_load_dwordx4` and `buffer_load_dword`'s table resolve.
     let mut load_counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut store_counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-    for i in &insts {
+    let mut last_s0_store: Option<usize> = None;
+    let mut last_s0_load: Option<usize> = None;
+    let lshl_defs: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|i| i.op == Op::ShiftLeftLogical as u32)
+        .map(|i| i.operands[1])
+        .collect();
+    for (idx, i) in insts.iter().enumerate() {
         if i.op == Op::Load as u32 {
-            *load_counts.entry(i.operands[2]).or_default() += 1;
+            let var = i.operands[2];
+            *load_counts.entry(var).or_default() += 1;
+            if var == s0_var {
+                last_s0_load = Some(idx);
+            }
         } else if i.op == Op::Store as u32 {
-            *store_counts.entry(i.operands[0]).or_default() += 1;
+            let var = i.operands[0];
+            *store_counts.entry(var).or_default() += 1;
+            if var == s0_var {
+                last_s0_store = Some(idx);
+            }
         }
     }
-    // A dedicated snapshot var (distinct from `s0_var`) is initialized to 0,
-    // stored once after `s_lshl_b32` (total 2 stores), and loaded at least
-    // twice (for `s_load_dwordx4` and `buffer_load_dword`'s table resolution).
-    let has_snapshot = load_counts
+    if let (Some(clobber_idx), Some(reload_idx)) = (last_s0_store, last_s0_load) {
+        assert!(
+            reload_idx < clobber_idx,
+            "s0 ({s0_var}) was reloaded at inst {reload_idx} after clobber store at {clobber_idx}"
+        );
+    }
+    let has_unforwarded_snapshot = load_counts
         .iter()
         .any(|(&var, &loads)| var != s0_var && loads >= 2 && store_counts.get(&var) == Some(&2));
+    let has_forwarded_snapshot = insts.iter().any(|i| {
+        i.op == Op::Store as u32
+            && i.operands[0] != s0_var
+            && store_counts.get(&i.operands[0]) == Some(&2)
+            && lshl_defs.contains(&i.operands[1])
+            && insts
+                .iter()
+                .filter(|u| {
+                    u.op != Op::ShiftLeftLogical as u32
+                        && u.op != Op::Store as u32
+                        && u.operands.contains(&i.operands[1])
+                })
+                .count()
+                >= 2
+    });
     assert!(
-        has_snapshot,
-        "expected a dedicated snapshot variable distinct from s0 ({s0_var}), loads={load_counts:?}, stores={store_counts:?}"
+        has_unforwarded_snapshot || has_forwarded_snapshot,
+        "expected a dedicated snapshot variable/SSA shift distinct from s0 ({s0_var}), loads={load_counts:?}, stores={store_counts:?}"
     );
 }
 

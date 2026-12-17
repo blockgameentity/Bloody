@@ -28,8 +28,15 @@ use super::ptr_check::{COUNT_AT, HEADER_TABLE_AT, HOT0_AT, HOT1_AT, MAX_RANGES, 
 const ENTRY_BYTES: u32 = 16;
 
 impl Emitter<'_> {
-    /// The call `ptr_check_reach(addr)` (a `u32`).
+    /// The call `ptr_check_reach(addr)` (a `u32`), or an inline null check under `VICTORY_SPARSE_DIRECT`.
     pub(crate) fn ptr_check_reach(&mut self, b: &mut Builder, addr: Id) -> Id {
+        if self.sparse_direct() {
+            let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
+            let live = b.uge(self.types.bool_, addr, min_addr);
+            let all = b.constant_u32(u32::MAX);
+            let zero = b.constant_u32(0);
+            return b.select(self.types.u32_, live, all, zero);
+        }
         let fn_id = *self.helpers.reach.get_or_insert_with(|| b.id());
         b.call(self.types.u32_, fn_id, &[addr])
     }

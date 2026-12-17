@@ -103,4 +103,91 @@ impl Emitter<'_> {
         self.finish_exact(b);
         self.lane_xchg.first_words.pop().map(|(_, word)| word)
     }
+
+    /// Successive constant-lane `v_readlane_b32` reads of ordinary VGPRs under
+    /// the same guard write only ordinary SGPRs and can share one exact barrier.
+    fn adjacent_readlanes(&self) -> Vec<(u8, u32)> {
+        if !(self.lane_xchg.exact && self.lane_xchg.site_ok && self.can_exchange()) {
+            return Vec::new();
+        }
+        let (block, start) = self.site;
+        let Some(guards) = self.st.guards.get(block) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for (n, inst) in self.ir.blocks[block]
+            .insts
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(32)
+        {
+            if self.udiv.skips((block, n)) || self.wave_reduce.reads.contains_key(&(block, n)) {
+                break;
+            }
+            if guards.get(n) != guards.get(start) {
+                break;
+            }
+            let Fields::Valu(v) = &inst.fields else { break };
+            if inst.name() != "v_readlane_b32"
+                || !matches!(v.dst, Some(Operand::Scalar { code: 0..=105, .. }))
+                || v.dpp.is_some()
+                || v.sdwa.is_some()
+                || v.neg != 0
+                || v.abs != 0
+                || v.clamp
+                || v.omod != 0
+            {
+                break;
+            }
+            let Operand::Vector { reg, dwords: 1 } = v.src[0] else {
+                break;
+            };
+            let Some(lane) = v.src.get(1).copied().and_then(super::wave::constant_lane) else {
+                break;
+            };
+            if self.hi_lane_spills.contains_key(&(reg, lane)) {
+                break;
+            }
+            entries.push((reg, lane & 63));
+        }
+        entries
+    }
+
+    /// Publishes up to 32 adjacent `v_readlane_b32` reads (across halves or fixed lanes)
+    /// in a single exact workgroup exchange, caching results for subsequent instructions.
+    pub(super) fn exact_readlane_words(&mut self, b: &mut Builder) -> Option<Id> {
+        let entries = self.adjacent_readlanes();
+        if entries.len() < 2 {
+            return None;
+        }
+        let (u, i, pred) = (self.types.u32_, self.types.i32_, self.types.bool_);
+        let (index, base, _) = self.wave_slots(b)?;
+        let mask = b.constant_u32(31);
+        let subgroup_lane = b.bitwise_and(u, index, mask);
+        let group = b.constant_u32(super::dpp::SUBGROUP);
+        let mut payload = b.constant_u32(0);
+        for (n, &(reg, lane)) in entries.iter().enumerate() {
+            let val = self.load_reg_i32(b, Reg::V(reg));
+            let target = b.constant_u32(lane & 31);
+            let picked = b.group_shuffle(i, group, val, target);
+            let picked = b.bitcast(u, picked);
+            let slot = b.constant_u32(n as u32);
+            let mine = b.iequal(pred, subgroup_lane, slot);
+            payload = b.select(u, mine, picked, payload);
+        }
+        let bank = self.publish_exact(b, payload)?;
+        self.lane_xchg.read_words.clear();
+        for (n, &(_, lane)) in entries.iter().enumerate().rev() {
+            let slot = b.constant_u32((lane & 32) + n as u32);
+            let from = b.iadd(u, base, slot);
+            let got = self.read_exact(b, bank, from);
+            let word = b.bitcast(i, got);
+            self.lane_xchg
+                .read_words
+                .push(((self.site.0, self.site.1 + n), word));
+        }
+        self.finish_exact(b);
+        self.lane_xchg.read_words.pop().map(|(_, word)| word)
+    }
 }

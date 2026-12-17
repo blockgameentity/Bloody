@@ -63,7 +63,7 @@ pub fn plan(p: &Program, host_lanes: u32) -> Plan {
         return Plan { wave_skip: Vec::new(), regions, reduced: 0 };
     }
     let split = p.wave64 && host_lanes < wave::CONSOLE_WAVE;
-    let saves: HashSet<(usize, usize)> = WaveReduce::plan(p, split).saves.into_iter().collect();
+    let saves: HashSet<(usize, usize)> = WaveReduce::plan(p, split, None).saves.into_iter().collect();
     let mut reduced = 0;
     let wave_skip = all
         .iter()
@@ -170,7 +170,7 @@ pub fn census(program: &victory_shader::native::NativeProgram, host: u32) -> Opt
         let all = whole_wave::whole_wave_skips(&p);
         let split = p.wave64 && host < wave::CONSOLE_WAVE;
         let exact = super::lane_exact::exact_wanted(program, &p);
-        let saves: HashSet<(usize, usize)> = WaveReduce::plan(&p, split).saves.into_iter().collect();
+        let saves: HashSet<(usize, usize)> = WaveReduce::plan(&p, split, None).saves.into_iter().collect();
         let mut c = Census { regions: all.iter().filter(|&&w| w).count(), ..Census::default() };
         for b in (0..p.blocks.len()).filter(|&b| all[b]) {
             let when = match st.exits.get(b) {
@@ -208,7 +208,7 @@ pub fn explain(program: &victory_shader::native::NativeProgram, host: u32) -> Re
             why.push(format!("the wave's skips do not structure ({e}): per lane as before"));
         }
         let split = p.wave64 && host < wave::CONSOLE_WAVE;
-        let saves: HashSet<(usize, usize)> = WaveReduce::plan(&p, split).saves.into_iter().collect();
+        let saves: HashSet<(usize, usize)> = WaveReduce::plan(&p, split, None).saves.into_iter().collect();
         divergent_switches(&p, &st, &saves, Some(&mut why));
         Ok((c, why))
     })

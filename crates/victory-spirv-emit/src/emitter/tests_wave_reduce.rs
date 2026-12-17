@@ -97,3 +97,82 @@ fn an_incomplete_butterfly_is_not_a_reduction() {
     assert_eq!(count(&module, Op::GroupNonUniformUMin), 0);
     assert_eq!(count(&module, Op::GroupNonUniformUMax), 1);
 }
+
+fn wave64_module(words: &[u32]) -> Vec<u8> {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let program = NativeProgram {
+        float_mode: None,
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 64,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let translation = victory_shader::emit::with_host_max_wave(32, || {
+        crate::driver::translate_program(&program)
+    })
+    .expect("it translates");
+    if let Some(error) = validate(&translation.spirv) {
+        panic!("the module is not valid SPIR-V: {error}");
+    }
+    translation.spirv
+}
+
+pub(super) fn wave64_butterfly(op: u32, dpp_op: u32, dst: u32, tmp: u32) -> Vec<u32> {
+    vec![
+        dpp_op | dst << 17 | dst << 9 | 0xE9,
+        0xDE54_C100 | dst,
+        dpp_op | dst << 17 | dst << 9 | 0xE9,
+        0x9360_1200 | dst,
+        dpp_op | dst << 17 | dst << 9 | 0xE9,
+        0x0009_2400 | dst,
+        dpp_op | dst << 17 | dst << 9 | 0xFA,
+        0xFF09_4000 | dst,
+        0xD778_0000 | tmp,
+        0x0201_0000 | (256 + dst),
+        op << 25 | dst << 17 | dst << 9 | (256 + tmp),
+    ]
+}
+
+#[test]
+fn split_wave64_exact_min_uses_one_group_reduce_and_one_barrier() {
+    use super::tests_valu::{V0, vop2, vop3};
+    let mut words = vec![0xBE82_25C1]; // s_or_saveexec_b64 s[2:3], -1
+    words.extend(vop3(0x101, 0, [193, V0 + 46, 2])); // v_cndmask_b32 v0, -1, v46, s[2:3]
+    words.extend(wave64_butterfly(0x13, 0x2600_0000, 0, 1));
+    words.extend(vop3(0x360, 4, [V0, 128 + 32, 0])); // v_readlane_b32 s4, v0, 32
+    words.extend(vop2(0x13, 0, 4, V0)); // v_min_u32 v0, s4, v0
+    words.extend(vop3(0x360, 1, [V0, 128, 0])); // v_readlane_b32 s1, v0, 0
+    words.push(0xBEFE_0402); // s_mov_b64 exec, s[2:3]
+    words.push(0xBF81_0000);
+    let module = wave64_module(&words);
+    assert_eq!(count(&module, Op::GroupNonUniformUMin), 1);
+    assert_eq!(count(&module, Op::ControlBarrier), 1);
+}
+
+#[test]
+fn split_wave64_batched_or_and_reductions_share_one_barrier() {
+    use super::tests_valu::{V0, vop2, vop3};
+    let mut words = vec![0xBE82_25C1]; // s_or_saveexec_b64 s[2:3], -1
+    words.extend(vop3(0x101, 0, [128, V0 + 10, 2])); // v_cndmask_b32 v0, 0, v10, s[2:3]
+    words.extend(wave64_butterfly(0x1c, 0x3800_0000, 0, 1));
+    words.extend(vop3(0x360, 4, [V0, 128 + 32, 0]));
+    words.extend(vop2(0x1c, 0, 4, V0));
+    words.extend(vop3(0x360, 6, [V0, 128, 0]));
+
+    words.extend(vop3(0x101, 2, [193, V0 + 11, 2])); // v_cndmask_b32 v2, -1, v11, s[2:3]
+    words.extend(wave64_butterfly(0x1b, 0x3600_0000, 2, 3));
+    words.extend(vop3(0x360, 5, [V0 + 2, 128 + 32, 0]));
+    words.extend(vop2(0x1b, 2, 5, V0 + 2));
+    words.extend(vop3(0x360, 7, [V0 + 2, 128, 0]));
+
+    words.push(0xBEFE_0402); // s_mov_b64 exec, s[2:3]
+    words.push(0xBF81_0000);
+    let module = wave64_module(&words);
+    assert_eq!(count(&module, Op::GroupNonUniformBitwiseOr), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformBitwiseAnd), 1);
+    assert_eq!(count(&module, Op::ControlBarrier), 1);
+}
+

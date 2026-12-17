@@ -19,6 +19,9 @@
 /// SPIR-V for the rectangle stage of a vertex shader that writes `Position`
 /// and the `vec4` outputs at `locations`.
 pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
+    const BUILTIN_DECORATION: u32 = 11;
+    const BUILTIN_PRIMITIVE_ID: u32 = 7;
+
     let mut m = Words::default();
     // Ids, fixed first.
     let void = m.id();
@@ -33,6 +36,10 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     let ptr_in_arr = m.id();
     let ptr_in_v4 = m.id();
     let ptr_out_v4 = m.id();
+    let ptr_in_u32 = m.id();
+    let ptr_out_u32 = m.id();
+    let in_prim = m.id();
+    let out_prim = m.id();
     let idx: [u32; 3] = [m.id(), m.id(), m.id()];
     let main = m.id();
     // One (input array, output) pair per row: the position first.
@@ -48,6 +55,7 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     for &(input, output, _) in &rows {
         entry.extend([input, output]);
     }
+    entry.extend([in_prim, out_prim]);
     m.op(15, &entry); // OpEntryPoint
     m.op(16, &[main, 22]); // Triangles
     m.op(16, &[main, 0, 1]); // Invocations 1
@@ -56,8 +64,8 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     for &(input, output, location) in &rows {
         match location {
             None => {
-                m.op(71, &[input, 11, 0]); // BuiltIn Position
-                m.op(71, &[output, 11, 0]);
+                m.op(71, &[input, BUILTIN_DECORATION, 0]); // BuiltIn Position
+                m.op(71, &[output, BUILTIN_DECORATION, 0]);
             }
             Some(at) => {
                 m.op(71, &[input, 30, at]); // Location
@@ -65,6 +73,8 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
             }
         }
     }
+    m.op(71, &[in_prim, BUILTIN_DECORATION, BUILTIN_PRIMITIVE_ID]); // BuiltIn PrimitiveId
+    m.op(71, &[out_prim, BUILTIN_DECORATION, BUILTIN_PRIMITIVE_ID]);
     m.op(19, &[void]);
     m.op(33, &[fn_ty, void]);
     m.op(20, &[bool_]); // OpTypeBool
@@ -77,6 +87,8 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
     m.op(32, &[ptr_in_arr, 1, arr]); // Input
     m.op(32, &[ptr_in_v4, 1, v4]);
     m.op(32, &[ptr_out_v4, 3, v4]); // Output
+    m.op(32, &[ptr_in_u32, 1, u32_]); // Input u32 (PrimitiveId)
+    m.op(32, &[ptr_out_u32, 3, u32_]); // Output u32 (PrimitiveId)
     for (k, &id) in idx.iter().enumerate() {
         m.op(43, &[u32_, id, k as u32]);
     }
@@ -84,10 +96,15 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
         m.op(59, &[ptr_in_arr, input, 1]); // OpVariable Input
         m.op(59, &[ptr_out_v4, output, 3]); // OpVariable Output
     }
+    m.op(59, &[ptr_in_u32, in_prim, 1]); // OpVariable Input PrimitiveId
+    m.op(59, &[ptr_out_u32, out_prim, 3]); // OpVariable Output PrimitiveId
 
     m.op(54, &[void, main, 0, fn_ty]); // OpFunction
     let label = m.id();
     m.op(248, &[label]);
+
+    let prim_id = m.id();
+    m.op(61, &[u32_, prim_id, in_prim]); // OpLoad PrimitiveId
 
     // Load the three input vertices for every row (row 0 is BuiltIn Position).
     let mut loaded: Vec<[u32; 3]> = Vec::with_capacity(rows.len());
@@ -177,6 +194,7 @@ pub fn rect_list_gs(locations: &[u32]) -> Vec<u8> {
             for (row, &(_, output, _)) in rows.iter().enumerate() {
                 m.op(62, &[output, emitted[row][corner]]); // OpStore
             }
+            m.op(62, &[out_prim, prim_id]); // OpStore PrimitiveId
             m.op(218, &[]); // OpEmitVertex
         }
         m.op(219, &[]); // OpEndPrimitive
@@ -254,6 +272,9 @@ fn string(s: &str) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::validate::{Validity, validate};
+    use victory_spirv::enums::{BuiltIn, Decoration, StorageClass};
+    use victory_spirv::ops::Op;
+    use victory_spirv::parse::parse;
 
     #[test]
     fn the_stage_validates_with_and_without_rows() {
@@ -265,5 +286,57 @@ mod tests {
                 Validity::Valid | Validity::Unavailable => {}
             }
         }
+    }
+
+    #[test]
+    fn forwards_primitive_id_to_every_emitted_vertex() {
+        let spirv = rect_list_gs(&[8]);
+        assert_eq!(validate(&spirv), Validity::Valid);
+        let ops = parse(&spirv).expect("parses");
+        let prim_decorated: Vec<u32> = ops
+            .iter()
+            .filter(|i| {
+                i.op == Op::Decorate as u32
+                    && i.operands().get(1) == Some(&(Decoration::BuiltIn as u32))
+                    && i.operands().get(2) == Some(&(BuiltIn::PrimitiveId as u32))
+            })
+            .map(|i| i.operands()[0])
+            .collect();
+        assert_eq!(prim_decorated.len(), 2, "expected input and output PrimitiveId variables");
+        let ptr_classes: std::collections::HashMap<u32, u32> = ops
+            .iter()
+            .filter(|i| i.op == Op::TypePointer as u32)
+            .map(|i| (i.operands()[0], i.operands()[1]))
+            .collect();
+        let vars: std::collections::HashMap<u32, u32> = ops
+            .iter()
+            .filter(|i| i.op == Op::Variable as u32)
+            .map(|i| (i.operands()[1], i.operands()[2]))
+            .collect();
+        let in_prim = prim_decorated
+            .iter()
+            .copied()
+            .find(|id| vars.get(id) == Some(&(StorageClass::Input as u32)))
+            .expect("Input PrimitiveId variable");
+        let out_prim = prim_decorated
+            .iter()
+            .copied()
+            .find(|id| vars.get(id) == Some(&(StorageClass::Output as u32)))
+            .expect("Output PrimitiveId variable");
+        assert_ne!(ptr_classes.len(), 0);
+        let loaded = ops
+            .iter()
+            .find(|i| i.op == Op::Load as u32 && i.operands()[2] == in_prim)
+            .map(|i| i.operands()[1])
+            .expect("OpLoad from Input PrimitiveId");
+        let stores = ops
+            .iter()
+            .filter(|i| {
+                i.op == Op::Store as u32
+                    && i.operands()[0] == out_prim
+                    && i.operands()[1] == loaded
+            })
+            .count();
+        assert_eq!(stores, 6, "expected PrimitiveId stored for all 6 vertices");
     }
 }

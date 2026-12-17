@@ -132,3 +132,66 @@ fn tiled_light_minimum_stays_inside_its_wave32() {
         compare(&p, &[8], host);
     }
 }
+
+#[test]
+fn adjacent_readlanes_share_one_exact_barrier_and_match_host() {
+    let mut words = vec![0x4a00_0081, 0x4a02_0082, 0x4a04_0083]; // v0=v0+1, v1=v0+2, v2=v0+3
+    words.extend(vop3(0x360, 4, [V0, 128 + 5, 0]));
+    words.extend(vop3(0x360, 5, [V0 + 1, 128 + 32, 0]));
+    words.extend(vop3(0x360, 6, [V0 + 2, 128 + 47, 0]));
+    words.extend(vop1(1, 8, 4));
+    words.extend(vop1(1, 9, 5));
+    words.extend(vop1(1, 10, 6));
+    let p = program(words, true);
+    let module = victory_shader::emit::with_host_max_wave(32, || {
+        crate::driver::translate_program(&p)
+    })
+    .unwrap();
+    assert_eq!(crate::emitter::tests::validate(&module.spirv), None);
+    let expected = if crate::emitter::lane_exact::banks_enabled() { 1 } else { 2 };
+    assert_eq!(crate::emitter::tests::count(&module.spirv, Op::ControlBarrier), expected);
+    for host in [32, 64] {
+        compare(&p, &[8, 9, 10], host);
+    }
+}
+
+#[test]
+fn split_wave64_batched_reductions_match_host() {
+    use crate::emitter::tests_wave_reduce::wave64_butterfly;
+    let mut words = vec![
+        0x4a14_0081, // v10 = v0 + 1
+        0x4a16_0083, // v11 = v0 + 3
+        0xBE82_25C1, // s_or_saveexec_b64 s[2:3], -1
+    ];
+    words.extend(vop3(0x101, 0, [128, V0 + 10, 2]));
+    words.extend(wave64_butterfly(0x1c, 0x3800_0000, 0, 1));
+    words.extend(vop3(0x360, 4, [V0, 128 + 32, 0]));
+    words.extend([0x3800_0004]); // v_or_b32 v0, s4, v0
+    words.extend(vop3(0x360, 6, [V0, 128, 0]));
+
+    words.extend(vop3(0x101, 2, [193, V0 + 11, 2]));
+    words.extend(wave64_butterfly(0x1b, 0x3600_0000, 2, 3));
+    words.extend(vop3(0x360, 5, [V0 + 2, 128 + 32, 0]));
+    words.extend([0x3604_0405]); // v_and_b32 v2, s5, v2
+    words.extend(vop3(0x360, 7, [V0 + 2, 128, 0]));
+
+    words.push(0xBEFE_0402); // s_mov_b64 exec, s[2:3]
+    words.extend(vop1(1, 8, 6));
+    words.extend(vop1(1, 9, 7));
+    let mut p = program(words, true);
+    p.vgprs = 16;
+    let module = victory_shader::emit::with_host_max_wave(32, || {
+        crate::driver::translate_program(&p)
+    })
+    .unwrap();
+    assert_eq!(crate::emitter::tests::validate(&module.spirv), None);
+    let count = |op| crate::emitter::tests::count(&module.spirv, op);
+    assert_eq!(count(Op::GroupNonUniformBitwiseOr), 1);
+    assert_eq!(count(Op::GroupNonUniformBitwiseAnd), 1);
+    let expected = if crate::emitter::lane_exact::banks_enabled() { 1 } else { 2 };
+    assert_eq!(count(Op::ControlBarrier), expected);
+    for host in [32, 64] {
+        compare(&p, &[8, 9], host);
+    }
+}
+

@@ -128,7 +128,6 @@ impl Emitter<'_> {
     pub(crate) fn view_direct(&self) -> bool {
         enabled()
             && self.ptr_check.is_some()
-            && !self.sparse_direct()
             && !std::env::var("VICTORY_PTR_FORM").is_ok_and(|v| v == "stub")
             // The refusal count is a diagnostic of every guarded access: it keeps the guard call.
             && !super::ptr_check::count_enabled()
@@ -216,7 +215,14 @@ impl Emitter<'_> {
         self.view_bound = match (view, root) {
             (Some(v), _) => Some(ViewBound { base: v.base, len: v.len }),
             (None, Some(a)) if Self::bounded_root(a) => match self.parameter_slot(a.param) {
-                Ok(slot) => Some(ViewBound { base, len: self.root_reach(b, slot) }),
+                Ok(slot) => Some(ViewBound {
+                    base,
+                    len: if self.sparse_direct() {
+                        self.ptr_check_reach(b, base)
+                    } else {
+                        self.root_reach(b, slot)
+                    },
+                }),
                 Err(_) => None,
             },
             _ => None,

@@ -59,6 +59,8 @@ pub(crate) struct LaneXchg {
     pub(crate) pending: Option<Id>,
     /// Adjacent first-lane reads published together in one exact exchange.
     pub(crate) first_words: Vec<((usize, usize), Id)>,
+    /// Adjacent constant-lane reads published together in one exact exchange.
+    pub(crate) read_words: Vec<((usize, usize), Id)>,
     /// Barrier exchange at uniform points (`VICTORY_LANE_XCHG=1`).
     pub(crate) barrier: bool,
     /// The bounded rendezvous of the console wave's halves anywhere else
@@ -162,6 +164,7 @@ impl LaneXchg {
             var: None,
             pending: None,
             first_words: Vec::new(),
+            read_words: Vec::new(),
             barrier,
             spin,
             counters: None,

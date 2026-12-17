@@ -116,7 +116,7 @@ impl<'a> Emitter<'a> {
 
         b.label(else_label);
         self.block = else_label;
-        if let Some(check) = self.ptr_check {
+        if let Some(check) = self.ptr_check && !self.sparse_direct() {
             self.ptr_check_refused(b, check, live);
         }
         self.mesh_probe_refused(b, live, base_u64, offset);

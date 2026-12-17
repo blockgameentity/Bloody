@@ -22,6 +22,7 @@
 
 mod bitops;
 pub(crate) mod inline_auto;
+pub(crate) mod inline_expand;
 pub(crate) mod inline_loops;
 pub(crate) mod typed_unswitch;
 mod body;
@@ -64,6 +65,9 @@ pub(crate) mod dead_calls;
 #[cfg(test)]
 mod tests_dead_calls;
 pub(crate) mod gvn;
+pub(crate) mod reg_opt;
+mod reg_opt_cfg;
+mod reg_opt_meta;
 pub(crate) mod licm;
 mod licm_budget;
 mod licm_pressure;
@@ -73,6 +77,8 @@ mod tests_licm;
 mod tests_licm_regs;
 #[cfg(test)]
 mod tests_inline_loops;
+#[cfg(test)]
+mod tests_reg_opt;
 #[cfg(test)]
 mod tests_typed_unswitch;
 #[cfg(test)]
@@ -589,6 +595,12 @@ pub(crate) struct Emitter<'a> {
     pub(crate) guard_regs: Option<ptr_regs::GuardRegs>,
     /// `VICTORY_PTR_PAGEDIR`: the `Private` copy of the header's page-directory word ([`ptr_pagedir`]).
     pub(crate) pagedir: Option<Id>,
+    /// `VICTORY_SPARSE_DIRECT`: the `Private` copy of the window base header word (`+24`).
+    pub(crate) sparse_base: Option<Id>,
+    /// `main`-only SSA copy of [`Self::sparse_base`], dominating `main` (`None` inside helpers).
+    pub(crate) sparse_base_ssa: Option<Id>,
+    /// `main`-only SSA copy of `sparse_base + SPARSE_WINDOW_BYTES` for select-form clamping.
+    pub(crate) sparse_pad_ssa: Option<Id>,
     /// Lazy SPIR-V helper functions emitted after `main` ([`memory_guard::HelperFns`]).
     pub(crate) helpers: memory_guard::HelperFns,
     /// Per-SPIR-V-block cache of root parameter loads and resolved descriptor-table
@@ -711,6 +723,10 @@ impl<'a> Emitter<'a> {
         }
         let host_lanes = wave::host_lanes();
         let lds_plan = lds_barrier::SplitWaveLdsPlan::analyze(program, ir, st, host_lanes);
+        let lane_xchg = lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes);
+        let split = ir.wave64 && host_lanes < wave::CONSOLE_WAVE;
+        let exact_uniform = (split && lane_xchg.exact).then_some(lane_xchg.uniform.as_slice());
+        let wave_reduce = wave_reduce::WaveReduce::plan(ir, split, exact_uniform);
         Emitter {
             program,
             ir,
@@ -804,6 +820,9 @@ impl<'a> Emitter<'a> {
             ptr_check: None,
             guard_regs: None,
             pagedir: None,
+            sparse_base: None,
+            sparse_base_ssa: None,
+            sparse_pad_ssa: None,
             helpers: memory_guard::HelperFns::default(),
             addr_cache: memory_guard::BlockAddrCache::default(),
             view_bound: None,
@@ -833,8 +852,8 @@ impl<'a> Emitter<'a> {
             smem_ids: Vec::new(),
             hi_lane_keys: spill_lanes::collect(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
-            lane_xchg: lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes),
-            wave_reduce: wave_reduce::WaveReduce::plan(ir, ir.wave64 && host_lanes < wave::CONSOLE_WAVE),
+            lane_xchg,
+            wave_reduce,
             wave_none: HashMap::default(),
             lane_native_on: lane_native::enabled(),
             sgpr_uniform: scalar_uniform::enabled(),
@@ -1241,6 +1260,9 @@ impl<'a> Emitter<'a> {
             self.compute_sync = Some(module.global(arr, StorageClass::Workgroup).id);
         }
         self.lane_xchg.declare(module);
+        if self.split_wave() && self.use_machine {
+            self.wave_reduce.restrict_to_block0();
+        }
         if !self.wave_reduce.is_empty() {
             module.builder().capability(victory_spirv::ops::Capability::GroupNonUniformArithmetic);
         }
@@ -1252,6 +1274,7 @@ impl<'a> Emitter<'a> {
         self.declare_ptr_check(module);
         self.declare_guard_regs(module);
         self.declare_pagedir(module);
+        self.declare_sparse_base(module);
     }
 
     /// Writes the whole shader into `function`.
@@ -1294,6 +1317,7 @@ impl<'a> Emitter<'a> {
         self.load_root_constants(b);
         self.init_guard_regs(b);
         self.init_pagedir(b);
+        self.init_sparse_base(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);
@@ -1347,6 +1371,8 @@ impl<'a> Emitter<'a> {
         // is unreachable but keeps a module valid when a block's exit was a
         // branch into a label that no block owns.
         b.end_function(function);
+        self.sparse_base_ssa = None;
+        self.sparse_pad_ssa = None;
         self.emit_helper_functions(b);
     }
 

@@ -452,6 +452,10 @@ fn assemble<'a>(
     t.tick("dead_calls");
     let above_cap = crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
     crate::emitter::inline_loops::apply(&mut spirv, above_cap);
+    if emitter.stage() != crate::module::Stage::Mesh {
+        crate::emitter::inline_expand::apply(&mut spirv);
+    }
+    crate::emitter::reg_opt::apply(&mut spirv);
     if interlock {
         match crate::emitter::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,
