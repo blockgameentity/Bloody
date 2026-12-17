@@ -97,6 +97,11 @@ pub(super) fn write_words(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slo
     if stamp_cas::holds(slot_addr, dev_addr, byte_size, tex_slot) {
         return true;
     }
+    write_changed(slot_addr, dev_addr, byte_size, tex_slot)
+}
+
+/// Caller already probed the stamp. The writes still validate ownership.
+pub(super) fn write_changed(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_slot: u32) -> bool {
     if !write_addr(slot_addr, dev_addr, byte_size) {
         return false;
     }

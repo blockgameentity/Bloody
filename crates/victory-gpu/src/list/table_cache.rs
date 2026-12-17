@@ -279,7 +279,7 @@ pub(crate) struct Scanned {
     /// No slot returned [`Stamp::Retry`].
     pub(crate) settled: bool,
     /// Slots whose bytes decide what was stamped: up to and including the
-    /// slot the scan stopped at (all `max` when it was not a table).
+    /// slot the scan stopped at (only the probe when it was not a table).
     pub(crate) len: u64,
 }
 
@@ -312,7 +312,9 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     });
     dump_table(table_host, table_host + max_slots * 32);
     if !is_table {
-        return Scanned { settled: true, len: max_slots };
+        // Only the probe can turn this into a table on a later bind. Avoid
+        // hashing up to 8 KiB of unrelated write-combined memory.
+        return Scanned { settled: true, len: probe as u64 };
     }
     let mut settled = true;
     let mut len = max_slots;

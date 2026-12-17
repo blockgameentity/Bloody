@@ -924,7 +924,7 @@ mod tests {
         ];
         assert_eq!(recorder.execute_streams(&streams).unwrap(), 1);
         assert_eq!(recorder.slots(), 4);
-        assert_eq!(recorder.slot_values.len(), 4);
+        assert_eq!(recorder.slot_values.len(), 4 * recorder.depth);
         let mut lists = vec![List::new(), List::new(), List::new(), List::new(), List::new()];
         assert_eq!(recorder.execute(&mut lists).unwrap(), 2);
         assert_eq!(recorder.slots(), 5);

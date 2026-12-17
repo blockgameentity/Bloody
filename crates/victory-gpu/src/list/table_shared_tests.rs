@@ -1,6 +1,18 @@
 use super::*;
 use crate::descriptor::View;
 
+#[test]
+fn rejected_table_depends_only_on_the_readable_probe() {
+    let _serial = crate::test_serial::lock();
+    let slots = [[0u32; 8]; 256];
+    let addr = slots.as_ptr() as u64;
+    for max in [1, 3, 4, 256] {
+        let scan = super::super::table_cache::stamp_table(addr, max);
+        assert!(scan.settled);
+        assert_eq!(scan.len, max.min(4));
+    }
+}
+
 /// `n` tables of `slots` constant views each, 32-byte aligned, in one block
 /// (one spare slot of zeros after each table, then a stop word).
 struct Tables {

@@ -76,6 +76,11 @@ pub(super) fn write_size_addr(slot: u64, addr: u64, size: u32) -> bool {
             continue;
         }
         let new8 = (old8 & 0xffff_ffff) | u64::from(size) << 32;
+        // A texture-only change needs no exclusive access to the first two
+        // words. Keep both CAS operations if either word actually changes.
+        if old8 == new8 && old16 == addr {
+            return true;
+        }
         if q8.compare_exchange(old8, new8, AcqRel, Acquire).is_err()
             || q16.compare_exchange(old16, addr, AcqRel, Acquire).is_err()
         {
@@ -103,6 +108,9 @@ pub(super) fn store_tex(slot: u64, value: u32, only_if_zero: bool) -> bool {
         let old = q24.load(Acquire);
         if (old >> 32) as u32 != seal_for(slot) || (only_if_zero && old as u32 != 0) {
             return false;
+        }
+        if !only_if_zero && old as u32 == value {
+            return true;
         }
         if let (Some(q8), Some(q16)) = (q(slot, 8), q(slot, 16)) {
             note_odd("store_tex", slot, q8.load(Acquire), q16.load(Acquire), old);
