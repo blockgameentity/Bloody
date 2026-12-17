@@ -175,3 +175,35 @@ pub(super) fn polled_pending(array: usize, index: u32) {
         );
     }
 }
+
+/// Retries a plain file read whose direct `read_at` into title memory failed (a kernel copy
+/// into a page we protected, a VRAM tile under `VICTORY_VRAM_TILES`, gives `EFAULT` instead
+/// of the fault our handler demotes on): reads into a bounce buffer, then stores by hand, and
+/// that store faults like any title write.
+pub(super) fn bounce_read(
+    file: &super::queue::DStorageFile,
+    offset: u64,
+    out: &mut [u8],
+    first: &std::io::Error,
+) -> Result<(), i32> {
+    static BOUNCED: AlignedU64 = AlignedU64::new(0);
+    let mut buf = vec![0u8; out.len()];
+    let mut done = 0usize;
+    while done < buf.len() {
+        match file.read_at(&mut buf[done..], offset + done as u64) {
+            Ok(0) => return Err(super::exec::END_OF_FILE),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                tracing::warn!(first = %first, error = %e, offset, len = out.len(), "dstorage(portable): a file read failed into a bounce buffer too");
+                return Err(super::E_INVALIDARG);
+            }
+        }
+    }
+    out.copy_from_slice(&buf);
+    let k = BOUNCED.0.fetch_add(1, Ordering::Relaxed) + 1;
+    if k <= 4 || k.is_power_of_two() {
+        tracing::info!(bounced = k, error = %first, offset, len = out.len(), "dstorage(portable): a direct file read failed; read through a bounce buffer");
+    }
+    Ok(())
+}

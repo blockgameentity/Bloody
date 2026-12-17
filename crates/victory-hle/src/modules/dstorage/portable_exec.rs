@@ -25,7 +25,7 @@ use super::portable_reads::{Phase, bytes, lap};
 use super::queue::{DStorageFile, Instance, Request, plausible_object};
 use super::{E_INVALIDARG, E_NOTIMPL};
 
-const END_OF_FILE: i32 = 0x8007_0026_u32 as i32;
+pub(super) const END_OF_FILE: i32 = 0x8007_0026_u32 as i32;
 pub(super) const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
 const ZLIB: u64 = 1;
@@ -487,7 +487,14 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
         match file.read_at(&mut out[done..], req.offset + done as u64) {
             Ok(0) => return Err(END_OF_FILE),
             Ok(n) => done += n,
-            Err(_) => return Err(E_INVALIDARG),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // A kernel copy into a page we protected (a VRAM tile, `VICTORY_VRAM_TILES`) fails
+            // with `EFAULT` instead of raising the fault our handler demotes on. Read into a
+            // bounce buffer and store by hand: that store faults like any title write.
+            Err(e) => {
+                super::portable_reads::bounce_read(file, req.offset + done as u64, &mut out[done..], &e)?;
+                break;
+            }
         }
     }
     victory_core::pagecache::drop_range_pressed(&file.file, req.offset, out.len() as u64);

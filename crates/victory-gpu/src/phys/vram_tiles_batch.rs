@@ -382,8 +382,18 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             }
             created.push((cand, tile, added));
         }
-        // A backing writer must wait for even the first pending upload.
-        super::LIVE.store(reg.len() as u64, Relaxed);
+        // Publish the protected tiles before the lock is dropped: until then `owns`,
+        // `readable_cap` and `host_gap_for` answered "host memory" for pages already
+        // `PROT_NONE`/`PROT_READ`, so a writer of ours (a DirectStorage `pread`) wrote into
+        // them by address and got `EFAULT` (`w36-tiles1`: title assert at 9 s). Every sync
+        // path waits on `ready` for a pending tile, and the window keeps its host binding
+        // until the bind below, so publishing a pending tile is safe. Also sets `LIVE`, so
+        // a backing writer waits for even the first pending upload.
+        if !created.is_empty() {
+            publish(&reg);
+        } else {
+            super::LIVE.store(reg.len() as u64, Relaxed);
+        }
     }
     for bad in failed_protect {
         pool.free_tile(bad.slot.slab_id, bad.slot.slot_idx);

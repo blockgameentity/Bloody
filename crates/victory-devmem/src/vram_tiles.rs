@@ -301,6 +301,20 @@ impl<T> TileRegistry<T> {
         self.lost_vas.contains(&va_page)
     }
 
+    /// Whether any live tile of `backing` has a page index in `[start_page, end_page)`.
+    pub fn has_tiles_in(&self, backing: u64, start_page: u64, end_page: u64) -> bool {
+        start_page < end_page
+            && self.tiles.range((backing, start_page)..(backing, end_page)).next().is_some()
+    }
+
+    /// Live `(va_page, key)` aliases with a page base in `[lo, hi)`.
+    pub fn views_in(&self, lo: u64, hi: u64) -> Vec<(u64, PageKey)> {
+        if lo >= hi {
+            return Vec::new();
+        }
+        self.va_to_page.range(lo..hi).map(|(&va, &key)| (va, key)).collect()
+    }
+
     pub fn owner(&self, addr: u64) -> Option<PageKey> {
         let va_page = addr & !(GRANULE - 1);
         self.va_to_page.get(&va_page).copied()

@@ -167,13 +167,27 @@ impl Books {
             }
             shown.push(start + k * PAGE);
         }
-        self.views.insert(
-            start,
-            Run {
-                first: first.clone(),
-                pages,
-            },
-        );
+        // Join the neighbours this map continues (same backing, next pages), so a region
+        // the title maps page by page (`XMemMapPhysicalPagesScatter`) is one run, not
+        // thousands: `run_at` walked every adjacent view under the read lock and the
+        // tile paths ask once per page (`w36-tiles5`: every heap-scan thread parked here).
+        let (mut start, mut first, mut pages) = (start, first.clone(), pages);
+        if let Some((&p, prev)) = self.views.range(..start).next_back()
+            && p + prev.pages * PAGE == start
+            && Arc::ptr_eq(&prev.first.backing, &first.backing)
+            && prev.first.index + prev.pages == first.index
+        {
+            let prev = self.views.remove(&p).expect("just found");
+            (start, first, pages) = (p, prev.first, prev.pages + pages);
+        }
+        let end = start + pages * PAGE;
+        if let Some(next) = self.views.get(&end)
+            && Arc::ptr_eq(&next.first.backing, &first.backing)
+            && next.first.index == first.index + pages
+        {
+            pages += self.views.remove(&end).expect("just found").pages;
+        }
+        self.views.insert(start, Run { first, pages });
     }
 
     /// Cuts `[start, start + len)` out of the runs, keeping what is either

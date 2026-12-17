@@ -44,16 +44,17 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         let lo = start & !(GRANULE - 1);
         let hi = end.saturating_add(GRANULE - 1) & !(GRANULE - 1);
         let mark = order_mark();
-        let mut va_walk = lo;
-        while va_walk < hi {
-            if let Some(key) = reg.owner(va_walk)
-                && let Some(e) = reg.get(key)
-            {
-                victory_vulkan::sparse_window::enqueue_unbind_after(va_walk, GRANULE, e.tile.slot.memory, mark);
+        // Only the live aliases of the range (a range walk, not one lookup per granule: a
+        // title remap of a GiB arena was 16k lookups, `w36-tiles3`).
+        for (va, key) in reg.views_in(lo, hi) {
+            if let Some(e) = reg.get(key) {
+                victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, e.tile.slot.memory, mark);
             }
-            va_walk += GRANULE;
         }
         let dropped = reg.drop_views_in(start, end);
+        // The published snapshot reads only aliases (and their tiles' protection): rebuild it
+        // only when one was dropped or added (it was rebuilt on every title remap, `w36-tiles3`).
+        let mut changed = !dropped.is_empty();
         let dropped_ranges = if fast && !dropped.is_empty() {
             let r = fast::coalesce_page_ranges(dropped);
             forget(&r);
@@ -71,7 +72,20 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         }
         let mut remapped_adds: Vec<(u64, Arc<TileState>, bool)> = Vec::new();
         while at < hi {
-            if let Some(run) = super::super::run_at(at) {
+            // One books lookup per run, not per granule: granule starts inside the run share it.
+            let Some(run) = super::super::run_at(at) else {
+                at += GRANULE;
+                continue;
+            };
+            let run_end = run.va.saturating_add(run.len).min(hi);
+            let next = (run_end.saturating_add(GRANULE - 1) & !(GRANULE - 1)).max(at + GRANULE);
+            let first_page = (run.offset + (at - run.va)) / GRANULE;
+            let last_page = (run.offset + (run_end.max(at + 1) - 1 - run.va)) / GRANULE;
+            if !reg.has_tiles_in(run.backing, first_page, last_page + 1) {
+                at = next;
+                continue;
+            }
+            while at < run_end {
                 let off = run.offset + (at - run.va);
                 let key = (run.backing, off / GRANULE);
                 if let Some(e) = reg.get(key) {
@@ -83,6 +97,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                         && tile.ready.is_ready()
                         && reg.add_alias(key, at)
                     {
+                        changed = true;
                         if crate::devmem::pool::contains(at) {
                             tile.gpu_writable.store(true, SeqCst);
                         }
@@ -112,8 +127,9 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                         }
                     }
                 }
+                at += GRANULE;
             }
-            at += GRANULE;
+            at = next.max(at);
         }
         if fast && !remapped_adds.is_empty() {
             let mut pn_vas = Vec::new();
@@ -150,7 +166,9 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                 let _ = victory_vulkan::sparse_window::enqueue_binds(q.device(), &binds);
             }
         }
-        publish(&reg);
+        if changed {
+            publish(&reg);
+        }
         dropped_ranges
     };
     if fast {
@@ -254,12 +272,62 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
             .filter_map(|k| reg.get(k).map(|e| (k, e.tile.clone())))
             .collect()
     };
+    if keys.is_empty() {
+        return;
+    }
+    // One GPU wait, one `mprotect` pass and one publish for every tile of the read, not one
+    // each per tile: a texture made from tiled memory took ~14 s per heap publish
+    // (`w36-tiles7`: heap-scan threads in `sampled::make` -> here, one tile at a time).
+    Mover.wait_gpu();
+    let mut read = Vec::with_capacity(keys.len());
     for (key, tile) in keys {
-        if tile.ready.wait() {
-            if let Err(why) = snapshot_tile_to_read(key, &tile) {
-                tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed");
-            }
+        if !tile.ready.wait() {
+            continue;
         }
+        let _gate = tile.gate.lock();
+        if tile.dead.load(SeqCst) {
+            continue;
+        }
+        match readback_tile_to_fd(key, &tile) {
+            Ok(written) => {
+                READBACK_BYTES.fetch_add(written, Relaxed);
+                tile.punched.store(false, SeqCst);
+                read.push((key, tile.clone()));
+            }
+            Err(why) => tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed"),
+        }
+    }
+    let mut reg = REG.lock();
+    let mut vas = Vec::new();
+    let mut flip = Vec::new();
+    for (key, tile) in read {
+        if tile.dead.load(SeqCst) {
+            continue;
+        }
+        let Some(entry) = reg.get(key) else { continue };
+        if !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
+            continue;
+        }
+        if !entry.aliases.is_empty() {
+            // A partial mprotect failure can leave some aliases readable: never punch again.
+            tile.snapshot_started.store(true, SeqCst);
+            vas.extend(entry.aliases.iter().copied());
+        }
+        flip.push(key);
+    }
+    if !vas.is_empty()
+        && let Err(why) = reprotect_read(&fast::coalesce_page_ranges(vas))
+    {
+        // As one tile's failure did: the tiles stay `prot_none` in the books.
+        tracing::warn!(why, "CPU tile snapshot: reprotect failed");
+        return;
+    }
+    if !flip.is_empty() {
+        for &key in &flip {
+            reg.set_prot_none(key, false);
+        }
+        publish(&reg);
+        SNAPSHOT_READS.fetch_add(flip.len() as u64, Relaxed);
     }
 }
 

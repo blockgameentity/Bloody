@@ -128,3 +128,36 @@ fn a_run_grows_over_views_that_continue_it() {
     assert!(books.run_at(base + 7 * PAGE).is_none(), "the gap");
     assert!(books.run_at(base - 3 * PAGE).is_none(), "before everything");
 }
+
+/// A region mapped page by page (scatter) is one run in the books, so `run_at` answers it
+/// from one view; a page remapped out of the middle splits it again, both sides intact.
+#[test]
+fn pages_mapped_one_by_one_join_into_one_run() {
+    let backing = super::super::pages::test_backing();
+    let mut books = Books::default();
+    // Out of order, as scatter lists may be: 0..64 then the middle fills last.
+    for k in (0..64).filter(|k| k % 7 != 3) {
+        books.insert(0x100_0000 + k * PAGE, &slice(10 + k, &backing), 1);
+    }
+    for k in (0..64).filter(|k| k % 7 == 3) {
+        books.insert(0x100_0000 + k * PAGE, &slice(10 + k, &backing), 1);
+    }
+    assert_eq!(books.views.len(), 1, "one run");
+    let run = books.run_at(0x100_0000 + 40 * PAGE).expect("run");
+    assert_eq!((run.va, run.offset, run.len), (0x100_0000, (10 * PAGE) as u64, (64 * PAGE) as u64));
+    // A page of another backing offset next to the run does not join it.
+    books.insert(0x100_0000 + 64 * PAGE, &slice(500, &backing), 1);
+    assert_eq!(books.views.len(), 2);
+    // Scatter remaps one page in the middle: forget, then insert a foreign page.
+    books.forget(0x100_0000 + 20 * PAGE, PAGE);
+    books.insert(0x100_0000 + 20 * PAGE, &slice(900, &backing), 1);
+    assert_eq!(books.slice_at(0x100_0000 + 19 * PAGE).map(|s| s.index), Some(29));
+    assert_eq!(books.slice_at(0x100_0000 + 20 * PAGE).map(|s| s.index), Some(900));
+    assert_eq!(books.slice_at(0x100_0000 + 21 * PAGE).map(|s| s.index), Some(31));
+    assert_eq!(books.run_at(0x100_0000 + 30 * PAGE).map(|r| r.len), Some((43 * PAGE) as u64));
+    // Putting the right page back joins all three again.
+    books.forget(0x100_0000 + 20 * PAGE, PAGE);
+    books.insert(0x100_0000 + 20 * PAGE, &slice(30, &backing), 1);
+    assert_eq!(books.run_at(0x100_0000).map(|r| r.len), Some((64 * PAGE) as u64));
+    assert_eq!(books.views.len(), 2);
+}
