@@ -19,6 +19,8 @@ mod batch;
 mod fast;
 #[path = "vram_tiles_punch.rs"]
 mod punch;
+#[path = "vram_tiles_snapshots.rs"]
+pub(crate) mod snapshots;
 #[path = "vram_tiles_sync.rs"]
 mod sync;
 

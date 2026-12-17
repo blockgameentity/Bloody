@@ -176,6 +176,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
         return Ok(false);
     }
     let rearms = REG.lock().get(key).map(|e| e.rearms);
+    let issued = crate::devmem::issued();
     Mover.wait_gpu();
     let written = readback_tile_to_fd(key, tile)?;
     READBACK_BYTES.fetch_add(written, Relaxed);
@@ -188,7 +189,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
         return Ok(false);
     };
     // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot.
-    if entry.prot_none && Some(entry.rearms) == rearms {
+    if entry.prot_none && Some(entry.rearms) == rearms && crate::devmem::issued() == issued {
         let ranges: Vec<(u64, u64)> = if fast::fast_enabled() {
             fast::coalesce_page_ranges(entry.aliases.iter().copied().collect())
         } else {
@@ -201,6 +202,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
             reprotect_read(&ranges)?;
         }
         reg.set_prot_none(key, false);
+        super::snapshots::note();
         publish(&reg);
         SNAPSHOT_READS.fetch_add(1, Relaxed);
     }
@@ -208,22 +210,31 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
 }
 
 pub(super) fn prepare_cpu_read(start: u64, len: u64) {
-    let keys: Vec<(PageKey, Arc<TileState>)> = {
+    // If a submission races both attempts, leave the pages trapped. A direct
+    // CPU access retries via on_fault instead of recursing without a bound.
+    if snapshot_batch(start, len) {
+        snapshot_batch(start, len);
+    }
+}
+
+fn snapshot_batch(start: u64, len: u64) -> bool {
+    let keys: Vec<_> = {
         let reg = REG.lock();
         reg.prot_none_keys_in(start, len)
             .into_iter()
-            .filter_map(|k| reg.get(k).map(|e| (k, e.tile.clone())))
+            .filter_map(|k| reg.get(k).map(|e| (k, e.tile.clone(), e.rearms)))
             .collect()
     };
     if keys.is_empty() {
-        return;
+        return false;
     }
     // One GPU wait, one `mprotect` pass and one publish for every tile of the read, not one
     // each per tile: a texture made from tiled memory took ~14 s per heap publish
     // (`w36-tiles7`: heap-scan threads in `sampled::make` -> here, one tile at a time).
+    let issued = crate::devmem::issued();
     Mover.wait_gpu();
     let mut read = Vec::with_capacity(keys.len());
-    for (key, tile) in keys {
+    for (key, tile, rearms) in keys {
         if !tile.ready.wait() {
             continue;
         }
@@ -231,7 +242,6 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
         if tile.dead.load(SeqCst) {
             continue;
         }
-        let rearms = REG.lock().get(key).map(|e| e.rearms);
         match readback_tile_to_fd(key, &tile) {
             Ok(written) => {
                 READBACK_BYTES.fetch_add(written, Relaxed);
@@ -253,7 +263,7 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
         if !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
             continue;
         }
-        if Some(entry.rearms) != rearms {
+        if entry.rearms != rearms || crate::devmem::issued() != issued {
             stale = true;
             continue;
         }
@@ -269,20 +279,17 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
     {
         // As one tile's failure did: the tiles stay `prot_none` in the books.
         tracing::warn!(why, "CPU tile snapshot: reprotect failed");
-        return;
+        return false;
     }
     if !flip.is_empty() {
         for &key in &flip {
             reg.set_prot_none(key, false);
         }
+        super::snapshots::note();
         publish(&reg);
         SNAPSHOT_READS.fetch_add(flip.len() as u64, Relaxed);
     }
-    drop(reg);
-    if stale {
-        // A tile gained a pool alias during its readback: take those again.
-        prepare_cpu_read(start, len);
-    }
+    stale
 }
 
 pub(super) fn exclude_host_range(start: u64, len: u64) {
@@ -467,6 +474,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
 use super::punch::punch_tiles;
 
 pub(super) fn tick() {
+    super::snapshots::rearm();
     super::super::vram_sparse::drain();
     let Ok(cfg) = config() else { return };
     let fast = fast::fast_enabled();
