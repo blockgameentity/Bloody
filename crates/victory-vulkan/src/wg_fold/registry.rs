@@ -9,6 +9,7 @@ use parking_lot::RwLock;
 use crate::pipeline::Pipeline;
 
 struct Entry {
+    indirect: bool,
     k: u32,
     folded: Pipeline,
 }
@@ -23,6 +24,7 @@ fn map() -> &'static RwLock<HashMap<u64, Entry>> {
 /// What a bind of a base pipeline needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
+    pub indirect: bool,
     pub k: u32,
     pub folded: vk::Pipeline,
 }
@@ -39,9 +41,9 @@ pub struct Bound {
 
 /// Makes `folded` (which runs `k` workgroups of `base` per workgroup) the direct-dispatch form of
 /// `base`. It lives until `base` is dropped ([`forget`]).
-pub fn register(base: vk::Pipeline, folded: Pipeline, k: u32) {
+pub fn register(base: vk::Pipeline, folded: Pipeline, k: u32, indirect: bool) {
     super::PIPELINES.fetch_add(1, Ordering::Relaxed);
-    map().write().insert(base.as_raw(), Entry { k, folded });
+    map().write().insert(base.as_raw(), Entry { k, folded, indirect });
     ANY.store(true, Ordering::Release);
 }
 
@@ -50,7 +52,7 @@ pub fn lookup(base: vk::Pipeline) -> Option<Binding> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
-    map().read().get(&base.as_raw()).map(|e| Binding { k: e.k, folded: e.folded.handle() })
+    map().read().get(&base.as_raw()).map(|e| Binding { k: e.k, indirect: e.indirect, folded: e.folded.handle() })
 }
 
 /// Drops `base`'s sibling (its handle may be reused by the driver).

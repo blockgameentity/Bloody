@@ -185,3 +185,73 @@ fn guard_redirects_entry_phi_parents_without_changing_values() {
     }
     panic!("missing phi");
 }
+
+/// Evaluate the emitted guard's scalar data flow through its first branch.
+/// Only X is extracted, so vector inputs can hold just their first component.
+fn guard_exits(w: &[u32], pushed: u32, grid: u32, group: u32, lane: u32) -> bool {
+    let mut reg = vec![0u32; w[3] as usize];
+    let mut at = 5;
+    while at < w.len() {
+        let end = at + (w[at] >> 16) as usize;
+        let a = &w[at + 1..end];
+        let value = |i: usize| reg[a[i] as usize];
+        let result = match w[at] & 0xffff {
+            71 if a[1] == 11 => {
+                let v = match a[2] {
+                    24 => grid,
+                    26 => group,
+                    27 => lane,
+                    _ => unreachable!(),
+                };
+                reg[a[0] as usize] = v;
+                None
+            }
+            43 => Some(a[2]),
+            65 => Some(pushed),
+            61 | 81 => Some(value(2)),
+            128 => Some(value(2).wrapping_add(value(3))),
+            132 => Some(value(2).wrapping_mul(value(3))),
+            134 => Some(value(2) / value(3)),
+            166 => Some(value(2) | value(3)),
+            169 => Some(if value(2) != 0 { value(3) } else { value(4) }),
+            170 => Some(u32::from(value(2) == value(3))),
+            171 => Some(u32::from(value(2) != value(3))),
+            174 => Some(u32::from(value(2) >= value(3))),
+            250 => return value(0) != 0,
+            _ => None,
+        };
+        if let Some(v) = result {
+            reg[a[1] as usize] = v;
+        }
+        at = end;
+    }
+    panic!("missing guard")
+}
+
+#[test]
+fn indirect_and_direct_guard_cover_each_group_once_even_at_wrap() {
+    for local in [[8, 4, 1], [5, 1, 1]] {
+        let f = fold_indirect(&module(local, None, &[]), 64).unwrap();
+        let w = words(&f.spirv);
+        for n in [1u32, 2, 5, 37] {
+            for (pushed, grid) in [(0, n), (n, n.div_ceil(f.k))] {
+                let mut covered = Vec::new();
+                for group in 0..grid {
+                    for sub in 0..f.k {
+                        if !guard_exits(&w, pushed, grid, group, sub * local[0]) {
+                            covered.push(group * f.k + sub);
+                        }
+                    }
+                }
+                assert_eq!(covered, (0..n).collect::<Vec<_>>());
+            }
+        }
+        let last = u32::MAX / f.k;
+        for group in [last - 1, last, last + 1, u32::MAX - 1] {
+            for sub in 0..f.k {
+                let x = u64::from(group) * u64::from(f.k) + u64::from(sub);
+                assert_eq!(guard_exits(&w, 0, u32::MAX, group, sub * local[0]), x >= u64::from(u32::MAX));
+            }
+        }
+    }
+}

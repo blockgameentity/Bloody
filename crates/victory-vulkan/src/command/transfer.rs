@@ -240,6 +240,22 @@ impl CommandBuffer<'_> {
         self.fold.set(Some(bound));
     }
 
+    /// Zero selects the original GPU-supplied width in an indirect-capable sibling.
+    pub(crate) fn bind_folded(&self, layout: vk::PipelineLayout, x: u32) {
+        self.use_folded(true);
+        // SAFETY: recording is open with a compute pipeline bound and no pass open; the
+        // sibling was made on this layout, whose guard range covers the push.
+        unsafe {
+            self.device().cmd_push_constants(
+                self.raw(),
+                layout,
+                vk::ShaderStageFlags::ALL,
+                crate::wg_fold::X_PUSH_OFFSET,
+                &x.to_le_bytes(),
+            );
+        }
+    }
+
     /// Dispatches `x` by `y` by `z` workgroups.
     pub fn dispatch(&self, x: u32, y: u32, z: u32) {
         // `VUID-vkCmdDispatch-None-08606`: a compute pipeline must be bound.
@@ -291,17 +307,9 @@ impl CommandBuffer<'_> {
         if let Some(bound) = self.fold.get()
             && x >= bound.binding.k
         {
-            self.use_folded(true);
-            // SAFETY: recording is open with a compute pipeline bound and no pass open; the
-            // sibling was made on this layout, whose guard range covers the push.
+            self.bind_folded(bound.layout, x);
+            // SAFETY: the folded pipeline is bound outside a pass.
             unsafe {
-                self.device().cmd_push_constants(
-                    self.raw(),
-                    bound.layout,
-                    vk::ShaderStageFlags::ALL,
-                    crate::wg_fold::X_PUSH_OFFSET,
-                    &x.to_le_bytes(),
-                );
                 self.device().cmd_dispatch(self.raw(), x.div_ceil(bound.binding.k), y, z);
             }
             crate::wg_fold::FOLDED_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

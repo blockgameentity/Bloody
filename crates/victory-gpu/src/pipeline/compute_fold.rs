@@ -2,7 +2,7 @@
 //!
 //! The base pipeline is made as always (same module, same key, same warm entry); when its SPIR-V
 //! can be folded a second pipeline is made from the rewritten module on the same layout and
-//! registered under the base's handle. Binds, books, statistics and indirect dispatches keep using
+//! registered under the base's handle. Binds, books, statistics and default indirect dispatches keep using
 //! the base; a direct dispatch records the sibling. A refused or failed sibling leaves the base as
 //! it was.
 
@@ -13,7 +13,11 @@ use victory_vulkan::pipeline::{Layout, Pipeline};
 /// Makes and registers `base`'s sibling when `VICTORY_WG_FOLD` asks and `spirv` folds.
 pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache, hash: &str, spirv: &[u8], base: &Pipeline) {
     let Some(threads) = victory_vulkan::wg_fold::target() else { return };
-    let folded = match victory_vulkan::wg_fold::fold(spirv, threads) {
+    let indirect = std::env::var("VICTORY_WG_FOLD_INDIRECT").is_ok_and(|s| {
+        s == "1" || s.split(',').map(str::trim).any(|p| p.len() >= 4 && hash.starts_with(p))
+    });
+    let fold = if indirect { victory_vulkan::wg_fold::fold_indirect } else { victory_vulkan::wg_fold::fold };
+    let folded = match fold(spirv, threads) {
         Ok(f) => f,
         Err(why) => {
             tracing::debug!(hash, why, "wg fold: left as it is");
@@ -33,11 +37,12 @@ pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache,
             tracing::info!(
                 hash,
                 k = folded.k,
+                indirect,
                 local = ?folded.local,
                 ms = began.elapsed().as_secs_f64() * 1e3,
                 "wg fold: a folded compute pipeline is made"
             );
-            victory_vulkan::wg_fold::register(base.handle(), sibling, folded.k);
+            victory_vulkan::wg_fold::register(base.handle(), sibling, folded.k, indirect);
         }
         Err(e) => tracing::warn!(hash, %e, "wg fold: the folded pipeline was refused, left unfolded"),
     }

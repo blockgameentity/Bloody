@@ -23,7 +23,9 @@
 //! constant at offset [`X_PUSH_OFFSET`] (inside the layout's guard range, `command::POINTER_CHECK_OFFSET`).
 //!
 //! Direct dispatches ([`registry`]) bind the folded pipeline, push `X` and dispatch `ceil(X/K)`
-//! groups. An indirect dispatch has its counts in GPU memory the host cannot divide, so it runs the
+//! groups. With VICTORY_WG_FOLD_INDIRECT=1 (or a comma-separated list of shader hash
+//! prefixes), indirect dispatches keep their GPU-written grid and push zero. The guard reads
+//! NumWorkgroups.x and surplus groups exit immediately. By default indirect dispatches use the
 //! unfolded base pipeline (both are made: the base is the pipeline the title's binds name, the warm
 //! books and every statistic; the folded one is its sibling). Costs: one more compute pipeline per
 //! foldable shader (small ones; the unfolded one is a driver cache hit), no change to pipeline keys.
@@ -83,7 +85,15 @@ pub fn fold(spirv: &[u8], threads: u32) -> Result<Folded, Skip> {
     if spirv.len() > MAX_SPIRV_BYTES {
         return Err("module too large to compile twice");
     }
-    rewrite::fold(spirv, threads)
+    rewrite::fold(spirv, threads, false)
+}
+
+/// Fold with a guard supporting both direct and GPU-written dispatch counts.
+pub fn fold_indirect(spirv: &[u8], threads: u32) -> Result<Folded, Skip> {
+    if spirv.len() > MAX_SPIRV_BYTES {
+        return Err("module too large to compile twice");
+    }
+    rewrite::fold(spirv, threads, true)
 }
 
 /// [`fold`] at the asked-for width; `None` when off or not foldable.
@@ -92,6 +102,7 @@ pub fn folded(spirv: &[u8]) -> Option<Folded> {
 }
 
 pub(crate) static FOLDED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static INDIRECT_FOLDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT_UNFOLDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PIPELINES: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +116,7 @@ pub fn fields() -> Vec<(&'static str, u64)> {
     vec![
         ("wg_fold_pipelines", PIPELINES.load(Ordering::Relaxed)),
         ("wg_fold_dispatches", FOLDED_DISPATCHES.load(Ordering::Relaxed)),
+        ("wg_fold_indirect_folded", INDIRECT_FOLDED.load(Ordering::Relaxed)),
         ("wg_fold_indirect_unfolded", INDIRECT_UNFOLDED.load(Ordering::Relaxed)),
     ]
 }

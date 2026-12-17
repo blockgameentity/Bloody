@@ -29,6 +29,10 @@ const OP_IADD: u32 = 128;
 const OP_IMUL: u32 = 132;
 const OP_UDIV: u32 = 134;
 const OP_UMOD: u32 = 137;
+const OP_LOGICAL_OR: u32 = 166;
+const OP_SELECT: u32 = 169;
+const OP_IEQUAL: u32 = 170;
+const OP_INOT_EQUAL: u32 = 171;
 const OP_UGREATER_EQUAL: u32 = 174;
 const OP_ATOMIC_LOAD: u32 = 227;
 const OP_ATOMIC_EXCHANGE: u32 = 229;
@@ -127,7 +131,7 @@ fn is_subgroup_op(op: u32) -> bool {
     (264..=276).contains(&op) || (333..=366).contains(&op) || (4421..=4432).contains(&op) || op == 5296
 }
 
-pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
+pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool) -> Res<Folded> {
     let m = parse(spirv)?;
     let w = &m.words;
     let entries: Vec<&Span> = m.spans.iter().filter(|s| m.op(s) == OP_ENTRY_POINT).collect();
@@ -243,7 +247,8 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
             .find(|s| m.op(s) == OP_TYPE_POINTER && w[s.start + 1] == ptr_ty)
             .map(|s| (w[s.start + 2], w[s.start + 3]))
     };
-    for v in [lid, wid].into_iter().flatten() {
+    let num = if indirect { var_of(BUILTIN_NUM_WORKGROUPS) } else { None };
+    for v in [lid, wid, num].into_iter().flatten() {
         if pointee(var_type[&v]) != Some((STORAGE_INPUT, types.uvec3)) {
             return Err("an id built-in that is not a uvec3 input");
         }
@@ -292,6 +297,7 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
     };
     let lid = ensure(&mut g, lid, BUILTIN_LOCAL_INVOCATION_ID);
     let wid = ensure(&mut g, wid, BUILTIN_WORKGROUP_ID);
+    let grid = indirect.then(|| ensure(&mut g, num, BUILTIN_NUM_WORKGROUPS));
     // The push constant: `struct { uint x }` at `X_PUSH_OFFSET`.
     let boolean = match types.boolean {
         Some(b) => b,
@@ -344,7 +350,7 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
                 stage = 1;
             } else if stage == 1 && op != OP_VARIABLE {
                 stage = 2;
-                continuation = guard(&mut out, &mut g, [v3, u, boolean], [lid, wid], [c_lx, c_k, c_zero], [pc, p_uint]);
+                continuation = guard(&mut out, &mut g, [v3, u, boolean], [lid, wid], [c_lx, c_k, c_zero], [pc, p_uint], grid);
             }
         }
         match op {
@@ -423,7 +429,7 @@ fn is_literal_heavy(op: u32) -> bool {
 
 /// The tail guard at the start of `main`: `if (folded group x >= X) return`, then the original
 /// entry block goes on in a block of its own.
-fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 3], pc: [u32; 2]) -> u32 {
+fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 3], pc: [u32; 2], grid: Option<u32>) -> u32 {
     let [v3, u, boolean] = ty;
     let [lid, wid] = var;
     let [c_lx, c_k, c_zero] = c;
@@ -438,7 +444,23 @@ fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 
     out.extend(inst(OP_IADD, &[u, gx, mx, sub]));
     out.extend(inst(OP_ACCESS_CHAIN, &[p_uint, chain, pcvar, c_zero]));
     out.extend(inst(OP_LOAD, &[u, limit, chain]));
-    out.extend(inst(OP_UGREATER_EQUAL, &[boolean, oob, gx, limit]));
+    if let Some(grid) = grid {
+        // Indirect leaves the original grid intact. Zero cannot be a live
+        // direct dispatch's pushed width, so it selects NumWorkgroups.x.
+        let [dims, n, indirect, end, past, parent, wrapped] = [(); 7].map(|()| g.id());
+        out.extend(inst(OP_LOAD, &[v3, dims, grid]));
+        out.extend(inst(OP_COMPOSITE_EXTRACT, &[u, n, dims, 0]));
+        out.extend(inst(OP_IEQUAL, &[boolean, indirect, limit, c_zero]));
+        out.extend(inst(OP_SELECT, &[u, end, indirect, n, limit]));
+        out.extend(inst(OP_UGREATER_EQUAL, &[boolean, past, gx, end]));
+        // A surplus physical group can wrap wx*k+sub even on a valid
+        // Vulkan grid. Its logical x will no longer divide back to wx.
+        out.extend(inst(OP_UDIV, &[u, parent, gx, c_k]));
+        out.extend(inst(OP_INOT_EQUAL, &[boolean, wrapped, parent, wx]));
+        out.extend(inst(OP_LOGICAL_OR, &[boolean, oob, past, wrapped]));
+    } else {
+        out.extend(inst(OP_UGREATER_EQUAL, &[boolean, oob, gx, limit]));
+    }
     out.extend(inst(OP_SELECTION_MERGE, &[cont, 0]));
     out.extend(inst(OP_BRANCH_CONDITIONAL, &[oob, exit, cont]));
     out.extend(inst(OP_LABEL, &[exit]));
