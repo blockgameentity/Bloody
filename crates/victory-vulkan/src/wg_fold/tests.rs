@@ -156,3 +156,32 @@ fn rejects_core_group_ops() {
     assert_eq!(fold(&module([8, 1, 1], None, &[inst(269, &[4, 13, 4, 0, 4])]), 64).err(), Some("a subgroup operation"));
 }
 
+
+#[test]
+fn guard_redirects_entry_phi_parents_without_changing_values() {
+    let source = module([8, 1, 1], None, &[
+        inst(81, &[4, 12, 11, 0]),
+        inst(249, &[13]),
+        inst(248, &[13]),
+        inst(245, &[4, 14, 12, 10]),
+    ]);
+    let w = words(&fold(&source, 64).unwrap().spirv);
+    let mut label = 0;
+    let mut predecessor = 0;
+    let mut at = 5;
+    while at < w.len() {
+        match w[at] & 0xffff {
+            248 => label = w[at + 1],
+            249 if w[at + 1] == 13 => predecessor = label,
+            245 => {
+                assert_ne!(predecessor, 10);
+                assert_ne!(predecessor, 0);
+                assert_eq!(&w[at + 3..at + 5], &[12, predecessor]);
+                return;
+            }
+            _ => {}
+        }
+        at += (w[at] >> 16) as usize;
+    }
+    panic!("missing phi");
+}

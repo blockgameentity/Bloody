@@ -8,6 +8,7 @@ use super::{Folded, Skip, X_PUSH_OFFSET};
 const MAGIC: u32 = 0x0723_0203;
 
 // Opcodes.
+const OP_PHI: u32 = 245;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_EXECUTION_MODE: u32 = 16;
 const OP_TYPE_BOOL: u32 = 20;
@@ -324,6 +325,8 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
     let u = types.uint;
     // 0: not in main's entry block yet, 1: in it among its variables, 2: past them (or another function).
     let mut stage = 2u8;
+    let mut entry_label = 0;
+    let mut continuation = 0;
     for (i, s) in m.spans.iter().enumerate() {
         if i == annot_at {
             out.extend_from_slice(&g.annots);
@@ -337,13 +340,25 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
             if op == OP_FUNCTION {
                 stage = if text[2] == main_fn { 0 } else { 2 };
             } else if stage == 0 && op == OP_LABEL {
+                entry_label = text[1];
                 stage = 1;
             } else if stage == 1 && op != OP_VARIABLE {
                 stage = 2;
-                guard(&mut out, &mut g, [v3, u, boolean], [lid, wid], [c_lx, c_k, c_zero], [pc, p_uint]);
+                continuation = guard(&mut out, &mut g, [v3, u, boolean], [lid, wid], [c_lx, c_k, c_zero], [pc, p_uint]);
             }
         }
         match op {
+            // The guard splits main's first block. Its outgoing edges now
+            // originate in the continuation, including loop initial values.
+            OP_PHI if continuation != 0 => {
+                let start = out.len();
+                out.extend_from_slice(text);
+                for parent in out[start + 4..].iter_mut().step_by(2) {
+                    if *parent == entry_label {
+                        *parent = continuation;
+                    }
+                }
+            }
             OP_ENTRY_POINT => {
                 let mut v = text.to_vec();
                 v.extend_from_slice(&iface);
@@ -408,7 +423,7 @@ fn is_literal_heavy(op: u32) -> bool {
 
 /// The tail guard at the start of `main`: `if (folded group x >= X) return`, then the original
 /// entry block goes on in a block of its own.
-fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 3], pc: [u32; 2]) {
+fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 3], pc: [u32; 2]) -> u32 {
     let [v3, u, boolean] = ty;
     let [lid, wid] = var;
     let [c_lx, c_k, c_zero] = c;
@@ -429,4 +444,5 @@ fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 
     out.extend(inst(OP_LABEL, &[exit]));
     out.extend(inst(OP_RETURN, &[]));
     out.extend(inst(OP_LABEL, &[cont]));
+    cont
 }
