@@ -36,6 +36,7 @@ fn present_wait() -> Duration {
 
 /// Holds open now (read without the lock by the fence hooks).
 static HOLDING: AtomicU64 = AtomicU64::new(0);
+static COALESCED: AtomicU64 = AtomicU64::new(0);
 /// [`Model::gate`] and [`Model::oldest_outstanding`], mirrored for `crate::remap`.
 static GATE: AtomicU64 = AtomicU64::new(0);
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -291,6 +292,7 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("wait_before_signal", s.wait_before_signal),
         ("holds", s.holds),
         ("held_items", s.held_items),
+        ("copy_submits_coalesced", COALESCED.load(Relaxed)),
         ("resolved_by_signal", s.resolved_by_signal),
         ("resolved_by_cpu", s.resolved_by_cpu),
         ("resolved_by_force", s.resolved_by_force),
@@ -304,4 +306,35 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("present_waits", PRESENT_WAITS.load(Relaxed)),
         ("present_timeouts", PRESENT_TIMEOUTS.load(Relaxed)),
     ]
+}
+
+impl Live<crate::queue_issue::Pending> {
+    pub(crate) fn submit_pending(
+        &'static self,
+        queue: QueueId,
+        lane: QueueLane,
+        value_wait: bool,
+        payload: crate::queue_issue::Pending,
+    ) -> Option<Ticket<crate::queue_issue::Pending>> {
+        if !super::batch::enabled() || value_wait || !super::batch::eligible(&payload) {
+            return self.submit(queue, lane, value_wait, payload);
+        }
+        let mut st = self.state.lock();
+        if let Some(prev) = st.model.merge_tail(queue, lane, value_wait)
+            && super::batch::eligible(prev)
+            && prev.queue_kind == payload.queue_kind
+        {
+            // Already queued and kicked. No new epoch is needed: the old one
+            // remains outstanding until the single combined ticket issues.
+            super::batch::append(prev, payload);
+            COALESCED.fetch_add(1, Relaxed);
+            return None;
+        }
+        let admit = st.model.submit(queue, lane, value_wait, payload);
+        self.kick(&st);
+        match admit {
+            Admit::Now(t) => Some(t),
+            Admit::Held => None,
+        }
+    }
 }

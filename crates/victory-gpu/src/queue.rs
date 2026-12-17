@@ -10,6 +10,8 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 
+mod prepare;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -441,21 +443,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         .iter()
         .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
         .collect();
-    let streams: Vec<victory_vulkan::stream::Stream> = streams
-        .into_iter()
-        .zip(lists.iter().copied())
-        .zip(nulls)
-        .map(|((stream, list), nulls)| {
-            let own = crate::pipeline::draw_state::snapshot(list);
-            if own.bind.is_none() {
-                crate::pipeline::inject::edges::list_without_pipeline(&stream);
-                if nulls.is_empty() {
-                    return stream;
-                }
-            }
-            crate::pipeline::inject::passes(stream, &own, &nulls)
-        })
-        .collect();
+    let streams = prepare::inject(streams, lists, nulls);
     let Some(shared) = crate::record::shared() else {
         return;
     };
@@ -487,7 +475,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect() };
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
-    if let Some(ticket) = shared.xq().submit(queue_id, lane, value_wait, pending) {
+    if let Some(ticket) = shared.xq().submit_pending(queue_id, lane, value_wait, pending) {
         crate::queue_issue::issue(shared, ticket);
     }
 }

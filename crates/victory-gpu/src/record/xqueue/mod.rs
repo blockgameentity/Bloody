@@ -43,6 +43,7 @@
 //!   the title fences writes); `CopyImageToBuffer`, a read that moves its
 //!   source to `GENERAL`, keeps a submission on the graphics lane.
 
+mod batch;
 mod live;
 pub mod model;
 

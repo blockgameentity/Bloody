@@ -669,25 +669,15 @@ impl Recorder {
     }
 }
 
-/// Minimum total commands across 2+ non-empty streams to justify worker wakeups.
-const PARALLEL_RECORD_MIN_CMDS: usize = 64;
+pub(crate) mod parallel;
 
 fn should_parallel_record_refs(streams: &[&victory_vulkan::stream::Stream]) -> bool {
-    let mut non_empty = 0usize;
-    let mut total_cmds = 0usize;
-    for stream in streams {
-        if !stream.is_empty() {
-            non_empty += 1;
-            total_cmds += stream.len();
-        }
-    }
-    non_empty >= 2 && total_cmds >= PARALLEL_RECORD_MIN_CMDS
+    parallel::worthwhile(streams.iter().map(|stream| stream.len()))
 }
 
 #[cfg(test)]
 fn should_parallel_record(streams: &[victory_vulkan::stream::Stream]) -> bool {
-    let refs: Vec<&victory_vulkan::stream::Stream> = streams.iter().collect();
-    should_parallel_record_refs(&refs)
+    parallel::reaches(streams.iter().map(Stream::len), 64)
 }
 
 /// A queue handed a recorded stream by another thread.

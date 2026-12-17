@@ -185,7 +185,7 @@ impl SegmentSink for LiveSink {
     }
 
     fn issue_segment(&mut self, pending: Pending) {
-        if let Some(ticket) = self.shared.xq().submit(self.queue, self.lane, self.value_wait, pending) {
+        if let Some(ticket) = self.shared.xq().submit_pending(self.queue, self.lane, self.value_wait, pending) {
             crate::queue_issue::issue(self.shared, ticket);
         }
     }
