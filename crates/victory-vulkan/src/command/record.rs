@@ -647,11 +647,18 @@ impl CommandBuffer<'_> {
             return;
         }
         crate::stats::barrier();
-        let mut memory: Vec<vk::MemoryBarrier2<'_>> =
-            barriers.iter().filter_map(|b| b.memory()).collect();
+        // Most calls carry one dependency. Large batches spill without a
+        // separate recording path or a change to the order of image transitions.
+        let mut memory = smallvec::SmallVec::new();
+        let mut images = smallvec::SmallVec::<[vk::ImageMemoryBarrier2<'_>; 4]>::new();
+        for &barrier in barriers {
+            if let Some(global) = barrier.memory() {
+                memory.push(global);
+            } else if let Some(image) = barrier.image_barrier() {
+                images.push(image);
+            }
+        }
         super::reduce::globals(&mut memory);
-        let images: Vec<vk::ImageMemoryBarrier2<'_>> =
-            barriers.iter().filter_map(|b| b.image_barrier()).collect();
         let dependency = vk::DependencyInfo::default()
             .memory_barriers(&memory)
             .image_memory_barriers(&images);

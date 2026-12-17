@@ -261,8 +261,11 @@ impl Ring {
         }
         let device = &self.device;
         let slot_slice = &mut self.slots[base..base + tasks.len()];
+        if let [task] = tasks {
+            return slot_slice[0].record(device, |commands| f(0, task, commands));
+        }
         let results: Vec<Result<(), String>> = match recording_pool() {
-            Some(pool) if tasks.len() > 1 => pool.install(|| {
+            Some(pool) => pool.install(|| {
                 slot_slice
                     .par_iter_mut()
                     .zip(tasks.par_iter_mut())
@@ -299,11 +302,8 @@ impl Ring {
         signal: u64,
     ) -> Result<(), String> {
         let handle = timeline.handle();
-        let waits: Vec<Sem> = wait
-            .map(|v| Sem::timeline(handle, v))
-            .into_iter()
-            .collect();
-        self.submit_with_waits(slots, timeline, &waits, signal)
+        let wait = wait.map(|v| Sem::timeline(handle, v));
+        self.submit_with_waits(slots, timeline, wait.as_slice(), signal)
     }
 
     /// Submits `slots` in order on this ring's queue ([`RingQueue::Graphics`]
@@ -319,7 +319,7 @@ impl Ring {
         if slots.is_empty() {
             return Err("a submission needs at least one command buffer".to_owned());
         }
-        let mut handles = Vec::with_capacity(slots.len());
+        let mut handles = smallvec::SmallVec::<[vk::CommandBuffer; 16]>::with_capacity(slots.len());
         for slot in slots {
             match self.slots.get(*slot) {
                 Some(entry) => handles.push(entry.buffer),

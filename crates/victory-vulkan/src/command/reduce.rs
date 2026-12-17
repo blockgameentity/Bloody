@@ -15,7 +15,7 @@ fn covers(a: &MemoryBarrier2<'_>, b: &MemoryBarrier2<'_>) -> bool {
 
 /// Only compare literal bits. Even aggregate stage flags need no expansion
 /// for this sufficient (but deliberately incomplete) test.
-pub(super) fn globals(memory: &mut Vec<MemoryBarrier2<'_>>) {
+pub(super) fn globals(memory: &mut smallvec::SmallVec<[MemoryBarrier2<'_>; 4]>) {
     // Bound the quadratic work for unusually large batches. The common
     // singleton and image-only cases need no comparisons or allocation.
     if !(2..=16).contains(&memory.len()) {
@@ -51,7 +51,10 @@ mod tests {
         let base = compute();
         let wide = base.dst_stage_mask(S::COMPUTE_SHADER | S::FRAGMENT_SHADER);
         let widest = wide.dst_access_mask(A::SHADER_READ | A::SHADER_WRITE);
-        for mut batch in [vec![base, wide, widest, widest], vec![widest, wide, base]] {
+        for mut batch in [
+            smallvec::smallvec![base, wide, widest, widest],
+            smallvec::smallvec![widest, wide, base],
+        ] {
             globals(&mut batch);
             assert_eq!(batch.len(), 1);
             assert!(covers(&batch[0], &widest));
@@ -61,7 +64,7 @@ mod tests {
     #[test]
     fn each_mask_must_be_covered_by_the_same_entry() {
         let b = compute();
-        let mut batch = vec![
+        let mut batch = smallvec::smallvec![
             b,
             b.src_stage_mask(S::FRAGMENT_SHADER),
             b.dst_stage_mask(S::FRAGMENT_SHADER),
@@ -77,7 +80,7 @@ mod tests {
         let b = compute()
             .src_access_mask(A::empty())
             .dst_access_mask(A::empty());
-        let mut batch = vec![b, b.dst_stage_mask(S::COPY), compute()];
+        let mut batch = smallvec::smallvec![b, b.dst_stage_mask(S::COPY), compute()];
         globals(&mut batch);
         assert_eq!(batch.len(), 2);
         assert!(batch.iter().any(|e| e.dst_stage_mask == S::COPY));
@@ -85,8 +88,21 @@ mod tests {
     }
 
     #[test]
+    fn reduction_keeps_the_same_dependencies_after_spilling() {
+        let b = compute();
+        let copy = b.dst_stage_mask(S::COPY);
+        let wide = b.dst_stage_mask(S::COMPUTE_SHADER | S::FRAGMENT_SHADER);
+        let mut batch = smallvec::smallvec![b, copy, wide, b, copy, wide];
+        globals(&mut batch);
+        assert!(batch.spilled());
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().any(|e| covers(e, &copy)));
+        assert!(batch.iter().any(|e| covers(e, &wide)));
+    }
+
+    #[test]
     fn large_batches_pass_through() {
-        let mut batch = vec![compute(); 17];
+        let mut batch = smallvec::smallvec![compute(); 17];
         globals(&mut batch);
         assert_eq!(batch.len(), 17);
     }
