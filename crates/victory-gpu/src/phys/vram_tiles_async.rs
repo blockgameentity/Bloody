@@ -13,20 +13,26 @@
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
+use std::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::{Condvar, Mutex};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Requests kept at most (beyond that a request is dropped; a later stamp asks again).
 const QUEUE_MOST: usize = 8192;
-/// Requested 64 KiB pages remembered (cleared past this, so a page may be asked again).
-const SEEN_MOST: usize = 1 << 20;
+/// A window processed this recently is not asked again (it was promoted, or cannot be yet).
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// Processed windows remembered at most (older ones are forgotten first, by a sweep).
+const DONE_MOST: usize = 1 << 16;
 
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<(u64, u64)>,
-    seen: FxHashSet<u64>,
+    /// 8 MiB windows in `pending`.
+    queued: FxHashSet<u64>,
+    /// 8 MiB windows the worker processed, and when.
+    done: FxHashMap<u64, Instant>,
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -42,23 +48,27 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_ASYNC").map_or(true, |v| v != "0"))
 }
 
+/// The 8 MiB window of `address`: one request per window is queued (w38-tiles4 queued one per
+/// 64 KiB page and dropped 310k on a full queue), and a window processed within `RETRY_AFTER` is
+/// not asked again (w38-tiles5 never asked a window twice: 1,416 requests, worker idle, 3,390 tiles).
+fn window(address: u64) -> u64 {
+    address >> 23
+}
+
 /// Queues `[address, address + span)` for promotion; never waits.
 pub(super) fn request(address: u64, span: u64) {
-    let page = address >> 16;
+    let key = window(address);
     {
         let mut q = QUEUE.lock();
         let q = q.get_or_insert_with(Queue::default);
-        if q.seen.len() >= SEEN_MOST {
-            q.seen.clear();
-        }
-        if !q.seen.insert(page) {
+        if q.queued.contains(&key) || q.done.get(&key).is_some_and(|t| t.elapsed() < RETRY_AFTER) {
             return;
         }
         if q.pending.len() >= QUEUE_MOST {
-            q.seen.remove(&page);
             DROPPED.fetch_add(1, Relaxed);
             return;
         }
+        q.queued.insert(key);
         q.pending.push_back((address, span.max(1)));
     }
     REQUESTED.fetch_add(1, Relaxed);
@@ -75,15 +85,30 @@ fn worker() {
             while q.as_ref().is_none_or(|q| q.pending.is_empty()) {
                 WAKE.wait(&mut q);
             }
-            q.as_mut().map(|q| q.pending.drain(..).collect()).unwrap_or_default()
+            let mut all: Vec<(u64, u64)> = q.as_mut().map(|q| q.pending.drain(..).collect()).unwrap_or_default();
+            all.sort_unstable();
+            all
         };
         let mut promoted = Vec::new();
-        for (address, span) in batch {
+        for &(address, span) in &batch {
             let before = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed);
             super::batch::ensure_span(address, span);
             if super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) != before {
                 let lo = address & !(super::GRANULE - 1);
                 promoted.push((lo, address.saturating_add(span)));
+            }
+        }
+        {
+            let mut q = QUEUE.lock();
+            let q = q.get_or_insert_with(Queue::default);
+            let now = Instant::now();
+            if q.done.len() >= DONE_MOST {
+                q.done.retain(|_, t| now.duration_since(*t) < RETRY_AFTER);
+            }
+            for &(address, _) in &batch {
+                let key = window(address);
+                q.queued.remove(&key);
+                q.done.insert(key, now);
             }
         }
         if !promoted.is_empty() {

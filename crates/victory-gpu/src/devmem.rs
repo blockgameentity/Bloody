@@ -57,11 +57,17 @@ pub(crate) fn mode() -> Mode {
 /// The adapter shares memory with the CPU (no PCIe, no VRAM to place into). No device: not UMA.
 pub(crate) fn unified_memory() -> bool {
     use victory_devmem::uma::{MemHeap, is_uma};
+    // Decided once a device exists: `vram_tiles::enabled()` asks on every stamp, and the answer
+    // reads /proc/meminfo (w38-tiles5: 17.5 % of a heap-scan thread's samples).
+    static UMA: OnceLock<bool> = OnceLock::new();
+    if let Some(&uma) = UMA.get() {
+        return uma;
+    }
     let Some(q) = crate::record::shared() else { return false };
     let (integrated, raw) = q.device().memory_summary();
     let heaps: Vec<MemHeap> = raw.into_iter().map(|(size, device_local, host_visible)| MemHeap { size, device_local, host_visible }).collect();
     let ram = crate::host_os::memory_mib().map_or(u64::MAX, |(_, total)| total << 20);
-    is_uma(integrated, &heaps, ram)
+    *UMA.get_or_init(|| is_uma(integrated, &heaps, ram))
 }
 
 
