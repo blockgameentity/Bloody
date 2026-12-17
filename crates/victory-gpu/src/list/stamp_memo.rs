@@ -38,7 +38,10 @@
 //! leaves them out again (counted as `kind0`).
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+};
 
 use super::stamp::Stamp;
 
@@ -115,6 +118,9 @@ pub(super) fn enabled() -> bool {
 #[cfg(test)]
 pub(super) fn clear() {
     MEMO.with(|m| *m.borrow_mut() = None);
+    for w in &UNINDEXED {
+        w.store(0, Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -296,9 +302,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     }
     // The indexes that send a slot back to be stamped again (an evicted texture, a retired
     // import) serve the heap scan: a root table's slot is stamped again at its next bind, and a
-    // retire makes every cached table stale (`stamp_index::take_and_reopen`). A table slot that
-    // already holds its stamp is left out of them: the title refills transient tables with copies
-    // of heap records all the time, and indexing each copy cost more than the rest of the hit.
+    // retire over `UNINDEXED` makes cached tables stale (`stamp_index::take_and_reopen`). Leaving
+    // `!in_heap` slots out of `stamp_index` avoids shard-lock and BTree/FxHashMap churn for
+    // transient root-table stamps.
     let in_heap = super::heap_roots::in_heap(slot);
     if m.owner_note != 0 && in_heap {
         super::heap_owners::note(slot, m.owner_note);
@@ -307,8 +313,8 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         if in_heap {
             let target = if dev != 0 && m.target >= 0x10000 { m.target } else { 0 };
             super::stamp_index::note_dev(slot, target, dev, since);
-        } else if m.target >= 0x10000 {
-            note_unindexed(m.target);
+        } else if dev != 0 && m.target >= 0x10000 {
+            super::stamp_index::note_unindexed_dev(slot, m.target, dev, since);
         }
         count(C::Unwritten);
     } else {
@@ -328,37 +334,49 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     Some(if dev != 0 || m.tex != 0 || !m.has_target { Stamp::Done } else { Stamp::Nothing })
 }
 
-/// 64 MiB granules of title address space (folded past 1 TiB) that a root-table slot left out
-/// of `stamp_index` names: a retire over one makes every cached table stale.
-static UNINDEXED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
-const GRANULE: u32 = 26;
-const GRANULES: u64 = 256 * 64;
+/// 4 KiB pages of title address space modulo prime 65521 (`1024 * 64` bits) that a root-table
+/// slot left out of `stamp_index` names: a retire over one makes every cached table stale.
+static UNINDEXED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+const GRANULE: u32 = 12;
+const GRANULES: u64 = 65521;
 
-fn note_unindexed(target: u64) {
+pub(super) fn note_unindexed(target: u64) {
     let g = (target >> GRANULE) % GRANULES;
     let (word, bit) = (&UNINDEXED[(g >> 6) as usize], 1u64 << (g & 63));
-    if word.load(Relaxed) & bit == 0 {
-        word.fetch_or(bit, Relaxed);
+    if word.load(Acquire) & bit == 0 {
+        word.fetch_or(bit, SeqCst);
     }
+}
+
+fn any_unindexed_range(f: u64, l: u64) -> bool {
+    let (w0, w1) = ((f >> 6) as usize, (l >> 6) as usize);
+    let (lo, hi) = (!0u64 << (f & 63), !0u64 >> (63 - (l & 63)));
+    if w0 == w1 {
+        return UNINDEXED[w0].load(Acquire) & (lo & hi) != 0;
+    }
+    (UNINDEXED[w0].load(Acquire) & lo != 0)
+        || UNINDEXED[w0 + 1..w1].iter().any(|w| w.load(Acquire) != 0)
+        || (UNINDEXED[w1].load(Acquire) & hi != 0)
 }
 
 /// Whether a table slot left out of `stamp_index` may name an address in `start..end`; if so
 /// every mark is cleared (the caller then makes every cached table stale, so each is stamped
-/// again at its next bind and marks again). Cleared before the caller's bump: a hit after the
+/// again at its next bind and marks again). Cleared before the caller's bump: a stamp after the
 /// clear keeps its mark, one before it belongs to a table the bump makes stale.
 pub(super) fn take_unindexed(start: u64, end: u64) -> bool {
-    let (first, last) = (start >> GRANULE, (end.saturating_sub(1)) >> GRANULE);
-    let any = if last.saturating_sub(first) >= GRANULES {
-        UNINDEXED.iter().any(|w| w.load(Relaxed) != 0)
+    if end <= start {
+        return false;
+    }
+    let (first, last) = (start >> GRANULE, (end - 1) >> GRANULE);
+    let any = if last - first >= GRANULES - 1 {
+        UNINDEXED.iter().any(|w| w.load(Acquire) != 0)
     } else {
-        (first..=last).any(|g| {
-            let g = g % GRANULES;
-            UNINDEXED[(g >> 6) as usize].load(Relaxed) & (1 << (g & 63)) != 0
-        })
+        let (f, l) = (first % GRANULES, last % GRANULES);
+        if f <= l { any_unindexed_range(f, l) } else { any_unindexed_range(f, GRANULES - 1) || any_unindexed_range(0, l) }
     };
     if any {
         for w in &UNINDEXED {
-            w.store(0, Relaxed);
+            w.store(0, Release);
         }
     }
     any

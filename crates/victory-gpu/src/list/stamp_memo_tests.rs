@@ -83,11 +83,15 @@ fn a_remembered_constant_view_follows_its_import() {
     assert_eq!(stamp_slot(sb), Stamp::Done);
     assert_eq!(totals()[C::Unwritten as usize] - before[C::Unwritten as usize], 1);
     // The import moves: the remembered view gets the new address.
+    // Mark `sb` as in-heap to verify memo writes inside the heap still enter `stamp_index`.
     retire_imports(base, base + (1 << 20));
     hold_import(base, 1 << 20, 4, 0xd400_0000_0000);
-    assert_eq!(stamp_slot(sb), Stamp::Done);
-    assert_eq!(addr_of(sb), 0xd400_0000_0100);
-    assert_eq!(super::super::stamp_index::target_of(sb), Some(base + 0x100), "indexed as a full stamp is");
+    {
+        let _heap = super::super::heap_roots::tests::TestRangeGuard::new(sb, sb + 32);
+        assert_eq!(stamp_slot(sb), Stamp::Done);
+        assert_eq!(addr_of(sb), 0xd400_0000_0100);
+        assert_eq!(super::super::stamp_index::target_of(sb), Some(base + 0x100), "indexed as a full stamp is");
+    }
     // No import at all: the title's pointer, as without the memo.
     retire_imports(base, base + (1 << 20));
     stamp_slot(sb);
@@ -359,3 +363,73 @@ fn table_retries_zero_device_addresses_on_first_bind_and_memo_hits() {
     assert_eq!(addr_of(slot), 0xd400_0000_0000);
     retire_imports(base, base + 4096);
 }
+
+#[test]
+fn root_table_full_and_memo_writes_skip_index_and_invalidate_on_retire() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new(true);
+    let base = 0x6800_0000_0000u64;
+    hold_import(base, 8192, 15, 0xdc00_0000_0000);
+    let s = Slots::new(4);
+    let (table_a, table_b) = (s.at(0), s.at(2));
+    crate::descriptor::test_record(table_a, View::Constant(base + 0x40, 0x40));
+    crate::descriptor::test_record(table_b, View::Constant(base + 0x40, 0x40));
+
+    // Full stamp on `!in_heap` slot writes the address without entering `stamp_index`.
+    assert_eq!(stamp_slot(table_a), Stamp::Done);
+    assert_eq!(addr_of(table_a), 0xdc00_0000_0040);
+    assert_eq!(super::super::stamp_index::target_of(table_a), None);
+
+    // Memo write (`!holds`) on `!in_heap` slot also skips `stamp_index`.
+    let before = totals();
+    assert_eq!(stamp_slot(table_b), Stamp::Done);
+    assert_eq!(totals()[C::Hit as usize] - before[C::Hit as usize], 1);
+    assert_eq!(totals()[C::Unwritten as usize] - before[C::Unwritten as usize], 0);
+    assert_eq!(addr_of(table_b), 0xdc00_0000_0040);
+    assert_eq!(super::super::stamp_index::target_of(table_b), None);
+
+    let mut cache = super::super::table_cache::TableStampCache::default();
+    cache.insert(table_a, super::super::table_cache::generation());
+    cache.insert(table_b, super::super::table_cache::generation());
+    let mg = super::super::table_cache::meaning_generation();
+
+    // Adjacent 4 KiB page and +1 GiB page do not collide with `base`.
+    super::super::stamp_index::retired(base + 4096, base + 8192);
+    super::super::stamp_index::retired(base + (1 << 30), base + (1 << 30) + 4096);
+    assert!(cache.contains(table_a, super::super::table_cache::generation()));
+    assert!(cache.contains(table_b, super::super::table_cache::generation()));
+    assert!(super::super::table_cache::meaning_untouched(table_a, 256, mg));
+
+    // Retiring `base..base+4096` clears UNINDEXED and invalidates both caches.
+    retire_imports(base, base + 8192);
+    assert!(!cache.contains(table_a, super::super::table_cache::generation()));
+    assert!(!cache.contains(table_b, super::super::table_cache::generation()));
+    assert!(!super::super::table_cache::meaning_untouched(table_a, 256, mg));
+}
+
+#[test]
+fn take_unindexed_handles_wrap_and_multiword_ranges() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    assert!(!take_unindexed(0x1000_0000, 0x1000_0000));
+
+    // Single-word and multi-word hit / miss checks.
+    let page0 = GRANULES << GRANULE; // bucket 0
+    note_unindexed(page0 + (70 << GRANULE)); // bucket 70 (word 1, bit 6)
+    assert!(!take_unindexed(page0 + (1 << GRANULE), page0 + (70 << GRANULE)));
+    assert!(take_unindexed(page0 + (5 << GRANULE), page0 + (130 << GRANULE)));
+    assert!(!take_unindexed(page0 + (70 << GRANULE), page0 + (71 << GRANULE)), "cleared once taken");
+
+    // Wrap-around across `GRANULES` boundary: bucket `GRANULES - 1` (last word) and bucket `1` (word 0).
+    let wrap_base = (GRANULES - 2) << GRANULE;
+    note_unindexed((GRANULES - 1) << GRANULE);
+    assert!(!take_unindexed(wrap_base, wrap_base + (1 << GRANULE)));
+    assert!(take_unindexed(wrap_base, wrap_base + (4 << GRANULE)));
+
+    // Full-span clear (`>= GRANULES` pages).
+    note_unindexed(3 << GRANULE);
+    assert!(take_unindexed(0, (GRANULES + 5) << GRANULE));
+    assert!(!take_unindexed(3 << GRANULE, 4 << GRANULE));
+    clear();
+}
+

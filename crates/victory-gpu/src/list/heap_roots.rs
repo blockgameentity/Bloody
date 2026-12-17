@@ -611,4 +611,4 @@ mod async_publish_tests {
 
 #[cfg(test)]
 #[path = "heap_roots_tests.rs"]
-mod tests;
+pub(super) mod tests;

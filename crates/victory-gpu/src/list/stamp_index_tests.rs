@@ -201,3 +201,36 @@ fn duplicate_notes_survive_cross_thread_reassignment_and_forget() {
     assert_eq!(target_of(slot), Some(T));
     forget_slots(slot, slot + 32);
 }
+
+#[test]
+fn unindexed_root_table_race_invalidates_table_without_inserting_into_index() {
+    let _serial = crate::test_serial::lock();
+    let table = S + 0xa000;
+    let slot = table + 0x40;
+    let target = T + 0x90_0040;
+    let mut cache = crate::list::table_cache::TableStampCache::default();
+    let since = epoch();
+    // A retire happens after `since`, before `note_unindexed_dev` runs.
+    assert_eq!(retired(T + 0x90_0000, T + 0x91_0000), 0);
+    let g = crate::list::table_cache::generation();
+    let mg = crate::list::table_cache::meaning_generation();
+    cache.insert(table, g);
+    let raced = RACED.load(Ordering::Relaxed);
+
+    // Same live address (no import covers `target`, so live == target) does not race.
+    note_unindexed_dev(slot, target, crate::resource::device_address_of(target), since);
+    assert_eq!(RACED.load(Ordering::Relaxed), raced);
+    assert_eq!(target_of(slot), None, "root-table slots never enter stamp_index");
+    assert!(cache.contains(table, crate::list::table_cache::generation()));
+    assert!(crate::list::table_cache::meaning_untouched(table, 256, mg));
+
+    // Stale device address from before the retire triggers RACED and bumps table range.
+    note_unindexed_dev(slot + 0x20, target, 0x1234_0000, since);
+    assert_eq!(RACED.load(Ordering::Relaxed), raced + 1);
+    assert_eq!(target_of(slot + 0x20), None);
+    assert!(!cache.contains(table, crate::list::table_cache::generation()));
+    assert!(!crate::list::table_cache::meaning_untouched(table, 256, mg));
+
+    // Clear UNINDEXED bit left by note_unindexed_dev.
+    assert_eq!(retired(T + 0x90_0000, T + 0x91_0000), 0);
+}

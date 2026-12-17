@@ -1,5 +1,25 @@
 use super::*;
 
+pub(in crate::list) struct TestRangeGuard {
+    prev: (u64, u64),
+}
+
+impl TestRangeGuard {
+    pub(in crate::list) fn new(start: u64, end: u64) -> Self {
+        let prev = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
+        RANGE.0.store(start, Ordering::Relaxed);
+        RANGE.1.store(end, Ordering::Release);
+        Self { prev }
+    }
+}
+
+impl Drop for TestRangeGuard {
+    fn drop(&mut self) {
+        RANGE.0.store(self.prev.0, Ordering::Relaxed);
+        RANGE.1.store(self.prev.1, Ordering::Release);
+    }
+}
+
 // Exercise the fallback scan with every slot initially open. The empty-slot
 // fast path and its first write are covered by heap_stamp's tests.
 impl Heap {

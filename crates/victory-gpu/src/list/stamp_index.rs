@@ -193,6 +193,21 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
     }
 }
 
+/// Root-table slot `slot` (`!in_heap`) stamped `dev` from `target`: skips
+/// `INDEX` (never scanned by `heap_roots`), marks `UNINDEXED` so a later
+/// retire invalidates cached tables, and bumps this table's meaning range if
+/// a retire raced `since..now`.
+pub(super) fn note_unindexed_dev(slot: u64, target: u64, dev: u64, since: u64) {
+    if !enabled() {
+        return;
+    }
+    super::stamp_memo::note_unindexed(target);
+    if retired_since(since, target) && crate::resource::device_address_of(target) != dev {
+        RACED.fetch_add(1, Ordering::Relaxed);
+        super::table_cache::bump_meaning_range(slot, slot + 32);
+    }
+}
+
 /// Whether a retire after epoch `since` covered `target` (or may have: the
 /// log no longer reaches back that far).
 fn retired_since(since: u64, target: u64) -> bool {
@@ -236,9 +251,9 @@ fn take_and_reopen(start: u64, end: u64, gap: bool) -> usize {
     }
     let slots = take_range(start, end);
     let n = slots.len();
-    // A root-table slot found already stamped by the stamp memo is not indexed
-    // (`stamp_memo::hit`): when one may name an address here, every cached table
-    // goes stale instead, and its next bind stamps it again (from the memo).
+    // Root-table slots (`!in_heap`) are left out of `stamp_index`: when one may
+    // name an address here, every cached table goes stale instead, and its next
+    // bind stamps it again.
     if super::stamp_memo::take_unindexed(start, end) {
         super::table_cache::bump_generation();
     }

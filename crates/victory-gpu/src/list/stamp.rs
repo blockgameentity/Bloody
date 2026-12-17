@@ -505,22 +505,23 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     }
 }
 
-/// What the shader will *read* back, once, per stamped slot: the tag check and
-/// the resolved address are the two things its indirection depends on, and a
-/// stamp that loses its value (title memory copied over, a second table at the
-/// same address) is invisible otherwise. Only a stamp that did *not* survive is
-/// a warning: a correct one is every slot of every frame, and 2000 of those
-/// lines pushed a run's real error out of `report.txt`'s `last output`.
+/// Checks once per `(slot, addr)` pair that the stamped tag and address
+/// survived (`VICTORY_STAMP_VERIFY=1`).
 fn verify_stamps() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_VERIFY").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: u64) {
-    // Indexed by the title address the device address was resolved from, so a
-    // retire of that import stamps the slot again (`stamp_index`).
+    // Heap slots are indexed by title address so `stamp_index` reopens them on
+    // retire; root-table slots are never scanned by `heap_roots`, so they only
+    // mark `UNINDEXED` and reopen their table directly on a concurrent retire.
     let target = if dev_addr != 0 { target_host.filter(|&t| t >= 0x10000).unwrap_or(0) } else { 0 };
-    super::stamp_index::note_dev(slot_addr, target, dev_addr, since);
+    if super::heap_roots::in_heap(slot_addr) {
+        super::stamp_index::note_dev(slot_addr, target, dev_addr, since);
+    } else if target != 0 {
+        super::stamp_index::note_unindexed_dev(slot_addr, target, dev_addr, since);
+    }
     if dev_addr == 0 || !verify_stamps() {
         return;
     }
