@@ -115,6 +115,7 @@ pub(crate) fn ensure_chunk(
             return None;
         }
     };
+    let host_ptr = view.ptr as usize;
     let chunk = Arc::new(Chunk {
         _held: victory_vulkan::mirror::Held::new(
             queue.device(),
@@ -125,6 +126,7 @@ pub(crate) fn ensure_chunk(
         _view: view,
         keep: Arc::downgrade(keep),
         len,
+        host_ptr,
         memory,
         buffer: import.buffer,
         device: import.device_address,

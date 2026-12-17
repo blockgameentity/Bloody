@@ -34,6 +34,62 @@ impl Geometry {
     pub fn address(&self, base: u64, va: u64) -> u64 {
         base + (va - self.origin)
     }
+
+    /// Whether `[va, va + len)` lies completely within `[origin, origin + size)`.
+    pub fn contains_range(&self, va: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(off) = va.checked_sub(self.origin) else { return false };
+        let Some(end) = off.checked_add(len) else { return false };
+        end <= self.size
+    }
+
+    /// The page-aligned window `(off_lo, aligned_len)` covering all of `[va, va + len)` by
+    /// rounding `va` down and `va + len` up to `self.page`, or `None` if outside the window.
+    pub fn page_covering(&self, va: u64, len: u64) -> Option<(u64, u64)> {
+        if len == 0 || self.page == 0 {
+            return None;
+        }
+        let off = va.checked_sub(self.origin)?;
+        let end = off.checked_add(len)?;
+        let mask = self.page - 1;
+        if !self.page.is_power_of_two() {
+            let lo = (off / self.page) * self.page;
+            let hi = end.div_ceil(self.page).checked_mul(self.page)?;
+            return (hi <= self.size).then_some((lo, hi - lo));
+        }
+        let lo = off & !mask;
+        let hi = end.checked_add(mask)? & !mask;
+        (hi <= self.size).then_some((lo, hi - lo))
+    }
+
+    /// The largest `self.page`-aligned interior subrange `(off, aligned_len, aligned_mem_off)`
+    /// strictly inside `[va, va + len)` and `[memory_offset, memory_offset + len]` so that both
+    /// `off` and `aligned_mem_off` are multiples of `self.page`.
+    pub fn inward_aligned(&self, va: u64, len: u64, memory_offset: u64) -> Option<(u64, u64, u64)> {
+        if len == 0 || self.page == 0 {
+            return None;
+        }
+        let off = va.checked_sub(self.origin)?;
+        let end = off.checked_add(len)?;
+        if end > self.size {
+            return None;
+        }
+        if off % self.page != memory_offset % self.page {
+            return None;
+        }
+        let rem = off % self.page;
+        let pad = if rem == 0 { 0 } else { self.page - rem };
+        if pad >= len {
+            return None;
+        }
+        let off_lo = off + pad;
+        let mem_lo = memory_offset.checked_add(pad)?;
+        let avail = len - pad;
+        let aligned_len = (avail / self.page) * self.page;
+        (aligned_len > 0).then_some((off_lo, aligned_len, mem_lo))
+    }
 }
 
 /// Which owner (a `VkDeviceMemory` handle) each bound byte range belongs to.
@@ -232,4 +288,28 @@ mod tests {
         let mut b = Books::default();
         assert!(b.release(0, 0x1_0000, 1).is_empty());
     }
+
+    #[test]
+    fn page_covering_and_inward_aligned_handle_unaligned_lengths_like_67166208() {
+        let win = Geometry { origin: 0, size: 512 << 30, page: 0x1_0000 };
+        // Live RTX 4090 case: va=0x7397a00000 len=67166208 (0x400e000).
+        let va = 0x73_97a0_0000u64;
+        let len = 67_166_208u64; // 0x400_e000
+        assert!(win.contains_range(va, len));
+        assert_eq!(win.offset(va, len), None, "strict offset rejects non-64 KiB len");
+        assert_eq!(win.page_covering(va, len), Some((va, 0x401_0000)));
+        assert_eq!(win.inward_aligned(va, len, 0), Some((va, 0x400_0000, 0)));
+
+        // Unaligned start & end with matching offset phase.
+        let un_va = 0x73_97a0_1000u64;
+        assert_eq!(win.page_covering(un_va, 0x2_2000), Some((0x73_97a0_0000, 0x3_0000)));
+        assert_eq!(win.inward_aligned(un_va, 0x2_2000, 0x1000), Some((0x73_97a1_0000, 0x1_0000, 0x1_0000)));
+
+        // Phase mismatch refuses direct interior bind.
+        assert_eq!(win.inward_aligned(un_va, 0x2_2000, 0), None);
+        // Outside window is refused cleanly.
+        assert!(!win.contains_range(win.size - 0x1000, 0x2000));
+        assert_eq!(win.page_covering(win.size - 0x1000, 0x2000), None);
+    }
 }
+

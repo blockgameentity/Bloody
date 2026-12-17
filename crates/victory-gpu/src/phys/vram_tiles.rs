@@ -1,10 +1,18 @@
-//! `VICTORY_VRAM_TILES=1`: Phase 1 & Phase 2 Tile-Backed Virtual-VA Sparse VRAM Engine.
+//! `VICTORY_VRAM_TILES=1`: Full-Coverage 64 KiB `(backing, page_idx)` Sparse VRAM Engine.
 //!
-//! Physical 64 KiB pages `(backing, page_idx)` are promoted into 8 MiB strictly `DEVICE_LOCAL`
-//! (`!HOST_VISIBLE` = 0 BAR1) [`TileSlabPool`] slabs and bound into `[0, 512 GiB)` sparse
-//! window at *all* live virtual alias VAs from `BACKING_VIEWS`. Contiguous title views become
-//! device-contiguous with zero seams and zero `VK_EXT_external_memory_host` memfd pinning.
+//! Physical 64 KiB pages `(backing, page_idx)` are promoted in batches into 8 MiB strictly
+//! `DEVICE_LOCAL` (`!HOST_VISIBLE` = 0 BAR1) [`TileSlabPool`] slabs and bound into `[0, 512 GiB)`
+//! sparse window at *all* live virtual alias VAs from `BACKING_VIEWS`.
+//!
+//! - Pool views (`devmem::pool`) start `PROT_NONE` (GPU-writable) and upgrade to `PROT_READ` on
+//!   internal Rust CPU reads instead of demoting.
+//! - Non-pool GPU-read buffers start `PROT_READ` so CPU reads run at full speed with zero faults
+//!   and only CPU writes trigger trap + fast demotion.
+//! - Opt-in `VICTORY_VRAM_TILES_PUNCH=1` reclaims duplicate host RAM via `FALLOC_FL_PUNCH_HOLE`
+//!   strictly on `PROT_NONE` tiles outside active `phys::CHUNKS`.
 
+#[path = "vram_tiles_batch.rs"]
+mod batch;
 #[path = "vram_tiles_sync.rs"]
 mod sync;
 
@@ -16,16 +24,15 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use victory_devmem::GRANULE;
 use victory_devmem::park::Fault;
-use victory_devmem::vram::upload_segments;
-use victory_devmem::vram_tiles::{PageKey, TileMap, TileRegistry};
-use victory_vulkan::sparse_window::slabs::{TILE_SIZE, TileSlabPool, TileSlot};
+use victory_devmem::vram_tiles::{TileMap, TileRegistry};
+use victory_vulkan::sparse_window::slabs::{TileSlabPool, TileSlot};
 
-use super::vram::{BACKING_VIEWS, config};
-use super::vram_host::{data_ranges, forget, protect, unprotect};
+use super::vram::config;
 use super::vram_sparse::register_order;
 use crate::devmem::backing::Held;
 
 const MAX_ENSURE_SPAN: u64 = 512 << 20;
+const PROMOTE_WINDOW: u64 = 8 << 20;
 const LOG_FIRST: u64 = 32;
 
 pub(super) struct TileState {
@@ -34,14 +41,15 @@ pub(super) struct TileState {
     pub(super) fd: Arc<Held>,
     pub(super) ready: super::vram_ready::Ready,
     pub(super) dead: AtomicBool,
+    pub(super) punched: AtomicBool,
     pub(super) gate: Mutex<()>,
     pub(super) used: AtomicU64,
 }
 
-struct TileLease {
-    pool: Arc<TileSlabPool>,
-    slab_id: u32,
-    slot_idx: u16,
+pub(super) struct TileLease {
+    pub(super) pool: Arc<TileSlabPool>,
+    pub(super) slab_id: u32,
+    pub(super) slot_idx: u16,
 }
 
 impl Drop for TileLease {
@@ -58,13 +66,18 @@ static TICKING: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 static WIN_INFO: OnceLock<Option<(u64, victory_vulkan::sparse_window::Geometry, u32)>> = OnceLock::new();
+static BUDGET: OnceLock<u64> = OnceLock::new();
 
 static PROMOTED: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
+static EVICTED: AtomicU64 = AtomicU64::new(0);
 static ALIAS_BINDS: AtomicU64 = AtomicU64::new(0);
 static FAST_HITS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static READBACK_BYTES: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_READS: AtomicU64 = AtomicU64::new(0);
+static PUNCHED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PUNCH_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether tile-backed sparse VRAM is active on this discrete GPU. Bypasses completely on UMA.
 pub(crate) fn enabled() -> bool {
@@ -74,7 +87,18 @@ pub(crate) fn enabled() -> bool {
     config().is_ok() && win_info().is_some()
 }
 
-fn win_info() -> Option<(u64, victory_vulkan::sparse_window::Geometry, u32)> {
+pub(super) fn tiles_budget() -> u64 {
+    *BUDGET.get_or_init(|| {
+        if let Ok(mib) = std::env::var("VICTORY_VRAM_TILES_MAX_MIB")
+            && let Ok(v) = mib.trim().parse::<u64>()
+        {
+            return (v << 20).max(64 << 20);
+        }
+        config().map_or(512 << 20, |c| c.budget)
+    })
+}
+
+pub(super) fn win_info() -> Option<(u64, victory_vulkan::sparse_window::Geometry, u32)> {
     *WIN_INFO.get_or_init(|| {
         let q = crate::record::shared()?;
         register_order();
@@ -82,7 +106,7 @@ fn win_info() -> Option<(u64, victory_vulkan::sparse_window::Geometry, u32)> {
     })
 }
 
-fn slab_pool() -> Option<&'static Arc<TileSlabPool>> {
+pub(super) fn slab_pool() -> Option<&'static Arc<TileSlabPool>> {
     let q = crate::record::shared()?;
     Some(POOL.get_or_init(|| {
         crate::counters::register_provider(counts_provider);
@@ -90,13 +114,13 @@ fn slab_pool() -> Option<&'static Arc<TileSlabPool>> {
     }))
 }
 
-fn publish(reg: &TileRegistry<Arc<TileState>>) {
+pub(super) fn publish(reg: &TileRegistry<Arc<TileState>>) {
     let Some((base, geom, _)) = win_info() else { return };
     PUBLISHED.store(Arc::new(reg.snapshot_map(base, geom.origin, geom.size)));
     LIVE.store(reg.len() as u64, Relaxed);
 }
 
-fn start_tick() {
+pub(super) fn start_tick() {
     if !TICKING.swap(true, SeqCst) {
         let _ = std::thread::Builder::new().name("vram-tiles-tick".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -105,7 +129,8 @@ fn start_tick() {
     }
 }
 
-/// Fast-path BDA lookup + lazy promotion for a view `[address, address + byte_size)` in pool VRAM.
+/// Fast-path BDA lookup + lazy promotion for `[address, address + byte_size)` across any eligible
+/// `< 512 GiB` physical run. Returns `Some` only when the entire requested span is covered.
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> {
     if !enabled() {
         return None;
@@ -117,11 +142,12 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> 
         return snap.device_address(address);
     }
     drop(snap);
-    if !crate::devmem::pool::contains(address) {
-        return None;
-    }
-    ensure_span(address, want);
-    PUBLISHED.load().device_address(address)
+    batch::ensure_span(address, want);
+    let snap = PUBLISHED.load();
+    snap.device_room(address)
+        .is_some_and(|r| r >= want)
+        .then(|| snap.device_address(address))
+        .flatten()
 }
 
 /// Contiguous GPU-accessible room from `address` in tile-backed sparse VRAM.
@@ -140,213 +166,124 @@ pub(crate) fn device_address_of(address: u64) -> Option<u64> {
     PUBLISHED.load().device_address(address)
 }
 
-/// Single-page promotion entrypoint for `phys::place` callers.
-pub(crate) fn place_address(address: u64) -> Option<super::Place> {
-    if !enabled() || !crate::devmem::pool::contains(address) {
+/// Sparse window `(buffer, offset)` if `address` is live in `vram_tiles`.
+pub(crate) fn sparse_place(address: u64) -> Option<(u64, u64)> {
+    if !enabled() {
         return None;
     }
-    ensure_span(address, 1);
+    let q = crate::record::shared()?;
+    let snap = PUBLISHED.load();
+    let _ = snap.span_at(address)?;
+    let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let off = address.checked_sub(geom.origin)?;
+    (off < geom.size).then_some((buf, off))
+}
+
+/// Single-chunk promotion entrypoint for `phys::place` callers (returns real `sparse_buffer`).
+pub(crate) fn place_address(address: u64) -> Option<super::Place> {
+    if !enabled() {
+        return None;
+    }
+    if PUBLISHED.load().span_at(address).is_none() {
+        batch::ensure_span(address, PROMOTE_WINDOW);
+    }
+    let q = crate::record::shared()?;
+    let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let snap = PUBLISHED.load();
     let (_, hi) = snap.span_at(address)?;
     let va_lo = address & !(GRANULE - 1);
+    let win_end = geom.origin.saturating_add(geom.size);
+    let va_hi = hi.min(win_end);
+    if va_hi <= va_lo {
+        return None;
+    }
     let device = snap.device_address(va_lo)?;
-    Some(super::Place { va_lo, va_hi: hi, buffer: 0, device, into: 0 })
+    let into = va_lo.checked_sub(geom.origin)?;
+    Some(super::Place { va_lo, va_hi, buffer: buf, device, into })
 }
 
-fn ensure_span(address: u64, byte_size: u64) {
-    let start_page = address & !(GRANULE - 1);
-    let end_page = address
-        .saturating_add(byte_size.min(MAX_ENSURE_SPAN))
-        .saturating_add(GRANULE - 1)
-        & !(GRANULE - 1);
-    let mut at = start_page;
-    while at < end_page {
-        let snap = PUBLISHED.load();
-        if let Some(room) = snap.device_room(at) {
-            at = at.saturating_add(room) & !(GRANULE - 1);
-            if at <= start_page {
-                break;
-            }
-            continue;
+/// Early promotion entrypoint for `resource::import_at`: returns `Some(sparse_buffer)` if `address`
+/// is served from tile-backed VRAM so no host `VK_EXT_external_memory_host` chunk is needed.
+pub(crate) fn import_address(address: u64) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let q = crate::record::shared()?;
+    let (buf, _, _, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    if PUBLISHED.load().device_address(address).is_some() {
+        FAST_HITS.fetch_add(1, Relaxed);
+        return Some(buf);
+    }
+    if let Some(run) = super::run_at(address) {
+        let span = PROMOTE_WINDOW.min(run.va.saturating_add(run.len).saturating_sub(address)).max(1);
+        batch::ensure_span(address, span);
+        if PUBLISHED.load().device_address(address).is_some() {
+            return Some(buf);
         }
-        drop(snap);
-        if !crate::devmem::pool::contains(at) {
+    }
+    None
+}
+
+fn subtract_spans(lo: u64, hi: u64, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if hi <= lo {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = lo;
+    let idx = spans.partition_point(|&(_, s_hi)| s_hi <= lo);
+    for &(s_lo, s_hi) in &spans[idx..] {
+        if s_lo >= hi {
             break;
         }
-        let Some(run) = super::run_at(at) else { break };
-        let off = run.offset + (at - run.va);
-        let page_start = (off / GRANULE) * GRANULE;
-        if super::host_chunk(run.backing, page_start / super::CHUNK) {
-            at += GRANULE;
-            continue;
+        if s_lo > cur {
+            out.push((cur, s_lo.min(hi)));
         }
-        let _ = promote_page(&run, page_start);
-        at += GRANULE;
+        cur = cur.max(s_hi);
+        if cur >= hi {
+            break;
+        }
     }
+    if cur < hi {
+        out.push((cur, hi));
+    }
+    out
 }
 
-fn promote_page(run: &super::PhysRun, page_start: u64) -> bool {
-    let Ok(cfg) = config() else { return false };
-    let Some(q) = crate::record::shared() else { return false };
-    let Some((_, geom, type_bits)) = win_info() else { return false };
-    let Some(pool) = slab_pool() else { return false };
-    let key: PageKey = (run.backing, page_start / GRANULE);
-
-    loop {
-        {
-            let mut reg = REG.lock();
-            if let Some(e) = reg.get_mut(key) {
-                e.last_use = crate::frame::current();
-                let tile = e.tile.clone();
-                if tile.ready.is_pending() {
-                    drop(reg);
-                    tile.ready.wait();
-                    continue;
-                }
-                tile.used.store(crate::frame::current(), Relaxed);
-                return true;
-            }
-            if reg.is_host(key) || reg.cpu_demotions >= cfg.max_demotions {
-                return false;
-            }
-            if (reg.len() as u64).saturating_add(1).saturating_mul(GRANULE) > cfg.budget {
-                return false;
-            }
-        }
-        if !victory_vulkan::budget::admits(victory_vulkan::budget::current(), GRANULE) {
-            return false;
-        }
-        let Some(views_of) = BACKING_VIEWS.get().copied() else { return false };
-
-        let _making = MAKE.lock();
-        let views = views_of(run.backing, page_start, GRANULE);
-        if views.is_empty() || !views.iter().all(|&(va, len, _)| crate::devmem::pool::contains_range(va, len)) {
-            REG.lock().mark_host(key);
-            return false;
-        }
-        let alias_vas: Vec<u64> = views
-            .iter()
-            .filter_map(|&(va, len, _)| {
-                let va_p = va & !(GRANULE - 1);
-                geom.offset(va_p, GRANULE).filter(|_| len >= GRANULE).map(|_| va_p)
-            })
-            .collect();
-        if alias_vas.is_empty() {
-            return false;
-        }
-        let Ok(fd) = Held::of(run) else { return false };
-        let Ok(slot) = pool.alloc_tile(q.device(), type_bits) else { return false };
-        let tile = Arc::new(TileState {
-            slot,
-            keep: Arc::downgrade(&run.keep),
-            fd,
-            ready: super::vram_ready::Ready::pending(),
-            dead: AtomicBool::new(false),
-            gate: Mutex::new(()),
-            used: AtomicU64::new(crate::frame::current()),
-        });
-
-        let protected = {
-            let mut reg = REG.lock();
-            if reg.get(key).is_some() {
-                drop(reg);
-                pool.free_tile(slot.slab_id, slot.slot_idx);
-                continue;
-            }
-            if reg.is_host(key) {
-                drop(reg);
-                pool.free_tile(slot.slab_id, slot.slot_idx);
-                return false;
-            }
-            let added = reg.insert_tile(key, tile.clone(), &alias_vas);
-            let ranges: Vec<(u64, u64)> = added.iter().map(|&va| (va, GRANULE)).collect();
-            protect(&ranges)
-        };
-        if protected.is_err() {
-            let mut reg = REG.lock();
-            if let Some((_, aliases)) = reg.demote_page(key, true, false) {
-                let ranges: Vec<(u64, u64)> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
-                forget(&ranges);
-            }
-            drop(reg);
-            tile.ready.set(false);
-            pool.free_tile(slot.slab_id, slot.slot_idx);
-            return false;
-        }
-
-        // Upload initial data synchronously BEFORE exposing window BDA or enqueueing binds.
-        let upload_res = {
-            let _gate = tile.gate.lock();
-            if tile.dead.load(SeqCst) {
-                Err("demoted during init".to_owned())
-            } else {
-                upload_initial_tile(q.device(), pool, &tile.slot, tile.fd.fd(), page_start)
-            }
-        };
-
-        match upload_res {
-            Ok(copied) => {
-                UPLOAD_BYTES.fetch_add(copied, Relaxed);
-                let reg = REG.lock();
-                if tile.dead.load(SeqCst) {
-                    drop(reg);
-                    tile.ready.set(false);
-                    return false;
-                }
-                if let Some(entry) = reg.get(key) {
-                    for &alias_va in &entry.aliases {
-                        let _ = victory_vulkan::sparse_window::enqueue_bind(
-                            q.device(),
-                            alias_va,
-                            GRANULE,
-                            tile.slot.memory,
-                            Some(tile.slot.memory_type),
-                            tile.slot.memory_offset,
-                        );
-                        ALIAS_BINDS.fetch_add(1, Relaxed);
-                    }
-                }
-                publish(&reg);
-                PROMOTED.fetch_add(1, Relaxed);
-                start_tick();
-                drop(reg);
-                tile.ready.set(true);
-                return true;
-            }
-            Err(_) => {
-                let mut reg = REG.lock();
-                if let Some((_, aliases)) = reg.demote_page(key, true, false) {
-                    let ranges: Vec<(u64, u64)> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
-                    unprotect(&ranges);
-                }
-                publish(&reg);
-                drop(reg);
-                tile.ready.set(false);
-                pool.free_tile(slot.slab_id, slot.slot_idx);
-                return false;
-            }
-        }
+/// Sub-intervals of `[lo, hi)` NOT covered by live `vram_tiles` (so `bind_host` never overwrites VRAM tiles).
+pub(crate) fn host_gaps(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    if hi <= lo {
+        return Vec::new();
     }
+    if !enabled() || LIVE.load(Relaxed) == 0 {
+        return vec![(lo, hi)];
+    }
+    subtract_spans(lo, hi, &PUBLISHED.load().spans)
 }
 
-fn upload_initial_tile(
-    device: &victory_vulkan::device::Device,
-    pool: &TileSlabPool,
-    slot: &TileSlot,
-    fd: i32,
-    page_start: u64,
-) -> Result<u64, String> {
-    let segs = upload_segments(&data_ranges(fd, page_start, TILE_SIZE), page_start, TILE_SIZE);
-    if segs.is_empty() {
-        pool.init_tile(device, slot, None)?;
-        return Ok(0);
+/// The single uncovered host sub-interval of `[lo, hi)` containing `address` (`None` if inside `vram_tiles`).
+pub(crate) fn host_gap_for(address: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    host_gaps(lo, hi).into_iter().find(|&(a, b)| address >= a && address < b)
+}
+
+/// Excludes VA range `[start, start + len)` (e.g. root descriptor tables) from tile promotion,
+/// demoting any live tile currently mapped there.
+pub(crate) fn exclude_host_range(start: u64, len: u64) {
+    if !victory_vulkan::sparse_window::tiles_requested() || len == 0 {
+        return;
     }
-    let page = page_start & !4095;
-    let view = crate::phys::map_view(fd, page, (page_start - page) + TILE_SIZE, 4096).ok_or("map_view")?;
-    // SAFETY: view covers `TILE_SIZE` bytes of `fd` at `page_start`.
-    let slice = unsafe { std::slice::from_raw_parts(view.ptr.add((page_start - page) as usize), TILE_SIZE as usize) };
-    pool.init_tile(device, slot, Some(slice))?;
-    Ok(segs.iter().map(|&(_, n)| n).sum())
+    sync::exclude_host_range(start, len);
+}
+
+/// Ensures any `PROT_NONE` tiles overlapping `[start, start + len)` are snapshotted to `PROT_READ`
+/// before Victory's own CPU readers touch them.
+pub(crate) fn prepare_cpu_read(start: u64, len: u64) {
+    if !enabled() || LIVE.load(Relaxed) == 0 || len == 0 {
+        return;
+    }
+    if !PUBLISHED.load().owns_prot_none(start, len) {
+        return;
+    }
+    sync::prepare_cpu_read(start, len);
 }
 
 pub(crate) fn on_remapped(start: u64, len: u64) {
@@ -377,10 +314,14 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.demoted".into(), DEMOTED.load(Relaxed)));
+    out.push(("vram_tiles.evicted".into(), EVICTED.load(Relaxed)));
     out.push(("vram_tiles.alias_binds".into(), ALIAS_BINDS.load(Relaxed)));
     out.push(("vram_tiles.fast_hits".into(), FAST_HITS.load(Relaxed)));
+    out.push(("vram_tiles.snapshot_reads".into(), SNAPSHOT_READS.load(Relaxed)));
     out.push(("vram_tiles.upload_bytes".into(), UPLOAD_BYTES.load(Relaxed)));
     out.push(("vram_tiles.readback_bytes".into(), READBACK_BYTES.load(Relaxed)));
+    out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
+    out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
         out.push(("vram_tiles.slabs_live".into(), slabs as u64));
@@ -388,5 +329,59 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
         out.push(("vram_tiles.slab_bytes".into(), bytes));
         out.push(("vram_tiles.slabs_made".into(), made));
         out.push(("vram_tiles.slabs_freed".into(), freed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtract_spans_leaves_only_uncovered_host_gaps() {
+        let spans = vec![(0x2000_0000, 0x2010_0000), (0x2030_0000, 0x2050_0000)];
+        let gaps = subtract_spans(0x1ff0_0000, 0x2060_0000, &spans);
+        assert_eq!(
+            gaps,
+            vec![
+                (0x1ff0_0000, 0x2000_0000),
+                (0x2010_0000, 0x2030_0000),
+                (0x2050_0000, 0x2060_0000),
+            ]
+        );
+        assert!(subtract_spans(0x2000_0000, 0x2010_0000, &spans).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memfd_punch_and_repopulate_preserves_nonzero_readback() {
+        // SAFETY: creating a temporary anonymous memfd owned exclusively by this test.
+        let fd = unsafe { libc::memfd_create(c"vram-tiles-punch-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd, (2 * GRANULE) as i64) }, 0);
+        let pattern = [0xA5u8; GRANULE as usize];
+        assert_eq!(
+            unsafe { libc::pwrite(fd, pattern.as_ptr().cast(), pattern.len(), 0) },
+            pattern.len() as isize
+        );
+        assert!(!super::super::vram_host::is_hole(fd, 0, GRANULE));
+
+        assert!(super::super::os::punch(fd, 0, GRANULE));
+        assert!(super::super::vram_host::is_hole(fd, 0, GRANULE));
+
+        let mut verify = [0xFFu8; 4096];
+        assert_eq!(
+            unsafe { libc::pread(fd, verify.as_mut_ptr().cast(), verify.len(), 0) },
+            verify.len() as isize
+        );
+        assert!(verify.iter().all(|&b| b == 0), "punched tile reads zero");
+
+        // Simulate demotion readback restoring GPU bytes into punched hole.
+        let restored = [0x5Au8; 4096];
+        assert_eq!(
+            unsafe { libc::pwrite(fd, restored.as_ptr().cast(), restored.len(), 4096) },
+            restored.len() as isize
+        );
+        assert!(!super::super::vram_host::is_hole(fd, 0, GRANULE));
+        unsafe { libc::close(fd) };
     }
 }

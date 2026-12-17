@@ -254,6 +254,24 @@ impl Window {
     }
 }
 
+/// Returns `(sparse_buffer_raw, window_base_bda, geometry, memory_type_bits)` if the window exists.
+pub fn buffer_info(device: &Device) -> Option<(u64, u64, Geometry, u32)> {
+    if !requested() {
+        return None;
+    }
+    let w = window(device)?;
+    Some((w.buffer.as_raw(), w.base, w.geometry, w.type_bits))
+}
+
+/// Whether `[va, va + len)` lies completely inside the sparse window geometry.
+pub fn covers_va(device: &Device, va: u64, len: u64) -> bool {
+    if !requested() {
+        return false;
+    }
+    let Some(w) = window(device) else { return false };
+    w.geometry.contains_range(va, len)
+}
+
 /// Returns `(window_base_bda, geometry, memory_type_bits)` if the window exists.
 pub fn window_info(device: &Device) -> Option<(u64, Geometry, u32)> {
     if !requested() {
@@ -307,14 +325,15 @@ pub fn enqueue_unbind_after(va: u64, len: u64, memory: vk::DeviceMemory, mark: M
 /// Returns `Some((timeline_semaphore, value))` that the upcoming `vkQueueSubmit` must wait on.
 pub fn flush_for_submit(_device: &Device) -> Option<(vk::Semaphore, u64)> {
     let Some(Some(w)) = super::WINDOW.get() else { return None };
-    if !w.pending_hint.load(Acquire) {
-        return None;
-    }
-    let _q = w.queue_lock.lock();
-    match w.flush_nonblocking() {
-        Ok(sig) => sig,
-        Err(_) => None,
-    }
+    let completed = super::ORDER.get().map(|o| (o.completed)());
+    let sig = if w.pending_hint.load(Acquire) {
+        let _q = w.queue_lock.lock();
+        w.flush_nonblocking().ok().flatten()
+    } else {
+        None
+    };
+    w.edge.drain_deferred(completed);
+    sig
 }
 
 /// Binds `len` bytes of `memory` (host-untyped calls are unconditionally refused by `plan::type_ok`).
@@ -326,6 +345,44 @@ pub fn bind(
     memory_offset: u64,
 ) -> Option<u64> {
     bind_typed(device, va, len, memory, None, memory_offset)
+}
+
+pub(super) fn push_reqs_sync(w: &Window, reqs: Vec<PendingBind>) -> bool {
+    if reqs.is_empty() {
+        return true;
+    }
+    let batched = BATCH.with(|b| match b.borrow_mut().as_mut() {
+        Some(v) => {
+            for r in &reqs {
+                v.push(BatchReq {
+                    off: r.off,
+                    len: r.len,
+                    owner: r.owner,
+                    memory_offset: r.memory_offset,
+                    typed: r.typed,
+                });
+            }
+            true
+        }
+        None => false,
+    });
+    if batched {
+        return true;
+    }
+    {
+        let mut st = w.inner.lock();
+        for r in reqs {
+            st.push_bind(r);
+        }
+        w.pending_hint.store(true, Release);
+    }
+    match w.flush_sync() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(%e, "a sparse bind failed");
+            false
+        }
+    }
 }
 
 /// Synchronously (outside locks) binds typed device memory into the sparse window, or collects
@@ -344,34 +401,7 @@ pub fn bind_typed(
     let w = window(device)?;
     let req = w.validate_req(va, len, memory, memory_type, memory_offset)?;
     let address = w.geometry.address(w.base, va);
-    let batched = BATCH.with(|b| match b.borrow_mut().as_mut() {
-        Some(v) => {
-            v.push(BatchReq {
-                off: req.off,
-                len: req.len,
-                owner: req.owner,
-                memory_offset: req.memory_offset,
-                typed: req.typed,
-            });
-            true
-        }
-        None => false,
-    });
-    if batched {
-        return Some(address);
-    }
-    {
-        let mut st = w.inner.lock();
-        st.push_bind(req);
-        w.pending_hint.store(true, Release);
-    }
-    match w.flush_sync() {
-        Ok(()) => Some(address),
-        Err(e) => {
-            tracing::warn!(%e, va = format_args!("{va:#x}"), len, "a sparse bind failed");
-            None
-        }
-    }
+    push_reqs_sync(w, vec![req]).then_some(address)
 }
 
 /// Starts collecting this thread's binds for [`batch_end`].
@@ -417,51 +447,37 @@ pub fn batch_end(device: &Device) -> bool {
 /// Unbinds whatever of `va..va + len` is still `memory`'s. Call before the memory is freed.
 pub fn release(va: u64, len: u64, memory: vk::DeviceMemory) {
     let Some(Some(w)) = super::WINDOW.get() else { return };
-    let Some(off) = w.geometry.offset(va, len) else { return };
+    let Some((off, cover_len)) = w.geometry.page_covering(va, len) else { return };
     let owner = memory.as_raw();
+    let edge_slots = w.edge.take_in_range(owner, off, off + cover_len);
     let mark = super::ORDER.get().map(|o| (o.mark)());
     let sig = {
         let _q = w.queue_lock.lock();
         let ranges = {
             let mut st = w.inner.lock();
-            st.queued_binds.retain(|b| b.owner != owner || b.off + b.len <= off || b.off >= off + len);
-            st.books.release(off, len, owner)
-        };
-        if ranges.is_empty() {
-            None
-        } else {
-            let binds = ranges
-                .iter()
-                .map(|r| {
-                    vk::SparseMemoryBind::default()
-                        .resource_offset(r.start)
-                        .size(r.end - r.start)
-                        .memory(vk::DeviceMemory::null())
-                })
-                .collect();
-            let res = w.submit_steps(&[BindStep { binds, mark }]);
-            match res {
-                Ok(s) => {
-                    COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
-                    s
-                }
-                Err(e) => {
-                    COUNT[FAILED].fetch_add(1, Relaxed);
-                    tracing::warn!(%e, "a sparse release unbind failed");
-                    None
-                }
+            st.queued_binds.retain(|b| b.owner != owner || b.off + b.len <= off || b.off >= off + cover_len);
+            let mut ranges = st.books.release(off, cover_len, owner);
+            for e in &edge_slots {
+                let eo = e.slot.memory.as_raw();
+                let ts = super::slabs::TILE_SIZE;
+                st.queued_binds.retain(|b| b.owner != eo || b.off + b.len <= e.off || b.off >= e.off + ts);
+                ranges.extend(st.books.release(e.off, ts, eo));
             }
-        }
+            ranges
+        };
+        submit_unbinds(w, ranges, mark, "a sparse release unbind failed")
     };
     if let Some((_, val)) = sig {
         let _ = w.timeline.wait(val);
     }
+    w.edge.free_slots(&edge_slots);
 }
 
 /// Unbinds every range `memory` holds before freeing `memory`.
 pub fn release_memory(memory: vk::DeviceMemory) {
     let Some(Some(w)) = super::WINDOW.get() else { return };
     let owner = memory.as_raw();
+    let edge_slots = w.edge.take_all(owner);
     let mark = super::ORDER.get().map(|o| (o.mark)());
     let sig = {
         let _q = w.queue_lock.lock();
@@ -471,36 +487,51 @@ pub fn release_memory(memory: vk::DeviceMemory) {
             st.deferred_ranges.retain(|d| d.owner != owner);
             st.queued_binds.retain(|b| b.owner != owner);
             st.queued_unbinds.retain(|u| u.2 != owner);
-            st.books.release_all(owner)
-        };
-        if ranges.is_empty() {
-            None
-        } else {
-            let binds = ranges
-                .iter()
-                .map(|r| {
-                    vk::SparseMemoryBind::default()
-                        .resource_offset(r.start)
-                        .size(r.end - r.start)
-                        .memory(vk::DeviceMemory::null())
-                })
-                .collect();
-            let res = w.submit_steps(&[BindStep { binds, mark }]);
-            match res {
-                Ok(s) => {
-                    COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
-                    s
-                }
-                Err(e) => {
-                    COUNT[FAILED].fetch_add(1, Relaxed);
-                    tracing::warn!(%e, "a sparse release_memory unbind failed");
-                    None
-                }
+            let mut ranges = st.books.release_all(owner);
+            for e in &edge_slots {
+                let eo = e.slot.memory.as_raw();
+                let ts = super::slabs::TILE_SIZE;
+                st.queued_binds.retain(|b| b.owner != eo || b.off + b.len <= e.off || b.off >= e.off + ts);
+                ranges.extend(st.books.release(e.off, ts, eo));
             }
-        }
+            ranges
+        };
+        submit_unbinds(w, ranges, mark, "a sparse release_memory unbind failed")
     };
     if let Some((_, val)) = sig {
         let _ = w.timeline.wait(val);
+    }
+    w.edge.free_slots(&edge_slots);
+}
+
+fn submit_unbinds(
+    w: &Window,
+    ranges: Vec<std::ops::Range<u64>>,
+    mark: Option<Mark>,
+    err_msg: &str,
+) -> Option<(vk::Semaphore, u64)> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let binds = ranges
+        .iter()
+        .map(|r| {
+            vk::SparseMemoryBind::default()
+                .resource_offset(r.start)
+                .size(r.end - r.start)
+                .memory(vk::DeviceMemory::null())
+        })
+        .collect();
+    match w.submit_steps(&[BindStep { binds, mark }]) {
+        Ok(s) => {
+            COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
+            s
+        }
+        Err(e) => {
+            COUNT[FAILED].fetch_add(1, Relaxed);
+            tracing::warn!(%e, "{err_msg}");
+            None
+        }
     }
 }
 
@@ -510,20 +541,29 @@ pub fn release_memory_after_gpu(memory: vk::DeviceMemory) {
     let Some(o) = super::ORDER.get() else {
         return release_memory(memory);
     };
+    let owner = memory.as_raw();
+    let edge_slots = w.edge.take_all(owner);
+    let mark = (o.mark)();
     {
         let mut st = w.inner.lock();
-        st.deferred_mem.push(memory.as_raw(), (o.mark)());
+        st.deferred_mem.push(owner, mark);
+        for e in &edge_slots {
+            st.push_unbind_after(e.off, super::slabs::TILE_SIZE, e.slot.memory.as_raw(), mark);
+        }
         w.pending_hint.store(true, Release);
     }
+    w.edge.defer_free(mark, edge_slots);
     COUNT[DEFERRED].fetch_add(1, Relaxed);
 }
 
 /// Applies ready deferred unbinds without stalling the caller.
 pub fn drain() {
     let Some(Some(w)) = super::WINDOW.get() else { return };
-    if !w.pending_hint.load(Acquire) {
-        return;
+    let completed = super::ORDER.get().map(|o| (o.completed)());
+    if w.pending_hint.load(Acquire) {
+        let _q = w.queue_lock.lock();
+        let _ = w.flush_nonblocking();
     }
-    let _q = w.queue_lock.lock();
-    let _ = w.flush_nonblocking();
+    w.edge.drain_deferred(completed);
 }
+

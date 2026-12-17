@@ -58,6 +58,84 @@ pub fn bind_of(g: &Geometry, piece: &Piece, type_bits: u32, memory_type: Option<
     Ok(Bind { off, len: piece.len, memory: piece.memory, memory_offset: piece.memory_offset })
 }
 
+/// One partial 64 KiB boundary page of a host import shadowed into an edge VRAM tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTile {
+    pub off: u64,
+    pub in_tile_off: u64,
+    pub host_offset: u64,
+    pub copy_len: u64,
+}
+
+/// Decomposition of `[va, va + len)` into an interior 64 KiB-aligned direct `VkDeviceMemory`
+/// bind and up to two partial 64 KiB edge tiles (`Head` / `Tail`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostBindPlan {
+    pub core: Option<Bind>,
+    pub edges: Vec<EdgeTile>,
+}
+
+/// Plans binding host-imported `[va, va + len)` (e.g. `len = 67_166_208`) into the sparse window.
+pub fn host_bind_plan(
+    g: &Geometry,
+    va: u64,
+    len: u64,
+    memory: u64,
+    memory_type: Option<u32>,
+    type_bits: u32,
+    memory_offset: u64,
+) -> Result<HostBindPlan, Refuse> {
+    if !type_ok(type_bits, memory_type) {
+        return Err(Refuse::Type);
+    }
+    let (cover_lo, cover_len) = g.page_covering(va, len).ok_or(Refuse::Window)?;
+    let va_off = va - g.origin;
+    let va_end = va_off + len;
+    let core = g
+        .inward_aligned(va, len, memory_offset)
+        .map(|(off, clen, mem_off)| Bind { off, len: clen, memory, memory_offset: mem_off });
+    if core.is_none() && va_off % g.page != memory_offset % g.page && cover_len > 2 * g.page {
+        return Err(Refuse::MemoryOffset);
+    }
+    let mut edges = Vec::new();
+    if let Some(c) = core {
+        if va_off < c.off {
+            edges.push(EdgeTile {
+                off: cover_lo,
+                in_tile_off: va_off - cover_lo,
+                host_offset: 0,
+                copy_len: c.off - va_off,
+            });
+        }
+        let core_end = c.off + c.len;
+        if va_end > core_end {
+            edges.push(EdgeTile {
+                off: core_end,
+                in_tile_off: 0,
+                host_offset: core_end - va_off,
+                copy_len: va_end - core_end,
+            });
+        }
+    } else {
+        let mut p = cover_lo;
+        let cover_end = cover_lo + cover_len;
+        while p < cover_end {
+            let seg_lo = p.max(va_off);
+            let seg_hi = (p + g.page).min(va_end);
+            if seg_hi > seg_lo {
+                edges.push(EdgeTile {
+                    off: p,
+                    in_tile_off: seg_lo - p,
+                    host_offset: seg_lo - va_off,
+                    copy_len: seg_hi - seg_lo,
+                });
+            }
+            p += g.page;
+        }
+    }
+    Ok(HostBindPlan { core, edges })
+}
+
 /// `binds` with neighbours that continue each other (same memory, window offset and memory offset
 /// both contiguous) joined, sorted by window offset: fewer entries per queue call.
 pub fn merge(binds: &[Bind]) -> Vec<Bind> {
@@ -225,4 +303,30 @@ mod tests {
         assert_eq!(bind_of(&G, &p, u32::MAX, None), Err(Refuse::Type));
         assert!(!type_ok(u32::MAX, None), "host import / unknown memory type must never be bound into a DEVICE_LOCAL sparse buffer");
     }
+
+    #[test]
+    fn host_bind_plan_covers_unaligned_range_and_mixes_with_device_local_tiles() {
+        let win = Geometry { origin: 0, size: 512 << 30, page: PAGE };
+        // Live bug range: va=0x7397a00000 len=67166208 (0x400e000).
+        let va = 0x73_97a0_0000u64;
+        let len = 67_166_208u64;
+        let p = host_bind_plan(&win, va, len, 0x100, Some(1), 0b1111, 0).unwrap();
+        assert_eq!(p.core, Some(Bind { off: va, len: 0x400_0000, memory: 0x100, memory_offset: 0 }));
+        assert_eq!(p.edges, vec![EdgeTile { off: 0x73_9ba0_0000, in_tile_off: 0, host_offset: 0x400_0000, copy_len: 0xe000 }]);
+
+        // Mixed bindings in the same sparse window: DEVICE_LOCAL slab tiles + HOST_VISIBLE host chunk core + edge tile.
+        let dev_tile = bind_of(&win, &Piece { va: 0x73_979f_0000, len: PAGE, memory: 0x200, memory_offset: 3 * PAGE }, 0b1111, Some(0)).unwrap();
+        let edge_bind = Bind { off: p.edges[0].off, len: PAGE, memory: 0x200, memory_offset: 4 * PAGE };
+        let binds = merge(&[dev_tile, p.core.unwrap(), edge_bind]);
+        assert!(disjoint(&binds));
+        assert_eq!(resolve(&win, &binds, 0x73_979f_0000 + 0x10), Some((0x200, 3 * PAGE + 0x10)));
+        assert_eq!(resolve(&win, &binds, va + 0x1234), Some((0x100, 0x1234)));
+        assert_eq!(resolve(&win, &binds, va + len - 4), Some((0x200, 4 * PAGE + 0xe000 - 4)));
+
+        // Small unaligned single-page range with phase offset fits in 1-2 edge tiles.
+        let small = host_bind_plan(&win, 0x1000_1000, 0x2000, 0x300, Some(1), 0b1111, 0).unwrap();
+        assert_eq!(small.core, None);
+        assert_eq!(small.edges, vec![EdgeTile { off: 0x1000_0000, in_tile_off: 0x1000, host_offset: 0, copy_len: 0x2000 }]);
+    }
 }
+

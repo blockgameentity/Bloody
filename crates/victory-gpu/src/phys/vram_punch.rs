@@ -139,11 +139,24 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VRAM_PUNCH").is_ok_and(|v| v == "1") && super::vram_lock::split())
 }
 
+/// Phase 3 opt-in host RAM deduplication for `VICTORY_VRAM_TILES=1` (`VICTORY_VRAM_TILES_PUNCH=1`).
+pub(crate) fn tiles_punch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_TILES_PUNCH").is_ok_and(|v| v == "1")
+            && victory_vulkan::sparse_window::tiles_requested()
+    })
+}
+
 /// A writer of title backing bytes holds this across its writes and the `backing_written` call.
 pub struct WriteGuard(#[allow(dead_code)] RwLockReadGuard<'static, ()>);
 
 pub(crate) fn write_guard() -> Option<WriteGuard> {
-    enabled().then(|| WriteGuard(WRITERS.read()))
+    (enabled() || tiles_punch_enabled()).then(|| WriteGuard(WRITERS.read()))
+}
+
+pub(super) fn try_write_lock() -> Option<parking_lot::RwLockWriteGuard<'static, ()>> {
+    WRITERS.try_write()
 }
 
 pub(super) static PUNCHED: AtomicU64 = AtomicU64::new(0);

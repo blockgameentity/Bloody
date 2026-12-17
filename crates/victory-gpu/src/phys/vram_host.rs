@@ -188,6 +188,18 @@ pub(super) fn protect(ranges: &[(u64, u64)]) -> Result<(), String> {
     r
 }
 
+/// `PROT_READ` on title ranges with trap counts armed (reads stay free; CPU writes still trap).
+pub(super) fn protect_read(ranges: &[(u64, u64)]) -> Result<(), String> {
+    let trap = crate::devmem::trap::ensure().ok_or("no trap")?;
+    each_granule(ranges, |g| trap.protected(g));
+    let r = reprotect(ranges, true);
+    if r.is_err() {
+        let _ = crate::devmem::backing::protect(ranges, false);
+        each_granule(ranges, |g| trap.unprotected(g));
+    }
+    r
+}
+
 pub(super) fn unprotect(ranges: &[(u64, u64)]) {
     let _ = crate::devmem::backing::protect(ranges, false);
     forget(ranges);
@@ -219,6 +231,11 @@ fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
         let _ = (ranges, read);
         Err("no read-only snapshots on this host".into())
     }
+}
+
+/// Switches already-trapped `PROT_NONE` views to `PROT_READ` (keeps trap counts intact).
+pub(super) fn reprotect_read(ranges: &[(u64, u64)]) -> Result<(), String> {
+    reprotect(ranges, true)
 }
 
 /// Snapshots back to `PROT_NONE` (the next read takes a fresh copy).

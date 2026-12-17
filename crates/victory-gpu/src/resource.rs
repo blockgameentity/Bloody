@@ -1381,6 +1381,9 @@ pub(crate) fn hold_chunk(place: &crate::phys::Place) {
 
 /// The base of the imported range `address` sits in, for its offset.
 pub(crate) fn imported_base(address: u64) -> Option<u64> {
+    if let Some((_, off)) = crate::phys::vram_tiles::sparse_place(address) {
+        return address.checked_sub(off);
+    }
     IMPORTS
         .read()
         .get_key_value(&address)
@@ -1398,24 +1401,51 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
-    if let Some(room) = crate::phys::vram_tiles::device_room(address) {
-        return Some(room);
-    }
+    let mut at = address;
+    let mut dev_at: Option<u64> = None;
+    let mut prev_buf: Option<u64> = None;
+    let mut seen_any = false;
     let all = IMPORTS.read();
-    let (range, &(buffer, device, _)) = all.get_key_value(&address)?;
-    // Windows of one chunk buffer that follow each other in title and device address are one
-    // run to the guard table (it merges them): a view across the seam keeps its length.
-    let (mut end, mut dev_end) = (range.end, device + (range.end - range.start));
-    for _ in 0..64 {
-        match all.get_key_value(&end) {
-            Some((next, &(b, d, _))) if d == dev_end && (b == buffer || room_join_buffers()) => {
-                dev_end += next.end - next.start;
-                end = next.end;
+    for _ in 0..256 {
+        if let (Some(tile_room), Some(tile_dev)) = (
+            crate::phys::vram_tiles::device_room(at),
+            crate::phys::vram_tiles::device_address_of(at),
+        ) {
+            if tile_room == 0 {
+                break;
             }
-            _ => break,
+            if let Some(d) = dev_at
+                && d != tile_dev
+            {
+                break;
+            }
+            seen_any = true;
+            dev_at = Some(tile_dev.wrapping_add(tile_room));
+            prev_buf = None;
+            at = at.saturating_add(tile_room);
+            continue;
         }
+        if let Some((next, &(b, d, _))) = all.get_key_value(&at) {
+            let seg_dev = d + (at - next.start);
+            let seg_len = next.end - at;
+            if seg_len == 0 {
+                break;
+            }
+            if let Some(exp) = dev_at {
+                let buf_ok = prev_buf.is_none_or(|pb| pb == b) || room_join_buffers();
+                if seg_dev != exp || !buf_ok {
+                    break;
+                }
+            }
+            seen_any = true;
+            dev_at = Some(seg_dev.wrapping_add(seg_len));
+            prev_buf = Some(b);
+            at = next.end;
+            continue;
+        }
+        break;
     }
-    Some(end - address)
+    seen_any.then(|| at - address)
 }
 
 /// `VICTORY_ROOM_JOIN=0`: only windows of one buffer join (the old rule). Default: windows of
@@ -1444,6 +1474,9 @@ pub(crate) enum RoomEnd {
 pub(crate) fn room_end(address: u64) -> Option<RoomEnd> {
     let end = address + device_room(address)?;
     if MIRRORS.read().contains_key(&end) {
+        return Some(RoomEnd::OtherBuffer);
+    }
+    if crate::phys::vram_tiles::device_room(end).is_some() {
         return Some(RoomEnd::OtherBuffer);
     }
     let all = IMPORTS.read();
@@ -1529,6 +1562,10 @@ pub(crate) fn device_address_covered(
 /// where the bind is made is what turns "the device was lost" into "this bind
 /// reaches past its import".
 pub(crate) fn import_covers(address: u64, size: u64) -> Option<(u64, u64)> {
+    if let Some((_, off)) = crate::phys::vram_tiles::sparse_place(address) {
+        let left = device_room(address).unwrap_or(0);
+        return (left < size).then_some((off, left));
+    }
     let all = IMPORTS.read();
     let (range, _) = all.get_key_value(&address)?;
     let into = address - range.start;
@@ -1614,6 +1651,9 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         crate::counters::import_hit();
         return Some(buffer);
     }
+    if let Some(buffer) = crate::phys::vram_tiles::import_address(address) {
+        return Some(buffer);
+    }
     // The title's physical pages, imported in chunks (`VICTORY_PHYS_IMPORT`): a
     // window of the run that shows `address` is entered as a range of the
     // chunk's buffer. `None` -- off, no run, a card that cannot -- is the
@@ -1623,38 +1663,31 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return Some(place.buffer);
     }
     let _import = crate::counters::time(crate::counters::Stage::Import);
-    // The import starts at the address the view names, not at a rounded-down
-    // guess at the allocation's base: the driver accepts any pointer that
-    // meets `minImportedHostPointerAlignment`, and `base_of`'s 64 KiB was a
-    // guess that could disagree with the title's own allocation -- in which
-    // case the buffer covers *different* pages and every vertex read is
-    // garbage. Starting at the address also makes the offset zero, so there is
-    // no arithmetic left to get wrong.
-    // `minImportedHostPointerAlignment` is at least a page on every driver
-    // (the spec requires a power of two no smaller than 4096), and an import
-    // whose pointer is not aligned to it is `vkAllocateMemory` returning
-    // `ERROR_OUT_OF_DEVICE_MEMORY` with no other explanation -- which is
-    // exactly what the first version of this did, one 2 MiB request at a time.
     const ALIGN: u64 = 4096;
-    // The import covers the *whole host mapping* the address sits in, not a
-    // fixed span from the address itself. A descriptor root parameter points
-    // at a slot whose dwords are not the resource: the resource is whatever
-    // the shader's own address arithmetic finds from there, and this title's
-    // vertex buffer sits 0x1050 bytes *below* the slot. A range that starts at
-    // the slot leaves a lower address outside every import, `device_address_of`
-    // answers the title's own pointer, and the shader's first read of it faults
-    // the GPU. The mapping is the unit the host actually has.
     const CHUNK: u64 = 64 << 20;
     let maps = crate::counters::time(crate::counters::Stage::ImportMaps);
     let (map_start, map_end) = mapped_range(address).unwrap_or((address & !(ALIGN - 1), 0));
     maps.done();
-    // A title VirtualAlloc arena can be gigabytes wide; capping `span` while
-    // always starting at `map_start` left addresses above `map_start + span`
-    // uncovered and re-imported the same first slice until OOM. Slice the
-    // mapping into `CHUNK`-sized windows containing `address`.
     let rel = address.saturating_sub(map_start);
-    let base = (map_start + (rel / CHUNK) * CHUNK) & !(ALIGN - 1);
-    let span = (map_end.saturating_sub(base)).min(CHUNK);
+    let mut base = (map_start + (rel / CHUNK) * CHUNK) & !(ALIGN - 1);
+    let mut end = base.saturating_add(CHUNK).min(map_end) & !(ALIGN - 1);
+    if victory_vulkan::sparse_window::requested()
+        && address < victory_shader::emit::SPARSE_WINDOW_BYTES
+    {
+        let lo64 = (base & !65535).max(map_start.next_multiple_of(ALIGN));
+        let hi64 = (end.saturating_add(65535) & !65535).min(map_end & !(ALIGN - 1));
+        if lo64 <= address && address < hi64 {
+            base = lo64;
+            end = hi64;
+        }
+    }
+    if let Some((gap_lo, gap_hi)) = crate::phys::vram_tiles::host_gap_for(address, base, end) {
+        base = gap_lo;
+        end = gap_hi;
+    } else if let Some((buf, _)) = crate::phys::vram_tiles::sparse_place(address) {
+        return Some(buf);
+    }
+    let span = end.saturating_sub(base);
     if span < ALIGN || address < base || address >= base.saturating_add(span) {
         return None;
     }
@@ -1702,15 +1735,30 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
             return None;
         }
     };
-    // The memory and the `VkBuffer` are kept until a remap retires them
-    // ([`retire_imports`]), and then until the GPU is past them
-    // (`crate::remap`): a buffer destroyed while a list names it is a
-    // use-after-free the driver is entitled to report.
-    // `VICTORY_SPARSE_WINDOW`: the memory is also bound into the sparse window
-    // at `base`, and the address a shader gets for it is the window's (None
-    // keeps the buffer's own address).
-    let device_va = victory_vulkan::sparse_window::bind(queue.device(), base, span, memory, 0)
-        .unwrap_or(import.device_address);
+    let device_va = victory_vulkan::sparse_window::bind_host(
+        queue.device(),
+        base,
+        span,
+        memory,
+        Some(base as usize),
+        0,
+    )
+    .unwrap_or_else(|| {
+        if victory_vulkan::sparse_window::direct_requested()
+            && base < victory_shader::emit::SPARSE_WINDOW_BYTES
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static UNCOVERED: AtomicU64 = AtomicU64::new(0);
+            if UNCOVERED.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    base = format_args!("{base:#x}"),
+                    span = format_args!("{span:#x}"),
+                    "VICTORY_SPARSE_DIRECT: host import range < 512 GiB not bound in sparse window"
+                );
+            }
+        }
+        import.device_address
+    });
     if register_import(
         base,
         span,
@@ -1861,6 +1909,21 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     if crate::phys::vram_tiles::stamp_device_address(address, byte_size).is_some() {
         return Some(1);
     }
+    if device_room(address).is_some_and(|r| r >= byte_size) {
+        return Some(1);
+    }
+    if let Some(tile_room) = crate::phys::vram_tiles::device_room(address)
+        && tile_room > 0
+        && tile_room < byte_size
+    {
+        let gap = address.saturating_add(tile_room);
+        if !crate::phys::vram_tiles::owns(gap, 1) {
+            let _ = import_span_in(gap, byte_size - tile_room, None);
+            if device_room(address).is_some_and(|r| r >= byte_size) {
+                return Some(1);
+            }
+        }
+    }
     // A VRAM pool view over several title runs: every run entered, so it is one device range.
     if let Some(buffer) = crate::phys::vram_grow::ensure(address, byte_size) {
         return Some(buffer);
@@ -1945,6 +2008,15 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
         }
     }
 
+    let (base, target_end) = if base < target_end && address >= base && address < target_end {
+        match crate::phys::vram_tiles::host_gap_for(address, base, target_end) {
+            Some((lo, hi)) => (lo, hi),
+            None => return crate::phys::vram_tiles::sparse_place(address).map(|(b, _)| b),
+        }
+    } else {
+        (base, target_end)
+    };
+
     if target_end.saturating_sub(base) < ALIGN || address < base || address >= target_end {
         return import_at(address);
     }
@@ -1954,6 +2026,9 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     let (guard, import_base, import_end) = loop {
         let Some((ib, ie)) = coalesce_with_imports(base, target_end) else {
             return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+        };
+        let Some((ib, ie)) = crate::phys::vram_tiles::host_gap_for(address, ib, ie) else {
+            return crate::phys::vram_tiles::sparse_place(address).map(|(b, _)| b);
         };
         let sp = ie.saturating_sub(ib);
         if sp < ALIGN || address < ib || address >= ie {
@@ -1990,6 +2065,11 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
                 let Some((ib2, ie2)) = coalesce_with_imports(base, target_end) else {
                     guard.finish(None);
                     return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
+                };
+                let Some((ib2, ie2)) = crate::phys::vram_tiles::host_gap_for(address, ib2, ie2) else {
+                    let b = crate::phys::vram_tiles::sparse_place(address).map(|(b, _)| b);
+                    guard.finish(b);
+                    return b;
                 };
                 if ie2.saturating_sub(ib2) < ALIGN || address < ib2 || address >= ie2 {
                     guard.finish(None);
@@ -2046,8 +2126,30 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     );
     // `VICTORY_SPARSE_WINDOW`: like `import_at`, the span's address is the window's, or a view
     // across this span and a chunk window would mix two address schemes.
-    let device_va = victory_vulkan::sparse_window::bind(queue.device(), import_base, span, memory, 0)
-        .unwrap_or(import.device_address);
+    let device_va = victory_vulkan::sparse_window::bind_host(
+        queue.device(),
+        import_base,
+        span,
+        memory,
+        Some(import_base as usize),
+        0,
+    )
+    .unwrap_or_else(|| {
+        if victory_vulkan::sparse_window::direct_requested()
+            && import_base < victory_shader::emit::SPARSE_WINDOW_BYTES
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static UNCOVERED: AtomicU64 = AtomicU64::new(0);
+            if UNCOVERED.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    base = format_args!("{import_base:#x}"),
+                    span = format_args!("{span:#x}"),
+                    "VICTORY_SPARSE_DIRECT: host span import < 512 GiB not bound in sparse window"
+                );
+            }
+        }
+        import.device_address
+    });
     let displaced = register_import(
         import_base,
         span,
@@ -2215,6 +2317,7 @@ pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
         .read()
         .get_key_value(&address)
         .map(|(range, &(buffer, _))| (buffer, address - range.start))
+        .or_else(|| crate::phys::vram_tiles::sparse_place(address))
         // A title's own pages, imported on first use: the memory its allocator
         // gave it is not one of our heaps, so it is found by its own table.
         .or_else(|| imported_place(address))
@@ -2228,7 +2331,17 @@ pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
     if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
         return Some((buffer, address - range.start, range.end - address));
     }
-    import_at(address)?;
+    if crate::phys::vram_tiles::sparse_place(address).is_none()
+        && imported_place(address).is_none()
+    {
+        import_at(address)?;
+    }
+    if let Some((sparse_buf, off)) = crate::phys::vram_tiles::sparse_place(address) {
+        let room = device_room(address).unwrap_or(0);
+        if room > 0 {
+            return Some((sparse_buf, off, room));
+        }
+    }
     let all = IMPORTS.read();
     let (range, &(buffer, _, into)) = all.get_key_value(&address)?;
     Some((buffer, address - range.start + into, range.end - address))

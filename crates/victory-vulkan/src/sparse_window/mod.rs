@@ -14,10 +14,12 @@
 
 mod bind;
 mod books;
+mod edge;
 pub mod order;
 pub mod pending;
 pub mod plan;
 pub mod slabs;
+mod slabs_copy;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -26,10 +28,12 @@ use ash::vk;
 use parking_lot::Mutex;
 
 pub use bind::{
-    batch_begin, batch_end, bind, bind_typed, drain, enqueue_bind, enqueue_unbind_after,
-    flush_for_submit, release, release_memory, release_memory_after_gpu, type_bits, window_info,
+    batch_begin, batch_end, bind, bind_typed, buffer_info, covers_va, drain,
+    enqueue_bind, enqueue_unbind_after, flush_for_submit, release, release_memory,
+    release_memory_after_gpu, type_bits, window_info,
 };
 pub use books::{Books, Geometry};
+pub use edge::{bind_host, host_import_memory_type};
 pub use order::Order;
 use pending::PendingQueue;
 
@@ -123,6 +127,7 @@ struct Window {
     /// Lock ordering: ALWAYS `queue_lock` -> `inner`, never reverse; never hold either across `timeline.wait`.
     queue_lock: Mutex<()>,
     inner: Mutex<PendingQueue>,
+    edge: edge::EdgePool,
 }
 
 static ORDER: OnceLock<Order> = OnceLock::new();
@@ -234,6 +239,10 @@ fn create(device: &Device) -> Option<Window> {
         .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
         .usage(
             vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST
@@ -278,6 +287,7 @@ fn create(device: &Device) -> Option<Window> {
         raw: raw.clone(),
         queue_lock: Mutex::new(()),
         inner: Mutex::new(PendingQueue::default()),
+        edge: edge::EdgePool::default(),
     })
 }
 

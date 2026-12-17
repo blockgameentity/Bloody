@@ -122,6 +122,19 @@ pub(super) unsafe fn mmap_in_range(
             return Some(mapped);
         }
     }
+    if window_bits() == 39 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+        if FALLBACKS.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                size = format_args!("{size:#x}"),
+                attributes = format_args!("{attributes:#x}"),
+                lowest = format_args!("{lowest:#x}"),
+                highest = format_args!("{highest:#x}"),
+                "xmem mmap_in_range: no gap < 512 GiB; falling back to OS mmap"
+            );
+        }
+    }
     None
 }
 

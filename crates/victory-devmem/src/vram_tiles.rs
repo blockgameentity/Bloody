@@ -17,35 +17,58 @@ pub struct TileEntry<T> {
     pub tile: T,
     /// All live virtual page bases (`va & !(GRANULE - 1)`) showing this physical page.
     pub aliases: BTreeSet<u64>,
+    /// Whether views are currently `PROT_NONE` (`false` = `PROT_READ` for GPU-RO / snapshotted tiles).
+    pub prot_none: bool,
     pub last_use: u64,
 }
 
 /// Immutable, lock-free snapshot of active protected virtual spans and window geometry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TileMap {
-    /// Sorted, disjoint, merged intervals `[lo, hi)` of active tile-backed virtual pages.
+    /// Sorted, disjoint, merged intervals `[lo, hi)` of active tile-backed virtual pages (all tiles).
     pub spans: Vec<(u64, u64)>,
+    /// Sorted, disjoint, merged intervals `[lo, hi)` of `PROT_NONE` tiles only.
+    pub prot_none_spans: Vec<(u64, u64)>,
     pub window_base: u64,
     pub window_origin: u64,
     pub window_size: u64,
 }
 
+fn push_span(spans: &mut Vec<(u64, u64)>, va: u64) {
+    let end = va.saturating_add(GRANULE);
+    match spans.last_mut() {
+        Some((_, last_end)) if *last_end == va => *last_end = end,
+        _ => spans.push((va, end)),
+    }
+}
+
+fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let idx = spans.partition_point(|&(_, hi)| hi <= start);
+    spans.get(idx).is_some_and(|&(lo, _)| lo < end)
+}
+
 impl TileMap {
     pub fn build(
-        va_pages: impl Iterator<Item = u64>,
+        va_pages: impl Iterator<Item = (u64, bool)>,
         window_base: u64,
         window_origin: u64,
         window_size: u64,
     ) -> Self {
         let mut spans: Vec<(u64, u64)> = Vec::new();
-        for va in va_pages {
-            let end = va.saturating_add(GRANULE);
-            match spans.last_mut() {
-                Some((_, last_end)) if *last_end == va => *last_end = end,
-                _ => spans.push((va, end)),
+        let mut prot_none_spans: Vec<(u64, u64)> = Vec::new();
+        for (va, prot_none) in va_pages {
+            push_span(&mut spans, va);
+            if prot_none {
+                push_span(&mut prot_none_spans, va);
             }
         }
-        Self { spans, window_base, window_origin, window_size }
+        Self { spans, prot_none_spans, window_base, window_origin, window_size }
     }
 
     /// If `va` starts inside a live tile span covered by the sparse window, returns the
@@ -71,25 +94,24 @@ impl TileMap {
         (va >= self.window_origin && va < end).then_some(end - va)
     }
 
-    /// Whether `[start, end)` overlaps any protected tile page.
+    /// Whether `[start, end)` overlaps any tile-backed virtual page (`PROT_READ` or `PROT_NONE`).
     pub fn owns_any(&self, start: u64, len: u64) -> bool {
-        let Some(end) = start.checked_add(len) else {
-            return false;
-        };
-        if len == 0 {
-            return false;
-        }
-        let idx = self.spans.partition_point(|&(_, hi)| hi <= start);
-        self.spans.get(idx).is_some_and(|&(lo, _)| lo < end)
+        spans_overlap(&self.spans, start, len)
     }
 
-    /// Clamps readable probe `[start, end)` so it never crosses into a protected tile page.
+    /// Whether `[start, end)` overlaps any `PROT_NONE` tile page.
+    pub fn owns_prot_none(&self, start: u64, len: u64) -> bool {
+        spans_overlap(&self.prot_none_spans, start, len)
+    }
+
+    /// Clamps readable probe `[start, end)` so it never crosses into a `PROT_NONE` tile page.
+    /// `PROT_READ` tiles allow direct CPU reads without trapping and stay readable here.
     pub fn readable_end(&self, start: u64, end: u64) -> u64 {
         if start >= end {
             return end;
         }
-        let idx = self.spans.partition_point(|&(_, hi)| hi <= start);
-        match self.spans.get(idx) {
+        let idx = self.prot_none_spans.partition_point(|&(_, hi)| hi <= start);
+        match self.prot_none_spans.get(idx) {
             Some(&(lo, _)) if lo < end => lo.max(start),
             _ => end,
         }
@@ -101,6 +123,7 @@ pub struct TileRegistry<T> {
     tiles: BTreeMap<PageKey, TileEntry<T>>,
     va_to_page: BTreeMap<u64, PageKey>,
     host_pages: BTreeSet<PageKey>,
+    excluded_vas: BTreeSet<u64>,
     freed_vas: BTreeSet<u64>,
     lost_vas: BTreeSet<u64>,
     pub tick: u64,
@@ -114,6 +137,7 @@ impl<T> Default for TileRegistry<T> {
             tiles: BTreeMap::new(),
             va_to_page: BTreeMap::new(),
             host_pages: BTreeSet::new(),
+            excluded_vas: BTreeSet::new(),
             freed_vas: BTreeSet::new(),
             lost_vas: BTreeSet::new(),
             tick: 0,
@@ -144,6 +168,52 @@ impl<T> TileRegistry<T> {
         self.host_pages.insert(key);
     }
 
+    pub fn is_va_excluded(&self, va_page: u64) -> bool {
+        self.excluded_vas.contains(&(va_page & !(GRANULE - 1)))
+    }
+
+    /// Excludes all 64 KiB pages overlapping `[start, start + len)` from promotion and returns any
+    /// live tile keys currently mapped into that VA range (deduplicated).
+    pub fn exclude_va_range(&mut self, start: u64, len: u64) -> Vec<PageKey> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let lo = start & !(GRANULE - 1);
+        let hi = start
+            .saturating_add(len.min(64 << 20))
+            .saturating_add(GRANULE - 1)
+            & !(GRANULE - 1);
+        let mut live = BTreeSet::new();
+        let mut va = lo;
+        while va < hi {
+            self.excluded_vas.insert(va);
+            if let Some(&key) = self.va_to_page.get(&va) {
+                live.insert(key);
+            }
+            va = match va.checked_add(GRANULE) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        live.into_iter().collect()
+    }
+
+    /// Unique `prot_none` tile keys overlapping VA range `[start, start + len)`.
+    pub fn prot_none_keys_in(&self, start: u64, len: u64) -> Vec<PageKey> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let lo = start & !(GRANULE - 1);
+        let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+        let mut keys = BTreeSet::new();
+        for (_, &key) in self.va_to_page.range(lo..hi) {
+            if self.tiles.get(&key).is_some_and(|e| e.prot_none) {
+                keys.insert(key);
+            }
+        }
+        keys.into_iter().collect()
+    }
+
     pub fn was_freed(&self, addr: u64) -> bool {
         let va_page = addr & !(GRANULE - 1);
         self.freed_vas.contains(&va_page)
@@ -167,8 +237,19 @@ impl<T> TileRegistry<T> {
         self.tiles.get_mut(&key)
     }
 
+    /// Updates `prot_none` for `key`, returning `true` if it existed and changed.
+    pub fn set_prot_none(&mut self, key: PageKey, prot_none: bool) -> bool {
+        if let Some(e) = self.tiles.get_mut(&key)
+            && e.prot_none != prot_none
+        {
+            e.prot_none = prot_none;
+            return true;
+        }
+        false
+    }
+
     /// Inserts a newly promoted tile for `key` and binds all initial `alias_vas` (64 KiB page bases).
-    pub fn insert_tile(&mut self, key: PageKey, tile: T, alias_vas: &[u64]) -> Vec<u64> {
+    pub fn insert_tile(&mut self, key: PageKey, tile: T, alias_vas: &[u64], prot_none: bool) -> Vec<u64> {
         let mut aliases = BTreeSet::new();
         for &raw_va in alias_vas {
             let va_page = raw_va & !(GRANULE - 1);
@@ -179,7 +260,7 @@ impl<T> TileRegistry<T> {
         }
         let added: Vec<u64> = aliases.iter().copied().collect();
         let tick = self.tick;
-        self.tiles.insert(key, TileEntry { tile, aliases, last_use: tick });
+        self.tiles.insert(key, TileEntry { tile, aliases, prot_none, last_use: tick });
         self.placed_tiles = self.tiles.len() as u64;
         added
     }
@@ -288,13 +369,35 @@ impl<T> TileRegistry<T> {
             .map(|(&k, _)| k)
     }
 
+    /// Up to `count` coldest live tiles satisfying `can_evict`.
+    pub fn coldest_n(&self, count: usize, can_evict: &dyn Fn(&T) -> bool) -> Vec<PageKey> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut cands: Vec<(u64, PageKey)> = self
+            .tiles
+            .iter()
+            .filter(|(_, e)| can_evict(&e.tile))
+            .map(|(&k, e)| (e.last_use, k))
+            .collect();
+        if cands.len() > count {
+            cands.select_nth_unstable(count);
+            cands.truncate(count);
+        }
+        cands.sort_unstable();
+        cands.into_iter().map(|(_, k)| k).collect()
+    }
+
     pub fn keys_and_tiles(&self) -> Vec<(PageKey, &T)> {
         self.tiles.iter().map(|(&k, e)| (k, &e.tile)).collect()
     }
 
     pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
         TileMap::build(
-            self.va_to_page.keys().copied(),
+            self.va_to_page.iter().map(|(&va, &key)| {
+                let prot_none = self.tiles.get(&key).is_some_and(|e| e.prot_none);
+                (va, prot_none)
+            }),
             window_base,
             window_origin,
             window_size,
@@ -315,8 +418,8 @@ mod tests {
         let va0 = 0x1000_0000;
         let va1 = va0 + P;
         let alias = 0x2000_0000; // Alias of page 9 at another virtual address.
-        reg.insert_tile((1, 9), "tile_A", &[va0, alias]);
-        reg.insert_tile((1, 2), "tile_B", &[va1]);
+        reg.insert_tile((1, 9), "tile_A", &[va0, alias], true);
+        reg.insert_tile((1, 2), "tile_B", &[va1], true);
 
         let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
         // Contiguous VA pages va0..va1 coalesce into one 128 KiB span!
@@ -324,6 +427,7 @@ mod tests {
         assert_eq!(map.device_room(va0), Some(2 * P));
         assert_eq!(map.device_address(alias + 0x100), Some(0x5e_0000_0000 + alias + 0x100));
         assert!(map.owns_any(va0 + 0x1000, 16));
+        assert!(map.owns_prot_none(va0 + 0x1000, 16));
         assert_eq!(map.readable_end(va0 - P, va0 + P), va0);
 
         // CPU faults on `alias` -> demotes (1, 9), removing both `va0` and `alias`, leaving `va1`.
@@ -338,9 +442,47 @@ mod tests {
     }
 
     #[test]
+    fn prot_read_tiles_remain_cpu_readable_while_owned_for_writes() {
+        let mut reg = TileRegistry::default();
+        let va0 = 0x3000_0000;
+        let va1 = va0 + P;
+        reg.insert_tile((2, 0), "ro_tile", &[va0], false);
+        reg.insert_tile((2, 1), "rw_tile", &[va1], true);
+
+        let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+        assert!(map.owns_any(va0, P));
+        assert!(!map.owns_prot_none(va0, P));
+        assert!(map.owns_prot_none(va1, P));
+        // Readable probe crosses `PROT_READ` tile `va0` and stops only at `PROT_NONE` tile `va1`.
+        assert_eq!(map.readable_end(va0, va1 + P), va1);
+
+        assert!(reg.set_prot_none((2, 1), false));
+        let map2 = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+        assert_eq!(map2.readable_end(va0, va1 + P), va1 + P);
+        assert!(!map2.owns_prot_none(va0, 2 * P));
+    }
+
+    #[test]
+    fn exclude_va_range_and_coldest_n() {
+        let mut reg = TileRegistry::default();
+        reg.tick = 10;
+        reg.insert_tile((1, 0), "a", &[0x1000_0000], true);
+        reg.tick = 5;
+        reg.insert_tile((1, 1), "b", &[0x1001_0000], false);
+        reg.tick = 20;
+        reg.insert_tile((1, 2), "c", &[0x1002_0000], true);
+
+        assert_eq!(reg.coldest_n(2, &|_| true), vec![(1, 1), (1, 0)]);
+        let live_hit = reg.exclude_va_range(0x1001_1000, 8192);
+        assert_eq!(live_hit, vec![(1, 1)]);
+        assert!(reg.is_va_excluded(0x1001_0000));
+        assert!(!reg.is_va_excluded(0x1002_0000));
+    }
+
+    #[test]
     fn drop_views_in_keeps_physical_tile_alive_for_later_remap() {
         let mut reg = TileRegistry::default();
-        reg.insert_tile((7, 3), "tile_3", &[0x4000_0000]);
+        reg.insert_tile((7, 3), "tile_3", &[0x4000_0000], true);
         let dropped = reg.drop_views_in(0x4000_0000, 0x4001_0000);
         assert_eq!(dropped, vec![0x4000_0000]);
         assert_eq!(reg.len(), 1, "physical tile stays alive");
@@ -352,7 +494,7 @@ mod tests {
     #[test]
     fn overlapping_finds_partial_writes_inside_single_tile() {
         let mut reg = TileRegistry::default();
-        reg.insert_tile((5, 2), "tile_2", &[0x1000_0000]);
+        reg.insert_tile((5, 2), "tile_2", &[0x1000_0000], true);
         let hits = reg.overlapping(5, 2 * P + 0x2000, 0x8000);
         assert_eq!(hits, vec![((5, 2), 0x2000, 0x8000)]);
     }

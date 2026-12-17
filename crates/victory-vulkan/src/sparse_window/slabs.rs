@@ -5,11 +5,11 @@
 //! scaling VRAM footprint up and down cleanly on 6 GB cards.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use ash::vk;
 use parking_lot::Mutex;
 
+use super::slabs_copy::{create_slab, ensure_staging, submit_copy, upload_batch};
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
 
@@ -18,9 +18,6 @@ pub const TILE_SIZE: u64 = 64 << 10;
 /// 128 tiles per slab = 8 MiB per `VkDeviceMemory` allocation.
 pub const TILES_PER_SLAB: usize = 128;
 pub const SLAB_SIZE: u64 = TILE_SIZE * TILES_PER_SLAB as u64;
-
-const TRANSFER_LOCK_WAIT: Duration = Duration::from_secs(2);
-const FENCE_WAIT_NS: u64 = 20_000_000_000;
 
 /// Selects a strictly `DEVICE_LOCAL` memory type that is NOT `HOST_VISIBLE` (`= 0 BAR1`).
 /// Never falls back to `HOST_VISIBLE` / ReBAR memory.
@@ -46,6 +43,12 @@ pub struct TileSlot {
     pub memory_type: u32,
     pub memory_offset: u64,
     pub buffer: vk::Buffer,
+}
+
+/// One tile upload item for [`TileSlabPool::init_tiles_batch`].
+pub struct BatchTileUpload<'a> {
+    pub slot: TileSlot,
+    pub data: Option<&'a [u8]>,
 }
 
 struct Slab<T> {
@@ -92,8 +95,7 @@ impl<T> SlabTable<T> {
     pub fn insert_slab_and_take_first(&mut self, payload: T) -> (u32, u16) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let mut free_slots: Vec<u16> = (1..self.tiles_per_slab as u16).rev().collect();
-        let _ = &mut free_slots;
+        let free_slots: Vec<u16> = (1..self.tiles_per_slab as u16).rev().collect();
         let has_more = !free_slots.is_empty();
         self.slabs.insert(id, Slab { payload, free_slots, in_use: 1 });
         if has_more {
@@ -132,18 +134,18 @@ impl<T> SlabTable<T> {
 }
 
 #[derive(Clone, Copy)]
-struct SlabGpu {
-    memory: vk::DeviceMemory,
-    memory_type: u32,
-    buffer: vk::Buffer,
-    bytes: u64,
+pub(super) struct SlabGpu {
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) memory_type: u32,
+    pub(super) buffer: vk::Buffer,
+    pub(super) bytes: u64,
 }
 
 /// Thread-safe pool of 8 MiB `DEVICE_LOCAL && !HOST_VISIBLE` slabs and a cached staging buffer.
 pub struct TileSlabPool {
     raw: ash::Device,
     table: Mutex<SlabTable<SlabGpu>>,
-    staging: Mutex<Option<HostBuffer>>,
+    staging: Mutex<Option<(HostBuffer, u64)>>,
     bytes_allocated: std::sync::atomic::AtomicU64,
     slabs_made: std::sync::atomic::AtomicU64,
     slabs_freed: std::sync::atomic::AtomicU64,
@@ -184,7 +186,6 @@ impl TileSlabPool {
                 });
             }
         }
-        // Allocate new 8 MiB slab outside `table` lock.
         let g = create_slab(device, required_type_bits)?;
         let (slab_id, slot_idx) = {
             let mut tbl = self.table.lock();
@@ -223,39 +224,14 @@ impl TileSlabPool {
         }
     }
 
-    /// Zeroes `slot` (if `zero_first`) and optionally uploads `data` (`len <= TILE_SIZE`) at `0`.
+    /// Batched GPU upload & zero-fill for up to 128 tiles per Vulkan fence wait.
+    pub fn init_tiles_batch(&self, device: &Device, items: &[BatchTileUpload<'_>]) -> Result<(), String> {
+        upload_batch(&self.staging, device, items)
+    }
+
+    /// Zeroes `slot` and optionally uploads `data` (`len <= TILE_SIZE`) at `0`.
     pub fn init_tile(&self, device: &Device, slot: &TileSlot, data: Option<&[u8]>) -> Result<(), String> {
-        if let Some(bytes) = data {
-            if bytes.len() as u64 > TILE_SIZE {
-                return Err(format!("init_tile overflow: {} > {TILE_SIZE}", bytes.len()));
-            }
-            if bytes.is_empty() {
-                return self.zero_tile(device, slot);
-            }
-            let n = bytes.len() as u64;
-            let mut guard = self.staging.lock();
-            let stg = ensure_staging(&mut guard, device)?;
-            // SAFETY: staging lock held exclusively for this upload.
-            let dst = unsafe { stg.bytes_mut(0, n) }.ok_or("staging not mapped")?;
-            dst.copy_from_slice(bytes);
-            let stg_buf = stg.buffer();
-            submit_copy(device, |d, cb| {
-                // SAFETY: inside one-time command buffer.
-                unsafe {
-                    if n < TILE_SIZE {
-                        d.cmd_fill_buffer(cb, slot.buffer, slot.memory_offset + n, TILE_SIZE - n, 0);
-                    }
-                    d.cmd_copy_buffer(
-                        cb,
-                        stg_buf,
-                        slot.buffer,
-                        &[vk::BufferCopy { src_offset: 0, dst_offset: slot.memory_offset, size: n }],
-                    );
-                }
-            })
-        } else {
-            self.zero_tile(device, slot)
-        }
+        self.init_tiles_batch(device, &[BatchTileUpload { slot: *slot, data }])
     }
 
     /// Fills the 64 KiB tile slot with zeros on the GPU.
@@ -282,7 +258,7 @@ impl TileSlabPool {
             return Err("upload_range past 64 KiB tile".to_owned());
         }
         let mut guard = self.staging.lock();
-        let stg = ensure_staging(&mut guard, device)?;
+        let stg = ensure_staging(&mut guard, device, TILE_SIZE)?;
         // SAFETY: staging lock held exclusively for this upload.
         let dst = unsafe { stg.bytes_mut(0, n) }.ok_or("staging not mapped")?;
         dst.copy_from_slice(bytes);
@@ -319,7 +295,7 @@ impl TileSlabPool {
             return Err("readback_tile past 64 KiB tile".to_owned());
         }
         let mut guard = self.staging.lock();
-        let stg = ensure_staging(&mut guard, device)?;
+        let stg = ensure_staging(&mut guard, device, TILE_SIZE)?;
         let stg_buf = stg.buffer();
         submit_copy(device, |d, cb| {
             // SAFETY: inside one-time command buffer.
@@ -353,7 +329,7 @@ impl TileSlabPool {
 
 impl Drop for TileSlabPool {
     fn drop(&mut self) {
-        if let Some(mut stg) = self.staging.lock().take() {
+        if let Some((mut stg, _)) = self.staging.lock().take() {
             // SAFETY: pool is dropping after GPU work drained.
             unsafe { stg.destroy_in_place(&self.raw) };
         }
@@ -366,103 +342,6 @@ impl Drop for TileSlabPool {
                 self.raw.free_memory(g.memory, None);
             }
         }
-    }
-}
-
-fn ensure_staging<'a>(slot: &'a mut Option<HostBuffer>, device: &Device) -> Result<&'a mut HostBuffer, String> {
-    if slot.is_none() {
-        let mut families = vec![device.graphics_family(), device.compute_family(), device.transfer_family()];
-        families.sort_unstable();
-        families.dedup();
-        let fam = (families.len() > 1).then_some(families.as_slice());
-        *slot = Some(HostBuffer::with_families(device, TILE_SIZE, fam)?);
-    }
-    slot.as_mut().ok_or_else(|| "staging missing".to_owned())
-}
-
-fn create_slab(device: &Device, required_type_bits: u32) -> Result<SlabGpu, String> {
-    let raw = device.device();
-    let mut families = vec![device.graphics_family(), device.compute_family(), device.transfer_family()];
-    families.sort_unstable();
-    families.dedup();
-    let mut info = vk::BufferCreateInfo::default()
-        .size(SLAB_SIZE)
-        .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    if families.len() > 1 {
-        info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
-    }
-    // SAFETY: valid create info on live device.
-    let buffer = unsafe { raw.create_buffer(&info, None) }.map_err(|e| format!("slab buffer: {e}"))?;
-    // SAFETY: buffer just created.
-    let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
-    let props = device.memory_properties();
-    let types = &props.memory_types[..props.memory_type_count as usize];
-    let allowed = req.memory_type_bits & required_type_bits;
-    let Some(memory_type) = pick_strict_device_local(types, allowed) else {
-        // SAFETY: buffer is unbound.
-        unsafe { raw.destroy_buffer(buffer, None) };
-        return Err("no strictly DEVICE_LOCAL (!HOST_VISIBLE) memory type for tile slab (0 BAR1 required)".to_owned());
-    };
-    let bytes = req.size.max(SLAB_SIZE);
-    let alloc = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(memory_type);
-    // SAFETY: valid allocation info.
-    let memory = match unsafe { raw.allocate_memory(&alloc, None) } {
-        Ok(m) => m,
-        Err(e) => {
-            // SAFETY: buffer unbound.
-            unsafe { raw.destroy_buffer(buffer, None) };
-            return Err(format!("slab vkAllocateMemory({bytes}): {e}"));
-        }
-    };
-    // SAFETY: `memory` satisfies `req`.
-    if let Err(e) = unsafe { raw.bind_buffer_memory(buffer, memory, 0) } {
-        // SAFETY: created above.
-        unsafe {
-            raw.destroy_buffer(buffer, None);
-            raw.free_memory(memory, None);
-        }
-        return Err(format!("slab bind_buffer_memory: {e}"));
-    }
-    Ok(SlabGpu { memory, memory_type, buffer, bytes })
-}
-
-fn submit_copy(device: &Device, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
-    let d = device.device();
-    let (use_transfer, queue_guard) = match device.try_transfer_access_for(TRANSFER_LOCK_WAIT) {
-        Some(g) => (true, Some(g)),
-        None => (false, None),
-    };
-    let (family, queue, main_guard) = if use_transfer {
-        (device.transfer_family(), device.transfer_queue(), None)
-    } else {
-        (device.queue_family(), device.queue(), Some(device.queue_access()))
-    };
-    // SAFETY: one-shot pool/cb/fence; `queue` locked for submission below.
-    unsafe {
-        let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None).map_err(|e| e.to_string())?;
-        let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
-        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
-        let full = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        let all = vk::PipelineStageFlags::ALL_COMMANDS;
-        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
-        record(d, cb);
-        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
-        d.end_command_buffer(cb).map_err(|e| e.to_string())?;
-        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
-        let cbs = [cb];
-        let submitted = d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).map_err(|e| e.to_string());
-        drop(queue_guard);
-        drop(main_guard);
-        let never = submitted.is_err();
-        let waited = submitted.and_then(|()| d.wait_for_fences(&[fence], true, FENCE_WAIT_NS).map_err(|e| format!("tile copy wait: {e}")));
-        if waited.is_ok() || never {
-            d.destroy_fence(fence, None);
-            d.destroy_command_pool(pool, None);
-        }
-        waited
     }
 }
 
@@ -487,8 +366,7 @@ mod tests {
     #[test]
     fn slab_table_allocates_in_o1_reuses_slots_and_frees_when_empty() {
         let mut tbl: SlabTable<u32> = SlabTable::new(4);
-        let a0 = tbl.alloc_existing();
-        assert!(a0.is_none());
+        assert!(tbl.alloc_existing().is_none());
         let (s1, t0) = tbl.insert_slab_and_take_first(100);
         assert_eq!((s1, t0), (1, 0));
         let t1 = tbl.alloc_existing().unwrap().1;
@@ -496,10 +374,8 @@ mod tests {
         let t3 = tbl.alloc_existing().unwrap().1;
         assert_eq!([t0, t1, t2, t3], [0, 1, 2, 3]);
         assert!(tbl.alloc_existing().is_none(), "slab 1 is full");
-        // Free one slot -> slab moves back to partial and is reused.
         assert!(tbl.free_slot(s1, 2).is_none());
         assert_eq!(tbl.alloc_existing().unwrap().1, 2);
-        // Free all 4 -> slab empties and returns payload for vkFreeMemory.
         assert!(tbl.free_slot(s1, 0).is_none());
         assert!(tbl.free_slot(s1, 1).is_none());
         assert!(tbl.free_slot(s1, 2).is_none());
