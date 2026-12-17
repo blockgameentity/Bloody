@@ -16,20 +16,21 @@
 //! the same instruction -- node pointer, extent, origin xyz, direction xyz, the
 //! direction's reciprocal -- which is 11 dwords, exactly the count this
 //! instruction takes (`gfx10::fields::names::image_addr_dwords`: 11, or 12 for
-//! the 64-bit form whose pointer is two dwords). It is **assumed**: a pass dump
-//! (`PLAN.md` R3) of one of the title's 64 traversal programs settles it, and
-//! until then this path stays behind its switch.
+//! the 64-bit form whose pointer is two dwords).
 //!
-//! # Cost
+//! # Dispatch & exactness
 //!
-//! Every kind's arithmetic is emitted and selected between, so a triangle
-//! node's ray is sheared whether or not the node was a box. Selecting costs a
-//! register and a compare per value; branching on the kind is the next step if
-//! this shows on a profile, and a module is only made on request.
+//! The node pointer's low three bits (`kind = low & 7`) decide the format up
+//! front: user/instance nodes (`6, 7`) return `[-1; 4]` without computing an
+//! address or reading memory; triangle (`0..=3`) and 16-bit box (`4`) nodes read
+//! only 64 bytes (`16` dwords); 32-bit box (`5`) nodes read `112` bytes (`28`
+//! dwords). All reads stay in SSA values (no `Function` local array), box16
+//! halves unpack once per dword, and uniform `sort` branches around the sorting
+//! network.
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
-use victory_spirv::builder::Builder;
+use victory_spirv::builder::{Block, Builder};
 use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
@@ -38,11 +39,6 @@ use crate::Error;
 
 /// Alignment of a dword access.
 const DWORD: u32 = 4;
-/// The node's dwords the test reads: the first 112 bytes of a 64- or 128-byte
-/// node. A 32-bit box node's bounds are dwords 4..28 (`bvh::boxes32`); this was
-/// 26, so box 3's maximum y and z read dwords 26 and 27 of a 26-element local
-/// array (undefined; found by `archdiff::tests_rt_loops` on the simulator).
-const NODE_DWORDS: u8 = 28;
 /// A child pointer that names no child.
 const NONE: u32 = 0xffff_ffff;
 /// `GLSL.std.450`'s `NMin` and `NMax`: `min`/`max` that answer the other
@@ -53,33 +49,23 @@ const GLSL_NMAX: u32 = 80;
 /// Whether the console's node test is lowered to its real arithmetic rather
 /// than refused.
 ///
-/// **On by default.** With it and the register-address path, 56 of the pack's
-/// 64 ray-tracing programs translate and `spirv-val` accepts every one;
-/// `VICTORY_BVH_NODE_TEST=0` restores the refusal. Read every time rather than
-/// cached: a translation happens once per shader, and a test has to be able to
-/// turn it off for one module without leaving it off for the next.
+/// **On by default.** `VICTORY_BVH_NODE_TEST=0` restores the refusal. Read every
+/// time rather than cached so a test can flip it between modules.
 pub(crate) fn node_test_on() -> bool {
     !std::env::var_os("VICTORY_BVH_NODE_TEST").is_some_and(|v| v == "0")
 }
 
-pub(super) fn nmin(b: &mut Builder, f32_: Id, glsl: Id, x: Id, y: Id) -> Id {
+fn cur_block(b: &mut Builder, fallback: Id) -> Block {
+    let label = b.current_label().unwrap_or(fallback);
+    b.at(label)
+}
+
+fn nmin(b: &mut Builder, f32_: Id, glsl: Id, x: Id, y: Id) -> Id {
     b.ext_inst(f32_, glsl, GLSL_NMIN, &[x, y])
 }
 
-pub(super) fn nmax(b: &mut Builder, f32_: Id, glsl: Id, x: Id, y: Id) -> Id {
+fn nmax(b: &mut Builder, f32_: Id, glsl: Id, x: Id, y: Id) -> Id {
     b.ext_inst(f32_, glsl, GLSL_NMAX, &[x, y])
-}
-
-/// `bits[index]` over `n` values: a chain of compare-and-select, so a
-/// run-time index costs one compare per value and no control flow.
-pub(super) fn pick(b: &mut Builder, ty: Id, bool_: Id, values: &[Id], index: Id) -> Id {
-    let mut out = values[0];
-    for (at, value) in values.iter().enumerate().skip(1) {
-        let literal = b.constant_u32(at as u32);
-        let here = b.iequal(bool_, index, literal);
-        out = b.select(ty, here, *value, out);
-    }
-    out
 }
 
 impl<'a> Emitter<'a> {
@@ -88,11 +74,8 @@ impl<'a> Emitter<'a> {
         if !node_test_on() {
             return Err(unsupported(inst));
         }
-        let (u32_, i32_, bool_) = (self.types.u32_, self.types.i32_, self.types.bool_);
-        let Fields::Image {
-            data, addr, rsrc, ..
-        } = &inst.fields
-        else {
+        let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
+        let Fields::Image { data, addr, rsrc, .. } = &inst.fields else {
             return Err(unsupported(inst));
         };
         let (Operand::Vector { reg, .. }, Some(first), Operand::Scalar { code, .. }) =
@@ -101,72 +84,145 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let wide = inst.name() == "image_bvh64_intersect_ray";
-        let u64_ = b.int(64, false);
-        let thirty_two = b.constant_u64(32);
-        // The node pointer: one dword, or two in the 64-bit form.
+        // Read all register/descriptor inputs in the entry block so `ssa_cache`
+        // dominance holds across internal branches.
         let low_bits = self.bits_of(b, inst, first);
         let low_u = b.bitcast(u32_, low_bits);
-        let low = b.uconvert(u64_, low_u);
-        let high = match (wide, addr.get(1).copied()) {
-            (true, Some(second)) => {
-                let bits = self.bits_of(b, inst, second);
-                let bits = b.bitcast(u32_, bits);
-                b.uconvert(u64_, bits)
-            }
-            _ => b.constant_u64(0),
-        };
-        let high_shifted = b.shift_left(u64_, high, thirty_two);
-        let pointer = b.bitwise_or(u64_, low, high_shifted);
-        // The structure's base below 2^40, in 256-byte units, from the
-        // description's first two dwords.
-        let word0 = self.bits_of(b, inst, Operand::Scalar { code, dwords: 1 });
-        let word1 = self.bits_of(
-            b,
-            inst,
-            Operand::Scalar {
-                code: code.wrapping_add(1),
-                dwords: 1,
-            },
+        let high_u = wide.then(|| {
+            let second = self.addressed(inst, 1);
+            let bits = self.bits_of(b, inst, second);
+            b.bitcast(u32_, bits)
+        });
+        let scalar = |d: u8| Operand::Scalar { code: code.wrapping_add(d), dwords: 1 };
+        let word0_bits = self.bits_of(b, inst, scalar(0));
+        let word0 = b.bitcast(u32_, word0_bits);
+        let word1_bits = self.bits_of(b, inst, scalar(1));
+        let word1 = b.bitcast(u32_, word1_bits);
+        let skip = usize::from(wide);
+        let ray: [Id; 10] = std::array::from_fn(|at| {
+            let src = self.addressed(inst, at + 1 + skip);
+            let bits = self.bits_of(b, inst, src);
+            b.bitcast(f32_, bits)
+        });
+        let seven = b.constant_u32(7);
+        let kind = b.bitwise_and(u32_, low_u, seven);
+        let six_u = b.constant_u32(6);
+        let is_user = b.uge(bool_, kind, six_u);
+        let entry_block = cur_block(b, self.block);
+        let non_user_label = b.reserve_label().label;
+        let done_label = b.reserve_label().label;
+        let (non_user_block, done_block) = (b.at(non_user_label), b.at(done_label));
+        b.selection_merge(done_block, 0);
+        b.branch_conditional(is_user, done_block, non_user_block);
+
+        b.label(non_user_label);
+        self.block = non_user_label;
+        let node_address = self.node_byte_address(b, word0, word1, low_u, high_u);
+        let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
+        let live = b.uge(bool_, node_address, min_addr);
+        let four_u = b.constant_u32(4);
+        let is_box = b.uge(bool_, kind, four_u);
+        let tri_label = b.reserve_label().label;
+        let box_label = b.reserve_label().label;
+        let non_user_merge_label = b.reserve_label().label;
+        let (tri_block, box_block, non_user_merge_block) =
+            (b.at(tri_label), b.at(box_label), b.at(non_user_merge_label));
+        b.selection_merge(non_user_merge_block, 0);
+        b.branch_conditional(is_box, box_block, tri_block);
+
+        b.label(tri_label);
+        self.block = tri_label;
+        let ok_tri = self.emit_guard_check(b, node_address, live, 16 * u64::from(DWORD));
+        let tri_chk_end = cur_block(b, self.block);
+        let tri_work_label = b.reserve_label().label;
+        let tri_merge_label = b.reserve_label().label;
+        let (tri_work_block, tri_merge_block) = (b.at(tri_work_label), b.at(tri_merge_label));
+        b.selection_merge(tri_merge_block, 0);
+        b.branch_conditional(ok_tri, tri_work_block, tri_merge_block);
+        b.label(tri_work_label);
+        self.block = tri_work_label;
+        let tri_words: [Id; 16] = self.load_dwords(b, node_address);
+        let tri_vals = self.triangle_result(
+            b, &tri_words, kind,
+            [ray[1], ray[2], ray[3]], [ray[4], ray[5], ray[6]], [ray[7], ray[8], ray[9]],
         );
-        let word0 = b.bitcast(u32_, word0);
-        let word1 = b.bitcast(u32_, word1);
+        let tri_work_end = cur_block(b, self.block);
+        b.branch(tri_merge_block);
+        b.label(tri_merge_label);
+        self.block = tri_merge_label;
+        let miss_tri = [f32::INFINITY.to_bits() as i32, 1.0f32.to_bits() as i32, 0, 0];
+        let tri_out: [Id; 4] = std::array::from_fn(|k| {
+            let m = b.constant_i32(miss_tri[k]);
+            b.phi(i32_, &[(tri_vals[k], tri_work_end), (m, tri_chk_end)])
+        });
+        b.branch(non_user_merge_block);
+
+        b.label(box_label);
+        self.block = box_label;
+        let top = b.constant_u32(1 << 31);
+        let sort_bit = b.bitwise_and(u32_, word1, top);
+        let zero_u = b.constant_u32(0);
+        let sort = b.inotequal(bool_, sort_bit, zero_u);
+        let box_out = self.box_node_result(b, node_address, live, kind, &ray, sort);
+        let box_end = cur_block(b, self.block);
+        b.branch(non_user_merge_block);
+
+        b.label(non_user_merge_label);
+        self.block = non_user_merge_label;
+        let non_user_out: [Id; 4] =
+            std::array::from_fn(|k| b.phi(i32_, &[(tri_out[k], tri_merge_block), (box_out[k], box_end)]));
+        b.branch(done_block);
+
+        b.label(done_label);
+        self.block = done_label;
+        let ones = b.constant_i32(-1);
+        let final_out: [Id; 4] =
+            std::array::from_fn(|k| b.phi(i32_, &[(ones, entry_block), (non_user_out[k], non_user_merge_block)]));
+        for (k, value) in final_out.into_iter().enumerate() {
+            self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), value);
+        }
+        Ok(())
+    }
+
+    /// The node byte address `((word1 & 0xff) << 32 | word0) << 8 + ((pointer >> 3) << 6)`.
+    fn node_byte_address(
+        &mut self,
+        b: &mut Builder,
+        word0: Id,
+        word1: Id,
+        low_u: Id,
+        high_u: Option<Id>,
+    ) -> Id {
+        let u32_ = self.types.u32_;
+        let u64_ = b.int(64, false);
+        let thirty_two = b.constant_u64(32);
         let byte_mask = b.constant_u32(0xff);
         let base_high = b.bitwise_and(u32_, word1, byte_mask);
         let base_high = b.uconvert(u64_, base_high);
         let base_low = b.uconvert(u64_, word0);
         let base_high = b.shift_left(u64_, base_high, thirty_two);
         let base = b.bitwise_or(u64_, base_low, base_high);
-        // The node is at `(pointer >> 3) << 6` past the base.
-        let three = b.constant_u64(3);
-        let six = b.constant_u64(6);
         let eight = b.constant_u64(8);
-        let offset = b.shift_right_logical(u64_, pointer, three);
-        let offset = b.shift_left(u64_, offset, six);
         let base = b.shift_left(u64_, base, eight);
-        let node_address = b.iadd(u64_, base, offset);
-        // The node's dwords, read once.
-        let node_type = b.array(u32_, u32::from(NODE_DWORDS));
-        let node = self.new_variable(b, node_type);
-        self.load_node(b, node, node_address);
-        // Which node it is: the pointer's low three bits.
-        let low_bits = self.bits_of(b, inst, first);
-        let seven = b.constant_i32(7);
-        let kind = b.bitwise_and(i32_, low_bits, seven);
-        // Whether the description asks for the children nearest first.
-        let top = b.constant_u32(1 << 31);
-        let sort_bit = b.bitwise_and(u32_, word1, top);
-        let zero = b.constant_u32(0);
-        let sort = b.inotequal(bool_, sort_bit, zero);
-        // The ray: extent, origin, direction and the direction's reciprocal.
-        let skip = usize::from(wide);
-        let mut ray = [b.constant_f32(0.0); 10];
-        for at in 0..10usize {
-            let source = self.addressed(inst, at + 1 + skip);
-            let bits = self.bits_of(b, inst, source);
-            ray[at] = b.bitcast(self.types.f32_, bits);
-        }
-        self.node_result(b, node, kind, &ray, sort, reg);
-        Ok(())
+        let six = b.constant_u64(6);
+        let offset = match high_u {
+            Some(hi) => {
+                let low = b.uconvert(u64_, low_u);
+                let high = b.uconvert(u64_, hi);
+                let high = b.shift_left(u64_, high, thirty_two);
+                let ptr = b.bitwise_or(u64_, low, high);
+                let three = b.constant_u64(3);
+                let shifted = b.shift_right_logical(u64_, ptr, three);
+                b.shift_left(u64_, shifted, six)
+            }
+            None => {
+                let three_u = b.constant_u32(3);
+                let shifted = b.shift_right_logical(u32_, low_u, three_u);
+                let shifted = b.uconvert(u64_, shifted);
+                b.shift_left(u64_, shifted, six)
+            }
+        };
+        b.iadd(u64_, base, offset)
     }
 
     /// Address dword `at`, whether the form lists one register per address
@@ -185,112 +241,123 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Reads the node's dwords into `node`; all zero when the address is null,
-    /// which is the console's unbound-structure rule and what keeps a bad
-    /// pointer from faulting the card.
-    fn load_node(&mut self, b: &mut Builder, node: Id, address: Id) {
-        let u32_ = self.types.u32_;
-        let bool_ = self.types.bool_;
-        let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
-        let at_zero = b.constant_u32(0);
-        let live = b.uge(bool_, address, min_addr);
-        let ok = match self.ptr_check {
-            None => live,
-            Some(check) => {
-                let span = u64::from(NODE_DWORDS) * u64::from(DWORD);
-                let inside = self.ptr_check_admits(b, check, address, at_zero, span);
-                b.logical_and(bool_, live, inside)
-            }
+    /// `live && ptr_check_admits(..., span)`, skipping the guard scan on null pointers.
+    fn emit_guard_check(&mut self, b: &mut Builder, address: Id, live: Id, span: u64) -> Id {
+        let Some(check) = self.ptr_check else {
+            return live;
         };
+        let bool_ = self.types.bool_;
+        let false_id = b.constant_bool(false);
+        let at_zero = b.constant_u32(0);
+        let entry_block = cur_block(b, self.block);
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
-        let then_block = b.at(then_label);
-        let merge_block = b.at(merge_label);
+        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
         b.selection_merge(merge_block, 0);
-        b.branch_conditional(ok, then_block, merge_block);
+        b.branch_conditional(live, then_block, merge_block);
         b.label(then_label);
         self.block = then_label;
-        let array = self.physical_array(b);
-        let pointer_type = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = self.direct_ptr(b, pointer_type, address);
-        for k in 0..NODE_DWORDS {
-            let source = self.dword_pointer(b, base, at_zero, k);
-            let value = b.load_aligned(u32_, source, DWORD);
-            let slot = self.inside(b, u32_, node, u32::from(k));
-            b.store(slot, value);
-        }
+        let inside = self.ptr_check_admits(b, check, address, at_zero, span);
+        let then_end = cur_block(b, self.block);
         b.branch(merge_block);
         b.label(merge_label);
         self.block = merge_label;
+        b.phi(bool_, &[(inside, then_end), (false_id, entry_block)])
     }
 
-    /// A pointer to element `at` of the local array `base`.
-    fn inside(&mut self, b: &mut Builder, element: Id, base: Id, at: u32) -> Id {
-        let pointer_type = b.pointer(StorageClass::Function, element);
-        let index = b.constant_u32(at);
-        b.access_chain(pointer_type, base, &[index])
-    }
-
-    /// Dword `at` of the node.
-    pub(super) fn node_word(&mut self, b: &mut Builder, node: Id, at: u32) -> Id {
+    /// Loads `N` consecutive 4-byte-aligned dwords from physical `address`.
+    fn load_dwords<const N: usize>(&mut self, b: &mut Builder, address: Id) -> [Id; N] {
         let u32_ = self.types.u32_;
-        let slot = self.inside(b, u32_, node, at);
-        b.load(u32_, slot)
+        let at_zero = b.constant_u32(0);
+        let array = self.physical_array(b);
+        let pointer_type = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let base = self.direct_ptr(b, pointer_type, address);
+        std::array::from_fn(|k| {
+            let source = self.dword_pointer(b, base, at_zero, k as u8);
+            b.load_aligned(u32_, source, DWORD)
+        })
     }
 
-    /// Dword `at` of the node, as a float.
-    fn node_word_f(&mut self, b: &mut Builder, node: Id, at: u32) -> Id {
-        let f32_ = self.types.f32_;
-        let bits = self.node_word(b, node, at);
-        b.bitcast(f32_, bits)
-    }
-
-    /// The node test's four result dwords, chosen by the node's kind: a
-    /// triangle node (0-3) through the watertight test, a box node (4, 5)
-    /// through the slab tests, and the two kinds the traversal itself owns
-    /// (6, 7) as all ones, which is what the hardware answers for a user node.
-    fn node_result(
+    /// Loads and decodes a box node's 4 child pointers and 24 float bounds, or
+    /// zeros when the guard refuses the access.
+    fn load_box_dwords(
         &mut self,
         b: &mut Builder,
-        node: Id,
-        kind: Id,
-        ray: &[Id; 10],
-        sort: Id,
-        reg: u8,
-    ) {
-        let (i32_, bool_) = (self.types.i32_, self.types.bool_);
-        let triangle = self.triangle_result(b, node, kind, ray);
-        let boxes = self.box_result(b, node, kind, ray, sort);
-        let four = b.constant_i32(4);
-        let five = b.constant_i32(5);
-        let ones = b.constant_i32(-1);
-        let is_triangle = b.slt(bool_, kind, four);
-        let at_four = b.iequal(bool_, kind, four);
-        let at_five = b.iequal(bool_, kind, five);
-        let is_box = b.logical_or(bool_, at_four, at_five);
-        for k in 0..4usize {
-            let user = b.select(i32_, is_box, boxes[k], ones);
-            let bits = b.select(i32_, is_triangle, triangle[k], user);
-            self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), bits);
-        }
+        address: Id,
+        live: Id,
+        wide: bool,
+    ) -> ([Id; 4], [Id; 24]) {
+        let (u32_, f32_) = (self.types.u32_, self.types.f32_);
+        let span = if wide { 28 } else { 16 } * u64::from(DWORD);
+        let ok = self.emit_guard_check(b, address, live, span);
+        let chk_end = cur_block(b, self.block);
+        let load_label = b.reserve_label().label;
+        let merge_label = b.reserve_label().label;
+        let (load_block, merge_block) = (b.at(load_label), b.at(merge_label));
+        b.selection_merge(merge_block, 0);
+        b.branch_conditional(ok, load_block, merge_block);
+
+        b.label(load_label);
+        self.block = load_label;
+        let (loaded_children, loaded_bounds): ([Id; 4], [Id; 24]) = if wide {
+            let w: [Id; 28] = self.load_dwords(b, address);
+            ([w[0], w[1], w[2], w[3]], std::array::from_fn(|k| b.bitcast(f32_, w[4 + k])))
+        } else {
+            let w: [Id; 16] = self.load_dwords(b, address);
+            let glsl = self.glsl_set;
+            let pairs: [Id; 12] = std::array::from_fn(|k| b.ext_inst(self.types.f32_2, glsl, 62, &[w[4 + k]]));
+            let bounds = std::array::from_fn(|k| b.composite_extract(f32_, pairs[k / 2], (k % 2) as u32));
+            ([w[0], w[1], w[2], w[3]], bounds)
+        };
+        let load_end = cur_block(b, self.block);
+        b.branch(merge_block);
+
+        b.label(merge_label);
+        self.block = merge_label;
+        let (zero_u, zero_f) = (b.constant_u32(0), b.constant_f32(0.0));
+        let children = std::array::from_fn(|n| b.phi(u32_, &[(loaded_children[n], load_end), (zero_u, chk_end)]));
+        let bounds = std::array::from_fn(|k| b.phi(f32_, &[(loaded_bounds[k], load_end), (zero_f, chk_end)]));
+        (children, bounds)
     }
 
     /// The box test: the child pointers of the boxes the ray enters, `NONE`
     /// for the others, nearest first when the description asks for sorting.
-    fn box_result(
+    fn box_node_result(
         &mut self,
         b: &mut Builder,
-        node: Id,
+        address: Id,
+        live: Id,
         kind: Id,
         ray: &[Id; 10],
         sort: Id,
     ) -> [Id; 4] {
-        let (u32_, i32_, f32_, bool_) = (
-            self.types.u32_,
-            self.types.i32_,
-            self.types.f32_,
-            self.types.bool_,
-        );
+        let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
+        let five = b.constant_u32(5);
+        let wide = b.iequal(bool_, kind, five);
+        let box32_label = b.reserve_label().label;
+        let box16_label = b.reserve_label().label;
+        let slab_label = b.reserve_label().label;
+        let (box32_block, box16_block, slab_block) = (b.at(box32_label), b.at(box16_label), b.at(slab_label));
+        b.selection_merge(slab_block, 0);
+        b.branch_conditional(wide, box32_block, box16_block);
+
+        b.label(box32_label);
+        self.block = box32_label;
+        let (c32, b32) = self.load_box_dwords(b, address, live, true);
+        let box32_end = cur_block(b, self.block);
+        b.branch(slab_block);
+
+        b.label(box16_label);
+        self.block = box16_label;
+        let (c16, b16) = self.load_box_dwords(b, address, live, false);
+        let box16_end = cur_block(b, self.block);
+        b.branch(slab_block);
+
+        b.label(slab_label);
+        self.block = slab_label;
+        let children: [Id; 4] = std::array::from_fn(|n| b.phi(u32_, &[(c32[n], box32_end), (c16[n], box16_end)]));
+        let bounds: [Id; 24] = std::array::from_fn(|k| b.phi(f32_, &[(b32[k], box32_end), (b16[k], box16_end)]));
+
         let glsl = self.glsl_set;
         let extent = ray[0];
         let origin = [ray[1], ray[2], ray[3]];
@@ -298,34 +365,27 @@ impl<'a> Emitter<'a> {
         let infinity = b.constant_f32(f32::INFINITY);
         let ceiling = b.constant_f32(f32::MAX);
         let floor = b.constant_f32(-f32::MAX);
-        // A reciprocal of infinity (a direction component of zero) would turn
-        // an origin exactly on a face into a NaN; the reference holds it finite
-        // for that reason, and these two selects are that held value.
-        let mut inverse = [zero; 3];
-        for a in 0..3usize {
+        // Clamp infinite reciprocals to +/-f32::MAX so `0 * inf` on a face is 0, not NaN.
+        let inverse: [Id; 3] = std::array::from_fn(|a| {
             let high = nmin(b, f32_, glsl, ray[7 + a], ceiling);
-            inverse[a] = nmax(b, f32_, glsl, high, floor);
-        }
-        let five = b.constant_i32(5);
-        let wide = b.iequal(bool_, kind, five);
+            nmax(b, f32_, glsl, high, floor)
+        });
         let none = b.constant_u32(NONE);
         let none_signed = b.constant_i32(NONE as i32);
         let mut ids = [none_signed; 4];
         let mut distances = [zero; 4];
-        for n in 0..4u8 {
-            let child = self.node_word(b, node, u32::from(n));
+        for n in 0..4usize {
+            let child = children[n];
             let mut near = [zero; 3];
             let mut far = [zero; 3];
-            for a in 0..3u8 {
-                let at = 6 * u32::from(n) + u32::from(a);
-                let low = self.bound(b, node, wide, at);
-                let high = self.bound(b, node, wide, at + 3);
-                let to_low = b.fsub(f32_, low, origin[a as usize]);
-                let to_high = b.fsub(f32_, high, origin[a as usize]);
-                let below = b.fmul(f32_, to_low, inverse[a as usize]);
-                let above = b.fmul(f32_, to_high, inverse[a as usize]);
-                near[a as usize] = nmin(b, f32_, glsl, below, above);
-                far[a as usize] = nmax(b, f32_, glsl, below, above);
+            for a in 0..3usize {
+                let at = 6 * n + a;
+                let to_low = b.fsub(f32_, bounds[at], origin[a]);
+                let to_high = b.fsub(f32_, bounds[at + 3], origin[a]);
+                let below = b.fmul(f32_, to_low, inverse[a]);
+                let above = b.fmul(f32_, to_high, inverse[a]);
+                near[a] = nmin(b, f32_, glsl, below, above);
+                far[a] = nmax(b, f32_, glsl, below, above);
             }
             let near_xy = nmax(b, f32_, glsl, near[0], near[1]);
             let enter = nmax(b, f32_, glsl, near_xy, near[2]);
@@ -335,52 +395,45 @@ impl<'a> Emitter<'a> {
             let leaves = b.ford_greater_than_equal(bool_, leave, under);
             let within = b.ford_less_than(bool_, enter, extent);
             let there = b.inotequal(bool_, child, none);
-            // A box whose minimum x is NaN is switched off.
-            let minimum = self.bound(b, node, wide, 6 * u32::from(n));
-            // `x == x` (ordered): false only for a NaN. This was `FOrdNotEqual(x, x)`, false for
-            // every `x`, so every box of every node was switched off and the real test never
-            // entered a child (found by `archdiff::tests_rt_loops` once the reference read the
-            // same root as the translation).
+            let minimum = bounds[6 * n];
             let number = b.ford_equal(bool_, minimum, minimum);
             let known = b.logical_and(bool_, there, number);
             let reached = b.logical_and(bool_, leaves, within);
             let hit = b.logical_and(bool_, known, reached);
             let child = b.bitcast(i32_, child);
-            ids[n as usize] = b.select(i32_, hit, child, none_signed);
-            distances[n as usize] = b.select(f32_, hit, enter, infinity);
+            ids[n] = b.select(i32_, hit, child, none_signed);
+            distances[n] = b.select(f32_, hit, enter, infinity);
         }
-        // The sorting network: five compare-exchanges, each a select, so a tie
-        // keeps the children in child order as the reference does.
-        for (a, c) in [(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        let unsorted = ids;
+        let slab_end = cur_block(b, self.block);
+        let sort_label = b.reserve_label().label;
+        let done_label = b.reserve_label().label;
+        let (sort_block, done_block) = (b.at(sort_label), b.at(done_label));
+        b.selection_merge(done_block, 0);
+        b.branch_conditional(sort, sort_block, done_block);
+
+        b.label(sort_label);
+        self.block = sort_label;
+        for (a, c) in [(0usize, 1usize), (2, 3), (0, 2), (1, 3)] {
             let less = b.ford_less_than(bool_, distances[c], distances[a]);
-            let swap = b.logical_and(bool_, sort, less);
             let (id_a, id_c) = (ids[a], ids[c]);
             let (far_a, far_c) = (distances[a], distances[c]);
-            ids[a] = b.select(i32_, swap, id_c, id_a);
-            ids[c] = b.select(i32_, swap, id_a, id_c);
-            distances[a] = b.select(f32_, swap, far_c, far_a);
-            distances[c] = b.select(f32_, swap, far_a, far_c);
+            ids[a] = b.select(i32_, less, id_c, id_a);
+            ids[c] = b.select(i32_, less, id_a, id_c);
+            distances[a] = b.select(f32_, less, far_c, far_a);
+            distances[c] = b.select(f32_, less, far_a, far_c);
         }
-        ids
-    }
+        // Stage 5 `(1, 2)`: `distances[1]` and `distances[2]` are dead afterwards.
+        let less = b.ford_less_than(bool_, distances[2], distances[1]);
+        let (id_a, id_c) = (ids[1], ids[2]);
+        ids[1] = b.select(i32_, less, id_c, id_a);
+        ids[2] = b.select(i32_, less, id_a, id_c);
+        let sort_end = cur_block(b, self.block);
+        b.branch(done_block);
 
-    /// Bounds value `at` (`0..24`) of a box node: a 16-bit half or a whole
-    /// 32-bit float, as the node's kind says.
-    fn bound(&mut self, b: &mut Builder, node: Id, wide: Id, at: u32) -> Id {
-        let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
-        let glsl = self.glsl_set;
-        // `UnpackHalf2x16` widens both halves exactly, which is what the
-        // reference's `half_to_f32` states; the component `at` names is the one
-        // that is kept.
-        let half = {
-            let word = self.node_word(b, node, 4 + at / 2);
-            let pair = b.ext_inst(self.types.f32_2, glsl, 62, &[word]);
-            let which = b.constant_u32(at % 2);
-            let _ = which;
-            b.composite_extract(f32_, pair, at % 2)
-        };
-        let full = self.node_word_f(b, node, 4 + at);
-        b.select(f32_, wide, full, half)
+        b.label(done_label);
+        self.block = done_label;
+        std::array::from_fn(|k| b.phi(i32_, &[(ids[k], sort_end), (unsorted[k], slab_end)]))
     }
 }
 
@@ -388,28 +441,20 @@ impl<'a> Emitter<'a> {
 mod tests {
     use super::node_test_on;
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use victory_spirv::enums::StorageClass;
     use victory_spirv::ops::Op;
     use victory_spirv::parse::parse;
 
-    /// `image_bvh_intersect_ray v[8:11], v0, s[8:15]`: a root parameter
-    /// gives `s[0:1]` a descriptor table's address, the description (T#) is
-    /// loaded from it into `s[8:11]`, the address range v0 holds the pointer
-    /// and the ray, and the result goes to v8..v11. The same shape as the
-    /// title's own traversal programs.
-    fn translate() -> Result<Vec<u8>, crate::Error> {
-        let opcode: u32 = 0x0e6;
+    fn translate_opcode(opcode: u32) -> Result<Vec<u8>, crate::Error> {
         let low = opcode & 0x7f;
         let high = opcode >> 7 & 1;
-        // One VGPR range (`ns == 0`), dmask 0xf: four dwords of result.
         let mimg = 0xF000_0000 | low << 18 | high | 0xf << 8;
-        // Data at v8 (the result's first dword), resource `s8` (the field
-        // counts in fours), no sampler.
         let mimg1: u32 = 8 << 8 | 2 << 16;
         let words = [
             0xBE84_0300u32, // s_mov_b32 s4, s0
             0xBE85_0380,    // s_mov_b32 s5, 0
             0xF40C_0202,    // s_load_dwordx8 s[8:15], s[4:5], 0x0
-            0xFA00_0000,    // ... its second dword
+            0xFA00_0000,
             0xBF8C_C07F,    // s_waitcnt lgkmcnt(0)
             mimg,
             mimg1,
@@ -439,15 +484,33 @@ mod tests {
         crate::driver::translate_with_registers(&program).map(|(module, _)| module)
     }
 
-    /// The real node test, not the default miss (`victory_shader::bvh_miss`).
-    fn translate_node_test() -> Result<Vec<u8>, crate::Error> {
-        // SAFETY: `nextest` gives each test its own process.
-        unsafe { std::env::set_var("VICTORY_BVH_MISS", "0") };
-        translate()
+    fn translate() -> Result<Vec<u8>, crate::Error> {
+        translate_opcode(0x0e6)
     }
 
-    /// Whether `module` holds the slab test (`NMin` of `GLSL.std.450`): the real node test,
-    /// which reads the node's dwords.
+    fn with_miss<T>(val: Option<&str>, body: impl FnOnce() -> T) -> T {
+        let before = std::env::var_os("VICTORY_BVH_MISS");
+        // SAFETY: tests isolate env changes or run under nextest.
+        unsafe {
+            match val {
+                Some(v) => std::env::set_var("VICTORY_BVH_MISS", v),
+                None => std::env::remove_var("VICTORY_BVH_MISS"),
+            }
+        }
+        let out = body();
+        unsafe {
+            match before {
+                Some(v) => std::env::set_var("VICTORY_BVH_MISS", v),
+                None => std::env::remove_var("VICTORY_BVH_MISS"),
+            }
+        }
+        out
+    }
+
+    fn translate_node_test() -> Result<Vec<u8>, crate::Error> {
+        with_miss(Some("0"), translate)
+    }
+
     fn reads_a_node(module: &[u8]) -> bool {
         parse(module)
             .expect("it parses")
@@ -455,28 +518,27 @@ mod tests {
             .any(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&super::GLSL_NMIN))
     }
 
-    /// Without the switch the instruction is refused, which is what every
-    /// run before this module expected: nothing changes by default.
     #[test]
     fn the_node_test_is_refused_when_switched_off() {
         assert!(node_test_on(), "on by default");
-        // SAFETY: `nextest` gives each test its own process.
+        let before_nt = std::env::var_os("VICTORY_BVH_NODE_TEST");
+        // SAFETY: nextest isolates each test in its own process.
         unsafe { std::env::set_var("VICTORY_BVH_NODE_TEST", "0") };
         let refused = translate_node_test().is_err();
-        let missed = {
-            unsafe { std::env::remove_var("VICTORY_BVH_MISS") };
-            translate()
-        };
-        unsafe { std::env::remove_var("VICTORY_BVH_NODE_TEST") };
+        let missed = with_miss(None, translate);
+        unsafe {
+            match before_nt {
+                Some(v) => std::env::set_var("VICTORY_BVH_NODE_TEST", v),
+                None => std::env::remove_var("VICTORY_BVH_NODE_TEST"),
+            }
+        }
         assert!(refused, "refused with VICTORY_BVH_NODE_TEST=0 VICTORY_BVH_MISS=0");
         assert!(missed.is_ok(), "the default miss needs no node test");
     }
 
-    /// With no BVH built by us (the builder's programs off, the default) the node test is the
-    /// miss: no node is read. The builder on, or `VICTORY_BVH_MISS=0`, reads it again.
     #[test]
     fn the_default_is_the_miss_while_no_bvh_is_built() {
-        // SAFETY: `nextest` gives each test its own process.
+        // SAFETY: nextest gives each test its own process.
         unsafe {
             std::env::remove_var("VICTORY_BVH_MISS");
             std::env::remove_var("VICTORY_BVH_BUILDER");
@@ -491,59 +553,33 @@ mod tests {
         let built = translate().expect("the node test translates");
         unsafe { std::env::remove_var("VICTORY_BVH_BUILDER") };
         assert!(reads_a_node(&built), "with the builder on the node is read");
-        unsafe { std::env::set_var("VICTORY_BVH_MISS", "1") };
-        assert!(!reads_a_node(&translate().unwrap()), "=1 is the miss");
-        unsafe { std::env::set_var("VICTORY_BVH_MISS", "0") };
-        assert!(reads_a_node(&translate().unwrap()), "=0 is the node test");
+        with_miss(Some("1"), || assert!(!reads_a_node(&translate().unwrap()), "=1 is the miss"));
+        with_miss(Some("0"), || assert!(reads_a_node(&translate().unwrap()), "=0 is the node test"));
     }
 
-    /// With the switch on the module is built and `spirv-val` accepts it: the
-    /// test is real SPIR-V, not Rust that merely compiles. It is not run on
-    /// the one-lane interpreter, which has no memory a physical address names.
     #[test]
-    fn the_node_test_is_a_valid_module() {
-        // SAFETY: `nextest` gives each test its own process, so nothing else
-        // reads this variable while it is set.
-        let module = translate_node_test().expect("it translates with VICTORY_BVH_MISS=0");
-        if let Some(error) = super::super::tests::validate(&module) {
-            panic!("the node test is not valid SPIR-V: {error}");
+    fn both_32_and_64_bit_node_tests_validate_without_local_node_array() {
+        for opcode in [0x0e6u32, 0x0e7u32] {
+            let module = with_miss(Some("0"), || translate_opcode(opcode)).expect("translates");
+            if let Some(error) = super::super::tests::validate(&module) {
+                panic!("opcode {opcode:#x} invalid SPIR-V: {error}");
+            }
+            let ops = parse(&module).expect("it parses");
+            assert!(ops.iter().any(|i| i.op == Op::ConvertUToPtr as u32));
+            let has_array_var = ops.iter().any(|i| {
+                if i.op != Op::Variable as u32 || i.operands.get(2) != Some(&(StorageClass::Function as u32)) {
+                    return false;
+                }
+                let ptr_ty = i.operands[0];
+                let pointee = ops.iter().find(|p| p.op == Op::TypePointer as u32 && p.operands[0] == ptr_ty).map(|p| p.operands[2]);
+                pointee.is_some_and(|ty| ops.iter().any(|a| a.op == Op::TypeArray as u32 && a.operands[0] == ty))
+            });
+            assert!(!has_array_var, "node dwords stay in SSA values, not a local array");
+            let unpacks = ops
+                .iter()
+                .filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&62))
+                .count();
+            assert_eq!(unpacks, 12, "box16 unpacks its 12 bound dwords once");
         }
-        // The four dwords the test writes are the instruction's data range.
-        let ops = parse(&module).expect("it parses");
-        assert!(ops.iter().any(|i| i.op == Op::ConvertUToPtr as u32));
-    }
-
-    /// Every constant index into a local array is inside it: the node's 32-bit box bounds end
-    /// at dword 27 (`bvh::boxes32`), and the node array was 26 dwords, so box 3's maximum y
-    /// and z were read past its end (`spirv-val` does not check this).
-    #[test]
-    fn every_node_dword_the_test_reads_is_in_the_node_array() {
-        use std::collections::HashMap;
-        let module = translate_node_test().expect("it translates with VICTORY_BVH_MISS=0");
-        let ops = parse(&module).expect("it parses");
-        let constants: HashMap<u32, u32> =
-            ops.iter().filter(|i| i.op == Op::Constant as u32).map(|i| (i.operands[1], i.operands[2])).collect();
-        let lengths: HashMap<u32, u32> = ops
-            .iter()
-            .filter(|i| i.op == Op::TypeArray as u32)
-            .filter_map(|i| Some((i.operands[0], *constants.get(&i.operands[2])?)))
-            .collect();
-        let pointees: HashMap<u32, u32> =
-            ops.iter().filter(|i| i.op == Op::TypePointer as u32).map(|i| (i.operands[0], i.operands[2])).collect();
-        // Function variables of an array type, with the array's length.
-        let arrays: HashMap<u32, u32> = ops
-            .iter()
-            .filter(|i| i.op == Op::Variable as u32 && i.operands[2] == 7)
-            .filter_map(|i| Some((i.operands[1], *lengths.get(pointees.get(&i.operands[0])?)?)))
-            .collect();
-        let mut checked = 0;
-        for i in ops.iter().filter(|i| i.op == Op::AccessChain as u32) {
-            let (Some(&length), Some(&index)) = (arrays.get(&i.operands[2]), i.operands.get(3).and_then(|k| constants.get(k))) else {
-                continue;
-            };
-            assert!(index < length, "%{} reads element {index} of a {length}-element local array", i.operands[1]);
-            checked += 1;
-        }
-        assert!(checked >= 28, "the node's dwords are read through constant indices ({checked})");
     }
 }
