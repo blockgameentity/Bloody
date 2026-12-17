@@ -211,6 +211,20 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> 
         .flatten()
 }
 
+/// Keep one ownership snapshot for a complete descriptor range walk.
+pub(crate) fn snapshot() -> Option<arc_swap::Guard<Arc<TileMap>>> {
+    (LIVE.load(Relaxed) != 0).then(|| PUBLISHED.load())
+}
+
+/// A tile placement is transient. Saving it as a host import would mask
+/// the backing that becomes current again on eviction.
+pub(crate) fn window_buffer(buffer: u64) -> bool {
+    victory_vulkan::sparse_window::tiles_requested()
+        && crate::record::shared()
+            .and_then(|q| victory_vulkan::sparse_window::buffer_info(q.device()))
+            .is_some_and(|(b, ..)| b == buffer)
+}
+
 /// Contiguous GPU-accessible room from `address` in tile-backed sparse VRAM.
 pub(crate) fn device_room(address: u64) -> Option<u64> {
     if !enabled() {
@@ -359,6 +373,35 @@ pub(crate) fn host_gap_for(address: u64, lo: u64, hi: u64) -> Option<(u64, u64)>
     host_gaps(lo, hi).into_iter().find(|&(a, b)| address >= a && address < b)
 }
 
+/// A descriptor has a single base address. A sparse prefix followed by an
+/// unrelated host address (or vice versa) would drop everything past the seam.
+pub(crate) fn whole_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    victory_vulkan::sparse_window::tiles_requested()
+        && *ON.get_or_init(|| !std::env::var_os("VICTORY_VRAM_TILES_WHOLE").is_some_and(|v| v == "0"))
+}
+
+fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
+    map.owns_any(start, len) && map.device_room(start).is_none_or(|room| room < len)
+}
+
+static MIXED: AtomicU64 = AtomicU64::new(0);
+
+/// Keep a mixed view together in host memory if even the joined device range
+/// is too short. Both wholly tiled and wholly host views stay on their fast path.
+pub(crate) fn keep_whole(start: u64, len: u64) {
+    if !whole_views() || len == 0 || len > MAX_ENSURE_SPAN || LIVE.load(Relaxed) == 0 {
+        return;
+    }
+    if !mixed(&PUBLISHED.load(), start, len)
+        || crate::resource::device_room(start).is_some_and(|room| room >= len)
+    {
+        return;
+    }
+    MIXED.fetch_add(1, Relaxed);
+    exclude_host_range(start, len);
+}
+
 /// Inclusive first and last pages for a nonempty host-only range. An
 /// unaligned table or mip can cover one more tile than its size suggests.
 pub(crate) fn host_pages(start: u64, len: u64) -> (u64, u64) {
@@ -372,7 +415,14 @@ pub(crate) fn exclude_host_range(start: u64, len: u64) {
     if !victory_vulkan::sparse_window::tiles_requested() || len == 0 {
         return;
     }
-    sync::exclude_host_range(start, len);
+    // The registry bounds each walk to 64 MiB. A single view can be larger.
+    let mut at = start;
+    let end = start.saturating_add(len.min(MAX_ENSURE_SPAN));
+    while at < end {
+        let bytes = (end - at).min(64 << 20);
+        sync::exclude_host_range(at, bytes);
+        at += bytes;
+    }
 }
 
 /// Ensures any `PROT_NONE` tiles overlapping `[start, start + len)` are snapshotted to `PROT_READ`
@@ -428,6 +478,7 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
 
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
+    out.push(("vram_tiles.mixed_views".into(), MIXED.load(Relaxed)));
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));
@@ -454,6 +505,20 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_views_include_both_seam_directions_and_interior_islands() {
+        let p = GRANULE;
+        let map = TileMap::build([(p, true), (2 * p, false), (4 * p, true)].into_iter(), 0, 0, 8 * p);
+        assert!(!mixed(&map, 0, p));
+        assert!(!mixed(&map, p, 2 * p));
+        assert!(!mixed(&map, p + 77, 2 * p - 77));
+        assert!(mixed(&map, p - 1, 2));
+        assert!(mixed(&map, 3 * p - 1, 2));
+        assert!(mixed(&map, 0, 4 * p));
+        assert!(mixed(&map, p, 4 * p));
+        assert!(!mixed(&map, 0, 0));
+    }
 
     #[test]
     fn host_range_memo_distinguishes_a_straddling_table_or_mip() {

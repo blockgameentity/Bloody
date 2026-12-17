@@ -119,7 +119,9 @@ pub(super) fn wants(address: u64, size: u64) -> Fill {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    if crate::devmem::pool::contains(address) && crate::phys::vram::config().is_ok() {
+    if crate::devmem::pool::contains(address) && crate::phys::vram::config().is_ok()
+        && (!crate::phys::vram_tiles::whole_views() || crate::phys::vram_tiles::owns(address, size))
+    {
         // Served from VRAM: `vram_grow` / `span_pool` own it.
         if super::device_room(address).is_none_or(|r| r < size) {
             SKIP_POOL.fetch_add(1, Relaxed);

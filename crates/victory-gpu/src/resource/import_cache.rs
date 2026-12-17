@@ -49,6 +49,8 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
         && l.imports_gen == imports_gen
         && l.start <= address
         && address.saturating_add(byte_size) <= l.end
+        // Promotion changes ownership without writing IMPORTS.
+        && !crate::phys::vram_tiles::owns(address, byte_size.max(1))
     {
         return l.device + (address - l.start);
     }

@@ -298,6 +298,7 @@ pub(crate) struct AllocationInfo {
 mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
+mod room;
 #[path = "resource/span_fail.rs"]
 mod span_fail;
 #[path = "resource/span_pool.rs"]
@@ -1363,6 +1364,9 @@ pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
 /// `va_lo..va_hi` are at `into` in the chunk's buffer. Nothing is held here: the
 /// chunk outlives every remap, and a remap only removes this entry.
 pub(crate) fn hold_chunk(place: &crate::phys::Place) {
+    if crate::phys::vram_tiles::window_buffer(place.buffer) {
+        return;
+    }
     // A window over part of another import keeps that import's tail right and its
     // memory held; slots stamped from what the window moved are stamped again.
     let (moved, orphans) = {
@@ -1401,61 +1405,8 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
-    let mut at = address;
-    let mut dev_at: Option<u64> = None;
-    let mut prev_buf: Option<u64> = None;
-    let mut seen_any = false;
-    let all = IMPORTS.read();
-    for _ in 0..256 {
-        if let (Some(tile_room), Some(tile_dev)) = (
-            crate::phys::vram_tiles::device_room(at),
-            crate::phys::vram_tiles::device_address_of(at),
-        ) {
-            if tile_room == 0 {
-                break;
-            }
-            if let Some(d) = dev_at
-                && d != tile_dev
-            {
-                break;
-            }
-            seen_any = true;
-            dev_at = Some(tile_dev.wrapping_add(tile_room));
-            prev_buf = None;
-            at = at.saturating_add(tile_room);
-            continue;
-        }
-        if let Some((next, &(b, d, _))) = all.get_key_value(&at) {
-            let seg_dev = d + (at - next.start);
-            let seg_len = next.end - at;
-            if seg_len == 0 {
-                break;
-            }
-            if let Some(exp) = dev_at {
-                let buf_ok = prev_buf.is_none_or(|pb| pb == b) || room_join_buffers();
-                if seg_dev != exp || !buf_ok {
-                    break;
-                }
-            }
-            seen_any = true;
-            dev_at = Some(seg_dev.wrapping_add(seg_len));
-            prev_buf = Some(b);
-            at = next.end;
-            continue;
-        }
-        break;
-    }
-    seen_any.then(|| at - address)
-}
-
-/// `VICTORY_ROOM_JOIN=0`: only windows of one buffer join (the old rule). Default: windows of
-/// *different* buffers whose device addresses continue join too. The guard table merges device
-/// ranges whatever buffer they name (`sanitize::ImportTable`) and the device address space is
-/// flat, so such a seam is no seam: under `VICTORY_SPARSE_WINDOW` every window is `K + va - origin`
-/// and consecutive title ranges are device-contiguous across chunk buffers too.
-fn room_join_buffers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_JOIN").is_some_and(|v| v == "0"))
+    let tiles = crate::phys::vram_tiles::snapshot();
+    room::contiguous(address, &IMPORTS.read(), tiles.as_deref().map(|map| map.as_ref()))
 }
 
 /// What lies at the end of a view's device-contiguous room ([`room_end`]).
@@ -1883,6 +1834,7 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    crate::phys::vram_tiles::keep_whole(address, byte_size);
     let mut fill = None;
     if byte_size < MIN_SPAN_IMPORT {
         match stamp_fill::wants(address, byte_size) {

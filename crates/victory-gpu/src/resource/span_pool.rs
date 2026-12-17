@@ -36,7 +36,10 @@ pub(crate) fn skip(address: u64, start: u64, end: u64) -> bool {
     }
     let touches_pool = |a: u64| crate::devmem::pool::contains(a);
     let pool_vram = (touches_pool(address) || touches_pool(start) || touches_pool(end.saturating_sub(1)))
-        && crate::phys::vram::config().is_ok();
+        && crate::phys::vram::config().is_ok()
+        // Under tile promotion, the protected check below names the resident
+        // pages precisely. Pool reservation alone does not mean VRAM ownership.
+        && !crate::phys::vram_tiles::whole_views();
     let protected = crate::phys::vram::owns(start, end.saturating_sub(start));
     // A seamed view whose chunks `VICTORY_VRAM_SEAM` marked or demoted to the host is plain host
     // memory: the span import is how the view becomes one device range (b38d: demote alone did not
