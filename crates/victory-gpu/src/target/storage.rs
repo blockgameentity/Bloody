@@ -138,14 +138,7 @@ pub(crate) fn storage_view(
         TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
     };
     if !img.supports_storage() {
-        if !shape.is_plain() {
-            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(resource = format_args!("{key:#x}"), view_dxgi, ?shape, "a UAV of a depth image with a non-plain shape: no twin, no slot");
-            }
-            return None;
-        }
-        return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
+        return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);
     }
     if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
         prepare_committed_storage_bind(ptr as u64, key);
@@ -197,10 +190,7 @@ pub(crate) fn storage_placed_view(
         TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
     };
     if !img.supports_storage() {
-        if !shape.is_plain() {
-            return None;
-        }
-        return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
+        return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);
     }
     crate::hazard::note_bind(crate::hazard::Side::Storage, key, addr, desc, "uav_placed");
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {

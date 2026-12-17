@@ -161,7 +161,24 @@ fn twin_records(
         mode: twin.mode,
         views: [twin.read_view.raw(), twin.storage_float_view.raw(), twin.storage_uint_view.raw()],
     };
-    if let Some((image, mine)) = parts.records(images, views) {
+    if let Some((image, mut mine)) = parts.records(images, views) {
+        if image.layers > 1 {
+            for rec in &mut mine[1..] {
+                rec.role = "depth-twin-array".into();
+                rec.layers = image.layers;
+            }
+            for (i, (read, dst)) in twin.slices.iter().enumerate() {
+                let base_layer = i as u32 + 1;
+                let mut src = victory_vulkan::capture::twins::twin_view(read.raw(), image.handle, mine[0].format);
+                src.base_layer = base_layer;
+                src.role = "depth-twin-slice".into();
+                out_views.push(src);
+                out_views.push(ViewRec {
+                    handle: dst.raw(), image: depth, base_layer, layers: 1, mips: 1,
+                    role: "depth-twin-attachment".into(), ..Default::default()
+                });
+            }
+        }
         out_images.push(image);
         out_views.extend(mine);
     }

@@ -19,6 +19,7 @@ use victory_vulkan::image::{Image, ImageView};
 use victory_vulkan::stream::handles;
 
 use super::{TARGETS, This};
+use victory_vulkan::view_shape::{ImageKind, ViewShape};
 
 /// Fast lock-free/RwLock registry of `Target` keys that currently own a
 /// [`DepthUavTwin`], so barrier recording avoids locking `TARGETS` unless a
@@ -90,6 +91,8 @@ pub(super) fn unregister_depth_uav_twin(key: usize) {
 pub(crate) struct DepthUavTwin {
     pub(crate) image: std::sync::Arc<Image>,
     pub(crate) read_view: ImageView,
+    /// Per-layer (sampled colour, depth attachment) pairs after layer zero.
+    pub(crate) slices: Vec<(ImageView, ImageView)>,
     pub(crate) storage_float_view: ImageView,
     pub(crate) storage_uint_view: ImageView,
     pub(crate) mode: DepthCopyMode,
@@ -122,6 +125,18 @@ fn select_storage_view(twin: &DepthUavTwin, view_dxgi: u32) -> u64 {
     }
 }
 
+/// The barrier names the whole resource. Copying an unwritten slice would
+/// destroy its depth, so only support a single full-array 2D UAV at mip zero.
+fn full_array(shape: ViewShape, layers: u32, mip: u32, mips: u32, stencil: bool) -> bool {
+    !stencil && layers > 1 && mip == 0 && mips == 1 && shape.layers == layers
+        && shape.first_layer == 0 && shape.fits(ImageKind::D2, layers)
+}
+
+fn depth_arrays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DEPTH_ARRAY_TWIN").is_ok_and(|v| v == "1"))
+}
+
 /// Lazily creates (if absent) and returns a `STORAGE_IMAGE` `VkImageView` raw
 /// handle on the companion depth-plane twin of `key`, or `None` if `img` is not
 /// a supported 2D depth image or `view_dxgi` targets stencil.
@@ -130,11 +145,25 @@ pub(super) fn storage_view_for_depth(
     key: usize,
     img: &Image,
     view_dxgi: u32,
+    first: u32,
+    shape: ViewShape,
 ) -> Option<u64> {
     if !img.is_depth() {
         return None;
     }
     let stencil = is_stencil_uav(view_dxgi);
+    let d = img.description();
+    if !shape.is_plain() || d.array_layers() != 1 {
+        if !depth_arrays() || !full_array(shape, d.array_layers(), first, d.mip_levels(), stencil) {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(n, resource = format_args!("{key:#x}"), view_dxgi, ?shape, ?d, first,
+                    "a UAV of a depth image with a non-plain shape: no twin, no slot");
+            }
+            return None;
+        }
+    }
     if stencil && !stencil_twins_on(img) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
@@ -203,7 +232,26 @@ pub(super) fn storage_view_for_depth(
                 return None;
             }
         };
+    let mut slices = Vec::new();
+    for layer in 1..twin_desc.layers {
+        let range = twin_img.whole().base_array_layer(layer).layer_count(1);
+        let source = ImageView::with_range(device, &twin_img, range, mode.twin_view_formats().0);
+        let dest = ImageView::of_subresource(device, img, 0, layer, false);
+        match (source, dest) {
+            (Ok(src), Ok(dst)) => slices.push((src, dst)),
+            (src, dst) => {
+                tracing::warn!(layer, src = ?src.err(), dst = ?dst.err(), "depth twin slice view failed");
+                return None;
+            }
+        }
+    }
+    if !slices.is_empty() {
+        for handle in [twin_img.handle(), img.handle()] {
+            victory_vulkan::target_layout::widen_barriers(handle, 1, twin_desc.layers);
+        }
+    }
     let candidate = DepthUavTwin {
+        slices,
         image: twin_img,
         read_view,
         storage_float_view,
@@ -226,6 +274,7 @@ pub(super) fn storage_view_for_depth(
             key = format_args!("{key:#x}"),
             width = twin_desc.width,
             height = twin_desc.height,
+            layers = twin_desc.layers,
             depth_format = ?img.description().format,
             twin_format = ?twin_desc.format,
             ?mode,
@@ -245,23 +294,28 @@ pub(crate) fn depth_uav_twin_copy(resource: This) -> Vec<DepthCopy> {
     TARGETS
         .with_ref(resource as usize, |target| {
             let d = target.image.description();
-            if d.mip_levels() != 1 || d.array_layers() != 1 {
+            if d.mip_levels() != 1 {
                 return Vec::new();
             }
             [target.depth_uav_twin.as_ref(), target.stencil_uav_twin.as_ref()]
                 .into_iter()
                 .flatten()
-                .map(|twin| DepthCopy {
-                    src_image: handles::image(twin.image.raw()),
-                    src_view: handles::image_view(twin.read_view.raw()),
-                    src_format: handles::format(twin.image.format_bits()),
-                    dst_image: handles::image(target.image.raw()),
-                    dst_view: handles::image_view(target.view.raw()),
-                    dst_format: handles::format(target.image.format_bits()),
-                    src_offset: (0, 0),
-                    dst_offset: (0, 0),
-                    extent: (d.width, d.height),
-                    mode: twin.mode,
+                .filter(|t| t.slices.len() + 1 == d.array_layers() as usize)
+                .flat_map(|twin| {
+                    let views = std::iter::once((&twin.read_view, &target.view))
+                        .chain(twin.slices.iter().map(|(src, dst)| (src, dst)));
+                    views.map(move |(src, dst)| DepthCopy {
+                        src_image: handles::image(twin.image.raw()),
+                        src_view: handles::image_view(src.raw()),
+                        src_format: handles::format(twin.image.format_bits()),
+                        dst_image: handles::image(target.image.raw()),
+                        dst_view: handles::image_view(dst.raw()),
+                        dst_format: handles::format(target.image.format_bits()),
+                        src_offset: (0, 0),
+                        dst_offset: (0, 0),
+                        extent: (d.width, d.height),
+                        mode: twin.mode,
+                    })
                 })
                 .collect()
         })
@@ -349,10 +403,32 @@ pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32;
         n,
         what,
         resource = format_args!("{:#x}", resource as usize),
+        layers = copies.len(),
         extent = ?copy.map(|c| c.extent),
         dst_format = ?copy.map(|c| c.dst_format),
         words = format_args!("{words:x?}"),
         ended,
         "a barrier names a depth resource with a UAV twin"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_vulkan::pipeline::IMAGE_DIM_2D_ARRAY;
+
+    #[test]
+    fn depth_array_requires_one_complete_depth_plane() {
+        for layers in [3, 6] {
+            let full = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers, swizzle: 0 };
+            assert!(full_array(full, layers, 0, 1, false));
+            assert!(!full_array(full, layers, 1, 1, false));
+            assert!(!full_array(full, layers, 0, 2, false));
+            assert!(!full_array(full, layers, 0, 1, true));
+            assert!(!full_array(full, layers - 1, 0, 1, false));
+            assert!(!full_array(ViewShape { first_layer: 1, ..full }, layers, 0, 1, false));
+            assert!(!full_array(ViewShape { layers: 1, ..full }, layers, 0, 1, false));
+            assert!(!full_array(ViewShape::PLAIN, layers, 0, 1, false));
+        }
+    }
 }

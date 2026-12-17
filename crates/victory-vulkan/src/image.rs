@@ -313,7 +313,7 @@ impl Image {
             height: self.description.height,
             depth: 1,
             mips: 1,
-            layers: 1,
+            layers: self.description.array_layers(),
             usage: vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_DST

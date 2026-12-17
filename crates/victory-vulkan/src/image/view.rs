@@ -165,8 +165,15 @@ impl ImageView {
         let (read_fmt, float_fmt, uint_fmt) = mode.twin_view_formats();
         let range = twin.whole();
         let read_view = Self::with_range(device, twin, range, read_fmt)?;
-        let storage_float = Self::with_range(device, twin, range, float_fmt)?;
-        let storage_uint = Self::with_range(device, twin, range, uint_fmt)?;
+        let storage = |format| {
+            if range.layer_count == 1 {
+                Self::with_range(device, twin, range, format)
+            } else {
+                Self::shaped(device, twin, vk::ImageViewType::TYPE_2D_ARRAY, range, format, Default::default(), None)
+            }
+        };
+        let storage_float = storage(float_fmt)?;
+        let storage_uint = storage(uint_fmt)?;
         Ok((read_view, storage_float, storage_uint))
     }
 

@@ -46,6 +46,23 @@ pub fn image(device: &Device, rec: &ImageRec) -> Result<Image, String> {
 /// The view a record describes, of `image`.
 pub fn view(device: &Device, image: &Image, rec: &ViewRec) -> Result<ImageView, String> {
     match rec.role.as_str() {
+        "depth-twin-array" | "depth-twin-slice" | "depth-twin-attachment" => {
+            let d = image.description();
+            let array = rec.role == "depth-twin-array";
+            if !d.is_2d() || d.mip_levels() != 1 || rec.layers == 0
+                || rec.base_layer.saturating_add(rec.layers) > d.array_layers()
+                || (!array && rec.layers != 1)
+            {
+                return Err(format!("invalid depth twin range for view {:#x}", rec.handle));
+            }
+            crate::target_layout::widen_barriers(image.handle(), 1, d.array_layers());
+            if rec.role == "depth-twin-attachment" {
+                return ImageView::of_subresource(device, image, 0, rec.base_layer, false);
+            }
+            let range = image.whole().base_array_layer(rec.base_layer).layer_count(rec.layers);
+            let ty = if array { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+            ImageView::shaped(device, image, ty, range, vk::Format::from_raw(rec.format), Default::default(), None)
+        }
         "whole" => ImageView::new(device, image, image.aspects()),
         "depth" => ImageView::depth_only(device, image),
         "stencil" => ImageView::stencil_only(device, image),
