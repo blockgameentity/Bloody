@@ -111,9 +111,10 @@ the binary (bytes freed after the call), a miss compiles with `CAPTURE_DATA`, ex
 pre-raster/fragment parts and LTO relinks go through it; vertex-input/output parts (no shader) and fast links do not.
 The driver id hashes driver UUID, `pipelineCacheUUID`, vendor/device/driver version and the enabled extensions; a new
 driver sweeps the old directory. Not on NVIDIA: the extension's global key (`vkGetPipelineKeyKHR(NULL)`) corrupts the
-heap on 620.73.04 (device test, 3/3 crashes; `VICTORY_PIPELINE_BINARY_GLOBAL_KEY=1` asks anyway). Warm indexes are
-`warm-built.binary.idx` / `warm-spirv.binary.idx`, keyed to `binaries/store.id`; a private cache dir gets the shared
-store hard-linked. Counters `pipeline_binary.*` (hits, misses, published, corrupt, import/capture/export failures,
+heap on 620.73.04 (device test, 3/3 crashes, `VICTORY_PIPELINE_BINARY_GLOBAL_KEY=1` asks anyway). The harness checks
+`warm-built.binary.idx` against `binaries/store.id`. Each device configuration keeps its own `warm-spirv.binary.idx`
+beside its binaries and `driver.id`, so switching sparse binding preserves both sets of compiled pipelines.
+A private cache dir gets the shared store hard-linked. Counters `pipeline_binary.*` (hits, misses, published, corrupt, import/capture/export failures,
 bytes, us) and a `footprint` line. Expected: row 1's 3-4.9 GB of driver-held cache gone; resident cost is only the
 live pipelines. **Fallback** (no extension, e.g. older Pascal drivers): the cache path; an opaque cache cannot be
 pruned entry by entry, so `VICTORY_PIPELINE_CACHE_ROTATE_MIB=<n>` (off) retires a file past n MiB at the next open

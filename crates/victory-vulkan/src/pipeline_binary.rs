@@ -169,6 +169,13 @@ pub fn active(device: &Device) -> bool {
     shared(device).is_some()
 }
 
+/// Keep offline build records alongside the binaries they describe. Opening
+/// the store here selects the actual device variant before consulting any index.
+pub fn active_directory(device: &Device) -> Option<PathBuf> {
+    let active = shared(device)?;
+    Some(active.store.root().join(active.driver.to_hex()))
+}
+
 fn shared(device: &Device) -> Option<&'static Shared> {
     SHARED
         .get_or_init(|| {

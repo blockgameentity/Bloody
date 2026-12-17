@@ -131,6 +131,9 @@ fn a_compute_pipeline_is_captured_once_then_made_from_its_binary() {
 /// The one `.bin` file under `dir`.
 fn walk(dir: &Path) -> PathBuf {
     for sub in std::fs::read_dir(dir).unwrap().flatten() {
+        if !sub.file_type().unwrap().is_dir() {
+            continue;
+        }
         for f in std::fs::read_dir(sub.path()).unwrap().flatten() {
             if f.path().extension().is_some_and(|e| e == "bin") {
                 return f.path();

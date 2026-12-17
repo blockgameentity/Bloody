@@ -163,7 +163,18 @@ pub fn entry_key(
 /// moved with every save, so any grown cache threw the whole index away and
 /// every warm logged `unchanged=0`.
 pub fn identity(dir: &Path) -> String {
-    victory_vulkan::cache_identity::identity_in(dir, victory_vulkan::pipeline_binary::binary_wanted())
+    if victory_vulkan::pipeline_binary::binary_wanted() {
+        return binary_identity(dir);
+    }
+    victory_vulkan::cache_identity::identity(dir)
+}
+
+fn binary_identity(dir: &Path) -> String {
+    // The global store.id tracks the last process to activate a variant,
+    // which can change during a warm. Neither component below depends on it.
+    let variant = dir.file_name().unwrap_or_default().to_string_lossy();
+    let family = victory_vulkan::cache_identity::file_identity(&dir.join("driver.id"));
+    format!("{family} variant={variant} store=binary")
 }
 
 /// Same files, same stable headers, no file shorter than when the index was written.
@@ -203,6 +214,10 @@ pub fn save(dir: &Path, done: &HashSet<String>) -> std::io::Result<()> {
 
 /// Where the index lives for the run's cache dir.
 pub fn dir() -> Option<PathBuf> {
+    if victory_vulkan::pipeline_binary::binary_wanted() {
+        let queue = crate::record::shared()?;
+        return victory_vulkan::pipeline_binary::active_directory(queue.device());
+    }
     super::vk_cache::directory()
 }
 
@@ -331,6 +346,24 @@ mod tests {
         let via_entry = entry_key(&e, &c, "t1", |_, c| Some((vec![c[0], 1], vec![3]))).unwrap().unwrap();
         assert_eq!(compute_key(&[5, 1], vec![3]), via_entry);
         assert_ne!(compute_key(&[5, 2], vec![3]), via_entry);
+    }
+
+    #[test]
+    fn binary_indexes_are_local_to_the_activated_variant() {
+        let root = std::env::temp_dir().join(format!("warm-variant-{}", std::process::id()));
+        let plain = root.join("plain");
+        let sparse = root.join("sparse");
+        for dir in [&plain, &sparse] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("driver.id"), "same-family").unwrap();
+        }
+        let id = binary_identity(&plain);
+        std::fs::write(root.join("store.id"), "sparse").unwrap();
+        assert_eq!(id, binary_identity(&plain));
+        assert!(!identity_holds(&id, &binary_identity(&sparse)));
+        std::fs::write(plain.join("driver.id"), "new-family").unwrap();
+        assert!(!identity_holds(&id, &binary_identity(&plain)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
