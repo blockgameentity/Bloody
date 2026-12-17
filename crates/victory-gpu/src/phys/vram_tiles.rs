@@ -13,6 +13,8 @@
 
 #[path = "vram_tiles_batch.rs"]
 mod batch;
+#[path = "vram_tiles_punch.rs"]
+mod punch;
 #[path = "vram_tiles_sync.rs"]
 mod sync;
 
@@ -41,9 +43,12 @@ pub(super) struct TileState {
     pub(super) fd: Arc<Held>,
     pub(super) ready: super::vram_ready::Ready,
     pub(super) dead: AtomicBool,
+    // Sticky across snapshots and removal of the last pool alias.
+    pub(super) gpu_writable: AtomicBool,
+    pub(super) upload_failed: AtomicBool,
     pub(super) punched: AtomicBool,
     pub(super) gate: Mutex<()>,
-    pub(super) used: AtomicU64,
+    pub(super) snapshot_started: AtomicBool,
 }
 
 pub(super) struct TileLease {

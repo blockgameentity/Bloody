@@ -2,20 +2,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
 use parking_lot::Mutex;
 use victory_devmem::GRANULE;
-use victory_devmem::vram::{Mover as _, upload_segments};
+use victory_devmem::vram::upload_segments;
 use victory_devmem::vram_tiles::PageKey;
 use victory_vulkan::sparse_window::slabs::{BatchTileUpload, TILE_SIZE};
 
 use super::super::vram::{BACKING_VIEWS, config};
-use super::super::vram_host::{Mover, data_ranges, forget, protect, protect_read, unprotect};
+use super::super::vram_host::{data_ranges, protect, protect_read, unprotect};
 use super::super::vram_sparse::order_mark;
 use super::{
-    ALIAS_BINDS, EVICTED, MAKE, MAX_ENSURE_SPAN, POOL, PROMOTED, READBACK_BYTES, REG,
-    TileLease, TileState, UPLOAD_BYTES, publish, slab_pool, start_tick, sync, tiles_budget,
+    ALIAS_BINDS, EVICTED, MAKE, MAX_ENSURE_SPAN, POOL, PROMOTED, REG,
+    TileLease, TileState, UPLOAD_BYTES, publish, slab_pool, start_tick, tiles_budget,
     win_info,
 };
 use crate::devmem::backing::Held;
@@ -85,13 +85,15 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
         let mut reg = REG.lock();
         while va < end_va && cands.len() < BATCH_TILES {
             let off = run.offset + (va - run.va);
-            let page_start = (off / GRANULE) * GRANULE;
+            if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
+                break;
+            }
+            let page_start = off;
             let key: PageKey = (run.backing, page_start / GRANULE);
             if let Some(e) = reg.get_mut(key) {
                 e.last_use = now;
                 let existing = e.tile.clone();
                 let is_prot_none = e.prot_none;
-                existing.used.store(now, Relaxed);
                 if existing.ready.is_pending() {
                     wait_tile = Some(existing);
                     break;
@@ -102,6 +104,9 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
                     && !reg.is_va_excluded(va)
                     && reg.add_alias(key, va)
                 {
+                    if crate::devmem::pool::contains(va) {
+                        existing.gpu_writable.store(true, SeqCst);
+                    }
                     alias_adds.push((key, va, existing, is_prot_none));
                 }
                 va += GRANULE;
@@ -119,9 +124,9 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
             let mut alias_vas = Vec::with_capacity(views.len());
             let mut all_valid = true;
             let mut prot_none = false;
-            for &(v_va, v_len, _) in &views {
+            for &(v_va, v_len, v_off) in &views {
                 let va_p = v_va & !(GRANULE - 1);
-                if v_len < GRANULE
+                if v_len != GRANULE || v_va != va_p || v_off != page_start
                     || !geom.contains_range(va_p, GRANULE)
                     || in_heap(va_p)
                     || reg.is_va_excluded(va_p)
@@ -134,7 +139,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
                 }
                 alias_vas.push(va_p);
             }
-            if !all_valid || alias_vas.is_empty() {
+            if !all_valid || !alias_vas.contains(&va) {
                 reg.mark_host(key);
                 va += GRANULE;
                 continue;
@@ -190,17 +195,18 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
     }
 
     // Evict cold tiles synchronously if we would exceed `tiles_budget()` or driver VRAM budget.
-    ensure_budget_for(cands.len());
+    let room = ensure_budget_for(cands.len(), pool);
 
     // Wait for any already-pending tile we might have skipped? Handled above; allocate slots now.
     let mut created: Vec<(Candidate, Arc<TileState>, Vec<u64>)> = Vec::with_capacity(cands.len());
     let mut failed_protect: Vec<Arc<TileState>> = Vec::new();
     {
         let mut reg = REG.lock();
-        for cand in cands {
+        reg.tick = now;
+        for cand in cands.into_iter().take(room) {
             if reg.get(cand.key).is_some()
                 || reg.is_host(cand.key)
-                || cand.alias_vas.iter().any(|&v| reg.is_va_excluded(v))
+                || cand.alias_vas.iter().any(|&v| reg.is_va_excluded(v) || reg.owner(v).is_some())
             {
                 continue;
             }
@@ -213,9 +219,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
                 fd: cand.fd_ref.clone(),
                 ready: super::super::vram_ready::Ready::pending(),
                 dead: AtomicBool::new(false),
+                gpu_writable: AtomicBool::new(cand.prot_none),
+                upload_failed: AtomicBool::new(false),
                 punched: AtomicBool::new(false),
                 gate: Mutex::new(()),
-                used: AtomicU64::new(now),
+                snapshot_started: AtomicBool::new(false),
             });
             let added = reg.insert_tile(cand.key, tile.clone(), &cand.alias_vas, cand.prot_none);
             let ranges: Vec<(u64, u64)> = added.iter().map(|&a| (a, GRANULE)).collect();
@@ -225,16 +233,16 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
                 protect_read(&ranges)
             };
             if prot_res.is_err() {
-                if let Some((_, aliases)) = reg.demote_page(cand.key, true, false) {
-                    let forget_ranges: Vec<(u64, u64)> = aliases.into_iter().map(|a| (a, GRANULE)).collect();
-                    forget(&forget_ranges);
-                }
+                // Protection helpers already rolled back trap counts.
+                reg.demote_page(cand.key, true, false);
                 tile.ready.set(false);
                 failed_protect.push(tile);
                 continue;
             }
             created.push((cand, tile, added));
         }
+        // A backing writer must wait for even the first pending upload.
+        super::LIVE.store(reg.len() as u64, Relaxed);
     }
     for bad in failed_protect {
         pool.free_tile(bad.slot.slab_id, bad.slot.slot_idx);
@@ -256,8 +264,8 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
         }
         let page = cand.page_start & !4095;
         let Some(view) = crate::phys::map_view(fd_raw, page, (cand.page_start - page) + TILE_SIZE, 4096) else {
-            uploads.push(BatchTileUpload { slot: tile.slot, data: None });
-            continue;
+            // A mapping failure is not proof of a hole. Roll back the batch.
+            break;
         };
         let ptr = unsafe { view.ptr.add((cand.page_start - page) as usize) };
         views_keep.push(view);
@@ -267,10 +275,10 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
         copied_bytes += segs.iter().map(|&(_, n)| n).sum::<u64>();
     }
 
-    let upload_res = pool.init_tiles_batch(q.device(), &uploads);
+    let uploaded = uploads.len() == created.len() && pool.init_tiles_batch(q.device(), &uploads).is_ok();
     drop(views_keep);
 
-    if upload_res.is_err() {
+    if !uploaded {
         let mut to_free = Vec::with_capacity(created.len());
         {
             let mut reg = REG.lock();
@@ -312,7 +320,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
                     ALIAS_BINDS.fetch_add(1, Relaxed);
                 }
                 PROMOTED.fetch_add(1, Relaxed);
-                if cand.prot_none {
+                if cand.prot_none && super::super::vram_punch::tiles_punch_enabled() {
                     punch_list.push((cand.key, tile.clone()));
                 }
             }
@@ -323,86 +331,63 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> u64
     for (_, tile, _) in created {
         tile.ready.set(true);
     }
-    if super::super::vram_punch::tiles_punch_enabled() {
-        for (key, tile) in punch_list {
-            sync::try_punch_tile(key, &tile);
-        }
-    }
+    super::punch::punch_tiles(&punch_list);
     walked
 }
 
-fn ensure_budget_for(want_tiles: usize) {
-    let budget = tiles_budget();
-    let max_tiles = (budget / GRANULE) as usize;
+fn ensure_budget_for(want: usize, pool: &victory_vulkan::sparse_window::slabs::TileSlabPool) -> usize {
     let margin = config().map_or(8, |c| c.pressure_margin_pct);
     victory_vulkan::budget::refresh();
-    let drv_need = if victory_vulkan::budget::current()
-        .is_some_and(|s| s.exact && victory_devmem::vram::under_pressure(s.budget, s.usage, margin))
-    {
-        want_tiles
-    } else {
-        0
-    };
-    let need = {
-        let reg = REG.lock();
-        let over_cap = (reg.len() + want_tiles).saturating_sub(max_tiles);
-        over_cap.max(drv_need)
-    };
-    if need > 0 {
-        evict_coldest(need.min(BATCH_TILES));
+    let pressure = victory_vulkan::budget::current()
+        .is_some_and(|s| s.exact && victory_devmem::vram::under_pressure(s.budget, s.usage, margin));
+    let room = pool.available_tiles(tiles_budget(), pressure);
+    if room < want {
+        // Do not repeatedly evict a batch for the same outstanding leases.
+        let retiring = pool.stats().1.saturating_sub(REG.lock().len());
+        if retiring < want - room {
+            evict_coldest(want - room - retiring);
+        }
+        return pool.available_tiles(tiles_budget(), pressure);
     }
+    room
 }
 
 pub(super) fn evict_coldest(count: usize) {
     let Some(pool) = POOL.get().cloned() else { return };
-    let victims: Vec<(PageKey, Arc<TileState>, Vec<u64>, bool)> = {
-        let mut reg = REG.lock();
-        let keys = reg.coldest_n(count, &|t| t.ready.is_ready());
-        if keys.is_empty() {
-            return;
+    let mut reg = REG.lock();
+    // Only discard clean host-backed copies. Pool tiles can hold unique GPU
+    // writes even after a snapshot or removal of every alias.
+    let keys = reg.coldest_n(count, &|t| t.ready.is_ready() && !t.gpu_writable.load(SeqCst));
+    let mark = order_mark();
+    let mut retired = Vec::new();
+    for key in keys {
+        let Some(e) = reg.get(key) else { continue };
+        let tile = e.tile.clone();
+        let Some(_gate) = tile.gate.try_lock() else { continue };
+        if e.aliases.iter().any(|&va| crate::devmem::pool::contains(va)) {
+            tile.gpu_writable.store(true, SeqCst);
+            continue;
         }
-        let mark = order_mark();
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some((entry, aliases)) = reg.demote_page(key, false, false) {
-                for &va in &aliases {
-                    victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, entry.tile.slot.memory, mark);
-                }
-                out.push((key, entry.tile, aliases, entry.prot_none));
-            }
-        }
-        publish(&reg);
-        out
-    };
-    if victims.is_empty() {
-        return;
-    }
-    let mut needs_gpu_wait = false;
-    for (_, tile, aliases, prot_none) in &victims {
-        {
-            let _gate = tile.gate.lock();
+        if let Some((_, aliases)) = reg.demote_page(key, false, false) {
             tile.dead.store(true, SeqCst);
-        }
-        if *prot_none || aliases.iter().any(|&va| crate::devmem::pool::contains(va)) {
-            needs_gpu_wait = true;
-        }
-    }
-    if needs_gpu_wait {
-        Mover.wait_gpu();
-    }
-    for (key, tile, aliases, prot_none) in victims {
-        if prot_none || aliases.iter().any(|&va| crate::devmem::pool::contains(va)) {
-            if let Ok(written) = sync::readback_tile_to_fd(key, &tile) {
-                READBACK_BYTES.fetch_add(written, Relaxed);
+            for &va in &aliases {
+                victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, tile.slot.memory, mark);
             }
+            let ranges: Vec<_> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
+            unprotect(&ranges);
+            retired.push(TileLease {
+                pool: pool.clone(),
+                slab_id: tile.slot.slab_id,
+                slot_idx: tile.slot.slot_idx,
+            });
         }
-        let ranges: Vec<(u64, u64)> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
-        unprotect(&ranges);
-        EVICTED.fetch_add(1, Relaxed);
-        crate::remap::retire(Box::new(TileLease {
-            pool: pool.clone(),
-            slab_id: tile.slot.slab_id,
-            slot_idx: tile.slot.slot_idx,
-        }));
+    }
+    if !retired.is_empty() {
+        publish(&reg);
+    }
+    drop(reg);
+    EVICTED.fetch_add(retired.len() as u64, Relaxed);
+    for lease in retired {
+        crate::remap::retire(Box::new(lease));
     }
 }

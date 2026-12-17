@@ -156,6 +156,12 @@ pub struct TileSlabPool {
 unsafe impl Send for TileSlabPool {}
 unsafe impl Sync for TileSlabPool {}
 
+fn available_slots(budget: u64, pressure: bool, allocated: usize, occupied: usize) -> usize {
+    let slabs = (budget / SLAB_SIZE) as usize;
+    let limit = if pressure { slabs.min(allocated) } else { slabs };
+    (limit * TILES_PER_SLAB).saturating_sub(occupied)
+}
+
 impl TileSlabPool {
     pub fn new(device: &Device) -> Self {
         Self {
@@ -167,6 +173,16 @@ impl TileSlabPool {
             slabs_freed: std::sync::atomic::AtomicU64::new(0),
             tiles_in_use: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Retired leases still occupy slots until the GPU passes their last use.
+    /// Under driver pressure, only fill holes in existing slabs.
+    pub fn available_tiles(&self, budget: u64, pressure: bool) -> usize {
+        let table = self.table.lock();
+        available_slots(
+            budget, pressure, table.slabs.len(),
+            self.tiles_in_use.load(std::sync::atomic::Ordering::Relaxed) as usize,
+        )
     }
 
     /// Allocates one 64 KiB tile slot in strictly `DEVICE_LOCAL && !HOST_VISIBLE` memory
@@ -349,6 +365,16 @@ impl Drop for TileSlabPool {
 mod tests {
     use super::*;
     use vk::MemoryPropertyFlags as F;
+
+    #[test]
+    fn residency_counts_retired_slots_and_limits_growth_under_pressure() {
+        let cap = 2 * SLAB_SIZE + TILE_SIZE;
+        assert_eq!(available_slots(cap, false, 1, 127), 129);
+        assert_eq!(available_slots(cap, true, 1, 127), 1);
+        assert_eq!(available_slots(cap, true, 0, 0), 0);
+        assert_eq!(available_slots(cap, false, 2, 256), 0);
+        assert_eq!(available_slots(SLAB_SIZE, false, 2, 200), 0);
+    }
 
     fn ty(f: F) -> vk::MemoryType {
         vk::MemoryType { property_flags: f, heap_index: 0 }

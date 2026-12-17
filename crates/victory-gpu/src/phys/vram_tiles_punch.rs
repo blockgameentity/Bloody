@@ -1,0 +1,125 @@
+//! Reclaim duplicate memfd pages in bounded, contiguous runs.
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+
+use victory_devmem::GRANULE;
+use victory_devmem::vram_tiles::PageKey;
+
+use super::super::{CHUNKS, Slot, chunk_geometry, os, vram::BACKING_VIEWS, vram_punch};
+use super::{PUNCH_CALLS, PUNCHED_BYTES, REG, TileState};
+
+fn covered(aliases: &BTreeSet<u64>, views: &[(u64, u64, u64)], offset: u64) -> bool {
+    !aliases.is_empty()
+        && views.len() == aliases.len()
+        && aliases
+            .iter()
+            .zip(views)
+            .all(|(&alias, &(va, len, off))| alias == va && len == GRANULE && off == offset)
+}
+
+pub(super) fn punch_tiles(tiles: &[(PageKey, Arc<TileState>)]) {
+    if tiles.is_empty() || !vram_punch::tiles_punch_enabled() {
+        return;
+    }
+    let Some((chunk, _)) = chunk_geometry() else {
+        return;
+    };
+    let Some(views) = BACKING_VIEWS.get() else {
+        return;
+    };
+    if chunk == 0 {
+        return;
+    }
+    // Both promotion and registry walks yield ascending physical keys. Never
+    // span a skipped page, backing boundary or host import boundary.
+    let mut rest = tiles;
+    while let Some(&((backing, first), _)) = rest.first() {
+        let start = first * GRANULE;
+        let index = start / chunk;
+        let mut n = 1;
+        while n < rest.len()
+            && n < 128
+            && rest[n].0 == (backing, first + n as u64)
+            && (start + n as u64 * GRANULE) / chunk == index
+        {
+            n += 1;
+        }
+        let (batch, tail) = rest.split_at(n);
+        rest = tail;
+        let Some(_writers) = vram_punch::try_write_lock() else {
+            return;
+        };
+        let Some(chunks) = CHUNKS.try_read() else {
+            continue;
+        };
+        if chunks
+            .as_ref()
+            .is_some_and(|m| matches!(m.get(&(backing, index)), Some(Slot::Ready(_))))
+        {
+            continue;
+        }
+        let mut gates = Vec::with_capacity(n);
+        let Some(reg) = REG.try_lock() else { continue };
+        let mut run = 0;
+        for (i, (key, tile)) in batch.iter().enumerate() {
+            let at = key.1 * GRANULE;
+            let gate = tile.gate.try_lock().filter(|_| {
+                (at + GRANULE - 1) / chunk == index
+                    && tile.ready.is_ready()
+                    && !tile.dead.load(SeqCst)
+                    && !tile.punched.load(Relaxed)
+                    && !tile.snapshot_started.load(SeqCst)
+                    && !tile.upload_failed.load(SeqCst)
+                    && tile.keep.strong_count() != 0
+                    && reg.get(*key).is_some_and(|e| {
+                        Arc::ptr_eq(tile, &e.tile)
+                            && e.prot_none
+                            && covered(&e.aliases, &views(backing, at, GRANULE), at)
+                            && e.aliases.iter().all(|&va| reg.owner(va) == Some(*key))
+                    })
+            });
+            if let Some(gate) = gate {
+                gates.push(gate);
+            } else {
+                punch(&batch[run..i]);
+                gates.clear();
+                run = i + 1;
+            }
+        }
+        punch(&batch[run..]);
+    }
+}
+
+fn punch(run: &[(PageKey, Arc<TileState>)]) {
+    let Some((key, tile)) = run.first() else {
+        return;
+    };
+    let len = run.len() as u64 * GRANULE;
+    PUNCH_CALLS.fetch_add(1, Relaxed);
+    if os::punch(tile.fd.fd(), key.1 * GRANULE, len) {
+        for (_, tile) in run {
+            tile.punched.store(true, SeqCst);
+        }
+        PUNCHED_BYTES.fetch_add(len, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_live_alias_coverage_allows_reclamation() {
+        let aliases = BTreeSet::from([GRANULE, 3 * GRANULE]);
+        let mut views = [(GRANULE, GRANULE, 0), (3 * GRANULE, GRANULE, 0)];
+        assert!(covered(&aliases, &views, 0));
+        assert!(!covered(&aliases, &views[..1], 0));
+        assert!(!covered(&aliases, &views, GRANULE));
+        assert!(!covered(&BTreeSet::new(), &[], 0));
+        views[1].1 -= 4096;
+        assert!(!covered(&aliases, &views, 0));
+        views[1] = views[0];
+        assert!(!covered(&aliases, &views, 0));
+    }
+}

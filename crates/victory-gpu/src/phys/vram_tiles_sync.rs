@@ -16,7 +16,7 @@ use super::super::vram_host::{
 };
 use super::super::vram_sparse::order_mark;
 use super::{
-    ALIAS_BINDS, DEMOTED, LIVE, LOG_FIRST, LOGGED, POOL, PUNCHED_BYTES, PUNCH_CALLS,
+    ALIAS_BINDS, DEMOTED, LIVE, LOG_FIRST, LOGGED, POOL,
     READBACK_BYTES, REG, SNAPSHOT_READS, TileLease, TileState, UPLOAD_BYTES, enabled, publish,
     win_info,
 };
@@ -66,6 +66,9 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                     && tile.ready.is_ready()
                     && reg.add_alias(key, at)
                 {
+                    if crate::devmem::pool::contains(at) {
+                        tile.gpu_writable.store(true, SeqCst);
+                    }
                     let ok = if is_prot_none {
                         protect(&[(at, GRANULE)]).is_ok()
                     } else {
@@ -125,8 +128,16 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
                 let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
                 if pool.upload_range(q.device(), &tile.slot, in_tile_off, bytes).is_ok() {
                     UPLOAD_BYTES.fetch_add(n, Relaxed);
+                    if in_tile_off == 0 && n == GRANULE {
+                        tile.upload_failed.store(false, SeqCst);
+                    }
+                    continue;
                 }
             }
+            // The backing may now hold newer bytes than VRAM. A partial
+            // success later cannot prove that the entire tile is coherent.
+            tile.upload_failed.store(true, SeqCst);
+            tracing::error!(backing, page = key.1, "tile backing upload failed");
         }
         return;
     }
@@ -154,6 +165,9 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     if entry.prot_none {
         let ranges: Vec<(u64, u64)> = entry.aliases.iter().map(|&va| (va, GRANULE)).collect();
         if !ranges.is_empty() {
+            // A partial mprotect failure can leave some aliases readable.
+            // Never punch this tile again once the first alias may be exposed.
+            tile.snapshot_started.store(true, SeqCst);
             reprotect_read(&ranges)?;
         }
         reg.set_prot_none(key, false);
@@ -210,46 +224,41 @@ fn demote_key(key: PageKey, mark_host: bool) -> bool {
     };
 
     let _gate = tile.gate.lock();
-    tile.dead.store(true, SeqCst);
-    tile.punched.store(false, SeqCst);
-
-    let (aliases, was_prot_none) = {
+    // Keep ownership, protections and the lease intact until every byte is
+    // restored. A concurrent remap can change the alias set during the wait.
+    let mut restored = false;
+    let ranges = loop {
         let mut reg = REG.lock();
-        let Some((entry, aliases)) = reg.demote_page(key, mark_host, false) else {
+        let Some(e) = reg.get(key) else { return true };
+        if !Arc::ptr_eq(&tile, &e.tile) || tile.dead.load(SeqCst) {
             return true;
-        };
-        let mark = order_mark();
-        for &alias_va in &aliases {
-            victory_vulkan::sparse_window::enqueue_unbind_after(alias_va, GRANULE, entry.tile.slot.memory, mark);
         }
+        if !restored && (tile.gpu_writable.load(SeqCst) || e.prot_none
+            || e.aliases.iter().any(|&va| crate::devmem::pool::contains(va))) {
+            drop(reg);
+            Mover.wait_gpu();
+            match readback_tile_to_fd(key, &tile) {
+                Ok(written) => { READBACK_BYTES.fetch_add(written, Relaxed); }
+                Err(why) => {
+                    tracing::error!(why, backing = key.0, page_idx = key.1, "tile readback failed, retaining VRAM");
+                    return false;
+                }
+            }
+            restored = true;
+            continue;
+        }
+        tile.dead.store(true, SeqCst);
+        let Some((_, aliases)) = reg.demote_page(key, mark_host, false) else { return true };
+        let mark = order_mark();
+        for &va in &aliases {
+            victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, tile.slot.memory, mark);
+        }
+        let ranges: Vec<_> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
         publish(&reg);
-        (aliases, entry.prot_none)
+        unprotect(&ranges);
+        break ranges;
     };
     drop(_gate);
-
-    let needs_readback = was_prot_none || aliases.iter().any(|&va| crate::devmem::pool::contains(va));
-    if needs_readback {
-        Mover.wait_gpu();
-        match readback_tile_to_fd(key, &tile) {
-            Ok(written) => {
-                READBACK_BYTES.fetch_add(written, Relaxed);
-            }
-            Err(why) => {
-                tracing::error!(why, backing = key.0, page_idx = key.1, "VICTORY_VRAM_TILES: readback failed");
-                let ranges: Vec<(u64, u64)> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
-                forget(&ranges);
-                if let Some(pool) = POOL.get().cloned() {
-                    crate::remap::retire(Box::new(TileLease {
-                        pool,
-                        slab_id: tile.slot.slab_id,
-                        slot_idx: tile.slot.slot_idx,
-                    }));
-                }
-                return false;
-            }
-        }
-    }
-
     if let Some(pool) = POOL.get().cloned() {
         crate::remap::retire(Box::new(TileLease {
             pool,
@@ -257,8 +266,6 @@ fn demote_key(key: PageKey, mark_host: bool) -> bool {
             slot_idx: tile.slot.slot_idx,
         }));
     }
-    let ranges: Vec<(u64, u64)> = aliases.iter().map(|&va| (va, GRANULE)).collect();
-    unprotect(&ranges);
     for &(va, l) in &ranges {
         crate::list::heap_roots::on_import_retired(va, va + l);
     }
@@ -320,32 +327,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     Some(demote_key(key, true))
 }
 
-pub(super) fn try_punch_tile(key: PageKey, tile: &Arc<TileState>) {
-    if !super::super::vram_punch::tiles_punch_enabled() || tile.punched.load(Relaxed) {
-        return;
-    }
-    if super::super::host_chunk(key.0, key.1 * GRANULE / super::super::CHUNK) {
-        return;
-    }
-    let Some(_writers) = super::super::vram_punch::try_write_lock() else {
-        return;
-    };
-    let Some(_gate) = tile.gate.try_lock() else {
-        return;
-    };
-    let reg = REG.lock();
-    let Some(e) = reg.get(key) else {
-        return;
-    };
-    if !e.prot_none || e.aliases.is_empty() || !tile.ready.is_ready() || tile.dead.load(SeqCst) || tile.punched.load(Relaxed) {
-        return;
-    }
-    PUNCH_CALLS.fetch_add(1, Relaxed);
-    if super::super::os::punch(tile.fd.fd(), key.1 * GRANULE, GRANULE) {
-        tile.punched.store(true, SeqCst);
-        PUNCHED_BYTES.fetch_add(GRANULE, Relaxed);
-    }
-}
+use super::punch::punch_tiles;
 
 pub(super) fn tick() {
     super::super::vram_sparse::drain();
@@ -353,16 +335,13 @@ pub(super) fn tick() {
     let mut punch_candidates = Vec::new();
     {
         let mut reg = REG.lock();
-        reg.tick = crate::frame::current();
-        let updates: Vec<_> = reg.keys_and_tiles().into_iter().map(|(k, t)| (k, t.used.load(Relaxed))).collect();
-        for (k, u) in updates {
-            if let Some(e) = reg.get_mut(k) {
-                e.last_use = u;
-            }
-        }
         let dead = reg.dead(&|t| t.keep.strong_count() == 0 && !t.ready.is_pending());
+        let changed = !dead.is_empty();
         let mark = order_mark();
         for key in dead {
+            let Some(tile) = reg.get(key).map(|e| e.tile.clone()) else { continue };
+            let Some(_gate) = tile.gate.try_lock() else { continue };
+            tile.dead.store(true, SeqCst);
             if let Some((entry, aliases)) = reg.demote_page(key, false, false) {
                 for &va in &aliases {
                     victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, entry.tile.slot.memory, mark);
@@ -380,17 +359,18 @@ pub(super) fn tick() {
         }
         if super::super::vram_punch::tiles_punch_enabled() {
             for (k, t) in reg.keys_and_tiles() {
-                if reg.get(k).is_some_and(|e| e.prot_none) && !t.punched.load(Relaxed) && t.ready.is_ready() {
+                if !t.punched.load(Relaxed) && !t.snapshot_started.load(Relaxed) && t.ready.is_ready()
+                    && reg.get(k).is_some_and(|e| e.prot_none) {
                     punch_candidates.push((k, t.clone()));
                 }
             }
         }
-        publish(&reg);
+        if changed {
+            publish(&reg);
+        }
     }
 
-    for (key, tile) in punch_candidates {
-        try_punch_tile(key, &tile);
-    }
+    punch_tiles(&punch_candidates);
 
     victory_vulkan::budget::refresh();
     if victory_vulkan::budget::current()
@@ -401,6 +381,9 @@ pub(super) fn tick() {
 }
 
 pub(super) fn readback_tile_to_fd(key: PageKey, tile: &TileState) -> Result<u64, String> {
+    if tile.upload_failed.load(SeqCst) {
+        return Err("would overwrite a failed host upload".into());
+    }
     let q = crate::record::shared().ok_or("no device")?;
     let pool = POOL.get().ok_or("no slab pool")?;
     let mut buf = vec![0u8; TILE_SIZE as usize];
@@ -419,4 +402,3 @@ pub(super) fn readback_tile_to_fd(key: PageKey, tile: &TileState) -> Result<u64,
     }
     Ok(written)
 }
-
