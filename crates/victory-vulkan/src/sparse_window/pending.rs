@@ -61,6 +61,7 @@ impl FlushPlan {
 #[derive(Default)]
 pub struct PendingQueue {
     pub books: Books,
+    pub(super) overlay: super::overlay::Overlay,
     pub deferred_mem: Unbinds,
     pub deferred_ranges: Vec<DeferredRange>,
     pub queued_binds: Vec<PendingBind>,
@@ -112,13 +113,7 @@ impl PendingQueue {
         }
     }
 
-    /// Queues a range unbind for `(off, len, owner)` after `mark` completes.
-    /// Any still-unsubmitted queued bind for the same `(owner)` overlapping `off..off+len`
-    /// is cancelled directly instead of binding and immediately unbinding it.
-    pub fn push_unbind_after(&mut self, off: u64, len: u64, owner: u64, mark: Mark) {
-        if len == 0 {
-            return;
-        }
+    pub(super) fn cancel_bind_range(&mut self, off: u64, len: u64, owner: u64) {
         let (lo, hi) = (off, off + len);
         // Remove matching-owner slices from unsubmitted `queued_binds`.
         let mut next_binds = Vec::with_capacity(self.queued_binds.len());
@@ -142,6 +137,17 @@ impl PendingQueue {
             }
         }
         self.queued_binds = next_binds;
+    }
+
+    /// Queues a range unbind for `(off, len, owner)` after `mark` completes.
+    /// Any still-unsubmitted queued bind for the same `(owner)` overlapping `off..off+len`
+    /// is cancelled directly instead of binding and immediately unbinding it.
+    pub fn push_unbind_after(&mut self, off: u64, len: u64, owner: u64, mark: Mark) {
+        if len == 0 {
+            return;
+        }
+        let (lo, hi) = (off, off + len);
+        self.cancel_bind_range(off, len, owner);
         // Replace/merge into deferred_ranges if the exact same slice is already pending.
         split_ranges_out(&mut self.deferred_ranges, lo, hi, |d| (d.off, d.off + d.len), |d, s, e| {
             DeferredRange { off: s, len: e - s, ..d }

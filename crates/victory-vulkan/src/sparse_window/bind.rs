@@ -25,14 +25,8 @@ use crate::device::Device;
 /// Binds per `vkQueueBindSparse` call (a very long list is split).
 const PER_CALL: usize = 1024;
 
-#[derive(Clone, Copy)]
-struct BatchReq {
-    off: u64,
-    len: u64,
-    owner: u64,
-    memory_offset: u64,
-    typed: bool,
-}
+// Some(true) is the aligned host core, Some(false) is an edge copy.
+type BatchReq = (PendingBind, Option<bool>);
 
 thread_local! {
     /// Requests collected by [`batch_begin`] on this thread, flushed by [`batch_end`].
@@ -305,7 +299,7 @@ pub fn enqueue_bind(
     let req = w.validate_req(va, len, memory, memory_type, memory_offset)?;
     {
         let mut st = w.inner.lock();
-        st.push_bind(req);
+        if super::tiles_requested() { st.push_tile(req); } else { st.push_bind(req); }
         w.pending_hint.store(true, Release);
     }
     Some(w.geometry.address(w.base, va))
@@ -331,23 +325,11 @@ pub fn enqueue_binds(
     if count > 0 {
         let mut st = w.inner.lock();
         for req in valid {
-            st.push_bind(req);
+            if super::tiles_requested() { st.push_tile(req); } else { st.push_bind(req); }
         }
         w.pending_hint.store(true, Release);
     }
     count
-}
-
-/// Queues an unbind of `va..va+len` owned by `memory` once the title GPU lanes pass `mark`.
-pub fn enqueue_unbind_after(va: u64, len: u64, memory: vk::DeviceMemory, mark: Mark) {
-    let Some(Some(w)) = super::WINDOW.get() else { return };
-    let Some(off) = w.geometry.offset(va, len) else { return };
-    {
-        let mut st = w.inner.lock();
-        st.push_unbind_after(off, len, memory.as_raw(), mark);
-        w.pending_hint.store(true, Release);
-    }
-    COUNT[DEFERRED].fetch_add(1, Relaxed);
 }
 
 /// Submits all pending sparse binds and ready unbinds in one batch without stalling the CPU.
@@ -376,35 +358,21 @@ pub fn bind(
     bind_typed(device, va, len, memory, None, memory_offset)
 }
 
-pub(super) fn push_reqs_sync(w: &Window, reqs: Vec<PendingBind>) -> bool {
+pub(super) fn push_reqs_sync(w: &Window, reqs: Vec<PendingBind>, host_core: Option<bool>) -> bool {
     if reqs.is_empty() {
         return true;
     }
+    let mut batch = reqs.into_iter().enumerate().map(|(idx, req)| {
+        (req, host_core.map(|has_core| has_core && idx == 0))
+    });
     let batched = BATCH.with(|b| match b.borrow_mut().as_mut() {
-        Some(v) => {
-            for r in &reqs {
-                v.push(BatchReq {
-                    off: r.off,
-                    len: r.len,
-                    owner: r.owner,
-                    memory_offset: r.memory_offset,
-                    typed: r.typed,
-                });
-            }
-            true
-        }
+        Some(v) => { v.extend(&mut batch); true }
         None => false,
     });
     if batched {
         return true;
     }
-    {
-        let mut st = w.inner.lock();
-        for r in reqs {
-            st.push_bind(r);
-        }
-        w.pending_hint.store(true, Release);
-    }
+    queue_batch(w, batch);
     match w.flush_sync() {
         Ok(()) => true,
         Err(e) => {
@@ -430,7 +398,7 @@ pub fn bind_typed(
     let w = window(device)?;
     let req = w.validate_req(va, len, memory, memory_type, memory_offset)?;
     let address = w.geometry.address(w.base, va);
-    push_reqs_sync(w, vec![req]).then_some(address)
+    push_reqs_sync(w, vec![req], None).then_some(address)
 }
 
 /// Starts collecting this thread's binds for [`batch_end`].
@@ -443,6 +411,18 @@ pub fn batch_begin() {
     });
 }
 
+fn queue_batch(w: &Window, reqs: impl IntoIterator<Item = BatchReq>) {
+    let mut st = w.inner.lock();
+    for (req, host) in reqs {
+        if let Some(core) = host.filter(|_| super::tiles_requested()) {
+            st.push_import(req, core);
+        } else {
+            st.push_bind(req);
+        }
+    }
+    w.pending_hint.store(true, Release);
+}
+
 /// Flushes every bind collected since [`batch_begin`].
 pub fn batch_end(device: &Device) -> bool {
     let Some(reqs) = BATCH.with(|b| b.borrow_mut().take()) else { return true };
@@ -451,19 +431,7 @@ pub fn batch_end(device: &Device) -> bool {
     }
     let Some(w) = window(device) else { return false };
     COUNT[BATCHED].fetch_add(reqs.len() as u64, Relaxed);
-    {
-        let mut st = w.inner.lock();
-        for r in reqs {
-            st.push_bind(PendingBind {
-                off: r.off,
-                len: r.len,
-                owner: r.owner,
-                memory_offset: r.memory_offset,
-                typed: r.typed,
-            });
-        }
-        w.pending_hint.store(true, Release);
-    }
+    queue_batch(w, reqs);
     match w.flush_sync() {
         Ok(()) => true,
         Err(e) => {
@@ -484,7 +452,8 @@ pub fn release(va: u64, len: u64, memory: vk::DeviceMemory) {
         let _q = w.queue_lock.lock();
         let ranges = {
             let mut st = w.inner.lock();
-            st.queued_binds.retain(|b| b.owner != owner || b.off + b.len <= off || b.off >= off + cover_len);
+            st.overlay.hosts.release(off, cover_len, owner);
+            st.cancel_bind_range(off, cover_len, owner);
             let mut ranges = st.books.release(off, cover_len, owner);
             for e in &edge_slots {
                 let eo = e.slot.memory.as_raw();
@@ -512,6 +481,7 @@ pub fn release_memory(memory: vk::DeviceMemory) {
         let _q = w.queue_lock.lock();
         let ranges = {
             let mut st = w.inner.lock();
+            st.overlay.hosts.release_all(owner);
             st.deferred_mem.forget(owner);
             st.deferred_ranges.retain(|d| d.owner != owner);
             st.queued_binds.retain(|b| b.owner != owner);
@@ -575,6 +545,8 @@ pub fn release_memory_after_gpu(memory: vk::DeviceMemory) {
     let mark = (o.mark)();
     {
         let mut st = w.inner.lock();
+        st.overlay.hosts.release_all(owner);
+        st.queued_binds.retain(|b| b.owner != owner);
         st.deferred_mem.push(owner, mark);
         for e in &edge_slots {
             st.push_unbind_after(e.off, super::slabs::TILE_SIZE, e.slot.memory.as_raw(), mark);

@@ -26,6 +26,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
     if fast {
         fast::bump_skip_epoch();
     }
+    victory_vulkan::sparse_window::forget_host(start, len);
     // A view can be rejected before the first successful tile promotion.
     if !enabled() || (LIVE.load(Relaxed) == 0 && !(fast && REG.lock().has_rejected_views())) {
         return;
@@ -422,7 +423,7 @@ fn demote_key_waited(key: PageKey, mark_host: bool, cooldown: bool, batch: &mut 
         let Some((_, aliases)) = demoted else { return true };
         let mark = order_mark();
         for &va in &aliases {
-            victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, tile.slot.memory, mark);
+            victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
         }
         let ranges: Vec<(u64, u64)> = if fast {
             fast::coalesce_page_ranges(aliases)

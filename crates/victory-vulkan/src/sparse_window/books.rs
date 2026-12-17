@@ -178,6 +178,17 @@ impl Books {
         self.owned.remove(range);
     }
 
+    pub(super) fn gaps(&self, span: Range<u64>) -> Vec<Range<u64>> {
+        self.owned.gaps(&span).collect()
+    }
+
+    pub(super) fn bindings(&self, span: Range<u64>) -> Vec<(Range<u64>, u64, u64)> {
+        self.owned.overlapping(&span).map(|(r, &(owner, delta))| {
+            let start = r.start.max(span.start);
+            (start..r.end.min(span.end), owner, start.wrapping_add(delta))
+        }).collect()
+    }
+
     /// Bytes currently bound.
     pub fn bound_bytes(&self) -> u64 {
         self.owned.iter().map(|(r, _)| r.end - r.start).sum()

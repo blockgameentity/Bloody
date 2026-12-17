@@ -1684,8 +1684,8 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     if let Some((gap_lo, gap_hi)) = crate::phys::vram_tiles::host_gap_for(address, base, end) {
         base = gap_lo;
         end = gap_hi;
-    } else if let Some((buf, _)) = crate::phys::vram_tiles::sparse_place(address) {
-        return Some(buf);
+    } else {
+        return crate::phys::vram_tiles::sparse_place(address).map(|(buf, _)| buf);
     }
     let span = end.saturating_sub(base);
     if span < ALIGN || address < base || address >= base.saturating_add(span) {
@@ -1907,10 +1907,10 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
         return None;
     }
     if crate::phys::vram_tiles::stamp_device_address(address, byte_size).is_some() {
-        return Some(1);
+        return device_place(address).map(|(buffer, _)| buffer);
     }
     if device_room(address).is_some_and(|r| r >= byte_size) {
-        return Some(1);
+        return device_place(address).map(|(buffer, _)| buffer);
     }
     if let Some(tile_room) = crate::phys::vram_tiles::device_room(address)
         && tile_room > 0
@@ -1920,7 +1920,7 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
         if !crate::phys::vram_tiles::owns(gap, 1) {
             let _ = import_span_in(gap, byte_size - tile_room, None);
             if device_room(address).is_some_and(|r| r >= byte_size) {
-                return Some(1);
+                return device_place(address).map(|(buffer, _)| buffer);
             }
         }
     }

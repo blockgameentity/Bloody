@@ -572,7 +572,7 @@ pub(super) fn evict_coldest(count: usize) {
         if let Some((_, aliases)) = reg.demote_page(key, false, false) {
             tile.dead.store(true, SeqCst);
             for &va in &aliases {
-                victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, tile.slot.memory, mark);
+                victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
             }
             if fast {
                 unprotect_vas.extend(aliases);

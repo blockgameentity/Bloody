@@ -15,6 +15,7 @@
 mod bind;
 mod books;
 mod edge;
+mod overlay;
 pub mod order;
 pub mod pending;
 pub mod plan;
@@ -29,12 +30,13 @@ use parking_lot::Mutex;
 
 pub use bind::{
     batch_begin, batch_end, bind, bind_typed, buffer_info, covers_va, drain,
-    enqueue_bind, enqueue_binds, enqueue_unbind_after, flush_for_submit, release, release_memory,
+    enqueue_bind, enqueue_binds, flush_for_submit, release, release_memory,
     release_memory_after_gpu, type_bits, window_info,
 };
 pub use books::{Books, Geometry};
 pub use edge::{bind_host, host_import_memory_type};
 pub use order::Order;
+pub use overlay::{demote_tile, enqueue_unbind_after, forget_host};
 use pending::PendingQueue;
 
 /// The memory handle type, for callers that do not depend on `ash`.

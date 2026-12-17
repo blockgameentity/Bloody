@@ -289,8 +289,8 @@ pub(crate) fn place(address: u64) -> Option<Place> {
         }
     };
     count(1);
-    let (va_lo, va_hi) = vram_tiles::host_gap_for(address, plan.va_lo, plan.va_hi)
-        .unwrap_or((plan.va_lo, plan.va_hi));
+    // A worker may have promoted this address while the host chunk was made.
+    let (va_lo, va_hi) = vram_tiles::host_gap_for(address, plan.va_lo, plan.va_hi)?;
     let into = plan.into + (va_lo - plan.va_lo);
     let windowed = crate::record::shared().and_then(|queue| {
         victory_vulkan::sparse_window::bind_host(

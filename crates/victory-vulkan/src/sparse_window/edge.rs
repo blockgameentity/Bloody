@@ -291,6 +291,7 @@ pub fn bind_host(
     };
 
     let mut reqs = Vec::with_capacity(1 + edge_binds.len());
+    let has_core = plan.core.is_some();
     if let Some(c) = plan.core {
         reqs.push(PendingBind {
             off: c.off,
@@ -301,7 +302,7 @@ pub fn bind_host(
         });
     }
     reqs.extend(edge_binds);
-    if !super::bind::push_reqs_sync(w, reqs) {
+    if !super::bind::push_reqs_sync(w, reqs, Some(has_core)) {
         w.edge.rollback_records(host_raw, &edge_records);
         return None;
     }
