@@ -126,8 +126,34 @@ mod tests {
         assert_eq!(waits(1, 4, &[1, 2, 1, 3]), vec![0, 1, 2, 3]);
         // Two banks: submission k waits for k - 2, so one is always in flight.
         assert_eq!(waits(2, 4, &[1, 2, 1, 3, 1]), vec![0, 0, 1, 2, 3]);
+        // Three banks (default): submission k waits for k - 3, keeping 3 in flight.
+        assert_eq!(waits(3, 4, &[1, 2, 1, 3, 1, 2, 4]), vec![0, 0, 0, 1, 2, 3, 4]);
         // A wider submission only waits for what its own slots last ran.
         assert_eq!(waits(2, 4, &[1, 1, 4]), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn depth_three_cycles_three_disjoint_banks_and_drains_before_widening() {
+        let width = 4;
+        let depth = 3;
+        let mut values = vec![0u64; width * depth];
+        let (mut bank, mut next) = (0usize, 0u64);
+        let expected_banks = [0usize, 1, 2, 0, 1, 2];
+        for (step, &expected_bank) in expected_banks.iter().enumerate() {
+            assert_eq!(bank, expected_bank);
+            let wait = wait_value(&values, width, depth, bank, next, 3);
+            let expected_wait = if step < depth { 0 } else { (step + 1 - depth) as u64 };
+            assert_eq!(wait, expected_wait, "step {step} wait mismatch");
+            let r = range_of(width, bank, 3);
+            assert_eq!(r, (bank * width)..(bank * width + 3));
+            next += 1;
+            for v in &mut values[r] {
+                *v = next;
+            }
+            bank = (bank + 1) % depth;
+        }
+        // Widening from width 4 -> 6 with depth 3 must wait for the newest issued submission (next = 6).
+        assert_eq!(wait_value(&values, width, depth, bank, next, 6), 6);
     }
 
     #[test]

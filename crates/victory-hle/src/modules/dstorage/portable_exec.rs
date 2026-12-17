@@ -26,7 +26,7 @@ use super::queue::{DStorageFile, Instance, Request, plausible_object};
 use super::{E_INVALIDARG, E_NOTIMPL};
 
 const END_OF_FILE: i32 = 0x8007_0026_u32 as i32;
-const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
+pub(super) const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
 const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
@@ -340,7 +340,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
                         unpack_bcpack(source, bc_fmt, out)?;
                         Ok(out.len())
                     } else {
-                        inflate_zlib(source, out)
+                        super::inflate_cache::inflate_zlib_cached(source, out)
                     }
                 };
 
@@ -395,7 +395,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
                     if mid.len() < cap {
                         mid.resize(cap, 0);
                     }
-                    let res = match inflate_zlib(src, &mut mid[..cap]) {
+                    let res = match super::inflate_cache::inflate_zlib_cached(src, &mut mid[..cap]) {
                         Ok(n) => run_stage2(&mid[..n]),
                         Err(e) => Err(e),
                     };

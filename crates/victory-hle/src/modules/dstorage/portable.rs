@@ -17,6 +17,8 @@ use crate::{HleModule, hle_export};
 
 #[path = "portable_exec.rs"]
 mod exec;
+#[path = "inflate_cache.rs"]
+mod inflate_cache;
 #[path = "portable_reads.rs"]
 mod portable_reads;
 #[path = "provenance.rs"]

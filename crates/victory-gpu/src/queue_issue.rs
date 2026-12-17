@@ -301,4 +301,43 @@ mod tests {
         h1.join().unwrap();
         assert_eq!(*entered.lock(), vec![0, 1]);
     }
+
+    #[test]
+    fn lane_order_preserves_multi_thread_fifo_across_turns() {
+        static ORDER: LaneOrder = LaneOrder::new();
+        let finished = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let f0 = finished.clone();
+        let h0 = std::thread::spawn(move || {
+            let _turn = ORDER.acquire();
+            first_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            f0.lock().push(0u32);
+        });
+        first_rx.recv().unwrap();
+
+        let mut queued = Vec::new();
+        for id in 1..=4u32 {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let f = finished.clone();
+            let h = std::thread::spawn(move || {
+                ack_tx.send(()).unwrap();
+                let _turn = ORDER.acquire();
+                f.lock().push(id);
+            });
+            ack_rx.recv().unwrap();
+            // Give each thread a moment to acquire its ticket sequentially in test order.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            queued.push(h);
+        }
+
+        release_tx.send(()).unwrap();
+        h0.join().unwrap();
+        for h in queued {
+            h.join().unwrap();
+        }
+        assert_eq!(*finished.lock(), vec![0, 1, 2, 3, 4]);
+    }
 }

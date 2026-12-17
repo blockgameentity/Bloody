@@ -1,5 +1,6 @@
-//! `VICTORY_QUEUE_OVERLAP=<n>` (off by default): the title's CPU work and the
-//! GPU overlap, because the queue keeps `n` submissions in flight instead of one.
+//! `VICTORY_QUEUE_OVERLAP=<n>` (default 3; `=1` or `=0` rolls back to 1):
+//! the title's CPU work and the GPU overlap, because the queue keeps `n`
+//! submissions in flight instead of one.
 //!
 //! b13 (`perf queue`): the submitting thread sat 674 ms/frame in the ring's slot
 //! wait (one submission in flight: it cannot record k+1 until k *finished*), and
@@ -18,9 +19,14 @@
 //!   fences, instead of written when the title records them.
 //!
 //! `VICTORY_RING_DEPTH=<n>` alone gets the same coupling (it was unsafe alone).
-//! The highest of the two wins; both unset or 1 = today's behaviour.
+//! When either or both are explicitly set, the highest of the set switches wins
+//! (clamped to `1..=4`, so `VICTORY_QUEUE_OVERLAP=1` or `=0` rolls back to
+//! single-submission behaviour); when both are unset, default is `3`.
 
 use std::sync::OnceLock;
+
+/// Default queue overlap depth (3 banks in flight: CPU recording + GPU + driver).
+pub(crate) const DEFAULT_DEPTH: usize = 3;
 
 /// What the queue does, decided once from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,11 +41,13 @@ pub(crate) struct Policy {
 
 /// The policy for the three switches (`None` = unset).
 pub(crate) fn decide(ring_depth: Option<usize>, overlap: Option<usize>, fence_async: Option<bool>) -> Policy {
-    let from_overlap = match overlap {
-        None | Some(0) => 1,
-        Some(n) => n.max(2),
-    };
-    let depth = ring_depth.unwrap_or(1).max(from_overlap).clamp(1, 4);
+    let depth = match (ring_depth, overlap) {
+        (None, None) => DEFAULT_DEPTH,
+        (Some(r), None) => r,
+        (None, Some(o)) => o,
+        (Some(r), Some(o)) => r.max(o),
+    }
+    .clamp(1, 4);
     let deep = depth > 1;
     Policy { depth, fence_async: deep || fence_async == Some(true), hold_writes: deep }
 }
@@ -62,7 +70,7 @@ pub(crate) fn policy() -> Policy {
             if fa == Some(false) {
                 tracing::warn!("VICTORY_FENCE_ASYNC=0 ignored: {} submissions in flight need fences told after the GPU", p.depth);
             }
-            tracing::warn!(depth = p.depth, "queue overlap: {} submissions in flight, Signals and bottom-of-pipe writes told after the GPU", p.depth);
+            tracing::info!(depth = p.depth, "queue overlap: {} submissions in flight, Signals and bottom-of-pipe writes told after the GPU", p.depth);
         }
         p
     })
@@ -70,20 +78,38 @@ pub(crate) fn policy() -> Policy {
 
 #[cfg(test)]
 mod tests {
-    use super::decide;
+    use super::{DEFAULT_DEPTH, decide};
     use crate::record::xqueue::model::{Admit, Model};
 
     #[test]
-    fn default_is_todays_single_submission_ring() {
+    fn default_enables_three_bank_overlap_with_honest_fences() {
         let p = decide(None, None, None);
-        assert_eq!((p.depth, p.fence_async, p.hold_writes), (1, false, false));
-        assert_eq!(decide(Some(1), Some(0), None), p);
+        assert_eq!((p.depth, p.fence_async, p.hold_writes), (DEFAULT_DEPTH, true, true));
+        assert_eq!(p.depth, 3);
+    }
+
+    #[test]
+    fn rollback_switches_restore_single_submission_ring() {
+        for (ring, ov) in [
+            (None, Some(0)),
+            (None, Some(1)),
+            (Some(0), None),
+            (Some(1), None),
+            (Some(1), Some(0)),
+            (Some(1), Some(1)),
+        ] {
+            let p = decide(ring, ov, None);
+            assert_eq!((p.depth, p.fence_async, p.hold_writes), (1, false, false), "failed for {ring:?}/{ov:?}");
+        }
+        // Standalone fence_async=1 still works at depth=1.
+        let fa_only = decide(None, Some(1), Some(true));
+        assert_eq!((fa_only.depth, fa_only.fence_async, fa_only.hold_writes), (1, true, false));
     }
 
     #[test]
     fn more_than_one_bank_always_brings_honest_fences_and_writes() {
-        for ring in [None, Some(2), Some(3), Some(9)] {
-            for ov in [None, Some(1), Some(2), Some(4)] {
+        for ring in [None, Some(0), Some(1), Some(2), Some(3), Some(9)] {
+            for ov in [None, Some(0), Some(1), Some(2), Some(4)] {
                 for fa in [None, Some(false), Some(true)] {
                     let p = decide(ring, ov, fa);
                     assert!((1..=4).contains(&p.depth));
@@ -99,12 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn overlap_one_means_two_banks_and_the_highest_switch_wins() {
-        assert_eq!(decide(None, Some(1), None).depth, 2);
+    fn highest_explicit_switch_wins_up_to_four() {
+        assert_eq!(decide(None, Some(2), None).depth, 2);
         assert_eq!(decide(Some(3), Some(1), None).depth, 3);
         assert_eq!(decide(Some(1), Some(4), None).depth, 4);
-        assert_eq!(decide(None, None, Some(true)).depth, 1);
-        assert!(decide(None, None, Some(true)).fence_async);
+        assert_eq!(decide(Some(9), Some(2), None).depth, 4);
     }
 
     #[test]
