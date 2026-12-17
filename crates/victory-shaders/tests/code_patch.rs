@@ -32,6 +32,7 @@ const PROGRAMS: &[(&str, &str, u32)] = &[
     ("39d6f81c5f2912b5", "PS_PedTexturedCutOutTint_Zero", 64),
     ("3d74a2d0e73f745e", "PS_PedTexturedCutOutTint_Zero", 64),
     ("360223a4d4227e3c", "PS_PedTexturedCutOutTint_Zero", 64),
+    ("6e91a64c16117fbe", "CS_GenerateRayCoords", 64),
 ];
 
 fn programs_of(bytes: &[u8]) -> Vec<NativeProgram> {

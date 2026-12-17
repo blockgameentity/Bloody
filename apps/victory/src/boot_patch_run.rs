@@ -21,13 +21,14 @@ pub fn apply_boot_patches(base: usize, size: usize) {
     }
 }
 
-/// `VICTORY_TABLE_FILL_HOOK=1` (off by default): the title's descriptor-table
-/// fills tell `victory_gpu` each table's slot count, so a table is stamped
-/// over its own slots and not the tables around it.
+/// `VICTORY_TABLE_FILL_HOOK=0` disables it (on by default): the title's
+/// descriptor-table fills tell `victory_gpu` each table's slot count and
+/// fill generation, so a table is stamped over its own slots with zero WC
+/// verification reads on cache hits.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub fn apply_table_fill_hook(base: usize, size: usize) {
     use victory_loader::table_fill::{FILLS, hook};
-    if std::env::var("VICTORY_TABLE_FILL_HOOK").as_deref() != Ok("1") {
+    if std::env::var("VICTORY_TABLE_FILL_HOOK").as_deref() == Ok("0") {
         return;
     }
     // SAFETY: the image stays mapped and nothing of it has run yet.
