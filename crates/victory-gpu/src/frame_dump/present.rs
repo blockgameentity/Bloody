@@ -52,14 +52,15 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     // At least a second apart, and 20x the last dump's own cost apart: a dump with views and constant
     // buffers took seconds on the title's submit thread (b22d: guest-20 at 84 % of a core).
     let min_gap = Duration::from_secs(1).max(Duration::from_micros(LAST_COST_US.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(duty_factor())));
-    let should_write = st
+    let early = crate::settled::since_first_present().unwrap_or(0.0) < dump_after();
+    let should_write = !early && st
         .last_written
         .is_none_or(|t| t.elapsed() >= min_gap && total_draws > 0);
     if !should_write {
         return;
     }
     st.last_written = Some(Instant::now());
-    super::views::begin_dump();
+    super::views::begin_dump(frame);
     let built = Instant::now();
 
     let pipes = pipelines().lock();
@@ -235,10 +236,18 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
         super::views::cost_line()
     ));
     let _ = std::fs::write(path, &out);
+    super::views_bin::end_dump(&out);
     if let Some(line) = keep_match(&out) {
         KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(frame, line, "frame dump kept: VICTORY_FRAME_DUMP_KEEP matched");
     }
+}
+
+/// `VICTORY_FRAME_DUMP_AFTER=<s>`: no dump before that many seconds after the first present (the clock of
+/// `--dump-at`), so a dump with views does not slow the load down on the way to the scene it is for.
+fn dump_after() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_FRAME_DUMP_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
 }
 
 /// Microseconds the last dump took to build.

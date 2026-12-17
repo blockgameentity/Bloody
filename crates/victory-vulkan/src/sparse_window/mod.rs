@@ -217,7 +217,7 @@ fn create(device: &Device) -> Option<Window> {
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::TRANSFER_SRC
-                | vk::BufferUsageFlags::TRANSFER_DST,
+                | vk::BufferUsageFlags::TRANSFER_DST | crate::accel::input_usage(device),
         );
     // SAFETY: a valid create info on a live device with sparse features on.
     let buffer = match unsafe { raw.create_buffer(&info, None) } {

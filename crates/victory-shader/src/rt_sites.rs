@@ -23,6 +23,7 @@
 //! (`v_cmp_gt_u32 vcc, 0xffff, vC`), the registers read after X with their
 //! meaning, and which committed fields are loaded after X.
 
+mod region;
 use crate::gfx10::{Fields, Instruction, Operand};
 use crate::ir::{self, Reg};
 
@@ -160,6 +161,8 @@ pub struct Checked {
     /// them): the ray the query traces.
     pub test: usize,
     pub ray: Vec<u8>,
+    /// Branches from the root check into the miss epilogue, which must survive a walk substitution.
+    pub bypass: Vec<(usize, usize)>,
 }
 
 /// The program's instructions in code order, once each (a block's copies
@@ -197,6 +200,7 @@ pub fn check_site(site: &Site, program: &ir::Program, raw: &[Instruction]) -> Re
     if !(site.entry < site.stop && site.stop < site.exit) {
         return Err("E < stop < X does not hold".into());
     }
+    let bypass = region::check(site, raw)?;
     let entry_op = boundary(site.entry).and_then(Instruction::name).unwrap_or("?");
     let all = in_order(program);
     let (from, to) = (site.entry as usize, site.exit as usize);
@@ -233,7 +237,7 @@ pub fn check_site(site: &Site, program: &ir::Program, raw: &[Instruction]) -> Re
             return Err(format!("output v{reg} ({m:?}) is not written in the walk"));
         }
     }
-    Ok(Checked { entry_op, test: test.machine.offset, ray })
+    Ok(Checked { entry_op, test: test.machine.offset, ray, bypass })
 }
 
 /// [`check_site`] for every site of `table`.

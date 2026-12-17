@@ -228,7 +228,7 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             out.push_str(&line);
             out.push('\n');
             if let (Some(h), Some(dir)) = (host, super::views_bin::dir()) {
-                out.push_str(&super::views_bin::write(dir, label, t, i, h, full, &[w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
+                out.push_str(&super::views_bin::write(&dir, label, t, i, h, full, &[w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
             }
             if let (Some(h), Some(n)) = (host, cb_words()) {
                 let n = n.min(full.map_or(n, |f| (f / 4) as usize)).min(2048);
@@ -255,10 +255,10 @@ pub(crate) static DESCRIBED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub(crate) static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A new dump starts: tables are read as they are now, so the answers of the last one are stale.
-pub(super) fn begin_dump() {
+pub(super) fn begin_dump(frame: u64) {
     *MEMO.lock() = None;
     *CAPS.lock() = None;
-    super::views_bin::begin_dump();
+    super::views_bin::begin_dump(frame);
     DESCRIBED.store(0, std::sync::atomic::Ordering::Relaxed);
     MEMO_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
     crate::desc_trace::begin_dump();

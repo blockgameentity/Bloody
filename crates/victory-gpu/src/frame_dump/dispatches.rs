@@ -14,6 +14,25 @@ use std::fmt::Write as _;
 use parking_lot::Mutex;
 use victory_vulkan::stream::{Command, Stream, handles};
 
+// Inline constants are not table addresses. Keep them across present like the table
+// snapshots, replacing or removing the entry every time the ring offset is reused.
+type Constants = rustc_hash::FxHashMap<u64, Box<[u32]>>;
+static SLOT1: Mutex<Option<Constants>> = Mutex::new(None);
+
+pub(crate) fn record_constants(at: u32, words: Option<&[u32]>) {
+    let mut slot = SLOT1.lock();
+    let map = slot.get_or_insert_with(Constants::default);
+    let at = u64::from(at);
+    if let Some(words) = words {
+        if map.len() >= super::MAX_SLOT4_ENTRIES && !map.contains_key(&at) {
+            map.clear();
+        }
+        map.insert(at, words.into());
+    } else {
+        map.remove(&at);
+    }
+}
+
 /// Records kept at most: a frame has a few thousand.
 const MAX_RECORDS: usize = 32_768;
 
@@ -194,7 +213,14 @@ pub(crate) fn format_section(
         };
         out.push_str(&format_line(n, rec, label.as_deref(), values.get(&rec.seq).copied(), indirect));
         if let Some(l) = label.as_deref() {
-            out.push_str(&super::views::for_param(l, rec.param_offset, tables));
+            let views = super::views::for_param(l, rec.param_offset, tables);
+            out.push_str(&views);
+            if !views.is_empty()
+                && let Some(at) = rec.param_offset
+                && let Some(words) = SLOT1.lock().as_ref().and_then(|m| m.get(&at))
+            {
+                let _ = writeln!(out, "      constants slot1={words:?}");
+            }
         }
     }
     out

@@ -1,6 +1,6 @@
 //! The passes on the CPU: valid SPIR-V, the words are the sources', and the
 //! push constants are where the GLSL reads them. Their GPU results are the
-//! device gate's to compare with `dxr_vk` (G7).
+//! device gate's to compare with `dxr_vk` (GRT).
 
 use super::*;
 

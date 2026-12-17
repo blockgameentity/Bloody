@@ -115,13 +115,14 @@ impl Mirror {
         // asked for exactly the properties it has; the device outlives the
         // heap because `Mirror` keeps the handle it needs to free it.
         let heap = unsafe {
-            Heap::new_shared(
+            Heap::new_with_usage(
                 device.device(),
                 memory_type,
                 class,
                 bytes,
                 true,
                 shared.as_ref().map(|f| f.as_slice()),
+                crate::accel::input_usage(device),
             )
         }?;
         let placement = heap
@@ -338,7 +339,7 @@ pub fn import(
                 | ash::vk::BufferUsageFlags::UNIFORM_BUFFER
                 | ash::vk::BufferUsageFlags::VERTEX_BUFFER
                 | ash::vk::BufferUsageFlags::INDEX_BUFFER
-                | ash::vk::BufferUsageFlags::INDIRECT_BUFFER,
+                | ash::vk::BufferUsageFlags::INDIRECT_BUFFER | crate::accel::input_usage(device),
         )
         .sharing_mode(ash::vk::SharingMode::EXCLUSIVE);
     if let Some(ref families) = shared {

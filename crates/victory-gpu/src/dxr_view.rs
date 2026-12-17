@@ -61,7 +61,7 @@ pub(crate) fn slot_value(slot: u64, view: &View) -> Option<u64> {
     let title = title_address(view)?;
     note(slot, title);
     crate::dxr_host::count(crate::dxr_host::C::ViewsStamped, 1);
-    let device = crate::dxr_record::STORE.lock().top_level(title).map_or(0, |s| s.device);
+    let device = crate::dxr_record::submit::address(title);
     if device == 0 {
         crate::dxr_host::count(crate::dxr_host::C::ViewsNoTop, 1);
     }
@@ -74,12 +74,13 @@ pub(crate) fn slots_of(title: u64) -> Vec<u64> {
 }
 
 /// The top level at `title` got its device address (or lost it): stamps the
-/// slots of its views again. For the recorder, once it makes the Vulkan
-/// object (not reached yet: builds are counted `not_recorded`).
-#[allow(dead_code)]
+/// slots of its views again after successful submission.
 pub(crate) fn restamp(title: u64) {
     for slot in slots_of(title) {
-        let _ = crate::list::restamp_slot(slot);
+        let Some(words) = crate::descriptor::record_at(slot) else { continue };
+        if crate::descriptor::view_of_record(words).as_ref().and_then(title_address) == Some(title) {
+            let _ = crate::list::restamp_slot(slot, Some(words));
+        }
     }
 }
 

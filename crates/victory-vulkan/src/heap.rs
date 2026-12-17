@@ -86,6 +86,16 @@ impl Heap {
         addressable: bool,
         queue_families: Option<&[u32]>,
     ) -> Result<Heap, String> {
+        // SAFETY: identical allocation with the ordinary title buffer usages.
+        unsafe { Self::new_with_usage(device, memory_type, class, bytes, addressable, queue_families, vk::BufferUsageFlags::empty()) }
+    }
+
+    /// # Safety
+    /// As for new_shared, with any extensions required by extra enabled.
+    pub(crate) unsafe fn new_with_usage(
+        device: &ash::Device, memory_type: u32, class: Class, bytes: u64,
+        addressable: bool, queue_families: Option<&[u32]>, extra: vk::BufferUsageFlags,
+    ) -> Result<Heap, String> {
         let size = reservation_size(bytes);
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
@@ -147,7 +157,7 @@ impl Heap {
         };
 
         let (buffer, base_address) = if class.needs_address() && addressable {
-            match create_address_buffer(device, memory, size, queue_families) {
+            match create_address_buffer(device, memory, size, queue_families, extra) {
                 Ok((buffer, base)) => (Some(buffer), base),
                 Err(e) => {
                     // Undo what was made, so a failure here leaves nothing
@@ -321,6 +331,7 @@ fn create_address_buffer(
     memory: vk::DeviceMemory,
     size: u64,
     queue_families: Option<&[u32]>,
+    extra: vk::BufferUsageFlags,
 ) -> Result<(vk::Buffer, u64), String> {
     // The address buffer stands for every suballocation of the heap, and a
     // suballocation is whatever the console asked for: a copy's source or
@@ -337,7 +348,7 @@ fn create_address_buffer(
                 | vk::BufferUsageFlags::UNIFORM_BUFFER
                 | vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
-                | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                | vk::BufferUsageFlags::INDIRECT_BUFFER | extra,
         )
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     if let Some(families) = queue_families

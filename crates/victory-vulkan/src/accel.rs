@@ -63,9 +63,29 @@ pub struct Build {
     pub primitives: Vec<u32>,
 }
 
+/// List-local work survives cloning and delayed submission. The title backend
+/// resolves its pending requests in queue order before parallel recording.
+pub trait Operation: std::any::Any + Send + Sync {
+    fn record(&self, cb: &CommandBuffer<'_>) -> bool;
+}
+
+#[derive(Clone)]
+pub struct Work(pub std::sync::Arc<dyn Operation>);
+
+impl PartialEq for Work {
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for Work {}
+impl std::fmt::Debug for Work {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("acceleration structure work")
+    }
+}
+
 /// What a stream records for the title's builder calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccelCommand {
+    Work(Work),
     /// One `vkCmdBuildAccelerationStructuresKHR` of every structure of a
     /// batched build or rehydrate (Vulkan builds them in any order: the
     /// caller puts a structure that reads another's result in a later one).
@@ -95,6 +115,7 @@ impl AccelCommand {
     /// What a stream dump calls it.
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Work(_) => "acceleration_structure_work",
             Self::Build(_) => "build_acceleration_structures",
             Self::Copy { .. } => "copy_acceleration_structure",
             Self::CompactedSizes { .. } => "write_compacted_sizes",
@@ -242,6 +263,7 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
     }
     let raw = commands.raw();
     match command {
+        AccelCommand::Work(op) => return op.0.record(commands),
         AccelCommand::Build(builds) => {
             if builds.is_empty() {
                 return true;
@@ -330,3 +352,90 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
 #[cfg(test)]
 #[path = "accel_tests.rs"]
 mod tests;
+
+/// A Vulkan structure placed inside a caller-owned slab. Its address can differ
+/// from the buffer's address plus offset, so instance patching uses this value.
+pub struct PlacedStructure<'a> {
+    loader: &'a ash::khr::acceleration_structure::Device,
+    pub handle: vk::AccelerationStructureKHR,
+    pub address: vk::DeviceAddress,
+}
+
+impl Device {
+    /// # Safety
+    /// The bound AS storage buffer must contain the entire, exclusively
+    /// reserved range. Keep it alive until the structure drops, and retire
+    /// all GPU users (including referencing top levels) before dropping it.
+    pub unsafe fn place_structure(
+        &self,
+        buffer: vk::Buffer,
+        offset: u64,
+        size: u64,
+        top: bool,
+    ) -> Result<PlacedStructure<'_>, vk::Result> {
+        let loader = self.accel().ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+        if offset % 256 != 0 || size == 0 || offset.checked_add(size).is_none() {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+        let info = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(buffer)
+            .offset(offset)
+            .size(size)
+            .ty(level(top));
+        // SAFETY: the caller reserves this range on this device.
+        let handle = unsafe { loader.create_acceleration_structure(&info, None)? };
+        let query =
+            vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
+        // SAFETY: the newly created handle is live and backed by bound storage.
+        let address = unsafe { loader.get_acceleration_structure_device_address(&query) };
+        let structure = PlacedStructure {
+            loader,
+            handle,
+            address,
+        };
+        if address == 0 {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+        Ok(structure)
+    }
+
+    /// Alignment for the device address of each build's scratch range.
+    pub fn accel_scratch_alignment(&self) -> Option<u64> {
+        self.accel()?;
+        let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut info = vk::PhysicalDeviceProperties2::default();
+        info.p_next = std::ptr::from_mut(&mut props).cast();
+        // SAFETY: live adapter and a local chain of output structures.
+        unsafe {
+            self.instance()
+                .get_physical_device_properties2(self.physical(), &mut info)
+        };
+        Some(
+            props
+                .min_acceleration_structure_scratch_offset_alignment
+                .into(),
+        )
+    }
+}
+
+impl Drop for PlacedStructure<'_> {
+    fn drop(&mut self) {
+        // SAFETY: unique owner, retired before the slab as required at placement.
+        unsafe {
+            self.loader
+                .destroy_acceleration_structure(self.handle, None)
+        };
+    }
+}
+
+/// Only host-RT sessions need the extra usage on title memory.
+pub fn input_usage(device: &Device) -> vk::BufferUsageFlags {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VICTORY_HOST_RT").is_ok_and(|s| s.trim() == "1"))
+        && device.extensions.ray_tracing.acceleration_structure
+    {
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+    } else {
+        vk::BufferUsageFlags::empty()
+    }
+}

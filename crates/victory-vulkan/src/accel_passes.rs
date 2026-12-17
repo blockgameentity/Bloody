@@ -2,8 +2,8 @@
 //! (`docs/rt-plan.md` 2.2 and step 3): console formats Vulkan cannot build
 //! from, decoded into transient buffers, and the top level's instance
 //! records made Vulkan's. Each is GLSL in `accel_passes/*.comp` (the GPU form
-//! of a CPU reference in victory-gpu `dxr_vk`, which the device gate G7
-//! compares it with), compiled to the words in `accel_passes/*_spv.rs`.
+//! of a CPU reference in victory-gpu `dxr_vk`). GRT checks decoded fixture
+//! values. The compiled words live in `accel_passes/*_spv.rs`.
 //!
 //! All three read and write through buffer device addresses given as push
 //! constants (32 bytes each, scalar layout, the `*Args` structs below), use
@@ -18,6 +18,9 @@ mod instances_spv;
 mod packed_index_spv;
 #[path = "accel_passes/quantised_spv.rs"]
 mod quantised_spv;
+#[path = "accel_passes/decode.rs"]
+mod decode;
+pub use decode::{Decode, Decoders};
 
 /// Invocations per group of every pass.
 pub const GROUP: u32 = 64;

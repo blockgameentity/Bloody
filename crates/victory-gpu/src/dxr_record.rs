@@ -9,20 +9,17 @@
 //! with `ALLOW_COMPACTION`), and gives storage back only after every
 //! submission that named it has retired (the queue's timeline value).
 //!
-//! The hook side ([`builds`], [`copy`]) runs the store and answers the
-//! compacted-size slots the title asked for with the host's result size, an
-//! upper bound of the compacted one, so a copy the title sizes from it never
-//! overruns (the rule [`crate::dxr`] already uses for the builder's own
-//! sizes). Recording the decided commands on the title's list
-//! ([`victory_vulkan::accel::AccelCommand`]) needs the console-format decode
-//! and instance passes (plan steps 3 and 5) and is not done yet: each job is
-//! counted `not_recorded`, and every ray the programs trace misses (the
-//! consumer programs stay skipped until step 9).
+//! Hook calls append requests to the title list. Submission resolves those
+//! requests against the scene in queue order. The live path uses reference-
+//! counted slab ranges to retain the BLAS generation visible to each TLAS.
+mod inputs;
+mod storage;
+pub(crate) mod submit;
 
 use std::collections::BTreeMap;
 
 use ash::vk;
-use parking_lot::Mutex;
+
 use victory_vulkan::accel::Geometry;
 use victory_vulkan::suballoc::Suballoc;
 
@@ -236,29 +233,29 @@ impl Store {
     }
 }
 
-pub(crate) static STORE: Mutex<Store> =
-    Mutex::new(Store { structures: BTreeMap::new(), slabs: Vec::new(), retiring: Vec::new() });
-
-/// The host result size of `plan` on this device (0: none).
-fn host_size(plan: &BuildPlan) -> u64 {
-    let Some(device) = crate::record::shared().map(|q| q.device()) else { return 0 };
-    let (geometries, primitives) = stand_in_geometries(plan);
-    victory_vulkan::accel::build_sizes(device, plan.top, plan.flags, &geometries, &primitives).map_or(0, |s| s.result)
-}
-
-/// The jobs of one build or rehydrate call on the title's `list`; `elements`
-/// are a build call's (for their compacted-size slots), empty for a rehydrate.
-pub(crate) fn builds(_list: usize, jobs: Vec<Job>, elements: &[Element]) {
-    let sizes: BTreeMap<u64, u64> = jobs.iter().map(|j| (j.dest, host_size(&j.plan))).collect();
-    {
-        let mut store = STORE.lock();
-        for job in &jobs {
-            if store.build(job, sizes[&job.dest], 0).is_none() {
-                count(C::Refused, 1);
-            }
-        }
+/// Snapshot transforms at the call. Geometry and instance data stay on
+/// the GPU and are resolved when the list is actually issued.
+pub(crate) fn builds(list: usize, jobs: Vec<(u64, Option<Job>)>, elements: &[Element]) {
+    let Some(shared) = crate::record::shared() else { return };
+    let mut sizes = BTreeMap::new();
+    let mut requests = Vec::with_capacity(jobs.len());
+    for (dest, job) in jobs {
+        // A failed replacement must also retire the previous mapping. Keep
+        // its position in the batch, since a later TLAS may consume it.
+        let Some(job) = job else {
+            requests.push((dest, None));
+            sizes.insert(dest, 0);
+            continue;
+        };
+        let (geometry, counts) = stand_in_geometries(&job.plan);
+        let size = victory_vulkan::accel::build_sizes(shared.device(), job.plan.top,
+            job.plan.flags, &geometry, &counts);
+        sizes.insert(dest, size.map_or(0, |s| s.result));
+        requests.push((dest, size.and_then(|s| inputs::Request::capture(job, s))));
     }
-    count(C::NotRecorded, jobs.len() as u64);
+    if !requests.is_empty() {
+        submit::Pending::Builds(requests).enqueue(list);
+    }
     for e in elements {
         answer_compacted(e, sizes.get(&e.desc.dest).copied().unwrap_or(0));
     }
@@ -281,11 +278,8 @@ fn answer_compacted(element: &Element, size: u64) {
 }
 
 /// A copy call on the title's `list`.
-pub(crate) fn copy(_list: usize, dest: u64, source: u64, mode: CopyMode) {
-    let (kind, _) = STORE.lock().copy(dest, source, mode, 0);
-    if kind != CopyKind::Nothing {
-        count(C::NotRecorded, 1);
-    }
+pub(crate) fn copy(list: usize, dest: u64, source: u64, mode: CopyMode) {
+    submit::Pending::Copy {dest,source,mode}.enqueue(list);
 }
 
 #[cfg(test)]

@@ -168,8 +168,7 @@ pub(crate) enum C {
     CopyOtherMode,
     Refused,
     Unreadable,
-    /// Counted once the stream recording lands (plan step 6).
-    #[allow(dead_code)]
+    /// Counted after successful queue submission.
     Recorded,
     NotRecorded,
     /// Structure views stamped (`dxr_view`), and those with no host top level yet.
@@ -289,7 +288,7 @@ extern "win64" fn build(this: *mut c_void, list: *mut c_void, n: u32, descs: *co
     count(C::BuildElements, elements.len() as u64);
     let jobs = elements
         .iter()
-        .filter_map(|e| job(e.desc.dest, &e.desc.inputs, e.desc.source, e.desc.scratch, false))
+        .map(|e| (e.desc.dest, job(e.desc.dest, &e.desc.inputs, e.desc.source, e.desc.scratch, false)))
         .collect();
     crate::dxr_record::builds(list as usize, jobs, &elements);
 }
@@ -308,7 +307,7 @@ extern "win64" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs:
     };
     let elements: Vec<Rehydrate> = bytes.chunks_exact(REHYDRATE_BYTES).filter_map(Rehydrate::parse).collect();
     count(C::RehydrateElements, elements.len() as u64);
-    let jobs = elements.iter().filter(|e| e.dest != 0).filter_map(|e| job(e.dest, &e.inputs, 0, 0, true)).collect();
+    let jobs = elements.iter().filter(|e| e.dest != 0).map(|e| (e.dest, job(e.dest, &e.inputs, 0, 0, true))).collect();
     crate::dxr_record::builds(list as usize, jobs, &[]);
     0
 }
@@ -342,6 +341,11 @@ pub struct Job {
 }
 
 fn job(dest: u64, inputs: &Inputs, source: u64, scratch: u64, rehydrate: bool) -> Option<Job> {
+    // The instance patch pass expects contiguous 64-byte records.
+    if inputs.top && inputs.pointers {
+        count(C::Refused, 1);
+        return None;
+    }
     let mut inputs = *inputs;
     if rehydrate {
         // A rehydrate is a full build.

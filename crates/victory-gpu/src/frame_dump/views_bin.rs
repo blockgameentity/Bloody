@@ -1,8 +1,8 @@
 //! `VICTORY_DUMP_VIEW_BIN=<dir>`: the bytes behind each non-image view of a `VICTORY_DUMP_VIEWS`
-//! program, as `<dir>/<pixel hash>-t<table>s<slot>-<host address>.bin`, so the `archdiff` tiled-lighting
+//! program, as `<dir>/f<frame>/<pixel hash>-t<table>s<slot>-<host address>.bin`, so the `archdiff` tiled-lighting
 //! oracle (`ARCHDIFF_TL`) can lay the constant buffers, light lists and lookup tables the program
 //! reads under the console's own reference. Each file is written once per dump (same host address and
-//! length); `<dir>/index.txt` gets one line per file:
+//! length); `index.txt` beside them gets one line per file:
 //!
 //! `t<table> slot <slot> off 0x<byte offset> stride <n> len <stamped> full <bytes> host 0x<addr> bytes <written> file <name>[ TRUNCATED]`
 //!
@@ -37,15 +37,29 @@ mod tests {
     }
 }
 
-/// The target directory, if the dump is on.
-pub(super) fn dir() -> Option<&'static str> {
+/// The frame the running dump is of.
+static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The running dump's directory, if the dump is on.
+pub(super) fn dir() -> Option<String> {
     static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| std::env::var("VICTORY_DUMP_VIEW_BIN").ok().filter(|v| !v.is_empty() && v != "0")).as_deref()
+    let base = DIR.get_or_init(|| std::env::var("VICTORY_DUMP_VIEW_BIN").ok().filter(|v| !v.is_empty() && v != "0")).as_deref()?;
+    Some(format!("{base}/f{}", FRAME.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
-/// A new dump starts: files are written again.
-pub(super) fn begin_dump() {
+/// A dump of `frame` starts: files are written again, into its own directory.
+pub(super) fn begin_dump(frame: u64) {
+    FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
     *SEEN.lock() = None;
+}
+
+/// The dump's text beside its buffers: the `[VIEWS]` lines say which program read which file.
+pub(super) fn end_dump(text: &str) {
+    if let Some(dir) = dir()
+        && std::path::Path::new(&dir).exists()
+    {
+        let _ = std::fs::write(format!("{dir}/frame-dump.txt"), text);
+    }
 }
 
 fn max_bytes() -> usize {

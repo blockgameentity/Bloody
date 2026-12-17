@@ -289,27 +289,36 @@ CPU-provable first; device steps go to the GPU owner as requests.
 3. **Done (`3e1afc30`): the decode and instance passes**, GLSL in `crates/victory-vulkan/src/accel_passes/*.comp`,
    embedded as words (`accel_passes.rs`; `packed_index`, `quantised`, `instances`; 32-byte push constants of
    device addresses). CPU tests: spirv-val, the words equal a fresh glslang compile of the source, push-constant
-   layouts. Their GPU output against `dxr_vk` is G7's.
+   layouts. GRT checks known decoded values on the GPU.
 4. **Done (`2a9dfce5`, `180bf690`).** The device asks for `VK_KHR_ray_tracing_position_fetch` (hidden with ray
    query by `VICTORY_CAPS_MASK`). `crates/victory-gpu/src/dxr_view.rs`: a shader view of dimension 11 names its
    top level in description words 4-5; under `VICTORY_HOST_RT=1` its stamped slot (+16) holds the host top
    level's device address (`dxr_record::Store::top_level`, `Structure::device`) or 0, and the slots are noted
    per title address for `dxr_view::restamp`. The walk takes address 0 as a miss (`rt_walk::trace`), so the
    empty TLAS of 2.4 is not needed.
-5. **Device gate G7 (GPU owner):** build a BLAS from a title-shaped plan (formats 6/16/53, a transform), a TLAS
-   from patched instances, and one ray query per lane against known triangles, compared with a CPU intersect.
-   Also check the decode passes against `dxr_vk`. Feature-detected; skipped without ray query.
-6. Recording: the stream commands, barriers, compacted-size query, `Structure` map (phase A), lifetime by
-   timeline. **CPU half done (`2a9dfce5`, `6baf2c8f`):** `victory_vulkan::accel` (`AccelCommand::{Build, Copy,
-   CompactedSizes}` as `stream::Command::Accel`, outside a pass, AS-build barriers, sizes query) and
-   `crates/victory-gpu/src/dxr_record.rs` (the phase-A `Store`: 256 B placement in 4 MiB slabs, update in place
-   only when `update_compatible`, compaction only of an `ALLOW_COMPACTION` structure whose size was read back,
-   storage freed after the timeline retires; compacted-size slots answered with the host result size, an upper
-   bound). **Left:** the slab buffers and `vkCreateAccelerationStructureKHR` at each `Place` (then
-   `Structure::device` and `dxr_view::restamp`), a scratch ring, transforms into the upload ring, dispatching
-   the step-3 passes, the compacted-size query pool, and recording on the title's list; until then builds are
-   counted `dxr.not_recorded`. Then one `--for 60` load with `VICTORY_HOST_RT=1` on the GPU owner's queue.
-   Measure: builds/updates/refusals counters, VRAM ledger, no Xid.
+5. **Device gate GRT, 2026-12-17.** G7 already names a sparse-memory gate. GRT checks a quantised
+   vertex buffer, packed indices, a translated triangle and two patched instances, including an unresolved
+   address. It compares a GLSL query and the actual SPIR-V walk against an analytic 8 by 8 ray grid. The
+   emitted walk also runs with non-opaque candidates, accepting only hits with x below 0.5. Misses must
+   preserve the entry distance and clear instance metadata. This uses known fixture values, with no
+   game load. It skips on devices without ray query. Run after checking available memory with
+   `HEAVY_EXCLUSIVE=1 CARGO_BUILD_JOBS=8 scripts/gpu nice -n 19 env VICTORY_GATES=GRT cargo test -p victory-vulkan --lib grt_ -- --nocapture`.
+   Check for the explicit `GATE GRT PASS` line.
+6. **Title-list recording, 2026-12-17.** With `VICTORY_HOST_RT=1`, the build hooks capture transforms
+   and put requests on the actual command list. Graphics queue preparation resolves input spans in issue
+   order, including replayed lists. Independent full BLAS builds share a Vulkan build call and their
+   decodes share pipeline binds. Compatible refits use a fresh destination to keep existing TLASes valid.
+   TLASes rebuild because remapping a missing mesh can change instance activity. Pointer arrays of
+   instances are refused. Storage suballocations, decode outputs, uploads and scratch live through the
+   queue timeline. A TLAS retains the snapshot of BLASes used for its instance patch. Only an accepted
+   submission publishes scene changes and restamps matching views. An aborted submit leaves the prior
+   generation visible. Copies before compacted-size readback and the title's own postbuild slots use
+   the conservative result-size bound. A host compact copy after readback uses the queried size.
+   The device test runs with `VICTORY_HOST_RT=1 VICTORY_GATES=GRT` and
+   `cargo test -p victory-gpu --lib grt_title_scene -- --nocapture` under `scripts/gpu`. With
+   `VICTORY_RPF` it takes the register layout of the first near walk from the title archive.
+   **Still open** are same-submission TLAS visibility to shaders, title allocation release tracking,
+   live footprint and a full game test. Keep host RT opt-in until those are checked.
 7. Translator: port `sites.rs` and `table.rs` (7 entries) onto our IR, emit ray queries behind `bvh_ray_query()`.
    CPU proof: spirv-val, the archdiff of the non-walk code against the original translation, and the site checks'
    unit tests on the real containers (`#[ignore]`d when `shaders.rpf` is absent, as `vodka_map.rs` is).
@@ -320,7 +329,10 @@ CPU-provable first; device steps go to the GPU owner as requests.
    the site model and the shadow table `victory_shader::rt_sites` (`SHADOW32`: the 20 `CS_RTShadowTrace32*`,
    256 sites, from vodka's replacement headers: vodka's `table.rs` does not hold this family) and
    `rt_sites::check_site`, which passes 256 of 256 sites on our decode of `shaders.rpf`
-   (`victory-shaders/tests/rt_sites.rs`). **Left:** the substitution itself in the emitter: cut the IR blocks of
+   (`victory-shaders/tests/rt_sites.rs`). `rt_site::Binding` lowers their decoded VGPR inputs and typed
+   outputs, with a supplied per-candidate decision. All 256 isolated sites validate. `rt_site::Fields`
+   keeps prior committed values on a continuation miss. **Left** are extracting each original candidate
+   body and redirecting the root and post-walk node reads in the full program. Cut the IR blocks of
    E..X, read the ray from the node test's 11 address VGPRs at E, the top level from the stamped slot (root
    parameter 1's table + the view's dword * 4 + 16), emit `rt_walk::trace` and set each output by its meaning,
    continue at X; then put `VICTORY_BVH_RAY_QUERY` in `emitter.rs` KEYED and `fast_cache.rs` PROBE_VARS.
@@ -336,7 +348,7 @@ CPU-provable first; device steps go to the GPU owner as requests.
 
 ### The first live run with `VICTORY_HOST_RT=1` (GPU owner): what to check
 
-With steps 2-4 in and recording not yet (builds counted `not_recorded`), a `--for 60` saved-profile load with
+After the remaining scene lifetime checks, a `--for 60` saved-profile load with
 `VICTORY_HOST_RT=1` (and no `VICTORY_BVH_BUILDER`, so the builder's own compute programs stay off) should show:
 
 1. The log line `host ray tracing: the builder's prebuild, build, rehydrate and copy are answered by the host
@@ -344,13 +356,13 @@ With steps 2-4 in and recording not yet (builds counted `not_recorded`), a `--fo
    the device lacks acceleration structures or ray query).
 2. `dxr.*` in `counters-*.json`: `prebuild_top` / `prebuild_bottom` non-zero and `prebuild_refused` small;
    `build_calls` / `build_elements`, `rehydrate_calls` / `rehydrate_elements`, `copy_calls`; `refused` and
-   `unreadable` near 0 (each refusal is a title shape `dxr_vk` does not plan); `not_recorded` = every build;
-   `views_stamped` > 0 once a shadow program's view is stamped, `views_no_top` = all of them for now.
+   `unreadable` near 0 (each refusal is a title shape `dxr_vk` does not plan); `recorded` should rise with successful issues.
+   Check `not_recorded` and inspect `views_no_top` after TLAS publication.
 3. No `D3D12 XDXR Error` line and no C++ throw from `XboxBvhBuilder.dll`: our prebuild sizes and scratch are
    what the title then allocates and passes back.
 4. No watchdog `+0x23cf683` and no guest crash after the first builds: the compacted-size slots are answered
    with the host result size, and the title then copies into storage of that size.
-5. No kernel Xid; `footprint` / VRAM as without the switch (no acceleration-structure memory exists yet).
+5. No kernel Xid; compare `footprint` and VRAM against the same scene without the switch.
 6. The title's own RT arena (its `XMemVirtualAlloc` graphics reservations) against the host sizes the prebuilds
    answered: the input to phase B (step 10).
 7. With `VICTORY_CAPS_MASK=ray_query` as well: the `NoDevice` warning, and the run as without the switch.

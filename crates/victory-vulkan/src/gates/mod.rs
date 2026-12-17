@@ -28,6 +28,7 @@ mod g11_vram_scatter;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
+mod grt;
 mod host;
 mod p4_bar1;
 mod p4_blocks;

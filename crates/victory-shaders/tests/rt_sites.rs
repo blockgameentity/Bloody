@@ -33,6 +33,7 @@ fn every_shadow_site_is_where_the_table_says() {
         for (site, verdict) in table.sites.iter().zip(rt_sites::check(table, &ir, &raw)) {
             match verdict {
                 Ok(checked) => {
+                    validate_lowering(site, table.views, &checked);
                     *rays.entry(checked.ray.len()).or_insert(0) += 1;
                     *entries.entry(checked.entry_op).or_insert(0) += 1;
                 }
@@ -40,7 +41,66 @@ fn every_shadow_site_is_where_the_table_says() {
             }
         }
     }
-    eprintln!("programs {found} of {}, ray widths {rays:?}, ops at E {entries:?}", SHADOW32.len());
+    eprintln!(
+        "programs {found} of {}, ray widths {rays:?}, ops at E {entries:?}",
+        SHADOW32.len()
+    );
     assert_eq!(found, SHADOW32.len(), "programs of the table not in the archive");
-    assert!(failures.is_empty(), "{} sites fail:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} sites fail:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn validate_lowering(site: &rt_sites::Site, views: &[u8], checked: &rt_sites::Checked) {
+    use victory_spirv::{
+        builder::Builder,
+        enums::StorageClass,
+        ops::{AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel},
+    };
+    use victory_spirv_emit::{
+        rt_site::{Binding, Fields},
+        rt_walk,
+        validate::{Validity, validate},
+    };
+    let binding = Binding::new(site, views, checked).expect("unsupported node operands");
+    let mut b = Builder::default();
+    b.capability(Capability::Shader);
+    rt_walk::declare(&mut b, false);
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+    let rq = b.type_ray_query();
+    let query = b.variable(rq, StorageClass::Private, None);
+    let i = b.int(32, true);
+    let sink = b.variable(i, StorageClass::Private, None);
+    let void = b.void();
+    let fun = b.function("main", void, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, fun.id, "main", &[query, sink]);
+    b.execution_mode(fun.id, ExecutionMode::LocalSize, &[32, 1, 1]);
+    let address = b.constant_u64(0x7000_0000_0000);
+    let (hit, writes) = binding.lower(
+        &mut b,
+        query,
+        address,
+        |b, r| b.constant_i32(i32::from(r)),
+        &mut |b, _| b.constant_bool(false),
+    );
+    assert_eq!(writes.len(), site.outputs.len());
+    for ((reg, value), &(expected, _)) in writes.into_iter().zip(site.outputs) {
+        assert_eq!(reg, expected);
+        b.store(sink, value);
+    }
+    let fields = Fields::empty(&mut b).commit(&mut b, &hit);
+    for value in [fields.geometry, fields.contribution, fields.primitive] {
+        let v = b.bitcast(i, value);
+        b.store(sink, v);
+    }
+    b.return_void();
+    b.end_function(fun);
+    match validate(&b.module.finish()) {
+        Validity::Valid => {}
+        Validity::Unavailable => panic!("spirv-val required for site validation"),
+        Validity::Invalid(why) => panic!("site {:#x} {why}", site.entry),
+    }
 }
