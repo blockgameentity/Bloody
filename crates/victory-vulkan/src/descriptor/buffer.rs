@@ -203,6 +203,16 @@ pub fn write_descriptor(
 ) -> Result<(), String> {
     let loader = loader(device)?;
     let sizes = sizes(device)?;
+    write_descriptor_with(&loader, sizes, kind, target, out)
+}
+
+fn write_descriptor_with(
+    loader: &ash::ext::descriptor_buffer::Device,
+    sizes: Sizes,
+    kind: super::Kind,
+    target: Target,
+    out: &mut [u8],
+) -> Result<(), String> {
     let want = sizes
         .of(kind)
         .ok_or_else(|| format!("{kind:?} has no descriptor in a descriptor buffer"))?;
@@ -580,6 +590,9 @@ impl Drop for Buffer {
 pub struct GpuHeap {
     buffer: Buffer,
     capacity: usize,
+    device_handle: vk::Device,
+    loader: ash::ext::descriptor_buffer::Device,
+    sizes: Sizes,
     /// The entries, as the heap's own bytes.
     ///
     /// Kept for two reasons: a read of an entry the title never wrote is a
@@ -602,6 +615,8 @@ impl GpuHeap {
         if !supported(device) {
             return Err("VK_EXT_descriptor_buffer is not enabled on this device".to_owned());
         }
+        let loader = loader(device)?;
+        let sizes = sizes(device)?;
         let bytes = (capacity as u64)
             .checked_mul(STRIDE)
             .ok_or_else(|| format!("a heap of {capacity} entries is larger than a u64 of bytes"))?;
@@ -634,6 +649,9 @@ impl GpuHeap {
         Ok(GpuHeap {
             buffer,
             capacity,
+            device_handle: device.device().handle(),
+            loader,
+            sizes,
             entries: Vec::new(),
         })
     }
@@ -666,15 +684,12 @@ impl GpuHeap {
         let Some(base) = self.buffer.mapped() else {
             return Err("the descriptor heap is not mapped".to_owned());
         };
-        let bytes = entry
-            .0
-            .iter()
-            .flat_map(|w| w.to_ne_bytes())
-            .collect::<Vec<u8>>();
+        let bytes = bytemuck::bytes_of(&entry.0);
+        debug_assert_eq!(bytes.len(), STRIDE as usize);
         let offset = at as u64 * STRIDE;
         // SAFETY: `offset + STRIDE` is inside the mapped buffer (`at` is
         // below the capacity the buffer was allocated for), and `bytes` is
-        // exactly one entry.
+        // `[u32; 8]` reinterpreted as 32 native-endian bytes (`STRIDE`).
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -746,7 +761,12 @@ impl GpuHeap {
         kind: super::Kind,
         target: Target,
     ) -> Result<(), String> {
-        let sizes = sizes(device)?;
+        let same_device = device.device().handle() == self.device_handle;
+        let sizes = if same_device {
+            self.sizes
+        } else {
+            sizes(device)?
+        };
         let stride = sizes
             .of(kind)
             .ok_or_else(|| format!("{kind:?} has no descriptor in a descriptor buffer"))?;
@@ -762,12 +782,14 @@ impl GpuHeap {
         let Some(base) = self.buffer.mapped() else {
             return Err("the descriptor heap is not mapped".to_owned());
         };
+        let fallback_loader = (!same_device).then(|| loader(device)).transpose()?;
+        let loader_ref = fallback_loader.as_ref().unwrap_or(&self.loader);
         // SAFETY: `offset..offset + stride` is inside the mapped buffer
         // (checked above), and the slice borrows the driver's bytes for the
         // length of the call.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(base.add(offset as usize), stride as usize) };
-        write_descriptor(device, kind, target, bytes)?;
+        write_descriptor_with(loader_ref, sizes, kind, target, bytes)?;
         // Bookkeeping: entry `offset / STRIDE` now exists, so `get` and
         // `len` describe the same heap the shader reads.
         let index = usize::try_from(offset / STRIDE).unwrap_or(usize::MAX);
@@ -785,6 +807,14 @@ impl GpuHeap {
         layout: vk::DescriptorSetLayout,
         binding: u32,
     ) -> Result<u64, String> {
+        if device.device().handle() == self.device_handle {
+            // SAFETY: the layout belongs to this device (the caller got it from a
+            // `pipeline::Layout`), and the call only writes an offset it owns.
+            return Ok(unsafe {
+                self.loader
+                    .get_descriptor_set_layout_binding_offset(layout, binding)
+            });
+        }
         let loader = loader(device)?;
         // SAFETY: the layout belongs to this device (the caller got it from a
         // `pipeline::Layout`), and the call only writes an offset it owns.
@@ -805,12 +835,14 @@ impl super::super::command::CommandBuffer<'_> {
             return Ok(());
         }
         let device = self.backend_device();
-        let loader = loader(device)?;
-        let infos: Vec<vk::DescriptorBufferBindingInfoEXT<'_>> =
+        let cached = (heaps[0].device_handle == device.device().handle()).then_some(&heaps[0].loader);
+        let fallback = cached.is_none().then(|| loader(device)).transpose()?;
+        let loader_ref = cached.or(fallback.as_ref()).unwrap();
+        let infos: smallvec::SmallVec<[vk::DescriptorBufferBindingInfoEXT<'_>; 4]> =
             heaps.iter().map(|heap| heap.binding()).collect();
         // SAFETY: recording is open, the extension is enabled (the loader
         // refused otherwise), and `infos` borrows for the call.
-        unsafe { loader.cmd_bind_descriptor_buffers(self.raw(), &infos) };
+        unsafe { loader_ref.cmd_bind_descriptor_buffers(self.raw(), &infos) };
         Ok(())
     }
 

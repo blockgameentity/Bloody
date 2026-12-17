@@ -11,188 +11,23 @@
 //! - **Set 2** (`STORAGE_SET`): `SAMPLED_COUNT` `STORAGE_IMAGE` descriptors
 //!   written lock-free via `vkGetDescriptorEXT`.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use ash::vk;
 use ash::vk::Handle as _;
-use parking_lot::RwLock;
+use smallvec::{SmallVec, smallvec};
 
 use super::buffer::Buffer;
 pub use super::plan::{
     BufferLayoutMode, Properties, SetBufferPlan, align_up, enabled_for, enabled_on_device,
     env_enabled, env_enabled_for,
 };
-use crate::command::CommandBuffer;
 use crate::device::Device;
 use crate::pipeline::{PARAMETERS_SLICE_BYTES, PARAMETERS_SLICES, SAMPLED_COUNT};
 
-/// Shared immutable command-buffer binding metadata registered per `VkPipelineLayout`.
-pub struct BindingState {
-    loader: ash::ext::descriptor_buffer::Device,
-    plan: SetBufferPlan,
-    bindings: [(u64, vk::BufferUsageFlags); 2],
-    binding_count: usize,
-}
-
-impl BindingState {
-    /// Emits `vkCmdBindDescriptorBuffersEXT` for this layout's descriptor buffer(s).
-    pub fn bind_buffers(&self, commands: &CommandBuffer<'_>) {
-        let mut infos = [vk::DescriptorBufferBindingInfoEXT::default(); 2];
-        for (dst, &(addr, usage)) in infos.iter_mut().zip(&self.bindings[..self.binding_count]) {
-            *dst = vk::DescriptorBufferBindingInfoEXT::default()
-                .address(addr)
-                .usage(usage);
-        }
-        // SAFETY: recording is open, descriptor buffers outlive the command buffer,
-        // and `address`/`usage` satisfy `VUID-VkDescriptorBufferBindingInfoEXT-*`.
-        unsafe {
-            self.loader
-                .cmd_bind_descriptor_buffers(commands.raw(), &infos[..self.binding_count]);
-        }
-    }
-
-    /// Emits `vkCmdSetDescriptorBufferOffsetsEXT` for all three sets (0, 1, 2).
-    pub fn set_all_offsets(
-        &self,
-        commands: &CommandBuffer<'_>,
-        point: vk::PipelineBindPoint,
-        layout: vk::PipelineLayout,
-        set0_offset: u64,
-    ) {
-        let indices = self.plan.set_buffer_indices();
-        let offsets = [
-            set0_offset,
-            self.plan.set1_base_offset,
-            self.plan.set2_base_offset,
-        ];
-        // SAFETY: recording is open, buffers were bound via `bind_buffers`, and
-        // all offsets are aligned to `descriptorBufferOffsetAlignment`.
-        unsafe {
-            self.loader.cmd_set_descriptor_buffer_offsets(
-                commands.raw(),
-                point,
-                layout,
-                0,
-                &indices,
-                &offsets,
-            );
-        }
-    }
-
-    /// Emits `vkCmdSetDescriptorBufferOffsetsEXT` for Set 0 only (Set 1 & 2 stay bound).
-    pub fn set_param_offset(
-        &self,
-        commands: &CommandBuffer<'_>,
-        point: vk::PipelineBindPoint,
-        layout: vk::PipelineLayout,
-        set0_offset: u64,
-    ) {
-        let indices = [self.plan.set0_buffer_index];
-        let offsets = [set0_offset];
-        // SAFETY: as in `set_all_offsets`; Set 1 and Set 2 remain intact for `layout`.
-        unsafe {
-            self.loader.cmd_set_descriptor_buffer_offsets(
-                commands.raw(),
-                point,
-                layout,
-                0,
-                &indices,
-                &offsets,
-            );
-        }
-    }
-
-    pub fn set0_offset_for_param_bytes(&self, param_byte_offset: u64) -> u64 {
-        self.plan
-            .set0_offset_for_param_bytes(param_byte_offset, PARAMETERS_SLICE_BYTES)
-    }
-}
-
-fn registry() -> &'static RwLock<HashMap<u64, Arc<BindingState>>> {
-    static MAP: OnceLock<RwLock<HashMap<u64, Arc<BindingState>>>> = OnceLock::new();
-    MAP.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-pub fn lookup_layout(layout: vk::PipelineLayout) -> Option<Arc<BindingState>> {
-    let raw = layout.as_raw();
-    if raw == 0 {
-        return None;
-    }
-    registry().read().get(&raw).cloned()
-}
-
-/// Per-command-buffer descriptor-buffer state tracked during [`crate::stream::Stream::record_with`].
-///
-/// Binds the descriptor buffers once per command buffer, binds Set 0/1/2 on the
-/// first draw/dispatch for each bind point, and updates only Set 0's offset
-/// when the parameter-ring slice changes (skipping identical redundant binds).
-#[derive(Default)]
-pub struct CommandBindState {
-    bound_layout: u64,
-    graphics_all_bound: bool,
-    graphics_set0: Option<(u64, u64)>,
-    compute_all_bound: bool,
-    compute_set0: Option<(u64, u64)>,
-}
-
-impl CommandBindState {
-    /// Invalidates cached per-bind-point offsets (e.g. after an explicit
-    /// `Command::SetDescriptorOffsets`).
-    pub fn invalidate_offsets(&mut self) {
-        self.graphics_all_bound = false;
-        self.graphics_set0 = None;
-        self.compute_all_bound = false;
-        self.compute_set0 = None;
-    }
-
-    /// Resets all cached descriptor-buffer bindings (e.g. after an internal
-    /// pass that uses `vkCmdPushDescriptorSet` on a non-descriptor-buffer layout).
-    pub fn invalidate_all(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Attempts to record a `Command::BindDescriptorSets` through
-    /// `VK_EXT_descriptor_buffer`. Returns `true` if handled, `false` to fall
-    /// through to `vkCmdBindDescriptorSets`.
-    pub fn try_record_bind_descriptor_sets(
-        &mut self,
-        commands: &CommandBuffer<'_>,
-        point: vk::PipelineBindPoint,
-        layout: vk::PipelineLayout,
-        sets: &[vk::DescriptorSet],
-        dynamic_offsets: &[u32],
-    ) -> bool {
-        if !sets.is_empty() {
-            return false;
-        }
-        let Some(state) = lookup_layout(layout) else {
-            return false;
-        };
-        let layout_raw = layout.as_raw();
-        if self.bound_layout != layout_raw {
-            state.bind_buffers(commands);
-            self.bound_layout = layout_raw;
-            self.invalidate_offsets();
-        }
-        let param_bytes = u64::from(dynamic_offsets.first().copied().unwrap_or(0));
-        let set0_off = state.set0_offset_for_param_bytes(param_bytes);
-        let (all_bound, last_set0) = match point {
-            vk::PipelineBindPoint::COMPUTE => (&mut self.compute_all_bound, &mut self.compute_set0),
-            _ => (&mut self.graphics_all_bound, &mut self.graphics_set0),
-        };
-        if !*all_bound {
-            state.set_all_offsets(commands, point, layout, set0_off);
-            *all_bound = true;
-            *last_set0 = Some((layout_raw, set0_off));
-        } else if *last_set0 != Some((layout_raw, set0_off)) {
-            state.set_param_offset(commands, point, layout, set0_off);
-            *last_set0 = Some((layout_raw, set0_off));
-        }
-        true
-    }
-}
+mod state;
+pub use state::{BindingState, CommandBindState, lookup_layout};
 
 /// Owned Set 0 / Set 1 / Set 2 persistently-mapped GPU descriptor buffers.
 pub struct BoundDescriptorBuffers {
@@ -204,8 +39,8 @@ pub struct BoundDescriptorBuffers {
     /// Buffer 1: Set 1 (`Split2`), or `None` (`Unified1`).
     sampled_buffer: Option<Buffer>,
     /// Pre-encoded stand-in bytes for O(1) lock-free `clear_sampled` / `clear_storage`.
-    stand_in_sampled: Vec<u8>,
-    stand_in_storage: Vec<u8>,
+    stand_in_sampled: SmallVec<[u8; 64]>,
+    stand_in_storage: SmallVec<[u8; 64]>,
     /// Set 1 binding 1, with `VICTORY_SAMPLER_STATE=1`.
     sampler_array: Option<sampler_array::SamplerArray>,
 }
@@ -324,7 +159,7 @@ impl BoundDescriptorBuffers {
 
         // 2. Encode stand-in Set 1 (`COMBINED_IMAGE_SAMPLER`) once and fill all slots.
         let cis_size = plan.combined_image_sampler_size as usize;
-        let mut stand_in_sampled = vec![0u8; cis_size];
+        let mut stand_in_sampled: SmallVec<[u8; 64]> = smallvec![0u8; cis_size];
         {
             let img = vk::DescriptorImageInfo::default()
                 .image_view(stand_in_view)
@@ -350,7 +185,7 @@ impl BoundDescriptorBuffers {
 
         // 3. Encode stand-in Set 2 (`STORAGE_IMAGE`) once and fill all slots.
         let si_size = plan.storage_image_size as usize;
-        let mut stand_in_storage = vec![0u8; si_size];
+        let mut stand_in_storage: SmallVec<[u8; 64]> = smallvec![0u8; si_size];
         {
             let img = vk::DescriptorImageInfo::default()
                 .image_view(stand_in_storage_view)
@@ -391,13 +226,13 @@ impl BoundDescriptorBuffers {
             1
         };
         let layout_raw = layout_handle.as_raw();
-        let state = Arc::new(BindingState {
-            loader: loader.clone(),
+        let state = Arc::new(BindingState::new(
+            loader.clone(),
             plan,
             bindings,
             binding_count,
-        });
-        registry().write().insert(layout_raw, state);
+        ));
+        state::register(layout_raw, state);
 
         tracing::info!(
             mode = ?plan.mode,
@@ -517,8 +352,22 @@ impl BoundDescriptorBuffers {
 
 impl Drop for BoundDescriptorBuffers {
     fn drop(&mut self) {
-        registry().write().remove(&self.layout_raw);
+        state::unregister(self.layout_raw);
     }
+}
+
+fn get_descriptor_into_buf<const N: usize>(
+    loader: &ash::ext::descriptor_buffer::Device,
+    info: &vk::DescriptorGetInfoEXT<'_>,
+    size: usize,
+    dst: *mut u8,
+) {
+    let mut scratch = [0u8; N];
+    // SAFETY: `info` is valid for the call and `scratch[..size]` matches
+    // the driver's reported descriptor size (`size <= N`).
+    unsafe { loader.get_descriptor(info, &mut scratch[..size]) };
+    // SAFETY: caller proved `dst..dst + size` lies inside the mapped buffer.
+    unsafe { write_mapped_bytes(dst, &scratch[..size]) };
 }
 
 fn get_descriptor_into(
@@ -527,13 +376,12 @@ fn get_descriptor_into(
     size: usize,
     dst: *mut u8,
 ) {
-    if size <= 256 {
-        let mut scratch = [0u8; 256];
-        // SAFETY: `info` is valid for the call and `scratch[..size]` matches
-        // the driver's reported descriptor size.
-        unsafe { loader.get_descriptor(info, &mut scratch[..size]) };
-        // SAFETY: caller proved `dst..dst + size` lies inside the mapped buffer.
-        unsafe { write_mapped_bytes(dst, &scratch[..size]) };
+    if size <= 16 {
+        get_descriptor_into_buf::<16>(loader, info, size, dst);
+    } else if size <= 64 {
+        get_descriptor_into_buf::<64>(loader, info, size, dst);
+    } else if size <= 256 {
+        get_descriptor_into_buf::<256>(loader, info, size, dst);
     } else {
         let mut scratch = vec![0u8; size];
         // SAFETY: as above.
@@ -569,3 +417,6 @@ unsafe fn write_mapped_bytes(dst: *mut u8, src: &[u8]) {
         std::sync::atomic::fence(Ordering::Release);
     }
 }
+
+#[cfg(test)]
+mod tests;

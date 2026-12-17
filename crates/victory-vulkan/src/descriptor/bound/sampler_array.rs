@@ -76,16 +76,21 @@ impl SamplerArray {
             return Err("the sampler array does not fit Set 1".to_owned());
         }
         let encode = |s: vk::Sampler| {
-            let mut bytes = vec![0u8; size];
+            let mut bytes = [0u8; 256];
             let mut info = vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLER);
             info.data.p_sampler = &s;
-            // SAFETY: `s` outlives the call; `bytes` has the driver's size.
-            unsafe { loader.get_descriptor(&info, &mut bytes) };
+            // SAFETY: `s` outlives the call; `size <= 256` was checked above and
+            // `bytes[..size]` has the driver's sampler descriptor size.
+            unsafe { loader.get_descriptor(&info, &mut bytes[..size]) };
             bytes
         };
         let (plain, compare) = (encode(stand_in_sampler), encode(me._compare_default.handle()));
         for i in 0..SAMPLER_COUNT {
-            let bytes = if i < COMPARE_HALF { &plain } else { &compare };
+            let bytes = if i < COMPARE_HALF {
+                &plain[..size]
+            } else {
+                &compare[..size]
+            };
             // SAFETY: bounds checked above against Set 1's size.
             unsafe {
                 std::ptr::copy_nonoverlapping(
