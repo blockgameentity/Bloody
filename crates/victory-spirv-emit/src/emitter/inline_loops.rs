@@ -36,9 +36,13 @@ const OP_FUNCTION_CALL: u32 = 57;
 const OP_LOOP_MERGE: u32 = 246;
 const OP_LABEL: u32 = 248;
 
-/// Whether `VICTORY_GUARD_INLINE_LOOPS=1`.
+/// Whether `VICTORY_GUARD_INLINE_LOOPS` is enabled (default on; `=0` off, or off when `VICTORY_GUARD_INLINE=0`).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_GUARD_INLINE_LOOPS").is_some_and(|v| v == "1")
+    match std::env::var("VICTORY_GUARD_INLINE_LOOPS").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => std::env::var_os("VICTORY_GUARD_INLINE").is_none_or(|v| v != "0"),
+    }
 }
 
 /// What one run did (for the tests and the translation log).

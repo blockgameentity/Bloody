@@ -437,15 +437,16 @@ fn a_structured_loop_is_bounded() {
         "bounded loop must stay structured without OpSwitch"
     );
     assert!(
-        count(&module, Op::UGreaterThan) >= 1,
+        count(&module, Op::UGreaterThan) + count(&module, Op::ULessThanEqual) >= 1,
         "the trip counter is compared against the budget"
     );
-    // The dedicated continue latch bumps the trip counter (`OpIAdd` + `OpStore`)
-    // and exits to the loop merge when `OpUGreaterThan` triggers.
+    // The latch bumps the trip counter (`OpIAdd` + `OpStore`) and exits to the
+    // loop merge when the budget (`OpUGreaterThan` / `OpULessThanEqual`) triggers.
     let text = crate::disasm::disassemble_spv(&module).unwrap_or_default();
     assert!(
-        text.contains("OpUGreaterThan") && text.contains("OpBranchConditional"),
-        "the continue latch tests the budget before going round again:\n{text}"
+        (text.contains("OpUGreaterThan") || text.contains("OpULessThanEqual"))
+            && text.contains("OpBranchConditional"),
+        "the latch tests the budget before going round again:\n{text}"
     );
 }
 

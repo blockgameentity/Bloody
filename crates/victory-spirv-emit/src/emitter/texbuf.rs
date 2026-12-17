@@ -90,23 +90,48 @@ impl<'a> Emitter<'a> {
             if let Some(span) = format_span
                 && n > 1
             {
+                let need = b.constant_u32(u32::from(n) * DWORD);
+                let all_fit = b.uge(self.types.bool_, span, need);
+                self.flush_and_clear_ssa(b);
+                let (fast_lbl, slow_lbl, done_lbl) =
+                    (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+                let (fast_blk, slow_blk, done_blk) = (b.at(fast_lbl), b.at(slow_lbl), b.at(done_lbl));
+                b.selection_merge(done_blk, 0);
+                b.branch_conditional(all_fit, fast_blk, slow_blk);
+
+                b.label(fast_lbl);
+                self.block = fast_lbl;
+                self.guarded_store_u64(b, base_u64, offset, &vals)?;
+                self.flush_and_clear_ssa(b);
+                b.branch(done_blk);
+
+                b.label(slow_lbl);
+                self.block = slow_lbl;
                 for (k, &val) in vals.iter().enumerate() {
                     let byte_pos = b.constant_u32((k as u32) * DWORD);
                     let in_stride = b.ult(self.types.bool_, byte_pos, span);
+                    self.flush_and_clear_ssa(b);
                     let then_blk = b.reserve_label();
                     let merge_blk = b.reserve_label();
                     b.selection_merge(merge_blk, 0);
                     b.branch_conditional(in_stride, then_blk, merge_blk);
                     b.label(then_blk.label);
+                    self.block = then_blk.label;
                     let dw_off = if k == 0 {
                         offset
                     } else {
                         b.iadd(self.types.u32_, offset, byte_pos)
                     };
                     self.guarded_store_u64(b, base_u64, dw_off, &[val])?;
+                    self.flush_and_clear_ssa(b);
                     b.branch(merge_blk);
                     b.label(merge_blk.label);
+                    self.block = merge_blk.label;
                 }
+                b.branch(done_blk);
+
+                b.label(done_lbl);
+                self.block = done_lbl;
                 return Ok(());
             }
             self.guarded_store_u64(b, base_u64, offset, &vals)
@@ -114,6 +139,23 @@ impl<'a> Emitter<'a> {
             if let Some(span) = format_span
                 && n > 1
             {
+                let need = b.constant_u32(u32::from(n) * DWORD);
+                let all_fit = b.uge(self.types.bool_, span, need);
+                self.flush_and_clear_ssa(b);
+                let (fast_lbl, slow_lbl, done_lbl) =
+                    (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
+                let (fast_blk, slow_blk, done_blk) = (b.at(fast_lbl), b.at(slow_lbl), b.at(done_lbl));
+                b.selection_merge(done_blk, 0);
+                b.branch_conditional(all_fit, fast_blk, slow_blk);
+
+                b.label(fast_lbl);
+                self.block = fast_lbl;
+                self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))?;
+                self.flush_and_clear_ssa(b);
+                b.branch(done_blk);
+
+                b.label(slow_lbl);
+                self.block = slow_lbl;
                 let zero_i = b.constant_i32(0);
                 for k in 0..n {
                     let dst_reg = Reg::V(reg.wrapping_add(k));
@@ -126,6 +168,7 @@ impl<'a> Emitter<'a> {
                     b.selection_merge(merge_blk, 0);
                     b.branch_conditional(in_stride, then_blk, merge_blk);
                     b.label(then_blk.label);
+                    self.block = then_blk.label;
                     let dw_off = if k == 0 {
                         offset
                     } else {
@@ -135,7 +178,12 @@ impl<'a> Emitter<'a> {
                     self.flush_and_clear_ssa(b);
                     b.branch(merge_blk);
                     b.label(merge_blk.label);
+                    self.block = merge_blk.label;
                 }
+                b.branch(done_blk);
+
+                b.label(done_lbl);
+                self.block = done_lbl;
                 return Ok(());
             }
             self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))

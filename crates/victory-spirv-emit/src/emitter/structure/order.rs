@@ -18,6 +18,7 @@ pub(super) fn compute_emit_order(
                 .iter()
                 .map(|&t| edge_targets.get(&(u, t)).copied().unwrap_or(Target::Block(t)))
                 .collect(),
+            Target::LoopBody(_) => Vec::new(),
             Target::LoopContinue(h) => {
                 let mut v = Vec::with_capacity(2);
                 if let Some(lp) = loops.get(&h) {
@@ -56,6 +57,9 @@ pub(super) fn compute_emit_order(
     let mut loop_keys: Vec<usize> = loops.keys().copied().collect();
     loop_keys.sort_unstable();
     for h in loop_keys {
+        if loops[&h].continue_target != Target::LoopContinue(h) {
+            continue;
+        }
         let node = Target::LoopContinue(h);
         if !seen.contains(&node) {
             post.push(node);

@@ -194,3 +194,24 @@ fn begin_and_end_execute_once_on_every_path_including_kills() {
         assert_eq!(ends, usize::from(!killed), "End once before a return, none before a kill");
     }
 }
+
+fn has_early_fragment_tests(spirv: &[u8]) -> bool {
+    insts(&words(spirv))
+        .iter()
+        .any(|(o, a)| *o == 16 && a.get(1) == Some(&(victory_spirv::ops::ExecutionMode::EarlyFragmentTests as u32)))
+}
+
+#[test]
+fn depth_before_shader_emits_early_fragment_tests_when_no_exports() {
+    let spirv = translate(1 << 12, false);
+    assert!(validate(&spirv).is_none(), "EarlyFragmentTests module must validate");
+    assert!(has_early_fragment_tests(&spirv));
+
+    for db in [0, (1 << 12) | 1, (1 << 12) | (1 << 8)] {
+        assert!(!has_early_fragment_tests(&translate(db, false)), "db={db:#x} must not emit EarlyFragmentTests");
+    }
+
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_EARLY_DEPTH", "0") };
+    assert!(!has_early_fragment_tests(&translate(1 << 12, false)));
+}

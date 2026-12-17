@@ -334,3 +334,24 @@ fn auto_inlines_every_guard_helper_but_the_one_search_loop() {
     unsafe { std::env::set_var("VICTORY_GUARD_INLINE_ABOVE_LOOPS", "0") };
     assert!(!apply(Stage::Compute, &mut big.clone()), "VICTORY_GUARD_INLINE_ABOVE_LOOPS=0 leaves it");
 }
+
+#[test]
+fn compute_guard_helpers_inline_by_default_below_the_size_cap() {
+    use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe {
+        std::env::set_var("VICTORY_PTR_CHECK", "1");
+        std::env::remove_var("VICTORY_GUARD_INLINE");
+        std::env::remove_var("VICTORY_GUARD_INLINE_LOOPS");
+    }
+    assert!(super::inline_auto::is_auto());
+    assert_eq!(super::inline_auto::max_bytes(), 256 << 10);
+    assert!(super::inline_loops::enabled());
+    let c = helper_controls(&super::tests_ptr::guarded_load_program());
+    assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "small compute module inlines by default: {c:?}");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_GUARD_INLINE", "0") };
+    assert!(!super::inline_loops::enabled());
+    let c0 = helper_controls(&super::tests_ptr::guarded_load_program());
+    assert!(!c0.is_empty() && c0.iter().all(|&c| c == DONT_INLINE), "=0 outlines: {c0:?}");
+}

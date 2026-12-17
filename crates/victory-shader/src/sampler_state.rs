@@ -188,6 +188,18 @@ fn fixed(v: f32, frac_bits: u32, bits: u32, signed: bool) -> u32 {
     (scaled.clamp(lo, hi) as i32 as u32) & ((1 << bits) - 1)
 }
 
+const MIP_LOD_BIAS_MIN: f32 = -16.0;
+const MIP_LOD_BIAS_MAX: f32 = 15.99;
+
+/// Secondary bias is signed 1.4 (`-2.0 ..= 31/16`). Combines the two fields while preserving `-0.0` on a lone primary.
+fn level_bias(primary: f32, secondary: f32) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let primary = finite(primary);
+    let secondary = finite(secondary).clamp(-2.0, 31.0 / 16.0);
+    let sum = if secondary == 0.0 { primary } else { primary + secondary };
+    sum.clamp(MIP_LOD_BIAS_MIN, MIP_LOD_BIAS_MAX)
+}
+
 impl Desc {
     /// A `D3D12_SAMPLER_DESC`'s 13 words.
     pub fn from_d3d12(w: &[u32; 13]) -> Desc {
@@ -230,7 +242,7 @@ impl Desc {
             border: [f(17), f(18), f(19), f(20)],
             min_lod: f(9),
             max_lod: f(10),
-            bias: f(11),
+            bias: level_bias(f(11), f(12)),
         }
     }
 

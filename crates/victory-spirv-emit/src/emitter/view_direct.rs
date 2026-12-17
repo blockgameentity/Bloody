@@ -103,8 +103,11 @@ pub(crate) struct ViewBound {
     pub len: Id,
 }
 
+/// Format code field index in `resolve_table_view{_root}`'s returned struct.
+pub(crate) const FIELD_FORMAT: u32 = 5;
+
 /// What `resolve_table_view` answers: the base, its bound and the element stride (the
-/// stamped one, else the access's default).
+/// stamped one, else the access's default), plus the stamped format code.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct View {
     pub base: Id,
@@ -116,6 +119,8 @@ pub(crate) struct View {
     pub reach: Id,
     /// The stride the stamp wrote (0: none, a raw view).
     pub stamped: Id,
+    /// Decoded 7-bit typed-format code from word `+24` (`0` when untagged or off).
+    pub format: Id,
 }
 
 impl Emitter<'_> {
@@ -184,7 +189,7 @@ impl Emitter<'_> {
         let by_len = b.constant_bool(by_len);
         let fallback = b.constant_bool(fallback);
         let (u64_, u32_) = (b.int(64, false), self.types.u32_);
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
+        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_, u32_]);
         // The default stride is applied here, not in the helper, so every width's access
         // through one view shares one call (`gvn` numbers calls by their operands).
         let r = match reach {
@@ -201,6 +206,7 @@ impl Emitter<'_> {
             want: b.composite_extract(u32_, r, 3),
             reach: b.composite_extract(u32_, r, 4),
             stamped,
+            format: b.composite_extract(u32_, r, FIELD_FORMAT),
         })
     }
 
@@ -389,11 +395,11 @@ impl Emitter<'_> {
         }
     }
 
-    /// `(table, off, fallback, by_len) -> { u64 base, u32 bound, u32 stride, u32 want, u32 reach }` (stride 0 = none
+    /// `(table, off, fallback, by_len) -> { u64 base, u32 bound, u32 stride, u32 want, u32 reach, u32 format }` (stride 0 = none
     /// stamped); `by_slot`: `table` is the parameter-block slot holding the table's address.
     fn emit_resolve_view_body(&mut self, b: &mut Builder, fn_id: Id, by_slot: bool) {
         let (bool_, u32_, u64_) = (self.types.bool_, self.types.u32_, b.int(64, false));
-        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_]);
+        let ret_ty = b.struct_of(&[u64_, u32_, u32_, u32_, u32_, u32_]);
         let (name, first) = if by_slot { ("resolve_table_view_root", u32_) } else { ("resolve_table_view", u64_) };
         let with_reach = by_slot && self.table_reach_on();
         let sig: &[Id] = if with_reach { &[first, u32_, bool_, bool_, u32_] } else { &[first, u32_, bool_, bool_] };
@@ -415,7 +421,7 @@ impl Emitter<'_> {
             (false, _) => table,
         };
         let (zero64, zero32) = (b.constant_u64(0), b.constant_u32(0));
-        let none = b.composite_construct(ret_ty, &[zero64, zero32, zero32, zero32, zero32]);
+        let none = b.composite_construct(ret_ty, &[zero64, zero32, zero32, zero32, zero32, zero32]);
         let out = self.new_variable(b, ret_ty);
         b.store(out, none);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
@@ -447,10 +453,11 @@ impl Emitter<'_> {
         let byte_len = word(self, b, SLOT_BYTE_LEN_OFFSET);
         let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
         let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
-        let stride = word(self, b, SLOT_STRIDE_OFFSET);
-        let stride = self.strip(b, stride);
+        let raw_stride = word(self, b, SLOT_STRIDE_OFFSET);
+        let stride = self.strip(b, raw_stride);
         let want_tag = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(bool_, tag, want_tag);
+        let fmt_code = self.format_code_from_word(b, is_view, raw_stride);
         let (lo64, hi64) = (b.uconvert(u64_, lo), b.uconvert(u64_, hi));
         let shift = b.constant_u64(32);
         let hi64 = b.shift_left(u64_, hi64, shift);
@@ -469,7 +476,7 @@ impl Emitter<'_> {
         let shorter = b.ult(bool_, want, reach);
         let len = b.select(u32_, shorter, want, reach);
         let stride = b.select(u32_, is_view, stride, zero32);
-        let view = b.composite_construct(ret_ty, &[addr, len, stride, want, reach]);
+        let view = b.composite_construct(ret_ty, &[addr, len, stride, want, reach, fmt_code]);
         b.store(out, view);
         b.branch(merge_block);
 

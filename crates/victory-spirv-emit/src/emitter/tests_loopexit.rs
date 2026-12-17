@@ -4,7 +4,10 @@
 //! (`run_structured_s`: no `OpSwitch`, `spirv-val`, simulated) and compared
 //! with a plain Rust model of the same code.
 
-use super::tests_cfg::{S_ENDPGM, run_structured_s, s_add_imm, s_cmp_eq_imm, s_cmp_lt_imm, s_mov_imm};
+use super::tests_cfg::{S_ENDPGM, run_structured_s, s_add_imm, s_cmp_lt_imm, s_mov_imm};
+use super::structure::Structured;
+use victory_spirv::ops::Op as SpvOp;
+use victory_spirv::parse::parse;
 
 /// One assembler item.
 enum It {
@@ -276,4 +279,195 @@ fn two_multi_exit_loops_in_a_row_are_both_routed() {
         let (_, res) = run_structured_s(&code, 2);
         assert_eq!(res, expected, "x={x} y={y} z={z}");
     }
+}
+
+fn ops_count(spv: &[u8], op: SpvOp) -> usize {
+    parse(spv)
+        .expect("valid SPIR-V")
+        .iter()
+        .filter(|i| i.op == op as u32)
+        .count()
+}
+
+fn cs_program(words: &[u32]) -> victory_shader::native::NativeProgram {
+    victory_shader::native::NativeProgram {
+        float_mode: None,
+        stage: victory_shader::native::HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: victory_shader::native::StageIo::Cs(victory_shader::native::ComputeIo {
+            rsrc2: 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn structured_plan(words: &[u32]) -> Structured {
+    let prog = cs_program(words);
+    let p = victory_shader::spill::build(&prog).expect("spill::build");
+    let io = victory_shader::io::raise(&p, &prog).expect("io::raise");
+    let st = crate::emitter::exact_structure(&prog, &p, &io).expect("exact_structure");
+    Structured::of(&p.blocks, &st.exits)
+}
+
+#[test]
+fn folded_latches_drop_selection_merges_for_both_polarities() {
+    use It::*;
+    // 1. Single-block loop, back-edge on taken (`s_cbranch_scc1 h`) -> `pred == h`, `back_on_true = true`.
+    let single_true = assemble(&[
+        op(s_mov_imm(0, 0)),
+        op(s_mov_imm(2, 0)),
+        Label("h"),
+        op(s_add_imm(0, 0, 1)),
+        op(s_add_imm(2, 2, 3)),
+        op(s_cmp_lt_imm(0, 5)),
+        Br(SCC1, "h"),
+        op(S_ENDPGM),
+    ]);
+    // 2. Multi-block loop (`pred != h`), back-edge on taken -> `pred != h`, `back_on_true = true`.
+    let multi_true = assemble(&[
+        op(s_mov_imm(0, 0)),
+        op(s_mov_imm(2, 0)),
+        Label("h"),
+        op(s_add_imm(0, 0, 1)),
+        Br(BR, "latch"),
+        Label("latch"),
+        op(s_add_imm(2, 2, 3)),
+        op(s_cmp_lt_imm(0, 5)),
+        Br(SCC1, "h"),
+        op(S_ENDPGM),
+    ]);
+    // 3. Multi-block loop (`pred != h`), exit on taken (`Br(SCC0, "done")` falling through to `h`) -> `back_on_true = false`.
+    let multi_false = assemble(&[
+        op(s_mov_imm(0, 0)),
+        op(s_mov_imm(2, 0)),
+        Br(BR, "h"),
+        Label("latch"),
+        op(s_add_imm(2, 2, 3)),
+        op(s_cmp_lt_imm(0, 5)),
+        Br(SCC0, "done"),
+        Label("h"),
+        op(s_add_imm(0, 0, 1)),
+        Br(BR, "latch"),
+        Label("done"),
+        op(S_ENDPGM),
+    ]);
+
+    for (name, code) in [
+        ("single_true", &single_true),
+        ("multi_true", &multi_true),
+        ("multi_false", &multi_false),
+    ] {
+        let plan = structured_plan(code);
+        assert_eq!(plan.folded_latches.len(), 1, "{name} should fold its latch");
+        assert!(plan.edge_shims.is_empty(), "{name} should need zero edge shims");
+        let (spv, res) = run_structured_s(code, 2);
+        assert_eq!(res, 15, "{name} simulation");
+        assert_eq!(ops_count(&spv, SpvOp::LoopMerge), 1, "{name} loop count");
+        assert_eq!(ops_count(&spv, SpvOp::SelectionMerge), 0, "{name} zero selection merges");
+    }
+}
+
+#[test]
+fn folded_latch_honors_loop_limit_and_count_for_both_polarities() {
+    use It::*;
+    if std::env::var_os("VICTORY_MACHINE_BUDGET").is_some()
+        || std::env::var_os("VICTORY_LOOP_LIMIT").is_some()
+    {
+        return;
+    }
+    // SAFETY: nextest runs each #[test] in an isolated process.
+    unsafe {
+        std::env::set_var("VICTORY_LOOP_LIMIT", "2");
+        std::env::set_var("VICTORY_LOOP_LIMIT_COUNT", "1");
+    }
+
+    // `s0 < 10` wants 10 iterations (9 back-edges), but limit=2 allows at most
+    // 2 back-edges -> 3 header executions (s0 = 3).
+    let back_true = assemble(&[
+        op(s_mov_imm(0, 0)),
+        Label("h"),
+        op(s_add_imm(0, 0, 1)),
+        op(s_cmp_lt_imm(0, 10)),
+        Br(SCC1, "h"),
+        op(S_ENDPGM),
+    ]);
+    // Direct fallthrough to `h` on false (`taken = done`, `not_taken = h`) -> exercises `!back_on_true`.
+    let back_false = assemble(&[
+        op(s_mov_imm(0, 0)),
+        Br(BR, "h"),
+        Label("latch"),
+        op(s_cmp_lt_imm(0, 10)),
+        Br(SCC0, "done"),
+        Label("h"),
+        op(s_add_imm(0, 0, 1)),
+        Br(BR, "latch"),
+        Label("done"),
+        op(S_ENDPGM),
+    ]);
+    // Natural exit at 2 iterations (1 back-edge <= limit 2) finishes normally with s0 = 2.
+    let natural = assemble(&[
+        op(s_mov_imm(0, 0)),
+        Br(BR, "h"),
+        Label("latch"),
+        op(s_cmp_lt_imm(0, 2)),
+        Br(SCC0, "done"),
+        Label("h"),
+        op(s_add_imm(0, 0, 1)),
+        Br(BR, "latch"),
+        Label("done"),
+        op(S_ENDPGM),
+    ]);
+
+    for (name, code, expected) in [
+        ("back_true_capped", &back_true, 3),
+        ("back_false_capped", &back_false, 3),
+        ("back_false_natural", &natural, 2),
+    ] {
+        let plan = structured_plan(code);
+        assert_eq!(plan.folded_latches.len(), 1, "{name} should use folded latch");
+        let mut prog = cs_program(code);
+        prog.layout = vec![victory_shader::native::RootParam {
+            root: victory_shader::native::RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let tr = crate::driver::translate_program(&prog).expect("translates");
+        assert_eq!(ops_count(&tr.spirv, SpvOp::AtomicIAdd), 2, "{name} emits loop_limit_count atomics");
+        let (_, res) = run_structured_s(code, 0);
+        assert_eq!(res, expected, "{name}");
+    }
+}
+
+#[test]
+fn selection_merging_at_latch_stays_unfolded_and_validates() {
+    use It::*;
+    // Loop header branches to `body` or directly to `latch`, so `latch` is the
+    // selection's merge block (`owners[latch]` non-empty) and cannot become
+    // `OpLoopMerge`'s Continue Target under `spirv-val`.
+    let code = assemble(&[
+        op(s_mov_imm(0, 0)),
+        op(s_mov_imm(2, 0)),
+        op(s_mov_imm(1, 1)),
+        Label("h"),
+        cmp_eq(0, 1),
+        Br(SCC1, "latch"),
+        op(s_add_imm(2, 2, 10)),
+        Label("latch"),
+        op(s_add_imm(0, 0, 1)),
+        op(s_add_imm(2, 2, 1)),
+        op(s_cmp_lt_imm(0, 3)),
+        Br(SCC1, "h"),
+        op(S_ENDPGM),
+    ]);
+    let plan = structured_plan(&code);
+    assert!(plan.folded_latches.is_empty(), "selection merge at latch must not fold");
+    let (_, res) = run_structured_s(&code, 2);
+    assert_eq!(res, 23);
 }

@@ -14,9 +14,8 @@ use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
 const OP_FUNCTION: u32 = 54;
 
 pub(crate) fn is_auto() -> bool {
-    // Unset is `mesh` (compute `DontInline`) again: b16 vs b15, 28 matched pipelines, per-bind GPU time moved by +44 ms/frame
-    // net (lightAtlas +15 %) against ~6 ms gained on the targeted single dispatches. `auto`/`gfx` opt in.
-    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Ok("auto" | "gfx"))
+    // Unset/`auto`/`gfx` inlines small/medium compute modules up to `max_bytes()`; `mesh`/`0`/`1` opt out.
+    matches!(std::env::var("VICTORY_GUARD_INLINE").as_deref(), Err(_) | Ok("" | "auto" | "gfx"))
 }
 
 /// `VICTORY_GUARD_INLINE=gfx`: `auto`, and pixel and vertex programs too (up to
@@ -36,7 +35,7 @@ pub(crate) fn gfx_max_bytes() -> usize {
 
 /// Modules up to this many bytes get inlined helpers under `auto`.
 pub(crate) fn max_bytes() -> usize {
-    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 10
+    std::env::var("VICTORY_GUARD_INLINE_MAX_KIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 10
 }
 
 /// Ids of the functions that stay `DontInline` whatever the module's size: the guard's one `ptr_check_search`

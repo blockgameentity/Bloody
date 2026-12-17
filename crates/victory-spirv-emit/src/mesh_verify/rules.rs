@@ -297,14 +297,31 @@ fn loop_bounded(m: &Module, f: &Func, h: usize) -> bool {
             continue;
         }
         let Some(mut cmp) = def(m, term.operands()[0]) else { continue };
-        // `per-loop bound || total bound` (`emitter::flow`): the per-loop test is
-        // the first operand, the one that loads and stores this loop's counter.
-        if cmp.op == Op::LogicalOr as u32 {
-            let Some(first) = def(m, cmp.operands()[2]) else { continue };
-            cmp = first;
-        }
+        // `per-loop bound || total bound` (or `folded latch && cond`): the
+        // per-loop counter test is always the first operand of the chain.
+        let exits_on_true = !in_loop[f.blocks[x].succ[0]];
+        let exits_on_false = !in_loop[f.blocks[x].succ[1]];
+        let expect_op = if exits_on_true
+            && (cmp.op == Op::UGreaterThan as u32 || cmp.op == Op::LogicalOr as u32)
+        {
+            while cmp.op == Op::LogicalOr as u32 {
+                let Some(first) = def(m, cmp.operands()[2]) else { break };
+                cmp = first;
+            }
+            Op::UGreaterThan as u32
+        } else if exits_on_false
+            && (cmp.op == Op::ULessThanEqual as u32 || cmp.op == Op::LogicalAnd as u32)
+        {
+            while cmp.op == Op::LogicalAnd as u32 {
+                let Some(first) = def(m, cmp.operands()[2]) else { break };
+                cmp = first;
+            }
+            Op::ULessThanEqual as u32
+        } else {
+            continue;
+        };
         let c = cmp.operands();
-        if cmp.op != Op::UGreaterThan as u32 || !const_of(m, c[3]).is_some_and(|k| (1..=MAX_BOUND).contains(&k)) {
+        if cmp.op != expect_op || !const_of(m, c[3]).is_some_and(|k| (1..=MAX_BOUND).contains(&k)) {
             continue;
         }
         let Some(add) = def(m, c[2]) else { continue };

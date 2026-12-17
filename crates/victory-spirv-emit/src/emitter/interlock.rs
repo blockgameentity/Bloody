@@ -47,6 +47,26 @@ pub(crate) fn wanted(program: &NativeProgram) -> bool {
     }
 }
 
+/// Whether `program` enables `EarlyFragmentTests`: pixel stage with `VICTORY_EARLY_DEPTH`
+/// on, `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER`) set, no depth/stencil/mask
+/// export bits (`0..=2 | 8`), and no coverage/depth/stencil-ref output.
+pub(crate) fn early_depth_wanted(program: &NativeProgram, io: &victory_shader::io::Io) -> bool {
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    const EXPORTS: u32 = 0b111 | (1 << 8);
+    if program.stage != HwStage::Ps || !victory_shader::emit::early_depth() {
+        return false;
+    }
+    let StageIo::Ps { db_shader_control, .. } = &program.io else {
+        return false;
+    };
+    (db_shader_control & DEPTH_BEFORE_SHADER) != 0
+        && (db_shader_control & EXPORTS) == 0
+        && !io.exports.iter().any(|e| matches!(e.target, victory_shader::io::Target::Depth))
+        && !io.psv.as_ref().is_some_and(|psv| {
+            psv.outputs.iter().any(|o| matches!(o.semantic_kind, 14 | 17 | 18 | 19 | 20))
+        })
+}
+
 /// `spirv` with Begin at the top of its entry function and End before each of its returns.
 /// `None` when the module has no entry function to wrap (the caller keeps the module and the
 /// translation is refused by its validator, which sees the capability without the pair).

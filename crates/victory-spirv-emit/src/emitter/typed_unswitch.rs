@@ -38,6 +38,7 @@ const OP_SWITCH: u32 = 251;
 const OP_INOTEQUAL: u32 = 171;
 const OP_LOGICAL_OR: u32 = 166;
 const OP_UNREACHABLE: u32 = 255;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
 const OP_COPY_OBJECT: u32 = 83;
 const OP_DECORATE: u32 = 71;
 const OP_DECORATE_ID: u32 = 332;
@@ -60,10 +61,10 @@ pub(crate) struct Report {
     pub branches: usize,
 }
 
-/// `formats`: ids of the `format_word` helper (the call that yields a code).
-pub(crate) fn apply(spirv: &mut Vec<u8>, formats: &[u32]) {
-    if enabled() && !formats.is_empty() {
-        let (out, report) = run(spirv, formats);
+/// `formats`: ids of the `format_word` helper; `extracts`: `(helper_id, field)` of pre-resolved formats.
+pub(crate) fn apply(spirv: &mut Vec<u8>, formats: &[u32], extracts: &[(u32, u32)]) {
+    if enabled() && (!formats.is_empty() || !extracts.is_empty()) {
+        let (out, report) = run_with_extracts(spirv, formats, extracts);
         if report.loops > 0 {
             tracing::debug!(loops = report.loops, branches = report.branches, "typed-format loops unswitched");
             *spirv = out;
@@ -73,6 +74,11 @@ pub(crate) fn apply(spirv: &mut Vec<u8>, formats: &[u32]) {
 
 /// Unswitches loops until none is left (at most eight rounds).
 pub(crate) fn run(spirv: &[u8], formats: &[u32]) -> (Vec<u8>, Report) {
+    run_with_extracts(spirv, formats, &[])
+}
+
+/// Unswitches loops recognizing both `format_word` calls and `OpCompositeExtract` from `extracts`.
+pub(crate) fn run_with_extracts(spirv: &[u8], formats: &[u32], extracts: &[(u32, u32)]) -> (Vec<u8>, Report) {
     let mut report = Report::default();
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return (spirv.to_vec(), report);
@@ -80,7 +86,7 @@ pub(crate) fn run(spirv: &[u8], formats: &[u32]) -> (Vec<u8>, Report) {
     let mut words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let mut done: HashSet<u32> = HashSet::new();
     for _ in 0..8 {
-        match round(&words, formats, &mut done) {
+        match round(&words, formats, extracts, &mut done) {
             Some((next, branches)) => {
                 words = next;
                 report.loops += 1;
@@ -105,9 +111,15 @@ fn map_ids(op: u32, ops: &mut [u32], f: &mut dyn FnMut(u32) -> u32) -> bool {
     rewrite_uses(op as u16, ops, f)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum FormatVal {
+    Call(u32),
+    Extract { ty: u32, comp: u32, field: u32 },
+}
+
 struct Site {
     sel: usize,
-    code: u32,
+    code: FormatVal,
     t: usize,
     p: usize,
     p_id: u32,
@@ -115,7 +127,7 @@ struct Site {
     zero: u32,
 }
 
-fn round(words: &[u32], formats: &[u32], done: &mut HashSet<u32>) -> Option<(Vec<u32>, usize)> {
+fn round(words: &[u32], formats: &[u32], extracts: &[(u32, u32)], done: &mut HashSet<u32>) -> Option<(Vec<u32>, usize)> {
     let mut at: Vec<usize> = Vec::new();
     let mut p = 5;
     while p < words.len() {
@@ -172,7 +184,7 @@ fn round(words: &[u32], formats: &[u32], done: &mut HashSet<u32>) -> Option<(Vec
 
     let max_size = env_num("VICTORY_TYPED_UNSWITCH_MAX", 16000);
     let max_codes = env_num("VICTORY_TYPED_UNSWITCH_CODES", 96);
-    let min_sites = env_num("VICTORY_TYPED_UNSWITCH_MIN", 8).max(1);
+    let min_sites = env_num("VICTORY_TYPED_UNSWITCH_MIN", 1).max(1);
     // Loops, largest first: (header label index, merge label index).
     let mut loops: Vec<(usize, usize)> = Vec::new();
     for i in fs..fe {
@@ -222,9 +234,26 @@ fn round(words: &[u32], formats: &[u32], done: &mut HashSet<u32>) -> Option<(Vec
             if consts.get(&zero) != Some(&0) {
                 continue;
             }
-            if !def.get(&code).is_some_and(|&k| op(k) == OP_FUNCTION_CALL && formats.contains(&ops(k)[2]) && !inside(k)) {
+            let Some(&k) = def.get(&code) else { continue };
+            let fmt = if op(k) == OP_FUNCTION_CALL && formats.contains(&ops(k)[2]) && !inside(k) {
+                FormatVal::Call(code)
+            } else if op(k) == OP_COMPOSITE_EXTRACT && ops(k).len() == 4 {
+                let (ty, mut comp, field) = (ops(k)[0], ops(k)[2], ops(k)[3]);
+                while let Some(&ck) = def.get(&comp).filter(|&&ck| op(ck) == OP_COPY_OBJECT) {
+                    comp = ops(ck)[2];
+                }
+                let Some(&ck) = def.get(&comp) else { continue };
+                if op(ck) != OP_FUNCTION_CALL || !extracts.contains(&(ops(ck)[2], field)) || inside(ck) {
+                    continue;
+                }
+                if !inside(k) {
+                    FormatVal::Call(code)
+                } else {
+                    FormatVal::Extract { ty, comp, field }
+                }
+            } else {
                 continue;
-            }
+            };
             let (Some(&t), Some(&pl), Some(&m2)) = (label_at.get(&ops(j)[1]), label_at.get(&ops(j)[2]), label_at.get(&ops(j - 1)[0])) else { continue };
             if !(h < t && t < pl && pl < m2 && m2 < mi) || op(m2 + 1) == OP_PHI || !closed(t, pl) {
                 continue;
@@ -234,10 +263,10 @@ fn round(words: &[u32], formats: &[u32], done: &mut HashSet<u32>) -> Option<(Vec
             let enters = refs.iter().filter(|&&(i, tg)| !span(i) && in_span(tg)).count();
             let leaves = refs.iter().filter(|&&(i, tg)| span(i) && !in_span(tg) && tg != ops(j - 1)[0]).count();
             if enters == 1 && leaves == 0 {
-                sites.push(Site { sel: j - 1, code, t, p: pl, p_id: ops(j)[2], bool_ty, zero });
+                sites.push(Site { sel: j - 1, code: fmt, t, p: pl, p_id: ops(j)[2], bool_ty, zero });
             }
         }
-        let mut codes: Vec<u32> = sites.iter().map(|s| s.code).collect();
+        let mut codes: Vec<FormatVal> = sites.iter().map(|s| s.code).collect();
         codes.sort_unstable();
         codes.dedup();
         tr(&format!("{} sites, {} codes", sites.len(), codes.len()));
@@ -256,7 +285,7 @@ fn round(words: &[u32], formats: &[u32], done: &mut HashSet<u32>) -> Option<(Vec
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rebuild(words: &[u32], at: &[usize], fs: usize, (h, mi): (usize, usize), pt: usize, sites: &[Site], codes: &[u32], stubs: &[u32]) -> Option<Vec<u32>> {
+fn rebuild(words: &[u32], at: &[usize], fs: usize, (h, mi): (usize, usize), pt: usize, sites: &[Site], codes: &[FormatVal], stubs: &[u32]) -> Option<Vec<u32>> {
     let n_ins = at.len();
     let end_of = |i: usize| at.get(i + 1).copied().unwrap_or(words.len());
     let op = |i: usize| words[at[i]] & 0xffff;
@@ -322,9 +351,17 @@ fn rebuild(words: &[u32], at: &[usize], fs: usize, (h, mi): (usize, usize), pt: 
     ins(&mut qb, OP_LABEL, &[q]);
     let mut any: Option<u32> = None;
     for &code in codes {
-        let n = fresh();
         let s = sites.iter().find(|s| s.code == code)?;
-        ins(&mut qb, OP_INOTEQUAL, &[s.bool_ty, n, code, s.zero]);
+        let val = match code {
+            FormatVal::Call(id) => id,
+            FormatVal::Extract { ty, comp, field } => {
+                let v = fresh();
+                ins(&mut qb, OP_COMPOSITE_EXTRACT, &[ty, v, comp, field]);
+                v
+            }
+        };
+        let n = fresh();
+        ins(&mut qb, OP_INOTEQUAL, &[s.bool_ty, n, val, s.zero]);
         any = Some(match any {
             None => n,
             Some(a) => {

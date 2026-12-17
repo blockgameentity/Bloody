@@ -311,10 +311,17 @@ impl<'a> Emitter<'a> {
                 self.sub_load(b, sub, (base_u64, offset), reg)
             };
         }
+        let pre_format = typed_fmt
+            .then(|| {
+                bounded_view
+                    .map(|v| self.view_field(b, v, super::load_bounds::FIELD_FORMAT))
+                    .or_else(|| view.map(|v| v.format))
+            })
+            .flatten();
         if let Some(channels) = d16 {
             if typed_fmt && let AccessBase::Table(table_addr) = access_base {
                 let a = super::typed_format::Access { base_u64, offset, reg, storing, named: channels, d16: true };
-                return self.buffer_tail_typed(b, inst, table_addr, &a, &mut |s, b| {
+                return self.buffer_tail_typed(b, inst, table_addr, &a, pre_format, &mut |s, b| {
                     s.buffer_d16(b, inst, (base_u64, offset), reg, channels, storing)
                 });
             }
@@ -343,7 +350,7 @@ impl<'a> Emitter<'a> {
                         return s.buffer_plain_tail(b, inst, &tail);
                     }
                     let a = super::typed_format::Access { base_u64, offset, reg, storing, named: n, d16: false };
-                    s.buffer_tail_typed(b, inst, table_addr, &a, &mut |s, b| s.buffer_plain_tail(b, inst, &tail))
+                    s.buffer_tail_typed(b, inst, table_addr, &a, pre_format, &mut |s, b| s.buffer_plain_tail(b, inst, &tail))
                 };
                 if texbuf {
                     self.buffer_tail_texbuf(b, inst, table_addr, &tail, memory)?;

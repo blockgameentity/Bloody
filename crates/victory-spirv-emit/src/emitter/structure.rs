@@ -42,6 +42,8 @@ pub(crate) const SINK_FIRST: u8 = 3;
 pub(crate) const EARLY_JOIN: u8 = 4;
 /// Same join rule after cross-arm splitting and sinking shared tails.
 pub(crate) const EARLY_JOIN_SPLIT: u8 = 5;
+mod edges;
+mod latch;
 mod order;
 use order::compute_emit_order;
 
@@ -50,6 +52,8 @@ use order::compute_emit_order;
 pub enum Target {
     /// Normalized CFG node `i` (for a loop header, its `OpLoopMerge` header).
     Block(usize),
+    /// Dedicated loop body `%h_body` immediately entered from `OpLoopMerge` header `h`.
+    LoopBody(usize),
     /// Dedicated continue latch `%C_h` for natural loop header `h`.
     LoopContinue(usize),
     /// Synthetic trampoline block branching to its enclosing merge.
@@ -122,6 +126,8 @@ pub struct Structured {
     pub edge_shims: Vec<EdgeShimPlan>,
     /// Redirected outgoing target for every `(from_node, orig_target)` edge.
     pub edge_targets: HashMap<(usize, usize), Target>,
+    /// Folded single-back-edge loop latches keyed by latch node (`pred -> loop header`).
+    pub folded_latches: HashMap<usize, usize>,
     /// Dominance-respecting emission order of all reachable real and synthetic
     /// blocks (plus any unreachable synthetic merge blocks appended after).
     pub emit_order: Vec<Target>,
@@ -397,38 +403,6 @@ impl Structured {
             }
         };
 
-        let construct_contains_body = |c: Construct, u: usize| -> bool {
-            let h = c.header();
-            match c {
-                // SPIR-V's loop construct is every block the header dominates
-                // and the merge does not, which is wider than the natural body:
-                // a block that leaves the loop without reaching the back edge
-                // (`if (c) { tail; goto after_loop }`) is still inside it, so
-                // its edge to the loop's logical merge must go through the
-                // loop's effective merge. Judged by the natural body alone it
-                // went straight to the logical merge, and `spirv-val` refused
-                // the module ("exits the loop ... not via a structured exit"):
-                // `ps_light_proxy_conservative` then ran as a state machine.
-                Construct::Loop(_) => {
-                    loop_bodies[&h].contains(&u)
-                        || (strictly_dom(&dom, h, u)
-                            && loop_logical
-                                .get(&h)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|m| !bit_is_set(&dom[u], m)))
-                }
-                Construct::Selection(_) => {
-                    strictly_dom(&dom, h, u)
-                        && sel_logical
-                            .get(&h)
-                            .copied()
-                            .flatten()
-                            .is_none_or(|m| !bit_is_set(&dom[u], m))
-                }
-            }
-        };
-
         for (idx, &(owner, m)) in trampoline_owner.iter().enumerate() {
             let mut best_parent: Option<Construct> = None;
             for &cand in &owners[m] {
@@ -450,7 +424,7 @@ impl Structured {
             trampolines[idx].target = best_parent.map_or(fallback, |p| eff_merge[&p]);
         }
 
-        let loops: HashMap<usize, LoopPlan> = loop_logical
+        let mut loops: HashMap<usize, LoopPlan> = loop_logical
             .iter()
             .map(|(&h, _)| {
                 let c = Construct::Loop(h);
@@ -464,7 +438,7 @@ impl Structured {
                 )
             })
             .collect();
-        let selections: HashMap<usize, SelectionPlan> = sel_logical
+        let mut selections: HashMap<usize, SelectionPlan> = sel_logical
             .iter()
             .map(|(&h, &lm)| {
                 let c = Construct::Selection(h);
@@ -478,67 +452,28 @@ impl Structured {
             })
             .collect();
 
-        // Redirect all edges through back-edges, trampolines, and edge shims.
-        let mut edge_targets: HashMap<(usize, usize), Target> = HashMap::default();
-        let mut edge_shims: Vec<EdgeShimPlan> = Vec::new();
-        for (u, targets) in succs.iter().enumerate() {
-            if !reachable[u] {
-                continue;
-            }
-            let u_sel = selections.get(&u);
-            for &t in targets {
-                let mut resolved = if loops.get(&t).is_some_and(|lp| lp.body.contains(&u)) {
-                    Target::LoopContinue(t)
-                } else if let Some(sp) = u_sel
-                    && sp.logical_merge == Some(t)
-                {
-                    sp.eff_merge
-                } else {
-                    let mut matches = owners[t].iter().rev().copied()
-                        .filter(|&c| construct_contains_body(c, u));
-                    let chosen = matches.next().map(|nearest| {
-                        // Only a competing loop merge needs the selection check.
-                        if matches!(nearest, Construct::Selection(_))
-                            && let Some(lp) = matches.find(|c| matches!(c, Construct::Loop(_)))
-                        {
-                            let mut ancestor = idom[u];
-                            while ancestor != u && ancestor < n {
-                                if let Some(&lm) = sel_logical.get(&ancestor)
-                                    && construct_contains_body(Construct::Selection(ancestor), u)
-                                {
-                                    if lm != Some(t) {
-                                        return eff_merge[&lp];
-                                    }
-                                    break;
-                                }
-                                if ancestor == idom[ancestor] { break; }
-                                ancestor = idom[ancestor];
-                            }
-                        }
-                        eff_merge[&nearest]
-                    });
-                    chosen.unwrap_or(Target::Block(t))
-                };
-
-                if let Some(sp) = u_sel
-                    && resolved != sp.eff_merge
-                {
-                    let inside_sel = matches!(
-                        resolved,
-                        Target::Block(k)
-                            if strictly_dom(&dom, u, k)
-                                && innermost_loop[u]
-                                    .is_none_or(|lh| loop_bodies[&lh].contains(&k))
-                    );
-                    if !inside_sel {
-                        let shim_idx = edge_shims.len();
-                        edge_shims.push(EdgeShimPlan { target: resolved });
-                        resolved = Target::EdgeShim(shim_idx);
-                    }
-                }
-                edge_targets.insert((u, t), resolved);
-            }
-        }
+        let edges::RoutedEdges {
+            edge_shims,
+            edge_targets,
+            folded_latches,
+        } = edges::route_edges(
+            &edges::EdgeContext {
+                norm: &norm,
+                succs: &succs,
+                reachable: &reachable,
+                dom: &dom,
+                idom: &idom,
+                innermost_loop: &innermost_loop,
+                loop_bodies: &loop_bodies,
+                loop_logical: &loop_logical,
+                sel_logical: &sel_logical,
+                owners: &owners,
+                eff_merge: &eff_merge,
+                trampolines: &trampolines,
+            },
+            &mut loops,
+            &mut selections,
+        );
 
         let emit_order = compute_emit_order(
             &succs,
@@ -557,6 +492,7 @@ impl Structured {
             synthetic_merges,
             edge_shims,
             edge_targets,
+            folded_latches,
             emit_order,
         }
     }

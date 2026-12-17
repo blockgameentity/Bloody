@@ -89,6 +89,33 @@ fn the_console_description_reads_the_fields_the_host_reader_does() {
     assert_eq!((s.mag, s.min, s.aniso_log2, s.reduction), (3, 3, 3, 2));
 }
 
+#[test]
+fn console_description_combines_primary_and_secondary_mip_bias() {
+    let mut w = [0u32; 27];
+    for (primary, secondary, expected_bias) in [
+        (0.0f32, -1.5f32, -1.5f32),
+        (-0.25, -2.0, -2.25),
+        (-0.0, -0.0, -0.0),
+        (1.0, 31.0 / 16.0, 2.9375),
+        (1.0, 3.0, 2.9375),
+        (f32::NAN, -4.0, -2.0),
+        (0.5, f32::INFINITY, 0.5),
+        (f32::NEG_INFINITY, f32::NAN, 0.0),
+        (15.0, 1.0, 15.99),
+        (-15.0, -2.0, -16.0),
+        (f32::MAX, 0.0, 15.99),
+    ] {
+        w[11] = primary.to_bits();
+        w[12] = secondary.to_bits();
+        let d = Desc::from_console(&w);
+        assert_eq!(d.bias.to_bits(), expected_bias.to_bits(), "primary={primary} secondary={secondary}");
+    }
+    w[11] = (-0.5f32).to_bits();
+    w[12] = (-1.25f32).to_bits();
+    let s = Sharp::decode(Desc::from_console(&w).to_sharp());
+    assert_eq!(s.lod_bias, -1.75);
+}
+
 /// The index ignores what a host sampler cannot express, and separates what
 /// it can.
 #[test]

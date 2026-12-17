@@ -128,6 +128,8 @@ pub struct Module {
     float_plan: (victory_shader::float_mode::Plan, u32),
     /// A primitive-ordered pixel program: `PixelInterlockOrderedEXT` ([`Module::set_interlock`]).
     interlock: bool,
+    /// Early depth/stencil tests (`EarlyFragmentTests`, [`Module::set_early_fragment_tests`]).
+    early_fragment_tests: bool,
 }
 
 impl Module {
@@ -229,6 +231,7 @@ impl Module {
             mesh_compute,
             float_plan: Default::default(),
             interlock: false,
+            early_fragment_tests: false,
             interface: Vec::new(),
             void,
         }
@@ -250,6 +253,13 @@ impl Module {
         self.interlock = true;
         self.builder.capability(Capability::FragmentShaderPixelInterlockEXT);
         self.builder.extension("SPV_EXT_fragment_shader_interlock");
+    }
+
+    /// Declares `EarlyFragmentTests` on a pixel shader (`PS_DB_SHADER_CONTROL` `DEPTH_BEFORE_SHADER`).
+    pub fn set_early_fragment_tests(&mut self) {
+        if self.stage == Stage::Pixel {
+            self.early_fragment_tests = true;
+        }
     }
 
     /// Declares `GroupNonUniform`, which every subgroup built-in and
@@ -790,6 +800,12 @@ impl Module {
                 self.builder.execution_mode(
                     function.id,
                     victory_spirv::ops::ExecutionMode::DepthReplacing,
+                    &[],
+                );
+            } else if self.early_fragment_tests {
+                self.builder.execution_mode(
+                    function.id,
+                    victory_spirv::ops::ExecutionMode::EarlyFragmentTests,
                     &[],
                 );
             }

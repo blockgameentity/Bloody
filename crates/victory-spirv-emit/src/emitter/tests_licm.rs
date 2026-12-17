@@ -129,3 +129,14 @@ fn the_budget_takes_the_cheapest_reads_first_and_shares_what_they_need() {
     assert_eq!(got(15), vec![1, 2, 3, 4]);
     assert_eq!(got(0), Vec::<usize>::new());
 }
+
+#[test]
+fn smem_budget_defaults_on_and_turns_off_under_zero() {
+    use super::licm_budget::{DEFAULT_WORDS, budget};
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::remove_var("VICTORY_LICM_SMEM") };
+    assert_eq!(budget(), Some(DEFAULT_WORDS));
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_LICM_SMEM", "0") };
+    assert_eq!(budget(), None);
+}

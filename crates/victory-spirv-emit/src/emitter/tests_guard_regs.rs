@@ -169,3 +169,109 @@ fn the_snapshot_form_gives_the_per_access_verdicts() {
     }
     assert!(yes >= 8 && no >= 6 && searched >= 4, "cases cover hot, searched and refused: {yes}/{no}/{searched}");
 }
+
+#[test]
+fn reach_snapshot_matches_per_access() {
+    // Root descriptor `s[0:1]` holds `base` (in R0, R1, R2, R3, gap, or 0); `s_load_dword s4, s[0:1], off`
+    // routes through `ptr_check_reach(base)` when `VICTORY_VIEW_DIRECT=1`, storing `s4` into `s[2:3]`?
+    // Even simpler: compute root load from `s[0:1]` + global write of `s4` via register address or
+    // run `sim::run_hooked` and check `ptr_check_reach` loads vs snapshot verdicts.
+    let prog: [u32; 5] = [
+        0xF400_0100, 0xFA00_0000, // s_load_dword s4, s[0:1], 0x0
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0x7E08_0204,              // v_mov_b32 v4, s4
+        0xBF81_0000,              // s_endpgm
+    ];
+    let program = NativeProgram {
+        float_mode: None,
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![victory_shader::native::RootParam {
+            root: victory_shader::native::RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+        code: prog.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let build = |snapshot: bool| {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("VICTORY_VIEW_DIRECT", "1") };
+        let run = || with_guard(true, false, || crate::driver::translate_with_registers(&program)).expect("it translates");
+        let (module, regs) = if snapshot { super::ptr_regs::tests::forced(run) } else { super::ptr_regs::tests::unforced(run) };
+        if let Some(e) = super::tests::validate(&module) {
+            panic!("invalid SPIR-V: {e}");
+        }
+        (module, regs)
+    };
+    let (per_access, regs_pa) = build(false);
+    let (snap, regs_snap) = build(true);
+    let reg_v4 = |regs: &[(Reg, u32)]| regs.iter().find(|(r, _)| *r == Reg::V(4)).map(|(_, id)| *id).unwrap();
+
+    struct ReachMem {
+        inner: Mem,
+        slot0: u64,
+        header: u64,
+    }
+    impl Hooks for ReachMem {
+        fn storage(&mut self, set: u32, binding: u32) -> Option<Vec<u64>> {
+            (set == 0 && binding == 0).then(|| {
+                let mut words = vec![0u64; 64];
+                words[0] = self.slot0;
+                words[62] = self.header;
+                words
+            })
+        }
+        fn load(&mut self, address: u64, bytes: u32) -> u64 {
+            self.inner.load(address, bytes)
+        }
+        fn store(&mut self, address: u64, bytes: u32, value: u64) {
+            self.inner.store(address, bytes, value);
+        }
+        fn lane(&self) -> u32 {
+            0
+        }
+    }
+    let sentinel = 0xDEAD_BEEFu32;
+    let base_addrs = [
+        H + 0x1_0000, // R0 hot
+        H + 0x4_0000, // R1 hot
+        H + 0x8_0000, // R2 binary search
+        H + 0xC_0000, // R3 binary search
+        H + 0x6_0000, // gap
+        H + 0x1_FFFE, // straddling (< 4 bytes remaining -> reach=2 < 4)
+        0x1000,       // below MIN_DEVICE_ADDRESS
+        0,            // null
+    ];
+    for header in [HEADER, 0] {
+        for slot0 in base_addrs {
+            let mut m_pa = ReachMem { inner: Mem::new(), slot0, header };
+            m_pa.inner.set(slot0, 4, u64::from(sentinel));
+            let mut m_snap = ReachMem { inner: Mem::new(), slot0, header };
+            m_snap.inner.set(slot0, 4, u64::from(sentinel));
+            let out_pa = sim::run_hooked(&per_access, &[], &mut m_pa);
+            let out_snap = sim::run_hooked(&snap, &[], &mut m_snap);
+            let v_pa = out_pa.vars.get(&reg_v4(&regs_pa)).cloned();
+            let v_snap = out_snap.vars.get(&reg_v4(&regs_snap)).cloned();
+            assert_eq!(
+                v_pa,
+                v_snap,
+                "ptr_check_reach mismatch for slot0={slot0:#x}, header={header:#x}"
+            );
+            let expect = if header != 0 && admitted(slot0) { sentinel } else { 0 };
+            assert_eq!(v_snap, Some(Val::Int(expect)));
+            // On a hot-range hit (`slot0 == H + 0x1_0000`, `header == HEADER`), snapshot reads only
+            // the target dword once from memory (zero guard-table loads in ptr_check_reach).
+            if header == HEADER && slot0 == H + 0x1_0000 {
+                let data_loads = m_snap.inner.loads.iter().filter(|a| **a == slot0).count();
+                assert_eq!(m_snap.inner.loads.len() - data_loads, 6, "snapshot should only load header+hot+count in init_guard_regs (6 reads), zero inside ptr_check_reach");
+            }
+        }
+    }
+}
+

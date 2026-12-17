@@ -78,53 +78,102 @@ impl Emitter<'_> {
         // The end of the range holding `addr`, 0 while none is found.
         let end_var = self.new_variable(b, u64_);
         b.store(end_var, zero64);
-        let table = self.table_address(b, PtrCheck);
-        let has_table = b.inotequal(bool_, table, zero64);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
-        let live = b.uge(bool_, addr, min_addr);
-        let live = b.logical_and(bool_, has_table, live);
-        let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
-        let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(live, then_block, merge_block);
+        let min_ok = b.uge(bool_, addr, min_addr);
+        if let Some(regs) = self.guard_regs {
+            let used = b.load(u32_, regs.used);
+            let zero32 = b.constant_u32(0);
+            let has_table = b.inotequal(bool_, used, zero32);
+            let live = b.logical_and(bool_, has_table, min_ok);
+            let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
+            let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+            b.selection_merge(merge_block, 0);
+            b.branch_conditional(live, then_block, merge_block);
 
-        b.label(then_label);
-        self.block = then_label;
-        let array = self.physical_array(b);
-        let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let header = b.convert_u_to_ptr(dwords_ptr, table);
-        let at = b.constant_u32(HEADER_TABLE_AT);
-        let current = self.word_at(b, header, at);
-        let dwords = b.convert_u_to_ptr(dwords_ptr, current);
-        // The two widest ranges' `(base, end)` pairs: an empty `(0, 0)` pair holds nothing.
-        let mut fast = zero64;
-        for hot in [HOT1_AT, HOT0_AT] {
-            let (b_at, e_at) = (b.constant_u32(hot), b.constant_u32(hot + 8));
-            let lo = self.word_at(b, dwords, b_at);
-            let hi = self.word_at(b, dwords, e_at);
-            let ge = b.uge(bool_, addr, lo);
-            let lt = b.ult(bool_, addr, hi);
-            let hit = b.logical_and(bool_, ge, lt);
-            fast = b.select(u64_, hit, hi, fast);
+            b.label(then_label);
+            self.block = then_label;
+            // The two widest ranges' `(base, end)` pairs from the entry snapshot.
+            let mut fast = zero64;
+            for (lo_var, hi_var) in [(regs.h1_base, regs.h1_end), (regs.h0_base, regs.h0_end)] {
+                let lo = b.load(u64_, lo_var);
+                let hi = b.load(u64_, hi_var);
+                let ge = b.uge(bool_, addr, lo);
+                let lt = b.ult(bool_, addr, hi);
+                let hit = b.logical_and(bool_, ge, lt);
+                fast = b.select(u64_, hit, hi, fast);
+            }
+            b.store(end_var, fast);
+            let two = b.constant_u32(2);
+            let more = b.ugt(bool_, used, two);
+            let missed = b.iequal(bool_, fast, zero64);
+            let search = b.logical_and(bool_, missed, more);
+            let (slow_label, slow_done) = (b.reserve_label().label, b.reserve_label().label);
+            let (slow_block, slow_done_block) = (b.at(slow_label), b.at(slow_done));
+            b.selection_merge(slow_done_block, 0);
+            b.branch_conditional(search, slow_block, slow_done_block);
+
+            b.label(slow_label);
+            self.block = slow_label;
+            let array = self.physical_array(b);
+            let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+            let current = b.load(u64_, regs.current);
+            let dwords = b.convert_u_to_ptr(dwords_ptr, current);
+            self.reach_search(b, dwords, addr, end_var, Some(used));
+            b.branch(slow_done_block);
+
+            b.label(slow_done);
+            self.block = slow_done;
+            b.branch(merge_block);
+
+            b.label(merge_label);
+            self.block = merge_label;
+        } else {
+            let table = self.table_address(b, PtrCheck);
+            let has_table = b.inotequal(bool_, table, zero64);
+            let live = b.logical_and(bool_, has_table, min_ok);
+            let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
+            let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
+            b.selection_merge(merge_block, 0);
+            b.branch_conditional(live, then_block, merge_block);
+
+            b.label(then_label);
+            self.block = then_label;
+            let array = self.physical_array(b);
+            let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+            let header = b.convert_u_to_ptr(dwords_ptr, table);
+            let at = b.constant_u32(HEADER_TABLE_AT);
+            let current = self.word_at(b, header, at);
+            let dwords = b.convert_u_to_ptr(dwords_ptr, current);
+            // The two widest ranges' `(base, end)` pairs: an empty `(0, 0)` pair holds nothing.
+            let mut fast = zero64;
+            for hot in [HOT1_AT, HOT0_AT] {
+                let (b_at, e_at) = (b.constant_u32(hot), b.constant_u32(hot + 8));
+                let lo = self.word_at(b, dwords, b_at);
+                let hi = self.word_at(b, dwords, e_at);
+                let ge = b.uge(bool_, addr, lo);
+                let lt = b.ult(bool_, addr, hi);
+                let hit = b.logical_and(bool_, ge, lt);
+                fast = b.select(u64_, hit, hi, fast);
+            }
+            b.store(end_var, fast);
+            let missed = b.iequal(bool_, fast, zero64);
+            let (slow_label, slow_done) = (b.reserve_label().label, b.reserve_label().label);
+            let (slow_block, slow_done_block) = (b.at(slow_label), b.at(slow_done));
+            b.selection_merge(slow_done_block, 0);
+            b.branch_conditional(missed, slow_block, slow_done_block);
+
+            b.label(slow_label);
+            self.block = slow_label;
+            self.reach_search(b, dwords, addr, end_var, None);
+            b.branch(slow_done_block);
+
+            b.label(slow_done);
+            self.block = slow_done;
+            b.branch(merge_block);
+
+            b.label(merge_label);
+            self.block = merge_label;
         }
-        b.store(end_var, fast);
-        let missed = b.iequal(bool_, fast, zero64);
-        let (slow_label, slow_done) = (b.reserve_label().label, b.reserve_label().label);
-        let (slow_block, slow_done_block) = (b.at(slow_label), b.at(slow_done));
-        b.selection_merge(slow_done_block, 0);
-        b.branch_conditional(missed, slow_block, slow_done_block);
-
-        b.label(slow_label);
-        self.block = slow_label;
-        self.reach_search(b, dwords, addr, end_var);
-        b.branch(slow_done_block);
-
-        b.label(slow_done);
-        self.block = slow_done;
-        b.branch(merge_block);
-
-        b.label(merge_label);
-        self.block = merge_label;
         let end = b.load(u64_, end_var);
         // `end > addr` whenever a range was found (half-open, `addr < end`).
         let room = b.isub(u64_, end, addr);
@@ -139,17 +188,22 @@ impl Emitter<'_> {
     }
 
     /// The binary search: the last entry with `base <= addr` holds `addr` iff `addr < base + span`.
-    fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id) {
+    fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id, used: Option<Id>) {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
         let zero64 = b.constant_u64(0);
-        let count_at = b.constant_u32(COUNT_AT);
-        let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
-        let count = b.load_aligned(u32_, count_ptr, 4);
-        let most = b.constant_u32(MAX_RANGES);
-        let over = b.ugt(bool_, count, most);
-        let used = b.select(u32_, over, most, count);
+        let used = match used {
+            Some(used) => used,
+            None => {
+                let count_at = b.constant_u32(COUNT_AT);
+                let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
+                let count = b.load_aligned(u32_, count_ptr, 4);
+                let most = b.constant_u32(MAX_RANGES);
+                let over = b.ugt(bool_, count, most);
+                b.select(u32_, over, most, count)
+            }
+        };
         let (zero, one, eight) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(8));
         let lo_var = self.new_variable(b, u32_);
         let hi_var = self.new_variable(b, u32_);

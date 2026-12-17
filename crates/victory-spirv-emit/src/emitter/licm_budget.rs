@@ -19,12 +19,13 @@ use victory_spirv::parse::Instruction;
 /// The default budget of hoisted SMEM dwords per loop.
 pub(crate) const DEFAULT_WORDS: usize = 32;
 
-/// The switch's budget, `None` when it is off.
+/// The switch's budget, `None` when it is off (`=0` / `=off`).
 pub(crate) fn budget() -> Option<usize> {
-    match std::env::var("VICTORY_LICM_SMEM").ok()?.as_str() {
-        "1" => Some(DEFAULT_WORDS),
-        "all" => Some(usize::MAX),
-        n => n.parse::<usize>().ok().filter(|&n| n >= 2),
+    match std::env::var("VICTORY_LICM_SMEM").ok().as_deref() {
+        None | Some("" | "1") => Some(DEFAULT_WORDS),
+        Some("0" | "off") => None,
+        Some("all") => Some(usize::MAX),
+        Some(n) => n.parse::<usize>().ok().filter(|&n| n >= 2),
     }
 }
 

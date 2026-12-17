@@ -75,21 +75,48 @@ impl Emitter<'_> {
         b.bitwise_and(self.types.u32_, word, mask)
     }
 
+    /// Decodes the 7-bit format code from word `+24` (`is_view ? ((w >> 28 & 15) | ((w >> 24 & 7) << 4)) : 0`),
+    /// returning `0` when `VICTORY_TYPED_FORMAT` is off.
+    pub(super) fn format_code_from_word(&mut self, b: &mut Builder, is_view: Id, word: Id) -> Id {
+        let zero = b.constant_u32(0);
+        if !enabled() {
+            return zero;
+        }
+        let u32_ = self.types.u32_;
+        let (lo_sh, hi_sh, m15, m7) =
+            (b.constant_u32(FORMAT_LOW_SHIFT), b.constant_u32(FORMAT_HIGH_SHIFT), b.constant_u32(15), b.constant_u32(7));
+        let lo = b.shift_right_logical(u32_, word, lo_sh);
+        let lo = b.bitwise_and(u32_, lo, m15);
+        let hi = b.shift_right_logical(u32_, word, hi_sh);
+        let hi = b.bitwise_and(u32_, hi, m7);
+        let four = b.constant_u32(4);
+        let hi = b.shift_left(u32_, hi, four);
+        let code = b.bitwise_or(u32_, lo, hi);
+        b.select(u32_, is_view, code, zero)
+    }
+
     /// The tail of a MUBUF format access through a table view: code 0 runs `plain`, else the
-    /// converting access.
+    /// converting access. When `pre_format` is `Some`, the resolve helper already returned the
+    /// 7-bit format code from word `+24`.
     pub(super) fn buffer_tail_typed(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
         table_addr: Address,
         a: &Access,
+        pre_format: Option<Id>,
         plain: &mut dyn FnMut(&mut Self, &mut Builder) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
-        let table_u64 = self.base_address(b, inst, table_addr)?;
-        let table_off = self.byte_offset(b, table_addr)?;
-        let fn_id = *self.helpers.format_word.get_or_insert_with(|| b.id());
-        let code = b.call(u32_, fn_id, &[table_u64, table_off]);
+        let code = match pre_format {
+            Some(code) => code,
+            None => {
+                let table_u64 = self.base_address(b, inst, table_addr)?;
+                let table_off = self.byte_offset(b, table_addr)?;
+                let fn_id = *self.helpers.format_word.get_or_insert_with(|| b.id());
+                b.call(u32_, fn_id, &[table_u64, table_off])
+            }
+        };
         let zero = b.constant_u32(0);
         let typed = b.inotequal(bool_, code, zero);
         self.flush_and_clear_ssa(b);
@@ -416,16 +443,7 @@ impl Emitter<'_> {
         let at24 = b.iadd(u32_, table_off, off24);
         let w_ptr = self.dword_pointer(b, base, at24, 0);
         let word = b.load_aligned(u32_, w_ptr, 4);
-        let (lo_sh, hi_sh, m15, m7) =
-            (b.constant_u32(FORMAT_LOW_SHIFT), b.constant_u32(FORMAT_HIGH_SHIFT), b.constant_u32(15), b.constant_u32(7));
-        let lo = b.shift_right_logical(u32_, word, lo_sh);
-        let lo = b.bitwise_and(u32_, lo, m15);
-        let hi = b.shift_right_logical(u32_, word, hi_sh);
-        let hi = b.bitwise_and(u32_, hi, m7);
-        let four = b.constant_u32(4);
-        let hi = b.shift_left(u32_, hi, four);
-        let code = b.bitwise_or(u32_, lo, hi);
-        let code = b.select(u32_, is_view, code, zero);
+        let code = self.format_code_from_word(b, is_view, word);
         b.store(out, code);
         b.branch(merge_block);
         b.label(merge_label);

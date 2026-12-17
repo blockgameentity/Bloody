@@ -504,3 +504,75 @@ fn narrow_loads_skip_the_upper_word_of_wide_views() {
         }
     }
 }
+
+#[test]
+fn plain_tail_coalesces_full_span_and_masks_partial_span() {
+    let element = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    // code=0 with stride=16 reads all 4 dwords on the fast path; stride=8 falls back to 2 dwords + 0.
+    let mut full = Host::view(16, element);
+    for k in 8..16u64 {
+        full.memory.insert(DATA + k, (k as u8) * 0x11);
+    }
+    let (full_out, m) = run([MARK; 4], load_op(4), full, true);
+    assert_eq!(full_out.word(DATA + OUT), 0x4433_2211);
+    assert_eq!(full_out.word(DATA + OUT + 4), 0x8877_6655);
+    assert_eq!(full_out.word(DATA + OUT + 8), 0xBBAA_9988);
+    assert_eq!(full_out.word(DATA + OUT + 12), 0xFFEE_DDCC);
+    assert_eq!(full_out.upper_reads, 1, "coalesced fast path must read upper word once");
+    assert_ne!(count(&m, Op::BranchConditional), 0);
+
+    let (part_out, _) = run([MARK; 4], load_op(4), Host::view(8, element), true);
+    assert_eq!(part_out.word(DATA + OUT), 0x4433_2211);
+    assert_eq!(part_out.word(DATA + OUT + 4), 0x8877_6655);
+    assert_eq!(part_out.word(DATA + OUT + 8), 0);
+    assert_eq!(part_out.word(DATA + OUT + 12), 0);
+
+    // Partial stride store writes only dwords inside span (8 bytes -> first 2 dwords).
+    let mut store_host = Host::view(8, [0xA5; 8]);
+    for k in 8..16u64 {
+        store_host.memory.insert(DATA + k, 0xA5);
+    }
+    let (stored, _) = run([0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888], store_op(4), store_host, true);
+    assert_eq!(stored.word(DATA), 0x1111_2222);
+    assert_eq!(stored.word(DATA + 4), 0x3333_4444);
+    assert_eq!(stored.word(DATA + 8), 0xA5A5_A5A5);
+    assert_eq!(stored.word(DATA + 12), 0xA5A5_A5A5);
+}
+
+#[test]
+fn full_dword_typed_store_avoids_atomics_and_reuses_resolved_format() {
+    super::load_bounds::force(Some(true));
+    super::view_direct::force(Some(true));
+    typed_format::force(Some(true));
+    for op in [load_op(4), store_op(4)] {
+        let spirv = super::tests_ptr::with_guard(true, false, || {
+            compute_module_with(&program([MARK; 4], op), 8, layout())
+        });
+        let txt = String::from_utf8_lossy(&spirv);
+        assert!(
+            !txt.contains("resolve_table_format"),
+            "expected format extracted from resolve_table_bounds/view_root for op {op:#x}"
+        );
+    }
+    typed_format::force(None);
+    super::load_bounds::force(None);
+    super::view_direct::force(None);
+
+    let rgba8_unorm = formats().into_iter().find(|f| f.0 == 28).unwrap().3;
+    let regs = [0.25f32.to_bits(), 0.5f32.to_bits(), 0.75f32.to_bits(), 1.0f32.to_bits()];
+    let (host, _) = run(regs, store_op(4), Host::view(word24(4, rgba8_unorm), [0xA5; 8]), true);
+    // Writing 4 bytes on RGBA8_UNORM completes cleanly and updates the dword.
+    assert_ne!(host.word(DATA), 0xA5A5_A5A5);
+}
+
+#[test]
+fn unoutlined_full_dword_typed_store_writes_plain_store() {
+    super::typed_format_outline::force(Some(false));
+    let rgba8_unorm = formats().into_iter().find(|f| f.0 == 28).unwrap().3;
+    let regs = [0.25f32.to_bits(), 0.5f32.to_bits(), 0.75f32.to_bits(), 1.0f32.to_bits()];
+    let (host, _) = run(regs, store_op(4), Host::view(word24(4, rgba8_unorm), [0xA5; 8]), true);
+    super::typed_format_outline::force(None);
+    // Sub-dword read counter stays 0 because DATA+4 is untouched and word 0 matches R8G8B8A8.
+    assert_eq!(host.upper_reads, 0);
+    assert_eq!(host.word(DATA) & 0xFF, 64);
+}

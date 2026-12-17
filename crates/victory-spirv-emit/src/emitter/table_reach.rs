@@ -41,9 +41,9 @@ pub(crate) fn force(on: Option<bool>) {
     FORCE.with(|c| c.set(on));
 }
 
-/// Whether the switch is on (`VICTORY_TABLE_REACH=1`).
+/// Whether the switch is on (`VICTORY_TABLE_REACH=0` disables).
 pub(crate) fn enabled() -> bool {
-    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_TABLE_REACH").is_some_and(|v| v == "1"))
+    FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_TABLE_REACH").is_none_or(|v| v != "0"))
 }
 
 impl Emitter<'_> {

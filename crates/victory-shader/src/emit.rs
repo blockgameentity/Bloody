@@ -226,9 +226,9 @@ pub fn set_host_rdna(on: bool) {
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether early depth is on.
+/// Whether early depth is on (`VICTORY_EARLY_DEPTH`, on unless `=0`).
 pub fn early_depth() -> bool {
-    flag("VICTORY_EARLY_DEPTH")
+    on_unless_zero("VICTORY_EARLY_DEPTH")
 }
 
 /// The barrier a group sync writes.
@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn the_off_by_default_switches_are_off() {
         assert!(!sampled_marks_on());
-        assert!(!early_depth());
+        assert!(early_depth());
         assert!(!bvh_no_hit());
         assert!(!bvh_ray_query());
         assert!(

@@ -122,10 +122,71 @@ pub const CODE: &[Code] = &[
             0x7DA8_00C0, // 0cc v_cmpx_gt_u32 exec, 64, v0
         ],
     },
+    // vodka #2998 / #404: CS_GenerateRayCoords (022eb4531da1421b), the atmospheric fog's
+    // classifier. Each group emits a 2x2 block of fog reconstruction tiles into one of two
+    // compacted lists; partial groups on edge tiles must not reserve list slots for out-of-bounds
+    // padded lanes. Masks lanes past s[12:13] (width, height from cb at 0xb90) after barriers and
+    // texture writes, before the atomic reservation. Keep 0x7b4 offset invariant because earlier
+    // instructions use a PC-relative table load.
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x708,
+        to: 0x718,
+        every_host: true,
+        opt_in: false,
+        words: &[
+            0xBF88_002A, // 708 s_cbranch_execz 0x7b4 (the same exit, after the last barrier)
+            0xF424_0318, // 70c s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90 (width, height)
+            0xFA00_0B90, // 710
+            0xBF8C_C07F, // 714 s_waitcnt lgkmcnt(0)
+        ],
+        was: &[],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x75c,
+        every_host: true,
+        opt_in: false,
+        words: FOG_TILE_BOUNDS,
+        was: &[],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x76c,
+        to: 0x780,
+        every_host: true,
+        opt_in: false,
+        words: &[
+            0xD501_0002, // 76c v_cndmask_b32 v2, 1, 0, s4 (folds the list-select XOR)
+            0x0011_0081, // 770
+            0xD76F_0000, // 774 v_lshl_or_b32 v0, v0, 16, v5 (packs x:y)
+            0x0415_2100, // 778
+            0x7E02_0280, // 77c v_mov_b32 v1, 0 (an unused output channel)
+        ],
+        was: &[],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x798,
+        to: 0x79c,
+        every_host: true,
+        opt_in: false,
+        words: &[
+            0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
+        ],
+        was: &[],
+    },
 ];
 
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc).
 const DEFRAG_SCAN: &[u32] = include!("code_patch/defrag_scan.rs");
+/// The bounds guard of CS_GenerateRayCoords' fog tile classifier (0x750..0x75c).
+const FOG_TILE_BOUNDS: &[u32] = include!("code_patch/fog_tile_bounds.rs");
 
 mod pops;
 mod water;

@@ -52,6 +52,9 @@ pub(crate) struct Roles {
     pub smem: Vec<(u32, u32)>,
     /// The `format_word` helper (`VICTORY_TYPED_UNSWITCH` finds the typed codes by calls to it).
     pub format_word: Vec<u32>,
+    /// `(helper_id, field_index)` pairs that carry a decoded typed-format code directly in
+    /// `resolve_table_bounds{_root}` / `resolve_table_view{_root}`'s returned struct.
+    pub format_extracts: Vec<(u32, u32)>,
 }
 
 /// One value-number key: opcode, result type, operand ids (mapped).
@@ -285,6 +288,9 @@ fn key_of(
             (o.len() == 3 && !writes_sb && class_of(o[2]) == Some(STORAGE_BUFFER))
                 .then(|| (i.op, o[0], vec![map(&o[2])]))
         }
+        x if x == Op::CompositeExtract as u32 => {
+            Some((i.op, o[0], std::iter::once(map(&o[2])).chain(o[3..].iter().copied()).collect()))
+        }
         x if x == Op::FunctionCall as u32 => {
             let f = o[2];
             let ok = roles.table.contains(&f) || (roles.loads.contains(&f) && !writes_mem);
@@ -334,6 +340,13 @@ impl Roles {
             // Pure arithmetic over their arguments: no memory access, so no write for the loads around them to fear.
             neutral.extend(ids(&[h.typed_dec, h.typed_enc]));
         }
+        let mut format_extracts = Vec::new();
+        for id in ids(&[h.resolve_bounds, h.resolve_bounds_root]) {
+            format_extracts.push((id, super::load_bounds::FIELD_FORMAT));
+        }
+        for id in ids(&[h.resolve_view, h.resolve_view_root]) {
+            format_extracts.push((id, super::view_direct::FIELD_FORMAT));
+        }
         Roles {
             table,
             loads,
@@ -341,6 +354,7 @@ impl Roles {
             stores: ids(&h.guarded_store).into_iter().chain(if outline { ids(&h.typed_st) } else { Vec::new() }).collect(),
             smem: Vec::new(),
             format_word: ids(&[h.format_word]),
+            format_extracts,
         }
     }
 }
@@ -360,7 +374,7 @@ impl Roles {
     }
 }
 
-/// `VICTORY_GVN_SMEM=1` (off by default): a repeated SMEM load (`s_load_*`,
+/// `VICTORY_GVN_SMEM` (on by default, `=0` off): a repeated SMEM load (`s_load_*`,
 /// `s_buffer_load_*`: same helper, same address operands) is numbered even in a
 /// function that stores. The console reads SMEM through the scalar cache, which
 /// the program's own vector stores do not update (only `s_dcache_inv` does), so a
@@ -368,7 +382,7 @@ impl Roles {
 /// compiler only makes a load scalar when no store of the program reaches it.
 /// A program with `s_dcache_inv` keeps every call. Keyed in both shader caches.
 pub(crate) fn smem_enabled(program: &victory_shader::ir::Program) -> bool {
-    std::env::var_os("VICTORY_GVN_SMEM").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_GVN_SMEM").is_none_or(|v| v != "0")
         && !program.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_dcache_inv"))
 }
 

@@ -122,6 +122,7 @@ pub mod scalar_census;
 mod legacy;
 mod lanes;
 mod load_bounds;
+mod load_bounds_emit;
 mod table_reach;
 mod merged_slot;
 #[cfg(test)]

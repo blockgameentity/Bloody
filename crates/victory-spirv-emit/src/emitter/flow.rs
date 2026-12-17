@@ -23,6 +23,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn target_label(&self, target: Target) -> Id {
         match target {
             Target::Block(i) => self.node_labels[i],
+            Target::LoopBody(h) => self.loop_body_labels[&h],
             Target::LoopContinue(h) => self.loop_continue_labels[&h],
             Target::Trampoline(idx) => self.trampoline_labels[idx],
             Target::SyntheticMerge { idx, .. } => self.synthetic_merge_labels[idx],
@@ -37,11 +38,13 @@ impl<'a> Emitter<'a> {
         self.node_labels = (0..self.cfg.norm.nodes.len())
             .map(|_| b.reserve_label().label)
             .collect();
-        for &h in self.cfg.loops.keys() {
+        for (&h, lp) in &self.cfg.loops {
             let body_lbl = b.reserve_label().label;
-            let cont_lbl = b.reserve_label().label;
             self.loop_body_labels.insert(h, body_lbl);
-            self.loop_continue_labels.insert(h, cont_lbl);
+            if lp.continue_target == Target::LoopContinue(h) {
+                let cont_lbl = b.reserve_label().label;
+                self.loop_continue_labels.insert(h, cont_lbl);
+            }
         }
         self.trampoline_labels = (0..self.cfg.trampolines.len())
             .map(|_| b.reserve_label().label)
@@ -181,6 +184,9 @@ impl<'a> Emitter<'a> {
                     let next = b.at(self.target_label(self.cfg.edge_shims[idx].target));
                     b.branch(next);
                 }
+                Target::LoopBody(_) => {
+                    unreachable!("LoopBody is emitted inline immediately after its LoopMerge header")
+                }
                 Target::SyntheticMerge { idx, returns } => {
                     let lbl = self.synthetic_merge_labels[idx];
                     b.label(lbl);
@@ -230,6 +236,80 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Folds loop `h`'s iteration-limit check directly into a single-back-edge
+    /// latch branch without `OpSelectionMerge` or a separate `LoopContinue`.
+    fn folded_latch_branch(
+        &mut self,
+        b: &mut Builder,
+        h: usize,
+        taken: usize,
+        _not_taken: usize,
+        condition: Id,
+    ) -> (Id, victory_spirv::builder::Block, victory_spirv::builder::Block) {
+        let lp = self.cfg.loops[&h].eff_merge;
+        let header_b = b.at(self.node_labels[h]);
+        let merge_b = b.at(self.target_label(lp));
+        let back_on_true = taken == h;
+        let Some(steps) = self.loop_steps.get(&h).copied() else {
+            return if back_on_true {
+                (condition, header_b, merge_b)
+            } else {
+                (condition, merge_b, header_b)
+            };
+        };
+
+        let (u32_t, bool_t) = (self.types.i32_, self.types.bool_);
+        let one = b.constant_i32(1);
+        let zero = b.constant_i32(0);
+        let taken = b.load(u32_t, steps);
+        let taken_cnt = b.iadd(u32_t, taken, one);
+        b.store(steps, taken_cnt);
+        let bound = b.constant_i32(super::machine::machine_budget());
+
+        if back_on_true {
+            let mut ok = b.ule(bool_t, taken_cnt, bound);
+            let mut over = super::loop_count::enabled().then(|| b.ugt(bool_t, taken_cnt, bound));
+            if let Some(total) = self.loop_total {
+                let inc = b.select(u32_t, condition, one, zero);
+                let cur_total = b.load(u32_t, total);
+                let all = b.iadd(u32_t, cur_total, inc);
+                b.store(total, all);
+                let cap = b.constant_i32(super::machine::loop_total_budget());
+                let cap_ok = b.ule(bool_t, all, cap);
+                ok = b.logical_and(bool_t, ok, cap_ok);
+                if let Some(ref mut ov) = over {
+                    let past = b.ugt(bool_t, all, cap);
+                    *ov = b.logical_or(bool_t, *ov, past);
+                }
+            }
+            if let Some(ov) = over {
+                let false_c = b.constant_bool(false);
+                let forced = b.select(bool_t, condition, ov, false_c);
+                self.count_loop_limit(b, forced, h);
+            }
+            let stay = b.logical_and(bool_t, ok, condition);
+            (stay, header_b, merge_b)
+        } else {
+            let mut over = b.ugt(bool_t, taken_cnt, bound);
+            if let Some(total) = self.loop_total {
+                let inc = b.select(u32_t, condition, zero, one);
+                let cur_total = b.load(u32_t, total);
+                let all = b.iadd(u32_t, cur_total, inc);
+                b.store(total, all);
+                let cap = b.constant_i32(super::machine::loop_total_budget());
+                let past = b.ugt(bool_t, all, cap);
+                over = b.logical_or(bool_t, over, past);
+            }
+            if super::loop_count::enabled() {
+                let false_c = b.constant_bool(false);
+                let forced = b.select(bool_t, condition, false_c, over);
+                self.count_loop_limit(b, forced, h);
+            }
+            let leave = b.logical_or(bool_t, over, condition);
+            (leave, merge_b, header_b)
+        }
+    }
+
     /// The exit of IR block `i`: a terminator in structured shape (using
     /// `self.current_node`'s normalized successors), or a state-machine `pc`
     /// store and branch back to the dispatcher.
@@ -268,6 +348,11 @@ impl<'a> Emitter<'a> {
                 self.flush_and_clear_ssa(b);
                 self.zero_loop_counter(b, node_idx, taken);
                 self.zero_loop_counter(b, node_idx, not_taken);
+                if let Some(&h) = self.cfg.folded_latches.get(&node_idx) {
+                    let (cond, b0, b1) = self.folded_latch_branch(b, h, taken, not_taken, condition);
+                    b.branch_conditional(cond, b0, b1);
+                    return Ok(());
+                }
                 let Some(sel) = self.cfg.selections.get(&node_idx) else {
                     return Err(Error::Unsupported {
                         offset: self.ir.blocks[i].offset,

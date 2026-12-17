@@ -395,6 +395,9 @@ fn assemble<'a>(
     if interlock {
         module.set_interlock();
     }
+    if crate::emitter::interlock::early_depth_wanted(program, io) {
+        module.set_early_fragment_tests();
+    }
     // A compute or mesh program's workgroup is the console's thread group.
     match &program.io {
         StageIo::Cs(cs) => {
@@ -441,7 +444,7 @@ fn assemble<'a>(
         spirv = crate::emitter::licm::run(spirv, &roles);
     }
     t.tick("licm");
-    crate::emitter::typed_unswitch::apply(&mut spirv, &roles.format_word);
+    crate::emitter::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
     t.tick("typed_unswitch");
     if crate::emitter::dead_calls::enabled() {
         spirv = crate::emitter::dead_calls::run(spirv);
