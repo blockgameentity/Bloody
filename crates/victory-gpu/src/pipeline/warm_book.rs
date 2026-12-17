@@ -273,7 +273,7 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         true
     });
     let total = entries.len();
-    if total == 0 {
+    if total == 0 || !super::boot_warm::wait_for_device_settings() {
         publish_status(WarmStatus::default());
         return;
     }

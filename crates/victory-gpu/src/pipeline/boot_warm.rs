@@ -240,9 +240,11 @@ fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxH
     tracing::info!(primed, ms = began.elapsed().as_millis() as u64, "boot warmer queued the hot compute pipelines");
 }
 
-fn wait_for_wave_width() -> bool {
+/// The device publishes its wave width after the float controls and SPIR-V
+/// features. Starting earlier translates into the unqualified cache directory.
+pub(super) fn wait_for_device_settings() -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while victory_shader::emit::host_max_wave() == 0 {
+    while victory_shader::emit::host_max_wave() == 0 || !victory_shader::float_mode::float_controls_stated() {
         if Instant::now() >= deadline {
             return false;
         }
@@ -260,7 +262,7 @@ fn run_warm(archive: PathBuf) {
         return;
     };
     let wanted: FxHashSet<String> = parse_hot_hashes(&text).into_iter().collect();
-    if wanted.is_empty() || !wait_for_wave_width() {
+    if wanted.is_empty() || !wait_for_device_settings() {
         return;
     }
     // Ensure `spirv-*-w32` (matching `host_max_wave`) is initialized and writable.
