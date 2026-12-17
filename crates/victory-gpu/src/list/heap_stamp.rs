@@ -3,35 +3,19 @@
 use super::*;
 use crate::list::stamp::{Stamp, stamp_slot_with};
 
-/// Writes the descriptor at `at` (heap offset `offset` from `start`) into the
-/// P1 mirror, when one is open and the record names something a buffer
-/// descriptor can express. Answers whether it did.
-///
-/// The heap descriptor a translated shader reads is a *buffer* descriptor: a
-/// device address and a size, no `VkBuffer`. A texture-only record has no
-/// address here and stays for the stamp path, which knows how to place a
-/// texture in Set 1.
-pub(super) fn mirror_index(start: u64, offset: u64, step: u64, words: &[u32; 3]) -> bool {
-    let index = match u32::try_from(offset / step.max(1)) {
-        Ok(index) => index,
-        Err(_) => return false,
-    };
-    // Indices from SET1_BASE up belong to the Set 1 / Set 2 mirror region.
-    if index >= victory_vulkan::desc_heap::sets::SET1_BASE {
-        return false;
+/// Only mirror the resolved device range. The record header contains a view
+/// index and generation, and shaders using the fallback still need the stamp.
+pub(in crate::list) fn mirror_buffer(i: usize, address: u64, size: u32) -> bool {
+    use victory_vulkan::desc_heap::{self, Want};
+    if i >= desc_heap::sets::SET1_BASE as usize || address == 0 || size == 0 {
+        return true;
     }
-    let address = u64::from(words[1]) | (u64::from(words[2]) << 32);
-    // A record with no address is not a buffer descriptor; leave it to the
-    // stamp, which handles the texture case. `words[0]` is the view tag.
-    if address < 0x10000 || words[0] != 0x4549_5676 {
-        return false;
-    }
-    let _ = start;
-    // A megabyte is the bound the title's own descriptors use for a buffer
-    // root; the heap descriptor carries the address, and a shader's own
-    // offsets stay inside what the title placed.
-    victory_vulkan::desc_heap::with(|mirror| mirror.write_storage_buffer(index, address, 1 << 20).is_ok())
-        .unwrap_or(false)
+    let index = i as u32;
+    let bytes = u64::from(size);
+    desc_heap::with(|mirror| {
+        !mirror.is_stale(index, Want::buffer(address, bytes))
+            || mirror.write_storage_buffer(index, address, bytes).is_ok()
+    }).unwrap_or(true)
 }
 
 /// What stamping one job left: index, the words stamped for, the state, whether to retry later.
@@ -40,15 +24,13 @@ pub(super) type Stamped = (usize, [u32; 3], State, bool);
 /// Stamps `jobs` (in parallel past a threshold): no lock held.
 pub(super) fn stamp_jobs(start: u64, step: u64, jobs: &[Job]) -> Vec<Stamped> {
     heap_scan::map_jobs(jobs, |job| {
-        // P1 (`VICTORY_DESC_HEAP=1`): a heap descriptor goes into *our* heap at
-        // the title's own index, and the title's bytes are left alone. That is
-        // the whole point of the mirror -- a shader indexes the heap directly,
-        // so nothing has to be stamped into the title's memory for it. Falls
-        // through to the stamp when the mirror is not open (the default).
-        if mirror_index(start, job.i as u64 * step, step, &job.words) {
-            return (job.i, job.words, State::Done, false);
-        }
-        let (state, retry) = match stamp_slot_with(start + job.i as u64 * step, Some(job.words)) {
+        let slot = start + job.i as u64 * step;
+        let stamp = if victory_vulkan::desc_heap::ready() {
+            crate::list::stamp::stamp_heap(slot, job.words, job.i)
+        } else {
+            stamp_slot_with(slot, Some(job.words))
+        };
+        let (state, retry) = match stamp {
             Stamp::Nothing => (State::Open, false),
             Stamp::Done => (State::Done, false),
             Stamp::Owed => (State::Deferred, false),
@@ -94,4 +76,3 @@ pub(super) fn commit(start: u64, count: u32, step: u64, results: Vec<Stamped>, d
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
 }
-

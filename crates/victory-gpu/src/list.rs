@@ -37,6 +37,7 @@ pub(crate) mod stamp_view;
 mod typed_format;
 pub(crate) mod stamp_census;
 pub(crate) mod stamp_index;
+mod stamp_recent;
 mod texbuf;
 pub(crate) use stamp::{seal_of, SLOT_MARK};
 #[cfg(target_arch = "x86_64")]

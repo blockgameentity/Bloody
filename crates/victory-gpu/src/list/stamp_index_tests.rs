@@ -165,3 +165,23 @@ fn a_racing_stamp_that_already_holds_the_live_address_is_not_reopened() {
     assert_eq!(RACED.load(Ordering::Relaxed), raced + 1, "an address the import no longer gives");
     retired(T + 0x70_0000, T + 0x71_0000);
 }
+
+#[test]
+fn duplicate_notes_survive_cross_thread_reassignment_and_forget() {
+    let _serial = crate::test_serial::lock();
+    let slot = S + 0x8800;
+    note(slot, T, epoch());
+    note(slot, T, epoch());
+    std::thread::spawn(move || note(slot, T + 32, epoch())).join().unwrap();
+    note(slot, T, epoch());
+    assert_eq!(target_of(slot), Some(T));
+    forget_slots(slot, slot + 32);
+    note(slot, T, epoch());
+    assert_eq!(target_of(slot), Some(T));
+    note(slot, 0, epoch());
+    note(slot, T, epoch());
+    assert_eq!(retired(T, T + 1), 1);
+    note(slot, T, epoch());
+    assert_eq!(target_of(slot), Some(T));
+    forget_slots(slot, slot + 32);
+}

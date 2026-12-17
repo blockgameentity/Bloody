@@ -231,3 +231,21 @@ fn table_retries_a_committed_srv_until_the_sampled_slot_exists() {
     crate::descriptor::forget(key);
     crate::pipeline::vulkan::forget_texture_slots(key);
 }
+
+#[test]
+fn heap_mirroring_preserves_the_fallback_buffer_stamp() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    let buf = crate::resource::test_buffer(4096);
+    let ptr = crate::resource::buffer_bytes(buf).unwrap().0 as u64;
+    let slots = Slots::new(1);
+    let slot = slots.at(0);
+    crate::descriptor::test_record(slot, View::Shader(buf as usize, None));
+    let words = crate::descriptor::record_at(slot).unwrap();
+    let header = u64::from(words[1]) | (u64::from(words[2]) << 32);
+    assert_eq!(super::super::stamp::stamp_heap(slot, words, 17), Stamp::Done);
+    assert_ne!(addr_of(slot), header);
+    assert_eq!(addr_of(slot), crate::resource::device_address_of(ptr));
+    assert_eq!(crate::descriptor::record_at(slot), Some(words));
+    crate::descriptor::forget(buf as usize);
+}

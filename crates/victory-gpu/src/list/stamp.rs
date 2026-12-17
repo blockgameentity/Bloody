@@ -235,7 +235,7 @@ pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
 /// Stamps one 32-byte descriptor slot if it still carries `expected` (when
 /// given) and remains unchanged across resource resolution.
 pub(crate) fn stamp_slot_with(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
-    let stamp = stamp_slot_inner(slot_addr, expected);
+    let stamp = stamp_slot_inner(slot_addr, expected, None);
     if crate::desc_trace::enabled() {
         crate::desc_trace::note_stamp(slot_addr, ROUTE.with(|r| r.replace("full")));
     }
@@ -247,7 +247,11 @@ thread_local! {
     static ROUTE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("full") };
 }
 
-fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
+pub(super) fn stamp_heap(slot: u64, words: [u32; 3], index: usize) -> Stamp {
+    stamp_slot_inner(slot, Some(words), Some(index))
+}
+
+fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usize>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
     let words = match expected {
@@ -264,7 +268,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     }
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
-    if let Some(stamp) = super::stamp_memo::hit(slot_addr, words) {
+    if heap.is_none() && let Some(stamp) = super::stamp_memo::hit(slot_addr, words) {
         ROUTE.with(|r| r.set("memo"));
         return stamp;
     }
@@ -482,7 +486,12 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
         }
     }
     note_stamped(slot_addr, dev_addr, target_host, since);
-    if retry_binding {
+    let mirror_failed = heap.is_some_and(|i| {
+        !retry_binding && tex_slot == 0 && target_host.is_some_and(|host| host != dev_addr)
+            && !matches!(view, View::Placed(_, res, _) if res[0] != 1)
+            && !super::heap_roots::heap_stamp::mirror_buffer(i, dev_addr, byte_size)
+    });
+    if retry_binding || mirror_failed {
         Stamp::Retry
     } else if dev_addr != 0 || tex_slot != 0 || target_host.is_none() {
         Stamp::Done

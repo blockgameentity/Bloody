@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[path = "heap_scan.rs"]
 mod heap_scan;
 #[path = "heap_stamp.rs"]
-mod heap_stamp;
+pub(super) mod heap_stamp;
 #[path = "heap_sweep.rs"]
 mod heap_sweep;
 

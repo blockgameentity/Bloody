@@ -30,6 +30,12 @@
 //! `VICTORY_STAMP_INDEX=0` turns it off (the old behaviour, for an A/B).
 //! Counters: `stamp_index.*` in `counters-*.json`.
 
+use super::stamp_recent::{Recent, Versions};
+static VERSIONS: Versions = Versions::new();
+thread_local! {
+    static RECENT: Recent = const { Recent::new() };
+}
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -140,12 +146,14 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
         return;
     }
     register();
-    {
+    let bucket = (slot >> 5) as usize;
+    if !RECENT.with(|r| VERSIONS.seen(r, bucket, slot, target)) {
         let mut guard = shard_of(slot).lock();
         if target == 0 {
             if let Some(shard) = guard.as_mut()
                 && let Some(old) = shard.by_slot.remove(&slot)
             {
+                VERSIONS.invalidate(bucket);
                 shard.unlink(slot, old);
                 SLOTS.fetch_sub(1, Ordering::Relaxed);
             }
@@ -155,6 +163,7 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
         match shard.by_slot.get(&slot).copied() {
             Some(old) if old == target => {}
             Some(old) => {
+                VERSIONS.invalidate(bucket);
                 shard.unlink(slot, old);
                 shard.by_slot.insert(slot, target);
                 shard.by_target.entry(target).or_default().push(slot);
@@ -164,11 +173,13 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
                 return;
             }
             None => {
+                VERSIONS.invalidate(bucket);
                 shard.by_slot.insert(slot, target);
                 shard.by_target.entry(target).or_default().push(slot);
                 SLOTS.fetch_add(1, Ordering::Relaxed);
             }
         }
+        RECENT.with(|r| VERSIONS.remember(r, bucket, slot, target));
     }
     if retired_since(since, target) && crate::resource::device_address_of(target) != dev {
         RACED.fetch_add(1, Ordering::Relaxed);
@@ -261,6 +272,7 @@ fn take_range(start: u64, end: u64) -> Vec<u64> {
             let Some(slots) = shard.by_target.remove(&k) else { continue };
             for s in slots {
                 if shard.by_slot.get(&s) == Some(&k) {
+                    VERSIONS.invalidate((s >> 5) as usize);
                     shard.by_slot.remove(&s);
                     SLOTS.fetch_sub(1, Ordering::Relaxed);
                     out.push(s);
@@ -305,6 +317,7 @@ pub(crate) fn forget_slots(start: u64, end: u64) {
         let gone: Vec<(u64, u64)> =
             shard.by_slot.iter().filter(|(s, _)| (start..end).contains(*s)).map(|(s, t)| (*s, *t)).collect();
         for (s, t) in gone {
+            VERSIONS.invalidate((s >> 5) as usize);
             shard.by_slot.remove(&s);
             shard.unlink(s, t);
             SLOTS.fetch_sub(1, Ordering::Relaxed);

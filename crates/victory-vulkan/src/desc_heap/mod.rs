@@ -57,6 +57,14 @@ pub use record::{ImageWant, Record, Want};
 /// opens it, and the stream command needs it to outlive each submission.
 static MIRROR: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
 
+// The mirror is process-lived. Publish only after both heaps are initialized.
+static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A capability fallback must keep using the ordinary stamp memo.
+pub fn ready() -> bool {
+    READY.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Opens the run's mirror, keeping it for the stream to bind. Idempotent: a
 /// second call answers whether a heap exists, it does not open another.
 ///
@@ -73,6 +81,7 @@ pub fn open(device: &crate::device::Device) -> Result<bool, String> {
         Some(mirror) => {
             *held = Some(Box::into_raw(Box::new(mirror)) as usize);
             sampler_slots::init(device);
+            READY.store(true, std::sync::atomic::Ordering::Release);
             Ok(true)
         }
         None => Ok(false),
