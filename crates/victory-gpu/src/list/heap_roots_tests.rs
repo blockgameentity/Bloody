@@ -1,5 +1,23 @@
 use super::*;
 
+// Exercise the fallback scan with every slot initially open. The empty-slot
+// fast path and its first write are covered by heap_stamp's tests.
+impl Heap {
+    fn gather(&mut self) -> (Vec<Job>, usize) {
+        self.gather_at(std::time::Instant::now())
+    }
+
+    pub(super) fn gather_at(&mut self, now: std::time::Instant) -> (Vec<Job>, usize) {
+        let (jobs, later, looked) = self.gather_inner(now, false, false);
+        assert!(later.is_empty());
+        (jobs, looked)
+    }
+
+    pub(super) fn gather_split(&mut self, now: std::time::Instant, split: bool) -> (Vec<Job>, Vec<Job>, usize) {
+        self.gather_inner(now, split, false)
+    }
+}
+
 fn heap_over(mem: &[[u32; 8]]) -> Heap {
     Heap {
         start: mem.as_ptr() as u64,

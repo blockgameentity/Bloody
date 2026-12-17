@@ -125,6 +125,9 @@ fn worker_ensure_started() {
 }
 
 fn should_wake_worker() -> bool {
+    if WORKER_WOKEN.load(Ordering::Relaxed) {
+        return false;
+    }
     let now = fast_now_ms();
     if FAST_NEEDS_WORK.load(Ordering::Relaxed) {
         now >= LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS)
@@ -258,18 +261,13 @@ pub(crate) fn wrote(at: u64, count: u32) {
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
     }
-    let mut heap = HEAP_LOCK.lock(&HEAP);
-    let end = (at - heap.start) / heap.step.max(1) + u64::from(count);
+    let (end, step) = {
+        let mut heap = HEAP_LOCK.lock(&HEAP);
+        let out = heap.note_wrote(at, count);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+        out
+    };
     crate::counters::heap_written(end);
-    heap.high_written = heap.high_written.max(end as usize);
-    if heap.dirty.len() >= DIRTY_MOST {
-        heap.rescan = true;
-    } else {
-        heap.dirty.push((at, count));
-    }
-    FAST_NEEDS_WORK.store(true, Ordering::Release);
-    let step = heap.step;
-    drop(heap);
     crate::target::prep::wrote(at, count, step);
 }
 
@@ -299,21 +297,20 @@ struct Job {
 }
 
 impl Heap {
-    /// The descriptors needing a stamp, found without making any image: it
-    /// compares 12 bytes per descriptor, cheap enough for the lock.
-    fn gather(&mut self) -> (Vec<Job>, usize) {
-        self.gather_at(std::time::Instant::now())
+    fn note_wrote(&mut self, at: u64, count: u32) -> (u64, u64) {
+        let step = self.step.max(1);
+        let end = at.saturating_sub(self.start) / step + u64::from(count);
+        self.high_written = self.high_written.max(end as usize);
+        if !self.rescan && !heap_scan::coalesce_dirty_tail(&mut self.dirty, self.start, step, at, count) {
+            if self.dirty.len() >= DIRTY_MOST { self.rescan = true; } else { self.dirty.push((at, count)); }
+        }
+        (end, self.step)
     }
 
-    fn gather_at(&mut self, now: std::time::Instant) -> (Vec<Job>, usize) {
-        let (mut jobs, later, looked) = self.gather_split(now, false);
-        jobs.extend(later);
-        (jobs, looked)
-    }
-
-    /// [`Heap::gather_at`], with the round-robin window's jobs apart when `split` (the sweep
-    /// finds writes nobody announced: [`heap_sweep`] may stamp those off the title's thread).
-    fn gather_split(&mut self, now: std::time::Instant, split: bool) -> (Vec<Job>, Vec<Job>, usize) {
+    /// Compare the first 12 bytes per slot. The optional separate sweep finds
+    /// unannounced writes for the background worker. A zero record has no view,
+    /// so new slots can start settled until their first change.
+    fn gather_inner(&mut self, now: std::time::Instant, split: bool, init_done: bool) -> (Vec<Job>, Vec<Job>, usize) {
         let _gather = crate::counters::time(crate::counters::Stage::Gather);
         let count = self.count as usize;
         if count == 0 || self.start == 0 {
@@ -326,7 +323,7 @@ impl Heap {
             return (Vec::new(), Vec::new(), 0);
         }
         if self.seen.len() != count {
-            self.seen = vec![([0; 3], State::Open); count];
+            self.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); count];
         }
         let reopened = self.reopen(std::mem::take(&mut *RETRY.lock()), readable);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -416,7 +413,7 @@ impl Heap {
     }
 
     fn clear_retry(&mut self, i: usize) {
-        if let Some(map) = self.retries.as_mut() {
+        if let Some(map) = self.retries.as_mut() && !map.is_empty() {
             map.remove(&i);
         }
     }
@@ -480,8 +477,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     }
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
-    let deferred;
-    let (start, count, step, mut jobs, looked, imported) = {
+    let (start, count, step, mut jobs, deferred, settled, looked, imported) = {
         let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == 0 || heap.count == 0 {
             FAST_NEEDS_WORK.store(false, Ordering::Release);
@@ -498,15 +494,10 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
             }
             got
         }).flatten();
-        let (mut jobs, later, looked) = heap.gather_split(std::time::Instant::now(), heap_sweep::enabled());
-        let (mut later_now, mut later_soon) = (Vec::new(), Vec::new());
-        for job in later {
-            if heap_sweep::deferrable(job.words) { later_soon.push(job) } else { later_now.push(job) }
-        }
-        jobs.extend(later_now);
-        for job in &later_soon { heap.seen[job.i] = (job.words, State::Deferred); }
-        deferred = later_soon;
-        (heap.start, heap.count, heap.step, jobs, looked, imported)
+        let skip_empty = heap_stamp::skip_non_view();
+        let (mut jobs, later, looked) = heap.gather_inner(std::time::Instant::now(), heap_sweep::enabled(), skip_empty);
+        let (deferred, settled) = heap_stamp::prepare_jobs(&mut heap, &mut jobs, later, skip_empty);
+        (heap.start, heap.count, heap.step, jobs, deferred, settled, looked, imported)
     };
     let deferred_n = deferred.len();
     if let Err(back) = heap_sweep::submit(start, count, step, deferred) {
@@ -520,7 +511,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     let gather_us = began.elapsed().as_micros() as u64;
     let results = stamp_jobs(start, step, &jobs);
     let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
-    let stamped = results.iter().filter(|r| r.2 != State::Open).count();
+    let stamped = settled + results.iter().filter(|r| r.2 != State::Open).count();
     commit(start, count, step, results, false);
     {
         static SAID: AtomicU64 = AtomicU64::new(0);

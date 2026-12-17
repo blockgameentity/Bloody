@@ -40,29 +40,36 @@ pub(super) fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize
         return ranges;
     }
     ranges.sort_unstable_by_key(|&(start, end)| (start, end));
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-            continue;
+    let mut write = 0usize;
+    for i in 1..ranges.len() {
+        let (start, end) = ranges[i];
+        if start <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(end);
+        } else {
+            write += 1;
+            ranges[write] = (start, end);
         }
-        merged.push((start, end));
     }
-    merged
+    ranges.truncate(write + 1);
+    ranges
 }
 
 /// The parts of the sorted, disjoint `from` that no range of the sorted, disjoint `cut` covers.
 pub(super) fn subtract_ranges(from: Vec<(usize, usize)>, cut: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    if cut.is_empty() {
+    if cut.is_empty() || from.is_empty() {
         return from;
     }
     let mut out = Vec::with_capacity(from.len());
+    let mut ci = 0usize;
     for (mut lo, hi) in from {
-        for &(c_lo, c_hi) in cut {
-            if c_hi <= lo || c_lo >= hi {
-                continue;
+        while ci < cut.len() && cut[ci].1 <= lo {
+            ci += 1;
+        }
+        let mut k = ci;
+        while k < cut.len() {
+            let (c_lo, c_hi) = cut[k];
+            if c_lo >= hi {
+                break;
             }
             if c_lo > lo {
                 out.push((lo, c_lo));
@@ -71,6 +78,7 @@ pub(super) fn subtract_ranges(from: Vec<(usize, usize)>, cut: &[(usize, usize)])
             if lo >= hi {
                 break;
             }
+            k += 1;
         }
         if lo < hi {
             out.push((lo, hi));
@@ -79,37 +87,67 @@ pub(super) fn subtract_ranges(from: Vec<(usize, usize)>, cut: &[(usize, usize)])
     out
 }
 
+/// Attempts to merge `(at, count)` into the tail of `dirty` in O(1) when it
+/// overlaps or immediately follows that entry at a `step`-aligned offset.
+pub(super) fn coalesce_dirty_tail(
+    dirty: &mut Vec<(u64, u32)>,
+    start: u64,
+    step: u64,
+    at: u64,
+    count: u32,
+) -> bool {
+    let Some(last) = dirty.last_mut() else {
+        return false;
+    };
+    if last.0 < start || at < last.0 || !(at - last.0).is_multiple_of(step) {
+        return false;
+    }
+    let off = (at - last.0) / step;
+    if off > u64::from(last.1) {
+        return false;
+    }
+    let Ok(merged) = u32::try_from(u64::from(last.1).max(off + u64::from(count))) else {
+        return false;
+    };
+    last.1 = merged;
+    true
+}
+
 #[inline]
 pub(super) fn read_descriptor(start: u64, step: u64, i: usize) -> [u32; 3] {
     // SAFETY: `i` is within the readable descriptor range of the heap starting at `start`.
     unsafe { ((start + i as u64 * step) as *const [u32; 3]).read_unaligned() }
 }
 
-fn scan_chunk<J>(
+fn scan_chunk_into<J>(
     seen: &[([u32; 3], State)],
     start: u64,
     step: u64,
     lo: usize,
     hi: usize,
+    jobs: &mut Vec<J>,
     build_job: &impl Fn(usize, [u32; 3]) -> J,
-) -> (Vec<J>, usize) {
-    let mut jobs = Vec::new();
+) -> usize {
     let mut high = 0usize;
+    let mut addr = start + lo as u64 * step;
     for (i, &(then, state)) in seen[lo..hi].iter().enumerate() {
+        // SAFETY: `lo + i` is within the readable descriptor range of the heap starting at `start`.
+        let words = unsafe { (addr as *const [u32; 3]).read_unaligned() };
+        addr = addr.wrapping_add(step);
         let idx = lo + i;
-        let words = read_descriptor(start, step, idx);
-        if words != [0; 3] {
+        if (words[0] | words[1] | words[2]) != 0 {
             high = idx + 1;
         }
         if then != words || state == State::Open {
             jobs.push(build_job(idx, words));
         }
     }
-    (jobs, high)
+    high
 }
 
 /// Scans disjoint descriptor `ranges`, running across [`scan_pool`] when the
-/// total descriptor count reaches [`PARALLEL_SCAN_MIN`].
+/// total descriptor count reaches [`PARALLEL_SCAN_MIN`] and spans more than one
+/// [`SCAN_CHUNK`]-sized work batch.
 pub(super) fn scan_ranges<J: Send>(
     seen: &[([u32; 3], State)],
     start: u64,
@@ -121,37 +159,62 @@ pub(super) fn scan_ranges<J: Send>(
     if looked == 0 {
         return (Vec::new(), 0, 0);
     }
-    if looked < PARALLEL_SCAN_MIN {
+    if looked < PARALLEL_SCAN_MIN || (ranges.len() == 1 && looked <= SCAN_CHUNK) {
         let mut jobs = Vec::new();
         let mut high = 0usize;
         for &(lo, hi) in ranges {
-            let (chunk_jobs, chunk_high) = scan_chunk(seen, start, step, lo, hi, &build_job);
-            jobs.extend(chunk_jobs);
-            high = high.max(chunk_high);
+            high = high.max(scan_chunk_into(seen, start, step, lo, hi, &mut jobs, &build_job));
         }
         return (jobs, high, looked);
     }
 
-    let mut chunks = Vec::with_capacity(looked.div_ceil(SCAN_CHUNK));
+    // Split large spans into `SCAN_CHUNK` pieces and pack consecutive small
+    // ranges into `SCAN_CHUNK`-sized batches so scattered dirty writes do not
+    // dispatch hundreds of tiny rayon tasks.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let mut batches: Vec<(usize, usize)> = Vec::with_capacity(looked.div_ceil(SCAN_CHUNK));
+    let mut batch_start = 0usize;
+    let mut batch_len = 0usize;
     for &(lo, hi) in ranges {
         let mut cur = lo;
         while cur < hi {
-            let end = (cur + SCAN_CHUNK).min(hi);
-            chunks.push((cur, end));
+            let take = (hi - cur).min(SCAN_CHUNK);
+            let end = cur + take;
+            if batch_len > 0 && batch_len + take > SCAN_CHUNK {
+                batches.push((batch_start, spans.len()));
+                batch_start = spans.len();
+                batch_len = 0;
+            }
+            spans.push((cur, end));
+            batch_len += take;
             cur = end;
         }
     }
+    if batch_len > 0 {
+        batches.push((batch_start, spans.len()));
+    }
+
+    if batches.len() <= 1 {
+        let mut jobs = Vec::new();
+        let mut high = 0usize;
+        for &(lo, hi) in &spans {
+            high = high.max(scan_chunk_into(seen, start, step, lo, hi, &mut jobs, &build_job));
+        }
+        return (jobs, high, looked);
+    }
+
+    let scan_batch = |&(b_lo, b_hi): &(usize, usize)| -> (Vec<J>, usize) {
+        let mut jobs = Vec::new();
+        let mut high = 0usize;
+        for &(lo, hi) in &spans[b_lo..b_hi] {
+            high = high.max(scan_chunk_into(seen, start, step, lo, hi, &mut jobs, &build_job));
+        }
+        (jobs, high)
+    };
+
     let partials: Vec<(Vec<J>, usize)> = match scan_pool() {
-        Some(pool) if chunks.len() > 1 => pool.install(|| {
-            chunks
-                .par_iter()
-                .map(|&(lo, hi)| scan_chunk(seen, start, step, lo, hi, &build_job))
-                .collect()
-        }),
-        _ => chunks
-            .iter()
-            .map(|&(lo, hi)| scan_chunk(seen, start, step, lo, hi, &build_job))
-            .collect(),
+        Some(pool) => pool.install(|| batches.par_iter().map(scan_batch).collect()),
+        None => batches.iter().map(scan_batch).collect(),
     };
     let total_jobs: usize = partials.iter().map(|(v, _)| v.len()).sum();
     let mut jobs = Vec::with_capacity(total_jobs);
@@ -171,7 +234,7 @@ pub(super) fn map_jobs<J: Sync, R: Send>(
     if jobs.len() >= PARALLEL_STAMP_MIN
         && let Some(pool) = scan_pool()
     {
-        return pool.install(|| jobs.par_iter().map(&f).collect());
+        return pool.install(|| jobs.par_iter().with_min_len(32).map(&f).collect());
     }
     jobs.iter().map(f).collect()
 }
@@ -194,6 +257,14 @@ mod tests {
         assert_eq!(subtract_ranges(from.clone(), &[]), from);
         assert_eq!(subtract_ranges(from.clone(), &[(3, 5), (8, 22)]), vec![(0, 3), (5, 8), (22, 30)]);
         assert_eq!(subtract_ranges(from, &[(0, 40)]), vec![]);
+    }
+
+    #[test]
+    fn subtract_ranges_handles_disjoint_cuts_before_between_and_after() {
+        let _serial = crate::test_serial::lock();
+        let from = vec![(10, 20), (30, 40), (50, 60)];
+        let cut = vec![(0, 5), (12, 15), (22, 25), (30, 55), (58, 70)];
+        assert_eq!(subtract_ranges(from, &cut), vec![(10, 12), (15, 20), (55, 58)]);
     }
 
     #[test]
@@ -223,6 +294,45 @@ mod tests {
         assert_eq!(looked, 5000);
         assert_eq!(high, 5000);
         assert_eq!(jobs, vec![(2048, [0, 22, 0]), (4999, [0, 0, 99])]);
+    }
+
+    #[test]
+    fn scan_ranges_packs_many_scattered_ranges_in_order() {
+        let _serial = crate::test_serial::lock();
+        let mut mem = vec![[0u32; 8]; 9000];
+        let mut ranges = Vec::new();
+        let mut expected = Vec::new();
+        for i in (0..mem.len()).step_by(3) {
+            mem[i][0] = i as u32 + 1;
+            ranges.push((i, i + 1));
+            expected.push((i, [i as u32 + 1, 0, 0]));
+        }
+        let seen = vec![([0; 3], State::Done); mem.len()];
+        let (jobs, high, looked) = scan_ranges(
+            &seen,
+            mem.as_ptr() as u64,
+            32,
+            &ranges,
+            |i, words| (i, words),
+        );
+        assert_eq!(looked, 3000);
+        assert_eq!(high, 8998);
+        assert_eq!(jobs, expected);
+    }
+
+    #[test]
+    fn coalesce_dirty_tail_merges_adjacent_and_overlapping_step_aligned() {
+        let _serial = crate::test_serial::lock();
+        let start = 0x1000u64;
+        let step = 32u64;
+        let mut dirty = vec![(start, 2)];
+        assert!(coalesce_dirty_tail(&mut dirty, start, step, start + 2 * step, 3));
+        assert_eq!(dirty, vec![(start, 5)]);
+        assert!(coalesce_dirty_tail(&mut dirty, start, step, start + step, 2));
+        assert_eq!(dirty, vec![(start, 5)]);
+        assert!(!coalesce_dirty_tail(&mut dirty, start, step, start + 6 * step, 1));
+        assert!(!coalesce_dirty_tail(&mut dirty, start, step, start + 16, 1));
+        assert!(!coalesce_dirty_tail(&mut dirty, start, step, start - step, 1));
     }
 
     #[test]
