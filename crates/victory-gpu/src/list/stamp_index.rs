@@ -63,10 +63,16 @@ struct Shard {
 
 impl Shard {
     fn unlink(&mut self, slot: u64, target: u64) {
-        if let Some(v) = self.by_target.get_mut(&target) {
-            v.retain(|s| *s != slot);
-            if v.is_empty() {
-                self.by_target.remove(&target);
+        use std::collections::btree_map::Entry;
+        // by_slot inserts each slot once. Reopening sorts its own list, so
+        // removing a hot binding need neither scan nor shift the tail.
+        if let Entry::Occupied(mut entry) = self.by_target.entry(target) {
+            let slots = entry.get_mut();
+            if let Some(i) = slots.iter().position(|&s| s == slot) {
+                slots.swap_remove(i);
+            }
+            if slots.is_empty() {
+                entry.remove();
             }
         }
     }

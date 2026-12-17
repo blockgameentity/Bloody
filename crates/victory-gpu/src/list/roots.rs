@@ -62,19 +62,20 @@ fn exclude_table_if_needed(address: u64) {
     if !victory_vulkan::sparse_window::tiles_requested() {
         return;
     }
-    let page = address & !65535;
+    const TABLE_BYTES: u64 = 8192;
+    let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
     thread_local! {
-        static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<u64>> = Default::default();
+        static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
     let fresh = SEEN.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() >= 4096 {
             s.clear();
         }
-        s.insert(page)
+        s.insert(pages)
     });
     if fresh {
-        crate::phys::vram_tiles::exclude_host_range(address, 8192);
+        crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
     }
 }
 

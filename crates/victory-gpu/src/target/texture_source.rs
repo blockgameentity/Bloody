@@ -63,7 +63,7 @@ fn keep_out_of_tiles(addr: u64, span: u64) {
     thread_local! {
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
-    let key = (addr >> 16, span.div_ceil(1 << 16));
+    let key = vram_tiles::host_pages(addr, span);
     let fresh = SEEN.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() >= 16384 {

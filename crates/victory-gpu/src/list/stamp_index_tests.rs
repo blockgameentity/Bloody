@@ -4,6 +4,22 @@ use super::*;
 const T: u64 = 0x7e00_0000_0000;
 const S: u64 = 0x7f00_0000_0000;
 
+#[test]
+fn unlink_preserves_every_other_slot_and_removes_the_empty_bucket() {
+    let mut shard = Shard::default();
+    shard.by_target.insert(T, (0..256).collect());
+    for slot in [0, 127, 255, 0] {
+        shard.unlink(slot, T);
+    }
+    let slots = shard.by_target.get_mut(&T).unwrap();
+    slots.sort_unstable();
+    assert!(slots.iter().copied().eq((1..255).filter(|&s| s != 127)));
+    for slot in 1..255 {
+        shard.unlink(slot, T);
+    }
+    assert!(!shard.by_target.contains_key(&T));
+}
+
 fn reopened() -> u64 {
     REOPENED.load(Ordering::Relaxed)
 }

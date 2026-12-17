@@ -359,6 +359,13 @@ pub(crate) fn host_gap_for(address: u64, lo: u64, hi: u64) -> Option<(u64, u64)>
     host_gaps(lo, hi).into_iter().find(|&(a, b)| address >= a && address < b)
 }
 
+/// Inclusive first and last pages for a nonempty host-only range. An
+/// unaligned table or mip can cover one more tile than its size suggests.
+pub(crate) fn host_pages(start: u64, len: u64) -> (u64, u64) {
+    debug_assert!(len != 0);
+    (start / GRANULE, start.saturating_add(len - 1) / GRANULE)
+}
+
 /// Excludes VA range `[start, start + len)` (e.g. root descriptor tables) from tile promotion,
 /// demoting any live tile currently mapped there.
 pub(crate) fn exclude_host_range(start: u64, len: u64) {
@@ -447,6 +454,15 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_range_memo_distinguishes_a_straddling_table_or_mip() {
+        let page = 15 * GRANULE;
+        assert_eq!(host_pages(page, 8192), host_pages(page + GRANULE - 8192, 8192));
+        assert_eq!(host_pages(page + GRANULE - 8192 + 32, 8192), (15, 16));
+        assert_eq!(host_pages(page + 256, GRANULE * 2), (15, 17));
+        assert_eq!(host_pages(page, GRANULE * 2), (15, 16));
+    }
 
     #[test]
     fn subtract_spans_leaves_only_uncovered_host_gaps() {
