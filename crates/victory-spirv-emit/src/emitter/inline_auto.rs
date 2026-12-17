@@ -39,10 +39,16 @@ pub(crate) fn max_bytes() -> usize {
 }
 
 /// Ids of the functions that stay `DontInline` whatever the module's size: the guard's one `ptr_check_search`
-/// (the table's binary-search loop; unless `VICTORY_GUARD_SPLIT_SEARCH=1` pins nothing). Found by `OpName`.
+/// (the table's binary-search loop; pinned when `VICTORY_GUARD_SPLIT_SEARCH=1` or when unset and
+/// `VICTORY_COMPUTE_OPT=1` on a compute module, unless `VICTORY_GUARD_SPLIT_SEARCH=0`). Found by `OpName`.
 pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
-    if std::env::var("VICTORY_GUARD_SPLIT_SEARCH").as_deref() != Ok("1") {
+    let pin = match std::env::var("VICTORY_GUARD_SPLIT_SEARCH").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => super::compute_opt::enabled() && super::compute_opt::is_compute(spirv),
+    };
+    if !pin {
         return out;
     }
     let mut at = 20;

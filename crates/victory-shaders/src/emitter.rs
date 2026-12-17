@@ -181,6 +181,8 @@ const KEYED: &[&str] = &[
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
     "VICTORY_SPIRV_OPT",
     "VICTORY_SPIRV_OPT_MIN_KIB",
+    // `1`: opt-in compute SPIR-V optimizations (`emitter/compute_opt.rs`).
+    "VICTORY_COMPUTE_OPT",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
     "VICTORY_MRT_RULE",
     // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).

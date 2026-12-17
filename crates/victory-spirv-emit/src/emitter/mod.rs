@@ -65,9 +65,16 @@ pub(crate) mod dead_calls;
 #[cfg(test)]
 mod tests_dead_calls;
 pub(crate) mod gvn;
+pub(crate) mod compute_opt;
+mod compute_opt_dce;
+mod compute_opt_fold;
+mod compute_opt_lca;
+mod compute_opt_ssa;
 pub(crate) mod mem2reg;
 #[cfg(test)]
 mod tests_mem2reg;
+#[cfg(test)]
+mod tests_compute_opt;
 pub(crate) mod reg_opt;
 mod reg_opt_cfg;
 mod reg_opt_meta;

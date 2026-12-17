@@ -440,8 +440,10 @@ fn assemble<'a>(
     }
     let mut spirv = crate::emitter::gvn::run(spirv, &roles);
     t.tick("gvn");
+    crate::emitter::compute_opt::apply_lca(emitter.stage(), &mut spirv, &roles);
     if crate::emitter::licm::enabled() {
         spirv = crate::emitter::licm::run(spirv, &roles);
+        crate::emitter::compute_opt::apply_lca(emitter.stage(), &mut spirv, &roles);
     }
     t.tick("licm");
     crate::emitter::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
@@ -457,6 +459,7 @@ fn assemble<'a>(
     }
     crate::emitter::reg_opt::apply(&mut spirv);
     crate::emitter::mem2reg::apply(&mut spirv);
+    crate::emitter::compute_opt::apply_post(emitter.stage(), &mut spirv);
     if interlock {
         match crate::emitter::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,
