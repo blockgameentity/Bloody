@@ -156,10 +156,11 @@ fn gpu(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
     if used.is_empty() {
         return;
     }
-    let (mut ms, mut n, mut busy) = (0.0, 0.0, 0.0);
+    let (mut ms, mut n, mut busy, mut elapsed) = (0.0, 0.0, 0.0, 0.0);
     let mut by: BTreeMap<String, (String, f64, u64)> = BTreeMap::new();
     for b in &used {
-        busy += b.busy_pct;
+        busy += b.busy_pct * b.window_s;
+        elapsed += b.window_s;
         let f = between(frames, b.t - b.window_s, b.t).unwrap_or(0.0);
         ms += b.gpu_ms;
         n += f;
@@ -172,7 +173,7 @@ fn gpu(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
             }
         }
     }
-    p.gpu_busy_pct = Some(busy / used.len() as f64);
+    p.gpu_busy_pct = (elapsed > 0.0).then(|| busy / elapsed);
     if n >= 1.0 {
         p.gpu_ms_frame = Some(ms / n);
     }
@@ -309,7 +310,7 @@ impl Perf {
             out.push(format!("perf cpu      ms/frame per busy thread: {}", cells.join(", ")));
         }
         if let Some(b) = &self.budget {
-            out.extend(b.lines());
+            out.extend(b.lines_with_busy(self.gpu_busy_pct));
         }
         if let Some(q) = &self.queue {
             out.extend(q.lines());

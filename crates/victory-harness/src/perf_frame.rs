@@ -97,14 +97,21 @@ impl FrameBudget {
     }
 
     pub fn lines(&self) -> Vec<String> {
+        self.lines_with_busy(None)
+    }
+
+    pub(crate) fn lines_with_busy(&self, busy_pct: Option<f64>) -> Vec<String> {
         let mut v = Vec::new();
-        let gpu = match self.gpu_ms {
-            Some(g) => format!(
+        let gpu = match (self.gpu_ms, busy_pct) {
+            // The GPU windows and the snapshots can straddle different
+            // presents. Show the directly timed duty cycle where available.
+            (_, Some(pct)) => format!("GPU busy {pct:.0}% in timestamp windows"),
+            (Some(g), None) => format!(
                 "GPU busy {g:.1} ({:.0}%), GPU idle {:.1}",
                 100.0 * g / self.wall_ms.max(1e-9),
                 (self.wall_ms - g).max(0.0)
             ),
-            None => "GPU busy ? (no VICTORY_GPU_TIMESTAMPS windows)".to_owned(),
+            (None, None) => "GPU busy ? (no VICTORY_GPU_TIMESTAMPS windows)".to_owned(),
         };
         v.push(format!(
             "perf frame    wall {:.1} ms/frame over {:.0} frames ({:.2} fps): {gpu}",
@@ -187,6 +194,7 @@ mod tests {
         assert!((fb.submit_other_ms() - 300.0).abs() < 1e-9);
         let text = fb.lines().join("\n");
         assert!(text.contains("GPU busy 300.0 (30%), GPU idle 700.0"), "{text}");
+        assert!(fb.lines_with_busy(Some(42.0))[0].contains("GPU busy 42% in timestamp windows"));
         assert!(text.contains("other 300.0"), "{text}");
         assert!(fb.json().contains("\"submit_other_ms\":300.000"));
     }

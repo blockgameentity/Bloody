@@ -118,10 +118,12 @@ impl Scoreboard {
         let frame = perf.get("frame").filter(|v| v.is_object());
         let wall = frame.and_then(|fr| f(fr, "wall_ms"));
         let gpu_ms = f(perf, "gpu_ms_frame").or_else(|| frame.and_then(|fr| f(fr, "gpu_ms")));
-        let gpu_busy = match (frame.and_then(|fr| f(fr, "gpu_ms")), wall) {
-            (Some(g), Some(w)) if w > 0.0 => Some(100.0 * g / w),
-            _ => f(perf, "gpu_busy_pct"),
-        };
+        // Timestamp windows and CPU snapshots can cover different frames.
+        // Only reconstruct utilization for older reports without timestamps.
+        let gpu_busy = f(perf, "gpu_busy_pct").or_else(|| {
+            let w = wall.filter(|&w| w > 0.0)?;
+            Some(100.0 * f(frame?, "gpu_ms")? / w)
+        });
         let gpu_top = perf.get("pipelines").and_then(Value::as_array).and_then(|l| {
             l.iter()
                 .filter(|p| !crate::pipe_key::components(p["key"].as_str().unwrap_or("")).is_empty())

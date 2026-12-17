@@ -17,7 +17,7 @@ fn dl1_is_cpu_bound_on_stamping() {
     assert_eq!(s.cpu_thread.as_ref().unwrap().0, "guest-20", "the busiest title thread (no submit top in an old report)");
     let text = s.lines().join("\n");
     assert!(
-        text.contains("score         1.07 fps steady, 300 fps is x282 to go | CPU-bound (GPU busy 31%): stamp 615.7 ms/frame"),
+        text.contains("score         1.07 fps steady, 300 fps is x282 to go | CPU-bound (GPU busy 32%): stamp 615.7 ms/frame"),
         "{text}"
     );
     assert!(
@@ -60,12 +60,23 @@ fn waits_are_not_a_cpu_bucket_and_the_submit_thread_is_preferred() {
 }
 
 #[test]
+fn gpu_utilization_uses_its_own_timing_window() {
+    let root = serde_json::json!({"perf": {
+        "gpu_ms_frame": 327.55, "gpu_busy_pct": 93.0,
+        "frame": {"wall_ms": 316.6, "gpu_ms": 327.55}
+    }});
+    let score = Scoreboard::from_json(&root).unwrap();
+    assert_eq!(score.gpu_busy, Some(93.0));
+    assert_eq!(score.gpu_ms, Some(327.55));
+}
+
+#[test]
 fn vs_reads_any_older_report() {
     let prev: Value = serde_json::from_str(BS3).unwrap();
     let line = vs_line(&prev, &board(DL1)).unwrap();
     assert_eq!(
         line,
-        "delta score  : fps 0.80 -> 1.07 (x1.34) | to go x377 -> x282 | CPU guest-20 689.4 -> 577.3 ms | GPU 389.6 -> 295.6 ms | busy 31% -> 31% | CPU-bound -> CPU-bound | top CPU bind_placed 845.5 -> stamp 615.7 ms"
+        "delta score  : fps 0.80 -> 1.07 (x1.34) | to go x377 -> x282 | CPU guest-20 689.4 -> 577.3 ms | GPU 389.6 -> 295.6 ms | busy 31% -> 32% | CPU-bound -> CPU-bound | top CPU bind_placed 845.5 -> stamp 615.7 ms"
     );
     assert!(vs_line(&serde_json::json!({}), &board(DL1)).is_none());
 }

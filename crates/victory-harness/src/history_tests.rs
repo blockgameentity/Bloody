@@ -18,7 +18,7 @@ fn a_row_holds_the_scoreboard_and_the_switches() {
     let c: Vec<&str> = r.split('\t').collect();
     assert_eq!(c.len(), HEADER.split('\t').count());
     assert_eq!(&c[..5], ["2026-12-12 06:15", "/r/target/loop/dl1", "a7dae9f20c+", "ran past --for", "1.0651"]);
-    assert_eq!((c[6], c[7], c[8], c[9], c[10]), ("guest-20", "577.3", "295.6", "31", "CPU-bound"));
+    assert_eq!((c[6], c[7], c[8], c[9], c[10]), ("guest-20", "577.3", "295.6", "32", "CPU-bound"));
     assert_eq!(c[11], "stamp 615.7 ms/frame");
     assert_eq!(c[12], "3476ab18 smh_sim_1:CS_SolvePerSplineConstraint");
     assert_eq!((c[14], c[15], c[16]), ("47.4", "5.4", "7.5"));
