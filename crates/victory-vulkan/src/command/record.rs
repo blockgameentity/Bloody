@@ -647,8 +647,9 @@ impl CommandBuffer<'_> {
             return;
         }
         crate::stats::barrier();
-        let memory: Vec<vk::MemoryBarrier2<'_>> =
+        let mut memory: Vec<vk::MemoryBarrier2<'_>> =
             barriers.iter().filter_map(|b| b.memory()).collect();
+        super::reduce::globals(&mut memory);
         let images: Vec<vk::ImageMemoryBarrier2<'_>> =
             barriers.iter().filter_map(|b| b.image_barrier()).collect();
         let dependency = vk::DependencyInfo::default()
