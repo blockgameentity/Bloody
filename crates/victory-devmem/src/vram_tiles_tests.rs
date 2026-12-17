@@ -150,4 +150,8 @@ fn view_rejection_clears_only_for_remapped_backing_slice() {
     assert!(reg.is_view_rejected((3, 8)));
     assert!(reg.is_view_rejected((4, 5)));
     assert!(!reg.clear_view_rejected_in(3, 5, 7));
+    reg.mark_host((3, 8));
+    reg.clear_rejected_views();
+    assert!(!reg.has_rejected_views());
+    assert!(reg.is_host((3, 8)), "unmapping an alias must not lift a CPU-write ban");
 }

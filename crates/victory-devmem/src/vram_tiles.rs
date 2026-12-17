@@ -215,6 +215,12 @@ impl<T> TileRegistry<T> {
         !self.view_rejected.is_empty()
     }
 
+    /// An alias may have disappeared before the remap notification arrives.
+    /// Its old backing is then unknown. Only temporary view rejections expire.
+    pub fn clear_rejected_views(&mut self) {
+        self.view_rejected.clear();
+    }
+
     pub fn is_view_rejected(&self, key: PageKey) -> bool {
         self.view_rejected.contains(&key)
     }

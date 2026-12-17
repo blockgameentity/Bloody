@@ -51,6 +51,7 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
     let mut can_cache = fast;
     while at < end_page {
         if let Some(room) = super::PUBLISHED.load().device_room(at) {
+            can_cache = false;
             let next = at.saturating_add(room) & !(GRANULE - 1);
             at = next.max(at + GRANULE);
             continue;
@@ -125,7 +126,7 @@ fn fast_precheck(
         }
         return Precheck::NeedsMake;
     }
-    Precheck::Skip(va.saturating_sub(start_va).max(GRANULE), !saw_live)
+    Precheck::Skip(va.saturating_sub(start_va).max(GRANULE), !saw_live && va == end_va)
 }
 
 fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u64, bool) {
@@ -161,6 +162,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let mut va = start_va;
     let Ok(fd_ref) = Held::of(run) else { return (GRANULE, false) };
     let mut saw_live = false;
+    let mut missing_views = false;
     {
         let mut reg = REG.lock();
         while va < end_va && cands.len() < BATCH_TILES {
@@ -204,6 +206,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             }
             let views = views_of(run.backing, page_start, GRANULE);
             if views.is_empty() {
+                missing_views = true;
                 va += GRANULE;
                 continue;
             }
@@ -316,7 +319,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
 
     let walked = va.saturating_sub(start_va).max(GRANULE);
     if cands.is_empty() {
-        return (walked, fast && !saw_live);
+        return (walked, fast && !saw_live && !missing_views && va == end_va);
     }
 
     // Evict cold tiles synchronously if we would exceed `tiles_budget()` or driver VRAM budget.

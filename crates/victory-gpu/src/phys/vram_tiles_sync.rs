@@ -66,19 +66,13 @@ pub(super) fn on_remapped(start: u64, len: u64) {
             Vec::new()
         };
         let mut at = lo;
-        let mut cleared_until = 0u64;
+        if fast {
+            reg.clear_rejected_views();
+        }
         let mut remapped_adds: Vec<(u64, Arc<TileState>, bool)> = Vec::new();
         while at < hi {
             if let Some(run) = super::super::run_at(at) {
                 let off = run.offset + (at - run.va);
-                if fast && at >= cleared_until {
-                    let run_hi = run.va.saturating_add(run.len).min(hi);
-                    let end_off = run.offset + (run_hi - run.va);
-                    let p0 = off / GRANULE;
-                    let p1 = end_off.div_ceil(GRANULE);
-                    reg.clear_view_rejected_in(run.backing, p0, p1);
-                    cleared_until = run_hi;
-                }
                 let key = (run.backing, off / GRANULE);
                 if let Some(e) = reg.get(key) {
                     let tile = e.tile.clone();

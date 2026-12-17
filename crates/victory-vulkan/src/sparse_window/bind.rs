@@ -79,10 +79,12 @@ impl Window {
             if step_ordered {
                 any_ordered = true;
             }
-            for (i, part) in step.binds.chunks(PER_CALL).enumerate() {
+            for part in step.binds.chunks(PER_CALL) {
                 chunk_global += 1;
                 let is_last = chunk_global == total_chunks;
-                let use_wait = i == 0 && step_ordered;
+                // Every vkQueueBindSparse call must observe the prior users of
+                // these pages. The timeline waits can be repeated across calls.
+                let use_wait = step_ordered;
                 let sig_sems = if is_last { [timeline_sem] } else { [vk::Semaphore::null()] };
                 let sig_vals = [signal_val];
                 let buffer_binds =
