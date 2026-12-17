@@ -27,6 +27,8 @@ fn top_n() -> usize {
 #[derive(Default)]
 pub(crate) struct Slots {
     pools: Vec<Option<TimestampPool>>,
+    // Resolution is sequential, even when recording uses multiple workers.
+    ticks: Vec<u64>,
     pending: Vec<bool>,
     /// The submission value each slot was last submitted with ([`Slots::submitted`]).
     values: Vec<u64>,
@@ -50,7 +52,7 @@ impl Slots {
         if std::mem::take(&mut self.pending[slot])
             && let Some(pool) = &self.pools[slot]
         {
-            charge(pool, self.compute, self.values[slot], slot);
+            charge(pool, &mut self.ticks, self.compute, self.values[slot], slot);
         }
         if self.pools[slot].is_none() {
             match TimestampPool::new(device) {
@@ -86,7 +88,7 @@ impl Slots {
             if std::mem::take(&mut self.pending[slot])
                 && let Some(pool) = &self.pools[slot]
             {
-                charge(pool, self.compute, self.values[slot], slot);
+                charge(pool, &mut self.ticks, self.compute, self.values[slot], slot);
             }
             if self.pools[slot].is_none() {
                 match TimestampPool::new(device) {
@@ -121,32 +123,32 @@ static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
-fn charge(pool: &TimestampPool, compute: bool, value: u64, slot: usize) {
-    let Some((intervals, span)) = pool.resolve_span() else {
+fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64, slot: usize) {
+    let Some((intervals, span)) = pool.resolve_into(ticks) else {
         return;
     };
-    if let Some((first, last)) = span {
-        let timed_us = (intervals.iter().map(|(_, ms)| ms).sum::<f64>() * 1000.0) as u64;
-        crate::queue_timeline::gpu_span(compute, value, slot, first, last, timed_us);
-    }
     let mut guard = WINDOW_NOW.lock();
     let window = guard.get_or_insert_with(|| Window {
         began: Instant::now(),
         by_pipeline: HashMap::new(),
         overflow: 0,
     });
+    let mut timed_ms = 0.0;
     for (label, ms) in intervals {
+        timed_ms += ms;
         let entry = window.by_pipeline.entry(label).or_default();
         entry.0 += ms;
         entry.1 += 1;
     }
     window.overflow += pool.overflow();
-    if window.began.elapsed() < WINDOW {
-        return;
-    }
-    let done = guard.take().expect("the window was just filled");
+    let done = if window.began.elapsed() >= WINDOW { guard.take() } else { None };
     drop(guard);
-    log(&done);
+    if let Some((first, last)) = span {
+        crate::queue_timeline::gpu_span(compute, value, slot, first, last, (timed_ms * 1000.0) as u64);
+    }
+    if let Some(done) = done {
+        log(&done);
+    }
 }
 
 fn log(window: &Window) {

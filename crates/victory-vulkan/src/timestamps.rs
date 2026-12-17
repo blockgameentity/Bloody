@@ -37,11 +37,24 @@ pub fn ticks_to_ms(start: u64, end: u64, period_ns: f32) -> f64 {
 /// The intervals between consecutive marks, each charged to the label of the
 /// mark that opened it: `(label, ms)`.
 pub fn intervals(labels: &[u64], ticks: &[u64], period_ns: f32) -> Vec<(u64, f64)> {
+    interval_iter(labels, ticks, period_ns).collect()
+}
+
+fn interval_iter<'a>(
+    labels: &'a [u64],
+    ticks: &'a [u64],
+    period_ns: f32,
+) -> impl Iterator<Item = (u64, f64)> + 'a {
     labels
         .iter()
         .zip(ticks.windows(2))
-        .map(|(&label, pair)| (label, ticks_to_ms(pair[0], pair[1], period_ns)))
-        .collect()
+        .map(move |(&label, pair)| (label, ticks_to_ms(pair[0], pair[1], period_ns)))
+}
+
+fn span_ns(ticks: &[u64], period_ns: f32) -> Option<(u64, u64)> {
+    let [first, .., last] = ticks else { return None };
+    let ns = |t: u64| (t as f64 * f64::from(period_ns)) as u64;
+    Some((ns(*first), ns(*last)))
 }
 
 /// Owned `VkQueryPool` of marks for one command buffer.
@@ -122,16 +135,32 @@ impl TimestampPool {
     /// GPU nanoseconds (`None` with fewer than two marks): what the queue
     /// timeline (`victory-gpu::queue_timeline`) compares across submissions.
     pub fn resolve_span(&self) -> Option<(Vec<(u64, f64)>, Option<(u64, u64)>)> {
+        let mut scratch = Vec::new();
+        let (times, span) = self.resolve_into(&mut scratch)?;
+        Some((times.collect(), span))
+    }
+
+    /// Reads into caller-owned storage shared across sequential pool reads.
+    /// Only the written prefix contributes intervals, even after a larger buffer.
+    pub fn resolve_into<'a>(
+        &'a self,
+        scratch: &'a mut Vec<u64>,
+    ) -> Option<(impl Iterator<Item = (u64, f64)> + 'a, Option<(u64, u64)>)> {
         let n = self.labels.len();
-        if n < 2 {
-            return Some((Vec::new(), None));
-        }
-        let mut raw = vec![0u64; n];
-        // SAFETY: `raw` holds `n` u64s and `n <= POOL_SLOTS`.
-        unsafe { self.device.get_query_pool_results(self.pool, 0, &mut raw, vk::QueryResultFlags::TYPE_64) }.ok()?;
-        let ns = |t: u64| (t as f64 * f64::from(self.period_ns)) as u64;
-        let span = Some((ns(raw[0]), ns(raw[n - 1])));
-        Some((intervals(&self.labels[..n - 1], &raw, self.period_ns), span))
+        let raw = if n < 2 {
+            &[][..]
+        } else {
+            if scratch.len() < n {
+                scratch.resize(n, 0);
+            }
+            let raw = &mut scratch[..n];
+            // SAFETY: exactly n query slots are read, and n <= POOL_SLOTS.
+            unsafe {
+                self.device.get_query_pool_results(self.pool, 0, raw, vk::QueryResultFlags::TYPE_64)
+            }.ok()?;
+            &raw[..]
+        };
+        Some((interval_iter(&self.labels, raw, self.period_ns), span_ns(raw, self.period_ns)))
     }
 }
 
@@ -151,6 +180,17 @@ mod tests {
         // 1 ns/tick, 1_500_000 ticks = 1.5 ms
         assert!((ticks_to_ms(100, 1_500_100, 1.0) - 1.5).abs() < 1e-6);
         assert_eq!(ticks_to_ms(500, 100, 1.0), 0.0);
+    }
+
+    #[test]
+    fn span_and_intervals_exclude_stale_tail_and_final_label() {
+        let scratch = [8, 24, 20, 900_000];
+        let ticks = &scratch[..3];
+        assert_eq!(span_ns(&[], 0.5), None);
+        assert_eq!(span_ns(&ticks[..1], 0.5), None);
+        assert_eq!(span_ns(ticks, 0.5), Some((4, 10)));
+        let times: Vec<_> = interval_iter(&[START, 123, START], ticks, 0.5).collect();
+        assert_eq!(times, [(START, 8e-6), (123, 0.0)]);
     }
 
     #[test]
