@@ -53,33 +53,37 @@ cargo build --release -p victory
 
 ## Current Status
 
-Measured 2026-12-14 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.73.04), warm shader cache, windowed world
-loads (`target/loop/b42`, `b43`, `b44`).
+Measured 2026-12-17 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.85.02), warm shader cache, one 102 s windowed
+load of the intro cutscene at 3840x2160, ray tracing off (`target/loop/streets17`).
 
-![G-buffer albedo (top) and the lit HDR target (bottom) of the intro cutscene at 75 s](docs/status/b43-gbuffer-lit.png)
+![Two frames of the intro cutscene as presented: two lit characters (top), the street with a police car (bottom)](docs/status/streets17-faces-street.jpg)
 
-*Top: G-buffer RT0 at 75 s (`b43`, intro cutscene): a fully textured character in a hoodie; the flat pink plane on the
-left is a **wedge**, a skinned-mesh triangle rasterised at depth 0. Bottom: the tiled-lighting target of the same frame,
-**61 % lit** for the first time (blue key light). The wedge reads as sky and gets no light; the face and hair are
-still unlit.*
+*Both frames are the presented picture. Top, 75 s: skin, hair, cloth and street lights are lit and textured. Bottom,
+60 s: the buildings, palms, signs and police car draw, but **the road surface is missing**. Only its painted lines and
+decals are there, on black. The woman's hair is also blown out to flat red with black specks.*
 
-- **Stability**: 150 s windowed world loads, 0 Xids, 0 VUIDs, no GPU timeline freeze.
-- **What's drawn**: characters, cars and streets in the G-buffer (53-91 % of the frame), with real materials and faces.
-  The tiled-lighting target is lit (61 %, RGB max 0.48/0.75/1) on frames that no wedge covers.
-- **Where it stops**: **skinned-mesh wedges.** Some `MSNC_VS_TransformSkinD` draws export vertices that land at clip
-  depth 0. In `b44` one such draw covered the whole G-buffer at 75 s, and the frame read as sky with 0 % lit. That is why
-  lighting appears and vanishes between captures. Depth state is ruled out: every G-buffer draw tests and writes depth
-  GREATER_OR_EQUAL (per-draw `depth:` tags in `frame-dump.txt`). The mesh programs match the console on the CPU on random
-  data, so the input data is suspected (`[VIEWS]` of the draw show a NaN word and -5.9e36).
-- **Also open**:
-  - **Skin and hair are unlit:** `TL_PS_*SKIN`/`*HAIR` output 0 while cloth is lit.
-  - **Lit scene vs. sky:** the lit scene is ~1000x dimmer than the sky in absolute units (a double exposure is suspected).
-  - **Alternating frames:** TAA output alternates between a black and a washed-out frame.
-- **Frame time**: 0.65-1.4 fps steady, mostly GPU-bound (GPU 670-890 ms/frame). The top GPU cost is
-  `ptfx_CS_lightAtlas_Sprite` (110-256 ms/frame); some of its workgroups still run their loop to the 65,535-trip bound.
-- **Memory**: the host PSS peak is 16-19.8 GiB. bg-precompile no longer translates the whole archive during a load.
-- **Fixed this session**: several translation and runtime bugs, each with its own switch (`=0` restores the old behaviour).
-  See the 2026-12-14 section of AGENTS.md.
+- **Stability**: the run reached its time limit with no Xid, no device loss and no GPU timeline freeze. All 951
+  pipelines it asked for were made, 0 refused.
+- **What's drawn**: the intro cutscene plays as a lit 3D scene with post-processing and credits. Characters, clothes,
+  buildings, palms, neon signs, traffic lights and the police car are recognisable in the final picture.
+- **What's wrong in the picture**:
+  - **Black road.** The translator wrote `exp pos1` (clip distances) over the vertex position. In 609 vertex and mesh
+    programs, the lit road's among them, that was the last write, so their draws rasterised nothing. Fixed in `793cd438` and
+    checked on the CPU (1,804 distinct programs translate and validate). **Not confirmed in a game load yet.**
+  - **The police officer's head.** At 90 s slabs stick out of the face, and at 95 s flat polygons replace the head.
+    Cause not found.
+  - **Hair** is over-bright in some shots, as in the lower picture.
+- **Frame time**: 2.16 fps steady, 469 ms per frame, so it is **not playable**. It is GPU-bound: 403 ms of GPU work per
+  frame (86 % busy). The most expensive single program is a screen-probe ray march at 26 ms per frame. On the CPU,
+  binding placed textures costs 146 ms per frame, summed over threads.
+- **Memory**: host PSS peaks at 16.9 GiB, VRAM at 9.8 GiB. Both are over budget for the long-term targets (a 16 GB Steam
+  Deck, a 6 GB GTX 1060).
+- **Ray tracing**: opt-in (`VICTORY_HOST_RT=1`). Acceleration-structure builds, refits and compaction and the title's
+  ray queries run on Vulkan ray tracing in device tests, including a captured title scene. It has not been tested in a
+  full game load, and alpha-tested geometry is not finished.
+- **Fixed since 2026-12-14**: unlit skin and hair, and the light-atlas loop that ran to its 65,535-trip bound. Wedges that
+  covered whole frames, NaN pixels and the alternating black and washed-out frames did not appear in this run's 12 captures
+  (one every 5 s) or in the latest target dumps.
 
 ---
 
