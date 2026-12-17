@@ -11,6 +11,17 @@ use super::plane::Plane;
 use super::{TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
+// A storage descriptor and its paired sampled descriptor must see the
+// same bytes, even when the title inherits an sRGB resource format.
+fn uav_format(target: &Target, requested: u32) -> u32 {
+    let d = target.image.description();
+    if requested == 0 || victory_vulkan::format::from_console(requested) == Some(d.format) {
+        d.linear_uav_dxgi().unwrap_or(requested)
+    } else {
+        requested
+    }
+}
+
 /// Returns a `VkImageView` raw handle for `target` at relative mip `rel_mip`,
 /// creating and caching a format-cast view when `view_dxgi` differs from the
 /// image's own format and is legally compatible.
@@ -23,6 +34,7 @@ pub(super) fn cast_or_default_view(
     shape: ViewShape,
 ) -> Option<u64> {
     let shape = if storage { shape.with_swizzle(0) } else { shape };
+    let view_dxgi = if storage { uav_format(target, view_dxgi) } else { view_dxgi };
     if shape.own_view() {
         return super::shaped::shaped_view(device, target, rel_mip, Plane::Default, view_dxgi, storage, shape);
     }
@@ -43,6 +55,10 @@ pub(super) fn cast_or_default_view(
             let raw = view.raw();
             target.format_views.push((rel_mip, storage, view_dxgi, view));
             return Some(raw);
+        }
+        // The default sRGB view excludes STORAGE and cannot serve as a fallback.
+        if storage && target.image.description().linear_uav_dxgi().is_some() {
+            return None;
         }
         refused_cast(&target.image, view_dxgi, storage);
     }
@@ -207,5 +223,6 @@ pub(crate) fn storage_read_view(
         return Some(storage);
     }
     let rel = first.saturating_sub(target.mip_shift);
+    let view_dxgi = uav_format(target, view_dxgi);
     cast_or_default_view(device, target, rel, view_dxgi, false, shape.with_swizzle(0))
 }

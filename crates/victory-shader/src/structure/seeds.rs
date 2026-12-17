@@ -36,6 +36,7 @@ impl<'a> Lanes<'a> {
             masks: Map::default(),
             other: Map::default(),
             scc_lane: Map::default(),
+            scc_wave: Map::default(),
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
@@ -51,6 +52,7 @@ impl<'a> Lanes<'a> {
         self.masks.clear();
         self.other.clear();
         self.scc_lane.clear();
+        self.scc_wave.clear();
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
@@ -110,13 +112,16 @@ impl<'a> Lanes<'a> {
                 let skip = super::mask_skip(p, b);
                 let when = if self.skip_free.get(b).copied().unwrap_or(false) && skip {
                     Bool::FALSE
-                } else if self.wave_skip.get(b).copied().unwrap_or(false) && skip {
-                    // Taken by every lane when the whole wave is outside EXEC, by none otherwise:
-                    // every lane enters and each instruction keeps its guard. (`!exec & none` says
-                    // more, and made the lane conditions of the big ray-tracing resolves too large.)
-                    let exec = self.exec(last);
-                    self.wave_execs[b] = Some(exec);
-                    self.b.atom(Atom::WaveNone(b as u32), self.index[b])
+                } else if self.wave_skip.get(b).copied().unwrap_or(false)
+                    && let Some((mask, taken_by)) = self.wave_test(last)
+                {
+                    // Taken by every lane of the wave or by none (`execz`: when the whole wave is
+                    // outside EXEC): every lane goes along and each instruction keeps its guard.
+                    // (`!exec & none` says more, and made the lane conditions of the big
+                    // ray-tracing resolves too large.)
+                    self.wave_execs[b] = Some(mask);
+                    let none = self.b.atom(Atom::WaveNone(b as u32), self.index[b]);
+                    if taken_by == super::whole_wave::Taken::None { none } else { self.b.not(none) }
                 } else {
                     self.branch(last)
                 };

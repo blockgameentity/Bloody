@@ -45,7 +45,20 @@ mod tests {
         assert!(format::view_format_compatible(wide.format, format::from_console(10).unwrap()));
     }
 
-    /// Only integer UAVs change: an `R32_UINT` texture with no UAV flag, a float or normalised UAV
+    #[test]
+    fn srgb_attachments_allow_linear_stores_only_when_requested() {
+        for (srgb, linear) in [(29, 28), (91, 87), (93, 87)] {
+            let texture = Content::texture(srgb, 2560, 1440);
+            let d = texture.image_with_flags(0xc00005).unwrap();
+            assert_eq!(d.linear_uav_dxgi(), Some(linear));
+            assert!(format::view_format_compatible(d.format, format::from_console(linear).unwrap()));
+            let flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+            assert!(d.create_info().flags.contains(flags));
+            assert!(!texture.image_with_flags(1).unwrap().create_info().flags.intersects(flags));
+        }
+    }
+
+    /// Other textures retain their original format: an `R32_UINT` texture with no UAV flag, a float or normalised UAV
     /// and a block-compressed texture keep their single format.
     #[test]
     fn other_textures_keep_their_single_format() {

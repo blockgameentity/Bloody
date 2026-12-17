@@ -234,20 +234,14 @@ impl<T> PhysCache<T> {
     }
 
     pub(crate) fn invalidate_pages(&mut self, pages: &[(u64, u64)]) -> u64 {
-        let mut doomed = Vec::new();
+        // Drain each page once. Removing an entry unlinks it from all
+        // remaining pages, including aliases later in this same write.
+        let mut removed = 0;
         for page in pages {
-            if let Some(keys) = self.by_page.get(page) {
-                for k in keys {
-                    if !doomed.contains(k) {
-                        doomed.push(k.clone());
-                    }
+            if let Some(keys) = self.by_page.remove(page) {
+                for key in keys {
+                    removed += u64::from(self.remove_entry(&key));
                 }
-            }
-        }
-        let mut removed = 0u64;
-        for k in doomed {
-            if self.remove_entry(&k) {
-                removed += 1;
             }
         }
         removed
@@ -404,6 +398,19 @@ mod tests {
             backing: crate::phys::PhysBacking::Contiguous { backing: 1, offset },
             desc: PhysDescKey::from_desc(&ResourceDesc::sampled(28, 256, 256)),
         }
+    }
+
+    #[test]
+    fn overlapping_pages_invalidate_each_image_once() {
+        let mut cache = PhysCache::default();
+        let image = Arc::new(1);
+        for page in 1..=4 {
+            cache.record(key(page << 16), &image, 0, 0, page as usize, true, 2 << 16);
+        }
+        assert_eq!(cache.invalidate_pages(&[(1, 2 << 16), (1, 3 << 16), (1, 2 << 16)]), 3);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.by_page.len(), 2);
+        assert!(cache.lookup(&key(4 << 16), 0, Some(true), 4).is_some());
     }
 
     #[test]

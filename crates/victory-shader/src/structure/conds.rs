@@ -1,3 +1,4 @@
+use super::whole_wave::Taken;
 use super::*;
 
 impl<'a> Lanes<'a> {
@@ -31,6 +32,7 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
+                        self.scc_wave.insert(scc, (m, Taken::Any));
                     }
                 }
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
@@ -52,6 +54,8 @@ impl<'a> Lanes<'a> {
                         ne
                     };
                     self.scc_lane.insert(scc, m);
+                    let by = if rest.starts_with("eq") { Taken::None } else { Taken::Any };
+                    self.scc_wave.insert(scc, (ne, by));
                 }
             }
             Fields::Valu(v) => {
@@ -127,6 +131,25 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+    }
+
+    /// The lane mask a branch tests and when the console takes it: with no lane of the wave in
+    /// the mask, or with some. `None`: it tests no mask (a uniform SCC).
+    pub(crate) fn wave_test(&mut self, inst: &Inst) -> Option<(Bool, Taken)> {
+        Some(match inst.name() {
+            "s_cbranch_execz" => (self.exec(inst), Taken::None),
+            "s_cbranch_execnz" => (self.exec(inst), Taken::Any),
+            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let vcc = self.key(|r| inst.read(r), VCC)?;
+                let by = if n.ends_with("nz") { Taken::Any } else { Taken::None };
+                (self.mask(vcc).0, by)
+            }
+            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                let &(mask, set_by) = self.scc_wave.get(&inst.read(Reg::Scc)?)?;
+                (mask, if n.ends_with('1') { set_by } else { set_by.other() })
+            }
+            _ => return None,
+        })
     }
 
     /// What a lane knows on entering each block, to a fixpoint. A loop

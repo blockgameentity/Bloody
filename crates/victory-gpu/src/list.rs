@@ -40,7 +40,7 @@ pub(crate) mod stamp_index;
 mod texbuf;
 pub(crate) use stamp::{seal_of, SLOT_MARK};
 #[cfg(target_arch = "x86_64")]
-pub(crate) use stamp::stamp_slot as restamp_slot;
+pub(crate) use stamp::stamp_slot_with as restamp_slot;
 pub(crate) mod table_cache;
 pub(crate) mod table_shared;
 mod table_store;

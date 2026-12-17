@@ -140,9 +140,9 @@ pub struct Structured {
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data.
     pub active: HashSet<Value>,
-    /// Blocks whose [`mask_skip`] branch is the wave's ([`whole_wave`]), with
-    /// the lanes in EXEC at the branch: [`Atom::WaveNone`] of the block is
-    /// "none of them in the whole console wave".
+    /// Blocks whose branch is the wave's ([`whole_wave`]), with the mask it tests
+    /// (EXEC at an `s_cbranch_execz`): [`Atom::WaveNone`] of the block is "no lane of
+    /// the whole console wave is in it".
     pub wave_skips: HashMap<usize, Bool>,
 }
 
@@ -198,9 +198,9 @@ pub fn structure_keeping(program: &Program, no_skip: Vec<bool>) -> Result<Struct
     structure_plan(program, no_skip, Vec::new())
 }
 
-/// [`structure_keeping`], and the [`mask_skip`] branch of every block `b` with
-/// `wave_skip[b]` (and not `no_skip[b]`) taken only when no lane of the whole
-/// console wave is in EXEC ([`whole_wave`]).
+/// [`structure_keeping`], and the branch of every block `b` with `wave_skip[b]` (and not a
+/// [`mask_skip`] under `no_skip[b]`) that tests a lane mask taken by the whole console wave or
+/// by none of it, as the console does ([`whole_wave::tests_mask`]).
 pub fn structure_plan(program: &Program, no_skip: Vec<bool>, wave_skip: Vec<bool>) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.skip_free = no_skip;
@@ -248,6 +248,9 @@ struct Lanes<'a> {
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
     scc_lane: Map<Value, Bool>,
+    /// The same SCC as the wave's test: the mask, and whether SCC says "some lane" of it
+    /// (a mask operation, `s_cmp_lg`) or "no lane" (`s_cmp_eq`, of the lanes that differ).
+    scc_wave: Map<Value, (Bool, whole_wave::Taken)>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// Per block: what a lane knows on entry, over forward edges only.
@@ -258,9 +261,9 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// Branches of [`mask_skip`] are never taken.
     skip_free: Vec<bool>,
-    /// Branches of [`mask_skip`] taken by the whole wave or by none ([`whole_wave`]).
+    /// Mask branches taken by the whole wave or by none ([`whole_wave`]).
     wave_skip: Vec<bool>,
-    /// EXEC at the branch of each such block.
+    /// The mask each such block's branch tests.
     wave_execs: Vec<Option<Bool>>,
 }
 

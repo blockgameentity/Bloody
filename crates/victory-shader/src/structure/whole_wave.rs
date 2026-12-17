@@ -23,6 +23,20 @@ use crate::ir::{EXEC, Exit, Inst, Program, Reg};
 
 use super::mask_skip;
 
+/// When a branch that tests a lane mask is taken: with some lane of the console wave in the
+/// mask, or with none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Any,
+    None,
+}
+
+impl Taken {
+    pub(crate) fn other(self) -> Self {
+        if self == Self::Any { Self::None } else { Self::Any }
+    }
+}
+
 /// Whether `inst` switches to whole-wave mode: EXEC := all lanes
 /// (`s_or_saveexec_b32/_b64 sN, -1`, `s_mov_b32/_b64 exec, -1`).
 pub fn is_whole_wave_switch(inst: &Inst) -> bool {

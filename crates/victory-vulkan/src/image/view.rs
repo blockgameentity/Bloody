@@ -54,7 +54,7 @@ impl ImageView {
         format: vk::Format,
     ) -> Result<ImageView, String> {
         let d = image.description();
-        if d.block_view_compatible && format == d.format {
+        if (d.block_view_compatible || d.linear_storage()) && format == d.format {
             return ImageView::with_range_and_usage(
                 device,
                 image,
@@ -109,12 +109,17 @@ impl ImageView {
         components: vk::ComponentMapping,
     ) -> Result<ImageView, String> {
         let d = image.description();
-        let info = vk::ImageViewCreateInfo::default()
+        let mut info = vk::ImageViewCreateInfo::default()
             .image(image.handle())
             .view_type(d.view_type())
             .format(format)
             .components(components)
             .subresource_range(view_subresource_range(&d, range));
+        let mut usage = vk::ImageViewUsageCreateInfo::default();
+        if d.linear_storage() && format == d.format {
+            usage = usage.usage(d.usage & !vk::ImageUsageFlags::STORAGE);
+            info.p_next = std::ptr::from_mut(&mut usage).cast();
+        }
         // SAFETY: the image is live (borrowed) and the range is inside what
         // it was created with.
         let view = unsafe { device.device().create_image_view(&info, None) }
@@ -369,36 +374,8 @@ impl ImageView {
         view_dxgi: u32,
         storage: bool,
     ) -> Option<ImageView> {
-        if view_dxgi == 0 {
-            return None;
-        }
+        let (vf, usage) = Self::cast_plan(device, image, base_mip, view_dxgi, storage)?;
         let d = image.description();
-        if base_mip >= d.mips {
-            return None;
-        }
-        let vf = crate::format::from_console(view_dxgi)?;
-        if vf == d.format {
-            return None;
-        }
-        if !(d.mutable_format || d.block_view_compatible)
-            || !crate::format::view_format_compatible(d.format, vf)
-        {
-            return None;
-        }
-        let features = device.optimal_format_features(vf);
-        let usage = if storage {
-            if !d.usage.contains(vk::ImageUsageFlags::STORAGE)
-                || !features.contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
-            {
-                return None;
-            }
-            vk::ImageUsageFlags::STORAGE
-        } else {
-            if !features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE) {
-                return None;
-            }
-            vk::ImageUsageFlags::SAMPLED
-        };
         let range = image
             .whole()
             .base_mip_level(base_mip)

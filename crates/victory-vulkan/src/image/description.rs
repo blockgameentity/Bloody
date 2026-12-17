@@ -39,6 +39,50 @@ pub struct Description {
 }
 
 impl Description {
+    pub(super) fn restrict_usage(&mut self, device: &crate::device::Device, features: vk::FormatFeatureFlags2) {
+        let linear_storage = self.linear_storage();
+        self.usage = supported_usage(self.usage, features);
+        if linear_storage
+            && let Some(linear) = self.linear_uav_dxgi().and_then(crate::format::from_console)
+            && device.optimal_format_features(linear).contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+        {
+            self.usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        // P5(b): BC and uncompressed 2D color images written by the GPU detile
+        // compute shader need `STORAGE` via `EXTENDED_USAGE` (carried only on
+        // the integer `R*_UINT` view; stripped on sampled views via
+        // `VkImageViewUsageCreateInfo`).
+        if self.block_view_compatible {
+            let ok = self.is_2d()
+                && detile_view_format(self.format).is_some_and(|vf| {
+                    features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
+                        && device
+                            .optimal_format_features(vf)
+                            .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+                });
+            if ok {
+                self.usage |= vk::ImageUsageFlags::STORAGE;
+            } else {
+                self.block_view_compatible = false;
+            }
+        }
+    }
+
+    /// Linear UAV family member for an sRGB attachment. Compute stores
+    /// already encoded bytes while the default view keeps sRGB conversion.
+    pub fn linear_uav_dxgi(&self) -> Option<u32> {
+        match self.format {
+            vk::Format::R8G8B8A8_SRGB => Some(28),
+            vk::Format::B8G8R8A8_SRGB => Some(87),
+            _ => None,
+        }
+    }
+
+    pub(super) fn linear_storage(&self) -> bool {
+        self.mutable_format && self.linear_uav_dxgi().is_some()
+            && self.usage.contains(vk::ImageUsageFlags::STORAGE)
+    }
+
     /// A sampled, two-dimensional texture with one mip and one layer.
     ///
     /// The common case, and the one where a wrong `usage` is silent: a
@@ -200,6 +244,8 @@ impl Description {
                 // + `EXTENDED_USAGE`.
                 vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
             }
+        } else if self.linear_storage() {
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
         } else if self.mutable_format {
             vk::ImageCreateFlags::MUTABLE_FORMAT
         } else {

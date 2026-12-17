@@ -125,7 +125,9 @@ impl Content {
     /// An integer UAV texture (`ALLOW_UNORDERED_ACCESS = 0x4`) is `MUTABLE_FORMAT` (`uav_cast`).
     pub fn image_with_flags(&self, flags: u32) -> Result<Description, String> {
         let mut description = self.image_with(|f| format::from_console_for_flags(f, flags))?;
-        if flags & 0x4 != 0 && uav_cast::packs_through_uav(description.format) {
+        if flags & 0x4 != 0
+            && (uav_cast::packs_through_uav(description.format) || description.linear_uav_dxgi().is_some())
+        {
             description.mutable_format = true;
         }
         Ok(description)

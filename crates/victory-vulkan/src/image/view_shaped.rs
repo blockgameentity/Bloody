@@ -72,7 +72,9 @@ impl ImageView {
         {
             format = cast;
             usage = Some(cast_usage);
-        } else if !storage && d.block_view_compatible {
+        } else if storage && d.linear_storage() {
+            return Ok(None);
+        } else if !storage && (d.block_view_compatible || d.linear_storage()) {
             usage = Some(d.usage & !vk::ImageUsageFlags::STORAGE);
         }
         // A storage view takes no swizzle (Vulkan requires the identity there).

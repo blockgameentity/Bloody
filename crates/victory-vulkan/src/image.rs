@@ -32,7 +32,7 @@ pub use description::{
 pub use view::{ImageView, Sampler, SamplerDescription};
 pub use view_shaped::ViewPlane;
 
-use description::supported_usage;
+
 
 /// An image and the memory it is bound to.
 ///
@@ -110,25 +110,7 @@ impl Image {
         {
             description.usage |= vk::ImageUsageFlags::HOST_TRANSFER;
         }
-        description.usage = supported_usage(description.usage, features);
-        // P5(b): BC and uncompressed 2D color images written by the GPU detile
-        // compute shader need `STORAGE` via `EXTENDED_USAGE` (carried only on
-        // the integer `R*_UINT` view; stripped on sampled views via
-        // `VkImageViewUsageCreateInfo`).
-        if description.block_view_compatible {
-            let ok = description.is_2d()
-                && detile_view_format(description.format).is_some_and(|vf| {
-                    features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
-                        && device
-                            .optimal_format_features(vf)
-                            .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
-                });
-            if ok {
-                description.usage |= vk::ImageUsageFlags::STORAGE;
-            } else {
-                description.block_view_compatible = false;
-            }
-        }
+        description.restrict_usage(device, features);
         // `maintenance4` sizes the image before it exists; without it the
         // image is created first and asked afterwards (`PLAN.md` §2.1).
         let mut info = description.create_info();

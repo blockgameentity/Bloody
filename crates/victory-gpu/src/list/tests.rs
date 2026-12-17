@@ -256,3 +256,7 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
         }
     }
 
+
+#[cfg(target_arch = "x86_64")]
+#[path = "../dxr_record/scene_test.rs"]
+mod scene_test;

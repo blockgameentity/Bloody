@@ -20,6 +20,8 @@ use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
 use super::Shader;
+#[path = "compute_inline.rs"]
+mod compute_inline;
 
 /// Every compute pipeline made so far, by shader hash; `None` is one refused.
 static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
@@ -461,7 +463,9 @@ fn make(
         );
         return Built::Done(None);
     }
-    let spirv = super::spirv_override::apply("compute", &hash.to_string(), &translation.spirv);
+    let key = hash.to_string();
+    let spirv = super::spirv_override::apply("compute", &key, &translation.spirv);
+    let spirv = compute_inline::tune(device, spirv);
     let module = match device.shader_module(&spirv) {
         Ok(module) => module,
         Err(e) => {
@@ -478,7 +482,7 @@ fn make(
         if let Some(pipeline) = hit {
             super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
             victory_core::arena::trim_soon();
-            return made(device, shader, &translation.spirv, pipeline, began, true);
+            return made(device, shader, &spirv, pipeline, began, true);
         }
         if let Some(next) = next {
             return Built::Requeue(next, spirv_bytes);
@@ -486,7 +490,7 @@ fn make(
     }
     // A compile that never logs its end below is one the driver is still in
     // (or hung in): this line names it.
-    crate::shader_traits::note(&hash.to_string(), &translation.spirv);
+    crate::shader_traits::note(&hash.to_string(), &spirv);
     tracing::info!(hash = %hash, spirv_bytes, "a title compute pipeline is being compiled");
     // Serialize giant compute compiles (>512 KiB SPIR-V) so
     // `libnvidia-glcore` never holds multiple multi-hundred-MiB compiler IR graphs
@@ -528,7 +532,7 @@ fn make(
             if !heap_form {
                 super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
             }
-            made(device, shader, &translation.spirv, pipeline, began, false)
+            made(device, shader, &spirv, pipeline, began, false)
         }
         Err(e) => {
             super::vulkan::compute_refused(shaders, &e);

@@ -66,6 +66,7 @@ fn layouts_are_writes_only(streams: &[Stream]) -> bool {
 pub fn select_lane(queue_kind: u32, async_compute_ready: bool, streams: &[Stream]) -> QueueLane {
     if queue_kind == D3D12_COMMAND_LIST_TYPE_COMPUTE
         && async_compute_ready
+        && !streams.iter().any(|s| s.commands().iter().any(|c| matches!(c, Command::Accel(_))))
         && streams_are_compute_eligible(streams)
         && layouts_are_writes_only(streams)
     {

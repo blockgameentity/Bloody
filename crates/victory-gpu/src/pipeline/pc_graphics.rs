@@ -63,14 +63,14 @@ pub fn vignette_twin_hash(hash: &str) -> Option<&'static str> {
         .find_map(|&(vig, clean)| (vig == hash).then_some(clean))
 }
 
-/// Whether `name` (from `shaders.names`) is a ray-tracing resolve, shadow-trace, or
-/// raymarched local-lights compute shader gated behind `VICTORY_RAYTRACING`.
+/// Whether the RT switch controls this resolve or shadow-trace shader.
+/// Local lights march a volume without BVH instructions. Their reconstruction
+/// still runs with RT off and needs these producers on every adapter.
 pub fn is_raytracing_shader_name(name: &str) -> bool {
     // `names::name_of` gives the short form (`standard_vehicle:CS_RaytracingResolve`, suffix
     // `_<hex>_Wrapped` dropped): match the stem, not `CS_RaytracingResolve_`.
     name.contains("CS_RaytracingResolve")
         || name.contains("CS_RTShadowTrace")
-        || name.to_ascii_lowercase().contains("cs_gatherraymarchedlocallights")
 }
 
 /// Whether `name` is a screen-probe BVH trace (`CS_ScreenProbes_TraceRays*BVH*`: the GI probe rays walk
@@ -237,9 +237,13 @@ mod tests {
         let _serial = crate::test_serial::lock();
         assert!(is_raytracing_shader_name("CS_RaytracingResolve_Specular"));
         assert!(is_raytracing_shader_name("rtdirectionalshadows:CS_RTShadowTrace0"));
-        assert!(is_raytracing_shader_name(
-            "scattering_transmittance_system:CS_GatherRaymarchedLocalLightsClassified_abc_Wrapped"
-        ));
+        for name in [
+            "scattering_transmittance_system:CS_GatherRaymarchedLocalLightsClassified16_0f05597d_Wrapped",
+            "scattering_transmittance_system:CS_GatherRaymarchedLocalLights",
+            "scattering_transmittance_system:CS_ReconstructRaymarchClassifiedNoAlpha",
+        ] {
+            assert!(!is_skipped_when_rt_off(name), "{name}");
+        }
         // The short form `names::name_of` hands out (archive: `..._b1139868_Wrapped`).
         let full = "standard_vehicle_2lyr:CS_RaytracingResolve_f1ab080b_Wrapped";
         assert!(is_raytracing_shader_name(full));

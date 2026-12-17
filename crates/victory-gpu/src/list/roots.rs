@@ -346,6 +346,9 @@ fn write_and_record(
         // lap earlier (b16: CS_GenerateMaterialMasks "slot 110 = BC4 8x4" was another table's slot).
         if crate::frame_dump::active() {
             crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
+            let slot1 = consts.iter().find(|(slot, _, _)| *slot == 1)
+                .map(|(_, words, len)| &words[..usize::from(*len).min(words.len())]);
+            crate::frame_dump::dispatches::record_constants(at, slot1);
         }
         at
     } else {

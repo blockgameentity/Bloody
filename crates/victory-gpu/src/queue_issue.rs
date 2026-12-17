@@ -53,7 +53,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let Ticket { queue, lane, waits, payload, epoch } = t;
     let Pending { streams, queue_kind, lists, slices, enter_us, between_us, writes, skin } = payload;
     let xq = shared.xq();
-    let streams = crate::args_snap::inject(shared.device(), streams);
+    let mut streams = crate::args_snap::inject(shared.device(), streams);
     let is_compute = lane == QueueLane::Compute;
     let dump_seq = crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" });
     crate::framecap::on_submission(queue_kind, is_compute, &streams);
@@ -78,6 +78,12 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     if let Some(Err(e)) = slot_result {
         tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
     }
+    // The graphics submission lock orders scene mutations, including lists
+    // held by a cross-queue wait. Imports may need the recorder lock themselves.
+    #[cfg(target_arch = "x86_64")]
+    let scene = if !is_compute && crate::dxr_host::enabled() && !crate::isolator::active() {
+        crate::dxr_record::submit::prepare(shared.device(), &mut streams)
+    } else { None };
     let mut sems = smallvec::SmallVec::<[victory_vulkan::command::Sem; 1]>::new();
     for (l, &v) in waits.iter().enumerate() {
         if let Some(sem) = shared.wait_sem(lane_of(l), v) {
@@ -146,6 +152,14 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // Levels the card finished writing are read into their images with the
     // queue and the submission lock let go: a walk of a texture's memory.
     drop(recorder);
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(batch), Some(value)) = (scene, issued_at) {
+        batch.finish(value);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !is_compute && crate::dxr_host::enabled() && let Some(done) = completed {
+        crate::dxr_record::submit::retire(done);
+    }
     drop(_submitting);
     // Its lists' values, now that what precedes them on the lane is issued: a queue held for
     // one of them runs on (`VICTORY_VALUE_WAIT_HOLD`).
