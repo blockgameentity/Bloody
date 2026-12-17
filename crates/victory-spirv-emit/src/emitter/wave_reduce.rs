@@ -193,6 +193,7 @@ struct ParsedItem {
     ident: u32,
     reg: u8,
     src_reg: u8,
+    cond: u8,
     op: Option<ReduceOp>,
     reads: Vec<usize>,
     mid_values: Vec<Value>,
@@ -212,6 +213,7 @@ fn region(insts: &[Inst], at: usize, lanes: usize) -> Option<ParsedRegion> {
         return None;
     }
     let saved = sgpr(*dst)?;
+    let mut masks: HashSet<u8> = [saved].into_iter().collect();
     let mut vstates: HashMap<u8, (usize, Option<ReduceOp>, Counts)> = HashMap::default();
     let mut sstates: HashMap<u8, (usize, ReduceOp, Vec<u8>)> = HashMap::default();
     let mut items: Vec<ParsedItem> = Vec::new();
@@ -235,32 +237,43 @@ fn region(insts: &[Inst], at: usize, lanes: usize) -> Option<ParsedRegion> {
                 }
                 return Some(ParsedRegion { saved, close_k: k, items, written_before });
             }
+            Fields::Sop { dst, src, .. }
+                if name == if lanes == 64 { "s_and_b64" } else { "s_and_b32" } =>
+            {
+                let (d, a, c) = (sgpr(*dst)?, sgpr(src.first().copied())?, sgpr(src.get(1).copied())?);
+                if d == saved || (lanes == 64 && (d >= 105 || d == saved + 1 || d + 1 == saved)) {
+                    return None;
+                }
+                if !masks.contains(&a) && !masks.contains(&c) {
+                    return None;
+                }
+                // A readlane may hold only half the reduction. Replacing it with
+                // the whole wave must never change a subsequent scalar mask.
+                let overlaps = |r| sstates.contains_key(&r) || (lanes == 64 && sstates.contains_key(&(r + 1)));
+                if overlaps(a) || overlaps(c) { return None; }
+                masks.retain(|&m| m != d && !(lanes == 64 && (m == d + 1 || m + 1 == d)));
+                masks.insert(d);
+                sstates.remove(&d);
+                if lanes == 64 { sstates.remove(&(d + 1)); }
+                continue;
+            }
             Fields::Valu(v) => {
+                if name == "v_nop" { continue; }
                 let plain = v.neg == 0 && v.abs == 0 && v.sdwa.is_none() && !v.clamp && v.omod == 0;
                 let dst = v.dst.and_then(vgpr);
                 if name == "v_cndmask_b32" && plain && v.dpp.is_none() {
-                    let (Some(d), Some(&ident), Some(&value), Some(&cond)) =
-                        (dst, v.src.first(), v.src.get(1), v.src.get(2))
-                    else {
-                        return None;
-                    };
-                    if sgpr(Some(cond)) != Some(saved) {
-                        return None;
-                    }
-                    let src_reg = vgpr(value)?;
-                    let ident = constant(ident)?;
+                    let (d, ident, value, cond) =
+                        (dst?, *v.src.first()?, *v.src.get(1)?, *v.src.get(2)?);
+                    let cond = sgpr(Some(cond))?;
+                    if !masks.contains(&cond) { return None; }
+                    let (src_reg, ident) = (vgpr(value)?, constant(ident)?);
                     let own = (0..lanes).map(|l| (0..lanes).map(|s| u8::from(s == l)).collect()).collect();
                     let idx = items.len();
                     written_before.push(written_vgprs.clone());
                     written_vgprs.insert(d);
                     items.push(ParsedItem {
-                        start_k: k,
-                        ident,
-                        reg: d,
-                        src_reg,
-                        op: None,
-                        reads: Vec::new(),
-                        mid_values: Vec::new(),
+                        start_k: k, ident, reg: d, src_reg, cond,
+                        op: None, reads: Vec::new(), mid_values: Vec::new(),
                     });
                     vstates.insert(d, (idx, None, own));
                     continue;
@@ -328,26 +341,20 @@ fn region(insts: &[Inst], at: usize, lanes: usize) -> Option<ParsedRegion> {
                     let o = o_opt?;
                     let lane_c = c.get(lane)?;
                     let whole = lane_c.iter().all(|&n| if o.idempotent() { n >= 1 } else { n == 1 });
-                    if whole {
-                        items[idx].reads.push(k);
-                        if let Some(sd) = sgpr(v.dst) {
-                            if sd == saved || (lanes == 64 && sd == saved + 1) {
-                                return None;
-                            }
-                            sstates.insert(sd, (idx, o, lane_c.clone()));
-                        }
-                    } else if lanes == 64 && name == "v_readlane_b32" {
-                        let sd = sgpr(v.dst)?;
-                        if sd == saved || sd == saved + 1 {
-                            return None;
-                        }
-                        items[idx].reads.push(k);
-                        for &(_, val) in &inst.writes {
-                            items[idx].mid_values.push(val);
-                        }
-                        sstates.insert(sd, (idx, o, lane_c.clone()));
-                    } else {
+                    if !(whole || (lanes == 64 && name == "v_readlane_b32")) {
                         return None;
+                    }
+                    let sd = sgpr(v.dst);
+                    if (!whole && sd.is_none()) || sd.is_some_and(|s| s == saved || (lanes == 64 && s == saved + 1)) {
+                        return None;
+                    }
+                    items[idx].reads.push(k);
+                    if !whole {
+                        items[idx].mid_values.extend(inst.writes.iter().map(|&(_, val)| val));
+                    }
+                    if let Some(sd) = sd {
+                        masks.retain(|&m| m != sd && !(lanes == 64 && m + 1 == sd));
+                        sstates.insert(sd, (idx, o, lane_c.clone()));
                     }
                 } else {
                     return None;
@@ -432,7 +439,7 @@ impl WaveReduce {
                     plan.reads.insert((bi, r), index);
                 }
                 let entry = StartItem { op, reg: it.reg, src_reg: it.src_reg, ident: it.ident, index };
-                if batchable && !batch_items.is_empty() && batch_items.len() < 32 {
+                if batchable && !batch_items.is_empty() && batch_items.len() < 32 && it.cond == parsed.saved {
                     // Track VGPRs written since `batch_start_k` (approx via all writes before this item
                     // minus those before `batch_start_k`). Safe even conservatively using `written_before`.
                     let conflict = parsed.written_before[idx].contains(&it.src_reg)
@@ -453,7 +460,6 @@ impl WaveReduce {
                 batch_written.clear();
                 batch_written.insert(it.reg);
                 batch_items.push(entry);
-                let _ = idx;
             }
             if !batch_items.is_empty() {
                 plan.starts.insert(
