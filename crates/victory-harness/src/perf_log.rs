@@ -141,7 +141,7 @@ pub fn gpu_blocks(log: &str) -> Vec<GpuBlock> {
                 block.entries.push(Entry { key: key_of(&e.label), label: e.label, ms: e.total_ms, binds: e.dispatches });
                 if let Some((w, g, b)) = summary {
                     block.window_s = w;
-                    block.gpu_ms = g as f64;
+                    block.gpu_ms = g;
                     block.busy_pct = b as f64;
                     out.extend(cur.take());
                 }
@@ -157,6 +157,15 @@ mod tests {
     use super::*;
 
     const LOG: &str = include_str!("../fixtures/crawl1-log.txt");
+
+    #[test]
+    fn fractional_gpu_totals_close_the_timestamp_window() {
+        let log = "2026-12-17T17:21:42.000000Z INFO GPU time by pipeline:\n\
+                   \x20 100.2 ms 5.2% x3 compute:aa window_s=5.065492 gpu_ms=4202.047 busy=83% unmarked_binds=0\n";
+        let blocks = gpu_blocks(log);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].window_s, blocks[0].gpu_ms), (5.065492, 4202.047));
+    }
 
     #[test]
     fn timestamps_parse_to_epoch_seconds() {

@@ -80,11 +80,43 @@ fn series(i: &Inputs) -> Vec<(f64, f64)> {
     if snaps.len() >= 2 { snaps } else { perf_log::frame_series(i.log) }
 }
 
-fn between(series: &[(f64, f64)], a: f64, b: f64) -> Option<f64> {
-    Some((perf_log::frames_at(series, b)? - perf_log::frames_at(series, a)?).max(0.0))
+struct Counts {
+    samples: Vec<(f64, f64)>,
+    presents: Vec<f64>,
+}
+
+pub(crate) fn present_times(timeline: &str) -> Vec<f64> {
+    let mut presents: Vec<_> = timeline.lines().filter_map(|line| {
+        let t = line.strip_prefix("P ")?.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
+        Some(t as f64 / 1e6)
+    }).collect();
+    presents.sort_unstable_by(f64::total_cmp);
+    presents
+}
+
+impl Counts {
+    fn new(i: &Inputs, timeline: &str) -> Self {
+        Self { samples: series(i), presents: present_times(timeline) }
+    }
+
+    fn between(&self, a: f64, b: f64) -> Option<f64> {
+        // Count actual presents in (a,b]. Timeline output is buffered and
+        // size limited, so only use it for windows covered at both ends.
+        let p = &self.presents;
+        if p.first().is_some_and(|&t| t <= a) && p.last().is_some_and(|&t| t >= b) {
+            let at = |t| p.partition_point(|&v| v <= t);
+            return Some(at(b).saturating_sub(at(a)) as f64);
+        }
+        let at = |t| perf_log::frames_at(&self.samples, t);
+        Some((at(b)? - at(a)?).max(0.0))
+    }
 }
 
 pub fn compute(i: &Inputs) -> Perf {
+    with_timeline(i, "")
+}
+
+pub fn with_timeline(i: &Inputs, timeline: &str) -> Perf {
     let mut p = Perf { ran_s: i.ran_s, ..Perf::default() };
     if let Some(w) = i.window {
         let (d50, d99) = (w.get("duration_p50_ms"), w.get("duration_p99_ms"));
@@ -102,12 +134,12 @@ pub fn compute(i: &Inputs) -> Perf {
     if !(t1 > t0) {
         return p;
     }
-    let frames = series(i);
-    let t1 = live_end(&frames, t0, t1);
+    let frames = Counts::new(i, timeline);
+    let t1 = live_end(&frames.samples, t0, t1);
     let steady = t0 + (t1 - t0) * 0.5;
     p.steady_s = t1 - steady;
     p.steady_window = Some((steady, t1));
-    p.steady_frames = between(&frames, steady, t1);
+    p.steady_frames = frames.between(steady, t1);
     gpu(&mut p, i, &frames, steady);
     threads(&mut p, i, &frames, steady);
     budget(&mut p, i, &frames, steady);
@@ -149,7 +181,7 @@ fn steady_blocks(blocks: &[GpuBlock], steady: f64) -> Vec<&GpuBlock> {
     blocks.iter().filter(|b| b.t >= steady).collect()
 }
 
-fn gpu(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
+fn gpu(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     let all = perf_log::gpu_blocks(i.log);
     let used = steady_blocks(&all, steady);
     p.gpu_blocks = used.len();
@@ -161,7 +193,7 @@ fn gpu(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
     for b in &used {
         busy += b.busy_pct * b.window_s;
         elapsed += b.window_s;
-        let f = between(frames, b.t - b.window_s, b.t).unwrap_or(0.0);
+        let f = frames.between(b.t - b.window_s, b.t).unwrap_or(0.0);
         ms += b.gpu_ms;
         n += f;
         for e in &b.entries {
@@ -207,11 +239,11 @@ pub fn named(label: &str, key: &str, names: &HashMap<String, String>) -> String 
     parts.join("+")
 }
 
-fn threads(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
+fn threads(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     let Some(last) = i.snaps.last() else { return };
     let Some(first) = i.snaps.iter().find(|s| s.unix >= steady).filter(|s| s.unix < last.unix) else { return };
     let dt = last.unix - first.unix;
-    let f = between(frames, first.unix, last.unix).filter(|f| *f >= 1.0);
+    let f = frames.between(first.unix, last.unix).filter(|f| *f >= 1.0);
     let mut out: Vec<ThreadCost> = last
         .threads
         .iter()
@@ -233,10 +265,10 @@ fn threads(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
 }
 
 /// The frame budget: stage timers between the first snapshot of the steady window and the last.
-fn budget(p: &mut Perf, i: &Inputs, frames: &[(f64, f64)], steady: f64) {
+fn budget(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     let Some(last) = i.snaps.last() else { return };
     let Some(first) = i.snaps.iter().find(|s| s.unix >= steady && !s.stages.is_empty()).filter(|s| s.unix < last.unix) else { return };
-    let Some(f) = between(frames, first.unix, last.unix) else { return };
+    let Some(f) = frames.between(first.unix, last.unix) else { return };
     p.budget = crate::perf_frame::compute(first, last, f, p.gpu_ms_frame);
 }
 
@@ -397,6 +429,17 @@ mod tests {
             Snap { unix: t + 50.0, frames: Some(1000.0), threads: th(2000, 1000), stages: vec![("t.submit.all.sum_us".into(), 0), ("t.submit.all.count".into(), 0)] },
             Snap { unix: t + 100.0, frames: Some(2000.0), threads: th(4000, 1500), stages: vec![("t.submit.all.sum_us".into(), 10_000_000), ("t.submit.all.count".into(), 2000), ("t.submit.guest-19.sum_us".into(), 10_000_000)] },
         ]
+    }
+
+    #[test]
+    fn present_counts_are_exact_for_covered_windows_and_fall_back_on_truncation() {
+        let names = HashMap::new();
+        let i = Inputs { log: "", window: None, snaps: &[], names: &names, ran_s: 10.0 };
+        let mut c = Counts::new(&i, "P 1000000 1\nP 1200000 2\nS g 2\nP 1300000 3\nP 4000000 4\n");
+        c.samples = vec![(0.0, 0.0), (10.0, 10.0)];
+        assert_eq!(c.between(1.0, 1.3), Some(2.0));
+        assert_eq!(c.between(1.3, 3.9), Some(0.0));
+        assert_eq!(c.between(1.0, 8.0), Some(7.0));
     }
 
     #[test]

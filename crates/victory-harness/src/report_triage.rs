@@ -55,7 +55,7 @@ impl PipelineTriage {
                     }
                     if let Some((w, g, b)) = summary {
                         last_window_s = Some(w);
-                        last_gpu_ms = Some(g);
+                        last_gpu_ms = Some(g.round() as u64);
                         last_busy_pct = Some(b);
                         in_gpu_block = false;
                     }
@@ -209,7 +209,7 @@ impl PipelineTriage {
     }
 }
 
-pub(crate) fn parse_gpu_entry(line: &str) -> Option<(TopShader, Option<(f64, u64, u64)>)> {
+pub(crate) fn parse_gpu_entry(line: &str) -> Option<(TopShader, Option<(f64, f64, u64)>)> {
     if !line.starts_with([' ', '\t']) {
         return None;
     }

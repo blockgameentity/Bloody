@@ -48,6 +48,8 @@ pub struct QueueCost {
     pub exec_ms: Vec<f64>,
     /// The compute lane (async compute runs; `submits` 0 otherwise).
     pub compute: overlap::Overlap,
+    /// Submissions with command buffers. Signal-only submits have no GPU marks.
+    pub nonempty: usize,
     /// Submissions with GPU marks.
     pub with_gpu: usize,
 }
@@ -154,32 +156,50 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
     let frames = if presents > 0 { presents as f64 } else { frames.unwrap_or(0.0) };
     let compute = overlap::measure([&lane_subs[0], &lane_subs[1]], [&lane_gpu[0], &lane_gpu[1]], &waits);
     let mut q = QueueCost { frames, submits: subs.len(), compute, ..QueueCost::default() };
-    for (i, (value, s)) in subs.iter().enumerate() {
+    let mut previous_value: Option<u64> = None;
+    let mut previous_end = None;
+    let mut waited = false;
+    let mut pending = [0.0; 3];
+    for &(value, ref s) in &subs {
         q.lists += s.lists;
         q.wait_ms += s.wait_us as f64 / 1e3;
         q.prep_ms += s.prep_us as f64 / 1e3;
         q.between_ms += s.between_us as f64 / 1e3;
         q.exec_ms.push(s.exec_us as f64 / 1e3);
         q.dry += usize::from(s.behind == 0);
-        let Some(&(first, last, timed)) = gpu.get(value) else { continue };
+        // Signal-only submissions have no command buffers. Bridge them, but
+        // never bridge a missing submission or a nonempty one lacking marks.
+        if previous_value.and_then(|v| v.checked_add(1)) != Some(value) {
+            previous_end = None;
+        }
+        previous_value = Some(value);
+        waited |= s.wait_us > 0;
+        pending[0] += s.prep_us as f64 / 1e3;
+        pending[1] += s.between_us as f64 / 1e3;
+        pending[2] += s.exec_us as f64 / 1e3;
+        if s.lists == 0 {
+            continue;
+        }
+        q.nonempty += 1;
+        let serial = std::mem::take(&mut waited);
+        let [prep, between, exec] = std::mem::take(&mut pending);
+        let Some(&(first, last, timed)) = gpu.get(&value) else {
+            previous_end = None;
+            continue;
+        };
         q.with_gpu += 1;
         q.span_ms += last.saturating_sub(first) as f64 / 1e6;
         q.timed_ms += timed as f64 / 1e3;
-        // The gap before this submission, from the one just before it (by value).
-        let Some((pv, _)) = i.checked_sub(1).map(|j| &subs[j]) else { continue };
-        if *pv + 1 != *value {
-            continue;
-        }
-        let Some(&(_, prev_last, _)) = gpu.get(pv) else { continue };
+        let Some(prev_last) = previous_end.replace(last) else { continue };
         let gap = first.saturating_sub(prev_last) as f64 / 1e6;
-        if s.wait_us > 0 {
+        if serial {
             q.serial_gap_ms += gap;
             q.serial_gaps += 1;
         } else {
             q.starved_gap_ms += gap;
-            q.starved_prep_ms += s.prep_us as f64 / 1e3;
-            q.starved_between_ms += s.between_us as f64 / 1e3;
-            q.starved_exec_ms += s.exec_us as f64 / 1e3;
+            q.starved_prep_ms += prep;
+            q.starved_between_ms += between;
+            q.starved_exec_ms += exec;
             q.starved_gaps += 1;
         }
     }
@@ -212,14 +232,14 @@ impl QueueCost {
             return out;
         }
         out.push(format!(
-            "perf queue    GPU in submissions {} ms/frame (timed {}) | gaps between them: {} ms/frame serial (after a slot wait: wake+record+submit, x{}), {} ms/frame starved (nothing handed over, x{}) | GPU marks for {:.0}% of submissions",
+            "perf queue    GPU in submissions {} ms/frame (timed {}) | gaps between them: {} ms/frame serial (after a slot wait: wake+record+submit, x{}), {} ms/frame starved (nothing handed over, x{}) | GPU marks for {:.0}% of nonempty submissions",
             self.per_frame(self.span_ms),
             self.per_frame(self.timed_ms),
             self.per_frame(self.serial_gap_ms),
             self.serial_gaps,
             self.per_frame(self.starved_gap_ms),
             self.starved_gaps,
-            100.0 * self.with_gpu as f64 / n,
+            100.0 * self.with_gpu as f64 / self.nonempty.max(1) as f64,
         ));
         if self.prep_ms + self.between_ms > 0.0 {
             out.push(format!(
@@ -249,7 +269,7 @@ impl QueueCost {
     pub fn json(&self) -> String {
         let pf = |v: f64| if self.frames >= 1.0 { format!("{:.3}", v / self.frames) } else { "null".to_owned() };
         format!(
-            "{{\"frames\":{:.1},\"submits\":{},\"lists\":{},\"span_ms_frame\":{},\"timed_ms_frame\":{},\"serial_gap_ms_frame\":{},\"starved_gap_ms_frame\":{},\"serial_gaps\":{},\"starved_gaps\":{},\"dry\":{},\"wait_ms_frame\":{},\"exec_p50_ms\":{:.3},\"with_gpu\":{},\"compute_submits\":{},\"compute_span_ms_frame\":{},\"compute_beside_ms_frame\":{},\"cross_waits\":{}}}",
+            "{{\"frames\":{:.1},\"submits\":{},\"lists\":{},\"span_ms_frame\":{},\"timed_ms_frame\":{},\"serial_gap_ms_frame\":{},\"starved_gap_ms_frame\":{},\"serial_gaps\":{},\"starved_gaps\":{},\"dry\":{},\"wait_ms_frame\":{},\"exec_p50_ms\":{:.3},\"nonempty\":{},\"with_gpu\":{},\"compute_submits\":{},\"compute_span_ms_frame\":{},\"compute_beside_ms_frame\":{},\"cross_waits\":{}}}",
             self.frames,
             self.submits,
             self.lists,
@@ -262,6 +282,7 @@ impl QueueCost {
             self.dry,
             pf(self.wait_ms),
             median(&self.exec_ms),
+            self.nonempty,
             self.with_gpu,
             self.compute.submits,
             pf(self.compute.span_ms),
@@ -343,6 +364,22 @@ S c 9 1003000 0 1 1 0
         assert!(compute(only_s, 1.0, 2.0, None).is_none());
         let q = compute(only_s, 4.0, 6.0, Some(1.0)).unwrap();
         assert!(q.lines()[1].contains("no GPU marks"));
+    }
+
+    #[test]
+    fn gaps_bridge_only_signal_submissions() {
+        let t = "S g 1 1010000 0 100 1 0\nG g 1 0 0 1000000 1000\n\
+                 S g 2 1020000 0 100 0 0 200 300\nS g 3 1030000 0 100 0 0 100 200\n\
+                 S g 4 1040000 0 100 1 0 100 100\nG g 4 0 3000000 4000000 1000\n";
+        let q = compute(t, 1.0, 2.0, Some(1.0)).unwrap();
+        assert_eq!((q.submits, q.nonempty, q.with_gpu), (4, 2, 2));
+        assert_eq!((q.starved_gaps, q.starved_gap_ms, q.starved_prep_ms), (1, 2.0, 0.4));
+        assert!(q.lines()[1].contains("100% of nonempty"));
+        let waited = t.replace("1020000 0", "1020000 100");
+        assert_eq!(compute(&waited, 1.0, 2.0, None).unwrap().serial_gap_ms, 2.0);
+        for broken in [t.replace("100 0 0 200", "100 1 0 200"), t.replace("S g 3", "S g 9")] {
+            assert_eq!(compute(&broken, 1.0, 2.0, None).unwrap().starved_gaps, 0);
+        }
     }
 
     #[test]

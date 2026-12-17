@@ -168,8 +168,8 @@ fn log(window: &Window) {
         }
     }
     tracing::info!(
-        window_s = format_args!("{secs:.1}"),
-        gpu_ms = format_args!("{total:.0}"),
+        window_s = format_args!("{secs:.6}"),
+        gpu_ms = format_args!("{total:.3}"),
         busy = format_args!("{:.0}%", 100.0 * total / (secs * 1e3)),
         unmarked_binds = window.overflow,
         "GPU time by pipeline:{top}"

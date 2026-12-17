@@ -26,6 +26,9 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         None => out.push(format!("lit-world     no passes.md in {} (nor capture/, at-*/)", dir.display())),
     }
     let log = newest_log(dir);
+    if let Some(line) = log.as_deref().and_then(recount_gpu) {
+        out.push(line);
+    }
     if let Some(times) = log.as_deref().and_then(crate::shader_times::Times::load) {
         out.extend(times.lines(5));
     }
@@ -52,9 +55,49 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
     out
 }
 
+/// Recount archived GPU windows without interpolating the five-second CPU
+/// samples. Old reports may only have rounded durations. Keep the scope
+/// explicit and omit partial windows at either end of the present trace.
+fn recount_gpu(log: &Path) -> Option<String> {
+    let suffix = log.file_stem()?.to_str()?.strip_prefix("run-")?;
+    let timeline = std::fs::read_to_string(log.with_file_name(format!("queue-timeline-{suffix}.txt"))).ok()?;
+    let text = std::fs::read_to_string(log).ok()?;
+    recount(&timeline, &text)
+}
+
+fn recount(timeline: &str, log: &str) -> Option<String> {
+    let p = crate::perf::present_times(timeline);
+    let (first, last) = (*p.first()?, *p.last()?);
+    let midpoint = first + (last - first) / 2.0;
+    let (mut frames, mut windows, mut gpu_ms) = (0usize, 0usize, 0.0);
+    let at = |t| p.partition_point(|&v| v <= t);
+    for block in crate::perf_log::gpu_blocks(log) {
+        let start = block.t - block.window_s;
+        if start >= midpoint && block.t <= last && block.window_s > 0.0 {
+            frames += at(block.t) - at(start);
+            gpu_ms += block.gpu_ms;
+            windows += 1;
+        }
+    }
+    (frames > 0).then(|| format!(
+        "GPU recount   {:.2} ms/frame over {frames} presents in {windows} complete timestamp windows in the second half of the present trace",
+        gpu_ms / frames as f64
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recount_excludes_partial_windows_and_counts_exact_presents() {
+        let p = "P 1000000 1\nP 5500000 2\nP 6100000 3\nP 6800000 4\nP 8000000 5\n";
+        let log = [4, 7, 9].map(|s| format!(
+            "1970-01-01T00:00:0{s}.000Z INFO GPU time by pipeline:\n  10.1 ms 5.2% x3 compute:aa window_s=1.5 gpu_ms=100.25 busy=7% unmarked_binds=0\n"
+        )).concat();
+        assert!(recount(p, &log).unwrap().contains("50.12 ms/frame over 2 presents in 1 complete"));
+        assert_eq!(recount("", &log), None);
+    }
 
     #[test]
     fn rereads_a_previous_out_dir() {

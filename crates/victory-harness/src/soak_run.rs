@@ -490,21 +490,21 @@ pub fn soak_with_env(
     let presented_log = crate::report::presented_in(log_text.lines());
     let refusals = crate::report::Refusals::from_run(&log_text, &tail);
     lit_clock.poll(child_began.elapsed().as_secs_f64());
+    let timeline = std::fs::read_to_string(crate::queue_timeline::path_for(&paths.counters)).unwrap_or_default();
     let mut perf = {
         let mut names = std::collections::HashMap::new();
         crate::blocker_parse::load_names_file(&mut names);
         let window_now = crate::report_window::WindowStats::load(&window_stats_path);
-        crate::perf::compute(&crate::perf::Inputs {
+        crate::perf::with_timeline(&crate::perf::Inputs {
             log: &log_text,
             window: window_now.as_ref(),
             snaps: &thread_cpu.snaps,
             names: &names,
             ran_s: ran.as_secs_f64(),
-        })
+        }, &timeline)
     };
     if let Some((from, to)) = perf.steady_window {
-        let file = crate::queue_timeline::path_for(&paths.counters);
-        perf.queue = crate::queue_timeline::load(&file, from, to, perf.steady_frames);
+        perf.queue = crate::queue_timeline::compute(&timeline, from, to, perf.steady_frames);
     }
     perf.first_lit = lit_clock.first.clone();
     perf.lit_polled = lit_clock.polled;
