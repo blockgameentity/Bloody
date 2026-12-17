@@ -10,8 +10,8 @@ use victory_vulkan::device::Device;
 use victory_vulkan::view_shape::ViewShape;
 
 use super::{
-    Plane, TARGETS, UPLOADED, Target, detile, gpu_detile, image_or_reuse, linear_mip0, phys_cache,
-    prep, shaped, span, storage, uploaded_with_phys,
+    Plane, TARGETS, UPLOADED, detile, gpu_detile, image_or_reuse, linear_mip0, phys_cache,
+    placed::view_from, prep, span, uploaded_with_phys,
 };
 use crate::object::This;
 
@@ -77,7 +77,7 @@ fn cached_view(
         target
             .last_used_frame
             .store(crate::frame::current(), Ordering::Relaxed);
-        let raw = view_of(device, target, first, plane, view_dxgi, shape)?;
+        let raw = view_from(device, target, first, plane, view_dxgi, shape)?;
         Some((raw, target.image.is_general()))
     })?;
     let Some((raw, is_general)) = hit else {
@@ -85,24 +85,6 @@ fn cached_view(
     };
     let sro = !is_general && UPLOADED.lock().as_ref().is_some_and(|u| u.contains(&key));
     Some(Some((raw, sro)))
-}
-
-fn view_of(
-    device: &Device,
-    target: &mut Target,
-    first: u32,
-    plane: Plane,
-    view_dxgi: u32,
-    shape: ViewShape,
-) -> Option<u64> {
-    let rel = first.saturating_sub(target.mip_shift);
-    Some(if shape.own_view() {
-        shaped::shaped_view(device, target, rel, plane, view_dxgi, false, shape)?
-    } else if plane == Plane::Default && (view_dxgi != 0 || rel > 0) {
-        storage::cast_or_default_view(device, target, rel, view_dxgi, false, shape)?
-    } else {
-        target.view_for_plane(plane)
-    })
 }
 
 /// Makes `resource`'s image from its memory and returns its view: the caller
@@ -124,7 +106,7 @@ pub(super) fn make(
     let (reused, sro, phys_info) = image_or_reuse(device, resource, &desc, None)?;
     let (img, raw, img_desc, tracked) = TARGETS
         .with_mut(key, |target| {
-            let raw = view_of(device, target, first, plane, view_dxgi, shape)?;
+            let raw = view_from(device, target, first, plane, view_dxgi, shape)?;
             Some((
                 std::sync::Arc::clone(&target.image),
                 raw,

@@ -14,9 +14,9 @@
 //!   there up close.
 //!
 //! So the image is filled from level [`crate::resource::read_from`]`(first)`
-//! on, and the view handed out starts there (and for read-only placed textures
+//! on. The view still starts at the requested mip inside a packed tail. For read-only textures
 //! with `base > 0`, the `VkImage` itself starts at mip `base` so unmapped
-//! higher mips take zero VRAM).
+//! higher mips take zero VRAM.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +61,18 @@ fn mip_shift_for(desc: &ResourceDesc, has_layout: bool, base: u32) -> u32 {
     }
 }
 
+/// Packed levels share upload blocks. The shader still sees the requested
+/// level at LOD zero, even when the upload must start at the top of the chain.
+fn mip_range(
+    desc: &ResourceDesc,
+    first: u32,
+    layout: Option<&victory_formats::texture::Layout>,
+) -> (u32, u32) {
+    let view = first.max(mip_clamp_shift(desc, layout.is_some()));
+    let upload = layout.filter(|_| view > 0).map_or(0, |l| crate::resource::read_from(l, view));
+    (upload, view)
+}
+
 /// Inserts a `Target` backed by an already-uploaded physical `TrackedImage`.
 fn insert_aliased_target(
     device: &Device,
@@ -69,8 +81,9 @@ fn insert_aliased_target(
     tracked: std::sync::Arc<phys_cache::TrackedImage>,
     from: u32,
     mip_shift: u32,
-    base: u32,
+    first: u32,
     plane: Plane,
+    view_dxgi: u32,
     shape: ViewShape,
     frame: u64,
 ) -> Option<u64> {
@@ -108,7 +121,7 @@ fn insert_aliased_target(
     }
     TARGETS.with_mut(key, |target| {
         target.last_used_frame.store(frame, Ordering::Relaxed);
-        view_from(device, target, base, plane, 0, shape)
+        view_from(device, target, first, plane, view_dxgi, shape)
     })?
 }
 
@@ -127,26 +140,21 @@ pub(crate) fn view_for_existing(
 ) -> Option<(u64, bool)> {
     super::gpu_detile::wait_if_pending_owner(owner);
     let frame = crate::frame::current();
-    let (target_first, should_retire) = if written_alias {
-        (first, false)
+    let (base, view_first) = if written_alias {
+        (first, first)
     } else {
         let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
-        let eff_first = first.max(mip_clamp_shift(desc, texture.is_some()));
-        let base = match &texture {
-            Some(t) if eff_first > 0 => crate::resource::read_from(&t.planes[0].layout, eff_first),
-            _ => 0,
-        };
-        (base, true)
+        mip_range(desc, first, texture.as_ref().map(|t| &t.planes[0].layout))
     };
     TARGETS
         .with_mut(owner, |target| {
-            if should_retire && target.from > target_first {
+            if !written_alias && target.from > base {
                 return None;
             }
             target.last_used_frame.store(frame, Ordering::Relaxed);
             let sro = !target.image.is_general();
             let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-            view_from(device, target, target_first, plane, dxgi, shape).map(|raw| (raw, sro))
+            view_from(device, target, view_first, plane, dxgi, shape).map(|raw| (raw, sro))
         })?
 }
 
@@ -186,11 +194,7 @@ pub(crate) fn sampled_placed_view(
     let key = addr as usize;
     super::gpu_detile::wait_if_pending_owner(key);
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
-    let eff_first = first.max(mip_clamp_shift(desc, texture.is_some()));
-    let base = match &texture {
-        Some(t) if eff_first > 0 => crate::resource::read_from(&t.planes[0].layout, eff_first),
-        _ => 0,
-    };
+    let (base, view_first) = mip_range(desc, first, texture.as_ref().map(|t| &t.planes[0].layout));
     let mip_shift = mip_shift_for(desc, texture.is_some(), base);
     if let Some(hit) = TARGETS.with_mut(key, |target| {
         if target.from <= base {
@@ -202,7 +206,7 @@ pub(crate) fn sampled_placed_view(
             // SRV must view it as *this* resource's format, as the written-alias branch does, or the
             // float sample reads the packed bits in red and 0 in green and blue.
             let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-            Ok(view_from(device, target, base, plane, dxgi, shape).map(|raw| (raw, sro)))
+            Ok(view_from(device, target, view_first, plane, dxgi, shape).map(|raw| (raw, sro)))
         } else {
             Err(())
         }
@@ -257,8 +261,9 @@ pub(crate) fn sampled_placed_view(
             std::sync::Arc::clone(&tracked),
             cached_from,
             cached_shift,
-            base,
+            view_first,
             plane,
+            view_dxgi,
             shape,
             frame,
         ) {
@@ -328,7 +333,7 @@ pub(crate) fn sampled_placed_view(
             target.from = base;
             target.mip_shift = mip_shift;
             let sro = !target.image.is_general();
-            view_from(device, target, base, plane, view_dxgi, shape).map(|raw| (raw, sro))
+            view_from(device, target, view_first, plane, view_dxgi, shape).map(|raw| (raw, sro))
         })
         .flatten()?;
     if let Some(ref pk) = phys_key {
@@ -374,7 +379,7 @@ fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32, plane: Pla
 }
 
 /// The view of `target` that starts at mip `base` for `(plane, view_dxgi)`.
-fn view_from(
+pub(super) fn view_from(
     device: &Device,
     target: &mut Target,
     base: u32,
@@ -428,6 +433,21 @@ pub(super) fn view_from_rel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_srv_keeps_its_level_inside_a_packed_mip_tail() {
+        let _serial = crate::test_serial::lock();
+        // b72 TL_PS_PBR_MATERIAL_STANDARD, table 0 slot 46. Exercise a
+        // last-level SRV on that BC5 chain (the dump omits MostDetailedMip).
+        let desc = ResourceDesc::sampled(83, 1024, 1024).with_mips_and_flags(9, 0x300000);
+        let texture = crate::resource::texture_layout(&desc).expect("BC5 mip chain");
+        let layout = &texture.planes[0].layout;
+        let (base, first) = mip_range(&desc, 8, Some(layout));
+        assert!(base < 8, "last mip shares an upload block");
+        assert_eq!(first, 8);
+        assert_eq!(mip_range(&desc, 4, None), (0, 4));
+        assert_eq!(mip_range(&desc, 0, Some(layout)), (0, 0));
+    }
 
     /// Full resolution by default: a 2048x2048 read-only BC7 with 12 mips and mip 0 resident keeps mip 0.
     #[test]
