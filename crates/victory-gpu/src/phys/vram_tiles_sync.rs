@@ -12,11 +12,11 @@ use victory_vulkan::sparse_window::slabs::TILE_SIZE;
 use super::super::vram::config;
 use super::super::vram_fault::{place_of, stack_frames, thread_name};
 use super::super::vram_host::{
-    Mover, forget, is_hole, protect, protect_read, reprotect_read, unprotect,
+    Mover, forget, is_hole, reprotect_read, unprotect,
 };
 use super::super::vram_sparse::order_mark;
 use super::{
-    ALIAS_BINDS, DEMOTED, LIVE, LOG_FIRST, LOGGED, POOL,
+    DEMOTED, LIVE, LOG_FIRST, LOGGED, POOL,
     READBACK_BYTES, REG, SNAPSHOT_READS, TileLease, TileState, UPLOAD_BYTES, enabled, fast,
     publish, win_info,
 };
@@ -32,7 +32,6 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         return;
     }
     let end = start.saturating_add(len);
-    let q = crate::record::shared();
     let Some((_, geom, _)) = win_info() else { return };
     let heap_range = crate::list::heap_roots::geometry()
         .map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
@@ -71,7 +70,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         if fast {
             reg.clear_rejected_views();
         }
-        let mut remapped_adds: Vec<(u64, Arc<TileState>, bool)> = Vec::new();
+        let mut remapped_adds: Vec<(PageKey, u64)> = Vec::new();
         while at < hi {
             // One books lookup per run, not per granule: granule starts inside the run share it.
             let Some(run) = super::super::run_at(at) else {
@@ -91,7 +90,6 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                 let key = (run.backing, off / GRANULE);
                 if let Some(e) = reg.get(key) {
                     let tile = e.tile.clone();
-                    let is_prot_none = e.prot_none;
                     if geom.contains_range(at, GRANULE)
                         && !in_heap(at)
                         && !reg.is_va_excluded(at)
@@ -99,73 +97,15 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                         && reg.add_alias(key, at)
                     {
                         changed = true;
-                        if crate::devmem::pool::contains(at) {
-                            tile.gpu_writable.store(true, SeqCst);
-                        }
-                        if fast {
-                            remapped_adds.push((at, tile, is_prot_none));
-                        } else {
-                            let ok = if is_prot_none {
-                                protect(&[(at, GRANULE)]).is_ok()
-                            } else {
-                                protect_read(&[(at, GRANULE)]).is_ok()
-                            };
-                            if ok {
-                                if let Some(q) = q {
-                                    let _ = victory_vulkan::sparse_window::enqueue_bind(
-                                        q.device(),
-                                        at,
-                                        GRANULE,
-                                        tile.slot.memory,
-                                        Some(tile.slot.memory_type),
-                                        tile.slot.memory_offset,
-                                    );
-                                    ALIAS_BINDS.fetch_add(1, Relaxed);
-                                }
-                            } else {
-                                let _ = reg.drop_views_in(at, at + GRANULE);
-                            }
-                        }
+                        remapped_adds.push((key, at));
                     }
                 }
                 at += GRANULE;
             }
             at = next.max(at);
         }
-        if fast && !remapped_adds.is_empty() {
-            let mut pn_vas = Vec::new();
-            let mut pr_vas = Vec::new();
-            for &(alias_va, _, is_pn) in &remapped_adds {
-                if is_pn { pn_vas.push(alias_va); } else { pr_vas.push(alias_va); }
-            }
-            let pn_ok = pn_vas.is_empty() || protect(&fast::coalesce_page_ranges(pn_vas)).is_ok();
-            let pr_ok = pr_vas.is_empty() || protect_read(&fast::coalesce_page_ranges(pr_vas)).is_ok();
-            let mut binds = Vec::with_capacity(remapped_adds.len());
-            for (alias_va, tile, is_prot_none) in remapped_adds {
-                let batch_ok = if is_prot_none { pn_ok } else { pr_ok };
-                let ok = batch_ok || if is_prot_none {
-                    protect(&[(alias_va, GRANULE)]).is_ok()
-                } else {
-                    protect_read(&[(alias_va, GRANULE)]).is_ok()
-                };
-                if ok {
-                    binds.push((
-                        alias_va,
-                        GRANULE,
-                        tile.slot.memory,
-                        Some(tile.slot.memory_type),
-                        tile.slot.memory_offset,
-                    ));
-                    ALIAS_BINDS.fetch_add(1, Relaxed);
-                } else {
-                    let _ = reg.drop_views_in(alias_va, alias_va + GRANULE);
-                }
-            }
-            if !binds.is_empty()
-                && let Some(q) = q
-            {
-                let _ = victory_vulkan::sparse_window::enqueue_binds(q.device(), &binds);
-            }
+        if !remapped_adds.is_empty() {
+            super::batch::alias::arm_and_bind(&mut reg, &remapped_adds);
         }
         if changed {
             publish(&reg);
@@ -235,6 +175,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     if tile.dead.load(SeqCst) {
         return Ok(false);
     }
+    let rearms = REG.lock().get(key).map(|e| e.rearms);
     Mover.wait_gpu();
     let written = readback_tile_to_fd(key, tile)?;
     READBACK_BYTES.fetch_add(written, Relaxed);
@@ -246,7 +187,8 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     let Some(entry) = reg.get(key) else {
         return Ok(false);
     };
-    if entry.prot_none {
+    // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot.
+    if entry.prot_none && Some(entry.rearms) == rearms {
         let ranges: Vec<(u64, u64)> = if fast::fast_enabled() {
             fast::coalesce_page_ranges(entry.aliases.iter().copied().collect())
         } else {
@@ -289,11 +231,12 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
         if tile.dead.load(SeqCst) {
             continue;
         }
+        let rearms = REG.lock().get(key).map(|e| e.rearms);
         match readback_tile_to_fd(key, &tile) {
             Ok(written) => {
                 READBACK_BYTES.fetch_add(written, Relaxed);
                 tile.punched.store(false, SeqCst);
-                read.push((key, tile.clone()));
+                read.push((key, tile.clone(), rearms));
             }
             Err(why) => tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed"),
         }
@@ -301,12 +244,17 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
     let mut reg = REG.lock();
     let mut vas = Vec::new();
     let mut flip = Vec::new();
-    for (key, tile) in read {
+    let mut stale = false;
+    for (key, tile, rearms) in read {
         if tile.dead.load(SeqCst) {
             continue;
         }
         let Some(entry) = reg.get(key) else { continue };
         if !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
+            continue;
+        }
+        if Some(entry.rearms) != rearms {
+            stale = true;
             continue;
         }
         if !entry.aliases.is_empty() {
@@ -329,6 +277,11 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
         }
         publish(&reg);
         SNAPSHOT_READS.fetch_add(flip.len() as u64, Relaxed);
+    }
+    drop(reg);
+    if stale {
+        // A tile gained a pool alias during its readback: take those again.
+        prepare_cpu_read(start, len);
     }
 }
 

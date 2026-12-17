@@ -23,6 +23,7 @@ pub mod title;
 pub mod uma;
 pub mod vram;
 pub mod vram_tiles;
+pub mod vram_tiles_alias;
 
 /// The unit everything is tracked in: the console's 64 KiB page.
 pub const GRANULE: u64 = 64 << 10;

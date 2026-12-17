@@ -20,6 +20,9 @@ use super::{
 };
 use crate::devmem::backing::Held;
 
+#[path = "vram_tiles_alias.rs"]
+pub(super) mod alias;
+
 /// Maximum tiles uploaded in one GPU command buffer submit (`128 * 64 KiB = 8 MiB`).
 const BATCH_TILES: usize = 128;
 
@@ -166,7 +169,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
 
     let mut cands = Vec::new();
     let mut wait_tile: Option<Arc<TileState>> = None;
-    let mut alias_adds: Vec<(PageKey, u64, Arc<TileState>, bool)> = Vec::new();
+    let mut alias_adds: Vec<(PageKey, u64)> = Vec::new();
     let mut va = start_va;
     let Ok(fd_ref) = Held::of(run) else { return (GRANULE, false) };
     let mut saw_live = false;
@@ -184,7 +187,6 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 saw_live = true;
                 e.last_use = now;
                 let existing = e.tile.clone();
-                let is_prot_none = e.prot_none;
                 if existing.ready.is_pending() {
                     wait_tile = Some(existing);
                     break;
@@ -195,10 +197,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                     && !reg.is_va_excluded(va)
                     && reg.add_alias(key, va)
                 {
-                    if crate::devmem::pool::contains(va) {
-                        existing.gpu_writable.store(true, SeqCst);
-                    }
-                    alias_adds.push((key, va, existing, is_prot_none));
+                    alias_adds.push((key, va));
                 }
                 va += GRANULE;
                 continue;
@@ -255,68 +254,8 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             va += GRANULE;
         }
         if !alias_adds.is_empty() {
-            if fast {
-                let mut pn_vas = Vec::new();
-                let mut pr_vas = Vec::new();
-                for &(_, alias_va, _, is_pn) in &alias_adds {
-                    if is_pn { pn_vas.push(alias_va); } else { pr_vas.push(alias_va); }
-                }
-                let pn_batch_ok = pn_vas.is_empty() || protect(&fast::coalesce_page_ranges(pn_vas)).is_ok();
-                let pr_batch_ok = pr_vas.is_empty() || protect_read(&fast::coalesce_page_ranges(pr_vas)).is_ok();
-                let mut batch_binds = Vec::with_capacity(alias_adds.len());
-                for (_, alias_va, tile, is_prot_none) in alias_adds {
-                    let batch_ok = if is_prot_none { pn_batch_ok } else { pr_batch_ok };
-                    let ok = batch_ok || if is_prot_none {
-                        protect(&[(alias_va, GRANULE)]).is_ok()
-                    } else {
-                        protect_read(&[(alias_va, GRANULE)]).is_ok()
-                    };
-                    if ok && tile.ready.is_ready() {
-                        batch_binds.push((
-                            alias_va,
-                            GRANULE,
-                            tile.slot.memory,
-                            Some(tile.slot.memory_type),
-                            tile.slot.memory_offset,
-                        ));
-                        ALIAS_BINDS.fetch_add(1, Relaxed);
-                    } else {
-                        let _ = reg.drop_views_in(alias_va, alias_va + GRANULE);
-                    }
-                }
-                if !batch_binds.is_empty() {
-                    let _ = victory_vulkan::sparse_window::enqueue_binds(q.device(), &batch_binds);
-                    publish(&reg);
-                }
-            } else {
-                let mut any_ok = false;
-                for (key, alias_va, tile, is_prot_none) in alias_adds {
-                    let range = [(alias_va, GRANULE)];
-                    let ok = if is_prot_none {
-                        protect(&range).is_ok()
-                    } else {
-                        protect_read(&range).is_ok()
-                    };
-                    if ok && tile.ready.is_ready() {
-                        let _ = victory_vulkan::sparse_window::enqueue_bind(
-                            q.device(),
-                            alias_va,
-                            GRANULE,
-                            tile.slot.memory,
-                            Some(tile.slot.memory_type),
-                            tile.slot.memory_offset,
-                        );
-                        ALIAS_BINDS.fetch_add(1, Relaxed);
-                        any_ok = true;
-                    } else {
-                        let _ = reg.drop_views_in(alias_va, alias_va + GRANULE);
-                        let _ = key;
-                    }
-                }
-                if any_ok {
-                    publish(&reg);
-                }
-            }
+            alias::arm_and_bind(&mut reg, &alias_adds);
+            publish(&reg);
         }
     }
     if let Some(t) = wait_tile {

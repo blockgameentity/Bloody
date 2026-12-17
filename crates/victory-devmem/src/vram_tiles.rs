@@ -19,6 +19,9 @@ pub struct TileEntry<T> {
     pub aliases: BTreeSet<u64>,
     /// Whether views are currently `PROT_NONE` (`false` = `PROT_READ` for GPU-RO / snapshotted tiles).
     pub prot_none: bool,
+    /// Times a new pool alias put a readable tile back to `PROT_NONE`; a snapshot
+    /// started before the last one must not make the tile readable again.
+    pub rearms: u32,
     pub last_use: u64,
 }
 
@@ -362,7 +365,7 @@ impl<T> TileRegistry<T> {
         }
         let added: Vec<u64> = aliases.iter().copied().collect();
         let tick = self.tick;
-        self.tiles.insert(key, TileEntry { tile, aliases, prot_none, last_use: tick });
+        self.tiles.insert(key, TileEntry { tile, aliases, prot_none, rearms: 0, last_use: tick });
         self.placed_tiles = self.tiles.len() as u64;
         added
     }
