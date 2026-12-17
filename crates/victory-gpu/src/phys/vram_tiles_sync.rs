@@ -255,10 +255,11 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
             .collect()
     };
     for (key, tile) in keys {
-        if tile.ready.is_pending() {
-            let _ = tile.ready.wait();
+        if tile.ready.wait() {
+            if let Err(why) = snapshot_tile_to_read(key, &tile) {
+                tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed");
+            }
         }
-        let _ = snapshot_tile_to_read(key, &tile);
     }
 }
 

@@ -233,16 +233,16 @@ pub(crate) fn sampled_placed_view(
         Some(t) if base > 0 => t.planes[0].layout.bytes_from(base),
         _ => needed,
     };
-    let end = crate::resource::readable_end(addr)?;
-    if addr.saturating_add(reads) > end {
-        return None;
-    }
-    super::residency::maintain(frame);
     let span = match &texture {
         Some(_) if base > 0 => reads,
         Some(t) => t.size.max(needed),
         None => needed,
     };
+    let mut source = super::texture_source::Source::new(addr, span);
+    if !source.can_try_gpu(reads) {
+        return None;
+    }
+    super::residency::maintain(frame);
     let phys_key = crate::phys::backing_of(addr, span)
         .filter(|_| !desc.gpu_writable())
         .map(|backing| PhysKey {
@@ -286,6 +286,10 @@ pub(crate) fn sampled_placed_view(
     if !gpu_detiled {
         if batching {
             super::gpu_detile::unmark_pending_owner(key, image_raw);
+        }
+        if !source.prepare_host() || !source.covers(reads) {
+            super::made::retire(key);
+            return None;
         }
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
         let cpu = super::detile::detile_placed_cpu(addr, desc, img_desc, needed, base, mip_shift);

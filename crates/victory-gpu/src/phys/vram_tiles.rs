@@ -347,6 +347,10 @@ pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) {
     sync::on_backing_written(backing, offset, len);
 }
 
+pub(crate) fn protected(start: u64, len: u64) -> bool {
+    LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len)
+}
+
 pub(crate) fn owns(start: u64, len: u64) -> bool {
     LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len)
 }

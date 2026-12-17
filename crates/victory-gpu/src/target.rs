@@ -131,6 +131,7 @@ mod placed;
 pub(crate) mod reopen_dead;
 pub(crate) mod prep;
 mod sampled;
+mod texture_source;
 pub(crate) use sampled::sampled_view;
 mod plane;
 pub(crate) use plane::Plane;

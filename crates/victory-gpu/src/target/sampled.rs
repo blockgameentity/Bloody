@@ -137,10 +137,16 @@ pub(super) fn make(
     // (libnvidia-glcore), where our handler cannot name it. Such a texture is
     // one the title never touches from the CPU (a GPU-only target): it gets
     // a zeroed image, so its view still exists for the draws that sample it.
-    let end = crate::resource::readable_end(ptr as u64);
-    let readable = end.is_some_and(|end| (ptr as u64).saturating_add(needed) <= end);
-    let gpu_detiled = readable && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
+    let span_bytes = span(&desc, needed);
+    let mut source = super::texture_source::Source::new(ptr as u64, span_bytes);
+    let gpu_detiled = source.can_try_gpu(needed)
+        && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
     if !gpu_detiled {
+        if !source.prepare_host() {
+            super::made::retire(key);
+            return None;
+        }
+        let readable = source.covers(needed);
         let zeros;
         let detiled = readable
             .then(|| {
@@ -162,7 +168,7 @@ pub(super) fn make(
                 resource = format_args!("{key:#x}"),
                 at = format_args!("{:#x}", ptr as u64),
                 needed,
-                readable = end.map(|e| e.saturating_sub(ptr as u64)),
+                readable = source.available(),
                 format = ?img_desc.format,
                 width = img_desc.width,
                 height = img_desc.height,
@@ -181,7 +187,6 @@ pub(super) fn make(
     } else if desc.gpu_writable() {
         let _ = victory_vulkan::upload::transition_to_general(device, &img);
     }
-    let span_bytes = span(&desc, needed);
     crate::counters::memory::texture_made(ptr as u64, span_bytes);
     super::tex_modes::made(&desc);
     if !desc.gpu_writable() {
