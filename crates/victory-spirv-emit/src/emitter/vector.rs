@@ -482,7 +482,7 @@ impl<'a> Emitter<'a> {
             "v_perm_b32" => self.permute(b, inst, &v)?,
             // The lane's index within its wave: the console's
             // `v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32`: lane-ID idiom when
-            // `src0 == -1`, or active-lane exclusive prefix count otherwise.
+            // `src0 == -1`, or a prefix count of the supplied word otherwise.
             "v_mbcnt_lo_u32_b32" => self.mbcnt(b, inst, &v, false)?,
             "v_mbcnt_hi_u32_b32" => self.mbcnt(b, inst, &v, true)?,
             // Every lane's copy of the first active lane's value: a wave
@@ -553,6 +553,14 @@ impl<'a> Emitter<'a> {
         };
         let kept = self.collective_keep(b, name, dst, result);
         self.store_i32(b, dst, kept);
+        // Both components of a wave64 compare represent the same per-lane
+        // predicate until MaskWords packs them. A scalar pair copy reads both.
+        if self.ir.wave64 && is_compare(name) && let Reg::S(lo) = dst {
+            let hi = Reg::S(lo + 1);
+            if inst.write(hi).is_some() {
+                self.store_i32(b, hi, kept);
+            }
+        }
         Ok(())
     }
 }

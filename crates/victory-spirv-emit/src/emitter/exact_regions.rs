@@ -35,6 +35,7 @@ use victory_shader::structure::{self, Structured};
 
 use super::lane_rendezvous::is_collective_kind;
 use super::lane_xchg::LaneXchg;
+use victory_spirv::det::HashSet as DetSet;
 
 /// Mask operations a counted mask flows back through (`WaveMaskBcnt::MASK_PROP_OPS` and the
 /// EXEC saves).
@@ -43,8 +44,9 @@ fn mask_op(name: &str) -> bool {
         && !name.starts_with("s_load") && !name.starts_with("s_buffer")
 }
 
-/// `(block, instruction offset)` of every exchange site of `p`.
-fn exchange_sites(p: &Program, _io: &Io) -> Vec<(usize, usize)> {
+/// `(block, instruction offset)` of every exchange site of `p`; `words`: masks read as numbers
+/// (`mask_words.rs`), balloted where they are written.
+fn exchange_sites(p: &Program, words: &DetSet<Value>) -> Vec<(usize, usize)> {
     let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
     let mut phis: HashMap<Value, Vec<Value>> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -58,7 +60,7 @@ fn exchange_sites(p: &Program, _io: &Io) -> Vec<(usize, usize)> {
         }
     }
     let mut sites = HashSet::new();
-    let mut work: Vec<Value> = Vec::new();
+    let mut work: Vec<Value> = words.iter().copied().collect();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
@@ -100,8 +102,28 @@ fn exchange_sites(p: &Program, _io: &Io) -> Vec<(usize, usize)> {
 
 /// The per-lane form of `p` for the exact plan (`lane_exact::exact_wanted`), or the plain
 /// one when the plan does not apply.
-pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, io: &Io) -> Result<Structured, ShaderError> {
-    let st = planned_structure(program, p, io)?;
+pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, _io: &Io) -> Result<Structured, ShaderError> {
+    let mut st = planned_structure(program, p)?;
+    if super::wave_branches::enabled()
+        && super::lane_exact::exact_wanted(program, p)
+        && !super::lane_exact::several_waves(program)
+    {
+        let sites = exchange_sites(p, &super::mask_words::read_as_words(p, &st));
+        st = super::wave_branches::wave_branches(p, st, &sites);
+    }
+    // A native wave64 needs no shared-memory exchange, but a per-lane
+    // VCCZ back edge can still strand lanes that voted against continuing.
+    else if super::wave_branches::enabled() && p.wave64 && super::wave::host_lanes() == 64
+        && matches!(&program.io, victory_shader::native::StageIo::Cs(_))
+        && !super::lane_exact::several_waves(program)
+    {
+        let sites: Vec<_> = p.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block.insts.iter().filter(|i| super::wave_branches::fixed_upper_lane(i)).map(move |i| (b, i.machine.offset))
+        }).collect();
+        if !sites.is_empty() {
+            st = super::wave_branches::wave_branches(p, st, &sites);
+        }
+    }
     Ok(if super::whole_wave::enabled() { fresh_scalars(program, p, st) } else { st })
 }
 
@@ -115,13 +137,8 @@ fn fresh_scalars(program: &NativeProgram, p: &Program, st: Structured) -> Struct
     if stale.is_empty() {
         return st;
     }
-    let mut wave: Vec<bool> = (0..p.blocks.len()).map(|b| st.wave_skips.contains_key(&b)).collect();
-    let mut enter: Vec<bool> = (0..p.blocks.len())
-        .map(|b| {
-            structure::mask_skip(p, b)
-                && matches!(st.exits[b], victory_shader::structure::LaneExit::Branch { when: structure::Bool::FALSE, .. })
-        })
-        .collect();
+    let mut wave = super::wave_branches::wave_tests(p, &st);
+    let mut enter = super::wave_branches::entered(p, &st);
     let exact = super::lane_exact::exact_wanted(program, p);
     let uniform = if exact && !super::lane_exact::several_waves(program) {
         LaneXchg::analyze_exact(program, p, &st, 0, false).uniform
@@ -138,7 +155,7 @@ fn fresh_scalars(program: &NativeProgram, p: &Program, st: Structured) -> Struct
 }
 
 /// The exact plan's structure before [`fresh_scalars`].
-fn planned_structure(program: &NativeProgram, p: &Program, io: &Io) -> Result<Structured, ShaderError> {
+fn planned_structure(program: &NativeProgram, p: &Program) -> Result<Structured, ShaderError> {
     if !super::lane_exact::exact_wanted(program, p) {
         // A region switching to whole-wave mode is skipped by the wave, not per lane (`whole_wave.rs`).
         let wave_skip = super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip;
@@ -158,7 +175,7 @@ fn planned_structure(program: &NativeProgram, p: &Program, io: &Io) -> Result<St
     }
     let Ok(full) = full else { return full };
     let was = LaneXchg::analyze_exact(program, p, &full, 0, false).uniform;
-    let mut sites = exchange_sites(p, io);
+    let mut sites = exchange_sites(p, &DetSet::default());
     // `narrow`: a site outside every uniform point makes no exchange at all (the old answer
     // stands there), so it does not need its region entered by the whole workgroup.
     if narrow {

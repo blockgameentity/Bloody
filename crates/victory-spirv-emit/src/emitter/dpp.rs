@@ -144,6 +144,10 @@ impl Emitter<'_> {
             }
             // `row_bcast31`: lane 31 of the wave, which in a wave64 wave is
             // the last lane of the low half and not a row's end.
+            0x143 if !self.ir.wave64 && self.host_lanes > 32 => {
+                let end = b.constant_u32(31);
+                b.bitwise_or(u32_, lane, end)
+            }
             0x143 => b.constant_u32(31),
             // `row_half_mirror`: each half of the row reversed in place.
             0x141 => {
@@ -231,8 +235,8 @@ impl Emitter<'_> {
     /// word in every lane the row/bank masks do not write.
     ///
     /// A lane is a register-file entry of its own, so "does not write" is a
-    /// select against the old value and not a skip. The masks are taken of the
-    /// same lane index the source index was computed from.
+    /// select against the old value. The row mask follows the console lane,
+    /// while the shuffle uses a physical lane inside its host subgroup.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dpp_write(
         &mut self,
@@ -251,7 +255,13 @@ impl Emitter<'_> {
             return Ok(result);
         }
         let lane = self.lane_index(b)?;
-        let mut writes = self.dpp_writes(b, row_mask, bank_mask, lane);
+        // Row masks are guest-relative, unlike the physical shuffle index.
+        let row_lane = if self.split_wave() || self.packed_wave32() {
+            self.console_lane(b).unwrap_or(lane)
+        } else {
+            lane
+        };
+        let mut writes = self.dpp_writes(b, row_mask, bank_mask, row_lane);
         if !bound_ctrl && let Some(bounded) = self.dpp_bounded(b, ctrl, lane) {
             let written = b.logical_not(bool_, bounded);
             writes = b.logical_and(bool_, writes, written);

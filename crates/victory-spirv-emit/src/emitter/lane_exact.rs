@@ -21,10 +21,11 @@
 
 use victory_shader::ir::Program;
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
-use victory_shader::structure::{Atom, Bool, LaneExit, Structured};
+use victory_shader::structure::Structured;
 
 use super::lane_rendezvous::is_collective_kind;
-use super::lds_barrier::{blocks_in_cycles, reachable_from_entry};
+use super::lane_flow::{Flow, control_uniform};
+use super::lds_barrier::blocks_in_cycles;
 use super::{lane_xchg::LaneXchg, wave};
 
 /// Whether `program` gets the exact plan: a compute wave64 that is a whole
@@ -117,63 +118,6 @@ pub fn narrow() -> bool {
     !matches!(std::env::var("VICTORY_LANE_EXACT_LOOPS").as_deref(), Ok("0" | "off" | "1"))
 }
 
-/// Per block: every invocation of the workgroup runs it the same number of times, in the same
-/// order among the exchanges. That holds when no divergent branch (or guarded exit) decides
-/// whether the block runs: the block is not control-dependent on one. A block postdominating a
-/// divergent loop's exit (the code after the loop) is not, so it stays a site; a block inside a
-/// loop whose back edge is uniform (`s_cmp s26, 8`) is not either. `succ`: the graph as lanes run
-/// it; `leaves[b]`: lanes may leave the program at `b` (it also reaches the exit).
-fn control_uniform(succ: &[Vec<usize>], divergent: &[bool], leaves: &[bool], reach: &[bool]) -> Vec<bool> {
-    let n = succ.len();
-    let exit = n;
-    let words = (n + 1).div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let set = |s: &mut [u64], b: usize| s[b / 64] |= 1 << (b % 64);
-    let has = |s: &[u64], b: usize| s[b / 64] >> (b % 64) & 1 == 1;
-    let next = |b: usize| -> Vec<usize> {
-        let mut v = succ[b].clone();
-        if succ[b].is_empty() || leaves[b] {
-            v.push(exit);
-        }
-        v
-    };
-    let mut pdom: Vec<Vec<u64>> = vec![full; n + 1];
-    pdom[exit] = vec![0; words];
-    set(&mut pdom[exit], exit);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            let mut acc: Option<Vec<u64>> = None;
-            for s in next(b) {
-                acc = Some(match acc {
-                    None => pdom[s].clone(),
-                    Some(a) => a.iter().zip(&pdom[s]).map(|(x, y)| x & y).collect(),
-                });
-            }
-            let mut mine = acc.unwrap_or_else(|| vec![0; words]);
-            set(&mut mine, b);
-            if mine != pdom[b] {
-                pdom[b] = mine;
-                changed = true;
-            }
-        }
-    }
-    (0..n)
-        .map(|blk| {
-            reach[blk]
-                && !leaves[blk]
-                && (0..n).all(|x| {
-                    // `blk` is control-dependent on `x`: it postdominates a successor of `x`
-                    // and does not strictly postdominate `x` itself.
-                    !(divergent[x] || leaves[x])
-                        || (has(&pdom[x], blk) && blk != x)
-                        || !next(x).iter().any(|&s| has(&pdom[s], blk))
-                })
-        })
-        .collect()
-}
-
 /// Whether no block of `ir` is on a cycle.
 fn loop_free(ir: &Program) -> bool {
     let succ: Vec<Vec<usize>> = ir.blocks.iter().map(|b| b.exit.successors()).collect();
@@ -226,40 +170,7 @@ impl LaneXchg {
             return Self::default();
         }
         let n = ir.blocks.len();
-        // The graph as lanes run it: a branch whose lane condition is constant
-        // goes one way; one over `Uniform` atoms only goes the same way in every
-        // invocation; anything else is divergent.
-        let mut succ: Vec<Vec<usize>> = Vec::with_capacity(n);
-        let mut divergent = vec![false; n];
-        for b in 0..n {
-            succ.push(match st.exits.get(b) {
-                Some(&LaneExit::Branch { when, taken, not_taken }) => {
-                    if when == Bool::FALSE {
-                        vec![not_taken]
-                    } else if when == Bool::TRUE {
-                        vec![taken]
-                    } else {
-                        // A whole-wave skip (`whole_wave.rs`) is the wave's: in this plan the
-                        // wave is the workgroup, and its test an exchange at a uniform point.
-                        divergent[b] = !st.wave_skips.contains_key(&b)
-                            && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
-                        vec![taken, not_taken]
-                    }
-                }
-                _ => ir.blocks[b].exit.successors(),
-            });
-        }
-        let early: Vec<bool> = (0..n)
-            .map(|b| {
-                ir.blocks[b].insts.iter().enumerate().any(|(at, inst)| {
-                    matches!(inst.name(), "s_endpgm" | "s_trap")
-                        && st.guards.get(b).and_then(|g| g.get(at)).copied().flatten().is_some()
-                })
-            })
-            .collect();
-        // A guarded exit lets some lanes leave: it divides the lanes like a branch.
-        (0..n).for_each(|b| divergent[b] |= early[b]);
-        let reach = reachable_from_entry(n, &succ);
+        let Flow { succ, divergent, leaves: early, reach } = Flow::of(ir, st);
         let cyc = blocks_in_cycles(n, &succ);
         // `to` is reached from `from` along some path (not counting `from` itself unless on a cycle).
         let reaches = |from: usize, to: usize| -> bool {
@@ -345,96 +256,59 @@ impl super::Emitter<'_> {
         self.lane_xchg.xphase = Some(phase);
     }
 
-    /// `mine` stored, a barrier, the words of invocation `from`, and (without banks) a
-    /// second barrier (see the module comment); only at a uniform site ([`Self::can_exchange`]).
+    /// Publish once per invocation at a uniform site. All reads of this bank
+    /// must precede `finish_exact`, which closes the unbanked exchange.
     ///
     /// With banks ([`banks_enabled`]) exchange `k` uses bank `k & 1` and has no trailing
     /// barrier: every invocation reads bank `k & 1` before it arrives at exchange `k + 1`'s
     /// barrier, and exchange `k + 2` writes that bank only after passing that barrier, so
     /// the read happens before the overwrite. Every invocation makes the same exchanges in
     /// the same order (uniform sites only), so its own count names the same bank.
-    pub(crate) fn wave_exchange_exact(
+    pub(crate) fn publish_exact(
         &mut self,
         b: &mut victory_spirv::builder::Builder,
-        mine: [victory_spirv::module::Id; 2],
-        from: victory_spirv::module::Id,
-    ) -> Option<[victory_spirv::module::Id; 2]> {
+        word: victory_spirv::module::Id,
+    ) -> Option<victory_spirv::module::Id> {
         use victory_spirv::enums::{BuiltIn, StorageClass};
-        let (Some(xchg), Some(aux)) = (self.lane_xchg.var, self.lane_xchg.aux) else {
-            return None;
-        };
-        let u32_ = self.types.u32_;
-        let ptr = b.pointer(StorageClass::Workgroup, u32_);
-        let index_var = self.interface.builtin(BuiltIn::LocalInvocationIndex).copied()?.variable.id;
-        let index = b.load(u32_, index_var);
-        if let (true, Some(phase)) = (self.lane_xchg.banks, self.lane_xchg.xphase) {
-            let n = b.load(u32_, phase);
+        let array = self.lane_xchg.var?;
+        let u = self.types.u32_;
+        let ptr = b.pointer(StorageClass::Workgroup, u);
+        let index_var = self.interface.builtin(BuiltIn::LocalInvocationIndex)?.variable.id;
+        let index = b.load(u, index_var);
+        let bank = if let Some(phase) = self.lane_xchg.xphase {
+            let n = b.load(u, phase);
             let one = b.constant_u32(1);
-            let next = b.iadd(u32_, n, one);
+            let next = b.iadd(u, n, one);
             b.store(phase, next);
-            let parity = b.bitwise_and(u32_, n, one);            let words = b.constant_u32(self.lane_xchg.size.unwrap_or(wave::CONSOLE_WAVE));
-            let bank = b.imul(u32_, parity, words);
-            let slot = b.iadd(u32_, bank, index);
-            for (array, word) in [(xchg, mine[0]), (aux, mine[1])] {
-                let at = b.access_chain(ptr, array, &[slot]);
-                b.store(at, word);
-            }
+            let parity = b.bitwise_and(u, n, one);
+            let words = b.constant_u32(self.lane_xchg.size?);
+            b.imul(u, parity, words)
+        } else {
+            b.constant_u32(0)
+        };
+        let slot = b.iadd(u, bank, index);
+        let at = b.access_chain(ptr, array, &[slot]);
+        b.store(at, word);
+        self.emit_workgroup_lds_barrier(b);
+        Some(bank)
+    }
+
+    pub(crate) fn read_exact(
+        &self,
+        b: &mut victory_spirv::builder::Builder,
+        bank: victory_spirv::module::Id,
+        from: victory_spirv::module::Id,
+    ) -> victory_spirv::module::Id {
+        let u = self.types.u32_;
+        let ptr = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u);
+        let slot = b.iadd(u, bank, from);
+        let at = b.access_chain(ptr, self.lane_xchg.var.expect("published exchange"), &[slot]);
+        b.load(u, at)
+    }
+
+    pub(crate) fn finish_exact(&mut self, b: &mut victory_spirv::builder::Builder) {
+        if self.lane_xchg.xphase.is_none() {
             self.emit_workgroup_lds_barrier(b);
-            let theirs = b.iadd(u32_, bank, from);
-            let got = [xchg, aux].map(|array| {
-                let at = b.access_chain(ptr, array, &[theirs]);
-                b.load(u32_, at)
-            });
-            return Some(got);
         }
-        for (array, word) in [(xchg, mine[0]), (aux, mine[1])] {
-            let slot = b.access_chain(ptr, array, &[index]);
-            b.store(slot, word);
-        }
-        self.emit_workgroup_lds_barrier(b);
-        let holds = [self.new_variable(b, u32_), self.new_variable(b, u32_)];
-        for (array, hold) in [xchg, aux].into_iter().zip(holds) {
-            let theirs = b.access_chain(ptr, array, &[from]);
-            let got = b.load(u32_, theirs);
-            b.store(hold, got);
-        }
-        self.emit_workgroup_lds_barrier(b);
-        Some([b.load(u32_, holds[0]), b.load(u32_, holds[1])])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::control_uniform;
-
-    /// `CS_GenerateRayBinOffsets` in miniature: an outer loop with a uniform back edge (3 -> 1)
-    /// around a site (1) and a divergent inner loop (2 -> 2).
-    #[test]
-    fn a_site_in_a_uniform_loop_is_a_site_and_a_divergent_loop_is_not() {
-        let succ = vec![vec![1], vec![2], vec![2, 3], vec![1, 4], vec![]];
-        let divergent = [false, false, true, false, false];
-        let leaves = [false; 5];
-        let reach = [true; 5];
-        let got = control_uniform(&succ, &divergent, &leaves, &reach);
-        // The inner loop's blocks are not sites; the site before it, the join after it and the
-        // outer loop's own branch are.
-        assert_eq!(got, vec![true, true, false, true, true]);
-    }
-
-    /// A divergent back edge on the outer loop makes the whole body per-lane.
-    #[test]
-    fn a_divergent_outer_loop_has_no_sites() {
-        let succ = vec![vec![1], vec![2], vec![1, 3], vec![]];
-        let got = control_uniform(&succ, &[false, false, true, false], &[false; 4], &[true; 4]);
-        assert_eq!(got, vec![true, false, false, true]);
-    }
-
-    /// A guarded exit (some lanes leave) makes every block after it per-lane.
-    #[test]
-    fn a_guarded_exit_ends_the_sites() {
-        let succ = vec![vec![1], vec![2], vec![3], vec![]];
-        let leaves = [false, true, false, false];
-        let got = control_uniform(&succ, &[false, true, false, false], &leaves, &[true; 4]);
-        assert_eq!(got, vec![true, false, false, false]);
     }
 }

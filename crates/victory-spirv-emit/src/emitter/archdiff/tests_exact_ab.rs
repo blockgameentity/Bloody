@@ -63,7 +63,12 @@ fn exact_ab() {
         }
         println!("== {} {}", e.hash, e.name);
         for seed in 7..7 + seeds {
-            let v = super::wg_ab::translated_ab(&e.program, seed, host, &side);
+            // Two equal sides: the console comparison only.
+            let v = if a == b && all.is_none() {
+                super::wg::WgVerdict::Skip("A = B".into())
+            } else {
+                super::wg_ab::translated_ab(&e.program, seed, host, &side)
+            };
             match &v {
                 super::wg::WgVerdict::Match { .. } => matched += 1,
                 super::wg::WgVerdict::Skip(_) => skipped += 1,
@@ -71,7 +76,7 @@ fn exact_ab() {
             }
             println!("  ab seed {seed}: {}", format!("{v:?}").chars().take(1500).collect::<String>());
             if std::env::var_os("ARCHDIFF_NATIVE").is_some() {
-                for on in [false, true] {
+                for on in [false, true].into_iter().take(if a == b { 1 } else { 2 }) {
                     side(on);
                     let v = victory_shader::emit::with_host_max_wave(host, || {
                         super::wg::compare(&e.program, seed, host, Some(&Default::default()))

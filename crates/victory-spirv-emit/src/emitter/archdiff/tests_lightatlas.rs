@@ -4,6 +4,7 @@
 //! bitmask (slot 78, +0x9c0, 13 dwords per cell, cells `[1, 6, 0..]` and `[1, 4, 0..]`) and the
 //! tile depth image (slot 157, G channel = `LA_G`) are laid over the seeded memory on both sides.
 //!
+//! `LA_TYPED=0` restores the old plain-dword LUT for comparison.
 //! `LA_HASH` (default 5b5e531f), `LA_G` (tile depth, default 5.0), `LA_SEEDS` (default 4),
 //! `LA_TABLE0`/`LA_TABLE1` (user SGPR of each table, default 4 and 5), `LA_BITS` (cell word 1,
 //! default 6), `ARCHDIFF_STEPS` / `RT_LOOPS_STEPS` (per wave / per invocation step limits).
@@ -13,10 +14,24 @@ use victory_shader::io;
 use victory_shader::ir;
 
 use super::archive;
-use super::fake::Mem;
+use super::fake::{BACKING, Backing, Mem, Side};
+
+// Give both machines the same aligned R16G16_UINT view. Ordinary fake
+// addresses end in the VIEW tag, two bytes off a dword boundary.
+struct Lut(u64, u64);
+impl Backing for Lut {
+    fn word(&mut self, side: Side, addr: u64) -> Option<u32> {
+        match (side, addr.checked_sub(self.0)?) {
+            (Side::Native, 0) | (Side::Stamped, 16) => Some(self.1 as u32),
+            (Side::Native, 12) => Some((0x1002_4fac & !(127 << 12)) | (27 << 12)),
+            (Side::Stamped, 24) => Some(0x5300_0004),
+            _ => None,
+        }
+    }
+}
 use super::knobs::BYTES;
 use super::run::{setup, silence_panics};
-use super::tests_rt_loops::{LOOP_LIMIT, native_trips, translated_trips};
+use super::tests_rt_loops::{native_trips, translated_trips};
 
 pub(super) fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -70,9 +85,20 @@ fn lightatlas_loops() {
             // Descriptor granule g names D(g + 1) (`fake.rs`).
             let at = |off: u64| Mem::data_base(p0, off / 16 + 1);
             BYTES.with(|b| b.borrow_mut().clear());
-            println!("  table0 p={p0}: LUT {:#x} constants {:#x} bitmask {:#x}", at(0x240), at(0x6a0), at(0x9c0));
+
             // LUT: (min, max) slice per depth bucket, 4 bytes each; word 1024 = vmax as f16 (26.4).
-            put(at(0x240), (0..1025).map(|i| if i < 368 { 0x0002_0000 } else if i < 1024 { 0 } else { 0x4e9f }));
+            let mut lut = at(0x240);
+            BACKING.with(|b| {
+                *b.borrow_mut() = if env("LA_TYPED", 1) == 1 {
+                    lut &= !3;
+                    let table = s.windows.iter().find(|w| w.2 == p0).unwrap().0;
+                    Some(Box::new(Lut(table + 0x240, lut)))
+                } else {
+                    None
+                };
+            });
+            println!("  table0 p={p0}: LUT {lut:#x} constants {:#x} bitmask {:#x}", at(0x6a0), at(0x9c0));
+            put(lut, (0..1025).map(|i| if i < 368 { 0x0002_0000 } else if i < 1024 { 0 } else { 0x4e9f }));
             put(at(0x6a0) + 0x510, [45, 32, 32, 1.0f32.to_bits()].into_iter());
             // 80x45x32 cells x 13 dwords: word 0 gate, word 1 the light bits (every 8th cell has 2 bits).
             put(at(0x9c0), (0..115_200u32 * 13).map(|w| match w % 13 { 0 => 1, 1 => if (w / 13) % 8 == 0 { 4 } else { bits }, _ => 0 }));
@@ -110,14 +136,17 @@ fn lightatlas_loops() {
                 native.iter().map(|(h, n)| format!("{h:#x}:{n}")).collect::<Vec<_>>(),
                 stop.map(|s| format!(" stopped: {s}")).unwrap_or_default()
             );
+            let limit = u64::from(victory_shader::emit::loop_limit());
             match translated_trips(&e.program, seed) {
                 Ok((loops, ended)) => {
                     println!("  seed {seed} translation: {ended}");
                     for (l, f, n, inv) in loops.iter().take(8) {
-                        println!("    loop %{l} in {f}: {n} entries (invocation {inv}){}", if *n >= LOOP_LIMIT { " LIMIT" } else { "" });
+                        println!("    loop %{l} in {f}: {n} entries (invocation {inv}){}", if *n >= limit { " LIMIT" } else { "" });
                     }
+                    assert!(ended.starts_with("ended"), "seed {seed}: {ended}");
+                    assert!(!loops.iter().any(|(_, _, n, _)| *n > limit), "seed {seed}: loop budget exceeded");
                 }
-                Err(err) => println!("  seed {seed} translation: {err}"),
+                Err(err) => panic!("seed {seed} translation: {err}"),
             }
         }
     }

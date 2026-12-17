@@ -61,6 +61,14 @@ impl Emitter<'_> {
         let uvec4 = b.vector(u32_, 4);
         let ballot = b.group_ballot(uvec4, group, active);
         let zero = b.constant_u32(0);
+        if !self.ir.wave64 {
+            let (base, own) = self.wave32_ballot(b, ballot);
+            let any = b.inotequal(bool_, own, zero);
+            let first = self.glsl(b, u32_, super::trans::Glsl::FindILsb, &[own]);
+            let first = b.select(u32_, any, first, zero);
+            let index = b.bitwise_or(u32_, base, first);
+            return b.group_shuffle(i32_, group, value, index);
+        }
         let low = b.composite_extract(u32_, ballot, 0);
         let low_any = b.inotequal(bool_, low, zero);
         let low_first = self.glsl(b, u32_, super::trans::Glsl::FindILsb, &[low]);

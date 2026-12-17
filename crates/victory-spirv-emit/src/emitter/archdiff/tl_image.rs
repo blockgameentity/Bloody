@@ -56,7 +56,7 @@ impl Img {
     /// Channels the format holds (what a store to it keeps).
     pub(super) fn channels(&self) -> usize {
         match self.vkfmt {
-            16 => 2,
+            16 | 83 | 101 => 2,
             37 | 41 | 43 | 44 | 50 | 64 | 97 | 109 => 4,
             _ => 1,
         }
@@ -67,8 +67,8 @@ impl Img {
         Some(match self.vkfmt {
             9 | 13 => 1,
             16 | 70 | 76 => 2,
-            37 | 41 | 43 | 44 | 50 | 64 | 98 | 100 | 129 | 130 => 4,
-            97 => 8,
+            37 | 41 | 43 | 44 | 50 | 64 | 83 | 98 | 100 | 129 | 130 => 4,
+            97 | 101 => 8,
             109 => 16,
             _ => return None,
         })
@@ -82,7 +82,13 @@ impl Img {
         let w32 = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
         let f = |x: f32| x.to_bits();
         let one = 1.0f32.to_bits();
-        let srgb = matches!(self.vkfmt, 43 | 50) || matches!(self.view_dxgi, 29 | 91);
+        // The hair resolve writes encoded bytes through an UNORM UAV of an
+        // sRGB image. The view determines conversion when the dump names it.
+        let srgb = match self.view_dxgi {
+            28 | 87 => false,
+            29 | 91 => true,
+            _ => matches!(self.vkfmt, 43 | 50),
+        };
         let unorm8 = |v: u8| {
             let c = f32::from(v) / 255.0;
             f(if srgb { srgb_to_linear(c) } else { c })
@@ -94,6 +100,8 @@ impl Img {
             }
             (98, 41) | (100, _) => [w32(0), 0, 0, one],
             (98, _) => [w32(0), 0, 0, 1],
+            (101, _) => [w32(0), w32(1), 0, 1],
+            (83, _) => [f(half(w32(0) as u16)), f(half((w32(0) >> 16) as u16)), 0, one],
             (130, _) => [w32(0), 0, 0, one],
             (129, _) => [f((w32(0) & 0xff_ffff) as f32 / 16_777_215.0), 0, 0, one],
             (37 | 43, _) => [unorm8(b[0]), unorm8(b[1]), unorm8(b[2]), f(f32::from(b[3]) / 255.0)],
@@ -263,4 +271,17 @@ impl Native<'_> {
         STORES.with(|s| s.borrow_mut().push((id, x, y, vals)));
         Ok(())
     }
+}
+
+#[test]
+fn hair_visibility_motion_and_albedo_views() {
+    let image = |vkfmt, view_dxgi, data| Img { w: 1, h: 1, vkfmt, view_dxgi, data };
+    let vis = image(101, 17, vec![1, 2, 3, 4, 5, 6, 7, 255]);
+    assert_eq!(vis.channels(), 2);
+    assert_eq!(vis.texel(0, 0), Some([0x04030201, 0xff070605, 0, 1]));
+    let motion = image(83, 34, vec![0, 0x3c, 0, 0xc0]);
+    assert_eq!(motion.channels(), 2);
+    assert_eq!(motion.texel(0, 0).unwrap().map(f32::from_bits), [1., -2., 0., 1.]);
+    let albedo = image(43, 28, vec![128, 0, 255, 6]);
+    assert_eq!(albedo.texel(0, 0).unwrap().map(f32::from_bits), [128. / 255., 0., 1., 6. / 255.]);
 }

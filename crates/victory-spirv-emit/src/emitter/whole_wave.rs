@@ -101,11 +101,20 @@ impl Emitter<'_> {
             let group = b.constant_u32(super::dpp::SUBGROUP);
             let uvec4 = b.vector(u32_, 4);
             let ballot = b.group_ballot(uvec4, group, mine);
-            // GroupOperation::Reduce = 0; both halves of a split wave64 where it can.
-            let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
-            let count = self.wave_count_total(b, count);
+            // A zero test only needs the bits, never their population count.
             let zero = b.constant_u32(0);
-            let none = b.iequal(bool_, count, zero);
+            let bits = if !self.ir.wave64 {
+                self.wave32_ballot(b, ballot).1
+            } else {
+                let own = b.composite_extract(u32_, ballot, 0);
+                let other = if self.split_wave() {
+                    self.wave_other_word(b, own).unwrap_or(zero)
+                } else {
+                    b.composite_extract(u32_, ballot, 1)
+                };
+                b.bitwise_or(u32_, own, other)
+            };
+            let none = b.iequal(bool_, bits, zero);
             // A helper invocation may be left out of a ballot; it enters with its own quad.
             let away = b.logical_not(bool_, mine);
             b.logical_and(bool_, none, away)

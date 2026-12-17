@@ -84,16 +84,45 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Whether the element is 8 bytes, from the format parts: 8-bit x n, 16-bit x 2n, packed 4.
-    fn element_is8(&mut self, b: &mut Builder, p: super::typed_format_conv::Parts) -> Id {
-        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
-        let two = b.constant_u32(2);
-        let packed = b.uge(bool_, p.cls, two);
-        let wide = b.shift_left(u32_, p.cnt, p.cls);
+    // Only 16x4 has a second word. The low nibble encodes class and count.
+    pub(super) fn element_is8(&self, b: &mut Builder, code: Id) -> Id {
+        let mask = b.constant_u32(15);
+        let layout = b.bitwise_and(self.types.u32_, code, mask);
+        let half4 = b.constant_u32(7);
+        b.iequal(self.types.bool_, layout, half4)
+    }
+
+    pub(super) fn typed_words(&mut self, b: &mut Builder, base: Id, aligned: Id, shift: Id, code: Id, n: usize) -> [Id; 2] {
+        let u32_ = self.types.u32_;
+        let w0 = self.load_dwords(b, base, aligned, 1);
+        let w0 = b.bitcast(u32_, w0);
+        let zero = b.constant_u32(0);
+        let w0 = b.shift_right_logical(u32_, w0, shift);
+        // Even in a 16x4 view, X and Y only need the first word.
+        if n <= 2 {
+            return [w0, zero];
+        }
+        let is8 = self.element_is8(b, code);
+        let w1_var = self.new_variable(b, u32_);
+        b.store(w1_var, zero);
+        self.flush_and_clear_ssa(b);
+        let (go, skip) = (b.reserve_label().label, b.reserve_label().label);
+        let (go_at, skip_at) = (b.at(go), b.at(skip));
+        b.selection_merge(skip_at, 0);
+        b.branch_conditional(is8, go_at, skip_at);
+        b.label(go);
+        self.block = go;
         let four = b.constant_u32(4);
-        let bytes = b.select(u32_, packed, four, wide);
-        let eight = b.constant_u32(8);
-        b.iequal(bool_, bytes, eight)
+        let next = b.iadd(u32_, aligned, four);
+        let w = self.load_dwords(b, base, next, 1);
+        let w = b.bitcast(u32_, w);
+        b.store(w1_var, w);
+        self.flush_and_clear_ssa(b);
+        b.branch(skip_at);
+        b.label(skip);
+        self.block = skip;
+        let w1 = b.load(u32_, w1_var);
+        [w0, w1]
     }
 
     /// Opens a helper `name(base, offset, [len], code, extra...) -> ret` and sets the bound.
@@ -132,30 +161,8 @@ impl Emitter<'_> {
         let (base, off, code) = (params[0], params[1], params[params.len() - 1]);
         let p = self.format_parts(b, code);
         let (aligned, shift) = self.dword_field(b, off);
-        let is8 = self.element_is8(b, p);
-        let w0 = self.load_dwords(b, base, aligned, 1);
-        let w0 = b.bitcast(u32_, w0);
+        let [w0, w1] = self.typed_words(b, base, aligned, shift, code, n);
         let zero = b.constant_u32(0);
-        let w1_var = self.new_variable(b, u32_);
-        b.store(w1_var, zero);
-        self.flush_and_clear_ssa(b);
-        let (go, skip) = (b.reserve_label().label, b.reserve_label().label);
-        let (go_at, skip_at) = (b.at(go), b.at(skip));
-        b.selection_merge(skip_at, 0);
-        b.branch_conditional(is8, go_at, skip_at);
-        b.label(go);
-        self.block = go;
-        let four = b.constant_u32(4);
-        let next = b.iadd(u32_, aligned, four);
-        let w = self.load_dwords(b, base, next, 1);
-        let w = b.bitcast(u32_, w);
-        b.store(w1_var, w);
-        self.flush_and_clear_ssa(b);
-        b.branch(skip_at);
-        b.label(skip);
-        self.block = skip;
-        let w1 = b.load(u32_, w1_var);
-        let w0 = b.shift_right_logical(u32_, w0, shift);
         let vals: Vec<Id> = (0..n).map(|k| self.call_typed_dec(b, k, code, [w0, w1])).collect();
         let mut out = vec![zero; 4];
         if !d16 {
@@ -192,7 +199,7 @@ impl Emitter<'_> {
         let raws = params[params.len() - m..].to_vec();
         let p = self.format_parts(b, code);
         let (aligned, shift) = self.dword_field(b, off);
-        let is8 = self.element_is8(b, p);
+        let is8 = (n > 2).then(|| self.element_is8(b, code));
         let (v, mk) = self.typed_store_fields(b, p, &raws, n, d16, shift);
         let _ = self.typed_store_rounds(b, base, (aligned, is8), v, mk);
         b.return_void();

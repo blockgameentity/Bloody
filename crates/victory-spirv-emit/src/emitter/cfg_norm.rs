@@ -174,6 +174,10 @@ impl NormCfg {
         }
         cfg.normalize_multi_exit_loops();
         cfg.clone_shared_terminators(&mut cloned_insts, clone_budget);
+        if level == super::structure::EARLY_JOIN {
+            cfg.unshare_setters();
+            return cfg;
+        }
         if !sink_first {
             cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
         }

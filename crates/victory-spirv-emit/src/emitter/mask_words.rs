@@ -121,8 +121,13 @@ impl MaskWords {
         let mut wants: Vec<(Site, Vec<Value>)> = Vec::new();
         for (bi, block) in ir.blocks.iter().enumerate() {
             for (ii, inst) in block.insts.iter().enumerate() {
-                let Fields::Sop { src, .. } = &inst.fields else { continue };
                 let name = inst.name();
+                let src = match &inst.fields {
+                    Fields::Sop { src, .. } => src.as_slice(),
+                    Fields::Valu(v) if name == "v_mbcnt_lo_u32_b32"
+                        || (ir.wave64 && name == "v_mbcnt_hi_u32_b32") => &v.src[..1],
+                    _ => continue,
+                };
                 let masks: Vec<(u8, Value)> = src
                     .iter()
                     .filter_map(scalar_code)
@@ -228,6 +233,16 @@ fn result_code(inst: &Inst, form: Form) -> Option<u8> {
 }
 
 impl Emitter<'_> {
+    /// Entry EXEC in compute contains every invocation that exists. In a
+    /// short last wave every lane below the current one still exists. Only
+    /// the matching word of EXEC can therefore be treated as all ones.
+    pub(crate) fn entry_prefix(&self, inst: &Inst, operand: Operand, high: bool) -> bool {
+        let reg = Reg::S(EXEC + u8::from(high));
+        self.program.stage == victory_shader::native::HwStage::Cs
+            && matches!(operand, Operand::Scalar { code, .. } if Reg::S(code) == reg)
+            && inst.read(reg).is_some_and(|v| self.ir.inputs.contains(&(reg, v)))
+    }
+
     /// Plans the words, with the reads balloted where they stand at the exact plan's uniform points.
     pub(crate) fn plan_mask_words(&mut self) {
         let sites = std::env::var_os("VICTORY_BCNT_SITE").is_none_or(|v| v != "0")
@@ -305,11 +320,13 @@ impl Emitter<'_> {
         let group = b.constant_u32(super::dpp::SUBGROUP);
         let uvec4 = b.vector(u32_, 4);
         let ballot = b.group_ballot(uvec4, group, bit);
-        let own = b.composite_extract(u32_, ballot, 0);
         let zero = b.constant_u32(0);
-        let (lo, hi) = if !self.ir.wave64 {
-            (own, zero)
-        } else if !self.split_wave() {
+        if !self.ir.wave64 {
+            let (_, word) = self.wave32_ballot(b, ballot);
+            return (b.bitcast(i32_, word), b.constant_i32(0));
+        }
+        let own = b.composite_extract(u32_, ballot, 0);
+        let (lo, hi) = if !self.split_wave() {
             (own, b.composite_extract(u32_, ballot, 1))
         } else {
             // This subgroup is one half of the console's wave.
@@ -404,6 +421,24 @@ impl Emitter<'_> {
         let here = self.mask_words.here.contains(&site);
         if let Some(codes) = self.mask_words.uses.get(&site).cloned() {
             for code in codes {
+                if let Fields::Valu(v) = &inst.fields {
+                    let high = inst.name() == "v_mbcnt_hi_u32_b32";
+                    if self.entry_prefix(inst, v.src[0], high) {
+                        continue;
+                    }
+                    // HI contributes zero below lane 32. Every lane that
+                    // uses its ballot is in the upper subgroup already.
+                    if high && code == EXEC + 1 && self.host_lanes == 32 && self.ir.wave64 {
+                        let bit = self.own_bit(b, Reg::S(EXEC));
+                        let group = b.constant_u32(super::dpp::SUBGROUP);
+                        let vec = b.vector(self.types.u32_, 4);
+                        let ballot = b.group_ballot(vec, group, bit);
+                        let own = b.composite_extract(self.types.u32_, ballot, 0);
+                        let word = b.bitcast(self.types.i32_, own);
+                        self.mask_words.over.push((Reg::S(code), word));
+                        continue;
+                    }
+                }
                 // A dword read on its own may be the high one of its pair.
                 let value = inst.read(Reg::S(code));
                 let high = value.is_some_and(|v| !self.st.masks.contains_key(&v));

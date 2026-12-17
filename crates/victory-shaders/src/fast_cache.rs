@@ -77,7 +77,7 @@ const PROBE_VARS: &[&str] = &[
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
     // `0`: an SGPR lane read stays guarded (`scalar_uniform.rs`); per-lane skips of whole-wave regions (`whole_wave.rs`).
-    "VICTORY_SGPR_UNIFORM", "VICTORY_WHOLE_WAVE_SKIP",
+    "VICTORY_SGPR_UNIFORM", "VICTORY_WHOLE_WAVE_SKIP", "VICTORY_WAVE_BRANCHES",
     // `0`: `v_mov vN, sK` + `v_readfirstlane` is a shuffle again (`emitter/readfirst_mov.rs`); `1`: loop-limit hit counter (`emitter/loop_count.rs`).
     "VICTORY_READFIRST_MOV", "VICTORY_LOOP_LIMIT_COUNT",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).

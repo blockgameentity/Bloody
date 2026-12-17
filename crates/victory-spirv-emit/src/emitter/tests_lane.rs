@@ -221,10 +221,9 @@ fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
 
 /// `v_mbcnt_lo_u32_b32 v0, -1, 0` + `v_mbcnt_hi_u32_b32 v0, -1, v0` in a
 /// wave64 compute shader uses `LocalInvocationIndex & 63` (not 32-lane
-/// `SubgroupLocalInvocationId`), while non-`-1` mask arguments emit
-/// `OpGroupNonUniformBallot` + `OpGroupNonUniformBallotBitCount`.
+/// `SubgroupLocalInvocationId`), while packed mask dwords use local bit counts.
 #[test]
-fn v_mbcnt_handles_lane_id_idiom_and_ballot_prefix_count() {
+fn v_mbcnt_handles_lane_id_idiom_and_packed_prefix_count() {
     // 1. Lane-ID idiom: v_mbcnt_lo v0, -1, 0; v_mbcnt_hi v0, -1, v0
     let mut lane_words = Vec::new();
     lane_words.extend(vop3(0x365, 0, [193, 128, 0])); // v_mbcnt_lo_u32_b32 v0, -1, 0
@@ -246,8 +245,8 @@ fn v_mbcnt_handles_lane_id_idiom_and_ballot_prefix_count() {
     ballot_words.extend(vop3(0x366, 0, [5, V0, 0])); // v_mbcnt_hi_u32_b32 v0, s5, v0
     ballot_words.push(0xBF81_0000);
     let module = compute_module(&ballot_words, 4);
-    assert_eq!(count(&module, Op::GroupNonUniformBallot), 1);
-    assert_eq!(count(&module, Op::GroupNonUniformBallotBitCount), 1);
+    assert_eq!(count(&module, Op::GroupNonUniformBallot), 0);
+    assert_eq!(count(&module, Op::BitCount), 2);
 }
 
 /// Mesh shader inputs seed `v5 = gl_WorkGroupID.x * threads` and `s3` bits

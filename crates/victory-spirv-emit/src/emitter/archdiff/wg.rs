@@ -143,6 +143,11 @@ fn threads(program: &NativeProgram) -> Option<[u32; 3]> {
     }
 }
 
+thread_local! {
+    // Exercise two guest wave32s in one physical subgroup.
+    pub(super) static WIDE_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Runs `program`'s workgroup for `seed` on a host of `host`-lane subgroups (32 or 64).
 pub fn compare(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<Reg>>) -> WgVerdict {
     silence_panics();
@@ -275,7 +280,7 @@ pub(super) fn compare_translated(
         // must not overwrite the whole program's module.
         let _ = std::fs::write(format!("{dir}/wg-{host}-{}-{}.spv", program.code.len(), module.len()), &module);
     }
-    let subgroup = host.min(width as u32);
+    let subgroup = if WIDE_HOST.get() { host } else { host.min(width as u32) };
     let invocations: Vec<Vec<(u32, Val)>> = (0..total as u32).map(|i| group::builtins(i, t, s.group, subgroup)).collect();
     let mut hooks = SimHooks { mem: Mem::new(seed, Side::Stamped, s.windows.clone()), block: s.block.clone(), lane: 0, sync: None };
     hooks.block[62] = GUARD_HEADER;
@@ -284,8 +289,8 @@ pub(super) fn compare_translated(
     // `ARCHDIFF_POISON=<seed>`: variables read before any store hold random bits per host subgroup.
     let poison: Option<u64> = std::env::var("ARCHDIFF_POISON").ok().and_then(|v| v.parse().ok());
     let g = catch_unwind(AssertUnwindSafe(|| match poison {
-        Some(s) => crate::emitter::sim::with_poison(s, || group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width), &mut hooks)),
-        None => group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width), &mut hooks),
+        Some(s) => crate::emitter::sim::with_poison(s, || group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width.max(subgroup as usize)), &mut hooks)),
+        None => group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width.max(subgroup as usize)), &mut hooks),
     }))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
 

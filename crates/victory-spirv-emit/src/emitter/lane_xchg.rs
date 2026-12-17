@@ -57,6 +57,8 @@ pub(crate) struct LaneXchg {
     pub(crate) var: Option<Id>,
     /// The word the next `v_readlane_b32` arm returns, made at its uniform point.
     pub(crate) pending: Option<Id>,
+    /// Adjacent first-lane reads published together in one exact exchange.
+    pub(crate) first_words: Vec<((usize, usize), Id)>,
     /// Barrier exchange at uniform points (`VICTORY_LANE_XCHG=1`).
     pub(crate) barrier: bool,
     /// The bounded rendezvous of the console wave's halves anywhere else
@@ -64,7 +66,7 @@ pub(crate) struct LaneXchg {
     pub(crate) spin: bool,
     /// Per-wave arrival counters, indexed like `var`.
     pub(crate) counters: Option<Id>,
-    /// A second word per invocation (the other half of an exchange's pair).
+    /// Second word for the bounded rendezvous. Exact exchanges use only `var`.
     pub(crate) aux: Option<Id>,
     /// This invocation's count of exchanges made.
     pub(crate) phase: Option<Id>,
@@ -159,6 +161,7 @@ impl LaneXchg {
             uniform,
             var: None,
             pending: None,
+            first_words: Vec::new(),
             barrier,
             spin,
             counters: None,
@@ -182,10 +185,6 @@ impl LaneXchg {
             let words = if self.exact && self.banks { size * 2 } else { size };
             let arr = module.builder().array(u32_ty, words);
             self.var = Some(module.global(arr, StorageClass::Workgroup).id);
-            if self.exact {
-                let arr = module.builder().array(u32_ty, words);
-                self.aux = Some(module.global(arr, StorageClass::Workgroup).id);
-            }
             if self.spin {
                 let arr = module.builder().array(u32_ty, size);
                 self.counters = Some(module.global(arr, StorageClass::Workgroup).id);

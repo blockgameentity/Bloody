@@ -220,13 +220,13 @@ pub fn emit(
     emit_with(program, p, st, io, res, false)
 }
 
-use crate::emitter::structure::SINK_FIRST;
+use crate::emitter::structure::{EARLY_JOIN, EARLY_JOIN_SPLIT, SINK_FIRST};
 
 /// A very large graph already exceeds level zero's node cap. Route shared
 /// tails directly before paying for up to 64 full graph rebuilds to clone
 /// individual arms. All standard plans remain available if validation fails.
 fn nesting_order(blocks: usize) -> &'static [u8] {
-    if blocks >= 8192 { &[SINK_FIRST, 0, 1, 2] } else { &[0, 1, 2] }
+    if blocks >= 8192 { &[SINK_FIRST, 0, 1, 2] } else { &[0, 1, 2, EARLY_JOIN_SPLIT, EARLY_JOIN] }
 }
 
 /// [`emit`], optionally forcing the state machine.
@@ -257,7 +257,7 @@ pub fn emit_with(
         for &level in nesting_order(p.blocks.len()) {
             match nested(program, p, st, io, res, level) {
                 Ok(done) => return Ok(done),
-                Err(Err(_)) if level == SINK_FIRST => continue,
+                Err(Err(_)) if matches!(level, SINK_FIRST | EARLY_JOIN | EARLY_JOIN_SPLIT) => continue,
                 Err(Err(e)) => return Err(e),
                 Err(Ok(why)) => last = why,
             }
@@ -539,7 +539,7 @@ fn registers_once(
 }
 
 /// Which shape `emit` gives a program: `Some(level)` for the structured
-/// retry level that succeeded (0 = default nesting, 2 = loop-exit routing, 3 = sink first),
+/// retry level that succeeded (0 = default nesting, 2 = loop-exit routing, 3 = sink first, 4 and 5 = early joins),
 /// `None` for the per-lane state machine. A census tool, not a hot path.
 pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
     let p = victory_shader::spill::build(program)?;
@@ -553,7 +553,7 @@ pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
     for &level in nesting_order(p.blocks.len()) {
         match nested(program, &p, &st, &io, &res, level) {
             Ok(_) => return Ok(Some(level)),
-            Err(Err(_)) if level == SINK_FIRST => continue,
+            Err(Err(_)) if matches!(level, SINK_FIRST | EARLY_JOIN | EARLY_JOIN_SPLIT) => continue,
             Err(Err(e)) => return Err(e),
             Err(Ok(_)) => {}
         }

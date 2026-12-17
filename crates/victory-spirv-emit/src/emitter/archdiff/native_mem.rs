@@ -161,6 +161,7 @@ impl Native<'_> {
                 }
                 Ok(true)
             }
+            Fields::Buffer { .. } if name.contains("_format_d16_") && super::knobs::half4_views() => self.half4(name, f).map(|()| true),
             Fields::Buffer { .. } if name.starts_with("buffer_atomic_") => self.buffer_atomic(name, f),
             Fields::Buffer { data: Some(Operand::Vector { reg: d, .. }), lds: false, tfe: false, .. }
                 if name.contains("load_format_d16_") =>
@@ -177,6 +178,11 @@ impl Native<'_> {
                 }
                 Ok(true)
             }
+            Fields::Buffer { rsrc: Operand::Scalar { code, .. }, .. }
+                if name.starts_with("buffer_load_format_") && (self.wave.sgpr[usize::from(*code) + 3] >> 12) & 127 == 27 =>
+            {
+                self.typed_load(name, f).map(|()| true)
+            }
             Fields::Buffer { .. } if name.starts_with("tbuffer_load_format_") => self.typed_load(name, f).map(|()| true),
             Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, lds, tfe, .. }
                 if name.starts_with("buffer_load_dword") || sub_load(name).is_some() || name.starts_with("buffer_store_dword") || (format.is_none() && (name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_"))) =>
@@ -189,7 +195,12 @@ impl Native<'_> {
                 else {
                     return Err(format!("ref: operands of {name}"));
                 };
-                let sub = sub_load(name);
+                // V# FORMAT bits 12..18. R16_UINT returns a zero-extended halfword.
+                let sub = if name == "buffer_load_format_x" && (self.wave.sgpr[usize::from(*r) + 3] >> 12) & 127 == 11 {
+                    Some((2, false))
+                } else {
+                    sub_load(name)
+                };
                 let n = if sub.is_some() { 1 } else { width(name).ok_or_else(|| format!("ref: {name}"))? };
                 let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
                 let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;
@@ -309,5 +320,49 @@ impl Native<'_> {
             }
             _ => Ok(false),
         }
+    }
+
+    /// `buffer_{load,store}_format_d16_<channels>` of a four-half element (`knobs::half4_views`): no
+    /// conversion, each channel one half of the register pair.
+    fn half4(&mut self, name: &str, f: &Fields) -> Result<(), String> {
+        let Fields::Buffer { data: Some(Operand::Vector { reg: d, .. }), addr, rsrc: Operand::Scalar { code: r, .. }, soffset, offset, offen, idxen, .. } = f else {
+            return Err(format!("ref: operands of {name}"));
+        };
+        let n = name.rsplit('_').next().map_or(0, str::len) as u64;
+        let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
+        let words = [w(0), w(1), w(2), w(3)];
+        let base = u64::from(words[0]) | u64::from(words[1] & 0xffff) << 32;
+        let stride = u64::from(words[1] >> 16 & 0x3fff);
+        let vaddr = if let Operand::Vector { reg, .. } = addr { *reg } else { 0 };
+        let vg = |k: u8| u64::from(self.wave.vgpr[(vaddr + k) as usize][self.lane]);
+        let (index, voff) = match (*idxen, *offen) {
+            (true, true) => (vg(0), vg(1)),
+            (true, false) => (vg(0), 0),
+            (false, true) => (0, vg(0)),
+            (false, false) => (0, 0),
+        };
+        let soff = if matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128)) { 0 } else { u64::from(self.read(soffset)?) };
+        let inside = range_mask(words, index, voff + u64::from(*offset), self.lane, 2, 0, true) != 0;
+        // The fake bases carry the stamp's magic in their low dword and are 2 bytes off a dword: the
+        // translation works in whole dwords from the base's own, which real tensors start on.
+        let at = buffer_at(base & !3, index * stride + voff + u64::from(*offset) + soff);
+        self.tainting = self.mem.in_window(at);
+        if !self.lane_on() {
+            return Ok(());
+        }
+        let reg = |k: u64| Operand::Vector { reg: d + (k / 2) as u8, dwords: 1 };
+        if name.starts_with("buffer_store") {
+            for k in (0..n).filter(|_| inside) {
+                let half = self.read(&reg(k))? >> (16 * (k % 2)) & 0xffff;
+                self.mem.write(at + 2 * k, 2, u64::from(half));
+            }
+            return Ok(());
+        }
+        for k in (0..n).step_by(2) {
+            let half = |j: u64| if inside && j < n { self.mem.read(at + 2 * j, 2) as u32 } else { 0 };
+            let word = half(k) | half(k + 1) << 16;
+            self.write32(&reg(k), word)?;
+        }
+        Ok(())
     }
 }

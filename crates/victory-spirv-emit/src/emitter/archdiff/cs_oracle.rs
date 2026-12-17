@@ -13,9 +13,11 @@
 //!   with `at-*/images`); `<hash>` is the program's content hash prefix.
 //! * `ARCHDIFF_CS_FRAME_DUMP=<frame-dump.txt>` (default `<dir>/../frame-dump.txt`, `<dir>/frame-dump.txt`):
 //!   the `[VIEWS]` block of the program says which `.bin` is which slot (and image slots' keys).
+//! * `ARCHDIFF_CS_BLOCK=6` selects the printed [VIEWS] block number (default first matching dispatch).
 //! * `ARCHDIFF_CS_VIEWS=<bin dir>` (default `<dir>/../views`, `<dir>/views`).
 //! * `ARCHDIFF_CS_GROUPS=1,2,3` or `scan:<n>:<max>` (n groups spread over `0..max`; default `scan:48:20000`).
 //! * `ARCHDIFF_CS_TABLES=4,5` (the SGPRs of table 0 / 1; table 1 is also found through `s_mov sN, s5`).
+//! * `ARCHDIFF_CS_CONSTANTS=0,0` supplies decimal root words in layout order when absent from the dump.
 //! * `ARCHDIFF_CS_SHOW=<n>` mismatches printed per target (default 6).
 //! * `ARCHDIFF_STEPS` bounds one wave (default 3,000,000).
 //!
@@ -152,13 +154,51 @@ fn cs_oracle() {
     let label = &e.hash[..e.hash.len().min(16)];
     let images: Vec<_> = tl_dump::images_dir(&root).map(|d| tl_dump::parse_images(&d)).unwrap_or_default();
     let own: Vec<_> = images.iter().filter(|i| i.label.starts_with(label)).collect();
-    let keys = parse_frame_image_keys(&frame_dump, label);
-    let buffers = parse_frame_views(&frame_dump, label, &views);
+    let number = std::env::var("ARCHDIFF_CS_BLOCK").ok().map(|n| n.parse::<u32>().expect("block number"));
+    let text = std::fs::read_to_string(&frame_dump).unwrap_or_default();
+    let selected = super::cs_views::block(&text, label, number);
+    assert!(number.is_none() || selected.is_some(), "no block {number:?} for {label} in {}", frame_dump.display());
+    let keys = parse_frame_image_keys(selected.unwrap_or_default());
+    let buffers = parse_frame_views(selected.unwrap_or_default(), &views);
     println!("dump: {} images ({} of this program), {} buffer views, {} image keys ({} / {})", images.len(), own.len(), buffers.len(), keys.len(), frame_dump.display(), views.display());
 
     let p = ir::build(&code, e.program.wave64, e.program.vgprs).expect("ir");
     let io = io::raise(&p, &e.program).expect("io");
-    let s = setup(&e.program, &p, &io, env("ARCHDIFF_SEED", 7u64), 0).expect("setup");
+    let mut s = setup(&e.program, &p, &io, env("ARCHDIFF_SEED", 7u64), 0).expect("setup");
+    let mut regs = Vec::new();
+    for param in &e.program.layout {
+        if param.root == victory_shader::native::RootType::Constants {
+            let first = usize::from(param.user_data);
+            for r in first..first + param.sgprs.min(64) as usize {
+                if !regs.contains(&r) {
+                    regs.push(r);
+                }
+            }
+        }
+    }
+    if let Ok(spec) = std::env::var("ARCHDIFF_CS_CONSTANTS") {
+        let words: Vec<u32> = spec.split(',').map(|v| v.trim().parse().expect("decimal constant")).collect();
+        assert_eq!(regs.len(), words.len(), "root constants for {regs:?}");
+        for (&r, word) in regs.iter().zip(words) {
+            s.wave.sgpr[r] = word;
+        }
+        println!("root constants s{regs:?} supplied: {spec}");
+    } else if !regs.is_empty() {
+        let captured = selected.and_then(super::cs_views::slot1);
+        for param in &e.program.layout {
+            if param.root != victory_shader::native::RootType::Constants {
+                continue;
+            }
+            let first = usize::from(param.user_data);
+            let count = param.sgprs.min(64) as usize;
+            if param.slot == 1 && let Some(words) = captured.as_ref().and_then(|v| v.get(..count)) {
+                s.wave.sgpr[first..first + count].copy_from_slice(words);
+                println!("root constants slot1 captured: {words:?}");
+            } else {
+                println!("WARNING: root constants slot{} are seeded, not captured", param.slot);
+            }
+        }
+    }
     let table_base = |r: u32| u64::from(s.wave.sgpr[tables[r as usize] as usize]);
 
     // `ARCHDIFF_CS_PATCH=t1+0xc0:0=32,t1+0x100:0=0`: dumped words to set (counters a dump caught after
@@ -184,11 +224,15 @@ fn cs_oracle() {
         let kinds = u.kinds.iter().cloned().collect::<Vec<_>>().join(", ");
         let desc_at = table_base(*rt) + u64::from(*off);
         let name = format!("t{rt}+{off:#x}");
-        let is_image = u.kinds.iter().any(|k| k.starts_with("image")) && !u.kinds.iter().any(|k| k.contains("buffer_"));
+        // Reused SGPRs can leave both image and buffer uses in the linear
+        // census. The actual table identifies the hair colour LUT at +0x400.
+        let is_image = keys.contains_key(&(*rt, *off))
+            || (u.kinds.iter().any(|k| k.starts_with("image")) && !u.kinds.iter().any(|k| k.contains("buffer_")));
         if is_image {
             let by_slot = own.iter().rev().find(|i| i.root == *rt && i.slot == slot && i.raw.exists());
             let by_key = || keys.get(&(*rt, *off)).and_then(|k| own.iter().rev().chain(images.iter().rev().filter(|i| !i.label.starts_with(label)).collect::<Vec<_>>().iter()).find(|i| i.key == *k && i.raw.exists()).copied());
-            match by_slot.copied().or_else(by_key) {
+            let image = if number.is_some() { by_key() } else { by_slot.copied().or_else(by_key) };
+            match image {
                 Some(i) => {
                     let id = 0x1000 + model.len() as u32;
                     model.insert(id, Img { w: i.w, h: i.h, vkfmt: i.vkfmt, view_dxgi: i.view_dxgi, data: std::fs::read(&i.raw).unwrap_or_default() });
@@ -221,10 +265,14 @@ fn cs_oracle() {
                     // A typed access (`buffer_load_format_x`: R32 = 4 bytes, `..xyzw` = 16) takes its element size
                     // from the V#; the dump's stride word is the host stamp's (junk for those views).
                     let typed = u.kinds.iter().filter_map(|k| k.split("_format_").nth(1).map(|c| 4 * c.split(' ').next().map_or(1, str::len) as u32)).max();
-                    let stride_w = typed.unwrap_or(b.stride);
+                    // The blendshape index SRV is R16_UINT (stamp code 52). Its
+                    // single result occupies a VGPR but only two bytes in memory.
+                    let r16 = typed.is_some() && b.stride == 0x4300_0002;
+                    let stride_w = if r16 { 2 } else { typed.unwrap_or(b.stride) };
                     let structured = !u.raw_cb && (idx || b.stride >= 8) && (1..=0x3fff).contains(&stride_w) && (typed.is_some() || b.full % u64::from(stride_w) == 0);
                     let (stride, records, oob) = if structured { (stride_w, (b.full / u64::from(stride_w)) as u32, 1) } else { (0, b.full.min(u64::from(u32::MAX)) as u32, 3) };
-                    let w = [start as u32, (start >> 32) as u32 & 0xffff | stride << 16, records, victory_isa_ref::buffer::Vsharp::with_oob(0x0002_4fac, oob)];
+                    let word3 = if r16 { (11 << 12) | 0xfac } else { 0x0002_4fac };
+                    let w = [start as u32, (start >> 32) as u32 & 0xffff | stride << 16, records, victory_isa_ref::buffer::Vsharp::with_oob(word3, oob)];
                     for (k, x) in w.iter().enumerate() {
                         backing.desc.insert(desc_at + 4 * k as u64, *x);
                     }
@@ -310,7 +358,7 @@ fn cs_oracle() {
                 image_tally.entry(format!("{n} (no dumped image)")).or_default().stores += 1;
                 continue;
             };
-            let floats = matches!(vk, 9 | 16 | 70 | 76 | 97 | 37 | 43 | 44 | 50);
+            let floats = matches!(vk, 9 | 16 | 70 | 76 | 83 | 97 | 37 | 43 | 44 | 50);
             let k = ch.min(vals.len()).max(1);
             // Float views give the texel as the f32 a load returns; compare as f32 bits of the stored word.
             image_tally.entry(n.clone()).or_default().add(format!("g{g} ({x},{y})"), &vals[..k], &texel[..k], floats, show);

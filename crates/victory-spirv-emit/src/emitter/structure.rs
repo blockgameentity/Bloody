@@ -37,6 +37,11 @@ use super::cfg_norm::{NormCfg, NormKind};
 /// plans remain available if a large graph needs the clones to validate.
 pub(crate) const SINK_FIRST: u8 = 3;
 
+/// A final retry for branches with early exits. The paths which continue
+/// often meet before the common postdominator, or have no postdominator.
+pub(crate) const EARLY_JOIN: u8 = 4;
+/// Same join rule after cross-arm splitting and sinking shared tails.
+pub(crate) const EARLY_JOIN_SPLIT: u8 = 5;
 mod order;
 use order::compute_emit_order;
 
@@ -294,6 +299,30 @@ impl Structured {
             }
         }
 
+        if matches!(level, EARLY_JOIN | EARLY_JOIN_SPLIT) {
+            // With maximal reconvergence, every multi-predecessor block
+            // needs a structural role. A selection with a returning arm can
+            // have a real join even when that join does not postdominate it.
+            // Only choose an unambiguous join in the same natural loop.
+            let mut candidates = vec![None; n];
+            for t in 1..n {
+                if !reachable[t] || preds[t].len() < 2 || loop_bodies.contains_key(&t) {
+                    continue;
+                }
+                let h = idom[t];
+                if h >= n || succs[h].len() != 2 || innermost_loop[t] != innermost_loop[h] {
+                    continue;
+                }
+                let candidate = &mut candidates[h];
+                *candidate = Some(if candidate.is_some() { usize::MAX } else { t });
+            }
+            for (h, target) in candidates.into_iter().enumerate() {
+                if let Some(t) = target.filter(|&t| t < n) {
+                    sel_logical.insert(h, Some(t));
+                }
+            }
+        }
+
         // Assign effective merges outermost-first; shared/non-dominated joins
         // receive chained trampolines.
         let mut all_constructs: Vec<(Construct, Option<usize>)> = Vec::new();
@@ -547,4 +576,3 @@ impl Structured {
             .is_some_and(|lp| lp.body.contains(&from))
     }
 }
-

@@ -72,7 +72,29 @@ impl<'a> Emitter<'a> {
         let zero = b.constant_i32(0);
         let nonzero = b.inotequal(self.types.bool_, index, zero);
         let exact = b.logical_and(self.types.bool_, nonzero, tag_ok);
-        self.flush_and_clear_ssa(b);
+        // Both aliases produce the same physical VGPR range. Carry the
+        // dominating cache into each arm and join only the returned words.
+        // Leave atomics, queries and zero-mask encodings on the conservative
+        // path (their effective result width can differ from the IR writes).
+        let name = inst.name();
+        let forward = matches!(inst.fields, victory_shader::gfx10::Fields::Image { dmask: 1..=15, .. })
+            && ["image_sample", "image_gather4", "image_load", "image_store"]
+                .iter().any(|prefix| name.starts_with(prefix))
+            && inst.writes.iter().all(|(r, _)| matches!(r, victory_shader::ir::Reg::V(_)));
+        let saved = forward.then(|| self.ssa_cache.save());
+        if !forward {
+            self.flush_and_clear_ssa(b);
+        }
+        let finish = |s: &mut Self, b: &mut Builder| {
+            if let Some(saved) = &saved {
+                let words: Vec<_> = inst.writes.iter().map(|&(r, _)| s.load_reg_i32(b, r)).collect();
+                s.ssa_cache.restore(saved);
+                words
+            } else {
+                s.flush_and_clear_ssa(b);
+                Vec::new()
+            }
+        };
         let ext_lbl = b.reserve_label().label;
         let plain_lbl = b.reserve_label().label;
         let merge_lbl = b.reserve_label().label;
@@ -83,17 +105,23 @@ impl<'a> Emitter<'a> {
         b.label(ext_lbl);
         self.block = ext_lbl;
         body(self, b, ext)?;
-        self.flush_and_clear_ssa(b);
+        let left = finish(self, b);
+        let left_end = b.at(b.current_label().expect("exact image alias"));
         b.branch(merge_at);
 
         b.label(plain_lbl);
         self.block = plain_lbl;
         body(self, b, other)?;
-        self.flush_and_clear_ssa(b);
+        let right = finish(self, b);
+        let right_end = b.at(b.current_label().expect("fallback image alias"));
         b.branch(merge_at);
 
         b.label(merge_lbl);
         self.block = merge_lbl;
+        for (&(reg, _), (a, c)) in inst.writes.iter().zip(left.into_iter().zip(right)) {
+            let value = b.phi(self.types.i32_, &[(a, left_end), (c, right_end)]);
+            self.store_i32(b, reg, value);
+        }
         Ok(())
     }
 

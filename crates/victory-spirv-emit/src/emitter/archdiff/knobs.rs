@@ -26,6 +26,11 @@
 //! `cargo nextest run -p victory-spirv-emit wg_explain --no-capture`; `ARCHDIFF_CUT=3632 ARCHDIFF_LIVE=V14,V11,V16,V9
 //! ARCHDIFF_SHOW=1` prints the four export sources, native against translated.
 
+//!
+//! `ARCHDIFF_HALF4=1`: every view is a `Buffer<float16_t4>` (`R16G16B16A16_FLOAT`, 8-byte elements):
+//! the tensors of the title's GPU networks (`compute_graph_ops`, the ped heads' blendshapes), whose
+//! `buffer_{load,store}_format_d16_*` the reference then runs (`native_mem.rs::half4`).
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -36,6 +41,15 @@ thread_local! {
     /// Bytes laid over memory (by address) on both sides, after the program's own stores.
     pub(super) static BYTES: RefCell<BTreeMap<u64, u8>> = const { RefCell::new(BTreeMap::new()) };
 }
+
+/// `ARCHDIFF_HALF4=1` (module doc).
+pub(super) fn half4_views() -> bool {
+    std::env::var_os("ARCHDIFF_HALF4").is_some()
+}
+
+/// The stamp's `+24` word of such a view: stride 8 and the format code of four 16-bit floats
+/// (`tests_typed_format.rs`: `(channels - 1) | class << 2 | kind << 4`, low nibble at bit 28, rest at 24).
+pub(super) const HALF4_STAMP: u32 = 8 | (3 | 1 << 2) << 28 | 5 << 24;
 
 /// One value: a float, or `0x` bits.
 pub(super) fn value(x: &str) -> Option<u32> {

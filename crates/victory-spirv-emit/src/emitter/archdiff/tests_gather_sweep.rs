@@ -119,3 +119,29 @@ fn sample_offset_sweep() {
     }
     assert_eq!(totals, (4, 31, 31));
 }
+
+/// Ray marching through a light volume is independent of the BVH builder.
+/// Check all permutations before changing the RT-off dispatch policy.
+#[test]
+#[ignore = "reads the title's shader archive"]
+fn local_light_march_sweep() {
+    let data = archive::open().expect("title archive");
+    let mut seen = std::collections::BTreeSet::new();
+    for record in sgd5::records(&data) {
+        let Some(name) = record.name else {continue};
+        if !name.contains("CS_GatherRaymarchedLocalLights") {continue}
+        let bytes = record.unpack().expect("light shader");
+        let hash = archive::hash16(&bytes);
+        if !seen.insert(hash.clone()) {continue}
+        let c = Container::parse(&bytes).unwrap();
+        let programs = native_programs(c.part(FourCC::DXIL).unwrap().data).unwrap();
+        let cs = programs.iter().find(|p| p.stage == HwStage::Cs).expect("compute shader");
+        let code = victory_shader::gfx10::decode(&cs.code).unwrap();
+        assert!(!code.iter().any(|i|i.name().is_some_and(|op|op.starts_with("image_bvh"))),"{name}");
+        let module = victory_shader::emit::with_program(&hash, || crate::driver::translate_program(cs))
+            .unwrap_or_else(|e|panic!("{hash} {name}: {e}")).spirv;
+        assert_eq!(crate::validate::validate(&module),crate::validate::Validity::Valid,"{name}");
+        println!("{hash} {name} {} instructions {} bytes",code.len(),module.len());
+    }
+    assert_eq!(seen.len(),33);
+}

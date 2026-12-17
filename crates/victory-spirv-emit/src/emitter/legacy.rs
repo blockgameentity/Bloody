@@ -14,12 +14,28 @@ use super::Emitter;
 use crate::Error;
 
 impl<'a> Emitter<'a> {
-    fn lift_for(&self, inst: &Inst, v: &Valu) -> Lift {
+    fn lift_for(&self, inst: &Inst, v: &Valu) -> (Lift, [u8; 2]) {
         let (a, c) = (self.facts.operand(inst, v, 0), self.facts.operand(inst, v, 1));
-        if !finite::wide() {
-            return finite::assume(finite::lift_of(a, c));
+        let lift = if finite::wide() {
+            finite::lift_wide(a, c, same_source(inst, v))
+        } else {
+            finite::lift_of(a, c)
+        };
+        (finite::assume(lift), [a, c])
+    }
+
+    // Only operands that can flush to zero need a comparison. This also
+    // covers dynamic values proved nonzero, including infinity and NaN.
+    fn zero_factor(&mut self, b: &mut Builder, a: Id, c: Id, facts: [u8; 2]) -> Id {
+        if facts[0] & finite::NZN != 0 {
+            return self.flushed_zero(b, c);
         }
-        finite::assume(finite::lift_wide(a, c, same_source(inst, v)))
+        if facts[1] & finite::NZN != 0 || a == c {
+            return self.flushed_zero(b, a);
+        }
+        let x = self.flushed_zero(b, a);
+        let y = self.flushed_zero(b, c);
+        b.logical_or(self.types.bool_, x, y)
     }
 
     /// `x + 0.0`, which maps `-0.0` to `+0.0` and leaves every other value.
@@ -55,20 +71,17 @@ impl<'a> Emitter<'a> {
         let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
         let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
         finite::count(0);
-        let lift = self.lift_for(inst, v);
-        let out = self.legacy_product(b, a, c, lift);
+        let (lift, facts) = self.lift_for(inst, v);
+        let out = self.legacy_product(b, a, c, lift, facts);
         self.output_modifier(b, out, v)
     }
 
     /// The DX9 product of `a` and `c` (`+0.0` when either is zero), by what `finite` proved.
-    fn legacy_product(&mut self, b: &mut Builder, a: Id, c: Id, lift: Lift) -> Id {
+    fn legacy_product(&mut self, b: &mut Builder, a: Id, c: Id, lift: Lift, facts: [u8; 2]) -> Id {
         let f32_ = self.types.f32_;
-        let bool_ = self.types.bool_;
         if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            let a_zero = self.flushed_zero(b, a);
-            let c_zero = self.flushed_zero(b, c);
-            let zero_prod = b.logical_or(bool_, a_zero, c_zero);
+            let zero_prod = self.zero_factor(b, a, c, facts);
             let product = b.fmul(f32_, a, c);
             b.select(f32_, zero_prod, zero, product)
         } else {
@@ -84,7 +97,6 @@ impl<'a> Emitter<'a> {
     /// fused, `VICTORY_MAD_UNFUSED`); with `=0`, `a * c + d` fused, `0 + d` when a factor is zero.
     pub(super) fn legacy_mad(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
-        let bool_ = self.types.bool_;
         let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
         let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
         let d = match v.src.get(2).copied() {
@@ -92,9 +104,9 @@ impl<'a> Emitter<'a> {
             None => b.constant_f32(0.0),
         };
         finite::count(2);
-        let lift = self.lift_for(inst, v);
+        let (lift, facts) = self.lift_for(inst, v);
         if super::mad_unfused::enabled() {
-            let product = self.legacy_product(b, a, c, lift);
+            let product = self.legacy_product(b, a, c, lift, facts);
             if lift != Lift::No {
                 finite::count(3);
             }
@@ -103,9 +115,7 @@ impl<'a> Emitter<'a> {
         }
         let out = if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            let a_zero = self.flushed_zero(b, a);
-            let c_zero = self.flushed_zero(b, c);
-            let zero_prod = b.logical_or(bool_, a_zero, c_zero);
+            let zero_prod = self.zero_factor(b, a, c, facts);
             let mad = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
             let zero_sum = b.fadd(f32_, zero, d);
             b.select(f32_, zero_prod, zero_sum, mad)

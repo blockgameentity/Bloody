@@ -158,7 +158,7 @@ impl<'a> Emitter<'a> {
         // 1. `_o`: 1 dword packed signed 6-bit offsets (never `a16`-packed).
         //    Advance past it so `(u, v[, w])` are read from the right VGPRs.
         if mods.offset {
-            if gather {
+            if gather || (mods.compare && !super::sampler_pick::sampler_state_on()) {
                 gather_offset = self.image_addr_word(b, inst, addr, cursor);
             }
             cursor += 1;
@@ -268,7 +268,12 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
-        let lod = SampleLod { grad, explicit_lod, bias, min_lod };
+        let offset = if mods.offset && !mods.gather && !pcf {
+            self.sample_offset_word(inst, addr).and_then(|w| sample_lod::const_offset(b, w, img_dim))
+        } else {
+            None
+        };
+        let lod = SampleLod { grad, explicit_lod, bias, min_lod, offset };
         let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
         // Heap form under `VICTORY_SAMPLER_STATE`: this access's sampler is a sampler heap slot.
         let hslot = if self.heap_sampler_state() { self.heap_sampler_slot(b, inst, *sampler) } else { None };
@@ -285,7 +290,7 @@ impl<'a> Emitter<'a> {
             let func = self.gather_compare_func(b, inst, Some(sampler));
             let point = self.sampler_is_point(b, inst, sampler);
             self.pending_gather =
-                Some(super::gather::Gather { component: 0, offset: None, compare: Some((dref, func)), level: None, pcf: point });
+                Some(super::gather::Gather { component: 0, offset: gather_offset, compare: Some((dref, func)), level: None, pcf: point });
         }
         if gather {
             let compare = match gather_dref {

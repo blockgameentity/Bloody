@@ -245,6 +245,16 @@ pub(super) fn exec(
         }
         83 => out(v(2)),
         124 => out(match (&types[&ty], v(2)) {
+            // An image fetch can join float and integer aliases as a raw
+            // vector. Preserve every lane's bits, including NaNs and -0.
+            (Ty::Vector(e, n), Val::Comp(parts)) if parts.len() == *n as usize => {
+                Val::Comp(parts.into_iter().map(|lane| match (&types[e], lane) {
+                    (Ty::Int(32), Val::Float(f)) => int(f.to_bits()),
+                    (Ty::Int(32), Val::Int(w)) => int(w),
+                    (Ty::Float, Val::Int(w)) => Val::Float(f32::from_bits(w)),
+                    (target, v) => panic!("bitcast lane {v:?} to {target:?}"),
+                }).collect())
+            }
             (Ty::Double, Val::Long(l)) => Val::Double(f64::from_bits(l)),
             (Ty::Int(64), Val::Double(d)) => Val::Long(d.to_bits()),
             (Ty::Int(64), Val::Long(l)) => Val::Long(l),

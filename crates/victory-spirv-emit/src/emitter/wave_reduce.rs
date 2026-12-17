@@ -305,7 +305,21 @@ impl Emitter<'_> {
         let value = self.load_reg_i32(b, victory_shader::ir::Reg::V(reg));
         let value = b.bitcast(u32_, value);
         let group = b.constant_u32(3);
-        let reduced = b.group_reduce(u32_, op.spirv(), group, value);
+        // Reduce covers the physical subgroup. Feed the identity from
+        // the other wave32 so its lights cannot widen this tile's range.
+        let reduced = if self.packed_wave32() && let Ok(id) = self.lane_index(b) {
+            let lane = b.bitcast(u32_, id);
+            let half = b.constant_u32(32);
+            let lower = b.ult(self.types.bool_, lane, half);
+            let identity = b.constant_u32(op.identity());
+            let lo = b.select(u32_, lower, value, identity);
+            let hi = b.select(u32_, lower, identity, value);
+            let lo = b.group_reduce(u32_, op.spirv(), group, lo);
+            let hi = b.group_reduce(u32_, op.spirv(), group, hi);
+            b.select(u32_, lower, lo, hi)
+        } else {
+            b.group_reduce(u32_, op.spirv(), group, value)
+        };
         let reduced = b.bitcast(i32_, reduced);
         let var = self.new_variable(b, i32_);
         b.store(var, reduced);

@@ -144,3 +144,18 @@ fn a_device_that_keeps_nan_and_inf_declares_it() {
     let (without, _) = translate(&code, NVIDIA);
     assert!(!declares(&without));
 }
+
+#[test]
+fn a_nonzero_factor_needs_only_the_other_zero_test() {
+    for k in [1.0f32.to_bits(), f32::INFINITY.to_bits(), f32::NAN.to_bits()] {
+        for x in [0, 0x8000_0000, 1, 0x8040_0000, 2.0f32.to_bits()] {
+            let mut code = [mov(4, k), mov(5, x), mov(9, 0), vop2(0x03, 7, 261, 265)].concat();
+            code.extend(vop3(0x107, DST, [260, 263, 0]));
+            code.push(0xBF81_0000);
+            let (words, got) = translate(&code, NVIDIA);
+            assert_eq!(fabs_count(&words), 1);
+            let expected = console(k, x);
+            assert!(got == expected || (f32::from_bits(got).is_nan() && f32::from_bits(expected).is_nan()));
+        }
+    }
+}

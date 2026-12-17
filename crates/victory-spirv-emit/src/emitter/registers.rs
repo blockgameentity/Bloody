@@ -35,7 +35,24 @@ pub(crate) struct SsaCache {
     touched: Vec<u16>,
 }
 
+/// Only the populated slots, for a structured branch with a known write set.
+pub(super) struct SavedRegisters(Vec<(u16, SsaEntry)>);
+
 impl SsaCache {
+    pub(super) fn save(&self) -> SavedRegisters {
+        SavedRegisters(self.touched.iter().map(|&idx| {
+            (idx, self.slots[usize::from(idx)].expect("touched register"))
+        }).collect())
+    }
+
+    pub(super) fn restore(&mut self, saved: &SavedRegisters) {
+        self.clear();
+        for &(idx, entry) in &saved.0 {
+            self.slots[usize::from(idx)] = Some(entry);
+            self.touched.push(idx);
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             slots: [None; SSA_SLOTS],

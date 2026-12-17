@@ -218,7 +218,10 @@ impl Mem {
                         _ => {}
                     }
                 }
+                let half4 = super::knobs::half4_views();
                 return match (self.side, pos) {
+                    (Side::Native, 1) if half4 => (base >> 32) as u32 | 8 << 16,
+                    (Side::Stamped, 2) if half4 => super::knobs::HALF4_STAMP,
                     (_, 0) => base as u32,
                     (Side::Native, 1) => (base >> 32) as u32 | 4 << 16,
                     (Side::Stamped, 1) => (base >> 32) as u32,

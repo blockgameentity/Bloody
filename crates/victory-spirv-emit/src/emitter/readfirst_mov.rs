@@ -83,7 +83,13 @@ impl Emitter<'_> {
             return None;
         }
         let vreg = inst.reads.iter().map(|(r, _)| *r).find(|r| matches!(r, Reg::V(_)))?;
-        let (block, k) = self.ir.blocks.iter().find_map(|bl| bl.insts.iter().position(|i| i.machine.offset == inst.machine.offset).map(|k| (&bl.insts, k)))?;
+        // Structurisation can clone a block. Offsets alone do not identify
+        // the reaching definition, and scanning all blocks costs O(program size).
+        let (bi, k) = self.site;
+        let block = &self.ir.blocks.get(bi)?.insts;
+        if block.get(k)?.machine.offset != inst.machine.offset {
+            return None;
+        }
         let (j, src) = mov_source(block, k, vreg)?;
         let def: Inst = block[j].clone();
         // Still a recorded read (the census and `VICTORY_SPLIT_STRICT` count it), and a uniform one.

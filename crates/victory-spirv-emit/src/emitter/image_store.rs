@@ -61,15 +61,8 @@ impl<'a> Emitter<'a> {
         let zero = b.constant_i32(0);
         let nonzero = b.inotequal(self.types.bool_, index, zero);
         let bound = b.logical_and(self.types.bool_, nonzero, dim_ok);
-        self.flush_and_clear_ssa(b);
-        let write = b.reserve_label().label;
-        let merge = b.reserve_label().label;
-        let (write_at, merge_at) = (b.at(write), b.at(merge));
-        b.selection_merge(merge_at, 0);
-        b.branch_conditional(bound, write_at, merge_at);
-
-        b.label(write);
-        self.block = write;
+        // Keep register reads in the dominating block. Neither arm modifies
+        // a guest register, so the register cache survives even a null UAV.
         let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);
         let mut raw_data = Vec::with_capacity(usize::from(data_words));
         for k in 0..data_words {
@@ -83,6 +76,14 @@ impl<'a> Emitter<'a> {
             ));
         }
 
+        let write = b.reserve_label().label;
+        let merge = b.reserve_label().label;
+        let (write_at, merge_at) = (b.at(write), b.at(merge));
+        b.selection_merge(merge_at, 0);
+        b.branch_conditional(bound, write_at, merge_at);
+
+        b.label(write);
+        self.block = write;
         let uint_lbl = b.reserve_label().label;
         let float_lbl = b.reserve_label().label;
         let inner_merge = b.reserve_label().label;
@@ -168,7 +169,6 @@ impl<'a> Emitter<'a> {
 
         b.label(inner_merge);
         self.block = inner_merge;
-        self.flush_and_clear_ssa(b);
         b.branch(merge_at);
 
         b.label(merge);

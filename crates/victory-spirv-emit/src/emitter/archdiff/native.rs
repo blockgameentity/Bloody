@@ -444,7 +444,11 @@ impl Native<'_> {
         let mut dpp_writes = u64::MAX;
         let packed = name.starts_with("v_pk_");
         for (k, s) in srcs.iter().take(used).enumerate() {
-            let mut one = self.source(s, is_wide(s, name, k))?;
+            let mut one = if packed && name.ends_with("f16") && matches!(s, Operand::Const(_)) {
+                victory_isa_ref::Source::of(self.read16(s)?)
+            } else {
+                self.source(s, is_wide(s, name, k))?
+            };
             if name == "v_readfirstlane_b32" && !self.full {
                 // One lane is modelled; the first active lane of a wave-uniform value holds the same.
                 one.lanes = [one.scalar; WAVE_LANES];

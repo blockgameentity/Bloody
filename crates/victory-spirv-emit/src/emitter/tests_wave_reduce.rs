@@ -10,7 +10,7 @@ use victory_spirv::ops::Op;
 
 use super::tests::{count, validate};
 
-const MIN_RANGE: [u32; 20] = [
+pub(super) const MIN_RANGE: [u32; 20] = [
     0x365C_6CFF, 0x0000_FFFF, // v_and_b32 v46, 0xffff, v54
     0x2C60_6C90, // v_lshrrev_b32 v48, 16, v54
     0xBE82_3DC1, // s_or_saveexec_b32 s2, -1

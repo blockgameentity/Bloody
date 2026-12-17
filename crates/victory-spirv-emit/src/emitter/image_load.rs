@@ -304,7 +304,8 @@ impl<'a> Emitter<'a> {
             ImageOperands::Some(0x2, &lod_ops)
         };
         let dmask = if *dmask == 0 { 0xF } else { *dmask };
-        let active_count = (0..4u8).filter(|k| (dmask >> k) & 1 != 0).count() as u8;
+        let selected: Vec<u32> = (0..4).filter(|k| (dmask >> k) & 1 != 0).collect();
+        let active_count = selected.len() as u8;
         let written_regs = if *d16 {
             active_count.div_ceil(2)
         } else {
@@ -314,17 +315,12 @@ impl<'a> Emitter<'a> {
         let (index, is_uint, outer_merge) = if img_dim == ImageDim::TwoD {
             let safe_idx = b.select(self.types.i32_, dim_ok, raw_index, zero);
             let safe_uint = b.logical_and(self.types.bool_, raw_is_uint, dim_ok);
-            self.flush_and_clear_ssa(b);
             (safe_idx, safe_uint, None)
         } else {
-            // Pre-zero output registers so a null or mismatched-dimension 1D/3D
-            // slot skips the fetch cleanly without touching the 2D StandIn.
-            for k in 0..written_regs {
-                self.store_i32(b, Reg::V(reg.wrapping_add(k)), zero);
-            }
+            // The outer phi supplies zero for a missing or mismatched view.
+            let before = b.at(b.current_label().expect("image load block"));
             let nonzero = b.inotequal(self.types.bool_, raw_index, zero);
             let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
-            self.flush_and_clear_ssa(b);
             let fetch_lbl = b.reserve_label().label;
             let outer_lbl = b.reserve_label().label;
             let (fetch_at, outer_at) = (b.at(fetch_lbl), b.at(outer_lbl));
@@ -332,7 +328,7 @@ impl<'a> Emitter<'a> {
             b.branch_conditional(can_access, fetch_at, outer_at);
             b.label(fetch_lbl);
             self.block = fetch_lbl;
-            (raw_index, raw_is_uint, Some((outer_lbl, outer_at)))
+            (raw_index, raw_is_uint, Some((outer_lbl, outer_at, before)))
         };
 
         let uint_lbl = b.reserve_label().label;
@@ -357,34 +353,24 @@ impl<'a> Emitter<'a> {
             coordinate,
             fetch_ops,
         );
-        let mut u_channels = Vec::with_capacity(4);
-        for k in 0..4u8 {
-            if (dmask >> k) & 1 != 0 {
-                u_channels.push(b.composite_extract(self.types.u32_, texel_u, u32::from(k)));
-            }
-        }
-        let mut to_u = 0u8;
-        if *d16 {
+        let u_words = if *d16 {
+            let channels = selected.iter().map(|&k| b.composite_extract(self.types.u32_, texel_u, k)).collect::<Vec<_>>();
+            let mut words = Vec::with_capacity(2);
             let zero_u = b.constant_u32(0);
             let mask16 = b.constant_u32(0xFFFF);
             let sixteen = b.constant_u32(16);
-            for pair in u_channels.chunks(2) {
+            for pair in channels.chunks(2) {
                 let lo = b.bitwise_and(self.types.u32_, pair[0], mask16);
                 let hi = pair.get(1).copied().unwrap_or(zero_u);
                 let hi = b.shift_left(self.types.u32_, hi, sixteen);
                 let packed = b.bitwise_or(self.types.u32_, lo, hi);
                 let bits = b.bitcast(self.types.i32_, packed);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to_u)), bits);
-                to_u += 1;
+                words.push(bits);
             }
+            words
         } else {
-            for ch in u_channels {
-                let bits = b.bitcast(self.types.i32_, ch);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to_u)), bits);
-                to_u += 1;
-            }
-        }
-        self.flush_and_clear_ssa(b);
+            vec![texel_u]
+        };
         b.branch(merge_at);
 
         // Floating-point / normalized path (`UNORM`, `SFLOAT`, `SRGB`, depth).
@@ -401,16 +387,11 @@ impl<'a> Emitter<'a> {
             coordinate,
             fetch_ops,
         );
-        let mut f_channels = Vec::with_capacity(4);
-        for k in 0..4u8 {
-            if (dmask >> k) & 1 != 0 {
-                f_channels.push(b.composite_extract(self.types.f32_, texel_f, u32::from(k)));
-            }
-        }
-        let mut to_f = 0u8;
-        if *d16 {
+        let f_words = if *d16 {
+            let channels = selected.iter().map(|&k| b.composite_extract(self.types.f32_, texel_f, k)).collect::<Vec<_>>();
+            let mut words = Vec::with_capacity(2);
             let zero_f = b.constant_f32(0.0);
-            for pair in f_channels.chunks(2) {
+            for pair in channels.chunks(2) {
                 let c0 = pair[0];
                 let c1 = pair.get(1).copied().unwrap_or(zero_f);
                 let vec2 = b.composite_construct(self.types.f32_2, &[c0, c1]);
@@ -421,25 +402,38 @@ impl<'a> Emitter<'a> {
                     &[vec2],
                 );
                 let bits = b.bitcast(self.types.i32_, packed);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to_f)), bits);
-                to_f += 1;
+                words.push(bits);
             }
+            words
         } else {
-            for ch in f_channels {
-                let bits = b.bitcast(self.types.i32_, ch);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to_f)), bits);
-                to_f += 1;
-            }
-        }
-        self.flush_and_clear_ssa(b);
+            vec![b.bitcast(self.types.u32_4, texel_f)]
+        };
         b.branch(merge_at);
-
         b.label(merge_lbl);
         self.block = merge_lbl;
-        if let Some((outer_lbl, outer_at)) = outer_merge {
+        // Only the texel type varies. Merge raw bits before extracting
+        // components so the next instruction can reuse register SSA values.
+        let ty = if *d16 { self.types.i32_ } else { self.types.u32_4 };
+        let mut words: Vec<_> = u_words.into_iter().zip(f_words)
+            .map(|(u, f)| b.phi(ty, &[(u, uint_at), (f, float_at)])).collect();
+        if let Some((outer_lbl, outer_at, before)) = outer_merge {
             b.branch(outer_at);
             b.label(outer_lbl);
             self.block = outer_lbl;
+            let empty = if *d16 { zero } else {
+                let z = b.constant_u32(0);
+                b.constant_composite(ty, &[z; 4])
+            };
+            for word in &mut words {
+                *word = b.phi(ty, &[(*word, merge_at), (empty, before)]);
+            }
+        }
+        if !*d16 {
+            let texel = words[0];
+            words = selected.iter().map(|&k| b.composite_extract(self.types.u32_, texel, k)).collect();
+        }
+        for (k, word) in words.into_iter().enumerate() {
+            self.store_i32(b, Reg::V(reg.wrapping_add(k as u8)), word);
         }
         if *tfe || *lwe {
             self.store_i32(b, Reg::V(reg.wrapping_add(written_regs)), zero);

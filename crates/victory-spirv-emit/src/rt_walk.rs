@@ -173,8 +173,10 @@ pub fn trace(b: &mut Builder, walk: &Walk, mut body: Option<Body<'_>>) -> Traced
     let present = b.inotequal(bool_ty, walk.structure, null);
     valid = b.logical_and(bool_ty, valid, present);
     for v in walk.origin.iter().chain(&walk.direction) {
-        let finite = b.isnan(bool_ty, *v);
-        let ok = b.logical_not(bool_ty, finite);
+        let nan = b.isnan(bool_ty, *v);
+        let infinite = b.isinf(bool_ty, *v);
+        let invalid = b.logical_or(bool_ty, nan, infinite);
+        let ok = b.logical_not(bool_ty, invalid);
         valid = b.logical_and(bool_ty, valid, ok);
     }
     let start = b.current_label().expect("trace inside a block");
@@ -255,7 +257,14 @@ pub fn trace(b: &mut Builder, walk: &Walk, mut body: Option<Body<'_>>) -> Traced
     b.label(after.label);
     let get = |b: &mut Builder, op: Op, ty: Id| b.ray_query_get(op, ty, query, Intersection::Committed);
     let committed = get(b, Op::RayQueryGetIntersectionTypeKHR, u32_ty);
-    let hit = b.inotequal(bool_ty, committed, zero);
+    // Committed triangle fields are undefined on a miss. Keep the reads
+    // inside the hit branch, including the instance identifiers.
+    let triangle_kind = b.constant_u32(1);
+    let hit = b.iequal(bool_ty, committed, triangle_kind);
+    let (fields, resolved) = (b.reserve_label(), b.reserve_label());
+    b.selection_merge(resolved, 0);
+    b.branch_conditional(hit, fields, resolved);
+    b.label(fields.label);
     let t = get(b, Op::RayQueryGetIntersectionTKHR, f32_ty);
     let bary = get(b, Op::RayQueryGetIntersectionBarycentricsKHR, v2);
     let front = get(b, Op::RayQueryGetIntersectionFrontFaceKHR, bool_ty);
@@ -266,12 +275,26 @@ pub fn trace(b: &mut Builder, walk: &Walk, mut body: Option<Body<'_>>) -> Traced
     let primitive = get(b, Op::RayQueryGetIntersectionPrimitiveIndexKHR, u32_ty);
     let bx = b.composite_extract(f32_ty, bary, 0);
     let by = b.composite_extract(f32_ty, bary, 1);
+    b.branch(resolved);
+    b.label(resolved.label);
+    let no = b.constant_bool(false);
+    let on_hit = |b: &mut Builder, ty: Id, value: Id, fallback: Id| {
+        b.phi(ty, &[(value, fields), (fallback, after)])
+    };
+    let t = on_hit(b, f32_ty, t, zero_f);
+    let bx = on_hit(b, f32_ty, bx, zero_f);
+    let by = on_hit(b, f32_ty, by, zero_f);
+    let front = on_hit(b, bool_ty, front, no);
+    let instance_id = on_hit(b, u32_ty, instance_id, zero);
+    let instance_custom = on_hit(b, u32_ty, instance_custom, zero);
+    let contribution = on_hit(b, u32_ty, contribution, zero);
+    let geometry = on_hit(b, u32_ty, geometry, zero);
+    let primitive = on_hit(b, u32_ty, primitive, zero);
     b.branch(merge);
 
     b.label(merge.label);
-    let no = b.constant_bool(false);
     let start = b.at(start);
-    let phi = |b: &mut Builder, ty: Id, traced: Id, missed: Id| b.phi(ty, &[(traced, after), (missed, start)]);
+    let phi = |b: &mut Builder, ty: Id, traced: Id, missed: Id| b.phi(ty, &[(traced, resolved), (missed, start)]);
     let undef_f = b.undef(f32_ty);
     let zero_u = zero;
     Traced {

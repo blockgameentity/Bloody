@@ -7,8 +7,8 @@
 //! `op_sel` bit is set; VOP3 `abs`/`neg` clear/flip the half's sign. The result goes to the low
 //! half with the high half zeroed, or with `op_sel[3]` to the high half with the low half kept.
 //! (The zeroing is the GFX9+ rule for these opcodes as LLVM's `zeroesHigh16BitsOfDest` states
-//! it; the manual's text was not at hand when this was written.) DPP, SDWA (except a source
-//! select on `v_cvt_f32_f16`) and `omod` are refused.
+//! it; the manual's text was not at hand when this was written.) SDWA selects sources and a half
+//! or whole destination; DPP and `omod` are refused.
 
 use victory_isa_ref::half::{self, Mode};
 use victory_shader::gfx10::{Operand, Valu};
@@ -21,12 +21,12 @@ pub(super) const HALF: &[&str] = &[
     "v_add_f16", "v_sub_f16", "v_subrev_f16", "v_mul_f16", "v_min_f16", "v_max_f16", "v_fma_f16",
     "v_fmac_f16", "v_med3_f16", "v_min3_f16", "v_max3_f16", "v_cvt_f16_f32", "v_cvt_f32_f16",
     "v_cvt_pkrtz_f16_f32", "v_pack_b32_f16", "v_rcp_f16", "v_sqrt_f16", "v_rsq_f16", "v_floor_f16",
-    "v_ceil_f16", "v_trunc_f16", "v_rndne_f16", "v_fract_f16",
+    "v_ceil_f16", "v_trunc_f16", "v_rndne_f16", "v_fract_f16", "v_exp_f16", "v_log_f16",
 ];
 
 /// The one-source ops among [`HALF`] (`unary_half`).
 const UNARY: &[&str] =
-    &["v_rcp_f16", "v_sqrt_f16", "v_rsq_f16", "v_floor_f16", "v_ceil_f16", "v_trunc_f16", "v_rndne_f16", "v_fract_f16"];
+    &["v_rcp_f16", "v_sqrt_f16", "v_rsq_f16", "v_floor_f16", "v_ceil_f16", "v_trunc_f16", "v_rndne_f16", "v_fract_f16", "v_exp_f16", "v_log_f16"];
 
 /// The one-source 16-bit ops, computed on the half's exact `f64` value and rounded once onto the
 /// half grid through `f32` (`rcp`/`sqrt`/`rsq` are exact or far from a half tie in `f32`, so the
@@ -37,6 +37,8 @@ fn unary_half(name: &str, x: f32) -> f32 {
         "v_rcp_f16" => 1.0 / d,
         "v_sqrt_f16" => d.sqrt(),
         "v_rsq_f16" => 1.0 / d.sqrt(),
+        "v_exp_f16" => d.exp2(),
+        "v_log_f16" => d.log2(),
         "v_floor_f16" => d.floor(),
         "v_ceil_f16" => d.ceil(),
         "v_trunc_f16" => d.trunc(),
@@ -51,7 +53,7 @@ fn unary_half(name: &str, x: f32) -> f32 {
 impl Native<'_> {
     /// Source `k` of a 16-bit op: its half by `op_sel`, then `abs`, then `neg`.
     fn half_src(&self, v: &Valu, k: usize, op: &Operand) -> Result<u16, String> {
-        let mut w = self.read(op)?;
+        let mut w = self.read16(op)?;
         if let Some(s) = v.sdwa {
             w = sdwa_pick(w, s.src_sel[k.min(1)], false);
         }
@@ -86,7 +88,9 @@ impl Native<'_> {
             return Ok(false);
         }
         let cvt_up = name == "v_cvt_f32_f16";
-        if v.dpp.is_some() || v.omod != 0 || (v.sdwa.is_some() && !(cvt_up && v.sdwa.is_some_and(|s| s.dst_sel == 6))) {
+        // SDWA: source selects on every op; a whole-dword or half destination (`dst_sel` 4, 5, 6).
+        let sdwa_ok = v.sdwa.is_none_or(|s| if cvt_up { s.dst_sel == 6 } else { (4..=6).contains(&s.dst_sel) && v.opsel >> 3 & 1 == 0 });
+        if v.dpp.is_some() || v.omod != 0 || !sdwa_ok {
             return Err(format!("ref: dpp/sdwa/omod on {name}"));
         }
         let Some(dst @ Operand::Vector { .. }) = v.dst else { return Err(format!("ref: destination of {name}")) };
@@ -154,7 +158,18 @@ impl Native<'_> {
                         if name == "v_min3_f16" { half::min(ab, c, mode) } else { half::max(ab, c, mode) }
                     }
                 };
-                if v.opsel >> 3 & 1 != 0 {
+                let sdwa = v.sdwa.filter(|s| s.dst_sel != 6);
+                if let Some(s) = sdwa {
+                    // The other half: zero, the result's sign, or the old value (`dst_unused`).
+                    let (r, old) = (u32::from(r), self.read(&dst)?);
+                    match (s.dst_sel == 5, s.dst_unused) {
+                        (true, 2) => r << 16 | old & 0xffff,
+                        (true, _) => r << 16,
+                        (false, 2) => old & 0xffff_0000 | r,
+                        (false, 1) => r as u16 as i16 as i32 as u32,
+                        (false, _) => r,
+                    }
+                } else if v.opsel >> 3 & 1 != 0 {
                     u32::from(r) << 16 | (self.read(&dst)? & 0xffff)
                 } else {
                     u32::from(r)
@@ -184,8 +199,9 @@ impl Native<'_> {
         }
         let mut x = [0f32; 3];
         for (k, slot) in x.iter_mut().enumerate() {
-            let w = self.read(&v.src[k])?;
-            let mut f = if v.opsel_hi >> k & 1 != 0 {
+            let is_half = v.opsel_hi >> k & 1 != 0;
+            let w = if is_half { self.read16(&v.src[k])? } else { self.read(&v.src[k])? };
+            let mut f = if is_half {
                 half::to_f32(if v.opsel >> k & 1 != 0 { (w >> 16) as u16 } else { w as u16 })
             } else if w & 0x7f80_0000 == 0 {
                 f32::from_bits(w & 0x8000_0000)
@@ -219,9 +235,12 @@ impl Native<'_> {
     /// `v_cmp[x]_<cond>_f16` and `v_cmp[x]_class_f16`, every lane the model runs: the mask goes to
     /// the destination (VCC or an SGPR pair) or, for `v_cmpx`, to EXEC. `Ok(false)` for other names.
     pub(super) fn half_cmp(&mut self, name: &str, v: &Valu) -> Result<bool, String> {
-        let Some(cond) = name.strip_prefix("v_cmpx_").or(name.strip_prefix("v_cmp_")).and_then(|n| n.strip_suffix("_f16")) else {
+        let Some((cond, ty)) = name.strip_prefix("v_cmpx_").or(name.strip_prefix("v_cmp_")).and_then(|n| n.rsplit_once('_')) else {
             return Ok(false);
         };
+        if !matches!(ty, "f16" | "u16" | "i16") {
+            return Ok(false);
+        }
         if v.dpp.is_some() || v.clamp || v.omod != 0 {
             return Err(format!("ref: dpp/clamp/omod on {name}"));
         }
@@ -240,6 +259,8 @@ impl Native<'_> {
             let hit = match a {
                 // The class mask is a plain 32-bit operand (no half select, no modifiers).
                 Ok(a) if class => self.read(s1).map(|mask| class_half(a, mask)),
+                Ok(a) if ty == "u16" => self.half_src(v, 1, s1).map(|b| cmp_half(cond, f32::from(a), f32::from(b)) == Some(true)),
+                Ok(a) if ty == "i16" => self.half_src(v, 1, s1).map(|b| cmp_half(cond, f32::from(a as i16), f32::from(b as i16)) == Some(true)),
                 Ok(a) => self.half_src(v, 1, s1).map(|b| cmp_half(cond, half::to_f32(a), half::to_f32(b)) == Some(true)),
                 Err(e) => Err(e),
             };
@@ -275,7 +296,7 @@ fn cmp_half(cond: &str, a: f32, b: f32) -> Option<bool> {
         "eq" => a == b,
         "le" => a <= b,
         "gt" => a > b,
-        "lg" => a < b || a > b,
+        "lg" | "ne" => a < b || a > b,
         "ge" => a >= b,
         "o" => !unordered,
         "u" => unordered,
@@ -285,7 +306,7 @@ fn cmp_half(cond: &str, a: f32, b: f32) -> Option<bool> {
         "nle" => !(a <= b),
         "neq" => a != b,
         "nlt" => !(a < b),
-        "tru" => true,
+        "tru" | "t" => true,
         _ => return None,
     })
 }

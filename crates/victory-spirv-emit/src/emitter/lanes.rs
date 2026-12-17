@@ -123,6 +123,31 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// One physical subgroup can contain two independent wave32s. A
+    /// compute group of at most 32 threads cannot have a second half.
+    pub(super) fn packed_wave32(&self) -> bool {
+        !self.ir.wave64 && self.host_lanes > 32
+            && !matches!(&self.program.io, victory_shader::native::StageIo::Cs(cs)
+                if cs.threads.iter().map(|n| (*n).max(1)).product::<u32>() <= 32)
+    }
+
+    /// The physical base of this wave32 (0 or 32) and its ballot word.
+    pub(super) fn wave32_ballot(&mut self, b: &mut Builder, ballot: Id) -> (Id, Id) {
+        let u = self.types.u32_;
+        let zero = b.constant_u32(0);
+        let low = b.composite_extract(u, ballot, 0);
+        if self.packed_wave32() && let Ok(id) = self.lane_index(b) {
+            let lane = b.bitcast(u, id);
+            let half = b.constant_u32(32);
+            let base = b.bitwise_and(u, lane, half);
+            let lower = b.iequal(self.types.bool_, base, zero);
+            let high = b.composite_extract(u, ballot, 1);
+            (base, b.select(u, lower, low, high))
+        } else {
+            (zero, low)
+        }
+    }
+
     /// The invocation's lane in its console wave (`u32`, 0-63 for a wave64
     /// program): `LocalInvocationIndex & 63` where a compute or mesh wave64
     /// may be two host subgroups (as `v_mbcnt_*(-1)` counts it), the subgroup
@@ -138,7 +163,12 @@ impl<'a> Emitter<'a> {
             return Some(b.bitwise_and(u32_, idx, mask63));
         }
         let id = self.lane_index(b).ok()?;
-        Some(b.bitcast(u32_, id))
+        let lane = b.bitcast(u32_, id);
+        if !self.ir.wave64 && self.host_lanes > 32 {
+            let mask = b.constant_u32(31);
+            return Some(b.bitwise_and(u32_, lane, mask));
+        }
+        Some(lane)
     }
 }
 

@@ -99,6 +99,7 @@ fn reference_load(widths: &[u32], kind: K, bytes: u64, named: usize, d16_old: [u
 
 #[derive(Default)]
 struct Host {
+    upper_reads: usize,
     memory: BTreeMap<u64, u8>,
 }
 
@@ -125,6 +126,9 @@ impl Hooks for Host {
         Some(vec![TABLE; 64])
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        if address == DATA + 4 {
+            self.upper_reads += 1;
+        }
         if bytes == 4 {
             assert_eq!(address & 3, 0, "unaligned dword read at {address:#x}");
         }
@@ -482,5 +486,21 @@ fn halfword_view_base_contributes_to_the_typed_field_offset() {
             assert_eq!(host.word(DATA + OUT + 2), want, "index {index} direct {direct}");
         }
         super::view_direct::force(None);
+    }
+}
+
+#[test]
+fn narrow_loads_skip_the_upper_word_of_wide_views() {
+    let code = formats().into_iter().find(|f| f.0 == 12).unwrap().3;
+    for outline in [true, false] {
+        for n in 1..=4 {
+            super::typed_format_outline::force(Some(outline));
+            let (h, _) = run([MARK; 4], load_op(n), Host::view(word24(8, code), [1, 0, 2, 0, 3, 0, 4, 0]), true);
+            super::typed_format_outline::force(None);
+            assert_eq!(h.upper_reads, usize::from(n > 2));
+            for k in 0..4 {
+                assert_eq!(h.word(DATA + OUT + 4 * u64::from(k)), if k < n { k + 1 } else { MARK });
+            }
+        }
     }
 }

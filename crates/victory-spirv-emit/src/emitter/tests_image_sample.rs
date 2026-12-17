@@ -506,3 +506,51 @@ fn sample_clamp_requires_device_support() {
     assert_eq!(sample.operands.len(), 4);
     assert!(!insts.iter().any(|i| i.op == Op::Capability as u32 && i.operands.first() == Some(&42)));
 }
+
+#[test]
+fn signed_sample_offsets_follow_lod_operands() {
+    // v0 = (-2, 3). The upper two bits of each byte are not part of the displacement.
+    for (op, mask, args) in [(0x30, 8, 0), (0x34, 10, 1), (0x32, 12, 2), (0x35, 9, 1)] {
+        let mut body = vec![0x7e00_02ff, 0x0000_c3fe];
+        body.extend(mimg_2d(op, 10, 0, 0xf, false, false));
+        let (module, _) = translate_stage(HwStage::Ps, &body);
+        let ins = parse(&module).unwrap();
+        let sample = ins.iter().find(|i| i.op == Op::ImageSampleImplicitLod as u32
+            || i.op == Op::ImageSampleExplicitLod as u32).unwrap();
+        assert_eq!(sample.operands[4], mask, "op {op:#x}");
+        let offset = sample.operands[5 + args];
+        let parts = ins.iter().find(|i| i.op == Op::ConstantComposite as u32 && i.operands[1] == offset).unwrap();
+        let words: Vec<i32> = parts.operands[2..].iter().map(|id| {
+            ins.iter().find(|i| i.op == Op::Constant as u32 && i.operands[1] == *id).unwrap().operands[2] as i32
+        }).collect();
+        assert_eq!(words, [-2, 3]);
+    }
+}
+
+#[test]
+fn compute_offset_clamp_folds_minimum_into_explicit_lod() {
+    // SAFETY: nextest isolates this fallback from the default quad-gradient tests.
+    unsafe { std::env::set_var("VICTORY_CS_SAMPLE_GRAD", "0") };
+    use victory_shader::spv_features::{support, with_features};
+    let mut body = vec![0x7e00_02ff, 0x0000_c3fe];
+    body.extend(mimg_2d(0x31, 10, 0, 0xf, false, false));
+    let (module, _) = with_features(support::STATED | support::MIN_LOD, || {
+        translate_stage(HwStage::Cs, &body)
+    });
+    let insts = parse(&module).unwrap();
+    let sample = insts.iter().find(|i| i.op == Op::ImageSampleExplicitLod as u32).unwrap();
+    assert_eq!(sample.operands[4], 0x0a, "Lod | ConstOffset, no separate MinLod");
+}
+
+#[test]
+fn array_and_plain_aliases_join_each_sample_word_in_ssa() {
+    // SAFETY: nextest runs each case in a fresh process.
+    unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "1") };
+    for (d16, words) in [(false, 4), (true, 2)] {
+        let body = mimg_2d(0x27, 10, 0, 0xf, false, d16);
+        let (module, _) = translate_stage(HwStage::Ps, &body);
+        let ins = parse(&module).unwrap();
+        assert_eq!(ins.iter().filter(|i| i.op == Op::ImageSampleExplicitLod as u32).count(), 2);
+        assert!(ins.iter().filter(|i| i.op == Op::Phi as u32).count() >= words);
+    }
+}

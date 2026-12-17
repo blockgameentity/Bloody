@@ -121,6 +121,10 @@ impl<'a> Emitter<'a> {
     pub(crate) fn seed_exec(&mut self, b: &mut Builder) {
         let one = b.constant_i32(1);
         self.store_i32(b, Reg::S(victory_shader::ir::EXEC), one);
+        // A saveexec before the first EXEC write saves both per-lane bits.
+        if self.ir.wave64 && self.ir.inputs.iter().any(|(r, _)| *r == Reg::S(victory_shader::ir::EXEC + 1)) {
+            self.store_exec_high(b, one);
+        }
     }
 
     /// Writes the high dword of EXEC, for the arms that return early.

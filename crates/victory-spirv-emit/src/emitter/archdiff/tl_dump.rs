@@ -62,16 +62,20 @@ pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     while let Some(head) = lines.next() {
+        // RT0 pair statistics and constant-buffer notes are single lines. Only
+        // consume a detail line after recognizing an actual table entry.
+        let Some(arrow) = head.find(" -> ") else { continue };
+        let Some(rs) = head[..arrow].split_whitespace().rev().nth(1).and_then(|v| v.strip_prefix('r')) else { continue };
+        let Some((root, rest)) = rs.split_once('s') else { continue };
+        let Some((slot, _)) = rest.split_once('-') else { continue };
+        let (Ok(root), Ok(slot)) = (root.parse(), slot.parse()) else { continue };
         let Some(detail) = lines.next() else { break };
-        let (Some(rs), Some(arrow)) = (head.find(" r").map(|i| &head[i + 2..]), head.find(" -> ")) else { continue };
-        let (root, rest) = rs.split_once('s').unwrap_or(("0", "0"));
-        let slot = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("0");
         let size = head[..arrow].rsplit(' ').next().unwrap_or("");
         let (w, h) = size.split_once('x').map_or((0, 0), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0)));
         let base = head[arrow + 4..].rsplit('/').next().unwrap_or("").trim();
         out.push(ImageEntry {
-            root: root.parse().unwrap_or(0),
-            slot: slot.parse().unwrap_or(0),
+            root,
+            slot,
             w,
             h,
             vkfmt: num(detail, "vkfmt=").unwrap_or(0) as i32,
@@ -139,10 +143,11 @@ fn index_lines_parse() {
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(
         dir.join("index.txt"),
-        "8a(CS_X) frame=9240 r0s54-srv 2560x1440 -> some/dir/images/092-X-r0s54-srv\n  table+0x6c0 IMAGE srv dim=3 dxgi=19 2560x1440 view_dxgi=22 vk_image=0x1 vkfmt=130 2560x1440\n",
+        "RT0 pair 000 changed_pixels=1\nabc(PS) frame=9240 rt0 1x1 -> color\n  RT0 key=0x1 vkfmt=97\n8a(CS_X) frame=9240 r0s54-srv 2560x1440 -> some/dir/images/092-X-r0s54-srv\n  table+0x6c0 IMAGE srv dim=3 dxgi=19 2560x1440 view_dxgi=22 vk_image=0x1 vkfmt=130 2560x1440\n",
     )
     .unwrap();
     let v = parse_images(&dir);
+    assert_eq!(v.len(), 1);
     assert_eq!((v[0].root, v[0].slot, v[0].w, v[0].h, v[0].vkfmt, v[0].view_dxgi), (0, 54, 2560, 1440, 130, 22));
     assert!(v[0].raw.ends_with("092-X-r0s54-srv.raw"));
     std::fs::write(dir.join("index.txt"), "t0 slot 2 off 0x40 stride 416 len 998400 full 998400 host 0x351ba360 bytes 4096 file a-t0s2-x.bin TRUNCATED\n").unwrap();

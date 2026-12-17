@@ -81,3 +81,40 @@ pub(super) fn compute_emit_order(
     }
     post
 }
+
+#[test]
+fn returning_arms_leave_one_reconvergence_target() {
+    use super::{EARLY_JOIN, Structured};
+    use victory_shader::{
+        ir::{Block, Exit},
+        structure::{Bool, LaneExit},
+    };
+    // Either arm can end early. Only the continuing lanes meet at block 3,
+    // so block 3 is a real merge despite not postdominating the entry.
+    let branch = |taken, not_taken| LaneExit::Branch {
+        when: Bool::TRUE,
+        taken,
+        not_taken,
+    };
+    let exits = [
+        branch(1, 2),
+        branch(3, 4),
+        branch(3, 5),
+        LaneExit::Jump(6),
+        LaneExit::End,
+        LaneExit::End,
+        LaneExit::End,
+    ];
+    let blocks: Vec<_> = (0..exits.len())
+        .map(|offset| Block {
+            offset,
+            preds: vec![],
+            insts: vec![],
+            phis: vec![],
+            exit: Exit::End,
+        })
+        .collect();
+    let cfg = Structured::of_with(&blocks, &exits, EARLY_JOIN);
+    assert_eq!(cfg.selections[&0].eff_merge, Target::Block(3));
+    assert_eq!(cfg.norm.nodes.len(), 7);
+}

@@ -104,6 +104,12 @@ impl<'a> Emitter<'a> {
         inst: &Inst,
         v: &Valu,
     ) -> Result<Id, Error> {
+        if let Some(&(site, word)) = self.lane_xchg.first_words.last()
+            && site == self.site
+        {
+            self.lane_xchg.first_words.pop();
+            return Ok(word);
+        }
         if let Some(word) = self.take_wave_reduce(b) {
             return Ok(word);
         }
@@ -119,10 +125,15 @@ impl<'a> Emitter<'a> {
         // A scalar operand is already every lane's copy; a vector one is the
         // broadcast.
         if let Operand::Vector { .. } = v.src[0] {
-            if self.lane_xchg.collective
-                && let Some(word) = self.wave_first_lane(b, value)
-            {
-                return Ok(word);
+            if self.lane_xchg.collective && self.can_exchange() {
+                let first = if self.lane_xchg.exact {
+                    self.exact_first_words(b, value)
+                } else {
+                    self.wave_first_lane(b, value)
+                };
+                if let Some(word) = first {
+                    return Ok(word);
+                }
             }
             if self.lane_xchg.collective
                 && let Some(active) = self.lane_xchg.active
@@ -143,6 +154,10 @@ impl<'a> Emitter<'a> {
             // `9ac4b1d124bf5473.compute.hlsl`, "each reads a value that is the same in every lane").
             if uniform && self.lane_native_on && !self.lane_xchg.collective {
                 return Ok(value);
+            }
+            if self.packed_wave32() {
+                let on = b.constant_bool(true);
+                return Ok(self.first_active_lane(b, inst, value, on));
             }
             let first = b.group_broadcast_first(i32_, group, value);
             self.mesh_probe_first_lane(b, value, first);
@@ -199,6 +214,16 @@ impl<'a> Emitter<'a> {
         };
         let mask = b.constant_u32(width);
         let index = b.bitwise_and(u32_, index, mask);
+        // A shuffle takes a physical lane. Restore the calling wave32's base.
+        let index = if self.packed_wave32() {
+            let lane = self.lane_index(b)?;
+            let lane = b.bitcast(u32_, lane);
+            let half = b.constant_u32(32);
+            let base = b.bitwise_and(u32_, lane, half);
+            b.bitwise_or(u32_, base, index)
+        } else {
+            index
+        };
         let group = b.constant_u32(super::dpp::SUBGROUP);
         Ok(b.group_shuffle(i32_, group, value, index))
     }
@@ -226,6 +251,12 @@ impl<'a> Emitter<'a> {
             None => self.lane_index(b)?,
         };
         let lane_u = b.bitcast(u32_, lane);
+        let lane_u = if self.packed_wave32() {
+            let mask = b.constant_u32(31);
+            b.bitwise_and(u32_, lane_u, mask)
+        } else {
+            lane_u
+        };
         let raw_target = self.bits_of(b, inst, v.src[1]);
         let target_u = b.bitcast(u32_, raw_target);
         let width = if console_lane.is_some() {

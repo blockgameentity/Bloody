@@ -34,13 +34,15 @@ impl Native<'_> {
     /// `tbuffer_load_format_{x,xy,xyz,xyzw}` through a descriptor with an
     /// offset (and optionally an index) address.
     pub(super) fn typed_load(&mut self, name: &str, f: &Fields) -> Result<(), String> {
-        let Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format: Some(format), .. } = f else {
+        let Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, format, .. } = f else {
             return Err(format!("ref: operands of {name}"));
         };
         let (Some(Operand::Vector { reg: d, .. }), Operand::Scalar { code: r, .. }) = (data, rsrc) else {
             return Err(format!("ref: operands of {name}"));
         };
-        let (bits, channels, signed, norm) = layout(*format).ok_or_else(|| format!("ref: {name}, format {format}"))?;
+        let descriptor = self.wave.sgpr[usize::from(*r) + 3];
+        let format = format.unwrap_or(((descriptor >> 12) & 127) as u8);
+        let (bits, channels, signed, norm) = layout(format).ok_or_else(|| format!("ref: {name}, format {format}"))?;
         let want = width(name).ok_or_else(|| format!("ref: {name}"))?;
         let w = |k: u8| self.wave.sgpr[(*r + k) as usize];
         let base = u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32;

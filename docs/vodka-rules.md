@@ -120,6 +120,18 @@ The warm b56 run created 71 samplers, learned 14 literals and reported
 zero collisions or pending entries. Both sampler settings still produced
 dark frames in b56–b58, so the sampler path remains opt-in.
 
+### Linear writes to sRGB attachments
+
+Vodka (`6a4f304`, `crates/larp-gpu/src/resource.rs`) creates a typeless
+resource for an sRGB texture with unordered access and uses a linear UNORM
+UAV. Victory keeps the sRGB attachment and uses a compatible linear view
+of the same mutable Vulkan image. Only the linear view needs storage support.
+
+In c16 the hair resolve (`5ec293de`, table 1 slot 12) had descriptor slot
+zero. In c17 all 621,441 visible strand pixels across three images carried
+material 6. The capture test `visible_strands_have_hair_material` compares
+the visibility and albedo images independently of the CPU tile classifier.
+
 ### Reading a writable image
 
 A stamped UAV has one slot number. The translator uses Set 1 for
@@ -462,3 +474,95 @@ Source vodka `larp-shader/src/emit/lower.rs` (`image`, `read_bias`, `cube_direct
 | rcp/rsq/sqrt/log/exp edges | `rcp_round.rs`, isa-ref fuzzer | already right |
 
 The `_cl` minimum mip now uses `shaderResourceMinLod` for ordinary and native depth-comparison samples on supporting devices. Software PCF, gathers and heap comparison sampling remain open.
+
+### Packed lane counts and saved masks
+
+Vodka's `larp-shader/src/emit/lower.rs` counts the bits below the lane in the supplied
+`v_mbcnt` word. Both halves have independent addends. At lane 33, LO counts all 32 bits
+of its word and HI counts only bit 0 of its own word. A combined lane ID can look
+correct even when both intermediate results are wrong.
+
+Our emitter now keeps ordinary integer masks local, reconstructs comparison and saved
+masks through `MaskWords`, and selects the correct ballot word for two wave32s on a
+64-lane host. An unchanged compute entry EXEC has every predecessor enabled, even in a
+short last wave. That case needs no ballot. For narrowed EXEC on a 32-lane host, HI
+only needs the local ballot because its contribution in the lower half is zero.
+
+CPU checks live in `archdiff/tests_mbcnt.rs`. The SPIR-V checks in `tests_lane.rs`
+and `tests_lane_xchg.rs` cover bit counts, ballots and exchange atomics. These checks
+measure generated work. Live frame time still needs a combined run after warming.
+
+### Light atlas word loop
+
+Vodka's `2561af9577c47289.compute.hlsl` describes a wave-wide mask OR per
+word. In `5b5e531f`, the reduction reads lanes 32 and 0 at 0x3920 and
+0x392c. A fixed upper-half read requires the two halves to agree on the
+loop branch at 0x612c. Treating it as a lane election allowed the upper
+half to keep walking words after the lower half exited.
+
+CPU reproduction for `archdiff::tests_lightatlas::lightatlas_loops` uses
+`LA_REC=7 LA_FIRST=12 LA_SEEDS=5` and the following `ARCHDIFF_CB` value.
+
+```text
+5:1c0:10:0x0;5:1c0:c:0x0;5:1c0:24:0x64;5:280:4:0x4;5:220:2bc:0x0;5:e0:0:0x3,0x1;5:40:0:0x3*8;5:120:8:0x22000000*300
+```
+
+With a matching R16G16_UINT LUT and a diagnostic limit of 32, seed 14
+went from 33 outer and 66 inner header entries to 1 and 2. At the normal
+limit, seeds 12–16 entered neither header more than twice. The simulator
+still reports undefined inputs on seeds 14–16. These are loop counts on
+synthetic inputs, with no live timing or image comparison.
+
+### Texture sampling, lighting and ray queries, 2026-12-17
+
+The archive has 31 constant-offset samples in four shaders. Three volumetric
+reconstruction programs account for 28, and shallow water accounts for three.
+The emitter recovers the signed six-bit spatial offsets from a literal move,
+checks EXEC coverage and uses ConstOffset for portable offsets. The array
+layer stays unchanged. Dynamic offsets and values outside the portable range
+remain a limitation for ordinary samples. The archive sweep disables the
+extra array alias so each console instruction counts once.
+
+Image loads now merge typed results before selecting channels. Store operands
+come from the dominating block. Both array aliases inherit the incoming
+register cache and join the instruction's output words. Zero masks, atomics
+and queries retain the conservative path. Legacy multiply and multiply-add
+omit a zero test only when the corresponding operand facts permit it.
+
+For 13 shaders selected from recent GPU reports, the generated modules total
+8,482,816 bytes, down from 8,733,432. All 13 passed Vulkan 1.4 validation.
+This measures generated code size. The previous live run, lighting17, predates
+these changes. Its dark street remains an open visual issue. See
+[the ray tracing plan](rt-plan.md) for what the independent GPU gate covers
+and what still prevents the title from using host ray queries.
+
+### Local-light marching when hardware ray tracing is off (2026-12-17)
+
+Vodka [removed the replacement for classified variant 16](https://github.com/skuza-oss/vodka/commit/a3afc7a9efc494d1eb05b530003071f0ca55211d)
+after bright blocks appeared in nightclub fog. Our matching program is `e93df6716fe499af`.
+The title dispatches `CS_ReconstructRaymarchClassifiedNoAlpha` even with hardware RT disabled.
+Our policy had suppressed all the gather passes feeding that reconstruction. The archive test
+`local_light_march_sweep` checks the native code for BVH instructions and validates translation
+of all 33 gather variants. Every one passed. These programs now run under both RT settings.
+This addresses a missing lighting input. The contribution to street brightness and the added
+frame cost must be measured separately from ray-traced GI.
+
+The 100-second 4K run in `target/loop/streets17` used the same RT-off configuration as
+`target/loop/lighting17`. The driver loaded variant 16 from its cache and the title bound it.
+Compare the old 60/65 s shots with the new 55/60 s shots by camera angle. Blue haze around the
+police car is visible in the second run, while the pavement stays dark and streaked. The shots
+are from different frames and emergency lights flash, so this does not isolate a cause.
+Steady wall time went from 431.5 to 469.0 ms, GPU busy time from 398.4 to 403.2 ms and
+GPU idle time from 33.1 to 65.7 ms. Primary_Shade went from 31.2 to 24.1 ms. The two
+runs include other translation changes. Neither exercised the experimental host RT path.
+
+### Early exits and maximal reconvergence
+
+After the street run, a final structured retry preserved the common block of the continuing
+lanes when other lanes return early. That block need not postdominate the branch. This leaves
+the maximal reconvergence and quad guarantees in place. The archive test in
+`victory-shaders/tests/reconvergence.rs` reads an older warm directory through
+`VICTORY_OLD_SPIRV`. Against the street build with host wave 32 and feature mask 1f,
+11 of 106 cached programs with a large switch and maximal reconvergence validated in
+structured form. Combined module size for those 11 went from 2,917,820 to 2,483,392 bytes.
+Six were PS_PedAlphaPrepass variants. This is a code size measurement only.

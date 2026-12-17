@@ -16,25 +16,33 @@ fn num(line: &str, key: &str) -> Option<u64> {
     rest[..end].parse().ok()
 }
 
-/// The buffers of the first `[VIEWS]` block of `compute:<hash>`.
-pub(super) fn parse_frame_views(frame_dump: &Path, hash: &str, bins: &Path) -> Vec<BufEntry> {
-    let text = std::fs::read_to_string(frame_dump).unwrap_or_default();
-    let mut out: Vec<BufEntry> = Vec::new();
-    let mut inside = false;
-    let mut pending: Option<(u32, u32, u32, u64)> = None;
+/// Keep images and buffers from the same dispatch, even if its table contains only images.
+/// Block numbers are the global numbers printed in frame-dump.txt.
+pub(super) fn block<'a>(text: &'a str, hash: &str, number: Option<u32>) -> Option<&'a str> {
+    let prefix = format!("[VIEWS] compute:{hash}");
+    let suffix = number.map(|n| format!("(block #{n})"));
+    let mut lines = text.split_inclusive('\n');
+    let mut start = 0;
+    for line in lines.by_ref() {
+        start += line.len();
+        if line.trim_start().starts_with(&prefix)
+            && suffix.as_ref().is_none_or(|s| line.trim_end().ends_with(s))
+        {
+            let len = lines.take_while(|l| !l.starts_with("  #") && !l.trim_start().starts_with("[VIEWS]"))
+                .map(str::len).sum::<usize>();
+            return Some(&text[start..start + len]);
+        }
+    }
+    None
+}
+
+pub(super) fn parse_frame_views(text: &str, bins: &Path) -> Vec<BufEntry> {
+    let mut out = Vec::new();
+    let mut pending = None;
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with("[VIEWS]") {
-            inside = t.contains(&format!("compute:{hash}")) && out.is_empty();
+        if t.starts_with("table") {
             pending = None;
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        if line.starts_with("  #") {
-            inside = false;
-            continue;
         }
         if let Some(rest) = t.strip_prefix("table")
             && let Some((tn, after)) = rest.split_once("+0x")
@@ -45,7 +53,7 @@ pub(super) fn parse_frame_views(frame_dump: &Path, hash: &str, bins: &Path) -> V
             pending = Some((tn.parse().unwrap_or(0), slot, num(after, "stride=").unwrap_or(0) as u32, num(after, "full=").unwrap_or(0)));
         } else if let Some(b) = t.strip_prefix("bin: ")
             && let Some((root, slot, stride, full)) = pending.take()
-            && let Some(file) = b.rsplit(" in ").next()
+            && let Some(file) = b.rsplit_once(" in ").map(|(_, file)| file)
         {
             out.push(BufEntry { root, slot, stride, full, file: existing(bins, file.trim()) });
         }
@@ -53,26 +61,11 @@ pub(super) fn parse_frame_views(frame_dump: &Path, hash: &str, bins: &Path) -> V
     out
 }
 
-/// `(table, byte offset) -> image key` of the IMAGE views of the first `[VIEWS]` block of `compute:<hash>`:
-/// two slots of one program can name one image (FinalGather's `+0x1c0` and `+0x1e0`), and the dump
-/// of the image index holds it under the slot that was listed first.
-pub(super) fn parse_frame_image_keys(frame_dump: &Path, hash: &str) -> std::collections::BTreeMap<(u32, u32), u64> {
-    let text = std::fs::read_to_string(frame_dump).unwrap_or_default();
+pub(super) fn parse_frame_image_keys(text: &str) -> std::collections::BTreeMap<(u32, u32), u64> {
     let mut out = std::collections::BTreeMap::new();
-    let mut inside = false;
-    let mut seen = false;
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with("[VIEWS]") {
-            inside = t.contains(&format!("compute:{hash}")) && !seen;
-            seen |= inside;
-            continue;
-        }
-        if inside && line.starts_with("  #") {
-            inside = false;
-        }
-        if inside
-            && let Some(rest) = t.strip_prefix("table")
+        if let Some(rest) = t.strip_prefix("table")
             && let Some((tn, after)) = rest.split_once("+0x")
             && after.contains(" IMAGE ")
             && let Some(off) = after.split(' ').next().and_then(|o| u32::from_str_radix(o, 16).ok())
@@ -120,8 +113,46 @@ fn frame_views_block_parses() {
         "  #1 x compute:aaaa(n)\n    [VIEWS] compute:5f4a(n) (block #3)\n      table1+0x20 slot 1: len=115200 stride=4 dev=0x1 full=115200 room=2\n        bin: 115200 bytes of 0xf3 in x-t1s1-f3.bin\n      table1+0x240 slot 18: len=544 stride=16 dev=0x1 full=544 room=2\n        bin: 544 bytes of 0xf4 in x-t1s18-f4.bin\n      table1+0x1c0 slot 14: IMAGE uav dim=3\n  #2 y compute:bbbb(n)\n    [VIEWS] compute:bbbb(n) (block #4)\n      table0+0x0 slot 0: len=1 stride=4 dev=0x1 full=1 room=2\n        bin: 1 bytes of 0xf4 in x-t0s0.bin\n",
     )
     .unwrap();
-    let v = parse_frame_views(&f, "5f4a", &dir);
+    let text = std::fs::read_to_string(&f).unwrap();
+    let v = parse_frame_views(block(&text, "5f4a", None).unwrap(), &dir);
     assert_eq!(v.iter().map(|b| (b.root, b.slot, b.stride, b.full)).collect::<Vec<_>>(), vec![(1, 1, 4, 115200), (1, 18, 16, 544)]);
     assert!(v[1].file.ends_with("x-t1s18-f4.bin"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_dispatches_do_not_mix_tables() {
+    let text = "    [VIEWS] compute:abcd(test) (block #5)
+      table0+0x20 slot 1: IMAGE srv key=0x11 dim=3
+    [VIEWS] compute:abcd(test) (block #6)
+      table0+0x20 slot 1: IMAGE srv key=0x22 dim=3
+      table0+0x40 slot 2: len=4 stride=4 full=4
+        bin: 4 bytes of 0xff in second.bin
+";
+    let first = block(text, "abcd", None).unwrap();
+    assert!(parse_frame_views(first, Path::new(".")).is_empty());
+    assert_eq!(parse_frame_image_keys(first)[&(0, 32)], 0x11);
+    let second = block(text, "abcd", Some(6)).unwrap();
+    assert_eq!(parse_frame_image_keys(second)[&(0, 32)], 0x22);
+    assert_eq!(parse_frame_views(second, Path::new("."))[0].slot, 2);
+    assert!(block(text, "abcd", Some(7)).is_none());
+}
+
+/// Words published for the selected dispatch, before the next dispatch header.
+pub(super) fn slot1(text: &str) -> Option<Vec<u32>> {
+    let line = text.lines().find_map(|l| l.trim().strip_prefix("constants slot1=["))?;
+    line.strip_suffix(']')?.split(',').map(|s| s.trim().parse().ok()).collect()
+}
+
+#[test]
+fn constants_are_local_to_the_dispatch() {
+    let dump = "    [VIEWS] compute:aaaa(x) (block #1)
+      constants slot1=[1, 0]
+  #2 sub=4
+    [VIEWS] compute:aaaa(x) (block #2)
+      constants slot1=[0, 4294967295]
+";
+    assert_eq!(slot1(block(dump, "aaaa", None).unwrap()), Some(vec![1, 0]));
+    assert_eq!(slot1(block(dump, "aaaa", Some(2)).unwrap()), Some(vec![0, u32::MAX]));
+    assert_eq!(slot1("constants slot1=[0, broken]"), None);
 }

@@ -17,13 +17,7 @@ use super::Emitter;
 use crate::Error;
 
 impl<'a> Emitter<'a> {
-    /// The lane's index within its wave, as a dword.
-    ///
-    /// Every wave is one subgroup, so the console's lane index is Vulkan's
-    /// `SubgroupLocalInvocationId`. The `v_mbcnt_*` forms compute the same
-    /// number by counting the set bits of a mask, but the mask is always
-    /// read-only EXEC-like state the hardware sets up, so the built-in is
-    /// exact and cheaper.
+    /// Physical subgroup lane for shuffles. Guest lane arithmetic uses console_lane.
     pub(crate) fn lane_index(&mut self, b: &mut Builder) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
         let Some(variable) = self.interface.subgroup_lane() else {
@@ -42,18 +36,9 @@ impl<'a> Emitter<'a> {
         Ok(b.bitcast(self.types.i32_, id))
     }
 
-    /// `v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32`:
-    ///
-    /// - When `src0 == -1` (the lane-ID idiom `v_mbcnt_lo(-1, 0)` +
-    ///   `v_mbcnt_hi(-1, v)`), uses `LocalInvocationIndex & 63` in Compute/Mesh
-    ///   wave64 shaders (so threads 0..63 keep their full 64-lane ID on 32-lane
-    ///   GPUs) and `SubgroupLocalInvocationId` otherwise:
-    ///   `lo = min(lane, 32) + src1`, `hi = select(lane >= 32, lane - 32, 0) + src1`.
-    /// - When `src0 != -1` (e.g. `v_mbcnt_lo(exec_lo, 0)` + `v_mbcnt_hi(exec_hi, v)`
-    ///   active-lane prefix count), `lo` ballots `src0 != 0` across the subgroup
-    ///   and computes `OpGroupNonUniformBallotBitCount(ExclusiveScan) + src1`,
-    ///   while `hi` passes `src1` through (the subgroup ballot already scanned
-    ///   every active lane in the host subgroup).
+    /// Each half counts its source dword below the console lane. A mask
+    /// carried as lane predicates is materialized by MaskWords first. An
+    /// ordinary integer (even a different one per lane) needs no ballot.
     pub(crate) fn mbcnt(
         &mut self,
         b: &mut Builder,
@@ -61,68 +46,76 @@ impl<'a> Emitter<'a> {
         v: &Valu,
         high: bool,
     ) -> Result<Id, Error> {
-        let u32_ = self.types.u32_;
-        let i32_ = self.types.i32_;
-        let bool_ = self.types.bool_;
-        let all_ones = matches!(
-            v.src[0],
-            Operand::Const(193) | Operand::Literal(0xffff_ffff)
-        );
-        let add = {
-            let bits = self.bits_of(b, inst, v.src[1]);
-            b.bitcast(u32_, bits)
-        };
-        if all_ones {
-            let lane = if self.ir.wave64
-                && let Some(row) = self
-                    .interface
-                    .builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex)
-                    .copied()
-            {
-                let idx = b.load(u32_, row.variable.id);
-                let mask63 = b.constant_u32(63);
-                b.bitwise_and(u32_, idx, mask63)
-            } else {
-                let id = self.lane_index(b)?;
-                b.bitcast(u32_, id)
-            };
-            let c32 = b.constant_u32(32);
-            let zero = b.constant_u32(0);
-            let in_lo = b.ult(bool_, lane, c32);
-            let part = if high {
-                let hi = b.isub(u32_, lane, c32);
-                b.select(u32_, in_lo, zero, hi)
-            } else {
-                b.select(u32_, in_lo, lane, c32)
-            };
-            let sum = b.iadd(u32_, part, add);
-            return Ok(b.bitcast(i32_, sum));
+        let (u, i) = (self.types.u32_, self.types.i32_);
+        let add = self.bits_of(b, inst, v.src[1]);
+        if high && !self.ir.wave64 {
+            return Ok(add);
         }
-        if high {
-            return Ok(b.bitcast(i32_, add));
+        let lane = self.console_lane(b).ok_or(Error::Unsupported {
+            offset: inst.machine.offset,
+            what: "prefix count without a console lane",
+        })?;
+        let ones = matches!(v.src[0], Operand::Const(193) | Operand::Literal(u32::MAX))
+            || self.entry_prefix(inst, v.src[0], high);
+        // Consecutive LO(-1, 0), HI(-1, lo) with an unmodified VGPR link
+        // are exactly the guest lane. Keep LO intact for any other readers.
+        if high && ones && v.dpp.is_none() && v.sdwa.is_none()
+            && let Operand::Vector { reg, .. } = v.src[1]
+            && let (block, Some(prev)) = (self.site.0, self.site.1.checked_sub(1))
+            && let Some(prev) = self.ir.blocks.get(block).and_then(|b| b.insts.get(prev))
+            && prev.name() == "v_mbcnt_lo_u32_b32"
+            && let victory_shader::gfx10::Fields::Valu(lo) = &prev.fields
+            && lo.dpp.is_none() && lo.sdwa.is_none()
+            && (matches!(lo.src[0], Operand::Const(193) | Operand::Literal(u32::MAX))
+                || self.entry_prefix(prev, lo.src[0], false))
+            && matches!(lo.src[1], Operand::Const(128) | Operand::Literal(0))
+            && let Some(link) = prev.write(Reg::V(reg))
+            && inst.read(Reg::V(reg)) == Some(link)
+        {
+            return Ok(b.bitcast(i, lane));
         }
-        let mask_bits = self.bits_of(b, inst, v.src[0]);
-        let zero_i = b.constant_i32(0);
-        let pred = b.inotequal(bool_, mask_bits, zero_i);
-        let group = b.constant_u32(super::dpp::SUBGROUP);
-        let uvec4 = b.vector(u32_, 4);
-        let ballot = b.group_ballot(uvec4, group, pred);
-        // GroupOperation::ExclusiveScan = 2.
-        let count = b.group_ballot_bit_count(u32_, group, 2, ballot);
-        // The upper host half's prefix starts after every set bit of the lower
-        // half (`lane_rendezvous.rs`); each half's own ballot is its subgroup.
-        if !self.can_exchange() {
-            self.split_hazard("lane-count", false);
-        }
-        let count = if self.can_exchange() {
-            let own = b.group_ballot_bit_count(u32_, group, 0, ballot);
-            let below = self.lower_half_count(b, own);
-            b.iadd(u32_, count, below)
+        let word_lane = if self.ir.wave64 {
+            let mask = b.constant_u32(31);
+            b.bitwise_and(u, lane, mask)
         } else {
-            count
+            lane
         };
-        let sum = b.iadd(u32_, count, add);
-        Ok(b.bitcast(i32_, sum))
+        let part = if ones {
+            word_lane
+        } else {
+            // Shift by 0..31 only. In the upper half, LO counts all 32
+            // bits, including bit 31, without an undefined shift by 32.
+            let one = b.constant_u32(1);
+            let bit = b.shift_left(u, one, word_lane);
+            let mut below = b.isub(u, bit, one);
+            if self.ir.wave64 && !high {
+                let full = b.constant_u32(u32::MAX);
+                let lower = b.iequal(self.types.bool_, lane, word_lane);
+                below = b.select(u, lower, below, full);
+            }
+            let word = self.mask_word_of(register_of(v.src[0]))
+                .unwrap_or_else(|| self.bits_of(b, inst, v.src[0]));
+            let word = b.bitcast(u, word);
+            let masked = b.bitwise_and(u, word, below);
+            b.bit_count(u, masked)
+        };
+        let count = if self.ir.wave64 && (high || ones) {
+            let lower = b.iequal(self.types.bool_, lane, word_lane);
+            if high {
+                let zero = b.constant_u32(0);
+                b.select(u, lower, zero, part)
+            } else {
+                let full = b.constant_u32(32);
+                b.select(u, lower, part, full)
+            }
+        } else {
+            part
+        };
+        let count = b.bitcast(i, count);
+        if matches!(v.src[1], Operand::Const(128) | Operand::Literal(0)) {
+            return Ok(count);
+        }
+        Ok(b.iadd(i, count, add))
     }
 
     /// Applies a VOP3 output modifier and clamp to a float result.
@@ -341,7 +334,8 @@ pub(crate) fn register_of(operand: Operand) -> Reg {
     match operand {
         Operand::Vector { reg, .. } => Reg::V(reg),
         Operand::Scalar { code, .. } => match code {
-            106 | 107 => Reg::S(victory_shader::ir::VCC),
+            106 => Reg::S(victory_shader::ir::VCC),
+            107 => Reg::S(victory_shader::ir::VCC + 1),
             // EXEC is the pair `s[126:127]`, and code 127 names its *high*
             // dword. Folding it onto 126 read lanes 0-31 where the program
             // named lanes 32-63, and wrote them there too.

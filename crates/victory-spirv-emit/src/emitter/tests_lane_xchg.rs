@@ -199,18 +199,27 @@ fn readfirstlane_on_a_split_wave_is_a_rendezvous() {
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1, "the half's first lane");
 }
 
-/// The prefix count of a mask (`v_mbcnt_lo` of an SGPR mask) starts the upper
-/// half after the lower half's set bits; the lane-id idiom (`-1`) does not
-/// exchange anything.
+/// A packed mask is already available in every lane.
 #[test]
-fn mbcnt_of_a_mask_counts_across_the_halves_and_the_idiom_does_not() {
+fn mbcnt_of_a_packed_word_needs_no_exchange() {
     let mut mask = smov(4, 1);
     mask.extend(vop3(0x365, 0, [4, 128, 0])); // v_mbcnt_lo_u32_b32 v0, s4, 0
     mask.push(0xBF81_0000);
-    assert_eq!(count(&translate32(&mask), Op::AtomicIAdd), 2);
+    assert_eq!(count(&translate32(&mask), Op::AtomicIAdd), 0);
     let mut idiom = vop3(0x365, 0, [193, 128, 0]);
     idiom.push(0xBF81_0000);
     assert_eq!(count(&translate32(&idiom), Op::AtomicIAdd), 0);
+}
+
+#[test]
+fn mbcnt_entry_exec_pair_avoids_ballots_and_exchange() {
+    let mut words = vop3(0x365, 0, [126, 128, 0]);
+    words.extend(vop3(0x366, 0, [127, V0, 0]));
+    words.push(0xBF81_0000);
+    let module = translate32(&words);
+    for op in [Op::GroupNonUniformBallot, Op::AtomicIAdd, Op::BitCount] {
+        assert_eq!(count(&module, op), 0);
+    }
 }
 
 /// `s_bcnt1_i32_b64 s2, exec` counts the console wave: its own half's ballot

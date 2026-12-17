@@ -6,6 +6,23 @@ use victory_shader::gfx10::{Operand, Valu};
 use super::native::Native;
 
 impl Native<'_> {
+    /// [`Self::read`] for a 16-bit operand: an inline float constant is the half's own pattern in the
+    /// low half (`1.0` is `0x3c00`), not the single's.
+    pub(super) fn read16(&self, op: &Operand) -> Result<u32, String> {
+        Ok(match *op {
+            Operand::Const(240) => 0x3800,
+            Operand::Const(241) => 0xb800,
+            Operand::Const(242) => 0x3c00,
+            Operand::Const(243) => 0xbc00,
+            Operand::Const(244) => 0x4000,
+            Operand::Const(245) => 0xc000,
+            Operand::Const(246) => 0x4400,
+            Operand::Const(247) => 0xc400,
+            Operand::Const(248) => 0x3118,
+            _ => self.read(op)?,
+        })
+    }
+
     /// One source operand as the oracle's [`Source`].
     pub(super) fn source(&self, op: &Operand, wide: bool) -> Result<Source, String> {
         if wide {

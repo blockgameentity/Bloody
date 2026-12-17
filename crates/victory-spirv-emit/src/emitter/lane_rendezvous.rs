@@ -79,9 +79,9 @@ pub(crate) fn is_collective_kind(inst: &Inst) -> bool {
     let vector = matches!(v.src[0], Operand::Vector { .. });
     match inst.name() {
         "v_readlane_b32" | "v_readfirstlane_b32" => vector,
-        "v_mbcnt_lo_u32_b32" => {
-            !matches!(v.src[0], Operand::Const(193) | Operand::Literal(0xffff_ffff))
-        }
+        // A scalar may hold EXEC or a saved compare. Vector masks and
+        // immediates are already packed and never need a rendezvous.
+        "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => matches!(v.src[0], Operand::Scalar { .. }),
         _ => false,
     }
 }
@@ -147,7 +147,7 @@ impl Emitter<'_> {
     }
 
     /// This invocation's `(index, first invocation of its console wave, half)`.
-    fn wave_slots(&mut self, b: &mut Builder) -> Option<(Id, Id, Id)> {
+    pub(super) fn wave_slots(&mut self, b: &mut Builder) -> Option<(Id, Id, Id)> {
         let u32_ = self.types.u32_;
         let index = b.load(u32_, self.index_var()?);
         let not63 = b.constant_u32(!63);
@@ -169,7 +169,13 @@ impl Emitter<'_> {
         from: Id,
     ) -> Option<[Id; 2]> {
         if self.lane_xchg.exact {
-            return self.wave_exchange_exact(b, mine, from);
+            // Exact first-lane reads pack their summaries separately. Every
+            // other exchange has only one payload word, including ballots.
+            debug_assert_eq!(mine[0], mine[1]);
+            let bank = self.publish_exact(b, mine[0])?;
+            let got = self.read_exact(b, bank, from);
+            self.finish_exact(b);
+            return Some([got, got]);
         }
         let (Some(xchg), Some(aux), Some(count), Some(phase)) = (
             self.lane_xchg.var,
@@ -296,25 +302,6 @@ impl Emitter<'_> {
         b.bitcast(i32_, picked)
     }
 
-    /// The count of the lower half's set bits when this invocation is in the
-    /// upper half, else zero: what the upper half's prefix count starts from.
-    pub(crate) fn lower_half_count(&mut self, b: &mut Builder, own: Id) -> Id {
-        let u32_ = self.types.u32_;
-        let zero = b.constant_u32(0);
-        if !self.can_exchange() {
-            return zero;
-        }
-        let Some((_, base, half)) = self.wave_slots(b) else {
-            return zero;
-        };
-        let Some([lower, _]) = self.wave_exchange(b, [own, own], base) else {
-            return zero;
-        };
-        let one = b.constant_u32(1);
-        let upper = b.iequal(self.types.bool_, half, one);
-        b.select(u32_, upper, lower, zero)
-    }
-
     /// `v_readfirstlane_b32` of a console wave: the word of the first *active*
     /// lane, which is in the lower half when that half has any active lane and
     /// in the upper half otherwise. Each half summarises itself (whether it has
@@ -334,9 +321,8 @@ impl Emitter<'_> {
         let uvec4 = b.vector(u32_, 4);
         let ballot = b.group_ballot(uvec4, group, active);
         let low = b.composite_extract(u32_, ballot, 0);
-        let count = b.group_ballot_bit_count(u32_, group, 0, ballot);
         let zero = b.constant_u32(0);
-        let any = b.inotequal(bool_, count, zero);
+        let any = b.inotequal(bool_, low, zero);
         let first = self.glsl(b, u32_, super::trans::Glsl::FindILsb, &[low]);
         let first = b.select(u32_, any, first, zero);
         let word = b.group_shuffle(i32_, group, value, first);

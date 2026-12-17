@@ -148,6 +148,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LOOP_LIMIT_COUNT",
     // `0`: a region switching to whole-wave mode keeps its per-lane `s_cbranch_execz` (`emitter/whole_wave.rs`).
     "VICTORY_WHOLE_WAVE_SKIP",
+    "VICTORY_WAVE_BRANCHES",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
     "VICTORY_EXACT_REGIONS",
     // `0`: every exact exchange keeps its trailing barrier (`emitter/lane_exact.rs`, two banks).
