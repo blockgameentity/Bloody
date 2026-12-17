@@ -190,6 +190,13 @@ pub(crate) fn classify_world_graphics(name: &str) -> GraphicsClass {
     if n.contains("tl_ps_pbr_material_standard")
         || n.contains("tl_ps_nodir_pbr_material_standard")
         || n.contains("ps_taa2_")
+        // Keep the final composite and its exposure inputs ahead of secondary
+        // draws after translation. The initial front-of-queue boost is lost
+        // when a >48 KiB module moves off FastGraphics (46 s in w34-hostfix).
+        || n.contains("ps_compositenmb")
+        || n.contains("ps_compositenoise")
+        || n.contains("ps_calculateexposure")
+        || n.contains("ps_resetexposure")
         || n.contains("ps_sky_")
         || n.contains("ps_sssresolve")
         || n.contains("pspointlight")

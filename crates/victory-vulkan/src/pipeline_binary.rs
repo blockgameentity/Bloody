@@ -130,7 +130,8 @@ impl Shared {
             state.extend_from_slice(&import::global_key(device, &api)?);
         }
         let driver = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &state);
-        let dropped = store.activate(&driver).map_err(|e| format!("activating {}: {e}", root.display()))?;
+        let family = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &p.driver_version.to_le_bytes());
+        let dropped = store.activate_variant(&driver, &family).map_err(|e| format!("activating {}: {e}", root.display()))?;
         let (files, bytes) = store.size(&driver);
         tracing::info!(
             root = %store.root().display(), driver = %driver.to_hex(), files, mib = bytes >> 20, dropped,

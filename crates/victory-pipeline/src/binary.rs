@@ -15,7 +15,8 @@
 //!   anything outside one pipeline's create info changes what it compiles to
 //!   (driver build, enabled features). Another driver's binaries are not
 //!   misses to compile over but data the driver would misread, so they live
-//!   in another directory, and [`BinaryStore::activate`] sweeps them away;
+//!   in another directory. [`BinaryStore::activate_variant`] keeps different
+//!   feature sets of the same installed driver isolated and reusable;
 //! - the pipeline key is the driver's own hash of the whole create info (the
 //!   final SPIR-V of every stage, specialization, state, layout, flags):
 //!   content addressing by the one party that knows what matters. Equal
@@ -183,14 +184,33 @@ impl BinaryStore {
     /// changed) and drops every other driver's directory and this driver's
     /// stale staging files. Answers how many other directories were dropped.
     pub fn activate(&self, driver: &Driver) -> io::Result<usize> {
+        self.select(driver)?;
+        self.discard_others(driver)
+    }
+
+    /// The feature set (e.g. sparse binding) changes the binary key even on
+    /// the same adapter. Keep siblings until the actual driver changes.
+    /// Only the exact variant is ever used for lookups or the warm index.
+    pub fn activate_variant(&self, driver: &Driver, family: &Driver) -> io::Result<usize> {
+        let dir = self.driver_dir(driver);
+        fs::create_dir_all(&dir)?;
+        let marker = dir.join("driver.id");
+        let family = family.to_hex();
+        if fs::read_to_string(&marker).as_deref().ok() != Some(family.as_str()) {
+            atomic_write(&dir, &marker, family.as_bytes())?;
+        }
+        self.select(driver)?;
+        self.discard_except(driver, Some(&family))
+    }
+
+    fn select(&self, driver: &Driver) -> io::Result<()> {
         let hex = driver.to_hex();
         let id = self.root.join(ID_FILE);
         if fs::read_to_string(&id).ok().as_deref().map(str::trim) != Some(hex.as_str()) {
             atomic_write(&self.root, &id, format!("{hex}\n").as_bytes())?;
         }
-        let dropped = self.discard_others(driver)?;
         self.sweep_staging(driver);
-        Ok(dropped)
+        Ok(())
     }
 
     /// Where the entry for `key` lives, or `None` for a key no driver gives
@@ -314,6 +334,10 @@ impl BinaryStore {
     /// directories went: a driver update leaves a whole store's worth of
     /// binaries no driver will read.
     pub fn discard_others(&self, keep: &Driver) -> io::Result<usize> {
+        self.discard_except(keep, None)
+    }
+
+    fn discard_except(&self, keep: &Driver, family: Option<&str>) -> io::Result<usize> {
         let kept = keep.to_hex();
         let mut dropped = 0;
         for entry in fs::read_dir(&self.root)? {
@@ -323,6 +347,14 @@ impl BinaryStore {
             let ours = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
             if !entry.file_type()?.is_dir() || name == kept || !ours {
                 continue;
+            }
+            if let Some(family) = family {
+                // A legacy directory has no marker. Leave it intact until
+                // its first activation identifies the installed driver.
+                let Ok(id) = fs::read_to_string(entry.path().join("driver.id")) else { continue };
+                if id == family {
+                    continue;
+                }
             }
             fs::remove_dir_all(entry.path())?;
             dropped += 1;

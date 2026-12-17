@@ -195,6 +195,15 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
 }
 
 #[test]
+fn final_composite_keeps_priority_after_translation() {
+    for pass in ["PS_CompositeNMBNoise", "PS_CompositeNoise", "PS_CalculateExposure", "PS_ResetExposure"] {
+        let class = classify_world_graphics(pass);
+        assert_eq!(class, GraphicsClass::Lighting(0));
+        assert_eq!(graphics_next_tier(Lane::FastGraphics, 168_472, false, class), Some(Lane::Lighting));
+    }
+}
+
+#[test]
 fn critical_world_graphics_sort_by_size_ordered_tiers() {
     let _serial = crate::test_serial::lock();
     for lighting in [

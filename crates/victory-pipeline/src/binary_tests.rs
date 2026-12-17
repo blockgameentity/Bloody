@@ -70,6 +70,26 @@ fn the_driver_identity_changes_with_uuid_cache_uuid_and_global_key() {
 }
 
 #[test]
+fn feature_switches_reuse_their_own_binaries_until_driver_upgrade() {
+    let (_tmp, store) = store();
+    let family = nvidia();
+    let host = Driver::from_bytes([1; 16]);
+    let sparse = Driver::from_bytes([2; 16]);
+    for (variant, data) in [(host, b"host"), (sparse, b"vram")] {
+        assert_eq!(store.activate_variant(&variant, &family).unwrap(), 0);
+        assert_eq!(store.read(&variant, KEY), Lookup::Miss);
+        store.publish(&variant, &entry(KEY, data)).unwrap();
+    }
+    for (variant, data) in [(host, b"host"), (sparse, b"vram")] {
+        assert_eq!(store.activate_variant(&variant, &family).unwrap(), 0);
+        assert_eq!(fs::read_to_string(store.root().join(ID_FILE)).unwrap().trim(), variant.to_hex());
+        assert_eq!(store.read(&variant, KEY), Lookup::Hit(entry(KEY, data)));
+    }
+    let next = Driver::from_bytes([3; 16]);
+    assert_eq!(store.activate_variant(&next, &next).unwrap(), 2);
+}
+
+#[test]
 fn a_driver_change_invalidates_and_sweeps_the_old_binaries() {
     let (_tmp, store) = store();
     let old = nvidia();
