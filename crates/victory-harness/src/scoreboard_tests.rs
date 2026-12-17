@@ -69,3 +69,44 @@ fn vs_reads_any_older_report() {
     );
     assert!(vs_line(&serde_json::json!({}), &board(DL1)).is_none());
 }
+
+#[test]
+fn invalid_ui_only_or_sparse_run_is_flagged_and_has_no_to_go_win() {
+    let base = serde_json::json!({
+        "verdict": "ran past --for",
+        "perf": {"steady_fps": 2.8122, "gpu_ms_frame": 332.24},
+        "pipelines": {"made": 964, "keys": 964},
+        "milestones": {"span": 90.0, "lit": {"t": 55.0, "frame": 120}}
+    });
+    let cand = serde_json::json!({
+        "verdict": "ran past --for",
+        "perf": {"steady_fps": 93.7182, "gpu_ms_frame": 3.38},
+        "pipelines": {"made": 17, "keys": 17},
+        "milestones": {"span": 90.0, "first_present": {"t": 15.0, "frame": 1}}
+    });
+    let s = Scoreboard::from_json(&cand).unwrap();
+    assert!(s.to_go().is_none());
+    let line0 = &s.lines()[0];
+    assert!(line0.contains("93.7 fps steady, INVALID: never reached lit world (no 300 fps win)"), "{line0}");
+    assert!(!line0.contains("to go"), "{line0}");
+    let v: Value = serde_json::from_str(&s.json()).unwrap();
+    assert_eq!(v["valid"], false);
+    assert!(v["to_go"].is_null());
+    assert_eq!(v["invalid"], "never reached lit world");
+
+    let delta = vs_line(&base, &s).unwrap();
+    assert!(delta.contains("INVALID speedup (candidate never reached lit world (baseline did); 947 fewer pipelines than baseline (17 vs 964, -98%))"), "{delta}");
+    assert!(delta.contains("fps 2.81 -> 93.7 (x33.33, invalid)"), "{delta}");
+    assert!(!delta.contains("to go"), "{delta}");
+
+    let sparse = Scoreboard::from_json(&serde_json::json!({
+        "verdict": "ran past --for",
+        "perf": {"steady_fps": 4.08, "gpu_ms_frame": 166.0},
+        "pipelines": {"made": 683, "keys": 931},
+        "milestones": {"span": 90.0, "lit": {"t": 50.0, "frame": 100}}
+    })).unwrap();
+    assert!(sparse.to_go().is_none());
+    assert!(sparse.lines()[0].contains("INVALID: 248/931 pipelines missing"), "{}", sparse.lines()[0]);
+    let sparse_delta = vs_line(&base, &sparse).unwrap();
+    assert!(sparse_delta.contains("INVALID speedup"), "{sparse_delta}");
+}

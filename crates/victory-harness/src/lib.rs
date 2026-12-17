@@ -49,6 +49,7 @@ pub mod rereport;
 pub mod history;
 pub mod pipe_key;
 pub mod report_score;
+pub mod score_valid;
 pub mod scoreboard;
 pub mod tax;
 pub mod tax_find;

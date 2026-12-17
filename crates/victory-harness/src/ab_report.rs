@@ -25,6 +25,8 @@ pub struct SideResult {
     pub misses: Option<crate::ab_misses::Misses>,
     /// Why this side is not comparable: its warm did not serve its run.
     pub invalid: Option<String>,
+    /// Lit world, pipeline coverage, and verdict health for score validity.
+    pub health: crate::score_valid::RunHealth,
 }
 
 impl SideResult {
@@ -47,12 +49,43 @@ impl SideResult {
             warmed_only: false,
             misses: None,
             invalid: None,
+            health: crate::score_valid::RunHealth::from_report(r),
         }
     }
 
     fn steady_fps(&self) -> Option<f64> {
         self.perf.steady_frames.filter(|_| self.perf.steady_s > 0.0).map(|f| f / self.perf.steady_s)
     }
+}
+
+fn side_health(r: &SideResult) -> crate::score_valid::RunHealth {
+    let mut h = crate::score_valid::RunHealth::from_parts(
+        (!r.verdict.is_empty()).then_some(r.verdict.as_str()),
+        Some(&r.perf),
+        r.lit.as_ref(),
+        None,
+        None,
+    );
+    if h.lit_world.is_none() {
+        h.lit_world = r.health.lit_world;
+    }
+    if h.pipelines.is_none() {
+        h.pipelines = r.health.pipelines;
+    }
+    if h.bad_verdict.is_none() {
+        h.bad_verdict = r.health.bad_verdict.clone();
+    }
+    h
+}
+
+fn merge_reasons<I: IntoIterator<Item = Option<String>>>(parts: I) -> Option<String> {
+    let mut out = Vec::new();
+    for p in parts.into_iter().flatten() {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    (!out.is_empty()).then(|| out.join("; "))
 }
 
 pub fn env_label(env: &[(String, String)]) -> String {
@@ -133,9 +166,25 @@ pub fn lines(results: &[SideResult], aborted: Option<&str>) -> Vec<String> {
         ));
     }
     if let Some(base) = results.first() {
+        let base_h = side_health(base);
         for r in results.iter().skip(1) {
+            let r_h = side_health(r);
+            let cmp = crate::score_valid::compare_invalid(&base_h, &r_h);
+            let why = merge_reasons([r.invalid.clone(), cmp]);
+            let prefix = match why {
+                Some(ref w) => {
+                    let speedup = crate::score_valid::is_apparent_speedup(
+                        base.steady_fps().or(base.perf.fps_p50),
+                        r.steady_fps().or(r.perf.fps_p50),
+                        base.perf.gpu_ms_frame,
+                        r.perf.gpu_ms_frame,
+                    );
+                    format!("{} | ", crate::score_valid::invalid_label(speedup, w))
+                }
+                None => String::new(),
+            };
             out.push(format!(
-                "delta {} vs {}: steady fps {} | fps p50 {} | GPU ms/frame {} | PSS {:+} MiB",
+                "delta {} vs {}: {prefix}steady fps {} | fps p50 {} | GPU ms/frame {} | PSS {:+} MiB",
                 r.name,
                 base.name,
                 delta(base.steady_fps(), r.steady_fps(), 1),
@@ -153,13 +202,27 @@ pub fn lines(results: &[SideResult], aborted: Option<&str>) -> Vec<String> {
         }
     }
     out.push(String::new());
-    out.push("warm served the run? (first-bind translations = cache misses; INVALID = deltas against it measure the cache):".to_owned());
-    for r in results.iter().filter(|r| !r.warmed_only) {
+    out.push("warm served the run? (first-bind translations = cache misses; INVALID = deltas against it measure the cache or skip lit world/pipelines):".to_owned());
+    let base_h = results.first().map(side_health);
+    for (i, r) in results.iter().enumerate().filter(|(_, r)| !r.warmed_only) {
+        let r_h = side_health(r);
+        let health_why = if i == 0 {
+            r_h.self_invalid_reason()
+        } else {
+            base_h
+                .as_ref()
+                .and_then(|bh| crate::score_valid::compare_invalid(bh, &r_h))
+                .or_else(|| r_h.self_invalid_reason())
+        };
+        let any_invalid = r.invalid.is_some() || health_why.is_some();
         match &r.misses {
-            Some(m) => out.push(format!("  {:<22} {}{}", r.name, m.line(), r.invalid.as_ref().map_or(String::new(), |_| "  INVALID".to_owned()))),
-            None => out.push(format!("  {:<22} no log to read", r.name)),
+            Some(m) => out.push(format!("  {:<22} {}{}", r.name, m.line(), if any_invalid { "  INVALID" } else { "" })),
+            None => out.push(format!("  {:<22} no log to read{}", r.name, if any_invalid { "  INVALID" } else { "" })),
         }
         if let Some(why) = &r.invalid {
+            out.push(format!("  {:<22}   INVALID: {why}", ""));
+        }
+        if let Some(why) = &health_why {
             out.push(format!("  {:<22}   INVALID: {why}", ""));
         }
     }
@@ -200,11 +263,25 @@ pub fn lines(results: &[SideResult], aborted: Option<&str>) -> Vec<String> {
 
 pub fn json(results: &[SideResult], aborted: Option<&str>) -> String {
     let n = |v: Option<f64>| v.filter(|v| v.is_finite()).map_or_else(|| "null".to_owned(), |v| format!("{v:.4}"));
+    let base_h = results.first().map(side_health);
     let sides: Vec<String> = results
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
+            let r_h = side_health(r);
+            let health_why = if i == 0 {
+                r_h.self_invalid_reason()
+            } else {
+                base_h
+                    .as_ref()
+                    .and_then(|bh| crate::score_valid::compare_invalid(bh, &r_h))
+                    .or_else(|| r_h.self_invalid_reason())
+            };
+            let invalid = merge_reasons([r.invalid.clone(), health_why]);
+            let lit_reached = r_h.lit_world.map_or_else(|| "null".to_owned(), |v| v.to_string());
+            let pipes_json = r_h.pipelines.map_or_else(|| "null".to_owned(), |(m, k)| format!("{{\"made\":{m},\"keys\":{k}}}"));
             format!(
-                "{{\"name\":{},\"env\":{},\"verdict\":{},\"frames\":{},\"fps_p50\":{},\"fps_low1\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"pss_peak\":{},\"xid\":{},\"perf\":{},\"lit_world\":{},\"misses\":{},\"invalid\":{}}}",
+                "{{\"name\":{},\"env\":{},\"verdict\":{},\"frames\":{},\"fps_p50\":{},\"fps_low1\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"pss_peak\":{},\"xid\":{},\"perf\":{},\"lit_world\":{},\"misses\":{},\"invalid\":{},\"lit_world_reached\":{},\"pipelines\":{}}}",
                 json_quoted(&r.name),
                 json_quoted(&r.env),
                 json_quoted(&r.verdict),
@@ -217,8 +294,10 @@ pub fn json(results: &[SideResult], aborted: Option<&str>) -> String {
                 r.xid.as_deref().map_or_else(|| "null".to_owned(), json_quoted),
                 r.perf.json(),
                 r.lit.as_ref().map_or_else(|| "null".to_owned(), LitWorld::json),
-                r.misses.as_ref().map_or_else(|| "null".to_owned(), |m| m.json(r.invalid.is_some())),
-                r.invalid.as_deref().map_or_else(|| "null".to_owned(), json_quoted)
+                r.misses.as_ref().map_or_else(|| "null".to_owned(), |m| m.json(invalid.is_some())),
+                invalid.as_deref().map_or_else(|| "null".to_owned(), json_quoted),
+                lit_reached,
+                pipes_json
             )
         })
         .collect();
@@ -284,5 +363,22 @@ mod tests {
     fn an_aborted_ab_says_so() {
         let text = lines(&[side("0-plain", 50.0, 20.0, vec![])], Some("kernel Xid during the run: Xid 31")).join("\n");
         assert!(text.contains("ABORTED       kernel Xid"), "{text}");
+    }
+
+    #[test]
+    fn flags_invalid_speedup_when_side_never_reaches_lit_world() {
+        let mut a = side("0-nobg", 2.8, 332.2, vec![]);
+        a.health.pipelines = Some((964, 964));
+        let mut b = side("1-fasttiles", 93.7, 3.4, vec![]);
+        b.lit = LitWorld::parse(include_str!("../fixtures/passes-wcap-10.md"));
+        b.health.pipelines = Some((17, 17));
+        let text = lines(&[a.clone(), b.clone()], None).join("\n");
+        assert!(text.contains("delta 1-fasttiles vs 0-nobg: INVALID speedup (candidate never reached lit world (baseline did); 947 fewer pipelines than baseline (17 vs 964, -98%))"), "{text}");
+        assert!(text.contains("1-fasttiles            no log to read  INVALID"), "{text}");
+        let js: serde_json::Value = serde_json::from_str(&json(&[a, b], None)).unwrap();
+        assert!(js["sides"][0]["invalid"].is_null());
+        assert_eq!(js["sides"][0]["lit_world_reached"], true);
+        assert_eq!(js["sides"][1]["lit_world_reached"], false);
+        assert!(js["sides"][1]["invalid"].as_str().unwrap().contains("candidate never reached lit world (baseline did)"));
     }
 }

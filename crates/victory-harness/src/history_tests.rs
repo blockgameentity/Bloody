@@ -76,3 +76,58 @@ fn soak_history_names_or_disables_the_file() {
     assert_eq!(path_for(Path::new("/nonexistent")), None);
     unsafe { std::env::remove_var("SOAK_HISTORY") };
 }
+
+#[test]
+fn excludes_invalid_runs_from_best_and_flags_apparent_speedups() {
+    let base = serde_json::json!({
+        "verdict": "ran past --for",
+        "perf": {"steady_fps": 2.8122, "gpu_ms_frame": 332.2},
+        "pipelines": {"made": 964, "keys": 964},
+        "milestones": {"span": 90.0, "lit": {"t": 55.0, "frame": 120}}
+    });
+    let mut fasttiles = base.clone();
+    fasttiles["perf"]["steady_fps"] = 93.7182.into();
+    fasttiles["perf"]["gpu_ms_frame"] = 3.38.into();
+    fasttiles["pipelines"] = serde_json::json!({"made": 17, "keys": 17});
+    fasttiles["milestones"] = serde_json::json!({"span": 90.0, "first_present": {"t": 15.0, "frame": 1}});
+
+    let mut crashed_host = base.clone();
+    crashed_host["verdict"] = "exited on its own (non-zero)".into();
+    crashed_host["perf"]["steady_fps"] = 241.9.into();
+    crashed_host["pipelines"] = serde_json::json!({"made": 15, "keys": 15});
+    crashed_host["milestones"] = serde_json::json!({"span": 5.0});
+
+    let mut hot = base.clone();
+    hot["perf"]["steady_fps"] = 4.4343.into();
+    hot["pipelines"] = serde_json::json!({"made": 864, "keys": 865});
+
+    let text = [
+        HEADER.to_owned(),
+        row(&base, Path::new("/x/w35-nobg"), "2026-12-17 14:00").unwrap(),
+        row(&crashed_host, Path::new("/x/w34-host"), "2026-12-17 14:02").unwrap(),
+        row(&fasttiles, Path::new("/x/w35-fasttiles"), "2026-12-17 14:06").unwrap(),
+        row(&hot, Path::new("/x/w34-hot"), "2026-12-17 14:10").unwrap(),
+    ]
+    .join("\n");
+    let lines = render(&text, Path::new("history.tsv"), 20);
+    let joined = lines.join("\n");
+    let ft_line = lines.iter().find(|l| l.contains(" w35-fasttiles ")).unwrap();
+    assert!(ft_line.contains("+3233% INVALID"), "{ft_line}");
+    let hot_line = lines.iter().find(|l| l.contains(" w34-hot ")).unwrap();
+    assert!(hot_line.contains("+58%") && !hot_line.contains("REGRESSED"), "{hot_line}");
+    assert!(joined.contains("best          4.43 fps (w34-hot,"), "{joined}");
+    assert!(!joined.contains("best          93.7") && !joined.contains("best          241.9"), "{joined}");
+
+    let only_bad = [
+        HEADER.to_owned(),
+        row(&base, Path::new("/x/w35-nobg"), "2026-12-17 14:00").unwrap(),
+        row(&{
+            let mut f = fasttiles;
+            f["overrides"] = serde_json::json!(["VICTORY_VRAM_TILES_FAST=1"]);
+            f
+        }, Path::new("/x/w35-fasttiles"), "2026-12-17 14:06").unwrap(),
+    ]
+    .join("\n");
+    let only_bad_lines = render(&only_bad, Path::new("history.tsv"), 20).join("\n");
+    assert!(only_bad_lines.contains("best          none valid with the last run's switches (1 invalid run(s) excluded:"), "{only_bad_lines}");
+}

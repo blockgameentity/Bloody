@@ -9,12 +9,18 @@ use serde_json::Value;
 use crate::report::Report;
 use crate::scoreboard::Scoreboard;
 
-/// The report's `perf` and `lit_world` as the JSON a scoreboard reads (one code path for
-/// this run and for older `report.json`s).
+/// The report's `perf`, `lit_world`, `pipelines`, `milestones`, and `verdict` as the JSON
+/// a scoreboard reads (one code path for this run and for older `report.json`s).
 fn root_of(report: &Report) -> Option<Value> {
     let perf = report.perf.as_ref()?.json();
     let lit = report.lit_world.as_ref().map_or_else(|| "null".to_owned(), crate::lit_world::LitWorld::json);
-    serde_json::from_str(&format!("{{\"perf\":{perf},\"lit_world\":{lit}}}")).ok()
+    let pipelines = report.pipelines.as_ref().map_or_else(|| "null".to_owned(), crate::report_pipelines::PipelineStats::json);
+    let milestones = report.milestones.as_ref().map_or_else(|| "null".to_owned(), crate::milestones::Milestones::json);
+    let verdict = crate::report::json_quoted(if report.lost.any() { "BLIND" } else { report.stop_reason() });
+    serde_json::from_str(&format!(
+        "{{\"verdict\":{verdict},\"perf\":{perf},\"lit_world\":{lit},\"pipelines\":{pipelines},\"milestones\":{milestones}}}"
+    ))
+    .ok()
 }
 
 /// After the run: the scoreboard and the tax (reads the log and the caches; the run is over).

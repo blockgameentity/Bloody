@@ -56,6 +56,8 @@ pub struct Scoreboard {
     pub cpu_top: Option<Bucket>,
     /// Biggest GPU pipeline: label, ms/frame.
     pub gpu_top: Option<(String, f64)>,
+    /// Run validity (lit world, pipeline coverage, verdict) for win guarding.
+    pub health: crate::score_valid::RunHealth,
 }
 
 fn f(v: &Value, k: &str) -> Option<f64> {
@@ -133,6 +135,7 @@ impl Scoreboard {
             gpu_busy,
             cpu_top: frame.and_then(biggest_cpu_bucket),
             gpu_top,
+            health: crate::score_valid::RunHealth::from_json(root),
         })
     }
 
@@ -152,8 +155,15 @@ impl Scoreboard {
         }
     }
 
-    /// How many times faster a frame has to get for [`TARGET_FPS`].
+    pub fn invalid_reason(&self) -> Option<String> {
+        self.health.self_invalid_reason()
+    }
+
+    /// How many times faster a frame has to get for [`TARGET_FPS`] (`None` when invalid).
     pub fn to_go(&self) -> Option<f64> {
+        if self.invalid_reason().is_some() {
+            return None;
+        }
         self.fps.map(|x| TARGET_FPS / x)
     }
 
@@ -180,11 +190,14 @@ impl Scoreboard {
         );
         let top_cpu = self.cpu_top.as_ref().map_or_else(|| "?".to_owned(), |b| format!("{} {:.1}", b.stage, b.ms));
         let top_gpu = self.gpu_top.as_ref().map_or_else(|| "?".to_owned(), |(l, ms)| format!("{ms:.1} ms {}", crate::pipe_key::short(l)));
+        let race = match self.invalid_reason() {
+            Some(why) => format!("INVALID: {why} (no {TARGET_FPS:.0} fps win)"),
+            None => format!("{TARGET_FPS:.0} fps is x{:.0} to go", self.to_go().unwrap_or(f64::NAN)),
+        };
         vec![
             format!(
-                "score         {} fps steady, {TARGET_FPS:.0} fps is x{:.0} to go | {} ({busy}): {}",
+                "score         {} fps steady, {race} | {} ({busy}): {}",
                 fmt_fps(fps),
-                self.to_go().unwrap_or(f64::NAN),
                 self.bound_name(),
                 self.culprit().unwrap_or_else(|| "?".to_owned())
             ),
@@ -199,8 +212,9 @@ impl Scoreboard {
     pub fn json(&self) -> String {
         let n = |v: Option<f64>| v.filter(|v| v.is_finite()).map_or_else(|| "null".to_owned(), |v| format!("{v:.4}"));
         let q = |v: Option<&str>| v.map_or_else(|| "null".to_owned(), crate::report::json_quoted);
+        let invalid = self.invalid_reason();
         format!(
-            "{{\"fps\":{},\"to_go\":{},\"frame_ms\":{},\"cpu_thread\":{},\"cpu_ms\":{},\"cpu_core_pct\":{},\"gpu_ms\":{},\"gpu_busy\":{},\"bound\":{},\"culprit\":{},\"cpu_top\":{},\"cpu_top_ms\":{},\"gpu_top\":{},\"gpu_top_ms\":{}}}",
+            "{{\"fps\":{},\"to_go\":{},\"frame_ms\":{},\"cpu_thread\":{},\"cpu_ms\":{},\"cpu_core_pct\":{},\"gpu_ms\":{},\"gpu_busy\":{},\"bound\":{},\"culprit\":{},\"cpu_top\":{},\"cpu_top_ms\":{},\"gpu_top\":{},\"gpu_top_ms\":{},\"valid\":{},\"invalid\":{}}}",
             n(self.fps),
             n(self.to_go()),
             n(self.frame_ms),
@@ -215,6 +229,8 @@ impl Scoreboard {
             n(self.cpu_top.as_ref().map(|b| b.ms)),
             q(self.gpu_top.as_ref().map(|g| g.0.as_str())),
             n(self.gpu_top.as_ref().map(|g| g.1)),
+            invalid.is_none(),
+            q(invalid.as_deref()),
         )
     }
 }
@@ -233,10 +249,15 @@ pub fn vs_line(prev_root: &Value, now: &Scoreboard) -> Option<String> {
     let prev = Scoreboard::from_json(prev_root)?;
     let (Some(a), Some(b)) = (prev.fps, now.fps) else { return None };
     let ms = |v: Option<f64>| opt(v, 1);
-    let mut cells = vec![
-        format!("fps {} -> {} (x{:.2})", fmt_fps(a), fmt_fps(b), b / a),
-        format!("to go x{:.0} -> x{:.0}", TARGET_FPS / a, TARGET_FPS / b),
-    ];
+    let mut cells = Vec::new();
+    if let Some(why) = crate::score_valid::compare_invalid(&prev.health, &now.health) {
+        let speedup = crate::score_valid::is_apparent_speedup(prev.fps, now.fps, prev.gpu_ms, now.gpu_ms);
+        cells.push(crate::score_valid::invalid_label(speedup, &why));
+        cells.push(format!("fps {} -> {} (x{:.2}, invalid)", fmt_fps(a), fmt_fps(b), b / a));
+    } else {
+        cells.push(format!("fps {} -> {} (x{:.2})", fmt_fps(a), fmt_fps(b), b / a));
+        cells.push(format!("to go x{:.0} -> x{:.0}", TARGET_FPS / a, TARGET_FPS / b));
+    }
     let (pt, nt) = (prev.cpu_thread.as_ref(), now.cpu_thread.as_ref());
     if pt.is_some() || nt.is_some() {
         let name = nt.or(pt).map_or("?", |t| t.0.as_str());

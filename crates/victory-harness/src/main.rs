@@ -53,6 +53,7 @@ mod rereport;
 mod history;
 mod pipe_key;
 mod report_score;
+mod score_valid;
 mod scoreboard;
 mod tax;
 mod tax_find;

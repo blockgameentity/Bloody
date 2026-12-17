@@ -224,6 +224,7 @@ fn score_lines(
         out.push(line);
     }
     out.extend(crate::report_score::vs_lines(prev_json, prev_dir, report));
+    out.extend(crate::score_valid::vs_line(prev_json, report));
     if let Some(now) = &report.milestones {
         let prev = crate::milestones::Milestones::previous(prev_json, prev_dir);
         out.extend(now.delta_lines(prev.as_ref(), "delta mile   : "));

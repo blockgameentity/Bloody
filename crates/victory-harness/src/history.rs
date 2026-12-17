@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::scoreboard::{Scoreboard, TARGET_FPS, fmt_fps};
 
 pub const HEADER: &str =
-    "when\tout\trevision\tverdict\tfps\tframe_ms\tcpu_thread\tcpu_ms\tgpu_ms\tgpu_busy\tbound\tculprit\ttop_gpu\ttop_gpu_ms\tgbuffer\tlit\tfinal\tswitches";
+    "when\tout\trevision\tverdict\tfps\tframe_ms\tcpu_thread\tcpu_ms\tgpu_ms\tgpu_busy\tbound\tculprit\ttop_gpu\ttop_gpu_ms\tgbuffer\tlit\tfinal\tswitches\tworld\tpipes";
 /// A run slower than this fraction of the previous run with the same switches is flagged.
 const REGRESSION: f64 = 0.85;
 
@@ -84,6 +84,15 @@ pub fn row(root: &Value, out: &Path, when: &str) -> Option<String> {
         .map(|l| l.iter().filter_map(Value::as_str).filter(|e| !noise(e)).map(str::to_owned).collect())
         .unwrap_or_default();
     let lit = |k: &str| n(root.pointer(&format!("/lit_world/{k}")).and_then(Value::as_f64), 1);
+    let health = crate::score_valid::RunHealth::from_json(root);
+    let world = match health.lit_world {
+        Some(true) => "yes".to_owned(),
+        Some(false) => "no".to_owned(),
+        None => "-".to_owned(),
+    };
+    let pipes = health
+        .pipelines
+        .map_or_else(|| "-".to_owned(), |(m, k)| format!("{m}/{k}"));
     let cells = [
         when.to_owned(),
         out.display().to_string(),
@@ -103,6 +112,8 @@ pub fn row(root: &Value, out: &Path, when: &str) -> Option<String> {
         lit("lit"),
         lit("final"),
         if switches.is_empty() { "plain".to_owned() } else { switches.join(" ") },
+        world,
+        pipes,
     ];
     Some(cells.iter().map(|c| clean(c)).collect::<Vec<_>>().join("\t"))
 }
@@ -134,7 +145,12 @@ pub fn record(out: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// The last `n` rows as a trend table, each against the previous row with the same switches.
+fn parse_pipes(s: &str) -> Option<(u64, u64)> {
+    let (m, k) = s.split_once('/')?;
+    Some((m.parse().ok()?, k.parse().ok()?))
+}
+
+/// The last `n` rows as a trend table, each against the previous valid row with the same switches.
 pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
     let rows: Vec<Vec<&str>> = text.lines().filter(|l| !l.starts_with("when\t") && !l.trim().is_empty()).map(|l| l.split('\t').collect()).collect();
     fn col<'a>(r: &[&'a str], k: usize) -> &'a str {
@@ -143,16 +159,52 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
     fn fps(r: &[&str]) -> Option<f64> {
         col(r, 4).parse::<f64>().ok()
     }
+    let row_health = |r: &[&str]| -> crate::score_valid::RunHealth {
+        let verdict = col(r, 3);
+        let bad_verdict = crate::score_valid::is_bad_verdict(verdict).then(|| verdict.to_owned());
+        let pipelines = parse_pipes(col(r, 19));
+        let lit_world = match col(r, 18) {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => col(r, 15).parse::<f64>().ok().map(|v| v >= 0.5),
+        };
+        crate::score_valid::RunHealth { lit_world, pipelines, bad_verdict }
+    };
+    let max_world_made = rows
+        .iter()
+        .map(|r| row_health(r))
+        .filter(|h| h.self_invalid_reason().is_none() && h.lit_world != Some(false))
+        .filter_map(|h| h.pipelines.map(|(m, _)| m))
+        .max();
+    let row_invalid = |r: &[&str]| -> Option<String> {
+        let h = row_health(r);
+        let mut reasons = Vec::new();
+        if let Some(why) = h.self_invalid_reason() {
+            reasons.push(why);
+        }
+        if let (Some(bm), Some((cm, _))) = (max_world_made, h.pipelines)
+            && let Some(why) = crate::score_valid::missing_vs_base_reason(bm, cm)
+        {
+            reasons.push(why);
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    };
     let mut out = vec![format!("history       {}: {} runs, the last {} (oldest first)", path.display(), rows.len(), n.min(rows.len()))];
     out.push(format!(
-        "  {:<16} {:<14} {:<11} {:>7} {:>9} {:>8} {:>8} {:>5} {:<9} {:<46} {:>5}  switches",
-        "when (UTC)", "run", "revision", "fps", "vs prev", "CPU ms", "GPU ms", "busy", "bound", "culprit", "lit%"
+        "  {:<16} {:<14} {:<11} {:>7} {:>12} {:>8} {:>8} {:>5} {:<9} {:<46} {:>5} {:>5} {:>9}  switches",
+        "when (UTC)", "run", "revision", "fps", "vs prev", "CPU ms", "GPU ms", "busy", "bound", "culprit", "lit%", "world", "pipes"
     ));
     let start = rows.len().saturating_sub(n);
     for (i, r) in rows.iter().enumerate().skip(start) {
-        let prev = rows[..i].iter().rev().find(|p| col(p, 17) == col(r, 17));
-        let vs = match (prev.and_then(|p| fps(p)), fps(r)) {
-            (Some(a), Some(b)) if a > 0.0 => {
+        let invalid = row_invalid(r);
+        let prev = rows[..i]
+            .iter()
+            .rev()
+            .find(|p| col(p, 17) == col(r, 17) && row_invalid(p).is_none());
+        let vs = match (prev.and_then(|p| fps(p)), fps(r), invalid.is_some()) {
+            (Some(a), Some(b), true) if a > 0.0 => format!("{:+.0}% INVALID", 100.0 * (b / a - 1.0)),
+            (_, _, true) => "INVALID".to_owned(),
+            (Some(a), Some(b), false) if a > 0.0 => {
                 let flag = if b < a * REGRESSION { " REGRESSED" } else { "" };
                 format!("{:+.0}%{flag}", 100.0 * (b / a - 1.0))
             }
@@ -161,7 +213,7 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
         let run = Path::new(col(r, 1)).file_name().map_or(col(r, 1).to_owned(), |f| f.to_string_lossy().into_owned());
         let culprit: String = col(r, 11).chars().take(46).collect();
         out.push(format!(
-            "  {:<16} {:<14} {:<11} {:>7} {:>9} {:>8} {:>8} {:>4}% {:<9} {:<46} {:>5}  {}",
+            "  {:<16} {:<14} {:<11} {:>7} {:>12} {:>8} {:>8} {:>4}% {:<9} {:<46} {:>5} {:>5} {:>9}  {}",
             col(r, 0),
             run,
             col(r, 2),
@@ -173,15 +225,17 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
             col(r, 10),
             culprit,
             col(r, 15),
+            col(r, 18),
+            col(r, 19),
             col(r, 17)
         ));
     }
-    // Best among runs with the last run's switches: a frame-dump or legal-screen run with other
-    // switches is not the world load being raced.
+    // Best among valid runs with the last run's switches: never recommend a run that skipped
+    // the lit world, lost most pipelines, or exited/crashed early.
     let last_switches = rows.last().map(|r| col(r, 17));
     let best = rows
         .iter()
-        .filter(|r| fps(r).is_some() && Some(col(r, 17)) == last_switches)
+        .filter(|r| fps(r).is_some() && Some(col(r, 17)) == last_switches && row_invalid(r).is_none())
         .max_by(|a, b| fps(a).unwrap().total_cmp(&fps(b).unwrap()));
     if let Some(best) = best {
         let f = fps(best).unwrap();
@@ -193,6 +247,18 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
             col(best, 0),
             TARGET_FPS / f
         ));
+    } else if !rows.is_empty() {
+        let invalid_rows: Vec<&Vec<&str>> = rows
+            .iter()
+            .filter(|r| fps(r).is_some() && Some(col(r, 17)) == last_switches && row_invalid(r).is_some())
+            .collect();
+        if let Some(last_bad) = invalid_rows.last() {
+            let why = row_invalid(last_bad).unwrap_or_default();
+            out.push(format!(
+                "best          none valid with the last run's switches ({} invalid run(s) excluded: {why})",
+                invalid_rows.len()
+            ));
+        }
     }
     out
 }
