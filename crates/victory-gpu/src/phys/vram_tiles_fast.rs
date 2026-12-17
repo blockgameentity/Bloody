@@ -265,7 +265,12 @@ pub(super) fn upload_and_init_batch(
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::{Mutex, MutexGuard};
+    use victory_devmem::vram_tiles::TileRegistry;
+
     use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestFastGuard(Option<bool>);
 
@@ -275,9 +280,43 @@ mod tests {
         }
     }
 
+    struct PnRangeGuard(u64);
+
+    impl Drop for PnRangeGuard {
+        fn drop(&mut self) {
+            pn_publish_exact(self.0);
+        }
+    }
+
+    struct RegGuard(Option<TileRegistry<std::sync::Arc<super::super::TileState>>>);
+
+    impl RegGuard {
+        fn new() -> Self {
+            Self(Some(std::mem::take(&mut *super::super::REG.lock())))
+        }
+    }
+
+    impl Drop for RegGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                *super::super::REG.lock() = prev;
+            }
+        }
+    }
+
     fn set_test_fast(val: Option<bool>) -> TestFastGuard {
         let prev = TEST_FAST.replace(val);
         TestFastGuard(prev)
+    }
+
+    fn clear_skip_cache() {
+        SKIP_CACHE.with(|ring| *ring.borrow_mut() = SkipRing::new());
+    }
+
+    fn lock_fast(val: Option<bool>) -> (MutexGuard<'static, ()>, TestFastGuard) {
+        let guard = TEST_LOCK.lock();
+        clear_skip_cache();
+        (guard, set_test_fast(val))
     }
 
     #[test]
@@ -291,7 +330,7 @@ mod tests {
 
     #[test]
     fn skip_cache_hits_subspans_and_invalidates_on_epoch_bump() {
-        let _g = set_test_fast(Some(true));
+        let (_lock, _g) = lock_fast(Some(true));
         bump_skip_epoch();
         let ep = skip_epoch();
         skip_cache_insert(0x2000_0000, 0x2010_0000, ep);
@@ -303,6 +342,73 @@ mod tests {
 
         bump_skip_epoch();
         assert!(!skip_cache_hit(0x2000_0000, 0x2001_0000));
+    }
+
+    #[test]
+    fn skip_cache_invalidates_on_heap_remap_and_exclude_and_rejects_stale_inserts() {
+        let (_lock, _g) = lock_fast(Some(false));
+        let ep_off = skip_epoch();
+        skip_cache_insert(0x2000_0000, 0x2004_0000, ep_off);
+        super::super::note_heap_changed();
+        super::super::sync::on_remapped(0x2000_0000, GRANULE);
+        assert_eq!(skip_epoch(), ep_off);
+        assert!(skip_cache_hit(0x2000_0000, 0x2001_0000));
+
+        let _on = set_test_fast(Some(true));
+        super::super::note_heap_changed();
+        assert!(!skip_cache_hit(0x2000_0000, 0x2001_0000));
+
+        skip_cache_insert(0x2000_0000, 0x2004_0000, skip_epoch());
+        assert!(skip_cache_hit(0x2001_0000, 0x2002_0000));
+        super::super::sync::on_remapped(0x2001_0000, GRANULE);
+        assert!(!skip_cache_hit(0x2001_0000, 0x2002_0000));
+
+        assert_eq!(super::super::LIVE.load(Relaxed), 0);
+        {
+            let _reg = RegGuard::new();
+            skip_cache_insert(0x2000_0000, 0x2004_0000, skip_epoch());
+            super::super::sync::exclude_host_range(0x2000_1000, 0x1000);
+            assert!(!skip_cache_hit(0x2000_0000, 0x2001_0000));
+            let reg = super::super::REG.lock();
+            assert!(reg.is_va_excluded(0x2000_0000));
+            assert!(!reg.is_va_excluded(0x2001_0000));
+        }
+
+        // Stale-epoch and empty/inverted inserts never populate the cache.
+        let stale_ep = skip_epoch();
+        super::super::note_heap_changed();
+        skip_cache_insert(0x2000_0000, 0x2004_0000, stale_ep);
+        assert!(!skip_cache_hit(0x2000_0000, 0x2001_0000));
+
+        let cur_ep = skip_epoch();
+        skip_cache_insert(0x2004_0000, 0x2004_0000, cur_ep);
+        skip_cache_insert(0x2005_0000, 0x2004_0000, cur_ep);
+        assert!(!skip_cache_hit(0x2004_0000, 0x2004_0000));
+        assert!(!skip_cache_hit(0x2005_0000, 0x2004_0000));
+    }
+
+    #[test]
+    fn skip_cache_ring_subsumes_covering_spans_and_evicts_oldest_past_capacity() {
+        let (_lock, _g) = lock_fast(Some(true));
+        let ep = skip_epoch();
+        let base = 0x3000_0000u64;
+        for i in 0..SKIP_SLOTS as u64 {
+            let lo = base + i * 2 * GRANULE;
+            skip_cache_insert(lo, lo + GRANULE, ep);
+        }
+        // Duplicate subspan and superset replacement reuse slots without advancing the ring.
+        skip_cache_insert(base, base + GRANULE, ep);
+        skip_cache_insert(base + 2 * GRANULE, base + 4 * GRANULE, ep);
+        assert!(skip_cache_hit(base, base + GRANULE));
+        assert!(skip_cache_hit(base + 3 * GRANULE, base + 4 * GRANULE));
+
+        let extra = base + (SKIP_SLOTS as u64) * 2 * GRANULE;
+        skip_cache_insert(extra, extra + GRANULE, ep);
+        assert!(!skip_cache_hit(base, base + GRANULE));
+        for i in 1..=SKIP_SLOTS as u64 {
+            let lo = base + i * 2 * GRANULE;
+            assert!(skip_cache_hit(lo, lo + GRANULE));
+        }
     }
 
     #[test]
@@ -324,6 +430,127 @@ mod tests {
         assert!(pn_may_overlap(u, 0x7fff_1000_0000, 0x7fff_1000_1000));
         assert_eq!(pn_union(empty, a), a);
         assert_eq!(pn_union(a, empty), a);
+    }
+
+    #[test]
+    fn overlapping_remaps_coalesce_drops_preserve_aliases_and_clear_only_remapped_rejections() {
+        let mut reg = TileRegistry::default();
+        reg.insert_tile((1, 10), "t10", &[0x2000_0000, 0x4000_0000], true);
+        reg.insert_tile((1, 11), "t11", &[0x2001_0000], true);
+        reg.insert_tile((1, 12), "t12", &[0x2003_0000], false);
+        for p in [20, 21, 22, 24] {
+            reg.mark_view_rejected((1, p));
+        }
+        reg.mark_view_rejected((2, 21));
+
+        // Unaligned remap overlapping two contiguous pages drops both VAs while keeping other aliases.
+        let mut dropped = reg.drop_views_in(0x2000_4000, 0x2001_8000);
+        assert_eq!(dropped, vec![0x2000_0000, 0x2001_0000]);
+        dropped.push(0x2000_0000);
+        assert_eq!(coalesce_page_ranges(dropped), vec![(0x2000_0000, 2 * GRANULE)]);
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.owner(0x4000_0000), Some((1, 10)));
+        assert!(reg.was_freed(0x2000_0000) && reg.was_freed(0x2001_0000));
+
+        // Clear rejected views only for the overlapping backing page range (matching on_remapped math).
+        let off = 20 * GRANULE + 0x1000;
+        let end_off = 21 * GRANULE + 0x2000;
+        assert!(reg.clear_view_rejected_in(1, off / GRANULE, end_off.div_ceil(GRANULE)));
+        assert!(!reg.is_view_rejected((1, 20)) && !reg.is_view_rejected((1, 21)));
+        assert!(reg.is_view_rejected((1, 22)) && reg.is_view_rejected((1, 24)));
+        assert!(reg.is_view_rejected((2, 21)));
+
+        // Re-binding a new overlapping VA reuses the live physical tile and keeps gaps aligned.
+        assert!(reg.add_alias((1, 10), 0x2001_0000));
+        assert!(!reg.was_freed(0x2001_0000));
+        let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+        let lo = 0x2000_0000;
+        let hi = 0x2004_0000;
+        assert_eq!(
+            super::super::subtract_spans(lo, hi, &map.spans),
+            vec![(0x2000_0000, 0x2001_0000), (0x2002_0000, 0x2003_0000)]
+        );
+        assert_eq!(map.gap_for(0x2000_8000, lo, hi), Some((0x2000_0000, 0x2001_0000)));
+        assert_eq!(map.gap_for(0x2001_8000, lo, hi), None);
+        assert_eq!(map.gap_for(0x2002_0000, lo, hi), Some((0x2002_0000, 0x2003_0000)));
+    }
+
+    #[test]
+    fn overlapping_remap_pn_range_widens_across_transition_then_tightens_on_exact_publish() {
+        let _lock = TEST_LOCK.lock();
+        let _pn_guard = PnRangeGuard(PN_RANGE.load(Acquire));
+
+        let old = pack_pn_bounds(0x2000_0000, 0x2010_0000);
+        let moved = pack_pn_bounds(0x3000_0000, 0x3010_0000);
+        pn_publish_exact(old);
+        assert!(pn_may_overlap_live(0x2000_0000, 0x2001_0000));
+        assert!(!pn_may_overlap_live(0x3000_0000, 0x3001_0000));
+
+        // Phase 1: widen before swapping PUBLISHED so concurrent probes see both ranges.
+        pn_widen_before_publish(moved);
+        assert!(pn_may_overlap_live(0x2000_0000, 0x2001_0000));
+        assert!(pn_may_overlap_live(0x3000_0000, 0x3001_0000));
+
+        // Phase 2: tighten after publish so the unmapped old range skips readable_end.
+        pn_publish_exact(moved);
+        assert!(!pn_may_overlap_live(0x2000_0000, 0x2001_0000));
+        assert!(pn_may_overlap_live(0x3000_0000, 0x3001_0000));
+        assert!(!pn_may_overlap_live(0x2fff_0000, 0x3000_0000));
+        assert!(!pn_may_overlap_live(0x3100_0000, 0x3101_0000));
+
+        pn_publish_exact(pack_pn_bounds(u64::MAX, 0));
+        assert!(!pn_may_overlap_live(0x3000_0000, 0x3001_0000));
+    }
+
+    #[test]
+    fn expired_cooldown_invalidates_cached_misses_only_at_expiration_frame() {
+        let (_lock, _g) = lock_fast(Some(true));
+        let mut reg = TileRegistry::default();
+        let (k1, va1) = ((1, 0), 0x1000_0000u64);
+        let (k2, va2) = ((1, 1), 0x1001_0000u64);
+
+        reg.insert_tile(k1, "t1", &[va1], false);
+        reg.insert_tile(k2, "t2", &[va2], false);
+        assert!(reg.demote_page_cooldown(k1, 10, 30, 3, false).is_some()); // until 40
+        assert!(reg.demote_page_cooldown(k2, 25, 30, 3, false).is_some()); // until 55
+
+        assert!(reg.is_host_or_cooling(k1, 30) && reg.is_host_or_cooling(k2, 30));
+        let ep0 = skip_epoch();
+        skip_cache_insert(va1, va1 + GRANULE, ep0);
+        skip_cache_insert(va2, va2 + GRANULE, ep0);
+        assert!(!reg.has_expired_cooldown(39));
+        assert!(skip_cache_hit(va1, va1 + GRANULE));
+        assert!(skip_cache_hit(va2, va2 + GRANULE));
+
+        // Frame 40: k1 expires -> tick bumps skip_epoch, invalidating cached negative misses.
+        assert!(!reg.is_host_or_cooling(k1, 40) && reg.is_host_or_cooling(k2, 40));
+        assert!(reg.has_expired_cooldown(40));
+        bump_skip_epoch();
+        assert!(!skip_cache_hit(va1, va1 + GRANULE));
+        assert!(!skip_cache_hit(va2, va2 + GRANULE));
+
+        // k2 re-caches its miss; k1 already expired so tick does not spuriously re-bump until 55.
+        skip_cache_insert(va2, va2 + GRANULE, skip_epoch());
+        assert!(!reg.has_expired_cooldown(41));
+        assert!(!reg.has_expired_cooldown(54));
+        assert!(skip_cache_hit(va2, va2 + GRANULE));
+
+        // Frame 55: k2 expires -> next_cooldown_frame drains to u64::MAX and miss invalidates.
+        assert!(!reg.is_host_or_cooling(k2, 55));
+        assert!(reg.has_expired_cooldown(55));
+        bump_skip_epoch();
+        assert!(!skip_cache_hit(va2, va2 + GRANULE));
+        assert!(!reg.has_expired_cooldown(56));
+
+        // Exceeding max_strikes=3 permanently bans a page with no further cooldown expiration.
+        let mut ban_reg = TileRegistry::default();
+        for (frame, strike_tile) in [(10, "s1"), (40, "s2"), (100, "s3"), (220, "s4")] {
+            ban_reg.insert_tile(k1, strike_tile, &[va1], false);
+            assert!(ban_reg.demote_page_cooldown(k1, frame, 30, 3, false).is_some());
+        }
+        assert!(ban_reg.is_host(k1));
+        assert!(ban_reg.is_host_or_cooling(k1, u64::MAX));
+        assert!(!ban_reg.has_expired_cooldown(u64::MAX - 1));
     }
 
     #[test]
