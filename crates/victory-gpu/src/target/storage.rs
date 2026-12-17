@@ -91,6 +91,26 @@ fn refused_cast(image: &victory_vulkan::image::Image, view_dxgi: u32, storage: b
     }
 }
 
+/// Retires any non-GPU-written placed SRV target keyed at `addr` and asks
+/// `reopen_dead` to stamp its heap descriptor slots again before a committed
+/// UAV (`storage_key`) binds that same GPU VA. Otherwise `hazard::note_bind`
+/// records a `uav_after_srv` `stale_image_read` hazard before retiring it, and
+/// live descriptor heap entries keep pointing to the stale placed SRV image.
+pub(crate) fn prepare_committed_storage_bind(addr: u64, storage_key: usize) -> bool {
+    if addr < 0x10000 || addr as usize == storage_key {
+        return false;
+    }
+    let placed_key = addr as usize;
+    let has_placed = TARGETS.contains(placed_key)
+        || super::DESCRIPTIONS.lock().as_ref().is_some_and(|d| d.contains_key(&placed_key));
+    if !has_placed || crate::hazard::gpu_written(placed_key) {
+        return false;
+    }
+    super::made::retire(placed_key);
+    super::reopen_dead::reopen(&[placed_key]);
+    true
+}
+
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
 /// a committed/reserved resource `resource` viewed with DXGI format `view_dxgi`
 /// (`0` = inherit the resource's format).
@@ -128,6 +148,7 @@ pub(crate) fn storage_view(
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi);
     }
     if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
+        prepare_committed_storage_bind(ptr as u64, key);
         crate::hazard::note_bind(crate::hazard::Side::Storage, key, ptr as u64, &desc, "uav_committed");
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
@@ -223,4 +244,84 @@ pub(crate) fn storage_read_view(
             cast_or_default_view(device, target, rel, view_dxgi, false, shape.with_swizzle(0))
         })
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::hazard::{Side, gpu_written, note_bind, written_alias};
+
+    fn counter(name: &str) -> u64 {
+        crate::counters::fields()
+            .into_iter()
+            .find_map(|(k, v)| (k == name).then_some(v))
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn placed_srv_is_retired_and_reopened_before_committed_uav_bind() {
+        let _serial = crate::test_serial::lock();
+        let addr = 0xf3_892f_0000u64;
+        let placed_key = addr as usize;
+        let committed_key = 0x200_0106_a800usize;
+        let desc = ResourceDesc::sampled(42, 2560, 1440).with_mips_and_flags(1, 0x30_0005);
+
+        super::super::DESCRIPTIONS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(placed_key, desc);
+        note_bind(Side::Sampled, placed_key, addr, &desc, "srv_placed");
+        crate::list::heap_owners::note(0x9000_1000, addr);
+
+        let before = counter("hazard.stale_image_read.uav_after_srv");
+        assert!(prepare_committed_storage_bind(addr, committed_key));
+        assert!(
+            super::super::DESCRIPTIONS
+                .lock()
+                .as_ref()
+                .is_none_or(|d| !d.contains_key(&placed_key))
+        );
+        assert_eq!(
+            crate::list::heap_owners::reopen_for(addr),
+            0,
+            "heap owner slot was already reopened by prepare_committed_storage_bind"
+        );
+
+        note_bind(Side::Storage, committed_key, addr, &desc, "uav_committed");
+        let after = counter("hazard.stale_image_read.uav_after_srv");
+        assert_eq!(after, before, "committed UAV bind after retired placed SRV must not log uav_after_srv");
+        assert_eq!(written_alias(addr, &desc), Some(committed_key));
+
+        super::super::made::retire(committed_key);
+    }
+
+    #[test]
+    fn gpu_written_placed_target_is_not_retired_by_committed_uav_bind() {
+        let _serial = crate::test_serial::lock();
+        let addr = 0xf3_893f_0000u64;
+        let placed_key = addr as usize;
+        let committed_key = 0x200_0106_b000usize;
+        let desc = ResourceDesc::sampled(42, 128, 128).with_mips_and_flags(1, 0x30_0004);
+
+        super::super::DESCRIPTIONS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(placed_key, desc);
+        note_bind(Side::Storage, placed_key, addr, &desc, "uav_placed");
+        crate::list::heap_owners::note(0x9000_2000, addr);
+
+        assert!(!prepare_committed_storage_bind(addr, committed_key));
+        assert!(gpu_written(placed_key));
+        assert!(
+            super::super::DESCRIPTIONS
+                .lock()
+                .as_ref()
+                .is_some_and(|d| d.contains_key(&placed_key))
+        );
+
+        super::super::made::retire(placed_key);
+        let _ = crate::list::heap_owners::reopen_for(addr);
+    }
 }

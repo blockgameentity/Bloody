@@ -383,7 +383,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
             .descriptor_binding_sampled_image_update_after_bind(true);
     }
     let mut core = offered.core_features(want_robust);
-    if sparse {
+    if sparse || (sparse_caps.binding && sparse_caps.residency_buffer) {
         core = core
             .sparse_binding(true)
             .sparse_residency_buffer(true)
