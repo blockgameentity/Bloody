@@ -64,15 +64,10 @@ pub(crate) fn begin_png(
             "a screenshot reads the frame"
         );
     }
-    // Clone the `Arc<Image>` and drop `TARGETS` at once: uploads and retirements must not stall.
-    let image = {
-        let targets = TARGETS.lock();
-        let target = targets
-            .as_ref()
-            .and_then(|all| all.get(&key))
-            .ok_or_else(|| "the last colour target has no image".to_owned())?;
-        Arc::clone(&target.image)
-    };
+    // Clone the `Arc<Image>` from its shard and drop the lock at once: uploads and retirements must not stall.
+    let image = TARGETS
+        .with_ref(key, |target| Arc::clone(&target.image))
+        .ok_or_else(|| "the last colour target has no image".to_owned())?;
     let format_bits = image.format_bits();
     let format = image.format();
     let skip = std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "skip");

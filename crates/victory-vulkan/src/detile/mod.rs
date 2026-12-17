@@ -12,17 +12,18 @@ mod batch;
 mod buffers;
 mod combine;
 mod gens;
+mod page;
 mod record;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
-use parking_lot::Mutex;
+use ash::vk::Handle as _;
+use parking_lot::{Mutex, RwLock};
 
 use crate::device::Device;
 use crate::image::{Image, ImageView};
-use crate::staging::ring::Ring;
 use crate::submit2::{self, Sem};
 use crate::sync::Timeline;
 
@@ -63,19 +64,39 @@ struct InFlight {
     _keep_alive: Option<Box<dyn Send>>,
 }
 
+/// Immutable per-device pipelines, layouts, timeline and batch combiner,
+/// readable via `STATIC` RwLock with zero global `RUNNER` mutex contention.
+pub(in crate::detile) struct DetileStatic {
+    pub(in crate::detile) device_raw: u64,
+    pub(in crate::detile) device: ash::Device,
+    pub(in crate::detile) set_layout: vk::DescriptorSetLayout,
+    pub(in crate::detile) pipe_layout: vk::PipelineLayout,
+    pub(in crate::detile) pipe_1b: vk::Pipeline,
+    pub(in crate::detile) pipe_2b: vk::Pipeline,
+    pub(in crate::detile) pipe_4b: vk::Pipeline,
+    pub(in crate::detile) pipe_8b: vk::Pipeline,
+    pub(in crate::detile) pipe_16b: vk::Pipeline,
+    pub(in crate::detile) timeline: Arc<Timeline>,
+    pub(in crate::detile) combiner: Arc<combine::Combiner<vk::CommandBuffer>>,
+}
+
+impl DetileStatic {
+    pub(in crate::detile) fn pipe_for(&self, f: vk::Format) -> Result<vk::Pipeline, String> {
+        Ok(match f {
+            vk::Format::R8_UINT => self.pipe_1b,
+            vk::Format::R16_UINT => self.pipe_2b,
+            vk::Format::R32_UINT => self.pipe_4b,
+            vk::Format::R32G32_UINT => self.pipe_8b,
+            vk::Format::R32G32B32A32_UINT => self.pipe_16b,
+            other => return Err(format!("unsupported P5(b) detile view format {other:?}")),
+        })
+    }
+}
+
 struct DetileRunner {
-    device_raw: u64,
-    device: ash::Device,
-    set_layout: vk::DescriptorSetLayout,
-    pipe_layout: vk::PipelineLayout,
-    pipe_1b: vk::Pipeline,
-    pipe_2b: vk::Pipeline,
-    pipe_4b: vk::Pipeline,
-    pipe_8b: vk::Pipeline,
-    pipe_16b: vk::Pipeline,
+    shared: Arc<DetileStatic>,
     cmd_pool: vk::CommandPool,
     desc_pool: vk::DescriptorPool,
-    timeline: Arc<Timeline>,
     next: u64,
     free_cbs: Vec<vk::CommandBuffer>,
     in_flight: Vec<InFlight>,
@@ -84,14 +105,28 @@ struct DetileRunner {
     table: BdaBuffer,
     table_cursor: u64,
     tables: HashMap<Vec<u32>, u64>,
-    // 4 MiB ring buffer for per-submission scattered 64 KiB page BDA tables.
-    page: BdaBuffer,
-    page_ring: Ring,
 }
 
+static STATIC: RwLock<Option<Arc<DetileStatic>>> = RwLock::new(None);
 static RUNNER: Mutex<Option<DetileRunner>> = Mutex::new(None);
 /// Waits for [`RUNNER`] (`lock.detile_runner.*`).
-pub(super) static RUNNER_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("detile_runner");
+pub(in crate::detile) static RUNNER_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("detile_runner");
+
+/// Returns the immutable per-device state without taking `RUNNER` once initialized.
+pub(in crate::detile) fn get_static(
+    device: &Device,
+    shaders: DetileShaders<'_>,
+) -> Result<Arc<DetileStatic>, String> {
+    let raw = device.device().handle().as_raw();
+    if let Some(st) = STATIC.read().as_ref().filter(|s| s.device_raw == raw) {
+        return Ok(Arc::clone(st));
+    }
+    let mut guard = RUNNER_WAIT.lock(&RUNNER);
+    let runner = get_or_init(&mut guard, device, shaders)?;
+    let st = Arc::clone(&runner.shared);
+    *STATIC.write() = Some(Arc::clone(&st));
+    Ok(st)
+}
 
 /// `(batches, textures, pool wait us)` of the batched path (`VICTORY_DETILE_BATCH=1`).
 pub fn batch_stats() -> (u64, u64, u64) {
@@ -223,14 +258,7 @@ fn run_inner(
     }
     let mut guard = RUNNER_WAIT.lock(&RUNNER);
     let runner = get_or_init(&mut guard, device, shaders)?;
-    let pipe = match view_format {
-        vk::Format::R8_UINT => runner.pipe_1b,
-        vk::Format::R16_UINT => runner.pipe_2b,
-        vk::Format::R32_UINT => runner.pipe_4b,
-        vk::Format::R32G32_UINT => runner.pipe_8b,
-        vk::Format::R32G32B32A32_UINT => runner.pipe_16b,
-        other => return Err(format!("unsupported P5(b) detile view format {other:?}")),
-    };
+    let pipe = runner.shared.pipe_for(view_format)?;
     if !runner.in_flight.is_empty() {
         runner.reclaim();
     }
@@ -238,45 +266,16 @@ fn run_inner(
         let Some(oldest) = runner.in_flight.first().map(|f| f.value) else {
             return Err("P5(b) detile batch exceeds descriptor pool".to_owned());
         };
-        runner.timeline.wait(oldest)?;
+        runner.shared.timeline.wait(oldest)?;
         runner.reclaim();
     }
 
-    let page_slot = if page_bdas.is_empty() {
-        None
-    } else {
-        let bytes = std::mem::size_of_val(page_bdas) as u64;
-        if bytes > PAGE_RING_BYTES {
-            return Err("P5(b) scattered page table exceeds ring capacity".to_owned());
-        }
-        let slot = loop {
-            if let Some(s) = runner.page_ring.alloc(bytes, 8) {
-                break s;
-            }
-            let Some(oldest) = runner.page_ring.oldest_value() else {
-                return Err("P5(b) scattered page table ring exhausted".to_owned());
-            };
-            runner.timeline.wait(oldest)?;
-            runner.reclaim();
-        };
-        // SAFETY: `page.ptr` is persistently mapped for `PAGE_RING_BYTES` and
-        // `slot` owns `slot.offset .. slot.offset + bytes` exclusively.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                page_bdas.as_ptr().cast::<u8>(),
-                runner.page.ptr.add(slot.offset as usize),
-                bytes as usize,
-            );
-        }
-        Some((slot.id, runner.page.bda + slot.offset))
-    };
+    let page_slot = page::take_slot(device, &runner.shared.timeline, page_bdas)?;
 
     let cb = match runner.acquire_cb() {
         Ok(cb) => cb,
         Err(e) => {
-            if let Some((id, _)) = page_slot {
-                runner.page_ring.seal(id, 0);
-            }
+            page::seal_slot(page_slot, 0);
             return Err(e);
         }
     };
@@ -284,13 +283,13 @@ fn run_inner(
     let mut sets = Vec::with_capacity(dispatches.len());
 
     let rctx = record::Ctx {
-        dev: &runner.device,
-        pipe_layout: runner.pipe_layout,
+        dev: &runner.shared.device,
+        pipe_layout: runner.shared.pipe_layout,
         pipe,
         in_place,
     };
-    let layouts = [runner.set_layout];
-    let (dev, pool) = (&runner.device, runner.desc_pool);
+    let layouts = [runner.shared.set_layout];
+    let (dev, pool) = (&runner.shared.device, runner.desc_pool);
     let mut alloc_set = || -> Result<vk::DescriptorSet, String> {
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
@@ -316,11 +315,9 @@ fn run_inner(
     if let Err(e) = record_res {
         if !sets.is_empty() {
             // SAFETY: never submitted, safe to free immediately.
-            let _ = unsafe { runner.device.free_descriptor_sets(runner.desc_pool, &sets) };
+            let _ = unsafe { runner.shared.device.free_descriptor_sets(runner.desc_pool, &sets) };
         }
-        if let Some((id, _)) = page_slot {
-            runner.page_ring.seal(id, 0);
-        }
+        page::seal_slot(page_slot, 0);
         runner.free_cbs.push(cb);
         return Err(e);
     }
@@ -332,16 +329,14 @@ fn run_inner(
             device,
             &[cb],
             &[],
-            &[Sem::timeline(runner.timeline.handle(), value)],
+            &[Sem::timeline(runner.shared.timeline.handle(), value)],
             vk::Fence::null(),
         )
     };
     match sent {
         Ok(()) => {
             crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            if let Some((id, _)) = page_slot {
-                runner.page_ring.seal(id, value);
-            }
+            page::seal_slot(page_slot, value);
             runner.next = value;
             runner.in_flight_sets += sets.len();
             runner.in_flight.push(InFlight {
@@ -356,11 +351,9 @@ fn run_inner(
         Err(e) => {
             if !sets.is_empty() {
                 // SAFETY: submission failed, sets are not in use.
-                let _ = unsafe { runner.device.free_descriptor_sets(runner.desc_pool, &sets) };
+                let _ = unsafe { runner.shared.device.free_descriptor_sets(runner.desc_pool, &sets) };
             }
-            if let Some((id, _)) = page_slot {
-                runner.page_ring.seal(id, 0);
-            }
+            page::seal_slot(page_slot, 0);
             runner.free_cbs.push(cb);
             Err(e)
         }
@@ -369,8 +362,7 @@ fn run_inner(
 
 impl DetileRunner {
     fn reclaim(&mut self) {
-        let done = self.timeline.value().unwrap_or(0);
-        self.page_ring.retire(done);
+        let done = self.shared.timeline.value().unwrap_or(0);
         let mut i = 0;
         while i < self.in_flight.len() {
             if self.in_flight[i].value <= done {
@@ -379,7 +371,8 @@ impl DetileRunner {
                 if !item.sets.is_empty() {
                     // SAFETY: GPU passed `item.value`, sets are idle.
                     let _ = unsafe {
-                        self.device
+                        self.shared
+                            .device
                             .free_descriptor_sets(self.desc_pool, &item.sets)
                     };
                 }
@@ -394,7 +387,8 @@ impl DetileRunner {
         if let Some(cb) = self.free_cbs.pop() {
             // SAFETY: `cb` is idle and `cmd_pool` is locked by `RUNNER`.
             unsafe {
-                self.device
+                self.shared
+                    .device
                     .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
             }
             .map_err(|e| format!("vkResetCommandBuffer (detile): {e}"))?;
@@ -405,7 +399,7 @@ impl DetileRunner {
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         // SAFETY: `cmd_pool` is ours and locked.
-        let cbs = unsafe { self.device.allocate_command_buffers(&info) }
+        let cbs = unsafe { self.shared.device.allocate_command_buffers(&info) }
             .map_err(|e| format!("vkAllocateCommandBuffers (detile): {e}"))?;
         Ok(cbs[0])
     }
@@ -416,16 +410,14 @@ fn get_or_init<'a>(
     device: &Device,
     shaders: DetileShaders<'_>,
 ) -> Result<&'a mut DetileRunner, String> {
-    use ash::vk::Handle as _;
     let raw = device.device().handle().as_raw();
-    if slot.as_ref().is_none_or(|r| r.device_raw != raw) {
+    if slot.as_ref().is_none_or(|r| r.shared.device_raw != raw) {
         *slot = Some(create_runner(device, shaders)?);
     }
     Ok(slot.as_mut().expect("just initialized"))
 }
 
 fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRunner, String> {
-    use ash::vk::Handle as _;
     let dev = device.device().clone();
     let binding = [vk::DescriptorSetLayoutBinding::default()
         .binding(0)
@@ -475,9 +467,7 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
 
     let timeline = Timeline::new(device)?;
     let table = alloc_bda_buffer(device, TABLE_BUF_BYTES, "detile tables")?;
-    let page = alloc_bda_buffer(device, PAGE_RING_BYTES, "detile page tables")?;
-
-    Ok(DetileRunner {
+    let shared = Arc::new(DetileStatic {
         device_raw: dev.handle().as_raw(),
         device: dev,
         set_layout,
@@ -487,9 +477,14 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
         pipe_4b,
         pipe_8b,
         pipe_16b,
+        timeline: Arc::new(timeline),
+        combiner: Arc::new(combine::Combiner::new()),
+    });
+
+    Ok(DetileRunner {
+        shared,
         cmd_pool,
         desc_pool,
-        timeline: Arc::new(timeline),
         next: 0,
         free_cbs: Vec::new(),
         in_flight: Vec::new(),
@@ -497,8 +492,6 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
         table,
         table_cursor: 0,
         tables: HashMap::new(),
-        page,
-        page_ring: Ring::new(PAGE_RING_BYTES),
     })
 }
 

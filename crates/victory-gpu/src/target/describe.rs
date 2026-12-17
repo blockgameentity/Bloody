@@ -10,15 +10,11 @@ use super::TARGETS;
 /// Every target holding one of `images` or `views`: its image and all its
 /// views. A view the capture cannot say the range of is `role: "other"`.
 pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<ImageRec>, Vec<ViewRec>) {
-    let guard = TARGETS.lock();
-    let Some(targets) = guard.as_ref() else {
-        return (Vec::new(), Vec::new());
-    };
     let (mut out_images, mut out_views) = (Vec::new(), Vec::new());
-    for (key, t) in targets {
+    TARGETS.for_each(|key, t| {
         let image_raw = t.image.raw();
         if let Some(twin) = &t.depth_uav_twin {
-            twin_records(*key, image_raw, twin, images, views, &mut out_images, &mut out_views);
+            twin_records(key, image_raw, twin, images, views, &mut out_images, &mut out_views);
         }
         let mut mine: Vec<(u64, String, i32)> = vec![(t.view.raw(), "whole".into(), t.image.format_bits())];
         if let Some(v) = &t.depth_view {
@@ -34,7 +30,7 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
             mine.push((v.raw(), format!("other:cast-from-mip-{mip}"), 0));
         }
         if !images.contains(&image_raw) && !mine.iter().any(|(v, _, _)| views.contains(v)) {
-            continue;
+            return;
         }
         let d = t.image.description();
         out_images.push(ImageRec {
@@ -70,7 +66,7 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
                 aspect: 0,
             });
         }
-    }
+    });
     (out_images, out_views)
 }
 
@@ -88,26 +84,28 @@ pub(crate) struct ImageInfo {
 
 /// The image of the target `key` stands for, with its shape.
 pub(crate) fn info_of_key(key: usize) -> Option<ImageInfo> {
-    let guard = TARGETS.lock();
-    let t = guard.as_ref()?.get(&key)?;
-    let d = t.image.description();
-    Some(ImageInfo { raw: t.image.raw(), bits: t.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers })
+    TARGETS.with_ref(key, |t| {
+        let d = t.image.description();
+        ImageInfo { raw: t.image.raw(), bits: t.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers }
+    })
 }
 
 /// The storage twin (`depth_twin.rs`) behind a UAV of depth target `key`'s depth (`stencil` false) or
 /// stencil plane: what a compute shader's UAV writes land in before the barrier syncs them into the
 /// depth image. `None` when the target has no such twin (yet).
 pub(crate) fn twin_info_of_key(key: usize, stencil: bool) -> Option<ImageInfo> {
-    let guard = TARGETS.lock();
-    let t = guard.as_ref()?.get(&key)?;
-    let twin = if stencil { t.stencil_uav_twin.as_ref() } else { t.depth_uav_twin.as_ref() }?;
-    let d = twin.image.description();
-    Some(ImageInfo { raw: twin.image.raw(), bits: twin.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers })
+    TARGETS
+        .with_ref(key, |t| {
+            let twin = if stencil { t.stencil_uav_twin.as_ref() } else { t.depth_uav_twin.as_ref() }?;
+            let d = twin.image.description();
+            Some(ImageInfo { raw: twin.image.raw(), bits: twin.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers })
+        })
+        .flatten()
 }
 
 /// The raw image of the target `key` stands for.
 pub(crate) fn image_of_key(key: usize) -> Option<u64> {
-    TARGETS.lock().as_ref()?.get(&key).map(|t| t.image.raw())
+    TARGETS.with_ref(key, |t| t.image.raw())
 }
 
 /// An image a capture may read back.
@@ -125,10 +123,8 @@ pub(crate) struct Candidate {
 pub(crate) fn candidates(min_frame: u64) -> Vec<Candidate> {
     use std::sync::atomic::Ordering;
     const WRITABLE: u32 = 0x8 | 0x10 | 0x20; // STORAGE | COLOR_ATTACHMENT | DEPTH_STENCIL_ATTACHMENT
-    let guard = TARGETS.lock();
-    let Some(targets) = guard.as_ref() else { return Vec::new() };
-    let mut out = Vec::with_capacity(targets.len());
-    for t in targets.values() {
+    let mut out = Vec::new();
+    TARGETS.for_each(|_, t| {
         let recent = t.last_used_frame.load(Ordering::Relaxed) >= min_frame;
         let of = |image: &std::sync::Arc<victory_vulkan::image::Image>| Candidate {
             raw: image.raw(),
@@ -141,7 +137,7 @@ pub(crate) fn candidates(min_frame: u64) -> Vec<Candidate> {
         if let Some(twin) = &t.depth_uav_twin {
             out.push(of(&twin.image));
         }
-    }
+    });
     out
 }
 

@@ -1,4 +1,4 @@
-//! Workgroup folding (`VICTORY_WG_FOLD`, default off): K small workgroups of a compute pipeline run
+//! Workgroup folding (`VICTORY_WG_FOLD`, default on): K small workgroups of a compute pipeline run
 //! as one wider workgroup.
 //!
 //! A console compute program with an `8x1x1` thread group is one wave64 with 8 live lanes. On NVIDIA
@@ -28,7 +28,7 @@
 //! books and every statistic; the folded one is its sibling). Costs: one more compute pipeline per
 //! foldable shader (small ones; the unfolded one is a driver cache hit), no change to pipeline keys.
 //!
-//! `VICTORY_WG_FOLD=1` folds to 64 threads, `=<n>` to `n` (>= 2); unset or `0` is off.
+//! `VICTORY_WG_FOLD=1` (or unset) folds to 64 threads, `=<n>` to `n` (>= 2); `=0` disables it.
 
 mod registry;
 mod rewrite;
@@ -46,17 +46,18 @@ pub const X_PUSH_OFFSET: u32 = 128;
 /// The largest module worth a second compile (bytes of SPIR-V).
 pub const MAX_SPIRV_BYTES: usize = 512 * 1024;
 
-/// The threads a folded workgroup aims at: `VICTORY_WG_FOLD`, `None` when off.
+pub(crate) fn target_from(var: Option<&str>) -> Option<u32> {
+    match var.map(str::trim) {
+        None | Some("") | Some("1") => Some(64),
+        Some("0") => None,
+        Some(n) => n.parse::<u32>().ok().filter(|n| *n >= 2),
+    }
+}
+
+/// The threads a folded workgroup aims at: `VICTORY_WG_FOLD` (default `Some(64)`), `None` when `=0`.
 pub fn target() -> Option<u32> {
     static T: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *T.get_or_init(|| {
-        let v = std::env::var("VICTORY_WG_FOLD").ok()?;
-        match v.trim() {
-            "" | "0" => None,
-            "1" => Some(64),
-            n => n.parse::<u32>().ok().filter(|n| *n >= 2),
-        }
-    })
+    *T.get_or_init(|| target_from(std::env::var("VICTORY_WG_FOLD").ok().as_deref()))
 }
 
 /// Whether workgroup folding is asked for.

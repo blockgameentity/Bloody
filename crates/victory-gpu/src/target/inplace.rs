@@ -1,53 +1,80 @@
-//! A stale texture made again in its own `VkImage` (`VICTORY_REMAKE_IN_PLACE=1`, off).
+//! A stale or volatile texture made again in its own `VkImage` (`VICTORY_REMAKE_IN_PLACE=1`, on by default).
 //!
-//! The title rewrites a texture's memory (streaming, a recycled heap page) and
-//! the next bind finds the image stale. Until now that retired the target (a
-//! deferred destroy of image + views, every Set 1 slot back to the stand-in,
-//! the root tables stamped again) and made a new image: `vkCreateImage`, a
-//! block placement, a view, a descriptor write and a stamp per rewrite, ~100k
-//! makes in a 150 s load (b14). When the description is unchanged, nothing
-//! shares the image, and the GPU detile can write it, the same compute
-//! dispatches write the same image instead: [`run_detile_in_place`] starts with
-//! a barrier that waits for every earlier submission (write after read) and
-//! keeps the layout, so frames still in flight finish with the old texels and
-//! lists recorded later see the new ones. The slots, views and root tables
-//! stay valid: nothing is stamped again.
+//! The title rewrites a texture's memory (streaming, a recycled heap page, or
+//! per-frame CPU writes) and the next bind finds the image stale. Until now
+//! that retired the target (a deferred destroy of image + views, every Set 1
+//! slot back to the stand-in, the root tables stamped again) and made a new
+//! image: `vkCreateImage`, a block placement, a view, a descriptor write and a
+//! stamp per rewrite, ~100k makes in a 150 s load (b14). When the description
+//! is unchanged, nothing shares the image, and the GPU detile can write it,
+//! the same compute dispatches write the same image instead:
+//! [`run_detile_in_place`] starts with a barrier that waits for every earlier
+//! submission (write after read) and keeps the layout, so frames still in
+//! flight finish with the old texels and lists recorded later see the new
+//! ones. The slots, views and root tables stay valid: nothing is stamped again.
 //!
 //! Refused (the caller then retires and makes a new image, as before):
-//! switch off, GPU-writable texture, another key shares the image
-//! (`phys_cache`), a view of a later mip or a depth twin exists in a way the
-//! plain image would not survive (`from`/`mip_shift` differ from the request),
-//! no block-view image (the CPU path has no in-place barrier), the description
-//! changed, someone else is making it, the GPU detile declines.
+//! `VICTORY_REMAKE_IN_PLACE=0`, `VICTORY_ASYNC_COMPUTE=1`, GPU-writable
+//! texture, another key shares the image (`phys_cache`), a view of a later mip
+//! or a depth twin exists in a way the plain image would not survive
+//! (`from`/`mip_shift` differ from the request), no block-view image (the CPU
+//! path has no in-place barrier), the description changed, someone else is
+//! making it, or the GPU detile declines.
 //!
 //! [`run_detile_in_place`]: victory_vulkan::detile::run_detile_in_place
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use victory_vulkan::device::Device;
 
 use super::{DESCRIPTIONS, TARGETS, gpu_detile, phys_cache, prep};
 use crate::resource::ResourceDesc;
 
-/// `VICTORY_REMAKE_IN_PLACE=1` turns it on.
+fn enabled_with(var: Option<&str>, async_compute: bool) -> bool {
+    // Its first barrier covers the graphics queue only: not with an async compute lane that may sample the image.
+    var != Some("0") && !async_compute
+}
+
+/// On by default unless `VICTORY_REMAKE_IN_PLACE=0` or `VICTORY_ASYNC_COMPUTE=1`.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Its first barrier covers the graphics queue only: not with a compute lane that may sample the image.
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_REMAKE_IN_PLACE").is_some_and(|v| v == "1") && !crate::record::submit2::async_compute_enabled()
+        enabled_with(
+            std::env::var("VICTORY_REMAKE_IN_PLACE").ok().as_deref(),
+            crate::record::submit2::async_compute_enabled(),
+        )
     })
 }
 
-/// Keys whose cached bind found them stale and left the image for a worker to
-/// write again (`take_pending`).
+/// Keys whose cached bind found them stale/rewritten and left the image for a
+/// worker to write again (`take_pending`).
 static PENDING: parking_lot::Mutex<Option<std::collections::HashSet<usize>>> = parking_lot::Mutex::new(None);
+static ANY_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn mark_pending(key: usize) {
     PENDING.lock().get_or_insert_with(Default::default).insert(key);
+    ANY_PENDING.store(true, Release);
+}
+
+pub(crate) fn is_pending(key: usize) -> bool {
+    ANY_PENDING.load(Acquire)
+        && PENDING.lock().as_ref().is_some_and(|s| s.contains(&key))
 }
 
 pub(crate) fn take_pending(key: usize) -> bool {
-    enabled() && PENDING.lock().as_mut().is_some_and(|s| s.remove(&key))
+    if !enabled() || !ANY_PENDING.load(Acquire) {
+        return false;
+    }
+    let mut guard = PENDING.lock();
+    let Some(set) = guard.as_mut() else {
+        ANY_PENDING.store(false, Release);
+        return false;
+    };
+    let took = set.remove(&key);
+    if set.is_empty() {
+        ANY_PENDING.store(false, Release);
+    }
+    took
 }
 
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -116,11 +143,7 @@ pub(crate) fn remake(
     if DESCRIPTIONS.lock().as_ref().and_then(|d| d.get(&key)) != Some(desc) {
         return refuse(1);
     }
-    let (image, tracked) = {
-        let targets = TARGETS.lock();
-        let Some(target) = targets.as_ref().and_then(|t| t.get(&key)) else {
-            return refuse(0);
-        };
+    let Some(target_res) = TARGETS.with_ref(key, |target| {
         let shape = Shape {
             // The target's own `Arc<Image>` and the tracked image's: two; any
             // other key sharing the tracked image holds one more of either.
@@ -131,10 +154,16 @@ pub(crate) fn remake(
             block_view: target.image.description().block_view_compatible,
             general: target.image.is_general(),
         };
-        if let Err(why) = admit(shape, base, mip_shift) {
-            return refuse(why);
+        match admit(shape, base, mip_shift) {
+            Ok(()) => Ok((std::sync::Arc::clone(&target.image), std::sync::Arc::clone(&target._tracked))),
+            Err(why) => Err(why),
         }
-        (std::sync::Arc::clone(&target.image), std::sync::Arc::clone(&target._tracked))
+    }) else {
+        return refuse(0);
+    };
+    let (image, tracked) = match target_res {
+        Ok(pair) => pair,
+        Err(why) => return refuse(why),
     };
     if !gpu_detile::try_detile_gpu_in(device, &image, addr, desc, base, mip_shift, true) {
         return refuse(5);
@@ -199,11 +228,23 @@ mod tests {
     }
 
     #[test]
+    fn defaults_on_unless_disabled_or_async_compute() {
+        assert!(enabled_with(None, false));
+        assert!(enabled_with(Some("1"), false));
+        assert!(!enabled_with(Some("0"), false));
+        assert!(!enabled_with(None, true));
+        assert!(!enabled_with(Some("1"), true));
+    }
+
+    #[test]
     fn a_pending_remake_is_taken_once() {
-        // Off by default: nothing is ever pending.
+        let _serial = crate::test_serial::lock();
         mark_pending(0x1234);
+        assert!(is_pending(0x1234));
         assert_eq!(take_pending(0x1234), enabled());
         assert!(!take_pending(0x1234));
+        PENDING.lock().take();
+        ANY_PENDING.store(false, Release);
     }
 
     #[test]

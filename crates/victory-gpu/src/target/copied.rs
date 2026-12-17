@@ -32,7 +32,7 @@ pub(crate) struct CopySide {
 }
 
 fn has_key(key: usize) -> bool {
-    key != 0 && TARGETS.lock().as_ref().is_some_and(|t| t.contains_key(&key))
+    key != 0 && TARGETS.contains(key)
 }
 
 /// The candidate keys of a texture at `addr`, in the order a copy asks them:
@@ -74,19 +74,21 @@ pub(crate) fn destination_key(
 
 /// One side's image, as a copy names it.
 pub(crate) fn side(key: usize) -> Option<CopySide> {
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&key)?;
-    target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-    let d = target.image.description();
-    Some(CopySide {
-        key,
-        image: target.image.raw(),
-        format: target.image.format_bits(),
-        width: d.width,
-        height: d.height,
-        mips: d.mips,
-        layers: d.layers,
-        mip_shift: target.mip_shift,
+    TARGETS.with_ref(key, |target| {
+        target
+            .last_used_frame
+            .store(crate::frame::current(), Ordering::Relaxed);
+        let d = target.image.description();
+        CopySide {
+            key,
+            image: target.image.raw(),
+            format: target.image.format_bits(),
+            width: d.width,
+            height: d.height,
+            mips: d.mips,
+            layers: d.layers,
+            mip_shift: target.mip_shift,
+        }
     })
 }
 

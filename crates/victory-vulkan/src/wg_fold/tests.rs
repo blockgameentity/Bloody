@@ -125,3 +125,34 @@ fn a_big_module_is_not_compiled_twice() {
     m.resize(MAX_SPIRV_BYTES + 4, 0);
     assert_eq!(fold(&m, 64).err(), Some("module too large to compile twice"));
 }
+
+#[test]
+fn defaults_to_sixty_four_threads_with_zero_rollback() {
+    assert_eq!(target_from(None), Some(64));
+    assert_eq!(target_from(Some("")), Some(64));
+    assert_eq!(target_from(Some("1")), Some(64));
+    assert_eq!(target_from(Some("0")), None);
+    assert_eq!(target_from(Some("128")), Some(128));
+    assert_eq!(target_from(Some("1")), Some(64));
+    if std::env::var_os("VICTORY_WG_FOLD").is_none() {
+        assert_eq!(target(), Some(64));
+        assert!(enabled());
+    }
+}
+
+#[test]
+fn folds_thirty_two_and_eight_by_four_by_one_to_sixty_four() {
+    let f32 = fold(&module([32, 1, 1], None, &[]), 64).expect("32x1x1 folds");
+    assert_eq!((f32.k, f32.local), (2, [32, 1, 1]));
+    assert_eq!(local_size(&f32.spirv), Some([64, 1, 1]));
+
+    let f8x4 = fold(&module([8, 4, 1], None, &[]), 64).expect("8x4x1 folds");
+    assert_eq!((f8x4.k, f8x4.local), (2, [8, 4, 1]));
+    assert_eq!(local_size(&f8x4.spirv), Some([16, 4, 1]));
+}
+
+#[test]
+fn rejects_core_group_ops() {
+    assert_eq!(fold(&module([8, 1, 1], None, &[inst(269, &[4, 13, 4, 0, 4])]), 64).err(), Some("a subgroup operation"));
+}
+

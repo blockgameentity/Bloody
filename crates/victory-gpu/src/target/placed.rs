@@ -97,11 +97,7 @@ fn insert_aliased_target(
         depth_uav_twin: None,
         stencil_uav_twin: None,
     };
-    let loser = super::keep::keep_first(
-        TARGETS.lock().get_or_insert_with(HashMap::new),
-        key,
-        candidate,
-    );
+    let loser = TARGETS.insert_first(key, candidate);
     if let Some(loser) = loser {
         drop(loser);
     } else {
@@ -110,10 +106,47 @@ fn insert_aliased_target(
             .get_or_insert_with(HashMap::new)
             .insert(key, *desc);
     }
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
-    target.last_used_frame.store(frame, Ordering::Relaxed);
-    view_from(device, target, base, plane, 0, shape)
+    TARGETS.with_mut(key, |target| {
+        target.last_used_frame.store(frame, Ordering::Relaxed);
+        view_from(device, target, base, plane, 0, shape)
+    })?
+}
+
+/// Resolves and caches a secondary `(first, plane, view_dxgi, shape)` view
+/// on an already-live placed `Target` at `owner` without rebuilding the image
+/// or bouncing through `tex_lazy` workers.
+pub(crate) fn view_for_existing(
+    device: &Device,
+    owner: usize,
+    written_alias: bool,
+    desc: &ResourceDesc,
+    first: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+) -> Option<(u64, bool)> {
+    let frame = crate::frame::current();
+    let (target_first, should_retire) = if written_alias {
+        (first, false)
+    } else {
+        let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
+        let eff_first = first.max(mip_clamp_shift(desc, texture.is_some()));
+        let base = match &texture {
+            Some(t) if eff_first > 0 => crate::resource::read_from(&t.planes[0].layout, eff_first),
+            _ => 0,
+        };
+        (base, true)
+    };
+    TARGETS
+        .with_mut(owner, |target| {
+            if should_retire && target.from > target_first {
+                return None;
+            }
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            let sro = !target.image.is_general();
+            let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
+            view_from(device, target, target_first, plane, dxgi, shape).map(|raw| (raw, sro))
+        })?
 }
 
 /// Returns `(view_raw, shader_read_only)` for a `View::Placed` 2D texture at
@@ -134,14 +167,17 @@ pub(crate) fn sampled_placed_view(
     let frame = crate::frame::current();
     // The texels here are a GPU-written image's (a committed UAV over this
     // memory): show that image, never a copy made from memory nobody wrote.
-    if let Some(owner) = crate::hazard::written_alias(addr, desc) {
-        let mut targets = TARGETS.lock();
-        if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&owner)) {
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            let sro = !target.image.is_general();
-            let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-            return view_from(device, target, first, plane, dxgi, shape).map(|raw| (raw, sro));
-        }
+    if let Some(owner) = crate::hazard::written_alias(addr, desc)
+        && let Some(hit) = TARGETS
+            .with_mut(owner, |target| {
+                target.last_used_frame.store(frame, Ordering::Relaxed);
+                let sro = !target.image.is_general();
+                let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
+                view_from(device, target, first, plane, dxgi, shape).map(|raw| (raw, sro))
+            })
+            .flatten()
+    {
+        return Some(hit);
     }
     crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
@@ -152,24 +188,29 @@ pub(crate) fn sampled_placed_view(
         _ => 0,
     };
     let mip_shift = mip_shift_for(desc, texture.is_some(), base);
-    {
-        let mut targets = TARGETS.lock();
-        if let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) {
-            if target.from <= base {
-                target.last_used_frame.store(frame, Ordering::Relaxed);
-                let sro = !target.image.is_general();
-                // A target already under this address may have been made from another resource's
-                // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
-                // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
-                // SRV must view it as *this* resource's format, as the written-alias branch does, or the
-                // float sample reads the packed bits in red and 0 in green and blue.
-                let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-                return view_from(device, target, base, plane, dxgi, shape).map(|raw| (raw, sro));
+    if let Some(hit) = TARGETS.with_mut(key, |target| {
+        if target.from <= base {
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            let sro = !target.image.is_general();
+            // A target already under this address may have been made from another resource's
+            // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
+            // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
+            // SRV must view it as *this* resource's format, as the written-alias branch does, or the
+            // float sample reads the packed bits in red and 0 in green and blue.
+            let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
+            Ok(view_from(device, target, base, plane, dxgi, shape).map(|raw| (raw, sro)))
+        } else {
+            Err(())
+        }
+    }) {
+        match hit {
+            Ok(Some(res)) => return Some(res),
+            Ok(None) => return None,
+            Err(()) => {
+                // Made from a later level than this view reads: make it again.
+                crate::hazard::retiring(key, crate::hazard::Reason::MipBase);
+                super::made::retire(key);
             }
-            // Made from a later level than this view reads: make it again.
-            drop(targets);
-            crate::hazard::retiring(key, crate::hazard::Reason::MipBase);
-            super::made::retire(key);
         }
     }
     let vk_desc = desc.vulkan_image().ok()?;
@@ -222,11 +263,9 @@ pub(crate) fn sampled_placed_view(
     }
     let alloc_desc = desc.mip_shifted(mip_shift);
     image(device, key as This, &alloc_desc)?;
-    let (tracked, img_desc) = {
-        let targets = TARGETS.lock();
-        let t = targets.as_ref()?.get(&key)?;
+    let (tracked, img_desc) = TARGETS.with_ref(key, |t| {
         (std::sync::Arc::clone(&t._tracked), t.image.description())
-    };
+    })?;
     let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &tracked.image, addr, desc, base, mip_shift);
     if !gpu_detiled {
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
@@ -267,14 +306,14 @@ pub(crate) fn sampled_placed_view(
     } else if desc.gpu_writable() {
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
-    let (raw, sro) = {
-        let mut targets = TARGETS.lock();
-        let target = targets.as_mut()?.get_mut(&key)?;
-        target.from = base;
-        target.mip_shift = mip_shift;
-        let sro = !target.image.is_general();
-        (view_from(device, target, base, plane, view_dxgi, shape)?, sro)
-    };
+    let (raw, sro) = TARGETS
+        .with_mut(key, |target| {
+            target.from = base;
+            target.mip_shift = mip_shift;
+            let sro = !target.image.is_general();
+            view_from(device, target, base, plane, view_dxgi, shape).map(|raw| (raw, sro))
+        })
+        .flatten()?;
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
     }

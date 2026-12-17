@@ -73,13 +73,17 @@ fn cached_view(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<Option<(u64, bool)>> {
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
-    target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-    let Some(raw) = view_of(device, target, first, plane, view_dxgi, shape) else {
+    let hit = TARGETS.with_mut(key, |target| {
+        target
+            .last_used_frame
+            .store(crate::frame::current(), Ordering::Relaxed);
+        let raw = view_of(device, target, first, plane, view_dxgi, shape)?;
+        Some((raw, target.image.is_general()))
+    })?;
+    let Some((raw, is_general)) = hit else {
         return Some(None);
     };
-    let sro = !target.image.is_general() && UPLOADED.lock().as_ref().is_some_and(|u| u.contains(&key));
+    let sro = !is_general && UPLOADED.lock().as_ref().is_some_and(|u| u.contains(&key));
     Some(Some((raw, sro)))
 }
 
@@ -118,17 +122,17 @@ pub(super) fn make(
     }
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     let (reused, sro, phys_info) = image_or_reuse(device, resource, &desc, None)?;
-    let (img, raw, img_desc, tracked) = {
-        let mut targets = TARGETS.lock();
-        let target = targets.as_mut()?.get_mut(&key)?;
-        let raw = view_of(device, target, first, plane, view_dxgi, shape)?;
-        (
-            std::sync::Arc::clone(&target.image),
-            raw,
-            target.image.description(),
-            std::sync::Arc::clone(&target._tracked),
-        )
-    };
+    let (img, raw, img_desc, tracked) = TARGETS
+        .with_mut(key, |target| {
+            let raw = view_of(device, target, first, plane, view_dxgi, shape)?;
+            Some((
+                std::sync::Arc::clone(&target.image),
+                raw,
+                target.image.description(),
+                std::sync::Arc::clone(&target._tracked),
+            ))
+        })
+        .flatten()?;
     let needed = victory_vulkan::upload::byte_size_3d(
         img_desc.format, img_desc.width, img_desc.height, img_desc.depth,
     )?;

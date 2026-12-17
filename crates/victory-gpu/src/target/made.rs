@@ -511,10 +511,7 @@ pub(crate) fn retire(key: usize) {
         descriptions.remove(&key);
     }
     super::mapped::forget_shadow(key);
-    let target = TARGETS
-        .lock()
-        .as_mut()
-        .and_then(|targets| targets.remove(&key));
+    let target = TARGETS.remove(key);
     if let Some(target) = target {
         crate::pipeline::vulkan::forget_texture_slots(key);
         // Cached root tables may hold this texture's slots: stamp them again.
@@ -526,43 +523,45 @@ pub(crate) fn retire(key: usize) {
 /// Updates `last_used_frame` on `key` when a cached descriptor or image is reused.
 /// Returns whether `key` still has an image.
 pub(crate) fn touch(key: usize) -> bool {
-    if let Some(target) = TARGETS.lock().as_ref().and_then(|t| t.get(&key)) {
-        target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-        return true;
-    }
-    false
+    TARGETS
+        .with_ref(key, |target| {
+            target
+                .last_used_frame
+                .store(crate::frame::current(), Ordering::Relaxed);
+        })
+        .is_some()
 }
 
 /// Records that Set 1 `slot` now holds `view_raw` belonging to `key`.
 /// Returns `false` if `key` was already retired or replaced before binding.
 pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
-    let mut targets = TARGETS.lock();
-    let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) else {
-        return false;
-    };
-    if !target.owns_view(view_raw) {
-        return false;
-    }
-    if !target.bound_slots.contains(&slot) {
-        target.bound_slots.push(slot);
-    }
-    true
+    TARGETS
+        .with_mut(key, |target| {
+            if !target.owns_view(view_raw) {
+                return false;
+            }
+            if !target.bound_slots.contains(&slot) {
+                target.bound_slots.push(slot);
+            }
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// Records that Set 2 `slot` now holds storage `view_raw` belonging to `key`.
 /// Returns `false` if `key` was already retired or replaced before binding.
 pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> bool {
-    let mut targets = TARGETS.lock();
-    let Some(target) = targets.as_mut().and_then(|t| t.get_mut(&key)) else {
-        return false;
-    };
-    if !target.owns_view(view_raw) {
-        return false;
-    }
-    if !target.bound_storage_slots.contains(&slot) {
-        target.bound_storage_slots.push(slot);
-    }
-    true
+    TARGETS
+        .with_mut(key, |target| {
+            if !target.owns_view(view_raw) {
+                return false;
+            }
+            if !target.bound_storage_slots.contains(&slot) {
+                target.bound_storage_slots.push(slot);
+            }
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// Retires all GPU/target state for a released `Resource` (`Box<Resource>`).

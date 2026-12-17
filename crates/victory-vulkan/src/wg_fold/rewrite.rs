@@ -121,9 +121,9 @@ struct Types {
     uvec3: u32,
 }
 
-/// Whether `op` is a subgroup operation (`OpGroupNonUniform*`, the ballot extension, NV partition).
+/// Whether `op` is a group/subgroup operation (core `OpGroup*`, `OpGroupNonUniform*`, ballot, NV partition).
 fn is_subgroup_op(op: u32) -> bool {
-    (333..=366).contains(&op) || (4421..=4432).contains(&op) || op == 5296
+    (264..=276).contains(&op) || (333..=366).contains(&op) || (4421..=4432).contains(&op) || op == 5296
 }
 
 pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
@@ -163,11 +163,14 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
     let first_fn = m.spans.iter().position(|s| m.op(s) == OP_FUNCTION).ok_or("no function")?;
     let mut builtin_of: HashMap<u32, u32> = HashMap::new();
     for s in &m.spans[..first_fn] {
-        if m.op(s) == OP_DECORATE && s.len() >= 4 && w[s.start + 2] == DEC_BUILTIN {
+        let op = m.op(s);
+        if op == OP_DECORATE && s.len() >= 4 && w[s.start + 2] == DEC_BUILTIN {
             if w[s.start + 3] == BUILTIN_WORKGROUP_SIZE {
                 return Err("a WorkgroupSize constant");
             }
             builtin_of.insert(w[s.start + 1], w[s.start + 3]);
+        } else if op == OP_MEMBER_DECORATE && s.len() >= 5 && w[s.start + 3] == DEC_BUILTIN {
+            return Err("a member built-in");
         }
     }
     let mut var_type: HashMap<u32, u32> = HashMap::new();
@@ -358,7 +361,9 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
                     return Err("an id loaded as another type");
                 }
                 let (t, x, mx) = (g.id(), g.id(), g.id());
-                out.extend(inst(OP_LOAD, &[ty, t, text[3]]));
+                let mut load_ops = vec![ty, t, text[3]];
+                load_ops.extend_from_slice(&text[4..]);
+                out.extend(inst(OP_LOAD, &load_ops));
                 out.extend(inst(OP_COMPOSITE_EXTRACT, &[u, x, t, 0]));
                 out.extend(inst(OP_UMOD, &[u, mx, x, c_lx]));
                 out.extend(inst(OP_COMPOSITE_INSERT, &[ty, res, mx, t, 0]));
@@ -369,7 +374,9 @@ pub(super) fn fold(spirv: &[u8], threads: u32) -> Res<Folded> {
                     return Err("an id loaded as another type");
                 }
                 let [t, l, x, lx, sub, mx, nx] = [(); 7].map(|()| g.id());
-                out.extend(inst(OP_LOAD, &[ty, t, text[3]]));
+                let mut load_ops = vec![ty, t, text[3]];
+                load_ops.extend_from_slice(&text[4..]);
+                out.extend(inst(OP_LOAD, &load_ops));
                 out.extend(inst(OP_LOAD, &[ty, l, lid]));
                 out.extend(inst(OP_COMPOSITE_EXTRACT, &[u, x, t, 0]));
                 out.extend(inst(OP_COMPOSITE_EXTRACT, &[u, lx, l, 0]));

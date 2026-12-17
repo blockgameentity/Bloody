@@ -233,11 +233,23 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
     slot
 }
 
+fn reserve_placed_slot() -> Option<u32> {
+    static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PLACED_BASE);
+    if slots::enabled() {
+        slots::reserve(true)
+    } else {
+        let raw_slot = NEXT_PLACED.fetch_add(1, Ordering::Relaxed);
+        Some(PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE)))
+    }
+}
+
 /// The slot of the placed texture at `addr` if its image exists and is still
 /// what the title has there. A stale or description-changed one is retired and
 /// forgotten, so the next [`make_placed_texture`] makes it again and nobody is
-/// handed the retired image's slot meanwhile. Never makes an image: this is the
-/// part a guest thread may do.
+/// handed the retired image's slot meanwhile. Never detiles or uploads an image:
+/// if only a secondary `(first, plane, view_key)` view is missing on an already
+/// live image, that view is cached inline under the shard lock so `MISS_VIEW`
+/// never bounces to `tex_lazy`.
 pub(crate) fn placed_texture_cached(
     addr: u64,
     desc: &crate::resource::ResourceDesc,
@@ -252,28 +264,35 @@ pub(crate) fn placed_texture_cached(
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
     let view_key = shape.key(cache_dxgi);
     let mut map = placed_slots(addr).lock();
-    let Some(entries) = map.as_ref().and_then(|m| m.get(&addr)) else {
+    let entries = map.as_mut().and_then(|m| m.get_mut(&addr));
+    let Some(entries) = entries else {
         cache_miss(&MISS_ABSENT);
         return None;
     };
     let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
     // A small texture the CPU rewrote in place since its image was made (the CPU
     // occlusion buffer, `placed_volatile`) is stale too; one the GPU wrote never is.
-    // One tracker look answers both (a hit asked it three times, on every recording thread).
     let stale = crate::hazard::stale(addr as usize);
     let (owner, written) =
         if desc_matches && !stale { crate::hazard::placed_owner_written(addr, desc) } else { (addr as usize, false) };
-    if desc_matches && stale && crate::target::remake_in_place_enabled() {
-        // This is the guest thread: nothing is made here. The image and the
-        // slots stay; `make_placed_texture` (a worker) writes the image again
-        // and, when it cannot, retires it then.
+    let pending_remake = desc_matches && !stale && crate::target::is_remake_pending(addr as usize);
+    let dirty_volatile = desc_matches
+        && !stale
+        && !pending_remake
+        && owner == addr as usize
+        && !written
+        && super::placed_volatile::rewritten(addr, desc);
+    if desc_matches && (stale || dirty_volatile || pending_remake) && crate::target::remake_in_place_enabled() {
+        // The image and Set 1 slots stay; `make_placed_texture` writes the
+        // image again in place and, when it cannot, retires it then.
         drop(map);
-        crate::target::mark_remake_pending(addr as usize);
+        if !pending_remake {
+            crate::target::mark_remake_pending(addr as usize);
+        }
         return None;
     }
-    let rewritten = || owner == addr as usize && !written && super::placed_volatile::rewritten(addr, desc);
-    if !desc_matches || stale || rewritten() {
-        cache_miss(if !desc_matches { &MISS_DESC } else if stale { &MISS_STALE } else { &MISS_REWRITTEN });
+    if !desc_matches || stale || dirty_volatile || pending_remake {
+        cache_miss(if !desc_matches { &MISS_DESC } else if stale || pending_remake { &MISS_STALE } else { &MISS_REWRITTEN });
         super::placed_volatile::forget(addr);
         if let Some(m) = map.as_mut() {
             m.remove(&addr);
@@ -286,26 +305,50 @@ pub(crate) fn placed_texture_cached(
         crate::target::reopen_dead::reopen(&[addr as usize]);
         return None;
     }
-    let Some(&(_, _, _, binding, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) else {
+    if let Some(&(_, _, _, binding, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) {
+        drop(map);
+        // Retirement forgets slots under the image key, but placed views are
+        // indexed by address. Another live alias at that address is not proof
+        // that this particular slot still points to the selected image.
+        if !binding.current(owner) {
+            cache_miss(&MISS_OWNER);
+            return None;
+        }
+        if !crate::target::touch(owner) && owner != addr as usize {
+            cache_miss(&MISS_EVICTED);
+            return None;
+        }
+        let slot = binding.slot;
+        cache_miss(&HITS);
+        victory_vulkan::stats::slot_named(slot);
+        return Some(slot);
+    }
+    // Secondary view miss on an already-live image: create & cache the view inline
+    // under this shard lock + `owner` target shard instead of bouncing to `tex_lazy`.
+    if let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
+        && let Some(recorder) = crate::record::shared()
+        && let Some((view_raw, sro)) = crate::target::view_for_placed_existing(
+            recorder.device(), owner, owner != addr as usize, desc, first, plane, cache_dxgi, shape,
+        )
+        && let Some(slot) = reserve_placed_slot()
+    {
+        record_slot_view(slot, view_raw);
+        bound.update_sampled_raw(slot, view_raw, sro);
+        if crate::target::note_bound_slot(owner, slot, view_raw) {
+            entries.push((first, plane, view_key, PlacedBinding { slot, owner, view: view_raw }, *desc));
+            drop(map);
+            crate::counters::PLACED_RING.bind();
+            victory_vulkan::stats::slot_rebound(slot);
+            cache_miss(&HITS);
+            return Some(slot);
+        }
+        drop(map);
+        clear_sampled_slot_if(slot, view_raw);
         cache_miss(&MISS_VIEW);
         return None;
-    };
-    drop(map);
-    // Retirement forgets slots under the image key, but placed views are
-    // indexed by address. Another live alias at that address is not proof
-    // that this particular slot still points to the selected image.
-    if !binding.current(owner) {
-        cache_miss(&MISS_OWNER);
-        return None;
     }
-    if !crate::target::touch(owner) && owner != addr as usize {
-        cache_miss(&MISS_EVICTED);
-        return None;
-    }
-    let slot = binding.slot;
-    cache_miss(&HITS);
-    victory_vulkan::stats::slot_named(slot);
-    Some(slot)
+    cache_miss(&MISS_VIEW);
+    None
 }
 
 /// Binds a `View::Placed` 2D texture at `addr` into Descriptor Set 1 via
@@ -340,18 +383,18 @@ pub(crate) fn make_placed_texture(
     }
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
     let view_key = shape.key(cache_dxgi);
-    static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PLACED_BASE);
     let Some(bound) = BOUND.get().and_then(|b| b.as_ref()) else {
         return 0;
     };
     let Some(recorder) = crate::record::shared() else {
         return 0;
     };
-    // A stale texture whose image is written again (`VICTORY_REMAKE_IN_PLACE=1`):
+    // A stale or volatile texture whose image is written again (`VICTORY_REMAKE_IN_PLACE=1`):
     // its slots are still the cached ones.
     if crate::target::take_remake_pending(addr as usize) {
         let remade = crate::target::remake_in_place(recorder.device(), addr as usize, addr, desc, 0, 0, true);
         if remade {
+            super::placed_volatile::made(addr, desc);
             let slot_now = placed_slots(addr).lock().as_ref().and_then(|m| m.get(&addr)).and_then(|entries| {
                 entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key).map(|e| e.3).filter(|b| b.current(addr as usize)).map(|b| b.slot)
             });
@@ -371,20 +414,11 @@ pub(crate) fn make_placed_texture(
         }
     }
     let view_timer = crate::counters::time(crate::counters::Stage::PlacedView);
-    let view_made =
-        crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape);
+    let view_made = crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape);
     view_timer.done();
-    let Some((view_raw, shader_read_only)) = view_made else {
-        return 0;
-    };
+    let Some((view_raw, shader_read_only)) = view_made else { return 0; };
     crate::counters::PLACED_RING.bind();
-    let slot = if slots::enabled() {
-        let Some(slot) = slots::reserve(true) else { return 0 };
-        slot
-    } else {
-        let raw_slot = NEXT_PLACED.fetch_add(1, Ordering::Relaxed);
-        PLACED_BASE + ((raw_slot - PLACED_BASE) % (victory_vulkan::pipeline::SAMPLED_COUNT - PLACED_BASE))
-    };
+    let Some(slot) = reserve_placed_slot() else { return 0; };
     victory_vulkan::stats::slot_rebound(slot);
     let slot_timer = crate::counters::time(crate::counters::Stage::SlotBind);
     record_slot_view(slot, view_raw);
@@ -403,10 +437,7 @@ pub(crate) fn make_placed_texture(
     {
         let mut guard = placed_slots(addr).lock();
         let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
-        if let Some(existing) = entries
-            .iter_mut()
-            .find(|(f, p, v, _, _)| *f == first && *p == plane && *v == view_key)
-        {
+        if let Some(existing) = entries.iter_mut().find(|(f, p, v, _, _)| *f == first && *p == plane && *v == view_key) {
             *existing = (first, plane, view_key, binding, *desc);
         } else {
             entries.push((first, plane, view_key, binding, *desc));
@@ -414,17 +445,12 @@ pub(crate) fn make_placed_texture(
     }
     super::placed_volatile::made(addr, desc);
     if said_bind() {
-        tracing::info!(
-            addr = format_args!("{addr:#x}"),
-            slot,
-            "bound placed title texture into Descriptor Set 1 via hostImageCopy"
-        );
+        tracing::info!(addr = format_args!("{addr:#x}"), slot, "bound placed title texture into Descriptor Set 1 via hostImageCopy");
     }
     slot
 }
 
-/// Whether a texture bind is logged: the first 32, then at powers of two (a
-/// texture made again after a remap binds again, and streaming does that a lot).
+/// Whether a texture bind is logged: the first 32, then at powers of two.
 fn said_bind() -> bool {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -440,8 +466,7 @@ pub(crate) fn test_seed_sampled_slot_with(
     mem_key: Option<(usize, crate::resource::ResourceDesc)>,
 ) {
     let mut guard = SLOTS.lock();
-    let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
-    entries.push((plane, u64::from(view_dxgi), slot, mem_key));
+    guard.get_or_insert_with(HashMap::new).entry(resource).or_default().push((plane, u64::from(view_dxgi), slot, mem_key));
 }
 
 /// Seeds a placed texture's cached slot (what [`make_placed_texture`] leaves), for benches.
@@ -476,10 +501,8 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let slot = PLACED_BASE + 7;
         record_slot_view(slot, 0x1111_2222);
-        // Mismatched view must leave the slot untouched.
         clear_sampled_slot_if(slot, 0x9999_0000);
         assert_eq!(slot_views()[slot as usize].load(Ordering::Acquire), 0x1111_2222);
-        // Matching view clears the cell back to 0.
         clear_sampled_slot_if(slot, 0x1111_2222);
         assert_eq!(slot_views()[slot as usize].load(Ordering::Acquire), 0);
     }
@@ -501,12 +524,7 @@ mod tests {
         drop(guard);
 
         forget_texture_slots(addr as usize);
-        assert!(
-            placed_slots(addr)
-                .lock()
-                .as_ref()
-                .is_none_or(|m| !m.contains_key(&addr))
-        );
+        assert!(placed_slots(addr).lock().as_ref().is_none_or(|m| !m.contains_key(&addr)));
     }
 
     #[test]

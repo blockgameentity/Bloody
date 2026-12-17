@@ -157,11 +157,17 @@ impl<T> Graveyard<T> {
     }
 
     /// Removes and returns what the timeline (`done`) has passed.
+    #[allow(dead_code)]
     pub(super) fn reap(&mut self, done: u64) -> Vec<T> {
+        self.reap_if(|v, _| v <= done)
+    }
+
+    /// Removes and returns items satisfying `ready(value, &item)`.
+    pub(super) fn reap_if(&mut self, mut ready: impl FnMut(u64, &T) -> bool) -> Vec<T> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.items.len() {
-            if self.items[i].0 <= done {
+            if ready(self.items[i].0, &self.items[i].1) {
                 out.push(self.items.swap_remove(i).1);
             } else {
                 i += 1;

@@ -165,8 +165,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         return;
     }
     let result = {
-        let targets = TARGETS.lock();
-        let Some(image) = targets.as_ref().and_then(|t| t.get(&key)).map(|t| &t.image) else {
+        let Some(image) = TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image)) else {
             return;
         };
         let d = image.description();
@@ -193,7 +192,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
             ((bottom - top) as u32 * block_h).min(d.height - y),
         );
         // SAFETY: `snapshot` holds the whole of mip 0 (`whole` bytes, checked).
-        unsafe { victory_vulkan::upload::refresh_region(device, image, snapshot.as_ptr(), rect) }
+        unsafe { victory_vulkan::upload::refresh_region(device, &image, snapshot.as_ptr(), rect) }
             .map(|()| (rect.1, rect.1 + rect.3))
     };
     match result {

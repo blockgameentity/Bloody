@@ -50,11 +50,10 @@ pub(crate) fn refresh(
     let Ok(wanted) = desc.vulkan_image() else {
         return Level::NoImage;
     };
-    let targets = TARGETS.lock();
-    let Some(target) = targets.as_ref().and_then(|t| t.get(&key)) else {
+    let Some(image) = TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image)) else {
         return Level::NoImage;
     };
-    let have = target.image.description();
+    let have = image.description();
     if (have.width, have.height, have.depth, have.format, have.mips)
         != (wanted.width, wanted.height, wanted.depth, wanted.format, wanted.mips)
     {
@@ -72,7 +71,7 @@ pub(crate) fn refresh(
     if level != rows.len() as u64 {
         return Level::Unreadable("rows that are not the level's size");
     }
-    match victory_vulkan::upload::refresh_level(device, &target.image, mip, layer, rows) {
+    match victory_vulkan::upload::refresh_level(device, &image, mip, layer, rows) {
         Ok(()) => Level::Done(level),
         Err(why) => Level::Refused(why),
     }

@@ -22,7 +22,6 @@ const EVICT_WATERMARK_PCT: u64 = 55;
 const EVICT_HEADROOM_BYTES: u64 = 128 << 20;
 const EVICT_MIN_AGE_FRAMES: u64 = 16;
 const DEAD_SWEEP_INTERVAL_FRAMES: u64 = 16;
-const DEAD_SWEEP_INTERVAL_MS: u64 = 250;
 const DEAD_DIRTY_AGE_FRAMES: u64 = 16;
 const DEAD_WINDOW_SIZE: usize = 2048;
 
@@ -32,13 +31,7 @@ static EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static RECLAIMED_DEAD_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_EVICT_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_DEAD_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
-static LAST_DEAD_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static DEAD_SWEEP_CURSOR: AtomicUsize = AtomicUsize::new(0);
-
-fn now_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
-}
 
 /// Whether heap slot `slot` currently has a resident GPU texture.
 pub fn is_resident(slot: u32) -> bool {
@@ -141,53 +134,62 @@ pub(crate) fn maintain(current_frame: u64) {
     evict_lru_if_over_budget(current_frame);
 }
 
+fn under_vram_pressure() -> bool {
+    victory_vulkan::budget::current()
+        .is_some_and(|s| s.exact && s.budget > 0 && s.usage > evict_limit(s.budget, evict_settings()))
+}
+
+fn span_is_mapped(key: usize) -> bool {
+    super::made::span_of(key)
+        .is_some_and(|(start, end)| crate::resource::readable_end(start).is_some_and(|r| end <= r))
+}
+
 /// Reclaims read-only textures that are provably dead:
-/// 1) All entries marked dirty by remap/overwrite at least
-///    `DEAD_DIRTY_AGE_FRAMES` ago and never re-bound since;
-/// 2) Rolling window of placed `MADE_FROM` entries whose VA span is no longer
-///    readable.
+/// 1) Rolling window of placed `MADE_FROM` entries whose VA span is no longer
+///    readable (plus unmapped dirty entries);
+/// 2) When under VRAM pressure (`under_vram_pressure()`), abandoned dirty entries
+///    untouched for >= `DEAD_DIRTY_AGE_FRAMES` whose content changed. When VRAM
+///    is within budget, mapped live dirty targets keep their image and dirty mark
+///    for lazy in-place refresh / `Hold::Unchanged` on next bind without thrashing
+///    `reopen_dead`.
 ///
-/// Triggered every `DEAD_SWEEP_INTERVAL_FRAMES` frames OR `DEAD_SWEEP_INTERVAL_MS`
-/// wall-clock ms so slow GPU frames do not delay reclamation.
+/// Triggered every `DEAD_SWEEP_INTERVAL_FRAMES` frames (never on a wall-clock
+/// interval, so slow GPU frames cannot trigger per-frame sweeps).
 pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
     if current_frame == 0 {
         return 0;
     }
     let prev_frame = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed);
-    let now = now_ms();
-    let prev_ms = LAST_DEAD_SWEEP_MS.load(Ordering::Relaxed);
-    let frame_due = current_frame >= prev_frame.saturating_add(DEAD_SWEEP_INTERVAL_FRAMES);
-    let time_due = now.saturating_sub(prev_ms) >= DEAD_SWEEP_INTERVAL_MS;
-    if !frame_due && !time_due {
+    if current_frame < prev_frame.saturating_add(DEAD_SWEEP_INTERVAL_FRAMES) {
         return 0;
     }
-    if frame_due {
-        if LAST_DEAD_SWEEP_FRAME
-            .compare_exchange(prev_frame, current_frame, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return 0;
-        }
-        LAST_DEAD_SWEEP_MS.store(now, Ordering::Relaxed);
-    } else if LAST_DEAD_SWEEP_MS
-        .compare_exchange(prev_ms, now, Ordering::AcqRel, Ordering::Relaxed)
+    if LAST_DEAD_SWEEP_FRAME
+        .compare_exchange(prev_frame, current_frame, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
         return 0;
-    } else {
-        LAST_DEAD_SWEEP_FRAME.store(current_frame, Ordering::Relaxed);
     }
 
     let mut retired = 0u64;
     let max_dirty_frame = current_frame.saturating_sub(DEAD_DIRTY_AGE_FRAMES);
     let abandoned = super::made::abandoned_dirty(max_dirty_frame);
-    let abandoned = super::made::sweep_abandoned(abandoned, current_frame);
-    for &key in &abandoned {
-        super::made::retire(key);
-        retired += 1;
+    let mut live_dirty = Vec::new();
+    for entry in abandoned {
+        if span_is_mapped(entry.0) {
+            live_dirty.push(entry);
+        } else {
+            super::made::retire(entry.0);
+            retired += 1;
+        }
     }
-    // Their descriptors would stay on the stand-in for good: stamp them again.
-    super::reopen_dead::reopen(&abandoned);
+    if !live_dirty.is_empty() && under_vram_pressure() {
+        let evict = super::made::sweep_abandoned(live_dirty, current_frame);
+        for &key in &evict {
+            super::made::retire(key);
+            retired += 1;
+        }
+        super::reopen_dead::reopen(&evict);
+    }
     let cursor = DEAD_SWEEP_CURSOR.load(Ordering::Relaxed);
     let (next_cursor, sample) = super::made::sample_made_window(cursor, DEAD_WINDOW_SIZE);
     DEAD_SWEEP_CURSOR.store(next_cursor, Ordering::Relaxed);
@@ -214,11 +216,7 @@ pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
 }
 
 fn shrink_maps() {
-    if let Some(targets) = TARGETS.lock().as_mut()
-        && targets.capacity() > targets.len().saturating_mul(4).max(4096)
-    {
-        targets.shrink_to(targets.len().saturating_mul(2).max(2048));
-    }
+    TARGETS.shrink();
     if let Some(uploaded) = UPLOADED.lock().as_mut()
         && uploaded.capacity() > uploaded.len().saturating_mul(4).max(4096)
     {
@@ -305,38 +303,44 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
         .saturating_add(EVICT_HEADROOM_BYTES);
     let min_frame = current_frame.saturating_sub(EVICT_MIN_AGE_FRAMES);
 
-    // Collect read-only uploaded candidates older than `EVICT_MIN_AGE_FRAMES`.
-    let mut candidates: Vec<(u64, u64, usize)> = {
-        let targets = TARGETS.lock();
+    // Collect candidate keys under UPLOADED/DESCRIPTIONS first, drop both locks,
+    // then inspect each target shard individually so lock ordering stays acyclic.
+    let candidate_keys: Vec<usize> = {
         let uploaded = UPLOADED.lock();
         let descs = DESCRIPTIONS.lock();
-        let (Some(targets), Some(uploaded)) = (targets.as_ref(), uploaded.as_ref()) else {
+        let Some(uploaded) = uploaded.as_ref() else {
             return (0, 0);
         };
         let descs = descs.as_ref();
         uploaded
             .iter()
-            .filter_map(|&key| {
-                if descs
+            .copied()
+            .filter(|&key| {
+                !descs
                     .and_then(|d| d.get(&key))
                     .is_some_and(|desc| desc.gpu_writable())
-                {
-                    return None;
-                }
-                // Release after migrate: a texture whose source pages are released has its only
-                // copy of the texels in VRAM (design 4.3): evicting the image would lose them.
-                if super::made::span_of(key).is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e)) {
-                    return None;
-                }
-                let t = targets.get(&key)?;
-                let last_used = super::feedback::effective_last_used(t.last_used_frame.load(Ordering::Relaxed), &t.bound_slots);
-                if last_used > min_frame {
-                    return None;
-                }
-                Some((last_used, t.vram_bytes.max(4096), key))
             })
             .collect()
     };
+    let candidates: Vec<(u64, u64, usize)> = candidate_keys
+        .into_iter()
+        .filter_map(|key| {
+            // Release after migrate: a texture whose source pages are released has its only
+            // copy of the texels in VRAM (design 4.3): evicting the image would lose them.
+            if super::made::span_of(key).is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e)) {
+                return None;
+            }
+            TARGETS
+                .with_ref(key, |t| {
+                    let last_used = super::feedback::effective_last_used(
+                        t.last_used_frame.load(Ordering::Relaxed),
+                        &t.bound_slots,
+                    );
+                    (last_used <= min_frame).then_some((last_used, t.vram_bytes.max(4096), key))
+                })
+                .flatten()
+        })
+        .collect();
 
     if candidates.is_empty() {
         return (0, 0);
@@ -426,6 +430,9 @@ mod tests {
     #[test]
     fn reclaim_dead_targets_clears_abandoned_dirty_after_age_limit() {
         let _serial = crate::test_serial::lock();
+        let seed_frame = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed).max(crate::frame::current());
+        let _ = reclaim_dead_targets(seed_frame + DEAD_SWEEP_INTERVAL_FRAMES);
+
         let key = 0xDEAD_1000usize;
         let start = 0x5_0000_0000u64;
         let desc = crate::resource::ResourceDesc::sampled(71, 64, 64);
@@ -434,11 +441,12 @@ mod tests {
         assert_eq!(super::super::made::memory_changed_kind(start, start + 0x1000, false), 1);
 
         // Before reaching DEAD_SWEEP_INTERVAL_FRAMES / DEAD_DIRTY_AGE_FRAMES, nothing reclaims.
-        assert_eq!(reclaim_dead_targets(marked_frame + 1), 0);
+        let base_frame = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed);
+        assert_eq!(reclaim_dead_targets(base_frame + 1), 0);
         assert!(super::super::made::abandoned_dirty(marked_frame).iter().any(|m| m.0 == key));
 
         let before = reclaimed_dead_total();
-        let retired = reclaim_dead_targets(marked_frame + DEAD_SWEEP_INTERVAL_FRAMES + DEAD_DIRTY_AGE_FRAMES);
+        let retired = reclaim_dead_targets(base_frame.max(marked_frame) + DEAD_SWEEP_INTERVAL_FRAMES + DEAD_DIRTY_AGE_FRAMES);
         assert!(retired >= 1);
         assert_eq!(reclaimed_dead_total(), before + retired);
         assert_eq!(
@@ -446,5 +454,27 @@ mod tests {
             0,
             "reclaimed target is removed from MADE_FROM"
         );
+    }
+
+    #[test]
+    fn reclaim_dead_targets_keeps_mapped_dirty_targets_without_vram_pressure() {
+        let _serial = crate::test_serial::lock();
+        let buf = vec![7u8; 0x2000];
+        let start = buf.as_ptr() as u64;
+        let key = 0xDEAD_2000usize;
+        let desc = crate::resource::ResourceDesc::sampled(71, 64, 64);
+        super::super::made::uploaded(key, start, 0x2000, &desc);
+        let marked_frame = crate::frame::current();
+        assert_eq!(super::super::made::memory_changed_kind(start, start + 0x100, true), 1);
+        assert!(span_is_mapped(key));
+
+        let base_frame = LAST_DEAD_SWEEP_FRAME.load(Ordering::Relaxed).max(marked_frame);
+        let retired = reclaim_dead_targets(base_frame + DEAD_SWEEP_INTERVAL_FRAMES + DEAD_DIRTY_AGE_FRAMES);
+        assert_eq!(retired, 0, "mapped live dirty targets must not retire without VRAM pressure");
+        assert!(
+            super::super::dirty::is_dirty(key),
+            "dirty mark remains for lazy in-place refresh on next bind"
+        );
+        super::super::made::retire(key);
     }
 }

@@ -116,52 +116,55 @@ pub(super) fn sub_view(
 /// `VICTORY_TARGET_SUBVIEWS=0`, or a base range, the whole-resource view
 /// (`super::handles`).
 pub(crate) fn attachment(device: &Device, resource: This, sub: ViewSub) -> Option<Attach> {
-    let mut guard = TARGETS.lock();
-    let target = guard.as_mut()?.get_mut(&(resource as usize))?;
-    target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-    let image = std::sync::Arc::clone(&target.image);
-    let d = image.description();
-    let base = |target: &super::Target| Attach {
-        image: image.raw(),
-        view: target.view.raw(),
-        format: image.format_bits(),
-        width: d.width,
-        height: d.height,
-        mip: 0,
-        layer: 0,
-    };
-    if !victory_vulkan::clear_area::subviews_enabled() {
-        if !sub.is_base(d.array_layers()) {
-            let n = FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 4 || n.is_power_of_two() {
-                tracing::warn!(?sub, n, "a pass target names a mip or array slice of its resource: drawn into the whole-resource view (VICTORY_TARGET_SUBVIEWS=0)");
+    TARGETS
+        .with_mut(resource as usize, |target| {
+            target
+                .last_used_frame
+                .store(crate::frame::current(), Ordering::Relaxed);
+            let image = std::sync::Arc::clone(&target.image);
+            let d = image.description();
+            let base = |target: &super::Target| Attach {
+                image: image.raw(),
+                view: target.view.raw(),
+                format: image.format_bits(),
+                width: d.width,
+                height: d.height,
+                mip: 0,
+                layer: 0,
+            };
+            if !victory_vulkan::clear_area::subviews_enabled() {
+                if !sub.is_base(d.array_layers()) {
+                    let n = FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        tracing::warn!(?sub, n, "a pass target names a mip or array slice of its resource: drawn into the whole-resource view (VICTORY_TARGET_SUBVIEWS=0)");
+                    }
+                }
+                return base(target);
             }
-        }
-        return Some(base(target));
-    }
-    if sub.is_base(d.array_layers()) {
-        BASE.fetch_add(1, Ordering::Relaxed);
-        return Some(base(target));
-    }
-    let Some((mip, layer)) = sub.resolve(d.mip_levels(), d.array_layers()) else {
-        FALLBACK.fetch_add(1, Ordering::Relaxed);
-        return Some(base(target));
-    };
-    let Some(view) = sub_view(device, target, mip, layer, false) else {
-        FALLBACK.fetch_add(1, Ordering::Relaxed);
-        return Some(base(target));
-    };
-    SUBVIEWS.fetch_add(1, Ordering::Relaxed);
-    let extent = mip_extent(d.width, d.height, mip);
-    Some(Attach {
-        image: image.raw(),
-        view,
-        format: image.format_bits(),
-        width: extent.width,
-        height: extent.height,
-        mip,
-        layer,
-    })
+            if sub.is_base(d.array_layers()) {
+                BASE.fetch_add(1, Ordering::Relaxed);
+                return base(target);
+            }
+            let Some((mip, layer)) = sub.resolve(d.mip_levels(), d.array_layers()) else {
+                FALLBACK.fetch_add(1, Ordering::Relaxed);
+                return base(target);
+            };
+            let Some(view) = sub_view(device, target, mip, layer, false) else {
+                FALLBACK.fetch_add(1, Ordering::Relaxed);
+                return base(target);
+            };
+            SUBVIEWS.fetch_add(1, Ordering::Relaxed);
+            let extent = mip_extent(d.width, d.height, mip);
+            Attach {
+                image: image.raw(),
+                view,
+                format: image.format_bits(),
+                width: extent.width,
+                height: extent.height,
+                mip,
+                layer,
+            }
+        })
 }
 
 #[cfg(test)]

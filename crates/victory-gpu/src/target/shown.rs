@@ -82,21 +82,20 @@ pub(crate) fn source(shown: Option<usize>) -> Option<Source> {
         PASSED.lock().as_ref().is_some_and(|all| all.contains(key)) && has(*key as This)
     });
     let key = named.or_else(|| *LAST_COLOR.lock())?;
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&key)?;
-    let image = target.image.handle();
-    Some(Source {
-        image,
-        format: target.image.format(),
-        extent: target.image.extent(),
-        layout: victory_vulkan::target_layout::get(image),
+    TARGETS.with_ref(key, |target| {
+        let image = target.image.handle();
+        Source {
+            image,
+            format: target.image.format(),
+            extent: target.image.extent(),
+            layout: victory_vulkan::target_layout::get(image),
+        }
     })
 }
 
 /// Returns the title resource key that owns `image_raw`, if any.
 pub(crate) fn key_of_image(image_raw: u64) -> Option<usize> {
-    let targets = TARGETS.lock();
-    targets.as_ref()?.iter().find_map(|(&key, target)| {
+    TARGETS.find_map(|key, target| {
         let raw = victory_vulkan::stream::handles::image_raw(target.image.handle());
         (raw == image_raw).then_some(key)
     })
@@ -305,10 +304,10 @@ pub(super) fn resolve_target_key(shown: Option<usize>, allow_fallback: bool) -> 
 /// draw.
 pub(crate) fn last_pass_area() -> Option<(u32, u32)> {
     let key = (*LAST_COLOR.lock())?;
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&key)?;
-    let extent = target.image.extent();
-    Some((extent.width, extent.height))
+    TARGETS.with_ref(key, |target| {
+        let extent = target.image.extent();
+        (extent.width, extent.height)
+    })
 }
 
 #[cfg(test)]

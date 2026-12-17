@@ -106,20 +106,16 @@ pub(crate) fn storage_view(
         return None;
     }
     let frame = crate::frame::current();
-    let existing = {
-        let targets = TARGETS.lock();
-        targets.as_ref().and_then(|t| t.get(&key)).map(|target| {
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            std::sync::Arc::clone(&target.image)
-        })
-    };
+    let existing = TARGETS.with_ref(key, |target| {
+        target.last_used_frame.store(frame, Ordering::Relaxed);
+        std::sync::Arc::clone(&target.image)
+    });
     let img = if let Some(img) = existing {
         img
     } else {
         let desc = crate::resource::description_of(resource)?;
         image(device, resource, &desc)?;
-        let targets = TARGETS.lock();
-        std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
+        TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
     };
     if !img.supports_storage() {
         if !shape.is_plain() {
@@ -142,11 +138,13 @@ pub(crate) fn storage_view(
         );
         return None;
     }
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
-    target.last_used_frame.store(frame, Ordering::Relaxed);
-    let rel = first.saturating_sub(target.mip_shift);
-    cast_or_default_view(device, target, rel, view_dxgi, true, shape)
+    TARGETS
+        .with_mut(key, |target| {
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            let rel = first.saturating_sub(target.mip_shift);
+            cast_or_default_view(device, target, rel, view_dxgi, true, shape)
+        })
+        .flatten()
 }
 
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
@@ -165,21 +163,17 @@ pub(crate) fn storage_placed_view(
     }
     let key = addr as usize;
     let frame = crate::frame::current();
-    let existing = {
-        let targets = TARGETS.lock();
-        targets.as_ref().and_then(|t| t.get(&key)).map(|target| {
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            std::sync::Arc::clone(&target.image)
-        })
-    };
+    let existing = TARGETS.with_ref(key, |target| {
+        target.last_used_frame.store(frame, Ordering::Relaxed);
+        std::sync::Arc::clone(&target.image)
+    });
     let img = if let Some(img) = existing {
         img
     } else {
         // `image()` uses `want_read_only = Some(false)`, avoiding read-only
         // `phys_cache` aliasing and O14 mip shifts.
         image(device, key as This, desc)?;
-        let targets = TARGETS.lock();
-        std::sync::Arc::clone(&targets.as_ref()?.get(&key)?.image)
+        TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
     };
     if !img.supports_storage() {
         if !shape.is_plain() {
@@ -196,11 +190,13 @@ pub(crate) fn storage_placed_view(
         );
         return None;
     }
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
-    target.last_used_frame.store(frame, Ordering::Relaxed);
-    let rel = first.saturating_sub(target.mip_shift);
-    cast_or_default_view(device, target, rel, view_dxgi, true, shape)
+    TARGETS
+        .with_mut(key, |target| {
+            target.last_used_frame.store(frame, Ordering::Relaxed);
+            let rel = first.saturating_sub(target.mip_shift);
+            cast_or_default_view(device, target, rel, view_dxgi, true, shape)
+        })
+        .flatten()
 }
 
 /// Resolve a sampled alias on the exact image used for a storage operation.
@@ -214,15 +210,17 @@ pub(crate) fn storage_read_view(
     shape: ViewShape,
     storage: u64,
 ) -> Option<u64> {
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
-    if !target.owns_view(storage) {
-        return None;
-    }
-    if !target.image.supports_storage() {
-        return Some(storage);
-    }
-    let rel = first.saturating_sub(target.mip_shift);
-    let view_dxgi = uav_format(target, view_dxgi);
-    cast_or_default_view(device, target, rel, view_dxgi, false, shape.with_swizzle(0))
+    TARGETS
+        .with_mut(key, |target| {
+            if !target.owns_view(storage) {
+                return None;
+            }
+            if !target.image.supports_storage() {
+                return Some(storage);
+            }
+            let rel = first.saturating_sub(target.mip_shift);
+            let view_dxgi = uav_format(target, view_dxgi);
+            cast_or_default_view(device, target, rel, view_dxgi, false, shape.with_swizzle(0))
+        })
+        .flatten()
 }

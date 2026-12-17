@@ -25,6 +25,7 @@ pub(crate) mod attach;
 pub(crate) mod counted;
 pub(crate) mod detile;
 pub(crate) mod gpu_detile;
+mod shards;
 
 /// One title resource's image on this device, and its whole-resource view.
 pub(crate) struct Target {
@@ -68,8 +69,8 @@ pub(crate) struct Target {
     pub(crate) stencil_uav_twin: Option<depth_twin::DepthUavTwin>,
 }
 
-/// The images made so far, by the title resource they stand for.
-static TARGETS: counted::Counted<Option<HashMap<usize, Target>>> = counted::Counted::new(None, "targets");
+/// The images made so far, by the title resource they stand for (64-shard map).
+static TARGETS: shards::ShardedTargets = shards::ShardedTargets::new("targets");
 
 /// The description each image was made for. A resource handle can be reused
 /// for another texture: answering with the old image then binds the wrong
@@ -103,7 +104,8 @@ mod keep;
 mod level;
 mod inplace;
 pub(crate) use inplace::{
-    enabled as remake_in_place_enabled, mark_pending as mark_remake_pending, remake as remake_in_place,
+    enabled as remake_in_place_enabled, is_pending as is_remake_pending,
+    mark_pending as mark_remake_pending, remake as remake_in_place,
     take_pending as take_remake_pending,
 };
 mod content_hash;
@@ -224,11 +226,7 @@ fn insert_reused_target(
         depth_uav_twin: None,
         stencil_uav_twin: None,
     };
-    if let Some(loser) = keep::keep_first(
-        TARGETS.lock().get_or_insert_with(HashMap::new),
-        key,
-        candidate,
-    ) {
+    if let Some(loser) = TARGETS.insert_first(key, candidate) {
         drop(loser);
         return Some(false);
     }
@@ -257,10 +255,7 @@ fn image_or_reuse(
     if key == 0 {
         return None;
     }
-    let current = TARGETS
-        .lock()
-        .as_ref()
-        .is_some_and(|targets| targets.contains_key(&key));
+    let current = TARGETS.contains(key);
     if current {
         let same = DESCRIPTIONS
             .lock()
@@ -365,8 +360,7 @@ fn image_or_reuse(
             "a title texture is now a Vulkan image"
         );
     }
-    if let Some(target) = keep::keep_first(
-        TARGETS.lock().get_or_insert_with(HashMap::new),
+    if let Some(target) = TARGETS.insert_first(
         key,
         Target {
             image: std::sync::Arc::clone(&tracked.image),
@@ -407,33 +401,32 @@ fn image_or_reuse(
 
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr`,
 /// creating its Vulkan image and uploading mip-0 texels on first use.
-pub(crate) use placed::sampled_placed_view;
+pub(crate) use placed::{sampled_placed_view, view_for_existing as view_for_placed_existing};
 
 /// The handles a rendering pass names for `resource`, with its format and
 /// size: `(image, view, format, width, height)`, all of them numbers so this
 /// crate keeps its distance from `ash`.
 pub(crate) fn handles(resource: This) -> Option<(u64, u64, i32, u32, u32)> {
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&(resource as usize))?;
-    target.last_used_frame.store(crate::frame::current(), Ordering::Relaxed);
-    let description = target.image.description();
-    Some((
-        target.image.raw(),
-        target.view.raw(),
-        target.image.format_bits(),
-        description.width,
-        description.height,
-    ))
+    TARGETS.with_ref(resource as usize, |target| {
+        target
+            .last_used_frame
+            .store(crate::frame::current(), Ordering::Relaxed);
+        let description = target.image.description();
+        (
+            target.image.raw(),
+            target.view.raw(),
+            target.image.format_bits(),
+            description.width,
+            description.height,
+        )
+    })
 }
 
 /// Whether `resource` has an image: the view a rendering pass will name is
 /// made from it, and this is the question that needs no `vk` type in the
 /// answer (`victory-gpu` has no `ash` dependency, deliberately).
 pub(crate) fn has(resource: This) -> bool {
-    TARGETS
-        .lock()
-        .as_ref()
-        .is_some_and(|targets| targets.contains_key(&(resource as usize)))
+    TARGETS.contains(resource as usize)
 }
 
 /// `(images made, descriptions Vulkan could not express)`.
@@ -463,13 +456,11 @@ pub(crate) unsafe fn refresh(
         .copied()
         .find(|k| uploaded.as_ref().is_some_and(|set| set.contains(k)))?;
     drop(uploaded);
-    let targets = TARGETS.lock();
-    let target = targets.as_ref()?.get(&key)?;
-    if target.mip_shift != 0 {
-        return None;
-    }
+    let image = TARGETS.with_ref(key, |target| {
+        (target.mip_shift == 0).then(|| std::sync::Arc::clone(&target.image))
+    })??;
     // SAFETY: the caller vouches for `mip0`.
-    Some(unsafe { victory_vulkan::upload::refresh_region(device, &target.image, mip0, rect) })
+    Some(unsafe { victory_vulkan::upload::refresh_region(device, &image, mip0, rect) })
 }
 
 /// Whether the image kept for `resource` was made from title memory (a

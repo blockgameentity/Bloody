@@ -1,4 +1,4 @@
-//! Batched GPU detile (`VICTORY_DETILE_BATCH=1`, off by default).
+//! Batched GPU detile (`VICTORY_DETILE_BATCH`, default on; `=0` rollback).
 //!
 //! The serial path (`run_detile`) holds the global `RUNNER` mutex while it
 //! makes a view and a descriptor set per mip, records a command buffer and
@@ -6,9 +6,10 @@
 //! GPU (with the lock held) when 4096 sets are in flight. With a busy GPU
 //! that serialised every texture worker behind one wait.
 //!
-//! Here a worker only takes the global lock for a few field reads (pipeline
-//! handles, the scattered page-table ring). Views, descriptor sets and the
-//! command buffer come from the worker's own pools (`ThreadCtx`: command pool,
+//! Here workers read immutable pipeline/device handles from a `RwLock`
+//! (`STATIC`) and scattered page-table slots from a dedicated [`page`] ring
+//! with zero `RUNNER` contention. Views, descriptor sets and the command
+//! buffer come from the worker's own pools (`ThreadCtx`: command pool,
 //! descriptor pools reset per generation, see `gens`), and the finished
 //! command buffer goes to the [`Combiner`]: one leader submits everything
 //! queued in one `vkQueueSubmit2` signalling one timeline value. A worker
@@ -19,39 +20,45 @@
 //! the GPU passed the batch, the queue is only touched under `queue_access`.
 
 use std::cell::RefCell;
-use std::sync::LazyLock;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 use ash::vk;
-use ash::vk::Handle as _;
 use parking_lot::Mutex;
 
 use super::combine::{Combiner, Submitter};
 use super::gens::{Alloc, Gens, Graveyard};
+use super::page;
 use super::record::{self, Ctx};
-use super::{DetileDispatch, DetileRunner, DetileShaders, PAGE_RING_BYTES, RUNNER, RUNNER_WAIT, get_or_init};
+use super::{DetileDispatch, DetileShaders, DetileStatic, get_static};
 use crate::device::Device;
 use crate::image::{Image, ImageView};
 use crate::submit2::{self, Sem};
+use crate::sync::Timeline;
 
 /// Sets per descriptor pool, and pools per thread before a worker waits.
 const SETS_PER_POOL: u32 = 512;
 const MAX_POOLS: usize = 8;
 
-/// `VICTORY_DETILE_BATCH=1` turns the batched path on.
+/// `VICTORY_DETILE_BATCH=0` turns the batched path off (default on).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DETILE_BATCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| enabled_with(std::env::var("VICTORY_DETILE_BATCH").ok().as_deref()))
 }
 
-static COMBINER: LazyLock<Combiner<vk::CommandBuffer>> = LazyLock::new(Combiner::new);
+pub(super) fn enabled_with(val: Option<&str>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 static GRAVE: Mutex<Graveyard<Orphan>> = Mutex::new(Graveyard::new());
 static WAITED_US: AtomicU64 = AtomicU64::new(0);
+static TOTAL_BATCHES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_TEXTURES: AtomicU64 = AtomicU64::new(0);
 
 struct QueueSubmitter<'a> {
     device: &'a Device,
     timeline: vk::Semaphore,
+    combiner: &'a Combiner<vk::CommandBuffer>,
 }
 
 impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
@@ -67,9 +74,9 @@ impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
             )
         };
         sent?;
-        let (batches, n) = COMBINER.stats();
-        // `stats` is bumped after this returns: report the batch being made.
-        let (batches, n) = (batches + 1, n + items.len() as u64);
+        let batches = TOTAL_BATCHES.fetch_add(1, Relaxed) + 1;
+        let n = TOTAL_TEXTURES.fetch_add(items.len() as u64, Relaxed) + items.len() as u64;
+        let _ = self.combiner;
         if batches == 1 || batches.is_power_of_two() {
             tracing::info!(
                 batches,
@@ -94,6 +101,7 @@ struct Used {
 struct ThreadCtx {
     device_raw: u64,
     dev: ash::Device,
+    timeline: Arc<Timeline>,
     cmd_pool: vk::CommandPool,
     free_cbs: Vec<vk::CommandBuffer>,
     used: Vec<Used>,
@@ -103,6 +111,7 @@ struct ThreadCtx {
 /// A thread's pools after it exited, freed once the GPU passed its last batch.
 struct Orphan {
     dev: ash::Device,
+    timeline: Arc<Timeline>,
     cmd_pool: vk::CommandPool,
     pools: Vec<vk::DescriptorPool>,
     _used: Vec<Used>,
@@ -132,6 +141,7 @@ impl Drop for ThreadCtx {
             .max(self.gens.last_value());
         let orphan = Orphan {
             dev: self.dev.clone(),
+            timeline: Arc::clone(&self.timeline),
             cmd_pool: self.cmd_pool,
             pools: self.gens.pools().collect(),
             _used: std::mem::take(&mut self.used),
@@ -144,87 +154,18 @@ thread_local! {
     static CTX: RefCell<Option<ThreadCtx>> = const { RefCell::new(None) };
 }
 
-/// What a worker reads under the global lock.
-struct Shared {
-    pipe: vk::Pipeline,
-    pipe_layout: vk::PipelineLayout,
-    set_layout: vk::DescriptorSetLayout,
-    timeline: std::sync::Arc<crate::sync::Timeline>,
-    dev: Option<ash::Device>,
-}
-
-fn pipe_for(r: &DetileRunner, f: vk::Format) -> Result<vk::Pipeline, String> {
-    Ok(match f {
-        vk::Format::R8_UINT => r.pipe_1b,
-        vk::Format::R16_UINT => r.pipe_2b,
-        vk::Format::R32_UINT => r.pipe_4b,
-        vk::Format::R32G32_UINT => r.pipe_8b,
-        vk::Format::R32G32B32A32_UINT => r.pipe_16b,
-        other => return Err(format!("unsupported P5(b) detile view format {other:?}")),
-    })
-}
-
-/// Takes a slot in the page-table ring and fills it; waits for the GPU with
-/// the global lock released.
-fn take_page_slot(
-    device: &Device,
-    shaders: DetileShaders<'_>,
-    page_bdas: &[u64],
-) -> Result<Option<(u64, u64)>, String> {
-    if page_bdas.is_empty() {
-        return Ok(None);
-    }
-    let bytes = std::mem::size_of_val(page_bdas) as u64;
-    if bytes > PAGE_RING_BYTES {
-        return Err("P5(b) scattered page table exceeds ring capacity".to_owned());
-    }
-    for _ in 0..20_000 {
-        let (oldest, timeline) = {
-            let mut g = RUNNER_WAIT.lock(&RUNNER);
-            let r = get_or_init(&mut g, device, shaders)?;
-            r.page_ring.retire(r.timeline.value().unwrap_or(0));
-            if let Some(slot) = r.page_ring.alloc(bytes, 8) {
-                // SAFETY: `page.ptr` is mapped for `PAGE_RING_BYTES` and the
-                // slot owns `offset .. offset + bytes` exclusively.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        page_bdas.as_ptr().cast::<u8>(),
-                        r.page.ptr.add(slot.offset as usize),
-                        bytes as usize,
-                    );
-                }
-                return Ok(Some((slot.id, r.page.bda + slot.offset)));
-            }
-            (r.page_ring.oldest_value(), r.timeline.clone())
-        };
-        match oldest {
-            Some(v) => timeline.wait(v)?,
-            // The oldest slot belongs to a worker that has not submitted yet.
-            None => std::thread::sleep(std::time::Duration::from_micros(200)),
-        }
-    }
-    Err("P5(b) scattered page table ring stayed full".to_owned())
-}
-
-fn seal_page(slot: Option<(u64, u64)>, value: u64) {
-    if let Some((id, _)) = slot
-        && let Some(r) = RUNNER_WAIT.lock(&RUNNER).as_mut()
-    {
-        r.page_ring.seal(id, value);
-    }
-}
-
 impl ThreadCtx {
-    fn new(device: &Device, raw: u64, dev: ash::Device) -> Result<Self, String> {
+    fn new(device: &Device, st: &DetileStatic) -> Result<Self, String> {
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(device.queue_family());
         // SAFETY: valid create info on a live device.
-        let cmd_pool = unsafe { dev.create_command_pool(&info, None) }
+        let cmd_pool = unsafe { st.device.create_command_pool(&info, None) }
             .map_err(|e| format!("vkCreateCommandPool (detile batch): {e}"))?;
         Ok(ThreadCtx {
-            device_raw: raw,
-            dev,
+            device_raw: st.device_raw,
+            dev: st.device.clone(),
+            timeline: Arc::clone(&st.timeline),
             cmd_pool,
             free_cbs: Vec::new(),
             used: Vec::new(),
@@ -267,7 +208,7 @@ impl ThreadCtx {
 
     /// Reserves `n` descriptor sets in one pool; waits on the timeline (only
     /// this thread) when all its pools are busy.
-    fn reserve_sets(&mut self, n: u32, timeline: &crate::sync::Timeline) -> Result<usize, String> {
+    fn reserve_sets(&mut self, n: u32, timeline: &Timeline) -> Result<usize, String> {
         loop {
             let done = timeline.value().unwrap_or(0);
             match self.gens.alloc(n, done) {
@@ -335,30 +276,20 @@ pub(super) fn run(
     if dispatches.is_empty() {
         return Ok(());
     }
-    let raw = device.device().handle().as_raw();
-    let need_dev = CTX.with(|c| c.borrow().as_ref().is_none_or(|x| x.device_raw != raw));
-    let shared = {
-        let mut g = RUNNER_WAIT.lock(&RUNNER);
-        let r = get_or_init(&mut g, device, shaders)?;
-        Shared {
-            pipe: pipe_for(r, view_format)?,
-            pipe_layout: r.pipe_layout,
-            set_layout: r.set_layout,
-            timeline: r.timeline.clone(),
-            dev: need_dev.then(|| r.device.clone()),
-        }
-    };
-    let page_slot = take_page_slot(device, shaders, page_bdas)?;
+    let st = get_static(device, shaders)?;
+    let pipe = st.pipe_for(view_format)?;
+    let page_slot = page::take_slot(device, &st.timeline, page_bdas)?;
     let out = CTX.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(dev) = shared.dev.clone() {
-            *c = Some(ThreadCtx::new(device, raw, dev)?);
+        if c.as_ref().is_none_or(|x| x.device_raw != st.device_raw) {
+            *c = Some(ThreadCtx::new(device, &st)?);
         }
         let ctx = c.as_mut().ok_or("detile batch: no thread context")?;
         record_and_submit(
             ctx,
             device,
-            &shared,
+            &st,
+            pipe,
             image,
             view_format,
             dispatches,
@@ -370,11 +301,11 @@ pub(super) fn run(
     match out {
         Ok(value) => {
             crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            seal_page(page_slot, value);
+            page::seal_slot(page_slot, value);
             Ok(())
         }
         Err(e) => {
-            seal_page(page_slot, 0);
+            page::seal_slot(page_slot, 0);
             Err(e)
         }
     }
@@ -384,7 +315,8 @@ pub(super) fn run(
 fn record_and_submit(
     ctx: &mut ThreadCtx,
     device: &Device,
-    shared: &Shared,
+    st: &DetileStatic,
+    pipe: vk::Pipeline,
     image: &Image,
     view_format: vk::Format,
     dispatches: &[DetileDispatch],
@@ -393,12 +325,14 @@ fn record_and_submit(
     in_place: bool,
 ) -> Result<u64, String> {
     if !GRAVE.lock().is_empty() {
-        let done = shared.timeline.value().unwrap_or(0);
-        drop(GRAVE.lock().reap(done));
+        let reaped = GRAVE
+            .lock()
+            .reap_if(|v, o| o.timeline.value().unwrap_or(0) >= v);
+        drop(reaped);
     }
-    ctx.reclaim(shared.timeline.value().unwrap_or(0));
+    ctx.reclaim(st.timeline.value().unwrap_or(0));
     let n = dispatches.len() as u32;
-    let idx = ctx.reserve_sets(n, &shared.timeline)?;
+    let idx = ctx.reserve_sets(n, &st.timeline)?;
     let cb = match ctx.acquire_cb() {
         Ok(cb) => cb,
         Err(e) => {
@@ -407,7 +341,7 @@ fn record_and_submit(
         }
     };
     let pool = ctx.gens.pool(idx);
-    let layouts = [shared.set_layout];
+    let layouts = [st.set_layout];
     let dev = ctx.dev.clone();
     let mut alloc_set = || -> Result<vk::DescriptorSet, String> {
         let info = vk::DescriptorSetAllocateInfo::default()
@@ -420,8 +354,8 @@ fn record_and_submit(
     };
     let rctx = Ctx {
         dev: &ctx.dev,
-        pipe_layout: shared.pipe_layout,
-        pipe: shared.pipe,
+        pipe_layout: st.pipe_layout,
+        pipe,
         in_place,
     };
     let mut views = Vec::with_capacity(dispatches.len());
@@ -445,9 +379,10 @@ fn record_and_submit(
     }
     let submitter = QueueSubmitter {
         device,
-        timeline: shared.timeline.handle(),
+        timeline: st.timeline.handle(),
+        combiner: &st.combiner,
     };
-    match COMBINER.submit(&submitter, cb) {
+    match st.combiner.submit(&submitter, cb) {
         Ok(value) => {
             ctx.gens.stamp(idx, n, value);
             ctx.used.push(Used {
@@ -467,13 +402,24 @@ fn record_and_submit(
 }
 
 /// Microseconds workers spent waiting for the GPU to free a descriptor pool.
-
 pub(super) fn pool_wait_us() -> u64 {
     WAITED_US.load(Relaxed)
 }
 
 /// `(batches, textures)` submitted by the batched path.
-
 pub(super) fn batch_stats() -> (u64, u64) {
-    COMBINER.stats()
+    (TOTAL_BATCHES.load(Relaxed), TOTAL_TEXTURES.load(Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enabled_with;
+
+    #[test]
+    fn batched_detile_defaults_on_and_respects_zero_rollback() {
+        assert!(enabled_with(None));
+        assert!(enabled_with(Some("")));
+        assert!(enabled_with(Some("1")));
+        assert!(!enabled_with(Some("0")));
+    }
 }

@@ -48,22 +48,23 @@ pub(crate) fn add(l: &mut Ledger, uploaded: bool, writable: bool, bytes: u64) {
 
 fn scan() -> Ledger {
     let mut l = Ledger::default();
-    let targets = TARGETS.lock();
+    let mut entries = Vec::new();
+    TARGETS.for_each(|key, t| entries.push((key, t.vram_bytes)));
+    if entries.is_empty() {
+        return l;
+    }
     let uploaded = UPLOADED.lock();
     let descs = DESCRIPTIONS.lock();
-    let Some(targets) = targets.as_ref() else {
-        return l;
-    };
-    for (key, t) in targets {
-        let up = uploaded.as_ref().is_some_and(|u| u.contains(key));
+    for (key, vram_bytes) in entries {
+        let up = uploaded.as_ref().is_some_and(|u| u.contains(&key));
         let writable = descs
             .as_ref()
-            .and_then(|d| d.get(key))
+            .and_then(|d| d.get(&key))
             .is_some_and(|d| d.gpu_writable());
-        add(&mut l, up, writable, t.vram_bytes);
-        if up && !writable && descs.as_ref().and_then(|d| d.get(key)).is_some_and(|d| d.mip_clamp_eligible()) {
+        add(&mut l, up, writable, vram_bytes);
+        if up && !writable && descs.as_ref().and_then(|d| d.get(&key)).is_some_and(|d| d.mip_clamp_eligible()) {
             l.o14_eligible_n += 1;
-            l.o14_eligible_bytes += t.vram_bytes;
+            l.o14_eligible_bytes += vram_bytes;
         }
     }
     l

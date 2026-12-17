@@ -150,15 +150,18 @@ pub(super) fn storage_view_for_depth(
         }
         return None;
     }
+    if let Some(raw) = TARGETS
+        .with_ref(key, |target| {
+            let twin = if stencil {
+                target.stencil_uav_twin.as_ref()
+            } else {
+                target.depth_uav_twin.as_ref()
+            }?;
+            Some(select_storage_view(twin, view_dxgi))
+        })
+        .flatten()
     {
-        let targets = TARGETS.lock();
-        if let Some(twin) = targets
-            .as_ref()
-            .and_then(|t| t.get(&key))
-            .and_then(|target| if stencil { target.stencil_uav_twin.as_ref() } else { target.depth_uav_twin.as_ref() })
-        {
-            return Some(select_storage_view(twin, view_dxgi));
-        }
+        return Some(raw);
     }
     let (twin_desc, mode) = if stencil { img.stencil_twin_spec()? } else { img.depth_twin_spec()? };
     let twin_img = match Image::new(device, twin_desc) {
@@ -207,13 +210,16 @@ pub(super) fn storage_view_for_depth(
         storage_uint_view,
         mode,
     };
-    let mut targets = TARGETS.lock();
-    let target = targets.as_mut()?.get_mut(&key)?;
-    let slot = if stencil { &mut target.stencil_uav_twin } else { &mut target.depth_uav_twin };
-    let installed = slot.is_none();
-    let twin = slot.get_or_insert(candidate);
-    let raw = select_storage_view(twin, view_dxgi);
-    drop(targets);
+    let (raw, installed) = TARGETS.with_mut(key, |target| {
+        let slot = if stencil {
+            &mut target.stencil_uav_twin
+        } else {
+            &mut target.depth_uav_twin
+        };
+        let installed = slot.is_none();
+        let twin = slot.get_or_insert(candidate);
+        (select_storage_view(twin, view_dxgi), installed)
+    })?;
     if installed {
         register_depth_uav_twin(key);
         tracing::info!(
@@ -236,24 +242,30 @@ pub(crate) fn depth_uav_twin_copy(resource: This) -> Vec<DepthCopy> {
     if !has_depth_uav_twin(resource) {
         return Vec::new();
     }
-    let targets = TARGETS.lock();
-    let Some(target) = targets.as_ref().and_then(|t| t.get(&(resource as usize))) else { return Vec::new() };
-    let d = target.image.description();
-    if d.mip_levels() != 1 || d.array_layers() != 1 {
-        return Vec::new();
-    }
-    [target.depth_uav_twin.as_ref(), target.stencil_uav_twin.as_ref()].into_iter().flatten().map(|twin| DepthCopy {
-        src_image: handles::image(twin.image.raw()),
-        src_view: handles::image_view(twin.read_view.raw()),
-        src_format: handles::format(twin.image.format_bits()),
-        dst_image: handles::image(target.image.raw()),
-        dst_view: handles::image_view(target.view.raw()),
-        dst_format: handles::format(target.image.format_bits()),
-        src_offset: (0, 0),
-        dst_offset: (0, 0),
-        extent: (d.width, d.height),
-        mode: twin.mode,
-    }).collect()
+    TARGETS
+        .with_ref(resource as usize, |target| {
+            let d = target.image.description();
+            if d.mip_levels() != 1 || d.array_layers() != 1 {
+                return Vec::new();
+            }
+            [target.depth_uav_twin.as_ref(), target.stencil_uav_twin.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|twin| DepthCopy {
+                    src_image: handles::image(twin.image.raw()),
+                    src_view: handles::image_view(twin.read_view.raw()),
+                    src_format: handles::format(twin.image.format_bits()),
+                    dst_image: handles::image(target.image.raw()),
+                    dst_view: handles::image_view(target.view.raw()),
+                    dst_format: handles::format(target.image.format_bits()),
+                    src_offset: (0, 0),
+                    dst_offset: (0, 0),
+                    extent: (d.width, d.height),
+                    mode: twin.mode,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Builds a [`DepthCopy`] for a cross-format depth-to-depth copy (e.g.
@@ -275,40 +287,43 @@ pub(crate) fn cross_format_depth_copy(
         return None;
     }
     let queue = crate::record::shared()?;
-    let mut targets = TARGETS.lock();
-    let map = targets.as_mut()?;
-    let (src_image, src_format, src_view) = {
-        let from = map.get_mut(&(src as usize))?;
-        if !from.image.is_depth() {
-            return None;
-        }
-        let view = if src_sub == (0, 0) {
-            from.depth_view.as_ref().unwrap_or(&from.view).raw()
-        } else {
-            super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
-        };
-        (from.image.raw(), from.image.format_bits(), view)
-    };
-    let to = map.get_mut(&(dst as usize))?;
-    if !to.image.is_depth() {
-        return None;
-    }
-    let to_desc = to.image.description();
-    let dst_view = if dst_sub == (0, 0) {
-        if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
-            return None;
-        }
-        to.view.raw()
-    } else {
-        super::attach::sub_view(queue.device(), to, dst_sub.0, dst_sub.1, false)?
-    };
+    let (src_image, src_format, src_view) = TARGETS
+        .with_mut(src as usize, |from| {
+            if !from.image.is_depth() {
+                return None;
+            }
+            let view = if src_sub == (0, 0) {
+                from.depth_view.as_ref().unwrap_or(&from.view).raw()
+            } else {
+                super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
+            };
+            Some((from.image.raw(), from.image.format_bits(), view))
+        })
+        .flatten()?;
+    let (dst_image, dst_format, dst_view) = TARGETS
+        .with_mut(dst as usize, |to| {
+            if !to.image.is_depth() {
+                return None;
+            }
+            let to_desc = to.image.description();
+            let view = if dst_sub == (0, 0) {
+                if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
+                    return None;
+                }
+                to.view.raw()
+            } else {
+                super::attach::sub_view(queue.device(), to, dst_sub.0, dst_sub.1, false)?
+            };
+            Some((to.image.raw(), to.image.format_bits(), view))
+        })
+        .flatten()?;
     Some(DepthCopy {
         src_image: handles::image(src_image),
         src_view: handles::image_view(src_view),
         src_format: handles::format(src_format),
-        dst_image: handles::image(to.image.raw()),
+        dst_image: handles::image(dst_image),
         dst_view: handles::image_view(dst_view),
-        dst_format: handles::format(to.image.format_bits()),
+        dst_format: handles::format(dst_format),
         src_offset,
         dst_offset,
         extent,
