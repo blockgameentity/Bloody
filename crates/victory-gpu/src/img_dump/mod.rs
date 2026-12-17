@@ -36,6 +36,7 @@
 mod attachment;
 mod constants;
 mod coverage;
+mod skin_inputs;
 mod texels;
 mod views;
 

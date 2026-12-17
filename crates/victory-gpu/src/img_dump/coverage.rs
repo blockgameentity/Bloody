@@ -30,7 +30,7 @@ use victory_vulkan::stream::{Command, Stream, handles};
 
 use crate::skin_alloc::Writer;
 
-use super::{This, attachment, texels};
+use super::{This, attachment, skin_inputs, texels};
 
 /// Set in a tagged copy's `note`.
 const NOTE: u64 = 1 << 60;
@@ -83,6 +83,8 @@ struct Skin {
     bytes: u64,
     /// Right after the dispatch, with the job record behind the positions.
     dispatched: bool,
+    /// What the dispatch read (`skin_inputs`), laid out behind `bytes`.
+    inputs: Vec<skin_inputs::Part>,
 }
 
 struct Sample {
@@ -99,7 +101,7 @@ struct Sample {
 
 /// A sample read back.
 struct Seen {
-    skin: Option<(Skin, Vec<u8>)>,
+    skin: Option<(Skin, Vec<u8>, Vec<u8>)>,
     color: Option<(Plane, Vec<[f32; 4]>)>,
     depth: Option<(Plane, Vec<[f32; 4]>)>,
     first: bool,
@@ -218,7 +220,7 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
         let offset = need.next_multiple_of(16);
         let bytes = 32 + u64::from(writer.count) * writer.stride;
         need = offset + bytes;
-        (Skin { writer, start, offset, bytes, dispatched: false }, source)
+        (Skin { writer, start, offset, bytes, dispatched: false, inputs: Vec::new() }, source)
     });
     let (mut skin, source) = skin.map_or((None, None), |(s, at)| (Some(s), Some(at)));
     let tag = need.next_multiple_of(16);
@@ -296,12 +298,17 @@ pub(super) fn after_dispatch(this: This, push: fn(This, Command)) {
     };
     let positions = 32 + u64::from(writer.count) * writer.stride;
     let bytes = positions + 16;
-    let tag = bytes.next_multiple_of(16);
+    let mut inputs = skin_inputs::of(&writer);
+    let mut tag = skin_inputs::place(&mut inputs, bytes).next_multiple_of(16);
+    if tag + 16 > CHUNK {
+        inputs.clear();
+        tag = bytes.next_multiple_of(16);
+    }
     if positions > room || tag + 16 > CHUNK {
         return;
     }
     let sample = |chunk, base| Sample {
-        skin: Some(Skin { writer, start, offset: base, bytes, dispatched: true }),
+        skin: Some(Skin { writer, start, offset: base, bytes, dispatched: true, inputs: inputs.clone() }),
         chunk,
         color: None,
         depth: None,
@@ -315,6 +322,13 @@ pub(super) fn after_dispatch(this: This, push: fn(This, Command)) {
     let copy = |src, src_offset, at, size, note| Command::CopyMemory(MemoryCopy { src, src_offset, dst, dst_offset: at, size, note });
     push(this, copy(handles::buffer(src), src_offset, base, positions, 0));
     push(this, copy(handles::buffer(job), job_offset, base + positions, 16, 0));
+    for part in &inputs {
+        let mut to = base + part.at;
+        for &(buffer, offset, size) in &part.pieces {
+            push(this, copy(handles::buffer(buffer), offset, to, size, 0));
+            to += size;
+        }
+    }
     push(this, copy(dst, base + tag, base + tag + 8, 8, NOTE | id));
 }
 
@@ -356,7 +370,8 @@ pub(super) fn completed(compute: bool, done: u64) {
         };
         let skin = s.skin.map(|k| {
             let bytes = all[k.offset as usize..(k.offset + k.bytes) as usize].to_vec();
-            (k, bytes)
+            let inputs = skin_inputs::file(&k.inputs, all, k.offset);
+            (k, bytes, inputs)
         });
         let seen = Seen { skin, color: s.color.map(read), depth: s.depth.map(read), first: s.first, draw: s.draw, label: s.label, tables: s.tables };
         st.seen.push((frame, order, seen));
@@ -374,10 +389,13 @@ pub(super) fn completed(compute: bool, done: u64) {
     for group in seen.chunk_by(|a, b| a.0 == b.0) {
         let path = dir.join(format!("coverage-f{}.txt", group[0].0));
         for (frame, order, s) in group {
-            if let Some((k, bytes)) = &s.skin {
+            if let Some((k, bytes, inputs)) = &s.skin {
                 let at = dir.join("skin");
                 let _ = std::fs::create_dir_all(&at);
                 let _ = std::fs::write(at.join(format!("f{frame}-{order}-{:x}-{}.{}", k.start, k.writer.hash, if k.dispatched { "out" } else { "bin" })), bytes);
+                if !inputs.is_empty() {
+                    let _ = std::fs::write(at.join(format!("f{frame}-{order}-{:x}-{}.in", k.start, k.writer.hash)), inputs);
+                }
             }
         }
         let draws: Vec<&Seen> = group.iter().map(|g| &g.2).collect();
@@ -493,7 +511,7 @@ fn report(draws: &[&Seen]) -> String {
                 d.draw,
                 d.tables,
             );
-            let skin = d.skin.as_ref().map_or_else(String::new, |(s, b)| format!(" |{}", skin_line(s, b)));
+            let skin = d.skin.as_ref().map_or_else(String::new, |(s, b, _)| format!(" |{}", skin_line(s, b)));
             lines.push((n, changed.len(), line + &skin));
         }
         let _ = writeln!(out, "== {head}: {total} draws, {} changed a cell (* = first of its pass, its clear included)", lines.len());
