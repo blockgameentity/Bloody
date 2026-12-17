@@ -175,3 +175,22 @@ fn spv_dir_cost() {
         total.loop_calls
     );
 }
+
+#[test]
+fn top_ten_use_frame_time_and_keep_partial_driver_stats() {
+    let pipes: Vec<_> = (1..=12).map(|i| {
+        let key = format!("compute:{i:016x}");
+        Pipe { label: key.clone(), key, ms_frame: i as f64 }
+    }).collect();
+    let facts = LogFacts::read(r#"shader stats pipeline="compute:000000000000000c(test)" executable=CS stats=Register Count=128, Local Memory Size=64 exec_index=0 subgroup=32"#);
+    let tax = compute(&pipes, &facts, None, None, TOP);
+    assert_eq!(tax.rows.len(), 10);
+    assert_eq!(tax.rows[0].ms_frame, 12.0);
+    assert_eq!(tax.rows[9].ms_frame, 3.0);
+    let json: Value = serde_json::from_str(&tax.json()).unwrap();
+    let peak = &json["rows"][0]["executable_peaks"][0];
+    assert_eq!(peak["regs"], 128);
+    assert_eq!(peak["local_bytes"], 64);
+    assert_eq!(peak["binary_bytes"], Value::Null);
+    assert!(tax.lines().join("\n").contains("check spills vs stack"));
+}

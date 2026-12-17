@@ -2,6 +2,10 @@
 //! (the SPIR-V cache folder it loaded, the host wave, the archive, its last
 //! timestamp, the driver's `shader stats`), and the cached SPIR-V itself.
 
+#[path = "tax_exec.rs"]
+mod tax_exec;
+pub use tax_exec::Executable;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -29,11 +33,9 @@ pub struct LogFacts {
     /// Seconds since the epoch of the log's last timestamped line.
     pub end: Option<f64>,
     /// `hash+hash` of a pipeline -> its driver statistics.
+    pub executables: HashMap<String, Vec<Executable>>,
     pub sass: HashMap<String, Sass>,
 }
-
-/// `Local Memory Size` carries this offset on NVIDIA when nothing spilled.
-const LOCAL_BASE: u64 = 1 << 36;
 
 fn field(text: &str, key: &str) -> Option<u64> {
     let rest = &text[text.find(key)? + key.len()..];
@@ -47,36 +49,41 @@ fn value_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find(['"', ' ']).unwrap_or(rest.len())])
 }
 
-/// One `shader stats pipeline="..." executable=CS stats=...` line.
+fn aggregate(entries: &[Executable]) -> Option<Sass> {
+    let mut total = Sass::default();
+    for e in entries {
+        total.regs = total.regs.max(e.regs?.try_into().ok()?);
+        total.spill = total.spill.checked_add(e.local?)?;
+        total.bytes = total.bytes.checked_add(e.binary?)?;
+    }
+    Some(total)
+}
+
 pub fn parse_sass(line: &str) -> Option<(String, Sass)> {
-    let at = line.find("shader stats pipeline=\"")? + "shader stats pipeline=\"".len();
-    let rest = &line[at..];
-    let label = &rest[..rest.find('"')?];
-    let stats = &rest[rest.find("stats=")?..];
-    let local = field(stats, "Local Memory Size=").unwrap_or(LOCAL_BASE);
-    let s = Sass {
-        regs: field(stats, "Register Count=")? as u32,
-        spill: local.saturating_sub(LOCAL_BASE),
-        bytes: field(stats, "Binary Size=")?,
-    };
-    Some((crate::pipe_key::hash_key(label), s))
+    let (label, e) = Executable::parse(line)?;
+    Some((crate::pipe_key::hash_key(label), aggregate(&[e])?))
 }
 
 impl LogFacts {
     pub fn read(log: &str) -> LogFacts {
         let mut f = LogFacts::default();
         for line in log.lines() {
-            if let Some((key, s)) = parse_sass(line) {
-                let e = f.sass.entry(key).or_default();
-                e.regs = e.regs.max(s.regs);
-                e.spill += s.spill;
-                e.bytes += s.bytes;
+            if let Some((label, e)) = Executable::parse(line) {
+                let key = crate::pipe_key::hash_key(label);
+                if !key.is_empty() {
+                    e.record(f.executables.entry(key).or_default());
+                }
             } else if line.contains("the SPIR-V cache of this translator build") {
                 f.spirv_dir = value_after(line, "dir=").map(PathBuf::from);
             } else if f.wave.is_none() && line.contains("host_max_wave=") {
                 f.wave = field(line, "host_max_wave=").map(|w| w as u32);
             } else if f.rpf.is_none() && line.contains("indexed by native program archive=") {
                 f.rpf = value_after(line, "archive=").map(PathBuf::from);
+            }
+        }
+        for (key, entries) in &f.executables {
+            if let Some(s) = aggregate(entries) {
+                f.sass.insert(key.clone(), s);
             }
         }
         f.end = log.lines().rev().find_map(crate::perf_log::parse_ts);

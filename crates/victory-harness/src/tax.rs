@@ -37,6 +37,7 @@ pub struct Row {
     /// SPIR-V cost summed over stages (`loop_*` = the hottest stage's).
     pub spirv: Option<SpirvCost>,
     pub sass: Option<Sass>,
+    pub executables: Vec<crate::tax_find::Executable>,
     /// Stages a half is missing for (`native 7638ef47`, `spirv 0eef6c95`).
     pub missing: Vec<String>,
 }
@@ -106,10 +107,22 @@ pub fn compute(pipes: &[Pipe], facts: &LogFacts, cache: Option<&Path>, rpf: Opti
             None
         }
     };
-    for p in pipes.iter().filter(|p| !crate::pipe_key::components(&p.key).is_empty()).take(top) {
+    let mut ranked: Vec<_> = pipes.iter().collect();
+    ranked.sort_by(|a, b| {
+        let cost = |p: &Pipe| if p.ms_frame.is_finite() { p.ms_frame } else { f64::NEG_INFINITY };
+        cost(b).total_cmp(&cost(a))
+    });
+    for p in ranked {
+        if tax.rows.len() == top {
+            break;
+        }
+        let components = crate::pipe_key::components(&p.key);
+        if components.is_empty() {
+            continue;
+        }
         let mut row = Row { key: p.key.clone(), label: p.label.clone(), ms_frame: p.ms_frame, ..Row::default() };
         let (mut n, mut s) = (None::<(u64, u64)>, None::<SpirvCost>);
-        for c in crate::pipe_key::components(&p.key) {
+        for c in &components {
             match native.as_ref().and_then(|t| crate::tax_native::lookup(t, &c.kind, &c.hash)) {
                 Some((i, b)) => n = Some(n.map_or((i, b), |(i0, b0)| (i0 + i, b0 + b))),
                 None => row.missing.push(format!("native {}", &c.hash[..8])),
@@ -121,7 +134,9 @@ pub fn compute(pipes: &[Pipe], facts: &LogFacts, cache: Option<&Path>, rpf: Opti
         }
         row.native = n;
         row.spirv = s;
-        row.sass = facts.sass.get(&crate::pipe_key::hash_key(&p.key)).cloned();
+        let key = components.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>().join("+");
+        row.sass = facts.sass.get(&key).cloned();
+        row.executables = facts.executables.get(&key).cloned().unwrap_or_default();
         tax.rows.push(row);
     }
     tax
@@ -148,6 +163,10 @@ impl Tax {
             self.rows.len()
         )];
         out.push(format!("tax           SPIR-V from {}", self.source));
+        let covered = self.rows.iter().filter(|r| !r.executables.is_empty()).count();
+        if covered < self.rows.len() {
+            out.push(format!("tax           executable stats {covered}/{} pipelines | capture with VICTORY_SHADER_STATS=1 VICTORY_GPL=0 VICTORY_GPU_TIMESTAMPS=1 on a driver supporting pipelineExecutableInfo", self.rows.len()));
+        }
         for (i, r) in self.rows.iter().enumerate() {
             let s = r.spirv.as_ref();
             let ratio = r.ratio().map_or_else(|| "?".to_owned(), |x| format!("{x:.1}x"));
@@ -169,6 +188,9 @@ impl Tax {
                 n(s.map(|x| x.insts)),
                 r.ms_frame,
             ));
+            for e in &r.executables {
+                out.push(format!("tax  #{:<2} peak {}", i + 1, e.summary()));
+            }
         }
         out.extend(self.notes.iter().map(|n| format!("tax           {n}")));
         out
@@ -182,8 +204,14 @@ impl Tax {
             .map(|r| {
                 let s = r.spirv.as_ref();
                 let x = r.sass.as_ref();
+                let executables: Vec<_> = r.executables.iter().map(|e| serde_json::json!({
+                    "name": e.name, "index": e.index, "subgroup": e.subgroup,
+                    "regs": e.regs, "vgprs": e.vgprs, "sgprs": e.sgprs,
+                    "spilled_vgprs": e.spilled_vgprs, "spilled_sgprs": e.spilled_sgprs,
+                    "local_bytes": e.local, "scratch_bytes": e.scratch, "binary_bytes": e.binary,
+                })).collect();
                 format!(
-                    "{{\"key\":{},\"label\":{},\"ms_frame\":{:.4},\"native_insts\":{},\"native_bytes\":{},\"spirv_insts\":{},\"spirv_bytes\":{},\"ratio\":{},\"loops\":{},\"loop_calls\":{},\"loop_dont_inline\":{},\"loop_insts\":{},\"calls\":{},\"dont_inline\":{},\"guard\":{},\"resolve\":{},\"sass_regs\":{},\"sass_spill\":{},\"sass_bytes\":{}}}",
+                    "{{\"key\":{},\"label\":{},\"ms_frame\":{:.4},\"native_insts\":{},\"native_bytes\":{},\"spirv_insts\":{},\"spirv_bytes\":{},\"ratio\":{},\"loops\":{},\"loop_calls\":{},\"loop_dont_inline\":{},\"loop_insts\":{},\"calls\":{},\"dont_inline\":{},\"guard\":{},\"resolve\":{},\"sass_regs\":{},\"sass_spill\":{},\"sass_bytes\":{},\"executable_peaks\":{}}}",
                     json_quoted(&r.key),
                     json_quoted(&r.label),
                     if r.ms_frame.is_finite() { r.ms_frame } else { 0.0 },
@@ -203,6 +231,7 @@ impl Tax {
                     o(x.map(|x| u64::from(x.regs))),
                     o(x.map(|x| x.spill)),
                     o(x.map(|x| x.bytes)),
+                    Value::Array(executables),
                 )
             })
             .collect();

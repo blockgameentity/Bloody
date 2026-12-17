@@ -30,6 +30,7 @@ use crate::loader::entry;
 pub struct Device {
     /// Which optional device extensions were enabled.
     pub extensions: Extensions,
+    pub(crate) executable_info: Option<ash::khr::pipeline_executable_properties::Device>,
     instance: ash::Instance,
     /// Shared: `ash::Device` is ~2 KiB of function pointers; a clone per image, view and sampler cost b18
     /// ~15 KiB inline per `Target` (4 views + twins).
@@ -176,7 +177,10 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     let subgroup_size = crate::subgroup::query_size(&instance, chosen.physical);
     let device_cache = queue::DeviceCache::query(&instance, chosen.physical, &logical, &extensions);
 
+    let executable_info = extensions.extras.shader_stats
+        .then(|| ash::khr::pipeline_executable_properties::Device::load(&instance, &logical));
     Ok(Some(Device {
+        executable_info,
         extensions,
         instance,
         device: std::sync::Arc::new(logical),
