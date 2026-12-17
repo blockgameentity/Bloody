@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const BUCKETS: usize = 8192;
 pub(super) struct Versions([AtomicU64; BUCKETS]);
-pub(super) struct Recent([Cell<(u64, u64, u64)>; 1024]);
+// Static TLS is charged against each pthread's stack. Two inline tables
+// consumed 48 KiB of a 256 KiB guest stack before its 128 KiB probe.
+pub(super) struct Recent(Box<[Cell<(u64, u64, u64)>]>);
 
 impl Versions {
     pub(super) const fn new() -> Self {
@@ -30,7 +32,7 @@ impl Versions {
 }
 
 impl Recent {
-    pub(super) const fn new() -> Self {
-        Self([const { Cell::new((0, 0, 0)) }; 1024])
+    pub(super) fn new() -> Self {
+        Self(vec![Cell::new((0, 0, 0)); 1024].into_boxed_slice())
     }
 }

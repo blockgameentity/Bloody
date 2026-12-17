@@ -9,7 +9,7 @@
 use super::stamp_recent::{Recent, Versions};
 static VERSIONS: Versions = Versions::new();
 thread_local! {
-    static RECENT: Recent = const { Recent::new() };
+    static RECENT: Recent = Recent::new();
 }
 
 use std::collections::BTreeMap;
