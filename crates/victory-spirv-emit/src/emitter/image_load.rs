@@ -87,8 +87,8 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let (dim, rsrc) = (*dim, *rsrc);
-        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Query), |s, b, d| {
-            s.image_get_resinfo_as(b, inst, d)
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Query), |s, b, d, slot| {
+            s.image_get_resinfo_as(b, inst, d, slot)
         })
     }
 
@@ -97,6 +97,7 @@ impl<'a> Emitter<'a> {
         b: &mut Builder,
         inst: &Inst,
         img_dim: ImageDim,
+        slot: Option<super::image_ext::CheckedSlot>,
     ) -> Result<(), Error> {
         let Fields::Image {
             data,
@@ -113,10 +114,19 @@ impl<'a> Emitter<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err(unsupported(inst));
         };
-        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
-        let lod = self.image_addr_i32(b, inst, addr, 0, *a16);
+        let lod = if img_dim.is_ms() {
+            b.constant_i32(0)
+        } else {
+            self.image_addr_i32(b, inst, addr, 0, *a16)
+        };
         let dmask = if *dmask == 0 { 0xF } else { *dmask };
-        let parts = self.query_shape(b, raw_index, dim_ok, img_dim, lod, (dmask & 0x8) != 0);
+        let want_levels = (dmask & 0x8) != 0;
+        let parts = if let Some(slot) = slot {
+            self.query_image_shape(b, slot.index, img_dim, lod, want_levels)
+        } else {
+            let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+            self.query_shape(b, raw_index, dim_ok, img_dim, lod, want_levels)
+        };
         let mut to = 0u8;
         for (k, &part) in parts.iter().enumerate() {
             if (dmask >> k) & 1 == 0 {
@@ -127,6 +137,67 @@ impl<'a> Emitter<'a> {
             to += 1;
         }
         Ok(())
+    }
+
+    /// Emits `OpImageQuerySize*` + optional `OpImageQueryLevels` for a
+    /// verified non-2D `img_dim` image handle at `index`.
+    fn query_image_shape(
+        &mut self,
+        b: &mut Builder,
+        index: Id,
+        img_dim: ImageDim,
+        lod: Id,
+        want_levels: bool,
+    ) -> [Id; 4] {
+        if !self.image_query_cap {
+            self.image_query_cap = true;
+            b.capability(victory_spirv::ops::Capability::ImageQuery);
+        }
+        let u32_ = self.types.u32_;
+        let one = b.constant_u32(1);
+        let image = self.sampled_image_at(b, index, img_dim);
+        let (width, height, depth) = match img_dim {
+            ImageDim::OneD => (b.image_query_size_lod(u32_, image, lod), one, one),
+            ImageDim::OneDArray => {
+                let u32_2 = b.vector(u32_, 2);
+                let size = b.image_query_size_lod(u32_2, image, lod);
+                (
+                    b.composite_extract(u32_, size, 0),
+                    one,
+                    b.composite_extract(u32_, size, 1),
+                )
+            }
+            ImageDim::Ms => {
+                let u32_2 = b.vector(u32_, 2);
+                let size = b.image_query_size(u32_2, image);
+                (
+                    b.composite_extract(u32_, size, 0),
+                    b.composite_extract(u32_, size, 1),
+                    one,
+                )
+            }
+            ImageDim::ThreeD | ImageDim::TwoDArray | ImageDim::MsArray => {
+                let u32_3 = b.vector(u32_, 3);
+                let size = if img_dim == ImageDim::MsArray {
+                    b.image_query_size(u32_3, image)
+                } else {
+                    b.image_query_size_lod(u32_3, image, lod)
+                };
+                (
+                    b.composite_extract(u32_, size, 0),
+                    b.composite_extract(u32_, size, 1),
+                    b.composite_extract(u32_, size, 2),
+                )
+            }
+            ImageDim::TwoD => unreachable!(),
+        };
+        // A multisampled image has one level and cannot be asked.
+        let levels = if want_levels && !img_dim.is_ms() {
+            b.image_query_levels(u32_, image)
+        } else {
+            one
+        };
+        [width, height, depth, levels]
     }
 
     /// `(width, height, depth or layers, levels)` of the Set 1 image at `raw_index` seen as
@@ -142,15 +213,15 @@ impl<'a> Emitter<'a> {
         lod: Id,
         want_levels: bool,
     ) -> [Id; 4] {
-        if !self.image_query_cap {
-            self.image_query_cap = true;
-            b.capability(victory_spirv::ops::Capability::ImageQuery);
-        }
         let u32_ = self.types.u32_;
         let zero_i = b.constant_i32(0);
         let zero_u = b.constant_u32(0);
         let one = b.constant_u32(1);
         if img_dim == ImageDim::TwoD {
+            if !self.image_query_cap {
+                self.image_query_cap = true;
+                b.capability(victory_spirv::ops::Capability::ImageQuery);
+            }
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
             let image = self.sampled_image_at(b, index, img_dim);
             let u32_2 = b.vector(u32_, 2);
@@ -184,48 +255,8 @@ impl<'a> Emitter<'a> {
 
             b.label(then_lbl);
             self.block = then_lbl;
-            let image = self.sampled_image_at(b, raw_index, img_dim);
-            let (width, height, depth) = match img_dim {
-                ImageDim::OneD => (b.image_query_size_lod(u32_, image, lod), one, one),
-                ImageDim::OneDArray => {
-                    let u32_2 = b.vector(u32_, 2);
-                    let size = b.image_query_size_lod(u32_2, image, lod);
-                    (
-                        b.composite_extract(u32_, size, 0),
-                        one,
-                        b.composite_extract(u32_, size, 1),
-                    )
-                }
-                ImageDim::Ms => {
-                    let u32_2 = b.vector(u32_, 2);
-                    let size = b.image_query_size(u32_2, image);
-                    (
-                        b.composite_extract(u32_, size, 0),
-                        b.composite_extract(u32_, size, 1),
-                        one,
-                    )
-                }
-                ImageDim::ThreeD | ImageDim::TwoDArray | ImageDim::MsArray => {
-                    let u32_3 = b.vector(u32_, 3);
-                    let size = if img_dim == ImageDim::MsArray {
-                        b.image_query_size(u32_3, image)
-                    } else {
-                        b.image_query_size_lod(u32_3, image, lod)
-                    };
-                    (
-                        b.composite_extract(u32_, size, 0),
-                        b.composite_extract(u32_, size, 1),
-                        b.composite_extract(u32_, size, 2),
-                    )
-                }
-                ImageDim::TwoD => unreachable!(),
-            };
-            // A multisampled image has one level and cannot be asked.
-            let levels = if want_levels && !img_dim.is_ms() {
-                b.image_query_levels(u32_, image)
-            } else {
-                one
-            };
+            let [width, height, depth, levels] =
+                self.query_image_shape(b, raw_index, img_dim, lod, want_levels);
             b.store(w_var, width);
             b.store(h_var, height);
             b.store(d_var, depth);
@@ -250,8 +281,8 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let (dim, rsrc) = (*dim, *rsrc);
-        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Load), |s, b, d| {
-            s.image_load_as(b, inst, d)
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Load), |s, b, d, slot| {
+            s.image_load_as(b, inst, d, slot)
         })
     }
 
@@ -260,6 +291,7 @@ impl<'a> Emitter<'a> {
         b: &mut Builder,
         inst: &Inst,
         img_dim: ImageDim,
+        slot: Option<super::image_ext::CheckedSlot>,
     ) -> Result<(), Error> {
         let Fields::Image {
             data,
@@ -279,30 +311,29 @@ impl<'a> Emitter<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err(unsupported(inst));
         };
-        let (raw_index, raw_is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
-        self.tex_mark(b, raw_index, dim_ok);
+        let (raw_index, raw_is_uint, dim_ok) = if let Some(slot) = slot {
+            self.tex_mark(b, slot.index, slot.tag_ok);
+            (slot.index, slot.is_uint, None)
+        } else {
+            let (idx, is_uint, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+            self.tex_mark(b, idx, dim_ok);
+            (idx, is_uint, Some(dim_ok))
+        };
 
         let zero = b.constant_i32(0);
         let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);
-        let lod = if inst.name().contains("_mip") {
+        // A multisampled fetch names its sample (the last address component)
+        // instead of a level.
+        let operand_val = if img_dim.is_ms() {
+            self.image_addr_i32(b, inst, addr, img_dim.int_coords(), *a16)
+        } else if inst.name().contains("_mip") {
             let mip_index = DIM_COORDS[usize::from(*dim & 7)];
             self.image_addr_i32(b, inst, addr, mip_index, *a16)
         } else {
             zero
         };
-        // A multisampled fetch names its sample (the last address component)
-        // instead of a level.
-        let sample_ops = [if img_dim.is_ms() {
-            self.image_addr_i32(b, inst, addr, img_dim.int_coords(), *a16)
-        } else {
-            zero
-        }];
-        let lod_ops = [lod];
-        let fetch_ops = if img_dim.is_ms() {
-            ImageOperands::Some(0x40, &sample_ops)
-        } else {
-            ImageOperands::Some(0x2, &lod_ops)
-        };
+        let operand_arr = [operand_val];
+        let fetch_ops = ImageOperands::Some(if img_dim.is_ms() { 0x40 } else { 0x2 }, &operand_arr);
         let dmask = if *dmask == 0 { 0xF } else { *dmask };
         let selected: Vec<u32> = (0..4).filter(|k| (dmask >> k) & 1 != 0).collect();
         let active_count = selected.len() as u8;
@@ -312,23 +343,27 @@ impl<'a> Emitter<'a> {
             active_count
         };
 
-        let (index, is_uint, outer_merge) = if img_dim == ImageDim::TwoD {
-            let safe_idx = b.select(self.types.i32_, dim_ok, raw_index, zero);
-            let safe_uint = b.logical_and(self.types.bool_, raw_is_uint, dim_ok);
-            (safe_idx, safe_uint, None)
-        } else {
-            // The outer phi supplies zero for a missing or mismatched view.
-            let before = b.at(b.current_label().expect("image load block"));
-            let nonzero = b.inotequal(self.types.bool_, raw_index, zero);
-            let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
-            let fetch_lbl = b.reserve_label().label;
-            let outer_lbl = b.reserve_label().label;
-            let (fetch_at, outer_at) = (b.at(fetch_lbl), b.at(outer_lbl));
-            b.selection_merge(outer_at, 0);
-            b.branch_conditional(can_access, fetch_at, outer_at);
-            b.label(fetch_lbl);
-            self.block = fetch_lbl;
-            (raw_index, raw_is_uint, Some((outer_lbl, outer_at, before)))
+        let (index, is_uint, outer_merge) = match dim_ok {
+            None => (raw_index, raw_is_uint, None),
+            Some(dim_ok) if img_dim == ImageDim::TwoD => {
+                let safe_idx = b.select(self.types.i32_, dim_ok, raw_index, zero);
+                let safe_uint = b.logical_and(self.types.bool_, raw_is_uint, dim_ok);
+                (safe_idx, safe_uint, None)
+            }
+            Some(dim_ok) => {
+                // The outer phi supplies zero for a missing or mismatched view.
+                let before = b.at(b.current_label().expect("image load block"));
+                let nonzero = b.inotequal(self.types.bool_, raw_index, zero);
+                let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
+                let fetch_lbl = b.reserve_label().label;
+                let outer_lbl = b.reserve_label().label;
+                let (fetch_at, outer_at) = (b.at(fetch_lbl), b.at(outer_lbl));
+                b.selection_merge(outer_at, 0);
+                b.branch_conditional(can_access, fetch_at, outer_at);
+                b.label(fetch_lbl);
+                self.block = fetch_lbl;
+                (raw_index, raw_is_uint, Some((outer_lbl, outer_at, before)))
+            }
         };
 
         let uint_lbl = b.reserve_label().label;
@@ -452,25 +487,14 @@ impl<'a> Emitter<'a> {
         a16: bool,
     ) -> Id {
         let x = self.image_addr_i32(b, inst, addr, 0, a16);
-        match img_dim {
-            ImageDim::OneD => x,
-            ImageDim::TwoD => {
+        match img_dim.int_coords() {
+            1 => x,
+            2 => {
                 let y = self.image_addr_i32(b, inst, addr, 1, a16);
                 let coord_ty = b.vector(self.types.i32_, 2);
                 b.composite_construct(coord_ty, &[x, y])
             }
-            ImageDim::OneDArray | ImageDim::Ms => {
-                let y = self.image_addr_i32(b, inst, addr, 1, a16);
-                let coord_ty = b.vector(self.types.i32_, 2);
-                b.composite_construct(coord_ty, &[x, y])
-            }
-            ImageDim::TwoDArray | ImageDim::MsArray => {
-                let y = self.image_addr_i32(b, inst, addr, 1, a16);
-                let z = self.image_addr_i32(b, inst, addr, 2, a16);
-                let coord_ty = b.vector(self.types.i32_, 3);
-                b.composite_construct(coord_ty, &[x, y, z])
-            }
-            ImageDim::ThreeD => {
+            _ => {
                 let y = self.image_addr_i32(b, inst, addr, 1, a16);
                 let z = self.image_addr_i32(b, inst, addr, 2, a16);
                 let coord_ty = b.vector(self.types.i32_, 3);

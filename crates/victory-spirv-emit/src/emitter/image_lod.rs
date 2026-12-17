@@ -44,7 +44,7 @@ impl Emitter<'_> {
             return self.store_lod_pair(b, inst, [zero, zero]);
         }
         let (dim, rsrc) = (*dim, *rsrc);
-        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d| {
+        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d, _| {
             s.image_get_lod_as(b, inst, d)
         })
     }

@@ -16,6 +16,14 @@ pub(super) const DIM_CUBE: u8 = 3;
 /// GFX10 MIMG `dim` of a plain 2D image (`SQ_RSRC_IMG_2D`).
 pub(super) const DIM_2D: u8 = 1;
 
+/// Values that dominate the exact alias arm. Only that arm knows its slot is
+/// nonzero and the descriptor dimension matches.
+pub(super) struct CheckedSlot {
+    pub index: Id,
+    pub is_uint: Id,
+    pub tag_ok: Id,
+}
+
 impl<'a> Emitter<'a> {
     /// Runs `body` once with `ext`, or, when `ext` is an arrayed / multisampled
     /// alias, in two arms: the exact one for a descriptor whose tag names `ext`
@@ -29,10 +37,10 @@ impl<'a> Emitter<'a> {
         inst: &Inst,
         rsrc: Operand,
         ext: ImageDim,
-        body: impl Fn(&mut Self, &mut Builder, ImageDim) -> Result<(), Error>,
+        body: impl Fn(&mut Self, &mut Builder, ImageDim, Option<CheckedSlot>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if !ext.is_extended() {
-            return body(self, b, ext);
+            return body(self, b, ext, None);
         }
         self.two_armed(b, inst, rsrc, ext, ext.legacy(), body)
     }
@@ -49,7 +57,7 @@ impl<'a> Emitter<'a> {
         inst: &Inst,
         rsrc: Operand,
         dim: ImageDim,
-        body: impl Fn(&mut Self, &mut Builder, ImageDim) -> Result<(), Error>,
+        body: impl Fn(&mut Self, &mut Builder, ImageDim, Option<CheckedSlot>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if dim != ImageDim::TwoD || !array_as_2d() {
             return self.with_image_alias(b, inst, rsrc, dim, body);
@@ -66,9 +74,9 @@ impl<'a> Emitter<'a> {
         rsrc: Operand,
         ext: ImageDim,
         other: ImageDim,
-        body: impl Fn(&mut Self, &mut Builder, ImageDim) -> Result<(), Error>,
+        body: impl Fn(&mut Self, &mut Builder, ImageDim, Option<CheckedSlot>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let (index, _, tag_ok) = self.image_slot_info(b, inst, rsrc, ext);
+        let (index, is_uint, tag_ok) = self.image_slot_info(b, inst, rsrc, ext);
         let zero = b.constant_i32(0);
         let nonzero = b.inotequal(self.types.bool_, index, zero);
         let exact = b.logical_and(self.types.bool_, nonzero, tag_ok);
@@ -104,14 +112,14 @@ impl<'a> Emitter<'a> {
 
         b.label(ext_lbl);
         self.block = ext_lbl;
-        body(self, b, ext)?;
+        body(self, b, ext, Some(CheckedSlot { index, is_uint, tag_ok }))?;
         let left = finish(self, b);
         let left_end = b.at(b.current_label().expect("exact image alias"));
         b.branch(merge_at);
 
         b.label(plain_lbl);
         self.block = plain_lbl;
-        body(self, b, other)?;
+        body(self, b, other, None)?;
         let right = finish(self, b);
         let right_end = b.at(b.current_label().expect("fallback image alias"));
         b.branch(merge_at);

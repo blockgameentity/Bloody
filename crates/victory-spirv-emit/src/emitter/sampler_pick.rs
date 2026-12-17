@@ -325,7 +325,6 @@ impl Emitter<'_> {
     ) -> Id {
         let (index, img_dim, coordinate, lod) = args;
         let f4 = self.types.f32_4;
-        let out = self.new_variable(b, f4);
         let (depth_lbl, other_lbl, merge_lbl) =
             (b.reserve_label().label, b.reserve_label().label, b.reserve_label().label);
         let (depth_at, other_at, merge_at) = (b.at(depth_lbl), b.at(other_lbl), b.at(merge_lbl));
@@ -335,7 +334,7 @@ impl Emitter<'_> {
         b.label(depth_lbl);
         self.block = depth_lbl;
         let r = self.emit_sample_call(b, index, img_dim, coordinate, lod, pick, Some(dref), None);
-        b.store(out, r);
+        let depth_end = b.at(b.current_label().expect("depth sample result"));
         b.branch(merge_at);
 
         b.label(other_lbl);
@@ -348,12 +347,12 @@ impl Emitter<'_> {
         let zero = b.constant_f32(0.0);
         let v = b.select(self.types.f32_, pass, one, zero);
         let splat = b.composite_construct(f4, &[v, v, v, v]);
-        b.store(out, splat);
+        let other_end = b.at(b.current_label().expect("plain sample result"));
         b.branch(merge_at);
 
         b.label(merge_lbl);
         self.block = merge_lbl;
-        b.load(f4, out)
+        b.phi(f4, &[(r, depth_end), (splat, other_end)])
     }
 
     /// `dref <func> texel` for the S# compare function `func` (0 never, 1 less,

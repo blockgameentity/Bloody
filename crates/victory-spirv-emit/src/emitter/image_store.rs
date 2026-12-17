@@ -23,7 +23,7 @@ impl<'a> Emitter<'a> {
             return Err(unsupported(inst));
         };
         let (dim, rsrc) = (*dim, *rsrc);
-        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Store), |s, b, d| {
+        self.with_image_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Store), |s, b, d, _| {
             s.image_store_as(b, inst, d)
         })
     }

@@ -101,10 +101,10 @@ impl<'a> Emitter<'a> {
         if self.heap_sample().is_some() {
             // `VICTORY_DESC_HEAP`: the descriptor is the heap's, of the instruction's own
             // dimension; no tag to read, no alias to pick.
-            return self.image_sample_as(b, inst, ImageDim::for_op(dim, ImageOp::Sample));
+            return self.image_sample_as(b, inst, ImageDim::for_op(dim, ImageOp::Sample), None);
         }
-        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d| {
-            s.image_sample_as(b, inst, d)
+        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d, slot| {
+            s.image_sample_as(b, inst, d, slot)
         })
     }
 
@@ -114,6 +114,7 @@ impl<'a> Emitter<'a> {
         b: &mut Builder,
         inst: &Inst,
         img_dim: ImageDim,
+        slot: Option<super::image_ext::CheckedSlot>,
     ) -> Result<(), Error> {
         let Fields::Image {
             data,
@@ -137,7 +138,9 @@ impl<'a> Emitter<'a> {
         let mods = parse_sample_mods(inst.name());
         let (coords, grads) = DIM_LAYOUT[usize::from(*dim & 7)];
         let heap = self.heap_sample().is_some();
-        let (raw_index, _, dim_ok) = if heap {
+        let (raw_index, _, dim_ok) = if let Some(slot) = &slot {
+            (slot.index, slot.is_uint, slot.tag_ok)
+        } else if heap {
             let zero = b.constant_i32(0);
             (zero, zero, zero)
         } else {
@@ -306,6 +309,10 @@ impl<'a> Emitter<'a> {
         let texel = if heap {
             let sampled = self.heap_sampled(b, img_dim, hslot)?;
             self.emit_sample_with(b, sampled, coordinate, lod, None)
+        } else if slot.is_some() {
+            // The alias branch checked the slot and dimension. A depth
+            // comparison still has to select the correct sampler below.
+            self.emit_sample_call(b, raw_index, img_dim, coordinate, lod, pick, dref, guard)
         } else if img_dim == ImageDim::TwoD && dref.is_none() {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
             self.emit_sample_call(b, index, img_dim, coordinate, lod, pick, dref, guard)
@@ -316,8 +323,7 @@ impl<'a> Emitter<'a> {
             let can_access = b.logical_and(self.types.bool_, nonzero, dim_ok);
             let zero_f = b.constant_f32(0.0);
             let zero_v4 = b.constant_composite(self.types.f32_4, &[zero_f, zero_f, zero_f, zero_f]);
-            let texel_var = self.new_variable(b, self.types.f32_4);
-            b.store(texel_var, zero_v4);
+            let head = b.at(b.current_label().expect("sample guard"));
             let then_lbl = b.reserve_label().label;
             let merge_lbl = b.reserve_label().label;
             let (then_at, merge_at) = (b.at(then_lbl), b.at(merge_lbl));
@@ -328,12 +334,13 @@ impl<'a> Emitter<'a> {
             self.block = then_lbl;
             let sampled_texel =
                 self.emit_sample_call(b, raw_index, img_dim, coordinate, lod, pick, dref, guard);
-            b.store(texel_var, sampled_texel);
+            // A depth comparison can insert a nested branch.
+            let end = b.at(b.current_label().expect("sample result"));
             b.branch(merge_at);
 
             b.label(merge_lbl);
             self.block = merge_lbl;
-            b.load(self.types.f32_4, texel_var)
+            b.phi(self.types.f32_4, &[(zero_v4, head), (sampled_texel, end)])
         };
 
         self.heap_leftover_sampler = None;
