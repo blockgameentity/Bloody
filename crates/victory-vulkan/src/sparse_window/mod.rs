@@ -4,72 +4,86 @@
 //!
 //! The buffer is created with `SPARSE_BINDING | SPARSE_RESIDENCY` and a device
 //! address. With `residencyNonResidentStrict` an unbound page reads zero and a
-//! write is dropped, and nothing faults. Every import (a per-mapping host
-//! pointer import, or a window of a physical-page chunk) is bound into it at
-//! `title address - origin`, which makes the device address of a title address
-//! `base + (address - origin)`: a constant offset.
+//! write is dropped, and nothing faults. Default window covers `[0, 512 GiB)`
+//! (clamped to `min(512 GiB, maxBufferSize)`).
 //!
-//! **The queue.** Binds go through their own queue (index 1 of the family,
-//! `device::create` asks for two when this is on) under this module's lock, and
-//! wait on a fence, so they never touch the title's submission queue and the
-//! memory is bound before the caller publishes an address into it.
-//!
-//! **Spec note.** An imported host-pointer memory type is host-visible only,
-//! while a sparse buffer's `memoryTypeBits` is the device-local type, so binding
-//! an import is outside the letter of `VkSparseMemoryBind` (the memory type is not
-//! in the buffer's requirements). NVIDIA 595 accepts it and the gate's reads, writes
-//! and CPU round trips are exact (G7). Nothing else is promised: the switch stays off by
-//! default and every failure falls back to the plain import.
-//!
-//! **Limits found by G7.** `sparseAddressSpaceSize` and `maxBufferSize` are
-//! both 2^40, but a 1 TiB buffer is placed at a non-zero base and its last pages
-//! fall past the device's VA limit (`NV_ERR_INVALID_ARGUMENT`, device lost), so
-//! the default window is 512 GiB.
+//! **Non-blocking binds.** Queue binds are batched in [`pending::PendingQueue`]
+//! under `inner`, submitted without holding `inner` on `QUEUE` signaling a
+//! timeline semaphore, and chained before title `vkQueueSubmit` via
+//! [`flush_for_submit`]. `plan::type_ok` unconditionally rejects `memory_type = None`.
 
 mod bind;
 mod books;
 pub mod order;
+pub mod pending;
 pub mod plan;
+pub mod slabs;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
 use parking_lot::Mutex;
 
-pub use bind::{batch_begin, batch_end, bind, bind_typed, drain, release, release_memory, release_memory_after_gpu};
+pub use bind::{
+    batch_begin, batch_end, bind, bind_typed, drain, enqueue_bind, enqueue_unbind_after,
+    flush_for_submit, release, release_memory, release_memory_after_gpu, type_bits, window_info,
+};
 pub use books::{Books, Geometry};
 pub use order::Order;
+use pending::PendingQueue;
 
 /// The memory handle type, for callers that do not depend on `ash`.
 pub type Memory = vk::DeviceMemory;
 
-use crate::device::Device;
+use crate::device::{Device, SparseCaps};
+use crate::sync::Timeline;
 
-/// Whether the switch is on (`VICTORY_SPARSE_WINDOW=1`).
-pub fn requested() -> bool {
+/// Whether `VICTORY_VRAM_TILES=1` is on (64 KiB `(backing, page_idx)` tile-backed VRAM).
+pub fn tiles_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0");
-        on("VICTORY_SPARSE_WINDOW") || vram_requested()
+        std::env::var_os("VICTORY_VRAM_TILES").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 
-/// `VICTORY_VRAM_SPARSE=1` (off): the VRAM pool's chunks are bound into the window at their title
-/// address too (a view scattered over backing pages becomes device-contiguous). Implies the window.
+/// `VICTORY_VRAM_SPARSE=1`: the VRAM pool's chunks are bound into the window at their title address.
 pub fn vram_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SPARSE").is_some_and(|v| !v.is_empty() && v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_VRAM_SPARSE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
-/// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the
-/// window (needs `VICTORY_SPARSE_WINDOW` and a 512 GiB window).
+/// Whether the sparse window is requested (`VICTORY_SPARSE_WINDOW`, `VICTORY_VRAM_SPARSE`, or `VICTORY_VRAM_TILES`).
+pub fn requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SPARSE_WINDOW").is_some_and(|v| !v.is_empty() && v != "0")
+            || vram_requested()
+            || tiles_requested()
+    })
+}
+
+/// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the `[0, 512 GiB)` window.
 pub fn direct_requested() -> bool {
     requested() && std::env::var_os("VICTORY_SPARSE_DIRECT").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Whether the switch is on and the adapter offers both sparse features and
-/// queue `index` of `family`, which device creation then also requests.
+/// Whether sparse window is requested and `caps` + `family` support sparse buffer binding on queue `index`.
+pub fn offered_with(
+    caps: &SparseCaps,
+    family: &vk::QueueFamilyProperties,
+    index: usize,
+) -> bool {
+    requested()
+        && caps.binding
+        && caps.residency_buffer
+        && family.queue_count as usize > index
+        && family.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+}
+
+/// Whether the switch is on and the adapter offers both sparse features and queue `index` of `family`.
 pub fn offered(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -90,7 +104,7 @@ pub fn offered(
 /// The queue binds go through, set by device creation.
 static QUEUE: OnceLock<vk::Queue> = OnceLock::new();
 
-/// Called by `device::create` with queue 1 of the family.
+/// Called by `device::create` with queue `sparse_index` of the family.
 pub fn set_queue(queue: vk::Queue) {
     let _ = QUEUE.set(queue);
 }
@@ -101,16 +115,14 @@ struct Window {
     base: u64,
     /// The sparse buffer's `memoryTypeBits`: memory of another type is refused ([`plan::type_ok`]).
     type_bits: u32,
-    fence: vk::Fence,
+    /// Timeline semaphore signaled by every `vkQueueBindSparse` batch (zero CPU fence stall).
+    timeline: Timeline,
+    next_signal: AtomicU64,
+    pending_hint: AtomicBool,
     raw: ash::Device,
-    inner: Mutex<State>,
-}
-
-/// What the window's lock guards: who owns each bound page, and the unbinds waiting for the GPU.
-#[derive(Default)]
-struct State {
-    books: Books,
-    unbinds: order::Unbinds,
+    /// Lock ordering: ALWAYS `queue_lock` -> `inner`, never reverse; never hold either across `timeline.wait`.
+    queue_lock: Mutex<()>,
+    inner: Mutex<PendingQueue>,
 }
 
 static ORDER: OnceLock<Order> = OnceLock::new();
@@ -123,11 +135,9 @@ pub fn set_order(o: Order) {
 
 static POOLS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// The title's alias pool `at .. at + size` (the VRAM pool's range): logged once against the
-/// window, now or when the window is made, so a pool outside it (its chunks then keep their own
-/// device addresses) shows in the log.
+/// The title's alias pool `at .. at + size` (the VRAM pool's range): logged once against the window.
 pub fn note_pool(at: u64, size: u64) {
-    if !vram_requested() {
+    if !vram_requested() && !tiles_requested() {
         return;
     }
     POOLS.lock().push((at, size));
@@ -140,32 +150,23 @@ fn log_pool(g: &Geometry, at: u64, size: u64) {
     use plan::Coverage::*;
     let (a, s, o) = (format_args!("{at:#x}"), size, format_args!("{:#x}", g.origin));
     match plan::coverage(g, at, size) {
-        Inside => tracing::info!(pool = %a, size = s, origin = %o, "VICTORY_VRAM_SPARSE: the alias pool lies inside the sparse window"),
+        Inside => tracing::info!(pool = %a, size = s, origin = %o, "sparse_window: the alias pool lies inside the sparse window"),
         Partial { from, to } => tracing::warn!(
             pool = %a, size = s, origin = %o, from = format_args!("{from:#x}"), to = format_args!("{to:#x}"),
-            "VICTORY_VRAM_SPARSE: only part of the alias pool lies inside the sparse window; the rest keeps chunk addresses"
+            "sparse_window: only part of the alias pool lies inside the sparse window; the rest keeps chunk addresses"
         ),
-        Outside => tracing::warn!(pool = %a, size = s, origin = %o, "VICTORY_VRAM_SPARSE: the alias pool lies OUTSIDE the sparse window; nothing of it is bound"),
+        Outside => tracing::warn!(pool = %a, size = s, origin = %o, "sparse_window: the alias pool lies OUTSIDE the sparse window; nothing of it is bound"),
     }
 }
 
-// SAFETY: the Vulkan handles are plain ids, and every use of the queue and the
-// fence is under `inner`'s lock.
+// SAFETY: the Vulkan handles are plain ids; queue access is under `queue_lock` and pending state under `inner`.
 unsafe impl Send for Window {}
 // SAFETY: as above.
 unsafe impl Sync for Window {}
 
 static WINDOW: OnceLock<Option<Window>> = OnceLock::new();
 
-/// `(bound, outside, unaligned, failed)` counters.
 static COUNT: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
-const CALLS: usize = 7;
-const BIND_US: usize = 8;
-const ORDERED: usize = 9;
-const ORDERED_US: usize = 10;
-const DEFERRED: usize = 11;
-const DEFERRED_APPLIED: usize = 12;
-const BATCHED: usize = 13;
 const BOUND: usize = 0;
 const OUTSIDE: usize = 1;
 const UNALIGNED: usize = 2;
@@ -173,16 +174,22 @@ const FAILED: usize = 3;
 const UNBOUND: usize = 4;
 const REPEAT: usize = 5;
 const TYPE_REFUSED: usize = 6;
+const CALLS: usize = 7;
+const BIND_US: usize = 8;
+const ORDERED: usize = 9;
+const ORDERED_US: usize = 10;
+const DEFERRED: usize = 11;
+const DEFERRED_APPLIED: usize = 12;
+const BATCHED: usize = 13;
 
 /// `(name, value)` for the counters dump.
 pub fn counts() -> impl Iterator<Item = (&'static str, u64)> {
     [
-        "bound", "outside", "unaligned", "failed", "unbound", "repeat", "type_refused", "calls", "bind_us", "ordered", "ordered_us",
-        "deferred_unbinds", "deferred_applied", "batched",
+        "bound", "outside", "unaligned", "failed", "unbound", "repeat", "type_refused", "calls",
+        "bind_us", "ordered", "ordered_us", "deferred_unbinds", "deferred_applied", "batched",
     ]
-        .into_iter()
-        .zip(COUNT.iter().map(|c| c.load(Relaxed)))
-        .map(|(n, v)| (n, v))
+    .into_iter()
+    .zip(COUNT.iter().map(|c| c.load(Relaxed)))
 }
 
 fn gib(var: &str) -> Option<u64> {
@@ -194,22 +201,34 @@ fn gib(var: &str) -> Option<u64> {
 }
 
 fn create(device: &Device) -> Option<Window> {
-    let queue_ok = QUEUE.get().is_some();
-    if !queue_ok {
+    if QUEUE.get().is_none() {
+        tracing::warn!("sparse_window: the device made no bind queue; window off");
+        return None;
+    }
+    let allow_non_strict = std::env::var_os("VICTORY_SPARSE_ALLOW_NONSTRICT")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    if !device.extensions.sparse_strict && !allow_non_strict {
         tracing::warn!(
-            "VICTORY_SPARSE_WINDOW: the device made no bind queue (sparse binding or a second queue is missing); window off"
+            "sparse_window: residencyNonResidentStrict is false (unbound reads undefined); window off"
         );
         return None;
     }
-    let size = gib("VICTORY_SPARSE_WINDOW_GIB").unwrap_or(512 << 30);
-    // Direct mode: the window is `[0, 512 GiB)` (title memory is placed below it, `vm_range`,
-    // `xmem/mapping/range.rs`); otherwise the top 512 GiB under 2^40.
-    let default_origin = if direct_requested() { 0 } else { (1u64 << 40).saturating_sub(size) };
-    let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or(default_origin);
+    let desired = gib("VICTORY_SPARSE_WINDOW_GIB").unwrap_or(512 << 30);
+    let size = device.extensions.sparse.clamped_window_bytes(desired);
+    if size == 0 {
+        tracing::warn!("sparse_window: adapter clamped window size to 0; window off");
+        return None;
+    }
+    // Default origin is 0 so the entire `[0, 512 GiB)` title reservation space fits directly.
+    let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or(0);
     let raw = device.device();
-    // `VICTORY_SPARSE_DIRECT`: a never-bound tail so a folded base plus a u32 offset
-    // and the access width stays inside the buffer (reads 0, writes dropped).
-    let pad = if direct_requested() { victory_shader::emit::SPARSE_PAD_BYTES } else { 0 };
+    let pad = if direct_requested() {
+        let p = victory_shader::emit::SPARSE_PAD_BYTES;
+        let max_b = device.extensions.sparse.max_buffer_size;
+        if max_b == 0 || size.saturating_add(p) <= max_b { p } else { 0 }
+    } else {
+        0
+    };
     let info = vk::BufferCreateInfo::default()
         .size(size + pad)
         .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
@@ -217,13 +236,14 @@ fn create(device: &Device) -> Option<Window> {
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::TRANSFER_SRC
-                | vk::BufferUsageFlags::TRANSFER_DST | crate::accel::input_usage(device),
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | crate::accel::input_usage(device),
         );
     // SAFETY: a valid create info on a live device with sparse features on.
     let buffer = match unsafe { raw.create_buffer(&info, None) } {
         Ok(b) => b,
         Err(e) => {
-            tracing::warn!(%e, "VICTORY_SPARSE_WINDOW: the sparse buffer was refused; window off");
+            tracing::warn!(%e, "sparse_window: the sparse buffer was refused; window off");
             return None;
         }
     };
@@ -233,10 +253,7 @@ fn create(device: &Device) -> Option<Window> {
     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: made with SHADER_DEVICE_ADDRESS.
     let base = unsafe { raw.get_buffer_device_address(&address) };
-    // SAFETY: a plain fence.
-    let fence = unsafe { raw.create_fence(&vk::FenceCreateInfo::default(), None) }.ok()?;
-    // An ordinary table range: at 512 GiB it is the widest, so the guard's two
-    // branchless hot-range compares (`sanitize::HOT_ENTRIES`) admit it first.
+    let timeline = Timeline::new(device).ok()?;
     crate::sanitize::imported(base, size);
     for &(at, len) in POOLS.lock().iter() {
         log_pool(&Geometry { origin, size, page }, at, len);
@@ -246,6 +263,8 @@ fn create(device: &Device) -> Option<Window> {
         origin = format_args!("{origin:#x}"),
         base = format_args!("{base:#x}"),
         page,
+        strict = device.extensions.sparse_strict,
+        aliased = device.extensions.sparse.residency_aliased,
         "the sparse window is made"
     );
     Some(Window {
@@ -253,9 +272,12 @@ fn create(device: &Device) -> Option<Window> {
         buffer,
         base,
         type_bits: req.memory_type_bits,
-        fence,
+        timeline,
+        next_signal: AtomicU64::new(0),
+        pending_hint: AtomicBool::new(false),
         raw: raw.clone(),
-        inner: Mutex::new(State::default()),
+        queue_lock: Mutex::new(()),
+        inner: Mutex::new(PendingQueue::default()),
     })
 }
 
@@ -264,9 +286,6 @@ fn window(device: &Device) -> Option<&'static Window> {
 }
 
 /// Makes the window now and answers its device address (the shaders' fold base).
-/// `VICTORY_SPARSE_DIRECT` modules fold every address into
-/// `base .. base + 2^39`, so the window must exist, be exactly 512 GiB and be
-/// published before the first such shader runs.
 pub fn init(device: &Device) -> Result<u64, String> {
     if !requested() {
         return Err("VICTORY_SPARSE_WINDOW is not set".to_owned());

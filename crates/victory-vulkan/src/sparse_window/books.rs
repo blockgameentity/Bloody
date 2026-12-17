@@ -98,6 +98,30 @@ impl Books {
         mine
     }
 
+    /// Read-only view of the sub-ranges of `off..off + len` owned by `owner`.
+    pub fn ranges_in(&self, off: u64, len: u64, owner: u64) -> Vec<Range<u64>> {
+        let want = off..off + len;
+        self.owned
+            .overlapping(&want)
+            .filter(|(_, o)| o.0 == owner)
+            .map(|(r, _)| r.start.max(want.start)..r.end.min(want.end))
+            .collect()
+    }
+
+    /// Read-only view of every range `owner` currently holds.
+    pub fn ranges_of(&self, owner: u64) -> Vec<Range<u64>> {
+        self.owned
+            .iter()
+            .filter(|(_, o)| o.0 == owner)
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+
+    /// Removes `range` from the books unconditionally.
+    pub fn remove_range(&mut self, range: Range<u64>) {
+        self.owned.remove(range);
+    }
+
     /// Bytes currently bound.
     pub fn bound_bytes(&self) -> u64 {
         self.owned.iter().map(|(r, _)| r.end - r.start).sum()

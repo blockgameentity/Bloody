@@ -23,6 +23,7 @@ mod memory;
 mod queue;
 mod ray_tracing;
 mod shader;
+mod sparse_caps;
 
 pub use shader::ShaderModule;
 
@@ -43,6 +44,7 @@ pub use queue::{
     resolve_compute_plan, transfer_plan, wanted,
 };
 pub use ray_tracing::RayTracing;
+pub use sparse_caps::SparseCaps;
 
 #[cfg(test)]
 mod tests;

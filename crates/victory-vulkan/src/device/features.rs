@@ -136,6 +136,10 @@ pub struct Extensions {
     /// `VK_KHR_acceleration_structure`, `VK_KHR_ray_tracing_pipeline` and
     /// `VK_KHR_ray_query` with the feature bits each needs (`ray_tracing.rs`).
     pub ray_tracing: super::ray_tracing::RayTracing,
+    /// `residencyNonResidentStrict` with sparse buffer binding enabled.
+    pub sparse_strict: bool,
+    /// Queried sparse buffer limits and residency features (`sparse_caps.rs`).
+    pub sparse: super::sparse_caps::SparseCaps,
 }
 
 impl Extensions {
@@ -234,6 +238,8 @@ impl Extensions {
             mesh_shader = self.mesh_shader,
             dual_src_blend = self.dual_src_blend,
             fragment_shader_interlock = self.fragment_shader_interlock,
+            sparse_strict = self.sparse_strict,
+            sparse_residency_aliased = self.sparse.residency_aliased,
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());

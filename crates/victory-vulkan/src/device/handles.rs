@@ -96,4 +96,14 @@ impl Device {
         let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
         adapter::device_name(&props)
     }
+
+    /// Whether sparse buffers guarantee `residencyNonResidentStrict` (unbound reads 0, writes drop).
+    pub fn sparse_strict(&self) -> bool {
+        self.extensions.sparse_strict
+    }
+
+    /// Queried physical device sparse limits and residency capabilities.
+    pub fn sparse_caps(&self) -> crate::device::SparseCaps {
+        self.extensions.sparse
+    }
 }

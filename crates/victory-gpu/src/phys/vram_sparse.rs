@@ -40,7 +40,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
-fn order_mark() -> [u64; 2] {
+pub(super) fn order_mark() -> [u64; 2] {
     crate::devmem::issued()
 }
 
@@ -58,7 +58,7 @@ fn order_semaphores() -> [u64; 2] {
 
 /// Hands the sparse window the title lanes' timelines, so a rebind of a live page and an unbind are
 /// ordered after the submissions that can still read it (`sparse_window::order`).
-fn register_order() {
+pub(super) fn register_order() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         victory_vulkan::sparse_window::set_order(victory_vulkan::sparse_window::Order {
@@ -82,7 +82,7 @@ pub(super) fn retract(chunk: &Chunk) {
 
 /// Applies the unbinds the GPU has passed (the pool's once-a-second tick).
 pub(super) fn drain() {
-    if on() {
+    if on() || victory_vulkan::sparse_window::tiles_requested() {
         victory_vulkan::sparse_window::drain();
     }
 }
@@ -97,7 +97,14 @@ pub(super) fn windowed(mut place: Place, chunk: &Chunk) -> Place {
     register_order();
     let Some(queue) = crate::record::shared() else { return place };
     let (memory, memory_type) = chunk.memory();
-    match victory_vulkan::sparse_window::bind_typed(queue.device(), place.va_lo, place.va_hi - place.va_lo, memory, Some(memory_type), place.into) {
+    match victory_vulkan::sparse_window::enqueue_bind(
+        queue.device(),
+        place.va_lo,
+        place.va_hi - place.va_lo,
+        memory,
+        Some(memory_type),
+        place.into,
+    ) {
         Some(device) => {
             place.device = device;
             BOUND.fetch_add(1, Relaxed);
@@ -119,10 +126,7 @@ pub(crate) fn continues(prev: &Place, next: &Place) -> bool {
 /// does `first`. Stops at the first piece that is not placed or does not continue the window (the
 /// view is then cut there as before). Answers the pieces held.
 pub(crate) fn extend(first: &Place, end: u64, mut hold: impl FnMut(&Place)) -> u32 {
-    let Some(queue) = crate::record::shared() else { return 0 };
-    // The pieces' binds are collected and made in one queue call (G7: 0.3-0.5 ms per call), and
-    // nothing is published (`hold`) before they are bound.
-    victory_vulkan::sparse_window::batch_begin();
+    let Some(_queue) = crate::record::shared() else { return 0 };
     let mut found: Vec<Place> = Vec::new();
     let mut prev = *first;
     while prev.va_hi < end && found.len() < 256 {
@@ -133,10 +137,6 @@ pub(crate) fn extend(first: &Place, end: u64, mut hold: impl FnMut(&Place)) -> u
         }
         prev = next;
         found.push(next);
-    }
-    if !victory_vulkan::sparse_window::batch_end(queue.device()) {
-        BATCH_FAILED.fetch_add(1, Relaxed);
-        return 0;
     }
     for p in &found {
         hold(p);

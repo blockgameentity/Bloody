@@ -409,8 +409,17 @@ impl Recorder {
             recorded?;
             list.submitted += 1;
         }
-        self.ring
-            .submit(&self.slots_scratch[..lists.len()], &self.timeline, None, value)?;
+        if let Some((sem, s_val)) = victory_vulkan::sparse_window::flush_for_submit(self.ring.device()) {
+            self.ring.submit_with_waits(
+                &self.slots_scratch[..lists.len()],
+                &self.timeline,
+                &[Sem::timeline(sem, s_val)],
+                value,
+            )?;
+        } else {
+            self.ring
+                .submit(&self.slots_scratch[..lists.len()], &self.timeline, None, value)?;
+        }
         self.next = value;
         victory_vulkan::stats::issued(value);
         Ok(value)
@@ -603,10 +612,18 @@ impl Recorder {
                     })?;
             }
         }
+        let sparse_wait = victory_vulkan::sparse_window::flush_for_submit(self.ring.device());
+        let all_waits_buf;
+        let all_waits = if let Some((sem, s_val)) = sparse_wait {
+            all_waits_buf = [waits, &[Sem::timeline(sem, s_val)]].concat();
+            &all_waits_buf[..]
+        } else {
+            waits
+        };
         if let Err(e) = self.ring.submit_with_waits(
             &self.slots_scratch[range.clone()],
             &self.timeline,
-            waits,
+            all_waits,
             value,
         ) {
             // The message spellings differ (`ERROR_DEVICE_LOST`,

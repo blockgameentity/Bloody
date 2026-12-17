@@ -125,7 +125,7 @@ impl crate::remap::Unlist for Arc<Chunk> {
 
 /// The data (non-hole) ranges of `fd` in `start..start+len`, as backing offsets. Windows: the
 /// whole range (no `SEEK_DATA`; a section's untouched pages read zero either way).
-fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
+pub(super) fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
     #[cfg(unix)]
     {
         let end = start + len;
@@ -154,7 +154,7 @@ fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
 }
 
 /// Whether backing bytes `at..at+len` are all a hole (read zero, hold no page).
-fn is_hole(fd: i32, at: u64, len: u64) -> bool {
+pub(super) fn is_hole(fd: i32, at: u64, len: u64) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: plain `lseek` on our own descriptor.

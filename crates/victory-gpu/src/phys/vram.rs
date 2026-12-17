@@ -112,6 +112,10 @@ pub(crate) fn claims(address: u64) -> bool {
 
 /// The title mapped other pages (or nothing) at `start..start+len`.
 pub(crate) fn on_remapped(start: u64, len: u64) {
+    if super::vram_tiles::enabled() {
+        super::vram_tiles::on_remapped(start, len);
+        return;
+    }
     if LIVE.load(Relaxed) == 0 {
         return;
     }
@@ -167,6 +171,10 @@ pub(crate) fn on_remapped(start: u64, len: u64) {
 /// page-list read, or a plain read redirected away from protected pool views): the VRAM copy of
 /// every chunk they overlap gets them, once per chunk whatever the number of aliases.
 pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) {
+    if super::vram_tiles::enabled() {
+        super::vram_tiles::on_backing_written(backing, offset, len);
+        return;
+    }
     if LIVE.load(Relaxed) == 0 {
         return;
     }
@@ -203,6 +211,9 @@ pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) {
 /// Whether a writer of ours must not write title range `start..start+len` by address (a granule
 /// of it is a protected VRAM pool view: write through the backing instead).
 pub(crate) fn owns(start: u64, len: u64) -> bool {
+    if super::vram_tiles::enabled() {
+        return super::vram_tiles::owns(start, len);
+    }
     LIVE.load(Relaxed) != 0 && if split() { PUB.owns_any(start, len) } else { lock(Site::Owns).owns_any(start, len) }
 }
 
@@ -210,6 +221,13 @@ pub(crate) fn owns(start: u64, len: u64) -> bool {
 /// readable probe answers from the XMem books, which do not know our `PROT_NONE`; a host import over
 /// it would fail or pin pages whose bytes are in VRAM). `Book::readable_end` is the rule.
 pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
+    if super::vram_tiles::enabled() {
+        let capped = super::vram_tiles::readable_cap(address, end)?;
+        if end.is_some_and(|e| capped < e) {
+            bump(23, 1);
+        }
+        return Some(capped);
+    }
     let end = end?;
     if LIVE.load(Relaxed) == 0 {
         return Some(end);

@@ -223,7 +223,8 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     // `VICTORY_SPARSE_WINDOW`: one more queue of the graphics family for sparse
     // binds, when the adapter can (`sparse_window::offered`).
     let (sparse_index, family) = (queue_plan.gfx_len, &families[chosen.family as usize]);
-    let sparse = crate::sparse_window::offered(instance, chosen.physical, family, sparse_index);
+    let sparse_caps = super::sparse_caps::query(instance, chosen.physical);
+    let sparse = crate::sparse_window::offered_with(&sparse_caps, family, sparse_index);
     let sparse_priorities = [queue::PRIORITY; 4];
     if sparse {
         queue_info[0] = queue::create_info(chosen.family, &sparse_priorities[..sparse_index + 1]);
@@ -383,7 +384,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     }
     let mut core = offered.core_features(want_robust);
     if sparse {
-        core = core.sparse_binding(true).sparse_residency_buffer(true);
+        core = core
+            .sparse_binding(true)
+            .sparse_residency_buffer(true)
+            .sparse_residency_aliased(sparse_caps.residency_aliased);
     }
     let mut vk14 = offered.vulkan_1_4_features();
     // P1: the heap extension's feature bit, in a chain node of its own. Asked
@@ -502,6 +506,8 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME), shader_float16: offered.shader_float16, fragment_shader_interlock: interlock_offered.pixel,
         ray_tracing: offered.ray_tracing,
         dual_src_blend: offered.dual_src_blend,
+        sparse_strict: sparse && sparse_caps.residency_non_resident_strict,
+        sparse: sparse_caps,
         ..Extensions::default()
     }
     .with_dynamic(&dynamic_offered)

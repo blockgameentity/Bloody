@@ -24,10 +24,14 @@ pub(super) fn address_range(attributes: u64) -> (usize, usize) {
     (1 << 32, top.min(heap_limit().map_or(usize::MAX, |l| l - 1)))
 }
 
-/// 39 when the sparse window is in direct mode (`VICTORY_SPARSE_DIRECT`: the window covers
-/// `[0, 2^39)`, so title memory must lie inside it), else 47 (no cap).
+/// 39 when any sparse-window mode is active (`VICTORY_SPARSE_DIRECT`, `VICTORY_SPARSE_WINDOW`,
+/// `VICTORY_VRAM_SPARSE`, `VICTORY_VRAM_TILES`: the sparse window covers `[0, 2^39)`, so all
+/// title GPU reservations must lie below 512 GiB), else 47 (no cap).
 fn window_bits() -> u64 {
-    if std::env::var_os("VICTORY_SPARSE_DIRECT").is_some_and(|v| !v.is_empty() && v != "0") { 39 } else { 47 }
+    let active = ["VICTORY_SPARSE_DIRECT", "VICTORY_SPARSE_WINDOW", "VICTORY_VRAM_SPARSE", "VICTORY_VRAM_TILES"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"));
+    if active { 39 } else { 47 }
 }
 
 /// The title-heap ceiling of `vm_range::limit` (`VICTORY_TITLE_HEAP_BELOW_GIB`, or direct
@@ -124,6 +128,18 @@ pub(super) unsafe fn mmap_in_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_window_and_tiles_keep_xmem_below_512_gib() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("VICTORY_VRAM_TILES", "1") };
+        assert_eq!(address_range(0x3), (1 << 32, (1 << 39) - 1));
+        assert_eq!(address_range(0x3 | 2 << 12), (1 << 32, (1 << 39) - 1));
+        unsafe { std::env::remove_var("VICTORY_VRAM_TILES") };
+        unsafe { std::env::set_var("VICTORY_SPARSE_WINDOW", "1") };
+        assert_eq!(address_range(0x3), (1 << 32, (1 << 39) - 1));
+        assert_eq!(address_range(0x4), (GRANULARITY, u32::MAX as usize), "32-bit memory stays below 4 GiB");
+    }
 
     #[test]
     fn direct_mode_keeps_xmem_inside_the_512_gib_window() {

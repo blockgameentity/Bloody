@@ -1,188 +1,335 @@
-//! Binding into the window: batching, ordering against the title queue, deferred unbinds.
-//! See [`super::order`] for the ordering rules; the device-free parts are tested there.
+//! Non-blocking binding & deferred unbinding into the sparse window.
+//!
+//! Producers only lock `Window::inner` briefly to enqueue binds or deferred unbinds.
+//! Consumers (`flush_for_submit`, `drain`, `flush_sync`, `release*`) acquire `queue_lock`,
+//! snapshot a [`FlushPlan`] under `inner`, drop `inner`, and submit `vkQueueBindSparse` with
+//! `VkFence::null()` signaling `Window::timeline`. Any synchronous wait happens on `timeline`
+//! after both `inner` and `queue_lock` are released.
 
 use std::cell::RefCell;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::time::Instant;
 
 use ash::vk;
 use ash::vk::Handle;
 
 use super::order::{self, Mark};
-use super::{BATCHED, BIND_US, BOUND, CALLS, COUNT, DEFERRED, DEFERRED_APPLIED, FAILED, ORDERED, ORDERED_US, OUTSIDE, UNBOUND};
-use super::{REPEAT, TYPE_REFUSED, UNALIGNED, Window, direct_requested, plan, requested, window};
+use super::pending::{self, FlushPlan, PendingBind};
+use super::{
+    BATCHED, BIND_US, BOUND, CALLS, COUNT, DEFERRED, DEFERRED_APPLIED, FAILED, Geometry, ORDERED,
+    ORDERED_US, OUTSIDE, REPEAT, TYPE_REFUSED, UNALIGNED, UNBOUND, Window, direct_requested, plan,
+    requested, window,
+};
 use crate::device::Device;
 
 /// Binds per `vkQueueBindSparse` call (a very long list is split).
 const PER_CALL: usize = 1024;
 
-/// One wanted binding, as the books know it.
 #[derive(Clone, Copy)]
-struct Req {
+struct BatchReq {
     off: u64,
     len: u64,
     owner: u64,
-    memory: vk::DeviceMemory,
     memory_offset: u64,
-    /// A typed (VRAM) request: a repeat of a bound page costs nothing.
     typed: bool,
 }
 
 thread_local! {
     /// Requests collected by [`batch_begin`] on this thread, flushed by [`batch_end`].
-    static BATCH: RefCell<Option<Vec<Req>>> = const { RefCell::new(None) };
+    static BATCH: RefCell<Option<Vec<BatchReq>>> = const { RefCell::new(None) };
+}
+
+struct BindStep {
+    binds: Vec<vk::SparseMemoryBind>,
+    mark: Option<Mark>,
 }
 
 impl Window {
-    /// One `vkQueueBindSparse` of `binds`, waited on, after the lanes' submissions named by `mark`
-    /// (`None`: no ordering). Caller holds `inner`.
-    pub(super) fn submit(&self, binds: &[vk::SparseMemoryBind], mark: Option<Mark>) -> Result<(), vk::Result> {
+    fn submit_steps(&self, steps: &[BindStep]) -> Result<Option<(vk::Semaphore, u64)>, vk::Result> {
+        let total_chunks: usize = steps
+            .iter()
+            .filter(|s| !s.binds.is_empty())
+            .map(|s| s.binds.len().div_ceil(PER_CALL))
+            .sum();
+        if total_chunks == 0 {
+            return Ok(None);
+        }
         let Some(queue) = super::QUEUE.get() else {
             return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
         };
         let raw = &self.raw;
-        let (mut sems, mut values) = (Vec::new(), Vec::new());
-        if let (Some(mark), Some(o)) = (mark, super::ORDER.get()) {
-            for (lane, value) in order::waits(mark, (o.completed)(), (o.semaphores)()) {
-                sems.push(vk::Semaphore::from_raw((o.semaphores)()[lane]));
-                values.push(value);
-            }
-        }
-        let ordered = !sems.is_empty();
+        let signal_val = self.next_signal.fetch_add(1, Relaxed) + 1;
+        let timeline_sem = self.timeline.handle();
         let started = Instant::now();
-        let mut result = Ok(());
-        for (i, part) in binds.chunks(PER_CALL).enumerate() {
-            let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(part)];
-            let timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
-            let mut one = vk::BindSparseInfo::default().buffer_binds(&buffer_binds);
-            if i == 0 && ordered {
-                one = one.wait_semaphores(&sems);
-                one.p_next = std::ptr::from_ref(&timeline).cast();
+        let mut any_ordered = false;
+        let mut chunk_global = 0usize;
+
+        for step in steps {
+            if step.binds.is_empty() {
+                continue;
             }
-            let info = [one];
-            // SAFETY: the queue is this module's own and `inner` is held; the fence is reset before
-            // use and waited before the lock goes; the semaphore arrays outlive the call.
-            result = unsafe {
-                raw.reset_fences(&[self.fence])
-                    .and_then(|()| raw.queue_bind_sparse(*queue, &info, self.fence))
-                    .and_then(|()| raw.wait_for_fences(&[self.fence], true, 20_000_000_000))
-            };
-            COUNT[CALLS].fetch_add(1, Relaxed);
-            if result.is_err() {
-                break;
+            let (mut wait_sems, mut wait_vals) = (Vec::new(), Vec::new());
+            if let (Some(mark), Some(o)) = (step.mark, super::ORDER.get()) {
+                for (lane, value) in order::waits(mark, (o.completed)(), (o.semaphores)()) {
+                    wait_sems.push(vk::Semaphore::from_raw((o.semaphores)()[lane]));
+                    wait_vals.push(value);
+                }
+            }
+            let step_ordered = !wait_sems.is_empty();
+            if step_ordered {
+                any_ordered = true;
+            }
+            for (i, part) in step.binds.chunks(PER_CALL).enumerate() {
+                chunk_global += 1;
+                let is_last = chunk_global == total_chunks;
+                let use_wait = i == 0 && step_ordered;
+                let sig_sems = if is_last { [timeline_sem] } else { [vk::Semaphore::null()] };
+                let sig_vals = [signal_val];
+                let buffer_binds =
+                    [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(part)];
+                let mut tl = vk::TimelineSemaphoreSubmitInfo::default();
+                let mut one = vk::BindSparseInfo::default().buffer_binds(&buffer_binds);
+                if use_wait {
+                    one = one.wait_semaphores(&wait_sems);
+                    tl = tl.wait_semaphore_values(&wait_vals);
+                }
+                if is_last {
+                    one = one.signal_semaphores(&sig_sems[..1]);
+                    tl = tl.signal_semaphore_values(&sig_vals);
+                }
+                if use_wait || is_last {
+                    one.p_next = std::ptr::from_ref(&tl).cast();
+                }
+                // SAFETY: `queue` is protected by `self.queue_lock`; all arrays outlive the call;
+                // no fence is waited here (timeline semaphore orders GPU execution cleanly).
+                let res = unsafe { raw.queue_bind_sparse(*queue, &[one], vk::Fence::null()) };
+                COUNT[CALLS].fetch_add(1, Relaxed);
+                res?;
             }
         }
         let us = started.elapsed().as_micros() as u64;
         COUNT[BIND_US].fetch_add(us, Relaxed);
-        if ordered {
+        if any_ordered {
             COUNT[ORDERED].fetch_add(1, Relaxed);
             COUNT[ORDERED_US].fetch_add(us, Relaxed);
         }
-        result
+        Ok(Some((timeline_sem, signal_val)))
     }
 
-    /// Applies the unbinds whose GPU mark has passed (no wait: the GPU is already past). Caller
-    /// holds `inner`.
-    fn drain_locked(&self, st: &mut super::State) {
-        if st.unbinds.is_empty() {
-            return;
-        }
-        let Some(o) = super::ORDER.get() else { return };
-        let owners = st.unbinds.take_ready((o.completed)());
-        let ranges: Vec<_> = owners.iter().flat_map(|&m| st.books.release_all(m)).collect();
-        COUNT[DEFERRED_APPLIED].fetch_add(owners.len() as u64, Relaxed);
-        self.unbind(&ranges, None);
-    }
+    fn flush_nonblocking(&self) -> Result<Option<(vk::Semaphore, u64)>, vk::Result> {
+        let order_snap = super::ORDER.get().map(|o| ((o.completed)(), (o.mark)()));
+        let plan: FlushPlan = {
+            let mut st = self.inner.lock();
+            let completed = order_snap.map(|s| s.0);
+            let cur_mark = order_snap.map(|s| s.1);
+            let plan = st.prepare_flush(completed, cur_mark);
+            if plan.is_empty() {
+                if st.is_idle() {
+                    self.pending_hint.store(false, Release);
+                }
+                COUNT[REPEAT].fetch_add(plan.repeats, Relaxed);
+                return Ok(None);
+            }
+            plan
+        };
 
-    /// Unbinds `ranges` (the books have forgotten them), after `mark` when given.
-    fn unbind(&self, ranges: &[std::ops::Range<u64>], mark: Option<Mark>) {
-        if ranges.is_empty() {
-            return;
+        let mut steps = Vec::with_capacity(plan.ordered_unbinds.len() + 1);
+        for o in &plan.ordered_unbinds {
+            let binds = o
+                .ranges
+                .iter()
+                .map(|r| {
+                    vk::SparseMemoryBind::default()
+                        .resource_offset(r.start)
+                        .size(r.end - r.start)
+                        .memory(vk::DeviceMemory::null())
+                })
+                .collect();
+            steps.push(BindStep { binds, mark: Some(o.mark) });
         }
-        let binds: Vec<_> = ranges
-            .iter()
-            .map(|r| vk::SparseMemoryBind::default().resource_offset(r.start).size(r.end - r.start).memory(vk::DeviceMemory::null()))
-            .collect();
-        match self.submit(&binds, mark) {
-            Ok(()) => {
-                COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
-            }
-            Err(e) => {
-                COUNT[FAILED].fetch_add(1, Relaxed);
-                tracing::warn!(%e, "a sparse unbind failed");
-            }
+        let merged = pending::merged_binds(&plan.binds);
+        let mut main_binds = Vec::with_capacity(plan.unbind_ranges.len() + merged.len());
+        for r in &plan.unbind_ranges {
+            main_binds.push(
+                vk::SparseMemoryBind::default()
+                    .resource_offset(r.start)
+                    .size(r.end - r.start)
+                    .memory(vk::DeviceMemory::null()),
+            );
         }
-    }
-
-    /// Binds `reqs` in as few queue calls as possible. A request that replaces a live, different
-    /// binding makes the whole call wait for the title lanes' issued submissions. On success the
-    /// books follow; on failure none of `reqs` is recorded.
-    fn flush(&self, reqs: &[Req]) -> Result<(), vk::Result> {
-        let mut st = self.inner.lock();
-        self.drain_locked(&mut st);
-        // A memory with a deferred release that is bound again: its old pages go now (after the mark the
-        // retract took), or the deferred release would later unbind the new pages.
-        for owner in reqs.iter().map(|r| r.owner).collect::<std::collections::BTreeSet<_>>() {
-            if let Some(mark) = st.unbinds.take(owner) {
-                let ranges = st.books.release_all(owner);
-                self.unbind(&ranges, Some(mark));
-            }
-        }
-        let todo: Vec<&Req> = reqs.iter().filter(|r| !(r.typed && st.books.is_bound(r.off, r.len, r.owner, r.memory_offset))).collect();
-        COUNT[REPEAT].fetch_add((reqs.len() - todo.len()) as u64, Relaxed);
-        if todo.is_empty() {
-            return Ok(());
-        }
-        let hazard = todo.iter().any(|r| st.books.would_replace(r.off, r.len, r.owner, r.memory_offset));
-        let mark = hazard.then(|| super::ORDER.get().map(|o| (o.mark)())).flatten();
-        let plain: Vec<plan::Bind> = todo
-            .iter()
-            .map(|r| plan::Bind { off: r.off, len: r.len, memory: r.memory.as_raw(), memory_offset: r.memory_offset })
-            .collect();
-        // Overlapping requests (the same page twice in one batch) keep their order: one call each.
-        if !plan::disjoint(&plain) {
-            for r in &todo {
-                let one = [vk::SparseMemoryBind::default().resource_offset(r.off).size(r.len).memory(r.memory).memory_offset(r.memory_offset)];
-                self.submit(&one, mark)?;
-                st.books.bind(r.off, r.len, r.owner, r.memory_offset);
-                COUNT[BOUND].fetch_add(1, Relaxed);
-            }
-            return Ok(());
-        }
-        let merged = plan::merge_in_order(&plain);
-        let handle = |raw: u64| todo.iter().find(|r| r.memory.as_raw() == raw).map(|r| r.memory).unwrap_or_default();
-        let binds: Vec<_> = merged
-            .iter()
-            .map(|b| {
+        for b in &merged {
+            main_binds.push(
                 vk::SparseMemoryBind::default()
                     .resource_offset(b.off)
                     .size(b.len)
-                    .memory(handle(b.memory))
-                    .memory_offset(b.memory_offset)
-            })
-            .collect();
-        self.submit(&binds, mark)?;
-        for r in todo {
-            st.books.bind(r.off, r.len, r.owner, r.memory_offset);
+                    .memory(vk::DeviceMemory::from_raw(b.memory))
+                    .memory_offset(b.memory_offset),
+            );
         }
-        COUNT[BOUND].fetch_add(merged.len() as u64, Relaxed);
+        if !main_binds.is_empty() {
+            steps.push(BindStep { binds: main_binds, mark: plan.mark });
+        }
+
+        match self.submit_steps(&steps) {
+            Ok(sig) => {
+                let mut st = self.inner.lock();
+                st.commit_flush(&plan);
+                self.pending_hint.store(!st.is_idle(), Release);
+                COUNT[REPEAT].fetch_add(plan.repeats, Relaxed);
+                COUNT[BOUND].fetch_add(merged.len() as u64, Relaxed);
+                COUNT[UNBOUND].fetch_add(plan.unbind_ranges.len() as u64, Relaxed);
+                if !plan.unbind_ranges.is_empty() {
+                    COUNT[DEFERRED_APPLIED].fetch_add(1, Relaxed);
+                }
+                Ok(sig)
+            }
+            Err(e) => {
+                COUNT[FAILED].fetch_add(1, Relaxed);
+                tracing::warn!(%e, "sparse_window: vkQueueBindSparse failed");
+                Err(e)
+            }
+        }
+    }
+
+    fn flush_sync(&self) -> Result<(), vk::Result> {
+        let sig = {
+            let _q = self.queue_lock.lock();
+            self.flush_nonblocking()?
+        };
+        if let Some((_, val)) = sig {
+            if let Err(why) = self.timeline.wait(val) {
+                tracing::warn!(why, "sparse_window: timeline wait failed");
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
+        }
         Ok(())
+    }
+
+    fn validate_req(
+        &self,
+        va: u64,
+        len: u64,
+        memory: vk::DeviceMemory,
+        memory_type: Option<u32>,
+        memory_offset: u64,
+    ) -> Option<PendingBind> {
+        let Some(off) = self.geometry.offset(va, len) else {
+            let n = COUNT[OUTSIDE].fetch_add(1, Relaxed);
+            if direct_requested() && n < 64 {
+                tracing::warn!(
+                    va = format_args!("{va:#x}"),
+                    len,
+                    "VICTORY_SPARSE_DIRECT: range outside sparse window is unreachable"
+                );
+            } else if n < 8 {
+                tracing::info!(
+                    va = format_args!("{va:#x}"),
+                    len,
+                    "range outside sparse window keeps its own import"
+                );
+            }
+            return None;
+        };
+        if memory_offset % self.geometry.page != 0 {
+            if direct_requested() {
+                tracing::warn!(
+                    va = format_args!("{va:#x}"),
+                    "VICTORY_SPARSE_DIRECT: unaligned import is unreachable"
+                );
+            }
+            COUNT[UNALIGNED].fetch_add(1, Relaxed);
+            return None;
+        }
+        if !plan::type_ok(self.type_bits, memory_type) {
+            COUNT[TYPE_REFUSED].fetch_add(1, Relaxed);
+            return None;
+        }
+        Some(PendingBind {
+            off,
+            len,
+            owner: memory.as_raw(),
+            memory_offset,
+            typed: memory_type.is_some(),
+        })
     }
 }
 
-/// Binds `len` bytes of `memory` from `memory_offset` at title address `va`
-/// into the window and answers the window's device address of `va`, or `None`
-/// when the range is outside the window, not page aligned, or the bind failed
-/// (the caller keeps the plain import). Waits for the bind: when this returns
-/// `Some`, the GPU sees the memory there.
-pub fn bind(device: &Device, va: u64, len: u64, memory: vk::DeviceMemory, memory_offset: u64) -> Option<u64> {
+/// Returns `(window_base_bda, geometry, memory_type_bits)` if the window exists.
+pub fn window_info(device: &Device) -> Option<(u64, Geometry, u32)> {
+    if !requested() {
+        return None;
+    }
+    let w = window(device)?;
+    Some((w.base, w.geometry, w.type_bits))
+}
+
+/// Returns the sparse buffer's `memoryTypeBits`, initializing the window if needed.
+pub fn type_bits(device: &Device) -> Option<u32> {
+    window_info(device).map(|x| x.2)
+}
+
+/// Queues a bind asynchronously (never blocks on Vulkan) and returns the window's BDA.
+/// [`flush_for_submit`] must be called before any consumer GPU submission reads the address.
+pub fn enqueue_bind(
+    device: &Device,
+    va: u64,
+    len: u64,
+    memory: vk::DeviceMemory,
+    memory_type: Option<u32>,
+    memory_offset: u64,
+) -> Option<u64> {
+    if !requested() {
+        return None;
+    }
+    let w = window(device)?;
+    let req = w.validate_req(va, len, memory, memory_type, memory_offset)?;
+    {
+        let mut st = w.inner.lock();
+        st.push_bind(req);
+        w.pending_hint.store(true, Release);
+    }
+    Some(w.geometry.address(w.base, va))
+}
+
+/// Queues an unbind of `va..va+len` owned by `memory` once the title GPU lanes pass `mark`.
+pub fn enqueue_unbind_after(va: u64, len: u64, memory: vk::DeviceMemory, mark: Mark) {
+    let Some(Some(w)) = super::WINDOW.get() else { return };
+    let Some(off) = w.geometry.offset(va, len) else { return };
+    {
+        let mut st = w.inner.lock();
+        st.push_unbind_after(off, len, memory.as_raw(), mark);
+        w.pending_hint.store(true, Release);
+    }
+    COUNT[DEFERRED].fetch_add(1, Relaxed);
+}
+
+/// Submits all pending sparse binds and ready unbinds in one batch without stalling the CPU.
+/// Returns `Some((timeline_semaphore, value))` that the upcoming `vkQueueSubmit` must wait on.
+pub fn flush_for_submit(_device: &Device) -> Option<(vk::Semaphore, u64)> {
+    let Some(Some(w)) = super::WINDOW.get() else { return None };
+    if !w.pending_hint.load(Acquire) {
+        return None;
+    }
+    let _q = w.queue_lock.lock();
+    match w.flush_nonblocking() {
+        Ok(sig) => sig,
+        Err(_) => None,
+    }
+}
+
+/// Binds `len` bytes of `memory` (host-untyped calls are unconditionally refused by `plan::type_ok`).
+pub fn bind(
+    device: &Device,
+    va: u64,
+    len: u64,
+    memory: vk::DeviceMemory,
+    memory_offset: u64,
+) -> Option<u64> {
     bind_typed(device, va, len, memory, None, memory_offset)
 }
 
-/// [`bind`] of device memory of known type `memory_type` (a VRAM chunk, `VICTORY_VRAM_SPARSE`): a type
-/// outside the sparse buffer's `memoryTypeBits` is refused (the caller keeps the chunk's own
-/// address), and a placement already bound at that memory offset costs no queue work. Inside a
-/// [`batch_begin`] scope the bind is collected and the address answered at once (see [`batch_end`]).
+/// Synchronously (outside locks) binds typed device memory into the sparse window, or collects
+/// into the active [`batch_begin`] scope.
 pub fn bind_typed(
     device: &Device,
     va: u64,
@@ -195,37 +342,17 @@ pub fn bind_typed(
         return None;
     }
     let w = window(device)?;
-    let Some(off) = w.geometry.offset(va, len) else {
-        let n = COUNT[OUTSIDE].fetch_add(1, Relaxed);
-        if direct_requested() && n < 64 {
-            // A direct-mode shader folds every address into the window: this range
-            // reads 0 (the console would read the title's bytes). Not a valid run.
-            tracing::warn!(
-                va = format_args!("{va:#x}"),
-                len,
-                "VICTORY_SPARSE_DIRECT: a range outside the sparse window is unreachable for shaders"
-            );
-        } else if n < 8 {
-            tracing::info!(va = format_args!("{va:#x}"), len, "a range outside the sparse window keeps its own import");
-        }
-        return None;
-    };
-    if memory_offset % w.geometry.page != 0 {
-        if direct_requested() {
-            tracing::warn!(va = format_args!("{va:#x}"), "VICTORY_SPARSE_DIRECT: an unaligned import is unreachable for shaders");
-        }
-        COUNT[UNALIGNED].fetch_add(1, Relaxed);
-        return None;
-    }
-    if !plan::type_ok(w.type_bits, memory_type) {
-        COUNT[TYPE_REFUSED].fetch_add(1, Relaxed);
-        return None;
-    }
-    let req = Req { off, len, owner: memory.as_raw(), memory, memory_offset, typed: memory_type.is_some() };
+    let req = w.validate_req(va, len, memory, memory_type, memory_offset)?;
     let address = w.geometry.address(w.base, va);
     let batched = BATCH.with(|b| match b.borrow_mut().as_mut() {
         Some(v) => {
-            v.push(req);
+            v.push(BatchReq {
+                off: req.off,
+                len: req.len,
+                owner: req.owner,
+                memory_offset: req.memory_offset,
+                typed: req.typed,
+            });
             true
         }
         None => false,
@@ -233,18 +360,21 @@ pub fn bind_typed(
     if batched {
         return Some(address);
     }
-    match w.flush(&[req]) {
+    {
+        let mut st = w.inner.lock();
+        st.push_bind(req);
+        w.pending_hint.store(true, Release);
+    }
+    match w.flush_sync() {
         Ok(()) => Some(address),
         Err(e) => {
-            COUNT[FAILED].fetch_add(1, Relaxed);
-            tracing::warn!(%e, va = format_args!("{va:#x}"), len, "a sparse bind failed; the range keeps its own import");
+            tracing::warn!(%e, va = format_args!("{va:#x}"), len, "a sparse bind failed");
             None
         }
     }
 }
 
-/// Starts collecting this thread's binds: [`bind_typed`] answers the window address at once and
-/// queues the bind. The caller must not publish the addresses before [`batch_end`].
+/// Starts collecting this thread's binds for [`batch_end`].
 pub fn batch_begin() {
     BATCH.with(|b| {
         let mut b = b.borrow_mut();
@@ -254,8 +384,7 @@ pub fn batch_begin() {
     });
 }
 
-/// Ends the scope: every collected bind in one queue call (one wait). `false` = the call failed,
-/// none of them is bound (their addresses read zero): the caller should not publish them.
+/// Flushes every bind collected since [`batch_begin`].
 pub fn batch_end(device: &Device) -> bool {
     let Some(reqs) = BATCH.with(|b| b.borrow_mut().take()) else { return true };
     if reqs.is_empty() {
@@ -263,11 +392,23 @@ pub fn batch_end(device: &Device) -> bool {
     }
     let Some(w) = window(device) else { return false };
     COUNT[BATCHED].fetch_add(reqs.len() as u64, Relaxed);
-    match w.flush(&reqs) {
+    {
+        let mut st = w.inner.lock();
+        for r in reqs {
+            st.push_bind(PendingBind {
+                off: r.off,
+                len: r.len,
+                owner: r.owner,
+                memory_offset: r.memory_offset,
+                typed: r.typed,
+            });
+        }
+        w.pending_hint.store(true, Release);
+    }
+    match w.flush_sync() {
         Ok(()) => true,
         Err(e) => {
-            COUNT[FAILED].fetch_add(1, Relaxed);
-            tracing::warn!(%e, binds = reqs.len(), "a batched sparse bind failed; its ranges read zero");
+            tracing::warn!(%e, "a batched sparse bind failed");
             false
         }
     }
@@ -277,36 +418,112 @@ pub fn batch_end(device: &Device) -> bool {
 pub fn release(va: u64, len: u64, memory: vk::DeviceMemory) {
     let Some(Some(w)) = super::WINDOW.get() else { return };
     let Some(off) = w.geometry.offset(va, len) else { return };
-    let mut st = w.inner.lock();
-    let ranges = st.books.release(off, len, memory.as_raw());
-    w.unbind(&ranges, super::ORDER.get().map(|o| (o.mark)()));
+    let owner = memory.as_raw();
+    let mark = super::ORDER.get().map(|o| (o.mark)());
+    let sig = {
+        let _q = w.queue_lock.lock();
+        let ranges = {
+            let mut st = w.inner.lock();
+            st.queued_binds.retain(|b| b.owner != owner || b.off + b.len <= off || b.off >= off + len);
+            st.books.release(off, len, owner)
+        };
+        if ranges.is_empty() {
+            None
+        } else {
+            let binds = ranges
+                .iter()
+                .map(|r| {
+                    vk::SparseMemoryBind::default()
+                        .resource_offset(r.start)
+                        .size(r.end - r.start)
+                        .memory(vk::DeviceMemory::null())
+                })
+                .collect();
+            let res = w.submit_steps(&[BindStep { binds, mark }]);
+            match res {
+                Ok(s) => {
+                    COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
+                    s
+                }
+                Err(e) => {
+                    COUNT[FAILED].fetch_add(1, Relaxed);
+                    tracing::warn!(%e, "a sparse release unbind failed");
+                    None
+                }
+            }
+        }
+    };
+    if let Some((_, val)) = sig {
+        let _ = w.timeline.wait(val);
+    }
 }
 
-/// Unbinds every range `memory` holds (a chunk about to be freed), after the submissions issued so
-/// far; forgets a deferred release of it (the handle may be reused).
+/// Unbinds every range `memory` holds before freeing `memory`.
 pub fn release_memory(memory: vk::DeviceMemory) {
     let Some(Some(w)) = super::WINDOW.get() else { return };
-    let mut st = w.inner.lock();
-    st.unbinds.forget(memory.as_raw());
-    let ranges = st.books.release_all(memory.as_raw());
-    w.unbind(&ranges, super::ORDER.get().map(|o| (o.mark)()));
+    let owner = memory.as_raw();
+    let mark = super::ORDER.get().map(|o| (o.mark)());
+    let sig = {
+        let _q = w.queue_lock.lock();
+        let ranges = {
+            let mut st = w.inner.lock();
+            st.deferred_mem.forget(owner);
+            st.deferred_ranges.retain(|d| d.owner != owner);
+            st.queued_binds.retain(|b| b.owner != owner);
+            st.queued_unbinds.retain(|u| u.2 != owner);
+            st.books.release_all(owner)
+        };
+        if ranges.is_empty() {
+            None
+        } else {
+            let binds = ranges
+                .iter()
+                .map(|r| {
+                    vk::SparseMemoryBind::default()
+                        .resource_offset(r.start)
+                        .size(r.end - r.start)
+                        .memory(vk::DeviceMemory::null())
+                })
+                .collect();
+            let res = w.submit_steps(&[BindStep { binds, mark }]);
+            match res {
+                Ok(s) => {
+                    COUNT[UNBOUND].fetch_add(ranges.len() as u64, Relaxed);
+                    s
+                }
+                Err(e) => {
+                    COUNT[FAILED].fetch_add(1, Relaxed);
+                    tracing::warn!(%e, "a sparse release_memory unbind failed");
+                    None
+                }
+            }
+        }
+    };
+    if let Some((_, val)) = sig {
+        let _ = w.timeline.wait(val);
+    }
 }
 
-/// A chunk was retracted (demoted: its title views are host memory again) but its memory lives on
-/// until the GPU is past it: its pages are unbound once the lanes pass the submissions issued so
-/// far, without waiting here. Without an order source this is [`release_memory`].
+/// Retracted chunk: unbind once GPU lanes pass the current mark, without blocking.
 pub fn release_memory_after_gpu(memory: vk::DeviceMemory) {
     let Some(Some(w)) = super::WINDOW.get() else { return };
-    let Some(o) = super::ORDER.get() else { return release_memory(memory) };
-    let mut st = w.inner.lock();
-    st.unbinds.push(memory.as_raw(), (o.mark)());
+    let Some(o) = super::ORDER.get() else {
+        return release_memory(memory);
+    };
+    {
+        let mut st = w.inner.lock();
+        st.deferred_mem.push(memory.as_raw(), (o.mark)());
+        w.pending_hint.store(true, Release);
+    }
     COUNT[DEFERRED].fetch_add(1, Relaxed);
-    w.drain_locked(&mut st);
 }
 
-/// Applies the deferred unbinds the GPU has passed (called once a second by the VRAM pool's tick).
+/// Applies ready deferred unbinds without stalling the caller.
 pub fn drain() {
     let Some(Some(w)) = super::WINDOW.get() else { return };
-    let mut st = w.inner.lock();
-    w.drain_locked(&mut st);
+    if !w.pending_hint.load(Acquire) {
+        return;
+    }
+    let _q = w.queue_lock.lock();
+    let _ = w.flush_nonblocking();
 }

@@ -37,7 +37,7 @@ fn title_reads() -> TitleReads {
 }
 
 /// Where an instruction address is: `(ours, description)`. `ours`: our binary or a shared library.
-fn place_of(pc: u64) -> (bool, Option<String>) {
+pub(super) fn place_of(pc: u64) -> (bool, Option<String>) {
     if let Some((base, name)) = TITLE_IMAGE.get().and_then(|f| f(pc)) {
         return (false, Some(format!("title {}+{:#x}", if name.is_empty() { "image" } else { &name }, pc - base)));
     }
@@ -55,13 +55,13 @@ fn place_of(pc: u64) -> (bool, Option<String>) {
     (false, None)
 }
 
-fn thread_name(tid: u64) -> String {
+pub(super) fn thread_name(tid: u64) -> String {
     std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).map_or_else(|_| "?".into(), |s| s.trim().to_owned())
 }
 
 /// The first code addresses found on the parked thread's stack (read with `process_vm_readv`: an
 /// unmapped word is an error, never a fault).
-fn stack_frames(rsp: u64) -> String {
+pub(super) fn stack_frames(rsp: u64) -> String {
     let mut out = String::new();
     #[cfg(target_os = "linux")]
     {
@@ -90,6 +90,11 @@ fn stack_frames(rsp: u64) -> String {
 
 /// The parked fault at `addr` (`devmem::trap`). `None`: not pool memory, ask the executor.
 pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
+    if super::vram_tiles::enabled()
+        && let Some(res) = super::vram_tiles::on_fault(addr, held, f)
+    {
+        return Some(res);
+    }
     let mut book = lock(Site::Fault);
     let Some(key) = book.owner(addr) else {
         if book.was_freed(addr) {

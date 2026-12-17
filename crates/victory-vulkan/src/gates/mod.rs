@@ -25,6 +25,7 @@ mod g6_import;
 mod g7_sparse;
 mod g7_window;
 mod g11_vram_scatter;
+mod g12_sparse_tiles;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
@@ -214,6 +215,7 @@ impl Gate {
         // G7: sparse buffers (NVIDIA's graphics family can bind them).
         core.sparse_binding = offered.sparse_binding;
         core.sparse_residency_buffer = offered.sparse_residency_buffer;
+        core.sparse_residency_aliased = offered.sparse_residency_aliased;
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(v12.buffer_device_address == vk::TRUE)
             .buffer_device_address_capture_replay(v12.buffer_device_address_capture_replay == vk::TRUE)

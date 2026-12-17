@@ -39,10 +39,11 @@ pub enum Refuse {
     Type,
 }
 
-/// Whether memory type `memory_type` is in a sparse buffer's `memoryTypeBits`. `None` (a host
-/// import, whose type gate G7 showed NVIDIA accepts outside the letter of the spec) is allowed.
+/// Whether memory type `memory_type` is in a sparse buffer's `memoryTypeBits`.
+/// `None` (such as a `VK_EXT_external_memory_host` import whose memory type is not provided
+/// or does not satisfy the sparse buffer's `DEVICE_LOCAL` requirement) is unconditionally refused.
 pub fn type_ok(bits: u32, memory_type: Option<u32>) -> bool {
-    memory_type.is_none_or(|t| t < 32 && bits & (1 << t) != 0)
+    matches!(memory_type, Some(t) if t < 32 && bits & (1 << t) != 0)
 }
 
 /// The bind for `piece`, or why not.
@@ -175,10 +176,10 @@ mod tests {
 
     #[test]
     fn neighbours_that_continue_join_and_jumps_do_not() {
-        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, None).unwrap();
-        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, None).unwrap();
-        let c = bind_of(&G, &piece(2, 1, 7, 9), u32::MAX, None).unwrap();
-        let d = bind_of(&G, &piece(3, 1, 8, 10), u32::MAX, None).unwrap();
+        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, Some(0)).unwrap();
+        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, Some(0)).unwrap();
+        let c = bind_of(&G, &piece(2, 1, 7, 9), u32::MAX, Some(0)).unwrap();
+        let d = bind_of(&G, &piece(3, 1, 8, 10), u32::MAX, Some(0)).unwrap();
         let m = merge(&[d, c, b, a]);
         assert_eq!(m.len(), 3);
         assert_eq!((m[0].len, m[0].memory_offset), (2 * PAGE, 4 * PAGE));
@@ -188,9 +189,9 @@ mod tests {
 
     #[test]
     fn a_batch_keeps_its_order_and_overlaps_are_found() {
-        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, None).unwrap();
-        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, None).unwrap();
-        let c = bind_of(&G, &piece(1, 1, 8, 0), u32::MAX, None).unwrap();
+        let a = bind_of(&G, &piece(0, 1, 7, 4), u32::MAX, Some(0)).unwrap();
+        let b = bind_of(&G, &piece(1, 1, 7, 5), u32::MAX, Some(0)).unwrap();
+        let c = bind_of(&G, &piece(1, 1, 8, 0), u32::MAX, Some(0)).unwrap();
         assert_eq!(merge_in_order(&[a, b]).len(), 1);
         assert_eq!(merge_in_order(&[b, a]).len(), 2, "not sorted: only neighbours in list order join");
         assert!(disjoint(&[a, b]));
@@ -200,8 +201,8 @@ mod tests {
     #[test]
     fn a_rebind_replaces_what_the_page_showed() {
         // A remap moved title page 1 to chunk page 3: the later bind wins.
-        let first = bind_of(&G, &piece(0, 2, 7, 0), u32::MAX, None).unwrap();
-        let moved = bind_of(&G, &piece(1, 1, 7, 3), u32::MAX, None).unwrap();
+        let first = bind_of(&G, &piece(0, 2, 7, 0), u32::MAX, Some(0)).unwrap();
+        let moved = bind_of(&G, &piece(1, 1, 7, 3), u32::MAX, Some(0)).unwrap();
         assert_eq!(resolve(&G, &[first, moved], POOL + PAGE + 5), Some((7, 3 * PAGE + 5)));
         assert_eq!(resolve(&G, &[first, moved], POOL + 5), Some((7, 5)));
     }
@@ -209,10 +210,10 @@ mod tests {
     #[test]
     fn pieces_that_cannot_pair_their_pages_are_refused() {
         let p = |va, len, mo| Piece { va, len, memory: 1, memory_offset: mo };
-        assert_eq!(bind_of(&G, &p(POOL + 0x1000, PAGE, 0), u32::MAX, None), Err(Refuse::Window), "va off a page");
-        assert_eq!(bind_of(&G, &p(POOL, 0x1000, 0), u32::MAX, None), Err(Refuse::Window), "len off a page");
-        assert_eq!(bind_of(&G, &p(POOL, PAGE, 0x1000), u32::MAX, None), Err(Refuse::MemoryOffset));
-        assert_eq!(bind_of(&G, &p(G.origin - PAGE, PAGE, 0), u32::MAX, None), Err(Refuse::Window), "below the window");
+        assert_eq!(bind_of(&G, &p(POOL + 0x1000, PAGE, 0), u32::MAX, Some(0)), Err(Refuse::Window), "va off a page");
+        assert_eq!(bind_of(&G, &p(POOL, 0x1000, 0), u32::MAX, Some(0)), Err(Refuse::Window), "len off a page");
+        assert_eq!(bind_of(&G, &p(POOL, PAGE, 0x1000), u32::MAX, Some(0)), Err(Refuse::MemoryOffset));
+        assert_eq!(bind_of(&G, &p(G.origin - PAGE, PAGE, 0), u32::MAX, Some(0)), Err(Refuse::Window), "below the window");
     }
 
     #[test]
@@ -221,6 +222,7 @@ mod tests {
         assert_eq!(bind_of(&G, &p, 0b0100, Some(2)).map(|b| b.len), Ok(PAGE));
         assert_eq!(bind_of(&G, &p, 0b0100, Some(1)), Err(Refuse::Type));
         assert_eq!(bind_of(&G, &p, 0b0100, Some(40)), Err(Refuse::Type));
-        assert!(type_ok(0, None), "a host import is outside the spec letter but accepted (G7)");
+        assert_eq!(bind_of(&G, &p, u32::MAX, None), Err(Refuse::Type));
+        assert!(!type_ok(u32::MAX, None), "host import / unknown memory type must never be bound into a DEVICE_LOCAL sparse buffer");
     }
 }

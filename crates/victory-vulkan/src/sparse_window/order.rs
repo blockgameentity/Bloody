@@ -74,6 +74,21 @@ impl Unbinds {
         self.list.retain(|(o, _)| *o != owner);
     }
 
+    /// Whether any deferred unbind has reached `completed`.
+    pub fn has_ready(&self, completed: Mark) -> bool {
+        self.list.iter().any(|&(_, m)| reached(m, completed))
+    }
+
+    /// Owners whose mark `completed` has reached, without removing them yet.
+    pub fn ready_owners(&self, completed: Mark) -> Vec<u64> {
+        self.list.iter().filter(|&&(_, m)| reached(m, completed)).map(|&(o, _)| o).collect()
+    }
+
+    /// Removes `owners` after their deferred unbinds have been submitted.
+    pub fn remove_owners(&mut self, owners: &[u64]) {
+        self.list.retain(|(o, _)| !owners.contains(o));
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }

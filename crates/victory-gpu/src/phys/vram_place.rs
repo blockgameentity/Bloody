@@ -119,6 +119,9 @@ fn want(book: &mut Book<Arc<Chunk>>, cfg: &Config, run: &PhysRun, plan: &Plan) -
 
 /// [`super::place`]'s question for `address` of `run` (the host plan would import `plan`).
 pub(crate) fn place(run: &PhysRun, plan: &Plan, address: u64) -> Served {
+    if super::vram_tiles::enabled() {
+        return super::vram_tiles::place_address(address).map_or(Served::Host, Served::Vram);
+    }
     let Ok(cfg) = config() else { return Served::Host };
     let in_pool = crate::devmem::pool::contains(address);
     if !in_pool && LIVE.load(Relaxed) == 0 {

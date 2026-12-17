@@ -306,7 +306,14 @@ mod span_pool;
 mod stamp_fill;
 #[path = "resource/stamp_fill_window.rs"]
 mod stamp_fill_window;
-pub(crate) use import_cache::{root_device_address, stamp_device_address, tables_generation};
+pub(crate) use import_cache::{root_device_address, tables_generation};
+
+pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
+    if let Some(dev_va) = crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
+        return dev_va;
+    }
+    import_cache::stamp_device_address(address, byte_size)
+}
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
 mod overlay;
@@ -1391,6 +1398,9 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
+    if let Some(room) = crate::phys::vram_tiles::device_room(address) {
+        return Some(room);
+    }
     let all = IMPORTS.read();
     let (range, &(buffer, device, _)) = all.get_key_value(&address)?;
     // Windows of one chunk buffer that follow each other in title and device address are one
@@ -1457,6 +1467,9 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
         return device + (address - range.start);
     }
+    if let Some(device) = crate::phys::vram_tiles::device_address_of(address) {
+        return device;
+    }
     // An imported range is the title's own pages behind a `VkBuffer` the driver
     // gave an address of its own -- `mirror::import` asks for
     // `SHADER_DEVICE_ADDRESS` precisely so it can -- and that address is not
@@ -1490,6 +1503,11 @@ pub(crate) fn device_address_covered(
         if range.end.saturating_sub(address) >= size {
             return Some((device + (address - range.start), None));
         }
+    }
+    if crate::phys::vram_tiles::device_room(address).is_some_and(|r| r >= size)
+        && let Some(device) = crate::phys::vram_tiles::device_address_of(address)
+    {
+        return Some((device, None));
     }
     let imports = IMPORTS.read();
     if let Some((range, &(_, device, _))) = imports.get_key_value(&address) {
@@ -1839,6 +1857,9 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     }
     if crate::phys::clip::excluded_va(address) {
         return None;
+    }
+    if crate::phys::vram_tiles::stamp_device_address(address, byte_size).is_some() {
+        return Some(1);
     }
     // A VRAM pool view over several title runs: every run entered, so it is one device range.
     if let Some(buffer) = crate::phys::vram_grow::ensure(address, byte_size) {
