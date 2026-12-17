@@ -9,7 +9,7 @@
 //! | key | signal |
 //! |---|---|
 //! | `first_present` | first `frame presented` line |
-//! | `mesh_pipelines` | `shader stats` lines named `MS_VS_Transform*` and `PS_DeferredTextured*` have both appeared (the pair is built) |
+//! | `mesh_pipelines` | builds of both `MS_VS_Transform*` and `PS_DeferredTextured*` confirmed by shader stats, slow compiles or completed graphics waits |
 //! | `indirect_nonzero` | `execute_indirect non-zero telemetry` (every 10 s) or `[INDIRECT AUDIT] draw_indirect` first shows non-zero draw args (`total_draw`/`total_indexed`) |
 //! | `lit` | proxy: after both of the above, the first `frame presented` line with `drawn >= LIT_DRAWN` (a frame with the world's draws; no lighting target is read here) |
 //! | `queue_drained` | `compile queue depth` (10 s, `victory-gpu`) at or under `QUEUE_LOW` after a deeper sample; for logs without it, the first 10 s window with few null-bind warnings after a busy one |
@@ -169,7 +169,11 @@ impl Detector {
         }
         if line.contains("frame presented") {
             self.presented(line, t, idx);
-        } else if line.contains("shader stats pipeline=") || line.contains("slow graphics pipeline compile") {
+        } else if line.contains("shader stats pipeline=") || line.contains("slow graphics pipeline compile")
+            // A warm binary may produce neither line. Only successful graphics
+            // completions count, never queued or refused pipeline requests.
+            || (line.contains("pipeline-wait|made|") && line.contains("|hot-pipeline|g|"))
+        {
             self.saw_ms |= line.contains("MS_VS_Transform");
             self.saw_ps |= line.contains("PS_DeferredTextured");
             if self.saw_ms && self.saw_ps {

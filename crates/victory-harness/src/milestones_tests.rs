@@ -69,6 +69,23 @@ fn finds_each_milestone_in_synthetic_lines() {
 }
 
 #[test]
+fn cached_graphics_waits_confirm_builds_only_on_success() {
+    let m = feed(&[
+        (0, "start"),
+        (1, "pipeline-wait|made|29|6|0|4|24|MS_VS_Transform_PositionOnly|hot-pipeline|g||130|4|-|mesh:1"),
+        (2, "pipeline-wait-open|0|1|0|PS_DeferredTextured|hot-pipeline|g|43|130|4|-|mesh:1,pixel:2"),
+        (3, "pipeline-wait|refused|1|1|0|0|1|PS_DeferredTextured|hot-pipeline|g|43|130|4|-|mesh:1,pixel:2"),
+        (4, "pipeline-wait|made|1|1|0|0|1|PS_DeferredTextured|hot-pipeline|c|2"),
+        (5, "execute_indirect non-zero telemetry total_draw=1/10 total_indexed=0/1"),
+        (6, &fp(30, 400, 380)),
+        (7, "pipeline-wait|made|0|1|0|0|0|PS_DeferredTextured|hot-pipeline|g|43|130|4|-|mesh:1,pixel:2"),
+        (8, &fp(31, 400, 380)),
+    ]);
+    assert_eq!(m.get("mesh_pipelines").unwrap().t, 7.0);
+    assert_eq!(m.get("lit").unwrap().t, 8.0);
+}
+
+#[test]
 fn unreached_stages_are_absent_and_quiet_needs_a_tail() {
     let m = feed(&[
         (0, "start"),

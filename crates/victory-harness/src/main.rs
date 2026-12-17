@@ -69,6 +69,8 @@ mod picture_diff;
 mod picture_stats;
 mod procfs;
 mod ptrace_frames;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod ptrace_stop;
 mod repeat;
 mod report;
 mod report_text;

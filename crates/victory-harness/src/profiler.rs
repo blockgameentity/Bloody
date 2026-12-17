@@ -124,6 +124,11 @@ impl Profiler {
 
     /// Called about once a second with the child's time.
     pub fn tick(&mut self, pid: u32, elapsed: Duration) {
+        // A late ptrace stop ends only that tracer thread. Join it before
+        // resuming at the next tick, preserving samples and the original start.
+        if self.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            self.handle.take().expect("finished tracer").join().expect("sampler panicked");
+        }
         if self.on() && self.handle.is_none() && elapsed >= self.start_at {
             let (globs, hz, stop, raw) = (self.globs.clone(), self.hz, Arc::clone(&self.stop), Arc::clone(&self.raw));
             self.handle = std::thread::Builder::new().name("profiler".into()).spawn(move || sampler(pid, &globs, hz, &stop, &raw)).ok();
@@ -161,7 +166,7 @@ impl Profiler {
 
 fn sampler(pid: u32, globs: &[String], hz: u32, stop: &AtomicBool, raw: &Mutex<Raw>) {
     let period = Duration::from_secs_f64(1.0 / f64::from(hz));
-    raw.lock().began = Some(Instant::now());
+    raw.lock().began.get_or_insert_with(Instant::now);
     let (mut targets, mut refreshed) = (Vec::new(), None::<Instant>);
     let mut mem: Option<HostMem> = None;
     let (mut guest, mut guest_tries): (Vec<crate::ptrace_frames::Exec>, u32) = (Vec::new(), 0);
@@ -188,6 +193,17 @@ fn sampler(pid: u32, globs: &[String], hz: u32, stop: &AtomicBool, raw: &Mutex<R
         let execs = raw.lock().execs.clone();
         for (tid, name) in &targets {
             let t0 = Instant::now();
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let _guard = (*tid as u32 == pid).then(|| crate::run::LEADER.lock());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let sample = match crate::ptrace_stop::sample(*tid, mem.as_ref(), &execs, Duration::from_millis(100)) {
+                Ok(s) => s.map(|s| Sample { rip: s.rip, rets: s.rets }),
+                Err(()) => {
+                    eprintln!("soak: pausing profiler until next tick to release tracer for tid {tid}");
+                    return;
+                }
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             let sample = mem.as_ref().and_then(|m| sample_one(*tid, m, &execs));
             let cost = t0.elapsed();
             let mut r = raw.lock();
@@ -285,41 +301,6 @@ fn targets_of(pid: u32, globs: &[String]) -> Vec<(i32, String)> {
     apart(v)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn sample_one(tid: i32, mem: &HostMem, execs: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
-    let null = std::ptr::null_mut::<libc::c_void>;
-    // SAFETY: the soak is the child's parent (Yama ptrace_scope=1 allows it); this thread seized
-    // `tid`, stops it, reads registers and detaches before returning, as `procfs`' fallback does.
-    unsafe {
-        if libc::ptrace(libc::PTRACE_SEIZE, tid, null(), null()) != 0 {
-            return None;
-        }
-        let mut sample = None;
-        if libc::ptrace(libc::PTRACE_INTERRUPT, tid, null(), null()) == 0 && stopped(tid) {
-            let mut regs: libc::user_regs_struct = std::mem::zeroed();
-            if libc::ptrace(libc::PTRACE_GETREGS, tid, null(), (&raw mut regs).cast::<libc::c_void>()) == 0 {
-                sample = Some(Sample { rip: regs.rip, rets: crate::ptrace_frames::scan(mem, execs, regs.rsp) });
-            }
-        }
-        libc::ptrace(libc::PTRACE_DETACH, tid, null(), null());
-        sample
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe fn stopped(tid: i32) -> bool {
-    let until = Instant::now() + Duration::from_millis(20);
-    let mut status: libc::c_int = 0;
-    while Instant::now() < until {
-        // SAFETY: the caller seized `tid`.
-        match unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) } {
-            r if r == tid => return libc::WIFSTOPPED(status),
-            r if r < 0 => return false,
-            _ => std::thread::yield_now(),
-        }
-    }
-    false
-}
 
 #[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn sample_one(_: i32, _: &HostMem, _: &[crate::ptrace_frames::Exec]) -> Option<Sample> {
@@ -365,7 +346,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         let dir = std::env::temp_dir().join(format!("victory-profile-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let alive = child.try_wait().unwrap().is_none();
+        let alive = crate::run::poll_exit(&mut child).unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();
         // As in a soak, `finish` runs after the child is gone and the sampler has refreshed once

@@ -332,52 +332,31 @@ fn ptrace_fallback_stacks(pid: u32) -> Vec<String> {
     // (header line, rip, return addresses): read while each thread is
     // stopped, named after every thread is let go (naming loads DWARF).
     let mut stopped: Vec<(String, u64, Vec<u64>)> = Vec::new();
-    for tid in tids {
-        let name = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_else(|_| tid.to_string());
-        // SAFETY: `victory-soak` is the child's parent (permitted under Yama ptrace_scope=1).
-        // We attach, wait for stop, read GP registers, and immediately detach.
-        unsafe {
-            if libc::ptrace(
-                libc::PTRACE_ATTACH,
-                tid,
-                std::ptr::null_mut::<libc::c_void>(),
-                std::ptr::null_mut::<libc::c_void>(),
-            ) != 0
-            {
-                continue;
+    std::thread::scope(|scope| {
+        let tracer = scope.spawn(|| {
+            for tid in tids {
+                let name = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_else(|_| tid.to_string());
+                let snapshot = match crate::ptrace_stop::sample(tid, mem.as_ref(), &execs, Duration::from_millis(50)) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => continue,
+                    Err(()) => {
+                        eprintln!("soak: ending stack scan to release tracer for tid {tid}");
+                        break;
+                    }
+                };
+                let map = execs.iter().find(|e| (e.start..e.end).contains(&snapshot.rip))
+                    .map_or("?", |e| e.path.as_str());
+                let header = format!(
+                    "ptrace thread {tid} \"{name}\" rip={:#x} ({map}) rsp={:#x} rbp={:#x}",
+                    snapshot.rip, snapshot.rsp, snapshot.rbp
+                );
+                stopped.push((header, snapshot.rip, snapshot.rets));
             }
-            let mut status: libc::c_int = 0;
-            let waited = wait_stopped(tid, &mut status, Duration::from_millis(50));
-            if waited {
-                let mut regs: libc::user_regs_struct = std::mem::zeroed();
-                if libc::ptrace(
-                    libc::PTRACE_GETREGS,
-                    tid,
-                    std::ptr::null_mut::<libc::c_void>(),
-                    (&raw mut regs).cast::<libc::c_void>(),
-                ) == 0
-                {
-                    let map = mapping_of(pid, regs.rip)
-                        .and_then(|m| m.split_whitespace().last().map(str::to_owned))
-                        .unwrap_or_else(|| "?".to_owned());
-                    let header = format!(
-                        "ptrace thread {tid} \"{name}\" rip={:#x} ({map}) rsp={:#x} rbp={:#x}",
-                        regs.rip, regs.rsp, regs.rbp
-                    );
-                    let rets = mem.as_ref().map(|m| crate::ptrace_frames::scan(m, &execs, regs.rsp)).unwrap_or_default();
-                    stopped.push((header, regs.rip, rets));
-                }
-            }
-            libc::ptrace(
-                libc::PTRACE_DETACH,
-                tid,
-                std::ptr::null_mut::<libc::c_void>(),
-                std::ptr::null_mut::<libc::c_void>(),
-            );
-        }
-    }
+        });
+        tracer.join().expect("stack scan panicked");
+    });
     let mut namer = crate::ptrace_frames::Namer::default();
     let mut out = Vec::new();
     for (header, rip, rets) in stopped {
@@ -387,22 +366,6 @@ fn ptrace_fallback_stacks(pid: u32) -> Vec<String> {
     out
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe fn wait_stopped(tid: i32, status: &mut libc::c_int, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        // SAFETY: caller holds ptrace attach on `tid`.
-        let r = unsafe { libc::waitpid(tid, status, libc::__WALL | libc::WNOHANG) };
-        if r == tid {
-            return true;
-        }
-        if r < 0 {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    false
-}
 
 #[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn ptrace_fallback_stacks(_pid: u32) -> Vec<String> {

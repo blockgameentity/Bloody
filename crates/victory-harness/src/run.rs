@@ -139,11 +139,22 @@ pub fn end_gracefully(child: &mut std::process::Child) {
     end(child);
 }
 
+/// A concurrent waitpid can consume a ptrace stop as the child’s exit status.
+/// Serialize only the process leader’s samples with the soak’s exit polls.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) static LEADER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn poll_exit(child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let _guard = LEADER.lock();
+    child.try_wait()
+}
+
 /// Waits up to `limit` for the child to exit; whether it did.
 fn wait_exit(child: &mut std::process::Child, limit: Duration) -> bool {
     let until = Instant::now() + limit;
     while Instant::now() < until {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if matches!(poll_exit(child), Ok(Some(_))) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -177,7 +188,7 @@ pub fn reap(child: &mut std::process::Child) -> Option<std::process::ExitStatus>
     for round in 0..2 {
         let until = Instant::now() + GRACE;
         loop {
-            match child.try_wait() {
+            match poll_exit(child) {
                 Ok(Some(status)) => {
                     // The job's kill-on-close ends anything the child left behind.
                     #[cfg(windows)]

@@ -195,7 +195,7 @@ pub fn soak_with_env(
     let mut world_reached_at: Option<Instant> = None;
     let passes_md_path = options.out.join("passes.md");
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = crate::run::poll_exit(&mut child)? {
             // The child ended on its own: with no reason recorded, one run's
             // report read `exit still running` and every later line was a
             // post-mortem of a process that was already gone. Said here, where
