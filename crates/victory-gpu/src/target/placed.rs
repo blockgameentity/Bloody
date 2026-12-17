@@ -125,6 +125,7 @@ pub(crate) fn view_for_existing(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<(u64, bool)> {
+    super::gpu_detile::wait_if_pending_owner(owner);
     let frame = crate::frame::current();
     let (target_first, should_retire) = if written_alias {
         (first, false)
@@ -167,8 +168,9 @@ pub(crate) fn sampled_placed_view(
     let frame = crate::frame::current();
     // The texels here are a GPU-written image's (a committed UAV over this
     // memory): show that image, never a copy made from memory nobody wrote.
-    if let Some(owner) = crate::hazard::written_alias(addr, desc)
-        && let Some(hit) = TARGETS
+    if let Some(owner) = crate::hazard::written_alias(addr, desc) {
+        super::gpu_detile::wait_if_pending_owner(owner);
+        if let Some(hit) = TARGETS
             .with_mut(owner, |target| {
                 target.last_used_frame.store(frame, Ordering::Relaxed);
                 let sro = !target.image.is_general();
@@ -176,11 +178,13 @@ pub(crate) fn sampled_placed_view(
                 view_from(device, target, first, plane, dxgi, shape).map(|raw| (raw, sro))
             })
             .flatten()
-    {
-        return Some(hit);
+        {
+            return Some(hit);
+        }
     }
     crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
+    super::gpu_detile::wait_if_pending_owner(key);
     let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
     let eff_first = first.max(mip_clamp_shift(desc, texture.is_some()));
     let base = match &texture {
@@ -244,7 +248,9 @@ pub(crate) fn sampled_placed_view(
     if let Some(ref pk) = phys_key
         && let Some((tracked, cached_from, cached_shift, _)) =
             phys_cache::lookup(pk, base, Some(true), key)
-        && let Some(raw) = insert_aliased_target(
+    {
+        super::gpu_detile::wait_if_pending_image(tracked.image.raw());
+        if let Some(raw) = insert_aliased_target(
             device,
             key,
             desc,
@@ -255,19 +261,27 @@ pub(crate) fn sampled_placed_view(
             plane,
             shape,
             frame,
-        )
-    {
-        phys_cache::note_hit(true, &tracked, pk);
-        uploaded_with_phys(key, addr, span, desc, Some(pk.clone()), true);
-        return Some((raw, true));
+        ) {
+            phys_cache::note_hit(true, &tracked, pk);
+            uploaded_with_phys(key, addr, span, desc, Some(pk.clone()), true);
+            return Some((raw, true));
+        }
     }
     let alloc_desc = desc.mip_shifted(mip_shift);
     image(device, key as This, &alloc_desc)?;
     let (tracked, img_desc) = TARGETS.with_ref(key, |t| {
         (std::sync::Arc::clone(&t._tracked), t.image.description())
     })?;
+    let batching = super::gpu_detile::in_batch();
+    let image_raw = tracked.image.raw();
+    if batching {
+        super::gpu_detile::mark_pending_owner(key, image_raw);
+    }
     let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &tracked.image, addr, desc, base, mip_shift);
     if !gpu_detiled {
+        if batching {
+            super::gpu_detile::unmark_pending_owner(key, image_raw);
+        }
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
         let cpu = super::detile::detile_placed_cpu(addr, desc, img_desc, needed, base, mip_shift);
         detiling.done();
@@ -304,6 +318,9 @@ pub(crate) fn sampled_placed_view(
             return None;
         }
     } else if desc.gpu_writable() {
+        if batching {
+            let _ = super::gpu_detile::flush_batch_and_clear(device);
+        }
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
     let (raw, sro) = TARGETS

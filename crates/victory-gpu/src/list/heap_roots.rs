@@ -26,7 +26,7 @@
 //! given back through [`retry`].
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[path = "heap_scan.rs"]
 mod heap_scan;
@@ -40,22 +40,14 @@ use heap_stamp::{commit, stamp_jobs};
 use super::stamp::{Stamp, stamp_slot_with};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
 
-/// Most descriptors looked at: a heap is a million or so.
 const MOST: u32 = 1 << 21;
-
-/// Descriptors the round-robin looks at per sweep when O17 fast scan is on
-/// (every ~4 ms, bounded to `high_written + MARGIN`), vs the legacy per-publish
-/// window when `VICTORY_HEAP_SCAN_FAST=0`.
 const WINDOW: usize = 8192;
 const FAST_WINDOW: usize = 1024;
 const FAST_MARGIN: usize = 4096;
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
-/// Delay between fast retries of a placed texture whose host pages are not yet
-/// mapped/committed (or whose lazy worker is in retry cooldown).
+const PUBLISH_COALESCE_MS: u64 = 2;
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
-/// Maximum fast retries per unchanged slot before falling back to background sweep.
 const MAX_RETRIES: u8 = 10;
-/// Cap on simultaneously tracked retry slots to bound memory.
 const RETRY_MOST: usize = 8192;
 
 fn fast_scan() -> bool {
@@ -115,6 +107,9 @@ static PUBLISH: Mutex<()> = Mutex::new(());
 static FAST_DEV_ADDR: AtomicU64 = AtomicU64::new(0);
 static FAST_NEEDS_WORK: AtomicBool = AtomicBool::new(true);
 static FAST_NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PUBLISH_MS: AtomicU64 = AtomicU64::new(0);
+static IMPORTED_START: AtomicU64 = AtomicU64::new(0);
+static IMPORTED_COUNT: AtomicU32 = AtomicU32::new(0);
 
 static WORKER_WOKEN: AtomicBool = AtomicBool::new(false);
 static WORKER_PENDING: Mutex<bool> = Mutex::new(false);
@@ -127,6 +122,15 @@ fn worker_ensure_started() {
             tracing::warn!(%e, "no heap-publish thread");
         }
     });
+}
+
+fn should_wake_worker() -> bool {
+    let now = fast_now_ms();
+    if FAST_NEEDS_WORK.load(Ordering::Relaxed) {
+        now >= LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS)
+    } else {
+        now >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
+    }
 }
 
 fn worker_wake() {
@@ -142,18 +146,20 @@ fn worker_loop() {
         {
             let mut g = WORKER_PENDING.lock();
             if !*g && !FAST_NEEDS_WORK.load(Ordering::Acquire) {
-                if RANGE.1.load(Ordering::Acquire) == 0 {
-                    WORKER_CV.wait(&mut g);
-                } else {
-                    WORKER_CV.wait_for(&mut g, SWEEP_INTERVAL);
-                }
+                if RANGE.1.load(Ordering::Acquire) == 0 { WORKER_CV.wait(&mut g); }
+                else { WORKER_CV.wait_for(&mut g, SWEEP_INTERVAL); }
             }
-            *g = false;
-            WORKER_WOKEN.store(false, Ordering::Release);
         }
-        if fast_scan()
-            && async_publish()
-            && RANGE.1.load(Ordering::Acquire) > 0
+        if FAST_DEV_ADDR.load(Ordering::Acquire) != 0 {
+            let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS);
+            let now = fast_now_ms();
+            if now < until {
+                std::thread::sleep(std::time::Duration::from_millis(until - now));
+            }
+        }
+        *WORKER_PENDING.lock() = false;
+        WORKER_WOKEN.store(false, Ordering::Release);
+        if fast_scan() && async_publish() && RANGE.1.load(Ordering::Acquire) > 0
             && (FAST_DEV_ADDR.load(Ordering::Acquire) == 0
                 || FAST_NEEDS_WORK.load(Ordering::Acquire)
                 || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed))
@@ -185,6 +191,7 @@ pub(crate) fn on_import_retired(start: u64, end: u64) {
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     if hi > lo && start < hi && end > lo {
+        IMPORTED_START.store(0, Ordering::Release);
         FAST_DEV_ADDR.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
@@ -206,6 +213,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     if heap.start == start && heap.count == count {
         return;
     }
+    IMPORTED_START.store(0, Ordering::Release);
     FAST_DEV_ADDR.store(0, Ordering::SeqCst);
     tracing::info!(start = format_args!("{start:#x}"), count, step, "the resource heap a bindless shader indexes");
     crate::counters::heap_set(start, count);
@@ -221,6 +229,7 @@ pub(crate) fn retire(start: u64, count: u32) {
     super::stamp_index::forget_slots(start, start.saturating_add(u64::from(count) * 32));
     let mut heap = HEAP.lock();
     if heap.start == start && heap.count == count.min(MOST) {
+        IMPORTED_START.store(0, Ordering::Release);
         FAST_DEV_ADDR.store(0, Ordering::SeqCst);
         *heap = Heap::empty(0, 0, 32, false);
         RANGE.0.store(0, Ordering::Relaxed);
@@ -237,7 +246,7 @@ pub(super) fn in_heap(at: u64) -> bool {
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
-    super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 128));
+    super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 32));
     if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
         return;
     }
@@ -269,7 +278,7 @@ pub(crate) fn retry_many(slots: &[u64]) {
     if inside.peek().is_some() {
         RETRY.lock().extend(inside);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
-        if fast_scan() && async_publish() && FAST_DEV_ADDR.load(Ordering::Relaxed) != 0 {
+        if fast_scan() && async_publish() && FAST_DEV_ADDR.load(Ordering::Relaxed) != 0 && should_wake_worker() {
             worker_wake();
         }
     }
@@ -409,43 +418,28 @@ impl Heap {
     }
 }
 
-fn push_wrapped_window(
-    ranges: &mut Vec<(usize, usize)>,
-    cursor: &mut usize,
-    span: usize,
-    window: usize,
-) {
+fn push_wrapped_window(ranges: &mut Vec<(usize, usize)>, cursor: &mut usize, span: usize, window: usize) {
     let from = *cursor % span;
     let win = window.min(span);
-    let tail = (from + win).min(span);
-    ranges.push((from, tail));
+    ranges.push((from, (from + win).min(span)));
     let wrapped = (from + win).saturating_sub(span);
-    if wrapped > 0 {
-        ranges.push((0, wrapped));
-    }
+    if wrapped > 0 { ranges.push((0, wrapped)); }
     *cursor = (from + win) % span;
 }
 
-/// Lock-free check for whether `word()` needs to run before a draw/dispatch
-/// whose last published bindless heap address was `last_dev_addr`.
+/// Lock-free check for whether `word()` needs to run before a draw/dispatch.
 #[inline]
 pub(crate) fn needs_publish(last_dev_addr: u64) -> bool {
-    if !fast_scan() {
-        return true;
-    }
+    if !fast_scan() { return true; }
     let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
     if async_publish() {
         if dev != 0 {
-            if FAST_NEEDS_WORK.load(Ordering::Relaxed) || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed) {
-                worker_wake();
-            }
+            if should_wake_worker() { worker_wake(); }
             return dev != last_dev_addr;
         }
         return if RANGE.1.load(Ordering::Relaxed) == 0 { last_dev_addr != 0 } else { true };
     }
-    if FAST_NEEDS_WORK.load(Ordering::Acquire) || dev != last_dev_addr {
-        return true;
-    }
+    if FAST_NEEDS_WORK.load(Ordering::Acquire) || dev != last_dev_addr { return true; }
     dev != 0 && fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
 }
 
@@ -456,14 +450,10 @@ pub(crate) fn word() -> Option<(u32, u64)> {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
         if async_publish() {
             if dev != 0 {
-                if FAST_NEEDS_WORK.load(Ordering::Relaxed) || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed) {
-                    worker_wake();
-                }
+                if should_wake_worker() { worker_wake(); }
                 return Some((RESOURCE_HEAP_SLOT, dev));
             }
-            if RANGE.1.load(Ordering::Relaxed) == 0 {
-                return None;
-            }
+            if RANGE.1.load(Ordering::Relaxed) == 0 { return None; }
         } else if dev != 0
             && !FAST_NEEDS_WORK.load(Ordering::Acquire)
             && fast_now_ms() < FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
@@ -478,9 +468,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     let _serial = PUBLISH.lock();
     if allow_cached {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
-        if dev != 0 {
-            return Some((RESOURCE_HEAP_SLOT, dev));
-        }
+        if dev != 0 { return Some((RESOURCE_HEAP_SLOT, dev)); }
     }
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
@@ -492,16 +480,23 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
             return None;
         }
         FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
-        let imported = crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
+        let already = IMPORTED_START.load(Ordering::Acquire) == heap.start
+            && IMPORTED_COUNT.load(Ordering::Acquire) == heap.count;
+        let imported = (!already).then(|| {
+            let got = crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
+            if got.is_some() {
+                IMPORTED_COUNT.store(heap.count, Ordering::Relaxed);
+                IMPORTED_START.store(heap.start, Ordering::Release);
+            }
+            got
+        }).flatten();
         let (mut jobs, later, looked) = heap.gather_split(std::time::Instant::now(), heap_sweep::enabled());
         let (mut later_now, mut later_soon) = (Vec::new(), Vec::new());
         for job in later {
             if heap_sweep::deferrable(job.words) { later_soon.push(job) } else { later_now.push(job) }
         }
         jobs.extend(later_now);
-        for job in &later_soon {
-            heap.seen[job.i] = (job.words, State::Deferred);
-        }
+        for job in &later_soon { heap.seen[job.i] = (job.words, State::Deferred); }
         deferred = later_soon;
         (heap.start, heap.count, heap.step, jobs, looked, imported)
     };
@@ -509,9 +504,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     if let Err(back) = heap_sweep::submit(start, count, step, deferred) {
         let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == start && heap.seen.len() == count as usize {
-            for job in &back {
-                heap.seen[job.i].1 = State::Open;
-            }
+            for job in &back { heap.seen[job.i].1 = State::Open; }
         }
         drop(heap);
         jobs.extend(back);
@@ -532,13 +525,13 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
             );
         }
     }
+    let now_ms = fast_now_ms();
+    LAST_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
     let dev_addr = crate::resource::device_address_of(start);
     if dev_addr != 0 && fast_scan() {
-        FAST_NEXT_SWEEP_MS.store(fast_now_ms().saturating_add(SWEEP_INTERVAL.as_millis() as u64), Ordering::Relaxed);
+        FAST_NEXT_SWEEP_MS.store(now_ms.saturating_add(SWEEP_INTERVAL.as_millis() as u64), Ordering::Relaxed);
         FAST_DEV_ADDR.store(dev_addr, Ordering::Release);
-        if async_publish() {
-            worker_ensure_started();
-        }
+        if async_publish() { worker_ensure_started(); }
     }
     Some((RESOURCE_HEAP_SLOT, dev_addr))
 }

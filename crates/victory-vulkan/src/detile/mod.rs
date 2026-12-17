@@ -134,6 +134,9 @@ pub fn batch_stats() -> (u64, u64, u64) {
     (b, t, batch::pool_wait_us())
 }
 
+pub use batch::{abort_batch, begin_batch, end_batch, flush_batch, in_batch};
+pub use combine::ProducerGuard;
+
 /// Uploads (or returns the cached BDA of) a detile pattern table `[px..., py...]`.
 pub fn upload_pattern_table(
     device: &Device,

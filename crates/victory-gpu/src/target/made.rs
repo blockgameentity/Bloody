@@ -500,6 +500,7 @@ pub(crate) fn span_of(key: usize) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn retire(key: usize) {
+    super::gpu_detile::wait_if_pending_owner(key);
     crate::hazard::forget(key);
     super::depth_twin::unregister_depth_uav_twin(key);
     UPLOADED.lock().as_mut().map(|set| set.remove(&key));

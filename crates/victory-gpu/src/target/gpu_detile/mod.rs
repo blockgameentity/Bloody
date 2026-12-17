@@ -9,9 +9,12 @@
 
 mod shader;
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::thread::ThreadId;
 
+use parking_lot::{Condvar, Mutex};
 use victory_formats::texture::DetileParams;
 
 #[allow(unused_imports)]
@@ -20,6 +23,124 @@ pub(crate) use shader::{detile_spirv, retile_spirv};
 const PAGE_BYTES: u64 = 64 * 1024;
 const FLAG_LINEAR: u32 = 1;
 const FLAG_SCATTERED: u32 = 2;
+
+#[derive(Default)]
+struct PendingState {
+    by_key: Option<HashMap<usize, ThreadId>>,
+    by_image: Option<HashMap<u64, ThreadId>>,
+}
+
+static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING: Mutex<PendingState> = Mutex::new(PendingState { by_key: None, by_image: None });
+static PENDING_CV: Condvar = Condvar::new();
+
+pub(crate) fn in_batch() -> bool {
+    enabled() && victory_vulkan::detile::in_batch()
+}
+
+pub(crate) fn mark_pending_owner(key: usize, image_raw: u64) {
+    let tid = std::thread::current().id();
+    let mut g = PENDING.lock();
+    g.by_key.get_or_insert_with(HashMap::new).insert(key, tid);
+    if image_raw != 0 {
+        g.by_image.get_or_insert_with(HashMap::new).insert(image_raw, tid);
+    }
+    let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
+    PENDING_COUNT.store(len, Release);
+}
+
+pub(crate) fn unmark_pending_owner(key: usize, image_raw: u64) {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let tid = std::thread::current().id();
+    let mut g = PENDING.lock();
+    let mut changed = g.by_key.as_mut().is_some_and(|m| m.get(&key) == Some(&tid) && m.remove(&key).is_some());
+    if image_raw != 0 && g.by_image.as_mut().is_some_and(|m| m.get(&image_raw) == Some(&tid) && m.remove(&image_raw).is_some()) {
+        changed = true;
+    }
+    if changed {
+        let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
+        PENDING_COUNT.store(len, Release);
+        PENDING_CV.notify_all();
+    }
+}
+
+fn clear_thread_pending(me: ThreadId) -> Vec<usize> {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    let mut g = PENDING.lock();
+    if let Some(m) = g.by_key.as_mut() {
+        m.retain(|&k, &mut tid| if tid == me { removed.push(k); false } else { true });
+    }
+    if let Some(m) = g.by_image.as_mut() {
+        m.retain(|_, &mut tid| tid != me);
+    }
+    let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
+    PENDING_COUNT.store(len, Release);
+    PENDING_CV.notify_all();
+    removed
+}
+
+pub(crate) fn flush_batch_and_clear(device: &victory_vulkan::device::Device) -> Result<(), Vec<usize>> {
+    let res = victory_vulkan::detile::flush_batch(device);
+    let cleared = clear_thread_pending(std::thread::current().id());
+    if res.is_ok() { Ok(()) } else { Err(cleared) }
+}
+
+fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let me = std::thread::current().id();
+    let mut g = PENDING.lock();
+    while let Some(tid) = find(&g) {
+        if tid == me {
+            drop(g);
+            if let Some(r) = crate::record::shared() {
+                let _ = flush_batch_and_clear(r.device());
+            } else {
+                victory_vulkan::detile::abort_batch();
+                clear_thread_pending(me);
+            }
+            return;
+        }
+        PENDING_CV.wait(&mut g);
+    }
+}
+
+pub(crate) fn wait_if_pending_owner(key: usize) {
+    wait_pending(|g| g.by_key.as_ref().and_then(|m| m.get(&key).copied()));
+}
+
+pub(crate) fn wait_if_pending_image(image_raw: u64) {
+    if image_raw != 0 {
+        wait_pending(|g| g.by_image.as_ref().and_then(|m| m.get(&image_raw).copied()));
+    }
+}
+
+pub(crate) struct BatchScope(bool);
+
+impl BatchScope {
+    pub(crate) fn begin() -> Self { victory_vulkan::detile::begin_batch(); Self(true) }
+    pub(crate) fn finish(mut self, device: Option<&victory_vulkan::device::Device>) -> Result<(), Vec<usize>> {
+        self.0 = false;
+        let res = match device {
+            Some(dev) => victory_vulkan::detile::end_batch(dev),
+            None => { victory_vulkan::detile::abort_batch(); Ok(()) }
+        };
+        let cleared = clear_thread_pending(std::thread::current().id());
+        if res.is_ok() { Ok(()) } else { Err(cleared) }
+    }
+}
+
+impl Drop for BatchScope {
+    fn drop(&mut self) {
+        if self.0 { victory_vulkan::detile::abort_batch(); clear_thread_pending(std::thread::current().id()); }
+    }
+}
 
 /// Whether P5(b) GPU detile is enabled (default ON; `VICTORY_TEX_GPU_DETILE=0`
 /// opts out). Automatically falls back to CPU detile when a texture uses an
@@ -30,18 +151,9 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn shaders() -> victory_vulkan::detile::DetileShaders<'static> {
-    static B1: OnceLock<Vec<u8>> = OnceLock::new();
-    static B2: OnceLock<Vec<u8>> = OnceLock::new();
-    static B4: OnceLock<Vec<u8>> = OnceLock::new();
-    static B8: OnceLock<Vec<u8>> = OnceLock::new();
-    static B16: OnceLock<Vec<u8>> = OnceLock::new();
-    victory_vulkan::detile::DetileShaders {
-        b1: B1.get_or_init(|| shader::detile_spirv_bytes(1)),
-        b2: B2.get_or_init(|| shader::detile_spirv_bytes(2)),
-        b4: B4.get_or_init(|| shader::detile_spirv_bytes(4)),
-        b8: B8.get_or_init(|| shader::detile_spirv_bytes(8)),
-        b16: B16.get_or_init(|| shader::detile_spirv_bytes(16)),
-    }
+    static ALL: OnceLock<[Vec<u8>; 5]> = OnceLock::new();
+    let s = ALL.get_or_init(|| [1, 2, 4, 8, 16].map(shader::detile_spirv_bytes));
+    victory_vulkan::detile::DetileShaders { b1: &s[0], b2: &s[1], b4: &s[2], b8: &s[3], b16: &s[4] }
 }
 
 enum GpuSource {

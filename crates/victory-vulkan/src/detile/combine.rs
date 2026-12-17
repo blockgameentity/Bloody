@@ -15,9 +15,32 @@
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
+
+const COALESCE_WINDOW: Duration = Duration::from_micros(200);
+const COALESCE_TARGET: usize = 24;
+
+static ACTIVE_PRODUCERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks the calling thread as an active detile producer so the combiner briefly
+/// coalesces submissions across concurrent `tex-make` workers (0 us dwell when <= 1).
+pub struct ProducerGuard(());
+
+impl ProducerGuard {
+    pub fn enter() -> Self {
+        ACTIVE_PRODUCERS.fetch_add(1, Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for ProducerGuard {
+    fn drop(&mut self) {
+        ACTIVE_PRODUCERS.fetch_sub(1, Relaxed);
+    }
+}
 
 /// What the leader calls to submit one batch signalling `value`.
 pub(super) trait Submitter<I> {
@@ -27,6 +50,7 @@ pub(super) trait Submitter<I> {
 struct State<I> {
     queue: Vec<(u64, I)>,
     leader: bool,
+    collecting: bool,
     done: HashMap<u64, Result<u64, String>>,
     next_ticket: u64,
     next_value: u64,
@@ -46,6 +70,7 @@ impl<I> Combiner<I> {
             st: Mutex::new(State {
                 queue: Vec::new(),
                 leader: false,
+                collecting: false,
                 done: HashMap::new(),
                 next_ticket: 0,
                 next_value: 0,
@@ -58,6 +83,7 @@ impl<I> Combiner<I> {
     }
 
     /// `(batches submitted, items in them)`.
+    #[allow(dead_code)]
     pub(super) fn stats(&self) -> (u64, u64) {
         (self.batches.load(Relaxed), self.items.load(Relaxed))
     }
@@ -82,31 +108,76 @@ impl<I> Combiner<I> {
 
     /// Queues `item`, returns the timeline value its batch signals.
     pub(super) fn submit<S: Submitter<I>>(&self, sub: &S, item: I) -> Result<u64, String> {
+        self.submit_many(sub, std::iter::once(item))
+    }
+
+    /// Queues all `items` atomically into one queue pass, coalescing briefly
+    /// when multiple workers are active, and returns the signalled timeline value.
+    pub(super) fn submit_many<S: Submitter<I>>(
+        &self,
+        sub: &S,
+        items: impl IntoIterator<Item = I>,
+    ) -> Result<u64, String> {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(0);
+        }
         let mut g = self.st.lock();
         if g.shutdown {
             return Err("detile combiner shut down".to_owned());
         }
-        let ticket = g.next_ticket;
-        g.next_ticket += 1;
-        g.queue.push((ticket, item));
+        let first_ticket = g.next_ticket;
+        let mut count = 0u64;
+        for item in iter {
+            let t = g.next_ticket;
+            g.next_ticket += 1;
+            g.queue.push((t, item));
+            count += 1;
+        }
+        let last_ticket = first_ticket + count;
+        if g.queue.len() >= COALESCE_TARGET && (g.collecting || g.leader) {
+            self.cv.notify_all();
+        }
         loop {
-            if let Some(r) = g.done.remove(&ticket) {
+            if let Some(r) = g.done.remove(&first_ticket) {
+                for t in (first_ticket + 1)..last_ticket {
+                    g.done.remove(&t);
+                }
                 return r;
             }
-            if g.leader {
+            if g.leader || g.collecting {
                 self.cv.wait(&mut g);
                 continue;
             }
+            if ACTIVE_PRODUCERS.load(Relaxed) > 1 && g.queue.len() < COALESCE_TARGET && !g.shutdown {
+                g.collecting = true;
+                let deadline = std::time::Instant::now() + COALESCE_WINDOW;
+                while !g.shutdown && g.queue.len() < COALESCE_TARGET {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    self.cv.wait_for(&mut g, deadline - now);
+                }
+                g.collecting = false;
+                if g.shutdown {
+                    for t in first_ticket..last_ticket {
+                        g.done.remove(&t);
+                    }
+                    self.cv.notify_all();
+                    return Err("detile combiner shut down".to_owned());
+                }
+            }
             g.leader = true;
-            while !g.done.contains_key(&ticket) {
+            while !g.done.contains_key(&first_ticket) {
                 let batch = std::mem::take(&mut g.queue);
                 if batch.is_empty() {
                     break;
                 }
                 let value = g.next_value + 1;
-                let (tickets, items): (Vec<u64>, Vec<I>) = batch.into_iter().unzip();
+                let (tickets, batch_items): (Vec<u64>, Vec<I>) = batch.into_iter().unzip();
                 let res = parking_lot::MutexGuard::unlocked(&mut g, || {
-                    std::panic::catch_unwind(AssertUnwindSafe(|| sub.submit(&items, value)))
+                    std::panic::catch_unwind(AssertUnwindSafe(|| sub.submit(&batch_items, value)))
                         .unwrap_or_else(|_| Err("detile batch submit panicked".to_owned()))
                 });
                 if res.is_ok() {
@@ -269,5 +340,15 @@ mod tests {
         let c = Combiner::new();
         c.start_values_above(10);
         assert_eq!(c.submit(&Fake::default(), 1), Ok(11));
+    }
+
+    #[test]
+    fn submit_many_combines_items_into_one_batch() {
+        let c = Combiner::new();
+        let f = Fake::default();
+        assert_eq!(c.submit_many(&f, Vec::<u32>::new()), Ok(0));
+        assert_eq!(c.submit_many(&f, [10, 20, 30]), Ok(1));
+        assert_eq!(c.stats(), (1, 3));
+        assert_eq!(*f.log.lock(), vec![(vec![10, 20, 30], 1)]);
     }
 }

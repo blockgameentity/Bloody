@@ -91,7 +91,6 @@ pub(crate) fn generation() -> u64 {
 #[inline]
 pub(crate) fn bump_generation() {
     BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
-    bump_write_pages(0, u64::MAX);
     log(0, u64::MAX);
     meaning_log(0, u64::MAX);
 }
@@ -300,9 +299,17 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     } else {
         max_slots
     };
-    // Check if slot 0..3 looks like a descriptor table before scanning.
-    let is_table = (0..max_slots.min(4))
-        .any(|i| crate::descriptor::is_view(table_host + i * 32));
+    // Read slots 0..probe once and reuse them in the scan loop below.
+    let probe = max_slots.min(4) as usize;
+    let mut head = [[0u32; 3]; 4];
+    for (i, dst) in head[..probe].iter_mut().enumerate() {
+        // SAFETY: `table_host + i * 32..+32` is readable (`max_slots_at`).
+        *dst = unsafe { ((table_host + (i as u64) * 32) as *const [u32; 3]).read_unaligned() };
+    }
+    let is_table = head[..probe].iter().any(|&w| {
+        w[0] == 0x4549_5676
+            && (matches!(w[2] >> 30, 1 | 2) || crate::descriptor::view_of_record(w).is_some())
+    });
     dump_table(table_host, table_host + max_slots * 32);
     if !is_table {
         return Scanned { settled: true, len: max_slots };
@@ -312,8 +319,12 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     let mut zeros = 0u64;
     for i in 0..max_slots {
         let slot_addr = table_host + i * 32;
-        // SAFETY: `slot_addr..slot_addr + 32` is readable (`max_slots_at`).
-        let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+        let words = if (i as usize) < probe {
+            head[i as usize]
+        } else {
+            // SAFETY: `slot_addr..slot_addr + 32` is readable (`max_slots_at`).
+            unsafe { (slot_addr as *const [u32; 3]).read_unaligned() }
+        };
         if words[0] != 0x4549_5676 {
             if words == [0; 3] {
                 zeros += 1;

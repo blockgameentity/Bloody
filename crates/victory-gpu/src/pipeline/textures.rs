@@ -269,7 +269,7 @@ pub(crate) fn placed_texture_cached(
         cache_miss(&MISS_ABSENT);
         return None;
     };
-    let desc_matches = entries.iter().all(|(_, _, _, _, then)| then == desc);
+    let desc_matches = entries.iter().all(|(_, _, _, _, then)| then.phys_signature() == desc.phys_signature());
     // A small texture the CPU rewrote in place since its image was made (the CPU
     // occlusion buffer, `placed_volatile`) is stale too; one the GPU wrote never is.
     let stale = crate::hazard::stale(addr as usize);
@@ -318,13 +318,16 @@ pub(crate) fn placed_texture_cached(
             cache_miss(&MISS_EVICTED);
             return None;
         }
+        crate::target::gpu_detile::wait_if_pending_owner(owner);
         let slot = binding.slot;
         cache_miss(&HITS);
         victory_vulkan::stats::slot_named(slot);
         return Some(slot);
     }
-    // Secondary view miss on an already-live image: create & cache the view inline
-    // under this shard lock + `owner` target shard instead of bouncing to `tex_lazy`.
+    // Secondary view miss on an already-live image: drop the shard lock before
+    // waiting on any pending GPU detile or creating the view, then re-acquire to record.
+    drop(map);
+    crate::target::gpu_detile::wait_if_pending_owner(owner);
     if let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
         && let Some(recorder) = crate::record::shared()
         && let Some((view_raw, sro)) = crate::target::view_for_placed_existing(
@@ -335,17 +338,24 @@ pub(crate) fn placed_texture_cached(
         record_slot_view(slot, view_raw);
         bound.update_sampled_raw(slot, view_raw, sro);
         if crate::target::note_bound_slot(owner, slot, view_raw) {
-            entries.push((first, plane, view_key, PlacedBinding { slot, owner, view: view_raw }, *desc));
+            let mut map = placed_slots(addr).lock();
+            if let Some(entries) = map.as_mut().and_then(|m| m.get_mut(&addr)) {
+                if let Some(&(_, _, _, existing, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) {
+                    drop(map);
+                    clear_sampled_slot_if(slot, view_raw);
+                    cache_miss(if existing.current(owner) { &HITS } else { &MISS_OWNER });
+                    return existing.current(owner).then_some(existing.slot);
+                }
+                entries.push((first, plane, view_key, PlacedBinding { slot, owner, view: view_raw }, *desc));
+                drop(map);
+                crate::counters::PLACED_RING.bind();
+                victory_vulkan::stats::slot_rebound(slot);
+                cache_miss(&HITS);
+                return Some(slot);
+            }
             drop(map);
-            crate::counters::PLACED_RING.bind();
-            victory_vulkan::stats::slot_rebound(slot);
-            cache_miss(&HITS);
-            return Some(slot);
         }
-        drop(map);
         clear_sampled_slot_if(slot, view_raw);
-        cache_miss(&MISS_VIEW);
-        return None;
     }
     cache_miss(&MISS_VIEW);
     None
@@ -392,6 +402,8 @@ pub(crate) fn make_placed_texture(
     // A stale or volatile texture whose image is written again (`VICTORY_REMAKE_IN_PLACE=1`):
     // its slots are still the cached ones.
     if crate::target::take_remake_pending(addr as usize) {
+        let in_batch = crate::target::gpu_detile::in_batch();
+        if in_batch { crate::target::gpu_detile::mark_pending_owner(addr as usize, 0); }
         let remade = crate::target::remake_in_place(recorder.device(), addr as usize, addr, desc, 0, 0, true);
         if remade {
             super::placed_volatile::made(addr, desc);
@@ -404,6 +416,7 @@ pub(crate) fn make_placed_texture(
                 return slot;
             }
         } else {
+            if in_batch { crate::target::gpu_detile::unmark_pending_owner(addr as usize, 0); }
             super::placed_volatile::forget(addr);
             if let Some(m) = placed_slots(addr).lock().as_mut() {
                 m.remove(&addr);

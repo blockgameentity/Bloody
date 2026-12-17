@@ -265,7 +265,12 @@ pub(crate) fn ensure(table: u64) {
     let meaning_gen = super::table_cache::meaning_generation();
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
     let fg_before = super::table_fill::fill_gen_at(table);
-    let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, max * 32));
+    let eff_max = if fg_before.is_some() {
+        super::table_fill::count_at(table).map_or(max, |n| n.min(max))
+    } else {
+        max
+    };
+    let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
     USED.with(|u| u.borrow_mut().clear());
     RECORDING.with(|r| r.set(true));
     let scanned = super::table_cache::stamp_table(table, max);
@@ -280,7 +285,7 @@ pub(crate) fn ensure(table: u64) {
     let fill_gen = match (fg_before, wg_before) {
         (Some(fg), Some(wb))
             if super::table_fill::fill_gen_at(table) == Some(fg)
-                && super::table_cache::write_gen_for(table, max * 32) == wb =>
+                && super::table_cache::write_gen_for(table, eff_max * 32) == wb =>
         {
             (fg << 32) | u64::from(super::table_cache::write_gen_for(table, scanned.len * 32))
         }

@@ -37,8 +37,10 @@ use crate::submit2::{self, Sem};
 use crate::sync::Timeline;
 
 /// Sets per descriptor pool, and pools per thread before a worker waits.
-const SETS_PER_POOL: u32 = 512;
+const SETS_PER_POOL: u32 = 2048;
 const MAX_POOLS: usize = 8;
+const MAX_BATCH_CBS: usize = 16;
+const MAX_BATCH_SETS: u32 = 1024;
 
 /// `VICTORY_DETILE_BATCH=0` turns the batched path off (default on).
 pub(super) fn enabled() -> bool {
@@ -58,7 +60,6 @@ static TOTAL_TEXTURES: AtomicU64 = AtomicU64::new(0);
 struct QueueSubmitter<'a> {
     device: &'a Device,
     timeline: vk::Semaphore,
-    combiner: &'a Combiner<vk::CommandBuffer>,
 }
 
 impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
@@ -76,7 +77,6 @@ impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
         sent?;
         let batches = TOTAL_BATCHES.fetch_add(1, Relaxed) + 1;
         let n = TOTAL_TEXTURES.fetch_add(items.len() as u64, Relaxed) + items.len() as u64;
-        let _ = self.combiner;
         if batches == 1 || batches.is_power_of_two() {
             tracing::info!(
                 batches,
@@ -95,6 +95,26 @@ struct Used {
     cb: vk::CommandBuffer,
     _views: Vec<ImageView>,
     _keep_alive: Option<Box<dyn Send>>,
+}
+
+struct PendingCb {
+    device_raw: u64,
+    timeline: Arc<Timeline>,
+    combiner: Arc<Combiner<vk::CommandBuffer>>,
+    cb: vk::CommandBuffer,
+    idx: usize,
+    n_sets: u32,
+    views: Vec<ImageView>,
+    keep_alive: Option<Box<dyn Send>>,
+    page_slot: Option<(u64, u64)>,
+    image_handle: vk::Image,
+}
+
+#[derive(Default)]
+struct BatchBuf {
+    depth: u32,
+    pending_sets: u32,
+    items: Vec<PendingCb>,
 }
 
 /// One worker thread's pools.
@@ -152,6 +172,102 @@ impl Drop for ThreadCtx {
 
 thread_local! {
     static CTX: RefCell<Option<ThreadCtx>> = const { RefCell::new(None) };
+    static BATCH: RefCell<BatchBuf> = const { RefCell::new(BatchBuf { depth: 0, pending_sets: 0, items: Vec::new() }) };
+}
+
+pub fn begin_batch() {
+    BATCH.with(|b| b.borrow_mut().depth += 1);
+}
+
+pub fn in_batch() -> bool {
+    BATCH.with(|b| b.borrow().depth > 0)
+}
+
+pub fn end_batch(device: &Device) -> Result<(), String> {
+    let should_flush = BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        b.depth = b.depth.saturating_sub(1);
+        b.depth == 0 && !b.items.is_empty()
+    });
+    if should_flush {
+        flush_batch(device)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn abort_batch() {
+    let (should_abort, items) = BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        b.depth = b.depth.saturating_sub(1);
+        if b.depth == 0 && !b.items.is_empty() {
+            b.pending_sets = 0;
+            (true, std::mem::take(&mut b.items))
+        } else {
+            (false, Vec::new())
+        }
+    });
+    if should_abort {
+        release_pending(items, None);
+    }
+}
+
+pub fn flush_batch(device: &Device) -> Result<(), String> {
+    let items = BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        b.pending_sets = 0;
+        std::mem::take(&mut b.items)
+    });
+    if items.is_empty() {
+        return Ok(());
+    }
+    let tl_handle = items[0].timeline.handle();
+    let combiner = Arc::clone(&items[0].combiner);
+    let cbs: Vec<vk::CommandBuffer> = items.iter().map(|i| i.cb).collect();
+    let submitter = QueueSubmitter {
+        device,
+        timeline: tl_handle,
+    };
+    match combiner.submit_many(&submitter, cbs) {
+        Ok(value) => {
+            release_pending(items, Some(value));
+            Ok(())
+        }
+        Err(e) => {
+            release_pending(items, None);
+            Err(e)
+        }
+    }
+}
+
+fn release_pending(items: Vec<PendingCb>, submitted_value: Option<u64>) {
+    CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        for item in items {
+            if let Some(value) = submitted_value {
+                crate::target_layout::set(
+                    item.image_handle,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+                page::seal_slot(item.page_slot, value);
+                if let Some(ctx) = c.as_mut().filter(|x| x.device_raw == item.device_raw) {
+                    ctx.gens.stamp(item.idx, item.n_sets, value);
+                    ctx.used.push(Used {
+                        value,
+                        cb: item.cb,
+                        _views: item.views,
+                        _keep_alive: item.keep_alive,
+                    });
+                }
+            } else {
+                page::seal_slot(item.page_slot, 0);
+                if let Some(ctx) = c.as_mut().filter(|x| x.device_raw == item.device_raw) {
+                    ctx.gens.abort(item.idx, item.n_sets);
+                    ctx.free_cbs.push(item.cb);
+                }
+            }
+        }
+    });
 }
 
 impl ThreadCtx {
@@ -278,14 +394,28 @@ pub(super) fn run(
     }
     let st = get_static(device, shaders)?;
     let pipe = st.pipe_for(view_format)?;
+    let n = dispatches.len() as u32;
+    let need_flush = BATCH.with(|b| {
+        let b = b.borrow();
+        b.depth > 0
+            && !b.items.is_empty()
+            && (b.items.len() >= MAX_BATCH_CBS
+                || b.pending_sets + n > MAX_BATCH_SETS
+                || b.items[0].device_raw != st.device_raw
+                || (!page_bdas.is_empty()
+                    && b.items.iter().filter(|i| i.page_slot.is_some()).count() >= 8))
+    });
+    if need_flush {
+        flush_batch(device)?;
+    }
     let page_slot = page::take_slot(device, &st.timeline, page_bdas)?;
-    let out = CTX.with(|c| {
+    let recorded = CTX.with(|c| {
         let mut c = c.borrow_mut();
         if c.as_ref().is_none_or(|x| x.device_raw != st.device_raw) {
             *c = Some(ThreadCtx::new(device, &st)?);
         }
         let ctx = c.as_mut().ok_or("detile batch: no thread context")?;
-        record_and_submit(
+        record_one(
             ctx,
             device,
             &st,
@@ -294,25 +424,54 @@ pub(super) fn run(
             view_format,
             dispatches,
             page_slot.map(|(_, b)| b),
-            keep_alive,
             in_place,
         )
     });
-    match out {
+    let (idx, cb, views) = match recorded {
+        Ok(r) => r,
+        Err(e) => {
+            page::seal_slot(page_slot, 0);
+            return Err(e);
+        }
+    };
+    let pending = PendingCb {
+        device_raw: st.device_raw,
+        timeline: Arc::clone(&st.timeline),
+        combiner: Arc::clone(&st.combiner),
+        cb,
+        idx,
+        n_sets: n,
+        views,
+        keep_alive,
+        page_slot,
+        image_handle: image.handle(),
+    };
+    if in_batch() {
+        BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            b.pending_sets += n;
+            b.items.push(pending);
+        });
+        return Ok(());
+    }
+    let submitter = QueueSubmitter {
+        device,
+        timeline: st.timeline.handle(),
+    };
+    match st.combiner.submit(&submitter, cb) {
         Ok(value) => {
-            crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            page::seal_slot(page_slot, value);
+            release_pending(vec![pending], Some(value));
             Ok(())
         }
         Err(e) => {
-            page::seal_slot(page_slot, 0);
+            release_pending(vec![pending], None);
             Err(e)
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_and_submit(
+fn record_one(
     ctx: &mut ThreadCtx,
     device: &Device,
     st: &DetileStatic,
@@ -321,9 +480,8 @@ fn record_and_submit(
     view_format: vk::Format,
     dispatches: &[DetileDispatch],
     page_table_bda: Option<u64>,
-    keep_alive: Option<Box<dyn Send>>,
     in_place: bool,
-) -> Result<u64, String> {
+) -> Result<(usize, vk::CommandBuffer, Vec<ImageView>), String> {
     if !GRAVE.lock().is_empty() {
         let reaped = GRAVE
             .lock()
@@ -377,28 +535,7 @@ fn record_and_submit(
         ctx.free_cbs.push(cb);
         return Err(e);
     }
-    let submitter = QueueSubmitter {
-        device,
-        timeline: st.timeline.handle(),
-        combiner: &st.combiner,
-    };
-    match st.combiner.submit(&submitter, cb) {
-        Ok(value) => {
-            ctx.gens.stamp(idx, n, value);
-            ctx.used.push(Used {
-                value,
-                cb,
-                _views: views,
-                _keep_alive: keep_alive,
-            });
-            Ok(value)
-        }
-        Err(e) => {
-            ctx.gens.abort(idx, n);
-            ctx.free_cbs.push(cb);
-            Err(e)
-        }
-    }
+    Ok((idx, cb, views))
 }
 
 /// Microseconds workers spent waiting for the GPU to free a descriptor pool.

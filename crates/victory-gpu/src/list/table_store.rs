@@ -15,9 +15,9 @@ use rustc_hash::FxHashMap;
 
 use super::table_shared::{Entry, Tex};
 
-/// 4-way set associativity over `2^17` total slots (32,768 sets, ~25 MiB).
+/// 4-way set associativity over `2^19` total slots (131,072 sets).
 const WAYS: usize = 4;
-const DEFAULT_LOG2: u32 = 17;
+const DEFAULT_LOG2: u32 = 19;
 
 fn log2_slots() -> u32 {
     static L: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -99,7 +99,8 @@ fn slots() -> &'static [Slot] {
 
 fn set_index(table: u64) -> usize {
     let sets = slots().len() / WAYS;
-    (((table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 40) as usize & (sets - 1)
+    let mixed = (table >> 5) ^ (table >> 22);
+    ((mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 38) as usize & (sets - 1)
 }
 
 static MAPS: [Mutex<Option<FxHashMap<u64, (Entry, u64)>>>; MAP_SHARDS] = [const { Mutex::new(None) }; MAP_SHARDS];

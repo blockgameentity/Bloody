@@ -250,10 +250,14 @@ thread_local! {
 fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>) -> Stamp {
     use crate::descriptor::View;
     crate::counters::stamp_called();
-    let Some(words) = crate::descriptor::record_at(slot_addr) else {
-        // Empty or non-record slot: settled for its current words; `heap_roots`
-        // re-queues it automatically whenever the guest writes new words.
-        return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
+    let words = match expected {
+        Some(exp) if exp[0] == 0x4549_5676 => exp,
+        _ => match crate::descriptor::record_at(slot_addr) {
+            Some(w) => w,
+            // Empty or non-record slot: settled for its current words; `heap_roots`
+            // re-queues it automatically whenever the guest writes new words.
+            None => return if expected.is_some() { Stamp::Done } else { Stamp::Nothing },
+        },
     };
     if expected.is_some_and(|exp| exp != words) {
         return Stamp::Nothing;
