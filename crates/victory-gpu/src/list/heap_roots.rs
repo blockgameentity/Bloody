@@ -174,10 +174,14 @@ fn fast_now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+// Publication imports the heap while holding HEAP. Tile promotion and
+// remapping need its bounds during that import, so never re-enter HEAP.
+// Writers hold HEAP, readers only copy the tuple before doing other work.
+static GEOMETRY: parking_lot::RwLock<Option<(u64, u32, u64)>> = parking_lot::RwLock::new(None);
+
 /// The bound view heap as `(start, count, step)`, or `None` before one is set.
 pub(crate) fn geometry() -> Option<(u64, u32, u64)> {
-    let heap = HEAP.lock();
-    (heap.start != 0).then_some((heap.start, heap.count, heap.step))
+    *GEOMETRY.read()
 }
 
 /// Returns the guest virtual base address of the active resource descriptor heap, or `0`.
@@ -218,6 +222,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     tracing::info!(start = format_args!("{start:#x}"), count, step, "the resource heap a bindless shader indexes");
     crate::counters::heap_set(start, count);
     *heap = Heap::empty(start, count, step, true);
+    *GEOMETRY.write() = (start != 0).then_some((start, count, step));
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
     FAST_NEEDS_WORK.store(true, Ordering::Release);
@@ -232,6 +237,7 @@ pub(crate) fn retire(start: u64, count: u32) {
         IMPORTED_START.store(0, Ordering::Release);
         FAST_DEV_ADDR.store(0, Ordering::SeqCst);
         *heap = Heap::empty(0, 0, 32, false);
+        *GEOMETRY.write() = None;
         RANGE.0.store(0, Ordering::Relaxed);
         RANGE.1.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
@@ -549,6 +555,13 @@ pub(crate) fn test_published(dev: u64) {
 #[cfg(test)]
 mod async_publish_tests {
     use super::*;
+
+    #[test]
+    fn tile_import_can_read_geometry_during_publication() {
+        let _serial = crate::test_serial::lock();
+        let held = HEAP.lock();
+        assert_eq!(geometry(), (held.start != 0).then_some((held.start, held.count, held.step)));
+    }
 
     #[test]
     fn word_and_needs_publish_stay_lock_free_while_publish_lock_is_held() {
