@@ -20,6 +20,7 @@ mod memguard;
 mod memory_dl;
 mod memory;
 pub mod passes;
+pub mod states;
 mod pipes;
 mod run;
 mod skip;

@@ -31,7 +31,7 @@ pub fn names(label: &str) -> Vec<String> {
     label.split('+').filter_map(|p| p.split_once('(').map(|(_, n)| n.trim_end_matches(')').to_owned())).collect()
 }
 
-fn is_draw(c: &CmdRec) -> bool {
+pub(super) fn is_draw(c: &CmdRec) -> bool {
     matches!(
         c,
         CmdRec::Draw { .. }

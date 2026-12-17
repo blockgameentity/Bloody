@@ -43,6 +43,9 @@ pub struct Args {
     /// With `--inspect`: the pass targets in the replay's numbering, with streams, draws and shaders (G-buffer marked).
     #[arg(long)]
     pub passes: bool,
+    /// With `--inspect`: blend, write mask and depth state at every draw of the pipelines whose label (shader hashes and names) holds this text.
+    #[arg(long, value_name = "HASH|NAME")]
+    pub states: Vec<String>,
     /// Run a capture that says it is incomplete (the picture is not the title's).
     #[arg(long)]
     pub allow_incomplete: bool,
@@ -110,6 +113,9 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
         }
         if args.passes {
             print!("{}", victory_gpu::framereplay::passes::report(&args.capture).map_err(anyhow::Error::msg)?);
+        }
+        for needle in &args.states {
+            print!("{}", victory_gpu::framereplay::states::report(&args.capture, needle).map_err(anyhow::Error::msg)?);
         }
         if let Some(out) = &args.hot_pipelines {
             let lines = victory_gpu::framereplay::hot_pipelines(&args.capture).map_err(anyhow::Error::msg)?;

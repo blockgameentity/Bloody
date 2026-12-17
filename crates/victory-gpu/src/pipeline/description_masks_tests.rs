@@ -161,11 +161,13 @@ fn the_title_s_two_layouts_need_no_census() {
 }
 
 #[test]
-fn a_pipeline_made_without_a_target_does_not_write_it() {
+fn a_channel_is_written_when_both_masks_enable_it() {
     let mut words = vec![0u32; 0x170 / 4];
-    let at = |end: usize| (end - FORMAT_CHANNELS) / 4;
-    assert_eq!(made_targets(0xf, &words, 0x11c), 0, "no colour target");
-    words[at(0x170)] = 0x3_f71f;
-    assert_eq!(made_targets(0x00ff_fff7, &words, 0x170), 0x000f_fff7, "targets past the format list go, masks stay");
-    assert_eq!(made_targets(0xf, &words, 0x118), 0xf, "a layout nobody has read is left alone");
+    let at = |end: usize| (end - TARGET_MASK) / 4;
+    assert_eq!(written(0xf, &words, 0x11c), 0, "made without a colour target");
+    words[at(0x170)] = 0x8f_3717;
+    let decal = written(0x00ff_ffff, &words, 0x170);
+    assert_eq!(split(decal), [0x7, 0x1, 0x7, 0x3, 0xf, 0x8, 0, 0], "a decal keeps the material id in rt0's alpha");
+    assert_eq!(decided_word(&words, 0x170), Some(0), "nothing exported, nothing written");
+    assert_eq!(written(0xf, &words, 0x118), 0xf, "a layout nobody has read is left alone");
 }

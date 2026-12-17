@@ -11,15 +11,11 @@
 //! `1205574c`) then overwrite RT0 alpha, which `CS_GenerateMaterialMasks`
 //! reads as the material id (`gb0.w & 31`).
 //!
-//! **Where in the block the mask sits is not known offline** (no description
-//! dump survives; the state blocks are made at run time, not found in
-//! `shaders.rpf`, its unpacked containers or the exe), so a run finds it
-//! ([`census`]): every description is compared with the `CB_SHADER_MASK` its
-//! own pixel program carries (native header `0x13c`), and the word of the
-//! block that behaves like a write mask over those programs is taken
-//! (`census::Layout::decide`, one decision per block layout). Until a layout
-//! is decided its pipelines keep their block ([`Pending`]) and write every
-//! channel; the first bind after the decision reads the mask from it.
+//! In the title's two layouts the mask is the word before `CB_BLEND0_CONTROL` ([`TARGET_MASK`]), and
+//! the export mask stands 84 bytes further up ([`known`]): a channel is written when both enable it.
+//! For a layout nobody has read, a run looks for the word that behaves like a write mask over the
+//! programs' own `CB_SHADER_MASK` ([`census`]; until it decides, its pipelines write every channel).
+//! Equality with the shader mask alone is weak evidence: it once picked the export mask.
 //!
 //! `VICTORY_TARGET_MASK`: unset or `auto` = the census decides (default; a
 //! layout it cannot prove keeps every channel); `0` / `off` = every channel,
@@ -50,7 +46,7 @@ pub(crate) fn decided_word(words: &[u32], tail_end: usize) -> Option<u32> {
         Mode::At(at) => Some(at),
         _ => decided(tail_end),
     }?;
-    word_at(words, tail_end, at)
+    word_at(words, tail_end, at).map(|word| written(word, words, tail_end))
 }
 
 /// `CB_TARGET_MASK` as eight per-target masks (`RenderTargetWriteMask` bits:
@@ -131,9 +127,9 @@ pub(crate) fn decide(tail_end: usize, at: Option<usize>) {
     }
 }
 
-/// Where the mask is in the title's two layouts, as every run's census found it since 2026-12-12:
-/// proven for mesh blocks (`0x170`); in vertex blocks (`0x11c`) the same word equalled the program's
-/// mask in 2044 of 2044 boot pairs, all single-target, so the census alone never settled it.
+/// Where the *export* mask is in the title's two layouts: the word that equals the pixel program's
+/// `CB_SHADER_MASK` in four pairs of five. The census took it for the write mask until 2026-12-17;
+/// the hardware writes a channel both masks enable ([`TARGET_MASK`]).
 fn known(tail_end: usize) -> Option<usize> {
     matches!(tail_end, 0x11c | 0x170).then_some(164)
 }
@@ -194,20 +190,21 @@ impl Writes {
     }
 }
 
-/// Bytes before `tail_end` of the channels the pipeline's render-target formats have, four bits per
-/// target like the mask (`0x3ffff` for the G-buffer, `0` for a pipeline made without colour targets).
-const FORMAT_CHANNELS: usize = 80;
+/// Bytes before `tail_end` of `CB_TARGET_MASK` in both layouts, right before `CB_BLEND0_CONTROL`.
+///
+/// The G-buffer decals (`PS_DeferredTextured` under `e78e530c`, `cfc2858c`) have `0x8f3717` here, and
+/// their alpha equations say the same: rt0, rt1 and rt3 carry D3D12's default `ONE, ZERO`, an alpha
+/// nobody meant to write. Without it every tyre mark wrote its opacity over the road's material id
+/// and gloss (`road19`, 2026-12-17: black asphalt). `0x3ffff` is the opaque G-buffer, `0` a pipeline made
+/// without colour targets (the occlusion-query boxes that painted black, c3 and c4).
+const TARGET_MASK: usize = 80;
 
-/// `mask` without the targets the pipeline was made without: D3D12 drops writes to a bound target past
-/// `NumRenderTargets`. The occlusion-query boxes (`sga_dr_ps`) keep `RenderTargetWriteMask` 0xf and have
-/// no colour target, and painted black boxes over the lit scene (c3 and c4, 2026-12-16).
-fn made_targets(mut mask: u32, words: &[u32], tail_end: usize) -> u32 {
-    if known(tail_end).is_some() && let Some(channels) = word_at(words, tail_end, FORMAT_CHANNELS) {
-        for nibble in (0..8).map(|t| 0xf << (4 * t)).filter(|n| channels & n == 0) {
-            mask &= !nibble;
-        }
+/// What the hardware writes of the export mask `exported`: the channels `CB_TARGET_MASK` enables too.
+fn written(exported: u32, words: &[u32], tail_end: usize) -> u32 {
+    match known(tail_end).and_then(|_| word_at(words, tail_end, TARGET_MASK)) {
+        Some(mask) => exported & mask,
+        None => exported,
     }
-    mask
 }
 
 /// Every target's write mask of a native description under [`mode`].
@@ -228,7 +225,7 @@ pub(crate) fn write_masks(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> b
         Some(None) => [0xf; 8].into(),
         Some(Some(at)) => match word_at(&words, tail_end, at) {
             Some(word) => {
-                let word = made_targets(word, &words, tail_end);
+                let word = written(word, &words, tail_end);
                 report::note(word, pixel.map(|p| &**p));
                 split(word).into()
             }
