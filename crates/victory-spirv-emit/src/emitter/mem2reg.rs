@@ -9,6 +9,9 @@ use victory_spirv::det::{HashMap, HashSet};
 pub(crate) fn apply(bytes: &mut Vec<u8>) {
     if std::env::var_os("VICTORY_SPIRV_MEM2REG").is_some_and(|v| v == "1")
         && let Some(out) = run(bytes)
+        // Large phi webs can cost minutes in the driver. Keep the original
+        // when promotion fails to pay for its extra incoming edges.
+        && out.len() <= bytes.len()
     {
         *bytes = out;
     }
@@ -191,6 +194,10 @@ fn promote(
                 args.push(Operand::IdRef(f.blocks[p].label.as_ref()?.result_id?));
             }
             if args.len() + 3 > u16::MAX as usize {
+                return None;
+            }
+            // Keep highly connected state-machine joins in memory form.
+            if phis[b].len() >= 64 {
                 return None;
             }
             phis[b].push(Instruction::new(Op::Phi, Some(ty), Some(id), args));
