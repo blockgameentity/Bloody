@@ -70,3 +70,86 @@ fn the_slow_list_exception_only_covers_depth_imports() {
         assert!(!depth_import(token));
     }
 }
+
+#[test]
+fn unprefetchable_graphics_shapes_are_dropped_from_the_plan() {
+    let depth_only = "hot-pipeline|g||124|4|-|mesh:5555555555555555";
+    let dual_pair = format!("{A}|dual");
+    let one_with_color = "hot-pipeline|g|83|130|4|-|mesh:9999999999999999";
+    let one_dual_depth = "hot-pipeline|g||124|4|-|vertex:8888888888888888|dual";
+    let one_pixel = "hot-pipeline|g||-|4|-|pixel:7777777777777777";
+    let three_stage = "hot-pipeline|g|97|130|4|-|vertex:1111111111111111,hull:2222222222222222,pixel:3333333333333333";
+    let waited = [
+        one_with_color,
+        depth_only,
+        one_dual_depth,
+        one_pixel,
+        three_stage,
+        &dual_pair,
+        C,
+    ]
+    .join("\n");
+    let got = plan_scope(&waited, "", 100, false, |_| false);
+    assert_eq!(tokens(&got), [depth_only, dual_pair.as_str(), C]);
+}
+
+#[test]
+fn prioritize_core_lifts_early_hot_entries_and_demotes_cold_tail_keeping_waited_order() {
+    let tok = |n: usize| format!("hot-pipeline|g|97|-|4|-|vertex:{n:016x},pixel:{n:016x}");
+    let mut hot = format!("{COMPUTE}\n");
+    for n in 0..1200 {
+        hot.push_str(&tok(n));
+        hot.push('\n');
+    }
+    let waited = [tok(9999), tok(950), tok(870), tok(20), tok(860), tok(10)].join("\n");
+    let mut entries = plan_scope(&waited, "", 100, false, |_| false);
+    prioritize_core(&mut entries, "");
+    assert_eq!(
+        tokens(&entries),
+        [tok(9999), tok(950), tok(870), tok(20), tok(860), tok(10)],
+        "empty hot book leaves waited order untouched"
+    );
+    prioritize_core(&mut entries, &hot);
+    assert_eq!(
+        tokens(&entries),
+        [tok(20), tok(10), tok(870), tok(860), tok(9999), tok(950)],
+        "core (<850) then mid (<75%) then tail/absent, preserving waited order within each tier"
+    );
+}
+
+#[test]
+fn should_stop_trims_before_giving_up_on_pss_and_stops_when_still_over_or_low_avail() {
+    use std::cell::Cell;
+
+    let trims = Cell::new(0usize);
+    assert!(should_stop(
+        6144,
+        7680,
+        || Some((6000, 32000)),
+        || Some(4000),
+        || trims.set(trims.get() + 1),
+    ));
+    assert_eq!(trims.get(), 0, "low available RAM stops immediately without trimming");
+
+    let pss = Cell::new(7800u64);
+    assert!(!should_stop(
+        6144,
+        7680,
+        || Some((16000, 32000)),
+        || Some(pss.get()),
+        || {
+            trims.set(trims.get() + 1);
+            pss.set(7400);
+        },
+    ));
+    assert_eq!(trims.get(), 1, "reclaimed heap brought PSS back under cap");
+
+    assert!(should_stop(
+        6144,
+        7680,
+        || Some((16000, 32000)),
+        || Some(7800),
+        || trims.set(trims.get() + 1),
+    ));
+    assert_eq!(trims.get(), 2, "still over cap after trim stops prefetch");
+}

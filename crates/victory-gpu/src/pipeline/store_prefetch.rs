@@ -58,12 +58,29 @@ pub(super) fn prelink_enabled() -> bool {
         && super::async_make::enabled()
 }
 
+fn is_depth_only(entry: &Entry) -> bool {
+    matches!(entry, Entry::Graphics { color, shaders, dual: false, .. }
+        if color.is_empty() && matches!(shaders.as_slice(), [(stage, _)] if matches!(stage.as_str(), "vertex" | "mesh")))
+}
+
 // A slow cold compile tells us nothing about the cost of importing its binary.
 // This exception is limited to the path that requires both cached SPIR-V and a binary.
 fn depth_import(token: &str) -> bool {
-    matches!(super::hot_pipelines::parse_line(token),
-        Some(Entry::Graphics { color, shaders, dual: false, .. })
-        if color.is_empty() && matches!(shaders.as_slice(), [(stage, _)] if matches!(stage.as_str(), "vertex" | "mesh")))
+    super::hot_pipelines::parse_line(token).as_ref().is_some_and(is_depth_only)
+}
+
+/// Only 2-stage vertex/mesh+pixel (GPL) and single-stage depth-only entries can be prefetched.
+fn can_prefetch(entry: &Entry) -> bool {
+    let Entry::Graphics { shaders, .. } = entry else { return false };
+    if is_depth_only(entry) {
+        return true;
+    }
+    matches!(
+        shaders.as_slice(),
+        [(a, _), (b, _)]
+            if (a == "pixel" && matches!(b.as_str(), "vertex" | "mesh"))
+                || (b == "pixel" && matches!(a.as_str(), "vertex" | "mesh"))
+    )
 }
 
 fn env_num(name: &str, default: u64) -> u64 {
@@ -105,7 +122,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 /// The graphics entries to prefetch: the waited book's first (its order is most dropped
 /// binds first), then the hot book's, each once, at most `max`; entries the slow list names
-/// (a build that took seconds is not a store hit) are left out.
+/// (a build that took seconds is not a store hit) and unprefetchable shapes are left out.
 pub(super) fn plan(waited: &str, hot: &str, max: usize, slow: impl Fn(&str) -> bool) -> Vec<Entry> {
     plan_scope(waited, hot, max, true, slow)
 }
@@ -119,7 +136,7 @@ pub(super) fn plan_scope(waited: &str, hot: &str, max: usize, with_hot: bool, sl
         if out.len() >= max {
             break;
         }
-        if !matches!(entry, Entry::Graphics { .. }) {
+        if !can_prefetch(&entry) {
             continue;
         }
         let token = entry.format();
@@ -129,6 +146,30 @@ pub(super) fn plan_scope(waited: &str, hot: &str, max: usize, with_hot: bool, sl
         out.push(entry);
     }
     out
+}
+
+/// Graphics entries in the core prefix of `hot-pipelines.txt` stay near 99-100% bound across runs
+/// even when they stop appearing in recent waits; demote the cold last quarter while keeping
+/// waited order within each tier.
+const CORE_HOT_GRAPHICS: usize = 850;
+
+pub(super) fn prioritize_core(entries: &mut [Entry], hot: &str) {
+    let mut rank = HashMap::new();
+    for entry in parse_text(hot) {
+        if matches!(entry, Entry::Graphics { .. }) {
+            let idx = rank.len();
+            rank.insert(entry, idx);
+        }
+    }
+    if rank.is_empty() {
+        return;
+    }
+    let tail_start = (rank.len() * 3) / 4;
+    entries.sort_by_key(|entry| match rank.get(entry) {
+        Some(&i) if i < CORE_HOT_GRAPHICS => 0u8,
+        Some(&i) if i < tail_start => 1,
+        _ => 2,
+    });
 }
 
 /// The 16-hex hash of a container, as `Shader::hash`.
@@ -218,9 +259,15 @@ fn run(archive: &std::path::Path) {
     // Scope (b18): the book of every pipeline an earlier run bound imported 1972 libraries of which
     // 724 were bound, and the driver keeps each imported library in host memory (~+1.2 GiB PSS).
     let with_hot = std::env::var("VICTORY_STORE_PREFETCH_SCOPE").is_ok_and(|v| v.trim() == "hot");
-    let entries = plan_scope(&read(super::waited_book::FILE), &read("hot-pipelines.txt"), max, with_hot, |token| {
-        super::slow_list::contains(token) && !(prelink_enabled() && depth_import(token))
+    let hot_text = read("hot-pipelines.txt");
+    let prelink = prelink_enabled();
+    let mut entries = plan_scope(&read(super::waited_book::FILE), &hot_text, max, with_hot, |token| {
+        super::slow_list::contains(token) && !(prelink && depth_import(token))
     });
+    if !prelink {
+        entries.retain(|e| !is_depth_only(e));
+    }
+    prioritize_core(&mut entries, &hot_text);
     PLANNED.store(entries.len() as u64, Relaxed);
     if entries.is_empty() {
         return;
@@ -246,13 +293,23 @@ fn run(archive: &std::path::Path) {
                 if idle {
                     crate::host_os::idle_priority();
                 }
-                while let Some(entry) = entries.get(next.fetch_add(1, Relaxed)) {
-                    let i = DONE.load(Relaxed);
-                    if i % 32 == 0 && (crate::host_os::memory_mib().is_some_and(|(avail, _)| avail < min_mib) || over_pss(crate::host_os::own_pss_mib(), max_pss)) {
+                while STOPPED.load(Relaxed) == 0 {
+                    let idx = next.fetch_add(1, Relaxed);
+                    let Some(entry) = entries.get(idx) else { break };
+                    if idx % 32 == 0
+                        && should_stop(
+                            min_mib,
+                            max_pss,
+                            crate::host_os::memory_mib,
+                            crate::host_os::own_pss_mib,
+                            victory_core::arena::trim,
+                        )
+                    {
                         STOPPED.store(1, Relaxed);
                         break;
                     }
                     prefetch_one(entry, containers);
+                    victory_core::arena::trim_thread_soon();
                     DONE.fetch_add(1, Relaxed);
                 }
             });
@@ -274,6 +331,25 @@ fn run(archive: &std::path::Path) {
 /// every imported library in host memory.
 fn over_pss(pss: Option<u64>, cap: u64) -> bool {
     cap != 0 && pss.is_some_and(|p| p >= cap)
+}
+
+/// Stops prefetching once available host RAM drops below `min_mib` or our own PSS still meets
+/// `max_pss` after returning freed glibc/mimalloc pages via `trim`.
+fn should_stop(
+    min_mib: u64,
+    max_pss: u64,
+    mem: impl Fn() -> Option<(u64, u64)>,
+    pss: impl Fn() -> Option<u64>,
+    trim: impl FnOnce(),
+) -> bool {
+    if mem().is_some_and(|(avail, _)| avail < min_mib) {
+        return true;
+    }
+    if over_pss(pss(), max_pss) {
+        trim();
+        return over_pss(pss(), max_pss);
+    }
+    false
 }
 
 fn prefetch_one(entry: &Entry, containers: &HashMap<String, Vec<u8>>) {
