@@ -28,7 +28,7 @@ const KERNEL: &str = "#version 450\nlayout(local_size_x = 64) in;\n\
     if (x == 0xdeadbeefu && p.salt == 7u) { barrier(); } }\n";
 
 /// GPU nanoseconds for `record` between two timestamps (the median of 5 submissions).
-fn timed(g: &Gate, period_ns: f64, record: &dyn Fn(vk::CommandBuffer)) -> f64 {
+pub(super) fn timed(g: &Gate, period_ns: f64, record: &dyn Fn(vk::CommandBuffer)) -> f64 {
     let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
     // SAFETY: a query pool made and destroyed here, on a live device.
     let pool = unsafe { g.device.create_query_pool(&info, None) }.expect("a timestamp pool");

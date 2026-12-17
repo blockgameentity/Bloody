@@ -27,6 +27,7 @@ mod g7_window;
 mod g11_vram_scatter;
 mod g12_sparse_tiles;
 mod g13_dispatch_cost;
+mod g13_draw_cost;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
@@ -224,6 +225,7 @@ impl Gate {
             .timeline_semaphore(v12.timeline_semaphore == vk::TRUE)
             .descriptor_indexing(v12.descriptor_indexing == vk::TRUE);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(v13.dynamic_rendering == vk::TRUE)
             .synchronization2(v13.synchronization2 == vk::TRUE)
             .maintenance4(v13.maintenance4 == vk::TRUE);
         let mut e14 = vk::PhysicalDeviceVulkan14Features::default()
