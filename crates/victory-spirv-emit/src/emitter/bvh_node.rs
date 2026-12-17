@@ -141,7 +141,7 @@ impl<'a> Emitter<'a> {
         b.branch_conditional(ok_tri, tri_work_block, tri_merge_block);
         b.label(tri_work_label);
         self.block = tri_work_label;
-        let tri_words: [Id; 16] = self.load_dwords(b, node_address);
+        let tri_words: [Id; 16] = self.bvh_load_dwords(b, node_address);
         let tri_vals = self.triangle_result(
             b, &tri_words, kind,
             [ray[1], ray[2], ray[3]], [ray[4], ray[5], ray[6]], [ray[7], ray[8], ray[9]],
@@ -266,7 +266,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Loads `N` consecutive 4-byte-aligned dwords from physical `address`.
-    fn load_dwords<const N: usize>(&mut self, b: &mut Builder, address: Id) -> [Id; N] {
+    fn bvh_load_dwords<const N: usize>(&mut self, b: &mut Builder, address: Id) -> [Id; N] {
         let u32_ = self.types.u32_;
         let at_zero = b.constant_u32(0);
         let array = self.physical_array(b);
@@ -300,10 +300,10 @@ impl<'a> Emitter<'a> {
         b.label(load_label);
         self.block = load_label;
         let (loaded_children, loaded_bounds): ([Id; 4], [Id; 24]) = if wide {
-            let w: [Id; 28] = self.load_dwords(b, address);
+            let w: [Id; 28] = self.bvh_load_dwords(b, address);
             ([w[0], w[1], w[2], w[3]], std::array::from_fn(|k| b.bitcast(f32_, w[4 + k])))
         } else {
-            let w: [Id; 16] = self.load_dwords(b, address);
+            let w: [Id; 16] = self.bvh_load_dwords(b, address);
             let glsl = self.glsl_set;
             let pairs: [Id; 12] = std::array::from_fn(|k| b.ext_inst(self.types.f32_2, glsl, 62, &[w[4 + k]]));
             let bounds = std::array::from_fn(|k| b.composite_extract(f32_, pairs[k / 2], (k % 2) as u32));

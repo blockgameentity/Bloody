@@ -292,7 +292,7 @@ mod tests {
             panic!("invalid SPIR-V: {err}");
         }
         let out = sim::run_hooked(&module, &[], &mut mem);
-        let got = std::array::from_fn(|k| match out.vars.get(&regs[&Reg::V(16 + k as u8)]) {
+        let got = std::array::from_fn(|k| match out.vars.get(&regs.iter().find(|(r, _)| *r == Reg::V(16 + k as u8)).map(|(_, id)| *id).expect("written")) {
             Some(Val::Int(v)) => *v,
             other => panic!("v{} = {other:?}", 16 + k),
         });
