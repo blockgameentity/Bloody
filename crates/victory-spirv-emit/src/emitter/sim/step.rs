@@ -258,7 +258,11 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         }
         62 if matches!(inv.get(o[0]), Val::Phys(_)) => {
             let Val::Phys(address) = inv.get(o[0]) else { unreachable!() };
-            store_phys(hooks, address, &inv.get(o[1]));
+            if let Some(&bytes) = p.narrow.get(&o[1]) {
+                hooks.store(address, bytes, u64::from(inv.get(o[1]).u()));
+            } else {
+                store_phys(hooks, address, &inv.get(o[1]));
+            }
         }
         65 | 66 if matches!(inv.get(o[2]), Val::Phys(_)) => {
             let Val::Phys(address) = inv.get(o[2]) else { unreachable!() };

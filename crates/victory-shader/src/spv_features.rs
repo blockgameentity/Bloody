@@ -31,11 +31,13 @@ pub mod support {
     pub const DERIVATIVES_QUADS: u32 = 1 << 3;
     /// Core Vulkan shaderResourceMinLod for the MIMG _cl operand.
     pub const MIN_LOD: u32 = 1 << 4;
+    /// Physical storage buffers accept byte and halfword writes.
+    pub const NARROW_STORES: u32 = 1 << 5;
     /// Set whenever a backend stated the support ("stated: nothing" differs from "never stated").
     pub const STATED: u32 = 1 << 31;
     /// RTX 4090, device features (`vulkaninfo`, 2026-12-16): everything.
     pub const NVIDIA_4090: u32 =
-        STATED | MAXIMAL_RECONVERGENCE | QUAD_CONTROL | DERIVATIVES_LINEAR | DERIVATIVES_QUADS | MIN_LOD;
+        STATED | MAXIMAL_RECONVERGENCE | QUAD_CONTROL | DERIVATIVES_LINEAR | DERIVATIVES_QUADS | MIN_LOD | NARROW_STORES;
 }
 
 static DEVICE: AtomicU32 = AtomicU32::new(0);
@@ -71,6 +73,7 @@ pub fn features() -> u32 {
             .map_or(0, |b| if b == 0 { 0 } else { b | support::STATED }),
         bits => bits,
     });
+    let raw = if off("VICTORY_TYPED_STORE_NARROW") { raw & !support::NARROW_STORES } else { raw };
     mask(raw, off("VICTORY_MAX_RECONV"), off("VICTORY_QUAD_CONTROL"), off("VICTORY_COMPUTE_DERIV"))
 }
 
@@ -116,7 +119,7 @@ mod tests {
 
     #[test]
     fn the_key_names_the_bits() {
-        assert_eq!(with_features(NVIDIA_4090, key_suffix), "-sf1f");
+        assert_eq!(with_features(NVIDIA_4090, key_suffix), "-sf3f");
         assert_eq!(with_features(STATED | MIN_LOD, key_suffix), "-sf10");
         assert_ne!(
             with_features(NVIDIA_4090, key_suffix),

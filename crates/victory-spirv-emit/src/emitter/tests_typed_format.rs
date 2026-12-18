@@ -413,12 +413,22 @@ fn sub_dword_uav_stores_touch_only_their_element() {
             for k in 8..16u64 {
                 host.memory.insert(DATA + k, 0xA5);
             }
+            use victory_shader::spv_features::{support, with_features};
             typed_format::force(Some(true));
-            let m = super::tests_ptr::with_ptr_check(false, || {
+            let module = |bits| with_features(bits, || super::tests_ptr::with_ptr_check(false, || {
                 compute_module_with(&program_at([value; 4], store_op(named), index), 8, layout())
-            });
+            }));
+            let old = module(0);
+            let m = module(support::NARROW_STORES);
             typed_format::force(None);
+            assert!(count(&m, Op::Capability) > count(&old, Op::Capability));
+            if index == 0 {
+                assert_eq!(super::tests::validate(&m), None);
+            }
+            let mut reference = Host { memory: host.memory.clone(), ..Host::default() };
+            sim::run_hooked(&old, &[], &mut reference);
             sim::run_hooked(&m, &[], &mut host);
+            assert_eq!(host.memory, reference.memory, "{name} element {index}");
             let changed: Vec<u64> = (0..16u64).filter(|&k| host.memory.get(&(DATA + k)) != Some(&0xA5)).collect();
             let (lo, hi) = (u64::from(index * size), u64::from(index * size + size));
             assert!(!changed.is_empty(), "{name} element {index}: nothing written");

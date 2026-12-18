@@ -295,6 +295,10 @@ pub(super) fn exec(
             Ty::Double => Val::Double(f64::from(v(2).u())),
             _ => Val::Float(v(2).u() as f32),
         }),
+        113 if matches!(types[&ty], Ty::Int(8 | 16)) => {
+            let Ty::Int(bits) = types[&ty] else { unreachable!() };
+            out(int(v(2).u() & ((1 << bits) - 1)))
+        }
         113 => out(match v(2) {
             Val::Int(b) => Val::Long(u64::from(b)),
             Val::Long(l) => int(l as u32),

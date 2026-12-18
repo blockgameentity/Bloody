@@ -108,6 +108,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_UAV_TEX_BUFFER",
     // `1`: MUBUF typed accesses convert by the stamped format code (`emitter/typed_format.rs`).
     "VICTORY_TYPED_FORMAT",
+    "VICTORY_TYPED_STORE_NARROW",
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_HOIST",

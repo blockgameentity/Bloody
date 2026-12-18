@@ -11,12 +11,14 @@
 //! The module reads the code once per access (`resolve_table_format`, uniform), then branches:
 //! code 0 -> the plain tail, else the element is loaded as up to two dwords and each named
 //! channel converted ([`super::typed_format_conv`]), or packed and stored with the unnamed
-//! channels' bits left alone (atomic AND/OR; a plain store when the whole dword is written).
+//! channels' bits left alone (plain stores for whole dwords and supported bytes/halves, atomic AND/OR otherwise).
 //!
 //! Composition: this runs after the address, the `VICTORY_LOAD_BOUNDS` range check and the
 //! `VICTORY_VIEW_DIRECT` bound have produced the access's `base_u64` and `offset`; it only
 //! replaces the final value conversion. With the switch on, the stride readers of those modules
 //! mask the word with [`strip`] so the code never scales an index.
+
+mod narrow;
 
 use std::cell::Cell;
 
@@ -376,7 +378,7 @@ impl Emitter<'_> {
     }
 
     /// Writes the `mask` bits of the dword at `base + off` with `val`: a plain store when the
-    /// mask is the whole dword, else AND-then-OR (other lanes write the neighbours' bits).
+    /// mask is the whole dword, else a narrow store or masked atomic fallback.
     fn typed_store_dword(&mut self, b: &mut Builder, base: Id, off: Id, mask: Id, val: Id) -> Result<(), Error> {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
@@ -394,14 +396,22 @@ impl Emitter<'_> {
         b.branch(m_at);
         b.label(p_lbl);
         self.block = p_lbl;
-        let keep = b.bitwise_not(u32_, mask);
-        self.atomic_values(b, Rmw::And, (base, off), &[keep], None)?;
-        self.atomic_values(b, Rmw::Or, (base, off), &[val], None)?;
+        if narrow::enabled() {
+            self.store_partial(b, base, off, mask, val)?;
+        } else {
+            self.store_masked_atomic(b, base, off, mask, val)?;
+        }
         self.flush_and_clear_ssa(b);
         b.branch(m_at);
         b.label(m_lbl);
         self.block = m_lbl;
         Ok(())
+    }
+
+    fn store_masked_atomic(&mut self, b: &mut Builder, base: Id, off: Id, mask: Id, val: Id) -> Result<(), Error> {
+        let keep = b.bitwise_not(self.types.u32_, mask);
+        self.atomic_values(b, Rmw::And, (base, off), &[keep], None)?;
+        self.atomic_values(b, Rmw::Or, (base, off), &[val], None)
     }
 
     /// Emits `resolve_table_format(table_u64, table_off) -> code`: the slot's format code when it

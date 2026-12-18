@@ -30,6 +30,8 @@ pub(crate) struct Prep<'m> {
     pub funcs: HashMap<u32, usize>,
     /// The entry function's first instruction.
     pub body: usize,
+    /// Byte widths of narrow UConvert results used by physical stores.
+    pub narrow: HashMap<u32, u32>,
     pub labels: HashMap<u32, usize>,
     /// Module-scope variables with a value before any store: an initialiser,
     /// a host-supplied buffer, or an input.
@@ -190,11 +192,15 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
         }
     }
     let body = body.expect("a function");
+    let mut narrow = HashMap::new();
     let mut labels: HashMap<u32, usize> = HashMap::new();
     for (at, i) in insts.iter().enumerate().skip(body) {
+        if i.op == 113 && let Ty::Int(bits @ (8 | 16)) = types[&i.operands[0]] {
+            narrow.insert(i.operands[1], bits / 8);
+        }
         if i.op == 248 {
             labels.insert(i.operands[0], at);
         }
     }
-    Prep { insts, types, vals, vars, class, builtins, glsl_sets, funcs, body, labels, defined, var_types, ftz32 }
+    Prep { insts, narrow, types, vals, vars, class, builtins, glsl_sets, funcs, body, labels, defined, var_types, ftz32 }
 }

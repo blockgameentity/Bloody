@@ -65,6 +65,8 @@ pub struct Extras {
     pub compute_derivative_quads: bool,
     /// Core Vulkan shaderResourceMinLod, enabled in Offered::core_features.
     pub shader_resource_min_lod: bool,
+    /// Storage widths used for byte and halfword typed UAV writes.
+    pub narrow_stores: bool,
 }
 
 impl Extras {
@@ -74,6 +76,7 @@ impl Extras {
         use victory_shader::spv_features::support as s;
         let flag = |on: bool, bit: u32| if on { bit } else { 0 };
         s::STATED
+            | flag(self.narrow_stores, s::NARROW_STORES)
             | flag(self.maximal_reconvergence, s::MAXIMAL_RECONVERGENCE)
             | flag(self.shader_resource_min_lod, s::MIN_LOD)
             | flag(self.quad_control, s::QUAD_CONTROL)
@@ -193,6 +196,8 @@ pub(super) fn query(
         return Extras::default();
     }
     let has = |name: &CStr| available.iter().any(|a| name.to_string_lossy() == *a);
+    let mut narrow8 = vk::PhysicalDevice8BitStorageFeatures::default();
+    let mut narrow16 = vk::PhysicalDevice16BitStorageFeatures::default();
     let mut priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
     let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
@@ -218,6 +223,8 @@ pub(super) fn query(
     let debug_utils = instance_enabled.contains(&vk::EXT_DEBUG_UTILS_NAME);
     let maint_ok = has(vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME)
         && instance_enabled.contains(&vk::EXT_SURFACE_MAINTENANCE1_NAME);
+    link!(true, narrow8);
+    link!(true, narrow16);
     link!(has(vk::EXT_MEMORY_PRIORITY_NAME), priority);
     link!(
         has(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME) && has(vk::EXT_MEMORY_PRIORITY_NAME),
@@ -258,6 +265,7 @@ pub(super) fn query(
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     let on = |b: vk::Bool32| b == vk::TRUE;
     Extras {
+        narrow_stores: on(narrow8.storage_buffer8_bit_access) && on(narrow16.storage_buffer16_bit_access),
         shader_resource_min_lod: on(query.features.shader_resource_min_lod),
         memory_budget: has(vk::EXT_MEMORY_BUDGET_NAME),
         memory_priority: on(priority.memory_priority),
@@ -337,6 +345,7 @@ impl Extras {
 /// them stay valid while this value is neither moved nor dropped.
 #[derive(Default)]
 pub(super) struct Chain {
+    narrow16: vk::PhysicalDevice16BitStorageFeatures<'static>,
     priority: vk::PhysicalDeviceMemoryPriorityFeaturesEXT<'static>,
     pageable: vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT<'static>,
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
@@ -384,6 +393,8 @@ impl Chain {
         link!(o.fifo_latest_ready, latest);
         self.exec.pipeline_executable_info = vk::Bool32::from(o.shader_stats);
         link!(o.shader_stats, exec);
+        self.narrow16.storage_buffer16_bit_access = vk::Bool32::from(o.narrow_stores);
+        link!(o.narrow_stores, narrow16);
         self.reconv.shader_maximal_reconvergence = vk::Bool32::from(o.maximal_reconvergence || o.quad_control);
         self.quad.shader_quad_control = vk::Bool32::from(o.quad_control);
         self.deriv.compute_derivative_group_linear = vk::Bool32::from(o.compute_derivative_linear);

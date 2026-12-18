@@ -302,6 +302,8 @@ pub enum Capability {
     Int64Atomics = 12,
     Int16 = 22,
     Int8 = 39,
+    StorageBuffer16BitAccess = 4433,
+    StorageBuffer8BitAccess = 4448,
     MinLod = 42,
     ImageQuery = 50,
     DerivativeControl = 51,

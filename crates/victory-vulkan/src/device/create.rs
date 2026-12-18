@@ -289,12 +289,15 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     // the adapter reports its extension and its feature bit.
     let dynamic_offered = dynamic_state::query(instance, chosen.physical, &available);
     enabled.extend(dynamic_offered.extensions());
-    let extras_offered = extras::plan(
+    let offered = available_features(instance, chosen.physical);
+    let mut extras_offered = extras::plan(
         instance,
         chosen.physical,
         &available,
         enabled.contains(&ROBUSTNESS_2_NAME),
     );
+    // The 8-bit feature is part of the Vulkan 1.2 indexing chain below.
+    extras_offered.narrow_stores &= offered.descriptor_indexing;
     enabled.extend(extras_offered.extensions());
     // SAFETY: `chosen.physical` was enumerated from `instance`.
     let vendor_id = unsafe { instance.get_physical_device_properties(chosen.physical) }.vendor_id;
@@ -303,7 +306,6 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     enabled.extend(super::interlock::extension(&interlock_offered));
     let ngx_offered = ngx::query(instance, chosen.physical, vendor_id, &available);
     enabled.extend(ngx_offered.extensions());
-    let offered = available_features(instance, chosen.physical);
     // Ray tracing (`device/ray_tracing.rs`): each group only when the
     // adapter listed its extension *and* its feature bit came back.
     enabled.extend(offered.ray_tracing.extensions());
@@ -349,6 +351,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     // runtime-sized array of heap descriptors legal are required, not
     // optional.
     let mut indexing = vk::PhysicalDeviceVulkan12Features::default()
+        .storage_buffer8_bit_access(extras_offered.narrow_stores)
         .sampler_mirror_clamp_to_edge(offered.mirror_clamp)
         .sampler_filter_minmax(offered.filter_minmax);
     // `timelineSemaphore` is not a nicety here: `crate::sync::Timeline` is
