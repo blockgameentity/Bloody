@@ -26,6 +26,8 @@ pub(super) struct Side1 {
     notes: Vec<String>,
     /// Simulator steps per invocation (`ARCHDIFF_PRINT_STEPS=1` prints sum and busiest invocation).
     steps: Vec<u64>,
+    /// Calls executed by all invocations, by callee id.
+    callees: BTreeMap<u32, u64>,
 }
 
 /// `group`: the workgroup id to run in place of the seed's small one (a tile kernel's image
@@ -89,7 +91,13 @@ fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3
                 .collect()
         })
         .collect();
-    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps })
+    let mut callees = BTreeMap::new();
+    for per in &g.callees {
+        for (f, n) in per {
+            *callees.entry(*f).or_insert(0) += n;
+        }
+    }
+    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps, callees })
 }
 
 /// The simulator's scheduling unit: the console wave (`width`), or `ARCHDIFF_UNIT=<n>`
@@ -105,7 +113,15 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
     compare_sides(program, seed, host, set, [None, None])
 }
 
-fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<&[u8]>; 2]) -> WgVerdict {
+/// Instructions and calls one saved `module` executes on the seeded workgroup: `(steps summed over
+/// invocations, busiest invocation, calls by callee id)`.
+pub(super) fn run_stats(program: &NativeProgram, seed: u64, host: u32, module: &[u8]) -> Result<(u64, u64, BTreeMap<u32, u64>), String> {
+    silence_panics();
+    let s = simulate(program, seed, host, None, &|| {}, Some(module))?;
+    Ok((s.steps.iter().sum(), s.steps.iter().copied().max().unwrap_or(0), s.callees))
+}
+
+pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<&[u8]>; 2]) -> WgVerdict {
     silence_panics();
     let a = match simulate(program, seed, host, None, &|| set(false), modules[0]) {
         Ok(a) => a,

@@ -22,6 +22,8 @@ pub(crate) struct Inv {
     pub calls: Vec<(usize, u32, u32, u32)>,
     pub stores: HashMap<u32, u32>,
     pub steps: u64,
+    /// Calls executed, by callee id (`OpFunctionCall`).
+    pub callees: HashMap<u32, u64>,
     /// `OpSetMeshOutputsEXT` operands, the last one this invocation executed.
     pub mesh: Option<(u32, u32)>,
     pub emitted: Vec<HashMap<u32, Val>>,
@@ -120,6 +122,7 @@ impl Inv {
             calls: Vec::new(),
             stores: HashMap::new(),
             steps: 0,
+            callees: HashMap::new(),
             mesh: None,
             emitted: Vec::new(),
             index: 0,
@@ -219,6 +222,7 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
                 inv.vals.insert(p.insts[k].operands[1], v);
                 k += 1;
             }
+            *inv.callees.entry(o[2]).or_default() += 1;
             inv.calls.push((inv.pc, o[1], inv.prev, inv.current));
             inv.pc = k;
         }

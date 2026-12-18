@@ -66,6 +66,10 @@ mod tests_rt_header;
 mod tests_heat_haze;
 mod tests_hair_blur;
 mod tests_heat_haze_exec;
+#[cfg(test)]
+mod desc_census;
+#[cfg(test)]
+mod tests_desc_reuse;
 mod tests_first_lane_loop;
 mod tests_sgpr_uniform;
 mod tests_wave_branches;

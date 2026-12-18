@@ -460,6 +460,7 @@ fn assemble<'a>(
     crate::emitter::reg_opt::apply(&mut spirv);
     crate::emitter::mem2reg::apply(&mut spirv);
     crate::emitter::compute_opt::apply_post(emitter.stage(), &mut spirv);
+    crate::emitter::compute_opt::apply_calls(emitter.stage(), &mut spirv, &roles);
     if interlock {
         match crate::emitter::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,

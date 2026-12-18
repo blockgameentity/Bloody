@@ -6,7 +6,9 @@
 //!    algebraic identities, bool-int roundtrip elimination, pure value CSE (with
 //!    `NoContraction` isolation and `OpSwitch` support), trivial `OpPhi` collapse,
 //!    constant selection/`OpSwitch` pruning, and pure-DCE.
-//! 3. `inline_auto::pinned_ids`: keeps `ptr_check_search` `DontInline` for compute
+//! 3. [`super::compute_opt_calls`]: a second `gvn` numbering of the table helpers' calls after
+//!    the SSA pass has made their argument ids equal (removes dominated repeats only).
+//! 4. `inline_auto::pinned_ids`: keeps `ptr_check_search` `DontInline` for compute
 //!    shaders unless `VICTORY_GUARD_SPLIT_SEARCH=0`, avoiding huge loop/helper bloat.
 //!
 //! Default off (`VICTORY_COMPUTE_OPT` unset or `!= "1"`). Keyed in both
@@ -58,6 +60,16 @@ pub(crate) fn apply_lca(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
     }
     let orig = std::mem::take(spirv);
     *spirv = super::compute_opt_lca::run(orig, roles);
+}
+
+/// Numbers table-helper calls again once [`apply_post`] has unified their arguments
+/// ([`super::compute_opt_calls`]); compute modules, `VICTORY_COMPUTE_OPT=1`.
+pub(crate) fn apply_calls(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
+    if stage != Stage::Compute || !enabled() {
+        return;
+    }
+    let orig = std::mem::take(spirv);
+    *spirv = super::compute_opt_calls::run(orig, roles);
 }
 
 /// Runs post-`mem2reg` SSA folding, CSE, constant-branch pruning, and DCE for
