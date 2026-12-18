@@ -28,6 +28,9 @@ use super::Emitter;
 
 use self::find::replaceable;
 
+#[cfg(test)]
+mod tests;
+
 /// Whether the lift is on (default); tests may force it.
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
@@ -37,18 +40,44 @@ pub(crate) fn enabled() -> bool {
     !std::env::var_os("VICTORY_LIFT_UDIV").is_some_and(|v| v.is_empty() || v == "0")
 }
 
+/// Whether `r` is derived from `q` (`n - q * d`) when both outputs are needed (`VICTORY_LIFT_UDIV=mul`).
+fn derive_rem() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_force::get_derive_rem() {
+        return v;
+    }
+    std::env::var_os("VICTORY_LIFT_UDIV").is_some_and(|v| v == "mul")
+}
+
 #[cfg(test)]
 pub(crate) mod test_force {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU8, Ordering};
     static FORCE: AtomicU8 = AtomicU8::new(0);
+    thread_local! {
+        static LOCAL_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+        static DERIVE_REM: Cell<Option<bool>> = const { Cell::new(None) };
+    }
     pub fn set(v: Option<bool>) {
         FORCE.store(v.map_or(0, |b| 1 + u8::from(b)), Ordering::SeqCst);
     }
     pub fn get() -> Option<bool> {
+        if let Some(v) = LOCAL_FORCE.with(Cell::get) {
+            return Some(v);
+        }
         match FORCE.load(Ordering::SeqCst) {
             0 => None,
             v => Some(v == 2),
         }
+    }
+    pub(super) fn set_local(v: Option<bool>) {
+        LOCAL_FORCE.with(|c| c.set(v));
+    }
+    pub(super) fn set_derive_rem(v: Option<bool>) {
+        DERIVE_REM.with(|c| c.set(v));
+    }
+    pub(super) fn get_derive_rem() -> Option<bool> {
+        DERIVE_REM.with(Cell::get)
     }
 }
 
@@ -133,46 +162,85 @@ impl<'a> Emitter<'a> {
         let Some(Lift { n, d, q, r, keep_at }) = self.udiv.lifts.get(&site).copied() else {
             return false;
         };
+        if !q && !r {
+            self.udiv.temps.insert(site, (None, None));
+            return !keep_at;
+        }
         let (Some(n), Some(d)) = (self.udiv_arg(b, n), self.udiv_arg(b, d)) else {
             return self.udiv_failed();
         };
-        let (qv, rv) = self.udiv_lift(b, n, d);
-        let mut temp = |this: &mut Self, want: bool, v: Id| -> Option<Id> {
-            want.then(|| {
+        let (qv, rv) = self.udiv_lift(b, n, d, q, r);
+        if (q && qv.is_none()) || (r && rv.is_none()) {
+            return self.udiv_failed();
+        }
+        let mut temp = |this: &mut Self, v: Option<Id>| -> Option<Id> {
+            v.map(|v| {
                 let var = this.new_variable(b, this.types.i32_);
                 let v = b.bitcast(this.types.i32_, v);
                 b.store(var, v);
                 var
             })
         };
-        let tq = temp(self, q, qv);
-        let tr = temp(self, r, rv);
+        let tq = temp(self, qv);
+        let tr = temp(self, rv);
         self.udiv.temps.insert(site, (tq, tr));
         !keep_at
     }
 
-    /// `(n / d, n % d)` as AMD's sequence computes them, `u32` ids.
+    /// `(n / d, n % d)` as AMD's sequence computes them, `u32` ids, emitting
+    /// only the outputs actually needed (`want_q`, `want_r`).
     ///
     /// For `d = 0` the estimate is `0xffffffff` (`rcp(0) = inf`, saturated),
     /// so `q0 = mulhi(n, 0xffffffff)` is `n - 1` (0 for `n = 0`), the product
     /// `q0 * 0` is 0 and the remainder is `n`; both corrections see `0 <= n`
-    /// and add one: the quotient is `n + 1`, or 2 for `n = 0`, and the
-    /// remainder `n`.
-    fn udiv_lift(&mut self, b: &mut Builder, n: Id, d: Id) -> (Id, Id) {
+    /// and add one: the quotient is `n + 1` (wrapping), or 2 for `n = 0`, and
+    /// the remainder `n`.
+    ///
+    /// When both outputs are requested and `VICTORY_LIFT_UDIV=mul` is set, the
+    /// remainder is derived from the quotient (`n - q * d`) instead of a second
+    /// divide (`OpUMod`): for `d = 0`, `q * 0 == 0` so `n - 0 == n` without an
+    /// extra select.
+    fn udiv_lift(
+        &mut self,
+        b: &mut Builder,
+        n: Id,
+        d: Id,
+        want_q: bool,
+        want_r: bool,
+    ) -> (Option<Id>, Option<Id>) {
+        if !want_q && !want_r {
+            return (None, None);
+        }
         let (u, bl) = (self.types.u32_, self.types.bool_);
         let n = b.bitcast(u, n);
         let d = b.bitcast(u, d);
         let (zero, one) = (b.constant_u32(0), b.constant_u32(1));
         let d_zero = b.iequal(bl, d, zero);
         let safe = b.select(u, d_zero, one, d);
-        let q = b.udiv(u, n, safe);
-        let r = b.umod(u, n, safe);
-        let n_zero = b.iequal(bl, n, zero);
-        let np1 = b.iadd(u, n, one);
-        let two = b.constant_u32(2);
-        let q_at_zero = b.select(u, n_zero, two, np1);
-        let q = b.select(u, d_zero, q_at_zero, q);
-        let r = b.select(u, d_zero, n, r);
+        let q = if want_q {
+            let q_div = b.udiv(u, n, safe);
+            let n_zero = b.iequal(bl, n, zero);
+            let np1 = b.iadd(u, n, one);
+            let two = b.constant_u32(2);
+            let q_at_zero = b.select(u, n_zero, two, np1);
+            Some(b.select(u, d_zero, q_at_zero, q_div))
+        } else {
+            None
+        };
+        let r = if want_r {
+            Some(match q {
+                Some(qv) if derive_rem() => {
+                    let qd = b.imul(u, qv, d);
+                    b.isub(u, n, qd)
+                }
+                _ => {
+                    let r_mod = b.umod(u, n, safe);
+                    b.select(u, d_zero, n, r_mod)
+                }
+            })
+        } else {
+            None
+        };
         (q, r)
     }
 }
