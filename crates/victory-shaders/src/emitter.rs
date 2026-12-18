@@ -169,6 +169,7 @@ const KEYED: &[&str] = &[
     "VICTORY_TYPED_STORE_NARROW",
     // `1`: an XYZW typed store into an `R8_UINT` view encodes X only (`emitter/typed_format/r8_store.rs`).
     "VICTORY_TYPED_STORE_R8",
+    "VICTORY_TYPED_LOAD_R8",
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_HOIST",
