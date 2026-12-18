@@ -8,14 +8,42 @@
 //! costs that much per invocation (`ps_light_proxy_conservative`: 2 s for one
 //! draw, `target/loop/world-rel-167-ts`).
 //!
+//! A line keeps the driver's own `stats=` text and adds `stages=` (the exact
+//! `VkShaderStageFlags` of the executable, not a guess from its name) and the
+//! decoded counters `regs`, `binary_b`, `stack_b`, `local_b` (the NVIDIA offset
+//! removed), `scratch_b`, `shared_b`, `vgprs`, `sgprs`, `spilled_vgprs`,
+//! `spilled_sgprs`, each only when the driver gave it. `stack_b` > 0 means a
+//! call that was not inlined; `local_b` alone is not proof of a spill.
+//!
 //! A stats run makes whole pipelines (`VICTORY_GPL=0`): a pipeline linked from
 //! libraries reports its parts as they were compiled, if at all.
 
+mod summary;
+
 use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
 use crate::device::Device;
+use summary::{stage_names, Counters, Value};
+
+/// Pipelines whose statistics could not be read, or that listed none.
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// A pipeline that gave no statistics, told at the 1st, 2nd, 4th... miss so a
+/// run that wanted them says why `shader stats` lines are absent.
+fn missed(label: &str, why: &str) {
+    let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            pipeline = label,
+            why,
+            misses = n,
+            "shader stats unavailable"
+        );
+    }
+}
 
 /// The create flag that asks the driver to keep statistics, or none.
 pub fn flags(device: &Device) -> vk::PipelineCreateFlags {
@@ -30,17 +58,17 @@ pub fn flags(device: &Device) -> vk::PipelineCreateFlags {
     }
 }
 
-/// One statistic as text.
-fn append_value(out: &mut String, stat: &vk::PipelineExecutableStatisticKHR<'_>) {
+/// One statistic's value, by the format the driver named.
+fn value_of(stat: &vk::PipelineExecutableStatisticKHR<'_>) -> Value {
     // SAFETY: `format` names the union member the driver wrote.
     unsafe {
-        let _ = match stat.format {
-            vk::PipelineExecutableStatisticFormatKHR::BOOL32 => write!(out, "{}", stat.value.b32 != 0),
-            vk::PipelineExecutableStatisticFormatKHR::INT64 => write!(out, "{}", stat.value.i64),
-            vk::PipelineExecutableStatisticFormatKHR::UINT64 => write!(out, "{}", stat.value.u64),
-            vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => write!(out, "{:.2}", stat.value.f64),
-            _ => out.write_char('?'),
-        };
+        match stat.format {
+            vk::PipelineExecutableStatisticFormatKHR::BOOL32 => Value::Bool(stat.value.b32 != 0),
+            vk::PipelineExecutableStatisticFormatKHR::INT64 => Value::Int(stat.value.i64),
+            vk::PipelineExecutableStatisticFormatKHR::UINT64 => Value::Uint(stat.value.u64),
+            vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => Value::Float(stat.value.f64),
+            _ => Value::Unknown,
+        }
     }
 }
 
@@ -48,45 +76,72 @@ fn append_value(out: &mut String, stat: &vk::PipelineExecutableStatisticKHR<'_>)
 pub fn log(device: &Device, pipeline: vk::Pipeline, label: &str) {
     let Some(ext) = &device.executable_info else { return };
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
-    // SAFETY: a pipeline this device made with `CAPTURE_STATISTICS_KHR`.
-    // SAFETY: as above (the two-call form: the count, then the entries).
-    let Ok(count) = (unsafe { ext.get_pipeline_executable_properties_len(&info) }) else {
-        return;
+    // SAFETY: a pipeline this device made with `CAPTURE_STATISTICS_KHR`
+    // (the two-call form: the count, then the entries).
+    let count = match unsafe { ext.get_pipeline_executable_properties_len(&info) } {
+        Ok(0) => return missed(label, "the driver lists no executables"),
+        Ok(n) => n,
+        Err(_) => return missed(label, "executable count refused"),
     };
     let mut executables = vec![vk::PipelineExecutablePropertiesKHR::default(); count];
     // SAFETY: `executables` holds `count` default-initialised entries.
     if unsafe { ext.get_pipeline_executable_properties(&info, &mut executables) }.is_err() {
-        return;
+        return missed(label, "executable properties refused");
     }
     let mut stats = Vec::new();
     let mut list = String::new();
+    let mut values = Vec::new();
     for (index, exe) in executables.iter().enumerate() {
         let at = vk::PipelineExecutableInfoKHR::default()
             .pipeline(pipeline)
             .executable_index(index as u32);
         // SAFETY: as above, `index` is one the driver listed.
         let Ok(n) = (unsafe { ext.get_pipeline_executable_statistics_len(&at) }) else {
+            missed(label, "statistics count refused");
             continue;
         };
         stats.clear();
         stats.resize(n, vk::PipelineExecutableStatisticKHR::default());
         // SAFETY: `stats` holds `n` default-initialised entries.
         if unsafe { ext.get_pipeline_executable_statistics(&at, &mut stats) }.is_err() {
+            missed(label, "statistics refused");
             continue;
         }
         let name = exe.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
         list.clear();
+        values.clear();
         for stat in &stats {
             if !list.is_empty() {
                 list.push_str(", ");
             }
-            if let Ok(key) = stat.name_as_c_str() {
-                list.push_str(&key.to_string_lossy());
-            }
-            list.push('=');
-            append_value(&mut list, stat);
+            let key = stat
+                .name_as_c_str()
+                .map(|k| k.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let value = value_of(stat);
+            let _ = write!(list, "{key}={value}");
+            values.push((key, value));
         }
-        tracing::info!(pipeline = label, executable = %name, stats = %list, exec_index = index, subgroup = exe.subgroup_size, "shader stats");
+        let c = Counters::from_stats(values.iter().map(|(k, v)| (k.as_str(), *v)));
+        tracing::info!(
+            pipeline = label,
+            executable = %name,
+            stats = %list,
+            exec_index = index,
+            subgroup = exe.subgroup_size,
+            stages = %stage_names(exe.stages.as_raw()),
+            regs = c.regs,
+            binary_b = c.binary,
+            stack_b = c.stack,
+            local_b = c.local,
+            scratch_b = c.scratch,
+            shared_b = c.shared,
+            vgprs = c.vgprs,
+            sgprs = c.sgprs,
+            spilled_vgprs = c.spilled_vgprs,
+            spilled_sgprs = c.spilled_sgprs,
+            "shader stats"
+        );
         dump_representations(ext, pipeline, index as u32, &name, label);
     }
 }
