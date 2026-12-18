@@ -45,6 +45,39 @@ pub(crate) fn released(at: u64) {
     }
 }
 
+static ANON_WRITABLE: RwLock<Reservations> = RwLock::new(Reservations::new());
+static ANON_LIVE: AtomicU64 = AtomicU64::new(0);
+static ANON_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Records an anonymous `VirtualAlloc` arena backed by a sparse `memfd` (`VICTORY_ANON_MEMFD`)
+/// so `vram_tiles` treats its tiles as GPU-writable (`PROT_NONE` + readback on CPU access/eviction).
+pub(crate) fn note_anon_memfd(at: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let mut a = ANON_WRITABLE.write();
+    a.add(at, size);
+    ANON_SEEN.fetch_add(1, Relaxed);
+    ANON_LIVE.store(a.bytes(), Relaxed);
+}
+
+/// Removes an `anon_memfd` arena on `XMemVirtualFree(MEM_RELEASE)`.
+pub(crate) fn forget_anon_memfd(at: u64) {
+    if ANON_LIVE.load(Relaxed) == 0 {
+        return;
+    }
+    let mut a = ANON_WRITABLE.write();
+    if a.remove(at) {
+        ANON_LIVE.store(a.bytes(), Relaxed);
+    }
+}
+
+/// Whether `address` lies in a GPU-writable region (either the title's alias pool or an
+/// `anon_memfd`-backed `VirtualAlloc` arena).
+pub(crate) fn is_gpu_writable(address: u64) -> bool {
+    contains(address) || (ANON_LIVE.load(Relaxed) != 0 && ANON_WRITABLE.read().contains(address, 0))
+}
+
 /// Whether `address` lies in the alias pool. Lock-free `false` while no pool is known.
 pub(crate) fn contains(address: u64) -> bool {
     LIVE.load(Relaxed) != 0 && POOL.read().contains(address, 0)
@@ -72,9 +105,23 @@ mod tests {
         crate::counters::memory::released(pool);
         assert!(!super::contains(pool + 0x10));
     }
+
+    #[test]
+    fn anon_memfd_ranges_mark_gpu_writable_without_polluting_alias_pool() {
+        let _serial = crate::test_serial::lock();
+        let base = 0x73_4000_0000u64;
+        super::note_anon_memfd(base, 16 << 20);
+        assert!(!super::contains(base + 0x1000));
+        assert!(super::is_gpu_writable(base + 0x1000));
+        assert!(!super::is_gpu_writable(base + (16 << 20)));
+        super::forget_anon_memfd(base);
+        assert!(!super::is_gpu_writable(base + 0x1000));
+    }
 }
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.pool.reservations_seen".into(), SEEN.load(Relaxed)));
     out.push(("devmem.pool.reserved_bytes".into(), LIVE.load(Relaxed)));
+    out.push(("devmem.anon_memfd.arenas_seen".into(), ANON_SEEN.load(Relaxed)));
+    out.push(("devmem.anon_memfd.live_bytes".into(), ANON_LIVE.load(Relaxed)));
 }

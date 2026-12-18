@@ -91,7 +91,9 @@ fn on(get: &dyn Fn(&str) -> Option<String>, key: &str) -> bool {
 /// The run's configuration, or why the pool stays on the host. `uma`: `None` = no device;
 /// `device_local`: the largest DEVICE_LOCAL heap in bytes.
 pub fn configure(get: &dyn Fn(&str) -> Option<String>, uma: Option<bool>, device_local: u64) -> Result<Config, Off> {
-    let tiles_on = on(get, "VICTORY_VRAM_TILES") || on(get, "VICTORY_VRAM_TILES_FAST");
+    let tiles_on = on(get, "VICTORY_VRAM_TILES")
+        || on(get, "VICTORY_VRAM_TILES_FAST")
+        || on(get, "VICTORY_SPARSE_DIRECT");
     if parse_switch(get("VICTORY_VRAM_POOL").as_deref()) == Switch::Off && !tiles_on {
         return Err(Off::Switch);
     }

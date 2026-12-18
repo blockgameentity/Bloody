@@ -60,10 +60,13 @@ fn keep_out_of_tiles(addr: u64, span: u64) {
     if !victory_vulkan::sparse_window::tiles_requested() || span == 0 {
         return;
     }
+    let Some((lo, len)) = interior_tile_range(addr, span) else {
+        return;
+    };
     thread_local! {
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
-    let key = vram_tiles::host_pages(addr, span);
+    let key = vram_tiles::host_pages(lo, len);
     let fresh = SEEN.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() >= 16384 {
@@ -72,8 +75,18 @@ fn keep_out_of_tiles(addr: u64, span: u64) {
         s.insert(key)
     });
     if fresh {
-        vram_tiles::exclude_host_range(addr, span);
+        vram_tiles::exclude_host_range(lo, len);
     }
+}
+
+/// Strictly interior whole 64 KiB pages wholly owned by `[addr, addr + span)`.
+/// Partial head/tail boundary pages may be shared with neighboring compute buffers.
+fn interior_tile_range(addr: u64, span: u64) -> Option<(u64, u64)> {
+    const G: u64 = victory_devmem::GRANULE;
+    let end = addr.checked_add(span)?;
+    let lo = addr.checked_next_multiple_of(G)?;
+    let hi = end & !(G - 1);
+    (hi > lo).then_some((lo, hi - lo))
 }
 
 #[cfg(test)]

@@ -45,44 +45,45 @@ pub type Memory = vk::DeviceMemory;
 use crate::device::{Device, SparseCaps};
 use crate::sync::Timeline;
 
-/// Whether `VICTORY_VRAM_TILES_FAST=1` is on (opt-in fast path for 64 KiB tile-backed sparse VRAM).
-pub fn tiles_fast_requested() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_VRAM_TILES_FAST").is_some_and(|v| !v.is_empty() && v != "0")
-    })
+fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Whether `VICTORY_VRAM_TILES=1` (or `VICTORY_VRAM_TILES_FAST=1`) is on (64 KiB `(backing, page_idx)` tile-backed VRAM).
+/// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the `[0, 512 GiB)` window.
+pub fn direct_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_on("VICTORY_SPARSE_DIRECT"))
+}
+
+/// Whether `VICTORY_VRAM_TILES=1`, `VICTORY_VRAM_TILES_FAST=1`, or `VICTORY_SPARSE_DIRECT=1`
+/// is on (64 KiB `(backing, page_idx)` tile-backed VRAM).
 pub fn tiles_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        tiles_fast_requested()
-            || std::env::var_os("VICTORY_VRAM_TILES").is_some_and(|v| !v.is_empty() && v != "0")
+        env_on("VICTORY_VRAM_TILES") || env_on("VICTORY_VRAM_TILES_FAST") || direct_requested()
+    })
+}
+
+/// Whether the fast/cooldown tile path is active (default ON whenever `tiles_requested()`,
+/// opt-out via `VICTORY_VRAM_TILES_FAST=0`).
+pub fn tiles_fast_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        tiles_requested() && !std::env::var_os("VICTORY_VRAM_TILES_FAST").is_some_and(|v| v == "0")
     })
 }
 
 /// `VICTORY_VRAM_SPARSE=1`: the VRAM pool's chunks are bound into the window at their title address.
 pub fn vram_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_VRAM_SPARSE").is_some_and(|v| !v.is_empty() && v != "0")
-    })
+    *ON.get_or_init(|| env_on("VICTORY_VRAM_SPARSE"))
 }
 
-/// Whether the sparse window is requested (`VICTORY_SPARSE_WINDOW`, `VICTORY_VRAM_SPARSE`, or `VICTORY_VRAM_TILES`).
+/// Whether the sparse window is requested (`VICTORY_SPARSE_WINDOW`, `VICTORY_VRAM_SPARSE`,
+/// `VICTORY_VRAM_TILES`, or `VICTORY_SPARSE_DIRECT`).
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_SPARSE_WINDOW").is_some_and(|v| !v.is_empty() && v != "0")
-            || vram_requested()
-            || tiles_requested()
-    })
-}
-
-/// Whether `VICTORY_SPARSE_DIRECT` asks for shader addresses folded into the `[0, 512 GiB)` window.
-pub fn direct_requested() -> bool {
-    requested() && std::env::var_os("VICTORY_SPARSE_DIRECT").is_some_and(|v| !v.is_empty() && v != "0")
+    *ON.get_or_init(|| env_on("VICTORY_SPARSE_WINDOW") || vram_requested() || tiles_requested())
 }
 
 /// Whether sparse window is requested and `caps` + `family` support sparse buffer binding on queue `index`.
@@ -126,6 +127,7 @@ pub fn set_queue(queue: vk::Queue) {
 
 struct Window {
     geometry: Geometry,
+    pad_bytes: u64,
     buffer: vk::Buffer,
     base: u64,
     /// The sparse buffer's `memoryTypeBits`: memory of another type is refused ([`plan::type_ok`]).
@@ -289,6 +291,7 @@ fn create(device: &Device) -> Option<Window> {
     );
     Some(Window {
         geometry: Geometry { origin, size, page },
+        pad_bytes: pad,
         buffer,
         base,
         type_bits: req.memory_type_bits,
@@ -317,6 +320,13 @@ pub fn init(device: &Device) -> Result<u64, String> {
             "VICTORY_SPARSE_DIRECT folds into {} bytes, the window is {}",
             victory_shader::emit::SPARSE_WINDOW_BYTES,
             w.geometry.size
+        ));
+    }
+    if direct_requested() && w.pad_bytes < victory_shader::emit::SPARSE_PAD_BYTES {
+        return Err(format!(
+            "VICTORY_SPARSE_DIRECT needs {} bytes of tail pad past 512 GiB, adapter only allowed {}",
+            victory_shader::emit::SPARSE_PAD_BYTES,
+            w.pad_bytes
         ));
     }
     Ok(w.base)

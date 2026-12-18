@@ -11,6 +11,8 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
+mod anon_memfd;
+#[cfg(target_os = "linux")]
 pub(super) mod decommit;
 #[cfg(target_os = "linux")]
 mod placeholder;
@@ -234,6 +236,21 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             placeholder::Replaced::NotPlaceholder => {}
         }
     }
+    #[cfg(target_os = "linux")]
+    let want_anon_memfd = anon_memfd::enabled()
+        && anon_memfd::eligible(
+            address.is_null(),
+            commits,
+            protection_bits,
+            state == State::Placeholder,
+            size,
+        );
+    #[cfg(target_os = "linux")]
+    let size = if want_anon_memfd {
+        size.next_multiple_of(GRANULARITY)
+    } else {
+        size
+    };
     // SAFETY: a mapping request with a null fd, which `MAP_ANONYMOUS` allows.
     // With no address asked for, the base lands on the 64 KiB granularity the
     // console guarantees (see [`GRANULARITY`]).
@@ -294,7 +311,14 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         );
         return std::ptr::null_mut();
     }
-    hugepages(mapped, size, commits);
+    #[cfg(target_os = "linux")]
+    let backed_by_memfd = want_anon_memfd
+        && unsafe { anon_memfd::attach(mapped, size, protection_bits, commits) };
+    #[cfg(not(target_os = "linux"))]
+    let backed_by_memfd = false;
+    if !backed_by_memfd {
+        hugepages(mapped, size, commits);
+    }
     if !commits && size >= (1 << 30) {
         tracing::info!(
             at = format_args!("{mapped:p}"),
@@ -436,6 +460,7 @@ pub unsafe extern "win64" fn XMemVirtualFree(
     #[cfg(target_os = "linux")]
     if let Some(mapping) = &removed {
         super::readable::backed(addr, mapping.size);
+        anon_memfd::on_release(addr, mapping.size);
     }
     victory_gpu::counters::memory::released(address as u64);
     match removed {

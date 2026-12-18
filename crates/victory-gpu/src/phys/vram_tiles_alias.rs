@@ -29,13 +29,13 @@ impl AliasProtect for Host {
 pub(in super::super) fn arm_and_bind(reg: &mut TileRegistry<Arc<TileState>>, added: &[(PageKey, u64)]) {
     let added: Vec<(PageKey, u64, bool)> = added
         .iter()
-        .map(|&(key, va)| (key, va, crate::devmem::pool::contains(va)))
+        .map(|&(key, va)| (key, va, crate::devmem::pool::is_gpu_writable(va)))
         .collect();
     let kept = arm_aliases(reg, &added, &Host);
     let mut binds = Vec::with_capacity(kept.len());
     for (key, va) in kept {
         let Some(tile) = reg.get(key).map(|e| &e.tile) else { continue };
-        if crate::devmem::pool::contains(va) {
+        if crate::devmem::pool::is_gpu_writable(va) {
             tile.gpu_writable.store(true, SeqCst);
         }
         binds.push((va, GRANULE, tile.slot.memory, Some(tile.slot.memory_type), tile.slot.memory_offset));

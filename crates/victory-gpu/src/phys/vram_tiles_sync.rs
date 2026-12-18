@@ -316,6 +316,26 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
     }
 }
 
+/// Evicts `gpu_writable` tiles safely under budget pressure: one shared GPU wait,
+/// readback to each tile's memfd, unbind + unprotect + lease retirement, without
+/// permanently banning the evicted keys from future re-promotion.
+pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
+    let mut done = 0usize;
+    for &key in keys {
+        if demote_key_waited(key, false, false, &mut batch) {
+            done += 1;
+        }
+    }
+    if let Some(ranges) = batch.retired.filter(|r| !r.is_empty()) {
+        crate::list::heap_roots::on_imports_retired(&ranges);
+    }
+    done
+}
+
 /// Demotes `key` back to host memory under `tile.gate` -> `REG` lock ordering.
 fn demote_key(key: PageKey, mark_host: bool, cooldown: bool) -> bool {
     demote_key_waited(key, mark_host, cooldown, &mut DemoteBatch { waited: false, retired: None })
@@ -358,7 +378,7 @@ fn demote_key_waited(key: PageKey, mark_host: bool, cooldown: bool, batch: &mut 
             return true;
         }
         if !restored && (tile.gpu_writable.load(SeqCst) || e.prot_none
-            || e.aliases.iter().any(|&va| crate::devmem::pool::contains(va))) {
+            || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va))) {
             drop(reg);
             if !batch.waited {
                 Mover.wait_gpu();

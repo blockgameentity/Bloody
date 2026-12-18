@@ -474,7 +474,7 @@ pub unsafe extern "win64" fn ReadFile(
         return 0;
     }
     let offset = overlapped_offset(overlapped);
-    let got = with_file(handle, |file| {
+    let mut got = with_file(handle, |file| {
         // SAFETY: a descriptor this module opened, and the title's buffer of
         // `count` writable bytes.
         unsafe {
@@ -484,6 +484,29 @@ pub unsafe extern "win64" fn ReadFile(
             }
         }
     });
+    if matches!(got, Some(n) if n < 0)
+        && count > 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT)
+    {
+        // A VRAM-backed tile may be `PROT_NONE` or `PROT_READ`; bounce through a
+        // host buffer so the copy triggers our user-space `SIGSEGV` fault handler.
+        let mut bounce = vec![0u8; count as usize];
+        got = with_file(handle, |file| {
+            // SAFETY: valid owned fd and `bounce` buffer of `count` bytes.
+            unsafe {
+                match offset {
+                    Some(off) => libc::pread(file.fd, bounce.as_mut_ptr().cast(), count as usize, off),
+                    None => libc::read(file.fd, bounce.as_mut_ptr().cast(), count as usize),
+                }
+            }
+        });
+        if let Some(n) = got
+            && n > 0
+        {
+            // SAFETY: title provided `count` writable bytes; `n <= count`.
+            unsafe { std::ptr::copy_nonoverlapping(bounce.as_ptr(), buffer, n as usize) };
+        }
+    }
     match got {
         Some(n) if n >= 0 => {
             if !read.is_null() {
@@ -525,7 +548,7 @@ pub unsafe extern "win64" fn WriteFile(
         return 0;
     }
     let offset = overlapped_offset(overlapped);
-    let put = with_file(handle, |file| {
+    let mut put = with_file(handle, |file| {
         // SAFETY: a descriptor this module opened, and the title's buffer of
         // `count` readable bytes.
         unsafe {
@@ -535,6 +558,24 @@ pub unsafe extern "win64" fn WriteFile(
             }
         }
     });
+    if matches!(put, Some(n) if n < 0)
+        && count > 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT)
+    {
+        let mut bounce = vec![0u8; count as usize];
+        // SAFETY: title provided `count` readable bytes; reading here triggers
+        // user-space `SIGSEGV` readback if the pages are `PROT_NONE`.
+        unsafe { std::ptr::copy_nonoverlapping(buffer, bounce.as_mut_ptr(), count as usize) };
+        put = with_file(handle, |file| {
+            // SAFETY: valid owned fd and `bounce` buffer of `count` bytes.
+            unsafe {
+                match offset {
+                    Some(off) => libc::pwrite(file.fd, bounce.as_ptr().cast(), count as usize, off),
+                    None => libc::write(file.fd, bounce.as_ptr().cast(), count as usize),
+                }
+            }
+        });
+    }
     match put {
         Some(n) if n >= 0 => {
             if !written.is_null() {

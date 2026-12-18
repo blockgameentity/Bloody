@@ -216,6 +216,16 @@ pub fn devmem_fault_ctx(address: u64, rip: u64, rsp: u64, write: bool) -> bool {
     devmem::fault_ctx(address, rip, rsp, write)
 }
 
+/// Records an `anon_memfd`-backed `XMemVirtualAlloc` arena as GPU-writable for `vram_tiles`.
+pub fn note_anon_memfd(at: u64, size: u64) {
+    devmem::pool::note_anon_memfd(at, size);
+}
+
+/// Forgets an `anon_memfd`-backed `XMemVirtualAlloc` arena on release.
+pub fn forget_anon_memfd(at: u64) {
+    devmem::pool::forget_anon_memfd(at);
+}
+
 /// Every unit test takes this lock: the crate has process-wide state (import table, retire queue, heap scan counters,
 /// root caches) take this lock: nextest gives each test its own process, but a single-process run
 /// (`scripts/wintest`, `cargo test`) runs them on threads of one.

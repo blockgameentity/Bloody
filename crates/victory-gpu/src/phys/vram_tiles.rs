@@ -398,9 +398,11 @@ fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
 }
 
 static MIXED: AtomicU64 = AtomicU64::new(0);
+static GAP_PROMOTED: AtomicU64 = AtomicU64::new(0);
 
-/// Keep a mixed view together in host memory if even the joined device range
-/// is too short. Both wholly tiled and wholly host views stay on their fast path.
+/// Keep a mixed view whole: first try eagerly promoting the missing gap pages into VRAM tiles so
+/// a partial overlap promotes rather than demoting live tiles. Only fall back to host exclusion if
+/// the view remains mixed after promotion.
 pub(crate) fn keep_whole(start: u64, len: u64) {
     if !whole_views() || len == 0 || len > MAX_ENSURE_SPAN || LIVE.load(Relaxed) == 0 {
         return;
@@ -409,6 +411,15 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
         || crate::resource::device_room(start).is_some_and(|room| room >= len)
     {
         return;
+    }
+    if !promotion_off() && !promote::enabled() {
+        batch::ensure_span(start, len);
+        if !mixed(&PUBLISHED.load(), start, len)
+            || crate::resource::device_room(start).is_some_and(|room| room >= len)
+        {
+            GAP_PROMOTED.fetch_add(1, Relaxed);
+            return;
+        }
     }
     MIXED.fetch_add(1, Relaxed);
     exclude_host_range(start, len);
@@ -491,6 +502,7 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
     out.push(("vram_tiles.mixed_views".into(), MIXED.load(Relaxed)));
+    out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));

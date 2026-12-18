@@ -239,17 +239,13 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                     all_valid = false;
                     break;
                 }
-                if crate::devmem::pool::contains(v_va) {
+                if crate::devmem::pool::is_gpu_writable(v_va) {
                     prot_none = true;
                 }
                 alias_vas.push(va_p);
             }
             if !all_valid || !alias_vas.contains(&va) {
-                if fast {
-                    reg.mark_view_rejected(key);
-                } else {
-                    reg.mark_host(key);
-                }
+                reg.mark_view_rejected(key);
                 va += GRANULE;
                 continue;
             }
@@ -513,7 +509,7 @@ pub(super) fn evict_coldest(count: usize) {
         let Some(e) = reg.get(key) else { continue };
         let tile = e.tile.clone();
         let Some(_gate) = tile.gate.try_lock() else { continue };
-        if e.aliases.iter().any(|&va| crate::devmem::pool::contains(va)) {
+        if e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va)) {
             tile.gpu_writable.store(true, SeqCst);
             continue;
         }
@@ -542,6 +538,13 @@ pub(super) fn evict_coldest(count: usize) {
     } else {
         Vec::new()
     };
+    let clean_evicted = retired.len();
+    let writable_keys = if clean_evicted < count {
+        let need = count - clean_evicted;
+        reg.coldest_n(need, &|t| t.ready.is_ready() && t.gpu_writable.load(SeqCst))
+    } else {
+        Vec::new()
+    };
     if !retired.is_empty() {
         publish(&reg);
     }
@@ -552,8 +555,12 @@ pub(super) fn evict_coldest(count: usize) {
             crate::list::heap_roots::on_import_retired(va, va + l);
         }
     }
-    EVICTED.fetch_add(retired.len() as u64, Relaxed);
+    EVICTED.fetch_add(clean_evicted as u64, Relaxed);
     for lease in retired {
         crate::remap::retire(Box::new(lease));
+    }
+    if !writable_keys.is_empty() {
+        let writable_evicted = super::sync::evict_writable_keys(&writable_keys);
+        EVICTED.fetch_add(writable_evicted as u64, Relaxed);
     }
 }
