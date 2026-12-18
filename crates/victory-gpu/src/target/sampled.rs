@@ -56,7 +56,7 @@ pub(crate) fn sampled_view(
             }
             continue;
         }
-        match prep::claim(key) {
+        match prep::claim_after_miss(key, || TARGETS.contains(key)) {
             prep::Claim::Waited => continue,
             prep::Claim::Mine(_held) => return make(device, resource, first, plane, view_dxgi, shape),
             prep::Claim::Unclaimed => return make(device, resource, first, plane, view_dxgi, shape),

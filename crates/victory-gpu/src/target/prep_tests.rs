@@ -159,3 +159,27 @@ fn one_changed_byte_makes_a_prepared_image_stale() {
         bytes[at] ^= 1;
     }
 }
+
+#[test]
+fn finished_between_miss_and_claim_retries_without_owning_the_image() {
+    use super::{CLAIMS, Claim, claim_after_miss};
+    if !super::claims_on() {
+        return;
+    }
+    let images = Images::default();
+    let key = std::ptr::from_ref(&images) as usize;
+    assert!(!images.lock().contains_key(&key));
+    assert!(make(&CLAIMS, &images, key, Duration::ZERO));
+    let claim = claim_after_miss(key, || {
+        assert!(CLAIMS.try_claim(key).is_none(), "must recheck under the claim");
+        images.lock().contains_key(&key)
+    });
+    assert!(matches!(claim, Claim::Waited));
+    assert!(CLAIMS.try_claim(key).is_some(), "retry released the claim");
+
+    // Retirement before retry must allow a new maker to take ownership.
+    images.lock().remove(&key);
+    let next = claim_after_miss(key, || images.lock().contains_key(&key));
+    assert!(matches!(next, Claim::Mine(_)));
+    assert!(CLAIMS.try_claim(key).is_none());
+}

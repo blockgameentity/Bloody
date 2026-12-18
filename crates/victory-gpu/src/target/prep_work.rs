@@ -35,6 +35,7 @@ pub(in crate::target) struct Counters {
     pub(in crate::target) waits: AtomicU64,
     pub(in crate::target) wait_us: AtomicU64,
     pub(in crate::target) wait_expired: AtomicU64,
+    pub(in crate::target) claim_found_made: AtomicU64,
 }
 
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -58,6 +59,7 @@ pub(in crate::target) static C: Counters = Counters {
     waits: ZERO,
     wait_us: ZERO,
     wait_expired: ZERO,
+    claim_found_made: ZERO,
 };
 
 /// One more `n`, and the microseconds since `since` into `us`.
@@ -88,6 +90,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("waits", &c.waits),
         ("wait_us", &c.wait_us),
         ("wait_expired", &c.wait_expired),
+        ("claim_found_made", &c.claim_found_made),
     ] {
         out.push((format!("tex_prep.{name}"), v.load(Relaxed)));
     }

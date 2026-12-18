@@ -18,7 +18,7 @@
 //! * **Claims.** Whoever makes a committed texture's image (worker or stamp)
 //!   holds a claim on the resource from before the image is in `TARGETS` until
 //!   its upload is issued. `sampled_view` waits for another thread's claim
-//!   (bounded by `VICTORY_TEX_PREP_WAIT_MS`, default 2000; past it, it goes on
+//!   (bounded by `VICTORY_TEX_PREP_WAIT_MS`, default 100; past it, it goes on
 //!   as before this module and counts `tex_prep.wait_expired`) and looks again,
 //!   so no caller gets an image still being made. A released resource marks its
 //!   key dying first and waits for a worker's claim, so a worker never reads a
@@ -385,6 +385,19 @@ pub(crate) fn dead(key: usize) {
 mod work;
 pub(crate) use work::wrote;
 use work::{C, count};
+
+/// A maker can finish between the sampled-view miss and our claim. Retry
+/// through settle and cached_view in that case, preserving the upload's
+/// physical key and layout. The retry must release our claim first.
+pub(super) fn claim_after_miss(key: usize, present: impl FnOnce() -> bool) -> Claim {
+    match claim(key) {
+        Claim::Mine(_held) if present() => {
+            C.claim_found_made.fetch_add(1, Relaxed);
+            Claim::Waited
+        }
+        other => other,
+    }
+}
 
 #[cfg(test)]
 #[path = "prep_tests.rs"]
