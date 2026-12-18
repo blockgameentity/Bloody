@@ -383,6 +383,19 @@ fn top_drops(b: &Book) {
     tracing::warn!(top = ?lines, "taint: the 20 most dropped compute pipelines (pending compile, or skipped by policy as marked)");
 }
 
+fn indirect_spans(
+    address: u64,
+    stride: u32,
+    max: u32,
+    counter: Option<u64>,
+) -> ([(u64, u64); 2], usize) {
+    let bytes = u64::from(stride) * u64::from(max.max(1));
+    match counter {
+        Some(c) => ([(address, bytes), (c, 4)], 2),
+        None => ([(address, bytes), (0, 0)], 1),
+    }
+}
+
 /// An indirect call of `kind` (0 draw, 1 indexed, 2/105 dispatch, 10 mesh)
 /// reads `stride * max` bytes at `address` and a count word at `counter`.
 /// Returns `true` when it must not be recorded.
@@ -398,18 +411,16 @@ pub(crate) fn skip_indirect(
         return false;
     }
     let frame = crate::frame::current();
-    let mut spans = vec![(address, u64::from(stride) * u64::from(max.max(1)))];
-    if let Some(c) = counter {
-        spans.push((c, 4));
-    }
+    let (span_buf, span_len) = indirect_spans(address, stride, max, counter);
+    let spans = &span_buf[..span_len];
     let (hit, wild) = {
         let mut b = book().lock();
-        match b.hit(frame, &spans) {
+        match b.hit(frame, spans) {
             Some(h) => (h, false),
             None => match b.wild_hit(frame, kind) {
                 Some(p) => (book::Hit { producer: p, start: 0, end: 0 }, true),
                 None => {
-                    match b.extra_hit(frame, &spans) {
+                    match b.extra_hit(frame, spans) {
                         Some(Extra::RootInputs) => WOULD_INPUT.fetch_add(1, Relaxed),
                         Some(Extra::Policy) => WOULD_POLICY.fetch_add(1, Relaxed),
                         None => 0,

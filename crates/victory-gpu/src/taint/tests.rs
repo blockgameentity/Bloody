@@ -217,3 +217,21 @@ fn atomic_writers_are_found_in_the_native_program() {
     assert!(!super::accumulates(&read("cc155dd9f54e09fe")));
     assert!(!super::accumulates(&read("994d219facaf0ec0")));
 }
+
+#[test]
+fn indirect_spans_cover_single_arg_and_optional_counter() {
+    let _serial = crate::test_serial::lock();
+    let (buf, len) = indirect_spans(0x2000, 16, 0, None);
+    assert_eq!(&buf[..len], &[(0x2000, 16)]);
+
+    let (buf2, len2) = indirect_spans(0x2000, 16, 4, Some(0x5000));
+    assert_eq!(&buf2[..len2], &[(0x2000, 64), (0x5000, 4)]);
+
+    let mut b = Book::default();
+    b.add(10, "cull", &[(0x5000, 4)]);
+    b.add_extra(10, "bvh", Extra::Policy, &[(0x3000, 64)]);
+    assert!(b.hit(10, &buf[..len]).is_none());
+    assert_eq!(b.hit(10, &buf2[..len2]).map(|h| h.producer), Some("cull".into()));
+    let (buf3, len3) = indirect_spans(0x3010, 16, 1, None);
+    assert_eq!(b.extra_hit(10, &buf3[..len3]), Some(Extra::Policy));
+}
