@@ -235,6 +235,16 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     PUBLISHED.load().device_room(address)
 }
 
+/// Check a stamped view against a single tile snapshot without promoting it.
+pub(crate) fn covers_view(address: u64, device: u64, bytes: u64) -> bool {
+    if !enabled() || device == 0 || bytes == 0 {
+        return false;
+    }
+    let snap = PUBLISHED.load();
+    snap.device_address(address) == Some(device)
+        && snap.device_room(address).is_some_and(|room| room >= bytes)
+}
+
 /// O(log N) window BDA lookup without allocating/promoting.
 pub(crate) fn device_address_of(address: u64) -> Option<u64> {
     if !enabled() {

@@ -217,6 +217,12 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             if let Some(r) = room {
                 let _ = write!(line, " room={r}");
             }
+            if let Some(h) = host {
+                let bytes = full.unwrap_or(u64::from(w[3]));
+                let pool = crate::devmem::pool::contains_range(h, bytes);
+                let tiled = crate::phys::vram_tiles::covers_view(h, dev, bytes);
+                let _ = write!(line, " host={h:#x} pool={pool} tiled={tiled}");
+            }
             if full.is_some_and(|f| u64::from(w[3]) < f) {
                 line.push_str(" SHORT");
             }
