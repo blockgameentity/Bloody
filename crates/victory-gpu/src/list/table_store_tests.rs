@@ -1,136 +1,357 @@
-use super::super::table_shared::{counts_for_tests as counts, ensure, Entry, Tex};
+//! Store-only tests of [`super`] (no root tables are stamped here): the seqlock under contention, the zeroed slot
+//! array, the map shards' counts and the eviction ghost.
+
+use std::sync::atomic::AtomicBool;
+
+use super::super::table_shared::{Entry, Tex};
 use super::*;
-use crate::descriptor::View;
 
-/// `n` tables of `slots` constant views, 32-byte aligned, each followed by a
-/// zero slot and a stop word.
-struct Tables {
-    mem: Vec<[u32; 8]>,
-    slots: usize,
+/// An entry every field of which follows from `(table, ver)`, so a read that mixes two versions is visible.
+fn entry_of(table: u64, ver: u64, n: usize) -> (Entry, u64) {
+    let e = Entry {
+        hash: table ^ ver.rotate_left(17),
+        len: ver as u16,
+        max: (ver >> 3) as u16,
+        meaning_gen: ver * 3,
+        frame: ver,
+        tex: (0..n)
+            .map(|k| Tex {
+                key: (table as usize) ^ (ver as usize) ^ k,
+                epoch: ver as u32 ^ k as u32,
+                volatile: (ver + k as u64) & 1 == 0,
+            })
+            .collect(),
+    };
+    (e, ver * 7)
 }
 
-impl Tables {
-    fn new(n: usize, slots: usize) -> Self {
-        let stride = slots + 2;
-        let t = Tables { mem: vec![[0u32; 8]; n * stride + 2], slots };
-        for k in 0..n {
-            for i in 0..slots {
-                crate::descriptor::test_record(t.slot(k, i), View::Constant(0x100 * (i as u64 + 1), 0x40 + i as u32));
-            }
-            t.word(k, slots + 1)[0] = 0x3f80_0000;
-        }
-        t
-    }
-    fn table(&self, k: usize) -> u64 {
-        ((self.mem.as_ptr() as u64 + 31) & !31) + (k * (self.slots + 2) * 32) as u64
-    }
-    fn slot(&self, k: usize, i: usize) -> u64 {
-        self.table(k) + i as u64 * 32
-    }
-    fn word(&self, k: usize, i: usize) -> &mut [u32; 8] {
-        // SAFETY: inside `mem`.
-        unsafe { &mut *(self.slot(k, i) as *mut [u32; 8]) }
-    }
+/// Panics unless `e` is exactly the entry `entry_of` makes for `(table, e.frame)` with `e.tex.len()` textures.
+fn assert_whole(table: u64, e: &Entry, fill_gen: u64) {
+    let (want, want_fill) = entry_of(table, e.frame, e.tex.len());
+    assert_eq!(
+        (e.hash, e.len, e.max, e.meaning_gen, fill_gen),
+        (want.hash, want.len, want.max, want.meaning_gen, want_fill),
+        "torn entry for {table:#x} ver {}",
+        e.frame
+    );
+    assert!(
+        e.tex
+            .iter()
+            .zip(want.tex.iter())
+            .all(|(a, b)| (a.key, a.epoch, a.volatile) == (b.key, b.epoch, b.volatile)),
+        "torn textures for {table:#x} ver {}",
+        e.frame
+    );
 }
 
-fn delta(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
+fn same_set(first: u64, n: usize) -> Vec<u64> {
+    let set = set_index(first);
+    (0u64..)
+        .map(|k| first + k * 0x20)
+        .filter(|&t| set_index(t) == set)
+        .take(n)
+        .collect()
 }
 
-/// Write inside the table restamps; a write beside it hits; a whole-space
-/// bump misses once; many threads binding the same tables all hit.
+fn same_shard(first: u64, shard_of: usize, n: usize) -> Vec<u64> {
+    (0u64..)
+        .map(|k| first + k * 0x20)
+        .filter(|&t| shard(t) == shard_of)
+        .take(n)
+        .collect()
+}
+
+fn big(n: usize) -> Entry {
+    entry_of(0x1000, 5, n).0
+}
+
+/// More tables than ways fight for one set while readers check every entry they get and refresh or drop what
+/// they read: no read mixes two writes, and a stale home never breaks the entry that replaced it.
 #[test]
-fn store_invalidates_precisely_and_survives_threads() {
+fn reads_under_contention_are_never_torn() {
     let _serial = crate::test_serial::lock();
     clear();
-    let t = Tables::new(64, 6);
-    for k in 0..64 {
-        ensure(t.table(k));
-    }
-    t.word(3, 2)[3] = 0;
-    let c = counts();
-    for k in 0..64 {
-        ensure(t.table(k));
-    }
-    assert_eq!(delta(c, counts()), [63, 0, 1, 0]);
-    assert_ne!(t.word(3, 2)[3], 0, "restamped");
-    super::super::table_cache::bump_range(t.table(9), t.table(9) + 64);
-    let c = counts();
-    ensure(t.table(3));
-    assert_eq!(delta(c, counts()), [1, 0, 0, 0]);
-    super::super::table_cache::bump_generation();
-    let c = counts();
-    for k in 0..64 {
-        ensure(t.table(k));
-    }
-    assert_eq!(delta(c, counts()), [0, 0, 0, 64]);
-    let c = counts();
+    let tables = same_set(0x7e00_0000_0000, 7);
+    let stop = AtomicBool::new(false);
+    let seen = AtomicU64::new(0);
     std::thread::scope(|s| {
-        for _ in 0..5 {
-            s.spawn(|| {
-                for _ in 0..50 {
-                    for k in 0..64 {
-                        ensure(t.table(k));
+        let writers: Vec<_> = (0..2u64)
+            .map(|w| {
+                let tables = &tables;
+                s.spawn(move || {
+                    for ver in 1..=6000u64 {
+                        let t = tables[((ver + w * 3) % tables.len() as u64) as usize];
+                        let (e, fg) = entry_of(
+                            t,
+                            ver + w * 1_000_000,
+                            (ver % 9) as usize % (INLINE_TEX + 1),
+                        );
+                        put_with_fill(t, e, fg);
+                    }
+                })
+            })
+            .collect();
+        for r in 0..2usize {
+            let (tables, stop, seen) = (&tables, &stop, &seen);
+            s.spawn(move || {
+                let mut i = r;
+                while !stop.load(Relaxed) {
+                    let t = tables[i % tables.len()];
+                    i += 1;
+                    if let Some((e, fg, home)) = get_with_fill(t) {
+                        assert_whole(t, &e, fg);
+                        seen.fetch_add(1, Relaxed);
+                        match i % 3 {
+                            0 => refresh(t, home, &e),
+                            1 => remove(t, home),
+                            _ => {}
+                        }
                     }
                 }
             });
         }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Relaxed);
     });
-    assert_eq!(delta(c, counts())[0], 5 * 50 * 64);
-}
-
-/// An entry with more textures than a slot holds lives in the map; a stale
-/// home never clobbers a newer entry.
-#[test]
-fn store_big_entries_and_stale_homes() {
-    let _serial = crate::test_serial::lock();
-    clear();
-    let big = |n: usize| Entry {
-        hash: 7,
-        len: 3,
-        max: 9,
-        meaning_gen: 5,
-        frame: 2,
-        tex: (0..n).map(|i| Tex { key: 0x1000 * (i + 1), epoch: i as u32, volatile: i % 2 == 0 }).collect(),
-    };
-    for n in [0usize, 3, INLINE_TEX, INLINE_TEX + 5] {
-        put(0x7000_0000, big(n));
-        let (e, home) = get(0x7000_0000).expect("stored");
-        assert_eq!((e.hash, e.len, e.max, e.meaning_gen, e.frame, e.tex.len()), (7, 3, 9, 5, 2, n));
-        assert!(e.tex.iter().enumerate().all(|(i, t)| t.key == 0x1000 * (i + 1) && t.epoch == i as u32 && t.volatile == (i % 2 == 0)));
-        let mut f = e.clone();
-        f.frame = 9;
-        refresh(0x7000_0000, home, &f);
-        let (e, home) = get(0x7000_0000).unwrap();
-        assert_eq!(e.frame, 9);
-        remove(0x7000_0000, home);
-        assert!(get(0x7000_0000).is_none());
-    }
-    put(0x7100_0000, big(1));
-    let (_, old) = get(0x7100_0000).unwrap();
-    put(0x7100_0000, big(2));
-    remove(0x7100_0000, old);
-    assert_eq!(get(0x7100_0000).unwrap().0.tex.len(), 2);
-}
-
-/// One frame's worth of root tables (b17: ~8.5k published per frame) all survive in the store until the
-/// next frame; the old 2^14 direct-mapped array lost ~20-40 % of them to collisions.
-#[test]
-fn a_frames_tables_mostly_stay_in_the_store() {
-    let _serial = crate::test_serial::lock();
-    clear();
-    let e = || Entry { hash: 1, len: 4, max: 8, meaning_gen: 0, frame: 1, tex: Default::default() };
-    let tables: Vec<u64> = (0..8500u64).map(|k| 0x7f00_0000_0000 + k * 0x340 + 0x20).collect();
+    assert!(seen.load(Relaxed) > 0, "the readers never caught an entry");
     for &t in &tables {
-        put(t, e());
+        if let Some((e, fg, _)) = get_with_fill(t) {
+            assert_whole(t, &e, fg);
+        }
     }
-    let kept = tables.iter().filter(|&&t| get(t).is_some()).count();
-    let floor = if log2_slots() >= 17 { 8000 } else { 0 };
-    assert!(kept >= floor, "kept {kept} of {}", tables.len());
-    // An eviction is counted.
+}
+
+/// The slot array comes from zeroed pages: such a slot must read as empty in every field and work as a slot.
+#[test]
+fn zeroed_slots_are_empty_slots() {
+    let z = zeroed_slots(256);
+    let r = Slot::new();
+    for s in z.iter().chain([&r]) {
+        let all = [
+            &s.table,
+            &s.hash,
+            &s.fill_gen,
+            &s.meta,
+            &s.meaning_gen,
+            &s.frame,
+        ];
+        assert!(
+            all.iter().all(|a| a.load(Relaxed) == 0)
+                && s.tex.iter().all(|a| a.load(Relaxed) == 0)
+                && s.seq.load(Relaxed) == 0
+        );
+    }
+    assert_eq!(z.len(), 256);
+    assert_eq!(
+        std::ptr::from_ref(&z[1]) as usize - std::ptr::from_ref(&z[0]) as usize,
+        std::mem::size_of::<Slot>()
+    );
+    assert_eq!(
+        std::ptr::from_ref(&z[0]) as usize % 64,
+        0,
+        "cache-line aligned"
+    );
+    let (e, fg) = entry_of(0x7d00_0000_0020, 11, 5);
+    let k = z[200].lock().expect("a zeroed slot locks");
+    z[200].write(0x7d00_0000_0020, &e, fg);
+    z[200].unlock(k);
+    assert_eq!(
+        (
+            z[200].table.load(Relaxed),
+            z[200].fill_gen.load(Relaxed),
+            z[200].seq.load(Relaxed)
+        ),
+        (0x7d00_0000_0020, fg, 2)
+    );
+    assert!(z[200].lock().is_some() && z[201].lock().is_some());
+}
+
+/// A lock taken at a sequence the slot has moved past fails, so a stale `Home` changes nothing.
+#[test]
+fn a_stale_sequence_cannot_take_a_slot() {
+    let z = zeroed_slots(256);
+    let s = &z[0];
+    let k = s.lock().unwrap();
+    assert!(s.lock().is_none(), "held");
+    assert!(
+        !s.try_lock_at(k),
+        "held, even for the sequence it was taken at"
+    );
+    s.unlock(k);
+    assert!(!s.try_lock_at(k), "moved on");
+    assert!(s.try_lock_at(k.wrapping_add(2)));
+}
+
+/// Putting a table again overwrites its own way: one copy, no eviction, however many empty ways remain.
+#[test]
+fn a_table_put_twice_keeps_one_way() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let t = 0x7c00_0000_0040;
     let before = EVICTED.load(Relaxed);
-    let i = index(tables[0]);
-    let other = (1u64..).map(|k| tables[0] + k * 0x20).find(|&t| index(t) == i).unwrap();
-    put(other, e());
+    for ver in 1..=5u64 {
+        let (e, fg) = entry_of(t, ver, 2);
+        put_with_fill(t, e, fg);
+    }
+    assert_eq!(EVICTED.load(Relaxed), before);
+    let base = set_index(t) * WAYS;
+    assert_eq!(
+        slots()[base..base + WAYS]
+            .iter()
+            .filter(|s| s.table.load(Relaxed) == t)
+            .count(),
+        1
+    );
+    let (e, fg, _) = get_with_fill(t).unwrap();
+    assert_whole(t, &e, fg);
+    assert_eq!(e.frame, 5);
+}
+
+/// An entry moving between slot and map (its textures grow past a slot, then shrink) is found once, in its
+/// newest form, and a removed map entry is gone.
+#[test]
+fn an_entry_moves_between_slot_and_map() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let t = 0x7b00_0000_0020;
+    for n in [2usize, INLINE_TEX + 3, 4, INLINE_TEX + 1] {
+        let (e, fg) = entry_of(t, n as u64 + 100, n);
+        put_with_fill(t, e, fg);
+        let (e, fg, home) = get_with_fill(t).expect("stored");
+        assert_whole(t, &e, fg);
+        assert_eq!(e.tex.len(), n);
+        assert_eq!(matches!(home, Home::Map), n > INLINE_TEX, "n={n}");
+    }
+    let (_, _, home) = get_with_fill(t).unwrap();
+    remove(t, home);
+    assert!(get_with_fill(t).is_none());
+}
+
+/// The shard counts follow the maps (insert, overwrite, remove, start over) and gate their locks.
+#[test]
+fn map_shard_counts_follow_the_maps() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let len = |t: u64| SHARD_LEN[shard(t)].load(Relaxed);
+    let a = same_shard(0x7a00_0000_0020, 2, 2);
+    let other = same_shard(0x7a10_0000_0020, 5, 3);
+    assert_eq!((len(a[0]), len(other[0])), (0, 0));
+    assert!(get_with_fill(a[0]).is_none(), "an empty shard has nothing");
+    for &t in &a {
+        put_with_fill(t, big(INLINE_TEX + 2), 9);
+    }
+    put_with_fill(a[0], big(INLINE_TEX + 4), 10);
+    assert_eq!(
+        (len(a[0]), len(other[0])),
+        (2, 0),
+        "an overwrite is not a second entry"
+    );
+    let hits = MAP_HITS.load(Relaxed);
+    let (e, fg, home) = get_with_fill(a[0]).expect("in its shard");
+    assert_eq!((e.tex.len(), fg), (INLINE_TEX + 4, 10));
+    assert_eq!(MAP_HITS.load(Relaxed), hits + 1);
+    assert!(
+        other.iter().all(|&t| get_with_fill(t).is_none()),
+        "another shard's entries do not answer"
+    );
+    remove(a[0], home);
+    assert_eq!(len(a[0]), 1);
+    remove(a[0], home);
+    assert_eq!(len(a[0]), 1, "removing twice counts once");
+    assert!(get_with_fill(a[0]).is_none() && get_with_fill(a[1]).is_some());
+    let fields = {
+        let mut out = Vec::new();
+        super::fields(&mut out);
+        out
+    };
+    assert_eq!(
+        fields
+            .iter()
+            .find(|(k, _)| k == "table_store.in_maps")
+            .map(|f| f.1),
+        Some(1)
+    );
+}
+
+/// A shard that fills up starts over (counted), keeps its newest entry and a count that matches it.
+#[test]
+fn a_full_map_shard_starts_over() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let tables = same_shard(0x7900_0000_0020, 6, MAP_MOST + 2);
+    let cleared = MAP_CLEARED.load(Relaxed);
+    for &t in &tables[..MAP_MOST] {
+        put_with_fill(t, big(INLINE_TEX + 1), 1);
+    }
+    assert_eq!(SHARD_LEN[6].load(Relaxed) as usize, MAP_MOST);
+    assert_eq!(MAP_CLEARED.load(Relaxed), cleared);
+    put_with_fill(tables[MAP_MOST], big(INLINE_TEX + 1), 1);
+    assert_eq!(MAP_CLEARED.load(Relaxed), cleared + 1);
+    assert_eq!(SHARD_LEN[6].load(Relaxed), 1);
+    assert!(get_with_fill(tables[0]).is_none() && get_with_fill(tables[MAP_MOST]).is_some());
+    put_with_fill(tables[MAP_MOST + 1], big(INLINE_TEX + 1), 1);
+    assert_eq!(SHARD_LEN[6].load(Relaxed), 2);
+}
+
+/// With every way of a set holding a different table the next put takes the oldest frame, and a refreshed entry is
+/// younger than one that was not.
+#[test]
+fn the_oldest_frame_is_evicted_and_refresh_makes_one_younger() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let ts = same_set(0x7800_0000_0020, 6);
+    let put_at = |t: u64, frame: u64| {
+        let (mut e, fg) = entry_of(t, frame, 1);
+        e.frame = frame;
+        put_with_fill(t, e, fg);
+    };
+    for (&t, frame) in ts[..4].iter().zip([30u64, 10, 20, 40]) {
+        put_at(t, frame);
+    }
+    let (mut e, _, home) = get_with_fill(ts[1]).unwrap();
+    e.frame = 50;
+    refresh(ts[1], home, &e);
+    let before = EVICTED.load(Relaxed);
+    put_at(ts[4], 60);
     assert_eq!(EVICTED.load(Relaxed), before + 1);
+    assert!(
+        get_with_fill(ts[2]).is_none(),
+        "frame 20 was the oldest after the refresh moved frame 10 to 50"
+    );
+    assert!(
+        [ts[0], ts[1], ts[3], ts[4]]
+            .iter()
+            .all(|&x| get_with_fill(x).is_some())
+    );
+    put_at(ts[5], 60);
+    assert!(get_with_fill(ts[0]).is_none(), "frame 30 is next");
+}
+
+/// The ghost remembers evicted tables once: a second ask is no longer a return, a table never inserted is not
+/// one (a Bloom set may say yes to a stranger now and then, never no to an inserted table).
+#[test]
+fn the_ghost_counts_each_return_once() {
+    let g = Ghost::new();
+    let evicted: Vec<u64> = (0..500u64).map(|k| 0x7700_0000_0000 + k * 0x340).collect();
+    let strangers: Vec<u64> = (0..500u64).map(|k| 0x6600_0000_0000 + k * 0x220).collect();
+    for &t in &evicted {
+        g.insert(t);
+    }
+    assert!(
+        strangers.iter().filter(|&&t| g.take(t)).count() <= 2,
+        "500 evictions in 2^25 bits"
+    );
+    assert!(
+        evicted.iter().all(|&t| g.take(t)),
+        "every evicted table is remembered"
+    );
+    assert!(
+        evicted.iter().all(|&t| !g.take(t)),
+        "and forgotten once it came back"
+    );
+    g.insert(evicted[0]);
+    g.insert(evicted[0]);
+    assert!(g.take(evicted[0]) && !g.take(evicted[0]));
 }

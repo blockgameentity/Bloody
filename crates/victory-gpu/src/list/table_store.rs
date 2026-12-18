@@ -8,7 +8,7 @@
 //! hit). Writers take an empty, matching, or oldest-frame slot in the 4-way set
 //! by making the sequence odd with a compare-exchange.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*, fence};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -27,11 +27,57 @@ fn log2_slots() -> u32 {
 /// Slots replaced by another table, and map shards started over.
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 static MAP_CLEARED: AtomicU64 = AtomicU64::new(0);
+/// Lookups answered by a map shard (a clone of the entry, a heap copy when it spilled).
+static MAP_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("table_store.slots".to_owned(), 1u64 << log2_slots()));
     out.push(("table_store.evicted".to_owned(), EVICTED.load(Relaxed)));
     out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.load(Relaxed)));
+    out.push(("table_store.map_hit".to_owned(), MAP_HITS.load(Relaxed)));
+    out.push(("table_store.in_maps".to_owned(), SHARD_LEN.iter().map(|n| u64::from(n.load(Relaxed))).sum()));
+    if ghost().is_some() {
+        out.push(("table_store.ghost_set".to_owned(), GHOST_SET.load(Relaxed)));
+        out.push(("table_store.ghost_hit".to_owned(), GHOST_HIT.load(Relaxed)));
+    }
+}
+
+/// `VICTORY_TABLE_STORE_GHOST=1` (diagnostic, off): remembers, in a 4 MiB Bloom bit set, every table whose slot
+/// another table took, and counts the misses that ask for one of them again (`ghost_hit`, over `ghost_set` evictions).
+/// A `ghost_hit` near zero says the evicted entries were dead (the address space moved on: more slots would buy
+/// nothing); near `ghost_set` says capacity or the replacement choice costs a restamp each. One false yes per
+/// ~100 misses is the filter's own noise.
+const GHOST_BITS_LOG2: u32 = 25;
+static GHOST_SET: AtomicU64 = AtomicU64::new(0);
+static GHOST_HIT: AtomicU64 = AtomicU64::new(0);
+
+struct Ghost(Box<[AtomicU64]>);
+
+impl Ghost {
+    fn new() -> Ghost {
+        Ghost((0..1usize << (GHOST_BITS_LOG2 - 6)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn pos(table: u64) -> (usize, u64) {
+        let bit = ((table >> 5).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) >> (64 - GHOST_BITS_LOG2)) as usize;
+        (bit >> 6, 1u64 << (bit & 63))
+    }
+
+    fn insert(&self, table: u64) {
+        let (w, m) = Ghost::pos(table);
+        self.0[w].fetch_or(m, Relaxed);
+    }
+
+    /// Whether `table` was inserted and not taken since; takes it.
+    fn take(&self, table: u64) -> bool {
+        let (w, m) = Ghost::pos(table);
+        self.0[w].load(Relaxed) & m != 0 && self.0[w].fetch_and(!m, Relaxed) & m != 0
+    }
+}
+
+fn ghost() -> Option<&'static Ghost> {
+    static G: std::sync::OnceLock<Option<Ghost>> = std::sync::OnceLock::new();
+    G.get_or_init(|| std::env::var("VICTORY_TABLE_STORE_GHOST").is_ok_and(|v| v.trim() == "1").then(Ghost::new)).as_ref()
 }
 /// Textures a slot holds.
 pub(super) const INLINE_TEX: usize = 8;
@@ -54,6 +100,9 @@ struct Slot {
 }
 
 impl Slot {
+    /// The empty slot. Every field is zero and [`zeroed_slots`] relies on it: a field that starts non-zero must
+    /// be given its value there too (the `zeroed_slots_are_empty_slots` test reads every field).
+    #[cfg(test)]
     const fn new() -> Slot {
         Slot {
             seq: AtomicU32::new(0),
@@ -80,10 +129,21 @@ impl Slot {
         }
     }
 
+    /// Takes the slot if its sequence is still the even `s` (what a reader saw).
+    fn try_lock_at(&self, s: u32) -> bool {
+        let taken = self.seq.compare_exchange(s, s.wrapping_add(1), Acquire, Relaxed).is_ok();
+        if taken {
+            // The field stores that follow must not become visible before the odd sequence does: an Acquire
+            // compare-exchange alone lets them pass it on a weakly ordered host (free on x86).
+            fence(Release);
+        }
+        taken
+    }
+
     /// Takes the slot if nobody holds it; returns the sequence to release with.
     fn lock(&self) -> Option<u32> {
         let s = self.seq.load(Relaxed);
-        (s & 1 == 0 && self.seq.compare_exchange(s, s.wrapping_add(1), Acquire, Relaxed).is_ok()).then_some(s)
+        (s & 1 == 0 && self.try_lock_at(s)).then_some(s)
     }
 
     fn unlock(&self, s: u32) {
@@ -94,7 +154,22 @@ impl Slot {
 static SLOT_ARRAY: std::sync::OnceLock<Box<[Slot]>> = std::sync::OnceLock::new();
 
 fn slots() -> &'static [Slot] {
-    SLOT_ARRAY.get_or_init(|| (0..1usize << log2_slots()).map(|_| Slot::new()).collect())
+    SLOT_ARRAY.get_or_init(|| zeroed_slots(1usize << log2_slots()))
+}
+
+/// `n` empty slots from the allocator's zeroed pages. Building them one by one wrote all 96 MiB at the first
+/// `ensure` while every other title thread waited on this `OnceLock`; zeroed pages cost nothing until a slot is used.
+fn zeroed_slots(n: usize) -> Box<[Slot]> {
+    let layout = std::alloc::Layout::array::<Slot>(n).expect("slot array layout");
+    // SAFETY: `n >= 1` so the layout is not zero-sized; the block comes from the global allocator with the layout
+    // `Box<[Slot]>` frees it with; all-zero bytes are a valid `Slot` (atomic integers that start at 0, tested).
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout).cast::<Slot>();
+        if p.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n))
+    }
 }
 
 fn set_index(table: u64) -> usize {
@@ -104,11 +179,20 @@ fn set_index(table: u64) -> usize {
 }
 
 static MAPS: [Mutex<Option<FxHashMap<u64, (Entry, u64)>>>; MAP_SHARDS] = [const { Mutex::new(None) }; MAP_SHARDS];
-/// Entries living in the maps (a lookup that misses its slot asks the maps only when nonzero).
-static IN_MAPS: AtomicU64 = AtomicU64::new(0);
+/// Entries living in each map shard, stored under the shard's lock (a lookup that misses its slots takes the lock
+/// of its own shard only when that shard is not empty).
+static SHARD_LEN: [AtomicU32; MAP_SHARDS] = [const { AtomicU32::new(0) }; MAP_SHARDS];
+
+fn shard(table: u64) -> usize {
+    ((table >> 5).wrapping_mul(0x9E37_79B1) >> 7) as usize % MAP_SHARDS
+}
 
 fn map(table: u64) -> &'static Mutex<Option<FxHashMap<u64, (Entry, u64)>>> {
-    &MAPS[((table >> 5).wrapping_mul(0x9E37_79B1) >> 7) as usize % MAP_SHARDS]
+    &MAPS[shard(table)]
+}
+
+fn publish_len(table: u64, m: &FxHashMap<u64, (Entry, u64)>) {
+    SHARD_LEN[shard(table)].store(m.len() as u32, Relaxed);
 }
 
 /// Where an entry was read from (to refresh or drop exactly that one).
@@ -142,14 +226,23 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
                 let v = s.tex[2 * k + 1].load(Relaxed);
                 e.tex.push(Tex { key: s.tex[2 * k].load(Relaxed) as usize, epoch: v as u32, volatile: v >> 32 != 0 });
             }
-            std::sync::atomic::fence(Acquire);
+            fence(Acquire);
             if s.seq.load(Relaxed) == s1 {
                 return Some((e, fill_gen, Home::Slot(i, s1)));
             }
         }
     }
-    if IN_MAPS.load(Relaxed) != 0 {
-        return map(table).lock().as_ref()?.get(&table).map(|(e, fg)| (e.clone(), *fg, Home::Map));
+    if SHARD_LEN[shard(table)].load(Relaxed) != 0 {
+        let found = map(table).lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| (e.clone(), *fg, Home::Map));
+        if found.is_some() {
+            MAP_HITS.fetch_add(1, Relaxed);
+            return found;
+        }
+    }
+    if let Some(g) = ghost()
+        && g.take(table)
+    {
+        GHOST_HIT.fetch_add(1, Relaxed);
     }
     None
 }
@@ -166,7 +259,7 @@ pub(super) fn refresh(table: u64, home: Home, e: &Entry) {
     match home {
         Home::Slot(i, s1) => {
             let s = &slots()[i];
-            if s.seq.compare_exchange(s1, s1.wrapping_add(1), Acquire, Relaxed).is_ok() {
+            if s.try_lock_at(s1) {
                 s.meaning_gen.store(e.meaning_gen, Relaxed);
                 s.frame.store(e.frame, Relaxed);
                 s.unlock(s1);
@@ -186,16 +279,16 @@ pub(super) fn remove(table: u64, home: Home) {
     match home {
         Home::Slot(i, s1) => {
             let s = &slots()[i];
-            if s.seq.compare_exchange(s1, s1.wrapping_add(1), Acquire, Relaxed).is_ok() {
+            if s.try_lock_at(s1) {
                 s.table.store(0, Relaxed);
                 s.unlock(s1);
             }
         }
         Home::Map => {
-            if let Some(m) = map(table).lock().as_mut() {
-                if m.remove(&table).is_some() {
-                    IN_MAPS.fetch_sub(1, Relaxed);
-                }
+            if let Some(m) = map(table).lock().as_mut()
+                && m.remove(&table).is_some()
+            {
+                publish_len(table, m);
             }
         }
     }
@@ -221,13 +314,11 @@ pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
         let mut g = map(table).lock();
         let m = g.get_or_insert_with(FxHashMap::default);
         if m.len() >= MAP_MOST {
-            IN_MAPS.fetch_sub(m.len() as u64, Relaxed);
             MAP_CLEARED.fetch_add(1, Relaxed);
             m.clear();
         }
-        if m.insert(table, (e, fill_gen)).is_none() {
-            IN_MAPS.fetch_add(1, Relaxed);
-        }
+        m.insert(table, (e, fill_gen));
+        publish_len(table, m);
         return;
     }
     let mut victim: Option<(usize, u64)> = None;
@@ -255,6 +346,10 @@ pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
             let was = s.table.load(Relaxed);
             if was != 0 && was != table {
                 EVICTED.fetch_add(1, Relaxed);
+                if let Some(g) = ghost() {
+                    g.insert(was);
+                    GHOST_SET.fetch_add(1, Relaxed);
+                }
             }
             s.write(table, &e, fill_gen);
             s.unlock(k);
@@ -277,10 +372,10 @@ pub(super) fn clear() {
             s.unlock(k);
         }
     }
-    for m in &MAPS {
+    for (m, n) in MAPS.iter().zip(&SHARD_LEN) {
         *m.lock() = None;
+        n.store(0, Relaxed);
     }
-    IN_MAPS.store(0, Relaxed);
 }
 
 #[cfg(test)]
@@ -419,3 +514,7 @@ mod tests {
         assert!(colliding[1..].iter().all(|&t| get(t).is_some()));
     }
 }
+
+#[cfg(test)]
+#[path = "table_store_tests.rs"]
+mod store_tests;
