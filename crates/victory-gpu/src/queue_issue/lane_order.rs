@@ -10,44 +10,17 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 /// A turn waited for longer than this is reported, once per acquisition.
 const SLOW_TURN: Duration = Duration::from_secs(2);
 
-/// A thread as a report names it: its handle (name, `ThreadId`) and, where the
-/// host has one, the OS id that stack dumps and `/proc` show.
-#[derive(Clone, Debug)]
-struct Who {
-    thread: Thread,
-    os_tid: Option<i32>,
-}
-
-impl Who {
-    fn current() -> Self {
-        #[cfg(target_os = "linux")]
-        let os_tid = {
-            thread_local! {
-                // SAFETY: `gettid` takes no arguments and cannot fail.
-                static TID: i32 = unsafe { libc::gettid() };
-            }
-            Some(TID.with(|t| *t))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let os_tid = None;
-        Self {
-            thread: std::thread::current(),
-            os_tid,
-        }
-    }
-}
-
 /// What a slow acquisition saw when its time ran out.
 #[derive(Clone, Debug)]
 struct Stall {
     lane: &'static str,
     waiter_ticket: u64,
-    waiter: Who,
+    waiter: Thread,
     waited: Duration,
     holder_ticket: u64,
     /// The holder and how long it has had the turn; `None` while the ticket's
     /// thread has not woken to take it.
-    holder: Option<(Who, Duration)>,
+    holder: Option<(Thread, Duration)>,
 }
 
 impl Stall {
@@ -67,7 +40,7 @@ impl Stall {
 
 struct State {
     active: u64,
-    holder: Option<(Who, Instant)>,
+    holder: Option<(Thread, Instant)>,
 }
 
 /// Per-lane FIFO submission turn: preserves strict `k -> k+1` order across
@@ -99,7 +72,7 @@ impl LaneOrder {
     /// [`Self::acquire`], with `report` called once if the turn takes `slow`.
     fn acquire_reporting(&self, slow: Duration, report: impl FnOnce(&Stall)) -> TurnGuard<'_> {
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
-        let me = Who::current();
+        let me = std::thread::current();
         let mut state = self.state.lock();
         if state.active != ticket {
             let began = Instant::now();

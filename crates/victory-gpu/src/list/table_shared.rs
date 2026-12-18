@@ -282,14 +282,25 @@ pub(crate) fn ensure(table: u64) {
         UNCACHED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let fill_gen = match (fg_before, wg_before) {
-        (Some(fg), Some(wb))
-            if super::table_fill::fill_gen_at(table) == Some(fg)
-                && super::table_cache::write_gen_for(table, eff_max * 32) == wb =>
+    let fill_gen = if let (Some(fg), Some(wb)) = (fg_before, wg_before) {
+        // Never sample the cached generation *after* verifying the stamp.
+        // A concurrent write could then certify an old stamp with its new
+        // generation. Check the full scanned bound last, including on an
+        // early stop, and don't cache a hash of raced contents either.
+        let digest = if scanned.len == eff_max {
+            wb
+        } else {
+            super::table_cache::write_gen_for(table, scanned.len * 32)
+        };
+        if scanned.len > eff_max || super::table_fill::fill_gen_at(table) != Some(fg)
+            || super::table_cache::write_gen_for(table, eff_max * 32) != wb
         {
-            (fg << 32) | u64::from(super::table_cache::write_gen_for(table, scanned.len * 32))
+            UNCACHED.fetch_add(1, Ordering::Relaxed);
+            return;
         }
-        _ => 0,
+        (fg << 32) | u64::from(digest)
+    } else {
+        0
     };
     let hash = if fill_gen != 0 { 0 } else { content_hash(table, scanned.len) };
     let entry = Entry {
@@ -344,6 +355,15 @@ mod fill_gen_tests {
         super::super::table_cache::bump_range(table + 0x8000, table + 0x8020);
         ensure(table);
         assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits0 + 1);
+
+        // A sibling table on the same page only invalidates coarse tracking.
+        let hits = FILL_HITS.load(Ordering::Relaxed);
+        let misses = MISS_CONTENT.load(Ordering::Relaxed);
+        super::super::table_cache::bump_range(table + 0x200, table + 0x220);
+        ensure(table);
+        let fine = std::env::var_os("VICTORY_TABLE_WRITE_FINE").is_some_and(|v| v == "1");
+        assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits + u64::from(fine));
+        assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), misses + u64::from(!fine));
 
         // New fill_count note invalidates via fill_gen change.
         super::super::table_fill::note_count(table, 4);

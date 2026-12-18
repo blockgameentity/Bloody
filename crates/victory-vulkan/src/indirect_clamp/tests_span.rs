@@ -468,7 +468,7 @@ fn precise_differential_planner_handles_repeated_writes_directs_and_overlapping_
 
     // Deterministic randomized differential suite across repeated writes, directs, heaps, barriers, and overlaps.
     for seed in 1u64..=16 {
-        let mut rng = seed * 0x1234_5678_9abc_def1;
+        let mut rng = seed.wrapping_mul(0x1234_5678_9abc_def1);
         let mut cmds = Vec::new();
         for _ in 0..140 {
             let roll = next_u64(&mut rng) % 100;

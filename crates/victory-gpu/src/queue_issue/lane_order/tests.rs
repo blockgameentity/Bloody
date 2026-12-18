@@ -109,10 +109,10 @@ fn a_slow_turn_reports_holder_and_waiter_then_keeps_its_place() {
     assert_eq!(waiter.join().unwrap(), 1);
     assert!(stall.waited >= Duration::from_millis(20));
     assert_eq!((stall.holder_ticket, stall.waiter_ticket), (0, 1));
-    assert_eq!(stall.waiter.thread.name(), Some("turn-waiter"));
+    assert_eq!(stall.waiter.name(), Some("turn-waiter"));
     let (held_by, _) = stall.holder.unwrap();
-    assert_eq!(held_by.thread.name(), Some("turn-holder"));
-    assert_ne!(held_by.thread.id(), stall.waiter.thread.id());
+    assert_eq!(held_by.name(), Some("turn-holder"));
+    assert_ne!(held_by.id(), stall.waiter.id());
 }
 
 #[test]
