@@ -24,10 +24,10 @@ const SPARSE_WINDOW_TOP: u64 = 1u64 << 39;
 
 /// Upper bound for uncommitted reservations so multi-GiB placeholder/tiled
 /// arenas (`3.3 GiB`, `6.09 GiB`, `24 GiB`) do not bloat `Books::shown`.
-const MAX_RESERVE_BYTES: usize = 1usize << 30;
+const MAX_RESERVE_BYTES: usize = 3usize << 30;
 
-/// Upper bound for explicitly committed arenas.
-const MAX_COMMIT_BYTES: usize = 2usize << 30;
+/// Upper bound for explicitly committed arenas (covers the 2.15 GiB WC GPU heap).
+const MAX_COMMIT_BYTES: usize = 4usize << 30;
 
 fn env_on(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| {
@@ -137,6 +137,15 @@ pub(super) unsafe fn attach(
     let pages = size / PAGE;
     alias::record(addr, &PageSlice { backing, index: 0 }, pages);
     victory_gpu::note_anon_memfd(addr as u64, size as u64);
+    if size >= (16 << 20) {
+        tracing::info!(
+            at = format_args!("{mapped:p}"),
+            size,
+            mib = size >> 20,
+            commits,
+            "anon_memfd: backed XMemVirtualAlloc arena with sparse memfd"
+        );
+    }
     true
 }
 
@@ -170,9 +179,11 @@ mod tests {
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         assert!(eligible(true, true, rw, false, 64 << 10));
         assert!(eligible(true, false, rw, false, 256 << 20));
-        assert!(eligible(true, false, rw, false, 1 << 30));
-        assert!(!eligible(true, false, rw, false, 2 << 30));
-        assert!(eligible(true, true, rw, false, 2 << 30));
+        assert!(eligible(true, false, rw, false, 3 << 30));
+        assert!(!eligible(true, false, rw, false, 3_542_286_336));
+        assert!(eligible(true, true, rw, false, 2_305_818_624));
+        assert!(eligible(true, true, rw, false, 4 << 30));
+        assert!(!eligible(true, true, rw, false, 5 << 30));
         assert!(!eligible(true, true, rw, false, 4096));
         assert!(!eligible(false, true, rw, false, 64 << 10));
         assert!(!eligible(true, true, libc::PROT_NONE, false, 64 << 10));
