@@ -283,6 +283,26 @@ impl<T> TileRegistry<T> {
         live.into_iter().collect()
     }
 
+    /// Returns deduplicated live tile keys mapped into `[start, start + len)` without excluding VAs.
+    pub fn live_keys_in_va_range(&self, start: u64, len: u64) -> Vec<PageKey> {
+        if len == 0 || self.va_to_page.is_empty() {
+            return Vec::new();
+        }
+        let lo = start & !(GRANULE - 1);
+        let hi = start
+            .saturating_add(len.min(64 << 20))
+            .saturating_add(GRANULE - 1)
+            & !(GRANULE - 1);
+        if lo >= hi {
+            return Vec::new();
+        }
+        let mut live = BTreeSet::new();
+        for (_, &key) in self.va_to_page.range(lo..hi) {
+            live.insert(key);
+        }
+        live.into_iter().collect()
+    }
+
     /// Unique `prot_none` tile keys overlapping VA range `[start, start + len)`.
     pub fn prot_none_keys_in(&self, start: u64, len: u64) -> Vec<PageKey> {
         if len == 0 {

@@ -292,41 +292,14 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     stale
 }
 
-pub(super) fn exclude_host_range(start: u64, len: u64) {
-    if fast::fast_enabled() {
-        fast::bump_skip_epoch();
-    }
-    let live_keys = {
-        let mut reg = REG.lock();
-        reg.exclude_va_range(start, len)
-    };
-    if LIVE.load(Relaxed) == 0 {
-        return;
-    }
-    // At most one GPU wait for the whole range rather than one per tile read back: the range is
-    // excluded already, so no new promotion binds it (w38-tiles1: 7,621 demotions, each waiting).
-    // The retirements go out together at the end: each one bumps the stamp memo's generation,
-    // which makes every memoized descriptor miss once.
-    let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
-    for key in live_keys {
-        let _ = demote_key_waited(key, true, false, &mut batch);
-    }
-    if let Some(ranges) = batch.retired.filter(|r| !r.is_empty()) {
-        crate::list::heap_roots::on_imports_retired(&ranges);
-    }
-}
-
-/// Evicts `gpu_writable` tiles safely under budget pressure: one shared GPU wait,
-/// readback to each tile's memfd, unbind + unprotect + lease retirement, without
-/// permanently banning the evicted keys from future re-promotion.
-pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
+fn demote_keys_batch(keys: &[PageKey], mark_host: bool, cooldown: bool) -> usize {
     if keys.is_empty() {
         return 0;
     }
     let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
     let mut done = 0usize;
     for &key in keys {
-        if demote_key_waited(key, false, false, &mut batch) {
+        if demote_key_waited(key, mark_host, cooldown, &mut batch) {
             done += 1;
         }
     }
@@ -334,6 +307,34 @@ pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
         crate::list::heap_roots::on_imports_retired(&ranges);
     }
     done
+}
+
+pub(super) fn exclude_host_range(start: u64, len: u64) {
+    if fast::fast_enabled() {
+        fast::bump_skip_epoch();
+    }
+    let live_keys = REG.lock().exclude_va_range(start, len);
+    if LIVE.load(Relaxed) != 0 {
+        let _ = demote_keys_batch(&live_keys, true, false);
+    }
+}
+
+/// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
+/// the VA range, so mixed views during load can re-promote cleanly once CPU touches subside.
+pub(super) fn demote_mixed_range(start: u64, len: u64) {
+    if fast::fast_enabled() {
+        fast::bump_skip_epoch();
+    }
+    if LIVE.load(Relaxed) == 0 {
+        return;
+    }
+    let live_keys = REG.lock().live_keys_in_va_range(start, len);
+    let _ = demote_keys_batch(&live_keys, false, fast::fast_enabled());
+}
+
+/// Evicts `gpu_writable` tiles safely under budget pressure without permanently banning them.
+pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
+    demote_keys_batch(keys, false, false)
 }
 
 /// Demotes `key` back to host memory under `tile.gate` -> `REG` lock ordering.

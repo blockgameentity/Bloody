@@ -218,3 +218,16 @@ fn snapshot_map_matches_reference_through_mutations() {
         check(&reg);
     }
 }
+
+#[test]
+fn live_keys_in_va_range_does_not_exclude_vas() {
+    let mut reg = TileRegistry::default();
+    reg.insert_tile((1, 0), "a", &[0x1000_0000, 0x1002_0000], true);
+    reg.insert_tile((1, 1), "b", &[0x1001_0000], false);
+    let keys = reg.live_keys_in_va_range(0x1000_0000, 3 * P);
+    assert_eq!(keys, vec![(1, 0), (1, 1)]);
+    assert!(!reg.is_va_excluded(0x1000_0000));
+    assert!(!reg.is_va_excluded(0x1001_0000));
+    assert!(!reg.is_va_excluded(0x1002_0000));
+}
+

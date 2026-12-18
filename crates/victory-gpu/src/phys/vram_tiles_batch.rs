@@ -565,3 +565,37 @@ pub(super) fn evict_coldest(count: usize) {
         EVICTED.fetch_add(writable_evicted as u64, Relaxed);
     }
 }
+
+/// Diagnostic reason why the first uncovered page of `[start, start + len)` did not promote.
+pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64) {
+    let lo = start & !(GRANULE - 1);
+    let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    let now = crate::frame::current();
+    let reg = REG.lock();
+    let mut va = lo;
+    while va < hi {
+        if reg.owner(va).is_some() {
+            va += GRANULE;
+            continue;
+        }
+        if reg.is_va_excluded(va) {
+            return ("va_excluded", va);
+        }
+        let Some(run) = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE) else {
+            return ("no_memfd_run", va);
+        };
+        let key = (run.backing, (run.offset + (va - run.va)) / GRANULE);
+        if reg.is_host(key) {
+            return ("host_banned", va);
+        }
+        if reg.is_host_or_cooling(key, now) {
+            return ("cooling", va);
+        }
+        if reg.is_view_rejected(key) {
+            return ("view_rejected", va);
+        }
+        return ("unpromoted_other", va);
+    }
+    ("none", lo)
+}
+
