@@ -580,7 +580,7 @@ rules), open = not compared or not proved.
 | Array-texture detail query excludes the layer (#893) | a (`image_lod.rs`) |
 | Pixel `discard` = EXEC clear; discard dedup (#2512) | a / perf only |
 | Wave32 pixel lane-id mask on wider waves (#2573) | a on a wave32 host; unchecked on wave64 hosts |
-| Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **b**: `VICTORY_UAV_TEX_BUFFER` now default on |
+| Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **opt-in**: `VICTORY_UAV_TEX_BUFFER=1` (reverted from default-on after GPU A/B) |
 | Water transmission (#2585), invalid-ray flag (#720), car glass (#1928), join-edges, sun-tile guard (#2571), lighting/P11 split (#2696/#2862), instance-list guard (#3217) | c |
 | 3D textures spanning several depth blocks (#991), cube/subresource bounds saturation | open |
 | Precision through divisions (#1141), zero-check skipping (#1065) | open |
@@ -588,14 +588,16 @@ rules), open = not compared or not proved.
 
 **Dark scene.** `PS_ResetExposure` (`11fb74ca366b6960`) writes the exposure and grade vectors with
 `buffer_store_format_xyzw` through a buffer descriptor over a 5x1 `R32G32B32A32_FLOAT` texture
-UAV. The stamp gave texture UAVs address 0, so the guarded stores were dropped (`WARN texture UAVs
-stamped with address 0 ... dropped`), and `PS_CompositeNMBNoise` (`2b01576397e1cc14`) read an
-unwritten texel 2 (it scales the grade). D3D12 aliases the same memory, so Vodka's frame has the
-values. `VICTORY_UAV_TEX_BUFFER` (since `6e1da4f7`) branches those accesses to image accesses at
-run time; it is now on unless set to `0`. The shader cache key already contains the switch, so every
-program re-translates once. Not yet measured on a GPU. The `w43-basepic` run also had Ray Tracing
-patched off (BVH build zeroed), which removes RT GI/probe input; Vodka dropped that option for the
-same reason (see above). That part needs the host RT path (`docs/rt-plan.md`).
+UAV. `VICTORY_UAV_TEX_BUFFER=1` (since `6e1da4f7`) branches those accesses to image accesses at
+run time. Live GPU A/B (`w55-final-plain` vs `w56-ab-texbuf0`) showed that turning it on by default
+produced identical exposure (`PS_ResetExposure` luma 0.129 / R=155 at 72 s, `PS_CalculateExposure`
+0.133 / R=160 at 82 s, 0.157 / R=188 at 88–92 s), bloated hot compute SPIR-V by +17–30%, and broke
+ped-clothing geometry in `pass-6` at 92 s (detached hoodie, crumpled tank top, missing cop uniform;
+placed `dev_addr != 0` texture UAVs also needed a guard in `list/texbuf.rs`). It stays opt-in (`=1`)
+until tagging is restricted to proven linear layout-258 textures without regressing geometry. The
+`w43-basepic` run also had Ray Tracing patched off (BVH build zeroed), which removes RT GI/probe
+input; Vodka dropped that option for the same reason (see above). That part needs the host RT path
+(`docs/rt-plan.md`).
 
 **Hair fringe: root cause not proven.** The frame renders hair through `VS_HairStrandGeometry` +
 `PS_HairStrandVBuffer`, `CS_ResolveToGBufferTiled_0..7` (native wave32; only `_0` and `_4` have

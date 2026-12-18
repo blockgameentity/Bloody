@@ -79,3 +79,21 @@ fn a_failed_fill_is_not_retried_at_once() {
     assert!(recently_failed((0x1234_0000, 0x1000)));
     assert!(!recently_failed((0x1234_0000, 0x2000)));
 }
+
+#[test]
+fn a_sub_4k_view_straddling_a_run_boundary_wants_fill_and_grows() {
+    let _serial = crate::test_serial::lock();
+    // E.g. a 1024-byte bone/morph/CBV view starting 512 B before a 64 KiB run seam.
+    let host = 0xf4_1234_fe00u64 + 0x1000_0000_0000;
+    let (size, cut) = (1024u64, 512u64);
+    assert_eq!(need(host, size, Some(cut), Some(host + size)), Need::Fill);
+    let place = runs(host, size, cut, 0x7000_0000_0000, None);
+    let first = place(host).unwrap();
+    hold(&first);
+    assert_eq!(device_room(host), Some(cut));
+    let (_, reached) = crate::phys::vram_grow::grow(&first, host + size, &place, hold);
+    let room = device_room(host);
+    retire_imports(host, host + size);
+    assert!(reached);
+    assert_eq!(room, Some(size));
+}

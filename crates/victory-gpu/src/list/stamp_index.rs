@@ -30,6 +30,9 @@
 //! `VICTORY_STAMP_INDEX=0` turns it off (the old behaviour, for an A/B).
 //! Counters: `stamp_index.*` in `counters-*.json`.
 
+#[path = "stamp_spans.rs"]
+mod stamp_spans;
+
 use super::stamp_recent::{Recent, Versions};
 static VERSIONS: Versions = Versions::new();
 thread_local! {
@@ -57,8 +60,8 @@ const TABLE_BUMPS_MOST: usize = 64;
 struct Shard {
     /// Title address a slot was stamped from -> the slots.
     by_target: BTreeMap<u64, SmallVec<[u64; 2]>>,
-    /// Slot -> the title address it was last stamped from.
-    by_slot: FxHashMap<u64, u64>,
+    /// Slot -> `(title address, tracked in stamp_spans)`.
+    by_slot: FxHashMap<u64, (u64, bool)>,
 }
 
 impl Shard {
@@ -139,78 +142,110 @@ pub(super) fn epoch() -> u64 {
 /// [`note_dev`] for tests: an address no import answers, so a race always reopens.
 #[cfg(test)]
 pub(super) fn note(slot: u64, target: u64, since: u64) {
-    note_dev(slot, target, u64::MAX, since);
+    note_dev(slot, target, u64::MAX, 0, since);
 }
 
-/// Slot `slot` now holds `dev`, the device address of the title address
-/// `target` (`0`: no device address, the slot is forgotten). `since` is
-/// [`epoch`] read before that address was resolved: a retire of `target` in
-/// between reopens the slot here, unless `dev` is still what `target` resolves
-/// to (the stamp whose own `import_span` made the import that was reported).
-pub(super) fn note_dev(slot: u64, target: u64, dev: u64, since: u64) {
+/// Slot `slot` now holds `dev`, the device address of `[target, target + byte_size)`
+/// (`target == 0`: no device address, the slot is forgotten). `since` is [`epoch`] read
+/// before that address was resolved: a retire overlapping the span in between reopens
+/// the slot unless `dev` is still what the span resolves to.
+pub(super) fn note_dev(slot: u64, target: u64, dev: u64, byte_size: u32, since: u64) {
     if !enabled() {
         return;
     }
     register();
+    let sparse_span = (target != 0 && crate::phys::vram_tiles::is_window_bda(dev))
+        .then(|| stamp_spans::multi_tile_span(target, u64::from(byte_size)))
+        .flatten();
+    let recent_val = match sparse_span {
+        Some((lo, hi)) => target | (1u64 << 63) | ((hi.saturating_sub(lo).min(0x7fff)) << 48),
+        None => target,
+    };
     let bucket = (slot >> 5) as usize;
-    if !RECENT.with(|r| VERSIONS.seen(r, bucket, slot, target)) {
-        let mut guard = shard_of(slot).lock();
-        if target == 0 {
-            if let Some(shard) = guard.as_mut()
-                && let Some(old) = shard.by_slot.remove(&slot)
-            {
-                VERSIONS.invalidate(bucket);
-                shard.unlink(slot, old);
-                SLOTS.fetch_sub(1, Ordering::Relaxed);
+    if !RECENT.with(|r| VERSIONS.seen(r, bucket, slot, recent_val)) {
+        let mut had_sparse = false;
+        let mut remembered = false;
+        {
+            let mut guard = shard_of(slot).lock();
+            if target == 0 {
+                if let Some(shard) = guard.as_mut()
+                    && let Some((old, was_sparse)) = shard.by_slot.remove(&slot)
+                {
+                    VERSIONS.invalidate(bucket);
+                    shard.unlink(slot, old);
+                    SLOTS.fetch_sub(1, Ordering::Relaxed);
+                    had_sparse = was_sparse;
+                }
+            } else {
+                let shard = guard.get_or_insert_with(Shard::default);
+                let is_sparse = sparse_span.is_some();
+                match shard.by_slot.get(&slot).copied() {
+                    Some((old, was_sparse)) if old == target => {
+                        had_sparse = was_sparse;
+                        if was_sparse != is_sparse {
+                            shard.by_slot.insert(slot, (target, is_sparse));
+                        }
+                        remembered = true;
+                    }
+                    Some((old, was_sparse)) => {
+                        had_sparse = was_sparse;
+                        VERSIONS.invalidate(bucket);
+                        shard.unlink(slot, old);
+                        shard.by_slot.insert(slot, (target, is_sparse));
+                        shard.by_target.entry(target).or_default().push(slot);
+                        remembered = true;
+                    }
+                    None if shard.by_slot.len() >= PER_SHARD => {
+                        DROPPED.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    None => {
+                        VERSIONS.invalidate(bucket);
+                        shard.by_slot.insert(slot, (target, is_sparse));
+                        shard.by_target.entry(target).or_default().push(slot);
+                        SLOTS.fetch_add(1, Ordering::Relaxed);
+                        remembered = true;
+                    }
+                }
             }
+        }
+        if let Some(span) = sparse_span {
+            stamp_spans::note(slot, span);
+        } else if had_sparse {
+            stamp_spans::remove(slot);
+        }
+        if target == 0 {
             return;
         }
-        let shard = guard.get_or_insert_with(Shard::default);
-        match shard.by_slot.get(&slot).copied() {
-            Some(old) if old == target => {}
-            Some(old) => {
-                VERSIONS.invalidate(bucket);
-                shard.unlink(slot, old);
-                shard.by_slot.insert(slot, target);
-                shard.by_target.entry(target).or_default().push(slot);
-            }
-            None if shard.by_slot.len() >= PER_SHARD => {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            None => {
-                VERSIONS.invalidate(bucket);
-                shard.by_slot.insert(slot, target);
-                shard.by_target.entry(target).or_default().push(slot);
-                SLOTS.fetch_add(1, Ordering::Relaxed);
-            }
+        if remembered {
+            RECENT.with(|r| VERSIONS.remember(r, bucket, slot, recent_val));
         }
-        RECENT.with(|r| VERSIONS.remember(r, bucket, slot, target));
     }
-    if retired_since(since, target) && crate::resource::device_address_of(target) != dev {
+    let len = u64::from(byte_size).max(1);
+    if retired_since(since, target, len) && crate::resource::device_address_for(target, u64::from(byte_size)) != dev {
         RACED.fetch_add(1, Ordering::Relaxed);
         reopen(vec![slot]);
     }
 }
 
-/// Root-table slot `slot` (`!in_heap`) stamped `dev` from `target`: skips
-/// `INDEX` (never scanned by `heap_roots`), marks `UNINDEXED` so a later
-/// retire invalidates cached tables, and bumps this table's meaning range if
-/// a retire raced `since..now`.
-pub(super) fn note_unindexed_dev(slot: u64, target: u64, dev: u64, since: u64) {
+/// Root-table slot `slot` (`!in_heap`) stamped `dev` from `[target, target + byte_size)`: skips
+/// `INDEX` (never scanned by `heap_roots`), marks `UNINDEXED` so a later retire invalidates
+/// cached tables, and bumps this table's meaning range if a retire raced `since..now`.
+pub(super) fn note_unindexed_dev(slot: u64, target: u64, dev: u64, byte_size: u32, since: u64) {
     if !enabled() {
         return;
     }
-    super::stamp_memo::note_unindexed(target);
-    if retired_since(since, target) && crate::resource::device_address_of(target) != dev {
+    super::stamp_memo::note_unindexed_range(target, byte_size, dev);
+    let len = u64::from(byte_size).max(1);
+    if retired_since(since, target, len) && crate::resource::device_address_for(target, u64::from(byte_size)) != dev {
         RACED.fetch_add(1, Ordering::Relaxed);
         super::table_cache::bump_meaning_range(slot, slot + 32);
     }
 }
 
-/// Whether a retire after epoch `since` covered `target` (or may have: the
-/// log no longer reaches back that far).
-fn retired_since(since: u64, target: u64) -> bool {
+/// Whether a retire after epoch `since` overlapped `[target, target + len)` (or may have:
+/// the log no longer reaches back that far).
+fn retired_since(since: u64, target: u64, len: u64) -> bool {
     if EPOCH.load(Ordering::SeqCst) == since {
         return false;
     }
@@ -218,7 +253,8 @@ fn retired_since(since: u64, target: u64) -> bool {
     if log.front().is_none_or(|&(oldest, ..)| oldest > since + 1) {
         return true;
     }
-    log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s <= target && target < e)
+    let target_end = target.saturating_add(len.max(1));
+    log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < target_end && target < e)
 }
 
 /// The import covering title addresses `start..end` was retired or replaced:
@@ -280,10 +316,11 @@ fn take_and_reopen(start: u64, end: u64, gap: bool) -> usize {
     n
 }
 
-/// Removes and answers the slots stamped from an address in `start..end`.
+/// Removes and answers the slots stamped from an address (or multi-tile sparse span) in `start..end`.
 fn take_range(start: u64, end: u64) -> Vec<u64> {
     let mut out = Vec::new();
     let mut visited = 0u64;
+    let mut sparse_unlink = Vec::new();
     for cell in &INDEX {
         let mut guard = cell.lock();
         let Some(shard) = guard.as_mut() else { continue };
@@ -292,14 +329,33 @@ fn take_range(start: u64, end: u64) -> Vec<u64> {
             visited += 1;
             let Some(slots) = shard.by_target.remove(&k) else { continue };
             for s in slots {
-                if shard.by_slot.get(&s) == Some(&k) {
+                if let Some(&(t, was_sparse)) = shard.by_slot.get(&s)
+                    && t == k
+                {
                     VERSIONS.invalidate((s >> 5) as usize);
                     shard.by_slot.remove(&s);
                     SLOTS.fetch_sub(1, Ordering::Relaxed);
+                    if was_sparse {
+                        sparse_unlink.push(s);
+                    }
                     out.push(s);
                 }
             }
         }
+    }
+    for s in sparse_unlink {
+        stamp_spans::remove(s);
+    }
+    for s in stamp_spans::take_range(start, end) {
+        let mut guard = shard_of(s).lock();
+        if let Some(shard) = guard.as_mut()
+            && let Some((t, _)) = shard.by_slot.remove(&s)
+        {
+            VERSIONS.invalidate((s >> 5) as usize);
+            shard.unlink(s, t);
+            SLOTS.fetch_sub(1, Ordering::Relaxed);
+        }
+        out.push(s);
     }
     VISITED.fetch_add(visited, Ordering::Relaxed);
     out
@@ -309,7 +365,7 @@ fn take_range(start: u64, end: u64) -> Vec<u64> {
 fn reopen(mut slots: Vec<u64>) {
     slots.sort_unstable();
     slots.dedup();
-    super::heap_roots::retry_many(&slots);
+    super::heap_roots::retry_retired(&slots);
     let mut ranges: SmallVec<[(u64, u64); 16]> = SmallVec::new();
     for &s in &slots {
         match ranges.last_mut() {
@@ -335,8 +391,12 @@ pub(crate) fn forget_slots(start: u64, end: u64) {
     for cell in &INDEX {
         let mut guard = cell.lock();
         let Some(shard) = guard.as_mut() else { continue };
-        let gone: Vec<(u64, u64)> =
-            shard.by_slot.iter().filter(|(s, _)| (start..end).contains(*s)).map(|(s, t)| (*s, *t)).collect();
+        let gone: Vec<(u64, u64)> = shard
+            .by_slot
+            .iter()
+            .filter(|(s, _)| (start..end).contains(*s))
+            .map(|(s, &(t, _))| (*s, t))
+            .collect();
         for (s, t) in gone {
             VERSIONS.invalidate((s >> 5) as usize);
             shard.by_slot.remove(&s);
@@ -344,12 +404,13 @@ pub(crate) fn forget_slots(start: u64, end: u64) {
             SLOTS.fetch_sub(1, Ordering::Relaxed);
         }
     }
+    stamp_spans::forget_slots(start, end);
 }
 
 /// The title address slot `slot` is indexed under (tests).
 #[cfg(test)]
 pub(super) fn target_of(slot: u64) -> Option<u64> {
-    shard_of(slot).lock().as_ref().and_then(|s| s.by_slot.get(&slot).copied())
+    shard_of(slot).lock().as_ref().and_then(|s| s.by_slot.get(&slot).map(|&(t, _)| t))
 }
 
 /// Index entries a retire looked at so far (tests: the cost bound).

@@ -248,13 +248,18 @@ fn a_retired_import_gets_its_heap_slots_stamped_again_and_no_others() {
     // The import behind slot 0 is retired and made again elsewhere.
     assert_eq!(retire_imports(a, a + 4096), 1);
     hold_import(a, 4096, 0xA2, 0x3000_0000);
-    assert_eq!(stamp_all(&mut heap), [0], "only the slot stamped from the retired import");
+    // `gather` must not steal URGENT_RETRY out from under synchronous `flush_urgent`.
+    assert!(stamp_all(&mut heap).is_empty(), "gather leaves urgent buffer restamps for flush_urgent");
+    assert!(heap_stamp::urgent_pending());
+    flush_urgent();
+    assert!(!heap_stamp::urgent_pending());
     assert_eq!(addr_at(0), 0x3000_0040, "the live import's address");
     assert_eq!(addr_at(1), 0x2000_0080, "the other import's slot is untouched");
     assert!(stamp_all(&mut heap).is_empty());
 
     retire_imports(a, a + 4096);
     retire_imports(b, b + 4096);
+    heap_stamp::clear_urgent();
     RANGE.0.store(0, Ordering::Relaxed);
     RANGE.1.store(0, Ordering::Relaxed);
     RETRY.lock().clear();
@@ -314,11 +319,12 @@ fn a_slot_stamped_with_a_title_pointer_is_stamped_again_once_its_bytes_are_impor
     let before = covered("stamp_index.covered");
     // A physical window lands over `a` (nothing was imported there).
     hold_chunk(&crate::phys::Place { va_lo: a, va_hi: a + 4096, buffer: 0xA1, device: 0x7000_0000, into: 0 });
-    assert_eq!(stamp_all(&mut heap), [0], "only the slot whose bytes the window covers");
+    flush_urgent();
     assert_eq!(addr_at(0), 0x7000_0040, "the window's device address");
+    assert_eq!(addr_at(1), b + 0x80, "unimported slot stays untouched");
     // An import of `b` and the page after it (nothing there before either).
     hold_import(b, 8192, 0xB1, 0x8000_0000);
-    assert_eq!(stamp_all(&mut heap), [1]);
+    flush_urgent();
     assert_eq!(addr_at(1), 0x8000_0080);
     assert_eq!(addr_at(2), 0x6000_0020, "a slot of an import that did not move is untouched");
     assert_eq!(covered("stamp_index.covered") - before, 2);
@@ -326,13 +332,14 @@ fn a_slot_stamped_with_a_title_pointer_is_stamped_again_once_its_bytes_are_impor
     // A moved import (a window re-placed over `c` at another device address)
     // is a retire, not a cover: the slot is stamped again all the same.
     hold_chunk(&crate::phys::Place { va_lo: c, va_hi: c + 4096, buffer: 0xC2, device: 0x6800_0000, into: 0 });
-    assert_eq!(stamp_all(&mut heap), [2]);
+    flush_urgent();
     assert_eq!(addr_at(2), 0x6800_0020);
     assert_eq!(covered("stamp_index.covered") - before, 2);
 
     for (v, n) in [(a, 4096), (b, 8192), (c, 4096)] {
         retire_imports(v, v + n);
     }
+    heap_stamp::clear_urgent();
     RANGE.0.store(0, Ordering::Relaxed);
     RANGE.1.store(0, Ordering::Relaxed);
     RETRY.lock().clear();

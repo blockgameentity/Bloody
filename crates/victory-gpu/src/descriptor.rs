@@ -876,7 +876,13 @@ pub(crate) extern "win64" fn create_placed_uav(
         let (resource, desc) = normal_placed(true, resource, desc);
         let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
         if base >= 0x10000 {
-            let len = u64::from(crate::resource::ResourceDesc::from_words(resource).buffer_byte_size());
+            let rdesc = crate::resource::ResourceDesc::from_words(resource);
+            let len = if resource[0] == 1 {
+                u64::from(resource[4]) | (u64::from(resource[5]) << 32)
+            } else {
+                crate::resource::texture_layout(&rdesc)
+                    .map_or_else(|| u64::from(rdesc.buffer_byte_size()), |t| t.size)
+            };
             crate::phys::vram_tiles::written::note_range(base, len.max(1));
         }
         record(handle, View::Placed(true, resource, desc));

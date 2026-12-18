@@ -76,7 +76,7 @@ fn a_worker_result_never_overwrites_a_slot_a_publish_took_over() {
     assert_eq!(heap.seen[1], (new, State::Done), "the publish's newer stamp stands");
     assert_eq!(heap.seen[2].1, State::Done, "the deferred slot is recorded");
     drop(heap);
-    *HEAP.lock() = heap_over(&[]);
+    *HEAP.lock() = Heap::empty(0, 0, 0, false);
 }
 
 #[test]

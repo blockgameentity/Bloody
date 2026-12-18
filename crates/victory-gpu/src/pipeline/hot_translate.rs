@@ -1,13 +1,14 @@
-//! `VICTORY_BG_PRECOMPILE_HOT=1` (off by default): the background precompile
-//! workers (and the `Lane::Warm` book warmer) translate the containers of bound
-//! compute pipelines still queued before they go on with the archive (book).
+//! `VICTORY_BG_PRECOMPILE_HOT` (on by default; `=0` disables): the background
+//! precompile workers (and the `Lane::Warm` book warmer) translate the
+//! containers of bound compute pipelines still queued before they go on with
+//! the archive (book).
 //!
 //! After a translator change every compute pipeline is translated again, and
 //! that is CPU work on the compute lanes: `target/loop/dl1` ended with
 //! `bigcompute=372` queued after 111 s, its 3 workers at 80-94 % of a core,
 //! the driver compiles themselves cache hits (p50 0.37 ms) -- while three
 //! `bg-precompile` threads at 89 % translated the archive in file order,
-//! speculatively. With the switch those threads take wanted containers first,
+//! speculatively. With this on those threads take wanted containers first,
 //! from the end the lanes reach last (the least urgent of the wanted), so the
 //! two sides rarely translate the same one and a lane worker that pops a job a
 //! helper did finds its translation cached. The helpers stay `SCHED_IDLE`: they
@@ -20,9 +21,13 @@ use parking_lot::Mutex;
 
 use super::Shader;
 
+fn enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BG_PRECOMPILE_HOT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| enabled_from(std::env::var_os("VICTORY_BG_PRECOMPILE_HOT").as_deref()))
 }
 
 struct Wanted {
@@ -128,5 +133,14 @@ mod tests {
         // The reverse of the lanes' order (tier, then size / (1 + urgency)),
         // with the deferred ray-tracing tier last of all.
         assert_eq!(order, ["normal-cold", "normal-hot", "critical", "rt"]);
+    }
+
+    #[test]
+    fn enabled_by_default_and_disabled_by_zero() {
+        use std::ffi::OsStr;
+        assert!(enabled_from(None));
+        assert!(enabled_from(Some(OsStr::new("1"))));
+        assert!(enabled_from(Some(OsStr::new(""))));
+        assert!(!enabled_from(Some(OsStr::new("0"))));
     }
 }

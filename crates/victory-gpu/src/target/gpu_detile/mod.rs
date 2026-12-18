@@ -90,6 +90,20 @@ pub(crate) fn flush_batch_and_clear(device: &victory_vulkan::device::Device) -> 
     if res.is_ok() { Ok(()) } else { Err(cleared) }
 }
 
+fn thread_has_pending(g: &PendingState, me: ThreadId) -> bool {
+    g.by_key.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
+        || g.by_image.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
+}
+
+fn flush_self_pending(me: ThreadId) {
+    if let Some(r) = crate::record::shared() {
+        let _ = flush_batch_and_clear(r.device());
+    } else {
+        victory_vulkan::detile::abort_batch();
+        clear_thread_pending(me);
+    }
+}
+
 fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
     if PENDING_COUNT.load(Acquire) == 0 {
         return;
@@ -97,15 +111,14 @@ fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
     let me = std::thread::current().id();
     let mut g = PENDING.lock();
     while let Some(tid) = find(&g) {
-        if tid == me {
+        // Flush our own pending batch before sleeping on another thread's batch
+        // so two `tex-make` workers cannot form an AB-BA wait cycle across
+        // `placed_slots` or `phys_cache`.
+        if tid == me || thread_has_pending(&g, me) {
             drop(g);
-            if let Some(r) = crate::record::shared() {
-                let _ = flush_batch_and_clear(r.device());
-            } else {
-                victory_vulkan::detile::abort_batch();
-                clear_thread_pending(me);
-            }
-            return;
+            flush_self_pending(me);
+            g = PENDING.lock();
+            continue;
         }
         PENDING_CV.wait(&mut g);
     }
@@ -184,11 +197,22 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
     } else {
         reads
     };
-    if let Some((bda, pin)) = crate::resource::device_address_covered(addr, cover_len) {
+    // Batched detile runs on its own timeline (not tracked by `sparse_window::ORDER`), so reading
+    // an unpinned `vram_tiles` sparse-window BDA can race with tile demotion and read zeros.
+    // Demote any overlapping tiles (e.g. partial boundary pages or `inplace::remake`) first so
+    // the source resolves strictly to pinned `MIRRORS`/`IMPORTS` backing memory.
+    let _pin = crate::phys::vram_tiles::pin_host_import(addr, cover_len);
+    if crate::phys::vram_tiles::owns(addr, cover_len) {
+        let _ = crate::phys::vram_tiles::demote_overlapping(addr, cover_len);
+        if crate::phys::vram_tiles::owns(addr, cover_len) {
+            return None;
+        }
+    }
+    if let Some((bda, pin)) = crate::resource::device_address_pinned(addr, cover_len) {
         return Some(GpuSource::Contiguous { bda, pin });
     }
     crate::resource::import_at(addr);
-    if let Some((bda, pin)) = crate::resource::device_address_covered(addr, cover_len) {
+    if let Some((bda, pin)) = crate::resource::device_address_pinned(addr, cover_len) {
         return Some(GpuSource::Contiguous { bda, pin });
     }
 
@@ -213,11 +237,18 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
             let va = base_page_va + (k as u64) * PAGE_BYTES;
             (va, (end_va - va).min(PAGE_BYTES))
         };
-        let (seg_bda, seg_pin) = match crate::resource::device_address_covered(seg_va, seg_len) {
+        let (seg_bda, seg_pin) = match crate::resource::device_address_pinned(seg_va, seg_len) {
             Some(pair) => pair,
             None => {
+                let _seg_pin = crate::phys::vram_tiles::pin_host_import(seg_va, seg_len);
+                if crate::phys::vram_tiles::owns(seg_va, seg_len) {
+                    let _ = crate::phys::vram_tiles::demote_overlapping(seg_va, seg_len);
+                    if crate::phys::vram_tiles::owns(seg_va, seg_len) {
+                        return None;
+                    }
+                }
                 crate::resource::import_at(seg_va);
-                crate::resource::device_address_covered(seg_va, seg_len)?
+                crate::resource::device_address_pinned(seg_va, seg_len)?
             }
         };
         let page_base = if k == 0 {
@@ -509,88 +540,4 @@ impl PushParams {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use victory_formats::block_view::BlockView;
-    use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
-
-    #[test]
-    fn detile_spirv_all_widths_and_retile_pass_spirv_val() {
-        let _serial = crate::test_serial::lock();
-        assert_eq!(
-            std::mem::size_of::<PushParams>(),
-            victory_vulkan::detile::PUSH_BYTES
-        );
-        for elem_bytes in [1u32, 2, 4, 8, 16] {
-            let spv = shader::detile_spirv_bytes(elem_bytes);
-            assert_eq!(spv.len() % 4, 0);
-            match victory_spirv_emit::validate::validate(&spv) {
-                victory_spirv_emit::validate::Validity::Valid
-                | victory_spirv_emit::validate::Validity::Unavailable => {}
-                victory_spirv_emit::validate::Validity::Invalid(why) => {
-                    panic!("P5(b) detile SPIR-V ({elem_bytes}B) failed spirv-val: {why}");
-                }
-            }
-        }
-        for view in [BlockView::R32G32, BlockView::R32G32B32A32] {
-            for (kind, spv) in [("detile", detile_spirv(view)), ("retile", retile_spirv(view))] {
-                assert_eq!(spv.len() % 4, 0);
-                match victory_spirv_emit::validate::validate(&spv) {
-                    victory_spirv_emit::validate::Validity::Valid
-                    | victory_spirv_emit::validate::Validity::Unavailable => {}
-                    victory_spirv_emit::validate::Validity::Invalid(why) => {
-                        panic!("P5(b)/P9 {kind} SPIR-V ({view:?}) failed spirv-val: {why}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn expanded_uncompressed_and_scattered_push_params_match_layout() {
-        let _serial = crate::test_serial::lock();
-        // RGBA8 (4B), R16F (2B), R8 (1B), RGBA16F (8B), RGBA32F (16B) all have
-        // matching `detile_view_format` <-> `layout.desc.element_bytes`.
-        let cases = [
-            (61u32, 1u32, Swizzle::SW_4KB_S),  // R8_UNORM
-            (54, 2, Swizzle::SW_4KB_S),        // R16_FLOAT
-            (28, 4, Swizzle::SW_4KB_S),        // R8G8B8A8_UNORM
-            (28, 4, Swizzle::LINEAR),          // linear RGBA8
-            (10, 8, Swizzle::SW_64KB_S),       // R16G16B16A16_FLOAT
-            (2, 16, Swizzle::SW_64KB_S),       // R32G32B32A32_FLOAT
-            (98, 16, Swizzle::SW_4KB_S),       // BC7_UNORM
-        ];
-        for (dxgi, expected_bytes, swizzle) in cases {
-            let vk_fmt = victory_vulkan::format::from_console(dxgi).expect("vk fmt");
-            let vf = victory_vulkan::image::detile_view_format(vk_fmt).expect("detile view");
-            assert_eq!(
-                victory_vulkan::image::detile_view_bytes(vf),
-                Some(expected_bytes),
-                "dxgi={dxgi}"
-            );
-            let tex = Texture::new(&TextureDesc {
-                dimension: Dimension::Tex2d,
-                width: 256,
-                height: 128,
-                depth_or_array: 2,
-                mips: 5,
-                format: dxgi,
-                samples: 1,
-                swizzle,
-            })
-            .expect("texture layout");
-            let layout = &tex.planes[0].layout;
-            assert_eq!(layout.desc.element_bytes, expected_bytes);
-            let tables = layout.pattern_tables();
-            let p = layout.detile_params(2, 1).expect("detile params");
-            let contig = PushParams::from_detile(0x1000, 0x2000, &p, tables, false, 0x400);
-            assert_eq!(contig.flags & FLAG_SCATTERED, 0);
-            assert_eq!(contig.first_offset, 0);
-            assert_eq!(contig.elem_bytes, expected_bytes);
-            let scat = PushParams::from_detile(0x3000, 0x2000, &p, tables, true, 0x400);
-            assert_eq!(scat.flags & FLAG_SCATTERED, FLAG_SCATTERED);
-            assert_eq!(scat.first_offset, 0x400);
-            assert_eq!(scat.flags & FLAG_LINEAR, u32::from(swizzle == Swizzle::LINEAR));
-        }
-    }
-}
+mod tests;

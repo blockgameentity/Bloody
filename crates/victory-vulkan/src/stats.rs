@@ -18,7 +18,7 @@
 //! renamed over the old file: exact to within 200 ms whenever the run ends.
 //! A flat JSON object of numbers, read back by `victory-harness`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -29,9 +29,9 @@ use crate::sync::Timeline;
 
 static ISSUED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
-static TIMELINE: Mutex<Option<Arc<Timeline>>> = Mutex::new(None);
+static TIMELINE: Mutex<Option<Weak<Timeline>>> = Mutex::new(None);
 /// The async compute lane's timeline and its cached completed value.
-static COMPUTE_TIMELINE: Mutex<Option<Arc<Timeline>>> = Mutex::new(None);
+static COMPUTE_TIMELINE: Mutex<Option<Weak<Timeline>>> = Mutex::new(None);
 static COMPUTE_DONE: AtomicU64 = AtomicU64::new(0);
 
 static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
@@ -81,14 +81,14 @@ static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Registers the timeline the GPU's progress is read from.
 pub fn watch(timeline: Arc<Timeline>) {
-    *TIMELINE.lock() = Some(timeline);
+    *TIMELINE.lock() = Some(Arc::downgrade(&timeline));
     STARTED.lock().get_or_insert_with(Instant::now);
 }
 
 /// Registers the async compute lane's timeline (the root-parameter ring waits
 /// on it for slices a compute-lane submission carried).
 pub fn watch_compute(timeline: Arc<Timeline>) {
-    *COMPUTE_TIMELINE.lock() = Some(timeline);
+    *COMPUTE_TIMELINE.lock() = Some(Arc::downgrade(&timeline));
 }
 
 /// The value a draw recorded now is carried by.
@@ -102,7 +102,7 @@ fn reached(value: u64) -> bool {
     if value <= DONE.load(Relaxed) {
         return true;
     }
-    let now = TIMELINE.lock().as_ref().and_then(|t| t.value().ok());
+    let now = TIMELINE.lock().as_ref().and_then(Weak::upgrade).and_then(|t| t.value().ok());
     if let Some(now) = now {
         DONE.fetch_max(now, Relaxed);
     }
@@ -169,7 +169,7 @@ fn done_on(lane: usize, want: u64) -> u64 {
         return cached;
     }
     let source = if lane == 0 { &TIMELINE } else { &COMPUTE_TIMELINE };
-    if let Some(now) = source.lock().as_ref().and_then(|t| t.value().ok()) {
+    if let Some(now) = source.lock().as_ref().and_then(Weak::upgrade).and_then(|t| t.value().ok()) {
         cache.fetch_max(now, Relaxed);
     }
     cache.load(Relaxed)
@@ -178,7 +178,7 @@ fn done_on(lane: usize, want: u64) -> u64 {
 /// Waits (bounded by `deadline`) until `lane` reaches `then`.
 fn wait_lane(lane: usize, then: u64, deadline: Instant) {
     let source = if lane == 0 { &TIMELINE } else { &COMPUTE_TIMELINE };
-    let Some(timeline) = source.lock().as_ref().cloned() else {
+    let Some(timeline) = source.lock().as_ref().and_then(Weak::upgrade) else {
         return;
     };
     let cache = if lane == 0 { &DONE } else { &COMPUTE_DONE };

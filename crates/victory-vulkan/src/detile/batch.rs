@@ -64,12 +64,20 @@ struct QueueSubmitter<'a> {
 
 impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
     fn submit(&self, items: &[vk::CommandBuffer], value: u64) -> Result<(), String> {
+        let sparse_wait = crate::sparse_window::flush_for_submit(self.device);
+        let waits_buf;
+        let waits: &[Sem] = if let Some((sem, s_val)) = sparse_wait {
+            waits_buf = [Sem::timeline(sem, s_val)];
+            &waits_buf
+        } else {
+            &[]
+        };
         let sent = {
             let _queue = self.device.queue_access();
             submit2::submit(
                 self.device,
                 items,
-                &[],
+                waits,
                 &[Sem::timeline(self.timeline, value)],
                 vk::Fence::null(),
             )

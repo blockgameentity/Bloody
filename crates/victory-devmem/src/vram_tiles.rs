@@ -19,6 +19,8 @@ pub struct TileEntry<T> {
     pub aliases: BTreeSet<u64>,
     /// Whether views are currently `PROT_NONE` (`false` = `PROT_READ` for GPU-RO / snapshotted tiles).
     pub prot_none: bool,
+    /// `true` while host pages are protected but upload/sparse-bind has not finished yet.
+    pub pending: bool,
     /// Times a new pool alias put a readable tile back to `PROT_NONE`; a snapshot
     /// started before the last one must not make the tile readable again.
     pub rearms: u32,
@@ -28,9 +30,11 @@ pub struct TileEntry<T> {
 /// Immutable, lock-free snapshot of active protected virtual spans and window geometry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TileMap {
-    /// Sorted, disjoint, merged intervals `[lo, hi)` of active tile-backed virtual pages (all tiles).
+    /// Sorted, disjoint, merged intervals `[lo, hi)` of ready (uploaded + bound) tile pages.
     pub spans: Vec<(u64, u64)>,
-    /// Sorted, disjoint, merged intervals `[lo, hi)` of `PROT_NONE` tiles only.
+    /// Sorted, disjoint, merged intervals `[lo, hi)` of pending (protected, not yet bound) pages.
+    pub pending_spans: Vec<(u64, u64)>,
+    /// Sorted, disjoint, merged intervals `[lo, hi)` of `PROT_NONE` tiles (ready and pending).
     pub prot_none_spans: Vec<(u64, u64)>,
     pub window_base: u64,
     pub window_origin: u64,
@@ -46,12 +50,8 @@ fn push_span(spans: &mut Vec<(u64, u64)>, va: u64) {
 }
 
 fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
-    let Some(end) = start.checked_add(len) else {
-        return false;
-    };
-    if len == 0 {
-        return false;
-    }
+    let Some(end) = start.checked_add(len) else { return false };
+    if len == 0 { return false; }
     let idx = spans.partition_point(|&(_, hi)| hi <= start);
     spans.get(idx).is_some_and(|&(lo, _)| lo < end)
 }
@@ -67,14 +67,12 @@ impl TileMap {
         let mut prot_none_spans: Vec<(u64, u64)> = Vec::new();
         for (va, prot_none) in va_pages {
             push_span(&mut spans, va);
-            if prot_none {
-                push_span(&mut prot_none_spans, va);
-            }
+            if prot_none { push_span(&mut prot_none_spans, va); }
         }
-        Self { spans, prot_none_spans, window_base, window_origin, window_size }
+        Self { spans, pending_spans: Vec::new(), prot_none_spans, window_base, window_origin, window_size }
     }
 
-    /// If `va` starts inside a live tile span covered by the sparse window, returns the
+    /// If `va` starts inside a ready tile span covered by the sparse window, returns the
     /// remaining contiguous byte span `(lo..hi)` from `va` to the end of the coalesced run.
     pub fn span_at(&self, va: u64) -> Option<(u64, u64)> {
         let idx = self.spans.partition_point(|&(lo, _)| lo <= va);
@@ -82,7 +80,7 @@ impl TileMap {
         if va < hi { Some((lo, hi)) } else { None }
     }
 
-    /// Window BDA for `va` when `va` falls inside a live tile span and the sparse window.
+    /// Window BDA for `va` when `va` falls inside a ready tile span and the sparse window.
     pub fn device_address(&self, va: u64) -> Option<u64> {
         let _ = self.span_at(va)?;
         let off = va.checked_sub(self.window_origin)?;
@@ -97,8 +95,13 @@ impl TileMap {
         (va >= self.window_origin && va < end).then_some(end - va)
     }
 
-    /// Whether `[start, end)` overlaps any tile-backed virtual page (`PROT_READ` or `PROT_NONE`).
+    /// Whether `[start, end)` overlaps any tile-backed virtual page (ready or pending).
     pub fn owns_any(&self, start: u64, len: u64) -> bool {
+        spans_overlap(&self.spans, start, len) || spans_overlap(&self.pending_spans, start, len)
+    }
+
+    /// Whether `[start, end)` overlaps any ready (uploaded + bound) tile page.
+    pub fn owns_ready(&self, start: u64, len: u64) -> bool {
         spans_overlap(&self.spans, start, len)
     }
 
@@ -129,25 +132,29 @@ impl TileMap {
     }
 
     /// Zero-allocation O(log N) lookup of the uncovered sub-interval of `[lo, hi)` containing
-    /// `address`, or `None` if `address` is covered by `self.spans` or outside `[lo, hi)`.
+    /// `address`, excluding both ready and pending (already mprotected) tile spans.
     pub fn gap_for(&self, address: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
-        if hi <= lo || address < lo || address >= hi {
-            return None;
+        let (lo, hi) = gap_in_spans(&self.spans, address, lo, hi)?;
+        if self.pending_spans.is_empty() {
+            return Some((lo, hi));
         }
-        let idx = self.spans.partition_point(|&(_, s_hi)| s_hi <= address);
-        let prev_hi = idx.checked_sub(1).map_or(lo, |i| self.spans[i].1);
-        if let Some(&(s_lo, _)) = self.spans.get(idx) {
-            if s_lo <= address {
-                return None;
-            }
-            let gap_lo = lo.max(prev_hi);
-            let gap_hi = hi.min(s_lo);
-            (address >= gap_lo && address < gap_hi).then_some((gap_lo, gap_hi))
-        } else {
-            let gap_lo = lo.max(prev_hi);
-            (address >= gap_lo && address < hi).then_some((gap_lo, hi))
-        }
+        gap_in_spans(&self.pending_spans, address, lo, hi)
     }
+}
+
+fn gap_in_spans(spans: &[(u64, u64)], address: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    if hi <= lo || address < lo || address >= hi {
+        return None;
+    }
+    let idx = spans.partition_point(|&(_, s_hi)| s_hi <= address);
+    let prev_hi = idx.checked_sub(1).map_or(lo, |i| spans[i].1);
+    let gap_lo = lo.max(prev_hi);
+    let gap_hi = match spans.get(idx) {
+        Some(&(s_lo, _)) if s_lo <= address => return None,
+        Some(&(s_lo, _)) => hi.min(s_lo),
+        None => hi,
+    };
+    (address >= gap_lo && address < gap_hi).then_some((gap_lo, gap_hi))
 }
 
 /// Mutable registry of promoted 64 KiB `(backing, page_idx)` VRAM tiles and their VA aliases.
@@ -155,9 +162,10 @@ pub struct TileRegistry<T> {
     tiles: BTreeMap<PageKey, TileEntry<T>>,
     va_to_page: BTreeMap<u64, PageKey>,
     /// The `va_to_page` pages whose owning tile is `prot_none`, kept beside it so `snapshot_map`
-    /// walks two ordered sets instead of looking up the tile of every alias (3 ms per publish
-    /// at 12k tiles / 61k aliases, under the registry lock).
+    /// walks ordered sets instead of looking up the tile of every alias under the registry lock.
     pn_vas: BTreeSet<u64>,
+    /// The `va_to_page` pages whose owning tile is still pending upload/bind (empty outside batches).
+    pending_vas: BTreeSet<u64>,
     host_pages: BTreeSet<PageKey>,
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
     view_rejected: BTreeSet<PageKey>,
@@ -173,83 +181,41 @@ pub struct TileRegistry<T> {
 impl<T> Default for TileRegistry<T> {
     fn default() -> Self {
         Self {
-            tiles: BTreeMap::new(),
-            va_to_page: BTreeMap::new(),
-            pn_vas: BTreeSet::new(),
-            host_pages: BTreeSet::new(),
-            host_cooldowns: BTreeMap::new(),
-            view_rejected: BTreeSet::new(),
-            next_cooldown_frame: u64::MAX,
-            excluded_vas: BTreeSet::new(),
-            freed_vas: BTreeSet::new(),
-            lost_vas: BTreeSet::new(),
-            tick: 0,
-            placed_tiles: 0,
-            cpu_demotions: 0,
+            tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
+            pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(),
+            host_cooldowns: BTreeMap::new(), view_rejected: BTreeSet::new(),
+            next_cooldown_frame: u64::MAX, excluded_vas: BTreeSet::new(),
+            freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
+            tick: 0, placed_tiles: 0, cpu_demotions: 0,
         }
     }
 }
 
 impl<T> TileRegistry<T> {
-    pub fn len(&self) -> usize {
-        self.tiles.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
-    pub fn protected_granules(&self) -> usize {
-        self.va_to_page.len()
-    }
-
-    pub fn is_host(&self, key: PageKey) -> bool {
-        self.host_pages.contains(&key)
-    }
-
-    pub fn mark_host(&mut self, key: PageKey) {
-        self.host_pages.insert(key);
-    }
+    pub fn len(&self) -> usize { self.tiles.len() }
+    pub fn is_empty(&self) -> bool { self.tiles.is_empty() }
+    pub fn protected_granules(&self) -> usize { self.va_to_page.len() }
+    pub fn is_host(&self, key: PageKey) -> bool { self.host_pages.contains(&key) }
+    pub fn mark_host(&mut self, key: PageKey) { self.host_pages.insert(key); }
 
     pub fn is_host_or_cooling(&self, key: PageKey, now_frame: u64) -> bool {
         self.host_pages.contains(&key)
-            || self
-                .host_cooldowns
-                .get(&key)
-                .is_some_and(|&(until, _)| now_frame < until)
+            || self.host_cooldowns.get(&key).is_some_and(|&(until, _)| now_frame < until)
     }
 
-    pub fn has_rejected_views(&self) -> bool {
-        !self.view_rejected.is_empty()
-    }
+    pub fn has_rejected_views(&self) -> bool { !self.view_rejected.is_empty() }
 
     /// An alias may have disappeared before the remap notification arrives.
     /// Its old backing is then unknown. Only temporary view rejections expire.
-    pub fn clear_rejected_views(&mut self) {
-        self.view_rejected.clear();
-    }
-
-    pub fn is_view_rejected(&self, key: PageKey) -> bool {
-        self.view_rejected.contains(&key)
-    }
-
-    pub fn mark_view_rejected(&mut self, key: PageKey) {
-        self.view_rejected.insert(key);
-    }
+    pub fn clear_rejected_views(&mut self) { self.view_rejected.clear(); }
+    pub fn is_view_rejected(&self, key: PageKey) -> bool { self.view_rejected.contains(&key) }
+    pub fn mark_view_rejected(&mut self, key: PageKey) { self.view_rejected.insert(key); }
 
     pub fn clear_view_rejected_in(&mut self, backing: u64, start_page: u64, end_page: u64) -> bool {
-        if self.view_rejected.is_empty() || start_page >= end_page {
-            return false;
-        }
-        let gone: Vec<PageKey> = self
-            .view_rejected
-            .range((backing, start_page)..(backing, end_page))
-            .copied()
-            .collect();
+        if self.view_rejected.is_empty() || start_page >= end_page { return false; }
+        let gone: Vec<PageKey> = self.view_rejected.range((backing, start_page)..(backing, end_page)).copied().collect();
         let any = !gone.is_empty();
-        for k in gone {
-            self.view_rejected.remove(&k);
-        }
+        for k in gone { self.view_rejected.remove(&k); }
         any
     }
 
@@ -372,6 +338,22 @@ impl<T> TileRegistry<T> {
         false
     }
 
+    /// Updates `pending` for `key`, returning `true` if it existed and changed.
+    pub fn set_pending(&mut self, key: PageKey, pending: bool) -> bool {
+        if let Some(e) = self.tiles.get_mut(&key)
+            && e.pending != pending
+        {
+            e.pending = pending;
+            for &va in &e.aliases {
+                if self.va_to_page.get(&va) == Some(&key) {
+                    if pending { self.pending_vas.insert(va); } else { self.pending_vas.remove(&va); }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     /// Inserts a newly promoted tile for `key` and binds all initial `alias_vas` (64 KiB page bases).
     pub fn insert_tile(&mut self, key: PageKey, tile: T, alias_vas: &[u64], prot_none: bool) -> Vec<u64> {
         let mut aliases = BTreeSet::new();
@@ -381,11 +363,12 @@ impl<T> TileRegistry<T> {
             self.freed_vas.remove(&va_page);
             self.lost_vas.remove(&va_page);
             self.va_to_page.insert(va_page, key);
+            self.pending_vas.remove(&va_page);
             if prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
         }
         let added: Vec<u64> = aliases.iter().copied().collect();
         let tick = self.tick;
-        self.tiles.insert(key, TileEntry { tile, aliases, prot_none, rearms: 0, last_use: tick });
+        self.tiles.insert(key, TileEntry { tile, aliases, prot_none, pending: false, rearms: 0, last_use: tick });
         self.placed_tiles = self.tiles.len() as u64;
         added
     }
@@ -402,6 +385,7 @@ impl<T> TileRegistry<T> {
         self.freed_vas.remove(&va_page);
         self.lost_vas.remove(&va_page);
         self.va_to_page.insert(va_page, key);
+        if entry.pending { self.pending_vas.insert(va_page); } else { self.pending_vas.remove(&va_page); }
         if entry.prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
         true
     }
@@ -427,6 +411,7 @@ impl<T> TileRegistry<T> {
         for (va, key) in gone {
             self.va_to_page.remove(&va);
             self.pn_vas.remove(&va);
+            self.pending_vas.remove(&va);
             if let Some(entry) = self.tiles.get_mut(&key) {
                 entry.aliases.remove(&va);
             }
@@ -449,6 +434,7 @@ impl<T> TileRegistry<T> {
             if self.va_to_page.get(&va) == Some(&key) {
                 self.va_to_page.remove(&va);
                 self.pn_vas.remove(&va);
+                self.pending_vas.remove(&va);
             }
             if lost {
                 self.lost_vas.insert(va);
@@ -572,24 +558,28 @@ impl<T> TileRegistry<T> {
     /// [`Self::snapshot_map`] the slow way (a tile lookup per alias): the reference in tests.
     #[cfg(test)]
     pub(crate) fn snapshot_map_reference(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
-        TileMap::build(
-            self.va_to_page.iter().map(|(&va, &key)| (va, self.tiles.get(&key).is_some_and(|e| e.prot_none))),
-            window_base,
-            window_origin,
-            window_size,
-        )
+        let (mut spans, mut pending_spans, mut prot_none_spans) = (Vec::new(), Vec::new(), Vec::new());
+        for (&va, &key) in &self.va_to_page {
+            let (pending, prot_none) = self.tiles.get(&key).map_or((false, false), |e| (e.pending, e.prot_none));
+            push_span(if pending { &mut pending_spans } else { &mut spans }, va);
+            if prot_none { push_span(&mut prot_none_spans, va); }
+        }
+        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
     }
 
     pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
         let mut spans: Vec<(u64, u64)> = Vec::with_capacity(self.va_to_page.len() / 4);
-        for &va in self.va_to_page.keys() {
-            push_span(&mut spans, va);
+        let mut pending_spans: Vec<(u64, u64)> = Vec::new();
+        if self.pending_vas.is_empty() {
+            for &va in self.va_to_page.keys() { push_span(&mut spans, va); }
+        } else {
+            for &va in self.va_to_page.keys() {
+                push_span(if self.pending_vas.contains(&va) { &mut pending_spans } else { &mut spans }, va);
+            }
         }
         let mut prot_none_spans: Vec<(u64, u64)> = Vec::new();
-        for &va in &self.pn_vas {
-            push_span(&mut prot_none_spans, va);
-        }
-        TileMap { spans, prot_none_spans, window_base, window_origin, window_size }
+        for &va in &self.pn_vas { push_span(&mut prot_none_spans, va); }
+        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
     }
 }
 

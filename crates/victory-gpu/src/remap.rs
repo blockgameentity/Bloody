@@ -128,18 +128,34 @@ fn images(start: u64, len: u64, content_changed: bool) {
     }
 }
 
-/// One retired thing: the `(graphics, compute)` values it waits for, whether
-/// the guard table must have been republished without it first, the bytes it
-/// pins, and the thing itself.
+/// Trait object for a retired import whose guard-table entry is removed after
+/// pre-retirement GPU work completes.
+trait UnlistSend: Unlist + Send {}
+impl<T: Unlist + Send> UnlistSend for T {}
+
+/// Lifecycle state of a retired object in [`RETIRED`].
+enum Deferred {
+    /// No guard-table entry to manage: freed once its timelines and gate pass.
+    Plain(#[allow(dead_code)] Box<dyn Send>),
+    /// Still admitted in `sanitize::ImportTable` while pre-retirement command
+    /// lists (recorded, `xqueue`-gated, or in flight) finish using its GPUVA.
+    PendingUnlist(Box<dyn UnlistSend>),
+    /// Removed from `sanitize::ImportTable`; memory stays alive until the
+    /// table without it is published and every submission that could have
+    /// observed the old table has completed.
+    Unlisted(Box<dyn UnlistSend>),
+}
+
+/// One retired thing: the `(graphics, compute)` values it waits for, the bytes
+/// it pins, its `xqueue` gate, and its lifecycle state.
 struct Entry {
     due_gfx: u64,
     due_compute: u64,
-    unlisted: bool,
     bytes: u64,
     /// `crate::record::xqueue::gate()` when retired: submissions held behind a
     /// queue `Wait` at that moment may still name it (0 = none were held).
     gate: u64,
-    thing: Box<dyn Send>,
+    thing: Deferred,
 }
 
 /// Bytes held by retired imports, now and at the peak (`phys.deferred_*`).
@@ -149,11 +165,13 @@ static DEFERRED_PEAK: AtomicU64 = AtomicU64::new(0);
 /// may still name them, and the title thread never blocks on it).
 const DEFERRED_WARN: usize = 8192;
 
-/// What a retired import does the moment it is retired, before its memory is
-/// freed: leave the guard's range table. The memory stays until the GPU is
-/// past every submission that could name it *and* the table without the range
-/// is published (`flush_if_dirty`, at each submission), so a garbage access can
-/// never land in freed memory that a stale table still admits.
+/// What a retired import does once pre-retirement GPU work has drained, before
+/// its memory is freed: leave the guard's range table. Keeping it listed until
+/// pre-retirement command lists complete avoids refusing legitimate loads/stores
+/// in already-recorded or in-flight submissions; keeping the memory alive until
+/// the table without it is published (`flush_if_dirty`, at each submission) and
+/// post-unlist submissions finish prevents a stale table from admitting freed
+/// memory.
 pub(crate) trait Unlist {
     /// Removes the range from the guard table (marks it dirty); `false` when
     /// the memory is still shared with a live owner, so nothing was removed.
@@ -175,11 +193,11 @@ pub fn deferred() -> (u64, u64, u64) {
     (DEFERRED_BYTES.load(Relaxed), DEFERRED_PEAK.load(Relaxed), RETIRED.lock().len() as u64)
 }
 
-/// Retires an import: out of the guard table now, freed once the queues are
-/// past the submissions in flight and the table without it is published.
+/// Retires an import: stays admitted in the guard table until pre-retirement
+/// command lists and `xqueue`-gated work complete, then leaves the guard table
+/// and is freed once the table without it is published and drained.
 pub(crate) fn retire_unlisted<T: Unlist + Send + 'static>(thing: T, bytes: u64) {
-    let unlisted = thing.unlist();
-    push(Box::new(thing), unlisted, if unlisted { bytes } else { 0 });
+    push(Deferred::PendingUnlist(Box::new(thing)), bytes);
 }
 
 /// Keeps `thing` until the graphics queue is [`MARGIN`] submissions past now
@@ -187,15 +205,15 @@ pub(crate) fn retire_unlisted<T: Unlist + Send + 'static>(thing: T, bytes: u64) 
 /// covers lists recorded before a remap but not yet submitted, which name the
 /// buffer by handle.
 pub(crate) fn retire(thing: Box<dyn Send>) {
-    push(thing, false, 0);
+    push(Deferred::Plain(thing), 0);
 }
 
-fn push(thing: Box<dyn Send>, unlisted: bool, bytes: u64) {
+fn push(thing: Deferred, bytes: u64) {
     let due_gfx = ISSUED.load(Relaxed) + MARGIN;
     let due_compute = COMPUTE_ISSUED.load(Relaxed);
     let mut retired = RETIRED.lock();
     let gate = crate::record::xqueue::gate();
-    retired.push(Entry { due_gfx, due_compute, unlisted, bytes, gate, thing });
+    retired.push(Entry { due_gfx, due_compute, bytes, gate, thing });
     if retired.len() == DEFERRED_WARN {
         tracing::warn!(waiting = retired.len(), "retired imports are piling up: the GPU is not completing submissions");
     }
@@ -252,19 +270,56 @@ fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
         if retired.is_empty() {
             return;
         }
+        let issued_gfx = ISSUED.load(Relaxed);
+        let issued_compute = COMPUTE_ISSUED.load(Relaxed);
         // A thing retired while submissions were held behind a queue `Wait`
         // waits until they are issued, then for what they were issued as.
         for e in retired.iter_mut().filter(|e| e.gate != 0 && crate::record::xqueue::passed(e.gate)) {
             e.gate = 0;
-            e.due_gfx = e.due_gfx.max(ISSUED.load(Relaxed) + MARGIN);
-            e.due_compute = e.due_compute.max(COMPUTE_ISSUED.load(Relaxed));
+            e.due_gfx = e.due_gfx.max(issued_gfx + MARGIN);
+            e.due_compute = e.due_compute.max(issued_compute);
         }
-        let (due, kept): (Vec<_>, Vec<_>) = retired.drain(..).partition(|e| {
-            e.gate == 0
-                && e.due_gfx <= graphics_done
-                && e.due_compute <= compute_done
-                && (!e.unlisted || published)
-        });
+        let mut due = Vec::new();
+        let mut kept = Vec::with_capacity(retired.len());
+        for mut e in retired.drain(..) {
+            let timelines_done =
+                e.gate == 0 && e.due_gfx <= graphics_done && e.due_compute <= compute_done;
+            match e.thing {
+                Deferred::Plain(_) => {
+                    if timelines_done {
+                        due.push(e);
+                    } else {
+                        kept.push(e);
+                    }
+                }
+                Deferred::PendingUnlist(u) => {
+                    if !timelines_done {
+                        e.thing = Deferred::PendingUnlist(u);
+                        kept.push(e);
+                    } else if u.unlist() {
+                        // Range is now removed from the guard table (dirty): wait for a
+                        // subsequent publish (`published` was sampled before `unlist`)
+                        // and for every submission issued up to now to finish.
+                        e.due_gfx = issued_gfx;
+                        e.due_compute = issued_compute;
+                        e.thing = Deferred::Unlisted(u);
+                        kept.push(e);
+                    } else {
+                        // Shared with another live owner; nothing left the guard table.
+                        e.thing = Deferred::Unlisted(u);
+                        due.push(e);
+                    }
+                }
+                Deferred::Unlisted(u) => {
+                    e.thing = Deferred::Unlisted(u);
+                    if timelines_done && published {
+                        due.push(e);
+                    } else {
+                        kept.push(e);
+                    }
+                }
+            }
+        }
         *retired = kept;
         due
     };
@@ -329,32 +384,43 @@ mod tests {
     }
 
     /// A test double for an import: logs `unlist` and `free` in order.
-    struct Import(Arc<Mutex<Vec<&'static str>>>, Arc<AtomicU64>);
+    struct Import {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        frees: Arc<AtomicU64>,
+        shared: bool,
+    }
     impl Unlist for Import {
         fn unlist(&self) -> bool {
-            self.0.lock().push("unlist");
+            if self.shared {
+                return false;
+            }
+            self.log.lock().push("unlist");
             true
         }
     }
     impl Drop for Import {
         fn drop(&mut self) {
-            self.0.lock().push("free");
-            self.1.fetch_add(1, Relaxed);
+            self.log.lock().push("free");
+            self.frees.fetch_add(1, Relaxed);
         }
     }
 
     fn import(log: &Arc<Mutex<Vec<&'static str>>>, frees: &Arc<AtomicU64>) -> Import {
-        Import(Arc::clone(log), Arc::clone(frees))
+        Import { log: Arc::clone(log), frees: Arc::clone(frees), shared: false }
     }
 
-    /// (a) The range leaves the table at retire, before any free.
+    /// (a) The range stays listed while pre-retirement work is in flight, then
+    /// leaves the table before the memory is freed on a subsequent published release.
     #[test]
-    fn the_range_leaves_the_table_before_the_memory_is_freed() {
+    fn the_range_leaves_the_table_after_in_flight_work_and_before_free() {
         let _serial = crate::test_serial::lock();
         reset_for_test();
         let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         retire_unlisted(import(&log, &frees), 4096);
-        assert_eq!(*log.lock(), ["unlist"], "unlisted at retire, nothing freed");
+        assert!(log.lock().is_empty(), "stays listed at retire while in-flight work may name it");
+        assert_eq!(deferred().0, 4096);
+        release_when(u64::MAX, u64::MAX, true);
+        assert_eq!(*log.lock(), ["unlist"], "unlisted once pre-retirement work completes, not freed yet");
         assert_eq!(deferred().0, 4096);
         release_when(u64::MAX, u64::MAX, true);
         assert_eq!(*log.lock(), ["unlist", "free"]);
@@ -362,8 +428,8 @@ mod tests {
         assert_eq!(deferred().1, 4096, "peak kept");
     }
 
-    /// (b) Nothing is freed until both lanes' recorded values complete and
-    /// the table without the range is published.
+    /// (b) Unlist waits for both pre-retirement timelines; free then waits for
+    /// the published table and any post-unlist timelines.
     #[test]
     fn a_free_waits_for_both_timelines_and_the_published_table() {
         let _serial = crate::test_serial::lock();
@@ -373,26 +439,46 @@ mod tests {
         note_compute_issued(7);
         retire_unlisted(import(&log, &frees), 1);
         release_when(10 + MARGIN - 1, 7, true);
-        assert_eq!(frees.load(Relaxed), 0, "graphics lane not past it");
+        assert!(log.lock().is_empty(), "graphics lane not past retire margin");
         release_when(10 + MARGIN, 6, true);
-        assert_eq!(frees.load(Relaxed), 0, "compute lane not past it");
-        release_when(10 + MARGIN, 7, false);
-        assert_eq!(frees.load(Relaxed), 0, "table still admits the range");
+        assert!(log.lock().is_empty(), "compute lane not past retire value");
+        // Pre-retirement work is now done: unlist happens here, even before publish.
+        note_issued(10 + MARGIN + 5);
+        note_compute_issued(9);
         release_when(10 + MARGIN, 7, true);
+        assert_eq!(*log.lock(), ["unlist"]);
+        assert_eq!(frees.load(Relaxed), 0, "must wait for publish + post-unlist drain");
+        // Post-unlist: must wait for both the new issued timelines and published == true.
+        release_when(10 + MARGIN + 4, 9, true);
+        assert_eq!(frees.load(Relaxed), 0, "graphics lane not past post-unlist submission");
+        release_when(10 + MARGIN + 5, 8, true);
+        assert_eq!(frees.load(Relaxed), 0, "compute lane not past post-unlist submission");
+        release_when(10 + MARGIN + 5, 9, false);
+        assert_eq!(frees.load(Relaxed), 0, "table still admits the range");
+        release_when(10 + MARGIN + 5, 9, true);
         assert_eq!(frees.load(Relaxed), 1);
+        assert_eq!(*log.lock(), ["unlist", "free"]);
     }
 
-    /// (c) Releasing again frees nothing twice; a shared owner is not unlisted.
+    /// (c) Releasing again frees nothing twice; a shared owner skips unlist and drops once due.
     #[test]
-    fn no_double_free() {
+    fn no_double_free_and_shared_owner_skips_unlist() {
         let _serial = crate::test_serial::lock();
         reset_for_test();
         let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
         retire_unlisted(import(&log, &frees), 1);
         release_when(u64::MAX, u64::MAX, true);
         release_when(u64::MAX, u64::MAX, true);
+        release_when(u64::MAX, u64::MAX, true);
         release_all();
         assert_eq!(frees.load(Relaxed), 1);
+
+        let (slog, sfrees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+        retire_unlisted(Import { log: Arc::clone(&slog), frees: Arc::clone(&sfrees), shared: true }, 16);
+        release_when(u64::MAX, u64::MAX, false);
+        assert_eq!(*slog.lock(), ["free"], "shared owner drops immediately without waiting for publish");
+        assert_eq!(sfrees.load(Relaxed), 1);
+        assert_eq!(deferred().0, 0);
     }
 
     /// (d) Shutdown frees everything, due or not.

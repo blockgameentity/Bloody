@@ -46,8 +46,8 @@ const FAST_WINDOW: usize = 1024;
 const FAST_MARGIN: usize = 4096;
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
 const PUBLISH_COALESCE_MS: u64 = 2;
-const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
-const MAX_RETRIES: u8 = 10;
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+const MAX_RETRIES: u8 = 40;
 const RETRY_MOST: usize = 8192;
 
 fn fast_scan() -> bool {
@@ -128,6 +128,9 @@ fn should_wake_worker() -> bool {
     if WORKER_WOKEN.load(Ordering::Relaxed) {
         return false;
     }
+    if heap_stamp::urgent_pending() {
+        return true;
+    }
     let now = fast_now_ms();
     if FAST_NEEDS_WORK.load(Ordering::Relaxed) {
         now >= LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS)
@@ -148,12 +151,12 @@ fn worker_loop() {
     loop {
         {
             let mut g = WORKER_PENDING.lock();
-            if !*g && !FAST_NEEDS_WORK.load(Ordering::Acquire) {
+            if !*g && !FAST_NEEDS_WORK.load(Ordering::Acquire) && !heap_stamp::urgent_pending() {
                 if RANGE.1.load(Ordering::Acquire) == 0 { WORKER_CV.wait(&mut g); }
                 else { WORKER_CV.wait_for(&mut g, SWEEP_INTERVAL); }
             }
         }
-        if FAST_DEV_ADDR.load(Ordering::Acquire) != 0 {
+        if FAST_DEV_ADDR.load(Ordering::Acquire) != 0 && !heap_stamp::urgent_pending() {
             let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS);
             let now = fast_now_ms();
             if now < until {
@@ -162,6 +165,7 @@ fn worker_loop() {
         }
         *WORKER_PENDING.lock() = false;
         WORKER_WOKEN.store(false, Ordering::Release);
+        heap_stamp::flush_urgent();
         if fast_scan() && async_publish() && RANGE.1.load(Ordering::Acquire) > 0
             && (FAST_DEV_ADDR.load(Ordering::Acquire) == 0
                 || FAST_NEEDS_WORK.load(Ordering::Acquire)
@@ -273,6 +277,7 @@ pub(crate) fn retire(start: u64, count: u32) {
         RANGE.0.store(0, Ordering::Relaxed);
         RANGE.1.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
+        heap_stamp::clear_urgent();
         crate::phys::vram_tiles::note_heap_changed();
     }
 }
@@ -318,6 +323,25 @@ pub(crate) fn retry_many(slots: &[u64]) {
     }
 }
 
+/// Queues retired/demoted buffer heap slots for immediate lock-free re-stamping before the
+/// next draw/dispatch (via [`flush_urgent`]), without forcing guest threads onto `PUBLISH`.
+pub(crate) fn retry_retired(slots: &[u64]) {
+    let (lo, hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
+    let mut inside = slots.iter().copied().filter(|&at| at >= lo && at < hi).peekable();
+    if inside.peek().is_some() {
+        heap_stamp::enqueue_urgent(inside);
+        if fast_scan() && async_publish() && FAST_DEV_ADDR.load(Ordering::Relaxed) != 0 && should_wake_worker() {
+            worker_wake();
+        }
+    }
+}
+
+/// Re-stamps any queued retired buffer heap slots before recording or submitting GPU work.
+#[inline]
+pub(crate) fn flush_urgent() {
+    heap_stamp::flush_urgent();
+}
+
 /// One descriptor to stamp: its index and the words read.
 struct Job {
     i: usize,
@@ -341,19 +365,16 @@ impl Heap {
     fn gather_inner(&mut self, now: std::time::Instant, split: bool, init_done: bool) -> (Vec<Job>, Vec<Job>, usize) {
         let _gather = crate::counters::time(crate::counters::Stage::Gather);
         let count = self.count as usize;
-        if count == 0 || self.start == 0 {
-            return (Vec::new(), Vec::new(), 0);
-        }
+        if count == 0 || self.start == 0 { return (Vec::new(), Vec::new(), 0); }
         let readable = crate::resource::readable_end(self.start)
             .map_or(0, |end| (end.saturating_sub(self.start) / self.step.max(1)) as usize)
             .min(count);
-        if readable == 0 {
-            return (Vec::new(), Vec::new(), 0);
-        }
+        if readable == 0 { return (Vec::new(), Vec::new(), 0); }
         if self.seen.len() != count {
             self.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); count];
         }
-        let reopened = self.reopen(std::mem::take(&mut *RETRY.lock()), readable);
+        let retry_slots = std::mem::take(&mut *RETRY.lock());
+        let reopened = self.reopen(retry_slots, readable);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut sweep: Vec<(usize, usize)> = Vec::new();
         if std::mem::take(&mut self.rescan) {
@@ -363,13 +384,9 @@ impl Heap {
             for (at, len) in std::mem::take(&mut self.dirty) {
                 let first = (at.saturating_sub(self.start) / self.step.max(1)) as usize;
                 let end = first.saturating_add(len as usize).min(readable);
-                if first < end {
-                    ranges.push((first, end));
-                }
+                if first < end { ranges.push((first, end)); }
             }
-            for i in reopened {
-                ranges.push((i, i + 1));
-            }
+            for i in reopened { ranges.push((i, i + 1)); }
             if let Some(retries) = self.retries.as_ref() {
                 for (&i, &(_, _, due)) in retries {
                     if i < readable && due <= now {
@@ -498,6 +515,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
 }
 
 fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
+    heap_stamp::flush_urgent();
     let _serial = PUBLISH.lock();
     if allow_cached {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
@@ -568,6 +586,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
 pub(crate) fn test_published(dev: u64) {
     FAST_DEV_ADDR.store(dev, Ordering::Release);
     FAST_NEEDS_WORK.store(dev == 0, Ordering::Release);
+    heap_stamp::clear_urgent();
     FAST_NEXT_SWEEP_MS.store(if dev == 0 { 0 } else { u64::MAX }, Ordering::Relaxed);
     WORKER_PENDING.lock().clone_from(&false);
     WORKER_WOKEN.store(false, Ordering::Release);

@@ -130,6 +130,155 @@ pub(super) fn commit(start: u64, count: u32, step: u64, results: Vec<Stamped>, d
     }
 }
 
+/// Fast-path re-stamp for a retired/demoted buffer descriptor in the bindless heap.
+/// Returns `true` when the slot was handled (re-stamped or already overwritten/empty), or `false`
+/// when it is non-buffer (e.g. a placed texture) or needs full `heap-publish` retry.
+/// Never touches `PUBLISH`, `HEAP`, texture creation, detiling, or GPU waits.
+pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> bool {
+    use crate::descriptor::View;
+    let Some(words) = crate::descriptor::record_at(slot_addr) else {
+        return true;
+    };
+    let Some(view) = crate::descriptor::view_of_record(words) else {
+        return true;
+    };
+    let (target_host, mut byte_size, buf_stride) = match view {
+        View::Constant(buf, size) => (buf, size, crate::list::stamp_view::cbv_stride()),
+        View::Placed(unordered, res_words, desc) if res_words[0] == 1 => {
+            let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            if buf == 0 {
+                return false;
+            }
+            let total_sz = u64::from(crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size());
+            if desc[1] == 1 {
+                let (off, sz, stride) = crate::list::stamp_view::buffer_view_window(unordered, &desc, total_sz);
+                (buf.wrapping_add(off), sz, stride)
+            } else {
+                (buf, total_sz as u32, 0)
+            }
+        }
+        View::Shader(res, desc) => match crate::resource::buffer_bytes(res as crate::list::This) {
+            Some((ptr, sz)) => match desc {
+                Some(d) => {
+                    let (off, vsz, stride) = crate::list::stamp_view::buffer_view_window(false, &d, sz);
+                    ((ptr as u64).wrapping_add(off), vsz, stride)
+                }
+                None => (ptr as u64, sz.min(u64::from(u32::MAX)) as u32, 0),
+            },
+            None => return false,
+        },
+        View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(res as crate::list::This) {
+            Some((ptr, sz)) => match desc {
+                Some(d) => {
+                    let (off, vsz, stride) = crate::list::stamp_view::buffer_view_window(true, &d, sz);
+                    ((ptr as u64).wrapping_add(off), vsz, stride)
+                }
+                None => (ptr as u64, sz.min(u64::from(u32::MAX)) as u32, 0),
+            },
+            None => return false,
+        },
+        _ => return false,
+    };
+    if target_host < 0x10000 {
+        return false;
+    }
+    if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+        crate::phys::vram_tiles::written::note_range(target_host, u64::from(byte_size).max(1));
+    }
+    let since = crate::list::stamp_index::epoch();
+    let orig_size = byte_size;
+    let dev_addr = crate::resource::stamp_device_address(target_host, u64::from(byte_size));
+    if dev_addr == 0 || dev_addr == target_host {
+        return false;
+    }
+    byte_size = crate::list::stamp_room::stamped_len(Some(target_host), dev_addr, byte_size);
+    if orig_size > 0 && byte_size == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let dev_addr = match crate::dxr_view::slot_value(slot_addr, &view) {
+        Some(top) => top,
+        None => dev_addr,
+    };
+    if crate::descriptor::record_at(slot_addr) != Some(words) {
+        return true;
+    }
+    if !crate::list::stamp::write_words(slot_addr, dev_addr, byte_size, buf_stride) {
+        return true;
+    }
+    crate::list::stamp::note_stamped(slot_addr, dev_addr, byte_size, Some(target_host), since);
+    if victory_vulkan::desc_heap::ready()
+        && let Some(i) = heap_index
+        && target_host != dev_addr
+        && !mirror_buffer(i, dev_addr, byte_size)
+    {
+        return false;
+    }
+    true
+}
+
+static URGENT_PENDING: AtomicBool = AtomicBool::new(false);
+static URGENT_RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static URGENT_FLUSH: Mutex<()> = Mutex::new(());
+
+#[inline]
+pub(super) fn urgent_pending() -> bool {
+    URGENT_PENDING.load(Ordering::Acquire)
+}
+
+pub(super) fn enqueue_urgent(slots: impl Iterator<Item = u64>) {
+    URGENT_RETRY.lock().extend(slots);
+    URGENT_PENDING.store(true, Ordering::Release);
+}
+
+pub(super) fn clear_urgent() {
+    URGENT_RETRY.lock().clear();
+    URGENT_PENDING.store(false, Ordering::Release);
+}
+
+/// Synchronously re-stamps retired buffer descriptors before the next draw/dispatch,
+/// holding neither `PUBLISH` nor `HEAP` and never running texture creation or GPU waits.
+pub(super) fn flush_urgent() {
+    if !URGENT_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let _serial = URGENT_FLUSH.lock();
+    let mut fallback = Vec::new();
+    let geom = geometry();
+    for _round in 0..4 {
+        let mut slots = {
+            let mut q = URGENT_RETRY.lock();
+            if q.is_empty() {
+                URGENT_PENDING.store(false, Ordering::Release);
+                break;
+            }
+            std::mem::take(&mut *q)
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        for at in slots {
+            let idx = geom.and_then(|(start, count, step)| {
+                (at >= start && step > 0)
+                    .then(|| ((at - start) / step) as usize)
+                    .filter(|&i| i < count as usize)
+            });
+            if !restamp_buffer_slot(at, idx) {
+                fallback.push(at);
+            }
+        }
+    }
+    {
+        let mut q = URGENT_RETRY.lock();
+        if !q.is_empty() {
+            fallback.extend(std::mem::take(&mut *q));
+        }
+        URGENT_PENDING.store(false, Ordering::Release);
+    }
+    if !fallback.is_empty() {
+        retry_many(&fallback);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +416,31 @@ mod tests {
         WORKER_WOKEN.store(true, Ordering::Release);
         assert!(!should_wake_worker());
         WORKER_WOKEN.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn restamp_buffer_slot_falls_back_when_unimported() {
+        let _serial = crate::test_serial::lock();
+        let mut slot = [0u64; 4];
+        let base = slot.as_mut_ptr() as u64;
+        // Inline View::Constant pointing at an unimported title address (0x0010_0000, 4 KiB).
+        let hdr = [VIEW_TAG, 0x0010_0000, 0x4001_0000];
+        // SAFETY: `slot` is 32 bytes, 8-byte aligned.
+        unsafe {
+            (base as *mut [u32; 3]).write_unaligned(hdr);
+            ((base + 16) as *mut u64).write_unaligned(0xDEAD_BEEF);
+        }
+        crate::list::stamp::seal(base);
+        assert!(
+            matches!(crate::descriptor::view_of_record(hdr), Some(crate::descriptor::View::Constant(0x0010_0000, _))),
+            "test fixture must decode as View::Constant"
+        );
+        assert!(
+            !restamp_buffer_slot(base, Some(0)),
+            "unimported buffer (dev_addr == target_host) must fall back to retry_many"
+        );
+        // SAFETY: reading back the 8-byte slot word at +16.
+        let after16 = unsafe { ((base + 16) as *const u64).read_unaligned() };
+        assert_eq!(after16, 0xDEAD_BEEF, "must not clobber +16 with raw host pointer");
     }
 }

@@ -44,19 +44,28 @@ thread_local! {
 }
 
 /// Pages `[start, start + len)` of each range are written by the GPU.
-pub(crate) fn note(ranges: &[(u64, u64)]) {
-    let fresh: Vec<(u64, u64)> = SEEN.with(|s| {
+/// Returns the number of live tiles demoted by this call.
+pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
+    let mut fresh = Vec::new();
+    let mut still_live = Vec::new();
+    SEEN.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() > 1 << 16 {
             s.clear();
         }
-        ranges.iter().copied().filter(|&(a, l)| l != 0 && s.insert((a, l))).collect()
+        for &(a, l) in ranges {
+            if l == 0 {
+                continue;
+            }
+            if s.insert((a, l)) {
+                fresh.push((a, l));
+            } else if super::owns(a, l.min(RANGE_MOST)) {
+                still_live.push((a, l.min(RANGE_MOST)));
+            }
+        }
     });
-    if fresh.is_empty() {
-        return;
-    }
-    let mut newly = Vec::new();
-    {
+    let mut newly = still_live;
+    if !fresh.is_empty() {
         let mut pages = PAGES.write();
         let set = pages.get_or_insert_with(FxHashSet::default);
         for &(start, len) in &fresh {
@@ -69,26 +78,32 @@ pub(crate) fn note(ranges: &[(u64, u64)]) {
                     any = true;
                 }
             }
-            if any {
+            if any || super::owns(start, len) {
                 newly.push((start, len));
             }
         }
     }
+    if newly.is_empty() {
+        return 0;
+    }
     // Check `REG` directly (not `PUBLISHED`) after dropping `PAGES`: pairs with `batch`'s
     // `any_on_host` check under `REG` so an in-flight promotion can never slip past.
+    let mut total = 0u64;
     for (start, len) in newly {
         let demoted = super::sync::demote_written_range(start, len);
         if demoted != 0 {
             DEMOTED.fetch_add(demoted, Relaxed);
+            total += demoted;
         }
     }
+    total
 }
 
 /// Every GPU-write path reports through this when tracking is on (UAV views at creation, dispatch
 /// root UAVs, copy destinations, readbacks, indirect args/counts, deferred writes).
 pub(crate) fn note_range(start: u64, len: u64) {
     if tracking() && start >= 0x10000 && len != 0 {
-        note(&[(start, len)]);
+        let _ = note(&[(start, len)]);
     }
 }
 

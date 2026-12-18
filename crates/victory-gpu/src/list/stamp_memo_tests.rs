@@ -93,9 +93,11 @@ fn a_remembered_constant_view_follows_its_import() {
         assert_eq!(super::super::stamp_index::target_of(sb), Some(base + 0x100), "indexed as a full stamp is");
     }
     // No import at all: the title's pointer, as without the memo.
+    let prev = crate::resource::NO_IMPORT_TEST.with(|n| n.replace(true));
     retire_imports(base, base + (1 << 20));
     stamp_slot(sb);
     assert_eq!(addr_of(sb), crate::resource::device_address_of(base + 0x100));
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(prev));
 }
 
 #[test]

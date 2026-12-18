@@ -305,11 +305,12 @@ impl Mem {
     /// is on but refuses nothing -- what is compared is the translation, not
     /// the guard.
     pub fn install_guard(&mut self, header: u64) {
+        use super::super::ptr_check::{COUNT_AT, HOT0_AT};
         let table = header + 0x1_0000;
         self.poke(header, 8, table);
-        self.poke(table + 4096, 4, 0);
-        self.poke(table + 4104, 8, 0x1_0000);
-        self.poke(table + 4112, 8, u64::MAX);
+        self.poke(table + u64::from(COUNT_AT), 4, 0);
+        self.poke(table + u64::from(HOT0_AT), 8, 0x1_0000);
+        self.poke(table + u64::from(HOT0_AT) + 8, 8, u64::MAX);
         // `VICTORY_PTR_PAGEDIR`: an admit-all directory (every page FULL, [`FAKE_DIR`]),
         // not complete, so an address past 2^40 takes the admit-all scan.
         self.poke(header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT), 8, FAKE_DIR | victory_shader::emit::PAGEDIR_PRESENT);

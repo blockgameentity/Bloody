@@ -162,7 +162,7 @@ fn model_reads_fewer_words_than_the_first_form() {
             "used={used}: {new} words against {old_worst}"
         );
     }
-    assert_eq!(steps(MAX_RANGES as usize), 8);
+    assert_eq!(steps(MAX_RANGES as usize), MAX_RANGES.ilog2() as usize);
 }
 
 #[test]
@@ -420,6 +420,6 @@ fn reach_snapshot_form_matches_the_ranges() {
 
 #[test]
 fn reach_clamps_a_count_past_the_table() {
-    // A count of 1000 is read as `MAX_RANGES`: no entry past the table is probed.
-    check(false, &[256], |_| 1000);
+    // A count past `MAX_RANGES` is clamped to `MAX_RANGES`: no entry past the table is probed.
+    check(false, &[MAX_RANGES as usize], |_| MAX_RANGES + 100);
 }

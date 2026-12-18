@@ -192,11 +192,14 @@ fn snapshot_map_matches_reference_through_mutations() {
     for step in 0..4000u64 {
         let key = (1, rnd(64));
         let va = 0x1000_0000 + rnd(256) * P;
-        match rnd(6) {
+        match rnd(7) {
             0 => {
                 if reg.get_mut(key).is_none() {
                     let extra = 0x1000_0000 + rnd(256) * P;
                     reg.insert_tile(key, step, &[va, extra], rnd(2) == 0);
+                    if rnd(2) == 0 {
+                        reg.set_pending(key, true);
+                    }
                 }
             }
             1 => {
@@ -206,9 +209,12 @@ fn snapshot_map_matches_reference_through_mutations() {
                 reg.set_prot_none(key, rnd(2) == 0);
             }
             3 => {
-                reg.drop_views_in(va, va + rnd(4) * P);
+                reg.set_pending(key, rnd(2) == 0);
             }
             4 => {
+                reg.drop_views_in(va, va + rnd(4) * P);
+            }
+            5 => {
                 reg.demote_page(key, false, rnd(2) == 0);
             }
             _ => {
@@ -217,6 +223,33 @@ fn snapshot_map_matches_reference_through_mutations() {
         }
         check(&reg);
     }
+}
+
+#[test]
+fn pending_tiles_are_hidden_from_ready_spans_but_owned() {
+    let mut reg = TileRegistry::default();
+    let va0 = 0x2000_0000u64;
+    let va1 = va0 + P;
+    reg.insert_tile((1, 0), "ready", &[va0], false);
+    reg.insert_tile((1, 1), "pending", &[va1], true);
+    assert!(reg.set_pending((1, 1), true));
+
+    let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+    assert_eq!(map.device_address(va0), Some(0x5e_0000_0000 + va0));
+    assert_eq!(map.device_room(va0), Some(P));
+    assert_eq!(map.device_address(va1), None, "pending tile must not expose sparse-window BDA");
+    assert_eq!(map.device_room(va1), None);
+    assert!(!map.owns_ready(va1, P));
+    assert!(map.owns_any(va1, P), "pending tile must remain owned for backing-write safety");
+    assert!(map.owns_prot_none(va1, P));
+    assert_eq!(map.readable_end(va0, va1 + P), va1);
+
+    assert!(reg.set_pending((1, 1), false));
+    let ready_map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+    assert_eq!(ready_map.device_address(va1), Some(0x5e_0000_0000 + va1));
+    assert_eq!(ready_map.device_room(va0), Some(2 * P));
+    assert!(ready_map.owns_ready(va1, P));
+    assert!(ready_map.pending_spans.is_empty());
 }
 
 #[test]
@@ -230,4 +263,22 @@ fn live_keys_in_va_range_does_not_exclude_vas() {
     assert!(!reg.is_va_excluded(0x1001_0000));
     assert!(!reg.is_va_excluded(0x1002_0000));
 }
+
+#[test]
+fn gap_for_excludes_pending_protected_tiles() {
+    let mut reg = TileRegistry::default();
+    let va0 = 0x3000_0000u64;
+    let va1 = va0 + P;
+    let va2 = va0 + 2 * P;
+    let va3 = va0 + 3 * P;
+    reg.insert_tile((1, 0), "ready", &[va0], false);
+    reg.insert_tile((1, 2), "pending", &[va2], false);
+    assert!(reg.set_pending((1, 2), true));
+
+    let map = reg.snapshot_map(0x5e_0000_0000, 0, 512 << 30);
+    assert_eq!(map.gap_for(va1, va0, va3 + P), Some((va1, va2)));
+    assert_eq!(map.gap_for(va2, va0, va3 + P), None);
+    assert_eq!(map.gap_for(va3, va0, va3 + P), Some((va3, va3 + P)));
+}
+
 

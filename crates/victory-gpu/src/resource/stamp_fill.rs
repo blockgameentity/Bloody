@@ -114,7 +114,7 @@ fn note_failed(key: (u64, u64)) {
 
 /// [`crate::resource::import_span`]'s hook for a view under `MIN_SPAN_IMPORT`.
 pub(super) fn wants(address: u64, size: u64) -> Fill {
-    if !enabled() || size < 4096 {
+    if !enabled() || size == 0 {
         return Fill::No;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

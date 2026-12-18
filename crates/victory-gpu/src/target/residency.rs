@@ -5,10 +5,11 @@
 //!   a live GPU image, and `WANTED` collects per-frame misses (`mark_wanted`)
 //!   drained in O(active words) after frame completion (`drain_wanted`).
 //! - **P6:** When `VK_EXT_memory_budget` (`victory_vulkan::budget::current()`)
-//!   reports usage above 90% of budget, `evict_lru_if_over_budget` retires
-//!   least-recently-used read-only uploaded textures (unused for >= 16 frames)
-//!   via `made::retire` (safe deferred destruction; source bytes remain in
-//!   title memory for automatic re-detile on next use).
+//!   reports usage above the eviction watermark (default 85% of budget),
+//!   `evict_lru_if_over_budget` retires least-recently-used read-only uploaded
+//!   textures (unused for >= 16 frames) via `made::retire` (safe deferred
+//!   destruction; source bytes remain in title memory for automatic re-detile
+//!   on next use).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -18,9 +19,10 @@ use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 pub const BITMAP_WORDS: usize = 19_456;
 pub const MAX_SLOTS: u32 = (BITMAP_WORDS * 64) as u32;
 
-const EVICT_WATERMARK_PCT: u64 = 55;
+const EVICT_WATERMARK_PCT: u64 = 85;
 const EVICT_HEADROOM_BYTES: u64 = 128 << 20;
 const EVICT_MIN_AGE_FRAMES: u64 = 16;
+const EVICT_COOLDOWN_FRAMES: u64 = 4;
 const DEAD_SWEEP_INTERVAL_FRAMES: u64 = 16;
 const DEAD_DIRTY_AGE_FRAMES: u64 = 16;
 const DEAD_WINDOW_SIZE: usize = 2048;
@@ -232,10 +234,9 @@ fn shrink_maps() {
 }
 
 /// Eviction watermark knobs: `VICTORY_EVICT_PCT` (percent of the budget,
-/// default 55) and `VICTORY_EVICT_TARGET_MB` (absolute usage above which
-/// read-only textures are evicted; wins over the percentage). The percentage
-/// of a small card's budget is far too low (a 6 GB card: ~3 GB, below the
-/// render targets alone), so a 6 GB run sets the target, e.g. 5000.
+/// default 85) and `VICTORY_EVICT_TARGET_MB` (absolute usage above which
+/// read-only textures are evicted; wins over the percentage). Setting an
+/// explicit target MB is useful on small VRAM cards, e.g. 5000 on a 6 GB card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EvictSettings {
     pub pct: u64,
@@ -269,15 +270,15 @@ pub(crate) fn evict_limit(budget: u64, s: EvictSettings) -> u64 {
     s.target_bytes.unwrap_or_else(|| budget.saturating_mul(s.pct) / 100)
 }
 
-/// P6: Checks `VK_EXT_memory_budget` at most once per frame and evicts
-/// least-recently-used read-only uploaded textures when VRAM usage exceeds
-/// the watermark. Returns `(evicted_count, freed_bytes_est)`.
+/// P6: Checks `VK_EXT_memory_budget` at most once every [`EVICT_COOLDOWN_FRAMES`]
+/// frames and evicts least-recently-used read-only uploaded textures when VRAM
+/// usage exceeds the watermark. Returns `(evicted_count, freed_bytes_est)`.
 pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     if current_frame == 0 {
         return (0, 0);
     }
     let prev = LAST_EVICT_FRAME.load(Ordering::Relaxed);
-    if current_frame <= prev {
+    if prev != 0 && current_frame < prev.saturating_add(EVICT_COOLDOWN_FRAMES) {
         return (0, 0);
     }
     let Some(sample) = victory_vulkan::budget::current() else {
@@ -391,8 +392,8 @@ mod tests {
     fn evict_limit_defaults_pct_and_target_wins() {
         let _serial = crate::test_serial::lock();
         let d = parse_evict(None, None);
-        assert_eq!(d, EvictSettings { pct: 55, target_bytes: None });
-        assert_eq!(evict_limit(100 << 30, d), 55 << 30);
+        assert_eq!(d, EvictSettings { pct: 85, target_bytes: None });
+        assert_eq!(evict_limit(100 << 30, d), 85 << 30);
         let t = parse_evict(Some("90"), Some("5000"));
         assert_eq!(evict_limit(100 << 30, t), 5000 << 20);
         assert_eq!(parse_evict(Some("0"), Some("x")), d);

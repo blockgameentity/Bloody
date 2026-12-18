@@ -40,7 +40,7 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     if !enabled() {
         crate::phys::vram_seam::before_stamp(address, byte_size);
         let _ = super::import_span(address, byte_size);
-        return super::device_address_of(address);
+        return super::device_address_for(address, byte_size);
     }
     if crate::phys::vram_tiles::enabled() {
         if let Some(dev) = crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
@@ -62,7 +62,7 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     // A pool view over several VRAM windows stays on the host (`VICTORY_VRAM_SEAM`).
     crate::phys::vram_seam::before_stamp(address, byte_size);
     let _ = super::import_span(address, byte_size);
-    let device = super::device_address_of(address);
+    let device = super::device_address_for(address, byte_size);
     remember(address);
     device
 }
@@ -118,13 +118,9 @@ thread_local! {
 /// import table (and no mirror shares), with neither table written since and nothing excluded, is
 /// a hit there and has the same device address: answered from the thread's own copy.
 pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
-    if crate::phys::vram_tiles::enabled() {
-        let hit = if crate::phys::vram_tiles::written::allowed() {
-            crate::phys::vram_tiles::stamp_device_address(address, 1)
-        } else {
-            crate::phys::vram_tiles::device_address_of(address)
-        };
-        if let Some(device) = hit {
+    let tiles_ro = crate::phys::vram_tiles::enabled() && !crate::phys::vram_tiles::written::allowed();
+    if crate::phys::vram_tiles::enabled() && !tiles_ro {
+        if let Some(device) = crate::phys::vram_tiles::stamp_device_address(address, 1) {
             return (true, device);
         }
     }
@@ -136,7 +132,7 @@ pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
                     && l.imports_gen == imports_gen
                     && l.start <= address
                     && address < l.end
-                    && !crate::phys::vram_tiles::owns(address, 1))
+                    && (tiles_ro || !crate::phys::vram_tiles::owns(address, 1)))
                 .then(|| l.device + (address - l.start))
             })
         });
@@ -147,8 +143,20 @@ pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
             return (true, device);
         }
     }
-    let imported = super::import_at(address).is_some();
-    let device = super::device_address_of(address);
+    let (imported, device) = if tiles_ro {
+        if let Some(device) = super::host_device_address_of(address) {
+            (true, device)
+        } else {
+            let imported = super::import_at(address).is_some();
+            let device = super::host_device_address_of(address)
+                .unwrap_or_else(|| super::device_address_of(address));
+            (imported, device)
+        }
+    } else {
+        let imported = super::import_at(address).is_some();
+        let device = super::device_address_of(address);
+        (imported, device)
+    };
     // Kept when a table answered (`remember` keeps only an import range no mirror shares).
     if device != address && enabled() {
         remember(address);

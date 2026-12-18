@@ -63,6 +63,7 @@ pub fn install() {
         return;
     }
     INSTALL.call_once(|| {
+        super::fault_frames::warm_backtrace();
         // CPUID leaf 0xD sub-leaf 2: the AVX state component (zero where absent).
         let ymm = core::arch::x86_64::__cpuid_count(0xD, 2);
         YMM_OFFSET.store(ymm.ebx, Ordering::Relaxed);
@@ -410,11 +411,21 @@ unsafe fn host_fault(
     } else {
         super::fault_frames::name_shared_object(rip);
     }
-    super::fault_frames::host_backtrace();
     let index = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
     // SAFETY: PREVIOUS was written before our handler was installed.
     let previous = unsafe { PREVIOUS[index].assume_init() };
     let handler = previous.sa_sigaction;
+    if handler != libc::SIG_IGN {
+        // Reset before backtrace/previous: under SA_NODEFER a fault inside reporting,
+        // or returning from a SA_RESETHAND handler (Rust std's), otherwise loops forever.
+        // SAFETY: restoring SIG_DFL is async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+    super::fault_frames::host_backtrace();
     if handler == libc::SIG_IGN {
         return;
     }
@@ -435,9 +446,6 @@ unsafe fn host_fault(
     // SAFETY: back to the default action; a fault repeats when the instruction restarts, a
     // trap or a signal someone sent does not.
     unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = libc::SIG_DFL;
-        libc::sigaction(signal, &action, std::ptr::null_mut());
         if signal == libc::SIGTRAP || (*info).si_code <= 0 {
             libc::raise(signal);
         }

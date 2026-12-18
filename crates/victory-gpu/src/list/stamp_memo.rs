@@ -163,7 +163,7 @@ fn set(words: [u32; 3]) -> usize {
 /// so unrelated import additions do not trigger `Readdress` misses for already-covered views.
 static RETIRED_GEN: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn note_import_retired() {
+pub(crate) fn note_import_retired() {
     RETIRED_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
@@ -282,7 +282,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         count(C::Readdress);
         let g = gens_now();
         let full = if m.full != 0 { m.full } else { m.size };
-        let dev = crate::resource::stamp_device_address(m.target, u64::from(full));
+        let resolve = || crate::resource::stamp_device_address(m.target, u64::from(full));
+        let raw = if m.keys[0] != 0 { crate::phys::vram_tiles::without_promotion(resolve) } else { resolve() };
+        let dev = if raw == m.target && super::stamp::live_vulkan() { 0 } else { raw };
         // The tables moved: the range's room may have too (`stamp_room`).
         size = super::stamp_room::stamped_len(Some(m.target), dev, full);
         if m.gens != u64::MAX && dev == m.dev && size == m.size {
@@ -311,10 +313,10 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     }
     if super::stamp_cas::holds(slot, dev, size, m.word6) {
         if in_heap {
-            let target = if dev != 0 && m.target >= 0x10000 { m.target } else { 0 };
-            super::stamp_index::note_dev(slot, target, dev, since);
-        } else if dev != 0 && m.target >= 0x10000 {
-            super::stamp_index::note_unindexed_dev(slot, m.target, dev, since);
+            let target = if m.target >= 0x10000 { m.target } else { 0 };
+            super::stamp_index::note_dev(slot, target, dev, size, since);
+        } else if m.target >= 0x10000 {
+            super::stamp_index::note_unindexed_dev(slot, m.target, dev, size, since);
         }
         count(C::Unwritten);
     } else {
@@ -322,7 +324,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
             super::stamp::REFUSED_UNSEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(Stamp::Nothing);
         }
-        super::stamp::note_stamped(slot, dev, m.has_target.then_some(m.target), since);
+        super::stamp::note_stamped(slot, dev, size, m.has_target.then_some(m.target), since);
     }
     count(C::Hit);
     if kind0 {
@@ -345,6 +347,19 @@ pub(super) fn note_unindexed(target: u64) {
     let (word, bit) = (&UNINDEXED[(g >> 6) as usize], 1u64 << (g & 63));
     if word.load(Acquire) & bit == 0 {
         word.fetch_or(bit, SeqCst);
+    }
+}
+
+/// Marks `target`, plus every 64 KiB tile spanned by `[target, target + byte_size)` when `dev`
+/// lies in the `vram_tiles` sparse window so an interior tile demotion invalidates cached tables.
+pub(super) fn note_unindexed_range(target: u64, byte_size: u32, dev: u64) {
+    note_unindexed(target);
+    if byte_size > 1 && crate::phys::vram_tiles::is_window_bda(dev) {
+        let lo = target >> 16;
+        let hi = (target.saturating_add(u64::from(byte_size) - 1) >> 16).min(lo.saturating_add(4095));
+        for tile in (lo + 1)..=hi {
+            note_unindexed(tile << 16);
+        }
     }
 }
 

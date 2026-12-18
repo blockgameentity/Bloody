@@ -14,7 +14,7 @@ use super::super::vram_fault::{place_of, stack_frames, thread_name};
 use super::super::vram_host::{
     Mover, forget, is_hole, reprotect_read, unprotect,
 };
-use super::super::vram_sparse::order_mark;
+use super::super::vram_sparse::unbind_mark;
 use super::{
     DEMOTED, LIVE, LOG_FIRST, LOGGED, POOL,
     READBACK_BYTES, REG, SNAPSHOT_READS, TileLease, TileState, UPLOAD_BYTES, enabled, fast,
@@ -43,7 +43,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         let mut reg = REG.lock();
         let lo = start & !(GRANULE - 1);
         let hi = end.saturating_add(GRANULE - 1) & !(GRANULE - 1);
-        let mark = order_mark();
+        let mark = unbind_mark();
         // Only the live aliases of the range (a range walk, not one lookup per granule: a
         // title remap of a GiB arena was 16k lookups, `w36-tiles3`).
         for (va, key) in reg.views_in(lo, hi) {
@@ -55,14 +55,10 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         // The published snapshot reads only aliases (and their tiles' protection): rebuild it
         // only when one was dropped or added (it was rebuilt on every title remap, `w36-tiles3`).
         let mut changed = !dropped.is_empty();
-        let dropped_ranges = if fast && !dropped.is_empty() {
+        let dropped_ranges = if !dropped.is_empty() {
             let r = fast::coalesce_page_ranges(dropped);
             forget(&r);
             r
-        } else if !dropped.is_empty() {
-            let ranges: Vec<(u64, u64)> = dropped.into_iter().map(|va| (va, GRANULE)).collect();
-            forget(&ranges);
-            Vec::new()
         } else {
             Vec::new()
         };
@@ -95,6 +91,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                     } else if geom.contains_range(at, GRANULE)
                         && !in_heap(at)
                         && !reg.is_va_excluded(at)
+                        && !super::pin::overlaps_va(at)
                         && tile.ready.is_ready()
                         && reg.add_alias(key, at)
                     {
@@ -122,9 +119,10 @@ pub(super) fn on_remapped(start: u64, len: u64) {
     }
     if fast {
         fast::bump_skip_epoch();
-        for (va, l) in dropped_ranges {
-            crate::list::heap_roots::on_import_retired(va, va + l);
-        }
+    }
+    if !dropped_ranges.is_empty() {
+        let ranges: Vec<(u64, u64)> = dropped_ranges.into_iter().map(|(va, l)| (va, va + l)).collect();
+        crate::list::heap_roots::on_imports_retired(&ranges);
     }
 }
 
@@ -299,9 +297,10 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     stale
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DemotePolicy {
     NoBan,
+    Written,
     MarkHost,
     FaultCooldown,
     MixedCooldown,
@@ -347,21 +346,18 @@ pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
-    demote_keys_batch(keys, DemotePolicy::NoBan) as u64
+    demote_keys_batch(keys, DemotePolicy::Written) as u64
 }
 
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
 /// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
-pub(super) fn demote_mixed_range(start: u64, len: u64) {
+pub(super) fn demote_mixed_range(start: u64, len: u64) -> usize {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
-    if LIVE.load(Relaxed) == 0 {
-        return;
-    }
     let live_keys = REG.lock().live_keys_in_va_range(start, len);
     let policy = if fast::fast_enabled() { DemotePolicy::MixedCooldown } else { DemotePolicy::NoBan };
-    let _ = demote_keys_batch(&live_keys, policy);
+    demote_keys_batch(&live_keys, policy)
 }
 
 pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
@@ -405,8 +401,11 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         if !Arc::ptr_eq(&tile, &e.tile) || tile.dead.load(SeqCst) {
             return true;
         }
-        if !restored && (tile.gpu_writable.load(SeqCst) || e.prot_none
-            || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va))) {
+        let must_readback = policy == DemotePolicy::Written
+            || tile.gpu_writable.load(SeqCst)
+            || e.prot_none
+            || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va));
+        if !restored && must_readback {
             drop(reg);
             if !batch.waited {
                 Mover.wait_gpu();
@@ -424,13 +423,13 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         }
         tile.dead.store(true, SeqCst);
         let demoted = match policy {
-            DemotePolicy::NoBan => reg.demote_page(key, false, false),
+            DemotePolicy::NoBan | DemotePolicy::Written => reg.demote_page(key, false, false),
             DemotePolicy::MarkHost => reg.demote_page(key, true, false),
             DemotePolicy::FaultCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false),
             DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
         };
         let Some((_, aliases)) = demoted else { return true };
-        let mark = order_mark();
+        let mark = unbind_mark();
         for &va in &aliases {
             victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
         }
@@ -439,8 +438,9 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         } else {
             aliases.into_iter().map(|va| (va, GRANULE)).collect()
         };
-        publish(&reg);
         unprotect(&ranges);
+        publish(&reg);
+        crate::list::stamp_memo::note_import_retired();
         break ranges;
     };
     drop(_gate);
@@ -506,7 +506,7 @@ pub(super) fn tick() {
         let mut reg = REG.lock();
         let dead = reg.dead(&|t| t.keep.strong_count() == 0 && !t.ready.is_pending());
         let changed = !dead.is_empty();
-        let mark = order_mark();
+        let mark = unbind_mark();
         let mut dead_vas = Vec::new();
         for key in dead {
             let Some(tile) = reg.get(key).map(|e| e.tile.clone()) else { continue };
@@ -516,18 +516,13 @@ pub(super) fn tick() {
                 for &va in &aliases {
                     victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, entry.tile.slot.memory, mark);
                 }
-                if fast {
-                    dead_vas.extend(aliases);
-                } else {
-                    let ranges: Vec<(u64, u64)> = aliases.into_iter().map(|va| (va, GRANULE)).collect();
-                    forget(&ranges);
-                }
+                dead_vas.extend(aliases);
                 if let Some(pool) = POOL.get().cloned() {
                     crate::remap::retire(Box::new(TileLease { pool, slab_id: entry.tile.slot.slab_id, slot_idx: entry.tile.slot.slot_idx }));
                 }
             }
         }
-        let dead_ranges = if fast && !dead_vas.is_empty() {
+        let dead_ranges = if !dead_vas.is_empty() {
             let r = fast::coalesce_page_ranges(dead_vas);
             forget(&r);
             r
@@ -545,14 +540,16 @@ pub(super) fn tick() {
         let expired = fast && reg.has_expired_cooldown(crate::frame::current());
         if changed {
             publish(&reg);
+            crate::list::stamp_memo::note_import_retired();
         }
         (changed, expired, dead_ranges)
     };
     if fast && (changed || expired) {
         fast::bump_skip_epoch();
     }
-    for (va, l) in dead_ranges {
-        crate::list::heap_roots::on_import_retired(va, va + l);
+    if !dead_ranges.is_empty() {
+        let ranges: Vec<(u64, u64)> = dead_ranges.into_iter().map(|(va, l)| (va, va + l)).collect();
+        crate::list::heap_roots::on_imports_retired(&ranges);
     }
     punch_tiles(&punch_candidates);
     victory_vulkan::budget::refresh();

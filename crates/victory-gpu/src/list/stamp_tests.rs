@@ -492,3 +492,35 @@ fn a_constant_buffer_view_is_stamped_with_sixteen_byte_elements() {
     assert_eq!(word6, crate::list::stamp_view::cbv_stride());
     assert_eq!(word6, 16);
 }
+
+#[test]
+fn placed_texture_uav_with_dev_addr_is_not_texbuf_tagged() {
+    let _serial = crate::test_serial::lock();
+    use crate::descriptor::View;
+    use crate::resource::{ResourceDesc, hold_import, retire_imports};
+
+    let desc = ResourceDesc::sampled(28, 64, 64).with_mips_and_flags(1, 0x4);
+    // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`[u32; 14]`).
+    let res_words: [u32; 14] = unsafe { std::mem::transmute(desc) };
+    let placed_addr = 0x0000_5100_0000u64;
+    let total_sz = desc.buffer_byte_size();
+    hold_import(placed_addr, u64::from(total_sz.max(4096)), 0, 0x0000_7000_0000);
+    let mut view_words = [0u32; 16];
+    view_words[0] = 28; // R8G8B8A8_UNORM
+    view_words[1] = 4; // TEXTURE2D
+    view_words[10] = placed_addr as u32;
+    view_words[11] = (placed_addr >> 32) as u32;
+    let placed_slot = victory_vulkan::pipeline::SAMPLED_COUNT / 2 + 19;
+    crate::pipeline::vulkan::test_seed_storage_placed_slot(placed_addr, 0, 28, placed_slot, desc);
+    let mut mem = [0u8; 48];
+    let (base, at) = owned_slot(&mut mem, 0);
+    crate::descriptor::test_record(base, View::Placed(true, res_words, view_words));
+    assert_eq!(stamp_slot(base), Stamp::Done);
+    let word3 = u32::from_le_bytes(mem[at + 12..at + 16].try_into().unwrap());
+    let word6 = u32::from_le_bytes(mem[at + 24..at + 28].try_into().unwrap());
+    assert_eq!(word6 & victory_vulkan::pipeline::TEXBUF_BIT, 0, "dev_addr != 0 must not set TEXBUF_BIT");
+    assert_eq!(word6, placed_slot);
+    assert_eq!(word3, total_sz);
+    crate::pipeline::vulkan::forget_texture_slots(placed_addr as usize);
+    retire_imports(placed_addr, u64::from(total_sz.max(4096)));
+}

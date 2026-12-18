@@ -135,6 +135,8 @@ struct Window {
     /// Timeline semaphore signaled by every `vkQueueBindSparse` batch (zero CPU fence stall).
     timeline: Timeline,
     next_signal: AtomicU64,
+    last_signal: AtomicU64,
+    completed_signal: AtomicU64,
     pending_hint: AtomicBool,
     raw: ash::Device,
     /// Lock ordering: ALWAYS `queue_lock` -> `inner`, never reverse; never hold either across `timeline.wait`.
@@ -297,6 +299,8 @@ fn create(device: &Device) -> Option<Window> {
         type_bits: req.memory_type_bits,
         timeline,
         next_signal: AtomicU64::new(0),
+        last_signal: AtomicU64::new(0),
+        completed_signal: AtomicU64::new(0),
         pending_hint: AtomicBool::new(false),
         raw: raw.clone(),
         queue_lock: Mutex::new(()),

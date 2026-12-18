@@ -3,6 +3,14 @@
 
 use super::signals::{Line, own_code_offset};
 
+/// Preloads glibc's `libgcc_s` unwind backend on a normal stack at startup so
+/// `host_backtrace()` never triggers `_dl_map_object_deps` on a small altstack.
+pub(super) fn warm_backtrace() {
+    let mut frame = [std::ptr::null_mut::<libc::c_void>(); 1];
+    // SAFETY: valid 1-slot buffer on the caller's stack.
+    let _ = unsafe { libc::backtrace(frame.as_mut_ptr(), 1) };
+}
+
 /// The faulting thread's host frames, each as `object+offset` (`victory+0x…`
 /// is ready for `addr2line -e target/debug/victory`): a fault inside a
 /// driver names the driver, and only the frames under it name our call.

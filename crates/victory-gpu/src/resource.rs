@@ -1409,6 +1409,23 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
     room::contiguous(address, &IMPORTS.read(), tiles.as_deref().map(|map| map.as_ref()))
 }
 
+/// Contiguous GPU-accessible room from `address` for the specific backing `dev_addr`
+/// chosen by `stamp_device_address`. Under `GPU_WRITTEN=0`, promoted tiles are read-only
+/// copies of host RAM, so a host-import view is not truncated at an interior promoted tile.
+pub(crate) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
+    if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
+        return Some(range.end - address);
+    }
+    let tiles = crate::phys::vram_tiles::snapshot();
+    let tiles_ref = tiles.as_deref().map(|map| map.as_ref());
+    if !crate::phys::vram_tiles::written::allowed()
+        && tiles_ref.is_some_and(|map| map.device_address(address) != Some(dev_addr))
+    {
+        return room::contiguous(address, &IMPORTS.read(), None);
+    }
+    room::contiguous(address, &IMPORTS.read(), tiles_ref)
+}
+
 /// What lies at the end of a view's device-contiguous room ([`room_end`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoomEnd {
@@ -1451,7 +1468,10 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
         return device + (address - range.start);
     }
-    if let Some(device) = crate::phys::vram_tiles::device_address_of(address) {
+    let tiles_ro = crate::phys::vram_tiles::enabled() && !crate::phys::vram_tiles::written::allowed();
+    if !tiles_ro
+        && let Some(device) = crate::phys::vram_tiles::device_address_of(address)
+    {
         return device;
     }
     // An imported range is the title's own pages behind a `VkBuffer` the driver
@@ -1463,11 +1483,44 @@ pub(crate) fn device_address_of(address: u64) -> u64 {
     if let Some((range, &(_, device, _))) = IMPORTS.read().get_key_value(&address) {
         return device + (address - range.start);
     }
+    if tiles_ro
+        && let Some(device) = crate::phys::vram_tiles::device_address_of(address)
+    {
+        return device;
+    }
     // Not one of our heaps, so the title's own pointer stands. Importing the
     // range here would give a device address, but doing it from this call site
     // crashed the title at 1.6 s (the import allocates, and the caller may be
     // the title's own thread mid-call), so the import stays where it already
     // happens: `list::views`, when a vertex buffer names the range.
+    address
+}
+
+/// Device address of `address` from mirrored heaps or existing host imports only (bypassing
+/// `vram_tiles`). Under `GPU_WRITTEN=0`, promoted tiles are read-only copies of the same host RAM,
+/// so unsized root pointers stay contiguous across tile/host seams by preferring existing imports.
+pub(crate) fn host_device_address_of(address: u64) -> Option<u64> {
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
+        return Some(device + (address - range.start));
+    }
+    IMPORTS
+        .read()
+        .get_key_value(&address)
+        .map(|(range, &(_, device, _))| device + (address - range.start))
+}
+
+/// Device address of `[address, address + byte_size)`, using `vram_tiles` only when tiles cover
+/// the full requested span.
+pub(crate) fn device_address_for(address: u64, byte_size: u64) -> u64 {
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
+        return device + (address - range.start);
+    }
+    if let Some(device) = crate::phys::vram_tiles::device_address_for(address, byte_size) {
+        return device;
+    }
+    if let Some((range, &(_, device, _))) = IMPORTS.read().get_key_value(&address) {
+        return device + (address - range.start);
+    }
     address
 }
 
@@ -1488,9 +1541,7 @@ pub(crate) fn device_address_covered(
             return Some((device + (address - range.start), None));
         }
     }
-    if crate::phys::vram_tiles::device_room(address).is_some_and(|r| r >= size)
-        && let Some(device) = crate::phys::vram_tiles::device_address_of(address)
-    {
+    if let Some(device) = crate::phys::vram_tiles::device_address_for(address, size) {
         return Some((device, None));
     }
     let imports = IMPORTS.read();
@@ -1499,6 +1550,30 @@ pub(crate) fn device_address_covered(
             let held = IMPORT_HELD.read().get(&range.start).cloned();
             return Some((device + (address - range.start), held));
         }
+    }
+    None
+}
+
+/// Like [`device_address_covered`], but excludes transient unpinned `vram_tiles` sparse-window
+/// mappings so asynchronous GPU detile dispatches always hold an `Arc<Held>` pin (or mirror).
+pub(crate) fn device_address_pinned(
+    address: u64,
+    size: u64,
+) -> Option<(u64, Option<std::sync::Arc<victory_vulkan::mirror::Held>>)> {
+    if size == 0 {
+        return None;
+    }
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address)
+        && range.end.saturating_sub(address) >= size
+    {
+        return Some((device + (address - range.start), None));
+    }
+    let imports = IMPORTS.read();
+    if let Some((range, &(_, device, _))) = imports.get_key_value(&address)
+        && range.end.saturating_sub(address) >= size
+    {
+        let held = IMPORT_HELD.read().get(&range.start).cloned();
+        return Some((device + (address - range.start), held));
     }
     None
 }
@@ -1670,8 +1745,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         return Some(buffer);
     }
     let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
-    crate::prefault::before_import(base as usize, span);
-    let imported = victory_vulkan::mirror::import(queue.device(), base as usize, span);
+    let imported = import_host_memory(queue.device(), base, span);
     vulkan.done();
     let (import, memory, buffer) = match imported {
         Ok(imported) => imported,
@@ -1828,6 +1902,27 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
     }
     coalesce_span_plan(base, target_end, MAX_SPAN_IMPORT, &held_ranges, readable_end)
 }
+fn import_host_memory(
+    device: &victory_vulkan::Device,
+    base: u64,
+    span: u64,
+) -> Result<(victory_vulkan::mirror::Import, ash::vk::DeviceMemory, ash::vk::Buffer), String> {
+    let _pin = crate::phys::vram_tiles::pin_host_import(base, span);
+    if _pin.is_some() {
+        let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
+    }
+    crate::prefault::before_import(base as usize, span);
+    let first = victory_vulkan::mirror::import(device, base as usize, span);
+    if first.is_ok() || _pin.is_none() {
+        return first;
+    }
+    // A concurrent `promote_batch` or `demote_key_waited` may have been inside `REG.lock()`
+    // when `_pin` was acquired. Calling `demote_overlapping` acquires `REG.lock()`, drains any
+    // in-flight protection/unprotection in `[base, base + span)`, and `_pin` blocks new ones.
+    let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
+    crate::prefault::before_import(base as usize, span);
+    victory_vulkan::mirror::import(device, base as usize, span)
+}
 
 /// Imports a contiguous GPU range covering `address .. address + byte_size`
 /// even when the title mapped that virtual buffer via multiple non-contiguous
@@ -1837,7 +1932,30 @@ fn coalesce_with_imports(base: u64, target_end: u64) -> Option<(u64, u64)> {
 /// views whose readable host memory extends past a single physical run create
 /// a contiguous `VK_EXT_external_memory_host` import across adjacent VMAs.
 pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
+    import_span_impl(address, byte_size, false)
+}
+
+/// Like [`import_span`], ensuring a single contiguous `VkBuffer` covers `address .. address + byte_size`
+/// (required for `IASetVertexBuffers` / `IASetIndexBuffer`).
+pub(crate) fn import_span_single(address: u64, byte_size: u64) -> Option<u64> {
+    import_span_impl(address, byte_size, true)
+}
+
+fn import_span_impl(address: u64, byte_size: u64, single_buffer: bool) -> Option<u64> {
     crate::phys::vram_tiles::keep_whole(address, byte_size);
+    if byte_size > 0 {
+        let covered = if single_buffer {
+            device_place_for(address, byte_size).map(|(buffer, _)| buffer)
+        } else {
+            device_room(address)
+                .is_some_and(|r| r >= byte_size)
+                .then(|| device_place(address).map(|(buffer, _)| buffer))
+                .flatten()
+        };
+        if let Some(buffer) = covered {
+            return Some(buffer);
+        }
+    }
     let mut fill = None;
     if byte_size < MIN_SPAN_IMPORT {
         match stamp_fill::wants(address, byte_size) {
@@ -1846,14 +1964,19 @@ pub(crate) fn import_span(address: u64, byte_size: u64) -> Option<u64> {
             stamp_fill::Fill::No => {}
         }
     }
-    let got = import_span_in(address, byte_size, fill);
+    let got = import_span_in(address, byte_size, fill, single_buffer);
     if fill.is_some() {
         stamp_fill::after(address, byte_size);
     }
     got
 }
 
-fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Option<u64> {
+fn import_span_in(
+    address: u64,
+    byte_size: u64,
+    fill: Option<(u64, u64)>,
+    single_buffer: bool,
+) -> Option<u64> {
     #[cfg(test)]
     if NO_IMPORT_TEST.with(std::cell::Cell::get) {
         return None;
@@ -1861,19 +1984,25 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
-    if crate::phys::vram_tiles::stamp_device_address(address, byte_size).is_some() {
-        return device_place(address).map(|(buffer, _)| buffer);
+    let covered = if single_buffer {
+        device_place_for(address, byte_size).map(|(buffer, _)| buffer)
+    } else {
+        device_room(address)
+            .is_some_and(|r| r >= byte_size)
+            .then(|| device_place(address).map(|(buffer, _)| buffer))
+            .flatten()
+    };
+    if let Some(buffer) = covered {
+        return Some(buffer);
     }
-    if device_room(address).is_some_and(|r| r >= byte_size) {
-        return device_place(address).map(|(buffer, _)| buffer);
-    }
-    if let Some(tile_room) = crate::phys::vram_tiles::device_room(address)
+    if !single_buffer
+        && let Some(tile_room) = crate::phys::vram_tiles::device_room(address)
         && tile_room > 0
         && tile_room < byte_size
     {
         let gap = address.saturating_add(tile_room);
         if !crate::phys::vram_tiles::owns(gap, 1) {
-            let _ = import_span_in(gap, byte_size - tile_room, None);
+            let _ = import_span_in(gap, byte_size - tile_room, None, false);
             if device_room(address).is_some_and(|r| r >= byte_size) {
                 return device_place(address).map(|(buffer, _)| buffer);
             }
@@ -1924,6 +2053,17 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     {
         crate::counters::import_hit();
         return Some(ex_buf);
+    }
+
+    // Pin the requested view against concurrent background tile promotion (e.g. `vram-promote`)
+    // and drain any live or pending tiles overlapping it before `readable_end` and `host_gap_for`
+    // run, so speculative padding outside the view may trim at tile boundaries without slicing
+    // inside `[address, address + byte_size)`.
+    let _view_pin = (byte_size > 0)
+        .then(|| crate::phys::vram_tiles::pin_host_import(address, byte_size))
+        .flatten();
+    if _view_pin.is_some() {
+        let _ = crate::phys::vram_tiles::demote_overlapping(address, byte_size);
     }
 
     let avail_end = readable_end(address)
@@ -1991,7 +2131,8 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
     }
 
     let queue = crate::record::shared()?;
-    let mut attempt = 0;
+    let mut attempt = 0u32;
+    let mut failed_joins = 0u32;
     let (guard, import_base, import_end) = loop {
         let Some((ib, ie)) = coalesce_with_imports(base, target_end) else {
             return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
@@ -2004,7 +2145,7 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
             return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
         }
         match IN_FLIGHT_IMPORTS.acquire_range(address, (ib, sp)) {
-            crate::import_dedup::Flight::Joined(_) => {
+            crate::import_dedup::Flight::Joined(joined) => {
                 if let Some((r_end, ex_buf)) = IMPORTS
                     .read()
                     .get_key_value(&address)
@@ -2014,9 +2155,16 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
                     crate::counters::import_hit();
                     return Some(ex_buf);
                 }
-                attempt += 1;
-                if attempt >= 4 {
-                    return imported_place(address).map(|(b, _)| b).or_else(|| import_at(address));
+                if joined.is_some() {
+                    attempt += 1;
+                    if attempt >= 32 {
+                        return imported_place(address).map(|(b, _)| b).or_else(|| import_at(address));
+                    }
+                } else {
+                    failed_joins += 1;
+                    if failed_joins >= 4 {
+                        return imported_place(address).map(|(b, _)| b).or_else(|| import_at(address));
+                    }
                 }
             }
             crate::import_dedup::Flight::Leader(guard) => {
@@ -2062,9 +2210,8 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
         return existing.map(|(_, _, b)| b).or_else(|| import_at(address));
     }
 
-    let vulkan =crate::counters::time(crate::counters::Stage::ImportVulkan);
-    crate::prefault::before_import(import_base as usize, span);
-    let imported = victory_vulkan::mirror::import(queue.device(), import_base as usize, span);
+    let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
+    let imported = import_host_memory(queue.device(), import_base, span);
     vulkan.done();
     let (import, memory, buffer) = match imported {
         Ok(imported) => imported,
@@ -2080,7 +2227,9 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
                     "multi-VMA span import failed; falling back to single-run import"
                 );
             }
-            span_fail::refused(import_base, import_end);
+            if !crate::phys::vram_tiles::owns(import_base, span) {
+                span_fail::refused(import_base, import_end);
+            }
             guard.finish(None);
             return import_at(address);
         }
@@ -2292,6 +2441,55 @@ pub(crate) fn device_place(address: u64) -> Option<(u64, u64)> {
         .or_else(|| imported_place(address))
 }
 
+/// Contiguous `(buffer, offset, room)` starting at `address` within one `VkBuffer` in `IMPORTS`.
+fn same_buffer_import(address: u64) -> Option<(u64, u64, u64)> {
+    let all = IMPORTS.read();
+    let (first, &(buffer, _, into)) = all.get_key_value(&address)?;
+    let offset = address - first.start + into;
+    let mut end = first.end;
+    let mut expect_into = into + (first.end - first.start);
+    for _ in 0..256 {
+        let Some((next, &(nb, _, ni))) = all.get_key_value(&end) else {
+            break;
+        };
+        if nb != buffer || ni + (end - next.start) != expect_into || next.end <= end {
+            break;
+        }
+        expect_into += next.end - end;
+        end = next.end;
+    }
+    Some((buffer, offset, end - address))
+}
+
+/// Contiguous single-buffer host import covering `[address, address + size)` when host RAM is
+/// authoritative (plain mode, read-only tiles, or no promoted tile overlaps the span).
+fn host_import_covers(address: u64, size: u64) -> Option<(u64, u64, u64)> {
+    let tile_owned_rw = crate::phys::vram_tiles::enabled()
+        && crate::phys::vram_tiles::written::allowed()
+        && crate::phys::vram_tiles::owns(address, size);
+    if tile_owned_rw {
+        return None;
+    }
+    same_buffer_import(address).filter(|&(_, _, room)| room >= size)
+}
+
+/// Like [`device_place`], requiring contiguous single-buffer coverage of `[address, address + size)`
+/// so vertex/index binds trigger `import_span` when an existing import only covers a prefix.
+pub(crate) fn device_place_for(address: u64, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return device_place(address);
+    }
+    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address)
+        && range.end.saturating_sub(address) >= size
+    {
+        return Some((buffer, address - range.start));
+    }
+    if let Some(place) = crate::phys::vram_tiles::sparse_place_for(address, size) {
+        return Some(place);
+    }
+    host_import_covers(address, size).map(|(buffer, offset, _)| (buffer, offset))
+}
+
 /// [`device_place`] with the room left: the buffer a console address is in,
 /// the offset into it, and how many bytes the buffer still has from there.
 /// Title memory is imported on first use, as a vertex bind does. `None` when
@@ -2311,9 +2509,36 @@ pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
             return Some((sparse_buf, off, room));
         }
     }
-    let all = IMPORTS.read();
-    let (range, &(buffer, _, into)) = all.get_key_value(&address)?;
-    Some((buffer, address - range.start + into, range.end - address))
+    same_buffer_import(address)
+}
+
+/// Like [`device_span`], preferring a backing that contiguously covers `[address, address + size)`.
+pub(crate) fn device_span_for(address: u64, size: u64) -> Option<(u64, u64, u64)> {
+    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
+        return Some((buffer, address - range.start, range.end - address));
+    }
+    if let Some((sparse_buf, off)) = crate::phys::vram_tiles::sparse_place_for(address, size) {
+        let room = crate::phys::vram_tiles::device_room(address).unwrap_or(0);
+        if room >= size {
+            return Some((sparse_buf, off, room));
+        }
+    }
+    if let Some(found) = host_import_covers(address, size) {
+        return Some(found);
+    }
+    if size > 0 {
+        let _ = import_span(address, size);
+        if let Some((sparse_buf, off)) = crate::phys::vram_tiles::sparse_place_for(address, size) {
+            let room = crate::phys::vram_tiles::device_room(address).unwrap_or(0);
+            if room >= size {
+                return Some((sparse_buf, off, room));
+            }
+        }
+        if let Some(found) = host_import_covers(address, size) {
+            return Some(found);
+        }
+    }
+    device_span(address)
 }
 
 /// Zeroed host memory standing in for GPU memory.
@@ -3686,6 +3911,23 @@ mod import_span_tests {
             |_| Some(0x1_1800_0000), // unreadable past 0x1_1800_0000
         );
         assert_eq!(hole, None);
+    }
+
+    #[test]
+    fn device_place_for_requires_contiguous_same_buffer_coverage() {
+        let _serial = crate::test_serial::lock();
+        let base = 0x7200_0000_0000u64;
+        // Single 64 KiB prefix import: fits <= 64 KiB, rejects 96 KiB so caller calls import_span.
+        hold_import_at(base, 0x1_0000, 42, 0xd000_0000_0000, 0x2000);
+        assert_eq!(device_place_for(base + 0x100, 0x400), Some((42, 0x2100)));
+        assert_eq!(device_place_for(base + 0x100, 0x1_8000), None);
+        // Second offset-contiguous window of the same VkBuffer completes the 96 KiB span.
+        hold_import_at(base + 0x1_0000, 0x1_0000, 42, 0xd000_0001_0000, 0x1_2000);
+        assert_eq!(device_place_for(base + 0x100, 0x1_8000), Some((42, 0x2100)));
+        // A third entry in a *different* VkBuffer must not be joined into one VkBuffer bind.
+        hold_import_at(base + 0x2_0000, 0x1_0000, 99, 0xd000_0002_0000, 0);
+        assert_eq!(device_place_for(base + 0x100, 0x2_8000), None);
+        retire_imports(base, base + 0x3_0000);
     }
 }
 

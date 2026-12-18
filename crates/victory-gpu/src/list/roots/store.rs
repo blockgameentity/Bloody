@@ -51,6 +51,7 @@ pub(super) struct ListRoots {
     pub(super) dirty: [bool; 2],
     pub(super) heap_dev: [u64; 2],
     pub(super) sigs: [usize; 2],
+    pub(super) table_mask: [u64; 2],
     pub(super) table_cache: TableStampCache,
 }
 
@@ -63,6 +64,7 @@ impl Default for ListRoots {
             dirty: [false, false],
             heap_dev: [0, 0],
             sigs: [0, 0],
+            table_mask: [0, 0],
             table_cache: TableStampCache::default(),
         }
     }

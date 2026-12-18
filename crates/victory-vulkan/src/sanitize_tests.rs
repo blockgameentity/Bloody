@@ -221,8 +221,8 @@ fn the_push_constant_carries_the_address_low_dword_first() {
 /// rather than assumed.
 #[test]
 fn the_layout_matches_the_emitters() {
-    assert_eq!(MAX_ENTRIES, 256, "the emitter's MAX_RANGES");
-    assert_eq!(COUNT_AT, 256 * 16, "256 16-byte entries");
+    assert_eq!(MAX_ENTRIES, 1024, "the emitter's MAX_RANGES");
+    assert_eq!(COUNT_AT, 1024 * 16, "1024 16-byte entries");
     assert_eq!(COUNTER_AT, COUNT_AT + 4, "the count, then the counter");
     assert_eq!(HOT_AT, COUNTER_AT + 4, "hot fast-path entries after counter");
     assert_eq!(HOT_ENTRIES, 2, "two hot fast-path entries");

@@ -174,10 +174,10 @@ fn a_racing_stamp_that_already_holds_the_live_address_is_not_reopened() {
     covered(T + 0x70_0000, T + 0x71_0000);
     let raced = RACED.load(Ordering::Relaxed);
     // No import covers `target` in this test: its live address is the pointer itself.
-    note_dev(S + 0x5000, target, crate::resource::device_address_of(target), since);
+    note_dev(S + 0x5000, target, crate::resource::device_address_of(target), 0, since);
     assert_eq!(RACED.load(Ordering::Relaxed), raced, "the address it wrote is the live one");
     assert_eq!(target_of(S + 0x5000), Some(target), "still indexed for the next retire");
-    note_dev(S + 0x5020, target, 0x1234_0000, since);
+    note_dev(S + 0x5020, target, 0x1234_0000, 0, since);
     assert_eq!(RACED.load(Ordering::Relaxed), raced + 1, "an address the import no longer gives");
     retired(T + 0x70_0000, T + 0x71_0000);
 }
@@ -218,14 +218,14 @@ fn unindexed_root_table_race_invalidates_table_without_inserting_into_index() {
     let raced = RACED.load(Ordering::Relaxed);
 
     // Same live address (no import covers `target`, so live == target) does not race.
-    note_unindexed_dev(slot, target, crate::resource::device_address_of(target), since);
+    note_unindexed_dev(slot, target, crate::resource::device_address_of(target), 0, since);
     assert_eq!(RACED.load(Ordering::Relaxed), raced);
     assert_eq!(target_of(slot), None, "root-table slots never enter stamp_index");
     assert!(cache.contains(table, crate::list::table_cache::generation()));
     assert!(crate::list::table_cache::meaning_untouched(table, 256, mg));
 
     // Stale device address from before the retire triggers RACED and bumps table range.
-    note_unindexed_dev(slot + 0x20, target, 0x1234_0000, since);
+    note_unindexed_dev(slot + 0x20, target, 0x1234_0000, 0, since);
     assert_eq!(RACED.load(Ordering::Relaxed), raced + 1);
     assert_eq!(target_of(slot + 0x20), None);
     assert!(!cache.contains(table, crate::list::table_cache::generation()));

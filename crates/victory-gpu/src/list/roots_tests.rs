@@ -135,6 +135,7 @@ fn dirty_tracking_coalesces_root_sets_and_skips_unchanged_rebinds() {
 #[test]
 fn table_stamp_cache_avoids_rescan_until_invalidated() {
     let _serial = crate::test_serial::lock();
+    let prev = crate::resource::NO_IMPORT_TEST.with(|n| n.replace(true));
     let list = 0x3002 as super::super::This;
     clear_list(list);
     let mut buf = [[0u32; 8]; 2];
@@ -165,6 +166,7 @@ fn table_stamp_cache_avoids_rescan_until_invalidated() {
     assert_eq!(buf[0][4], 0x0010_0000, "re-stamped after descriptor write");
 
     drop_list(list);
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(prev));
 }
 
 /// One slice `write_and_record` wrote: `(compute, words, the words the uncached lookups gave then)`.

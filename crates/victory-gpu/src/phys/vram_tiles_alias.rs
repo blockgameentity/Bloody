@@ -47,3 +47,26 @@ pub(in super::super) fn arm_and_bind(reg: &mut TileRegistry<Arc<TileState>>, add
         let _ = victory_vulkan::sparse_window::enqueue_binds(q.device(), &binds);
     }
 }
+
+/// Verifies under `REG` #2 that a candidate's live alias set did not change across `ensure_budget_for`.
+pub(super) fn views_match(views: &[(u64, u64, u64)], page_start: u64, alias_vas: &[u64]) -> bool {
+    views.len() == alias_vas.len()
+        && views.iter().all(|&(va, len, off)| len == GRANULE && off == page_start && alias_vas.contains(&va))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_match_rejects_new_removed_or_shifted_aliases() {
+        let off = 2 * GRANULE;
+        let a = 0x70_0000_0000;
+        let b = 0x70_0001_0000;
+        assert!(views_match(&[(a, GRANULE, off), (b, GRANULE, off)], off, &[b, a]));
+        assert!(!views_match(&[(a, GRANULE, off), (b, GRANULE, off)], off, &[a]));
+        assert!(!views_match(&[(a, GRANULE, off)], off, &[a, b]));
+        assert!(!views_match(&[(a, GRANULE, off + GRANULE)], off, &[a]));
+        assert!(!views_match(&[(a, GRANULE / 2, off)], off, &[a]));
+    }
+}

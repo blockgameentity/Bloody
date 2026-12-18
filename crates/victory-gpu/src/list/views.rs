@@ -85,56 +85,61 @@ pub(crate) extern "win64" fn vertex_buffers(
     let mut buffers: smallvec::SmallVec<[(victory_vulkan::stream::handles::Buffer, u64); 4]> =
         smallvec::SmallVec::with_capacity(views.len());
     for view in views {
-        match crate::resource::device_place(view.address) {
+        let want = u64::from(view.size);
+        crate::phys::vram_tiles::keep_whole(view.address, want);
+        match crate::resource::device_place_for(view.address, want) {
             Some((buffer, offset)) => {
                 buffers.push((victory_vulkan::stream::handles::buffer(buffer), offset));
             }
             // The title's own allocator memory: imported as device memory on
             // first use, so a shader reads the bytes the title wrote there.
-            None => match crate::resource::import_at(view.address) {
-                Some(buffer) => {
-                    let base = crate::resource::imported_base(view.address)
-                        .unwrap_or(view.address);
-                    // What the bind reaches against what the import covers: a
-                    // fetch past the end of an imported range is unmapped
-                    // device memory, which faults the GPU with no validation
-                    // message at all. Said once, because the first bind decides
-                    // whether every vertex read lands.
-                    {
-                        use std::sync::atomic::{AtomicBool, Ordering};
-                        static SAID: AtomicBool = AtomicBool::new(false);
-                        if !SAID.swap(true, Ordering::Relaxed) {
-                            match crate::resource::import_covers(
-                                view.address,
-                                u64::from(view.size).max(u64::from(view.stride) * 3),
-                            ) {
-                                Some((into, left)) => tracing::error!(
-                                    address = format_args!("{:#x}", view.address),
-                                    size = view.size,
-                                    into,
-                                    left,
-                                    "a vertex bind reaches past the range its import covers: \
-                                     every fetch past that point reads unmapped device memory"
-                                ),
-                                None => tracing::warn!(
-                                    address = format_args!("{:#x}", view.address),
-                                    size = view.size,
-                                    base = format_args!("{base:#x}"),
-                                    "a vertex bind is inside its import"
-                                ),
+            None => {
+                let imported = if want > 0 {
+                    crate::resource::import_span_single(view.address, want)
+                } else {
+                    crate::resource::import_at(view.address)
+                };
+                match imported.and_then(|_| crate::resource::device_place_for(view.address, want)) {
+                    Some((buffer, offset)) => {
+                        // What the bind reaches against what the import covers: a
+                        // fetch past the end of an imported range is unmapped
+                        // device memory, which faults the GPU with no validation
+                        // message at all. Said once, because the first bind decides
+                        // whether every vertex read lands.
+                        {
+                            use std::sync::atomic::{AtomicBool, Ordering};
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Ordering::Relaxed) {
+                                let base = view.address.saturating_sub(offset);
+                                match crate::resource::import_covers(
+                                    view.address,
+                                    u64::from(view.size).max(u64::from(view.stride) * 3),
+                                ) {
+                                    Some((into, left)) => tracing::error!(
+                                        address = format_args!("{:#x}", view.address),
+                                        size = view.size,
+                                        into,
+                                        left,
+                                        "a vertex bind reaches past the range its import covers: \
+                                         every fetch past that point reads unmapped device memory"
+                                    ),
+                                    None => tracing::warn!(
+                                        address = format_args!("{:#x}", view.address),
+                                        size = view.size,
+                                        base = format_args!("{base:#x}"),
+                                        "a vertex bind is inside its import"
+                                    ),
+                                }
                             }
                         }
+                        buffers.push((victory_vulkan::stream::handles::buffer(buffer), offset));
                     }
-                    buffers.push((
-                        victory_vulkan::stream::handles::buffer(buffer),
-                        view.address - base,
-                    ));
+                    None => {
+                        crate::resource::unmirrored(view.address);
+                        return;
+                    }
                 }
-                None => {
-                    crate::resource::unmirrored(view.address);
-                    return;
-                }
-            },
+            }
         }
     }
     // The stride is the pipeline's, not the command's: it becomes a vertex
@@ -244,32 +249,18 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     };
     LAST_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
     DRAW_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
-    let Some((buffer, offset)) = crate::resource::device_place(view.address) else {
-        let Some(buffer) = crate::resource::import_at(view.address) else {
-            crate::resource::unmirrored(view.address);
-            return;
-        };
-        // `DXGI_FORMAT_R16_UINT` is 57 (and 1 is the old shorthand); `R32_UINT` is 42.
-        let index_type = if view.format == 57 || view.format == 1 {
-            victory_vulkan::stream::handles::index16()
+    let want = u64::from(view.size);
+    crate::phys::vram_tiles::keep_whole(view.address, want);
+    let place = crate::resource::device_place_for(view.address, want).or_else(|| {
+        let imported = if want > 0 {
+            crate::resource::import_span_single(view.address, want)
         } else {
-            victory_vulkan::stream::handles::index32()
+            crate::resource::import_at(view.address)
         };
-        let command = victory_vulkan::stream::Command::BindIndexBuffer {
-            buffer: victory_vulkan::stream::handles::buffer(buffer),
-            offset: view.address
-                - crate::resource::imported_base(view.address)
-                    .unwrap_or(view.address),
-            index_type,
-            size: u64::from(view.size),
-        };
-        crate::pipeline::draw_state::edit(this, |d| d.index = Some(command.clone()));
-        if let Some(mut list) = super::vulkan(this) {
-            list.stream_mut().push(command);
-        }
-        return;
-    };
-    let Some(mut list) = super::vulkan(this) else {
+        imported.and_then(|_| crate::resource::device_place_for(view.address, want))
+    });
+    let Some((buffer, offset)) = place else {
+        crate::resource::unmirrored(view.address);
         return;
     };
     // `DXGI_FORMAT_R16_UINT` is 57 (and 1 is the old shorthand); `R32_UINT` is 42.
@@ -278,13 +269,17 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     } else {
         victory_vulkan::stream::handles::index32()
     };
-    list.stream_mut()
-        .push(victory_vulkan::stream::Command::BindIndexBuffer {
-            buffer: victory_vulkan::stream::handles::buffer(buffer),
-            offset,
-            index_type,
-            size: u64::from(view.size),
-        });
+    let command = victory_vulkan::stream::Command::BindIndexBuffer {
+        buffer: victory_vulkan::stream::handles::buffer(buffer),
+        offset,
+        index_type,
+        size: want,
+    };
+    crate::pipeline::draw_state::edit(this, |d| d.index = Some(command.clone()));
+    let Some(mut list) = super::vulkan(this) else {
+        return;
+    };
+    list.stream_mut().push(command);
 }
 
 /// The vertex/index addresses and stride in force *now*, at a draw's record

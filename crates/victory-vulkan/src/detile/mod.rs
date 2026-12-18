@@ -326,12 +326,20 @@ fn run_inner(
     }
 
     let value = runner.next + 1;
+    let sparse_wait = crate::sparse_window::flush_for_submit(device);
+    let waits_buf;
+    let waits: &[Sem] = if let Some((sem, s_val)) = sparse_wait {
+        waits_buf = [Sem::timeline(sem, s_val)];
+        &waits_buf
+    } else {
+        &[]
+    };
     let sent = {
         let _queue = device.queue_access();
         submit2::submit(
             device,
             &[cb],
-            &[],
+            waits,
             &[Sem::timeline(runner.shared.timeline.handle(), value)],
             vk::Fence::null(),
         )

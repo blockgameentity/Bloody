@@ -67,7 +67,7 @@ impl Mem {
     }
 
     fn table_reads(&self) -> usize {
-        self.loads.iter().filter(|&&a| (TABLE..TABLE + 0x2000).contains(&a)).count()
+        self.loads.iter().filter(|&&a| (TABLE..TABLE + u64::from(HOT1_AT) + 16).contains(&a)).count()
     }
 }
 

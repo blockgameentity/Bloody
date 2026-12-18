@@ -612,6 +612,7 @@ impl Recorder {
                     })?;
             }
         }
+        crate::list::heap_roots::flush_urgent();
         let sparse_wait = victory_vulkan::sparse_window::flush_for_submit(self.ring.device());
         let all_waits_buf;
         let all_waits = if let Some((sem, s_val)) = sparse_wait {

@@ -1,12 +1,14 @@
 //! Typed-buffer access (`buffer_{load,store}_format_*`) to a UAV that is really a *texture*
-//! (`VICTORY_UAV_TEX_BUFFER`, on by default since vodka v0.7.7 parity; `=0` is the old drop).
+//! (`VICTORY_UAV_TEX_BUFFER=1`, off by default; reverted from default-on after GPU A/B showed
+//! `at-92` ped-clothing destruction in `pass-6` and +17–30% compute SPIR-V growth with identical
+//! exposure).
 //!
 //! The title makes buffer-form views (a four-dword descriptor, `buffer_store_format_xyzw`)
 //! over small linear texture resources (`R32G32B32A32_FLOAT` 5x1, layout 258: the exposure
 //! parameters `PS_ResetExposure` writes and `PS_CompositeNMBNoise` reads with `image_load`).
 //! A texture has no host address of its own, so the stamp used to write address 0 and the
-//! guarded store was dropped silently. Now the stamp ([`victory_gpu`'s `list/texbuf.rs`]) tags
-//! such a slot: word `+24` carries the Set 2 storage-image slot with [`TEXBUF_BIT`] (and the
+//! guarded store was dropped silently. With the switch on, the stamp ([`victory_gpu`'s `list/texbuf.rs`])
+//! tags such a slot: word `+24` carries the Set 2 storage-image slot with [`TEXBUF_BIT`] (and the
 //! texel size in bits 24..26), word `+12` the image width. A shader built with the switch
 //! branches on that tag: tagged accesses become `OpImageWrite`/`OpImageRead` of texel
 //! `(i % w, i / w)` of the very `VkImage` the title's SRV of the same resource names (both
@@ -43,12 +45,12 @@ thread_local! {
     pub(super) static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_UAV_TEX_BUFFER` (default on; `0` = the old drop): the value is `off` only when it is
-/// exactly `0`. The stamp (`victory-gpu` `list/texbuf.rs`) applies the same rule, and the two
+/// `VICTORY_UAV_TEX_BUFFER=1` (opt-in, off by default): the value is `on` only when it is
+/// exactly `1`. The stamp (`victory-gpu` `list/texbuf.rs`) applies the same rule, and the two
 /// must agree: a slot tagged for a shader built without the switch would carry a tag word the
 /// plain path does not mask.
 fn switch_value_on(value: Option<&std::ffi::OsStr>) -> bool {
-    !value.is_some_and(|v| v == "0")
+    value.is_some_and(|v| v == "1")
 }
 
 /// Whether the switch is on for `stage` (images are written from compute and pixel programs).
@@ -70,10 +72,10 @@ mod switch_tests {
     use super::switch_value_on;
 
     #[test]
-    fn the_switch_is_on_unless_it_is_zero() {
-        assert!(switch_value_on(None), "unset: on");
+    fn the_switch_is_off_unless_it_is_one() {
+        assert!(!switch_value_on(None), "unset: off");
         assert!(switch_value_on(Some(OsStr::new("1"))));
-        assert!(switch_value_on(Some(OsStr::new(""))));
+        assert!(!switch_value_on(Some(OsStr::new(""))));
         assert!(!switch_value_on(Some(OsStr::new("0"))));
     }
 }

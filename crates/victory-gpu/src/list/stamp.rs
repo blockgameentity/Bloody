@@ -76,10 +76,20 @@ pub(crate) enum Stamp {
     Retry,
 }
 
-/// A raw title pointer has a stamp-index entry that is reopened on import.
-/// A zero device address has no such entry, so a nonempty buffer must retry.
+/// Whether a live Vulkan device is open and should refuse unimported title pointers.
+/// Under `#[cfg(test)]`, `NO_IMPORT_TEST` simulates a thread with no Vulkan device/imports.
+#[inline]
+pub(super) fn live_vulkan() -> bool {
+    #[cfg(test)]
+    if crate::resource::NO_IMPORT_TEST.with(std::cell::Cell::get) {
+        return false;
+    }
+    crate::record::shared_if_open().is_some()
+}
+
+/// A zero device address or raw title pointer while Vulkan is live must retry.
 pub(super) fn missing_buffer(host: u64, dev: u64, size: u32, tex: u32) -> bool {
-    dev == 0 && size != 0 && tex == 0 && host >= 0x10000
+    size != 0 && tex == 0 && host >= 0x10000 && (dev == 0 || (dev == host && live_vulkan()))
 }
 
 /// Writes the buffer byte size at `+12` and device address at `+16` of the slot
@@ -327,7 +337,8 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
                 crate::phys::vram_tiles::written::note_range(buf, u64::from(byte_size).max(1));
             }
-            crate::resource::stamp_device_address(buf, u64::from(byte_size))
+            let addr = if matches!(view, View::Placed(_, res, _) if res[0] != 1) { crate::phys::vram_tiles::without_promotion(|| crate::resource::stamp_device_address(buf, u64::from(byte_size))) } else { crate::resource::stamp_device_address(buf, u64::from(byte_size)) };
+            if addr == buf && live_vulkan() { 0 } else { addr }
         }
         _ => 0,
     };
@@ -373,7 +384,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, first, view_dxgi, shape);
             let enc = encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape);
-            let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi);
+            let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi, dev_addr, first);
             texbuf_width = width;
             enc
         }
@@ -438,7 +449,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
                 crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi, shape)
             };
             let enc = encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape);
-            let (enc, width) = super::texbuf::apply(addr, enc, Some(&desc), view_dxgi);
+            let (enc, width) = super::texbuf::apply(addr, enc, Some(&desc), view_dxgi, dev_addr, first);
             texbuf_width = width;
             enc
         }
@@ -463,14 +474,14 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         }
         match tex_lazy::owe(slot_addr, want, dev_addr) {
             tex_lazy::OweOutcome::Owed => {
-                note_stamped(slot_addr, dev_addr, target_host, since);
+                note_stamped(slot_addr, dev_addr, byte_size, target_host, since);
                 return Stamp::Owed;
             }
             tex_lazy::OweOutcome::Retry => {
                 if crate::descriptor::record_at(slot_addr) == Some(words) {
                     tex_lazy::store_slot(slot_addr, 0);
                 }
-                note_stamped(slot_addr, dev_addr, target_host, since);
+                note_stamped(slot_addr, dev_addr, byte_size, target_host, since);
                 return Stamp::Retry;
             }
             tex_lazy::OweOutcome::Refused => {
@@ -491,7 +502,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             memo.keep(word6, tex_slot, placed_owner);
         }
     }
-    note_stamped(slot_addr, dev_addr, target_host, since);
+    note_stamped(slot_addr, dev_addr, byte_size, target_host, since);
     let mirror_failed = heap.is_some_and(|i| {
         !retry_binding && tex_slot == 0 && target_host.is_some_and(|host| host != dev_addr)
             && !matches!(view, View::Placed(_, res, _) if res[0] != 1)
@@ -513,15 +524,15 @@ fn verify_stamps() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_VERIFY").is_some_and(|v| v == "1"))
 }
 
-pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, target_host: Option<u64>, since: u64) {
+pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, byte_size: u32, target_host: Option<u64>, since: u64) {
     // Heap slots are indexed by title address so `stamp_index` reopens them on
     // retire; root-table slots are never scanned by `heap_roots`, so they only
     // mark `UNINDEXED` and reopen their table directly on a concurrent retire.
-    let target = if dev_addr != 0 { target_host.filter(|&t| t >= 0x10000).unwrap_or(0) } else { 0 };
+    let target = target_host.filter(|&t| t >= 0x10000).unwrap_or(0);
     if super::heap_roots::in_heap(slot_addr) {
-        super::stamp_index::note_dev(slot_addr, target, dev_addr, since);
+        super::stamp_index::note_dev(slot_addr, target, dev_addr, byte_size, since);
     } else if target != 0 {
-        super::stamp_index::note_unindexed_dev(slot_addr, target, dev_addr, since);
+        super::stamp_index::note_unindexed_dev(slot_addr, target, dev_addr, byte_size, since);
     }
     if dev_addr == 0 || !verify_stamps() {
         return;

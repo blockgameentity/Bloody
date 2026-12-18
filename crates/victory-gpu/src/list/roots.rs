@@ -94,9 +94,16 @@ pub(crate) fn set_for(
     };
     let needs_stamp = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
-        if at < SLOTS && (entry.roots[w][at] != root || entry.offsets[w].is_none()) {
-            entry.roots[w][at] = root;
-            entry.dirty[w] = true;
+        if at < SLOTS {
+            if is_table && address >= 0x10000 {
+                entry.table_mask[w] |= 1u64 << at;
+            } else {
+                entry.table_mask[w] &= !(1u64 << at);
+            }
+            if entry.roots[w][at] != root || entry.offsets[w].is_none() {
+                entry.roots[w][at] = root;
+                entry.dirty[w] = true;
+            }
         }
         check_table && !entry.table_cache.contains(address, cur_gen)
     });
@@ -138,6 +145,7 @@ pub(crate) fn set_constants_for(
         let entry = lists.entry(id).or_default();
         let was_const = entry.roots[w][at] == Root::Constants;
         entry.roots[w][at] = Root::Constants;
+        entry.table_mask[w] &= !(1u64 << at);
         let slot_buf = match entry.constants[w].iter_mut().find(|(s, _)| *s == slot_u8) {
             Some((_, buf)) => buf,
             None => {
@@ -185,6 +193,46 @@ pub(crate) fn invalidate_tables_for(list: super::This) {
     });
 }
 
+/// Marks compute roots dirty and re-stamps bound compute descriptor tables on `list`
+/// after `taint::on_dispatch` demotes VRAM tiles, before the dispatch flushes its roots.
+pub(crate) fn refresh_compute_roots(list: super::This) {
+    let id = list as usize;
+    let mut tables = smallvec::SmallVec::<[u64; 8]>::new();
+    with_list(id, |lists| {
+        let Some(entry) = lists.get_mut(&id) else {
+            return;
+        };
+        entry.dirty[1] = true;
+        entry.table_cache.invalidate();
+        let mut mask = entry.table_mask[1];
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Root::Address(addr) = entry.roots[1][slot]
+                && addr >= 0x10000
+            {
+                tables.push(addr);
+            }
+        }
+    });
+    if super::table_shared::enabled() {
+        for addr in tables {
+            super::table_shared::ensure(addr);
+        }
+    } else {
+        let cur_gen = table_cache::generation();
+        for addr in tables {
+            if table_cache::stamp_table_slots(addr) {
+                with_list(id, |lists| {
+                    if let Some(entry) = lists.get_mut(&id) {
+                        entry.table_cache.insert(addr, cur_gen);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Clears all root arguments for `list` (called on `Reset`).
 pub(crate) fn clear_list(list: super::This) {
     let id = list as usize;
@@ -208,6 +256,7 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
             entry.roots[w] = [Root::None; SLOTS];
             entry.offsets[w] = None;
             entry.dirty[w] = false;
+            entry.table_mask[w] = 0;
             entry.constants[w].clear();
         }
     });
@@ -222,6 +271,7 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
             entry.roots[w] = [Root::None; SLOTS];
             entry.offsets[w] = None;
             entry.dirty[w] = false;
+            entry.table_mask[w] = 0;
             entry.constants[w].clear();
         }
     });
@@ -277,6 +327,7 @@ pub(crate) fn publish() -> u32 {
 /// was written and should be bound, or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
+    super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
     enum Action {

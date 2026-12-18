@@ -102,17 +102,17 @@ fn a_tagged_store_validates_and_branches_to_image_writes() {
     assert_eq!(count(&m, Op::ImageRead), 0);
 }
 
-/// No switch and no test hook: the shipped default branches typed buffer accesses to image accesses.
+/// No switch and no test hook: the shipped default keeps typed buffer accesses on the memory path.
 #[test]
-fn the_default_translation_writes_and_reads_the_texture() {
+fn the_default_translation_leaves_no_image_access() {
     if std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some() {
         return; // The caller chose; the default is not what runs.
     }
     assert!(super::texbuf::FORCE.with(std::cell::Cell::get).is_none());
     let store = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(2, STORE_XYZW_IDXEN), 8, layout()));
-    assert_eq!(count(&store, Op::ImageWrite), 2);
+    assert_eq!(count(&store, Op::ImageWrite), 0);
     let load = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(2, LOAD_XYZW_IDXEN), 8, layout()));
-    assert_eq!(count(&load, Op::ImageRead), 2);
+    assert_eq!(count(&load, Op::ImageRead), 0);
 }
 
 #[test]

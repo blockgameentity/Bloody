@@ -44,6 +44,15 @@ pub(super) fn order_mark() -> [u64; 2] {
     crate::devmem::issued()
 }
 
+/// Timeline mark for unbinding demoted/evicted sparse tiles past any command lists still being
+/// recorded on title worker threads (`remap::MARGIN / 2`, completing well before `TileLease` frees
+/// the slab slot at `remap::MARGIN`).
+pub(super) fn unbind_mark() -> [u64; 2] {
+    let [gfx, compute] = order_mark();
+    let margin = crate::remap::MARGIN / 2;
+    [gfx.saturating_add(margin), compute.saturating_add(margin)]
+}
+
 fn order_completed() -> [u64; 2] {
     use crate::record::QueueLane;
     // A lane that does not exist has nothing in flight.

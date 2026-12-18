@@ -1,4 +1,4 @@
-//! Buffer-form UAV views of texture resources (`VICTORY_UAV_TEX_BUFFER`, on by default; `=0` is the old drop).
+//! Buffer-form UAV views of texture resources (`VICTORY_UAV_TEX_BUFFER=1`, off by default).
 //!
 //! A title UAV whose resource is a texture (not a buffer) has no host address, so the stamp
 //! wrote address 0 and any `buffer_store_format_*` through it was dropped by the pointer guard
@@ -8,7 +8,7 @@
 //! image width; shaders built with the switch (`victory-spirv-emit` `emitter/texbuf.rs`) turn
 //! the access into an image write/read of the same `VkImage` the SRV of the resource names.
 //!
-//! With `VICTORY_UAV_TEX_BUFFER=0` the slot keeps address 0 and every texture UAV stamped with it is counted
+//! Without the switch the slot keeps address 0 and every texture UAV stamped with it is counted
 //! per resource and logged every 10 s ([`note_untagged`]) so the silent drop shows up.
 
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use victory_vulkan::pipeline::{TEXBUF_BIT, TEXBUF_DWORDS_SHIFT};
 
-/// Whether tagging is on: `VICTORY_UAV_TEX_BUFFER` is anything but `0`. The emitter
+/// Whether tagging is on (`VICTORY_UAV_TEX_BUFFER=1`, opt-in). The emitter
 /// (`victory-spirv-emit` `emitter/texbuf.rs`) reads the variable with the same rule, and both
 /// are keyed in the shader caches.
 pub(super) fn enabled() -> bool {
@@ -25,7 +25,7 @@ pub(super) fn enabled() -> bool {
 }
 
 fn enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
-    !value.is_some_and(|v| v == "0")
+    value.is_some_and(|v| v == "1")
 }
 
 /// log2 of the texel bytes of a `VkFormat` raw value the tagged path serves: any uncompressed
@@ -47,20 +47,40 @@ pub(super) fn tag(encoded: u32, format_raw: i32, dimension: u32, layers: u32, wi
 }
 
 /// Applies [`tag`] to a UAV texture view's stamp: returns the word to stamp and the width for
-/// `+12` (0 = untouched). Counts the view when it stays untagged.
+/// `+12` (0 = untouched). Placed texture UAVs that already have a real device address (`dev_addr
+/// != 0`) keep their untagged address and `total_sz` byte length — tagging them without replacing
+/// `+12` would divert buffer-form accesses into out-of-bounds `(i % total_sz, i / total_sz)` image
+/// coordinates. Counts address-0 views that stay untagged.
 pub(super) fn apply(
     key: u64,
     encoded: u32,
     desc: Option<&crate::resource::ResourceDesc>,
     view_dxgi: u32,
+    dev_addr: u64,
+    first_mip: u32,
 ) -> (u32, u32) {
+    apply_with(enabled(), key, encoded, desc, view_dxgi, dev_addr, first_mip)
+}
+
+fn apply_with(
+    on: bool,
+    key: u64,
+    encoded: u32,
+    desc: Option<&crate::resource::ResourceDesc>,
+    view_dxgi: u32,
+    dev_addr: u64,
+    first_mip: u32,
+) -> (u32, u32) {
+    if dev_addr != 0 {
+        return (encoded, 0);
+    }
     let image = desc.and_then(|d| d.vulkan_image().ok());
     let format = (view_dxgi != 0)
         .then(|| victory_vulkan::format::from_console(view_dxgi))
         .flatten()
         .or(image.as_ref().map(|i| i.format));
     let tagged = (|| {
-        if !enabled() {
+        if !on || first_mip != 0 {
             return None;
         }
         let (d, img) = (desc?, image.as_ref()?);
@@ -109,7 +129,7 @@ pub(super) fn note_untagged(key: u64, (w, h): (u32, u32), view_dxgi: u32) {
     tracing::warn!(
         resources = tally.len(),
         top = ?said,
-        "texture UAVs stamped with address 0 (buffer-form stores/loads through them are dropped: not a plain 2D one-layer colour texture, or VICTORY_UAV_TEX_BUFFER=0)"
+        "texture UAVs stamped with address 0 (buffer-form stores/loads through them are dropped; VICTORY_UAV_TEX_BUFFER=1 tags them)"
     );
 }
 
@@ -118,9 +138,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tagging_is_on_unless_the_switch_is_zero() {
+    fn tagging_is_off_unless_the_switch_is_one() {
         use std::ffi::OsStr;
-        assert!(enabled_for(None));
+        assert!(!enabled_for(None));
         assert!(enabled_for(Some(OsStr::new("1"))));
         assert!(!enabled_for(Some(OsStr::new("0"))));
     }
@@ -161,5 +181,25 @@ mod tests {
         let used = (SAMPLED_COUNT - 1) | IMAGE_DIM_MASK | UINT_IMAGE_BIT;
         let mine = TEXBUF_BIT | (7 << TEXBUF_DWORDS_SHIFT);
         assert_eq!(used & mine, 0);
+    }
+
+    #[test]
+    fn apply_leaves_placed_dev_addr_and_nonzero_mip_untagged() {
+        let _serial = crate::test_serial::lock();
+        let desc = crate::resource::ResourceDesc::sampled(2, 5, 1); // 5x1 R32G32B32A32_FLOAT
+        let enc = 7 | victory_vulkan::pipeline::IMAGE_DIM_2D;
+        // Placed texture UAV with a real device address keeps its untagged word6 and byte_size.
+        let (word_placed, w_placed) = apply_with(true, 0x10000, enc, Some(&desc), 2, 0x7000_0000, 0);
+        assert_eq!((word_placed, w_placed), (enc, 0));
+        // Non-zero mip slice stays untagged so mip-0 width is never stamped for a smaller mip.
+        let (word_mip, w_mip) = apply_with(true, 0x10000, enc, Some(&desc), 2, 0, 1);
+        assert_eq!((word_mip, w_mip), (enc, 0));
+        // Committed address-0 mip-0 texture UAV is tagged with TEXBUF_BIT and its width when enabled.
+        let (word_ok, w_ok) = apply_with(true, 0x10000, enc, Some(&desc), 2, 0, 0);
+        assert_ne!(word_ok & TEXBUF_BIT, 0);
+        assert_eq!(w_ok, 5);
+        // When off, address-0 mip-0 stays untagged.
+        let (word_off, w_off) = apply_with(false, 0x10000, enc, Some(&desc), 2, 0, 0);
+        assert_eq!((word_off, w_off), (enc, 0));
     }
 }

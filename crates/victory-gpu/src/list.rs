@@ -28,7 +28,7 @@ pub(crate) mod root_kinds;
 mod rect_clear;
 mod stamp;
 mod stamp_cas;
-mod stamp_memo;
+pub(crate) mod stamp_memo;
 pub(crate) mod stamp_room;
 mod table_fill;
 /// The host side of `victory_loader::table_fill` (`VICTORY_TABLE_FILL_HOOK=1`).
@@ -1056,11 +1056,11 @@ mod record_call {
 
     /// `Dispatch(x, y, z)`.
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::state::flush_roots(this, true);
         crate::indirect_audit::note_compute_dispatch(this as usize);
         crate::devmem::on_dispatch(this as usize, true);
         crate::taint::on_dispatch(this as usize);
         crate::skin_alloc::on_dispatch(this as usize);
+        super::state::flush_roots(this, true);
         if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {
             record(this, hint);
         }
@@ -1096,9 +1096,6 @@ mod record_call {
         if max == 0 {
             return true;
         }
-        let Some(args) = crate::resource::device_span(address) else {
-            return false;
-        };
         let min_bytes = match kind {
             0 => 16u64,
             1 => 20u64,
@@ -1112,12 +1109,16 @@ mod record_call {
                 .saturating_mul(u64::from(stride))
                 .saturating_add(min_bytes)
         };
+        crate::phys::vram_tiles::keep_whole(address, needed);
+        let Some(args) = crate::resource::device_span_for(address, needed) else {
+            return false;
+        };
         if args.1 % 4 != 0 || args.2 < needed {
             return false;
         }
         let count_span = match counter {
             Some(addr) => {
-                let Some(span) = crate::resource::device_span(addr) else {
+                let Some(span) = crate::resource::device_span_for(addr, 4) else {
                     return false;
                 };
                 if span.1 % 4 != 0 || span.2 < 4 {
@@ -1245,12 +1246,15 @@ mod record_call {
         if size == 0 {
             return;
         }
+        if let Some(at) = src.checked_add(src_offset) {
+            crate::phys::vram_tiles::keep_whole(at, size);
+        }
         if let Some(at) = dst.checked_add(dst_offset) {
             crate::phys::vram_tiles::written::note_range(at, size);
         }
         let (Some(from), Some(to)) = (
-            src.checked_add(src_offset).and_then(crate::resource::device_span),
-            dst.checked_add(dst_offset).and_then(crate::resource::device_span),
+            src.checked_add(src_offset).and_then(|at| crate::resource::device_span_for(at, size)),
+            dst.checked_add(dst_offset).and_then(|at| crate::resource::device_span_for(at, size)),
         ) else {
             refused_copy("a side is in no mirrored heap or importable range", src, dst, size);
             return;

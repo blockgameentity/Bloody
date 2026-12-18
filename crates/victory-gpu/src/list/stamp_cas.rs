@@ -81,12 +81,17 @@ pub(super) fn write_size_addr(slot: u64, addr: u64, size: u32) -> bool {
         if old8 == new8 && old16 == addr {
             return true;
         }
+        if title_pointer(old16) {
+            note_odd("size_addr", slot, old8, old16, old24);
+            if super::stamp::live_vulkan() {
+                return false;
+            }
+        }
         if q8.compare_exchange(old8, new8, AcqRel, Acquire).is_err()
             || q16.compare_exchange(old16, addr, AcqRel, Acquire).is_err()
         {
             continue;
         }
-        note_odd("size_addr", slot, old8, old16, old24);
         crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 12, 12);
         return true;
     }
@@ -113,7 +118,13 @@ pub(super) fn store_tex(slot: u64, value: u32, only_if_zero: bool) -> bool {
             return true;
         }
         if let (Some(q8), Some(q16)) = (q(slot, 8), q(slot, 16)) {
-            note_odd("store_tex", slot, q8.load(Acquire), q16.load(Acquire), old);
+            let old16 = q16.load(Acquire);
+            if title_pointer(old16) {
+                note_odd("store_tex", slot, q8.load(Acquire), old16, old);
+                if super::stamp::live_vulkan() {
+                    return false;
+                }
+            }
         }
         if q24
             .compare_exchange(old, (old & !0xffff_ffff) | u64::from(value), AcqRel, Acquire)
@@ -136,9 +147,15 @@ pub(super) fn set_owed(slot: u64) -> bool {
             return false;
         }
         if let (Some(q8), Some(q16)) = (q(slot, 8), q(slot, 16)) {
-            note_odd("set_owed", slot, q8.load(Acquire), q16.load(Acquire), old);
+            let old16 = q16.load(Acquire);
+            if title_pointer(old16) {
+                note_odd("set_owed", slot, q8.load(Acquire), old16, old);
+                if super::stamp::live_vulkan() {
+                    return false;
+                }
+            }
         }
-        let owed = u64::from(seal_for(slot)) << 32;
+        let owed = old & !0xffff_ffff;
         if q24.compare_exchange(old, owed, AcqRel, Acquire).is_ok() {
             crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 24, 8);
             return true;

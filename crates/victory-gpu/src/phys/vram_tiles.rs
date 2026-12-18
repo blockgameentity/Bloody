@@ -19,6 +19,8 @@ pub(crate) mod written;
 mod batch;
 #[path = "vram_tiles_fast.rs"]
 mod fast;
+#[path = "vram_tiles_pin.rs"]
+mod pin;
 #[path = "vram_tiles_punch.rs"]
 mod punch;
 #[path = "vram_tiles_snapshots.rs"]
@@ -184,7 +186,7 @@ pub(crate) fn note_heap_changed() {
 /// Fast-path BDA lookup + lazy promotion for `[address, address + byte_size)` across any eligible
 /// `< 512 GiB` physical run. Returns `Some` only when the entire requested span is covered.
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> {
-    if !enabled() {
+    if !enabled() || (byte_size == 0 && !written::allowed()) {
         return None;
     }
     let want = byte_size.max(1);
@@ -203,6 +205,9 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> 
         if fast::skip_cache_hit(start_page, end_page) {
             return None;
         }
+    }
+    if promotion_off() {
+        return None;
     }
     if promote::enabled() {
         promote::request(address, want);
@@ -256,6 +261,28 @@ pub(crate) fn device_address_of(address: u64) -> Option<u64> {
     PUBLISHED.load().device_address(address)
 }
 
+/// Lock-free check whether `dev_addr` lies inside the sparse window (and `vram_tiles` is active).
+#[inline]
+pub(crate) fn is_window_bda(dev_addr: u64) -> bool {
+    enabled()
+        && dev_addr != 0
+        && win_info()
+            .is_some_and(|(base, geom, _)| dev_addr >= base && dev_addr.saturating_sub(base) < geom.size)
+}
+
+/// Window BDA lookup requiring contiguous tile coverage of `[address, address + size)`.
+pub(crate) fn device_address_for(address: u64, size: u64) -> Option<u64> {
+    if !enabled() || (size == 0 && !written::allowed()) {
+        return None;
+    }
+    let want = size.max(1);
+    let snap = PUBLISHED.load();
+    snap.device_room(address)
+        .is_some_and(|room| room >= want)
+        .then(|| snap.device_address(address))
+        .flatten()
+}
+
 /// Sparse window `(buffer, offset)` if `address` is live in `vram_tiles`.
 pub(crate) fn sparse_place(address: u64) -> Option<(u64, u64)> {
     if !enabled() {
@@ -267,6 +294,22 @@ pub(crate) fn sparse_place(address: u64) -> Option<(u64, u64)> {
     let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let off = address.checked_sub(geom.origin)?;
     (off < geom.size).then_some((buf, off))
+}
+
+/// Sparse window `(buffer, offset)` only if `[address, address + size)` is contiguously live.
+pub(crate) fn sparse_place_for(address: u64, size: u64) -> Option<(u64, u64)> {
+    if !enabled() || (size == 0 && !written::allowed()) {
+        return None;
+    }
+    let want = size.max(1);
+    let q = crate::record::shared()?;
+    let snap = PUBLISHED.load();
+    if snap.device_room(address).is_none_or(|room| room < want) {
+        return None;
+    }
+    let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let off = address.checked_sub(geom.origin)?;
+    (off.saturating_add(want) <= geom.size).then_some((buf, off))
 }
 
 /// Single-chunk promotion entrypoint for `phys::place` callers (returns real `sparse_buffer`).
@@ -363,7 +406,7 @@ fn subtract_spans(lo: u64, hi: u64, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
     out
 }
 
-/// Sub-intervals of `[lo, hi)` NOT covered by live `vram_tiles` (so `bind_host` never overwrites VRAM tiles).
+/// Sub-intervals of `[lo, hi)` NOT covered by live or pending `vram_tiles`.
 pub(crate) fn host_gaps(lo: u64, hi: u64) -> Vec<(u64, u64)> {
     if hi <= lo {
         return Vec::new();
@@ -371,7 +414,12 @@ pub(crate) fn host_gaps(lo: u64, hi: u64) -> Vec<(u64, u64)> {
     if !enabled() || LIVE.load(Relaxed) == 0 {
         return vec![(lo, hi)];
     }
-    subtract_spans(lo, hi, &PUBLISHED.load().spans)
+    let snap = PUBLISHED.load();
+    let gaps = subtract_spans(lo, hi, &snap.spans);
+    if snap.pending_spans.is_empty() {
+        return gaps;
+    }
+    gaps.into_iter().flat_map(|(a, b)| subtract_spans(a, b, &snap.pending_spans)).collect()
 }
 
 /// The single uncovered host sub-interval of `[lo, hi)` containing `address` (`None` if inside `vram_tiles`).
@@ -403,9 +451,27 @@ fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
 static MIXED: AtomicU64 = AtomicU64::new(0);
 static GAP_PROMOTED: AtomicU64 = AtomicU64::new(0);
 
-/// Keep a mixed view whole: first try eagerly promoting the missing gap pages into VRAM tiles.
-/// If still mixed (e.g. a page is cooling after a load-time CPU write), demote overlapping tiles
-/// with cooldown rather than permanently excluding the entire buffer from VRAM.
+/// Pins `[start, start + len)` against concurrent tile promotion/mprotect while host-importing.
+pub(crate) fn pin_host_import(start: u64, len: u64) -> Option<pin::HostImportPin> {
+    enabled().then(|| pin::acquire(start, len)).flatten()
+}
+
+/// Demotes any live or pending tiles overlapping `[start, start + len)` with cooldown.
+pub(crate) fn demote_overlapping(start: u64, len: u64) -> usize {
+    if !enabled() || len == 0 {
+        return 0;
+    }
+    let (mut at, end, mut done) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)), 0);
+    while at < end {
+        let bytes = (end - at).min(64 << 20);
+        done += sync::demote_mixed_range(at, bytes);
+        at += bytes;
+    }
+    done
+}
+
+/// Keep a mixed view whole: first try eagerly promoting missing gap pages into VRAM tiles;
+/// if still mixed (e.g. a cooling page), demote overlapping tiles with cooldown.
 pub(crate) fn keep_whole(start: u64, len: u64) {
     if !whole_views() || len == 0 || len > MAX_ENSURE_SPAN || LIVE.load(Relaxed) == 0 {
         return;
@@ -421,6 +487,7 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
             || crate::resource::device_room(start).is_some_and(|room| room >= len)
         {
             GAP_PROMOTED.fetch_add(1, Relaxed);
+            crate::list::heap_roots::on_imports_retired(&[(start, start.saturating_add(len))]);
             return;
         }
     }
@@ -435,13 +502,7 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
             "vram_tiles: keep_whole cooling mixed view"
         );
     }
-    let mut at = start;
-    let end = start.saturating_add(len.min(MAX_ENSURE_SPAN));
-    while at < end {
-        let bytes = (end - at).min(64 << 20);
-        sync::demote_mixed_range(at, bytes);
-        at += bytes;
-    }
+    let _ = demote_overlapping(start, len);
 }
 
 /// Inclusive first and last pages for a nonempty host-only range.
@@ -450,14 +511,12 @@ pub(crate) fn host_pages(start: u64, len: u64) -> (u64, u64) {
     (start / GRANULE, start.saturating_add(len - 1) / GRANULE)
 }
 
-/// Permanently excludes VA range `[start, start + len)` (e.g. root descriptor tables / static
-/// texture sources) from tile promotion, demoting any live tile currently mapped there.
+/// Permanently excludes VA range `[start, start + len)` from tile promotion, demoting live tiles.
 pub(crate) fn exclude_host_range(start: u64, len: u64) {
     if !victory_vulkan::sparse_window::tiles_requested() || len == 0 {
         return;
     }
-    let mut at = start;
-    let end = start.saturating_add(len.min(MAX_ENSURE_SPAN));
+    let (mut at, end) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)));
     while at < end {
         let bytes = (end - at).min(64 << 20);
         sync::exclude_host_range(at, bytes);
@@ -465,33 +524,18 @@ pub(crate) fn exclude_host_range(start: u64, len: u64) {
     }
 }
 
-/// Ensures any `PROT_NONE` tiles overlapping `[start, start + len)` are snapshotted to `PROT_READ`
-/// before Victory's own CPU readers touch them.
+/// Snapshots any `PROT_NONE` tiles overlapping `[start, start + len)` to `PROT_READ` before CPU reads.
 pub(crate) fn prepare_cpu_read(start: u64, len: u64) {
-    if !enabled() || LIVE.load(Relaxed) == 0 || len == 0 {
-        return;
-    }
-    if !PUBLISHED.load().owns_prot_none(start, len) {
+    if !enabled() || LIVE.load(Relaxed) == 0 || len == 0 || !PUBLISHED.load().owns_prot_none(start, len) {
         return;
     }
     sync::prepare_cpu_read(start, len);
 }
 
-pub(crate) fn on_remapped(start: u64, len: u64) {
-    sync::on_remapped(start, len);
-}
-
-pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) {
-    sync::on_backing_written(backing, offset, len);
-}
-
-pub(crate) fn protected(start: u64, len: u64) -> bool {
-    LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len)
-}
-
-pub(crate) fn owns(start: u64, len: u64) -> bool {
-    LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len)
-}
+pub(crate) fn on_remapped(start: u64, len: u64) { sync::on_remapped(start, len); }
+pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) { sync::on_backing_written(backing, offset, len); }
+pub(crate) fn protected(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len) }
+pub(crate) fn owns(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len) }
 
 pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;
@@ -512,9 +556,7 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     Some(PUBLISHED.load().readable_end(address, end))
 }
 
-pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
-    sync::on_fault(addr, held, f)
-}
+pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> { sync::on_fault(addr, held, f) }
 
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));

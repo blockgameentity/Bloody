@@ -109,7 +109,22 @@ impl Window {
             COUNT[ORDERED].fetch_add(1, Relaxed);
             COUNT[ORDERED_US].fetch_add(us, Relaxed);
         }
+        self.last_signal.fetch_max(signal_val, Release);
         Ok(Some((timeline_sem, signal_val)))
+    }
+
+    fn in_flight_signal(&self) -> Option<(vk::Semaphore, u64)> {
+        let last = self.last_signal.load(Acquire);
+        if last == 0 || self.completed_signal.load(Acquire) >= last {
+            return None;
+        }
+        if let Ok(done) = self.timeline.value() {
+            self.completed_signal.fetch_max(done, Release);
+            if done >= last {
+                return None;
+            }
+        }
+        Some((self.timeline.handle(), last))
     }
 
     fn flush_nonblocking(&self) -> Result<Option<(vk::Semaphore, u64)>, vk::Result> {
@@ -197,6 +212,7 @@ impl Window {
                 tracing::warn!(why, "sparse_window: timeline wait failed");
                 return Err(vk::Result::ERROR_DEVICE_LOST);
             }
+            self.completed_signal.fetch_max(val, Release);
         }
         Ok(())
     }
@@ -344,7 +360,7 @@ pub fn flush_for_submit(_device: &Device) -> Option<(vk::Semaphore, u64)> {
         None
     };
     w.edge.drain_deferred(completed);
-    sig
+    sig.or_else(|| w.in_flight_signal())
 }
 
 /// Binds `len` bytes of `memory` (host-untyped calls are unconditionally refused by `plan::type_ok`).
@@ -465,8 +481,10 @@ pub fn release(va: u64, len: u64, memory: vk::DeviceMemory) {
         };
         submit_unbinds(w, ranges, mark, "a sparse release unbind failed")
     };
-    if let Some((_, val)) = sig {
-        let _ = w.timeline.wait(val);
+    if let Some((_, val)) = sig
+        && w.timeline.wait(val).is_ok()
+    {
+        w.completed_signal.fetch_max(val, Release);
     }
     w.edge.free_slots(&edge_slots);
 }
@@ -497,8 +515,10 @@ pub fn release_memory(memory: vk::DeviceMemory) {
         };
         submit_unbinds(w, ranges, mark, "a sparse release_memory unbind failed")
     };
-    if let Some((_, val)) = sig {
-        let _ = w.timeline.wait(val);
+    if let Some((_, val)) = sig
+        && w.timeline.wait(val).is_ok()
+    {
+        w.completed_signal.fetch_max(val, Release);
     }
     w.edge.free_slots(&edge_slots);
 }

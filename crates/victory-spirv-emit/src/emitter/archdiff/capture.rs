@@ -51,15 +51,16 @@ impl Captured {
     /// A guard table at `header` that admits every address from 0x1_0000 up (as `fake::Mem::install_guard`):
     /// the capture holds the title's memory, not the guard table our process kept.
     pub(super) fn install_guard(&mut self, header: u64) {
+        use super::super::ptr_check::{COUNT_AT, HOT0_AT};
         let table = header + 0x1_0000;
         let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
         poke(header, 8, table);
-        for at in (table..table + 8192).step_by(8) {
+        for at in (table..table + u64::from(HOT0_AT) + 32).step_by(8) {
             poke(at, 8, 0);
         }
-        poke(table + 4096, 4, 0);
-        poke(table + 4104, 8, 0x1_0000);
-        poke(table + 4112, 8, u64::MAX);
+        poke(table + u64::from(COUNT_AT), 4, 0);
+        poke(table + u64::from(HOT0_AT), 8, 0x1_0000);
+        poke(table + u64::from(HOT0_AT) + 8, 8, u64::MAX);
         // `VICTORY_PTR_PAGEDIR`: the admit-all directory (`fake::FAKE_DIR`, not complete).
         let flags = victory_shader::emit::PAGEDIR_PRESENT;
         poke(header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT), 8, super::fake::FAKE_DIR | flags);
@@ -67,6 +68,7 @@ impl Captured {
 
     /// A guard table at `header` admitting exactly `ranges` `(base, span)` (no hot entries).
     pub(super) fn install_table(&mut self, header: u64, ranges: &[(u64, u64)]) {
+        use super::super::ptr_check::{COUNT_AT, HOT0_AT, MAX_RANGES};
         let table = header + 0x1_0000;
         self.header = header;
         let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
@@ -74,19 +76,20 @@ impl Captured {
         poke(header + 8, 8, 0);
         // No page directory: an exact table is checked by the scan alone.
         poke(header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT), 8, 0);
-        for (k, (base, span)) in ranges.iter().enumerate().take(256) {
+        let max = MAX_RANGES as usize;
+        for (k, (base, span)) in ranges.iter().enumerate().take(max) {
             poke(table + 16 * k as u64, 8, *base);
             poke(table + 16 * k as u64 + 8, 8, *span);
         }
-        poke(table + 4096, 4, ranges.len().min(256) as u64);
+        poke(table + u64::from(COUNT_AT), 4, ranges.len().min(max) as u64);
         // The two widest ranges also go in the hot slots as `(base, end)`: with two or
         // fewer entries the guard checks only those.
         let mut wide: Vec<(u64, u64)> = ranges.to_vec();
         wide.sort_by_key(|r| std::cmp::Reverse(r.1));
         for k in 0..2u64 {
             let (b, e) = wide.get(k as usize).map_or((0, 0), |r| (r.0, r.0.saturating_add(r.1)));
-            poke(table + 4104 + 16 * k, 8, b);
-            poke(table + 4112 + 16 * k, 8, e);
+            poke(table + u64::from(HOT0_AT) + 16 * k, 8, b);
+            poke(table + u64::from(HOT0_AT) + 8 + 16 * k, 8, e);
         }
     }
 

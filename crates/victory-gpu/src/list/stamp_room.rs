@@ -84,7 +84,7 @@ pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     CHECKED.fetch_add(1, Ordering::Relaxed);
-    let (len, room) = clamp(byte_size, crate::resource::device_room(host));
+    let (len, room) = clamp(byte_size, crate::resource::device_room_for(host, dev_addr));
     match room {
         Room::Fits => {}
         Room::Clamped => {
@@ -110,9 +110,9 @@ pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
                 if tail_readable {
                     TAIL_READABLE.fetch_add(1, Ordering::Relaxed);
                 }
-                // Once per distinct view, 64 KiB and up. The culling kernels read their instance buffers through such views: a length cut
-                // short is zeros for every load past it (`VICTORY_LOAD_BOUNDS`).
-                if byte_size >= (1 << 16) && first_time(host, byte_size) && LOGGED.fetch_add(1, Ordering::Relaxed) < 1024 {
+                // Once per distinct view. Even small (< 4 KiB) CBVs / bone palettes cut short at a
+                // run seam read zeros past the cut (`VICTORY_LOAD_BOUNDS`).
+                if first_time(host, byte_size) && LOGGED.fetch_add(1, Ordering::Relaxed) < 1024 {
                     tracing::info!(
                         "stamp room: a view of {byte_size:#x} bytes at {host:#x} (device {dev_addr:#x}) is cut to {len:#x}; next: {end:?}, in the VRAM pool: {pool}, tail readable: {tail_readable}"
                     );

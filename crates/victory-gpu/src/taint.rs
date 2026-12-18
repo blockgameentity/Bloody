@@ -244,7 +244,7 @@ fn roots_of(list: usize, compute: bool) -> Roots {
                 View::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
                 View::Placed(true, res, d) => {
                     let base = u64::from(d[10]) | u64::from(d[11]) << 32;
-                    if res[0] == 1 && d[1] == 1 && base >= 0x10000 {
+                    if res[0] == 1 && base >= 0x10000 {
                         out.uav_placed.push((base, (u64::from(res[4]) | u64::from(res[5]) << 32).max(1)));
                     } else {
                         out.uav_other += 1;
@@ -292,16 +292,71 @@ fn hex(ranges: &[(u64, u64)]) -> Vec<String> {
     ranges.iter().take(8).map(|(s, l)| format!("{s:#x}+{l:#x}")).collect()
 }
 
+/// Scans compute root descriptor tables past `roots_of`'s 16-slot taint cap (up to 256 slots,
+/// e.g. `CS_PedStandardSkinning_*` UAVs at slots 24-25) so `vram_tiles::written` demotes them.
+fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
+    use crate::descriptor::View;
+    let mut out = Vec::new();
+    for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
+        if addr < 0x10000 {
+            continue;
+        }
+        let Some(end) = crate::resource::readable_end(addr) else { continue };
+        let mut max_slots = (end.saturating_sub(addr) / 32).min(256);
+        if let Some(n) = crate::list::count_at(addr) {
+            max_slots = max_slots.min(n);
+        }
+        if max_slots <= 16 {
+            continue;
+        }
+        // Only walk past slot 16 if the head looks like a descriptor table.
+        let is_table = (0..4).any(|i| crate::descriptor::record_at(addr + i * 32).is_some());
+        if !is_table {
+            continue;
+        }
+        for i in 16..max_slots {
+            let slot_addr = addr + i * 32;
+            // SAFETY: `slot_addr..slot_addr + 32` is readable (`readable_end`).
+            let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+            if words[0] != 0x4549_5676 {
+                if words == [0; 3] {
+                    continue;
+                }
+                break;
+            }
+            match crate::descriptor::view_of_record(words) {
+                Some(View::Unordered(res, counter, _)) => {
+                    for r in [res, counter] {
+                        if let Some(b) = buffer_of(r) {
+                            out.push(b);
+                        }
+                    }
+                }
+                Some(View::Placed(true, res, d)) => {
+                    let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+                    if res[0] == 1 && base >= 0x10000 {
+                        out.push((base, (u64::from(res[4]) | u64::from(res[5]) << 32).max(1)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// A dispatch of `list` was recorded. Dropped (pipeline not ready): what it
 /// writes is tainted. Ready: a tainted buffer it writes through a table UAV
 /// is clean again.
 pub(crate) fn on_dispatch(list: usize) {
     if crate::phys::vram_tiles::written::tracking() {
         let r = roots(list);
+        let extra = extra_compute_uavs(list);
         let w = crate::phys::vram_tiles::written::note;
-        w(&r.uav);
-        w(&r.raw);
-        w(&r.uav_placed);
+        let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(&extra);
+        if demoted != 0 {
+            crate::list::roots::refresh_compute_roots(list as crate::object::This);
+        }
     }
     if !enabled() {
         return;

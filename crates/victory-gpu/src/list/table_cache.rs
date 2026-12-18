@@ -460,6 +460,7 @@ mod tests {
     #[test]
     fn stamp_table_slots_stops_at_non_descriptor_data() {
         let _serial = crate::test_serial::lock();
+        let prev = crate::resource::NO_IMPORT_TEST.with(|n| n.replace(true));
         // Slot 0: inline constant view; Slot 1: non-descriptor float data;
         // Slot 2: stale VIEW_TAG bytes behind the float data (must not be stamped).
         let mut buf = [[0x55u32; 8]; 4];
@@ -476,5 +477,6 @@ mod tests {
         assert!(stamp_table_slots(buf.as_ptr() as u64));
         assert_eq!(buf[0][4], 0x0010_0000, "slot 0 stamped");
         assert_eq!(buf[2][4], sentinel, "slot 2 past float data untouched");
+        crate::resource::NO_IMPORT_TEST.with(|n| n.set(prev));
     }
 }
