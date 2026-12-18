@@ -461,9 +461,10 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         return Some(true);
     }
 
-    // Internal Rust CPU reads (`write=false`) on `PROT_NONE` tiles snapshot to `PROT_READ` and stay
-    // in VRAM with zero demotion!
-    if prot_none && ours && !f.write {
+    // Any CPU read (`write=false`) on a `PROT_NONE` tile snapshots to `PROT_READ` and stays in
+    // VRAM (`snapshots::rearm` re-arms `PROT_NONE` on subsequent GPU submissions) instead of
+    // demoting hot `anon_memfd` / pool tiles back to Host RAM.
+    if prot_none && !f.write {
         match snapshot_tile_to_read(key, &tile) {
             Ok(_) => return Some(true),
             Err(why) => {

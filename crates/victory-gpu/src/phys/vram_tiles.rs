@@ -412,7 +412,7 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
     {
         return;
     }
-    if !promotion_off() && !promote::enabled() {
+    if !promotion_off() {
         batch::ensure_span(start, len);
         if !mixed(&PUBLISHED.load(), start, len)
             || crate::resource::device_room(start).is_some_and(|room| room >= len)

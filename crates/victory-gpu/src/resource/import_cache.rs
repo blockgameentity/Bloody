@@ -42,6 +42,11 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
         let _ = super::import_span(address, byte_size);
         return super::device_address_of(address);
     }
+    if crate::phys::vram_tiles::enabled() {
+        if let Some(dev) = crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
+            return dev;
+        }
+    }
     let mirrors_gen = super::MIRRORS_GEN.load(Ordering::Acquire);
     let imports_gen = super::IMPORTS.generation();
     if let Some(l) = LAST.with(Cell::get)
@@ -113,12 +118,21 @@ thread_local! {
 /// import table (and no mirror shares), with neither table written since and nothing excluded, is
 /// a hit there and has the same device address: answered from the thread's own copy.
 pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
+    if crate::phys::vram_tiles::enabled() {
+        if let Some(device) = crate::phys::vram_tiles::stamp_device_address(address, 1) {
+            return (true, device);
+        }
+    }
     if enabled() && !crate::phys::clip::excluded_va(address) {
         let (mirrors_gen, imports_gen) = tables_generation();
         let hit = ROOT_LAST.with(|r| {
             r.borrow().0.iter().flatten().find_map(|l| {
-                (l.mirrors_gen == mirrors_gen && l.imports_gen == imports_gen && l.start <= address && address < l.end)
-                    .then(|| l.device + (address - l.start))
+                (l.mirrors_gen == mirrors_gen
+                    && l.imports_gen == imports_gen
+                    && l.start <= address
+                    && address < l.end
+                    && !crate::phys::vram_tiles::owns(address, 1))
+                .then(|| l.device + (address - l.start))
             })
         });
         if let Some(device) = hit {

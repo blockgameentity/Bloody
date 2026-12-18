@@ -55,6 +55,8 @@ pub(crate) fn note_anon_memfd(at: u64, size: u64) {
     if size == 0 {
         return;
     }
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| crate::counters::register_provider(anon_fields));
     let mut a = ANON_WRITABLE.write();
     a.add(at, size);
     ANON_SEEN.fetch_add(1, Relaxed);
@@ -119,9 +121,12 @@ mod tests {
     }
 }
 
+fn anon_fields(out: &mut Vec<(String, u64)>) {
+    out.push(("devmem.anon_memfd.arenas_seen".into(), ANON_SEEN.load(Relaxed)));
+    out.push(("devmem.anon_memfd.live_bytes".into(), ANON_LIVE.load(Relaxed)));
+}
+
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.pool.reservations_seen".into(), SEEN.load(Relaxed)));
     out.push(("devmem.pool.reserved_bytes".into(), LIVE.load(Relaxed)));
-    out.push(("devmem.anon_memfd.arenas_seen".into(), ANON_SEEN.load(Relaxed)));
-    out.push(("devmem.anon_memfd.live_bytes".into(), ANON_LIVE.load(Relaxed)));
 }
