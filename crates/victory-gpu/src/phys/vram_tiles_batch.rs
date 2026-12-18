@@ -249,6 +249,10 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 va += GRANULE;
                 continue;
             }
+            if alias_vas.iter().any(|&a| super::written::keep_on_host(a)) {
+                va += GRANULE;
+                continue;
+            }
             cands.push(Candidate {
                 key,
                 page_start,

@@ -296,6 +296,9 @@ fn hex(ranges: &[(u64, u64)]) -> Vec<String> {
 /// writes is tainted. Ready: a tainted buffer it writes through a table UAV
 /// is clean again.
 pub(crate) fn on_dispatch(list: usize) {
+    if crate::phys::vram_tiles::written::tracking() {
+        crate::phys::vram_tiles::written::note(&roots(list).uav);
+    }
     if !enabled() {
         return;
     }

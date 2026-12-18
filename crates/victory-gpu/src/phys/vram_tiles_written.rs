@@ -1,0 +1,93 @@
+//! Pages a GPU dispatch writes stay host pages (`VICTORY_VRAM_TILES_GPU_WRITTEN=0`).
+//!
+//! A command's buffer address is chosen when it is recorded: the sparse-window address while its
+//! page is a live tile, the host import otherwise. The promoter runs on its own thread and the title
+//! records frame N+1 while frame N runs, so a consumer recorded before a page was promoted reads the
+//! host copy while a producer recorded after it writes the tile (ceiling doc section 6: TraceRays
+//! sized by zero counts, the G-buffer coming and going). A page only read by the GPU has the same
+//! bytes behind both addresses, so promoting it cannot lose work. Every compute dispatch's UAV
+//! ranges (`taint::on_dispatch`) mark their 64 KiB pages here, and the promoter skips marked pages.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::RwLock;
+use rustc_hash::FxHashSet;
+use victory_devmem::GRANULE;
+
+/// Whether GPU-written pages may become tiles (default on = the old behaviour).
+pub(crate) fn allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_GPU_WRITTEN").map_or(true, |v| v != "0"))
+}
+
+/// Whether dispatches must report their writes.
+pub(crate) fn tracking() -> bool {
+    super::enabled() && !allowed()
+}
+
+static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
+pub(super) static MARKED: AtomicU64 = AtomicU64::new(0);
+pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The most bytes one UAV range marks: a view of a whole heap is not a write of all of it.
+const RANGE_MOST: u64 = 256 << 20;
+
+thread_local! {
+    /// Ranges this thread already marked (a dispatch repeats its views every frame).
+    static SEEN: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
+}
+
+/// Pages `[start, start + len)` of each range are written by the GPU.
+pub(crate) fn note(ranges: &[(u64, u64)]) {
+    let fresh: Vec<(u64, u64)> = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() > 1 << 16 {
+            s.clear();
+        }
+        ranges.iter().copied().filter(|&(a, l)| l != 0 && s.insert((a, l))).collect()
+    });
+    if fresh.is_empty() {
+        return;
+    }
+    let mut pages = PAGES.write();
+    let set = pages.get_or_insert_with(FxHashSet::default);
+    for (start, len) in fresh {
+        let (lo, hi) = pages_of(start, len.min(RANGE_MOST));
+        for p in lo..=hi {
+            if set.insert(p) {
+                MARKED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// Inclusive page indices of a non-empty range.
+fn pages_of(start: u64, len: u64) -> (u64, u64) {
+    (start / GRANULE, start.saturating_add(len.max(1) - 1) / GRANULE)
+}
+
+/// Whether the page at `va` must stay on the host (counted as a skip).
+pub(super) fn keep_on_host(va: u64) -> bool {
+    if allowed() {
+        return false;
+    }
+    let hit = PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)));
+    if hit {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+    hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_marks_every_page_it_touches_and_only_those() {
+        assert_eq!(pages_of(0, 1), (0, 0));
+        assert_eq!(pages_of(GRANULE - 4, 8), (0, 1));
+        assert_eq!(pages_of(3 * GRANULE, GRANULE), (3, 3));
+        assert_eq!(pages_of(3 * GRANULE + 1, GRANULE), (3, 4));
+    }
+}

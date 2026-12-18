@@ -13,6 +13,8 @@
 
 #[path = "vram_tiles_async.rs"]
 mod promote;
+#[path = "vram_tiles_written.rs"]
+pub(crate) mod written;
 #[path = "vram_tiles_batch.rs"]
 mod batch;
 #[path = "vram_tiles_fast.rs"]
@@ -522,6 +524,8 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));
     out.push(("vram_tiles.async_retires".into(), promote::RETIRES.load(Relaxed)));
+    out.push(("vram_tiles.gpu_written_pages".into(), written::MARKED.load(Relaxed)));
+    out.push(("vram_tiles.gpu_written_skips".into(), written::SKIPPED.load(Relaxed)));
     out.push(("vram_tiles.demoted".into(), DEMOTED.load(Relaxed)));
     out.push(("vram_tiles.evicted".into(), EVICTED.load(Relaxed)));
     out.push(("vram_tiles.alias_binds".into(), ALIAS_BINDS.load(Relaxed)));
