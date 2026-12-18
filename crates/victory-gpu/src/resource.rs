@@ -1551,6 +1551,9 @@ pub(crate) fn note_published(slot: u32, host: u64, imported: Option<u64>) {
     let words: Vec<String> = if host == 0 {
         Vec::new()
     } else {
+        if host >= 0x10000 {
+            crate::phys::vram_tiles::prepare_cpu_read(host, 32);
+        }
         // SAFETY: the address is one the title stated this frame and it lives
         // as long as the title's own allocation does.
         let raw = unsafe { std::slice::from_raw_parts(host as *const u32, 8) };
@@ -1889,12 +1892,26 @@ fn import_span_in(address: u64, byte_size: u64, fill: Option<(u64, u64)>) -> Opt
         return Some(buffer);
     }
     const ALIGN: u64 = 4096;
-    let base = fill.map_or(address & !(ALIGN - 1), |(lo, _)| lo);
+    let mut base = fill.map_or(address & !(ALIGN - 1), |(lo, _)| lo);
     let max_end = base.saturating_add(MAX_SPAN_IMPORT);
-    let want_end = fill.map_or(
+    let mut want_end = fill.map_or(
         address.saturating_add(byte_size).saturating_add(ALIGN - 1) & !(ALIGN - 1),
         |(_, hi)| hi,
     );
+    if fill.is_none()
+        && victory_vulkan::sparse_window::requested()
+        && address < victory_shader::emit::SPARSE_WINDOW_BYTES
+    {
+        let lo64 = base & !65535;
+        let hi64 = (want_end.saturating_add(65535) & !65535).min(lo64.saturating_add(MAX_SPAN_IMPORT));
+        if let Some(rend) = readable_end(lo64) {
+            let rend_aligned = rend & !(ALIGN - 1);
+            if rend_aligned >= want_end && lo64 <= address {
+                base = lo64;
+                want_end = hi64.min(rend_aligned);
+            }
+        }
+    }
     let capped_want = want_end.min(max_end);
 
     // Fast path: an existing import already covers the full requested span.

@@ -45,19 +45,6 @@ fn say_on_this_thread(counter: &'static std::thread::LocalKey<std::cell::Cell<u6
     (n <= first || n.is_power_of_two(), n)
 }
 
-fn prepare_roots_read(roots: &[Root; SLOTS]) {
-    if !crate::phys::vram_tiles::enabled() {
-        return;
-    }
-    for r in roots {
-        if let Root::Address(addr) = *r
-            && addr >= 0x10000
-        {
-            crate::phys::vram_tiles::prepare_cpu_read(addr, 64);
-        }
-    }
-}
-
 fn exclude_table_if_needed(address: u64) {
     if !victory_vulkan::sparse_window::tiles_requested() {
         return;
@@ -281,7 +268,6 @@ pub(crate) use super::stamp::stamp_slot;
 pub(crate) fn publish() -> u32 {
     let roots = store::last(0);
     let consts = store::last_constants(0, &roots);
-    prepare_roots_read(&roots);
     let (words, _) = device_words(&roots, &consts, None);
     publish_graphics_words(&roots, &consts, &words)
 }
@@ -371,7 +357,6 @@ fn write_and_record(
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> u32 {
-    prepare_roots_read(roots);
     let (words, heap_dev) = device_words(roots, consts, precomputed_heap);
     #[cfg(test)]
     if tests::RECORDING.with(std::cell::Cell::get) {
@@ -464,7 +449,6 @@ static COMPUTE_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 pub(crate) fn publish_compute() -> u32 {
     let roots = store::last(1);
     let consts = store::last_constants(1, &roots);
-    prepare_roots_read(&roots);
     let (words, _) = device_words(&roots, &consts, None);
     let at = victory_vulkan::pipeline::write_compute_parameters(&words);
     COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
@@ -500,13 +484,4 @@ mod bench;
 pub(crate) mod carry;
 mod mesh;
 
-pub(crate) fn publish_with(list: super::This, extra: &[(u32, u64)]) -> Option<u32> {
-    if crate::phys::vram_tiles::enabled() {
-        let id = list as usize;
-        let w = which(false);
-        if let Some(roots) = with_list(id, |lists| lists.get(&id).map(|e| e.roots[w])) {
-            prepare_roots_read(&roots);
-        }
-    }
-    mesh::publish_with(list, extra)
-}
+pub(crate) use mesh::publish_with;

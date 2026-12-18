@@ -598,4 +598,3 @@ pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64
     }
     ("none", lo)
 }
-

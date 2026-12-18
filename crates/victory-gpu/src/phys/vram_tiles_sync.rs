@@ -292,14 +292,22 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     stale
 }
 
-fn demote_keys_batch(keys: &[PageKey], mark_host: bool, cooldown: bool) -> usize {
+#[derive(Clone, Copy)]
+enum DemotePolicy {
+    NoBan,
+    MarkHost,
+    FaultCooldown,
+    MixedCooldown,
+}
+
+fn demote_keys_batch(keys: &[PageKey], policy: DemotePolicy) -> usize {
     if keys.is_empty() {
         return 0;
     }
     let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
     let mut done = 0usize;
     for &key in keys {
-        if demote_key_waited(key, mark_host, cooldown, &mut batch) {
+        if demote_key_waited(key, policy, &mut batch) {
             done += 1;
         }
     }
@@ -317,12 +325,12 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
     if LIVE.load(Relaxed) != 0 {
         // Excluding a virtual range must not permanently ban the underlying physical PageKey,
         // which may be aliased or remapped to another VA (e.g. alias-pool reuse).
-        let _ = demote_keys_batch(&live_keys, false, false);
+        let _ = demote_keys_batch(&live_keys, DemotePolicy::NoBan);
     }
 }
 
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
-/// the VA range, so mixed views during load can re-promote cleanly once CPU touches subside.
+/// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
 pub(super) fn demote_mixed_range(start: u64, len: u64) {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
@@ -331,17 +339,18 @@ pub(super) fn demote_mixed_range(start: u64, len: u64) {
         return;
     }
     let live_keys = REG.lock().live_keys_in_va_range(start, len);
-    let _ = demote_keys_batch(&live_keys, false, fast::fast_enabled());
+    let policy = if fast::fast_enabled() { DemotePolicy::MixedCooldown } else { DemotePolicy::NoBan };
+    let _ = demote_keys_batch(&live_keys, policy);
 }
 
 /// Evicts `gpu_writable` tiles safely under budget pressure without permanently banning them.
 pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
-    demote_keys_batch(keys, false, false)
+    demote_keys_batch(keys, DemotePolicy::NoBan)
 }
 
 /// Demotes `key` back to host memory under `tile.gate` -> `REG` lock ordering.
-fn demote_key(key: PageKey, mark_host: bool, cooldown: bool) -> bool {
-    demote_key_waited(key, mark_host, cooldown, &mut DemoteBatch { waited: false, retired: None })
+fn demote_key(key: PageKey, policy: DemotePolicy) -> bool {
+    demote_key_waited(key, policy, &mut DemoteBatch { waited: false, retired: None })
 }
 
 /// What a caller demoting many tiles shares between them.
@@ -353,7 +362,7 @@ struct DemoteBatch {
 }
 
 /// [`demote_key`] as part of `batch`.
-fn demote_key_waited(key: PageKey, mark_host: bool, cooldown: bool, batch: &mut DemoteBatch) -> bool {
+fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch) -> bool {
     let fast = fast::fast_enabled();
     let tile = loop {
         let t = {
@@ -398,10 +407,11 @@ fn demote_key_waited(key: PageKey, mark_host: bool, cooldown: bool, batch: &mut 
             continue;
         }
         tile.dead.store(true, SeqCst);
-        let demoted = if cooldown {
-            reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false)
-        } else {
-            reg.demote_page(key, mark_host, false)
+        let demoted = match policy {
+            DemotePolicy::NoBan => reg.demote_page(key, false, false),
+            DemotePolicy::MarkHost => reg.demote_page(key, true, false),
+            DemotePolicy::FaultCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false),
+            DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
         };
         let Some((_, aliases)) = demoted else { return true };
         let mark = order_mark();
@@ -492,7 +502,8 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         );
     }
 
-    Some(demote_key(key, true, fast::fast_enabled()))
+    let policy = if fast::fast_enabled() { DemotePolicy::FaultCooldown } else { DemotePolicy::MarkHost };
+    Some(demote_key(key, policy))
 }
 
 use super::punch::punch_tiles;
