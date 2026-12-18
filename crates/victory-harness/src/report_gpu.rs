@@ -52,7 +52,7 @@ impl GpuStats {
             g("slot_reuse_inflight"),
         ));
         out.push(format!(
-            "  per frame     {:.1} barriers ({} max), {:.1} pass opens ({} max)",
+            "  per submission {:.1} barriers ({} max), {:.1} pass opens ({} max)",
             g("barriers_total") as f64 / subs as f64,
             g("barriers_max_per_submission"),
             g("passes_total") as f64 / subs as f64,
@@ -130,6 +130,7 @@ mod tests {
         let got = GpuStats::load(&path).unwrap();
         assert_eq!(got.get("slot_reuse_inflight"), 3);
         assert!(got.lines()[0].starts_with("gpu stats     10 submissions in 2.0 s"));
+        assert!(got.lines()[2].contains("per submission"));
         assert!(got.json().contains("\"slices_total\":50"));
         let _ = std::fs::remove_dir_all(&dir);
     }
