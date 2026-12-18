@@ -182,7 +182,10 @@ impl AuditTracker {
 
 static TRACKER: OnceLock<Mutex<AuditTracker>> = OnceLock::new();
 fn tracker() -> &'static Mutex<AuditTracker> { TRACKER.get_or_init(|| Mutex::new(AuditTracker::default())) }
-fn active() -> bool { crate::list::indirect_stats::enabled() || crate::frame_dump::enabled() || crate::img_dump::enabled() }
+fn active() -> bool {
+    crate::list::indirect_stats::enabled() || crate::frame_dump::enabled()
+        || crate::img_dump::enabled() || crate::args_snap::tex_trace::active()
+}
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {
     if !active() || shader_hash.is_empty() { return; }
@@ -219,12 +222,24 @@ fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {
 }
 
 pub(crate) fn note_compute_dispatch(list_id: usize) {
-    if !active() { return; }
-    let params = crate::list::roots::parameters_in(list_id as crate::object::This, true);
-    if let Some((_, label, _)) = current_compute_shader(list_id) {
+    // Periodic counts don't consume the producer map. Building it walks up to
+    // 16 descriptors per root and clones labels under the shared tracker lock.
+    // Only frame dumps read that map. Texture tracing also works on its own.
+    let dump = crate::frame_dump::enabled();
+    let trace = crate::args_snap::enabled() || crate::args_snap::tex_trace::active();
+    record_dispatch(list_id, dump, trace, || {
+        crate::list::roots::parameters_in(list_id as crate::object::This, true)
+    });
+}
+
+fn record_dispatch(list_id: usize, dump: bool, trace: bool, roots: impl FnOnce() -> Vec<(u32, u64)>) {
+    if !dump && !trace { return; }
+    let params = roots();
+    if trace && let Some((_, label, _)) = current_compute_shader(list_id) {
         crate::args_snap::trace::dispatch(&label, &params);
         crate::args_snap::tex_trace::dispatch(&label, &params);
     }
+    if !dump { return; }
     let mut addrs = Vec::with_capacity(params.len() * 2);
     for (_slot, addr) in params {
         if addr < 0x10000 { continue; }
@@ -241,7 +256,9 @@ pub(crate) fn host_addr_of(buf: Buffer, offset: u64) -> Option<u64> {
 }
 
 pub(crate) fn note_indirect(kind: u32, address: u64, count_word: Option<u32>, words: [u32; 3], nonzero: bool, unread: bool) {
-    if !active() { return; }
+    // The sample consumers are frame dumps and their optional args snapshots.
+    // The independent totals live in list::indirect_stats.
+    if !crate::frame_dump::enabled() { return; }
     let buf = crate::resource::device_span(address).map(|(b, off, _)| (buffer(b), off));
     tracker().lock().note_indirect(buf, IndirectSample {
         host_addr: address, kind, nonzero, sample_words: words, count_word, frame: crate::frame::current(), unread,
@@ -285,6 +302,27 @@ mod tests {
         assert!(!gate.update(true, 129));
         assert!(gate.update(true, 130));
         assert!(gate.update(true, 200));
+    }
+
+    #[test]
+    fn ordinary_dispatches_skip_root_collection_and_tracing_alone_does_not_record_pages() {
+        let _serial = crate::test_serial::lock();
+        let id = usize::MAX;
+        let addr = 0x7d_1111_0000;
+        record_dispatch(id, false, false, || panic!("ordinary dispatch collected roots"));
+        tracker().lock().set_list_shader(id, "abc", "test", true);
+        let mut collected = false;
+        record_dispatch(id, false, true, || {
+            collected = true;
+            vec![(1, addr)]
+        });
+        assert!(collected);
+        assert!(tracker().lock().lookup_producer(addr).is_none());
+        record_dispatch(id, true, false, || vec![(1, addr)]);
+        let mut audit = tracker().lock();
+        assert_eq!(audit.lookup_producer(addr).unwrap().shader_hash, "abc");
+        audit.list_shaders.remove(&id);
+        audit.page_producers.remove(&(addr >> PAGE_SHIFT));
     }
 
     #[test]
