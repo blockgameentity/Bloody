@@ -43,7 +43,9 @@ fn host(stride: u32, code: u32, base: u8, element: [u8; 8]) -> Host {
 }
 
 fn registers(h: &Host) -> [u32; 4] {
-    [0, 1, 2, 3].map(|k| h.word(DATA + OUT + 4 * k))
+    // The test program writes its result through the same shifted descriptor.
+    let base = u64::from(h.word(TABLE + 16)) | (u64::from(h.word(TABLE + 20)) << 32);
+    [0, 1, 2, 3].map(|k| h.word(base + OUT + 4 * k))
 }
 
 #[test]

@@ -37,6 +37,9 @@ fn first_form(table: &[(u64, u64)], used: usize, addr: u64) -> u64 {
 
 /// The emitted form; `probes` collects the entry index of every step's word, `used` is the clamped count.
 fn last_base_form(table: &[(u64, u64)], used: usize, addr: u64, probes: &mut Vec<usize>) -> u64 {
+    if used == 0 {
+        return 0;
+    }
     let (mut idx, mut len) = (0, used);
     while len > 1 {
         let half = len / 2;
@@ -122,10 +125,7 @@ fn steps(used: usize) -> usize {
 
 #[test]
 fn model_gives_the_first_forms_end_for_every_table_length() {
-    let lengths: Vec<usize> = (0..=40)
-        .chain([63, 64, 65, 127, 128, 129, 200, 255, 256])
-        .collect();
-    for n in lengths {
+    for n in 0..=MAX_RANGES as usize {
         let table = generated(n.max(1), 0x9E37_79B9_7F4A_7C15 ^ n as u64);
         let used = n.min(table.len());
         for addr in addresses(&table, used, n as u64 + 7) {
@@ -138,12 +138,12 @@ fn model_gives_the_first_forms_end_for_every_table_length() {
                 "n={n} addr={addr:#x} against the meaning"
             );
             assert!(
-                probes.iter().all(|p| *p < used.max(1)),
+                probes.iter().all(|p| *p < used),
                 "a probe at or past used={used}: {probes:?}"
             );
             assert_eq!(
                 probes.len(),
-                steps(used) + 1,
+                steps(used) + usize::from(used != 0),
                 "the step count depends on used alone (n={n})"
             );
         }
@@ -217,6 +217,7 @@ struct Mem {
     bytes: BTreeMap<u64, u8>,
     slot0: u64,
     header: u64,
+    entries: u64,
 }
 
 impl Mem {
@@ -237,6 +238,9 @@ impl Hooks for Mem {
         })
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        if (TABLE..TABLE + u64::from(COUNT_AT)).contains(&address) {
+            assert!(address + u64::from(bytes) <= TABLE + 16 * self.entries);
+        }
         (0..u64::from(bytes)).fold(0, |v, k| {
             v | u64::from(self.bytes.get(&(address + k)).copied().unwrap_or(0xAB)) << (8 * k)
         })
@@ -269,6 +273,7 @@ fn memory(table: &Table, count: u32, slot0: u64, header: u64) -> Mem {
         bytes: BTreeMap::new(),
         slot0,
         header,
+        entries: u64::from(count.min(MAX_RANGES)),
     };
     m.set(HEADER, 8, TABLE);
     for (i, (base, span)) in table.iter().enumerate() {
@@ -389,6 +394,17 @@ fn check(snapshot: bool, sizes: &[usize], count_of: impl Fn(usize) -> u32) {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn empty_table_does_not_read_an_entry() {
+    for snapshot in [false, true] {
+        let (module, regs) = build(snapshot);
+        let mut mem = memory(&vec![], 0, H + 0x10000, HEADER);
+        let out = sim::run_hooked(&module, &[], &mut mem);
+        let v4 = regs.iter().find(|(r, _)| *r == Reg::V(4)).unwrap().1;
+        assert_eq!(out.vars.get(&v4).cloned(), Some(Val::Int(0)));
     }
 }
 

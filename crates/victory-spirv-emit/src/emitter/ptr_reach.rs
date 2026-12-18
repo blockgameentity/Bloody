@@ -125,7 +125,7 @@ impl Emitter<'_> {
             let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
             let current = b.load(u64_, regs.current);
             let dwords = b.convert_u_to_ptr(dwords_ptr, current);
-            self.reach_search(b, dwords, addr, end_var, Some(used));
+            self.reach_search(b, dwords, addr, end_var, used);
             b.branch(slow_done_block);
 
             b.label(slow_done);
@@ -171,7 +171,25 @@ impl Emitter<'_> {
 
             b.label(slow_label);
             self.block = slow_label;
-            self.reach_search(b, dwords, addr, end_var, None);
+            let count_at = b.constant_u32(COUNT_AT);
+            let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
+            let count = b.load_aligned(u32_, count_ptr, 4);
+            let most = b.constant_u32(MAX_RANGES);
+            let over = b.ugt(bool_, count, most);
+            let used = b.select(u32_, over, most, count);
+            // Even the final containment check needs a live entry.
+            let zero = b.constant_u32(0);
+            let nonempty = b.inotequal(bool_, used, zero);
+            let [search, done] = [(); 2].map(|()| b.reserve_label().label);
+            let (search_block, done_block) = (b.at(search), b.at(done));
+            b.selection_merge(done_block, 0);
+            b.branch_conditional(nonempty, search_block, done_block);
+            b.label(search);
+            self.block = search;
+            self.reach_search(b, dwords, addr, end_var, used);
+            b.branch(done_block);
+            b.label(done);
+            self.block = done;
             b.branch(slow_done_block);
 
             b.label(slow_done);
@@ -199,24 +217,13 @@ impl Emitter<'_> {
     /// one 8-byte load per step and a trip count of `ceil(log2(used))` that depends on `used` alone (the same for
     /// every lane), and every probe index is `< used`. The first form stopped at the first containing entry and
     /// loaded both `base` and `span` of the probe at each step (two loads and a 64-bit add per step, plus an
-    /// early-exit test the lanes of a wave never share). `used` is `Some` when the caller knows it is at least 1.
-    fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id, used: Option<Id>) {
+    /// potentially divergent early-exit test). Both callers guarantee `used >= 1`.
+    fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id, used: Id) {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
         let zero64 = b.constant_u64(0);
         let (zero, one, eight) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(8));
-        let (used, known_nonempty) = match used {
-            Some(used) => (used, true),
-            None => {
-                let count_at = b.constant_u32(COUNT_AT);
-                let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
-                let count = b.load_aligned(u32_, count_ptr, 4);
-                let most = b.constant_u32(MAX_RANGES);
-                let over = b.ugt(bool_, count, most);
-                (b.select(u32_, over, most, count), false)
-            }
-        };
         let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
         // The answer lies in `[idx, idx + len)` (`idx + len <= used` always); entry 0 stands for "none" until the
         // last test says whether it holds.
@@ -263,11 +270,7 @@ impl Emitter<'_> {
         let ceil = b.iadd(u64_, base, span);
         let above = b.uge(bool_, addr, base);
         let below = b.ult(bool_, addr, ceil);
-        let mut inside = b.logical_and(bool_, above, below);
-        if !known_nonempty {
-            let nonempty = b.inotequal(bool_, used, zero);
-            inside = b.logical_and(bool_, inside, nonempty);
-        }
+        let inside = b.logical_and(bool_, above, below);
         let end = b.select(u64_, inside, ceil, zero64);
         b.store(end_var, end);
     }
