@@ -80,6 +80,12 @@ pub fn load(path: &Path, t0: f64, t1: f64, frames: Option<f64>) -> Option<QueueC
 
 pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<QueueCost> {
     let (a, b) = ((t0 * 1e6) as u64, (t1 * 1e6) as u64);
+    compute_selected(text, frames, |us| (a..=b).contains(&us))
+}
+
+/// Select by host entry time. GPU marks can arrive outside the selected
+/// windows, so join them by submission value without filtering their clock.
+pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl Fn(u64) -> bool) -> Option<QueueCost> {
     let mut subs: Vec<(u64, Sub)> = Vec::new();
     let mut gpu: HashMap<u64, (u64, u64, u64)> = HashMap::new();
     let mut presents = 0usize;
@@ -98,8 +104,7 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
         match (f.first().copied(), lane) {
             (Some("S"), Some(l)) if f.len() >= 8 => {
                 if let (Some(value), Some(enter_us)) = (num(2), num(3))
-                    && enter_us >= a
-                    && enter_us <= b
+                    && selected(enter_us)
                 {
                     lane_subs[l].insert(value);
                 }
@@ -121,7 +126,7 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
         match f.first().copied() {
             Some("S") if f.get(1) == Some(&"g") && f.len() >= 8 => {
                 let (Some(value), Some(enter_us)) = (num(2), num(3)) else { continue };
-                if enter_us < a || enter_us > b {
+                if !selected(enter_us) {
                     continue;
                 }
                 let sub = Sub {
@@ -142,7 +147,7 @@ pub fn compute(text: &str, t0: f64, t1: f64, frames: Option<f64>) -> Option<Queu
                 e.2 += timed;
             }
             Some("P") => {
-                if num(1).is_some_and(|t| t >= a && t <= b) {
+                if num(1).is_some_and(&selected) {
                     presents += 1;
                 }
             }

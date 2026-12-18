@@ -89,9 +89,17 @@ impl Writers {
         match hint.map(|h| &h.writes) {
             Some(WriteSet::Known(ranges) | WriteSet::Heap(ranges)) => {
                 self.heap |= matches!(hint.map(|h| &h.writes), Some(WriteSet::Heap(_)));
-                self.ranges.extend(ranges.iter().copied().filter(|r| r.1 != 0));
-                if self.ranges.len() > MAX_RANGES {
-                    self.unknown = true;
+                for &range in ranges.iter().filter(|r| r.1 != 0) {
+                    // Repeated indirect dispatches often share a whole UAV
+                    // table. Count its coverage once, even across heap hints.
+                    if self.ranges.contains(&range) {
+                        continue;
+                    }
+                    if self.ranges.len() == MAX_RANGES {
+                        self.unknown = true;
+                        break;
+                    }
+                    self.ranges.push(range);
                 }
             }
             _ => self.unknown = true,
@@ -105,6 +113,27 @@ mod tests {
 
     fn known(r: &[Range]) -> DispatchHint {
         DispatchHint { writes: WriteSet::Known(r.into()), args: None, args_in_uav: true }
+    }
+
+    #[test]
+    fn repeated_tables_keep_precise_conflicts_and_heap_hazards() {
+        let mut w = Writers::default();
+        let mut hint = known(&[(0x1000, 64), (0x2000, 64), (0x3000, 64), (0x4000, 64)]);
+        for _ in 0..100 {
+            w.note(true, Some(&hint));
+        }
+        hint.args = Some((0x4040, 12));
+        assert!(!w.conflicts(Some(&hint)));
+        let WriteSet::Known(ref ranges) = hint.writes else { unreachable!() };
+        hint.writes = WriteSet::Heap(ranges.clone());
+        w.note(true, Some(&hint));
+        assert_eq!(w.ranges.len(), 4);
+        assert!(w.conflicts(Some(&hint)));
+        hint.args_in_uav = false;
+        assert!(!w.conflicts(Some(&hint)));
+        hint.args = Some((0x403f, 12));
+        assert!(w.conflicts(Some(&hint)));
+        assert!(w.conflicts(None));
     }
 
     #[test]

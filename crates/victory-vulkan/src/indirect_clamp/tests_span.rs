@@ -283,3 +283,20 @@ fn precise_bounds_a_heap_writer_by_uav_memory() {
     let covered = [bind(1), heap_writer, direct(), bind(2), reader(0x9000, true), ind(0)];
     assert_eq!(plan_oracle(&covered, Barriers::Precise, &oracle).batches.len(), 1, "the covered record ends the span in front of it (the span before it holds no indirect dispatch)");
 }
+
+#[test]
+fn precise_keeps_repeated_uavs_together_until_a_real_dependency() {
+    let writes = [(0x1000, 64), (0x2000, 64), (0x3000, 64), (0x4000, 64)];
+    let mut cmds = vec![bind(1)];
+    for i in 0..94 {
+        cmds.push(hint(Some(&writes), Some((0x8000 + i * 12, 12))));
+        cmds.push(ind(i * 12));
+    }
+    let last = cmds.len() - 1;
+    cmds.push(hint(Some(&writes), Some((0x4020, 12))));
+    cmds.push(ind(0x2000));
+    let plan = super::plan_oracle(&cmds, Barriers::Precise, &oracle);
+    assert_eq!(plan.batches.len(), 2);
+    assert_eq!(plan.redirect(2).unwrap().batch, plan.redirect(last).unwrap().batch);
+    assert_ne!(plan.redirect(last).unwrap().batch, plan.redirect(last + 2).unwrap().batch);
+}

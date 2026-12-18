@@ -73,20 +73,40 @@ fn recount(timeline: &str, log: &str) -> Option<String> {
     let p = crate::perf::present_times(timeline);
     let (first, last) = (*p.first()?, *p.last()?);
     let midpoint = first + (last - first) / 2.0;
-    let (mut frames, mut windows, mut gpu_ms) = (0usize, 0usize, 0.0);
+    let (mut frames, mut gpu_ms) = (0usize, 0.0);
+    let mut ranges = Vec::new();
     let at = |t| p.partition_point(|&v| v <= t);
     for block in crate::perf_log::gpu_blocks(log) {
         let start = block.t - block.window_s;
         if start >= midpoint && block.t <= last && block.window_s > 0.0 {
             frames += at(block.t) - at(start);
             gpu_ms += block.gpu_ms;
-            windows += 1;
+            ranges.push((start, block.t));
         }
     }
-    (frames > 0).then(|| format!(
+    if frames == 0 {
+        return None;
+    }
+    let windows = ranges.len();
+    let mut line = format!(
         "GPU recount   {:.2} ms/frame over {frames} presents in {windows} complete timestamp windows in the second half of the present trace",
         gpu_ms / frames as f64
-    ))
+    );
+    // Same (start, end] membership as at(end) - at(start). Slots resolve
+    // later than submission, so a residual difference is still possible.
+    let selected = |us: u64| {
+        let t = us as f64 / 1e6;
+        ranges.iter().any(|&(a, b)| a < t && t <= b)
+    };
+    if let Some(q) = crate::queue_timeline::compute_selected(timeline, None, selected)
+        && q.frames == frames as f64 && q.with_gpu > 0 && q.compute.submits == 0
+    {
+        line.push_str(&format!(
+            " | same windows by queue entry {:.2} ms/frame timed ({}/{} nonempty submissions marked)",
+            q.timed_ms / q.frames, q.with_gpu, q.nonempty
+        ));
+    }
+    Some(line)
 }
 
 #[cfg(test)]
@@ -100,6 +120,9 @@ mod tests {
             "1970-01-01T00:00:0{s}.000Z INFO GPU time by pipeline:\n  10.1 ms 5.2% x3 compute:aa window_s=1.5 gpu_ms=100.25 busy=7% unmarked_binds=0\n"
         )).concat();
         assert!(recount(p, &log).unwrap().contains("50.12 ms/frame over 2 presents in 1 complete"));
+        let trace = format!("{p}S g 1 5500000 0 0 1 0\nS g 2 7000000 0 0 1 0\nS g 3 7000001 0 0 1 0\n\
+            G g 1 0 0 99000000 99000\nG g 2 0 0 18000000 18000\nG g 3 0 0 88000000 88000\n");
+        assert!(recount(&trace, &log).unwrap().contains("queue entry 9.00 ms/frame timed (1/1"));
         assert_eq!(recount("", &log), None);
     }
 
