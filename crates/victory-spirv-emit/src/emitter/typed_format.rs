@@ -281,6 +281,16 @@ impl Emitter<'_> {
     ) -> ([Id; 2], [Id; 2]) {
         let u32_ = self.types.u32_;
         let is_sint = self.kind_is(b, p.kind, SINT);
+        let acc = self.encode_store_channels(b, p, raws, n, d16, is_sint);
+        let [v0, m0, v1, m1] = [0, 1, 2, 3].map(|i| b.composite_extract(u32_, acc, i));
+        let v0 = b.shift_left(u32_, v0, shift);
+        let m0 = b.shift_left(u32_, m0, shift);
+        ([v0, v1], [m0, m1])
+    }
+
+    /// `(v0, m0, v1, m1)` of the first `n` channels of `raws`, before the element's shift.
+    pub(super) fn encode_channels(&mut self, b: &mut Builder, code: Id, raws: &[Id], n: usize, d16: bool, is_sint: Id) -> Id {
+        let u32_ = self.types.u32_;
         let zero = b.constant_u32(0);
         let mut acc = b.composite_construct(self.types.u32_4, &[zero; 4]);
         for k in 0..n {
@@ -303,12 +313,9 @@ impl Emitter<'_> {
             } else {
                 [raw, raw]
             };
-            acc = self.call_typed_enc(b, k, p.code, fu, acc);
+            acc = self.call_typed_enc(b, k, code, fu, acc);
         }
-        let [v0, m0, v1, m1] = [0, 1, 2, 3].map(|i| b.composite_extract(u32_, acc, i));
-        let v0 = b.shift_left(u32_, v0, shift);
-        let m0 = b.shift_left(u32_, m0, shift);
-        ([v0, v1], [m0, m1])
+        acc
     }
 
     /// One store body for both element dwords (a loop of at most two rounds keeps one copy of

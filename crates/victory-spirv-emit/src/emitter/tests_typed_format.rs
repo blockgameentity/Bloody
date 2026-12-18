@@ -10,6 +10,8 @@ use super::sim::{self, mem::Hooks};
 use super::tests::{compute_module_with, count};
 use super::typed_format::{self, FORMAT_HIGH_SHIFT, FORMAT_LOW_SHIFT};
 
+mod r8_store;
+
 const TABLE: u64 = 0x7100_0000;
 const DATA: u64 = 0x7200_0000;
 const OUT: u64 = 0x100;
