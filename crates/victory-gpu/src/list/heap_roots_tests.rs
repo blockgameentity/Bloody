@@ -337,3 +337,38 @@ fn a_slot_stamped_with_a_title_pointer_is_stamped_again_once_its_bytes_are_impor
     RANGE.1.store(0, Ordering::Relaxed);
     RETRY.lock().clear();
 }
+
+mod async_publish_tests {
+    use super::*;
+
+    #[test]
+    fn tile_import_can_read_geometry_during_publication() {
+        let _serial = crate::test_serial::lock();
+        let held = HEAP.lock();
+        assert_eq!(geometry(), (held.start != 0).then_some((held.start, held.count, held.step)));
+    }
+
+    #[test]
+    fn word_and_needs_publish_stay_lock_free_while_publish_lock_is_held() {
+        let _serial = crate::test_serial::lock();
+        let held = PUBLISH.lock();
+        FAST_DEV_ADDR.store(0xD000_0000, Ordering::Release);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+        FAST_NEXT_SWEEP_MS.store(0, Ordering::Relaxed);
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let done_t = done.clone();
+        let handle = std::thread::spawn(move || {
+            assert!(!needs_publish(0xD000_0000));
+            assert!(needs_publish(0xC000_0000));
+            assert_eq!(word(), Some((RESOURCE_HEAP_SLOT, 0xD000_0000)));
+            done_t.store(true, Ordering::Release);
+        });
+        handle.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+
+        test_published(0);
+        FAST_NEEDS_WORK.store(false, Ordering::Release);
+        drop(held);
+    }
+}
