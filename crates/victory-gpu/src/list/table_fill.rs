@@ -11,12 +11,20 @@
 //! address with another's count.
 //! After vodka (skuza-oss/vodka, GPL-3.0, `crates/larp-gpu/src/tablefill.rs`).
 
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
-/// Entries (direct-mapped by table address; a lost entry only means a full scan).
+/// Total entries across all sets (same 65,536-slot budget as before).
 const ENTRIES: usize = 1 << 16;
+/// 4-way set-associative: 4 slots x 16 bytes = 64 bytes (one cache line per set).
+const WAYS: usize = 4;
+const SETS: usize = ENTRIES / WAYS;
 /// Frames a count stays good for: a bind is stamped within a frame or two of its fill.
 const FRESH: u64 = 4;
+
+const TAG_MASK: u64 = (1 << 35) - 1;
+const GEN_MASK: u64 = 0x1fff_ffff;
+/// Writer lock bit kept in `set.slots[0].gen_seq` bit 63; readers mask it off.
+const SET_LOCK: u64 = 1 << 63;
 
 /// Whether `table_fill` hook tracking is active (default ON; `VICTORY_TABLE_FILL_HOOK=0` disables).
 pub(crate) fn enabled() -> bool {
@@ -24,14 +32,44 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("VICTORY_TABLE_FILL_HOOK").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// `table >> 5` (35 bits: tables below 2^40, 32-byte aligned) | count (11 bits) << 35 |
-/// frame (18 bits) << 46. 0 = empty.
-static NOTES: [AtomicU64; ENTRIES] = [const { AtomicU64::new(0) }; ENTRIES];
-/// Per-entry monotonic fill generation: `(table >> 5) | (gen_29 << 35)`. `0` while updating or absent.
-static FILL_GENS: [AtomicU64; ENTRIES] = [const { AtomicU64::new(0) }; ENTRIES];
-static NEXT_FILL_GEN: AtomicU64 = AtomicU64::new(1);
+#[repr(C)]
+struct Slot {
+    /// Per-slot monotonic seqlock + 29-bit fill generation (`gen_seq >> 1`).
+    /// `0` = never written; odd = writer updating; bit 63 on way 0 = per-set writer lock.
+    gen_seq: AtomicU64,
+    /// `table >> 5` (35 bits: tables below 2^40, 32-byte aligned) | count (11 bits) << 35 |
+    /// frame (18 bits) << 46. `0` = empty.
+    note: AtomicU64,
+}
 
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[repr(C, align(64))]
+struct Set {
+    slots: [Slot; WAYS],
+}
+
+impl Set {
+    const fn new() -> Self {
+        Self {
+            slots: [const {
+                Slot {
+                    gen_seq: AtomicU64::new(0),
+                    note: AtomicU64::new(0),
+                }
+            }; WAYS],
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedBool(AtomicBool);
+
+#[repr(align(64))]
+struct AlignedCounts([AtomicU64; 4]);
+
+static SETS_ARR: [Set; SETS] = [const { Set::new() }; SETS];
+/// Separate read-mostly line so `hooked()` never bounces against `COUNTS` writes.
+static HOOKED: AlignedBool = AlignedBool(AtomicBool::new(false));
+static COUNTS: AlignedCounts = AlignedCounts([const { AtomicU64::new(0) }; 4]);
 const NAMES: [&str; 4] = ["noted", "used", "absent", "unnoted"];
 enum C {
     Noted,
@@ -40,21 +78,67 @@ enum C {
     Unnoted,
 }
 
-fn entry(table: u64) -> usize {
-    ((table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & (ENTRIES - 1)
+#[inline]
+fn set_index(table: u64) -> usize {
+    let x = table >> 5;
+    // Mix upper bits across 2 MiB transient-page boundaries while keeping
+    // low-discrepancy Fibonacci spread for adjacent tiny tables within a page.
+    let x = x ^ (x >> 16);
+    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize & (SETS - 1)
 }
 
+#[inline]
 fn pack(table: u64, count: u64, frame: u64) -> Option<u64> {
-    (table < 1 << 40 && table & 31 == 0 && count < 1 << 11).then(|| table >> 5 | count << 35 | (frame & 0x3_ffff) << 46)
+    (table < 1 << 40 && table & 31 == 0 && count < 1 << 11)
+        .then(|| table >> 5 | count << 35 | (frame & 0x3_ffff) << 46)
 }
 
-fn next_fill_gen() -> u64 {
+#[inline]
+fn next_even_gen(cur_even: u64) -> u64 {
+    let mut next = (cur_even & !SET_LOCK).wrapping_add(2) & !SET_LOCK;
+    if ((next >> 1) & GEN_MASK) == 0 {
+        next = next.wrapping_add(2) & !SET_LOCK;
+    }
+    next
+}
+
+#[inline]
+fn lock_set(set: &Set) -> u64 {
+    let mut spins = 0u32;
     loop {
-        let g = NEXT_FILL_GEN.fetch_add(1, Relaxed) & 0x1fff_ffff;
-        if g != 0 {
-            return g;
+        let g0 = set.slots[0].gen_seq.load(Relaxed);
+        if g0 & SET_LOCK == 0
+            && set.slots[0]
+                .gen_seq
+                .compare_exchange_weak(g0, g0 | SET_LOCK, Acquire, Relaxed)
+                .is_ok()
+        {
+            return g0;
+        }
+        spins += 1;
+        if spins < 16 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
         }
     }
+}
+
+#[cold]
+fn pick_victim(set: &Set, frame: u64) -> usize {
+    let mut oldest = (0u64, u64::MAX, 0usize);
+    for w in 0..WAYS {
+        let cur = set.slots[w].note.load(Relaxed);
+        let age = frame.wrapping_sub(cur >> 46) & 0x3_ffff;
+        if age > FRESH {
+            return w;
+        }
+        let g = (set.slots[w].gen_seq.load(Relaxed) & !SET_LOCK) >> 1;
+        if age > oldest.0 || (age == oldest.0 && g < oldest.1) {
+            oldest = (age, g, w);
+        }
+    }
+    oldest.2
 }
 
 thread_local! {
@@ -63,19 +147,21 @@ thread_local! {
 
 /// Counted per thread and added in batches (one shared line per table bind on every
 /// recording thread would cost more than the lookup).
+#[inline]
 fn add(c: C) {
     let i = c as usize;
-    // The first note is counted at once: `hooked` reads it.
-    if i == C::Noted as usize && COUNTS[i].load(Relaxed) == 0 {
+    // The first note is counted at once and flips the read-mostly `HOOKED` flag.
+    if i == C::Noted as usize && !HOOKED.0.load(Relaxed) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             crate::counters::register_provider(|out| {
-                for (n, v) in NAMES.iter().zip(&COUNTS) {
+                for (n, v) in NAMES.iter().zip(&COUNTS.0) {
                     out.push((format!("table_fill.{n}"), v.load(Relaxed)));
                 }
             })
         });
-        COUNTS[i].fetch_add(1, Relaxed);
+        HOOKED.0.store(true, Release);
+        COUNTS.0[i].fetch_add(1, Relaxed);
         return;
     }
     HERE.with(|h| {
@@ -84,7 +170,7 @@ fn add(c: C) {
             h[i].set(n);
         } else {
             h[i].set(0);
-            COUNTS[i].fetch_add(u64::from(n), Relaxed);
+            COUNTS.0[i].fetch_add(u64::from(n), Relaxed);
         }
     });
 }
@@ -100,74 +186,138 @@ pub extern "win64" fn note(_block: u64, layout: u64, table: u64) {
     note_count(table, count);
 }
 
+#[inline]
 pub(super) fn note_count(table: u64, count: u64) {
     if !enabled() {
         return;
     }
-    match pack(table, count, crate::frame::current()) {
-        Some(word) => {
-            let idx = entry(table);
-            let g = next_fill_gen();
-            FILL_GENS[idx].store(0, Release);
-            NOTES[idx].store(word, Release);
-            FILL_GENS[idx].store((table >> 5) | (g << 35), Release);
+    let frame = crate::frame::current();
+    match pack(table, count, frame) {
+        Some(word) if word != 0 => {
+            let tag = table >> 5;
+            let set = &SETS_ARR[set_index(table)];
+            let g0 = lock_set(set);
+
+            // A table can move between ways after an eviction. Per-way counters
+            // could then validate a stale shared-cache entry on its new fill.
+            // All four sequence words share this locked cache line.
+            let mut newest = g0;
+            let mut w_pick = WAYS;
+            for w in 0..WAYS {
+                if w != 0 {
+                    newest = newest.max(set.slots[w].gen_seq.load(Relaxed));
+                }
+                let cur = set.slots[w].note.load(Relaxed);
+                if w_pick == WAYS && (cur == 0 || (cur & TAG_MASK) == tag) {
+                    w_pick = w;
+                }
+            }
+            let w = if w_pick < WAYS {
+                w_pick
+            } else {
+                pick_victim(set, frame)
+            };
+            let slot = &set.slots[w];
+            let old_even = if w == 0 {
+                g0
+            } else {
+                slot.gen_seq.load(Relaxed)
+            };
+            let lock_bit = if w == 0 { SET_LOCK } else { 0 };
+            slot.gen_seq.store((old_even + 1) | lock_bit, Release);
+            std::sync::atomic::fence(Release);
+            slot.note.store(word, Relaxed);
+            slot.gen_seq.store(next_even_gen(newest), Release);
+            if w != 0 {
+                set.slots[0].gen_seq.store(g0, Release);
+            }
             add(C::Noted);
         }
-        None => add(C::Unnoted),
+        _ => add(C::Unnoted),
     }
 }
 
 /// The slot count the last fill of `table` gave, if it was within [`FRESH`] frames.
+#[inline]
 pub(crate) fn count_at(table: u64) -> Option<u64> {
-    if !enabled() || table >= 1 << 40 || table & 31 != 0 {
+    if !HOOKED.0.load(Acquire) {
+        if !enabled() {
+            return None;
+        }
+        add(C::Absent);
         return None;
     }
-    let word = NOTES[entry(table)].load(Acquire);
-    let fresh = word != 0
-        && word & ((1 << 35) - 1) == table >> 5
-        && (crate::frame::current().wrapping_sub(word >> 46) & 0x3_ffff) <= FRESH;
-    if fresh {
-        add(C::Used);
-        Some(word >> 35 & 0x7ff)
-    } else {
+    if table >= (1 << 40) || table & 31 != 0 {
         add(C::Absent);
-        None
+        return None;
     }
+    let tag = table >> 5;
+    let frame = crate::frame::current();
+    let set = &SETS_ARR[set_index(table)];
+    for w in 0..WAYS {
+        let word = set.slots[w].note.load(Acquire);
+        if word == 0 {
+            break;
+        }
+        if (word & TAG_MASK) == tag {
+            if (frame.wrapping_sub(word >> 46) & 0x3_ffff) <= FRESH {
+                add(C::Used);
+                return Some((word >> 35) & 0x7ff);
+            }
+            add(C::Absent);
+            return None;
+        }
+    }
+    add(C::Absent);
+    None
 }
 
 /// The monotonic 29-bit fill generation for `table`, if a fresh `table_fill` record exists.
 #[inline]
 pub(super) fn fill_gen_at(table: u64) -> Option<u64> {
-    if !enabled() || !hooked() || table >= (1 << 40) || table & 31 != 0 {
+    if table >= (1 << 40) || table & 31 != 0 || !HOOKED.0.load(Acquire) {
         return None;
     }
-    let idx = entry(table);
-    let fg1 = FILL_GENS[idx].load(Acquire);
-    if fg1 == 0 || fg1 & ((1 << 35) - 1) != table >> 5 {
-        return None;
+    let tag = table >> 5;
+    let frame = crate::frame::current();
+    let set = &SETS_ARR[set_index(table)];
+    for w in 0..WAYS {
+        let slot = &set.slots[w];
+        let g1 = slot.gen_seq.load(Acquire) & !SET_LOCK;
+        if g1 == 0 {
+            break;
+        }
+        if (g1 & 1) != 0 {
+            continue;
+        }
+        let word = slot.note.load(Acquire);
+        if (word & TAG_MASK) == tag && word != 0 {
+            let fresh = (frame.wrapping_sub(word >> 46) & 0x3_ffff) <= FRESH;
+            if (slot.gen_seq.load(Relaxed) & !SET_LOCK) == g1 {
+                return fresh.then_some((g1 >> 1) & GEN_MASK);
+            }
+            return None;
+        }
     }
-    let word = NOTES[idx].load(Acquire);
-    let fresh = word != 0
-        && word & ((1 << 35) - 1) == table >> 5
-        && (crate::frame::current().wrapping_sub(word >> 46) & 0x3_ffff) <= FRESH;
-    std::sync::atomic::fence(Acquire);
-    if fresh && FILL_GENS[idx].load(Relaxed) == fg1 {
-        Some(fg1 >> 35)
-    } else {
-        None
-    }
+    None
 }
 
 /// Whether any fill was ever told (no hook: no lookups at all).
+#[inline]
 pub(super) fn hooked() -> bool {
-    enabled() && COUNTS[C::Noted as usize].load(Relaxed) != 0
+    HOOKED.0.load(Relaxed)
 }
 
 #[cfg(test)]
 pub(super) fn clear() {
-    for (n, f) in NOTES.iter().zip(&FILL_GENS) {
-        f.store(0, Relaxed);
-        n.store(0, Relaxed);
+    for set in &SETS_ARR {
+        for slot in &set.slots {
+            slot.note.store(0, Relaxed);
+            let g = slot.gen_seq.load(Relaxed) & !SET_LOCK;
+            if g != 0 {
+                slot.gen_seq.store(next_even_gen(g), Relaxed);
+            }
+        }
     }
 }
 
