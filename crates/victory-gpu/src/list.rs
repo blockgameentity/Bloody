@@ -47,6 +47,7 @@ pub(crate) mod table_shared;
 mod table_store;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
+mod write_gen;
 
 
 const ALLOCATOR_IIDS: [Iid; 4] = [

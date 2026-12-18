@@ -1,0 +1,140 @@
+//! Descriptor-write generations: the lock-free "was this table written?" digest
+//! behind the shared cache's `fill_gen` fast path ([`super::table_shared`]).
+//!
+//! By default a write steps a counter per 4 KiB page, so a descriptor written
+//! into one transient table also invalidates the tables beside it.
+//! `VICTORY_TABLE_WRITE_FINE=1` steps counters per 256 bytes (8 slots) instead.
+//! A write of more than [`FINE_MOST`] chunks still steps page counters, which a
+//! fine reader looks at too, so large writes cost what they did.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const PAGE_SHIFT: u32 = 12;
+const PAGE_BUCKETS: usize = 4096;
+const CHUNK_SHIFT: u32 = 8;
+/// Aliases every 16 MiB, as the page buckets do.
+const CHUNK_BUCKETS: usize = 1 << 16;
+/// Pages one write may step before it invalidates every table.
+const PAGES_MOST: u64 = 64;
+/// Chunks one write may step before it is counted by pages instead.
+const FINE_MOST: u64 = 64;
+
+static PAGE_GEN: [AtomicU64; PAGE_BUCKETS] = [const { AtomicU64::new(0) }; PAGE_BUCKETS];
+static CHUNK_GEN: [AtomicU64; CHUNK_BUCKETS] = [const { AtomicU64::new(0) }; CHUNK_BUCKETS];
+static ALL_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn fine() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_WRITE_FINE").is_some_and(|v| v == "1"))
+}
+
+/// Descriptors at `start..end` were written; `0..u64::MAX` is everything.
+pub(super) fn bump(start: u64, end: u64) {
+    bump_as(fine(), start, end);
+}
+
+fn bump_as(fine: bool, start: u64, end: u64) {
+    if start == 0 && end == u64::MAX {
+        ALL_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if end <= start {
+        return;
+    }
+    if fine {
+        let (first, last) = (start >> CHUNK_SHIFT, (end - 1) >> CHUNK_SHIFT);
+        if last - first < FINE_MOST {
+            step(&CHUNK_GEN, first, last);
+            return;
+        }
+    }
+    let (first, last) = (start >> PAGE_SHIFT, (end - 1) >> PAGE_SHIFT);
+    if last - first >= PAGES_MOST {
+        ALL_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    step(&PAGE_GEN, first, last);
+}
+
+fn step(gens: &[AtomicU64], first: u64, last: u64) {
+    for at in first..=last {
+        gens[(at as usize) & (gens.len() - 1)].fetch_add(1, Ordering::Release);
+    }
+}
+
+fn mix(mut acc: u64, gens: &[AtomicU64], first: u64, last: u64) -> u64 {
+    for at in first..=last {
+        let g = gens[(at as usize) & (gens.len() - 1)].load(Ordering::Acquire);
+        acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ g;
+    }
+    acc
+}
+
+/// Lock-free 32-bit descriptor-write generation digest for `table..table+bytes`
+/// (`bytes` is a root table's, at most 8 KiB: up to 3 pages and 33 chunks).
+#[inline]
+pub(super) fn write_gen_for(table: u64, bytes: u64) -> u32 {
+    write_gen_as(fine(), table, bytes)
+}
+
+fn write_gen_as(fine: bool, table: u64, bytes: u64) -> u32 {
+    let mut acc = ALL_GEN.load(Ordering::Acquire);
+    if bytes != 0 {
+        let end = table.saturating_add(bytes - 1);
+        let first = table >> PAGE_SHIFT;
+        acc = mix(acc, &PAGE_GEN, first, (end >> PAGE_SHIFT).min(first + 16));
+        if fine {
+            // Every chunk touched: a small write is recorded nowhere else.
+            acc = mix(acc, &CHUNK_GEN, table >> CHUNK_SHIFT, end >> CHUNK_SHIFT);
+        }
+    }
+    (acc ^ (acc >> 32)) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPAN: u64 = 256 * 32;
+    /// Misaligned for both granularities: 3 pages, 33 chunks.
+    const TABLE: u64 = 0x5000_0000 + 0xfe0;
+
+    fn changed(fine: bool, start: u64, end: u64) -> bool {
+        let before = write_gen_as(fine, TABLE, SPAN);
+        bump_as(fine, start, end);
+        write_gen_as(fine, TABLE, SPAN) != before
+    }
+
+    #[test]
+    fn fine_generations_tell_siblings_apart() {
+        let _serial = crate::test_serial::lock();
+        let (first, end) = (TABLE & !0xff, (TABLE + SPAN + 0xff) & !0xff);
+        // Disjoint: the chunks beside the table, on its own first and last pages.
+        assert!(!changed(true, first - 32, first));
+        assert!(!changed(true, end, end + 32));
+        assert!(changed(false, first - 32, first), "by page the neighbour counts");
+        // Overlapping: every slot, in every chunk the table touches.
+        for slot in 0..SPAN / 32 {
+            assert!(changed(true, TABLE + slot * 32, TABLE + slot * 32 + 32), "slot {slot}");
+        }
+        // Straddling either edge, and an empty range.
+        assert!(changed(true, first - 32, TABLE + 32));
+        assert!(changed(true, TABLE + SPAN - 32, end + 32));
+        assert!(!changed(true, TABLE, TABLE));
+    }
+
+    #[test]
+    fn broad_writes_stay_conservative() {
+        let _serial = crate::test_serial::lock();
+        let chunks = FINE_MOST << CHUNK_SHIFT;
+        let pages = PAGES_MOST << PAGE_SHIFT;
+        for fine in [false, true] {
+            // At and past the fine limit, ending inside the table.
+            assert!(changed(fine, TABLE + 32 - chunks, TABLE + 32));
+            assert!(changed(fine, TABLE + 32 - 2 * chunks, TABLE + 32));
+            // Past the page limit every table goes stale, as for a full bump.
+            assert!(changed(fine, 0x9000_0000, 0x9000_0000 + pages + 0x1000));
+            assert!(changed(fine, 0, u64::MAX));
+        }
+    }
+}
