@@ -196,3 +196,30 @@ fn exec_dwords_written_apart_are_their_lane_sets() {
     assert!(upper.contains(&Atom::Constant(0xFFFF_FFFF_0000_0000)), "{upper:?}");
     assert!(upper.iter().any(|a| matches!(a, Atom::Lane(_))), "{upper:?}");
 }
+
+#[test]
+fn masked_retry_excludes_inactive_lanes_only_for_private_loop_state() {
+    let mut words = vec![
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0x7D84_0081, // loop: v_cmp_eq_u32 vcc, 1, v0
+        0x8AEA_6A7E, // s_andn2_b64 vcc, exec, vcc
+        0xBF86_FFFD, // s_cbranch_vccz loop
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        S_ENDPGM,
+    ];
+    let p = build(&words, true);
+    assert!(seeds::masked_repeat(&p, 1));
+    let mut s = structure(&p).unwrap();
+    let LaneExit::Branch { when, taken: 1, .. } = s.exits[1] else { panic!("missing back edge") };
+    let active = s.masks[&p.blocks[0].insts[1].write(Reg::S(EXEC)).unwrap()];
+    assert_ne!(when, Bool::FALSE);
+    assert_ne!(active, Bool::TRUE);
+    assert!(s.bools.implies(when, active));
+
+    words.insert(5, 0xBE84_046A); // s_mov_b64 s[4:5], vcc (live-out mask)
+    assert!(!seeds::masked_repeat(&build(&words, true), 1));
+    words.remove(5);
+    words[2] = 0xBEFE_0400; // the loop changes EXEC
+    assert!(!seeds::masked_repeat(&build(&words, true), 1));
+}

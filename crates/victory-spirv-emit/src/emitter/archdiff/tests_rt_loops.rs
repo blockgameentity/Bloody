@@ -52,7 +52,7 @@
 //! `RT_LOOPS=<hash,...>` (default the b7 trio), `ARCHDIFF_SEEDS` (default 1), `RT_LOOPS_SEED`
 //! (the first, default 7), `RT_LOOPS_STEPS` (the simulator's per-invocation limit, default 20M;
 //! the reference's is `ARCHDIFF_STEPS`, default here 5M per wave), `RT_LOOPS_TRACE=<n>`
-//! (invocation n's blocks), `RT_LOOPS_DUMP=<dir>` (the module), `RT_LOOPS_LOADS=<hex>`
+//! (invocation n's blocks), `RT_LOOPS_CONDITIONS=1` (SSA inputs to the latch), `RT_LOOPS_DUMP=<dir>` (the module), `RT_LOOPS_LOADS=<hex>`
 //! (invocation 0's loads at or above it), `ARCHDIFF_PCS=1` (the reference's instructions),
 //! `ARCHDIFF_BVH_LOG=1` (each reference node test):
 //! `cargo nextest run -p victory-spirv-emit rt_loops --run-ignored all --no-capture`.
@@ -293,6 +293,48 @@ pub(super) struct Outcome {
     pub ended: String,
 }
 
+/// Trace SSA dependencies at back edges without printing the program. Keep
+/// phi edges visible so carried counters can be distinguished from invariants.
+fn loop_conditions(program: &NativeProgram) {
+    use victory_shader::ir::{Program, Reg, Value};
+    fn explain(p: &Program, v: Value, depth: usize, seen: &mut std::collections::BTreeSet<Value>) {
+        if depth > 7 || !seen.insert(v) {
+            return;
+        }
+        let pad = "  ".repeat(depth);
+        for b in &p.blocks {
+            if let Some(phi) = b.phis.iter().find(|f| f.value == v) {
+                println!("{pad}v{} {:?} phi @{:#x} {:?}", v.0, phi.reg, b.offset, phi.args);
+                for &arg in &phi.args {
+                    explain(p, arg, depth + 1, seen);
+                }
+                return;
+            }
+            if let Some(i) = b.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) {
+                println!("{pad}v{} {} @{:#x} {:?}", v.0, i.name(), i.machine.offset, i.reads);
+                for &(reg, arg) in &i.reads {
+                    if !matches!(reg, Reg::S(126 | 127)) {
+                        explain(p, arg, depth + 1, seen);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).unwrap();
+    for b in &p.blocks {
+        for edge in b.exit.successors() {
+            if p.blocks[edge].offset <= b.offset && let Some(last) = b.insts.last() {
+                println!("back edge {:#x} -> {:#x}, {} {:?}", last.machine.offset, p.blocks[edge].offset, last.name(), last.reads);
+                let mut seen = Default::default();
+                for &(_, v) in &last.reads {
+                    explain(&p, v, 1, &mut seen);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn run(mode: &str) -> Vec<Outcome> {
     let Some(data) = archive::open() else { return Vec::new() };
     silence_panics();
@@ -332,6 +374,9 @@ pub(super) fn run(mode: &str) -> Vec<Outcome> {
         );
         let first = std::env::var("RT_LOOPS_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7u64);
         for seed in first..first + seeds {
+            if std::env::var_os("RT_LOOPS_CONDITIONS").is_some() && seed == first {
+                loop_conditions(&e.program);
+            }
             let clock = std::time::Instant::now();
             CYCLE_READS.with(|r| r.borrow_mut().clear());
             let (native, stop) = native_trips(&e.program, seed);
@@ -379,6 +424,28 @@ fn rt_loops_cycle() {
 #[ignore = "needs the archive"]
 fn rt_loops_seeded() {
     run("seeded");
+}
+
+/// Seed 7 used to run inactive lanes to the safety limit in the first
+/// retry loop. Compare counts independently of generated block IDs.
+#[test]
+#[ignore = "needs the archive and wave32 translation"]
+fn masked_luminance_retry_matches_reference_trips() {
+    let data = archive::open().expect("shader archive");
+    let entry = archive::compute(&data, "ColorDownsampleCS", 32)
+        .into_iter()
+        .find(|e| e.hash == "1745448986b97189")
+        .expect("luminance program");
+    ALIAS_GRANULES.with(|a| a.set(true));
+    let (native, stop) = native_trips(&entry.program, 7);
+    assert_eq!(stop, None);
+    assert_eq!(native.get(&0x858), Some(&2));
+    assert_eq!(native.get(&0xa60), Some(&7));
+    let (loops, ended) = translated_trips(&entry.program, 7).unwrap();
+    assert!(ended.starts_with("ended"), "{ended}");
+    let mut entries: Vec<_> = loops.iter().filter(|l| l.1 == "entry" && l.2 > 1).map(|l| l.2).collect();
+    entries.sort_unstable();
+    assert_eq!(entries, [3, 8]);
 }
 
 #[test]

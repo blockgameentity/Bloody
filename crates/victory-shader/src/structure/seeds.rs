@@ -123,7 +123,14 @@ impl<'a> Lanes<'a> {
                     let none = self.b.atom(Atom::WaveNone(b as u32), self.index[b]);
                     if taken_by == super::whole_wave::Taken::None { none } else { self.b.not(none) }
                 } else {
-                    self.branch(last)
+                    let lane = self.branch(last);
+                    if let Some(exec) = now && exec != Bool::TRUE && masked_repeat(p, b) {
+                        // An inactive lane cannot set VCC. Its local zero
+                        // test would take the back edge forever.
+                        self.b.and(exec, lane)
+                    } else {
+                        lane
+                    }
                 };
                 self.when[b] = Some(when);
             }
@@ -361,4 +368,66 @@ impl<'a> Lanes<'a> {
 enum Dword {
     Bits(u32),
     Mask(Bool),
+}
+
+/// A per-lane retry loop ending in VCC = EXEC & !condition, branch if VCC
+/// is zero. Only active lanes participate in the retry. This is safe when
+/// EXEC is fixed and no scalar result of a retry escapes to the continuation.
+/// Whole-wave tests go through wave_execs before reaching this path.
+pub(super) fn masked_repeat(p: &Program, latch: usize) -> bool {
+    let block = &p.blocks[latch];
+    let Exit::Branch { taken: head, not_taken } = block.exit else { return false };
+    if head > latch || not_taken <= latch {
+        return false;
+    }
+    let [.., mask, branch] = block.insts.as_slice() else { return false };
+    if branch.name() != "s_cbranch_vccz"
+        || mask.name() != if p.wave64 { "s_andn2_b64" } else { "s_andn2_b32" }
+        || mask.write(Reg::S(VCC)).is_none()
+    {
+        return false;
+    }
+    let Fields::Sop { src, .. } = &mask.fields else { return false };
+    if !matches!(src.as_slice(), [Operand::Scalar { code: EXEC, .. }, Operand::Scalar { code: VCC, .. }]) {
+        return false;
+    }
+
+    let mut temporary = HashSet::default();
+    for (i, body) in p.blocks[head..=latch].iter().enumerate() {
+        if i != latch - head && body.exit.successors().iter().any(|&s| s < head || s > latch) {
+            return false;
+        }
+        for inst in &body.insts {
+            let name = inst.name();
+            // Only lane-local ALU, reads from the active lanes, ordinary
+            // scalar ALU, branches and loads. Unclassified side effects,
+            // fixed-lane reads and workgroup rendezvous keep the old plan.
+            let safe = match &inst.fields {
+                Fields::Sop { .. } => name.starts_with("s_mov_") || name.starts_with("s_add_")
+                    || name.starts_with("s_cmp_") || name.starts_with("s_and_") || name.starts_with("s_andn2_"),
+                Fields::Sopp { .. } => name.starts_with("s_cbranch_") || name == "s_branch",
+                Fields::Smem { .. } => name.starts_with("s_buffer_load") || name.starts_with("s_load"),
+                Fields::Valu(v) => v.dpp.is_none() && !matches!(name, "v_writelane_b32" | "v_readlane_b32")
+                    && !name.starts_with("v_permlane"),
+                _ => false,
+            };
+            if !safe {
+                return false;
+            }
+            for &(reg, value) in &inst.writes {
+                if matches!(reg, Reg::S(126 | 127)) {
+                    return false;
+                }
+                if !matches!(reg, Reg::V(_)) {
+                    temporary.insert(value);
+                }
+            }
+        }
+        temporary.extend(body.phis.iter().filter(|phi| !matches!(phi.reg, Reg::V(_))).map(|phi| phi.value));
+    }
+    p.blocks.iter().enumerate().all(|(i, b)| {
+        (head..=latch).contains(&i)
+            || !(b.insts.iter().flat_map(|x| &x.reads).any(|(_, v)| temporary.contains(v))
+                || b.phis.iter().flat_map(|phi| &phi.args).any(|v| temporary.contains(v)))
+    })
 }
