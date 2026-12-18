@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 use victory_spirv::parse::Instruction;
 
+use super::licm_pressure::Types;
+
 /// The default budget of hoisted SMEM dwords per loop.
 pub(crate) const DEFAULT_WORDS: usize = 32;
 
@@ -33,6 +35,14 @@ pub(crate) fn budget() -> Option<usize> {
 pub(crate) struct Uses {
     users: HashMap<u32, Vec<usize>>,
     loaded: HashSet<u32>,
+    /// `VICTORY_LICM_REGS=exact`: what [`Uses::words`] needs to price a value in dwords of its type.
+    exact: Option<Exact>,
+}
+
+/// Result type of every id of a body, and the dwords of the module's types.
+struct Exact {
+    types: Types,
+    result_ty: HashMap<u32, u32>,
 }
 
 impl Uses {
@@ -52,23 +62,52 @@ impl Uses {
                 users.entry(w).or_default().push(k);
             }
         }
-        Uses { users, loaded }
+        Uses { users, loaded, exact: None }
+    }
+
+    /// [`Uses::of`], priced in the dwords of each value's type when `VICTORY_LICM_REGS=exact`.
+    ///
+    /// `of` counts a member extracted from a call result as one dword and a value used whole as
+    /// one, while the loop's own estimate ([`super::licm_pressure::live_in`]) charges a 64-bit or
+    /// vector member and a whole struct their full width: on the cached `CS_ScreenProbes_*` /
+    /// `CS_Gather_*` kernels that undercounts a hoist by 17-20 %, so the cap lets loops end
+    /// 15-30 dwords over it. Here both sides use the same unit, and two extracts of one member
+    /// cost one register, not two.
+    // `licm.rs` switches its `Uses::of(body)` to this once the parent wires it.
+    #[allow(dead_code)]
+    pub(crate) fn typed(body: &[Instruction<'_>], types: &Types) -> Uses {
+        let mut u = Uses::of(body);
+        if exact() {
+            let result_ty = body
+                .iter()
+                .filter(|i| super::licm::has_result(i))
+                .map(|i| (i.operands()[1], i.operands()[0]))
+                .collect();
+            u.exact = Some(Exact { types: types.clone(), result_ty });
+        }
+        u
+    }
+
+    /// Whether instruction `user` of `id` is a store into a variable nobody loads.
+    fn dead_store(&self, body: &[Instruction<'_>], user: usize, id: u32) -> bool {
+        let (i, o) = (&body[user], body[user].operands());
+        i.op == Op::Store as u32 && o.get(1) == Some(&id) && !self.loaded.contains(&o[0])
     }
 
     /// Whether `id` feeds anything but a store into a variable nobody loads.
     fn live(&self, body: &[Instruction<'_>], id: u32) -> bool {
-        self.users.get(&id).is_some_and(|us| {
-            us.iter().any(|&u| {
-                let o = body[u].operands();
-                !(body[u].op == Op::Store as u32 && o.get(1) == Some(&id) && !self.loaded.contains(&o[0]))
-            })
-        })
+        self.users.get(&id).is_some_and(|us| us.iter().any(|&u| !self.dead_store(body, u, id)))
     }
 
     /// The dwords of call result `r` the program uses: live `OpCompositeExtract`s of it, or 1
-    /// for a value used whole.
+    /// for a value used whole (`exact`: its members' widths, once per member; its whole type).
     pub(crate) fn words(&self, body: &[Instruction<'_>], r: u32) -> usize {
         let Some(us) = self.users.get(&r) else { return 0 };
+        if let Some(x) = &self.exact {
+            if let Some(n) = self.exact_words(body, us, r, x) {
+                return n;
+            }
+        }
         let mut n = 0;
         for &u in us {
             let i = &body[u];
@@ -80,6 +119,24 @@ impl Uses {
         }
         n
     }
+
+    /// `None` when the type of `r` is not one the estimate prices (the plain count stands).
+    fn exact_words(&self, body: &[Instruction<'_>], us: &[usize], r: u32, x: &Exact) -> Option<usize> {
+        let ty = *x.result_ty.get(&r)?;
+        let total = x.types.dwords(ty)?;
+        let (mut members, mut whole) = (HashSet::new(), false);
+        for &u in us {
+            let o = body[u].operands();
+            if body[u].op == Op::CompositeExtract as u32 && o.len() >= 4 && o[2] == r {
+                if self.live(body, o[1]) {
+                    members.insert(o[3]);
+                }
+            } else if !self.dead_store(body, u, r) {
+                whole = true;
+            }
+        }
+        Some(if whole { total } else { members.iter().map(|&m| x.types.member(ty, m).unwrap_or(1)).sum::<usize>().min(total) })
+    }
 }
 
 /// The default cap of values a hoisted loop keeps live from before it, in dwords
@@ -89,13 +146,35 @@ pub(crate) const DEFAULT_REGS: usize = 96;
 
 /// The cap on the estimated dwords a loop reads that were defined before it, after the
 /// table resolves are hoisted ([`super::licm_pressure::live_in`]); `None` = no cap
-/// (`VICTORY_LICM_REGS=off`). Unset: [`DEFAULT_REGS`]; `=<n>`: `n`.
+/// (`VICTORY_LICM_REGS=off`). Unset: [`DEFAULT_REGS`]; `=<n>`: `n`. `=exact` / `=exact:<n>` /
+/// `=exact:off` take the same caps with the exact dword accounting ([`exact`]).
 pub(crate) fn regs() -> Option<usize> {
-    match std::env::var("VICTORY_LICM_REGS").ok().as_deref() {
-        None | Some("") => Some(DEFAULT_REGS),
-        Some("off" | "all") => None,
-        Some(n) => n.parse::<usize>().ok().or(Some(DEFAULT_REGS)),
-    }
+    parse_regs(std::env::var("VICTORY_LICM_REGS").ok().as_deref()).0
+}
+
+/// Whether `VICTORY_LICM_REGS=exact...` is set: a value is priced in the dwords of its type
+/// ([`Uses::typed`]), statements' operands count as reads in the loop's estimate
+/// ([`super::licm_pressure::live_in`]) and two extracts of one member cost one dword. Off by
+/// default: the caps were tuned on the plain count, so a run that turns it on re-measures
+/// register counts first. The variable is already keyed, so no key wiring is needed.
+pub(crate) fn exact() -> bool {
+    parse_regs(std::env::var("VICTORY_LICM_REGS").ok().as_deref()).1
+}
+
+/// `(cap, exact)` of a `VICTORY_LICM_REGS` value.
+fn parse_regs(v: Option<&str>) -> (Option<usize>, bool) {
+    let (exact, cap) = match v {
+        Some(s) if s == "exact" => (true, ""),
+        Some(s) if s.starts_with("exact:") => (true, &s["exact:".len()..]),
+        Some(s) => (false, s),
+        None => (false, ""),
+    };
+    let cap = match cap {
+        "" => Some(DEFAULT_REGS),
+        "off" | "all" => None,
+        n => n.parse::<usize>().ok().or(Some(DEFAULT_REGS)),
+    };
+    (cap, exact)
 }
 
 /// The SMEM calls (body indices) one loop may move: each candidate is `(its own index, the
@@ -113,4 +192,129 @@ pub(crate) fn pick(mut candidates: Vec<(usize, Vec<usize>)>, words: impl Fn(usiz
         }
     }
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use victory_spirv::enums::{StorageClass, function_control};
+    use victory_spirv::module::Module;
+    use victory_spirv::parse::parse;
+
+    use super::*;
+
+    #[test]
+    fn regs_values_keep_their_old_meaning_and_exact_rides_on_them() {
+        let cases: [(Option<&str>, Option<usize>, bool); 11] = [
+            (None, Some(DEFAULT_REGS), false),
+            (Some(""), Some(DEFAULT_REGS), false),
+            (Some("off"), None, false),
+            (Some("all"), None, false),
+            (Some("40"), Some(40), false),
+            (Some("nonsense"), Some(DEFAULT_REGS), false),
+            (Some("exact"), Some(DEFAULT_REGS), true),
+            (Some("exact:64"), Some(64), true),
+            (Some("exact:off"), None, true),
+            (Some("exact:"), Some(DEFAULT_REGS), true),
+            (Some("exactly"), Some(DEFAULT_REGS), false),
+        ];
+        for (value, cap, exact) in cases {
+            assert_eq!(parse_regs(value), (cap, exact), "VICTORY_LICM_REGS={value:?}");
+        }
+    }
+
+    /// One call result per case, each followed by what the program does with it.
+    struct Fixture {
+        bytes: Vec<u8>,
+        /// `[member 1 (a 64-bit word) extracted once, member 0 extracted twice, only a dead
+        /// member extracted, a uvec4 used whole, a struct used whole and extracted]`.
+        results: [u32; 5],
+    }
+
+    fn fixture() -> Fixture {
+        let mut m = Module::new();
+        let (void, u32_, u64_, uvec4, strukt, ptr, fn_main, main, helper) =
+            (m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+        m.op(Op::TypeVoid, None, Some(void), &[]);
+        m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+        m.op(Op::TypeInt, None, Some(u64_), &[64, 0]);
+        m.op(Op::TypeVector, None, Some(uvec4), &[u32_.0, 4]);
+        m.op(Op::TypeStruct, None, Some(strukt), &[u32_.0, u64_.0, u32_.0]);
+        m.op(Op::TypePointer, None, Some(ptr), &[StorageClass::Function as u32, u32_.0]);
+        m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
+        m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, fn_main.0]);
+        let entry = m.id();
+        m.op(Op::Label, None, Some(entry), &[]);
+        let (kept, sink) = (m.id(), m.id());
+        for v in [kept, sink] {
+            m.op_in_function(Op::Variable, Some(ptr), Some(v), &[StorageClass::Function as u32]);
+        }
+        let results = [m.id(), m.id(), m.id(), m.id(), m.id()];
+        let tys = [strukt, strukt, strukt, uvec4, strukt];
+        for (r, ty) in results.iter().zip(tys) {
+            m.op(Op::FunctionCall, Some(ty), Some(*r), &[helper.0]);
+        }
+        let extract = |m: &mut Module, ty, r: victory_spirv::Id, member: u32, to: victory_spirv::Id| {
+            let e = m.id();
+            m.op(Op::CompositeExtract, Some(ty), Some(e), &[r.0, member]);
+            m.op(Op::Store, None, None, &[to.0, e.0]);
+        };
+        extract(&mut m, u64_, results[0], 1, kept);
+        extract(&mut m, u32_, results[1], 0, kept);
+        extract(&mut m, u32_, results[1], 0, kept);
+        extract(&mut m, u32_, results[2], 2, sink);
+        extract(&mut m, u32_, results[4], 0, kept);
+        let (whole, whole_too) = (m.id(), m.id());
+        m.op(Op::FunctionCall, Some(u32_), Some(whole), &[helper.0, results[3].0]);
+        m.op(Op::FunctionCall, Some(u32_), Some(whole_too), &[helper.0, results[4].0]);
+        let loaded = m.id();
+        m.op(Op::Load, Some(u32_), Some(loaded), &[kept.0]);
+        m.op(Op::Return, None, None, &[]);
+        m.op(Op::FunctionEnd, None, None, &[]);
+        Fixture { bytes: m.finish(), results: results.map(|r| r.0) }
+    }
+
+    fn words(exact: bool) -> [usize; 5] {
+        let f = fixture();
+        let all = parse(&f.bytes).expect("parses");
+        let start = all.iter().position(|i| i.op == Op::Function as u32).expect("function");
+        let stop = all.iter().position(|i| i.op == Op::FunctionEnd as u32).expect("end");
+        let body = &all[start + 1..stop];
+        let types = Types::of(&all);
+        let mut uses = Uses::of(body);
+        if exact {
+            let result_ty = body
+                .iter()
+                .filter(|i| super::super::licm::has_result(i))
+                .map(|i| (i.operands()[1], i.operands()[0]))
+                .collect();
+            uses.exact = Some(Exact { types, result_ty });
+        }
+        f.results.map(|r| uses.words(body, r))
+    }
+
+    #[test]
+    fn the_plain_count_is_one_dword_per_extract_or_whole_use() {
+        assert_eq!(words(false), [1, 2, 0, 1, 1], "a 64-bit member, a duplicate extract and a vector all cost what they cost");
+    }
+
+    #[test]
+    fn the_exact_count_prices_members_and_types_and_merges_duplicates() {
+        // 64-bit member = 2; member 0 twice = 1; a dead extract = 0; uvec4 whole = 4;
+        // struct {u32, u64, u32} used whole (and extracted) = 4.
+        assert_eq!(words(true), [2, 1, 0, 4, 4]);
+    }
+
+    #[test]
+    fn typed_is_the_plain_count_unless_the_switch_is_exact() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::remove_var("VICTORY_LICM_REGS") };
+        let f = fixture();
+        let all = parse(&f.bytes).expect("parses");
+        let body = &all[all.iter().position(|i| i.op == Op::Function as u32).expect("function") + 1..];
+        assert!(Uses::typed(body, &Types::of(&all)).exact.is_none());
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_LICM_REGS", "exact:64") };
+        assert!(Uses::typed(body, &Types::of(&all)).exact.is_some());
+        assert_eq!((regs(), exact()), (Some(64), true));
+    }
 }
