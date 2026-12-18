@@ -6,6 +6,10 @@
 //! sibling arms. When every argument dominates the arms' nearest common dominator
 //! `lca` (checked explicitly, with `OpSwitch` handled natively), this pass keeps
 //! a single call at `lca`, rewrites all sibling uses to it, and deletes the rest.
+//!
+//! A call moves only when every path from `lca` to a function exit already made
+//! it (no speculation): with `VICTORY_PTR_CHECK=0` a resolve helper dereferences
+//! any table pointer `>= 64 KiB`, which only a branch may be keeping valid.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -48,6 +52,28 @@ pub(crate) fn run(mut spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
         }
     }
     spirv
+}
+
+/// Whether every path from `from` to a block without successors passes through the
+/// block of one of `sites`, so a call placed in `from` runs on no new path.
+fn anticipated(succ: &[Vec<usize>], from: usize, sites: &[(usize, usize, u32)]) -> bool {
+    let mut seen = vec![false; succ.len()];
+    for &(bi, _, _) in sites {
+        seen[bi] = true;
+    }
+    let mut stack = vec![from];
+    while let Some(u) = stack.pop() {
+        if succ[u].is_empty() {
+            return false;
+        }
+        for &v in &succ[u] {
+            if !seen[v] {
+                seen[v] = true;
+                stack.push(v);
+            }
+        }
+    }
+    true
 }
 
 fn lca_blk(idom: &[usize], depth: &[usize], mut a: usize, mut b: usize) -> usize {
@@ -269,7 +295,7 @@ fn hoist_round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         let args_ok = key.2.iter().all(|&arg| {
             dominates(&idom, def_blk.get(arg as usize).copied().unwrap_or(usize::MAX), lca)
         });
-        if !args_ok {
+        if !args_ok || !anticipated(&succ, lca, &sites) {
             continue;
         }
         moving_res.insert(sites[0].2);

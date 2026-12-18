@@ -190,6 +190,71 @@ fn lca_skips_arm_call_whose_arg_does_not_dominate_lca() {
     assert_eq!(count_op(&out, Op::FunctionCall), 1);
 }
 
+/// A three-way switch whose arm `i` calls the table helper with a constant when `calls[i]`.
+fn switch_resolves(calls: [bool; 3]) -> (Vec<u8>, u32) {
+    let (mut m, main) = base_module(ExecutionModel::GlCompute);
+    let (void, u32_, f_main, f_tbl, ptr_wg) = (m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+    m.op(Op::TypeFunction, None, Some(f_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(f_tbl), &[u32_.0, u32_.0]);
+    m.op(Op::TypePointer, None, Some(ptr_wg), &[StorageClass::Workgroup as u32, u32_.0]);
+    let (c7, wg) = (m.id(), m.id());
+    m.op(Op::Constant, Some(u32_), Some(c7), &[7]);
+    m.op(Op::Variable, Some(ptr_wg), Some(wg), &[StorageClass::Workgroup as u32]);
+
+    let tbl = m.id();
+    m.op(Op::Function, Some(u32_), Some(tbl), &[function_control::DONT_INLINE, f_tbl.0]);
+    let (p, hl) = (m.id(), m.id());
+    m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
+    m.op(Op::Label, None, Some(hl), &[]);
+    m.op(Op::ReturnValue, None, None, &[p.0]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, f_main.0]);
+    let (entry, arms, merge) = (m.id(), [m.id(), m.id(), m.id()], m.id());
+    m.op(Op::Label, None, Some(entry), &[]);
+    let sel = m.id();
+    m.op(Op::Load, Some(u32_), Some(sel), &[wg.0]);
+    m.op(Op::SelectionMerge, None, None, &[merge.0, 0]);
+    // `arms[2]` is the default.
+    m.op(Op::Switch, None, None, &[sel.0, arms[2].0, 0, arms[0].0, 1, arms[1].0]);
+    let mut incoming = Vec::new();
+    for (arm, call) in arms.into_iter().zip(calls) {
+        m.op(Op::Label, None, Some(arm), &[]);
+        let mut value = c7;
+        if call {
+            value = m.id();
+            m.op(Op::FunctionCall, Some(u32_), Some(value), &[tbl.0, c7.0]);
+        }
+        incoming.extend([value.0, arm.0]);
+        m.op(Op::Branch, None, None, &[merge.0]);
+    }
+    m.op(Op::Label, None, Some(merge), &[]);
+    let phi = m.id();
+    m.op(Op::Phi, Some(u32_), Some(phi), &incoming);
+    m.op(Op::Store, None, None, &[wg.0, phi.0]);
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    (m.finish(), tbl.0)
+}
+
+#[test]
+fn lca_does_not_speculate_a_resolve_onto_an_arm_without_it() {
+    // A missing case arm, then a missing default arm.
+    for calls in [[true, false, true], [true, true, false]] {
+        let (spirv, tbl) = switch_resolves(calls);
+        assert_eq!(validate(&spirv), None);
+        let roles = Roles { table: vec![tbl], ..Roles::default() };
+        let out = compute_opt_lca::run(spirv.clone(), &roles);
+        assert_eq!(out, spirv, "arms {calls:?}");
+    }
+    let (spirv, tbl) = switch_resolves([true; 3]);
+    let out = compute_opt_lca::run(spirv, &Roles { table: vec![tbl], ..Roles::default() });
+    assert_eq!(validate(&out), None);
+    assert_eq!(count_op(&out, Op::FunctionCall), 1);
+}
+
 #[test]
 fn ssa_folds_identities_bool_roundtrip_cse_and_constant_branches() {
     let (mut m, main) = base_module(ExecutionModel::GlCompute);
