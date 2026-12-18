@@ -7,6 +7,16 @@ use victory_spirv::ops::Op;
 
 use super::compute_opt::Span;
 
+#[path = "compute_opt_fold/alg.rs"]
+mod alg;
+#[path = "compute_opt_fold/arith.rs"]
+mod arith;
+#[path = "compute_opt_fold/bits.rs"]
+mod bits;
+#[cfg(test)]
+#[path = "compute_opt_fold/tests.rs"]
+mod tests;
+
 macro_rules! ops {
     ($($n:ident => $v:ident),* $(,)?) => { $(const $n: u32 = Op::$v as u32;)* };
 }
@@ -39,7 +49,7 @@ pub(super) fn mask(width: u16) -> u64 {
 
 #[inline]
 fn sign_ext(v: u64, width: u16) -> i64 {
-    if width >= 64 { v as i64 } else { (v as u32 as i32) as i64 }
+    if width >= 64 { v as i64 } else { ((v << (64 - width)) as i64) >> (64 - width) }
 }
 
 pub(super) struct ConstPool {
@@ -80,7 +90,7 @@ impl ConstPool {
                 OP_TYPE_BOOL if !ops.is_empty() && pool.bool_ty.is_none() => pool.bool_ty = Some(ops[0]),
                 OP_TYPE_INT if ops.len() >= 3 && (ops[0] as usize) < bound => {
                     let w = ops[1] as u16;
-                    if w == 32 || w == 64 {
+                    if matches!(w, 8 | 16 | 32 | 64) {
                         pool.int_info[ops[0] as usize] = Some((w, ops[2] as u8));
                     }
                 }
@@ -99,7 +109,7 @@ impl ConstPool {
                     if let Some((w, _)) = pool.int_info.get(ty as usize).and_then(|x| *x) {
                         let raw = if w == 64 && ops.len() >= 4 {
                             u64::from(ops[2]) | (u64::from(ops[3]) << 32)
-                        } else if w == 32 {
+                        } else if matches!(w, 8 | 16 | 32) {
                             u64::from(ops[2])
                         } else {
                             continue;
@@ -115,7 +125,7 @@ impl ConstPool {
                     if pool.bool_ty == Some(ty) {
                         pool.const_bool[ops[1] as usize] = Some(false);
                         pool.by_bool[0].get_or_insert((ty, ops[1]));
-                    } else if pool.int_width(ty).is_some() {
+                    } else if pool.int_info(ty).is_some() {
                         pool.const_int[ops[1] as usize] = Some((ty, 0));
                         pool.by_int.entry((ty, 0)).or_insert(ops[1]);
                     }
@@ -137,8 +147,13 @@ impl ConstPool {
     }
 
     #[inline]
+    pub(super) fn int_info(&self, ty: u32) -> Option<(u16, u8)> {
+        self.int_info.get(ty as usize).and_then(|x| *x)
+    }
+
+    #[inline]
     pub(super) fn int_width(&self, ty: u32) -> Option<u16> {
-        self.int_info.get(ty as usize).and_then(|x| *x).map(|(w, _)| w)
+        self.int_info(ty).map(|(w, _)| w).filter(|&w| w == 32 || w == 64)
     }
 
     fn alloc_id(&mut self, ty: u32, res_type: &mut Vec<u32>) -> u32 {
@@ -196,6 +211,8 @@ pub(super) struct Facts {
     zero_or_one: HashSet<u32>,
     bool_pair: HashMap<u32, (bool, u32, u32)>,
     constructs: HashMap<u32, Vec<u32>>,
+    bits: HashMap<u32, bits::BitInfo>,
+    defs: HashMap<u32, (u32, u32, u32)>,
 }
 
 impl Facts {
@@ -255,6 +272,7 @@ impl Facts {
             OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => { self.constructs.insert(res, ops[2..].to_vec()); }
             _ => {}
         }
+        bits::record_extra(self, op, ops, consts, res_type);
     }
 }
 
@@ -328,6 +346,9 @@ pub(super) fn fold_inst(
     let (ty, res) = (ops[0], ops[1]);
     let cb = |c: &mut ConstPool, rt: &mut Vec<u32>, b| c.get_bool(ty, b, rt).map_or(Fold::Keep, Fold::Alias);
     let ci = |c: &mut ConstPool, rt: &mut Vec<u32>, v| c.get_int(ty, v, rt).map_or(Fold::Keep, Fold::Alias);
+    if let Some(cid) = bits::fold_known_const(op, ops, consts, facts, res_type) {
+        return Fold::Alias(cid);
+    }
 
     match op {
         OP_COPY_OBJECT => return Fold::Alias(ops[2]),
@@ -345,11 +366,12 @@ pub(super) fn fold_inst(
         }
         OP_UCONVERT | OP_SCONVERT => {
             if let (Some(rw), Some((sty, sv))) = (consts.int_width(ty), consts.as_int(ops[2]))
-                && let Some(sw) = consts.int_width(sty)
+                && let Some((sw, _)) = consts.int_info(sty)
             {
                 let v = if op == OP_SCONVERT { sign_ext(sv, sw) as u64 } else { sv };
                 return ci(consts, res_type, v & mask(rw));
             }
+            return alg::fold_convert(op, ty, res, ops[2], consts, facts, res_type);
         }
         OP_COMPOSITE_EXTRACT if ops.len() == 4 => {
             let (agg, k) = (ops[2], ops[3] as usize);
@@ -412,6 +434,7 @@ pub(super) fn fold_inst(
         OP_NOT | OP_SNEGATE | OP_BIT_COUNT | OP_BIT_REVERSE => {
             let x = ops[2];
             if op == OP_NOT && let Some(&src) = facts.bitnot_src.get(&x) { return Fold::Alias(src); }
+            if op == OP_SNEGATE && let Some(&(OP_SNEGATE, src, _)) = facts.defs.get(&x) { return Fold::Alias(src); }
             if let Some(w) = consts.int_width(ty)
                 && let Some((sty, vx)) = consts.as_int(x)
                 && let Some(sw) = consts.int_width(sty)
@@ -420,7 +443,7 @@ pub(super) fn fold_inst(
                     OP_NOT if sw == w => !vx,
                     OP_SNEGATE if sw == w => 0u64.wrapping_sub(vx),
                     OP_BIT_COUNT => u64::from((vx & mask(sw)).count_ones()),
-                    OP_BIT_REVERSE if sw == w => {
+                    OP_BIT_REVERSE if sw == w && (w == 32 || w == 64) => {
                         if w == 64 { vx.reverse_bits() } else { u64::from((vx as u32).reverse_bits()) }
                     }
                     _ => return Fold::Keep,
@@ -463,6 +486,10 @@ pub(super) fn fold_inst(
                     if c_b == Some(0) => return Fold::Alias(a),
                 _ => {}
             }
+            let alg_fold = alg::fold_int_binop_alg(op, ty, res, a, b, w, consts, facts, res_type);
+            if !matches!(alg_fold, Fold::Keep) {
+                return alg_fold;
+            }
         }
         OP_IEQUAL | OP_INOT_EQUAL | OP_UGREATER_THAN | OP_SGREATER_THAN
         | OP_UGREATER_THAN_EQUAL | OP_SGREATER_THAN_EQUAL | OP_ULESS_THAN | OP_SLESS_THAN
@@ -480,6 +507,9 @@ pub(super) fn fold_inst(
                     op,
                     OP_IEQUAL | OP_UGREATER_THAN_EQUAL | OP_SGREATER_THAN_EQUAL | OP_ULESS_THAN_EQUAL | OP_SLESS_THAN_EQUAL
                 ));
+            }
+            if let Some(bv) = bits::fold_cmp_bits(op, w, a, b, consts, facts) {
+                return cb(consts, res_type, bv);
             }
             match (op, ca, c_b) {
                 (OP_ULESS_THAN, _, Some(0)) | (OP_UGREATER_THAN, Some(0), _) => return cb(consts, res_type, false),
