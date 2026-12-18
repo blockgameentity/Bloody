@@ -118,14 +118,13 @@ pub(super) fn note_count(table: u64, count: u64) {
 }
 
 /// The slot count the last fill of `table` gave, if it was within [`FRESH`] frames.
-pub(super) fn count_at(table: u64) -> Option<u64> {
-    if !enabled() {
+pub(crate) fn count_at(table: u64) -> Option<u64> {
+    if !enabled() || table >= 1 << 40 || table & 31 != 0 {
         return None;
     }
     let word = NOTES[entry(table)].load(Acquire);
     let fresh = word != 0
         && word & ((1 << 35) - 1) == table >> 5
-        && table < 1 << 40
         && (crate::frame::current().wrapping_sub(word >> 46) & 0x3_ffff) <= FRESH;
     if fresh {
         add(C::Used);

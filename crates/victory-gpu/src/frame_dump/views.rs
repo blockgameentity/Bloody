@@ -2,11 +2,12 @@
 //! hold, as the stamp left them, for the programs asked for (a substring of the pipeline's label: a
 //! hash, `CS_MaterialTiles`, `TL_PS_`; `all-named` = every labelled pipeline). One line per view slot:
 //!
-//! `table0+0x40 slot 2: len=<stamped> full=<resource/view bytes> room=<bytes left in the import> stride=<> dev=<addr> SHORT|CLAMPED`
+//! `table0+0x40 slot 2: len=<stamped> full=<resource/view bytes> room=<bytes left in the import> stride=<> dev=<addr> [SHORT] [CLAMPED] [LIKELY_NEIGHBOR(table_slots=<n>)]`
 //!
 //! `len` is what the shader's range check reads (`+12`), `full` what the title's view or resource says
 //! (`SHORT`: len < full), `room` what `resource::device_room` leaves in the import holding the address
-//! (`CLAMPED`: room < full, so `stamp_room` may have cut the length). Set against the static list of
+//! (`CLAMPED`: room < full, so `stamp_room` may have cut the length), and `LIKELY_NEIGHBOR(table_slots=<n>)`
+//! marks slots at or past a fresh `table_fill::count_at` length without truncating the dump. Set against the static list of
 //! `archdiff` `view_accesses` (`ARCHDIFF_VIEW_ACCESSES=1 ARCHDIFF_HASH=<hash>`: table param, slot offset, the
 //! largest offset reached, `need`): a slot whose `len` is under that `need` reads zero (or drops stores).
 
@@ -178,6 +179,22 @@ pub(super) fn cost_line() -> String {
     )
 }
 
+/// Authoritative slot count for root table `base` when `count` is positive and `base` is aligned.
+/// Returns `None` when `count` is absent, zero, or `base` is unaligned/invalid so callers never
+/// truncate or label unreliable counts as definite.
+fn authoritative_slots(base: u64, count: Option<u64>) -> Option<u64> {
+    (base >= 0x10000 && base & 31 == 0).then_some(count).flatten().filter(|&n| n > 0)
+}
+
+/// Appends a non-definite neighbor marker when `slot` is at or beyond an authoritative table length.
+fn append_neighbor_marker(line: &mut String, slot: u64, table_slots: Option<u64>) {
+    if let Some(n) = table_slots
+        && slot >= n
+    {
+        let _ = write!(line, " LIKELY_NEIGHBOR(table_slots={n})");
+    }
+}
+
 /// The view slots of the root tables `r012` (`[r0, r1, r2]` host addresses), one line each.
 pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
     let mut out = format!("    [VIEWS] {label}\n");
@@ -185,6 +202,7 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
         if base < 0x10000 {
             continue;
         }
+        let table_slots = authoritative_slots(base, crate::list::count_at(base));
         for i in 0..SLOTS {
             let at = base + i * 32;
             let Some(w) = super::preview::read_words(at, 8) else { break };
@@ -193,7 +211,10 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             }
             // An image view's word 6 is the shader's slot encoding, not a stride.
             if let Some(v) = crate::img_dump::image_view(at) {
-                let _ = writeln!(out, "      table{t}+{:#x} slot {i}: {}", i * 32, v.describe());
+                let mut line = format!("      table{t}+{:#x} slot {i}: {}", i * 32, v.describe());
+                append_neighbor_marker(&mut line, i, table_slots);
+                out.push_str(&line);
+                out.push('\n');
                 if raw_wanted(i) {
                     let _ = writeln!(out, "{}", crate::desc_trace::describe(at));
                 }
@@ -231,6 +252,7 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             {
                 line.push_str(" CLAMPED");
             }
+            append_neighbor_marker(&mut line, i, table_slots);
             out.push_str(&line);
             out.push('\n');
             if let (Some(h), Some(dir)) = (host, super::views_bin::dir()) {
@@ -358,5 +380,114 @@ mod tests {
     fn untagged_and_unreadable_tables_give_only_the_header() {
         let text = describe("compute:CS_X", [0, 0x8, 0]);
         assert_eq!(text, "    [VIEWS] compute:CS_X\n");
+    }
+
+    #[test]
+    fn authoritative_slots_and_neighbor_marker_respect_reliability() {
+        assert_eq!(authoritative_slots(0x10000, Some(3)), Some(3));
+        assert_eq!(authoritative_slots(0x10000, Some(0)), None);
+        assert_eq!(authoritative_slots(0x10000, None), None);
+        assert_eq!(authoritative_slots(0x10004, Some(3)), None);
+        assert_eq!(authoritative_slots(0x8000, Some(3)), None);
+
+        let mut buf_in = "      table0+0x20 slot 1: len=64 stride=4 dev=0x1 full=64".to_owned();
+        append_neighbor_marker(&mut buf_in, 1, Some(2));
+        assert_eq!(buf_in, "      table0+0x20 slot 1: len=64 stride=4 dev=0x1 full=64");
+
+        let mut buf_out = "      table0+0x40 slot 2: len=64 stride=4 dev=0x1 full=64".to_owned();
+        append_neighbor_marker(&mut buf_out, 2, Some(2));
+        assert_eq!(
+            buf_out,
+            "      table0+0x40 slot 2: len=64 stride=4 dev=0x1 full=64 LIKELY_NEIGHBOR(table_slots=2)"
+        );
+        assert!(!buf_out.contains("IMAGE"));
+
+        let mut img_out = "      table0+0x40 slot 2: IMAGE srv key=0x11 dim=3".to_owned();
+        append_neighbor_marker(&mut img_out, 2, Some(2));
+        assert_eq!(
+            img_out,
+            "      table0+0x40 slot 2: IMAGE srv key=0x11 dim=3 LIKELY_NEIGHBOR(table_slots=2)"
+        );
+        let key_at = img_out.find("key=0x").unwrap() + 6;
+        assert_eq!(img_out[key_at..].split(' ').next(), Some("11"));
+
+        let mut unreliable = "      table0+0x40 slot 2: len=64 stride=4 dev=0x1 full=64".to_owned();
+        append_neighbor_marker(&mut unreliable, 2, None);
+        assert!(!unreliable.contains("LIKELY_NEIGHBOR"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn describe_marks_likely_neighbors_without_truncating_and_ignores_unreliable_counts() {
+        struct Guard {
+            page: u64,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::resource::NO_IMPORT_TEST.with(|n| n.set(false));
+                // SAFETY: `self.page` was mapped for 4096 bytes in this test.
+                unsafe {
+                    libc::munmap(self.page as *mut libc::c_void, 4096);
+                }
+            }
+        }
+
+        let _serial = crate::test_serial::lock();
+        crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
+        let addr = 0x7c_0002_0000u64;
+        // SAFETY: fresh fixed mapping disjoint from other test pages, unmapped on Drop.
+        let p = unsafe {
+            libc::mmap(
+                addr as *mut libc::c_void,
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(p as u64, addr);
+        let _guard = Guard { page: addr };
+
+        for i in 0..5u64 {
+            crate::descriptor::test_record(addr + i * 32, View::Constant(0x7c_0000_8000 + i * 0x100, 0x40));
+        }
+
+        let layout_two = [0u16, 0, 0, 0, 2];
+        crate::list::table_fill_note(0, layout_two.as_ptr() as u64, addr);
+        assert_eq!(crate::list::count_at(addr), Some(2));
+        assert_eq!(crate::list::count_at(addr + 4), None);
+
+        let marked = describe("compute:CS_X", [addr, 0, 0]);
+        let lines: Vec<&str> = marked.lines().skip(1).collect();
+        assert_eq!(lines.len(), 5, "{marked}");
+        for (i, line) in lines.iter().enumerate() {
+            assert!(line.contains(&format!("slot {i}: len=64 stride=0")), "{line}");
+            assert!(line.contains("full=64"), "{line}");
+            if i < 2 {
+                assert!(!line.contains("LIKELY_NEIGHBOR"), "{line}");
+            } else {
+                assert!(line.ends_with(" LIKELY_NEIGHBOR(table_slots=2)"), "{line}");
+            }
+        }
+
+        // Unreliable zero count must neither truncate nor mark as neighbor.
+        let layout_zero = [0u16, 0, 0, 0, 0];
+        crate::list::table_fill_note(0, layout_zero.as_ptr() as u64, addr);
+        let zero = describe("compute:CS_X", [addr, 0, 0]);
+        let zero_lines: Vec<&str> = zero.lines().skip(1).collect();
+        assert_eq!(zero_lines.len(), 5, "{zero}");
+        assert!(!zero.contains("LIKELY_NEIGHBOR"), "{zero}");
+
+        // Stale count (> FRESH frames) must neither truncate nor mark as neighbor.
+        crate::list::table_fill_note(0, layout_two.as_ptr() as u64, addr);
+        for _ in 0..5 {
+            crate::frame::test_advance();
+        }
+        assert_eq!(crate::list::count_at(addr), None);
+        let stale = describe("compute:CS_X", [addr, 0, 0]);
+        let stale_lines: Vec<&str> = stale.lines().skip(1).collect();
+        assert_eq!(stale_lines.len(), 5, "{stale}");
+        assert!(!stale.contains("LIKELY_NEIGHBOR"), "{stale}");
     }
 }
