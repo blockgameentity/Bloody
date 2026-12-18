@@ -1907,6 +1907,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    crate::phys::vram_tiles::written::note_range(address, bytes as u64);
     if let Written::Value(v) = what {
         let at = vulkan(this).map_or(0, |l| l.stream().len());
         value_wait_diag::event(this, at, 'S', address, v);

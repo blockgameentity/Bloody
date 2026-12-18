@@ -73,10 +73,12 @@ pub(super) fn record(
     }
     let row = row_length(u64::from(pitch), element, block_w, w).ok_or("a row pitch that is not whole blocks")?;
     let at = crate::resource::buffer_address(dst.resource).ok_or("the destination is no buffer")?;
-    let place = crate::resource::device_span(at + dst.footprint.offset)
-        .ok_or("the destination is in no mirrored heap or importable range")?;
     let rows = u64::from(h.div_ceil(block_h));
     let needed = u64::from(pitch) * (rows - 1) + u64::from(w.div_ceil(block_w)) * element;
+    let dst_va = at.checked_add(dst.footprint.offset).ok_or("the destination offset overflowed")?;
+    crate::phys::vram_tiles::written::note_range(dst_va, needed);
+    let place = crate::resource::device_span(dst_va)
+        .ok_or("the destination is in no mirrored heap or importable range")?;
     if place.2 < needed {
         return Err("the destination's buffer ends before the read back does");
     }

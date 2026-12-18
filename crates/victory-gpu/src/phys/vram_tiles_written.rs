@@ -15,10 +15,14 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
 use victory_devmem::GRANULE;
 
-/// Whether GPU-written pages may become tiles (default on = the old behaviour).
+/// Whether GPU-written pages may become tiles (default off: safe; `=1` opts into the old behaviour).
 pub(crate) fn allowed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_GPU_WRITTEN").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| allowed_for(std::env::var_os("VICTORY_VRAM_TILES_GPU_WRITTEN").as_deref()))
+}
+
+fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// Whether dispatches must report their writes.
@@ -70,17 +74,18 @@ pub(crate) fn note(ranges: &[(u64, u64)]) {
             }
         }
     }
-    // A page promoted while only read and written now goes back to the host (rare: once per range).
+    // Check `REG` directly (not `PUBLISHED`) after dropping `PAGES`: pairs with `batch`'s
+    // `any_on_host` check under `REG` so an in-flight promotion can never slip past.
     for (start, len) in newly {
-        if super::owns(start, len) {
-            DEMOTED.fetch_add(1, Relaxed);
-            super::exclude_host_range(start, len);
+        let demoted = super::sync::demote_written_range(start, len);
+        if demoted != 0 {
+            DEMOTED.fetch_add(demoted, Relaxed);
         }
     }
 }
 
 /// Every GPU-write path reports through this when tracking is on (UAV views at creation, dispatch
-/// root UAVs, copy destinations).
+/// root UAVs, copy destinations, readbacks, indirect args/counts, deferred writes).
 pub(crate) fn note_range(start: u64, len: u64) {
     if tracking() && start >= 0x10000 && len != 0 {
         note(&[(start, len)]);
@@ -97,16 +102,65 @@ pub(super) fn keep_on_host(va: u64) -> bool {
     if allowed() {
         return false;
     }
-    let hit = PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)));
+    let hit = crate::devmem::pool::is_gpu_writable(va)
+        || PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)));
     if hit {
         SKIPPED.fetch_add(1, Relaxed);
     }
     hit
 }
 
+/// Whether any alias VA in `vas` must stay on the host (single lock acquisition).
+pub(super) fn any_on_host(vas: &[u64]) -> bool {
+    if allowed() || vas.is_empty() {
+        return false;
+    }
+    let hit = vas.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va))
+        || PAGES
+            .read()
+            .as_ref()
+            .is_some_and(|s| vas.iter().any(|&va| s.contains(&(va / GRANULE))));
+    if hit {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+    hit
+}
+
+/// Diagnostic label when `va` is kept on the host under `GPU_WRITTEN=0`.
+pub(super) fn reason(va: u64) -> Option<&'static str> {
+    if allowed() {
+        return None;
+    }
+    if crate::devmem::pool::is_gpu_writable(va) {
+        return Some("gpu_writable");
+    }
+    PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE))).then_some("gpu_written")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
+
+    #[test]
+    fn gpu_written_promotion_is_off_by_default() {
+        assert!(!allowed_for(None));
+        assert!(!allowed_for(Some(OsStr::new("0"))));
+        assert!(!allowed_for(Some(OsStr::new(""))));
+        assert!(allowed_for(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn gpu_writable_pool_pages_stay_on_host_by_default() {
+        let _serial = crate::test_serial::lock();
+        let base = 0x74_1000_0000u64;
+        crate::devmem::pool::note_anon_memfd(base, GRANULE);
+        assert!(keep_on_host(base));
+        assert!(any_on_host(&[base]));
+        assert_eq!(reason(base), Some("gpu_writable"));
+        crate::devmem::pool::forget_anon_memfd(base);
+    }
 
     #[test]
     fn a_range_marks_every_page_it_touches_and_only_those() {

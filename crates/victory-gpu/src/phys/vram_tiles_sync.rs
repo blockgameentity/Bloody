@@ -39,7 +39,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         heap_range.is_some_and(|(s, e)| va_p < e && va_p.saturating_add(GRANULE) > s)
     };
 
-    let dropped_ranges = {
+    let (dropped_ranges, written_demotes) = {
         let mut reg = REG.lock();
         let lo = start & !(GRANULE - 1);
         let hi = end.saturating_add(GRANULE - 1) & !(GRANULE - 1);
@@ -71,8 +71,8 @@ pub(super) fn on_remapped(start: u64, len: u64) {
             reg.clear_rejected_views();
         }
         let mut remapped_adds: Vec<(PageKey, u64)> = Vec::new();
+        let mut written_demotes: Vec<PageKey> = Vec::new();
         while at < hi {
-            // One books lookup per run, not per granule: granule starts inside the run share it.
             let Some(run) = super::super::run_at(at) else {
                 at += GRANULE;
                 continue;
@@ -90,7 +90,9 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                 let key = (run.backing, off / GRANULE);
                 if let Some(e) = reg.get(key) {
                     let tile = e.tile.clone();
-                    if geom.contains_range(at, GRANULE)
+                    if super::written::keep_on_host(at) {
+                        written_demotes.push(key);
+                    } else if geom.contains_range(at, GRANULE)
                         && !in_heap(at)
                         && !reg.is_va_excluded(at)
                         && tile.ready.is_ready()
@@ -110,10 +112,15 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         if changed {
             publish(&reg);
         }
-        dropped_ranges
+        (dropped_ranges, written_demotes)
     };
+    if !written_demotes.is_empty() {
+        let d = demote_written_keys(&written_demotes);
+        if d != 0 {
+            super::written::DEMOTED.fetch_add(d, Relaxed);
+        }
+    }
     if fast {
-        // Also invalidate a negative result recorded during the remap.
         fast::bump_skip_epoch();
         for (va, l) in dropped_ranges {
             crate::list::heap_roots::on_import_retired(va, va + l);
@@ -322,11 +329,25 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
         fast::bump_skip_epoch();
     }
     let live_keys = REG.lock().exclude_va_range(start, len);
-    if LIVE.load(Relaxed) != 0 {
-        // Excluding a virtual range must not permanently ban the underlying physical PageKey,
-        // which may be aliased or remapped to another VA (e.g. alias-pool reuse).
+    if !live_keys.is_empty() {
         let _ = demote_keys_batch(&live_keys, DemotePolicy::NoBan);
     }
+}
+
+/// Demotes any live or pending tiles overlapping a newly-marked GPU-written VA range.
+pub(super) fn demote_written_range(start: u64, len: u64) -> u64 {
+    let live_keys = REG.lock().live_keys_in_va_range(start, len);
+    demote_written_keys(&live_keys)
+}
+
+pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
+    if keys.is_empty() {
+        return 0;
+    }
+    if fast::fast_enabled() {
+        fast::bump_skip_epoch();
+    }
+    demote_keys_batch(keys, DemotePolicy::NoBan) as u64
 }
 
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
@@ -343,21 +364,16 @@ pub(super) fn demote_mixed_range(start: u64, len: u64) {
     let _ = demote_keys_batch(&live_keys, policy);
 }
 
-/// Evicts `gpu_writable` tiles safely under budget pressure without permanently banning them.
 pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
     demote_keys_batch(keys, DemotePolicy::NoBan)
 }
 
-/// Demotes `key` back to host memory under `tile.gate` -> `REG` lock ordering.
 fn demote_key(key: PageKey, policy: DemotePolicy) -> bool {
     demote_key_waited(key, policy, &mut DemoteBatch { waited: false, retired: None })
 }
 
-/// What a caller demoting many tiles shares between them.
 struct DemoteBatch {
-    /// The GPU work issued before the batch was waited for (set by the first tile that waits).
     waited: bool,
-    /// `Some`: the ranges to retire are collected here for one retirement at the end.
     retired: Option<Vec<(u64, u64)>>,
 }
 
@@ -432,19 +448,11 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         fast::bump_skip_epoch();
     }
     if let Some(pool) = POOL.get().cloned() {
-        crate::remap::retire(Box::new(TileLease {
-            pool,
-            slab_id: tile.slot.slab_id,
-            slot_idx: tile.slot.slot_idx,
-        }));
+        crate::remap::retire(Box::new(TileLease { pool, slab_id: tile.slot.slab_id, slot_idx: tile.slot.slot_idx }));
     }
     match batch.retired.as_mut() {
         Some(all) => all.extend(ranges.iter().map(|&(va, l)| (va, va + l))),
-        None => {
-            for &(va, l) in &ranges {
-                crate::list::heap_roots::on_import_retired(va, va + l);
-            }
-        }
+        None => ranges.iter().for_each(|&(va, l)| crate::list::heap_roots::on_import_retired(va, va + l)),
     }
     DEMOTED.fetch_add(1, Relaxed);
     true
@@ -454,10 +462,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     let (key, tile, prot_none) = {
         let reg = REG.lock();
         let Some(key) = reg.owner(addr) else {
-            if reg.was_freed(addr) {
-                return Some(true);
-            }
-            return reg.is_lost(addr).then_some(false);
+            return if reg.was_freed(addr) { Some(true) } else { reg.is_lost(addr).then_some(false) };
         };
         let entry = reg.get(key)?;
         (key, entry.tile.clone(), entry.prot_none)
@@ -466,42 +471,25 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         let _ = tile.ready.wait();
         return on_fault(addr, _held, f);
     }
-    let known = f.rip != 0;
-    let (ours, at) = if known { place_of(f.rip) } else { (false, None) };
-
-    // A non-writing read on a `PROT_READ` tile raced with protection update -> retry cleanly.
+    let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
     if !prot_none && !f.write {
         return Some(true);
     }
-
-    // Internal Rust reads always snapshot to `PROT_READ`; guest CPU reads snapshot once to avoid
-    // demoting one-off setup touches, while repeated guest reads after GPU rearm demote with
-    // cooldown so CPU-read-hot pages never thrash `wait_gpu` + readback.
+    // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote.
     if prot_none && !f.write && (ours || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
         match snapshot_tile_to_read(key, &tile) {
             Ok(_) => return Some(true),
-            Err(why) => {
-                tracing::warn!(why, address = format_args!("{addr:#x}"), "VICTORY_VRAM_TILES: snapshot-to-read failed; demoting");
-            }
+            Err(why) => tracing::warn!(why, address = format_args!("{addr:#x}"), "VICTORY_VRAM_TILES: snapshot-to-read failed; demoting"),
         }
     }
-
     if LOGGED.fetch_add(1, Relaxed) < LOG_FIRST {
         tracing::warn!(
-            address = format_args!("{addr:#x}"),
-            thread = thread_name(f.tid),
-            rip = format_args!("{:#x}", f.rip),
-            at = at.as_deref().unwrap_or("unknown code"),
-            write = f.write,
-            ours,
-            prot_none,
-            backing = key.0,
-            page_idx = key.1,
-            stack = stack_frames(f.rsp),
+            address = format_args!("{addr:#x}"), thread = thread_name(f.tid), rip = format_args!("{:#x}", f.rip),
+            at = at.as_deref().unwrap_or("unknown code"), write = f.write, ours, prot_none,
+            backing = key.0, page_idx = key.1, stack = stack_frames(f.rsp),
             "VICTORY_VRAM_TILES: CPU fault demoting 64 KiB tile"
         );
     }
-
     let policy = if fast::fast_enabled() { DemotePolicy::FaultCooldown } else { DemotePolicy::MarkHost };
     Some(demote_key(key, policy))
 }
@@ -535,11 +523,7 @@ pub(super) fn tick() {
                     forget(&ranges);
                 }
                 if let Some(pool) = POOL.get().cloned() {
-                    crate::remap::retire(Box::new(TileLease {
-                        pool,
-                        slab_id: entry.tile.slot.slab_id,
-                        slot_idx: entry.tile.slot.slot_idx,
-                    }));
+                    crate::remap::retire(Box::new(TileLease { pool, slab_id: entry.tile.slot.slab_id, slot_idx: entry.tile.slot.slot_idx }));
                 }
             }
         }
@@ -558,11 +542,7 @@ pub(super) fn tick() {
                 }
             }
         }
-        let expired = if fast {
-            reg.has_expired_cooldown(crate::frame::current())
-        } else {
-            false
-        };
+        let expired = fast && reg.has_expired_cooldown(crate::frame::current());
         if changed {
             publish(&reg);
         }
@@ -574,9 +554,7 @@ pub(super) fn tick() {
     for (va, l) in dead_ranges {
         crate::list::heap_roots::on_import_retired(va, va + l);
     }
-
     punch_tiles(&punch_candidates);
-
     victory_vulkan::budget::refresh();
     if victory_vulkan::budget::current()
         .is_some_and(|s| s.exact && victory_devmem::vram::under_pressure(s.budget, s.usage, cfg.pressure_margin_pct))

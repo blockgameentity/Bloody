@@ -275,7 +275,7 @@ pub(crate) fn place_address(address: u64) -> Option<super::Place> {
         return None;
     }
     if PUBLISHED.load().span_at(address).is_none() {
-        if promotion_off() {
+        if promotion_off() || !written::allowed() {
             return None;
         }
         if promote::enabled() {
@@ -311,7 +311,7 @@ pub(crate) fn import_address(address: u64) -> Option<u64> {
         FAST_HITS.fetch_add(1, Relaxed);
         return Some(buf);
     }
-    if promotion_off() {
+    if promotion_off() || !written::allowed() {
         return None;
     }
     if let Some(run) = super::run_at(address) {

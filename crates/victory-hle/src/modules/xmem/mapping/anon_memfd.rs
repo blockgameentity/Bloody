@@ -45,24 +45,21 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| enabled_from_env(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())))
 }
 
+fn is_on(v: &str) -> bool {
+    !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off")
+}
+
 fn enabled_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
     if let Some(v) = get("VICTORY_ANON_MEMFD") {
-        let on = !v.is_empty()
-            && v != "0"
-            && !v.eq_ignore_ascii_case("false")
-            && !v.eq_ignore_ascii_case("off");
-        return on;
+        return is_on(&v);
     }
-    ["VICTORY_VRAM_TILES", "VICTORY_VRAM_TILES_FAST", "VICTORY_SPARSE_DIRECT"]
+    if get("VICTORY_SPARSE_DIRECT").is_some_and(|v| is_on(&v)) {
+        return true;
+    }
+    let tiles = ["VICTORY_VRAM_TILES", "VICTORY_VRAM_TILES_FAST"]
         .iter()
-        .any(|k| {
-            get(k).is_some_and(|v| {
-                !v.is_empty()
-                    && v != "0"
-                    && !v.eq_ignore_ascii_case("false")
-                    && !v.eq_ignore_ascii_case("off")
-            })
-        })
+        .any(|k| get(k).is_some_and(|v| is_on(&v)));
+    tiles && get("VICTORY_VRAM_TILES_GPU_WRITTEN").is_some_and(|v| v == "1")
 }
 
 /// Whether a fresh `XMemVirtualAlloc` request qualifies for sparse `memfd` backing.
@@ -164,11 +161,15 @@ mod tests {
     fn env_coupling_defaults_on_for_tiles_and_direct_and_respects_override() {
         let none = |_: &str| None;
         assert!(!enabled_from_env(none));
-        assert!(enabled_from_env(|k| (k == "VICTORY_VRAM_TILES").then(|| "1".into())));
+        assert!(!enabled_from_env(|k| (k == "VICTORY_VRAM_TILES").then(|| "1".into())));
+        assert!(enabled_from_env(|k| match k {
+            "VICTORY_VRAM_TILES" | "VICTORY_VRAM_TILES_GPU_WRITTEN" => Some("1".into()),
+            _ => None,
+        }));
         assert!(enabled_from_env(|k| (k == "VICTORY_SPARSE_DIRECT").then(|| "1".into())));
         assert!(enabled_from_env(|k| (k == "VICTORY_ANON_MEMFD").then(|| "1".into())));
         assert!(!enabled_from_env(|k| match k {
-            "VICTORY_VRAM_TILES" => Some("1".into()),
+            "VICTORY_VRAM_TILES" | "VICTORY_VRAM_TILES_GPU_WRITTEN" => Some("1".into()),
             "VICTORY_ANON_MEMFD" => Some("0".into()),
             _ => None,
         }));
@@ -193,7 +194,10 @@ mod tests {
     #[test]
     fn attach_populates_run_lookup_and_decommit_and_release_clean_up() {
         // SAFETY: nextest isolates each test in its own process.
-        unsafe { std::env::set_var("VICTORY_VRAM_TILES", "1") };
+        unsafe {
+            std::env::set_var("VICTORY_VRAM_TILES", "1");
+            std::env::set_var("VICTORY_ANON_MEMFD", "1");
+        }
         let size = 2 * PAGE;
         // SAFETY: allocate via XMemVirtualAlloc so range::mmap_in_range places below 512 GiB.
         let p = unsafe {

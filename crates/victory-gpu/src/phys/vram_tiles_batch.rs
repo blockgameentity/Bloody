@@ -140,6 +140,7 @@ fn fast_precheck(
             || reg.is_view_rejected(key)
             || reg.is_va_excluded(va)
             || in_heap(va)
+            || super::written::keep_on_host(va)
         {
             va += GRANULE;
             continue;
@@ -154,15 +155,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let Some((_, geom, type_bits)) = win_info() else { return (GRANULE, false) };
     let Some(pool) = slab_pool() else { return (GRANULE, false) };
     let Some(views_of) = BACKING_VIEWS.get().copied() else { return (GRANULE, false) };
-
     let fast = fast::fast_enabled();
     let heap_range = crate::list::heap_roots::geometry()
         .map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
-    let in_heap = |va_p: u64| {
-        heap_range.is_some_and(|(s, e)| va_p < e && va_p.saturating_add(GRANULE) > s)
-    };
+    let in_heap = |va_p: u64| heap_range.is_some_and(|(s, e)| va_p < e && va_p.saturating_add(GRANULE) > s);
     let now = crate::frame::current();
-
     if fast {
         match fast_precheck(run, &geom, &in_heap, start_va, end_va, now) {
             Precheck::NeedsMake => {}
@@ -175,10 +172,10 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     }
 
     let making = MAKE.lock();
-
     let mut cands = Vec::new();
     let mut wait_tile: Option<Arc<TileState>> = None;
     let mut alias_adds: Vec<(PageKey, u64)> = Vec::new();
+    let mut written_demotes: Vec<PageKey> = Vec::new();
     let mut va = start_va;
     let Ok(fd_ref) = Held::of(run) else { return (GRANULE, false) };
     let mut saw_live = false;
@@ -200,7 +197,9 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                     wait_tile = Some(existing);
                     break;
                 }
-                if reg.owner(va).is_none()
+                if super::written::keep_on_host(va) {
+                    written_demotes.push(key);
+                } else if reg.owner(va).is_none()
                     && geom.contains_range(va, GRANULE)
                     && !in_heap(va)
                     && !reg.is_va_excluded(va)
@@ -216,7 +215,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             } else {
                 reg.is_host(key)
             };
-            if blocked || reg.is_va_excluded(va) || in_heap(va) {
+            if blocked || reg.is_va_excluded(va) || in_heap(va) || super::written::keep_on_host(va) {
                 va += GRANULE;
                 continue;
             }
@@ -249,17 +248,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 va += GRANULE;
                 continue;
             }
-            if alias_vas.iter().any(|&a| super::written::keep_on_host(a)) {
+            if super::written::any_on_host(&alias_vas) {
                 va += GRANULE;
                 continue;
             }
-            cands.push(Candidate {
-                key,
-                page_start,
-                prot_none,
-                alias_vas,
-                fd_ref: fd_ref.clone(),
-            });
+            cands.push(Candidate { key, page_start, prot_none, alias_vas, fd_ref: fd_ref.clone() });
             va += GRANULE;
         }
         if !alias_adds.is_empty() {
@@ -267,21 +260,23 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             publish(&reg);
         }
     }
+    if !written_demotes.is_empty() {
+        let d = super::sync::demote_written_keys(&written_demotes);
+        if d != 0 {
+            super::written::DEMOTED.fetch_add(d, Relaxed);
+        }
+    }
     if let Some(t) = wait_tile {
         drop(making);
         let _ = t.ready.wait();
         return (va.saturating_sub(start_va), false);
     }
-
     let walked = va.saturating_sub(start_va).max(GRANULE);
     if cands.is_empty() {
         return (walked, fast && !saw_live && !missing_views && va == end_va);
     }
 
-    // Evict cold tiles synchronously if we would exceed `tiles_budget()` or driver VRAM budget.
     let room = ensure_budget_for(cands.len(), pool);
-
-    // Wait for any already-pending tile we might have skipped? Handled above; allocate slots now.
     let mut created: Vec<(Candidate, Arc<TileState>, Vec<u64>)> = Vec::with_capacity(cands.len());
     let mut failed_protect: Vec<Arc<TileState>> = Vec::new();
     {
@@ -295,6 +290,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             };
             if reg.get(cand.key).is_some()
                 || blocked
+                || super::written::any_on_host(&cand.alias_vas)
                 || cand.alias_vas.iter().any(|&v| reg.is_va_excluded(v) || reg.owner(v).is_some())
             {
                 continue;
@@ -321,13 +317,8 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             } else {
                 added.iter().map(|&a| (a, GRANULE)).collect()
             };
-            let prot_res = if cand.prot_none {
-                protect(&ranges)
-            } else {
-                protect_read(&ranges)
-            };
+            let prot_res = if cand.prot_none { protect(&ranges) } else { protect_read(&ranges) };
             if prot_res.is_err() {
-                // Protection helpers already rolled back trap counts.
                 if fast {
                     reg.demote_page_cooldown(cand.key, now, 30, 3, false);
                 } else {
@@ -339,13 +330,8 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             }
             created.push((cand, tile, added));
         }
-        // Publish the protected tiles before the lock is dropped: until then `owns`,
-        // `readable_cap` and `host_gap_for` answered "host memory" for pages already
-        // `PROT_NONE`/`PROT_READ`, so a writer of ours (a DirectStorage `pread`) wrote into
-        // them by address and got `EFAULT` (`w36-tiles1`: title assert at 9 s). Every sync
-        // path waits on `ready` for a pending tile, and the window keeps its host binding
-        // until the bind below, so publishing a pending tile is safe. Also sets `LIVE`, so
-        // a backing writer waits for even the first pending upload.
+        // Publish pending protected tiles under `REG` before dropping lock so writers (`pread`)
+        // wait on `ready` instead of hitting `EFAULT` on newly `PROT_NONE`/`PROT_READ` pages.
         if !created.is_empty() {
             publish(&reg);
         } else {
@@ -581,6 +567,9 @@ pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64
         if reg.owner(va).is_some() {
             va += GRANULE;
             continue;
+        }
+        if let Some(why) = super::written::reason(va) {
+            return (why, va);
         }
         if reg.is_va_excluded(va) {
             return ("va_excluded", va);

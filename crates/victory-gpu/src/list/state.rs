@@ -272,6 +272,11 @@ pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
 /// so its positions come out of the root arguments rather than a vertex buffer.
 fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool, uav: bool) {
     crate::probe!("root");
+    if uav && address >= 0x10000 && crate::phys::vram_tiles::written::tracking() {
+        let len = crate::resource::readable_end(address)
+            .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
+        crate::phys::vram_tiles::written::note_range(address, len);
+    }
     super::root_kinds::note(compute, slot, uav);
     super::roots::set_for(this, compute, slot, address, is_table);
 }

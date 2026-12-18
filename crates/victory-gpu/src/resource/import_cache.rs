@@ -119,7 +119,12 @@ thread_local! {
 /// a hit there and has the same device address: answered from the thread's own copy.
 pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
     if crate::phys::vram_tiles::enabled() {
-        if let Some(device) = crate::phys::vram_tiles::stamp_device_address(address, 1) {
+        let hit = if crate::phys::vram_tiles::written::allowed() {
+            crate::phys::vram_tiles::stamp_device_address(address, 1)
+        } else {
+            crate::phys::vram_tiles::device_address_of(address)
+        };
+        if let Some(device) = hit {
             return (true, device);
         }
     }

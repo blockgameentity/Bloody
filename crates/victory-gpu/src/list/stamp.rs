@@ -321,13 +321,14 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         },
         _ => (None, 0, 0),
     };
-    // The address first and always: it is valid for the GPU whatever happens
-    // to the texture (H1: a deferred descriptor with no address froze the GPU).
-    // The retire epoch is read first: a retire of `buf`'s import between here
-    // and the index note reopens the slot (`stamp_index`).
     let since = super::stamp_index::epoch();
     let dev_addr = match target_host {
-        Some(buf) if buf >= 0x10000 => crate::resource::stamp_device_address(buf, u64::from(byte_size)),
+        Some(buf) if buf >= 0x10000 => {
+            if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+                crate::phys::vram_tiles::written::note_range(buf, u64::from(byte_size).max(1));
+            }
+            crate::resource::stamp_device_address(buf, u64::from(byte_size))
+        }
         _ => 0,
     };
     // The stamped length never runs past the device range the address lies in (`stamp_room`).
