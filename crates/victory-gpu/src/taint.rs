@@ -297,7 +297,11 @@ fn hex(ranges: &[(u64, u64)]) -> Vec<String> {
 /// is clean again.
 pub(crate) fn on_dispatch(list: usize) {
     if crate::phys::vram_tiles::written::tracking() {
-        crate::phys::vram_tiles::written::note(&roots(list).uav);
+        let r = roots(list);
+        let w = crate::phys::vram_tiles::written::note;
+        w(&r.uav);
+        w(&r.raw);
+        w(&r.uav_placed);
     }
     if !enabled() {
         return;

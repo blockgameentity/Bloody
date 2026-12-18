@@ -1245,6 +1245,9 @@ mod record_call {
         if size == 0 {
             return;
         }
+        if let Some(at) = dst.checked_add(dst_offset) {
+            crate::phys::vram_tiles::written::note_range(at, size);
+        }
         let (Some(from), Some(to)) = (
             src.checked_add(src_offset).and_then(crate::resource::device_span),
             dst.checked_add(dst_offset).and_then(crate::resource::device_span),
@@ -1385,6 +1388,11 @@ extern "win64" fn execute_indirect(
                     );
                 }
             }
+        }
+        // Indirect arguments and counts are GPU-produced (culling): never tiles under GPU_WRITTEN=0.
+        crate::phys::vram_tiles::written::note_range(address, u64::from(stride.max(4)) * u64::from(max.max(1)));
+        if let Some(c) = counter {
+            crate::phys::vram_tiles::written::note_range(c, 4);
         }
         indirect_stats::note(*kind, address, counter);
         if *kind == 2 || *kind == 105 {

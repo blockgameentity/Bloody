@@ -526,6 +526,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.async_retires".into(), promote::RETIRES.load(Relaxed)));
     out.push(("vram_tiles.gpu_written_pages".into(), written::MARKED.load(Relaxed)));
     out.push(("vram_tiles.gpu_written_skips".into(), written::SKIPPED.load(Relaxed)));
+    out.push(("vram_tiles.gpu_written_demotes".into(), written::DEMOTED.load(Relaxed)));
     out.push(("vram_tiles.demoted".into(), DEMOTED.load(Relaxed)));
     out.push(("vram_tiles.evicted".into(), EVICTED.load(Relaxed)));
     out.push(("vram_tiles.alias_binds".into(), ALIAS_BINDS.load(Relaxed)));

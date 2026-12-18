@@ -29,6 +29,7 @@ pub(crate) fn tracking() -> bool {
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
 pub(super) static MARKED: AtomicU64 = AtomicU64::new(0);
 pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub(super) static DEMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// The most bytes one UAV range marks: a view of a whole heap is not a write of all of it.
 const RANGE_MOST: u64 = 256 << 20;
@@ -50,15 +51,39 @@ pub(crate) fn note(ranges: &[(u64, u64)]) {
     if fresh.is_empty() {
         return;
     }
-    let mut pages = PAGES.write();
-    let set = pages.get_or_insert_with(FxHashSet::default);
-    for (start, len) in fresh {
-        let (lo, hi) = pages_of(start, len.min(RANGE_MOST));
-        for p in lo..=hi {
-            if set.insert(p) {
-                MARKED.fetch_add(1, Relaxed);
+    let mut newly = Vec::new();
+    {
+        let mut pages = PAGES.write();
+        let set = pages.get_or_insert_with(FxHashSet::default);
+        for &(start, len) in &fresh {
+            let len = len.min(RANGE_MOST);
+            let (lo, hi) = pages_of(start, len);
+            let mut any = false;
+            for p in lo..=hi {
+                if set.insert(p) {
+                    MARKED.fetch_add(1, Relaxed);
+                    any = true;
+                }
+            }
+            if any {
+                newly.push((start, len));
             }
         }
+    }
+    // A page promoted while only read and written now goes back to the host (rare: once per range).
+    for (start, len) in newly {
+        if super::owns(start, len) {
+            DEMOTED.fetch_add(1, Relaxed);
+            super::exclude_host_range(start, len);
+        }
+    }
+}
+
+/// Every GPU-write path reports through this when tracking is on (UAV views at creation, dispatch
+/// root UAVs, copy destinations).
+pub(crate) fn note_range(start: u64, len: u64) {
+    if tracking() && start >= 0x10000 && len != 0 {
+        note(&[(start, len)]);
     }
 }
 
