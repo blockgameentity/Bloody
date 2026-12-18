@@ -425,9 +425,9 @@ mod tests {
         impl Drop for Guard {
             fn drop(&mut self) {
                 crate::resource::NO_IMPORT_TEST.with(|n| n.set(false));
-                // SAFETY: `self.page` was mapped for 4096 bytes in this test.
+                // SAFETY: the mapping covers all slots that describe scans.
                 unsafe {
-                    libc::munmap(self.page as *mut libc::c_void, 4096);
+                    libc::munmap(self.page as *mut libc::c_void, (SLOTS * 32) as usize);
                 }
             }
         }
@@ -439,7 +439,7 @@ mod tests {
         let p = unsafe {
             libc::mmap(
                 addr as *mut libc::c_void,
-                4096,
+                (SLOTS * 32) as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
                 -1,
@@ -451,6 +451,7 @@ mod tests {
 
         for i in 0..5u64 {
             crate::descriptor::test_record(addr + i * 32, View::Constant(0x7c_0000_8000 + i * 0x100, 0x40));
+            crate::list::restamp_slot(addr + i * 32, None);
         }
 
         let layout_two = [0u16, 0, 0, 0, 2];
@@ -462,7 +463,8 @@ mod tests {
         let lines: Vec<&str> = marked.lines().skip(1).collect();
         assert_eq!(lines.len(), 5, "{marked}");
         for (i, line) in lines.iter().enumerate() {
-            assert!(line.contains(&format!("slot {i}: len=64 stride=0")), "{line}");
+            let stride = crate::list::stamp_view::cbv_stride();
+            assert!(line.contains(&format!("slot {i}: len=64 stride={stride} ")), "{line}");
             assert!(line.contains("full=64"), "{line}");
             if i < 2 {
                 assert!(!line.contains("LIKELY_NEIGHBOR"), "{line}");
