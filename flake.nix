@@ -215,7 +215,22 @@
         # this shell uses. Neither reaches the sandboxed derivations.
         export SCCACHE_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/sccache"
         mkdir -p "$SCCACHE_DIR"
-        export RUSTC_WRAPPER=sccache
+        # A NixOS fleet wrapper carries the scheduler protocol and Rust
+        # packaging fixes. The shell's stock client comes first on PATH.
+        # Keep explicit wrapper overrides and the stock fallback elsewhere.
+        if [ -z "''${RUSTC_WRAPPER+x}" ] || [ "$RUSTC_WRAPPER" = sccache ]; then
+          export RUSTC_WRAPPER=sccache
+          while IFS= read -r candidate; do
+            resolved=$(readlink -f "$candidate") || continue
+            case "$resolved" in
+              /nix/store/*-sccache-fleet-*/bin/sccache)
+                export RUSTC_WRAPPER="$resolved"
+                export PATH="''${resolved%/*}:$PATH"
+                break ;;
+            esac
+          done < <(type -aP sccache)
+          unset candidate resolved
+        fi
         export RUSTFLAGS="-C link-arg=-fuse-ld=mold''${RUSTFLAGS:+ $RUSTFLAGS}"
 
         echo "VIctory dev shell - Rust $(rustc --version 2>/dev/null | cut -d' ' -f2), Linux runtime deps in LD_LIBRARY_PATH"
@@ -243,7 +258,7 @@
             ''
         }
         echo "  (${nixpkgsHint pkgs})"
-        echo "  build:           sccache (RUSTC_WRAPPER, cache in $SCCACHE_DIR), mold (-fuse-ld=mold)"
+        echo "  build:           RUSTC_WRAPPER=$RUSTC_WRAPPER, mold (-fuse-ld=mold)"
         echo "  shader tools:    spirv-val spirv-dis spirv-as glslangValidator vulkaninfo"
         echo "  remapper:        cargo xtask keys dump | scan <title file> --offset N | verify"
         echo "  input:           victory-input (gilrs gamepads, device_query keyboard)"
