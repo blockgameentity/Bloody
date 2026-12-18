@@ -145,26 +145,47 @@ fn slot() -> usize {
     at
 }
 
+/// Wall timers of the hot stages: on unless `VICTORY_STAGE_TIMERS=0` (also
+/// `off`/`false`/`no`). Off, [`time`] reads no clock and records no histogram
+/// sample, so every `t.<stage>.*` row stays empty; counts, rings, imports,
+/// providers and the dump are untouched, and nothing but those rows reads a
+/// timer, so correctness does not depend on them.
+fn timers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_timers(std::env::var("VICTORY_STAGE_TIMERS").ok().as_deref()))
+}
+
+fn parse_timers(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
 /// Records the time from now to its drop into `stage`, for this thread.
 pub struct Timer {
     stage: Stage,
-    began: Instant,
+    /// `None` when stage timers are off: nothing is read or recorded.
+    began: Option<Instant>,
 }
 
 pub fn time(stage: Stage) -> Timer {
     dump::ensure();
-    Timer { stage, began: Instant::now() }
+    Timer::start(stage, timers_enabled())
 }
 
 impl Timer {
+    fn start(stage: Stage, enabled: bool) -> Self {
+        Self { stage, began: enabled.then(Instant::now) }
+    }
+
     /// Ends the sample without waiting for the drop.
     pub fn done(self) {}
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        let ns = self.began.elapsed().as_nanos() as u64;
-        HISTS[self.stage as usize][slot()].record(ns);
+        if let Some(began) = self.began {
+            let ns = began.elapsed().as_nanos() as u64;
+            HISTS[self.stage as usize][slot()].record(ns);
+        }
     }
 }
 
@@ -437,7 +458,7 @@ mod tests {
             .name("counter-test".into())
             .spawn(|| {
                 for _ in 0..3 {
-                    let _t = time(Stage::Detile);
+                    let _t = Timer::start(Stage::Detile, true);
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             })
@@ -451,6 +472,25 @@ mod tests {
         assert!(get("t.detile.all.sum_us").unwrap() >= 6000);
         assert!(get("t.detile.counter-test.max_us").unwrap() >= 2000);
         assert_eq!(get("t.upload.all.count"), None, "other stages are empty");
+    }
+
+    #[test]
+    fn stage_timers_switch_parses_only_explicit_off_values() {
+        for off in ["0", "off", "false", "no", " 0 "] {
+            assert!(!parse_timers(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "", "yes"] {
+            assert!(parse_timers(Some(on)), "{on:?}");
+        }
+        assert!(parse_timers(None), "default stays on");
+    }
+
+    #[test]
+    fn disabled_stage_skips_the_clock_without_changing_global_settings() {
+        let t = Timer::start(Stage::PlacedMap, false);
+        assert!(t.began.is_none());
+        drop(t);
+        assert!(Timer::start(Stage::PlacedMap, true).began.is_some());
     }
 
     #[test]
