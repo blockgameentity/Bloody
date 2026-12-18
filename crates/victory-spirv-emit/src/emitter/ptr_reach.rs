@@ -13,7 +13,7 @@
 //! (two imports are not device-contiguous unless the table merged them).
 //!
 //! Same table, same snapshot, same header as the scan: the hot pair first, then the
-//! binary search over `min(count, MAX_RANGES)` entries. 0 for a null table, an
+//! search over `min(count, MAX_RANGES)` entries (last `base <= addr`, one containment test). 0 for a null table, an
 //! address below 64 KiB or one outside every range; saturated at `u32::MAX`.
 
 use victory_spirv::Id;
@@ -194,64 +194,59 @@ impl Emitter<'_> {
         b.end_function(function);
     }
 
-    /// The binary search: the last entry with `base <= addr` holds `addr` iff `addr < base + span`.
+    /// The search for the range that holds `addr`: the last entry with `base <= addr` (the table is sorted by
+    /// base and disjoint, so no earlier entry can hold it), then one containment test. Branch-free narrowing,
+    /// one 8-byte load per step and a trip count of `ceil(log2(used))` that depends on `used` alone (the same for
+    /// every lane), and every probe index is `< used`. The first form stopped at the first containing entry and
+    /// loaded both `base` and `span` of the probe at each step (two loads and a 64-bit add per step, plus an
+    /// early-exit test the lanes of a wave never share). `used` is `Some` when the caller knows it is at least 1.
     fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id, used: Option<Id>) {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
         let zero64 = b.constant_u64(0);
-        let used = match used {
-            Some(used) => used,
+        let (zero, one, eight) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(8));
+        let (used, known_nonempty) = match used {
+            Some(used) => (used, true),
             None => {
                 let count_at = b.constant_u32(COUNT_AT);
                 let count_ptr = self.dword_pointer(b, dwords, count_at, 0);
                 let count = b.load_aligned(u32_, count_ptr, 4);
                 let most = b.constant_u32(MAX_RANGES);
                 let over = b.ugt(bool_, count, most);
-                b.select(u32_, over, most, count)
+                (b.select(u32_, over, most, count), false)
             }
         };
-        let (zero, one, eight) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(8));
-        let lo_var = self.new_variable(b, u32_);
-        let hi_var = self.new_variable(b, u32_);
-        b.store(lo_var, zero);
-        b.store(hi_var, used);
+        let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
+        // The answer lies in `[idx, idx + len)` (`idx + len <= used` always); entry 0 stands for "none" until the
+        // last test says whether it holds.
+        let idx_var = self.new_variable(b, u32_);
+        let len_var = self.new_variable(b, u32_);
+        b.store(idx_var, zero);
+        b.store(len_var, used);
         let [header, body, next, done] = [(); 4].map(|()| b.reserve_label().label);
         let (header_block, body_block, next_block, done_block) = (b.at(header), b.at(body), b.at(next), b.at(done));
         b.branch(header_block);
 
         b.label(header);
         self.block = header;
-        let lo = b.load(u32_, lo_var);
-        let hi = b.load(u32_, hi_var);
-        let more = b.ult(bool_, lo, hi);
-        let end = b.load(u64_, end_var);
-        let searching = b.iequal(bool_, end, zero64);
-        let go = b.logical_and(bool_, more, searching);
+        let len = b.load(u32_, len_var);
+        let go = b.ugt(bool_, len, one);
         b.loop_merge(done_block, next_block, 0);
         b.branch_conditional(go, body_block, done_block);
 
         b.label(body);
         self.block = body;
-        let sum = b.iadd(u32_, lo, hi);
-        let mid = b.shift_right_logical(u32_, sum, one);
-        let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
-        let at = b.shift_left(u32_, mid, shift);
+        let idx = b.load(u32_, idx_var);
+        let half = b.shift_right_logical(u32_, len, one);
+        let probe = b.iadd(u32_, idx, half);
+        let at = b.shift_left(u32_, probe, shift);
         let base = self.word_at(b, dwords, at);
-        let left = b.ult(bool_, addr, base);
-        let span_at = b.iadd(u32_, at, eight);
-        let span = self.word_at(b, dwords, span_at);
-        let ceil = b.iadd(u64_, base, span);
-        let inside = b.ult(bool_, addr, ceil);
-        let right = b.logical_not(bool_, left);
-        let found = b.logical_and(bool_, right, inside);
-        let new_end = b.select(u64_, found, ceil, zero64);
-        b.store(end_var, new_end);
-        let mid1 = b.iadd(u32_, mid, one);
-        let new_lo = b.select(u32_, left, lo, mid1);
-        let new_hi = b.select(u32_, left, mid, hi);
-        b.store(lo_var, new_lo);
-        b.store(hi_var, new_hi);
+        let take = b.ule(bool_, base, addr);
+        let new_idx = b.select(u32_, take, probe, idx);
+        let new_len = b.isub(u32_, len, half);
+        b.store(idx_var, new_idx);
+        b.store(len_var, new_len);
         b.branch(next_block);
 
         b.label(next);
@@ -260,5 +255,23 @@ impl Emitter<'_> {
 
         b.label(done);
         self.block = done;
+        let idx = b.load(u32_, idx_var);
+        let at = b.shift_left(u32_, idx, shift);
+        let base = self.word_at(b, dwords, at);
+        let span_at = b.iadd(u32_, at, eight);
+        let span = self.word_at(b, dwords, span_at);
+        let ceil = b.iadd(u64_, base, span);
+        let above = b.uge(bool_, addr, base);
+        let below = b.ult(bool_, addr, ceil);
+        let mut inside = b.logical_and(bool_, above, below);
+        if !known_nonempty {
+            let nonempty = b.inotequal(bool_, used, zero);
+            inside = b.logical_and(bool_, inside, nonempty);
+        }
+        let end = b.select(u64_, inside, ceil, zero64);
+        b.store(end_var, end);
     }
 }
+
+#[cfg(test)]
+mod tests;
