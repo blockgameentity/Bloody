@@ -414,6 +414,10 @@ impl<T> TileRegistry<T> {
         if lo >= hi {
             return Vec::new();
         }
+        if !self.excluded_vas.is_empty() {
+            let stale: Vec<u64> = self.excluded_vas.range(lo..hi).copied().collect();
+            for va in stale { self.excluded_vas.remove(&va); }
+        }
         let gone: Vec<(u64, PageKey)> = self
             .va_to_page
             .range(lo..hi)

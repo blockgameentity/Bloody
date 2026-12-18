@@ -57,7 +57,10 @@ impl Source {
 /// 4,768 tile snapshots, 268 MB read back, heap publishes 51.7 s). The first build from a 64 KiB
 /// page keeps its range out of promotion (a live tile there is demoted once); repeats are skipped.
 fn keep_out_of_tiles(addr: u64, span: u64) {
-    if !victory_vulkan::sparse_window::tiles_requested() || span == 0 {
+    if !victory_vulkan::sparse_window::tiles_requested()
+        || span == 0
+        || crate::devmem::pool::is_gpu_writable(addr)
+    {
         return;
     }
     let Some((lo, len)) = interior_tile_range(addr, span) else {

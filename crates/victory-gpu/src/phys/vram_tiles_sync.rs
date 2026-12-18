@@ -315,7 +315,9 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
     }
     let live_keys = REG.lock().exclude_va_range(start, len);
     if LIVE.load(Relaxed) != 0 {
-        let _ = demote_keys_batch(&live_keys, true, false);
+        // Excluding a virtual range must not permanently ban the underlying physical PageKey,
+        // which may be aliased or remapped to another VA (e.g. alias-pool reuse).
+        let _ = demote_keys_batch(&live_keys, false, false);
     }
 }
 
