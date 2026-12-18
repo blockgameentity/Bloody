@@ -566,3 +566,44 @@ the maximal reconvergence and quad guarantees in place. The archive test in
 11 of 106 cached programs with a large switch and maximal reconvergence validated in
 structured form. Combined module size for those 11 went from 2,917,820 to 2,483,392 bytes.
 Six were PS_PedAlphaPrepass variants. This is a code size measurement only.
+
+## Vodka 0.7.7 visual parity (2026-12-18)
+
+Source: Vodka `6a4f304` (v0.7.7, grafted: 50 commits). Status: a = same behaviour already here,
+b = fixed here, c = Vodka HLSL replacement or D3D12/AMD-driver specific (not portable under these
+rules), open = not compared or not proved.
+
+| Vodka change | Status |
+|---|---|
+| Secondary sampler LOD bias (#1099), `EarlyFragmentTests`, `CS_GenerateRayCoords` fog tile bounds | a (`bd77d869`, `c1aba575`) |
+| sRGB targets written through linear UAV views | a (compatible linear view) |
+| Array-texture detail query excludes the layer (#893) | a (`image_lod.rs`) |
+| Pixel `discard` = EXEC clear; discard dedup (#2512) | a / perf only |
+| Wave32 pixel lane-id mask on wider waves (#2573) | a on a wave32 host; unchecked on wave64 hosts |
+| Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **b**: `VICTORY_UAV_TEX_BUFFER` now default on |
+| Water transmission (#2585), invalid-ray flag (#720), car glass (#1928), join-edges, sun-tile guard (#2571), lighting/P11 split (#2696/#2862), instance-list guard (#3217) | c |
+| 3D textures spanning several depth blocks (#991), cube/subresource bounds saturation | open |
+| Precision through divisions (#1141), zero-check skipping (#1065) | open |
+| Photo mode, launcher, HDR settings | n/a to rendering |
+
+**Dark scene.** `PS_ResetExposure` (`11fb74ca366b6960`) writes the exposure and grade vectors with
+`buffer_store_format_xyzw` through a buffer descriptor over a 5x1 `R32G32B32A32_FLOAT` texture
+UAV. The stamp gave texture UAVs address 0, so the guarded stores were dropped (`WARN texture UAVs
+stamped with address 0 ... dropped`), and `PS_CompositeNMBNoise` (`2b01576397e1cc14`) read an
+unwritten texel 2 (it scales the grade). D3D12 aliases the same memory, so Vodka's frame has the
+values. `VICTORY_UAV_TEX_BUFFER` (since `6e1da4f7`) branches those accesses to image accesses at
+run time; it is now on unless set to `0`. The shader cache key already contains the switch, so every
+program re-translates once. Not yet measured on a GPU. The `w43-basepic` run also had Ray Tracing
+patched off (BVH build zeroed), which removes RT GI/probe input; Vodka dropped that option for the
+same reason (see above). That part needs the host RT path (`docs/rt-plan.md`).
+
+**Hair fringe: root cause not proven.** The frame renders hair through `VS_HairStrandGeometry` +
+`PS_HairStrandVBuffer`, `CS_ResolveToGBufferTiled_0..7` (native wave32; only `_0` and `_4` have
+work), `CS_GenerateShadowMasks_HairOnly` and `TL_PS_PBR_MATERIAL_HAIR*`. The census
+(`vodka_census`, exact lane plan) shows every one of those programs translating and none with a
+reported lane hazard. The bright fringe is tile-shaped (8x8 blocks), which points at a tile-level
+decision (HairOnly shadow-mask `s_bcnt1` tile paths, or tile variant classification) rather than
+at per-pixel hair shading. Settling it needs a GPU frame with the hair G-buffer and shadow mask
+dumped, and a Vodka reference. The exposure fix may change how the fringe looks. Bloody and Vodka
+both render hair without MSAA or alpha-to-coverage. `VICTORY_LANE_EXACT_LOOPS=narrow` is already
+the default (older rows above that call it a candidate are stale).

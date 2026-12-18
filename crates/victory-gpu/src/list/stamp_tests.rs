@@ -136,6 +136,12 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
     assert_eq!(encode_tex_slot(0, Some(&tex3d), Plane::Default, 0, ViewShape::PLAIN), 0);
 }
 
+/// A UAV stamp word without the buffer-form tag (`TEXBUF_BIT` and the texel size, bits 24..28),
+/// which the stamp adds by default to eligible 2D textures.
+fn untagged(word: u32) -> u32 {
+    word & !(victory_vulkan::pipeline::TEXBUF_BIT | (7 << victory_vulkan::pipeline::TEXBUF_DWORDS_SHIFT))
+}
+
 #[test]
 fn stamp_slot_binds_unordered_placed_uav_and_typeless_srv_with_uint_bit() {
     let _serial = crate::test_serial::lock();
@@ -177,7 +183,7 @@ fn stamp_slot_binds_unordered_placed_uav_and_typeless_srv_with_uint_bit() {
     crate::descriptor::test_record(base, View::Unordered(res, 0, Some(uav_desc)));
     assert_eq!(stamp_slot(base), Stamp::Done);
     let word6 = u32::from_le_bytes(mem[at + 24..at + 28].try_into().unwrap());
-    assert_eq!(word6, 77 | bit);
+    assert_eq!(untagged(word6), 77 | bit);
 
     // 2. View::Shader with srv_desc[0] == 42 (R32_UINT) on R32_TYPELESS (39) -> Set 1 slot | UINT_IMAGE_BIT.
     let mem_key = crate::resource::texture_memory(tex).map(|(p, d)| (p as usize, d));
@@ -209,7 +215,7 @@ fn stamp_slot_binds_unordered_placed_uav_and_typeless_srv_with_uint_bit() {
     crate::descriptor::test_record(base3, View::Placed(true, res_words, view_words));
     assert_eq!(stamp_slot(base3), Stamp::Done);
     let word6_placed = u32::from_le_bytes(mem3[at3 + 24..at3 + 28].try_into().unwrap());
-    assert_eq!(word6_placed, placed_slot | bit);
+    assert_eq!(untagged(word6_placed), placed_slot | bit);
 
     crate::pipeline::vulkan::forget_texture_slots(res);
     crate::pipeline::vulkan::forget_texture_slots(placed_addr as usize);

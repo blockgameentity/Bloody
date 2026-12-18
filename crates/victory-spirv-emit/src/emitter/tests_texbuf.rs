@@ -102,6 +102,19 @@ fn a_tagged_store_validates_and_branches_to_image_writes() {
     assert_eq!(count(&m, Op::ImageRead), 0);
 }
 
+/// No switch and no test hook: the shipped default branches typed buffer accesses to image accesses.
+#[test]
+fn the_default_translation_writes_and_reads_the_texture() {
+    if std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some() {
+        return; // The caller chose; the default is not what runs.
+    }
+    assert!(super::texbuf::FORCE.with(std::cell::Cell::get).is_none());
+    let store = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(2, STORE_XYZW_IDXEN), 8, layout()));
+    assert_eq!(count(&store, Op::ImageWrite), 2);
+    let load = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(2, LOAD_XYZW_IDXEN), 8, layout()));
+    assert_eq!(count(&load, Op::ImageRead), 2);
+}
+
 #[test]
 fn a_tagged_load_validates_and_reads_images() {
     let m = with_switch(true, || compute_module_with(&program(2, LOAD_XYZW_IDXEN), 8, layout()));

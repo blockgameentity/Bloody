@@ -1,4 +1,4 @@
-//! Buffer-form UAV views of texture resources (`VICTORY_UAV_TEX_BUFFER=1`, off by default).
+//! Buffer-form UAV views of texture resources (`VICTORY_UAV_TEX_BUFFER`, on by default; `=0` is the old drop).
 //!
 //! A title UAV whose resource is a texture (not a buffer) has no host address, so the stamp
 //! wrote address 0 and any `buffer_store_format_*` through it was dropped by the pointer guard
@@ -8,7 +8,7 @@
 //! image width; shaders built with the switch (`victory-spirv-emit` `emitter/texbuf.rs`) turn
 //! the access into an image write/read of the same `VkImage` the SRV of the resource names.
 //!
-//! Without the switch nothing changes, but every texture UAV stamped with address 0 is counted
+//! With `VICTORY_UAV_TEX_BUFFER=0` the slot keeps address 0 and every texture UAV stamped with it is counted
 //! per resource and logged every 10 s ([`note_untagged`]) so the silent drop shows up.
 
 use std::time::{Duration, Instant};
@@ -17,9 +17,15 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use victory_vulkan::pipeline::{TEXBUF_BIT, TEXBUF_DWORDS_SHIFT};
 
-/// Whether tagging is on (`VICTORY_UAV_TEX_BUFFER=1`).
+/// Whether tagging is on: `VICTORY_UAV_TEX_BUFFER` is anything but `0`. The emitter
+/// (`victory-spirv-emit` `emitter/texbuf.rs`) reads the variable with the same rule, and both
+/// are keyed in the shader caches.
 pub(super) fn enabled() -> bool {
-    std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some_and(|v| v == "1")
+    enabled_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+}
+
+fn enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v == "0")
 }
 
 /// log2 of the texel bytes of a `VkFormat` raw value the tagged path serves: any uncompressed
@@ -103,13 +109,21 @@ pub(super) fn note_untagged(key: u64, (w, h): (u32, u32), view_dxgi: u32) {
     tracing::warn!(
         resources = tally.len(),
         top = ?said,
-        "texture UAVs stamped with address 0 (buffer-form stores/loads through them are dropped; VICTORY_UAV_TEX_BUFFER=1 tags them)"
+        "texture UAVs stamped with address 0 (buffer-form stores/loads through them are dropped: not a plain 2D one-layer colour texture, or VICTORY_UAV_TEX_BUFFER=0)"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagging_is_on_unless_the_switch_is_zero() {
+        use std::ffi::OsStr;
+        assert!(enabled_for(None));
+        assert!(enabled_for(Some(OsStr::new("1"))));
+        assert!(!enabled_for(Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn tags_a_linear_float4_texture() {

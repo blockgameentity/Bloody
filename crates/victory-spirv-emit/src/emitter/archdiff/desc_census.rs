@@ -64,7 +64,21 @@ pub(super) fn census(spirv: &[u8]) -> Option<Census> {
     let start = all.iter().position(|i| i.op == Op::Function as u32 && i.operands()[1] == main)?;
     let stop = start + all[start..].iter().position(|i| i.op == Op::FunctionEnd as u32)?;
     let body = &all[start + 1..stop];
-    let helper_words = all.iter().enumerate().filter(|(k, _)| *k <= start || *k > stop).map(|(_, i)| i.word_count() as usize).sum::<usize>();
+    // Words inside functions other than the entry; module-level types and constants are not helper code
+    // (they follow the entry function's own needs, so they may shrink with it).
+    let mut helper_words = 0usize;
+    let mut in_function = false;
+    for (k, i) in all.iter().enumerate() {
+        if i.op == Op::Function as u32 {
+            in_function = true;
+        }
+        if in_function && (k < start || k > stop) {
+            helper_words += i.word_count() as usize;
+        }
+        if i.op == Op::FunctionEnd as u32 {
+            in_function = false;
+        }
+    }
 
     // Blocks and the acyclic CFG.
     let mut first: Vec<usize> = Vec::new();

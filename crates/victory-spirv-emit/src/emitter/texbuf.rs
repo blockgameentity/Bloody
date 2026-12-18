@@ -1,5 +1,5 @@
 //! Typed-buffer access (`buffer_{load,store}_format_*`) to a UAV that is really a *texture*
-//! (`VICTORY_UAV_TEX_BUFFER=1`, off by default).
+//! (`VICTORY_UAV_TEX_BUFFER`, on by default since vodka v0.7.7 parity; `=0` is the old drop).
 //!
 //! The title makes buffer-form views (a four-dword descriptor, `buffer_store_format_xyzw`)
 //! over small linear texture resources (`R32G32B32A32_FLOAT` 5x1, layout 258: the exposure
@@ -43,6 +43,14 @@ thread_local! {
     pub(super) static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_UAV_TEX_BUFFER` (default on; `0` = the old drop): the value is `off` only when it is
+/// exactly `0`. The stamp (`victory-gpu` `list/texbuf.rs`) applies the same rule, and the two
+/// must agree: a slot tagged for a shader built without the switch would carry a tag word the
+/// plain path does not mask.
+fn switch_value_on(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| v == "0")
+}
+
 /// Whether the switch is on for `stage` (images are written from compute and pixel programs).
 pub(crate) fn enabled(stage: Stage) -> bool {
     if !matches!(stage, Stage::Compute | Stage::Pixel) {
@@ -52,7 +60,22 @@ pub(crate) fn enabled(stage: Stage) -> bool {
     if let Some(on) = FORCE.with(std::cell::Cell::get) {
         return on;
     }
-    std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some_and(|v| v == "1")
+    switch_value_on(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use std::ffi::OsStr;
+
+    use super::switch_value_on;
+
+    #[test]
+    fn the_switch_is_on_unless_it_is_zero() {
+        assert!(switch_value_on(None), "unset: on");
+        assert!(switch_value_on(Some(OsStr::new("1"))));
+        assert!(switch_value_on(Some(OsStr::new(""))));
+        assert!(!switch_value_on(Some(OsStr::new("0"))));
+    }
 }
 
 /// Whether `name` is an access the tagged-texture form applies to: the typed `*_format_*`

@@ -228,6 +228,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     classification or their inputs are the suspects. Dump `TL_PS_PBR_MATERIAL_SKIN/HAIR` with the TL args snapshot.
   - **Lit vs. sky:** the lit scene is ~1000x dimmer than the sky (sky paraboloid 1017, TL ~1.5). A double exposure is
     suspected: `PS_ResetExposure` writes buffer elements 0/1, `PS_CompositeNMB` loads an image at x=2.
+    `VICTORY_UAV_TEX_BUFFER` (texture UAV viewed as a buffer; stores used to be dropped at address 0) is now default
+    on (`=0` reverts); needs a shader re-warm and a live A/B. See `docs/vodka-rules.md` "Vodka 0.7.7 visual parity".
   - **TAA:** the output alternates between a black and a washed-out frame.
   - **lightAtlas** (`5b5e531f`) is the top GPU cost, 110-256 ms/frame, and still hits the 65,535 loop bound.
     - Its loop runs from the wave-min to the wave-max depth slice of a LUT at table0+0x240. It is never infinite on

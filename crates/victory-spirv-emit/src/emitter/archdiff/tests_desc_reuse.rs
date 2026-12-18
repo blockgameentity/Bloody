@@ -103,7 +103,7 @@ fn skinning_descriptor_reuse_census() {
         assert_eq!(c.dominated, 0, "{}: a dominated repeat is left after opt+calls", r.hash);
         assert!(c.bytes <= o.bytes, "{}: opt+calls grew the module", r.hash);
         assert!(c.sites <= o.sites && c.keys <= o.keys, "{}: more calls than opt", r.hash);
-        assert!(helper_words_equal(o, c), "{}: opt+calls changed a helper function", r.hash);
+        assert!(helper_words_equal(o, c), "{}: opt+calls changed a helper function ({} vs {} words)", r.hash, o.helper_words, c.helper_words);
         assert!(c.worst_path <= o.worst_path, "{}: a path got more helper calls", r.hash);
         // The default module has no dominated repeat: the first `gvn` numbered them.
         assert_eq!(d.dominated, 0, "{}: default module has a dominated repeat", r.hash);
