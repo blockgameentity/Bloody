@@ -300,3 +300,201 @@ fn precise_keeps_repeated_uavs_together_until_a_real_dependency() {
     assert_eq!(plan.redirect(2).unwrap().batch, plan.redirect(last).unwrap().batch);
     assert_ne!(plan.redirect(last).unwrap().batch, plan.redirect(last + 2).unwrap().batch);
 }
+
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn has_arg_dep(
+    may_write: bool,
+    writer: Option<&super::precise::DispatchHint>,
+    reader: Option<&super::precise::DispatchHint>,
+) -> bool {
+    if !may_write {
+        return false;
+    }
+    let reader_args = reader.and_then(|h| h.args);
+    let reader_in_uav = reader.is_none_or(|h| h.args_in_uav);
+    let overlap = |a: (u64, u64), b: (u64, u64)| {
+        a.1 != 0 && b.1 != 0 && a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+    };
+    match writer.map(|h| &h.writes) {
+        Some(super::precise::WriteSet::Known(ranges)) => match reader_args {
+            Some(args) => ranges.iter().any(|&r| overlap(r, args)),
+            None => ranges.iter().any(|r| r.1 != 0),
+        },
+        Some(super::precise::WriteSet::Heap(ranges)) => {
+            reader_args.is_none() || reader_in_uav || ranges.iter().any(|&r| overlap(r, reader_args.unwrap()))
+        }
+        _ => true,
+    }
+}
+
+fn ref_precise_batches(cmds: &[Command]) -> Vec<(usize, Vec<usize>)> {
+    use super::precise::DispatchHint;
+    let mut batches = Vec::new();
+    let (mut cur_items, mut span_writers) = (Vec::<usize>::new(), Vec::<(bool, Option<DispatchHint>)>::new());
+    let (mut compute, mut pending_hint) = (0u64, None::<DispatchHint>);
+    for (idx, cmd) in cmds.iter().enumerate() {
+        if let Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } = cmd {
+            compute = pipeline.as_raw();
+        }
+        if !cur_items.is_empty() && matches!(cmd, Command::Barrier(_) | Command::CopyBuffer { .. } | Command::EndRendering) {
+            batches.push((cur_items[0], std::mem::take(&mut cur_items)));
+            span_writers.clear();
+        }
+        match cmd {
+            Command::DispatchHint(h) => pending_hint = Some(h.clone()),
+            Command::Dispatch { .. } => {
+                let h = pending_hint.take();
+                if !cur_items.is_empty() {
+                    span_writers.push((oracle(compute), h));
+                }
+            }
+            Command::DispatchIndirect { .. } => {
+                let h = pending_hint.take();
+                if !cur_items.is_empty() && span_writers.iter().any(|(mw, w)| has_arg_dep(*mw, w.as_ref(), h.as_ref())) {
+                    batches.push((cur_items[0], std::mem::take(&mut cur_items)));
+                    span_writers.clear();
+                }
+                span_writers.push((oracle(compute), h));
+                cur_items.push(idx);
+            }
+            _ => {}
+        }
+    }
+    if !cur_items.is_empty() {
+        batches.push((cur_items[0], cur_items));
+    }
+    batches
+}
+
+fn assert_precise_differential(cmds: &[Command]) {
+    use super::plan_oracle;
+    let precise = plan_oracle(cmds, Barriers::Precise, &oracle);
+    let precise_again = plan_oracle(cmds, Barriers::Precise, &oracle);
+    assert_eq!(precise.batches, precise_again.batches, "planner must be deterministic");
+    for i in 0..cmds.len() {
+        assert_eq!(precise.redirect(i), precise_again.redirect(i));
+    }
+    let expected = ref_precise_batches(cmds);
+    assert_eq!(precise.batches.len(), expected.len());
+    for (b_idx, (exp_start, exp_items)) in expected.iter().enumerate() {
+        assert_eq!(precise.batches[b_idx].start, *exp_start);
+        for &item_idx in exp_items {
+            assert_eq!(precise.redirect(item_idx).unwrap().batch, b_idx);
+        }
+    }
+    let (mut pipe_at, mut hint_at) = (vec![0u64; cmds.len()], vec![None; cmds.len()]);
+    let (mut cur_pipe, mut cur_hint) = (0u64, None);
+    for (i, cmd) in cmds.iter().enumerate() {
+        match cmd {
+            Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } => cur_pipe = pipeline.as_raw(),
+            Command::DispatchHint(h) => cur_hint = Some(h),
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
+                pipe_at[i] = cur_pipe;
+                hint_at[i] = cur_hint.take();
+            }
+            _ => {}
+        }
+    }
+    for (j, cmd) in cmds.iter().enumerate() {
+        if let Command::DispatchIndirect { buffer, offset } = *cmd {
+            let r = precise.redirect(j).expect("every indirect dispatch is redirected");
+            assert!(r.count_dst.is_none());
+            let b = &precise.batches[r.batch];
+            assert!(b.kind == Kind::Dispatch && b.start <= j);
+            for i in b.start..j {
+                assert!(!matches!(cmds[i], Command::Barrier(_) | Command::CopyBuffer { .. } | Command::EndRendering));
+                if matches!(cmds[i], Command::Dispatch { .. } | Command::DispatchIndirect { .. }) {
+                    assert!(!has_arg_dep(oracle(pipe_at[i]), hint_at[i], hint_at[j]), "batch {} crossed real dependency {i}->{j}", r.batch);
+                }
+            }
+            assert!(b.groups.iter().any(|g| {
+                g.src == buffer
+                    && offset >= g.src_offset
+                    && offset + 12 <= g.src_offset + u64::from(g.records) * 12
+                    && (offset - g.src_offset) % 12 == 0
+                    && r.dst == g.dst + (offset - g.src_offset)
+            }));
+        }
+    }
+    for b in &precise.batches {
+        let mut prev_end = 0u64;
+        for g in &b.groups {
+            assert!(g.dst % 16 == 0 && g.dst >= prev_end);
+            prev_end = g.dst + u64::from(g.records) * 12;
+            assert!(prev_end <= b.bytes);
+        }
+    }
+    let title = plan_oracle(cmds, Barriers::Title, &oracle);
+    let exact = plan_oracle(cmds, Barriers::Exact, &oracle);
+    let all = plan_oracle(cmds, Barriers::All, &oracle);
+    assert!(title.batches.len() <= precise.batches.len() && exact.batches.len() <= all.batches.len());
+    if !super::writes::same_pipeline_ok() {
+        assert!(precise.batches.len() <= exact.batches.len());
+    }
+}
+
+#[test]
+fn precise_differential_planner_handles_repeated_writes_directs_and_overlapping_records() {
+    use super::precise::{DispatchHint, WriteSet};
+    let records: [(u64, u64); 11] = [
+        (3, 0), (3, 0), (3, 4), (3, 8), (3, 12), (3, 16), (3, 24), (3, 48), (4, 0), (4, 4), (4, 12),
+    ];
+    let rec_addr = |b: u64, off: u64| if b == 3 { 0x20_0000 + off } else { 0x30_0000 + off };
+    let disjoint = [(0x40_0000, 64), (0x40_1000, 64), (0x40_2000, 64), (0x40_3000, 64), (0x20_0000, 0)];
+    let overlap_pool = [
+        (0x20_0000, 12), (0x20_0004, 12), (0x20_000c, 12), (0x20_0010, 8),
+        (0x20_0018, 12), (0x20_0030, 12), (0x30_0000, 12), (0x30_0004, 8), (0x30_000c, 12),
+    ];
+
+    // 150 alternating writers with >96 repeated write entries, direct dispatches, and overlapping records.
+    let mut repeated = Vec::new();
+    for step in 0..150usize {
+        repeated.push(bind(if step % 2 == 0 { 1 } else { 2 }));
+        let (b, off) = records[step % records.len()];
+        let args = (step % 5 != 0).then(|| (rec_addr(b, off), 12));
+        repeated.push(Command::DispatchHint(DispatchHint { writes: WriteSet::Known(disjoint.as_slice().into()), args, args_in_uav: true }));
+        repeated.push(if step % 5 == 0 { direct() } else { Command::DispatchIndirect { buffer: buf(b), offset: off } });
+    }
+    assert_precise_differential(&repeated);
+    assert_eq!(super::plan_oracle(&repeated, Barriers::Precise, &oracle).batches.len(), 1);
+    assert_eq!(super::plan_oracle(&repeated, Barriers::Exact, &oracle).batches.len(), 120);
+
+    // Deterministic randomized differential suite across repeated writes, directs, heaps, barriers, and overlaps.
+    for seed in 1u64..=16 {
+        let mut rng = seed * 0x1234_5678_9abc_def1;
+        let mut cmds = Vec::new();
+        for _ in 0..140 {
+            let roll = next_u64(&mut rng) % 100;
+            if roll < 8 {
+                cmds.push(match roll % 3 {
+                    0 => title_barrier(),
+                    1 => Command::CopyBuffer { src: buf(1), src_offset: 0, dst: buf(3), dst_offset: 0, size: 12 },
+                    _ => Command::EndRendering,
+                });
+                continue;
+            }
+            cmds.push(bind([1, 2, 9][(next_u64(&mut rng) % 3) as usize]));
+            let is_direct = next_u64(&mut rng) % 10 < 3;
+            let (b, off) = records[(next_u64(&mut rng) as usize) % records.len()];
+            if next_u64(&mut rng) % 20 != 0 {
+                let writes = match next_u64(&mut rng) % 20 {
+                    0..=12 => WriteSet::Known(disjoint.as_slice().into()),
+                    13..=16 => WriteSet::Known(vec![disjoint[0], overlap_pool[(next_u64(&mut rng) as usize) % overlap_pool.len()]].into()),
+                    17..=18 => WriteSet::Heap(vec![disjoint[1]].into()),
+                    _ => WriteSet::Unknown,
+                };
+                let args = (!is_direct && next_u64(&mut rng) % 16 != 0).then(|| (rec_addr(b, off), 12));
+                cmds.push(Command::DispatchHint(DispatchHint { writes, args, args_in_uav: next_u64(&mut rng) % 4 == 0 }));
+            }
+            cmds.push(if is_direct { direct() } else { Command::DispatchIndirect { buffer: buf(b), offset: off } });
+        }
+        assert_precise_differential(&cmds);
+    }
+}
