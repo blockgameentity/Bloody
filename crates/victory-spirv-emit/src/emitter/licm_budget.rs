@@ -73,8 +73,6 @@ impl Uses {
     /// `CS_Gather_*` kernels that undercounts a hoist by 17-20 %, so the cap lets loops end
     /// 15-30 dwords over it. Here both sides use the same unit, and two extracts of one member
     /// cost one register, not two.
-    // `licm.rs` switches its `Uses::of(body)` to this once the parent wires it.
-    #[allow(dead_code)]
     pub(crate) fn typed(body: &[Instruction<'_>], types: &Types) -> Uses {
         let mut u = Uses::of(body);
         if exact() {

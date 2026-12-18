@@ -246,7 +246,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     }
     let smem = super::licm_budget::budget();
     let regs = super::licm_budget::regs();
-    let uses = (smem.is_some() || regs.is_some()).then(|| super::licm_budget::Uses::of(body));
+    let uses = (smem.is_some() || regs.is_some()).then(|| super::licm_budget::Uses::typed(body, &types));
     let mut moved: HashSet<usize> = HashSet::new();
     let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
     let sets: Vec<HashSet<usize>> = loops.iter().map(|l| l.2.iter().copied().collect()).collect();

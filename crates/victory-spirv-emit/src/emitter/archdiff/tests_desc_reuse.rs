@@ -18,7 +18,7 @@
 //!
 //! `scripts/shell cargo nextest run -p victory-spirv-emit desc_reuse --no-capture`
 //!
-//! `ARCHDIFF_HASH=<hex,...>` names other programs, `ARCHDIFF_SEEDS=<n>` the seeds (default 2),
+//! `ARCHDIFF_HASH=<hex,...>` names other programs, `ARCHDIFF_SEEDS=<n>` the seeds (default 10),
 //! `ARCHDIFF_SMALL_COUNTS=1` bounded data words as `wg_ab::saved_modules_match` has them.
 //! Skips without `shaders.rpf` or `spirv-val`.
 
