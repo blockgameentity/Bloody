@@ -189,6 +189,44 @@ impl<'a> Emitter<'a> {
         Ok(b.bitcast(self.types.i32_, both))
     }
 
+    /// Half source `at` of a `v_fma_mix*` as a single. `UnpackHalf2x16` reads the
+    /// dword's two halves in place, so `op_sel` only picks a component: no shift
+    /// or mask first, and a dword read by two operands (`sel_lo(s0), sel_hi(s0)`)
+    /// is unpacked once. `pairs[i]` remembers the `vec2<f32>` of operand `i`.
+    fn mix_half_f32(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        at: usize,
+        pairs: &mut [Option<(Operand, Id)>; 3],
+    ) -> Id {
+        let lane = u32::from(v.opsel >> at & 1);
+        if let Operand::Const(code) = v.src[at]
+            && super::half::inline_half(code).is_some()
+        {
+            let field = self.half_field(b, inst, v, at, lane != 0);
+            return self.unpack_half(b, field);
+        }
+        let shareable = v.dpp.is_none() && v.sdwa.is_none();
+        let known = pairs
+            .iter()
+            .flatten()
+            .find(|(operand, _)| shareable && *operand == v.src[at])
+            .map(|&(_, pair)| pair);
+        let pair = match known {
+            Some(pair) => pair,
+            None => {
+                let raw = self.src_bits(b, inst, v, at);
+                let raw = b.bitcast(self.types.u32_, raw);
+                let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[raw]);
+                pairs[at] = Some((v.src[at], pair));
+                pair
+            }
+        };
+        b.composite_extract(self.types.f32_, pair, lane)
+    }
+
     /// `v_fma_mix_f32` / `v_fma_mixlo_f16` / `v_fma_mixhi_f16`: a fused
     /// multiply-add whose operands are each a single or a half. `op_sel_hi[i]`
     /// clear means source `i` is a single; set means a half, which `op_sel[i]`
@@ -206,13 +244,13 @@ impl<'a> Emitter<'a> {
         let f32_ = self.types.f32_;
         let u32_ = self.types.u32_;
         let mut operands = [None; 3];
+        let mut pairs = [None; 3];
         for (at, slot) in operands.iter_mut().enumerate() {
             if v.src.len() <= at {
                 return Err(unsupported(inst));
             }
             let value = if v.opsel_hi >> at & 1 != 0 {
-                let field = self.half_field(b, inst, v, at, v.opsel >> at & 1 != 0);
-                self.unpack_half(b, field)
+                self.mix_half_f32(b, inst, v, at, &mut pairs)
             } else {
                 let bits = self.src_bits(b, inst, v, at);
                 b.bitcast(f32_, bits)
@@ -228,9 +266,9 @@ impl<'a> Emitter<'a> {
         if name == "v_fma_mix_f32" {
             return Ok(modified);
         }
+        // `half_of_f32` packs `(value, 0.0)`: the high half is already clear.
         let half = self.half_of_f32(b, modified);
         let mask = b.constant_u32(0xFFFF);
-        let half = b.bitwise_and(u32_, half, mask);
         let old = inst.read(dst).and_then(|value| self.load_i32(b, value));
         let old = match old {
             Some(old) => b.bitcast(u32_, old),
@@ -529,3 +567,6 @@ impl<'a> Emitter<'a> {
         self.finish_half_field(b, inst, v, dst, field).expect("half dst")
     }
 }
+
+#[cfg(test)]
+mod tests;
