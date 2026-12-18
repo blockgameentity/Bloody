@@ -55,6 +55,34 @@ pub fn beside(hot: &Path) -> Option<PathBuf> {
     std::fs::metadata(&p).ok().filter(|m| m.len() > 0).map(|_| p)
 }
 
+/// The union of explicit runs, in input order. Refuse missing or empty sources
+/// so a typo cannot turn a warm A/B into a cold load.
+pub(crate) fn from_runs(runs: impl IntoIterator<Item = PathBuf>) -> Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut seen = HashSet::new();
+    for run in runs {
+        anyhow::ensure!(!run.as_os_str().is_empty(), "VICTORY_WARM_RUNS contains an empty path");
+        let path = run.join(FILE);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading VICTORY_WARM_RUNS source {}", path.display()))?;
+        let mut valid = false;
+        for token in text.lines().filter_map(token_of) {
+            anyhow::ensure!(
+                (token.starts_with("hot-pipeline|c|") || token.starts_with("hot-pipeline|g|"))
+                    && !crate::warm_auto::hashes_of_token(token).is_empty(),
+                "invalid pipeline token in {}: {token}", path.display()
+            );
+            valid = true;
+            if seen.insert(token.to_owned()) {
+                tokens.push(token.to_owned());
+            }
+        }
+        anyhow::ensure!(valid, "no hot pipelines in {}", path.display());
+    }
+    anyhow::ensure!(!tokens.is_empty(), "VICTORY_WARM_RUNS needs a run directory");
+    Ok(tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

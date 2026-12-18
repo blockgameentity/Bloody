@@ -5,7 +5,9 @@
 //! run's async compiles hit the driver cache instead of costing 0.5-17 s each
 //! on the title's threads. The list is the merge of the `hot-pipelines.txt` of
 //! sibling `--out` dirs and the persistent book `<cache>/hot-pipelines.txt`
-//! (updated after every run).
+//! (updated after every run). For repeated measurements of one scene, set
+//! `VICTORY_WARM_RUNS` to a platform path list of prior run directories. Both
+//! A/B sides then warm just their union. Existing cache entries stay available.
 //!
 //! Not rebuilt every run: `<pipeline cache dir>/warm-built.idx` remembers the
 //! entries already attempted, keyed by pipeline token and by the identity of
@@ -422,7 +424,16 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
     }
     let began = Instant::now();
     let book = shared.as_ref().and_then(|s| s.parent()).map(|c| c.join(crate::hot_pipelines::FILE));
-    let all = crate::report_waits::waited_first_from_book(merged_tokens(&options.out, book.as_deref()));
+    let all = match std::env::var_os("VICTORY_WARM_RUNS").filter(|s| !s.is_empty()) {
+        Some(paths) => {
+            // The shared wait list normally adds older entries. An explicit run list
+            // already gives the wanted first-use order and must stay bounded to it.
+            let selected = crate::hot_pipelines::from_runs(std::env::split_paths(&paths))?;
+            println!("warm          {} distinct pipelines selected by VICTORY_WARM_RUNS={}", selected.len(), paths.to_string_lossy());
+            selected
+        }
+        None => crate::report_waits::waited_first_from_book(merged_tokens(&options.out, book.as_deref())),
+    };
     let mut s = Summary::default();
     let Some(active) = active else {
         s.note = Some("no cache dir".into());

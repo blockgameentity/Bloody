@@ -16,6 +16,25 @@ fn os(a: &[&str]) -> Vec<std::ffi::OsString> {
 }
 
 #[test]
+fn selected_runs_are_an_ordered_union_and_bad_sources_fail() {
+    let root = tmp("selected");
+    let (a, b) = (root.join("a"), root.join("b"));
+    let read = || crate::hot_pipelines::from_runs([b.clone(), a.clone(), b.clone()]);
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::write(a.join("hot-pipelines.txt"), format!("{C1}\n{G1}\n")).unwrap();
+    assert!(read().is_err());
+    std::fs::create_dir_all(&b).unwrap();
+    for bad in ["", "not a token", "hot-pipeline|c|broken"] {
+        std::fs::write(b.join("hot-pipelines.txt"), bad).unwrap();
+        assert!(read().is_err());
+    }
+    std::fs::write(b.join("hot-pipelines.txt"), format!("{G1}\n{C2}\n{G1}\n")).unwrap();
+    assert_eq!(read().unwrap(), vec![G1, C2, C1]);
+    assert!(crate::hot_pipelines::from_runs([PathBuf::new()]).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn only_game_loading_commands_warm() {
     assert!(loads_game(&os(&["./victory", "run", "game.exe", "--execute"])));
     assert!(!loads_game(&os(&["./victory", "frames", "--for-seconds", "5"])));
