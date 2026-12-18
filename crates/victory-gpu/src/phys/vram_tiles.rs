@@ -25,7 +25,7 @@ pub(crate) mod snapshots;
 mod sync;
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use arc_swap::ArcSwap;
@@ -55,6 +55,7 @@ pub(super) struct TileState {
     pub(super) punched: AtomicBool,
     pub(super) gate: Mutex<()>,
     pub(super) snapshot_started: AtomicBool,
+    pub(super) guest_snapshots: AtomicU32,
 }
 
 pub(super) struct TileLease {

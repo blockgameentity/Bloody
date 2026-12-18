@@ -461,10 +461,10 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         return Some(true);
     }
 
-    // Any CPU read (`write=false`) on a `PROT_NONE` tile snapshots to `PROT_READ` and stays in
-    // VRAM (`snapshots::rearm` re-arms `PROT_NONE` on subsequent GPU submissions) instead of
-    // demoting hot `anon_memfd` / pool tiles back to Host RAM.
-    if prot_none && !f.write {
+    // Internal Rust reads always snapshot to `PROT_READ`; guest CPU reads snapshot once to avoid
+    // demoting one-off setup touches, while repeated guest reads after GPU rearm demote with
+    // cooldown so CPU-read-hot pages never thrash `wait_gpu` + readback.
+    if prot_none && !f.write && (ours || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
         match snapshot_tile_to_read(key, &tile) {
             Ok(_) => return Some(true),
             Err(why) => {
