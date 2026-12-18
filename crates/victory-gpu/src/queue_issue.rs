@@ -17,6 +17,9 @@ use crate::record::QueueLane;
 use crate::record::xqueue::model::{Point, Ticket};
 
 mod failed;
+mod lane_order;
+
+use lane_order::LaneOrder;
 
 /// A title submission between its call and its issue.
 pub(crate) struct Pending {
@@ -48,45 +51,8 @@ pub(crate) fn issue_released(t: Ticket<Pending>) {
     }
 }
 
-/// Per-lane FIFO submission turn: preserves strict `k -> k+1` order across
-/// `slot_wait` and `vkQueueSubmit` without holding `SUBMITTING` during `slot_wait`.
-struct LaneOrder {
-    next: AtomicU64,
-    active: parking_lot::Mutex<u64>,
-    cv: parking_lot::Condvar,
-}
-
-impl LaneOrder {
-    const fn new() -> Self {
-        Self { next: AtomicU64::new(0), active: parking_lot::Mutex::new(0), cv: parking_lot::Condvar::new() }
-    }
-
-    fn acquire(&self) -> TurnGuard<'_> {
-        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut active = self.active.lock();
-        while *active != ticket {
-            self.cv.wait(&mut active);
-        }
-        TurnGuard { order: self, ticket }
-    }
-}
-
-struct TurnGuard<'a> {
-    order: &'a LaneOrder,
-    ticket: u64,
-}
-
-impl Drop for TurnGuard<'_> {
-    fn drop(&mut self) {
-        let mut active = self.order.active.lock();
-        debug_assert_eq!(*active, self.ticket);
-        *active = self.ticket + 1;
-        self.order.cv.notify_all();
-    }
-}
-
-static GRAPHICS_ORDER: LaneOrder = LaneOrder::new();
-static COMPUTE_ORDER: LaneOrder = LaneOrder::new();
+static GRAPHICS_ORDER: LaneOrder = LaneOrder::new("graphics");
+static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
@@ -262,82 +228,4 @@ pub(crate) fn tell_fence(fence: usize, value: u64, point: Point) {
         return;
     }
     crate::fence::set_if_live(fence, value);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::LaneOrder;
-
-    #[test]
-    fn lane_order_enforces_strict_fifo_without_blocking_submitting() {
-        static ORDER: LaneOrder = LaneOrder::new();
-        static SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let entered = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let (tx0, rx0) = std::sync::mpsc::channel();
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        let e0 = entered.clone();
-        let h0 = std::thread::spawn(move || {
-            let _turn = ORDER.acquire();
-            tx0.send(()).unwrap();
-            // Simulate slot_wait without holding SUBMITTING.
-            rx1.recv().unwrap();
-            let _sub = SUBMITTING.lock();
-            e0.lock().push(0u32);
-        });
-        rx0.recv().unwrap();
-        // While h0 is waiting in slot_wait, SUBMITTING must remain immediately acquirable.
-        assert!(SUBMITTING.try_lock().is_some());
-        let e1 = entered.clone();
-        let h1 = std::thread::spawn(move || {
-            let _turn = ORDER.acquire();
-            let _sub = SUBMITTING.lock();
-            e1.lock().push(1u32);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        // h1 cannot overtake h0 even though SUBMITTING is uncontended.
-        assert!(entered.lock().is_empty());
-        tx1.send(()).unwrap();
-        h0.join().unwrap();
-        h1.join().unwrap();
-        assert_eq!(*entered.lock(), vec![0, 1]);
-    }
-
-    #[test]
-    fn lane_order_preserves_multi_thread_fifo_across_turns() {
-        static ORDER: LaneOrder = LaneOrder::new();
-        let finished = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let (first_tx, first_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        let f0 = finished.clone();
-        let h0 = std::thread::spawn(move || {
-            let _turn = ORDER.acquire();
-            first_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            f0.lock().push(0u32);
-        });
-        first_rx.recv().unwrap();
-
-        let mut queued = Vec::new();
-        for id in 1..=4u32 {
-            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-            let f = finished.clone();
-            let h = std::thread::spawn(move || {
-                ack_tx.send(()).unwrap();
-                let _turn = ORDER.acquire();
-                f.lock().push(id);
-            });
-            ack_rx.recv().unwrap();
-            // Give each thread a moment to acquire its ticket sequentially in test order.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            queued.push(h);
-        }
-
-        release_tx.send(()).unwrap();
-        h0.join().unwrap();
-        for h in queued {
-            h.join().unwrap();
-        }
-        assert_eq!(*finished.lock(), vec![0, 1, 2, 3, 4]);
-    }
 }
