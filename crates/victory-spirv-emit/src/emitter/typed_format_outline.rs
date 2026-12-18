@@ -18,7 +18,7 @@ use victory_spirv::module::Id;
 
 use super::trans::Glsl;
 use super::typed_format::Access;
-use super::typed_format_conv::{SINT, UINT};
+use super::typed_format_conv::{Parts, SINT, UINT};
 use super::view_direct::ViewBound;
 use super::Emitter;
 use crate::Error;
@@ -156,14 +156,23 @@ impl Emitter<'_> {
     }
 
     fn emit_typed_ld_fn(&mut self, b: &mut Builder, fn_id: Id, bounded: bool, d16: bool, n: usize) {
-        let (u32_, u32_4) = (self.types.u32_, self.types.u32_4);
+        let u32_4 = self.types.u32_4;
         let (function, params) = self.open_typed_fn(b, fn_id, "typed_ld", u32_4, bounded, 0);
         let (base, off, code) = (params[0], params[1], params[params.len() - 1]);
         let p = self.format_parts(b, code);
         let (aligned, shift) = self.dword_field(b, off);
-        let [w0, w1] = self.typed_words(b, base, aligned, shift, code, n);
+        let w = self.typed_words(b, base, aligned, shift, code, n);
+        let vec = self.typed_ld_vec(b, p, w, n, d16);
+        b.return_value(vec);
+        b.end_function(function);
+        self.view_bound = None;
+    }
+
+    /// The generic converting body of `typed_ld`: one `typed_dec` call per named channel.
+    pub(super) fn typed_ld_generic(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], n: usize, d16: bool) -> Id {
+        let (u32_, u32_4) = (self.types.u32_, self.types.u32_4);
         let zero = b.constant_u32(0);
-        let vals: Vec<Id> = (0..n).map(|k| self.call_typed_dec(b, k, code, [w0, w1])).collect();
+        let vals: Vec<Id> = (0..n).map(|k| self.call_typed_dec(b, k, p.code, w)).collect();
         let mut out = vec![zero; 4];
         if !d16 {
             out[..n].copy_from_slice(&vals);
@@ -184,10 +193,7 @@ impl Emitter<'_> {
                 out[j] = b.select(u32_, is_int, ints, halves);
             }
         }
-        let vec = b.composite_construct(u32_4, &out);
-        b.return_value(vec);
-        b.end_function(function);
-        self.view_bound = None;
+        b.composite_construct(u32_4, &out)
     }
 
     fn emit_typed_st_fn(&mut self, b: &mut Builder, fn_id: Id, bounded: bool, d16: bool, n: usize) {

@@ -19,6 +19,7 @@
 //! mask the word with [`strip`] so the code never scales an index.
 
 mod narrow;
+pub(super) mod r8_load;
 pub(super) mod r8_store;
 
 use std::cell::Cell;
