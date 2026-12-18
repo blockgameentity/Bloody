@@ -223,3 +223,68 @@ fn masked_retry_excludes_inactive_lanes_only_for_private_loop_state() {
     words[2] = 0xBEFE_0400; // the loop changes EXEC
     assert!(!seeds::masked_repeat(&build(&words, true), 1));
 }
+
+/// Whether the retry loop's back edge (block 1) is a subset of the lanes `s_and_saveexec` left
+/// active. `None`: the plan did not keep a plain lane branch there, nothing to characterize.
+fn back_edge_stays_in_active_lanes(words: &[u32]) -> Option<bool> {
+    let p = build(words, true);
+    let mut s = structure(&p).ok()?;
+    let LaneExit::Branch { when, taken: 1, .. } = s.exits[1] else { return None };
+    let active = *s.masks.get(&p.blocks[0].insts[1].write(Reg::S(EXEC))?)?;
+    (when != Bool::FALSE).then(|| s.bools.implies(when, active))
+}
+
+/// Characterization, not a fix: `masked_repeat` (inactive-lane gating of the back edge) accepts only
+/// `VCC = EXEC & !cond` (`s_andn2`). `s_and_b64 vcc, exec, vcc` ends the same loop shape with the
+/// opposite polarity under the same fixed EXEC, but is not gated today.
+#[test]
+fn masked_retry_gating_is_limited_to_andn2_not_s_and() {
+    let words = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0x7D84_0081, // loop: v_cmp_eq_u32 vcc, 1, v0
+        0x87EA_6A7E, // s_and_b64 vcc, exec, vcc
+        0xBF86_FFFD, // s_cbranch_vccz loop
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        S_ENDPGM,
+    ];
+    let p = build(&words, true);
+    assert!(matches!(p.blocks[1].exit, ir::Exit::Branch { taken: 1, .. }));
+    assert!(!seeds::masked_repeat(&p, 1));
+    // Where the lane plan keeps the branch, inactive lanes are not excluded from the retry.
+    if let Some(inside) = back_edge_stays_in_active_lanes(&words) {
+        assert!(!inside);
+    }
+    // The existing andn2 form, same prologue and epilogue, is gated.
+    let mut gated = words;
+    gated[3] = 0x8AEA_6A7E; // s_andn2_b64 vcc, exec, vcc
+    assert!(seeds::masked_repeat(&build(&gated, true), 1));
+    if let Some(inside) = back_edge_stays_in_active_lanes(&gated) {
+        assert!(inside);
+    }
+}
+
+/// Characterization: a bare `v_cmp` into VCC directly before `s_cbranch_vccz` (no `s_and`/`s_andn2`)
+/// is not gated either. Its VCC mask is already `exec & compare` in the lane model, so the same
+/// gating would be sound there under fixed EXEC, but it is a separate, unproven pattern.
+#[test]
+fn masked_retry_gating_ignores_a_bare_compare_into_vcc() {
+    let words = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0x7D84_0081, // loop: v_cmp_eq_u32 vcc, 1, v0
+        0xBF86_FFFE, // s_cbranch_vccz loop
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        S_ENDPGM,
+    ];
+    let p = build(&words, true);
+    assert!(matches!(p.blocks[1].exit, ir::Exit::Branch { taken: 1, .. }));
+    assert!(!seeds::masked_repeat(&p, 1));
+    if let Some(inside) = back_edge_stays_in_active_lanes(&words) {
+        assert!(!inside);
+    }
+    // `v_cmpx` rewrites EXEC inside the loop: out of scope for any gating.
+    let mut cmpx = words;
+    cmpx[2] = 0x7DA4_0081; // v_cmpx_eq_u32 exec, 1, v0
+    assert!(!seeds::masked_repeat(&build(&cmpx, true), 1));
+}
