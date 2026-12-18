@@ -26,8 +26,8 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         None => out.push(format!("lit-world     no passes.md in {} (nor capture/, at-*/)", dir.display())),
     }
     let log = newest_log(dir);
-    if let Some(line) = log.as_deref().and_then(recount_gpu) {
-        out.push(line);
+    if let Some(path) = log.as_deref() {
+        recount_trace(path, &mut out);
     }
     if let Some(times) = log.as_deref().and_then(crate::shader_times::Times::load) {
         out.extend(times.lines(5));
@@ -58,11 +58,15 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
 /// Recount archived GPU windows without interpolating the five-second CPU
 /// samples. Old reports may only have rounded durations. Keep the scope
 /// explicit and omit partial windows at either end of the present trace.
-fn recount_gpu(log: &Path) -> Option<String> {
+fn recount_trace(log: &Path, out: &mut Vec<String>) -> Option<()> {
     let suffix = log.file_stem()?.to_str()?.strip_prefix("run-")?;
     let timeline = std::fs::read_to_string(log.with_file_name(format!("queue-timeline-{suffix}.txt"))).ok()?;
+    if let Some(pacing) = crate::perf::Pacing::from_trace(&timeline) {
+        out.push(pacing.line());
+    }
     let text = std::fs::read_to_string(log).ok()?;
-    recount(&timeline, &text)
+    out.extend(recount(&timeline, &text));
+    Some(())
 }
 
 fn recount(timeline: &str, log: &str) -> Option<String> {

@@ -40,6 +40,7 @@ pub struct ThreadCost {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Perf {
+    pub pacing: Option<Pacing>,
     pub fps_p50: Option<f64>,
     pub fps_low1: Option<f64>,
     pub frame_p99_ms: Option<f64>,
@@ -85,6 +86,9 @@ struct Counts {
     presents: Vec<f64>,
 }
 
+mod pacing;
+pub use pacing::Pacing;
+
 pub(crate) fn present_times(timeline: &str) -> Vec<f64> {
     let mut presents: Vec<_> = timeline.lines().filter_map(|line| {
         let t = line.strip_prefix("P ")?.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
@@ -117,7 +121,7 @@ pub fn compute(i: &Inputs) -> Perf {
 }
 
 pub fn with_timeline(i: &Inputs, timeline: &str) -> Perf {
-    let mut p = Perf { ran_s: i.ran_s, ..Perf::default() };
+    let mut p = Perf { ran_s: i.ran_s, pacing: Pacing::from_trace(timeline), ..Perf::default() };
     if let Some(w) = i.window {
         let (d50, d99) = (w.get("duration_p50_ms"), w.get("duration_p99_ms"));
         p.fps_p50 = (d50 > 0.0).then(|| 1000.0 / d50);
@@ -315,6 +319,9 @@ impl Perf {
             opt(self.frames, 0),
             self.ran_s
         ));
+        if let Some(pacing) = &self.pacing {
+            out.push(pacing.line());
+        }
         if self.lit_polled {
             out.push(match &self.first_lit {
                 Some(h) => format!("perf lit      first lit frame at {:.1} s (frame {}, lit HDR {:.1}%)", h.secs, h.frame.map_or("?".to_owned(), |f| f.to_string()), h.lit_pct),
@@ -385,7 +392,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{}}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -401,7 +408,8 @@ impl Perf {
             threads.join(","),
             pipes.join(","),
             self.budget.as_ref().map_or("null".to_owned(), |b| b.json()),
-            self.queue.as_ref().map_or("null".to_owned(), |q| q.json())
+            self.queue.as_ref().map_or("null".to_owned(), |q| q.json()),
+            self.pacing.as_ref().map(Pacing::json).unwrap_or_default()
         )
     }
 }
