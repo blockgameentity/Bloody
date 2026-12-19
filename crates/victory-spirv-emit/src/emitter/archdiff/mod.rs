@@ -30,6 +30,7 @@ mod wg;
 mod wg_ab;
 mod tests_wg;
 mod tests_ped_hex;
+mod tests_smh_mask;
 mod tests_wg_fold;
 #[cfg(test)]
 mod tests_wg_fold_subgroup;
