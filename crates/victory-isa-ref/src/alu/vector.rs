@@ -449,7 +449,7 @@ fn compare(op: Op, operands: &Operands, out: &mut Outputs) {
             continue;
         }
         let hit = if wide {
-            predicate_u64(op, operands.qword(0), operands.qword(1))
+            predicate_u64(op, operands.qword_at(0, lane), operands.qword_at(1, lane))
         } else {
             let (x, y) = (operands.sources[0].lane(lane), operands.sources[1].lane(lane));
             let (x, y) = if operands.flushes_f32_inputs() && compares_f32(op) {
