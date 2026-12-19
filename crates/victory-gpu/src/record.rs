@@ -36,6 +36,7 @@ mod adapt;
 mod banks;
 mod crumbs;
 mod crumbs_peek;
+mod exec_phase;
 mod hang;
 mod hang_list;
 pub mod inflight;
@@ -535,10 +536,12 @@ impl Recorder {
         // slots of the bank together for parallel recording (`banks`; with one
         // bank, slots `0..n` and the submission before this one). Before a
         // widening too, which moves the banks.
+        let mut laps = exec_phase::Laps::start(value);
         let max_used = self.next_wait_value(n);
         if max_used != 0 {
             self.wait(max_used)?;
         }
+        laps.lap(exec_phase::Phase::BankWait);
         self.note_record_start(is_compute);
         self.ensure_slots(n)?;
         let range = self.next_range(n);
@@ -629,6 +632,7 @@ impl Recorder {
                     })?;
             }
         }
+        laps.lap(exec_phase::Phase::Record);
         crate::phys::vram_tiles::seam_flush_before_submit();
         crate::list::heap_roots::flush_urgent();
         let sparse_wait = victory_vulkan::sparse_window::flush_for_submit(self.ring.device());
@@ -639,6 +643,7 @@ impl Recorder {
         } else {
             waits
         };
+        laps.lap(exec_phase::Phase::PreSubmit);
         if let Err(e) = self.ring.submit_with_waits(
             &self.slots_scratch[range.clone()],
             &self.timeline,
@@ -654,6 +659,7 @@ impl Recorder {
             }
             return Err(e);
         }
+        laps.lap(exec_phase::Phase::Submit);
         // Only a submitted value names a slot: marked before the submit, a
         // failed record or submit left a value nothing will signal, and the
         // next submission waited on it forever, holding the queue.

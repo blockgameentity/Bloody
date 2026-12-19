@@ -148,8 +148,33 @@ pub(crate) fn timed() -> &'static [f64] {
     })
 }
 
+/// The next `VICTORY_DUMP_AT=t:..` time not yet dumped (an index into [`timed`]).
+static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Seconds before a timed dump from which submissions are recorded for it (`VICTORY_DUMP_AT_LEAD_S`, default 8; `0` = always).
+fn lead_s() -> f64 {
+    static L: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *L.get_or_init(|| env_f("VICTORY_DUMP_AT_LEAD_S", 8.0))
+}
+
+/// [`timed_window_open`] for a clock reading: a dump at `at[next]` is no more than `lead` s away (or past).
+pub(crate) fn window_open_for(now: f64, at: &[f64], next: usize, lead: f64) -> bool {
+    lead <= 0.0 || at.get(next).is_some_and(|&due| now + lead >= due)
+}
+
+/// Whether a submission is recorded into the frame dump now. `--dump-at 60,90` sets `VICTORY_PASS_TARGETS`, and every
+/// submission of the whole run was then walked on the issue path before the lane turn (w131-w134 plain sides: 0.8-1.1 ms mean,
+/// 15 ms for 5 % of submissions, ~16 ms/frame, half of the "prep before the turn" idle); only the frames next to a dump time
+/// need it. Always true without a `t:` list (`settled`, `world`, `VICTORY_FRAME_DUMP`, a bare `VICTORY_PASS_TARGETS=1`).
+pub(crate) fn timed_window_open() -> bool {
+    let at = timed();
+    if at.is_empty() {
+        return true;
+    }
+    since_first_present().is_some_and(|now| window_open_for(now, at, NEXT.load(Ordering::Relaxed), lead_s()))
+}
+
 fn on_present_timed(frame: u64, shown: Option<usize>, movie: bool) {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let at = timed();
     let i = NEXT.load(Ordering::Relaxed);
     let now = start().elapsed().as_secs_f64();
@@ -238,6 +263,22 @@ mod tests {
 
     fn s(at_s: f64, queued: u64, nulls: u64, work: u64) -> Sample {
         Sample { at_s, queued, pending_binds: 0, null_binds: nulls, work }
+    }
+
+    #[test]
+    fn a_timed_dump_records_submissions_only_in_its_lead_window() {
+        let at = [60.0, 90.0];
+        // 8 s of lead: frames before 52 s are not walked, those up to the dump and past it (a movie frame
+        // deferring it) are; once the first dump is done the window is the next one.
+        assert!(!window_open_for(10.0, &at, 0, 8.0));
+        assert!(!window_open_for(51.9, &at, 0, 8.0));
+        assert!(window_open_for(52.0, &at, 0, 8.0));
+        assert!(window_open_for(75.0, &at, 0, 8.0), "still due: the dump has not happened");
+        assert!(!window_open_for(75.0, &at, 1, 8.0));
+        assert!(window_open_for(83.0, &at, 1, 8.0));
+        assert!(!window_open_for(200.0, &at, 2, 8.0), "no dump left");
+        // `VICTORY_DUMP_AT_LEAD_S=0` is the old behaviour: always.
+        assert!(window_open_for(10.0, &at, 0, 0.0) && window_open_for(200.0, &at, 2, 0.0));
     }
 
     #[test]

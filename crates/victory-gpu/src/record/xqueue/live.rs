@@ -352,6 +352,17 @@ pub fn passed(gate: u64) -> bool {
     gate == 0 || OLDEST.load(Relaxed) > gate
 }
 
+/// The oldest backlog epoch not yet issued (`u64::MAX` = none): it moves up as the backlog is issued, so a
+/// waiter for [`passed`] can tell a backlog that drains from one that stands still behind a hold.
+pub fn oldest() -> u64 {
+    OLDEST.load(Relaxed)
+}
+
+/// Title-queue holds open now (a queue held behind a `Wait` whose fence has not moved).
+pub fn holding() -> u64 {
+    HOLDING.load(Relaxed)
+}
+
 /// The counters (`xqueue.*` in `counters-*.json`).
 pub fn counts() -> Vec<(&'static str, u64)> {
     let s = *STATS.lock();

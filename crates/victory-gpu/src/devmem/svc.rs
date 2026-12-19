@@ -167,6 +167,7 @@ fn watcher() {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    super::backlog::counts(out);
     out.push(("devmem.svc.threads".into(), servers() as u64));
     out.push(("devmem.svc.answers".into(), ANSWERS.load(Relaxed)));
     out.push(("devmem.svc.slow_answers".into(), SLOW.load(Relaxed)));
