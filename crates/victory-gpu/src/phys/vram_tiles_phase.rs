@@ -39,7 +39,7 @@ macro_rules! cells {
 cells!(
     SCAN_WALL, SCAN_CPU, MAKE_WALL, MAKE_CPU, PROTECT_WALL, PROTECT_CPU, UPLOAD_WALL, UPLOAD_CPU,
     BIND_WALL, BIND_CPU, BUDGET_WALL, BUDGET_CPU, HELD_SUM, HELD_MAX, HELD_COUNT, PUNCH_WALL, PUNCH_CPU, REG_WAIT_WALL, MAKE_WAIT_WALL, BATCHES,
-    TILES_MADE, PROTECT_CALLS, PROTECT_FALLBACKS, PUBLISH_SKIPPED,
+    TILES_MADE, PROTECT_CALLS, PROTECT_FALLBACKS, PUBLISH_SKIPPED, UPLOAD_SEEK_US, UPLOAD_MAP_US, UPLOAD_SUBMIT_US,
 );
 
 /// A timed stretch: wall and thread CPU added to two counters on [`Self::end`].
@@ -179,6 +179,7 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("make_wall_us", &MAKE_WALL), ("make_cpu_us", &MAKE_CPU),
         ("protect_wall_us", &PROTECT_WALL), ("protect_cpu_us", &PROTECT_CPU),
         ("upload_wall_us", &UPLOAD_WALL), ("upload_cpu_us", &UPLOAD_CPU),
+        ("upload_seek_us", &UPLOAD_SEEK_US), ("upload_map_us", &UPLOAD_MAP_US), ("upload_submit_us", &UPLOAD_SUBMIT_US),
         ("bind_wall_us", &BIND_WALL), ("bind_cpu_us", &BIND_CPU),
         ("punch_wall_us", &PUNCH_WALL), ("punch_cpu_us", &PUNCH_CPU),
         ("budget_wall_us", &BUDGET_WALL), ("budget_cpu_us", &BUDGET_CPU),
