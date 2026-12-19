@@ -30,6 +30,7 @@ fn whole_now(start: u64, len: u64) -> bool {
 /// CPU-hot boundary page as host memory (`VICTORY_VRAM_TILES_HOSTBIND`); if still mixed (e.g. a cooling
 /// interior page), demote overlapping tiles with cooldown.
 pub(crate) fn keep_whole(start: u64, len: u64) {
+    super::super::vram_shadow::check_view(start, len);
     if !whole_views() || len == 0 || len > MAX_ENSURE_SPAN || LIVE.load(Relaxed) == 0 {
         return;
     }

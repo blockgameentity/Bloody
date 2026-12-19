@@ -90,6 +90,9 @@ pub(super) fn stack_frames(rsp: u64) -> String {
 
 /// The parked fault at `addr` (`devmem::trap`). `None`: not pool memory, ask the executor.
 pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
+    if let Some(res) = super::vram_shadow::on_fault(addr, held, f) {
+        return Some(res);
+    }
     if super::vram_tiles::enabled()
         && let Some(res) = super::vram_tiles::on_fault(addr, held, f)
     {

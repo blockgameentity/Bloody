@@ -1,0 +1,266 @@
+//! A byte-level reference model of the shadow protocol: one title range, a host copy, a shadow copy,
+//! a queue of GPU stores recorded with the placement the recorder saw, and CPU accesses. It runs the
+//! same decision functions as the lifecycle (`plan.rs`, `table.rs`, `coherence.rs`) and checks the
+//! only property that matters: every read, by either side, returns the last value stored, in program
+//! order. The tests are the proof on the CPU; `tests_hazard` shows what the rule "create only with the
+//! GPU idle" is for.
+
+use super::coherence::{Cause, State, demotion, edges_changed, may_create, poison_bytes, readback_bytes};
+use super::plan::{Cover, Plan};
+
+pub(super) const BASE: u64 = 0x7000_0000;
+pub(super) const N: usize = 0x40000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Where {
+    Host,
+    /// The shadow of this generation (a store that executes after the shadow went home is lost).
+    Shadow(u32),
+}
+
+struct Cmd {
+    placed: Where,
+    at: usize,
+    bytes: Vec<u8>,
+}
+
+struct Sh {
+    plan: Plan,
+    generation: u32,
+    state: State,
+    dev: Vec<u8>,
+    /// `(offset in range, host bytes at creation)` per edge.
+    edges: Vec<(usize, Vec<u8>)>,
+}
+
+pub(super) struct World {
+    pub host: Vec<u8>,
+    sh: Option<Sh>,
+    queue: Vec<Cmd>,
+    /// The value every read must return.
+    pub truth: Vec<u8>,
+    banned: Vec<(u64, u64)>,
+    generation: u32,
+    pub faults: u32,
+    pub demotions: Vec<Cause>,
+}
+
+fn off(a: u64) -> usize {
+    (a - BASE) as usize
+}
+
+impl World {
+    pub(super) fn new() -> World {
+        let host: Vec<u8> = (0..N).map(|i| (i * 7 + 3) as u8).collect();
+        World { truth: host.clone(), host, sh: None, queue: Vec::new(), banned: Vec::new(), generation: 0, faults: 0, demotions: Vec::new() }
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.sh.as_ref().is_some_and(|s| s.state == State::Live)
+    }
+
+    /// `wait_gpu`: every recorded store runs, in order.
+    pub(super) fn execute_all(&mut self) {
+        for c in std::mem::take(&mut self.queue) {
+            match c.placed {
+                Where::Host => self.host[c.at..c.at + c.bytes.len()].copy_from_slice(&c.bytes),
+                Where::Shadow(g) => {
+                    if let Some(s) = self.sh.as_mut().filter(|s| s.generation == g) {
+                        let o = c.at + BASE as usize - s.plan.start as usize;
+                        s.dev[o..o + c.bytes.len()].copy_from_slice(&c.bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Creates a shadow over `[start, start+len)`. `force`: skip the idle check (the hazard test).
+    pub(super) fn create(&mut self, start: u64, len: u64, force: bool) -> bool {
+        let Ok(plan) = Plan::of(start, len, 4096, N as u64, 1) else { return false };
+        let banned = self.banned.iter().any(|&(s, e)| s < plan.end && plan.start < e);
+        if !(force || may_create(self.queue.is_empty(), banned, self.sh.is_some())) {
+            return false;
+        }
+        self.generation += 1;
+        let dev = self.host[off(plan.start)..off(plan.end)].to_vec();
+        // The edge bytes are the shadow's now: the host copy is poisoned, so a CPU store of any value
+        // (a memset of zeros over zeros included) differs from it at the next check.
+        let edges = plan
+            .edges()
+            .iter()
+            .map(|&(s, l)| {
+                let poison = poison_bytes(l as usize);
+                self.host[off(s)..off(s) + l as usize].copy_from_slice(&poison);
+                ((s - plan.start) as usize, poison)
+            })
+            .collect();
+        self.sh = Some(Sh { plan, generation: self.generation, state: State::Live, dev, edges });
+        true
+    }
+
+    /// Where the recorder's address resolution sends `[address, address+len)`.
+    pub(super) fn resolve(&mut self, address: u64, len: u64) -> Where {
+        let Some(s) = &self.sh else { return Where::Host };
+        match s.plan.cover(address, len) {
+            Cover::Outside => Where::Host,
+            Cover::Inside if s.state == State::Live => Where::Shadow(s.generation),
+            Cover::Inside => Where::Host,
+            Cover::Straddles => {
+                self.demote(Cause::Straddle);
+                Where::Host
+            }
+        }
+    }
+
+    pub(super) fn gpu_write(&mut self, address: u64, bytes: &[u8]) {
+        let placed = self.resolve(address, bytes.len() as u64);
+        let at = off(address);
+        self.truth[at..at + bytes.len()].copy_from_slice(bytes);
+        self.queue.push(Cmd { placed, at, bytes: bytes.to_vec() });
+    }
+
+    /// A GPU load after everything recorded so far has run.
+    pub(super) fn gpu_read(&mut self, address: u64, len: usize) -> Vec<u8> {
+        let placed = self.resolve(address, len as u64);
+        self.execute_all();
+        let at = off(address);
+        match placed {
+            Where::Host => self.host[at..at + len].to_vec(),
+            Where::Shadow(_) => {
+                let s = self.sh.as_ref().expect("a live shadow");
+                let o = at + BASE as usize - s.plan.start as usize;
+                s.dev[o..o + len].to_vec()
+            }
+        }
+    }
+
+    fn touches_trap(&self, address: u64, len: usize) -> bool {
+        self.sh.as_ref().is_some_and(|s| s.state == State::Live && s.plan.lo < address + len as u64 && address < s.plan.hi)
+    }
+
+    /// A CPU store (the title's, after its own fence: the GPU work recorded so far has run).
+    pub(super) fn cpu_write(&mut self, address: u64, bytes: &[u8]) {
+        self.execute_all();
+        if self.touches_trap(address, bytes.len()) {
+            self.faults += 1;
+            self.demote(Cause::Cpu { write: true, ours: false });
+        }
+        let at = off(address);
+        self.host[at..at + bytes.len()].copy_from_slice(bytes);
+        self.truth[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// True while a live shadow keeps part of `[address, address+len)` on an untrapped edge: a CPU read
+    /// there returns the poison, the documented hole (nothing can trap a read of less than a page).
+    pub(super) fn reads_edge(&self, address: u64, len: usize) -> bool {
+        self.sh.as_ref().is_some_and(|s| {
+            s.state == State::Live && s.plan.edges().iter().any(|&(a, l)| a < address + len as u64 && address < a + l)
+        })
+    }
+
+    pub(super) fn cpu_read(&mut self, address: u64, len: usize) -> Vec<u8> {
+        self.execute_all();
+        if self.touches_trap(address, len) {
+            self.faults += 1;
+            self.demote(Cause::Cpu { write: false, ours: false });
+        }
+        let at = off(address);
+        self.host[at..at + len].to_vec()
+    }
+
+    /// Our writer of title bytes through the backing (DirectStorage): host and shadow both get them.
+    pub(super) fn backing_write(&mut self, address: u64, bytes: &[u8]) {
+        self.execute_all();
+        self.tick(); // a CPU store on an edge is noticed before the loader's bytes land
+        let at = off(address);
+        self.host[at..at + bytes.len()].copy_from_slice(bytes);
+        self.truth[at..at + bytes.len()].copy_from_slice(bytes);
+        if let Some(s) = self.sh.as_mut().filter(|s| s.state == State::Live) {
+            for (i, &b) in bytes.iter().enumerate() {
+                let a = address + i as u64;
+                if s.plan.start <= a && a < s.plan.end {
+                    s.dev[(a - s.plan.start) as usize] = b;
+                }
+            }
+            // Bytes the loader put on an edge are the truth in both copies: the baseline follows.
+            let base = off(s.plan.start);
+            for (o, baseline) in s.edges.iter_mut() {
+                let n = baseline.len();
+                baseline.copy_from_slice(&self.host[base + *o..base + *o + n]);
+            }
+        }
+    }
+
+    /// The once-a-second edge check.
+    pub(super) fn tick(&mut self) {
+        let Some(s) = self.sh.as_ref().filter(|s| s.state == State::Live) else { return };
+        let changed = s.edges.iter().any(|(o, base)| {
+            let at = off(s.plan.start) + o;
+            edges_changed(base, &self.host[at..at + base.len()])
+        });
+        if changed {
+            self.demote(Cause::EdgeWrite);
+        }
+    }
+
+    /// The title mapped other pages over the range: the shadow is dropped without a copy.
+    pub(super) fn remap(&mut self) {
+        let range = self.sh.as_ref().map(|s| (off(s.plan.start), off(s.plan.end)));
+        self.demote(Cause::Remap);
+        // The pages now there hold whatever they hold (never our poison, never the old bytes).
+        if let Some((a, b)) = range {
+            for i in a..b {
+                self.host[i] ^= 0x55;
+                self.truth[i] = self.host[i];
+            }
+        }
+    }
+
+    pub(super) fn demote(&mut self, cause: Cause) {
+        let Some(mut s) = self.sh.take() else { return };
+        self.demotions.push(cause);
+        let d = demotion(cause);
+        s.state = State::Demoting;
+        // The window is retracted (new records go host), then the GPU is waited for.
+        self.sh = Some(s);
+        self.execute_all();
+        let s = self.sh.take().expect("just put back");
+        if d.readback {
+            let edges: Vec<(usize, &[u8], &[u8])> = s
+                .edges
+                .iter()
+                .map(|(o, base)| {
+                    let at = off(s.plan.start) + o;
+                    (*o, base.as_slice(), &self.host[at..at + base.len()])
+                })
+                .collect();
+            let bytes = readback_bytes(&s.dev, d.keep_cpu_edges, &edges);
+            let at = off(s.plan.start);
+            // Interior only: the edges' host bytes are the CPU's, and the shadow's changed edge
+            // bytes were already kept by `readback_bytes`.
+            self.host[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        if d.ban {
+            self.banned.push((s.plan.start, s.plan.end));
+        }
+    }
+
+    /// Every byte of host (after a demotion) and shadow (while live) agrees with the truth.
+    pub(super) fn assert_coherent(&mut self, ctx: &str) {
+        self.execute_all();
+        let diff = |what: &str, got: &[u8], want: &[u8], base: usize| {
+            if let Some(i) = got.iter().zip(want).position(|(g, w)| g != w) {
+                panic!("{ctx}: {what} differs at {:#x}: {:#x}, the truth is {:#x}", BASE as usize + base + i, got[i], want[i]);
+            }
+        };
+        match &self.sh {
+            None => diff("host (no shadow)", &self.host, &self.truth, 0),
+            Some(s) => {
+                let (a, b) = (off(s.plan.start), off(s.plan.end));
+                diff("shadow", &s.dev, &self.truth[a..b], a);
+                diff("host before the range", &self.host[..a], &self.truth[..a], 0);
+                diff("host after the range", &self.host[b..], &self.truth[b..], b);
+            }
+        }
+    }
+}

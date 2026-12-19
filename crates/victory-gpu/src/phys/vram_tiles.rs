@@ -47,6 +47,7 @@ mod stamp;
 pub(crate) mod coherent;
 #[path = "vram_tiles_walk.rs"]
 mod walk;
+pub(crate) use cause::range_excluded;
 pub(crate) use whole::keep_whole;
 use whole::mixed;
 pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, stamp_device_address, stamp_device_span};

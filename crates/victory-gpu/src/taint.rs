@@ -357,13 +357,23 @@ pub(crate) fn on_dispatch(list: usize) {
         w(&r.uav_placed);
         w(&extra_compute_uavs(list));
     }
-    if crate::phys::vram_tiles::written::tracking() {
+    let shadows = crate::phys::vram_shadow::enabled();
+    let tracking = crate::phys::vram_tiles::written::tracking();
+    if tracking || shadows {
         let r = roots(list);
         let extra = extra_compute_uavs(list);
-        let w = crate::phys::vram_tiles::written::note;
-        let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(&extra);
-        if demoted != 0 {
-            crate::list::roots::refresh_compute_roots(list as crate::object::This);
+        if shadows {
+            // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
+            for ranges in [&r.uav, &r.uav_placed, &extra] {
+                crate::phys::vram_shadow::note_ranges(ranges);
+            }
+        }
+        if tracking {
+            let w = crate::phys::vram_tiles::written::note;
+            let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(&extra);
+            if demoted != 0 {
+                crate::list::roots::refresh_compute_roots(list as crate::object::This);
+            }
         }
     }
     if !enabled() {
