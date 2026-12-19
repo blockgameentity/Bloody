@@ -20,6 +20,9 @@ const WINDOW: Duration = Duration::from_secs(5);
 
 /// Pipelines listed per window; `VICTORY_GPU_TIME_TOP=<n>` changes it (40 covers the world's tail).
 fn top_n() -> usize {
+    if crate::gpu_time_all::enabled() {
+        return usize::MAX;
+    }
     std::env::var("VICTORY_GPU_TIME_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(40)
 }
 
@@ -117,9 +120,13 @@ struct Window {
     began: Instant,
     by_pipeline: HashMap<u64, (f64, u64)>,
     overflow: u64,
+    /// Every interval of the window by length ([`crate::gpu_time_all`]).
+    hist: crate::gpu_time_all::Hist,
+    index: u64,
 }
 
 static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
+static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
@@ -132,6 +139,8 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
         began: Instant::now(),
         by_pipeline: HashMap::new(),
         overflow: 0,
+        hist: Default::default(),
+        index: WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     });
     let mut timed_ms = 0.0;
     for (label, ms) in intervals {
@@ -139,6 +148,7 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
         let entry = window.by_pipeline.entry(label).or_default();
         entry.0 += ms;
         entry.1 += 1;
+        window.hist.add(ms);
     }
     window.overflow += pool.overflow();
     let done = if window.began.elapsed() >= WINDOW { guard.take() } else { None };
@@ -158,15 +168,41 @@ fn log(window: &Window) {
     busiest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let mut top = String::new();
     let shown = top_n();
+    let intervals: u64 = window.hist.0.iter().map(|c| c.0).sum();
+    tracing::info!(
+        window_s = format_args!("{secs:.6}"),
+        pipelines = window.by_pipeline.len(),
+        intervals,
+        hist = %window.hist.cells(),
+        "GPU time intervals:"
+    );
+    if crate::gpu_time_all::enabled() {
+        let rows: Vec<(String, f64, u64)> = busiest
+            .iter()
+            .map(|&(&label, &(ms, n))| {
+                let mut text = String::new();
+                match label {
+                    timestamps::START => text.push_str("(before the first bind / after the last)"),
+                    timestamps::GROUP => text.push_str("(tail group)"),
+                    0 => text.push_str("(no pipeline bound)"),
+                    _ => crate::frame_dump::write_label(&mut text, label),
+                }
+                (text, ms, n)
+            })
+            .collect();
+        crate::gpu_time_all::append(window.index, secs, &rows);
+    }
     if let Some(n) = crate::frame_dump::views_top::asked() {
         let labels = busiest.iter().take(n).filter_map(|(raw, _)| crate::frame_dump::pipeline_label(**raw));
         crate::frame_dump::views_top::publish(labels, n);
     }
+    retune_hot(window.index, &busiest);
     for (&label, &(ms, n)) in busiest.into_iter().take(shown) {
         use std::fmt::Write;
         let _ = write!(top, "\n    {ms:9.1} ms {:5.1}% x{n:<6} ", 100.0 * ms / total.max(1e-9));
         match label {
             timestamps::START => top.push_str("(before the first bind / after the last)"),
+            timestamps::GROUP => top.push_str("(tail group: binds outside the hot set share one mark, VICTORY_GPU_TS_HOT)"),
             0 => top.push_str("(no pipeline bound)"),
             _ => crate::frame_dump::write_label(&mut top, label),
         }
@@ -178,4 +214,24 @@ fn log(window: &Window) {
         unmarked_binds = window.overflow,
         "GPU time by pipeline:{top}"
     );
+}
+
+/// Every this many windows one runs unfolded, so a pipeline that became heavy (the world after the
+/// loading screen) is seen and joins the hot set (`VICTORY_GPU_TS_HOT_REFRESH`, default 4).
+fn refresh_every() -> u64 {
+    std::env::var("VICTORY_GPU_TS_HOT_REFRESH").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(2)
+}
+
+/// `VICTORY_GPU_TS_HOT=<n>`: sets which pipelines the next window marks on their own.
+fn retune_hot(index: u64, busiest: &[(&u64, &(f64, u64))]) {
+    let n = timestamps::hot_top();
+    if n == 0 {
+        return;
+    }
+    if (index + 1) % refresh_every() == 0 {
+        timestamps::clear_hot();
+        return;
+    }
+    let skip = |l: u64| matches!(l, timestamps::START | timestamps::GROUP | 0);
+    timestamps::set_hot(busiest.iter().map(|(l, _)| **l).filter(|l| !skip(*l)).take(n));
 }

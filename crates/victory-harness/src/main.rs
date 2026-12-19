@@ -68,6 +68,7 @@ mod tax_spirv;
 mod perf;
 mod perf_frame;
 mod perf_log;
+mod perf_tail;
 mod perf_world;
 mod queue_timeline;
 mod thread_cpu;

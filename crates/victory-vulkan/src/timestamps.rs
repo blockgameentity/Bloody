@@ -21,6 +21,49 @@ pub const POOL_SLOTS: u32 = 2048;
 /// The label of the interval before the buffer's first bind.
 pub const START: u64 = u64::MAX - 1;
 
+/// The label of an interval that holds consecutive binds of pipelines outside the hot set
+/// (`VICTORY_GPU_TS_HOT`): they share one mark, so the profiler adds a drain per hot/tail transition
+/// instead of one per bind.
+pub const GROUP: u64 = u64::MAX - 2;
+
+/// `VICTORY_GPU_TS_HOT=<n>` (0 = off, the default): after the first window only the `n` busiest pipelines
+/// of the previous windows get a mark of their own; runs of other binds are one `GROUP` interval. Every
+/// mark is a full `ALL_COMMANDS` drain, so this removes most of the profiler's own drains
+/// (`report.txt` `timestamp marks N/frame`, and `perf tail`'s marks/frame) while the heavy kernels keep
+/// their exact times; the tail is measured as one lump, and its size is the question.
+pub fn hot_top() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_GPU_TS_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+static HOT: parking_lot::RwLock<Option<std::collections::HashSet<u64>>> = parking_lot::RwLock::new(None);
+
+/// Replaces the hot set (the busiest labels of the window just logged).
+pub fn set_hot(labels: impl IntoIterator<Item = u64>) {
+    *HOT.write() = Some(labels.into_iter().collect());
+}
+
+/// Back to marking every bind (the next window is a full-resolution one).
+pub fn clear_hot() {
+    *HOT.write() = None;
+}
+
+/// The label a mark is written with: itself, or [`GROUP`] when the hot set is known and does not hold it.
+/// [`START`] and the first window (no set yet) always keep their own label.
+pub fn folded(label: u64) -> u64 {
+    if hot_top() == 0 {
+        return label;
+    }
+    fold_with(HOT.read().as_ref(), label, true)
+}
+
+fn fold_with(hot: Option<&std::collections::HashSet<u64>>, label: u64, on: bool) -> u64 {
+    match hot {
+        Some(set) if on && label != START && !set.contains(&label) => GROUP,
+        _ => label,
+    }
+}
+
 /// Whether GPU timestamps are enabled (`VICTORY_GPU_TIMESTAMPS=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -116,6 +159,7 @@ impl TimestampPool {
     /// Writes a mark: the commands recorded after it, up to the next mark, are
     /// charged to `label`. Allowed inside a rendering pass.
     pub fn mark(&mut self, cb: vk::CommandBuffer, label: u64) {
+        let label = folded(label);
         if label != START && self.labels.last().copied() == Some(label) {
             return;
         }
@@ -209,6 +253,28 @@ mod tests {
         assert_eq!(span_ns(ticks, 0.5), Some((4, 10)));
         let times: Vec<_> = interval_iter(&[START, 123, START], ticks, 0.5).collect();
         assert_eq!(times, [(START, 8e-6), (123, 0.0)]);
+    }
+
+    #[test]
+    fn a_tail_bind_shares_one_mark_with_its_neighbours_only_when_the_switch_is_on() {
+        // The switch is read once per process: this test runs with it off, so folding is the identity;
+        // the folding rule itself is checked through `fold_with`.
+        assert_eq!(folded(0xA), 0xA);
+        let hot: std::collections::HashSet<u64> = [1, 2].into_iter().collect();
+        assert_eq!(fold_with(Some(&hot), 3, true), GROUP);
+        assert_eq!(fold_with(Some(&hot), 1, true), 1);
+        assert_eq!(fold_with(Some(&hot), START, true), START);
+        assert_eq!(fold_with(None, 3, true), 3, "the first window marks everything");
+        assert_eq!(fold_with(Some(&hot), 3, false), 3, "off");
+        // binds 1, 3, 4, 0 (a null bind), 2: marks at 1, GROUP (once), 2.
+        let labels: Vec<u64> = [1, 3, 4, 0, 2].iter().map(|&l| fold_with(Some(&hot), l, true)).collect();
+        let mut written = Vec::new();
+        for l in labels {
+            if written.last() != Some(&l) {
+                written.push(l);
+            }
+        }
+        assert_eq!(written, [1, GROUP, 2]);
     }
 
     #[test]
