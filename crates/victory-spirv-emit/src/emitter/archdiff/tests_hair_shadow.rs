@@ -51,6 +51,9 @@ fn case(label: &str, screen: &'static [u32], seed: u64) -> Vec<String> {
         Err(e) => return vec![format!("{label} seed {seed}: {e}")],
     };
     let mut bad = Vec::new();
+    if native.log.is_empty() && std::env::var_os("HAIRSM_REQUIRE").is_some() {
+        bad.push(format!("{label} seed {seed}: vacuous, the reference stored nothing (it left through an early exit)"));
+    }
     let atomics: BTreeSet<u64> = native.log.iter().filter(|l| l.3.contains("atomic")).map(|l| l.0).collect();
     let plain = |tag: &str| tag.contains("store");
     let want: BTreeSet<(u64, u64)> = native.log.iter().filter(|l| plain(l.3) && !l.3.contains("atomic")).map(|l| (l.0, l.2)).collect();
@@ -167,6 +170,38 @@ fn hair_tile_classify_lane_sets() {
             }
         }
     }
+    for b in &bad {
+        println!("DIFF {b}");
+    }
+    assert!(bad.is_empty(), "differences: {bad:#?}");
+}
+
+/// The same program with every 2D image load answering a *float with bit 6 set* (`0x3f000040` = 0.5000038,
+/// `0x3e800040`, `0x3f400040`, `0x3f7fffc0`...): the tile-flag test (`>> 6 & 1`) passes and the same word is a
+/// depth in (0, 1) and a G-buffer value, which the all-bits `0x40` texel of `hair_shadow_mask_tiles` is not
+/// (it is a denormal, so the first depth test sends every lane out: 0 log entries, nothing compared).
+/// `HAIRSM_BASES=0x3f000040,...` overrides the list; `HAIRSM_REQUIRE=1` fails a case whose reference stores
+/// nothing (the test is vacuous there).
+#[test]
+#[ignore = "needs the archive"]
+fn hair_shadow_mask_float_texels() {
+    silence_panics();
+    if archive::open().is_none() {
+        return;
+    }
+    let seeds = std::env::var("HAIRSM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2u64);
+    let bases: Vec<u32> = std::env::var("HAIRSM_BASES")
+        .map(|v| v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+        .unwrap_or_else(|_| vec![0x3f00_0040, 0x3e80_0040, 0x3f40_0040]);
+    let mut bad = Vec::new();
+    for b in bases {
+        let t = format!("{b:#x},{b:#x},{b:#x},{b:#x}");
+        texel(&t, None);
+        for seed in 7..7 + seeds {
+            let label = format!("float {b:#x}");
+            let r = case(&label, &WIDE, seed);
+            bad.extend(r);
+        }    }
     for b in &bad {
         println!("DIFF {b}");
     }
