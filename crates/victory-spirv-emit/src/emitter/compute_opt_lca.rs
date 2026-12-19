@@ -35,14 +35,24 @@ const OP_BRANCH: u32 = Op::Branch as u32;
 const OP_BRANCH_CONDITIONAL: u32 = Op::BranchConditional as u32;
 const OP_SWITCH: u32 = Op::Switch as u32;
 
+/// Sites a key needs before `VICTORY_RESOLVE_SPECULATE` hoists it ahead of its branch: a thread reaches
+/// several of them (one per store of a skinning kernel), and the call is a chain of dependent loads.
+const SPECULATE_MIN_SITES: usize = 3;
+
 type CallKey = (u32, u32, Vec<u32>);
 
-pub(crate) fn run(mut spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
+pub(crate) fn run(spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
+    run_with(spirv, roles, false)
+}
+
+/// [`run`], and with `speculate` also hoists repeats of `roles.speculable` calls that sit in sibling arms
+/// (`VICTORY_RESOLVE_SPECULATE`): see [`SPECULATE_MIN_SITES`].
+pub(crate) fn run_with(mut spirv: Vec<u8>, roles: &Roles, speculate: bool) -> Vec<u8> {
     if spirv.len() < 20 || spirv.len() % 4 != 0 || roles.table.is_empty() {
         return spirv;
     }
     for _ in 0..4 {
-        let Some(next) = hoist_round(&spirv, roles) else {
+        let Some(next) = hoist_round(&spirv, roles, speculate) else {
             break;
         };
         if next.len() <= spirv.len() {
@@ -90,7 +100,7 @@ fn lca_blk(idom: &[usize], depth: &[usize], mut a: usize, mut b: usize) -> usize
     a
 }
 
-fn hoist_round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
+fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> {
     let mut words: Vec<u32> = spirv
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
@@ -295,7 +305,10 @@ fn hoist_round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         let args_ok = key.2.iter().all(|&arg| {
             dominates(&idom, def_blk.get(arg as usize).copied().unwrap_or(usize::MAX), lca)
         });
-        if !args_ok || !anticipated(&succ, lca, &sites) {
+        // A repeat the path may not need: only the guarded `_root` resolves, and only when there are enough
+        // of them that one call ahead of the branch is cheaper than the one or two a path makes.
+        let speculative = speculate && sites.len() >= SPECULATE_MIN_SITES && roles.speculable.contains(&key.1);
+        if !args_ok || !(speculative || anticipated(&succ, lca, &sites)) {
             continue;
         }
         moving_res.insert(sites[0].2);

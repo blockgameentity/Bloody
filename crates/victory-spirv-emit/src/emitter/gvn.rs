@@ -55,6 +55,11 @@ pub(crate) struct Roles {
     /// `(helper_id, field_index)` pairs that carry a decoded typed-format code directly in
     /// `resolve_table_bounds{_root}` / `resolve_table_view{_root}`'s returned struct.
     pub format_extracts: Vec<(u32, u32)>,
+    /// The `_root` resolves (`resolve_table_{view,bounds}_root`): they test the table pointer and the
+    /// requested offset against the table's reach themselves, so a call made where the path never
+    /// needed it reads in range and returns zeros at worst. `VICTORY_RESOLVE_SPECULATE` may hoist
+    /// repeats of these onto paths that did not call them (`compute_opt_lca`).
+    pub speculable: Vec<u32>,
 }
 
 /// One value-number key: opcode, result type, operand ids (mapped).
@@ -355,6 +360,7 @@ impl Roles {
             smem: Vec::new(),
             format_word: ids(&[h.format_word]),
             format_extracts,
+            speculable: ids(&[h.resolve_bounds_root, h.resolve_view_root]),
         }
     }
 }

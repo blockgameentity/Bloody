@@ -396,3 +396,83 @@ fn opt_in_gating_and_ptr_check_search_pinning() {
         assert_eq!(pbuf, ps);
     });
 }
+
+/// `VICTORY_RESOLVE_SPECULATE`: a resolve repeated in sibling arms of an if/else ladder (the ped skinning
+/// kernels pick one of two output views at every store) is hoisted ahead of the branch, but only a helper
+/// the roles name as speculable, only with enough sites, and never past a non-dominating argument.
+#[test]
+fn speculation_hoists_guarded_resolves_of_sibling_arms() {
+    // Three arms on a switch, each with the call; the third arm calls twice more in a second diamond.
+    let (spirv, tbl) = switch_resolves([true, true, true]);
+    let plain = Roles { table: vec![tbl], ..Roles::default() };
+    // Without the role, or without the switch, the three-arm fixture is the old one-call result (all arms call: anticipated).
+    assert_eq!(count_op(&compute_opt_lca::run_with(spirv.clone(), &plain, true), Op::FunctionCall), 1);
+
+    // Two sites only (below the minimum): left alone even with the role.
+    let (two, tbl2) = switch_resolves([true, true, false]);
+    let spec2 = Roles { table: vec![tbl2], speculable: vec![tbl2], ..Roles::default() };
+    assert_eq!(compute_opt_lca::run_with(two.clone(), &spec2, true), two);
+    // The same two sites but without the role are never speculated: the old behaviour.
+    assert_eq!(compute_opt_lca::run_with(two.clone(), &Roles { table: vec![tbl2], ..Roles::default() }, true), two);
+
+    // Five sites on arms a path takes one of: not anticipated, hoisted only when speculation is on.
+    let (many, tbl3) = ladder_resolves(5);
+    assert_eq!(validate(&many), None);
+    assert_eq!(count_op(&many, Op::FunctionCall), 5);
+    let roles3 = Roles { table: vec![tbl3], speculable: vec![tbl3], ..Roles::default() };
+    assert_eq!(compute_opt_lca::run_with(many.clone(), &roles3, false), many, "no speculation without the switch");
+    assert_eq!(
+        compute_opt_lca::run_with(many.clone(), &Roles { table: vec![tbl3], ..Roles::default() }, true),
+        many,
+        "no speculation of a helper the roles do not name"
+    );
+    let out = compute_opt_lca::run_with(many, &roles3, true);
+    assert_eq!(validate(&out), None, "hoisted module valid");
+    assert_eq!(count_op(&out, Op::FunctionCall), 1);
+}
+
+/// `n` sibling arms of a switch (`n - 1` cases and a default), each calling the helper with one constant
+/// but only when its case is taken, and a second diamond calling it on one side only: no call is on every path.
+fn ladder_resolves(n: usize) -> (Vec<u8>, u32) {
+    let (mut m, main) = base_module(ExecutionModel::GlCompute);
+    let (void, u32_, f_main, f_tbl, ptr_wg) = (m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+    m.op(Op::TypeFunction, None, Some(f_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(f_tbl), &[u32_.0, u32_.0]);
+    m.op(Op::TypePointer, None, Some(ptr_wg), &[StorageClass::Workgroup as u32, u32_.0]);
+    let (c7, wg, bool_ty) = (m.id(), m.id(), m.id());
+    m.op(Op::TypeBool, None, Some(bool_ty), &[]);
+    m.op(Op::Constant, Some(u32_), Some(c7), &[7]);
+    m.op(Op::Variable, Some(ptr_wg), Some(wg), &[StorageClass::Workgroup as u32]);
+    let ks: Vec<Id> = (0..n).map(|k| { let c = m.id(); m.op(Op::Constant, Some(u32_), Some(c), &[k as u32]); c }).collect();
+    let tbl = m.id();
+    m.op(Op::Function, Some(u32_), Some(tbl), &[function_control::DONT_INLINE, f_tbl.0]);
+    let (p, hl) = (m.id(), m.id());
+    m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
+    m.op(Op::Label, None, Some(hl), &[]);
+    m.op(Op::ReturnValue, None, None, &[p.0]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, f_main.0]);
+    let entry = m.id();
+    m.op(Op::Label, None, Some(entry), &[]);
+    let sel = m.id();
+    m.op(Op::Load, Some(u32_), Some(sel), &[wg.0]);
+    // Each diamond: `if (sel == k) call` with the call in the then-arm only.
+    for k in 0..n {
+        let (then_b, merge) = (m.id(), m.id());
+        let c = m.id();
+        m.op(Op::IEqual, Some(bool_ty), Some(c), &[sel.0, ks[k].0]);
+        m.op(Op::SelectionMerge, None, None, &[merge.0, 0]);
+        m.op(Op::BranchConditional, None, None, &[c.0, then_b.0, merge.0]);
+        m.op(Op::Label, None, Some(then_b), &[]);
+        let r = m.id();
+        m.op(Op::FunctionCall, Some(u32_), Some(r), &[tbl.0, c7.0]);
+        m.op(Op::Store, None, None, &[wg.0, r.0]);
+        m.op(Op::Branch, None, None, &[merge.0]);
+        m.op(Op::Label, None, Some(merge), &[]);
+    }
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    (m.finish(), tbl.0)
+}
