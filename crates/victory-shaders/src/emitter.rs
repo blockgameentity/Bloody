@@ -142,6 +142,8 @@ const KEYED: &[&str] = &[
     // `0`: LDS barriers only at blocks post-dominating the entry (`emitter/lds_barrier.rs`).
     "VICTORY_LDS_BARRIER_UNIFORM",
     "VICTORY_LANE_EXACT_WAVES",
+    // `0`: a mesh position that is not finite is exported as is, not as NaN (`emitter/mesh_cull.rs`); `w`: also `|w|` < eps.
+    "VICTORY_MESH_CULL",
     "VICTORY_CLASS_CONST",
     "VICTORY_READFIRST_PURE",
     "VICTORY_FOLD_INT",

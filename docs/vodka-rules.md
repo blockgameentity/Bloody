@@ -843,3 +843,42 @@ missing beyond the integer-target blend (now fixed) and the items already tracke
 opt-in, sampler state opt-in, cube/subresource bounds and division/zero-check items owned by another
 agent). The uncertain rows are `PS_Composite`'s NaN sanitisation (needs a frame with a NaN at the LUT
 input), the `CS_FormulaOperation` hash join, and `LARP_ARRAY_VIEWS`.
+||||||| a187d4a1
+### Mesh positions that are not numbers (`VICTORY_MESH_CULL`, 2026-12-19, CPU-proved only)
+
+What vodka does with the skinned-mesh wedge inputs (`shaders/replace/ped_mesh_common.hlsli`, the
+`MS_VS_PedTransformPreSkinD` replacement): **nothing beyond the title's own rule.** It reads the
+pre-skinned position first and treats `w.x & w.y & w.z == 0xFFFFFFFF` (fmt 12-byte; one word for
+10-10-10, two for 24-24-16) as killed, exporting `(0, 0, -1, 1)` for that vertex and returning. That is
+the console program's own branch, which our translation already runs. Vodka has **no** rule that culls a
+finite-but-huge or NaN vertex of a ped mesh, no per-hash entry for `b9adf173...`, and no census of
+wedges: its Z-fight note (unfused `v_mad`, `precise` `SV_Position`) is about EQUAL-depth passes, not
+wedges. The only NaN position it documents is `tiled_light_rect.hlsli`: a culled tile exports NaN
+`position.xy` "matching the console shader's hardware primitive cull (`v_mov_b32 v10, -1`)". So the
+console primitive assembler **does** discard a primitive with a NaN vertex, and the title depends on it.
+
+Vulkan leaves a NaN/Inf clip position undefined, so `emitter/mesh_cull.rs` makes it explicit: a mesh
+program's position export (`Position(0)`, not the compute fallback) becomes NaN in all four components
+when any component is not finite (`|c| < +inf` is false for NaN too). **Default on; `VICTORY_MESH_CULL=0`
+= old; `=w` also culls `|w| < 1e-5`** (the `(0,0,0,0)` of an unwritten slot, a vertex on the eye plane;
+not the console's rule, its clipper cuts that triangle at the near plane, so opt-in). Keyed in both lists
+(`emitter.rs` `KEYED`, `fast_cache.rs` `PROBE_VARS`): every mesh SPIR-V module changes, so **a mesh warm
+is needed** (graphics libraries of the mesh programs; compute translations do not change). Cost per
+exported vertex: 4 `FAbs`, 4 compares, 3 ands, 4 selects. The `wcull*` probe modes are unchanged and
+imply their own, larger test.
+
+Proof: `tests_mesh_probe.rs` (interpreter + `spirv-val`): NaN, +-Inf and `0xffffffff` in each component
+of the position are exported as NaN by default; `w = 0`, huge finite values, the title's own `(0, 0, -1, 1)`
+kill vertex and far vertices are kept; `=0` keeps an Inf; `=w` culls `w = 0` and `|w| = 1e-7` but keeps
+`w = -1` and `x = 100`; the module validates with and without a parameter block.
+
+**What it can and cannot change.** It helps only where NVIDIA does *not* already drop the primitive. The
+wedge inputs measured so far are *finite* and huge (`-5.9e36`, `0xd2760076`, `0xd482d489`): the console
+rasterises them too, with the same clip result, so this switch is not expected to remove the wedges by
+itself. `wcull:far` (b45) removed them because it also drops anything beyond 64 |w| in x or y, which is
+not a console rule (a legitimate large floor triangle goes the same way) and stays a probe. The real
+cause is in the input: the draw's selector at record +84 names an allocation (`0x24a720`) that, at draw
+time, holds *other* allocations' headers (`0x24eea0`, `0x25b190`, `0x25c640`, 28-byte records), i.e. the
+ring was reused (or the producer not finished) when the mesh program read it; at frame end the header is
+gone and the positions are fine (`ARCHDIFF_KEPT=after`). That is an ordering/coherence question for the
+GPU runner, see the commands in the commit message of this change.

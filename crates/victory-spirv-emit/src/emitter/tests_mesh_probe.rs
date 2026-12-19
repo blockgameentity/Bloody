@@ -106,6 +106,66 @@ fn off_by_default_the_export_is_unchanged() {
     assert_eq!(exported([0.5, 0.5, 0.5, 0.0]), [0.5, 0.5, 0.5, 0.0]);
 }
 
+#[test]
+fn off_by_default_the_probe_leaves_a_finite_position_alone() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::remove_var("VICTORY_MESH_PROBE") };
+    unsafe { std::env::remove_var("VICTORY_MESH_CULL") };
+    assert_eq!(exported([0.5, 0.5, 0.5, 0.0]), [0.5, 0.5, 0.5, 0.0], "w = 0 is the clipper's");
+    assert_eq!(exported([1e30, -1e30, 0.0, 1.0]), [1e30, -1e30, 0.0, 1.0], "huge but finite is kept");
+    assert_eq!(exported([0.0, 0.0, -1.0, 1.0]), [0.0, 0.0, -1.0, 1.0], "the title's own killed vertex is kept");
+}
+
+#[test]
+fn a_non_finite_position_is_exported_as_nan_by_default() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::remove_var("VICTORY_MESH_PROBE") };
+    unsafe { std::env::remove_var("VICTORY_MESH_CULL") };
+    let all_nan = |p: [f32; 4]| exported(p).iter().all(|c| c.is_nan());
+    for k in 0..4 {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0xffff_ffff)] {
+            let mut p = [0.5, -0.25, 0.5, 1.0];
+            p[k] = bad;
+            assert!(all_nan(p), "component {k} = {bad:?}");
+        }
+    }
+}
+
+#[test]
+fn mesh_cull_off_and_w_modes() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::remove_var("VICTORY_MESH_PROBE") };
+    unsafe { std::env::set_var("VICTORY_MESH_CULL", "0") };
+    assert_eq!(exported([f32::INFINITY, 0.5, 0.5, 1.0])[0], f32::INFINITY, "=0 keeps the title's value");
+    unsafe { std::env::set_var("VICTORY_MESH_CULL", "w") };
+    assert!(exported([0.0, 0.0, 0.0, 0.0]).iter().all(|c| c.is_nan()), "an unwritten slot");
+    assert!(exported([0.5, 0.5, 0.5, 1e-7]).iter().all(|c| c.is_nan()), "|w| < eps");
+    assert_eq!(exported([0.5, 0.5, 0.5, -1.0]), [0.5, 0.5, 0.5, -1.0]);
+    assert_eq!(exported([100.0, 0.0, 0.5, 1.0]), [100.0, 0.0, 0.5, 1.0], "far is not a cull");
+}
+
+#[test]
+fn the_cull_form_validates_with_and_without_a_parameter_block() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::remove_var("VICTORY_MESH_PROBE") };
+    unsafe { std::env::remove_var("VICTORY_MESH_CULL") };
+    for with_block in [false, true] {
+        let tr = victory_shader::emit::with_program("be45bb1201a39982", || {
+            crate::driver::translate_program(&program([0.5, 0.5, 0.5, 1.0], with_block)).expect("translates")
+        });
+        assert!(crate::validate::validate(&tr.spirv).reason().is_none(), "invalid SPIR-V (block {with_block})");
+    }
+}
+
+#[test]
+fn the_cull_switch_parses() {
+    use super::mesh_cull::{Cull, parse};
+    assert_eq!(parse(None), Cull::NonFinite);
+    assert_eq!(parse(Some("1")), Cull::NonFinite);
+    assert_eq!(parse(Some("0")), Cull::Off);
+    assert_eq!(parse(Some("w")), Cull::NonFiniteAndW);
+}
+
 /// `exp prim v4 done` (target 20, en = 1).
 const EXP_PRIM: [u32; 2] = [0xF800_0941, 0x0000_0004];
 
