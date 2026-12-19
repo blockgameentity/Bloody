@@ -64,6 +64,8 @@ pub struct Perf {
     pub lit_polled: bool,
     pub threads: Vec<ThreadCost>,
     pub pipelines: Vec<PipeCost>,
+    /// GPU time below the top [`TOP`] pipelines and the profiler's mark floor ([`crate::perf_tail`]).
+    pub tail: Option<crate::perf_tail::Tail>,
     /// Where a frame's wall time goes (`perf frame` lines), when the counters had stage timers.
     pub budget: Option<crate::perf_frame::FrameBudget>,
     /// The steady window in Unix seconds (`from`, `to`), for readers of other files.
@@ -231,6 +233,8 @@ fn gpu(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     }
     let mut rows: Vec<(String, (String, f64, u64))> = by.into_iter().collect();
     rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let ms_binds: Vec<(f64, u64)> = rows.iter().map(|r| (r.1.1, r.1.2)).collect();
+    p.tail = crate::perf_tail::Tail::build(&ms_binds, ms, n, i.log, &used);
     p.pipelines = rows
         .into_iter()
         .take(TOP)
@@ -374,6 +378,9 @@ impl Perf {
         }
         if let Some(q) = &self.queue {
             out.extend(q.lines());
+        }
+        if let Some(t) = &self.tail {
+            out.extend(t.lines());
         }
         if !self.pipelines.is_empty() {
             out.push(format!("perf gpu      top {} pipelines (ms/frame, ms/bind, binds/frame):", self.pipelines.len()));
