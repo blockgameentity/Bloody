@@ -114,7 +114,7 @@ fn check(label: &str, g: &Graph, f: &Frame) {
     let mut overlap_work = Vec::new();
     let runs = 300;
     for i in 0..runs {
-        let cfg = Config { holds: true, late: i % 2 == 0, ring: 1 << 16, worker_eager: [5, 30, 90][i % 3] };
+        let cfg = Config { holds: true, late: i % 2 == 0, ring: 1 << 16, worker_eager: [5, 30, 90][i % 3], defer: None };
         let out = run_checked(&prog, cfg, &mut rng, Some(&deps));
         assert!(!out.deadlocked, "{label} run {i}: deadlocked {:?}", &out.violations[..out.violations.len().min(4)]);
         assert!(out.violations.is_empty(), "{label} run {i}: {:?}", &out.violations[..out.violations.len().min(6)]);

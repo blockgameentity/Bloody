@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
 
 mod exec;
+mod settle;
 pub(crate) mod backing;
 pub(crate) mod trap;
 pub(crate) mod host;
@@ -250,6 +251,18 @@ pub(crate) fn note_issued(compute: bool, value: u64) {
 pub(crate) fn issued() -> [u64; 2] {
     use std::sync::atomic::Ordering::Acquire;
     [ISSUED[0].load(Acquire), ISSUED[1].load(Acquire)]
+}
+
+/// [`issued`] once every submission queued up to now has *been* issued: one a title queue holds behind
+/// a `Wait`, or the release worker has not issued yet (`VICTORY_SUBMIT_ASYNC`), is in no lane's value
+/// and still names whatever its lists named. Bounded (2 s): a hold that never ends must not park a mover.
+pub(crate) fn issued_after_backlog() -> [u64; 2] {
+    let gate = crate::record::xqueue::gate();
+    let began = std::time::Instant::now();
+    while !crate::record::xqueue::passed(gate) && began.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    issued()
 }
 
 /// Retract epochs of command lists (`victory_devmem::epoch`). `ACTIVE` is set once the executor
