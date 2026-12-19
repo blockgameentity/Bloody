@@ -61,6 +61,9 @@ mod phase;
 mod pipe;
 #[path = "vram_tiles_finish.rs"]
 mod finish;
+#[path = "vram_tiles_texhyg.rs"]
+mod texhyg;
+pub(crate) use texhyg::demote_for_texture;
 pub(crate) use cause::range_excluded;
 pub(crate) use whole::keep_whole;
 use whole::mixed;
@@ -513,7 +516,7 @@ pub(crate) fn exclude_host_range(start: u64, len: u64) {
     let (mut at, end) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)));
     while at < end {
         let bytes = (end - at).min(64 << 20);
-        sync::exclude_host_range(at, bytes);
+        texhyg::exclude(at, bytes);
         at += bytes;
     }
 }
@@ -559,6 +562,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     whole::counts(out);
     hostbind::counts(out);
     seam::counts(out);
+    texhyg::counts(out);
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));

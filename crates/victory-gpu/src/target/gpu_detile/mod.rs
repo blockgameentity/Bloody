@@ -76,7 +76,7 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
     // the source resolves strictly to pinned `MIRRORS`/`IMPORTS` backing memory.
     let _pin = crate::phys::vram_tiles::pin_host_import(addr, cover_len);
     if crate::phys::vram_tiles::owns(addr, cover_len) {
-        let _ = crate::phys::vram_tiles::demote_overlapping(addr, cover_len);
+        let _ = crate::phys::vram_tiles::demote_for_texture(addr, cover_len);
         if crate::phys::vram_tiles::owns(addr, cover_len) {
             return None;
         }
@@ -115,7 +115,7 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
             None => {
                 let _seg_pin = crate::phys::vram_tiles::pin_host_import(seg_va, seg_len);
                 if crate::phys::vram_tiles::owns(seg_va, seg_len) {
-                    let _ = crate::phys::vram_tiles::demote_overlapping(seg_va, seg_len);
+                    let _ = crate::phys::vram_tiles::demote_for_texture(seg_va, seg_len);
                     if crate::phys::vram_tiles::owns(seg_va, seg_len) {
                         return None;
                     }
