@@ -29,6 +29,8 @@ pub(crate) mod snapshots;
 mod sync;
 #[path = "vram_tiles_demote.rs"]
 mod demote;
+#[path = "vram_tiles_cause.rs"]
+mod cause;
 #[path = "vram_tiles_readback.rs"]
 mod readback;
 #[path = "vram_tiles_stamp.rs"]
@@ -438,6 +440,7 @@ fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
 }
 
 static MIXED: AtomicU64 = AtomicU64::new(0);
+static MIXED_HELD: AtomicU64 = AtomicU64::new(0);
 static GAP_PROMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Pins `[start, start + len)` against concurrent tile promotion/mprotect while host-importing.
@@ -447,13 +450,18 @@ pub(crate) fn pin_host_import(start: u64, len: u64) -> Option<pin::HostImportPin
 
 /// Demotes any live or pending tiles overlapping `[start, start + len)` with cooldown.
 pub(crate) fn demote_overlapping(start: u64, len: u64) -> usize {
+    demote_overlapping_held(start, len, None)
+}
+
+/// [`demote_overlapping`] with the tiles cooling until `hold` (no strike) instead of an escalating cooldown.
+fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>) -> usize {
     if !enabled() || len == 0 {
         return 0;
     }
     let (mut at, end, mut done) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)), 0);
     while at < end {
         let bytes = (end - at).min(64 << 20);
-        done += sync::demote_mixed_range(at, bytes);
+        done += sync::demote_mixed_range(at, bytes, hold);
         at += bytes;
     }
     done
@@ -491,7 +499,14 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
             "vram_tiles: keep_whole cooling mixed view"
         );
     }
-    let _ = demote_overlapping(start, len);
+    let hold = if cause::hold_enabled() {
+        let cause = cause::of_view(start, len);
+        MIXED_HELD.fetch_add(u64::from(cause != cause::Cause::Other), Relaxed);
+        cause::hold_until(cause, crate::frame::current())
+    } else {
+        None
+    };
+    let _ = demote_overlapping_held(start, len, hold);
 }
 
 /// Inclusive first and last pages for a nonempty host-only range.
@@ -551,6 +566,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
     out.push(("vram_tiles.mixed_views".into(), MIXED.load(Relaxed)));
     out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
+    out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));

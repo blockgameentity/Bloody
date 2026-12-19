@@ -29,6 +29,8 @@ pub(super) enum DemotePolicy {
     MarkHost,
     FaultCooldown,
     MixedCooldown,
+    /// Collateral of a mixed view: cools until this frame, no strike (see `cause`).
+    MixedHold(u64),
 }
 
 /// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
@@ -49,6 +51,7 @@ fn demote_entry(
         DemotePolicy::MarkHost => reg.demote_page(key, true, false),
         DemotePolicy::FaultCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false),
         DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
+        DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
     }
 }
 

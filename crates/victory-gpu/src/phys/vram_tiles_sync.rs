@@ -359,12 +359,16 @@ pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
 
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
 /// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
-pub(super) fn demote_mixed_range(start: u64, len: u64) -> usize {
+pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usize {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
     let live_keys = REG.lock().live_keys_in_va_range(start, len);
-    let policy = if fast::fast_enabled() { DemotePolicy::MixedCooldown } else { DemotePolicy::NoBan };
+    let policy = match hold {
+        Some(until) if fast::fast_enabled() => DemotePolicy::MixedHold(until),
+        _ if fast::fast_enabled() => DemotePolicy::MixedCooldown,
+        _ => DemotePolicy::NoBan,
+    };
     demote_keys_batch(&live_keys, policy)
 }
 

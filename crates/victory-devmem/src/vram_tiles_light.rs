@@ -31,6 +31,24 @@ impl<T> TileRegistry<T> {
         self.exposed.len()
     }
 
+    /// When `key`'s cooldown ends (`None`: not cooling).
+    pub fn cooldown_until(&self, key: PageKey) -> Option<u64> {
+        self.host_cooldowns.get(&key).map(|&(until, _)| until)
+    }
+
+    /// Demotes `key` as collateral of a mixed view: it cools until `until` (never shorter than a
+    /// cooldown it already has) and its strike count is left alone. An escalating strike here made a
+    /// tile that was only in the way of another page's cooldown cool 30 << n frames, which in turn
+    /// made every view over it mixed (see [`Self::demote_page_cooldown`], `MixedCooldown`).
+    pub fn demote_page_hold(&mut self, key: PageKey, until: u64) -> Option<(super::TileEntry<T>, Vec<u64>)> {
+        let out = self.demote_page(key, false, false)?;
+        let (old_until, strike) = self.host_cooldowns.get(&key).copied().unwrap_or((0, 0));
+        let until = until.max(old_until);
+        self.host_cooldowns.insert(key, (until, strike));
+        self.next_cooldown_frame = self.next_cooldown_frame.min(until);
+        Some(out)
+    }
+
     /// [`Self::snapshot_map`] the slow way (a tile lookup per alias): the reference in tests.
     #[cfg(test)]
     pub(crate) fn snapshot_map_reference(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
@@ -224,5 +242,49 @@ mod tests {
         assert_eq!(reg.exposed_len(), 0);
         reg.restore_exposed([(1, 2)]);
         assert_eq!(reg.take_exposed(), [(1, 2)]);
+    }
+
+    /// Cooling that spreads: view A is mixed by a faulted page (cooling until 100); its tile T is
+    /// demoted; view B over T is then mixed because T cools; and so on. Escalating strikes make each
+    /// round cool longer than the last; a hold tied to the cause never goes past it.
+    #[test]
+    fn collateral_hold_does_not_escalate_but_collateral_cooldown_does() {
+        let mut escalating: TileRegistry<u32> = TileRegistry::default();
+        let mut held: TileRegistry<u32> = TileRegistry::default();
+        for reg in [&mut escalating, &mut held] {
+            reg.insert_tile((1, 0), 0, &[P], false);
+        }
+        let cause_until = 100;
+        let mut last_escalating = 0;
+        for round in 0..6u64 {
+            let now = 1000 * round;
+            escalating.insert_tile((1, 0), 0, &[P], false);
+            escalating.demote_page_cooldown((1, 0), now, 30, u32::MAX, false).unwrap();
+            let until = escalating.cooldown_until((1, 0)).unwrap();
+            assert!(until - now >= last_escalating, "round {round}");
+            last_escalating = until - now;
+            held.insert_tile((1, 0), 0, &[P], false);
+            held.demote_page_hold((1, 0), cause_until).unwrap();
+            assert_eq!(held.cooldown_until((1, 0)), Some(cause_until), "round {round}");
+        }
+        assert!(last_escalating >= 30 << 5, "the old policy doubles every round: {last_escalating}");
+        assert!(!held.is_host((1, 0)), "a hold never bans a page for good");
+    }
+
+    #[test]
+    fn hold_keeps_a_longer_existing_cooldown_and_the_strike_count() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        reg.insert_tile((1, 0), 0, &[P], false);
+        reg.demote_page_cooldown((1, 0), 10, 30, 3, false).unwrap(); // strike 1, until 40
+        reg.insert_tile((1, 0), 0, &[P], false);
+        reg.demote_page_hold((1, 0), 25).unwrap();
+        assert_eq!(reg.cooldown_until((1, 0)), Some(40));
+        reg.insert_tile((1, 0), 0, &[P], false);
+        reg.demote_page_hold((1, 0), 90).unwrap();
+        assert_eq!(reg.cooldown_until((1, 0)), Some(90));
+        // The next real fault is strike 2 (60 frames), not strike 3.
+        reg.insert_tile((1, 0), 0, &[P], false);
+        reg.demote_page_cooldown((1, 0), 100, 30, 3, false).unwrap();
+        assert_eq!(reg.cooldown_until((1, 0)), Some(160));
     }
 }
