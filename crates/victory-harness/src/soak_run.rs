@@ -506,8 +506,7 @@ pub fn soak_with_env(
     if let Some((from, to)) = perf.steady_window {
         perf.queue = crate::queue_timeline::compute(&timeline, from, to, perf.steady_frames);
     }
-    perf.first_lit = lit_clock.first.clone();
-    perf.lit_polled = lit_clock.polled;
+    lit_clock.apply(&mut perf, &options.out, std::path::Path::new(&log_file));
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);
     let window = crate::report_window::WindowStats::load(&window_stats_path);

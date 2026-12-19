@@ -56,8 +56,25 @@ pub struct Scoreboard {
     pub cpu_top: Option<Bucket>,
     /// Biggest GPU pipeline: label, ms/frame.
     pub gpu_top: Option<(String, f64)>,
+    /// Why there is no GPU time (`no VICTORY_GPU_TIMESTAMPS`), when there is none.
+    pub gpu_why: Option<String>,
     /// Run validity (lit world, pipeline coverage, verdict) for win guarding.
     pub health: crate::score_valid::RunHealth,
+}
+
+/// Why a report has no GPU ms/frame: `perf.gpu_blocks_all` (newer reports) and the overrides banner.
+fn gpu_why(root: &Value, perf: &Value) -> String {
+    let timestamps_on = root
+        .get("overrides")
+        .and_then(Value::as_array)
+        .is_some_and(|l| l.iter().any(|e| e.as_str() == Some("VICTORY_GPU_TIMESTAMPS=1")));
+    if perf.get("gpu_blocks_all").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+        "no timestamp window inside the steady window".to_owned()
+    } else if timestamps_on {
+        "VICTORY_GPU_TIMESTAMPS=1 but the log has no timestamp window".to_owned()
+    } else {
+        "no VICTORY_GPU_TIMESTAMPS".to_owned()
+    }
 }
 
 fn f(v: &Value, k: &str) -> Option<f64> {
@@ -129,6 +146,7 @@ impl Scoreboard {
                 .filter(|p| !crate::pipe_key::components(p["key"].as_str().unwrap_or("")).is_empty())
                 .find_map(|p| Some((p.get("label")?.as_str()?.to_owned(), f(p, "ms_frame")?)))
         });
+        let gpu_why = gpu_ms.is_none().then(|| gpu_why(root, perf));
         Some(Scoreboard {
             fps,
             frame_ms: wall.or_else(|| fps.map(|x| 1000.0 / x)),
@@ -137,6 +155,7 @@ impl Scoreboard {
             gpu_busy,
             cpu_top: frame.and_then(biggest_cpu_bucket),
             gpu_top,
+            gpu_why,
             health: crate::score_valid::RunHealth::from_json(root),
         })
     }
@@ -153,7 +172,7 @@ impl Scoreboard {
         match self.bound() {
             Bound::Cpu => "CPU-bound",
             Bound::Gpu => "GPU-bound",
-            Bound::Unknown => "bound ?",
+            Bound::Unknown => "bound unknown",
         }
     }
 
@@ -185,13 +204,15 @@ impl Scoreboard {
         let Some(fps) = self.fps else {
             return vec!["score         no steady window with frames (no score)".to_owned()];
         };
-        let busy = self.gpu_busy.map_or_else(|| "GPU busy ?".to_owned(), |b| format!("GPU busy {b:.0}%"));
+        let why = self.gpu_why.as_deref().unwrap_or("not measured");
+        let busy = self.gpu_busy.map_or_else(|| format!("GPU busy n/a: {why}"), |b| format!("GPU busy {b:.0}%"));
         let cpu = self.cpu_thread.as_ref().map_or_else(
-            || "CPU ?".to_owned(),
+            || "CPU n/a (no per-thread CPU samples)".to_owned(),
             |(n, ms, core)| format!("CPU {n} {ms:.1} ms/frame ({core:.0}% core)"),
         );
         let top_cpu = self.cpu_top.as_ref().map_or_else(|| "?".to_owned(), |b| format!("{} {:.1}", b.stage, b.ms));
-        let top_gpu = self.gpu_top.as_ref().map_or_else(|| "?".to_owned(), |(l, ms)| format!("{ms:.1} ms {}", crate::pipe_key::short(l)));
+        let top_gpu = self.gpu_top.as_ref().map_or_else(|| format!("n/a ({why})"), |(l, ms)| format!("{ms:.1} ms {}", crate::pipe_key::short(l)));
+        let gpu_ms = self.gpu_ms.filter(|v| v.is_finite()).map_or_else(|| format!("GPU ms/frame n/a ({why})"), |v| format!("GPU {v:.1} ms/frame"));
         let race = match self.invalid_reason() {
             Some(why) => format!("INVALID: {why} (no {TARGET_FPS:.0} fps win)"),
             None => format!("{TARGET_FPS:.0} fps is x{:.0} to go", self.to_go().unwrap_or(f64::NAN)),
@@ -204,9 +225,8 @@ impl Scoreboard {
                 self.culprit().unwrap_or_else(|| "?".to_owned())
             ),
             format!(
-                "score         frame {} ms | {cpu} | GPU {} ms/frame | top CPU {top_cpu} | top GPU {top_gpu}",
-                opt(self.frame_ms, 1),
-                opt(self.gpu_ms, 1)
+                "score         frame {} ms | {cpu} | {gpu_ms} | top CPU {top_cpu} | top GPU {top_gpu}",
+                opt(self.frame_ms, 1)
             ),
         ]
     }

@@ -23,7 +23,10 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
     let lit = LitWorld::load(dir);
     match &lit {
         Some(l) => out.extend(l.lines()),
-        None => out.push(format!("lit-world     no passes.md in {} (nor capture/, at-*/)", dir.display())),
+        None => {
+            out.push(format!("lit-world     no passes.md in {} (nor capture/, at-*/)", dir.display()));
+            out.extend(crate::shown_dumps::scan(dir).iter().map(|s| format!("lit-world     {}", s.line())));
+        }
     }
     let log = newest_log(dir);
     if let Some(path) = log.as_deref() {

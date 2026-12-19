@@ -52,6 +52,12 @@ pub struct Perf {
     pub gpu_ms_frame: Option<f64>,
     pub gpu_busy_pct: Option<f64>,
     pub gpu_blocks: usize,
+    /// Every `GPU time by pipeline` window of the log, in or out of the steady window.
+    pub gpu_blocks_all: usize,
+    /// Where the world starts (the steady window starts there when it is later than half).
+    pub world: Option<crate::perf_world::WorldStart>,
+    /// A dump PNG that shows a world when no `passes.md` was written ([`crate::shown_dumps`]).
+    pub shown_world: Option<crate::shown_dumps::ShownWorld>,
     /// Seconds to the first pass dump whose lit HDR passes the threshold (`None` = not measured or never).
     pub first_lit: Option<crate::lit_clock::Hit>,
     /// Passes were polled during the run (so `first_lit: None` means "never").
@@ -81,6 +87,9 @@ fn series(i: &Inputs) -> Vec<(f64, f64)> {
     if snaps.len() >= 2 { snaps } else { perf_log::frame_series(i.log) }
 }
 
+/// How far a window may reach past the first or last present of the trace and still be counted from it.
+const COVER_SLACK_S: f64 = 2.0;
+
 struct Counts {
     samples: Vec<(f64, f64)>,
     presents: Vec<f64>,
@@ -107,7 +116,9 @@ impl Counts {
         // Count actual presents in (a,b]. Timeline output is buffered and
         // size limited, so only use it for windows covered at both ends.
         let p = &self.presents;
-        if p.first().is_some_and(|&t| t <= a) && p.last().is_some_and(|&t| t >= b) {
+        // The ends may lie a moment outside the trace (the log's last line, or the child's start,
+        // is not the first or last present): no present is missing in a gap that short.
+        if p.first().is_some_and(|&t| t <= a + COVER_SLACK_S) && p.last().is_some_and(|&t| t + COVER_SLACK_S >= b) {
             let at = |t| p.partition_point(|&v| v <= t);
             return Some(at(b).saturating_sub(at(a)) as f64);
         }
@@ -140,7 +151,11 @@ pub fn with_timeline(i: &Inputs, timeline: &str) -> Perf {
     }
     let frames = Counts::new(i, timeline);
     let t1 = live_end(&frames.samples, t0, t1);
-    let steady = t0 + (t1 - t0) * 0.5;
+    let half = t0 + (t1 - t0) * 0.5;
+    // A run that loaded for most of its length: measure from where the world starts, not the half.
+    let world = crate::perf_world::find(&|a, b| frames.between(a, b), i.log, t0, t1).filter(|w| t0 + w.t > half);
+    let steady = world.as_ref().map_or(half, |w| t0 + w.t);
+    p.world = world;
     p.steady_s = t1 - steady;
     p.steady_window = Some((steady, t1));
     p.steady_frames = frames.between(steady, t1);
@@ -189,6 +204,7 @@ fn gpu(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     let all = perf_log::gpu_blocks(i.log);
     let used = steady_blocks(&all, steady);
     p.gpu_blocks = used.len();
+    p.gpu_blocks_all = all.len();
     if used.is_empty() {
         return;
     }
@@ -311,18 +327,24 @@ fn opt(v: Option<f64>, digits: usize) -> String {
 impl Perf {
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        out.push(format!(
-            "perf          fps p50 {} | 1% low {} (p99 frame {} ms) | {} frames in {:.0} s",
-            opt(self.fps_p50, 1),
-            opt(self.fps_low1, 1),
-            opt(self.frame_p99_ms, 1),
-            opt(self.frames, 0),
-            self.ran_s
-        ));
+        if self.fps_p50.is_none() && self.fps_low1.is_none() && self.frames.is_none() {
+            out.push(format!("perf          no window stats (the run had no --window): frame rate from the presents, see perf steady | ran {:.0} s", self.ran_s));
+        } else {
+            out.push(format!(
+                "perf          fps p50 {} | 1% low {} (p99 frame {} ms) | {} frames in {:.0} s",
+                opt(self.fps_p50, 1),
+                opt(self.fps_low1, 1),
+                opt(self.frame_p99_ms, 1),
+                opt(self.frames, 0),
+                self.ran_s
+            ));
+        }
         if let Some(pacing) = &self.pacing {
             out.push(pacing.line());
         }
-        if self.lit_polled {
+        if let Some(w) = &self.shown_world {
+            out.push(w.line());
+        } else if self.lit_polled {
             out.push(match &self.first_lit {
                 Some(h) => format!("perf lit      first lit frame at {:.1} s (frame {}, lit HDR {:.1}%)", h.secs, h.frame.map_or("?".to_owned(), |f| f.to_string()), h.lit_pct),
                 None => "perf lit      no pass dump had the lit HDR above the threshold (never lit in the dumps seen)".to_owned(),
@@ -330,14 +352,13 @@ impl Perf {
         }
         if self.steady_s > 0.0 {
             let fps = self.steady_frames.map(|f| f / self.steady_s);
+            let world = self.world.as_ref().map_or(String::new(), |w| format!(", from the world at {:.0} s ({})", w.t, w.via));
             out.push(format!(
-                "perf steady   {:.0} s window: {} frames = {} fps | GPU {} ms/frame (busy {}%, {} timestamp windows)",
+                "perf steady   {:.0} s window{world}: {} frames = {} fps | GPU {}",
                 self.steady_s,
                 opt(self.steady_frames, 0),
                 opt(fps, 1),
-                opt(self.gpu_ms_frame, 2),
-                opt(self.gpu_busy_pct, 0),
-                self.gpu_blocks
+                self.gpu_cell()
             ));
         }
         if !self.threads.is_empty() {
@@ -370,6 +391,16 @@ impl Perf {
         out
     }
 
+    /// `7.45 ms/frame (busy 24%, 8 timestamp windows)`, or why there is no number.
+    pub fn gpu_cell(&self) -> String {
+        match (self.gpu_ms_frame, self.gpu_blocks, self.gpu_blocks_all) {
+            (Some(ms), n, _) => format!("{ms:.2} ms/frame (busy {}%, {n} timestamp windows)", opt(self.gpu_busy_pct, 0)),
+            (None, 0, 0) => "n/a (no `GPU time by pipeline` window in the log: VICTORY_GPU_TIMESTAMPS unset)".to_owned(),
+            (None, 0, all) => format!("n/a (the log's {all} timestamp windows all lie outside the steady window)"),
+            (None, n, _) => format!("n/a ({n} timestamp windows but no frame count to divide by)"),
+        }
+    }
+
     pub fn json(&self) -> String {
         let n = |v: Option<f64>| v.filter(|v| v.is_finite()).map_or_else(|| "null".to_owned(), |v| format!("{v:.4}"));
         let pipes: Vec<String> = self
@@ -392,7 +423,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{}}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -405,6 +436,10 @@ impl Perf {
             n(self.gpu_busy_pct),
             self.gpu_blocks,
             n(self.first_lit.as_ref().map(|h| h.secs)),
+            self.gpu_blocks_all,
+            n(self.world.as_ref().map(|w| w.t)),
+            self.world.as_ref().map_or("null".to_owned(), |w| json_quoted(w.via)),
+            self.shown_world.as_ref().map_or("null".to_owned(), crate::shown_dumps::ShownWorld::json),
             threads.join(","),
             pipes.join(","),
             self.budget.as_ref().map_or("null".to_owned(), |b| b.json()),

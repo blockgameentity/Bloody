@@ -308,7 +308,7 @@ pub(crate) fn on_present(n: u64, shown: Option<usize>) {
     let presented = shown.and_then(crate::target::image_of_key);
     // The captured frame's own pass targets, beside the `.vcap` (`VICTORY_PASS_TARGETS=1`): what a
     // replay of it is held against (`framereplay::fidelity`).
-    if std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
+    if crate::frame_dump::pass_targets_enabled()
         && let Some(queue) = crate::record::shared()
     {
         crate::screenshot::dump_pass_targets(queue.device(), dir, n, shown);

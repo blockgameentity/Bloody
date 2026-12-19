@@ -52,10 +52,9 @@ impl RunHealth {
             let keys = p.get("keys").and_then(Value::as_u64).unwrap_or(made);
             Some((made, keys.max(made)))
         });
-        let first_lit = root
-            .pointer("/perf/first_lit_s")
-            .and_then(Value::as_f64)
-            .is_some_and(f64::is_finite);
+        // A dump's `shown.png` that is a rendered frame stands in for a missing `passes.md`.
+        let first_lit = root.pointer("/perf/first_lit_s").and_then(Value::as_f64).is_some_and(f64::is_finite)
+            || root.pointer("/perf/shown_world").is_some_and(Value::is_object);
         let mile = root.get("milestones").filter(|m| m.is_object());
         let lw = root.get("lit_world").filter(|l| l.is_object());
         let mile_lit = mile.map(|m| m.get("lit").is_some_and(Value::is_object));
@@ -106,7 +105,7 @@ impl RunHealth {
             let keys = p.get("keys").max(made);
             (made, keys)
         });
-        let first_lit = perf.and_then(|p| p.first_lit.as_ref()).is_some();
+        let first_lit = perf.is_some_and(|p| p.first_lit.is_some() || p.shown_world.is_some());
         let mile_lit = milestones.map(|m| m.get("lit").is_some());
         let lw_lit = lit_world_obj.map(|l| {
             !l.movie && l.get("lit").is_some_and(|v| v >= LIT_WORLD_MIN_PCT)
@@ -394,5 +393,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base_dir);
         assert!(lines.contains("delta score  : INVALID speedup (candidate never reached lit world (baseline did); 947 fewer pipelines than baseline (17 vs 964, -98%))"), "{lines}");
         assert!(lines.contains("delta valid  : INVALID speedup: candidate never reached lit world (baseline did); 947 fewer pipelines than baseline (17 vs 964, -98%)"), "{lines}");
+    }
+}
+
+#[cfg(test)]
+mod shown_world_tests {
+    use super::*;
+
+    /// w93's health: milestones without `lit`, no `passes.md` (`lit_world` null).
+    fn w93() -> Value {
+        serde_json::from_str(include_str!("../fixtures/report-w93-score.json")).unwrap()
+    }
+
+    #[test]
+    fn a_rendered_dump_png_stands_in_for_a_missing_passes_md() {
+        let mut root = w93();
+        assert_eq!(RunHealth::from_json(&root).lit_world, Some(false), "the old verdict on w93");
+        root["perf"]["shown_world"] = serde_json::json!({"dir": "at-90", "secs": 90.0, "colours": 1336, "luma_sd": 0.088});
+        let health = RunHealth::from_json(&root);
+        assert_eq!(health.lit_world, Some(true));
+        assert_eq!(health.self_invalid_reason(), None);
     }
 }

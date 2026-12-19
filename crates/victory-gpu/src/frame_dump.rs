@@ -24,6 +24,7 @@ mod draw_ds;
 mod order;
 mod rects;
 mod view;
+mod wanted;
 mod views;
 pub(crate) use views::host_and_full;
 mod views_bin;
@@ -156,12 +157,9 @@ pub(crate) fn register_pipeline(
     );
 }
 
-/// Whether `VICTORY_PASS_TARGETS=1` is set (dump offscreen pass targets).
-fn pass_targets_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0")
-    })
+/// Whether pass targets are recorded: `VICTORY_PASS_TARGETS=1`, or any `VICTORY_DUMP_AT`.
+pub(crate) fn pass_targets_enabled() -> bool {
+    wanted::enabled()
 }
 
 #[derive(Clone, Debug)]

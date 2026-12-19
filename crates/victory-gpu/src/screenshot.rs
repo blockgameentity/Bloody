@@ -167,7 +167,7 @@ pub(crate) fn capture_frame(number: u64, shown: Option<usize>) {
         }
     };
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_owned();
-    let passes = if std::env::var_os("VICTORY_PASS_TARGETS").is_some_and(|v| !v.is_empty() && v != "0") {
+    let passes = if crate::frame_dump::pass_targets_enabled() {
         dump_async::begin_passes(queue.device(), &dir, shown)
     } else {
         Vec::new()

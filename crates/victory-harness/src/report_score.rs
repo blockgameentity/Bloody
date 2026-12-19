@@ -51,9 +51,11 @@ fn read_json(path: &Path) -> Option<Value> {
 /// `--rereport DIR`: the score of the run's `report.json` and the tax of its `tax.txt`.
 pub fn rereport_lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(root) = read_json(&dir.join("report.json")) else { return out };
+    let Some(mut root) = read_json(&dir.join("report.json")) else { return out };
+    let refreshed = crate::rereport_perf::refresh(dir, &mut root);
     if let Some(s) = Scoreboard::from_json(&root) {
         out.extend(s.lines());
+        out.extend(refreshed);
         let prev = vs.map(|p| if p.is_dir() { p.join("report.json") } else { p.to_path_buf() });
         if let Some(line) = prev.and_then(|p| read_json(&p)).and_then(|p| crate::scoreboard::vs_line(&p, &s)) {
             out.push(line);

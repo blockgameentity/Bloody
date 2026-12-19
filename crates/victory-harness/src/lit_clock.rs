@@ -41,6 +41,15 @@ impl LitClock {
         LitClock { seen: vec![None; files.len()], files, threshold, polled: false, first: None }
     }
 
+    /// Puts the result into the run's `perf`. With no pass dump read and no `passes.md` on disk (a
+    /// dump taken without `VICTORY_PASS_TARGETS`) the dump PNGs stand in: [`crate::shown_dumps`].
+    pub fn apply(&self, perf: &mut crate::perf::Perf, out: &Path, log: &Path) {
+        perf.first_lit = self.first.clone();
+        perf.lit_polled = self.polled;
+        let no_passes = self.first.is_none() && LitWorld::load(out).is_none();
+        perf.shown_world = no_passes.then(|| crate::shown_dumps::world_of_log(out, log)).flatten();
+    }
+
     /// Reads any `passes.md` that changed since the last poll.
     pub fn poll(&mut self, elapsed_s: f64) {
         if self.first.is_some() {
@@ -93,5 +102,22 @@ mod tests {
         c.poll(3.0);
         assert_eq!(c.first.as_ref().map(|h| h.secs), Some(3.0));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dump_without_passes_md_is_judged_by_its_png_and_with_one_it_is_not() {
+        let dir = std::env::temp_dir().join(format!("litclock-apply-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("at-90")).unwrap();
+        std::fs::write(dir.join("at-90/shown.png"), include_bytes!("../fixtures/shown-w93-at90.png")).unwrap();
+        std::fs::write(dir.join("run-1-1.log"), include_str!("../fixtures/w93-trimmed-log.txt")).unwrap();
+        let (clock, log) = (LitClock::new(&dir, 1.0), dir.join("run-1-1.log"));
+        let mut perf = crate::perf::Perf::default();
+        clock.apply(&mut perf, &dir, &log);
+        assert_eq!(perf.shown_world.as_ref().map(|w| w.dir.as_str()), Some("at-90"));
+        // A passes.md decides instead (here a black world): the PNG is not consulted.
+        std::fs::write(dir.join("passes.md"), include_str!("../fixtures/passes-wcap-10.md")).unwrap();
+        clock.apply(&mut perf, &dir, &log);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(perf.shown_world, None);
     }
 }

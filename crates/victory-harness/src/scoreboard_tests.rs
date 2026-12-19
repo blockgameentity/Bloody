@@ -121,3 +121,26 @@ fn invalid_ui_only_or_sparse_run_is_flagged_and_has_no_to_go_win() {
     let sparse_delta = vs_line(&base, &sparse).unwrap();
     assert!(sparse_delta.contains("INVALID speedup"), "{sparse_delta}");
 }
+
+/// `w91-tiles-rw-dump`: no VICTORY_GPU_TIMESTAMPS in its overrides, so no GPU figure at all. The
+/// lines said `bound ?`, `GPU busy ?`, `GPU ? ms/frame`, `top GPU ?` with no hint why.
+#[test]
+fn a_run_without_gpu_timestamps_says_so_instead_of_question_marks() {
+    let s = board(include_str!("../fixtures/report-w91-nogpu.json"));
+    assert_eq!(s.bound(), Bound::Unknown);
+    let text = s.lines().join("\n");
+    assert!(!text.contains('?'), "{text}");
+    assert!(text.contains("bound unknown (GPU busy n/a: no VICTORY_GPU_TIMESTAMPS)"), "{text}");
+    assert!(text.contains("GPU ms/frame n/a (no VICTORY_GPU_TIMESTAMPS)"), "{text}");
+    assert!(text.contains("top GPU n/a (no VICTORY_GPU_TIMESTAMPS)"), "{text}");
+}
+
+#[test]
+fn timestamps_asked_for_but_never_logged_is_a_different_reason() {
+    let mut root: Value = serde_json::from_str(include_str!("../fixtures/report-w91-nogpu.json")).unwrap();
+    root["overrides"].as_array_mut().unwrap().push("VICTORY_GPU_TIMESTAMPS=1".into());
+    let s = Scoreboard::from_json(&root).unwrap();
+    assert!(s.lines().join("\n").contains("VICTORY_GPU_TIMESTAMPS=1 but the log has no timestamp window"));
+    root["perf"]["gpu_blocks_all"] = 17.into();
+    assert!(Scoreboard::from_json(&root).unwrap().lines()[0].contains("no timestamp window inside the steady window"));
+}
