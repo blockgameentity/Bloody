@@ -178,6 +178,11 @@ impl ResourceDesc {
         self.dimension
     }
 
+    /// Mip levels the description names (`1` when unset).
+    pub(crate) fn mip_count(&self) -> u32 {
+        u32::from(self.mip_levels).max(1)
+    }
+
     /// Array layers of the image this becomes (`1` for 3D and buffers).
     pub(crate) fn array_layers(&self) -> u32 {
         if self.dimension == 4 { 1 } else { u32::from(self.depth_or_array_size).max(1) }

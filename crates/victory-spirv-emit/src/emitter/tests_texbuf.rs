@@ -2,12 +2,12 @@
 //! image write/read at texel `(i % w, i / w)`; an untagged slot keeps the guarded memory access.
 use std::collections::BTreeMap;
 
-use victory_shader::native::{RootParam, RootType};
+use victory_shader::native::{HwStage, RootParam, RootType};
 use victory_spirv::ops::Op;
 
 use super::sim::{self, mem::Hooks};
 use super::tests::{compute_module_with, count};
-use super::texbuf::{TEXBUF_BIT, TEXBUF_DWORDS_SHIFT};
+use super::texbuf::{Mode, TEXBUF_BIT, TEXBUF_DWORDS_SHIFT};
 
 const TABLE: u64 = 0x7100_0000;
 
@@ -36,7 +36,11 @@ const STORE_XYZW_IDXEN: [u32; 2] = [0xE01C_2000, 0x8002_0400]; // buffer_store_f
 const LOAD_XYZW_IDXEN: [u32; 2] = [0xE00C_2000, 0x8002_0400]; // buffer_load_format_xyzw v[4:7], v0, s[8:11], 0 idxen
 
 pub(super) fn with_switch<T>(on: bool, body: impl FnOnce() -> T) -> T {
-    let before = super::texbuf::FORCE.with(|f| f.replace(Some(on)));
+    with_mode(if on { Mode::All } else { Mode::Off }, body)
+}
+
+pub(super) fn with_mode<T>(mode: Mode, body: impl FnOnce() -> T) -> T {
+    let before = super::texbuf::FORCE.with(|f| f.replace(Some(mode)));
     let out = super::tests_ptr::with_ptr_check(false, body);
     super::texbuf::FORCE.with(|f| f.set(before));
     out
@@ -102,17 +106,48 @@ fn a_tagged_store_validates_and_branches_to_image_writes() {
     assert_eq!(count(&m, Op::ImageRead), 0);
 }
 
-/// No switch and no test hook: the shipped default keeps typed buffer accesses on the memory path.
+/// No switch and no test hook: the shipped default (`exposure`) leaves every compute program alone
+/// and branches a pixel program's typed *stores* only.
 #[test]
-fn the_default_translation_leaves_no_image_access() {
+fn the_default_translation_touches_only_pixel_stores() {
     if std::env::var_os("VICTORY_UAV_TEX_BUFFER").is_some() {
         return; // The caller chose; the default is not what runs.
     }
     assert!(super::texbuf::FORCE.with(std::cell::Cell::get).is_none());
+    assert_eq!(super::texbuf::mode(), Mode::Exposure);
     let store = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(2, STORE_XYZW_IDXEN), 8, layout()));
-    assert_eq!(count(&store, Op::ImageWrite), 0);
+    assert_eq!(count(&store, Op::ImageWrite), 0, "no compute program is branched");
     let load = super::tests_ptr::with_ptr_check(false, || compute_module_with(&program(2, LOAD_XYZW_IDXEN), 8, layout()));
     assert_eq!(count(&load, Op::ImageRead), 0);
+}
+
+/// The ped skinning kernels read typed buffers (`buffer_load_format_x`) from compute: under the default their
+/// SPIR-V is byte-identical to `=0`, whatever the descriptor holds. (A tagged or untagged descriptor cannot
+/// change a module that has no branch to take.)
+#[test]
+fn a_compute_program_is_byte_identical_under_the_default_and_off() {
+    for access in [LOAD_XYZW_IDXEN, STORE_XYZW_IDXEN] {
+        let off = with_mode(Mode::Off, || compute_module_with(&program(2, access), 8, layout()));
+        let default = with_mode(Mode::Exposure, || compute_module_with(&program(2, access), 8, layout()));
+        assert_eq!(off, default, "the default adds nothing to a compute program");
+        let all = with_mode(Mode::All, || compute_module_with(&program(2, access), 8, layout()));
+        assert!(all.len() > off.len(), "`=1` is the wide form that grew compute SPIR-V");
+    }
+}
+
+fn pixel_module(access: [u32; 2], mode: Mode) -> Vec<u8> {
+    with_mode(mode, || super::tests_image_sample::translate_stage(HwStage::Ps, &[access[0], access[1]]).0)
+}
+
+#[test]
+fn a_pixel_store_branches_under_the_default_and_a_pixel_load_does_not() {
+    // The preamble loads a descriptor into s[8:15]; `buffer_*_format_xyzw v[4:7], v0, s[8:11] idxen`.
+    let store = pixel_module(STORE_XYZW_IDXEN, Mode::Exposure);
+    assert_eq!(count(&store, Op::ImageWrite), 2, "a float and a uint image write");
+    let load = pixel_module(LOAD_XYZW_IDXEN, Mode::Exposure);
+    assert_eq!(count(&load, Op::ImageRead), 0, "loads keep the memory path under the default");
+    assert_eq!(count(&pixel_module(STORE_XYZW_IDXEN, Mode::Off), Op::ImageWrite), 0);
+    assert_eq!(count(&pixel_module(LOAD_XYZW_IDXEN, Mode::All), Op::ImageRead), 2, "`=1` branches loads too");
 }
 
 #[test]
@@ -185,5 +220,64 @@ fn a_plain_dword_access_through_a_table_keeps_the_memory_path() {
         let m = with_switch(true, || compute_module_with(&program(2, access), 8, layout()));
         assert_eq!(count(&m, Op::ImageRead), 0);
         assert_eq!(count(&m, Op::ImageWrite), 0);
+    }
+}
+
+/// A view of memory the title aliases as a texture, as the stamp wrote it: tag, byte length, device address
+/// and word `+24`. Four floats `10, 20, 30, 40` sit at the address.
+fn aliased_slot(w6: u32, len: u32) -> BTreeMap<u64, u8> {
+    const DATA: u64 = 0x7200_0000;
+    let mut m = BTreeMap::new();
+    let mut put = |at: u64, v: u32| (0..4).for_each(|k| drop(m.insert(at + k, (v >> (8 * k)) as u8)));
+    for (off, v) in [(0u64, 0x4549_5676u32), (12, len), (16, DATA as u32), (20, (DATA >> 32) as u32), (24, w6)] {
+        put(TABLE + off, v);
+    }
+    for (k, f) in [10.0f32, 20.0, 30.0, 40.0].into_iter().enumerate() {
+        put(DATA + 4 * k as u64, f.to_bits());
+    }
+    m
+}
+
+/// Why the first default-on run broke ped clothing, on the CPU: a *placed* texture UAV view that has a real
+/// device address and is read through a typed buffer load (the shape of the skinning kernels' reads of memory
+/// the title aliases) took the image path as soon as the stamp tagged it, so the load returned the (empty)
+/// image instead of the memory. The stamp now never tags a view with a device address
+/// (`victory-gpu` `list/texbuf.rs`, `apply_leaves_placed_dev_addr...`), so such a slot reaches the shader with a
+/// plain word `+24` and keeps the memory path in every mode.
+#[test]
+fn a_tagged_view_of_aliased_memory_reads_the_image_not_the_memory_so_the_stamp_never_tags_it() {
+    let floats = |m: &[u8], slot: BTreeMap<u64, u8>| {
+        let mut host = Texture { memory: slot, ..Texture::default() };
+        let out = sim::run_hooked(m, &[], &mut host);
+        out.vars.values().filter_map(|v| if let sim::Val::Int(u) = v { Some(f32::from_bits(*u)) } else { None }).collect::<Vec<f32>>()
+    };
+    let load = with_mode(Mode::All, || compute_module_with(&program(0, LOAD_XYZW_IDXEN), 8, layout()));
+    let plain = floats(&load, aliased_slot(16, 16));
+    for want in [10.0f32, 20.0, 30.0, 40.0] {
+        assert!(plain.contains(&want), "an untagged view reads its memory: {plain:?}");
+    }
+    let tagged = floats(&load, aliased_slot(w6(7), 16));
+    assert!(!tagged.contains(&10.0), "a tagged view of the same bytes reads the image instead: {tagged:?}");
+    // The default mode builds no branch in a compute program, so the same module reads the memory whatever
+    // the slot holds.
+    let default = with_mode(Mode::Exposure, || compute_module_with(&program(0, LOAD_XYZW_IDXEN), 8, layout()));
+    assert!(floats(&default, aliased_slot(w6(7), 16)).contains(&10.0), "no branch, no image read");
+}
+
+/// `PS_ResetExposure`'s two stores as the console encodes them: `buffer_store_format_xyzw v[2:5], v0, s[16:19], 0`
+/// (no index, no offset: element 0) and the same with `idxen` (element `v12`, 1 for the grade vector).
+/// The simulator runs compute programs, so the access is built in `=1` mode; the pixel default builds the same
+/// branch (`a_pixel_store_branches_under_the_default...`).
+#[test]
+fn the_exposure_stores_land_in_texel_zero_and_one() {
+    const STORE_XYZW_PLAIN: [u32; 2] = [0xE01C_0000, 0x8002_0400];
+    for (access, index, want) in [(STORE_XYZW_PLAIN, 3, [0, 0]), (STORE_XYZW_IDXEN, 1, [1, 0])] {
+        let m = with_switch(true, || compute_module_with(&program(index, access), 8, layout()));
+        let mut host = Texture { memory: tagged_slot(w6(7), 5), ..Texture::default() };
+        sim::run_hooked(&m, &[], &mut host);
+        assert_eq!(host.stored_to_memory, 0);
+        assert_eq!(host.written.len(), 1);
+        assert_eq!(host.written[0].0, want, "index {index}");
+        assert_eq!(host.written[0].1.map(f32::from_bits), [1.0, 2.0, 3.0, 4.0]);
     }
 }

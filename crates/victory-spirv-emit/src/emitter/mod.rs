@@ -968,10 +968,7 @@ impl<'a> Emitter<'a> {
         let mut want_samplers = false;
         for blk in &self.ir.blocks {
             for i in &blk.insts {
-                if texbuf::enabled(stage)
-                    && matches!(i.fields, Fields::Buffer { .. })
-                    && texbuf::applies_to(i.name())
-                {
+                if matches!(i.fields, Fields::Buffer { .. }) && texbuf::wants(stage, i.name()) {
                     store_2d = true;
                 }
                 let Fields::Image { dim, .. } = i.fields else {
