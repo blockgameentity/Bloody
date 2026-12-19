@@ -498,3 +498,42 @@ fn precise_differential_planner_handles_repeated_writes_directs_and_overlapping_
         assert_precise_differential(&cmds);
     }
 }
+
+#[test]
+fn the_default_mode_is_precise_and_all_restores_the_drain() {
+    use super::parse_barriers;
+    assert_eq!(parse_barriers(None), Barriers::Precise);
+    assert_eq!(parse_barriers(Some("")), Barriers::Precise);
+    assert_eq!(parse_barriers(Some(" precise ")), Barriers::Precise);
+    assert_eq!(parse_barriers(Some("all")), Barriers::All);
+    assert_eq!(parse_barriers(Some("0")), Barriers::All);
+    assert_eq!(parse_barriers(Some("title")), Barriers::Title);
+    assert_eq!(parse_barriers(Some("exact")), Barriers::Exact);
+}
+
+/// The particle chain of a street frame (`w47-diag` #1773..#1850, `2f302729` / `88fdebee` / `7428c920`):
+/// two direct producers, then 74 indirect dispatches of one pipeline whose four UAVs are the same
+/// ranges every time (sizes and addresses from the frame dump) and whose records sit in a buffer none of
+/// them write. `all` makes 74 serial clamp batches, `precise` one.
+#[test]
+fn the_particle_chain_of_a_street_frame_is_one_batch_under_precise() {
+    use super::plan_oracle;
+    let uavs = [
+        (0x73d6138000, 14_336),
+        (0x73a99bc000, 614_400),
+        (0x73a905c000, 4_915_200),
+        (0x73a48eb300, 2_048),
+    ];
+    let records = [0x73aa548860u64, 0x73aa548ac0, 0x73aa549380, 0x73aa5493a0];
+    let mut cmds = vec![bind(2), hint(Some(&[(0x73aa548000, 0x1000)]), None), direct(), hint(Some(&[(0x73aa548000, 0x1000)]), None), direct(), bind(1)];
+    for i in 0..74u64 {
+        cmds.push(hint(Some(&uavs), Some((records[(i % 4) as usize] + (i / 4) * 0x40, 12))));
+        cmds.push(ind(i * 12));
+    }
+    // The producers write the buffer the records live in, but they run before the first indirect dispatch,
+    // so they are not part of its span: all 74 dispatches share one batch.
+    let p = plan_oracle(&cmds, Barriers::Precise, &oracle);
+    let all = plan_oracle(&cmds, Barriers::All, &oracle);
+    assert_eq!(all.batches.len(), 74);
+    assert_eq!(p.batches.len(), 1, "74 one-wave dispatches that write 4 shared ranges and read records elsewhere");
+}
