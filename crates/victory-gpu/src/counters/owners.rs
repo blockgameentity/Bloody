@@ -52,6 +52,11 @@ const OWN: &[&str] = &[
     "cgroup.file_kb",
 ];
 
+/// Counters of the live pipelines (`pipelines.live.*`, `pipelines.made.*`, `pipelines.destroyed.*`,
+/// `pipelines.superseded.*`) are copied into every sample whole: driver host memory (`malloc.hblkhd`)
+/// is set against how many pipelines of each kind are alive and how many binary bytes they came from.
+const LIVE_PREFIX: &str = "pipelines.";
+
 /// What the first bytes of a mapping look like.
 pub(crate) fn head_class(head: &[u8; 16]) -> &'static str {
     if head.iter().all(|b| *b == 0) {
@@ -129,7 +134,7 @@ pub(super) fn fields(t: u64, vmas: &[(u64, u64, u64)], counters: &[(String, u64)
         }
     }
     for (name, v) in counters {
-        if OWN.contains(&name.as_str()) {
+        if OWN.contains(&name.as_str()) || name.starts_with(LIVE_PREFIX) {
             out.push((format!("smaps.t{t}.own.{name}"), *v));
         }
     }
@@ -193,6 +198,9 @@ mod tests {
         let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
         assert_eq!(get("smaps.t20.own.import.live_bytes"), Some(5));
         assert_eq!(get("smaps.t20.own.t.stamp.count"), None);
+        let live = vec![("pipelines.live.compute".to_owned(), 7)];
+        let l = fields(21, &[], &live);
+        assert_eq!(l.iter().find(|(n, _)| n == "smaps.t21.own.pipelines.live.compute").map(|(_, v)| *v), Some(7));
         assert_eq!(get("smaps.t20.chunks.count"), Some(0));
         assert!(get("smaps.t20.owners_ms").is_some());
     }

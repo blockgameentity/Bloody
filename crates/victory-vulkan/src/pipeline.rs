@@ -1720,6 +1720,12 @@ pub struct Pipeline {
     first_set: u32,
     /// Graphics or compute, decided once at creation.
     point: vk::PipelineBindPoint,
+    /// What it is, for the live counts (`crate::pipeline_live`).
+    kind: crate::pipeline_live::LiveKind,
+    /// Bytes of the stored binary it was imported from (0: compiled, or from the cache).
+    binary_bytes: u64,
+    /// The driver object was destroyed ahead of the drop ([`Pipeline::destroy_early`]).
+    gone: std::sync::atomic::AtomicBool,
 }
 
 impl Pipeline {
@@ -1892,13 +1898,13 @@ impl Pipeline {
                     if has_mesh {
                         register_mesh_pipeline(*pipeline);
                     }
-                    Ok(Pipeline {
-                        device: device.device().clone(),
-                        pipeline: *pipeline,
-                        layout: layout.handle(),
-                        point: vk::PipelineBindPoint::GRAPHICS,
-                        first_set: PARAMETERS_SET,
-                    })
+                    Ok(Pipeline::new(
+                        device,
+                        *pipeline,
+                        layout.handle(),
+                        vk::PipelineBindPoint::GRAPHICS,
+                        crate::pipeline_live::LiveKind::Whole,
+                    ))
                 }
                 None => Err("vkCreateGraphicsPipelines made nothing".to_owned()),
             },
@@ -1912,14 +1918,9 @@ impl Pipeline {
         device: &Device,
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
+        kind: crate::pipeline_live::LiveKind,
     ) -> Pipeline {
-        Pipeline {
-            device: device.device().clone(),
-            pipeline,
-            layout,
-            point: vk::PipelineBindPoint::GRAPHICS,
-            first_set: PARAMETERS_SET,
-        }
+        Pipeline::new(device, pipeline, layout, vk::PipelineBindPoint::GRAPHICS, kind)
     }
 
     /// The handle a bind call takes.
@@ -1986,13 +1987,8 @@ pub(crate) fn is_mesh_pipeline(pipeline: vk::Pipeline) -> bool {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        use ash::vk::Handle;
-        crate::desc_heap::pipeline::unregister(self.pipeline);
-        crate::wg_fold::forget(self.pipeline);
-        mesh_pipelines().write().remove(&self.pipeline.as_raw());
-        // SAFETY: this object created the pipeline on this device and holds
-        // the clone that keeps the device alive until after this call.
-        unsafe { self.device.destroy_pipeline(self.pipeline, None) };
+        // The same destroy as `destroy_early`, which may have run already.
+        self.destroy_early();
     }
 }
 

@@ -71,6 +71,7 @@ pub mod overlay;
 pub mod pipeline;
 pub mod pipeline_binary;
 pub mod pipeline_library;
+pub mod pipeline_live;
 pub mod png;
 pub mod present;
 pub mod present_pace;

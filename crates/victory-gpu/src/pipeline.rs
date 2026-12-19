@@ -889,6 +889,16 @@ pub(crate) mod stream_state;
 /// A bound title pipeline on the recorder's own device: the half of
 /// `CommandBuffer::can_draw` that a bind can supply without a rendering pass.
 pub(crate) mod vulkan;
+
+/// `pipelines.superseded.*` counters (`vulkan::superseded`).
+pub(crate) fn superseded_counts() -> Vec<(String, u64)> {
+    vulkan::superseded::counts()
+}
+
+/// `pipelines.parts.*` counters (`linked::evict`).
+pub(crate) fn part_evict_counts() -> Vec<(String, u64)> {
+    linked::evict_counts()
+}
 /// The console samplers handed to Set 1's sampler array (`VICTORY_SAMPLER_STATE`).
 pub(crate) mod sampler_state;
 /// The title's topology, which the Vulkan pipelines are keyed and built on.

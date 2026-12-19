@@ -253,6 +253,22 @@ thread_local! {
     static LAST_STORE_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    static IMPORT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records the binary bytes this thread's last create imported (0 for a compile).
+pub(crate) fn note_import_bytes(bytes: u64) {
+    IMPORT_BYTES.set(bytes);
+}
+
+/// The bytes of stored binary the pipeline this thread just created was made from (0: compiled,
+/// or from the cache), cleared by the call. `Pipeline::new` takes it, so each live pipeline
+/// knows how much binary it came from (`pipelines.live.binary_bytes`).
+pub(crate) fn take_import_bytes() -> u64 {
+    IMPORT_BYTES.replace(0)
+}
+
 /// Whether this thread's last [`create`] was served by the store (imported, nothing
 /// compiled). The driver's `APPLICATION_PIPELINE_CACHE_HIT` feedback flag is never set
 /// for an import (the run's cache handle is null), so a library made from the store
@@ -309,6 +325,7 @@ pub(crate) fn create(
     p_next: *const c_void,
     make: impl FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
 ) -> Result<Vec<vk::Pipeline>, String> {
+    IMPORT_BYTES.set(0);
     if STORE_ONLY.get() {
         LAST_STORE_HIT.set(false);
         STORE_MISS.set(false);

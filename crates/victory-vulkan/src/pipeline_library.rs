@@ -110,6 +110,19 @@ impl Kind {
         Kind::Optimized,
     ];
 
+    /// The kind in the live counts (`crate::pipeline_live`).
+    pub fn live(self) -> crate::pipeline_live::LiveKind {
+        use crate::pipeline_live::LiveKind as L;
+        match self {
+            Kind::VertexInput => L::VertexInput,
+            Kind::PreRaster => L::PreRaster,
+            Kind::Fragment => L::Fragment,
+            Kind::Output => L::Output,
+            Kind::Link => L::Link,
+            Kind::Optimized => L::Optimized,
+        }
+    }
+
     /// Its name in the report.
     pub fn name(self) -> &'static str {
         match self {
@@ -296,7 +309,7 @@ fn create(
             }
             pipelines
                 .first()
-                .map(|&raw| Pipeline::from_raw(device, raw, layout))
+                .map(|&raw| Pipeline::from_raw(device, raw, layout, kind.live()))
                 .ok_or_else(|| format!("vkCreateGraphicsPipelines made no {what} library"))
         }
         Err(e) => Err(format!("vkCreateGraphicsPipelines ({what}): {e}")),

@@ -1,0 +1,203 @@
+//! Library parts that every pipeline made from them is already linked from.
+//!
+//! A pre-rasterization or fragment part is a `VkPipeline` the driver keeps host memory for (w116,
+//! binary store: 474 + 727 parts of the 2,143 imported binaries, ~1.4 MB each on disk and ~1.1
+//! bytes of driver host memory per byte, `pipelines.live.*`). The part maps keep every part for
+//! the run, but a part is only read while a pipeline is *linked* from it (`library::link` takes
+//! the handles; a fast link compiles nothing, and relinks are off with the binary store): once
+//! the pipelines that use it are linked it is dead weight unless a later key shares it. In w116
+//! 727 fragment parts served 870 links.
+//!
+//! `VICTORY_GPL_PART_KEEP=<n>` (default off): after each link made on the bind path, the least
+//! recently linked parts beyond `n` pre-raster and `n` fragment parts leave the maps. An evicted
+//! part is destroyed when the last `Arc<Part>` goes (a link in progress holds one); a later key
+//! that needs it makes it again (an import from the binary store, ~20 ms). A part made by the boot
+//! prefetch is not counted until a link used it, so the prefetch never evicts itself.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::Mutex;
+
+/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off). Below 8 is raised to 8
+/// so the four parts of the pipeline being linked are never the ones to go.
+pub(super) fn keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| keep_from(std::env::var("VICTORY_GPL_PART_KEEP").ok().as_deref()))
+}
+
+fn keep_from(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => 0,
+        Some(n) => n.max(8),
+    }
+}
+
+/// Least-recently-used order of keys with lazy deletion: `touch` stamps a key, `over` pops the
+/// oldest while more than `keep` are held.
+pub(super) struct Lru<K: Hash + Eq + Clone> {
+    order: VecDeque<(K, u64)>,
+    stamp: HashMap<K, u64>,
+    seq: u64,
+}
+
+impl<K: Hash + Eq + Clone> Default for Lru<K> {
+    fn default() -> Self {
+        Lru { order: VecDeque::new(), stamp: HashMap::new(), seq: 0 }
+    }
+}
+
+impl<K: Hash + Eq + Clone> Lru<K> {
+    pub(super) fn touch(&mut self, key: &K) {
+        self.seq += 1;
+        self.stamp.insert(key.clone(), self.seq);
+        self.order.push_back((key.clone(), self.seq));
+        // Stale entries (a key touched again) are skipped when popped; keep the queue bounded.
+        if self.order.len() > 4 * self.stamp.len() + 64 {
+            let stamp = &self.stamp;
+            self.order.retain(|(k, s)| stamp.get(k) == Some(s));
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.stamp.len()
+    }
+
+    /// The oldest keys beyond `keep`, forgotten here.
+    pub(super) fn over(&mut self, keep: usize) -> Vec<K> {
+        let mut out = Vec::new();
+        while self.stamp.len() > keep {
+            let Some((k, s)) = self.order.pop_front() else { break };
+            if self.stamp.get(&k) == Some(&s) {
+                self.stamp.remove(&k);
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// Forgets `key` (a part that is gone from the map another way).
+    pub(super) fn forget(&mut self, key: &K) {
+        self.stamp.remove(key);
+    }
+}
+
+static PRE: Mutex<Option<Lru<String>>> = Mutex::new(None);
+static FRAGMENT: Mutex<Option<Lru<String>>> = Mutex::new(None);
+static EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `pipelines.parts.evicted_{pre_raster,fragment}` and `pipelines.parts.linked_{...}` (parts the
+/// eviction is counting).
+pub(crate) fn counts() -> Vec<(String, u64)> {
+    let n = |m: &Mutex<Option<Lru<String>>>| m.lock().as_ref().map_or(0, |l| l.len() as u64);
+    vec![
+        ("pipelines.parts.evicted_pre_raster".to_owned(), EVICTED[0].load(Relaxed)),
+        ("pipelines.parts.evicted_fragment".to_owned(), EVICTED[1].load(Relaxed)),
+        ("pipelines.parts.linked_pre_raster".to_owned(), n(&PRE)),
+        ("pipelines.parts.linked_fragment".to_owned(), n(&FRAGMENT)),
+    ]
+}
+
+/// A pipeline was linked from the pre-rasterization part `pre` and the fragment part `fragment`
+/// (their map keys): count them as used, then drop the least recently used ones past
+/// [`keep`] from the part maps.
+pub(super) fn linked(pre: &str, fragment: &str) {
+    linked_with(keep(), pre, fragment, |kind, key| super::drop_part(kind, key));
+}
+
+/// [`linked`] with the limit and the removal given (tests).
+pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: impl FnMut(usize, &str) -> bool) {
+    if keep == 0 {
+        return;
+    }
+    for (i, (lru, key)) in [(&PRE, pre), (&FRAGMENT, fragment)].into_iter().enumerate() {
+        let victims = {
+            let mut guard = lru.lock();
+            let lru = guard.get_or_insert_with(Lru::default);
+            lru.touch(&key.to_owned());
+            lru.over(keep)
+        };
+        for victim in victims {
+            if remove(i, &victim) {
+                EVICTED[i].fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reset_for_test() {
+    *PRE.lock() = None;
+    *FRAGMENT.lock() = None;
+    for e in &EVICTED {
+        e.store(0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_off_unset_zero_or_junk_and_never_below_eight() {
+        assert_eq!(keep_from(None), 0);
+        assert_eq!(keep_from(Some("0")), 0);
+        assert_eq!(keep_from(Some("many")), 0);
+        assert_eq!(keep_from(Some("2")), 8);
+        assert_eq!(keep_from(Some(" 400 ")), 400);
+    }
+
+    #[test]
+    fn the_oldest_goes_first_and_a_touched_key_stays() {
+        let mut lru = Lru::<&str>::default();
+        for k in ["a", "b", "c", "d"] {
+            lru.touch(&k);
+        }
+        lru.touch(&"a");
+        assert_eq!(lru.over(3), vec!["b"]);
+        assert_eq!(lru.over(3), Vec::<&str>::new());
+        assert_eq!(lru.over(1), vec!["c", "d"]);
+        assert_eq!(lru.len(), 1);
+        lru.touch(&"a");
+        assert_eq!(lru.len(), 1, "one key, however often touched");
+    }
+
+    #[test]
+    fn a_forgotten_key_is_not_evicted_and_the_queue_stays_bounded() {
+        let mut lru = Lru::<u32>::default();
+        for i in 0..1000 {
+            lru.touch(&(i % 5));
+        }
+        assert!(lru.order.len() <= 4 * 5 + 64 + 1, "stale entries are compacted: {}", lru.order.len());
+        lru.forget(&0);
+        let gone = lru.over(0);
+        assert_eq!(gone.len(), 4);
+        assert!(!gone.contains(&0));
+    }
+
+    #[test]
+    fn linking_beyond_the_limit_removes_the_least_recently_linked_part_of_each_kind() {
+        let _s = crate::test_serial::lock();
+        reset_for_test();
+        let removed = Mutex::new(Vec::<(usize, String)>::new());
+        for i in 0..10 {
+            // Pipeline i links vertex shader `v{i}` with one of three pixel shaders.
+            linked_with(8, &format!("v{i}"), &format!("p{}", i % 3), |k, key| {
+                removed.lock().push((k, key.to_owned()));
+                true
+            });
+        }
+        let got = removed.lock().clone();
+        assert_eq!(got, vec![(0, "v0".to_owned()), (0, "v1".to_owned())], "only pre-raster parts overflow; the 3 pixel shaders are reused");
+        let c = counts();
+        let get = |n: &str| c.iter().find(|(k, _)| k == n).unwrap().1;
+        assert_eq!(get("pipelines.parts.evicted_pre_raster"), 2);
+        assert_eq!(get("pipelines.parts.evicted_fragment"), 0);
+        assert_eq!(get("pipelines.parts.linked_pre_raster"), 8);
+        assert_eq!(get("pipelines.parts.linked_fragment"), 3);
+        // Off: nothing is counted or removed.
+        linked_with(0, "x", "y", |_, _| panic!("off removes nothing"));
+        reset_for_test();
+    }
+}

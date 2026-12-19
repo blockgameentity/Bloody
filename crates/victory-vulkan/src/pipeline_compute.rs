@@ -41,19 +41,64 @@ struct Failed {
 }
 
 impl Pipeline {
+    /// Every `Pipeline` is made here: counted by kind with the bytes of the binary it was
+    /// imported from (`pipeline_binary::take_import_bytes`, set by the create just before).
+    pub(crate) fn new(
+        device: &Device,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        point: vk::PipelineBindPoint,
+        kind: crate::pipeline_live::LiveKind,
+    ) -> Pipeline {
+        let binary_bytes = crate::pipeline_binary::take_import_bytes();
+        crate::pipeline_live::note_made(pipeline, kind, binary_bytes);
+        Pipeline {
+            device: device.device().clone(),
+            pipeline,
+            layout,
+            point,
+            first_set: PARAMETERS_SET,
+            kind,
+            binary_bytes,
+            gone: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// What it is, for the live counts.
+    pub fn kind(&self) -> crate::pipeline_live::LiveKind {
+        self.kind
+    }
+
+    /// Destroys the driver object now, before the last owner lets go (a superseded fast link,
+    /// once no submission can name it). The handle must never be bound again: a bind of it goes
+    /// through [`crate::pipeline_live::redirect`]. Idempotent; the drop then does nothing.
+    pub fn destroy_early(&self) {
+        if self.gone.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        crate::desc_heap::pipeline::unregister(self.pipeline);
+        crate::wg_fold::forget(self.pipeline);
+        super::mesh_pipelines().write().remove(&vk::Handle::as_raw(self.pipeline));
+        crate::pipeline_live::note_destroyed(self.kind, self.binary_bytes);
+        // SAFETY: this object created the pipeline on this device, and `gone` made this the one
+        // destroy; the caller says no submission names it.
+        unsafe { self.device.destroy_pipeline(self.pipeline, None) };
+    }
+
     /// A heap-form compute pipeline (`VICTORY_DESC_HEAP`): no layout, the block
     /// by push data, Sets 1 and 2 mapped into the heap's reserved region.
     pub fn compute_heap(device: &Device, module: &ShaderModule) -> Result<Pipeline, String> {
+        let _ = crate::pipeline_binary::take_import_bytes();
         let raw = device.device().clone();
         let pipeline = crate::desc_heap::pipeline::make_raw_inline(&raw, module.handle(), module.inline_code())?;
         crate::desc_heap::pipeline::register(pipeline);
-        Ok(Pipeline {
-            device: raw,
+        Ok(Pipeline::new(
+            device,
             pipeline,
-            layout: vk::PipelineLayout::null(),
-            point: vk::PipelineBindPoint::COMPUTE,
-            first_set: PARAMETERS_SET,
-        })
+            vk::PipelineLayout::null(),
+            vk::PipelineBindPoint::COMPUTE,
+            crate::pipeline_live::LiveKind::Compute,
+        ))
     }
 
     /// A compute pipeline from one module.
@@ -173,13 +218,13 @@ fn create(
         Some(pipeline) if *pipeline != vk::Pipeline::null() => {
             // `VICTORY_DISPATCH_BARRIERS=exact` asks what a pipeline may write.
             crate::indirect_clamp::writes::register(vk::Handle::as_raw(*pipeline), module.code());
-            Ok(Pipeline {
-                device: device.device().clone(),
-                pipeline: *pipeline,
-                layout: layout.handle(),
-                point: vk::PipelineBindPoint::COMPUTE,
-                first_set: PARAMETERS_SET,
-            })
+            Ok(Pipeline::new(
+                device,
+                *pipeline,
+                layout.handle(),
+                vk::PipelineBindPoint::COMPUTE,
+                crate::pipeline_live::LiveKind::Compute,
+            ))
         }
         _ => Err(Failed { why: "vkCreateComputePipelines made nothing".to_owned(), code: None }),
     }

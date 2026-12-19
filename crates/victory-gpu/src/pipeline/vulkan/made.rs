@@ -251,6 +251,7 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
     let (pipeline, linked) = made?;
     if let Some(mut linked) = linked.filter(|_| super::super::linked::relinks()) {
         let slot = Arc::clone(slot);
+        let fast = Arc::clone(&pipeline);
         super::super::async_make::submit_to(super::super::async_make::Lane::Background, Box::new(move || {
             let Some(queue) = crate::record::shared() else { return };
             let device = queue.device();
@@ -264,7 +265,9 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
                         "state=dynamic link=optimized".to_owned(),
                         std::mem::take(&mut linked.stages),
                     );
-                    let _ = slot.better.set(Arc::new(better));
+                    let better = Arc::new(better);
+                    let _ = slot.better.set(Arc::clone(&better));
+                    super::superseded::fast_link_replaced(&fast, &better);
                     super::super::vk_cache::save_soon();
                     super::super::counters::publish();
                 }
