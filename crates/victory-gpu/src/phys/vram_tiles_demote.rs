@@ -1,0 +1,309 @@
+//! Demotion of tiles back to host memory for `vram_tiles`: one tile at a time (`demote_key`, the CPU
+//! fault path) or a batch (`demote_keys_batch`).
+//!
+//! A tile that can hold GPU-written bytes is read back into its memfd before the host pages are
+//! trusted again. The batch does that for all its tiles with one wait for the GPU, one copy
+//! submission per [`READBACK_BATCH`] tiles, one `mprotect` pass, one publish and one retire of the
+//! heap roots, where the per-tile path did each once per tile (w92: 9.5k demotions, 9.5k publishes
+//! of the whole tile map, a copy submission and a fence wait each). Lock order: tile gates in key order
+//! -> `REG`. `VICTORY_VRAM_TILES_BATCH=0` runs every batch tile by tile.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+
+use victory_devmem::GRANULE;
+use victory_devmem::vram_tiles::{PageKey, TileEntry};
+use victory_vulkan::sparse_window::slabs::READBACK_BATCH;
+
+use super::super::vram_host::{Mover, unprotect};
+use super::super::vram_sparse::unbind_mark;
+use super::readback::{self, readback_tiles_to_fd};
+use super::sync::readback_tile_to_fd;
+use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, publish};
+use victory_devmem::vram::Mover as _;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DemotePolicy {
+    NoBan,
+    Written,
+    MarkHost,
+    FaultCooldown,
+    MixedCooldown,
+    /// Collateral of a mixed view: cools until this frame, no strike (see `cause`).
+    MixedHold(u64),
+}
+
+/// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
+fn must_readback(policy: DemotePolicy, tile: &TileState, e: &TileEntry<Arc<TileState>>) -> bool {
+    policy == DemotePolicy::Written
+        || tile.gpu_writable.load(SeqCst)
+        || e.prot_none
+        || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va))
+}
+
+fn demote_entry(
+    reg: &mut victory_devmem::vram_tiles::TileRegistry<Arc<TileState>>,
+    key: PageKey,
+    policy: DemotePolicy,
+) -> Option<(TileEntry<Arc<TileState>>, Vec<u64>)> {
+    match policy {
+        DemotePolicy::NoBan | DemotePolicy::Written => reg.demote_page(key, false, false),
+        DemotePolicy::MarkHost => reg.demote_page(key, true, false),
+        DemotePolicy::FaultCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false),
+        DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
+        DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
+    }
+}
+
+pub(super) fn demote_keys_batch(keys: &[PageKey], policy: DemotePolicy) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    if readback::batching() && keys.len() > 1 {
+        return demote_keys_fast(keys, policy);
+    }
+    demote_keys_each(keys, policy)
+}
+
+fn demote_keys_each(keys: &[PageKey], policy: DemotePolicy) -> usize {
+    let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
+    let mut done = 0usize;
+    for &key in keys {
+        if demote_key_waited(key, policy, &mut batch) {
+            done += 1;
+        }
+    }
+    if let Some(ranges) = batch.retired.filter(|r| !r.is_empty()) {
+        crate::list::heap_roots::on_imports_retired(&ranges);
+    }
+    done
+}
+
+pub(super) fn demote_key(key: PageKey, policy: DemotePolicy) -> bool {
+    demote_key_waited(key, policy, &mut DemoteBatch { waited: false, retired: None })
+}
+
+struct DemoteBatch {
+    waited: bool,
+    retired: Option<Vec<(u64, u64)>>,
+}
+
+/// The tile of `key`, once it is ready; `None` when the key is gone.
+fn ready_tile(key: PageKey) -> Option<Arc<TileState>> {
+    loop {
+        let t = REG.lock().get(key)?.tile.clone();
+        if t.ready.is_pending() {
+            let _ = t.ready.wait();
+            continue;
+        }
+        return Some(t);
+    }
+}
+
+/// [`demote_key`] as part of `batch`.
+fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch) -> bool {
+    let fast = fast::fast_enabled();
+    let Some(tile) = ready_tile(key) else { return true };
+
+    let _gate = tile.gate.lock();
+    // Keep ownership, protections and the lease intact until every byte is
+    // restored. A concurrent remap can change the alias set during the wait.
+    let mut restored = false;
+    let ranges = loop {
+        let mut reg = REG.lock();
+        let Some(e) = reg.get(key) else { return true };
+        if !Arc::ptr_eq(&tile, &e.tile) || tile.dead.load(SeqCst) {
+            return true;
+        }
+        if !restored && must_readback(policy, &tile, e) {
+            drop(reg);
+            if !batch.waited {
+                Mover.wait_gpu();
+                batch.waited = true;
+            }
+            match readback_tile_to_fd(key, &tile) {
+                Ok(written) => { READBACK_BYTES.fetch_add(written, Relaxed); }
+                Err(why) => {
+                    tracing::error!(why, backing = key.0, page_idx = key.1, "tile readback failed, retaining VRAM");
+                    return false;
+                }
+            }
+            restored = true;
+            continue;
+        }
+        tile.dead.store(true, SeqCst);
+        let Some((_, aliases)) = demote_entry(&mut reg, key, policy) else { return true };
+        let mark = unbind_mark();
+        for &va in &aliases {
+            victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
+        }
+        let ranges: Vec<(u64, u64)> = if fast {
+            fast::coalesce_page_ranges(aliases)
+        } else {
+            aliases.into_iter().map(|va| (va, GRANULE)).collect()
+        };
+        unprotect(&ranges);
+        publish(&reg);
+        crate::list::stamp_memo::note_import_retired();
+        break ranges;
+    };
+    drop(_gate);
+    if fast {
+        fast::bump_skip_epoch();
+    }
+    if let Some(pool) = POOL.get().cloned() {
+        crate::remap::retire(Box::new(TileLease { pool, slab_id: tile.slot.slab_id, slot_idx: tile.slot.slot_idx }));
+    }
+    match batch.retired.as_mut() {
+        Some(all) => all.extend(ranges.iter().map(|&(va, l)| (va, va + l))),
+        None => ranges.iter().for_each(|&(va, l)| crate::list::heap_roots::on_import_retired(va, va + l)),
+    }
+    DEMOTED.fetch_add(1, Relaxed);
+    true
+}
+
+/// Most tiles whose gates one batch holds at once.
+const GATED: usize = 4 * READBACK_BATCH;
+
+/// Demotes `keys` (the result counts keys demoted or already gone, like the per-tile path) in groups
+/// of [`GATED`] tiles: each group is read back and demoted under one hold of its gates.
+fn demote_keys_fast(keys: &[PageKey], policy: DemotePolicy) -> usize {
+    let mut keys = keys.to_vec();
+    // One order for every batch thread: gates are taken in key order.
+    keys.sort_unstable();
+    keys.dedup();
+    let mut done = 0usize;
+    let mut retired: Vec<(u64, u64)> = Vec::new();
+    let mut waited = false;
+    for group in keys.chunks(GATED) {
+        done += demote_group(group, policy, &mut waited, &mut retired);
+    }
+    if !retired.is_empty() {
+        crate::list::heap_roots::on_imports_retired(&retired);
+    }
+    done
+}
+
+fn demote_group(
+    group: &[PageKey],
+    policy: DemotePolicy,
+    waited: &mut bool,
+    retired: &mut Vec<(u64, u64)>,
+) -> usize {
+    let fast = fast::fast_enabled();
+    let mut done = 0usize;
+    let mut tiles: Vec<(PageKey, Arc<TileState>)> = Vec::with_capacity(group.len());
+    for &key in group {
+        match ready_tile(key) {
+            Some(t) => tiles.push((key, t)),
+            None => done += 1,
+        }
+    }
+    let _gates: Vec<_> = tiles.iter().map(|(_, t)| t.gate.lock()).collect();
+
+    // What needs the GPU's bytes; a tile gone or dead meanwhile is done.
+    let mut live: Vec<(PageKey, &Arc<TileState>)> = Vec::with_capacity(tiles.len());
+    let mut read_idx: Vec<usize> = Vec::new();
+    {
+        let reg = REG.lock();
+        for (key, tile) in &tiles {
+            match reg.get(*key) {
+                Some(e) if Arc::ptr_eq(tile, &e.tile) && !tile.dead.load(SeqCst) => {
+                    if must_readback(policy, tile, e) {
+                        read_idx.push(live.len());
+                    }
+                    live.push((*key, tile));
+                }
+                _ => done += 1,
+            }
+        }
+    }
+    let mut read_ok = vec![false; live.len()];
+    if !read_idx.is_empty() {
+        if !*waited {
+            Mover.wait_gpu();
+            *waited = true;
+        }
+        let items: Vec<(PageKey, &TileState)> = read_idx.iter().map(|&i| (live[i].0, &**live[i].1)).collect();
+        for (&i, res) in read_idx.iter().zip(readback_tiles_to_fd(&items)) {
+            match res {
+                Ok(written) => {
+                    READBACK_BYTES.fetch_add(written, Relaxed);
+                    read_ok[i] = true;
+                }
+                Err(why) => {
+                    tracing::error!(why, backing = live[i].0.0, page_idx = live[i].0.1, "tile readback failed, retaining VRAM");
+                }
+            }
+        }
+    }
+
+    let mut again: Vec<PageKey> = Vec::new();
+    let mut gone: Vec<(&Arc<TileState>, Vec<u64>)> = Vec::new();
+    let mut aliases_all: Vec<u64> = Vec::new();
+    {
+        let mut reg = REG.lock();
+        let mut was_read = vec![false; live.len()];
+        for &i in &read_idx {
+            was_read[i] = true;
+        }
+        for (i, &(key, tile)) in live.iter().enumerate() {
+            if was_read[i] && !read_ok[i] {
+                continue; // readback failed: the tile stays in VRAM, not counted
+            }
+            let Some(e) = reg.get(key) else { done += 1; continue };
+            if !Arc::ptr_eq(tile, &e.tile) || tile.dead.load(SeqCst) {
+                done += 1;
+                continue;
+            }
+            // A tile read back (or not) above may have become one that needs it while `REG` was free.
+            if !was_read[i] && must_readback(policy, tile, e) {
+                again.push(key);
+                continue;
+            }
+            tile.dead.store(true, SeqCst);
+            let Some((_, aliases)) = demote_entry(&mut reg, key, policy) else { done += 1; continue };
+            aliases_all.extend(aliases.iter().copied());
+            gone.push((tile, aliases));
+        }
+        if !gone.is_empty() {
+            let mark = unbind_mark();
+            for (tile, aliases) in &gone {
+                for &va in aliases {
+                    victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
+                }
+            }
+            let ranges: Vec<(u64, u64)> = if fast {
+                fast::coalesce_page_ranges(aliases_all)
+            } else {
+                aliases_all.into_iter().map(|va| (va, GRANULE)).collect()
+            };
+            unprotect(&ranges);
+            publish(&reg);
+            crate::list::stamp_memo::note_import_retired();
+            retired.extend(ranges.iter().map(|&(va, l)| (va, va + l)));
+        }
+    }
+    drop(_gates);
+    if fast && !gone.is_empty() {
+        fast::bump_skip_epoch();
+    }
+    if let Some(pool) = POOL.get() {
+        for (tile, _) in &gone {
+            crate::remap::retire(Box::new(TileLease {
+                pool: pool.clone(),
+                slab_id: tile.slot.slab_id,
+                slot_idx: tile.slot.slot_idx,
+            }));
+        }
+    }
+    DEMOTED.fetch_add(gone.len() as u64, Relaxed);
+    readback::BATCH_DEMOTED.fetch_add(gone.len() as u64, Relaxed);
+    readback::DEMOTE_BATCHES.fetch_add(1, Relaxed);
+    done += gone.len();
+    if !again.is_empty() {
+        // Needs the GPU's bytes and was not read: the per-tile path reads it (the gates are free now).
+        done += demote_keys_each(&again, policy);
+    }
+    done
+}

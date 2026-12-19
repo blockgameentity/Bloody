@@ -5,20 +5,19 @@ use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use victory_devmem::GRANULE;
 use victory_devmem::park::Fault;
-use victory_devmem::vram::{Mover as _, blocks_to_write};
+use victory_devmem::vram::Mover as _;
 use victory_devmem::vram_tiles::PageKey;
 use victory_vulkan::sparse_window::slabs::TILE_SIZE;
 
 use super::super::vram::config;
 use super::super::vram_fault::{place_of, stack_frames, thread_name};
-use super::super::vram_host::{
-    Mover, forget, is_hole, reprotect_read, unprotect,
-};
+use super::super::vram_host::{Mover, forget, is_hole, reprotect_read};
 use super::super::vram_sparse::unbind_mark;
+use super::demote::{DemotePolicy, demote_key, demote_keys_batch};
+use super::readback::{self, readback_tiles_to_fd, write_back};
 use super::{
-    DEMOTED, LIVE, LOG_FIRST, LOGGED, POOL,
-    READBACK_BYTES, REG, SNAPSHOT_READS, TileLease, TileState, UPLOAD_BYTES, enabled, fast,
-    publish, win_info,
+    LIVE, LOG_FIRST, LOGGED, POOL, READBACK_BYTES, REG, SNAPSHOT_READS, TileLease, TileState, UPLOAD_BYTES,
+    enabled, fast, publish, publish_prot, win_info,
 };
 
 pub(super) fn on_remapped(start: u64, len: u64) {
@@ -207,9 +206,12 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
             reprotect_read(&ranges)?;
         }
         reg.set_prot_none(key, false);
+        reg.mark_exposed(key);
         super::snapshots::note();
-        publish(&reg);
+        publish_prot(&reg);
         SNAPSHOT_READS.fetch_add(1, Relaxed);
+    } else {
+        readback::STALE.fetch_add(1, Relaxed);
     }
     Ok(true)
 }
@@ -238,24 +240,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     // (`w36-tiles7`: heap-scan threads in `sampled::make` -> here, one tile at a time).
     let issued = crate::devmem::issued();
     Mover.wait_gpu();
-    let mut read = Vec::with_capacity(keys.len());
-    for (key, tile, rearms) in keys {
-        if !tile.ready.wait() {
-            continue;
-        }
-        let _gate = tile.gate.lock();
-        if tile.dead.load(SeqCst) {
-            continue;
-        }
-        match readback_tile_to_fd(key, &tile) {
-            Ok(written) => {
-                READBACK_BYTES.fetch_add(written, Relaxed);
-                tile.punched.store(false, SeqCst);
-                read.push((key, tile.clone(), rearms));
-            }
-            Err(why) => tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed"),
-        }
-    }
+    let read = if readback::batching() { read_tiles_batched(keys) } else { read_tiles_each(keys) };
     let mut reg = REG.lock();
     let mut vas = Vec::new();
     let mut flip = Vec::new();
@@ -270,6 +255,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
         }
         if entry.rearms != rearms || crate::devmem::issued() != issued {
             stale = true;
+            readback::STALE.fetch_add(1, Relaxed);
             continue;
         }
         if !entry.aliases.is_empty() {
@@ -289,38 +275,60 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     if !flip.is_empty() {
         for &key in &flip {
             reg.set_prot_none(key, false);
+            reg.mark_exposed(key);
         }
         super::snapshots::note();
-        publish(&reg);
+        publish_prot(&reg);
         SNAPSHOT_READS.fetch_add(flip.len() as u64, Relaxed);
     }
     stale
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DemotePolicy {
-    NoBan,
-    Written,
-    MarkHost,
-    FaultCooldown,
-    MixedCooldown,
-}
+type Read = Vec<(PageKey, Arc<TileState>, u32)>;
 
-fn demote_keys_batch(keys: &[PageKey], policy: DemotePolicy) -> usize {
-    if keys.is_empty() {
-        return 0;
-    }
-    let mut batch = DemoteBatch { waited: false, retired: Some(Vec::new()) };
-    let mut done = 0usize;
-    for &key in keys {
-        if demote_key_waited(key, policy, &mut batch) {
-            done += 1;
+/// The tiles of `keys` read back one at a time (`VICTORY_VRAM_TILES_BATCH=0`).
+fn read_tiles_each(keys: Vec<(PageKey, Arc<TileState>, u32)>) -> Read {
+    let mut read = Vec::with_capacity(keys.len());
+    for (key, tile, rearms) in keys {
+        if !tile.ready.wait() {
+            continue;
+        }
+        let _gate = tile.gate.lock();
+        if tile.dead.load(SeqCst) {
+            continue;
+        }
+        match readback_tile_to_fd(key, &tile) {
+            Ok(written) => {
+                READBACK_BYTES.fetch_add(written, Relaxed);
+                tile.punched.store(false, SeqCst);
+                read.push((key, tile.clone(), rearms));
+            }
+            Err(why) => tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed"),
         }
     }
-    if let Some(ranges) = batch.retired.filter(|r| !r.is_empty()) {
-        crate::list::heap_roots::on_imports_retired(&ranges);
+    read
+}
+
+/// The same tiles read back together: their gates are held in key order (`keys` is sorted) for one
+/// copy submission per [`READBACK_BATCH`](victory_vulkan::sparse_window::slabs::READBACK_BATCH) tiles.
+fn read_tiles_batched(keys: Vec<(PageKey, Arc<TileState>, u32)>) -> Read {
+    let ready: Vec<_> = keys.into_iter().filter(|(_, tile, _)| tile.ready.wait()).collect();
+    let _gates: Vec<_> = ready.iter().map(|(_, tile, _)| tile.gate.lock()).collect();
+    let live: Vec<&(PageKey, Arc<TileState>, u32)> = ready.iter().filter(|(_, tile, _)| !tile.dead.load(SeqCst)).collect();
+    let items: Vec<(PageKey, &TileState)> = live.iter().map(|(key, tile, _)| (*key, &**tile)).collect();
+    let results = readback_tiles_to_fd(&items);
+    let mut read = Vec::with_capacity(live.len());
+    for (&&(key, ref tile, rearms), res) in live.iter().zip(results) {
+        match res {
+            Ok(written) => {
+                READBACK_BYTES.fetch_add(written, Relaxed);
+                tile.punched.store(false, SeqCst);
+                read.push((key, tile.clone(), rearms));
+            }
+            Err(why) => tracing::warn!(why, backing = key.0, page = key.1, "CPU tile snapshot failed"),
+        }
     }
-    done
+    read
 }
 
 pub(super) fn exclude_host_range(start: u64, len: u64) {
@@ -351,12 +359,16 @@ pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
 
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
 /// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
-pub(super) fn demote_mixed_range(start: u64, len: u64) -> usize {
+pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usize {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
     let live_keys = REG.lock().live_keys_in_va_range(start, len);
-    let policy = if fast::fast_enabled() { DemotePolicy::MixedCooldown } else { DemotePolicy::NoBan };
+    let policy = match hold {
+        Some(until) if fast::fast_enabled() => DemotePolicy::MixedHold(until),
+        _ if fast::fast_enabled() => DemotePolicy::MixedCooldown,
+        _ => DemotePolicy::NoBan,
+    };
     demote_keys_batch(&live_keys, policy)
 }
 
@@ -364,99 +376,6 @@ pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
     demote_keys_batch(keys, DemotePolicy::NoBan)
 }
 
-fn demote_key(key: PageKey, policy: DemotePolicy) -> bool {
-    demote_key_waited(key, policy, &mut DemoteBatch { waited: false, retired: None })
-}
-
-struct DemoteBatch {
-    waited: bool,
-    retired: Option<Vec<(u64, u64)>>,
-}
-
-/// [`demote_key`] as part of `batch`.
-fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch) -> bool {
-    let fast = fast::fast_enabled();
-    let tile = loop {
-        let t = {
-            let reg = REG.lock();
-            let Some(e) = reg.get(key) else {
-                return true;
-            };
-            e.tile.clone()
-        };
-        if t.ready.is_pending() {
-            let _ = t.ready.wait();
-            continue;
-        }
-        break t;
-    };
-
-    let _gate = tile.gate.lock();
-    // Keep ownership, protections and the lease intact until every byte is
-    // restored. A concurrent remap can change the alias set during the wait.
-    let mut restored = false;
-    let ranges = loop {
-        let mut reg = REG.lock();
-        let Some(e) = reg.get(key) else { return true };
-        if !Arc::ptr_eq(&tile, &e.tile) || tile.dead.load(SeqCst) {
-            return true;
-        }
-        let must_readback = policy == DemotePolicy::Written
-            || tile.gpu_writable.load(SeqCst)
-            || e.prot_none
-            || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va));
-        if !restored && must_readback {
-            drop(reg);
-            if !batch.waited {
-                Mover.wait_gpu();
-                batch.waited = true;
-            }
-            match readback_tile_to_fd(key, &tile) {
-                Ok(written) => { READBACK_BYTES.fetch_add(written, Relaxed); }
-                Err(why) => {
-                    tracing::error!(why, backing = key.0, page_idx = key.1, "tile readback failed, retaining VRAM");
-                    return false;
-                }
-            }
-            restored = true;
-            continue;
-        }
-        tile.dead.store(true, SeqCst);
-        let demoted = match policy {
-            DemotePolicy::NoBan | DemotePolicy::Written => reg.demote_page(key, false, false),
-            DemotePolicy::MarkHost => reg.demote_page(key, true, false),
-            DemotePolicy::FaultCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false),
-            DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
-        };
-        let Some((_, aliases)) = demoted else { return true };
-        let mark = unbind_mark();
-        for &va in &aliases {
-            victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
-        }
-        let ranges: Vec<(u64, u64)> = if fast {
-            fast::coalesce_page_ranges(aliases)
-        } else {
-            aliases.into_iter().map(|va| (va, GRANULE)).collect()
-        };
-        unprotect(&ranges);
-        publish(&reg);
-        crate::list::stamp_memo::note_import_retired();
-        break ranges;
-    };
-    drop(_gate);
-    if fast {
-        fast::bump_skip_epoch();
-    }
-    if let Some(pool) = POOL.get().cloned() {
-        crate::remap::retire(Box::new(TileLease { pool, slab_id: tile.slot.slab_id, slot_idx: tile.slot.slot_idx }));
-    }
-    match batch.retired.as_mut() {
-        Some(all) => all.extend(ranges.iter().map(|&(va, l)| (va, va + l))),
-        None => ranges.iter().for_each(|&(va, l)| crate::list::heap_roots::on_import_retired(va, va + l)),
-    }
-    DEMOTED.fetch_add(1, Relaxed);
-    true
-}
 
 pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     let (key, tile, prot_none) = {
@@ -568,17 +487,7 @@ pub(super) fn readback_tile_to_fd(key: PageKey, tile: &TileState) -> Result<u64,
     let pool = POOL.get().ok_or("no slab pool")?;
     let mut buf = vec![0u8; TILE_SIZE as usize];
     pool.readback_tile(q.device(), &tile.slot, &mut buf)?;
-    let fd = tile.fd.fd();
-    let page_start = key.1 * GRANULE;
-    let mut written = 0u64;
-    for (b, l) in blocks_to_write(&buf, 0, GRANULE as usize, &|o, l| is_hole(fd, page_start + o, l)) {
-        let at = page_start + b as u64;
-        let page = at & !4095;
-        let view = crate::phys::map_view(fd, page, (at - page) + l as u64, 4096).ok_or("map_view")?;
-        // SAFETY: view maps `(at - page) + l` bytes, shared and writable.
-        let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), l) };
-        out.copy_from_slice(&buf[b..b + l]);
-        written += l as u64;
-    }
-    Ok(written)
+    readback::SUBMITS.fetch_add(1, Relaxed);
+    readback::TILES.fetch_add(1, Relaxed);
+    write_back(key, tile, &buf)
 }
