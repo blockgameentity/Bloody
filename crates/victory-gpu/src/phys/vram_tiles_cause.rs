@@ -30,29 +30,42 @@ pub(crate) fn range_excluded(start: u64, len: u64) -> bool {
     })
 }
 
+/// Whether the shadow screen counts only pages the CPU struck (default; `VICTORY_VRAM_SHADOW_SCREEN_STRUCK=0` = every
+/// cooling page, the old census). A mixed view's collateral demotion cools every tile of the view, so the old census
+/// saw a GPU buffer that was only *mixed* as CPU-written (`CpuWritten { granules: 24, hostile: 24 }`, w134).
+fn struck_only() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SCREEN_STRUCK").is_none_or(|v| v != "0"))
+}
+
 /// What the tile books say the CPU does to the 64 KiB granules of `[start, start + len)`:
-/// `(granules, excluded, hostile)`. `excluded` = never tiles (a root table, a texture source: `exclude_host_range`),
-/// `hostile` = host-banned or cooling after a CPU store (a seam page is neither). A granule counts once. A shadow
-/// screen (`vram_shadow/screen.rs`) refuses a range with too many.
-pub(crate) fn cpu_census(start: u64, len: u64) -> (u64, u64, u64) {
+/// `(granules, excluded, hostile, collateral)`. `excluded` = never tiles (a root table, a texture source:
+/// `exclude_host_range`), `hostile` = host-banned or cooling after a CPU touch (a seam page is neither), `collateral` =
+/// cooling only because a mixed view demoted it (counted as hostile when `VICTORY_VRAM_SHADOW_SCREEN_STRUCK=0`). A granule
+/// counts once. A shadow screen (`vram_shadow/screen.rs`) refuses a range with too many hostile.
+pub(crate) fn cpu_census(start: u64, len: u64) -> (u64, u64, u64, u64) {
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();
+    let struck_only = struck_only();
     let reg = REG.lock();
-    let (mut granules, mut excluded, mut hostile) = (0, 0, 0);
+    let (mut granules, mut excluded, mut hostile, mut collateral) = (0, 0, 0, 0);
     let mut va = lo;
     while va < hi {
         granules += 1;
         if reg.is_va_excluded(va) {
             excluded += 1;
         } else if let Some(run) = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE) {
-            if reg.is_host_or_cooling((run.backing, (run.offset + (va - run.va)) / GRANULE), now) {
+            let key = (run.backing, (run.offset + (va - run.va)) / GRANULE);
+            if reg.is_cpu_hostile(key, now) || !struck_only && reg.is_host_or_cooling(key, now) {
                 hostile += 1;
+            } else if reg.is_host_or_cooling(key, now) {
+                collateral += 1;
             }
         }
         va += GRANULE;
     }
-    (granules, excluded, hostile)
+    (granules, excluded, hostile, collateral)
 }
 
 /// Frames a view's tiles stay on the host when its cause never expires (a permanently banned page).
@@ -121,10 +134,10 @@ mod tests {
         // An address range nothing else in the test binary touches: 3 of 8 granules are excluded (root tables), none is backed.
         let base = 0x7cc0_0000_0000u64;
         REG.lock().exclude_va_range(base + 2 * GRANULE, 3 * GRANULE);
-        assert_eq!(cpu_census(base, 8 * GRANULE), (8, 3, 0));
+        assert_eq!(cpu_census(base, 8 * GRANULE), (8, 3, 0, 0));
         // An unaligned view touches one granule more at each end.
-        assert_eq!(cpu_census(base + 0x100, 8 * GRANULE), (9, 3, 0));
-        assert_eq!(cpu_census(base, 0), (0, 0, 0));
+        assert_eq!(cpu_census(base + 0x100, 8 * GRANULE), (9, 3, 0, 0));
+        assert_eq!(cpu_census(base, 0), (0, 0, 0, 0));
     }
 
     #[test]

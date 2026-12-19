@@ -62,10 +62,13 @@ mod plan;
 mod recent;
 mod screen;
 mod table;
+mod verdict;
 mod watch;
 mod wchan;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod tests_gather;
 #[cfg(test)]
 mod tests_model;
 #[cfg(test)]
@@ -79,7 +82,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
 use victory_devmem::GRANULE;
 use victory_devmem::park::Fault;
 
@@ -129,7 +131,7 @@ fn budget() -> u64 {
     *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_BUDGET_MIB", 1024) << 20)
 }
 
-fn min_hits() -> u32 {
+pub(super) fn min_hits() -> u32 {
     static V: OnceLock<u32> = OnceLock::new();
     *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_MIN_HITS", 2) as u32)
 }
@@ -276,6 +278,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in ["cpu_read", "cpu_write", "edge_write", "straddle", "remap"].iter().zip(&C_DEMOTED) {
         out.push((format!("vram_shadow.demoted.{n}"), v.load(Relaxed)));
     }
+    verdict::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
     recent::counts(out);
@@ -285,13 +288,41 @@ fn counts(out: &mut Vec<(String, u64)>) {
 
 #[derive(Default)]
 struct Cands {
-    seen: HashMap<(u64, u64), (u32, std::time::Instant)>,
+    /// `(start, len)` -> hits, first sighting, frame of the last hit (`hits_by_frame`), whether an unripe one was logged.
+    seen: HashMap<(u64, u64), Cand>,
+}
+
+struct Cand {
+    hits: u32,
+    first: std::time::Instant,
+    frame: u64,
+    said: bool,
+}
+
+impl Cand {
+    /// A sighting in `frame` (`u64::MAX` = by thread: every first sighting of a thread counts). Another thread's
+    /// sighting in the same frame is the same hit.
+    fn hit(&mut self, frame: u64) {
+        if frame == u64::MAX || self.frame != frame {
+            self.hits += 1;
+            self.frame = frame;
+        }
+    }
 }
 
 static CANDS: LazyLock<Mutex<Cands>> = LazyLock::new(Default::default);
 
 thread_local! {
-    static SEEN: std::cell::RefCell<FxHashSet<(u64, u64)>> = std::cell::RefCell::new(FxHashSet::default());
+    /// `(start, len)` -> the frame this thread last noted it in.
+    static SEEN: std::cell::RefCell<rustc_hash::FxHashMap<(u64, u64), u64>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Whether a candidate's hits are distinct *frames* (default; `VICTORY_VRAM_SHADOW_HITS=thread` = distinct recording
+/// threads, the old count). A kernel recorded by one job thread every frame (`CS_Primary_GatherCopy`'s 6 MiB UAV) was
+/// seen by one thread only, so it never reached `_MIN_HITS` 2.
+fn hits_by_frame() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("VICTORY_VRAM_SHADOW_HITS").is_ok_and(|v| v == "thread"))
 }
 
 /// A dispatch's UAV buffer extents `(address, bytes)` (`taint::on_dispatch`).
@@ -300,6 +331,7 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         return;
     }
     let mut kernel_ok = None;
+    let frame = if hits_by_frame() { crate::frame::current() } else { u64::MAX };
     for &(start, len) in ranges {
         if start < 0x10000 || len > max_bytes() {
             continue;
@@ -320,7 +352,8 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
             if s.len() > 1 << 14 {
                 s.clear();
             }
-            s.insert((start, len))
+            // By thread (`frame == MAX`): once per thread. By frame: once per thread and frame.
+            s.insert((start, len), frame) != Some(frame)
         });
         if !fresh {
             continue;
@@ -332,23 +365,27 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         }
         let e = c.seen.entry((start, len)).or_insert_with(|| {
             C_CANDIDATES.fetch_add(1, Relaxed);
-            (0, std::time::Instant::now())
+            Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
         });
-        e.0 += 1;
+        e.hit(frame);
     }
 }
 
-/// The candidates ripe for a shadow now, removed from the list.
+/// The candidates ripe for a shadow now, removed from the list. One that has waited long without the hits is
+/// said once (`verdict::unripe`): the answer to "why was no shadow tried".
 fn ripe() -> Vec<(u64, u64)> {
     let mut c = CANDS.lock();
     let (hits, delay) = (min_hits(), std::time::Duration::from_millis(delay_ms()));
-    let out: Vec<(u64, u64)> = c.seen.iter().filter(|(_, (h, t))| *h >= hits && t.elapsed() >= delay).map(|(k, _)| *k).collect();
+    let out: Vec<(u64, u64)> = c.seen.iter().filter(|(_, e)| e.hits >= hits && e.first.elapsed() >= delay).map(|(k, _)| *k).collect();
     for k in &out {
         c.seen.remove(k);
     }
+    for (k, e) in c.seen.iter_mut().filter(|(_, e)| !e.said && e.hits < hits && e.first.elapsed() >= verdict::unripe_after()) {
+        e.said = true;
+        verdict::unripe(k.0, k.1, e.hits);
+    }
     out
 }
-
 // ---- hooks ----
 
 /// Whether the 64 KiB page at `va` must stay off the tile promoter: a shadow's bytes touch its granule (a tile

@@ -42,6 +42,24 @@ impl<T> TileRegistry<T> {
     pub fn is_seam(&self, key: PageKey) -> bool { self.seam_keys.contains(&key) }
     pub fn seam_keys(&self) -> Vec<PageKey> { self.seam_keys.iter().copied().collect() }
 
+    /// A CPU touch demoted `key` (the fault path); see [`Self::is_cpu_hostile`].
+    pub fn mark_cpu_struck(&mut self, key: PageKey) {
+        if self.cpu_struck.len() > 1 << 20 {
+            self.cpu_struck.clear();
+        }
+        self.cpu_struck.insert(key);
+    }
+
+    /// Whether the CPU is the reason `key` is off the tiles at `now_frame`: host-banned, or cooling after a
+    /// fault strike. A page cooling only as collateral of a mixed view (`demote_page_hold`, the escalating
+    /// `MixedCooldown`) is not: a shadow screen that counted those refused every view the tiles had just
+    /// demoted (w134: `CpuWritten { granules: 24, hostile: 24 }`).
+    pub fn is_cpu_hostile(&self, key: PageKey, now_frame: u64) -> bool {
+        !self.seam_keys.contains(&key)
+            && (self.host_pages.contains(&key)
+                || (self.cpu_struck.contains(&key) && self.host_cooldowns.get(&key).is_some_and(|&(until, _)| now_frame < until)))
+    }
+
     /// When `key`'s cooldown ends (`None`: not cooling).
     pub fn cooldown_until(&self, key: PageKey) -> Option<u64> {
         self.host_cooldowns.get(&key).map(|&(until, _)| until)
@@ -284,6 +302,28 @@ mod tests {
         }
         assert!(last_escalating >= 30 << 5, "the old policy doubles every round: {last_escalating}");
         assert!(!held.is_host((1, 0)), "a hold never bans a page for good");
+    }
+
+    #[test]
+    fn only_a_struck_page_is_cpu_hostile_collateral_cooling_is_not() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        for i in 0..3 {
+            reg.insert_tile((1, i), 0, &[(i + 1) * P], false);
+        }
+        // 0: a CPU fault strike; 1: collateral hold; 2: collateral escalating cooldown (strike 1, but not the CPU).
+        reg.demote_page_cooldown((1, 0), 10, 30, 3, false).unwrap();
+        reg.mark_cpu_struck((1, 0));
+        reg.demote_page_hold((1, 1), 90).unwrap();
+        reg.demote_page_cooldown((1, 2), 10, 30, u32::MAX, false).unwrap();
+        for k in 0..3 {
+            assert!(reg.is_host_or_cooling((1, k), 20), "all three cool");
+        }
+        assert!(reg.is_cpu_hostile((1, 0), 20));
+        assert!(!reg.is_cpu_hostile((1, 1), 20));
+        assert!(!reg.is_cpu_hostile((1, 2), 20));
+        assert!(!reg.is_cpu_hostile((1, 0), 40), "a strike ends with its cooldown");
+        reg.mark_host((1, 1));
+        assert!(reg.is_cpu_hostile((1, 1), 1000), "a host ban is the CPU for good");
     }
 
     #[test]

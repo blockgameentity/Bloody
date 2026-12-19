@@ -185,6 +185,8 @@ pub struct TileRegistry<T> {
     /// VA page -> physical page for pages bound to host memory (`vram_tiles_hostbound.rs`).
     host_bound: BTreeMap<u64, PageKey>,
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
+    /// Pages a CPU touch demoted, not collateral of a mixed view (`vram_tiles_light.rs`: `is_cpu_hostile`).
+    cpu_struck: BTreeSet<PageKey>,
     view_rejected: BTreeSet<PageKey>,
     seam_keys: BTreeSet<PageKey>, // seam pages: never cooling or banned (`vram_tiles_light.rs`)
     next_cooldown_frame: u64,
@@ -206,7 +208,7 @@ impl<T> Default for TileRegistry<T> {
         Self {
             tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
             pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(), host_bound: BTreeMap::new(),
-            host_cooldowns: BTreeMap::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(),
+            host_cooldowns: BTreeMap::new(), cpu_struck: BTreeSet::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(),
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::new(Vec::new()), light_ok: std::cell::Cell::new(false),
             excluded_vas: BTreeSet::new(),

@@ -60,7 +60,7 @@ pub(super) enum Why {
     Excluded,
     NotPhysical,
     /// The tile books say the CPU writes this range (root tables, command chunks, cooling or banned pages).
-    CpuWritten { granules: u64, excluded: u64, hostile: u64 },
+    CpuWritten { granules: u64, excluded: u64, hostile: u64, collateral: u64 },
     /// A CPU touch overtook the creation (the pages are open, nothing was read back).
     Aborted,
     /// The copy into VRAM ran past `VICTORY_VRAM_SHADOW_FILL_MS`.
@@ -148,10 +148,10 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
         return refuse(Why::Excluded);
     }
     if !plan.is_small() && super::screen::enabled() {
-        let (granules, excluded, hostile) = crate::phys::vram_tiles::cpu_census(plan.start, plan.len());
+        let (granules, excluded, hostile, collateral) = crate::phys::vram_tiles::cpu_census(plan.start, plan.len());
         if super::screen::cpu_written(granules, excluded, hostile) {
             C_REFUSED_CPU.fetch_add(1, Relaxed);
-            return refuse(Why::CpuWritten { granules, excluded, hostile });
+            return refuse(Why::CpuWritten { granules, excluded, hostile, collateral });
         }
     }
     let Some(parts) = segments(start, len, &|a| crate::phys::run_at(a)) else { return refuse(Why::NotPhysical) };
@@ -361,7 +361,9 @@ fn tick() {
         }
     }
     for (start, len) in ripe() {
-        match create(start, len) {
+        let result = create(start, len);
+        super::verdict::attempt(start, len, &result);
+        match result {
             Ok(()) => {}
             Err(why) => {
                 static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
