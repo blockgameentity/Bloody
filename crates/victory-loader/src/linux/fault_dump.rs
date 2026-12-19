@@ -59,6 +59,16 @@ pub(crate) fn print_details(context: &Context) {
         ("rDI", g[RDI]),
         ("r8", g[R8]),
         ("r9", g[R9]),
+        ("r12", g[R12]),
+        ("r13", g[R13]),
+        ("r14", g[R14]),
+        ("r15", g[R15]),
+        // `+0x4e9b578` (the fence-list walk): r15 is a 24-byte list node at
+        // `slot+8` of a 32-byte slot. `r15-8` shows the whole slot (tag+i,
+        // generation+size, owner, count+seal) and `r15-0x28` the slot below
+        // it, which says whether the title's or our bytes lie over the node.
+        ("r15-0x8", g[R15].wrapping_sub(0x8)),
+        ("r15-0x28", g[R15].wrapping_sub(0x28)),
     ] {
         if let Some(words) = read_qwords(val, 4) {
             let preview = string_preview(val)
