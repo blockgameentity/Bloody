@@ -170,7 +170,7 @@ fn barrier_under_an_exec_count_branch_stays_on_the_machine() {
 
 /// `v_cmp_lt_f32 s[0:1], s2, 0; s_and_b64 vcc, exec, s[0:1]; s_cbranch_vccnz`
 /// over a barrier: the console's test of a uniform float. Every lane computes
-/// the same bit, so with `VICTORY_BARRIER_SCALAR_CMP=1` the barrier is reached
+/// the same bit, so (default; `VICTORY_BARRIER_SCALAR_CMP=0` = off) the barrier is reached
 /// by the whole workgroup or by none of it.
 fn scalar_compare_exit(vector: bool) -> NativeProgram {
     let cmp: &[u32] = if vector {
@@ -184,12 +184,13 @@ fn scalar_compare_exit(vector: bool) -> NativeProgram {
 }
 
 #[test]
-fn barrier_behind_a_scalar_compare_exit_is_structured_with_the_switch() {
+fn barrier_behind_a_scalar_compare_exit_is_structured_by_default() {
     let p = scalar_compare_exit(false);
-    assert_eq!(flow(&p), BarrierFlow::Divergent, "off by default");
+    assert_eq!(flow(&p), BarrierFlow::Uniform, "on by default");
     // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("VICTORY_BARRIER_SCALAR_CMP", "1") };
-    assert_eq!(flow(&p), BarrierFlow::Uniform);
+    unsafe { std::env::set_var("VICTORY_BARRIER_SCALAR_CMP", "0") };
+    assert_eq!(flow(&p), BarrierFlow::Divergent, "=0 restores the old classification");
+    unsafe { std::env::remove_var("VICTORY_BARRIER_SCALAR_CMP") };
     let (switches, barriers) = shape(&p);
     assert_eq!(switches, 0, "uniform flow must not use the state machine");
     assert_eq!(barriers, 1);
