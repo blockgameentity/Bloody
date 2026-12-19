@@ -186,6 +186,7 @@ pub struct TileRegistry<T> {
     host_bound: BTreeMap<u64, PageKey>,
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
     view_rejected: BTreeSet<PageKey>,
+    seam_keys: BTreeSet<PageKey>, // seam pages: never cooling or banned (`vram_tiles_light.rs`)
     next_cooldown_frame: u64,
     /// Tiles a CPU snapshot flipped to `PROT_READ` since the last rearm (see `vram_tiles_light.rs`).
     exposed: BTreeSet<PageKey>,
@@ -205,7 +206,7 @@ impl<T> Default for TileRegistry<T> {
         Self {
             tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
             pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(), host_bound: BTreeMap::new(),
-            host_cooldowns: BTreeMap::new(), view_rejected: BTreeSet::new(),
+            host_cooldowns: BTreeMap::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(),
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::new(Vec::new()), light_ok: std::cell::Cell::new(false),
             excluded_vas: BTreeSet::new(),
@@ -223,8 +224,9 @@ impl<T> TileRegistry<T> {
     pub fn mark_host(&mut self, key: PageKey) { self.host_pages.insert(key); }
 
     pub fn is_host_or_cooling(&self, key: PageKey, now_frame: u64) -> bool {
-        self.host_pages.contains(&key)
-            || self.host_cooldowns.get(&key).is_some_and(|&(until, _)| now_frame < until)
+        !self.seam_keys.contains(&key)
+            && (self.host_pages.contains(&key)
+                || self.host_cooldowns.get(&key).is_some_and(|&(until, _)| now_frame < until))
     }
 
     pub fn has_rejected_views(&self) -> bool { !self.view_rejected.is_empty() }

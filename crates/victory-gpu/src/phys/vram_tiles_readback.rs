@@ -56,6 +56,9 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
 
 /// Writes the non-hole blocks of a read-back tile into its memfd; the bytes written.
 pub(super) fn write_back(key: PageKey, tile: &TileState, buf: &[u8]) -> Result<u64, String> {
+    // CPU writes to a seam page that VRAM does not hold yet stay on top (`vram_tiles_seam.rs`).
+    let merged = super::seam::merge_readback(key, tile, buf);
+    let buf = merged.as_deref().unwrap_or(buf);
     let fd = tile.fd.fd();
     let page_start = key.1 * GRANULE;
     let mut written = 0u64;

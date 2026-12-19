@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_devmem::vram_tiles::TileMap;
 
-use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, cause, demote_overlapping_held, hostbind, promotion_off, whole_views};
+use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, cause, demote_overlapping_held, hostbind, promotion_off, seam, whole_views};
 
 pub(super) fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
     map.owns_any(start, len) && map.device_room(start).is_none_or(|room| room < len)
@@ -44,6 +44,10 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
             crate::list::heap_roots::on_imports_retired(&range);
             return;
         }
+    }
+    if seam::cover_view(start, len) && whole_now(start, len) {
+        crate::list::heap_roots::on_imports_retired(&range);
+        return;
     }
     if hostbind::cover_view(start, len) {
         crate::list::heap_roots::on_imports_retired(&range);

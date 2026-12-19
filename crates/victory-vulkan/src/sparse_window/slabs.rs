@@ -370,6 +370,50 @@ impl TileSlabPool {
         Ok(())
     }
 
+    /// Byte segments into tiles, `(slot, [(in_tile_off, bytes)])` each, with one copy submission and one fence
+    /// wait per [`READBACK_BATCH`] tiles (seam pages the CPU wrote: `vram_tiles_seam.rs`). Only the named
+    /// bytes of a tile change: the rest of it may be written by the GPU meanwhile.
+    pub fn upload_deltas(&self, device: &Device, items: &[(TileSlot, Vec<(u64, &[u8])>)]) -> Result<(), String> {
+        for batch in items.chunks(READBACK_BATCH) {
+            let total: u64 = batch.iter().flat_map(|(_, s)| s.iter()).map(|(_, b)| b.len() as u64).sum();
+            if total == 0 {
+                continue;
+            }
+            if batch.iter().flat_map(|(_, s)| s.iter()).any(|(o, b)| o.saturating_add(b.len() as u64) > TILE_SIZE) {
+                return Err("upload_deltas past 64 KiB tile".to_owned());
+            }
+            let mut guard = self.staging.lock();
+            let stg = ensure_staging(&mut guard, device, total)?;
+            // SAFETY: staging lock held exclusively until the copy's fence was waited.
+            let dst = unsafe { stg.bytes_mut(0, total) }.ok_or("staging not mapped")?;
+            let mut at = 0usize;
+            let mut regions: Vec<Vec<vk::BufferCopy>> = Vec::with_capacity(batch.len());
+            for (slot, segs) in batch {
+                let mut r = Vec::with_capacity(segs.len());
+                for &(off, bytes) in segs {
+                    dst[at..at + bytes.len()].copy_from_slice(bytes);
+                    r.push(vk::BufferCopy {
+                        src_offset: at as u64,
+                        dst_offset: slot.memory_offset + off,
+                        size: bytes.len() as u64,
+                    });
+                    at += bytes.len();
+                }
+                regions.push(r);
+            }
+            let stg_buf = stg.buffer();
+            submit_copy(&self.copies, device, |d, cb| {
+                for ((slot, _), r) in batch.iter().zip(&regions) {
+                    if !r.is_empty() {
+                        // SAFETY: inside one-time command buffer.
+                        unsafe { d.cmd_copy_buffer(cb, stg_buf, slot.buffer, r) };
+                    }
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> (usize, usize, u64, u64, u64) {
         let (slabs, _tiles) = self.table.lock().stats();
         let o = std::sync::atomic::Ordering::Relaxed;

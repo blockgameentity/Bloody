@@ -282,3 +282,22 @@ fn gap_for_excludes_pending_protected_tiles() {
 }
 
 
+
+#[test]
+fn a_seam_page_is_never_host_banned_or_cooling() {
+    let mut reg = TileRegistry::default();
+    reg.insert_tile((1, 4), "t", &[0x4000_0000], false);
+    reg.demote_page_cooldown((1, 4), 10, 30, 3, false);
+    reg.mark_host((1, 5));
+    assert!(reg.is_host_or_cooling((1, 4), 11) && reg.is_host_or_cooling((1, 5), 11));
+    assert!(reg.mark_seam((1, 4)) && reg.mark_seam((1, 5)));
+    assert!(!reg.mark_seam((1, 5)), "marking twice is a no-op");
+    assert!(!reg.is_host_or_cooling((1, 4), 11), "the cooldown is dropped");
+    assert!(!reg.is_host_or_cooling((1, 5), 11), "the permanent ban is dropped");
+    // A later demotion strike does not bring the page back to the host while it is marked.
+    reg.insert_tile((1, 4), "t", &[0x4000_0000], false);
+    reg.demote_page_cooldown((1, 4), 20, 30, 3, false);
+    assert!(!reg.is_host_or_cooling((1, 4), 21));
+    assert!(reg.unmark_seam((1, 4)));
+    assert!(reg.is_host_or_cooling((1, 4), 21), "unmarked, the strike counts again");
+}

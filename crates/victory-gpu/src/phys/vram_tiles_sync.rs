@@ -159,6 +159,7 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
                 let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
                 if pool.upload_range(q.device(), &tile.slot, in_tile_off, bytes).is_ok() {
                     UPLOAD_BYTES.fetch_add(n, Relaxed);
+                    super::seam::resync(key, in_tile_off, bytes);
                     if in_tile_off == 0 && n == GRANULE {
                         tile.upload_failed.store(false, SeqCst);
                     }
@@ -405,6 +406,13 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         let _ = tile.ready.wait();
         return on_fault(addr, _held, f);
     }
+    // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush.
+    if f.write && REG.lock().is_seam(key) {
+        let trapped = if prot_none { snapshot_tile_to_read(key, &tile).is_ok() } else { true };
+        if trapped && super::seam::enter_dirty(key, &tile) {
+            return Some(true);
+        }
+    }
     let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
     if !prot_none && !f.write {
         return Some(true);
@@ -432,6 +440,7 @@ use super::punch::punch_tiles;
 
 pub(super) fn tick() {
     super::snapshots::rearm();
+    super::seam::tick();
     super::super::vram_sparse::drain();
     let Ok(cfg) = config() else { return };
     let fast = fast::fast_enabled();
