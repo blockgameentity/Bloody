@@ -52,6 +52,8 @@ pub use live::{Live, async_on, async_present_on, counts, gate, passed};
 #[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
+mod merge_tests;
+#[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod sim_tests;

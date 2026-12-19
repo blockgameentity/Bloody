@@ -1,4 +1,19 @@
-//! Pair adjacent backlogged buffer-copy submits without delaying a ready ticket.
+//! Pair adjacent backlogged submits without delaying a ready ticket.
+//!
+//! Two modes. `VICTORY_SUBMIT_COALESCE=1` (off): buffer-copy-only submits, with a transfer
+//! dependency between them. `VICTORY_SUBMIT_MERGE=1` (off): any two adjacent unissued submissions
+//! of one queue and lane, when nothing sits between them in the backlog (no `Wait`, `Signal` or
+//! callback: the tail of the queue's backlog is the earlier submission itself) and the earlier one
+//! carries no label/value writes: the later one's lists are appended to the earlier's ticket, which
+//! is then one `vkQueueSubmit` and one ring bank. Why: a submission costs a bank whatever its size;
+//! w108 had 29 a frame, 15 of them one list (0.23 ms of GPU median), so a 3-bank ring covered a few
+//! ms of GPU work and the title's thread stood in the slot wait with the GPU not yet dry. Command
+//! buffers of one submit run in order exactly as separate submits of one queue do (no semaphore
+//! between either way), so the GPU-side order is unchanged; the later submission's writes (labels,
+//! timestamps) move to the merged ticket and are told when it completes, never earlier.
+//! Not merged: a value-wait submission, either side with ped-skinning events (`skin_order`), tile
+//! write ledgers (`tile_writes`), and anything past [`merge_max_lists`] lists (a wider submission
+//! widens every ring bank, which drains the queue once).
 //! No host notifications between copies. Preserve the D3D12 execution boundary
 //! with a transfer dependency in its own primary command buffer.
 use crate::queue_issue::Pending;
@@ -14,6 +29,41 @@ pub(super) fn enabled() -> bool {
         && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
+}
+
+/// `VICTORY_SUBMIT_MERGE=1` (default off): see the module doc.
+pub(super) fn merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SUBMIT_MERGE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+        && !crate::framecap::armed()
+        && !crate::frame_dump::enabled()
+        && !crate::isolator::active()
+}
+
+/// The most lists one merged submission holds (`VICTORY_SUBMIT_MERGE_MAX_LISTS`, default 24).
+pub(super) fn merge_max_lists() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_SUBMIT_MERGE_MAX_LISTS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(24))
+}
+
+/// Whether `next` may join the unissued submission `prev` (see the module doc).
+pub(super) fn mergeable(prev: &Pending, next: &Pending, max_lists: usize) -> bool {
+    prev.queue_kind == next.queue_kind
+        && prev.writes.is_empty()
+        && prev.skin.is_empty()
+        && next.skin.is_empty()
+        && prev.tile_writes.is_none()
+        && next.tile_writes.is_none()
+        && prev.streams.len() + next.streams.len() <= max_lists
+}
+
+/// Appends `next` to `prev`: its lists after prev's, its slices carried by the merged submission,
+/// its writes done once the merged one has run. `prev` keeps its call's timeline stamps.
+pub(super) fn append_merged(prev: &mut Pending, mut next: Pending) {
+    prev.streams.append(&mut next.streams);
+    prev.slices.append(&mut next.slices);
+    prev.lists += next.lists;
+    prev.writes = next.writes;
 }
 
 pub(super) fn eligible(p: &Pending) -> bool {
@@ -66,6 +116,7 @@ mod tests {
             slices: vec![(0, offset)],
             enter_us: None,
             between_us: 0,
+            planned_us: 0,
             writes: vec![],
             skin: vec![],
             tile_writes: None,
@@ -91,6 +142,47 @@ mod tests {
             p.streams[2].commands(),
             [Command::CopyBuffer { src_offset: 8, .. }]
         ));
+    }
+
+    fn list(n: usize, offset: u64) -> Pending {
+        let mut p = copy(offset);
+        p.streams = (0..n).map(|_| Stream::from_commands(vec![Command::Dispatch { x: 1, y: 1, z: 1 }])).collect();
+        p.lists = n;
+        p
+    }
+
+    #[test]
+    fn merged_submissions_keep_list_order_slices_and_the_later_writes() {
+        let mut a = list(2, 4);
+        a.enter_us = Some(10);
+        let mut b = list(3, 8);
+        b.enter_us = Some(20);
+        b.writes.push((0x40, crate::queue::Written::Value(7), 8));
+        assert!(mergeable(&a, &b, 24));
+        append_merged(&mut a, b);
+        assert_eq!((a.streams.len(), a.lists), (5, 5));
+        assert_eq!(a.slices, [(0, 4), (0, 8)]);
+        assert_eq!(a.writes.len(), 1, "the later submission's write now ends the merged one");
+        assert_eq!(a.enter_us, Some(10), "the merged submission keeps the earlier call's stamps");
+        // Its write is now on the tail: nothing more may join it ahead of that write.
+        assert!(!mergeable(&a, &list(1, 12), 24));
+    }
+
+    #[test]
+    fn merging_refuses_skinning_events_tile_ledgers_other_queues_and_wide_results() {
+        let a = list(2, 4);
+        assert!(mergeable(&a, &list(2, 8), 4));
+        assert!(!mergeable(&a, &list(3, 8), 4), "past the list cap");
+        let mut other = list(1, 8);
+        other.queue_kind = 9;
+        assert!(!mergeable(&a, &other, 24));
+        let mut skinned = list(1, 8);
+        skinned.skin.push(crate::skin_order::Event::Read { start: 0, present: 0 });
+        assert!(!mergeable(&a, &skinned, 24));
+        let mut tiled = list(1, 8);
+        tiled.tile_writes = Some(crate::phys::vram_tiles_wait::Writes::Opaque);
+        assert!(!mergeable(&a, &tiled, 24));
+        assert!(!mergeable(&tiled, &a, 24));
     }
 
     #[test]
