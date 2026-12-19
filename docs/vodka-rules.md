@@ -644,3 +644,118 @@ modules with and without an existing `FragCoord`, early-test removal) and 186 re
 modules x 2 masks validated (`QUAD_MASK_ZST_DIR=... --run-ignored only real_cache_entries_rewrite_and_validate`).
 Not covered: depth-only pipelines (no pixel stage: vodka synthesises a discard-only stage; drawn whole
 here, `quad_mask.no_pixel_stage`), and the first-use compile of each (shader, mask) variant.
+
+## Exposure state is the lux-compression vector, not the 5x1 texture (2026-12-19, CPU-only read of dumps)
+
+Static reading of the console programs (`victory shader-info --disasm`) and of the saved frame dumps
+(`target/loop/c16-bin`, `c17-bin`, `w40/42/45/47`). Vodka has no per-hash rule or replacement for any
+program named here (`rg` of its tree for the hashes finds nothing); its host answers the title's CPU
+read Maps of GPU-written exposure targets with a readback buffer (`larp-gpu/src/copyback.rs`).
+
+- **What `post.r0+128` is.** The 16-byte buffer SRV of the `PS_CompositeNMBNoise` draw (frame dump
+  line `post.r0+128 ... f32=[a, b, 8, 0.125]`) is written by the `avgLuminanceCompute` kernels, one
+  per frame, as `(x, rcp x, z, rcp z)` with a single `buffer_store_dwordx4`:
+  `c112edc0eb599dcb` `ComputeLuxCompressionInfo` (what every dumped frame ran) reads the 1x1
+  average-luminance image (`image_load`, t135) and writes
+  `x = s1 + (s0 - s1) * sqrt(saturate((lum - s2) / (s3 - s2)))`, `z = s10`; `b740d348...`
+  `...Smooth` blends with the previous frame's `x`; `b72d76b5...` `SetLuxCompressionInfo` writes a
+  constant pair. Two buffers alternate (`0x3563fff0` / `0x3576ff50` in c17), so a dump at record
+  time shows what the frame before last wrote. The composite reads element 0 with
+  `buffer_load_format_x/xy` unless a CB flag supplies constants (`s_buffer 0x3e8/0x3ec`).
+- **`(1, 1, 8, 0.125)` is `lum <= s2`** (saturate or NaN gives 0, so `x = s1 = 1`), i.e. the
+  average-luminance image read 0, NaN or a value under the lower bound. It appears in 4 of the ~50
+  dumped frames (c16 f7761, c17 f8092 and f8094, w47 on 12-18 04:13, after fences were told late by
+  default), between frames of `x` = 6.7..16: a 7-16x brightness swing on one frame. `x` also
+  reaches exactly 16.0 (`d1`) and 20.1 (c17 f8109), so the CB range differs by frame.
+- **`PS_CalculateExposure` / `PS_ResetExposure` / `PS_SetExposurePrevious`** are a different
+  chain: they write the 1x1 R32G32B32A32 target `(e, log2 e, lum.g, lum.a)` (the dumped
+  `passes.md` R/G/B/A) and, through `buffer_store_format_xyzw` elements 0 and 1, the 5x1 texture;
+  they *read* `x` (SetExposurePrevious: `s_buffer_load` first dword of the same 16-byte buffer).
+  Those typed buffer stores were the target of `VICTORY_UAV_TEX_BUFFER`, which is therefore not
+  what produces `x`: `x` lives in a buffer with a real address and is stored correctly (dumped
+  values are non-trivial).
+- **The average-luminance chain per frame** (frame dump, one submission, then the lux kernel in the
+  next): `LuminanceMinMaxDownsample{Init,,Final}CS` (20x12 -> 2x1 -> 1x1, LDS `ds_min/max_u32`, 9
+  barriers), `ClearHistogramDepthWeightedCS` (typed `buffer_store_format_xyzw ... idxen`),
+  `ComputeSceneHistogramDepthWeightedCS` (20 groups of 16x16, `ds_add_u32` + global
+  `buffer_atomic_add ... idxen`), `ComputeAverageDepthWeightedLuminanceFromHistogramCS` (256
+  threads, typed buffer loads, `image_store` of the result), `ColorDownsample{Init,}CS`.
+- **Not shown to be wrong (nothing measured on the GPU):** the translator on these programs (no
+  `.vcap`/`cs_oracle` dump with the images exists: `capture_cs` answers image samples with zero, and
+  the avg-luminance inputs are images), the barrier between the 1x1 `image_store` and the lux
+  kernel's `image_load`, and the title's own choice of `SetLuxCompressionInfo` for a frame.
+- **TAA.** No consecutive-frame picture sequence exists after 12-17 (`w91`, `w93` dumps are 6-8 s
+  apart and show a plausible dark night cutscene at every sample; `road18`'s black frames are the
+  boot fades). The "black / washed-out alternation" is not reproduced in them. The exposure swing
+  above is the only per-frame brightness jump found, and `TAA2:CS_TAA2_Resolve` /
+  `CS_TAA2_PrepareFrameStats` (`225f7456a170b50e`, `4fecd871af82b928`) read the exposure.
+- **Next GPU run (one load):** `--frame-dump` on 30 consecutive frames (as c17-bin did) and read
+  `post.r0+128`; any `(1, 1, ...)` frame names a submission to dump: the 1x1 avg-luminance image
+  (`VICTORY_DUMP_VIEWS=b740d3486f402983,c112edc0eb599dcb` for t135 and the CB at +0x40..+0x50) and
+  the histogram buffers before and after `726bf9027d3260c4`.
+
+## Temporal chain audit: TAA, history, velocity, exposure (2026-12-19, CPU only: dumps, logs, console disassembly)
+
+Question: is anything in the temporal chain wrong in our translation or runtime, so that TAA flickers
+(black / washed out) or leaves chromatic dots? Sources: `target/loop/w93-cpuopt-dump` (report, counters, log,
+`hot-shaders.txt`), `w45-views` (`[VIEWS]` of the `bvh_skinning` kernels), the console programs
+(`victory shader-info --disasm`) and the cached SPIR-V (`spirv-6e16...-w32`). **No defect was found and no
+code changed.** What was ruled out, and what stays open:
+
+- **The chain that runs** (w93 hot list, all translated and compiled, 0 refused): `TAA2:CS_TAA2_PrepareFrameStats`
+  4fecd871af82b928, `TAA2:CS_TAA2_UnpackEntityMask` 21d8d549e1eacbea, `TAA_Utilities:CS_Disocclusion`
+  fdec2a4f5a462aae, `CS_ComputeShadingChange` 1b4d4c55119596ab, `CS_FilterShadingChange` 43c56342714873a2,
+  `CS_ReconstructSurfaces` 819a5b86b1593890, `TAA2:CS_TAA2_Resolve` 225f7456a170b50e (8x8, 18 `image_sample_lz`, 10
+  `image_load`, 1 `image_gather4_lz`, 6 UAV stores, LDS + one `s_barrier`), `CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware`
+  6616931cb43413f8, `Bloom:CS_BloomDownsampleKarisTAAHistory`, then `PS_TAA2_SpatialUpscaleWithDithering` 6f24dace17c31035
+  (final: five `image_sample_lz`, one `image_load` of a 2D-array noise texture, f16 export). The plain
+  `CS_SceneColorTemporalResolve*` 041b488dc616e64f and `TAA2U:CS_TAA2_Resolve` 2f243d4da691b194 are not used in this
+  scene (no cached SPIR-V).
+- **Not dropped.** The 50,419 `taint.dropped_by_policy` dispatches of w93 are `CS_RaytracingResolve` (ray tracing off) and
+  the XboxBvhBuilder "binary shaders off" programs; none is a TAA, motion-blur, exposure or velocity program, and the
+  null binds are graphics `PS_Textured_Eight`-class plus 16 movie binds. `TAA2:CS_TAA2_Resolve` binds 12 times per window.
+- **Split-wave LDS races: handled.** Every TAA program above is an 8x8 group (one console wave64, two host wave32 subgroups).
+  The console code needs no `s_barrier` for `ds_write` -> `ds_read` in 4fecd871 (`ds_write_b16`/`ds_read_u16`) and
+  6616931c; the cached SPIR-V has `OpControlBarrier` 1 (4fecd871), 4 (6616931c), 2 (fdec2a4f), 1 (225f7456): the
+  `lds_barrier` pass placed them. Not proved here: a barrier at every uniform point for 6616931c (needs `archdiff` WG mode
+  with a captured group; no capture holds these images).
+- **Legacy multiply** (`v_mul_legacy_f32` x193 in the resolve, 0 x inf = 0) is emitted (`finite.rs`, `legacy_mul`), so a
+  NaN from a history sample cannot leak through the weights the way an IEEE `fmul` would.
+- **History ping-pong and image aliasing look healthy in w93:** `hazard.placed_view_aliased` 59, `placed_alias_other_texel_refused` 0,
+  `gpu_written_retired.*` 0, `stale_image_read.srv_after_uav` 0. The two `uav_after_srv` warnings are 128x128 / 64x64
+  fmt 42 committed UAVs, not a TAA history. A history SRV that were refused or retired would show in those counters.
+- **bvh_skinning velocity kernels vs TAA / motion blur:** the screen velocity that TAA and `PS_MotionBlur*` read is written by
+  `PS_VelocityFill` / `PS_2GBufFixupAndClearTemp_Velocity` / `PS_AlphaVelocityDepthResolve` / `CS_CombineVelocityTextures`
+  (none is skipped). The `bvh_skinning:CSComputeSkinning*Velocity` kernels write one UAV of float3 positions (stride 12, 37.7 MB
+  host range `0xf0f2120000..0xf0f4520000` in w45, `PedVelocity` + `RigidVelocity`) for the BVH build; their consumers are
+  the BVH builder (skipped with ray tracing off). `scripts/range_consumers.py w45-views/frame-dump.txt bvh_skinning` finds
+  **NO CONSUMER among 5 other programs**, but that dump only holds views for those 5, so `VICTORY_SKIP_BVH_SKINNING=1`
+  is **neither proved safe nor unsafe**: keep it opt-in until the all-named dump below says `NO CONSUMER` over the mesh
+  (`MSNC_VS_TransformSkin*`) and the velocity-fill programs too.
+- **Exposure swing** (`(1, 1, 8, 0.125)`, section above): still open; it is the only per-frame brightness jump found.
+  w93 also shows the world at ~1 presented frame per second (frames 12964 -> 12992 in 30 s), so `Smooth` lux blends and
+  every history weight see a huge dt there: compare TAA pictures only on a run whose world frames are fast.
+- The w93 dark picture with coloured discs around lights is depth of field bokeh of night lights and the title's own
+  vignette; `PS_TAA2_SpatialUpscaleWithDithering` adds one noise texel (monochrome: one `image_load` replicated) so its
+  dither cannot be chromatic unless that 2D-array texture is wrong (layer or format): look at it first in the view dump.
+
+**GPU commands for the runner** (one load each, `scripts/gpu`, windowed, `--max-rss 20480`; warm with the load's own env first):
+
+```sh
+# 1. pictures over ~20 s of world: TAA output, history and exposure per second (passes.md + PNGs in at-<s>/)
+HEAVY_EXCLUSIVE=1 scripts/gpu ./target/release/victory-soak --window --for 100 --stall 30 --max-rss 20480 \
+  --dump-at 62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82 --out target/loop/t1-seq \
+  -- ./target/release/victory run <title.exe> --execute
+# read: scripts-free: for each at-<s>/passes.md the rows of PS_TAA2_SpatialUpscaleWithDithering (final), PS_CalculateExposure
+#       (1x1 R,G,B,A) and PS_MotionBlurLowRes; a black / washed frame shows as a jump in the final row's mean or in exposure R.
+# 2. the views of the temporal programs on one world frame (history/velocity/noise placement, whether t135 etc. are images)
+VICTORY_PASS_TARGETS=1 VICTORY_FRAME_DUMP_KEEP=TAA2:CS_TAA2_Resolve \
+VICTORY_DUMP_VIEWS=225f7456a170b50e,4fecd871af82b928,fdec2a4f5a462aae,6616931cb43413f8,819a5b86b1593890,6f24dace17c31035,b6b3aebcbe16b51f,c112edc0eb599dcb,b740d3486f402983,726bf9027d3260c4 \
+HEAVY_EXCLUSIVE=1 scripts/gpu ./target/release/victory-soak --window --for 100 --stall 30 --max-rss 20480 --frame-dump \
+  --out target/loop/t2-views -- ./target/release/victory run <title.exe> --execute
+scripts/shell python3 -I scripts/kernel_views.py target/loop/t2-views/frame-dump.txt 225f7456a170b50e
+# 3. is bvh_skinning unconsumed? (all views of the frame, then the audit tool)
+VICTORY_DUMP_VIEWS=all-named HEAVY_EXCLUSIVE=1 scripts/gpu ./target/release/victory-soak --window --for 100 --stall 30 \
+  --max-rss 20480 --frame-dump --out target/loop/t3-allviews -- ./target/release/victory run <title.exe> --execute
+scripts/shell python3 -I scripts/range_consumers.py target/loop/t3-allviews/frame-dump.txt bvh_skinning --show 20
+```
