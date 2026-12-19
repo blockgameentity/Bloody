@@ -22,7 +22,7 @@ const WAITS: &[&str] = &["submit_lock", "slot_wait", "timeline_wait", "fence_blo
 const NESTED: &[(&str, &[&str])] = &[
     ("bind_placed", &["stamp", "texture"]),
     ("texture", &["image_create", "upload"]),
-    ("table_stamp", &["stamp", "readable"]),
+    ("table_stamp", &["stamp", "stamp_cbv", "readable"]),
     ("stamp", &["readable"]),
 ];
 /// Thread names of the title's own threads (the critical path's candidates).

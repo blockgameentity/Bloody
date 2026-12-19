@@ -37,13 +37,20 @@
 //! the stale check and the mapped-glyph refresh once a frame). `VICTORY_STAMP_MEMO_KIND0=0`
 //! leaves them out again (counted as `kind0`).
 
-use std::cell::{Cell, RefCell};
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering::Relaxed,
-};
+use std::cell::RefCell;
+#[cfg(test)]
+use std::cell::Cell;
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::stamp::Stamp;
+
+#[path = "stamp_memo_counts.rs"]
+mod counts;
+use counts::{C, count};
+#[cfg(test)]
+pub(super) use counts::{N, totals};
 
 // Sets of two: `policy::l1_mask() + 1` of them (default 8192: 16k records a thread, ~1.5 MiB).
 
@@ -186,72 +193,6 @@ pub(crate) fn note_import_retired() {
 pub(in crate::list) fn gens_now() -> u64 {
     let (mirrors, _) = crate::resource::tables_generation();
     mirrors.wrapping_add(RETIRED_GEN.load(std::sync::atomic::Ordering::Acquire))
-}
-
-#[derive(Clone, Copy)]
-enum C {
-    Hit,
-    Unwritten,
-    Fill,
-    MissAbsent,
-    MissFrame,
-    MissKey,
-    Readdress,
-    Kind0,
-    MissEntry,
-    Refused,
-    Kind0Hit,
-    Shared,
-    Refreshed,
-    ReaddressUnfixed,
-    HeapHit,
-    /// Whole stamps by the kind of record (`words[2] >> 30`): a table entry, a constant view, a placed view, other.
-    WholeEntry,
-    WholeConstant,
-    WholePlaced,
-    WholeOther,
-}
-const N: usize = 19;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other"];
-static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-thread_local! {
-    static HERE: [Cell<u32>; N] = const { [const { Cell::new(0) }; N] };
-}
-
-fn fields(out: &mut Vec<(String, u64)>) {
-    for (name, v) in NAMES.iter().zip(&TOTALS) {
-        out.push((format!("stamp_memo.{name}"), v.load(Relaxed)));
-    }
-}
-
-/// Counted per thread and added in batches (a shared counter per stamp is a
-/// cache line every stamping thread writes).
-fn count(c: C) {
-    let i = c as usize;
-    HERE.with(|h| {
-        let n = h[i].get() + 1;
-        if n < 256 {
-            h[i].set(n);
-        } else {
-            h[i].set(0);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::counters::register_provider(fields));
-            TOTALS[i].fetch_add(u64::from(n), Relaxed);
-        }
-    });
-}
-
-/// The counters so far, this thread's unflushed counts included (tests, bench).
-#[cfg(test)]
-pub(super) fn totals() -> [u64; N] {
-    let mut out = [0; N];
-    HERE.with(|h| {
-        for i in 0..N {
-            out[i] = TOTALS[i].load(Relaxed) + u64::from(h[i].get());
-        }
-    });
-    out
 }
 
 /// Puts `memo` first in set `s` of this thread's level (newest first; the same record replaces itself).
@@ -443,6 +384,8 @@ pub(super) struct Fill {
     /// A kind-0 record: its entry's free count, read before the view was looked up.
     frees: u32,
     refused: bool,
+    /// The caller knows the answer to the `fixed` question (`stamp_cbv`: a run holds the view).
+    fixed_hint: Option<bool>,
 }
 
 impl Fill {
@@ -464,6 +407,7 @@ impl Fill {
             volatile: false,
             frees: if on { frees_of(words) } else { 0 },
             refused: false,
+            fixed_hint: None,
         }
     }
 
@@ -473,6 +417,11 @@ impl Fill {
         self.target = target.unwrap_or(0);
         self.size = size;
         self.dev = dev;
+    }
+
+    /// The covered address is the stamped one (a run of `stamp_cbv` holds the view): `keep` need not ask.
+    pub(super) fn fixed(&mut self, yes: bool) {
+        self.fixed_hint = Some(yes);
     }
 
     /// `stamp_room` cut the descriptor's `full` length to the stamped one: a hit that resolves the
@@ -526,11 +475,13 @@ impl Fill {
         if !self.on || super::table_shared::keys_generation() != self.keys_gen {
             return;
         }
-        let fixed = self.target >= 0x10000
-            && self.dev != 0
-            && self.dev != self.target
-            // (A texture view's size is 0: its own address must be covered.)
-            && crate::resource::covered_device_address(self.target, u64::from(self.size.max(1))) == Some(self.dev);
+        let fixed = self.fixed_hint.unwrap_or_else(|| {
+            self.target >= 0x10000
+                && self.dev != 0
+                && self.dev != self.target
+                // (A texture view's size is 0: its own address must be covered.)
+                && crate::resource::covered_device_address(self.target, u64::from(self.size.max(1))) == Some(self.dev)
+        });
         let epochs = self.keys.map(|k| if k != 0 { super::table_shared::key_epoch(k) } else { 0 });
         let memo = Memo {
             words: [self.words[1], self.words[2]],

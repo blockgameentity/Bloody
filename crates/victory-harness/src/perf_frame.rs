@@ -14,7 +14,7 @@ use crate::thread_cpu::Snap;
 /// Stages shown, in this order (name in `counters`, label).
 const STAGES: &[&str] = &[
     "submit", "submit_lock", "slot_wait", "execute", "timeline_wait", "fence_block", "pipe_wait", "guest_wait",
-    "present", "publish", "gather", "bind_placed", "table_stamp", "stamp", "view_decode", "texture", "image_create", "upload",
+    "present", "publish", "gather", "bind_placed", "table_stamp", "stamp", "stamp_cbv", "view_decode", "texture", "image_create", "upload",
     "gpu_detile", "detile_run", "placed_cached", "placed_view", "slot_bind", "note_bound", "placed_map", "import", "readable",
 ];
 

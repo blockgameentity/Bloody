@@ -246,6 +246,11 @@ pub(crate) fn note_heap_changed() {
     }
 }
 
+/// Whether any tile map is live (what [`snapshot`] checks), without taking the snapshot.
+pub(crate) fn live() -> bool {
+    LIVE.load(Relaxed) != 0
+}
+
 /// Keep one ownership snapshot for a complete descriptor range walk.
 pub(crate) fn snapshot() -> Option<arc_swap::Guard<Arc<TileMap>>> {
     (LIVE.load(Relaxed) != 0).then(|| PUBLISHED.load())

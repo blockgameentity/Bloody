@@ -103,13 +103,15 @@ pub enum Stage {
     NoteBound,
     /// ... the `PLACED_SLOTS` entry insert and `placed_volatile::made`.
     PlacedMap,
+    /// `list::stamp_cbv`: a constant buffer view stamped the lean way (otherwise in `stamp`).
+    StampCbv,
 }
 
-const STAGES: usize = 31;
+const STAGES: usize = 32;
 const STAGE_NAMES: [&str; STAGES] = [
     "import", "import_maps", "import_vulkan", "readable", "image_create", "image_view", "detile", "upload", "texture",
     "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
-    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run", "placed_cached", "placed_view", "slot_bind", "note_bound", "placed_map",
+    "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run", "placed_cached", "placed_view", "slot_bind", "note_bound", "placed_map", "stamp_cbv",
 ];
 /// Rows of thread names kept; the last row is shared by every thread past the
 /// others and is dumped as [`OVERFLOW_NAME`]. (64 was too few: a world load

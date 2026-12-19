@@ -314,7 +314,7 @@ mod span_pool;
 mod stamp_fill;
 #[path = "resource/stamp_fill_window.rs"]
 mod stamp_fill_window;
-pub(crate) use import_cache::{covered_device_address, root_device_address, tables_generation};
+pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     let dev = match crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
@@ -1431,6 +1431,12 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
 /// copies of host RAM, so a host-import view is not truncated at an interior promoted tile.
 pub(crate) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
     room_cache::device_room_for(address, dev_addr)
+}
+
+/// The title address the cached device-contiguous run holding `address` ends at, when the room cache holds one
+/// that is valid now (`list::stamp_cbv`).
+pub(crate) fn device_room_end(address: u64, dev_addr: u64) -> Option<u64> {
+    room_cache::cached_end(address, dev_addr)
 }
 
 /// [`device_room_for`] from the tables.
