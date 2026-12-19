@@ -87,6 +87,19 @@ impl Emitter<'_> {
             return zero;
         }
         let u32_ = self.types.u32_;
+        if super::typed_format_branch::enabled() {
+            // `(w >> 28) | ((w >> 20) & 0x70)`: the low nibble needs no mask (it is the top nibble of the word).
+            let (lo_sh, hi_sh, hi_mask) = (
+                b.constant_u32(FORMAT_LOW_SHIFT),
+                b.constant_u32(FORMAT_HIGH_SHIFT - 4),
+                b.constant_u32(0x70),
+            );
+            let lo = b.shift_right_logical(u32_, word, lo_sh);
+            let hi = b.shift_right_logical(u32_, word, hi_sh);
+            let hi = b.bitwise_and(u32_, hi, hi_mask);
+            let code = b.bitwise_or(u32_, lo, hi);
+            return b.select(u32_, is_view, code, zero);
+        }
         let (lo_sh, hi_sh, m15, m7) =
             (b.constant_u32(FORMAT_LOW_SHIFT), b.constant_u32(FORMAT_HIGH_SHIFT), b.constant_u32(15), b.constant_u32(7));
         let lo = b.shift_right_logical(u32_, word, lo_sh);
@@ -291,7 +304,12 @@ impl Emitter<'_> {
     }
 
     /// `(v0, m0, v1, m1)` of the first `n` channels of `raws`, before the element's shift.
-    pub(super) fn encode_channels(&mut self, b: &mut Builder, code: Id, raws: &[Id], n: usize, d16: bool, is_sint: Id) -> Id {
+    /// With `VICTORY_TYPED_BRANCH` one dispatch on the kind ([`super::typed_format_branch`]), else one
+    /// `typed_enc` call per channel.
+    pub(super) fn encode_channels(&mut self, b: &mut Builder, p: super::typed_format_conv::Parts, raws: &[Id], n: usize, d16: bool, is_sint: Id) -> Id {
+        if super::typed_format_branch::enabled() {
+            return self.typed_st_acc(b, p, raws, n, d16);
+        }
         let u32_ = self.types.u32_;
         let zero = b.constant_u32(0);
         let mut acc = b.composite_construct(self.types.u32_4, &[zero; 4]);
@@ -315,7 +333,7 @@ impl Emitter<'_> {
             } else {
                 [raw, raw]
             };
-            acc = self.call_typed_enc(b, k, code, fu, acc);
+            acc = self.call_typed_enc(b, k, p.code, fu, acc);
         }
         acc
     }
@@ -330,6 +348,9 @@ impl Emitter<'_> {
         v: [Id; 2],
         m: [Id; 2],
     ) -> Result<(), Error> {
+        if super::typed_format_branch::enabled() {
+            return self.typed_store_rounds_unrolled(b, base_u64, at, v, m);
+        }
         let (aligned, is8) = at;
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let zero = b.constant_u32(0);
@@ -388,7 +409,7 @@ impl Emitter<'_> {
 
     /// Writes the `mask` bits of the dword at `base + off` with `val`: a plain store when the
     /// mask is the whole dword, else a narrow store or masked atomic fallback.
-    fn typed_store_dword(&mut self, b: &mut Builder, base: Id, off: Id, mask: Id, val: Id) -> Result<(), Error> {
+    pub(super) fn typed_store_dword(&mut self, b: &mut Builder, base: Id, off: Id, mask: Id, val: Id) -> Result<(), Error> {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
         let all = b.constant_u32(!0);

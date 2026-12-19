@@ -4,7 +4,7 @@ use victory_spirv::ops::Op;
 use super::super::sim;
 use super::super::tests::{compute_module_with, count, validate};
 use super::super::typed_format::r8_store;
-use super::super::{tests_ptr, typed_format, typed_format_outline};
+use super::super::{tests_ptr, typed_format, typed_format_branch, typed_format_outline};
 use super::{DATA, ELEMENTS, Host, TABLE, formats, layout, program_at, store_op, word24};
 
 const R8_UINT: u32 = 48;
@@ -23,7 +23,10 @@ fn module(regs: [u32; 4], op: u32, index: u32, on: bool, outline: bool) -> Vec<u
     typed_format::force(Some(true));
     typed_format_outline::force(Some(outline));
     r8_store::force(Some(on));
+    // These tests count the per-channel `typed_enc` calls of the old form.
+    typed_format_branch::force(Some(false));
     let m = tests_ptr::with_ptr_check(false, || compute_module_with(&program_at(regs, op, index), 8, layout()));
+    typed_format_branch::force(None);
     r8_store::force(None);
     typed_format_outline::force(None);
     typed_format::force(None);

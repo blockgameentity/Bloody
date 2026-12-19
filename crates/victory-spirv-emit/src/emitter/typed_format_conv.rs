@@ -57,7 +57,7 @@ impl Emitter<'_> {
     }
 
     /// The constant of `vals[cls]`.
-    fn by_class(&mut self, b: &mut Builder, cls: Id, vals: [u32; 4]) -> Id {
+    pub(super) fn by_class(&mut self, b: &mut Builder, cls: Id, vals: [u32; 4]) -> Id {
         let mut r = b.constant_u32(vals[3]);
         for c in (0..3u32).rev() {
             let cc = b.constant_u32(c);
@@ -68,7 +68,7 @@ impl Emitter<'_> {
         r
     }
 
-    fn is_kind(&mut self, b: &mut Builder, kind: Id, want: u32) -> Id {
+    pub(super) fn is_kind(&mut self, b: &mut Builder, kind: Id, want: u32) -> Id {
         let w = b.constant_u32(want);
         b.iequal(self.types.bool_, kind, w)
     }
@@ -102,7 +102,7 @@ impl Emitter<'_> {
         b.isub(u32_, top, one)
     }
 
-    fn sext(&mut self, b: &mut Builder, raw: Id, bits: Id) -> Id {
+    pub(super) fn sext(&mut self, b: &mut Builder, raw: Id, bits: Id) -> Id {
         let (u32_, i32_) = (self.types.u32_, self.types.i32_);
         let thirty_two = b.constant_u32(32);
         let sh = b.isub(u32_, thirty_two, bits);
