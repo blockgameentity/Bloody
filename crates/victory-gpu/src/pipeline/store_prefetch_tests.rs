@@ -153,3 +153,21 @@ fn should_stop_trims_before_giving_up_on_pss_and_stops_when_still_over_or_low_av
     ));
     assert_eq!(trims.get(), 2, "still over cap after trim stops prefetch");
 }
+
+#[test]
+fn miss_streak_ends_the_job_only_after_the_limit_and_a_hit_resets_it() {
+    let streak = AtomicU64::new(0);
+    for _ in 0..3 {
+        assert!(!miss_streak_over(&streak, false, 4));
+    }
+    assert!(!miss_streak_over(&streak, true, 4), "a hit never ends the job and resets the streak");
+    for _ in 0..3 {
+        assert!(!miss_streak_over(&streak, false, 4));
+    }
+    assert!(miss_streak_over(&streak, false, 4));
+    // limit 0 = never.
+    let off = AtomicU64::new(0);
+    for _ in 0..1000 {
+        assert!(!miss_streak_over(&off, false, 0));
+    }
+}

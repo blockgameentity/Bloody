@@ -27,6 +27,8 @@
 //! importing once our PSS passes it (default 9216, 0 = no cap), `VICTORY_STORE_FASTPATH=0` no front-of-queue / no tier hop for ready parts.
 //! VICTORY_STORE_PRELINK=0 disables early fast links and single-stage depth imports.
 //! Both use the existing binary-store prefetch budget.
+//! `VICTORY_STORE_PREFETCH_MISS_STOP=<n>` ends the job after n consecutive store misses (default 256, 0 = never),
+//! `VICTORY_STORE_PREFETCH_ABSENT=0` scans the archive for every wanted hash (see `store_prefetch_absent`).
 //! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,front,stopped,ms}`.
 
 use std::collections::{HashMap, HashSet};
@@ -103,6 +105,9 @@ static MS: AtomicU64 = AtomicU64::new(0);
 static CPU_MS: AtomicU64 = AtomicU64::new(0);
 /// 1 once the coordinator thread has returned from `run` (its stack is gone from then on).
 static EXITED: AtomicU64 = AtomicU64::new(0);
+/// Consecutive store misses (any import resets it) and 1 once they ended the job (`VICTORY_STORE_PREFETCH_MISS_STOP`).
+static MISS_STREAK: AtomicU64 = AtomicU64::new(0);
+static MISS_STOPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Adds the CPU time of the thread that holds it to `CPU_MS` when that thread ends.
 struct CpuClock;
@@ -132,6 +137,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("ms", &MS),
         ("cpu_ms", &CPU_MS),
         ("coordinator_exited", &EXITED),
+        ("miss_stopped", &MISS_STOPPED),
     ] {
         out.push((format!("store_prefetch.{name}"), cell.load(Relaxed)));
     }
@@ -196,7 +202,7 @@ fn hash16(bytes: &[u8]) -> String {
 
 /// Containers of `wanted` hashes: first from what earlier runs kept (a hash of a few thousand
 /// small buffers, no inflating), then the rest from the archive on `threads` threads.
-fn containers(wanted: &HashSet<String>, archive: &std::path::Path, threads: usize) -> HashMap<String, Vec<u8>> {
+fn containers(wanted: &HashSet<String>, archive: &std::path::Path, threads: usize) -> (HashMap<String, Vec<u8>>, bool) {
     let mut found: HashMap<String, Vec<u8>> = HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !super::native_unpacked::opened() && Instant::now() < deadline {
@@ -209,11 +215,11 @@ fn containers(wanted: &HashSet<String>, archive: &std::path::Path, threads: usiz
         }
     });
     if found.len() >= wanted.len() {
-        return found;
+        return (found, false);
     }
-    let Ok(file) = std::fs::File::open(archive) else { return found };
+    let Ok(file) = std::fs::File::open(archive) else { return (found, false) };
     // SAFETY: `archive` is the title's static `shaders.rpf` asset file.
-    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return found };
+    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return (found, false) };
     let sources = victory_shaders::sources::sources(&map);
     let next = AtomicUsize::new(0);
     let more = Mutex::new(Vec::new());
@@ -236,7 +242,7 @@ fn containers(wanted: &HashSet<String>, archive: &std::path::Path, threads: usiz
     for (hash, bytes) in more.into_inner() {
         found.entry(hash).or_insert(bytes);
     }
-    found
+    (found, true)
 }
 
 /// Starts the prefetch thread once, for the title's shader `archive`.
@@ -300,7 +306,22 @@ fn run(archive: &std::path::Path) {
     let threads = env_num("VICTORY_STORE_PREFETCH_THREADS", (cores / 4).clamp(2, 8) as u64) as usize;
     let began = Instant::now();
     let wanted: HashSet<String> = entries.iter().flat_map(|e| e.hashes().into_iter().map(str::to_owned)).collect();
-    let containers = containers(&wanted, archive, threads);
+    let stamp = absent::enabled().then(|| absent::stamp(archive)).flatten();
+    let absent_known = stamp
+        .as_deref()
+        .map(|s| absent::parse(&read(absent::FILE), s))
+        .unwrap_or_default();
+    let to_scan = absent::left_to_scan(&wanted, &absent_known);
+    let (containers, scanned) = containers(&to_scan, archive, threads);
+    if let (true, Some(stamp)) = (scanned, stamp.as_deref()) {
+        let found: HashSet<String> = containers.keys().cloned().collect();
+        let now_absent = absent::after_scan(&to_scan, &found);
+        let mut all = absent_known.clone();
+        all.extend(now_absent);
+        if all != absent_known {
+            let _ = std::fs::write(dir.join(absent::FILE), absent::render(stamp, &all));
+        }
+    }
     tracing::info!(
         entries = entries.len(), hashes = wanted.len(), found = containers.len(), threads,
         ms = began.elapsed().as_millis() as u64,
@@ -309,6 +330,7 @@ fn run(archive: &std::path::Path) {
     let min_mib = env_num("VICTORY_STORE_PREFETCH_MIN_MIB", 6144);
     let max_pss = env_num("VICTORY_STORE_PREFETCH_MAX_PSS_MIB", 9216);
     let idle = std::env::var("VICTORY_STORE_PREFETCH_IDLE").map_or(true, |v| v.trim() != "0");
+    let miss_stop = env_num("VICTORY_STORE_PREFETCH_MISS_STOP", 256);
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for n in 0..threads {
@@ -318,7 +340,7 @@ fn run(archive: &std::path::Path) {
                 if idle {
                     crate::host_os::idle_priority();
                 }
-                while STOPPED.load(Relaxed) == 0 {
+                while STOPPED.load(Relaxed) == 0 && MISS_STOPPED.load(Relaxed) == 0 {
                     let idx = next.fetch_add(1, Relaxed);
                     let Some(entry) = entries.get(idx) else { break };
                     if idx % 32 == 0
@@ -333,7 +355,11 @@ fn run(archive: &std::path::Path) {
                         STOPPED.store(1, Relaxed);
                         break;
                     }
-                    prefetch_one(entry, containers);
+                    if let Some(hit) = prefetch_one(entry, containers)
+                        && miss_streak_over(&MISS_STREAK, hit, miss_stop)
+                    {
+                        MISS_STOPPED.store(1, Relaxed);
+                    }
                     victory_core::arena::trim_thread_soon();
                     DONE.fetch_add(1, Relaxed);
                 }
@@ -377,8 +403,9 @@ fn should_stop(
     false
 }
 
-fn prefetch_one(entry: &Entry, containers: &HashMap<String, Vec<u8>>) {
-    let Entry::Graphics { color, depth, topology, elements, shaders, dual } = entry else { return };
+/// `Some(imported)` when the store was asked, `None` when it was not (no container, not graphics).
+fn prefetch_one(entry: &Entry, containers: &HashMap<String, Vec<u8>>) -> Option<bool> {
+    let Entry::Graphics { color, depth, topology, elements, shaders, dual } = entry else { return None };
     let mut all = Vec::with_capacity(shaders.len());
     for (stage, hash) in shaders {
         let stage = super::record::STAGES.iter().copied().find(|s| *s == stage.as_str());
@@ -386,16 +413,33 @@ fn prefetch_one(entry: &Entry, containers: &HashMap<String, Vec<u8>>) {
             (Some(stage), Some(bytes)) => all.push(super::shader(stage, bytes)),
             _ => {
                 NO_CONTAINER.fetch_add(1, Relaxed);
-                return;
+                return None;
             }
         }
     }
-    if super::vulkan::prefetch(&all, color, *depth, *topology, elements, *dual) {
+    let hit = super::vulkan::prefetch(&all, color, *depth, *topology, elements, *dual);
+    if hit {
         IMPORTED.fetch_add(1, Relaxed);
     } else {
         MISSED.fetch_add(1, Relaxed);
     }
+    Some(hit)
 }
+
+/// Whether `limit` consecutive misses (`limit == 0`: never) have now ended the job: a hit resets
+/// `streak`, a miss adds one. w95, w97, w98: 793-1,178 of 1,184 entries missed (the binary store held
+/// none of that run's keys) and every miss still built shaders and asked the driver, 4-10 s of CPU
+/// during the title's boot.
+fn miss_streak_over(streak: &AtomicU64, hit: bool, limit: u64) -> bool {
+    if hit {
+        streak.store(0, Relaxed);
+        return false;
+    }
+    streak.fetch_add(1, Relaxed) + 1 >= limit && limit != 0
+}
+
+#[path = "store_prefetch_absent.rs"]
+mod absent;
 
 #[cfg(test)]
 #[path = "store_prefetch_tests.rs"]

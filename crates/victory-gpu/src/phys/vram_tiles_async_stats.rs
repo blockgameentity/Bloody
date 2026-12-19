@@ -71,4 +71,5 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         out.push((format!("vram_tiles.async.{name}"), cell.load(Relaxed)));
     }
     super::super::walk::push(out);
+    super::super::pace::push(out);
 }
