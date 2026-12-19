@@ -125,9 +125,10 @@ scripts/gpu ./target/release/victory-soak <w88 flags> --out target/loop/occ-ab -
  -- ./target/release/victory run <title.exe> --execute
 ```
 
-Expected, honestly: the subgroup set is 24.5 ms of the top-40 and the cap-lifted set another ~11.6 ms; a fold changes the time only by the
-share that was occupancy-bound, so 10-30 % of those is **2.5-10 ms/frame (1-5 % of 207 ms)**, and nothing if the SASS says they are
-register-bound. The indirect fold is under 1 ms (GatherCopy is PCIe-bound, see the placement notes).
+Expected, honestly: the subgroup set is 24.5 ms of the top-40 (14.7 ms within the default cap: `b5cb7235`, `66061e8b`, `4411bf2b`,
+`82bcf49e`; 9.8 ms need `VICTORY_WG_FOLD_MAX_KIB`: `fbbc5d5f`, `90ca9ea3`, `4a386dc3`) and the cap alone frees 1.8 ms more (`PedStandardSkinning_8/9`).
+A fold changes the time only by the share that was occupancy-bound, so 10-30 % of those 26 ms is **2.6-8 ms/frame (1-4 % of 207 ms)**, and
+nothing if the SASS says they are register-bound. The indirect fold is under 1 ms (GatherCopy is PCIe-bound, see the placement notes).
 
 ## Not done
 
