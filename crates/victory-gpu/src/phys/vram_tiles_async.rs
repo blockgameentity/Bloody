@@ -337,33 +337,22 @@ pub(super) static REQUESTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETIRES: AtomicU64 = AtomicU64::new(0);
 
-const RECENT_SLOTS: usize = 64;
-
-#[derive(Clone, Copy, Default)]
-struct RecentEntry {
-    lo: u64,
-    hi: u64,
-    epoch: u64,
-    /// Asking for these bytes is pointless until then (`Queue::push_quiet`).
-    until: Option<Instant>,
-}
-
-struct RecentRing {
-    entries: [RecentEntry; RECENT_SLOTS],
-    next: usize,
-}
-
-impl RecentRing {
-    const fn new() -> Self {
-        Self {
-            entries: [RecentEntry { lo: 0, hi: 0, epoch: 0, until: None }; RECENT_SLOTS],
-            next: 0,
-        }
-    }
-}
-
 thread_local! {
-    static RECENT: std::cell::RefCell<RecentRing> = const { std::cell::RefCell::new(RecentRing::new()) };
+    static RECENT: std::cell::RefCell<front::Front> = const { std::cell::RefCell::new(front::Front::new()) };
+    /// Ring skips of this thread not yet added to the shared row (`stats::RING_HITS`).
+    static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one skipped request, added to the shared row every 256 (it was one atomic add each, on a line every stamping
+/// thread writes).
+fn ring_hit() {
+    let n = HITS.get() + 1;
+    if n < 256 {
+        HITS.set(n);
+    } else {
+        HITS.set(0);
+        stats::RING_HITS.fetch_add(u64::from(n), Relaxed);
+    }
 }
 
 /// Whether promotion is asynchronous (default on; `VICTORY_VRAM_TILES_ASYNC=0` = synchronous).
@@ -376,15 +365,11 @@ pub(super) fn enabled() -> bool {
 pub(super) fn request(address: u64, span: u64) {
     let (lo, hi) = pages(address, span);
     let epoch = super::fast::skip_epoch();
+    // The clock is read only when an entry holds the request (`front`).
+    let held = RECENT.with(|r| r.borrow().until(lo, hi, epoch));
     let now = Instant::now();
-    let hit = RECENT.with(|r| {
-        let r = r.borrow();
-        r.entries
-            .iter()
-            .any(|e| e.epoch == epoch && lo >= e.lo && hi <= e.hi && e.until.is_some_and(|t| now < t))
-    });
-    if hit {
-        stats::RING_HITS.fetch_add(1, Relaxed);
+    if held != 0 && front::ns(now) < held {
+        ring_hit();
         return;
     }
     let (asked, quiet) = QUEUE
@@ -396,12 +381,7 @@ pub(super) fn request(address: u64, span: u64) {
     }
     // Remember even already-queued/cooling ranges so this thread skips QUEUE.lock() until `quiet`.
     if !asked.dropped {
-        RECENT.with(|r| {
-            let mut r = r.borrow_mut();
-            let idx = r.next % RECENT_SLOTS;
-            r.entries[idx] = RecentEntry { lo, hi, epoch, until: Some(quiet) };
-            r.next = r.next.wrapping_add(1);
-        });
+        RECENT.with(|r| r.borrow_mut().remember(lo, hi, epoch, front::ns(quiet), front::table_enabled()));
     }
     if !asked.added {
         stats::COVERED.fetch_add(1, Relaxed);
@@ -481,6 +461,10 @@ fn worker() {
 /// a fence wait shows as CPU beside the wall time of the walk).
 #[path = "vram_tiles_async_stats.rs"]
 mod stats;
+
+/// What this thread remembers of its own requests (`VICTORY_PROMOTE_FRONT`).
+#[path = "vram_tiles_front.rs"]
+mod front;
 
 pub(super) use stats::push as push_stats;
 
