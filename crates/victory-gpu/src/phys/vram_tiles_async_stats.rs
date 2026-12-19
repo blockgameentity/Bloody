@@ -73,4 +73,5 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     super::super::walk::push(out);
     super::super::pace::push(out);
     super::super::phase::push(out);
+    super::super::pipe::push(out);
 }

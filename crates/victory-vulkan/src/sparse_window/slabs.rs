@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 
 use super::slabs_copy::{CopyCache, create_slab, ensure_staging, submit_copy, upload_batch};
 pub use super::slabs_copy::relax_fence_wait;
+pub use super::slabs_async::PendingTiles;
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
 
@@ -146,10 +147,11 @@ pub(super) struct SlabGpu {
 
 /// Thread-safe pool of 8 MiB `DEVICE_LOCAL && !HOST_VISIBLE` slabs and a cached staging buffer.
 pub struct TileSlabPool {
-    raw: ash::Device,
+    pub(super) raw: ash::Device,
     table: Mutex<SlabTable<SlabGpu>>,
     staging: Mutex<Option<(HostBuffer, u64)>>,
     copies: CopyCache,
+    pub(super) asyn: super::slabs_async::AsyncPool,
     bytes_allocated: std::sync::atomic::AtomicU64,
     slabs_made: std::sync::atomic::AtomicU64,
     slabs_freed: std::sync::atomic::AtomicU64,
@@ -173,6 +175,7 @@ impl TileSlabPool {
             table: Mutex::new(SlabTable::new(TILES_PER_SLAB)),
             staging: Mutex::new(None),
             copies: CopyCache::default(),
+            asyn: Default::default(),
             bytes_allocated: std::sync::atomic::AtomicU64::new(0),
             slabs_made: std::sync::atomic::AtomicU64::new(0),
             slabs_freed: std::sync::atomic::AtomicU64::new(0),

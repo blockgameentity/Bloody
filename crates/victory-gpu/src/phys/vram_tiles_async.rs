@@ -349,6 +349,7 @@ pub(super) fn request(address: u64, span: u64) {
 }
 
 fn worker() {
+    super::pipe::enable_on_this_thread();
     if super::phase::fence_poll() {
         victory_vulkan::sparse_window::slabs::relax_fence_wait(true);
     }
@@ -365,11 +366,11 @@ fn worker() {
         let mut promoted = Vec::new();
         let mut fruitless = Vec::with_capacity(batch.len());
         for &(address, span) in &batch {
-            let before = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed);
+            let before = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) + super::pipe::submitted_tiles();
             let walk = stats::Drain::begin();
             super::batch::ensure_span(address, span);
             walk.end(&stats::ENSURE_WALL_US, &stats::ENSURE_CPU_US);
-            let did = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) != before;
+            let did = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) + super::pipe::submitted_tiles() != before;
             if did {
                 promoted.push((address, address.saturating_add(span)));
             }
@@ -381,6 +382,8 @@ fn worker() {
             .get_or_insert_with(Queue::default)
             .finish_with(&batch, &fruitless, Instant::now(), backoff_cap());
         if !promoted.is_empty() {
+            // The imports of these ranges are retired only once their tiles are bound (pipelined uploads).
+            super::pipe::barrier();
             RETIRES.fetch_add(1, Relaxed);
             let retire = stats::Drain::begin();
             crate::list::heap_roots::on_imports_retired(&promoted);

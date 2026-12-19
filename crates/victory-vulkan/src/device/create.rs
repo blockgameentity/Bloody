@@ -222,7 +222,8 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     } else {
         None
     };
-    let queue_plan = queue::QueueCreatePlan::new(chosen.family, transfer_plan, compute_plan);
+    let tile_queue = super::tile_queue::enabled() && super::tile_queue::wanted(&families, transfer_plan);
+    let queue_plan = queue::QueueCreatePlan::new(chosen.family, transfer_plan, compute_plan).with_tile_queue(tile_queue);
     let mut queue_info = queue_plan.infos();
     // `VICTORY_SPARSE_WINDOW`: one more queue of the graphics family for sparse
     // binds, when the adapter can (`sparse_window::offered`).
@@ -561,6 +562,6 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         });
     }
     let (transfer, compute) =
-        queue::fetch_async_queues(&device, &families, transfer_plan, compute_plan);
+        queue::fetch_async_queues(&device, &families, transfer_plan, compute_plan, tile_queue);
     Ok((device, queue, transfer, compute, extensions, ngx_offered))
 }

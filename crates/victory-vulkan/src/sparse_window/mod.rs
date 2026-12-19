@@ -21,6 +21,7 @@ pub mod order;
 pub mod pending;
 pub mod plan;
 pub mod slabs;
+mod slabs_async;
 mod slabs_copy;
 
 use std::sync::OnceLock;

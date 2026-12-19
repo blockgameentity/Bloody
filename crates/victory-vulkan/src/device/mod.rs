@@ -21,6 +21,7 @@ pub mod float_controls;
 pub mod interlock;
 mod memory;
 mod queue;
+mod tile_queue;
 mod ray_tracing;
 mod shader;
 mod sparse_caps;

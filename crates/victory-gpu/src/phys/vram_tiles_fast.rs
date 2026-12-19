@@ -210,6 +210,23 @@ pub(super) fn upload_and_init_batch(
     fd_raw: i32,
     items: &[(u64, victory_vulkan::sparse_window::slabs::TileSlot)],
 ) -> Option<u64> {
+    upload_and_init_batch_with(device, pool, fd_raw, items, |dev, uploads| pool.init_tiles_batch(dev, uploads))
+        .map(|((), copied)| copied)
+}
+
+/// Maps the backing's data for `items` (`(page start, slot)`, ascending) and hands the uploads to `submit`
+/// (blocking `init_tiles_batch`, or the pipelined `submit_tiles_async`, which copies the bytes to staging
+/// before it returns); the views are unmapped after it. `None`: a mapping or `submit` failed.
+pub(super) fn upload_and_init_batch_with<R>(
+    device: &victory_vulkan::device::Device,
+    _pool: &victory_vulkan::sparse_window::slabs::TileSlabPool,
+    fd_raw: i32,
+    items: &[(u64, victory_vulkan::sparse_window::slabs::TileSlot)],
+    submit: impl FnOnce(
+        &victory_vulkan::device::Device,
+        &[victory_vulkan::sparse_window::slabs::BatchTileUpload<'_>],
+    ) -> Result<R, String>,
+) -> Option<(R, u64)> {
     use victory_devmem::vram::upload_segments;
     use victory_vulkan::sparse_window::slabs::{BatchTileUpload, TILE_SIZE};
 
@@ -257,10 +274,10 @@ pub(super) fn upload_and_init_batch(
             idx = end_idx;
         }
     }
-    let res = pool.init_tiles_batch(device, &uploads);
+    let res = submit(device, &uploads);
     drop(uploads);
     drop(views_keep);
-    res.ok().map(|()| copied_bytes)
+    res.ok().map(|r| (r, copied_bytes))
 }
 
 #[cfg(test)]

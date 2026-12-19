@@ -164,7 +164,8 @@ pub(super) struct QueueCreatePlan {
     pub(super) gfx_len: usize,
     dedicated_transfer: Option<u32>,
     dedicated_compute: Option<u32>,
-    transfer_prio: [f32; 1],
+    transfer_prio: [f32; 2],
+    transfer_len: usize,
     compute_prio: [f32; 1],
 }
 
@@ -200,9 +201,18 @@ impl QueueCreatePlan {
             gfx_len,
             dedicated_transfer,
             dedicated_compute,
-            transfer_prio: [TRANSFER_PRIORITY],
+            transfer_prio: [TRANSFER_PRIORITY; 2],
+            transfer_len: 1,
             compute_prio: [COMPUTE_PRIORITY],
         }
+    }
+
+    /// Asks for a second queue of the dedicated transfer family (`tile_queue::wanted`).
+    pub(super) fn with_tile_queue(mut self, on: bool) -> Self {
+        if on && self.dedicated_transfer.is_some() {
+            self.transfer_len = 2;
+        }
+        self
     }
 
     pub(super) fn infos(&self) -> Vec<vk::DeviceQueueCreateInfo<'_>> {
@@ -212,7 +222,7 @@ impl QueueCreatePlan {
             &self.gfx_prios[..self.gfx_len],
         ));
         if let Some(family) = self.dedicated_transfer {
-            out.push(create_info(family, &self.transfer_prio));
+            out.push(create_info(family, &self.transfer_prio[..self.transfer_len]));
         }
         if let Some(family) = self.dedicated_compute {
             out.push(create_info(family, &self.compute_prio));
@@ -228,6 +238,7 @@ pub(super) fn fetch_async_queues(
     families: &[vk::QueueFamilyProperties],
     transfer_plan: Option<TransferPlan>,
     compute_plan: Option<ComputePlan>,
+    tile_queue: bool,
 ) -> (Option<TransferQueue>, Option<ComputeQueue>) {
     let transfer = transfer_plan.map(|p| {
         // SAFETY: queue matches the `VkDeviceQueueCreateInfo` passed to `vkCreateDevice`.
@@ -243,6 +254,12 @@ pub(super) fn fetch_async_queues(
             queue: q,
             dedicated_family: p.dedicated_family,
             access: Mutex::new(()),
+            tile: (tile_queue && p.dedicated_family).then(|| {
+                // SAFETY: index 1 of the family was asked for by `QueueCreatePlan::with_tile_queue`.
+                let queue = unsafe { device.get_device_queue(p.family, 1) };
+                tracing::info!(family = p.family, "tile copy queue enabled (VICTORY_TILE_COPY_QUEUE=0 to disable)");
+                super::tile_queue::TileLane { queue, access: Mutex::new(()) }
+            }),
         }
     });
     let compute = compute_plan.map(|p| {
@@ -275,6 +292,7 @@ pub(super) struct TransferQueue {
     pub(super) queue: vk::Queue,
     pub(super) dedicated_family: bool,
     pub(super) access: Mutex<()>,
+    pub(super) tile: Option<super::tile_queue::TileLane>,
 }
 
 /// Optional dedicated/secondary async compute queue owned by [`super::create::Device`].

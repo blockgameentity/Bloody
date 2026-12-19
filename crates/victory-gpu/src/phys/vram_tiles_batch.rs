@@ -1,7 +1,7 @@
 //! Batched promotion and synchronous LRU eviction for `vram_tiles`.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::AtomicBool;
 
 use parking_lot::Mutex;
@@ -11,13 +11,11 @@ use victory_devmem::vram_tiles::PageKey;
 use victory_vulkan::sparse_window::slabs::{BatchTileUpload, TILE_SIZE};
 
 use super::super::vram::BACKING_VIEWS;
-use super::super::vram_host::{data_ranges, unprotect};
+use super::super::vram_host::data_ranges;
+use super::finish::{Made, finish_batch};
 use super::phase;
-use super::{
-    ALIAS_BINDS, MAKE, MAX_ENSURE_SPAN, PROMOTED, REG,
-    TileState, UPLOAD_BYTES, fast, publish, slab_pool, start_tick,
-    win_info,
-};
+use super::pipe;
+use super::{MAKE, MAX_ENSURE_SPAN, REG, TileState, fast, publish, slab_pool, win_info};
 use crate::devmem::backing::Held;
 
 #[path = "vram_tiles_alias.rs"]
@@ -426,12 +424,38 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         return (walked, false);
     }
 
+    let made: Vec<Made> =
+        created.iter().map(|(c, t, _)| Made { key: c.key, prot_none: c.prot_none, tile: t.clone() }).collect();
+    let device = q.device();
+
     // Read backing views and upload in a single batched GPU submit.
     let upload_span = phase::Span::begin();
     let fd_raw = fd_ref.fd();
+    if fast && pipe::active() {
+        // Pipelined: submit the copies to the tile-copy queue and go on; `vram-finish` binds the tiles
+        // once the fence signalled (`vram_tiles_pipe`). The bytes are in staging before this returns.
+        let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
+        let sent = fast::upload_and_init_batch_with(device, pool, fd_raw, &items, |dev, uploads| {
+            pool.submit_tiles_async(dev, uploads)
+        });
+        upload_span.end(&phase::UPLOAD_WALL, &phase::UPLOAD_CPU);
+        drop(created);
+        match sent {
+            Some((pending, copied)) => {
+                let n = made.len();
+                let finisher_made = made;
+                pipe::submit(n, pipe::Job {
+                    wait: Box::new(move || pending.wait().is_ok()),
+                    finish: Box::new(move |ok| finish_batch(finisher_made, ok, copied, pool, device, now, fast)),
+                });
+            }
+            None => finish_batch(made, false, 0, pool, device, now, fast),
+        }
+        return (walked, false);
+    }
     let (uploaded, copied_bytes) = if fast {
         let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
-        match fast::upload_and_init_batch(q.device(), pool, fd_raw, &items) {
+        match fast::upload_and_init_batch(device, pool, fd_raw, &items) {
             Some(bytes) => (true, bytes),
             None => (false, 0),
         }
@@ -457,95 +481,13 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             uploads.push(BatchTileUpload { slot: tile.slot, data: Some(slice) });
             copied_bytes += segs.iter().map(|&(_, n)| n).sum::<u64>();
         }
-        let ok = uploads.len() == created.len() && pool.init_tiles_batch(q.device(), &uploads).is_ok();
+        let ok = uploads.len() == created.len() && pool.init_tiles_batch(device, &uploads).is_ok();
         drop(uploads);
         drop(views_keep);
         (ok, copied_bytes)
     };
     upload_span.end(&phase::UPLOAD_WALL, &phase::UPLOAD_CPU);
-
-    if !uploaded {
-        let mut to_free = Vec::with_capacity(created.len());
-        {
-            let mut reg = REG.lock();
-            let mut demoted_vas = Vec::new();
-            for (cand, tile, _) in created {
-                let demoted = if fast {
-                    reg.demote_page_cooldown(cand.key, now, 30, 3, false)
-                } else {
-                    reg.demote_page(cand.key, true, false)
-                };
-                if let Some((_, aliases)) = demoted {
-                    if fast {
-                        demoted_vas.extend(aliases);
-                    } else {
-                        let ranges: Vec<(u64, u64)> = aliases.into_iter().map(|a| (a, GRANULE)).collect();
-                        unprotect(&ranges);
-                    }
-                }
-                tile.ready.set(false);
-                to_free.push(tile);
-            }
-            if fast && !demoted_vas.is_empty() {
-                unprotect(&fast::coalesce_page_ranges(demoted_vas));
-            }
-            publish(&reg);
-        }
-        for t in to_free {
-            pool.free_tile(t.slot.slab_id, t.slot.slot_idx);
-        }
-        return (walked, false);
-    }
-
-    let bind_span = phase::Span::begin();
-    UPLOAD_BYTES.fetch_add(copied_bytes, Relaxed);
-    let mut punch_list = Vec::new();
-    {
-        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
-        let held = phase::Held::now();
-        let mut batch_binds = if fast { Vec::with_capacity(created.len()) } else { Vec::new() };
-        for (cand, tile, _) in &created {
-            if tile.dead.load(SeqCst) {
-                tile.ready.set(false);
-                continue;
-            }
-            if let Some(entry) = reg.get(cand.key) {
-                for &alias_va in &entry.aliases {
-                    let s = tile.slot;
-                    if fast {
-                        batch_binds.push((alias_va, GRANULE, s.memory, Some(s.memory_type), s.memory_offset));
-                    } else {
-                        let _ = victory_vulkan::sparse_window::enqueue_bind(
-                            q.device(), alias_va, GRANULE, s.memory, Some(s.memory_type), s.memory_offset,
-                        );
-                    }
-                    ALIAS_BINDS.fetch_add(1, Relaxed);
-                }
-                PROMOTED.fetch_add(1, Relaxed);
-                if cand.prot_none && super::super::vram_punch::tiles_punch_enabled() {
-                    punch_list.push((cand.key, tile.clone()));
-                }
-            }
-        }
-        if fast && !batch_binds.is_empty() {
-            let accepted = victory_vulkan::sparse_window::enqueue_binds(q.device(), &batch_binds);
-            if accepted != batch_binds.len() {
-                tracing::error!(accepted, want = batch_binds.len(), "vram_tiles: sparse_window rejected tile binds");
-            }
-        }
-        for (cand, tile, _) in &created {
-            if !tile.dead.load(SeqCst) {
-                reg.set_pending(cand.key, false);
-                tile.ready.set(true);
-            }
-        }
-        publish(&reg);
-        start_tick();
-        held.end();
-    }
-    bind_span.end(&phase::BIND_WALL, &phase::BIND_CPU);
-    let punch_span = phase::Span::begin();
-    super::punch::punch_tiles(&punch_list);
-    punch_span.end(&phase::PUNCH_WALL, &phase::PUNCH_CPU);
+    drop(created);
+    finish_batch(made, uploaded, copied_bytes, pool, device, now, fast);
     (walked, false)
 }

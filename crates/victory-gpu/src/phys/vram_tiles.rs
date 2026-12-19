@@ -53,6 +53,10 @@ mod walk;
 mod pace;
 #[path = "vram_tiles_phase.rs"]
 mod phase;
+#[path = "vram_tiles_pipe.rs"]
+mod pipe;
+#[path = "vram_tiles_finish.rs"]
+mod finish;
 pub(crate) use cause::range_excluded;
 pub(crate) use whole::keep_whole;
 use whole::mixed;

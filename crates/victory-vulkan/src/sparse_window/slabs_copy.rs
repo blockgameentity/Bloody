@@ -8,8 +8,8 @@ use super::slabs::{BatchTileUpload, SLAB_SIZE, SlabGpu, TILE_SIZE, TILES_PER_SLA
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
 
-const TRANSFER_LOCK_WAIT: Duration = Duration::from_secs(2);
-const FENCE_WAIT_NS: u64 = 20_000_000_000;
+pub(super) const TRANSFER_LOCK_WAIT: Duration = Duration::from_secs(2);
+pub(super) const FENCE_WAIT_NS: u64 = 20_000_000_000;
 
 thread_local! {
     /// Set by a background worker (`vram-promote`): its copies poll the fence with sleeps instead of
@@ -143,31 +143,7 @@ pub(super) fn upload_batch(
             let stg = ensure_staging(&mut guard, device, copy_bytes.max(TILE_SIZE))?;
             // SAFETY: staging lock held exclusively for this batch until `submit_copy` waits.
             let dst_all = unsafe { stg.bytes_mut(0, copy_bytes) }.ok_or("staging not mapped")?;
-            let mut cursor = 0u64;
-            let mut fills: Vec<(vk::Buffer, u64, u64)> = Vec::new();
-            let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(chunk.len());
-            for item in chunk {
-                match item.data {
-                    Some(bytes) if !bytes.is_empty() => {
-                        let n = bytes.len() as u64;
-                        let start = cursor as usize;
-                        dst_all[start..start + bytes.len()].copy_from_slice(bytes);
-                        copies.push((
-                            item.slot.buffer,
-                            vk::BufferCopy {
-                                src_offset: cursor,
-                                dst_offset: item.slot.memory_offset,
-                                size: n,
-                            },
-                        ));
-                        if n < TILE_SIZE {
-                            fills.push((item.slot.buffer, item.slot.memory_offset + n, TILE_SIZE - n));
-                        }
-                        cursor += n;
-                    }
-                    _ => fills.push((item.slot.buffer, item.slot.memory_offset, TILE_SIZE)),
-                }
-            }
+            let (fills, copies) = plan_chunk(dst_all, chunk);
             let stg_buf = stg.buffer();
             submit_copy(cache, device, |d, cb| {
                 // SAFETY: inside one-time command buffer; all offsets/sizes are 4-byte aligned.
@@ -194,7 +170,37 @@ pub(super) fn upload_batch(
     Ok(())
 }
 
-unsafe fn record_grouped_copies(
+/// Copies each item's bytes into `dst_all` (staging, `sum of lens` long) and plans the GPU side: `fills` (zero the
+/// part of a tile the data does not cover, or all of a data-less tile) and `copies` (staging -> tile).
+pub(super) fn plan_chunk(
+    dst_all: &mut [u8],
+    chunk: &[BatchTileUpload<'_>],
+) -> (Vec<(vk::Buffer, u64, u64)>, Vec<(vk::Buffer, vk::BufferCopy)>) {
+    let mut cursor = 0u64;
+    let mut fills: Vec<(vk::Buffer, u64, u64)> = Vec::new();
+    let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(chunk.len());
+    for item in chunk {
+        match item.data {
+            Some(bytes) if !bytes.is_empty() => {
+                let n = bytes.len() as u64;
+                let start = cursor as usize;
+                dst_all[start..start + bytes.len()].copy_from_slice(bytes);
+                copies.push((
+                    item.slot.buffer,
+                    vk::BufferCopy { src_offset: cursor, dst_offset: item.slot.memory_offset, size: n },
+                ));
+                if n < TILE_SIZE {
+                    fills.push((item.slot.buffer, item.slot.memory_offset + n, TILE_SIZE - n));
+                }
+                cursor += n;
+            }
+            _ => fills.push((item.slot.buffer, item.slot.memory_offset, TILE_SIZE)),
+        }
+    }
+    (fills, copies)
+}
+
+pub(super) unsafe fn record_grouped_copies(
     d: &ash::Device,
     cb: vk::CommandBuffer,
     src_buf: vk::Buffer,
@@ -220,12 +226,12 @@ unsafe fn record_grouped_copies(
 #[derive(Default)]
 pub(super) struct CopyCache(parking_lot::Mutex<Option<CopyCommands>>);
 
-struct CopyCommands {
-    raw: ash::Device,
-    family: u32,
+pub(super) struct CopyCommands {
+    pub(super) raw: ash::Device,
+    pub(super) family: u32,
     pool: vk::CommandPool,
-    cb: vk::CommandBuffer,
-    fence: vk::Fence,
+    pub(super) cb: vk::CommandBuffer,
+    pub(super) fence: vk::Fence,
 }
 
 impl Drop for CopyCommands {
@@ -239,7 +245,7 @@ impl Drop for CopyCommands {
 }
 
 impl CopyCommands {
-    fn new(d: &ash::Device, family: u32) -> Result<Self, vk::Result> {
+    pub(super) fn new(d: &ash::Device, family: u32) -> Result<Self, vk::Result> {
         // SAFETY: the pool belongs to the selected queue family. A partially
         // initialized allocation owns its pool and has a null fence.
         unsafe {
@@ -255,7 +261,7 @@ impl CopyCommands {
         }
     }
 
-    fn reset(self) -> Result<Self, vk::Result> {
+    pub(super) fn reset(self) -> Result<Self, vk::Result> {
         // SAFETY: cache insertion follows a successful fence wait. The slot
         // is exclusively owned until the next successful wait.
         unsafe {
@@ -266,26 +272,33 @@ impl CopyCommands {
     }
 }
 
-pub(super) fn submit_copy(
-    cache: &CopyCache,
-    device: &Device,
+/// The queue a tile copy goes to and its lock: the tile-copy queue (its own channel of the transfer family,
+/// `device/tile_queue.rs`) when the device has one, else the shared transfer queue, else the main queue.
+pub(super) fn lock_copy_queue(device: &Device) -> (u32, vk::Queue, parking_lot::MutexGuard<'_, ()>) {
+    if let Some((family, queue, lock)) = device.tile_copy_lane() {
+        if let Some(guard) = lock.try_lock_for(TRANSFER_LOCK_WAIT) {
+            return (family, queue, guard);
+        }
+    }
+    match device.try_transfer_access_for(TRANSFER_LOCK_WAIT) {
+        Some(guard) => (device.transfer_family(), device.transfer_queue(), guard),
+        None => (device.queue_family(), device.queue(), device.queue_access()),
+    }
+}
+
+/// Records `record` between two full barriers into `cb` and submits it to `queue` signalling `fence`.
+///
+/// # Safety
+///
+/// `cb` is an idle command buffer of a pool of `queue`'s family, `fence` unsignalled, `queue` locked.
+pub(super) unsafe fn record_and_submit(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    queue: vk::Queue,
     record: impl FnOnce(&ash::Device, vk::CommandBuffer),
 ) -> Result<(), String> {
-    let d = device.device();
-    let queue_guard = device.try_transfer_access_for(TRANSFER_LOCK_WAIT);
-    let (family, queue, main_guard) = if queue_guard.is_some() {
-        (device.transfer_family(), device.transfer_queue(), None)
-    } else {
-        (device.queue_family(), device.queue(), Some(device.queue_access()))
-    };
-    let idle = cache.0.lock().take();
-    let slot = match idle {
-        Some(slot) if slot.family == family => slot.reset(),
-        _ => CopyCommands::new(d, family),
-    }.map_err(|e| e.to_string())?;
-    let cb = slot.cb;
-    // SAFETY: exclusive command pool, matching queue family, queue locked
-    // through submission. A pending slot cannot be reset or destroyed.
+    // SAFETY: the caller's contract above.
     unsafe {
         d.begin_command_buffer(
             cb,
@@ -300,10 +313,29 @@ pub(super) fn submit_copy(
         d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
         d.end_command_buffer(cb).map_err(|e| e.to_string())?;
         let cbs = [cb];
-        d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], slot.fence)
-            .map_err(|e| e.to_string())?;
+        d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn submit_copy(
+    cache: &CopyCache,
+    device: &Device,
+    record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+) -> Result<(), String> {
+    let d = device.device();
+    let (family, queue, queue_guard) = lock_copy_queue(device);
+    let idle = cache.0.lock().take();
+    let slot = match idle {
+        Some(slot) if slot.family == family => slot.reset(),
+        _ => CopyCommands::new(d, family),
+    }.map_err(|e| e.to_string())?;
+    let cb = slot.cb;
+    // SAFETY: exclusive command pool, matching queue family, queue locked
+    // through submission. A pending slot cannot be reset or destroyed.
+    unsafe {
+        record_and_submit(d, cb, slot.fence, queue, record)?;
         drop(queue_guard);
-        drop(main_guard);
         let waited = if RELAXED_WAIT.with(|c| c.get()) {
             let t0 = std::time::Instant::now();
             match poll_until(
