@@ -67,6 +67,7 @@ pub mod loader;
 pub mod local_read;
 pub mod mesh_test;
 pub mod mirror;
+pub mod null_census;
 pub mod overlay;
 pub mod pipeline;
 pub mod pipeline_binary;

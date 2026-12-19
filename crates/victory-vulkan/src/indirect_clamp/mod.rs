@@ -41,6 +41,7 @@ use crate::stream::Command;
 pub mod draw;
 pub mod gpu;
 mod log;
+mod null_skip;
 mod one_dim;
 pub mod precise;
 pub mod scope;
@@ -51,6 +52,8 @@ mod sim;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
+mod tests_null;
+#[cfg(test)]
 mod tests_draw;
 #[cfg(test)]
 mod tests_scope;
@@ -60,6 +63,7 @@ mod tests_span;
 mod tests_one_dim;
 
 pub use log::fields;
+pub use null_skip::enabled as skip_null_enabled;
 pub use one_dim::clamp_record;
 
 /// Bytes of one mesh-task or dispatch argument record (three `u32`).
@@ -220,6 +224,8 @@ pub struct Plan {
     pub batches: Vec<Batch>,
     at: HashMap<usize, usize>,
     redirects: HashMap<usize, Redirect>,
+    /// Indirect commands left without a batch because their pipeline bind is null ([`null_skip`]).
+    pub skipped_null: u32,
 }
 
 impl Plan {
@@ -355,7 +361,9 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
     let mut run = Run::default();
     let mut in_conditional = false;
     let mut bound = 0u64;
+    let (skip_null, mut null) = (null_skip::enabled(), null_skip::Null::default());
     for (index, command) in commands.iter().enumerate() {
+        null.note(command);
         if let Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } = command {
             bound = vk::Handle::as_raw(*pipeline);
         }
@@ -372,6 +380,11 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
         }
         let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
+            // Dropped by the recorder (null bind): no records are read, nothing is written.
+            Command::DispatchIndirect { .. } if !in_conditional && skip_null && null.compute() => {
+                hint = None;
+                plan.skipped_null += 1;
+            }
             Command::DispatchIndirect { buffer, offset } if !in_conditional => {
                 let item = Item {
                     index,
@@ -420,6 +433,10 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
             }
             _ if drawn.is_some() => {
                 let Some((item, vertex)) = drawn else { continue };
+                if skip_null && null.graphics() {
+                    plan.skipped_null += 1;
+                    continue;
+                }
                 if !vertex {
                     run.mesh.push(item);
                     note_consumer(&mut run.mesh_consumers, bound);

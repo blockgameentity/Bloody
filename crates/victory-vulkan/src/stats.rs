@@ -339,6 +339,7 @@ fn json() -> String {
     fields.extend(crate::wg_fold::fields());
     let mut body: Vec<String> = fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
     body.extend(crate::barrier_census::fields().iter().map(|(n, v)| format!("\"{n}\":{v}")));
+    body.extend(crate::null_census::fields().iter().map(|(n, v)| format!("\"{n}\":{v}")));
     format!("{{{}}}", body.join(","))
 }
 
