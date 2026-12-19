@@ -45,8 +45,7 @@ use std::sync::atomic::{
 
 use super::stamp::Stamp;
 
-/// Sets of two (16k records a thread, ~1.5 MiB).
-const SETS: usize = 8192;
+// Sets of two: `policy::l1_mask() + 1` of them (default 8192: 16k records a thread, ~1.5 MiB).
 
 /// Two cache lines, the first holding what a hit checks (tag, frees, flags, keys, epochs, frame, gens),
 /// the second what it stamps: a set of two is 256 aligned bytes, so a lookup touches the lines it needs
@@ -173,7 +172,7 @@ fn frees_of(words: [u32; 3]) -> u32 {
 
 fn set(words: [u32; 3]) -> usize {
     let h = (u64::from(words[1]) | u64::from(words[2]) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 40) as usize & (SETS - 1)
+    (h >> 40) as usize & policy::l1_mask()
 }
 
 /// Bumped whenever an import is retired/displaced/moved (`heap_roots::on_import_retired`),
@@ -184,7 +183,7 @@ pub(crate) fn note_import_retired() {
     RETIRED_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-fn gens_now() -> u64 {
+pub(in crate::list) fn gens_now() -> u64 {
     let (mirrors, _) = crate::resource::tables_generation();
     mirrors.wrapping_add(RETIRED_GEN.load(std::sync::atomic::Ordering::Acquire))
 }
@@ -259,7 +258,7 @@ pub(super) fn totals() -> [u64; N] {
 fn l1_put(s: usize, memo: Memo) {
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; SETS].into_boxed_slice());
+        let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; policy::l1_mask() + 1].into_boxed_slice());
         let pair = &mut t[s];
         if pair[0].words != memo.words {
             pair[1] = pair[0];
@@ -419,7 +418,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
 mod policy;
 #[path = "stamp_memo_prefetch.rs"]
 pub(in crate::list) mod prefetch;
-pub(in crate::list) use policy::heap_enabled;
+pub(in crate::list) use policy::{Peek, heap_enabled, peek};
 use policy::refresh_frame;
 
 pub(in crate::list) use unindexed::{note_unindexed_range, take_unindexed};
@@ -580,8 +579,9 @@ mod contention_bench;
 #[cfg(test)]
 #[path = "stamp_prefetch_bench.rs"]
 mod prefetch_bench;
-
-
+#[cfg(test)]
+#[path = "stamp_witness_bench.rs"]
+mod witness_bench;
 #[cfg(test)]
 #[path = "stamp_memo_readdress_tests.rs"]
 mod readdress_tests;

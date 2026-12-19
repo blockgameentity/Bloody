@@ -370,6 +370,25 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `VICTORY_ROOM_CACHE` (default on; `resource/room_cache.rs`) and `VICTORY_COVERED_FAST` (default on) answer a whole stamp's room and
   `fixed` checks from the thread's last run instead of 5-6 shared guards (`bench_whole_stamp`, 4 threads 908 -> 469 ns).
   `stamp_memo.whole_{entry,constant,placed,other}` split whole stamps by record kind.
+- **Slot witnesses, read from w123 (2026-12-19, CPU-proved only; runtime switches, no warm).** w123: `table_stamp` 67-70 ms/frame over
+  five job threads, ~5k tables/frame, ~10 of a table's ~10.7 slots are copies of stamped heap records (`unwritten` 16.6M of 23.5M hits)
+  and every address-keyed layer misses (`table_shared` miss_new 1.04M + miss_content 1.27M; `table_slots` applied to 1.9 % of the content
+  misses, its 64k direct-mapped digests thrash against ~1M distinct transient table addresses). The remaining cost per table is the memo
+  hit's chain of cold dependent loads, ~10 a table. `VICTORY_SLOT_WITNESS` (default on, `=0` old; `list/stamp_witness.rs`): a per-thread,
+  address-independent 2-way table keyed by a 64-bit mix of a slot's 32 bytes (stamp words and seal included). A slot whose bytes match a
+  witness made *this frame* (no frame rule for a record with no texture key, as the memo hit has none), at the same `gens_now`, whose
+  keys' retire counts and dirty marks and kind-0 entry free count are unchanged, is left alone and still tells the table entry its
+  textures (`note_texture`). Witnesses are made after a settled non-heap stamp from the thread's own memo entry
+  (`stamp_memo_policy::peek`: fixed device address of this generation, no missing buffer, `stamp_cas::holds`). The scan prefetches witness
+  lines instead of memo sets when witnesses are on. Bench (`bench_witness`, load 15-45, alternating 6 runs, slowest 1 % of tables left out,
+  `COLD_MIB` 0/4/48): ns/slot off -> on 99-109 -> 70-80 (x1.36-1.42), 219-227 -> 173-184 (x1.23-1.26), 716-762 -> 566-570 (x1.26-1.35);
+  91 % of slots skipped in the bench's shape. Tests: `stamp_witness_tests` (skip across frames for buffers, import move, rewritten slot,
+  retired key, same bytes on/off over a random run). Counters `stamp_witness.{skip,miss,record,refused}`. Not an
+  address-keyed table-content cache: a table with a per-draw constant buffer view has no twin by bytes, and a slot the title copied
+  without the stamp words needs its writes replayed. `VICTORY_STAMP_MEMO_L1_LOG2` (default 13; 14-15 = more records a thread, 4-8 MiB each)
+  and `VICTORY_STAMP_MEMO_SHARED_LOG2` (default 16, 18 = 50 MiB) are the thrash tests for `stamp_memo.miss_absent` 2.47M.
+  Two tests fail on a clean HEAD, unrelated: `heap_sweep::tests::only_views_that_are_not_unordered_access_are_deferrable` (SIGSEGV) and
+  a flake of `shared_tests::a_texture_record_of_an_earlier_frame_is_touched_not_stamped_again` (once in 7 full runs).
 - **Table stamping on the job threads, read from w103 side 4 (2026-12-19, CPU-proved only; runtime switches, no warm).**
   - **What `table_stamp` is.** `table_stamp.count` 1.65M = `table_fill.noted` 1.63M = `miss_new` + `miss_content`: it times the
     tables the title filled, not the 722k `hit`s (those cost one compare and carry no timer). Per such table: ~10.7 memo hits
