@@ -133,6 +133,39 @@ mod tests {
         assert_eq!(m.unissued(), (1, 5));
     }
 
+    /// A present that rides the queue runs after every earlier submission was issued, and while it runs
+    /// the queue is not busy: the lane sync it calls (`Live::present`, which waits for `busy` to end)
+    /// must not wait for the very callback it is in.
+    #[test]
+    fn a_present_callback_runs_behind_the_frame_and_does_not_wait_for_itself() {
+        let mut m = Model::new();
+        m.submit_deferred(1, Graphics, false, 0u8, 1);
+        m.submit_deferred(1, Graphics, false, 1u8, 1);
+        assert!(m.busy(1));
+        assert!(m.run_after(1, Callback::new(|_| {})).is_none(), "queued behind the frame's submissions");
+        // A later frame's first submission lands behind the present, never ahead of it.
+        m.submit_deferred(1, Graphics, false, 2u8, 1);
+        let Some(Next::Issue(a)) = m.next() else { panic!("first") };
+        m.issued(a.queue, a.lane, a.epoch, a.waits, Some(1));
+        let Some(Next::Issue(b)) = m.next() else { panic!("second") };
+        m.issued(b.queue, b.lane, b.epoch, b.waits, Some(2));
+        let Some(Next::Run(c, point)) = m.next() else { panic!("the present runs before the next frame's work") };
+        assert_eq!(point, [2, 0]);
+        assert!(m.busy(1), "the next frame's submission is still queued behind it");
+        c.call(point);
+        let Some(Next::Issue(d)) = m.next() else { panic!("third") };
+        assert_eq!(d.payload, 2);
+        m.issued(d.queue, d.lane, d.epoch, d.waits, Some(3));
+        assert!(!m.busy(1));
+    }
+
+    /// With nothing queued the present is handed back to run at the call (an idle title costs nothing).
+    #[test]
+    fn a_present_on_an_idle_queue_runs_at_the_call() {
+        let mut m: Model<u8> = Model::new();
+        assert!(m.run_after(1, Callback::new(|_| {})).is_some());
+    }
+
     #[test]
     fn a_callback_runs_in_order_with_the_queue_and_sees_where_it_stands() {
         let mut m = Model::new();

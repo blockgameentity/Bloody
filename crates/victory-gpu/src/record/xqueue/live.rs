@@ -384,6 +384,14 @@ pub fn async_on() -> bool {
         && !crate::fence_serial::on()
 }
 
+/// `VICTORY_SUBMIT_ASYNC_PRESENT=0` keeps a present synchronous with `VICTORY_SUBMIT_ASYNC=1`: it then
+/// waits for its queue's backlog to be issued (at the GPU's pace), which puts the presenting thread back
+/// in the wait the async submit removed. Default on with the async submit.
+pub fn async_present_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    async_on() && *ON.get_or_init(|| std::env::var("VICTORY_SUBMIT_ASYNC_PRESENT").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false")))
+}
+
 /// Caps on what the title may run ahead by: `(unissued submissions, their root-parameter slices)`.
 /// Slices are a quarter of the 65,536-slice ring by default; submissions stay under the
 /// `remap` margin for unbinds (`MARGIN / 2`).

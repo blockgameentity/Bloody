@@ -91,6 +91,8 @@ pub struct Anatomy {
     pub think_p90_ms: f64,
     /// `(K, ms per frame)`; `K` 0 = unlimited.
     pub replay: Vec<(usize, f64)>,
+    /// Whether the title's next call follows the GPU or its own clock (`lock`).
+    pub lock: Option<super::lock::Lock>,
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -187,8 +189,10 @@ fn decompose(rows: &[Row], offsets: &std::collections::BTreeMap<u64, f64>, a: &m
         }
     }
     returns.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let ends: Vec<Option<f64>> = rows.iter().map(|r| at(r, r.last_ns)).collect();
+    let mut late: Vec<(usize, f64, f64)> = Vec::new();
     let (mut backlog, mut think) = (Vec::new(), Vec::new());
-    for pair in rows.windows(2) {
+    for (row, pair) in rows.windows(2).enumerate() {
         let (prev, next) = (&pair[0], &pair[1]);
         let (Some(prev_end), Some(start)) = (at(prev, prev.last_ns), at(next, next.first_ns)) else { continue };
         let gap = start - prev_end;
@@ -219,10 +223,12 @@ fn decompose(rows: &[Row], offsets: &std::collections::BTreeMap<u64, f64>, a: &m
             if let Some(&(ret, end)) = i.checked_sub(1).and_then(|i| returns.get(i)) {
                 backlog.push((end - ret) / 1e3);
                 think.push((next.enter_us as f64 - ret) / 1e3);
+                late.push((row + 1, next.enter_us as f64, ret));
             }
         }
     }
     a.late_gaps = think.len();
+    a.lock = super::lock::scan(&ends, &late);
     backlog.sort_by(f64::total_cmp);
     think.sort_by(f64::total_cmp);
     a.backlog_p50_ms = percentile(&backlog, 0.5);
@@ -255,6 +261,9 @@ impl Anatomy {
                 "perf queue    run-ahead: before {} title-late gaps the GPU still had p50 {:.1} / p90 {:.1} ms queued when the title's last call returned, and its next call came p50 {:.1} / p90 {:.1} ms later",
                 self.late_gaps, self.backlog_p50_ms, self.backlog_p90_ms, self.think_p50_ms, self.think_p90_ms,
             ));
+        }
+        if let Some(l) = &self.lock {
+            out.push(l.line());
         }
         if !self.replay.is_empty() {
             let cells: Vec<String> = self

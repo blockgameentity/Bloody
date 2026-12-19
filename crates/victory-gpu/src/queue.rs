@@ -757,21 +757,7 @@ extern "win64" fn present(
             // SAFETY: the plane lists `count` resources.
             .map(|plane| unsafe { *plane.resources } as usize)
     };
-    if !this.is_null()
-        && let Some(shared) = crate::record::shared_if_open()
-    {
-        shared.sync_present_compute(this as usize);
-    }
-    crate::isolator::on_present();
-    crate::skin_alloc::on_present();
-    crate::queue_timeline::presented(frame);
-    crate::frame_dump::on_present(frame, shown_resource);
-    crate::settled::on_present(frame, shown_resource);
-    crate::framecap::on_present(frame, shown_resource);
-    crate::screenshot::capture_frame(frame, shown_resource);
-    // The window, when this run has one: the frame is blitted into its
-    // swapchain here, on the title's thread, so a vsynced present paces it.
-    crate::window::on_present(frame, shown_resource);
+    crate::queue_present::present_frame(this, frame, shown_resource);
 
     // One line a second, whatever the frame rate.
     //
@@ -1123,3 +1109,4 @@ mod tests {
         assert_eq!(read_primary_color_space(std::ptr::null(), 1), None);
     }
 }
+
