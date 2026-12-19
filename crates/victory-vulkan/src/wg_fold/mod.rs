@@ -31,6 +31,18 @@
 //! foldable shader (small ones; the unfolded one is a driver cache hit), no change to pipeline keys.
 //!
 //! `VICTORY_WG_FOLD=1` (or unset) folds to 64 threads, `=<n>` to `n` (>= 2); `=0` disables it.
+//!
+//! Two more opt-in switches, both read when the folded sibling is made (runtime: no translation key, no
+//! re-warm of the base pipelines; a sibling that is not in the pipeline cache compiles on the async worker):
+//!
+//! - `VICTORY_WG_FOLD_SUBGROUP=1`: a module with subgroup operations folds when its thread group is
+//!   `[n x subgroup, 1, 1]` (the device's subgroup width, 32 on NVIDIA). A folded workgroup then holds whole
+//!   original groups subgroup by subgroup, so a ballot, shuffle or `broadcastFirst` sees the same lanes as
+//!   before, and a surplus group's subgroups return together. Only `Scope Subgroup` ops, `SubgroupLocalInvocationId`
+//!   and `SubgroupSize` are allowed: `SubgroupId`, `NumSubgroups`, `LocalInvocationIndex`, `Workgroup`-scope group
+//!   ops and barriers still refuse. (w88: the bvh_skinning velocity kernels and `WavePerSplineConstraint_32`,
+//!   24.5 ms/frame of the top 40.)
+//! - `VICTORY_WG_FOLD_MAX_KIB=<n>`: the module size cap (default 512 KiB).
 
 mod registry;
 mod rewrite;
@@ -45,8 +57,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// (`command::POINTER_CHECK_OFFSET`), and a folded module reads one `u32` at its start.
 pub const X_PUSH_OFFSET: u32 = 128;
 
-/// The largest module worth a second compile (bytes of SPIR-V).
+/// The largest module worth a second compile (bytes of SPIR-V) unless `VICTORY_WG_FOLD_MAX_KIB` says more.
 pub const MAX_SPIRV_BYTES: usize = 512 * 1024;
+
+/// The module size cap: `VICTORY_WG_FOLD_MAX_KIB` (default 512). The 32-thread skinning, ray-bin and
+/// shadow kernels are 0.7-1.6 MiB of SPIR-V and were left unfolded by the default cap
+/// (`wg_fold_survey` on the w88 book: 89 pipelines, 63 ms/frame of the GPU time); a second compile of
+/// such a module costs seconds on the async worker, once, then the pipeline cache.
+pub fn max_spirv_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_WG_FOLD_MAX_KIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(MAX_SPIRV_BYTES, |k| k * 1024)
+    })
+}
+
+/// Whether `VICTORY_WG_FOLD_SUBGROUP=1` asks for the subgroup-aware fold (default off).
+pub fn subgroup_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WG_FOLD_SUBGROUP").is_ok_and(|v| v == "1"))
+}
 
 pub(crate) fn target_from(var: Option<&str>) -> Option<u32> {
     match var.map(str::trim) {
@@ -82,23 +111,31 @@ pub type Skip = &'static str;
 
 /// `spirv` folded to about `threads` invocations per workgroup, or why not.
 pub fn fold(spirv: &[u8], threads: u32) -> Result<Folded, Skip> {
-    if spirv.len() > MAX_SPIRV_BYTES {
-        return Err("module too large to compile twice");
-    }
-    rewrite::fold(spirv, threads, false)
+    fold_subgroup(spirv, threads, false, 0)
 }
 
 /// Fold with a guard supporting both direct and GPU-written dispatch counts.
 pub fn fold_indirect(spirv: &[u8], threads: u32) -> Result<Folded, Skip> {
-    if spirv.len() > MAX_SPIRV_BYTES {
+    fold_subgroup(spirv, threads, true, 0)
+}
+
+/// [`fold`] (or [`fold_indirect`]) that also folds a module with subgroup operations when its
+/// thread group is `[n * subgroup_size, 1, 1]`: a folded workgroup then holds whole original groups
+/// subgroup by subgroup, so every subgroup op sees the lanes it saw before (`VICTORY_WG_FOLD_SUBGROUP`).
+/// `subgroup_size == 0` refuses such modules (the plain fold).
+pub fn fold_subgroup(spirv: &[u8], threads: u32, indirect: bool, subgroup_size: u32) -> Result<Folded, Skip> {
+    if spirv.len() > max_spirv_bytes() {
         return Err("module too large to compile twice");
     }
-    rewrite::fold(spirv, threads, true)
+    rewrite::fold(spirv, threads, indirect, (subgroup_size > 0).then_some(subgroup_size))
 }
 
 /// [`fold`] at the asked-for width; `None` when off or not foldable.
 pub fn folded(spirv: &[u8]) -> Option<Folded> {
-    fold(spirv, target()?).ok()
+    // The subgroup fold is made for the width the modules were translated for on NVIDIA (wave 32); a
+    // device of another width refuses it at pipeline creation and the warm entry just stays unused.
+    let subgroup = if subgroup_fold_enabled() { 32 } else { 0 };
+    fold_subgroup(spirv, target()?, false, subgroup).ok()
 }
 
 pub(crate) static FOLDED_DISPATCHES: AtomicU64 = AtomicU64::new(0);

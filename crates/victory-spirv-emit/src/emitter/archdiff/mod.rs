@@ -30,6 +30,8 @@ mod wg;
 mod wg_ab;
 mod tests_wg;
 mod tests_wg_fold;
+#[cfg(test)]
+mod tests_wg_fold_subgroup;
 mod tests_cost;
 #[cfg(test)]
 mod tests_view_census;

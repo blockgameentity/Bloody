@@ -331,9 +331,12 @@ pub fn hashes_of_token(t: &str) -> Vec<String> {
 /// Switches that change what a warm builds without being in a translation key:
 /// how pipelines are made, which programs exist, and where the compiled code
 /// is kept (`VICTORY_PIPELINE_STORE`: a binary-store side warms its own store).
-const PIPELINE_VARS: [&str; 8] = [
-    // A foldable compute pipeline also builds its folded sibling (`victory_vulkan::wg_fold`).
+const PIPELINE_VARS: [&str; 10] = [
+    // A foldable compute pipeline also builds its folded sibling (`victory_vulkan::wg_fold`); the size cap
+    // and the subgroup fold change which modules have one.
     "VICTORY_WG_FOLD",
+    "VICTORY_WG_FOLD_MAX_KIB",
+    "VICTORY_WG_FOLD_SUBGROUP",
     "VICTORY_GPL",
     "VICTORY_GPL_RELINK",
     "VICTORY_HOST_MAX_WAVE",

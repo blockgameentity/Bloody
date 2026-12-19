@@ -17,6 +17,11 @@ fn string(s: &str) -> Vec<u32> {
 
 /// A compute module with `LocalSize`, reading `WorkgroupId` (builtin 26) and, if asked, a second built-in.
 fn module(local: [u32; 3], extra: Option<u32>, body: &[Vec<u32>]) -> Vec<u8> {
+    module_c(local, extra, &[], body)
+}
+
+/// [`module`] with extra global instructions (constants) before the function.
+fn module_c(local: [u32; 3], extra: Option<u32>, globals: &[Vec<u32>], body: &[Vec<u32>]) -> Vec<u8> {
     // ids: 1 main, 2 void, 3 fn, 4 uint, 5 uvec3, 6 ptr, 7 wid, 8 extra var, 9.. results
     let mut w = vec![0x0723_0203, 0x0001_0300, 0, 20, 0];
     w.extend(inst(17, &[1])); // OpCapability Shader
@@ -41,6 +46,9 @@ fn module(local: [u32; 3], extra: Option<u32>, body: &[Vec<u32>]) -> Vec<u8> {
     w.extend(inst(59, &[6, 7, 1]));
     if extra.is_some() {
         w.extend(inst(59, &[6, 8, 1]));
+    }
+    for g in globals {
+        w.extend_from_slice(g);
     }
     w.extend(inst(54, &[2, 1, 0, 3]));
     w.extend(inst(248, &[10]));
@@ -254,4 +262,64 @@ fn indirect_and_direct_guard_cover_each_group_once_even_at_wrap() {
             }
         }
     }
+}
+
+/// `uint` constants 20 (Subgroup scope, 3) and 21 (Workgroup scope, 2) for the subgroup tests.
+fn scope_consts() -> Vec<Vec<u32>> {
+    vec![inst(43, &[4, 20, 3]), inst(43, &[4, 21, 2])]
+}
+
+/// `OpGroupNonUniformBallot %uint %13 %scope %4` (an op with a scope operand; types are not checked here).
+fn ballot(scope: u32) -> Vec<u32> {
+    inst(339, &[4, 13, scope, 4])
+}
+
+#[test]
+fn a_subgroup_op_folds_only_when_the_group_is_whole_subgroups() {
+    let g = scope_consts();
+    let mut results = Vec::new();
+    for (local, sg, scope) in [
+        ([32, 1, 1], 32, 20),
+        ([32, 1, 1], 0, 20),
+        ([32, 1, 1], 32, 21),
+        ([8, 1, 1], 32, 20),
+        ([8, 4, 1], 32, 20),
+        ([32, 1, 1], 64, 20),
+    ] {
+        let m = module_c(local, None, &g, &[ballot(scope)]);
+        results.push(fold_subgroup(&m, 64, false, sg).map(|f| f.k));
+    }
+    assert_eq!(
+        results,
+        [
+            Ok(2),
+            Err("a subgroup operation"),
+            Err("a subgroup operation"),
+            Err("a subgroup operation"),
+            Err("a subgroup operation"),
+            Err("a subgroup operation")
+        ]
+    );
+}
+
+#[test]
+fn the_lane_id_builtins_are_read_in_a_subgroup_fold_only() {
+    let g = scope_consts();
+    for builtin in [36, 41] {
+        let body = [inst(61, &[5, 12, 8])];
+        let m = module_c([32, 1, 1], Some(builtin), &g, &body);
+        assert_eq!(fold_subgroup(&m, 64, false, 32).map(|f| f.k), Ok(2), "builtin {builtin}");
+        assert!(fold(&m, 64).is_err(), "builtin {builtin} without the subgroup fold");
+        // SubgroupId / NumSubgroups depend on the workgroup's shape: never.
+        let _ = builtin;
+    }
+    for builtin in [38, 40] {
+        let m = module_c([32, 1, 1], Some(builtin), &g, &[inst(61, &[5, 12, 8])]);
+        assert!(fold_subgroup(&m, 64, false, 32).is_err(), "builtin {builtin}");
+    }
+}
+
+#[test]
+fn the_size_cap_follows_the_default() {
+    assert_eq!(max_spirv_bytes(), MAX_SPIRV_BYTES);
 }
