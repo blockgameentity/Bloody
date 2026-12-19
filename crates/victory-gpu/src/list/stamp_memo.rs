@@ -103,7 +103,15 @@ thread_local! {
 thread_local! {
     /// Tests: `Some(on)` overrides the switch on this thread.
     pub(super) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Tests: `Some(on)` overrides the shared level / the frame refresh on this thread.
+    pub(super) static TEST_SHARED: Cell<Option<bool>> = const { Cell::new(None) };
+    pub(super) static TEST_REFRESH: Cell<Option<bool>> = const { Cell::new(None) };
+    pub(super) static TEST_TOUCH: Cell<Option<bool>> = const { Cell::new(None) };
+    pub(super) static TOUCHED: Cell<u32> = const { Cell::new(0) };
 }
+
+#[path = "stamp_memo_shared.rs"]
+mod shared;
 
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
@@ -118,6 +126,7 @@ pub(super) fn enabled() -> bool {
 #[cfg(test)]
 pub(super) fn clear() {
     MEMO.with(|m| *m.borrow_mut() = None);
+    shared::clear();
     for w in &UNINDEXED {
         w.store(0, Relaxed);
     }
@@ -185,9 +194,11 @@ enum C {
     MissEntry,
     Refused,
     Kind0Hit,
+    Shared,
+    Refreshed,
 }
-const N: usize = 11;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit"];
+const N: usize = 13;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {
@@ -229,6 +240,53 @@ pub(super) fn totals() -> [u64; N] {
     out
 }
 
+/// Puts `memo` first in set `s` of this thread's level (newest first; the same record replaces itself).
+fn l1_put(s: usize, memo: Memo) {
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; SETS].into_boxed_slice());
+        let pair = &mut t[s];
+        if pair[0].words != memo.words {
+            pair[1] = pair[0];
+        }
+        pair[0] = memo;
+    });
+}
+
+/// Whether the first stamp of a frame may be answered by touching the texture's image, as
+/// `table_shared` does for a cached table, instead of going the whole way
+/// (`VICTORY_STAMP_MEMO_REFRESH`, on; `=0` = the whole stamp). The owner's image must still exist;
+/// a texture the CPU may rewrite in place (`volatile`, kind 0 included) and one with a remake
+/// pending are the whole stamp's.
+fn refresh_frame(m: &Memo) -> bool {
+    #[cfg(test)]
+    if TEST_REFRESH.with(Cell::get) == Some(false) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_REFRESH").is_some_and(|v| v == "0")) {
+        return false;
+    }
+    if m.volatile || m.keys.iter().any(|&k| k != 0 && crate::target::is_remake_pending(k)) {
+        return false;
+    }
+    let owner = if m.keys[1] != 0 { m.keys[1] } else { m.keys[0] };
+    if m.keys[1] != 0 {
+        touch(m.keys[0]);
+    }
+    touch(owner)
+}
+
+/// `target::touch`; tests answer for it (no image is made there): `Some(answer)`, touches counted.
+fn touch(key: usize) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = TEST_TOUCH.with(Cell::get) {
+        TOUCHED.with(|t| t.set(t.get() + 1));
+        return answer;
+    }
+    crate::target::touch(key)
+}
+
 /// The stamp of `words` into `slot` from this thread's memo, or `None` (the
 /// caller stamps the whole way and may keep the result with a [`Fill`]).
 pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
@@ -242,7 +300,14 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     let key = [words[1], words[2]];
     let s = set(words);
     let found = MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))));
-    let Some((w, m)) = found else {
+    // Another thread's stamp of this record (`stamp_memo_shared`): taken into this thread's level.
+    let found = found.or_else(|| {
+        let m = if shared::enabled() { shared::get(key)? } else { return None };
+        l1_put(s, m);
+        count(C::Shared);
+        Some((0, m))
+    });
+    let Some((w, mut m)) = found else {
         count(C::MissAbsent);
         return None;
     };
@@ -254,10 +319,6 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         return None;
     }
     if m.keys[0] != 0 {
-        if m.frame != crate::frame::current() {
-            count(C::MissFrame);
-            return None;
-        }
         for k in m.keys {
             if k != 0 && crate::target::is_dirty(k) {
                 count(C::MissKey);
@@ -267,6 +328,27 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         if m.keys.iter().zip(m.epochs).any(|(&k, e)| k != 0 && super::table_shared::key_epoch(k) != e) {
             count(C::MissKey);
             return None;
+        }
+        let now = crate::frame::current();
+        if m.frame != now {
+            // The first stamp of a frame touches the texture (residency); only one the CPU may
+            // rewrite, or with a remake pending, has to go the whole way.
+            if !refresh_frame(&m) {
+                count(C::MissFrame);
+                return None;
+            }
+            m.frame = now;
+            MEMO.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut()
+                    && t[s][w].words == m.words
+                {
+                    t[s][w].frame = now;
+                }
+            });
+            if shared::enabled() {
+                shared::put(&m);
+            }
+            count(C::Refreshed);
         }
         for k in m.keys {
             super::table_shared::note_texture(k, m.volatile);
@@ -340,66 +422,11 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     Some(if dev != 0 || m.tex != 0 || !m.has_target { Stamp::Done } else { Stamp::Nothing })
 }
 
-/// 4 KiB pages of title address space modulo prime 65521 (`1024 * 64` bits) that a root-table
-/// slot left out of `stamp_index` names: a retire over one makes every cached table stale.
-static UNINDEXED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
-const GRANULE: u32 = 12;
-const GRANULES: u64 = 65521;
-
-pub(super) fn note_unindexed(target: u64) {
-    let g = (target >> GRANULE) % GRANULES;
-    let (word, bit) = (&UNINDEXED[(g >> 6) as usize], 1u64 << (g & 63));
-    if word.load(Acquire) & bit == 0 {
-        word.fetch_or(bit, SeqCst);
-    }
-}
-
-/// Marks `target`, plus every 64 KiB tile spanned by `[target, target + byte_size)` when `dev`
-/// lies in the `vram_tiles` sparse window so an interior tile demotion invalidates cached tables.
-pub(super) fn note_unindexed_range(target: u64, byte_size: u32, dev: u64) {
-    note_unindexed(target);
-    if byte_size > 1 && crate::phys::vram_tiles::is_window_bda(dev) {
-        let lo = target >> 16;
-        let hi = (target.saturating_add(u64::from(byte_size) - 1) >> 16).min(lo.saturating_add(4095));
-        for tile in (lo + 1)..=hi {
-            note_unindexed(tile << 16);
-        }
-    }
-}
-
-fn any_unindexed_range(f: u64, l: u64) -> bool {
-    let (w0, w1) = ((f >> 6) as usize, (l >> 6) as usize);
-    let (lo, hi) = (!0u64 << (f & 63), !0u64 >> (63 - (l & 63)));
-    if w0 == w1 {
-        return UNINDEXED[w0].load(Acquire) & (lo & hi) != 0;
-    }
-    (UNINDEXED[w0].load(Acquire) & lo != 0)
-        || UNINDEXED[w0 + 1..w1].iter().any(|w| w.load(Acquire) != 0)
-        || (UNINDEXED[w1].load(Acquire) & hi != 0)
-}
-
-/// Whether a table slot left out of `stamp_index` may name an address in `start..end`; if so
-/// every mark is cleared (the caller then makes every cached table stale, so each is stamped
-/// again at its next bind and marks again). Cleared before the caller's bump: a stamp after the
-/// clear keeps its mark, one before it belongs to a table the bump makes stale.
-pub(super) fn take_unindexed(start: u64, end: u64) -> bool {
-    if end <= start {
-        return false;
-    }
-    let (first, last) = (start >> GRANULE, (end - 1) >> GRANULE);
-    let any = if last - first >= GRANULES - 1 {
-        UNINDEXED.iter().any(|w| w.load(Acquire) != 0)
-    } else {
-        let (f, l) = (first % GRANULES, last % GRANULES);
-        if f <= l { any_unindexed_range(f, l) } else { any_unindexed_range(f, GRANULES - 1) || any_unindexed_range(0, l) }
-    };
-    if any {
-        for w in &UNINDEXED {
-            w.store(0, Release);
-        }
-    }
-    any
-}
+pub(in crate::list) use unindexed::{note_unindexed_range, take_unindexed};
+#[path = "stamp_unindexed.rs"]
+mod unindexed;
+#[cfg(test)]
+use unindexed::{GRANULE, GRANULES, UNINDEXED, note_unindexed};
 
 /// What a full stamp found, gathered as it goes, kept by [`Fill::keep`].
 pub(super) struct Fill {
@@ -522,16 +549,10 @@ impl Fill {
             owner_note: owner_note.unwrap_or(0),
             frees: self.frees,
         };
-        MEMO.with(|m| {
-            let mut m = m.borrow_mut();
-            let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; SETS].into_boxed_slice());
-            let pair = &mut t[set(self.words)];
-            // Newest first; the same record replaces itself.
-            if pair[0].words != memo.words {
-                pair[1] = pair[0];
-            }
-            pair[0] = memo;
-        });
+        l1_put(set(self.words), memo);
+        if shared::enabled() {
+            shared::put(&memo);
+        }
         count(C::Fill);
     }
 }
@@ -556,48 +577,11 @@ mod bench;
 #[path = "stamp_contention_bench.rs"]
 mod contention_bench;
 
+
 #[cfg(test)]
-mod readdress_tests {
-    use super::*;
-    use crate::descriptor::View;
-    use crate::list::stamp::stamp_slot;
-    use crate::resource::{hold_import, retire_imports};
+#[path = "stamp_memo_readdress_tests.rs"]
+mod readdress_tests;
 
-    #[test]
-    fn unrelated_import_additions_do_not_cause_readdress_misses() {
-        let _serial = crate::test_serial::lock();
-        TEST_ON.with(|t| t.set(Some(true)));
-        clear();
-        let base = 0x6900_0000_0000u64;
-        let other = 0x6a00_0000_0000u64;
-        hold_import(base, 1 << 20, 3, 0xd900_0000_0000);
-        let mut buf = [[0u64; 4]; 3];
-        let sa = ((buf.as_ptr() as u64 + 31) & !31);
-        let sb = sa + 32;
-        crate::descriptor::test_record(sa, View::Constant(base + 0x100, 0x40));
-        crate::descriptor::test_record(sb, View::Constant(base + 0x100, 0x40));
-        assert_eq!(stamp_slot(sa), Stamp::Done);
-
-        // Adding an unrelated import must NOT trigger a Readdress miss on subsequent memo hits.
-        let before = totals();
-        hold_import(other, 1 << 20, 4, 0xda00_0000_0000);
-        assert_eq!(stamp_slot(sb), Stamp::Done);
-        let after_add = totals();
-        assert_eq!(after_add[C::Hit as usize] - before[C::Hit as usize], 1);
-        assert_eq!(after_add[C::Readdress as usize] - before[C::Readdress as usize], 0);
-
-        // Retiring base's import DOES trigger Readdress via note_import_retired().
-        retire_imports(base, base + (1 << 20));
-        hold_import(base, 1 << 20, 5, 0xdb00_0000_0000);
-        assert_eq!(stamp_slot(sb), Stamp::Done);
-        let after_retire = totals();
-        assert_eq!(after_retire[C::Readdress as usize] - after_add[C::Readdress as usize], 1);
-        let addr = unsafe { ((sb + 16) as *const u64).read() };
-        assert_eq!(addr, 0xdb00_0000_0100);
-
-        retire_imports(base, base + (1 << 20));
-        retire_imports(other, other + (1 << 20));
-        clear();
-        TEST_ON.with(|t| t.set(None));
-    }
-}
+#[cfg(test)]
+#[path = "stamp_memo_shared_tests.rs"]
+mod shared_tests;
