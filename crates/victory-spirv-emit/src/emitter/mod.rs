@@ -118,6 +118,7 @@ mod immediate;
 pub(crate) mod mesh_alloc;
 mod mesh_defer;
 pub mod mesh_compute;
+pub mod mesh_cull;
 pub mod mesh_probe;
 pub mod loop_count;
 mod mesh_probe_seeds;

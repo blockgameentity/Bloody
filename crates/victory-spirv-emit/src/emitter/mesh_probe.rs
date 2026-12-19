@@ -116,9 +116,12 @@ impl Emitter<'_> {
                 adds.push((Word::Plus(8, k), one));
             }
             self.mesh_probe_add(b, &adds);
-            return value;
+            return self.mesh_cull_position(b, value, parts);
         }
-        if mode == Probe::Off || parts.len() != 4 {
+        if mode == Probe::Off {
+            return self.mesh_cull_position(b, value, parts);
+        }
+        if parts.len() != 4 {
             return value;
         }
         let bool_ = self.types.bool_;
