@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod anatomy;
 mod overlap;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,6 +53,17 @@ pub struct QueueCost {
     pub nonempty: usize,
     /// Submissions with GPU marks.
     pub with_gpu: usize,
+    /// The title's calls of `ExecuteCommandLists` (`C` lines): how many, and the time its own thread spent inside them, ms.
+    pub calls: usize,
+    pub call_ms: f64,
+    pub call_ms_list: Vec<f64>,
+    /// Per submission: the call's own work plus its time in a backlog before the issue started, and the lane-turn wait inside `prep`, ms.
+    pub head_ms: f64,
+    pub turn_ms: f64,
+    /// Whether any submission carried the head/turn fields.
+    pub has_head: bool,
+    /// Clock-joined decomposition of the idle time and the in-flight replay (`anatomy`).
+    pub anatomy: Option<anatomy::Anatomy>,
 }
 
 /// The file for a counters path (same rule as the child's).
@@ -63,6 +75,9 @@ pub fn path_for(counters: &Path) -> PathBuf {
 }
 
 struct Sub {
+    head_us: Option<u64>,
+    turn_us: u64,
+    enter_us: u64,
     wait_us: u64,
     exec_us: u64,
     lists: usize,
@@ -89,6 +104,7 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
     let mut subs: Vec<(u64, Sub)> = Vec::new();
     let mut gpu: HashMap<u64, (u64, u64, u64)> = HashMap::new();
     let mut presents = 0usize;
+    let mut calls: Vec<f64> = Vec::new();
     // Both lanes, for the compute lane's overlap (`overlap`).
     let mut lane_subs: [HashSet<u64>; 2] = Default::default();
     let mut lane_gpu: [HashMap<u64, (u64, u64)>; 2] = Default::default();
@@ -130,6 +146,9 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
                     continue;
                 }
                 let sub = Sub {
+                    head_us: num(10),
+                    turn_us: num(11).unwrap_or(0),
+                    enter_us,
                     wait_us: num(4).unwrap_or(0),
                     exec_us: num(5).unwrap_or(0),
                     lists: num(6).unwrap_or(0) as usize,
@@ -146,6 +165,13 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
                 e.1 = e.1.max(last);
                 e.2 += timed;
             }
+            Some("C") if f.len() >= 3 => {
+                if let (Some(enter_us), Some(call)) = (num(1), num(2))
+                    && selected(enter_us)
+                {
+                    calls.push(call as f64 / 1e3);
+                }
+            }
             Some("P") => {
                 if num(1).is_some_and(&selected) {
                     presents += 1;
@@ -161,6 +187,9 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
     let frames = if presents > 0 { presents as f64 } else { frames.unwrap_or(0.0) };
     let compute = overlap::measure([&lane_subs[0], &lane_subs[1]], [&lane_gpu[0], &lane_gpu[1]], &waits);
     let mut q = QueueCost { frames, submits: subs.len(), compute, ..QueueCost::default() };
+    q.calls = calls.len();
+    q.call_ms = calls.iter().sum();
+    q.call_ms_list = calls;
     let mut previous_value: Option<u64> = None;
     let mut previous_end = None;
     let mut waited = false;
@@ -169,6 +198,11 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
         q.lists += s.lists;
         q.wait_ms += s.wait_us as f64 / 1e3;
         q.prep_ms += s.prep_us as f64 / 1e3;
+        if let Some(h) = s.head_us {
+            q.has_head = true;
+            q.head_ms += h as f64 / 1e3;
+            q.turn_ms += s.turn_us as f64 / 1e3;
+        }
         q.between_ms += s.between_us as f64 / 1e3;
         q.exec_ms.push(s.exec_us as f64 / 1e3);
         q.dry += usize::from(s.behind == 0);
@@ -208,6 +242,15 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
             q.starved_gaps += 1;
         }
     }
+    let rows: Vec<anatomy::Row> = subs
+        .iter()
+        .filter(|(_, s)| s.lists > 0)
+        .filter_map(|(v, s)| {
+            let &(first, last, _) = gpu.get(v)?;
+            Some(anatomy::Row { enter_us: s.enter_us, prep_us: s.prep_us, wait_us: s.wait_us, exec_us: s.exec_us, first_ns: first, last_ns: last })
+        })
+        .collect();
+    q.anatomy = anatomy::analyze(&rows, q.frames);
     Some(q)
 }
 
@@ -232,6 +275,24 @@ impl QueueCost {
             median(&self.exec_ms),
             self.per_frame(self.wait_ms),
         )];
+        if self.calls > 0 {
+            let mut c = self.call_ms_list.clone();
+            c.sort_by(f64::total_cmp);
+            let at = |q: f64| c.get(((c.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
+            out.push(format!(
+                "perf queue    the title's own thread was inside ExecuteCommandLists {} ms/frame over {} calls (p50 {:.2} / p90 {:.2} / max {:.1} ms per call){}",
+                self.per_frame(self.call_ms),
+                self.calls,
+                at(0.5),
+                at(0.9),
+                at(1.0),
+                if self.has_head {
+                    format!(" | per submission before its lane turn: head {} ms/frame (call-side work, backlog, injection), of prep's lane-turn wait {} ms/frame", self.per_frame(self.head_ms), self.per_frame(self.turn_ms))
+                } else {
+                    String::new()
+                },
+            ));
+        }
         if self.with_gpu == 0 {
             out.push("perf queue    no GPU marks (run with VICTORY_GPU_TIMESTAMPS=1 for gaps between submissions)".to_owned());
             return out;
@@ -256,6 +317,9 @@ impl QueueCost {
                 self.per_frame(self.starved_exec_ms),
                 self.per_frame(self.starved_gap_ms),
             ));
+        }
+        if let Some(a) = &self.anatomy {
+            out.extend(a.lines());
         }
         let c = &self.compute;
         if c.submits > 0 {

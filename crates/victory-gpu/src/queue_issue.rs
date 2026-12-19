@@ -66,8 +66,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
     // Hold per-lane turn across slot_wait + submit so k+1 never overtakes k or
     // reads stale bank state, while keeping SUBMITTING free during slot_wait.
+    let issue_start_us = enter_us.map(|_| crate::queue_timeline::unix_us());
     let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
     let _turn = if is_compute { COMPUTE_ORDER.acquire() } else { GRAPHICS_ORDER.acquire() };
+    let turn_us = issue_start_us.map_or(0, |s| crate::queue_timeline::unix_us().saturating_sub(s));
     let pending = if is_compute {
         shared.lock_compute().and_then(|comp| comp.slot_wait(streams.len()))
     } else {
@@ -147,7 +149,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
                 completed = Some(done);
                 if let Some(enter_us) = enter_us {
                     let behind = value.saturating_sub(1).saturating_sub(done);
-                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us);
+                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us);
                     crate::queue_timeline::waited(is_compute, value, waits);
                 }
             }
