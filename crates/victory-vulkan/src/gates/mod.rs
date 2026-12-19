@@ -29,6 +29,7 @@ mod g12_sparse_tiles;
 mod g13_dispatch_cost;
 mod g13_draw_cost;
 mod g14_host_vram;
+mod g15_host_seam;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;

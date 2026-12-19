@@ -58,7 +58,8 @@ impl<T> TileRegistry<T> {
             push_span(if pending { &mut pending_spans } else { &mut spans }, va);
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
-        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
+        TileMap { spans, pending_spans, prot_none_spans, host_spans: Vec::new(), reach_spans: Vec::new(), window_base, window_origin, window_size }
+            .with_host(self.host_spans())
     }
 
     pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
@@ -76,7 +77,8 @@ impl<T> TileRegistry<T> {
         // From here on the log records every flip until the next structural change.
         self.light_ok.set(true);
         self.pn_log.borrow_mut().clear();
-        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
+        TileMap { spans, pending_spans, prot_none_spans, host_spans: Vec::new(), reach_spans: Vec::new(), window_base, window_origin, window_size }
+            .with_host(self.host_spans())
     }
 
     /// The map after only `prot_none` flips since `prev` was built from this registry by
@@ -96,6 +98,8 @@ impl<T> TileRegistry<T> {
             spans: prev.spans.clone(),
             pending_spans: prev.pending_spans.clone(),
             prot_none_spans,
+            host_spans: prev.host_spans.clone(),
+            reach_spans: prev.reach_spans.clone(),
             window_base: prev.window_base,
             window_origin: prev.window_origin,
             window_size: prev.window_size,

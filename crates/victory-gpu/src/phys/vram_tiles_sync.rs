@@ -26,6 +26,10 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         fast::bump_skip_epoch();
     }
     victory_vulkan::sparse_window::forget_host(start, len);
+    let rebound = super::hostbind::on_remapped(start, len);
+    if !rebound.is_empty() {
+        crate::list::heap_roots::on_imports_retired(&rebound);
+    }
     // A view can be rejected before the first successful tile promotion.
     if !enabled() || (LIVE.load(Relaxed) == 0 && !(fast && REG.lock().has_rejected_views())) {
         return;
