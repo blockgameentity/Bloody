@@ -27,7 +27,7 @@ fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Whether dispatches must report their writes.
 pub(crate) fn tracking() -> bool {
-    super::enabled() && !allowed()
+    super::enabled() && (!allowed() || super::coherent::wants_marks())
 }
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
@@ -101,6 +101,10 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     if newly.is_empty() {
         return 0;
     }
+    // `GPU_WRITTEN=1`: the marks only classify pages (`coherent::defer_new`); nothing is demoted.
+    if allowed() {
+        return 0;
+    }
     // Check `REG` directly (not `PUBLISHED`) after dropping `PAGES`: pairs with `batch`'s
     // `any_on_host` check under `REG` so an in-flight promotion can never slip past.
     let mut total = 0u64;
@@ -125,6 +129,11 @@ pub(crate) fn note_range(start: u64, len: u64) {
 /// Inclusive page indices of a non-empty range.
 fn pages_of(start: u64, len: u64) -> (u64, u64) {
     (start / GRANULE, start.saturating_add(len.max(1) - 1) / GRANULE)
+}
+
+/// Whether a GPU command was recorded writing the page at `va` (`tracking` on).
+pub(super) fn marked(va: u64) -> bool {
+    PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
 }
 
 /// Whether the page at `va` must stay on the host (counted as a skip).

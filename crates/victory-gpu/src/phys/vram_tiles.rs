@@ -35,6 +35,8 @@ mod cause;
 mod readback;
 #[path = "vram_tiles_stamp.rs"]
 mod stamp;
+#[path = "vram_tiles_coherent.rs"]
+pub(crate) mod coherent;
 #[path = "vram_tiles_walk.rs"]
 mod walk;
 pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, stamp_device_address, stamp_device_span};
@@ -460,6 +462,7 @@ fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>) -> usize {
     if !enabled() || len == 0 {
         return 0;
     }
+    coherent::note_forced_host(start, len.min(MAX_ENSURE_SPAN));
     let (mut at, end, mut done) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)), 0);
     while at < end {
         let bytes = (end - at).min(64 << 20);
@@ -574,6 +577,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));
     out.push(("vram_tiles.async_retires".into(), promote::RETIRES.load(Relaxed)));
     promote::push_stats(out);
+    coherent::push_stats(out);
     out.push(("vram_tiles.gpu_written_pages".into(), written::MARKED.load(Relaxed)));
     out.push(("vram_tiles.gpu_written_skips".into(), written::SKIPPED.load(Relaxed)));
     out.push(("vram_tiles.gpu_written_demotes".into(), written::DEMOTED.load(Relaxed)));

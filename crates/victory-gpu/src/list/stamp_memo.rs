@@ -298,6 +298,10 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         }
         dev
     };
+    // A reused address names the copy the stamp chose then: still a reference to it.
+    if dev != 0 && m.target >= 0x10000 && crate::phys::vram_tiles::coherent::observing() {
+        crate::phys::vram_tiles::coherent::observe_stamp(m.target, u64::from(size), dev);
+    }
     // The title may have rewritten the slot meanwhile (as the full stamp checks).
     if crate::descriptor::record_at(slot) != Some(words) {
         return Some(Stamp::Nothing);

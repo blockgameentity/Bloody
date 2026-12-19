@@ -185,6 +185,7 @@ fn tracker() -> &'static Mutex<AuditTracker> { TRACKER.get_or_init(|| Mutex::new
 fn active() -> bool {
     crate::list::indirect_stats::enabled() || crate::frame_dump::enabled()
         || crate::img_dump::enabled() || crate::args_snap::tex_trace::active()
+        || crate::args_log::enabled()
 }
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {

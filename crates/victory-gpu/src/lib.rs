@@ -73,6 +73,7 @@ mod hazard;
 pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
+mod args_log;
 mod taint;
 mod dispatch_hint;
 mod uav_memory;
