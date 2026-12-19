@@ -13,7 +13,7 @@
 //! Dispatch limits are never marked, so dispatch records are unchanged. Vodka writes
 //! one-dimension mesh records the same way (`larp-gpu` mesh signature, `DispatchMesh(x, 1, 1)`).
 
-use super::Limits;
+use super::{Limits, Verdict};
 
 /// `VICTORY_MESH_ONE_DIM` (off unless `1`).
 pub(crate) fn enabled() -> bool {
@@ -30,5 +30,27 @@ impl Limits {
     /// Whether the limits carry the one-dimension marker.
     pub fn is_one_dimension(&self) -> bool {
         self.axis[1] == 0 && self.axis[2] == 0
+    }
+}
+
+/// The rule the shader implements, one record at a time. A record over the
+/// device limits is invalid, and cutting it to the limit would still launch
+/// a huge grid (the limit itself is millions of workgroups), so it is not
+/// clamped: it is **zeroed** (draw or dispatch nothing) when any axis is over
+/// its limit, the product is over the total limit, or any word has its high
+/// bit set (a negative or uninitialised value, never a real count).
+pub fn clamp_record(record: [u32; 3], limits: &Limits) -> ([u32; 3], Verdict) {
+    let one = limits.is_one_dimension();
+    let [x, y, z] = if one { [record[0], 1, 1] } else { record };
+    let record = [x, y, z];
+    let absurd = (x | y | z) & 0x8000_0000 != 0;
+    let mut over = x > limits.axis[0] || (!one && (y > limits.axis[1] || z > limits.axis[2]));
+    if !over && !absurd && limits.total != u64::MAX && z != 0 {
+        over = u64::from(x) * u64::from(y) > limits.total / u64::from(z);
+    }
+    if over || absurd {
+        ([0; 3], Verdict::Zeroed)
+    } else {
+        (record, Verdict::Kept)
     }
 }

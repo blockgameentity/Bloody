@@ -37,7 +37,9 @@ pub(crate) const FIN: u8 = 1;
 pub(crate) const NZN: u8 = 2;
 pub(crate) const NONNEG: u8 = 4;
 pub(crate) const BND: u8 = 8;
-const TOP: u8 = 15;
+/// Not NaN and the sign bit clear: `+0.0` or a positive value (never `-0.0`; `NONNEG` admits it).
+pub(crate) const POSZ: u8 = 16;
+const TOP: u8 = 31;
 
 /// Legacy multiplies seen / emitted plain, and legacy mads seen / plain, over
 /// the process (a census reads them; they are not part of any translation).
@@ -65,9 +67,9 @@ pub(crate) fn classify(bits: u32) -> u8 {
     let negative = bits >> 31 != 0;
     if exp == 255 {
         // Infinity or NaN: never zero; `+inf` is the only non-negative one.
-        return NZN | if mant == 0 && !negative { NONNEG } else { 0 };
+        return NZN | if mant == 0 && !negative { NONNEG | POSZ } else { 0 };
     }
-    let mut facts = FIN;
+    let mut facts = FIN | if negative { 0 } else { POSZ };
     if exp != 0 {
         facts |= NZN;
     }
@@ -166,7 +168,7 @@ impl Facts {
             facts = (facts & (FIN | NZN | BND)) | if facts & (FIN | NONNEG) != 0 { NONNEG } else { 0 };
         }
         if v.neg >> at & 1 != 0 {
-            facts &= !NONNEG;
+            facts &= !(NONNEG | POSZ);
         }
         facts
     }
@@ -193,9 +195,10 @@ impl Facts {
             "v_mov_b32" | "v_cndmask_b32" if v.neg | v.abs != 0 => 0,
             "v_mov_b32" => self.operand(inst, v, 0),
             "v_cndmask_b32" => s(0) & s(1),
-            "v_cvt_f32_i32" | "v_cvt_f32_u32" => FIN | BND,
-            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
-                FIN | BND | NONNEG
+            "v_cvt_f32_i32" => FIN | BND,
+            // An unsigned integer converts to `+0.0` or a positive value, never `-0.0`.
+            "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                FIN | BND | NONNEG | POSZ
             }
             "v_rcp_f32" => {
                 let a = s(0);
@@ -300,12 +303,23 @@ pub(crate) enum Lift {
     No,
 }
 
+/// `VICTORY_LIFT_LEGACY_POS` (on unless `0`, keyed in both shader caches): two finite factors that
+/// are each `+0.0` or positive ([`POSZ`]) multiply plain, without the `+0.0` add.
+///
+/// vodka #1065 (`fold_scaled_integer_guards`): an integer channel converted to float and scaled by
+/// a positive constant is `x * k`, its zero check redundant. With both factors positive-or-`+0`,
+/// the IEEE product is `+0.0` when one is zero (never `-0.0`, which is all the add repaired) and
+/// the same number otherwise, so it equals the DX9 product.
+pub fn positive() -> bool {
+    std::env::var_os("VICTORY_LIFT_LEGACY_POS").is_none_or(|v| v != "0")
+}
+
 /// The legacy multiply's lift for operands with facts `a` and `c`.
 pub(crate) fn lift_of(a: u8, c: u8) -> Lift {
     if a & NZN != 0 && c & NZN != 0 {
         Lift::Plain
     } else if a & FIN != 0 && c & FIN != 0 {
-        Lift::AddZero
+        if a & c & POSZ != 0 && positive() { Lift::Plain } else { Lift::AddZero }
     } else {
         Lift::No
     }

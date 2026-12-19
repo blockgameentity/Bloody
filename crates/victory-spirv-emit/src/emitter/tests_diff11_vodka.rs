@@ -178,3 +178,50 @@ fn a_negative_or_zero_scale_keeps_the_zero_rule() {
         }
     }
 }
+
+#[test]
+fn positive_factors_lift_to_a_plain_product() {
+    use super::finite::{FIN, Lift, NONNEG, POSZ, classify, lift_of};
+    let cvt = FIN | NONNEG | POSZ;
+    // An unsigned conversion times a positive finite constant: plain (vodka #1065).
+    for k in [0x3b80_8081u32, 0x3f80_0000, 0x4000_0000, 0x7f7f_ffff, 0x0080_0000, 0x0000_0001, 0x0000_0000] {
+        assert_eq!(lift_of(cvt, classify(k)), Lift::Plain, "{k:#x}");
+    }
+    // A negative constant, -0.0, or an unknown factor keeps the `+0.0` add / expansion.
+    for k in [0xbb80_8081u32, 0x8000_0000, 0xff7f_ffff] {
+        assert_eq!(lift_of(cvt, classify(k)), Lift::AddZero, "{k:#x}");
+    }
+    assert_eq!(lift_of(FIN, classify(0x3f80_0000)), Lift::AddZero, "finite alone may be -0.0");
+    assert_eq!(lift_of(0, classify(0x3f80_0000)), Lift::No);
+    // Infinity and NaN are not finite: never the positive-zero lift.
+    assert_eq!(lift_of(cvt, classify(0x7f80_0000)), Lift::No);
+    assert_eq!(lift_of(cvt, classify(0x7fc0_0000)), Lift::No);
+}
+
+#[test]
+fn positive_pairs_match_the_reference_bit_for_bit() {
+    let scales = [0x3b80_8081u32, 0x3f80_0000, 0x4000_0000, 0x7f7f_ffff, 0x0080_0000, 0x3727_c5ac, 0x0000_0000];
+    let ints = [0u32, 1, 2, 3, 255, 256, 65_535, 65_536, 0x00ff_ffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for k in scales {
+        for n in ints {
+            let before = local_counts();
+            let got = run_emitted(&[
+                mov(0, n),
+                vop1(0x06, 5, V0),
+                mov(6, k),
+                vop3(0x107, DST, [V5, V6, 0]),
+            ]);
+            let after = local_counts();
+            assert_eq!(after[1] - before[1], 1, "cvt_u32({n}) * {k:#x} lifts");
+            let (x, f) = (n as f32, f32::from_bits(k));
+            let want = mul_legacy(x, f).to_bits();
+            let underflow = x != 0.0 && f != 0.0 && (x * f).abs() < f32::MIN_POSITIVE;
+            if !denormal(k) && !underflow {
+                assert_eq!(got, want, "cvt_u32({n}) * {k:#x}: got {got:#x} want {want:#x}");
+            }
+            if n == 0 {
+                assert_eq!(got, 0, "a zero channel scales to +0.0 ({k:#x})");
+            }
+        }
+    }
+}
