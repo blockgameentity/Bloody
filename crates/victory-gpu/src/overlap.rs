@@ -20,7 +20,7 @@
 //!
 //! `VICTORY_RING_DEPTH=<n>` alone gets the same coupling (it was unsafe alone).
 //! When either or both are explicitly set, the highest of the set switches wins
-//! (clamped to `1..=4`, so `VICTORY_QUEUE_OVERLAP=1` or `=0` rolls back to
+//! (clamped to `1..=MAX_DEPTH` = 8, so `VICTORY_QUEUE_OVERLAP=1` or `=0` rolls back to
 //! single-submission behaviour); when both are unset, default is `3`.
 
 use std::sync::OnceLock;
@@ -28,10 +28,17 @@ use std::sync::OnceLock;
 /// Default queue overlap depth (3 banks in flight: CPU recording + GPU + driver).
 pub(crate) const DEFAULT_DEPTH: usize = 3;
 
+/// The deepest ring a switch may ask for. The rings sized by it: the guard table's generations
+/// (`sanitize_publish::GENERATIONS` >= 8 per bank) and the retire margin (`remap::MARGIN` >= 32 per
+/// bank) are exactly full at 8, and `banks::tests` fails if either stops covering it. Counted in
+/// *submissions*: w108 had 29 a frame, 15 of them one list, so 3 banks cover little GPU time and the
+/// title's thread stands in the slot wait while the GPU is not yet dry (replay: K=3 208 ms, K=8 181).
+pub(crate) const MAX_DEPTH: usize = 8;
+
 /// What the queue does, decided once from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
-    /// Ring banks (submissions in flight), 1..=4.
+    /// Ring banks (submissions in flight), 1..=[`MAX_DEPTH`].
     pub depth: usize,
     /// Signals are told after the GPU (forced on when `depth > 1`).
     pub fence_async: bool,
@@ -47,7 +54,7 @@ pub(crate) fn decide(ring_depth: Option<usize>, overlap: Option<usize>, fence_as
         (None, Some(o)) => o,
         (Some(r), Some(o)) => r.max(o),
     }
-    .clamp(1, 4);
+    .clamp(1, MAX_DEPTH);
     let deep = depth > 1;
     Policy { depth, fence_async: deep || fence_async == Some(true), hold_writes: deep }
 }
@@ -112,7 +119,7 @@ mod tests {
             for ov in [None, Some(0), Some(1), Some(2), Some(4)] {
                 for fa in [None, Some(false), Some(true)] {
                     let p = decide(ring, ov, fa);
-                    assert!((1..=4).contains(&p.depth));
+                    assert!((1..=super::MAX_DEPTH).contains(&p.depth));
                     if p.depth > 1 {
                         assert!(p.fence_async, "depth {} told fences early ({ring:?} {ov:?} {fa:?})", p.depth);
                         assert!(p.hold_writes);
@@ -125,11 +132,13 @@ mod tests {
     }
 
     #[test]
-    fn highest_explicit_switch_wins_up_to_four() {
+    fn highest_explicit_switch_wins_up_to_the_maximum() {
         assert_eq!(decide(None, Some(2), None).depth, 2);
         assert_eq!(decide(Some(3), Some(1), None).depth, 3);
         assert_eq!(decide(Some(1), Some(4), None).depth, 4);
-        assert_eq!(decide(Some(9), Some(2), None).depth, 4);
+        assert_eq!(decide(Some(1), Some(6), None).depth, 6);
+        assert_eq!(decide(Some(9), Some(2), None).depth, 8);
+        assert_eq!(decide(None, None, None).depth, 3, "the default is unchanged");
     }
 
     #[test]
