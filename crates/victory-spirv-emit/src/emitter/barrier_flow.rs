@@ -280,16 +280,21 @@ fn divergent_control(
     }
 }
 
-/// `VICTORY_BARRIER_SCALAR_CMP=1` (off by default): a branch on the lane bit of a
+/// `VICTORY_BARRIER_SCALAR_CMP` (on by default since 2026-12-19, keyed; `=0` restores the old
+/// classification): a branch on the lane bit of a
 /// compare (or carry) whose operands are all workgroup-uniform scalars counts as
 /// workgroup-uniform. `v_cmp_lt_f32 s0, s33, 0; s_and_b32 vcc, exec, s0;
 /// s_cbranch_vccnz` is the console's way of testing a uniform float: every lane
 /// computes the same bit, so in the per-lane structured form every invocation of
 /// the workgroup takes the same side and a barrier behind it is reached by all
 /// of them or by none (what `OpControlBarrier` needs: uniform control flow per
-/// workgroup). `CS_ScreenProbes_RadianceSpatialFilter` exits early this way.
+/// workgroup). `CS_ScreenProbes_RadianceSpatialFilter` (`f2a28c4c`, 81 blocks) and
+/// `CS_ScreenProbes_Inject` (`ffdf73bd`, 72) exit early this way and used to take the per-lane state
+/// machine because of it (a 13.4k-line loop around an 81-case `OpSwitch`); structured they hold no
+/// `OpSwitch`. Proof: `archdiff` `cfg_ab` with `ARCHDIFF_PROD=1` (machine vs structured module,
+/// memory identical), `tests_barrier_flow`, and the `barrier_census`.
 pub fn scalar_compare_uniform() -> bool {
-    std::env::var_os("VICTORY_BARRIER_SCALAR_CMP").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_BARRIER_SCALAR_CMP").is_none_or(|v| v != "0")
 }
 
 /// Whether the per-lane bit `inst` writes (an [`Atom::Lane`]: before EXEC

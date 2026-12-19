@@ -39,6 +39,7 @@ mod tests_rfl;
 mod tests_view_census;
 mod tests_view_sweep;
 mod tests_rotate;
+mod tests_machine_why;
 mod tests_mesh_compute;
 mod tests_sweep;
 mod tests_reference;
