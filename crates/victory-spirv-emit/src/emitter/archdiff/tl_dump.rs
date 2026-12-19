@@ -56,6 +56,26 @@ pub(super) fn images_dir(dir: &Path) -> Option<PathBuf> {
     ats.pop().map(|p| p.join("images"))
 }
 
+/// The `VICTORY_DUMP_VIEW_BIN` directory for an `ARCHDIFF_TL` dump: `<dir>/views` itself when it holds an
+/// `index.txt`, else the newest per-frame subdirectory (`views/f5010`) that does.
+pub(super) fn views_dir(root: &Path) -> PathBuf {
+    let v = root.join("views");
+    if v.join("index.txt").exists() {
+        return v;
+    }
+    // The dump sits beside `at-<s>/` (`<out>/views`), so look one level up too.
+    let up = root.parent().map(|p| p.join("views"));
+    for base in std::iter::once(v.clone()).chain(up) {
+        let mut subs: Vec<PathBuf> =
+            std::fs::read_dir(&base).ok().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("index.txt").exists()).collect();
+        subs.sort_by_key(|p| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.trim_start_matches('f').parse::<u64>().ok()).unwrap_or(0));
+        if let Some(last) = subs.pop() {
+            return last;
+        }
+    }
+    v
+}
+
 /// Every image of an `img_dump` index, in file order.
 pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
     let text = std::fs::read_to_string(dir.join("index.txt")).unwrap_or_default();
