@@ -34,6 +34,12 @@ pub(super) enum Phase {
     ReadbackCopy,
     /// One piece of a readback: the host write into the title's backing (a call that blocks here names the memfd mapping).
     ReadbackWrite,
+    /// A demotion after its readback: the pages open again (`mprotect`).
+    Unprotect,
+    /// A demotion after its readback: off the books (`REG`, the published snapshot).
+    Unlist,
+    /// A demotion after its readback: the buffer handed to the retirement list.
+    Retire,
 }
 
 struct Entry {
@@ -136,6 +142,7 @@ fn overdue(book: &mut [Entry], now: Instant, slow_ms: u64) -> Vec<Overdue> {
 
 fn report() {
     let list = overdue(&mut BOOK.lock(), Instant::now(), slow_ms());
+    let census_at = super::wchan::after_ms();
     for o in list {
         SLOW_WAITS.fetch_add(1, Relaxed);
         LONGEST_MS.fetch_max(o.ms, Relaxed);
@@ -148,6 +155,9 @@ fn report() {
             ms = o.ms,
             "VICTORY_VRAM_SHADOW: a shadow operation is still waiting"
         );
+        if census_at.is_some_and(|at| o.ms >= at) {
+            super::wchan::census(&format!("{} {} {:?} {:#x} {} ms", o.thread, o.what, o.phase, o.start, o.ms));
+        }
     }
 }
 

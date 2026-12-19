@@ -51,7 +51,7 @@
 //!
 //! Counters `vram_shadow.*` (`aborted_creations`, `abandoned`, `refused_cpu_written` are new). Knobs:
 //! `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (64), `_BUDGET_MIB` (1024), `_MIN_HITS` (2), `_DELAY_MS` (1500),
-//! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1).
+//! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1), `_CENSUS_MS` (3000: the thread census of a stuck op).
 
 mod coherence;
 mod device;
@@ -63,6 +63,7 @@ mod recent;
 mod screen;
 mod table;
 mod watch;
+mod wchan;
 #[cfg(test)]
 mod model;
 #[cfg(test)]

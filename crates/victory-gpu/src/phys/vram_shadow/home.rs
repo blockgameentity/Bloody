@@ -323,12 +323,14 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
             tracing::error!(why, start = format_args!("{:#x}", plan.start), len = plan.len(), "VICTORY_VRAM_SHADOW: a shadow could not be read back; its bytes are lost");
         }
     }
+    mark.phase(Phase::Unprotect);
     let (lo, n) = plan.interior();
     // Before the pages open: a thread parked on one is answered after this and must be told to retry.
     recent::note(plan.start, plan.end);
     if n > 0 {
         unprotect(&[(lo, n)]);
     }
+    mark.phase(Phase::Unlist);
     let ban = d.ban || abandoned || (plan.is_small() && cause == Cause::Straddle && super::life::straddled_twice(plan.start));
     {
         let mut reg = REG.lock();
@@ -351,6 +353,7 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
         Cause::Remap => 4,
     };
     C_DEMOTED[slot].fetch_add(1, Relaxed);
+    mark.phase(Phase::Retire);
     let total: u64 = C_DEMOTED.iter().map(|c| c.load(Relaxed)).sum();
     if total <= 32 {
         tracing::info!(start = format_args!("{:#x}", plan.start), len = plan.len(), ?cause, readback = d.readback, ban, abandoned, "VICTORY_VRAM_SHADOW: a shadow went home");
