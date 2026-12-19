@@ -233,7 +233,12 @@ mod tests {
 
     #[test]
     fn an_unbound_list_is_unknown_not_empty() {
-        // `hint` is off in a test run (no `VICTORY_DISPATCH_BARRIERS=precise`), so nothing is made.
-        assert!(hint(0x1234, Some(0x40)).is_none() || !enabled());
+        // With hints off nothing is made; with them on (`precise`, the default since 2026-12-19) a list
+        // nothing was bound on is a heap writer with a root UAV: its write set is Unknown, never empty.
+        match hint(0x1234, Some(0x40)) {
+            None => assert!(!enabled()),
+            Some(Command::DispatchHint(h)) => assert!(matches!(h.writes, WriteSet::Unknown)),
+            Some(_) => panic!("hint made a command that is not a dispatch hint"),
+        }
     }
 }
