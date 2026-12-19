@@ -129,7 +129,11 @@ fn tl_oracle() {
     let root = PathBuf::from(&dir);
     let images = tl_dump::images_dir(&root).map(|d| tl_dump::parse_images(&d)).unwrap_or_default();
     let views = std::env::var("ARCHDIFF_TL_VIEWS").map(PathBuf::from).unwrap_or_else(|_| tl_dump::views_dir(&root));
-    let buffers = tl_dump::parse_buffers(&views);
+    let mut buffers = tl_dump::parse_buffers(&views);
+    // A slot of this program whose buffer another program's block wrote first has no index line of its own.
+    let own_block = tl_dump::parse_block_buffers(&views, &hash[..hash.len().min(8)]);
+    println!("views: {} index lines, {} buffers named by this program's own [VIEWS] block", buffers.len(), own_block.len());
+    buffers.extend(own_block);
     println!("dump: {} images, {} buffer views ({})", images.len(), buffers.len(), views.display());
 
     let p = ir::build(&code, e.program.wave64, e.program.vgprs).expect("ir");
@@ -193,6 +197,12 @@ fn tl_oracle() {
         }
     }
     println!("inputs: {} descriptors read, {have} dumped, {} missing", uses.len(), missing.len());
+    if missing.iter().any(|m| m.starts_with("image")) {
+        // What to ask the next load for: this program's own image slots (byte offsets, every table searched).
+        let offs: BTreeSet<u32> = uses.iter().filter(|(_, u)| u.kinds.iter().any(|k| k.starts_with("image")) && !u.kinds.iter().any(|k| k.contains("buffer_load"))).map(|((_, o), _)| *o).collect();
+        println!("NO VERDICT POSSIBLE: {} image slot(s) missing (a vacuous run: the G-buffer reads decide every exit). Ask the load for:", missing.iter().filter(|m| m.starts_with("image")).count());
+        println!("  VICTORY_DUMP_IMAGES='{hash}:{}'", offs.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>().join("+"));
+    }
 
     // The wave: 32 lanes of one pixel block.
     let (x0, y0): (u32, u32) = {

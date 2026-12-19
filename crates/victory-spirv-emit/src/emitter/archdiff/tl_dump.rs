@@ -126,6 +126,49 @@ pub(super) fn parse_buffers(dir: &Path) -> Vec<BufEntry> {
         .collect()
 }
 
+/// The buffers one program's `[VIEWS]` block of `<views dir>/frame-dump.txt` names, by (root, slot) of *that*
+/// program. `views_bin` writes one file per (host address, length), named for the first block that asked, and
+/// `index.txt` lists it under that block's slot: a second program's slot with the same buffer (the hair TL
+/// program reads the standard TL program's light lists from other slots) has no `index.txt` line of its own.
+/// `hash` is the pixel program's hash prefix (`ce74af93`); the first block of that program counts.
+pub(super) fn parse_block_buffers(dir: &Path, hash: &str) -> Vec<BufEntry> {
+    let text = std::fs::read_to_string(dir.join("frame-dump.txt")).unwrap_or_default();
+    let mut out = Vec::new();
+    let (mut inside, mut seen) = (false, false);
+    let mut cur: Option<(u32, u32, u32, u64)> = None;
+    for l in text.lines() {
+        if l.trim_start().starts_with("[VIEWS]") {
+            if inside {
+                break;
+            }
+            inside = !seen && l.contains(&format!("pixel:{hash}"));
+            seen |= inside;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let t = l.trim_start();
+        if let Some(rest) = t.strip_prefix("table")
+            && let Some((root, rest)) = rest.split_once('+')
+            && let Some((_, rest)) = rest.split_once(" slot ")
+            && let Some((slot, info)) = rest.split_once(':')
+        {
+            cur = match (root.parse(), slot.trim().parse()) {
+                (Ok(r), Ok(s)) if !info.contains("IMAGE") => Some((r, s, num(info, "stride=").unwrap_or(0) as u32, num(info, "full=").unwrap_or(0))),
+                _ => None,
+            };
+        } else if let Some(b) = t.strip_prefix("bin: ")
+            && let Some((root, slot, stride, full)) = cur.take()
+            && let Some(name) = b.split(" in ").nth(1)
+            && !b.contains("unreadable")
+        {
+            out.push(BufEntry { root, slot, stride, full, file: dir.join(name.trim()) });
+        }
+    }
+    out
+}
+
 /// The words the console reference reads: descriptors laid in the table windows (the native side
 /// only) and the dumped buffers' bytes; everything else falls through to the seeded fake memory.
 #[derive(Default)]
@@ -177,5 +220,25 @@ fn index_lines_parse() {
     bk.region(0x1000, vec![1, 0, 0, 0, 2, 0, 0, 0]);
     assert_eq!(bk.word(Side::Native, 0x1004), Some(2));
     assert_eq!(bk.word(Side::Native, 0x2000), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_programs_own_block_names_the_files_another_programs_block_wrote() {
+    let dir = std::env::temp_dir().join(format!("tl_block_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("frame-dump.txt"),
+        "    [VIEWS] vertex:aa(VS)+pixel:70b2acaf11(STD)\n      table0+0x40 slot 2: len=64 stride=16 dev=0x1 full=64 room=1 host=0x10 pool=false tiled=false\n        bin: 64 bytes of 0x10 in 70b2acaf-t0s2-10.bin\n\
+         \x20   [VIEWS] vertex:aa(VS)+pixel:ce74af93ee(HAIR) (block #1)\n      table0+0x1700 slot 184: len=64 stride=16 dev=0x1 full=128 room=1 host=0x10 pool=false tiled=false\n        bin: 64 bytes of 0x10 in 70b2acaf-t0s2-10.bin\n\
+         \x20     table0+0x1720 slot 185: IMAGE srv dim=3 dxgi=83 4x4\n      table1+0x20 slot 1: len=8 stride=4 dev=0x1 full=8 room=1 host=0x20 pool=false tiled=false\n        bin: 1 words at 0x20 unreadable\n\
+         \x20   [VIEWS] vertex:aa(VS)+pixel:ffff0000(OTHER)\n      table0+0x0 slot 0: len=4 stride=4 dev=0x1 full=4 room=1 host=0x30 pool=false tiled=false\n        bin: 4 bytes of 0x30 in x.bin\n",
+    )
+    .unwrap();
+    let v = parse_block_buffers(&dir, "ce74af93");
+    assert_eq!(v.len(), 1);
+    assert_eq!((v[0].root, v[0].slot, v[0].stride, v[0].full), (0, 184, 16, 128));
+    assert!(v[0].file.ends_with("70b2acaf-t0s2-10.bin"));
+    assert_eq!(parse_block_buffers(&dir, "70b2acaf")[0].slot, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
