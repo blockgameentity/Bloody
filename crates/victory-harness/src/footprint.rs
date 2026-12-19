@@ -28,6 +28,8 @@ pub struct Footprint {
     pub pipeline_cache: [u64; 5],
     /// `pipeline_binary.*` (`VICTORY_PIPELINE_STORE=binary`): active, hits, misses, published, bytes read.
     pub pipeline_binary: [u64; 5],
+    /// `other_anon` split by owner (the driver's glibc chunks, by live pipeline kind): runs with `malloc.*` samples.
+    pub driver: Option<crate::footprint_driver::Driver>,
     pub mimalloc: u64,
     pub files: u64,
     pub heap: u64,
@@ -77,6 +79,7 @@ impl Footprint {
             f.host_pss = get(fields, &format!("{p}pss_kb")).unwrap_or(0) << 10;
             f.vram_usage = get(fields, &format!("{p}usage_device_bytes")).unwrap_or(0);
             f.arena_heaps = get(fields, &format!("{p}arena_heaps")).unwrap_or(0);
+            f.driver = crate::footprint_driver::Driver::from_fields(fields, t);
             for (n, v) in fields {
                 let Some(rest) = n.strip_prefix(&p).and_then(|r| r.strip_suffix(".pss_kb")) else { continue };
                 let Some((class, backing)) = rest.split_once('.') else { continue };
@@ -142,6 +145,9 @@ impl Footprint {
                 if !what.is_empty() {
                     out.push(format!("  {} {what}", g(b)));
                 }
+            }
+            if let Some(driver) = &self.driver {
+                out.extend(driver.lines(self.other_anon));
             }
             let [loaded, saves, merges, heap_copy, save_ms] = self.pipeline_cache;
             if loaded > 0 || saves > 0 {
@@ -219,7 +225,7 @@ impl Footprint {
             })
             .collect();
         format!(
-            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"arenas\":{},\"arena_heaps\":{},\"pipeline_cache\":[{},{},{},{},{}],\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"note\":{}}}",
+            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"arenas\":{},\"arena_heaps\":{},\"pipeline_cache\":[{},{},{},{},{}],\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"driver\":{},\"note\":{}}}",
             self.at_s,
             self.host_pss,
             self.title_memfd,
@@ -245,6 +251,7 @@ impl Footprint {
             self.vram_peak_card,
             self.vram_peak_own,
             idle.join(","),
+            self.driver.as_ref().map_or_else(|| "null".to_owned(), crate::footprint_driver::Driver::json),
             json_quoted("PSS bytes; other_anon = title .data + driver host memory (+ glibc arenas in runs before the arena split); pipeline_cache = [loaded, saves, merges, heap_copy_max, save_ms_max]")
         )
     }

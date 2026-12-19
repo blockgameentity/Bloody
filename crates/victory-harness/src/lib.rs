@@ -42,6 +42,7 @@ pub mod milestones_report;
 pub mod kernel_events;
 pub mod kernel_fault;
 pub mod footprint;
+pub mod footprint_driver;
 pub mod lit_shown;
 pub mod lit_world;
 pub mod pass_channels;
