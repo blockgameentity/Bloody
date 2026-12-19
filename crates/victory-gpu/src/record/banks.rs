@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn no_slot_is_recorded_while_in_flight_and_depth_bounds_the_unfinished() {
-        for depth in 1..=4 {
+        for depth in 1..=crate::overlap::MAX_DEPTH {
             for seed in 1..=24u64 {
                 run(depth, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 400, 9);
             }
@@ -230,9 +230,10 @@ mod tests {
 
     #[test]
     fn the_other_rings_are_sized_for_the_deepest_overlap() {
-        // `VICTORY_QUEUE_OVERLAP` and `VICTORY_RING_DEPTH` clamp at 4.
+        // `VICTORY_QUEUE_OVERLAP` and `VICTORY_RING_DEPTH` clamp at `overlap::MAX_DEPTH`.
         let deepest = crate::overlap::decide(Some(99), Some(99), None).depth;
-        assert_eq!(deepest, 4);
+        assert_eq!(deepest, crate::overlap::MAX_DEPTH);
+        assert_eq!(deepest, 8);
         // The guard table's generations: one publish per submission at most, a slot comes back
         // only this many publishes later, far past any dispatch that read its pointer.
         assert!(victory_vulkan::sanitize_publish::GENERATIONS >= 8 * deepest);

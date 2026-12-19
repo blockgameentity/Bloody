@@ -37,6 +37,8 @@ fn present_wait() -> Duration {
 /// Holds open now (read without the lock by the fence hooks).
 static HOLDING: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
+static MERGED: AtomicU64 = AtomicU64::new(0);
+static MERGED_LISTS: AtomicU64 = AtomicU64::new(0);
 /// [`Model::gate`] and [`Model::oldest_outstanding`], mirrored for `crate::remap`.
 static GATE: AtomicU64 = AtomicU64::new(0);
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -360,6 +362,8 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("holds", s.holds),
         ("held_items", s.held_items),
         ("copy_submits_coalesced", COALESCED.load(Relaxed)),
+        ("submits_merged", MERGED.load(Relaxed)),
+        ("submit_lists_merged", MERGED_LISTS.load(Relaxed)),
         ("resolved_by_signal", s.resolved_by_signal),
         ("resolved_by_cpu", s.resolved_by_cpu),
         ("resolved_by_force", s.resolved_by_force),
@@ -414,6 +418,31 @@ fn async_caps() -> (u64, u64) {
     })
 }
 
+/// What `submit_pending` may do with a new submission besides issuing it: the process's switches,
+/// or a test's.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mode {
+    /// `VICTORY_SUBMIT_ASYNC`: queue every submission for the release worker.
+    pub asynchronous: bool,
+    /// `VICTORY_SUBMIT_COALESCE`: pair adjacent copy-only submissions.
+    pub copy_coalesce: bool,
+    /// `VICTORY_SUBMIT_MERGE`: join adjacent unissued submissions of a queue.
+    pub merge: bool,
+    /// The most lists a merged submission holds.
+    pub max_lists: usize,
+}
+
+impl Mode {
+    fn process() -> Mode {
+        Mode {
+            asynchronous: async_on(),
+            copy_coalesce: super::batch::enabled(),
+            merge: super::batch::merge_enabled(),
+            max_lists: super::batch::merge_max_lists(),
+        }
+    }
+}
+
 impl Live<crate::queue_issue::Pending> {
     /// `Some` = issue it now on this thread; `None` = queued (behind a hold, a backlog, merged into
     /// the tail's ticket, or, with [`async_on`], always).
@@ -424,8 +453,22 @@ impl Live<crate::queue_issue::Pending> {
         value_wait: bool,
         payload: crate::queue_issue::Pending,
     ) -> Option<Ticket<crate::queue_issue::Pending>> {
-        let asynchronous = async_on();
-        let mergeable = super::batch::enabled() && !value_wait && super::batch::eligible(&payload);
+        self.submit_pending_in(Mode::process(), queue, lane, value_wait, payload)
+    }
+
+    /// [`submit_pending`](Self::submit_pending) under an explicit `mode` (the process's, or a test's).
+    pub(super) fn submit_pending_in(
+        &'static self,
+        mode: Mode,
+        queue: QueueId,
+        lane: QueueLane,
+        value_wait: bool,
+        payload: crate::queue_issue::Pending,
+    ) -> Option<Ticket<crate::queue_issue::Pending>> {
+        let Mode { asynchronous, copy_coalesce, merge, max_lists } = mode;
+        let copies = copy_coalesce && !value_wait && super::batch::eligible(&payload);
+        let merging = merge && !value_wait;
+        let mergeable = copies || merging;
         if !asynchronous && !mergeable {
             return self.submit(queue, lane, value_wait, payload);
         }
@@ -436,14 +479,20 @@ impl Live<crate::queue_issue::Pending> {
         }
         if mergeable
             && let Some(prev) = st.model.merge_tail(queue, lane, value_wait)
-            && super::batch::eligible(prev)
-            && prev.queue_kind == payload.queue_kind
         {
             // Already queued and kicked. No new epoch is needed: the old one
             // remains outstanding until the single combined ticket issues.
-            super::batch::append(prev, payload);
-            COALESCED.fetch_add(1, Relaxed);
-            return None;
+            if copies && super::batch::eligible(prev) && prev.queue_kind == payload.queue_kind {
+                super::batch::append(prev, payload);
+                COALESCED.fetch_add(1, Relaxed);
+                return None;
+            }
+            if merging && super::batch::mergeable(prev, &payload, max_lists) {
+                MERGED.fetch_add(1, Relaxed);
+                MERGED_LISTS.fetch_add(payload.streams.len() as u64, Relaxed);
+                super::batch::append_merged(prev, payload);
+                return None;
+            }
         }
         if asynchronous {
             ASYNC_SUBMITS.fetch_add(1, Relaxed);
@@ -457,5 +506,14 @@ impl Live<crate::queue_issue::Pending> {
             Admit::Now(t) => Some(t),
             Admit::Held => None,
         }
+    }
+}
+
+#[cfg(test)]
+impl<P: Send + 'static> Live<P> {
+    /// The tail submission of `queue`'s backlog, read through `f` (tests).
+    pub(super) fn with_tail<R>(&self, queue: QueueId, lane: QueueLane, f: impl FnOnce(&mut P) -> R) -> Option<R> {
+        let mut st = self.state.lock();
+        st.model.merge_tail(queue, lane, false).map(f)
     }
 }

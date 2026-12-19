@@ -41,6 +41,9 @@ pub struct Row {
     pub prep_us: u64,
     pub wait_us: u64,
     pub exec_us: u64,
+    /// Of `prep_us`: the part before the lane-turn wait began (the call's own work, a hold or a backlog);
+    /// the rest is the lane turn (a timeline that predates the field counts all of `prep` as before the turn).
+    pub head_us: u64,
     /// First and last GPU mark, device ns.
     pub first_ns: u64,
     pub last_ns: u64,
@@ -80,6 +83,9 @@ pub struct Anatomy {
     pub gap_ms: f64,
     pub title_ms: f64,
     pub prep_ms: f64,
+    /// Of `prep_ms`: before the lane turn (call-side work, hold, backlog) and the lane turn itself.
+    pub head_ms: f64,
+    pub turn_ms: f64,
     pub wait_ms: f64,
     pub exec_ms: f64,
     pub latency_ms: f64,
@@ -208,12 +214,16 @@ fn decompose(rows: &[Row], offsets: &std::collections::BTreeMap<u64, f64>, a: &m
             d
         };
         let prep = take(next.ready_us());
+        // The head comes first inside prep, then the lane turn: only the turn is ours to shorten by ordering.
+        let head = prep.min(next.head_us as f64);
         let wait = take(next.wake_us());
         let exec = take(next.submitted_us());
         let latency = (start - t).max(0.0);
         a.gap_ms += gap / 1e3;
         a.title_ms += title / 1e3;
         a.prep_ms += prep / 1e3;
+        a.head_ms += head / 1e3;
+        a.turn_ms += (prep - head) / 1e3;
         a.wait_ms += wait / 1e3;
         a.exec_ms += exec / 1e3;
         a.latency_ms += latency / 1e3;
@@ -246,13 +256,15 @@ impl Anatomy {
         let mut out = Vec::new();
         if self.depth > 0 && self.gap_ms > 0.0 {
             out.push(format!(
-                "perf queue    anatomy: GPU busy {} + idle {} ms/frame (ring depth {} found by the clock join); idle = title {} (nothing handed over) + our path {} (prep/hold/turn {}, slot wait {}, record+submit {}) + driver latency {}",
+                "perf queue    anatomy: GPU busy {} + idle {} ms/frame (ring depth {} found by the clock join); idle = title {} (nothing handed over) + our path {} (prep/hold/turn {} = before the turn {} + lane turn {}, slot wait {}, record+submit {}) + driver latency {}",
                 self.pf(self.busy_ms),
                 self.pf(self.gap_ms),
                 self.depth,
                 self.pf(self.title_ms),
                 self.pf(self.prep_ms + self.wait_ms + self.exec_ms),
                 self.pf(self.prep_ms),
+                self.pf(self.head_ms),
+                self.pf(self.turn_ms),
                 self.pf(self.wait_ms),
                 self.pf(self.exec_ms),
                 self.pf(self.latency_ms),
@@ -309,6 +321,7 @@ mod tests {
                     prep_us: prep,
                     wait_us: wake - enter,
                     exec_us: 100,
+                    head_us: 0,
                     // The device clock runs 7 s ahead of Unix.
                     first_ns: (start + 7_000_000) * 1000,
                     last_ns: (gpu_end + 7_000_000) * 1000,

@@ -32,6 +32,9 @@ pub(crate) struct Pending {
     pub enter_us: Option<u64>,
     /// Title time since the previous `ExecuteCommandLists` returned (us), same condition.
     pub between_us: u64,
+    /// Unix us when this submission was planned (its lists cut into segments, the ticket made), 0
+    /// when the timeline is off: `S` line `plan_us` = this less `enter_us`.
+    pub planned_us: u64,
     /// Bottom-of-pipe writes of its lists, done once it is issued (`VICTORY_VALUE_WAIT_HOLD`).
     pub writes: Vec<(u64, crate::queue::Written, usize)>,
     /// What its lists do with the ped skinning output (`crate::skin_order`, diagnostics).
@@ -59,7 +62,10 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, writes, skin, tile_writes } = payload;
+    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes } = payload;
+    // Call to here: the call's own work, then any time queued behind a hold or the release worker.
+    let entry_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
+    let plan_us = enter_us.map_or(0, |e| planned_us.saturating_sub(e));
     let xq = shared.xq();
     let mut streams = crate::args_snap::inject(shared.device(), streams);
     let is_compute = lane == QueueLane::Compute;
@@ -153,7 +159,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
                 completed = Some(done);
                 if let Some(enter_us) = enter_us {
                     let behind = value.saturating_sub(1).saturating_sub(done);
-                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us);
+                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us, plan_us, entry_us);
                     crate::queue_timeline::waited(is_compute, value, waits);
                 }
             }

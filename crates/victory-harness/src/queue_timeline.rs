@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 mod anatomy;
 pub mod head;
+pub mod issue;
 mod lock;
 mod overlap;
 
@@ -68,6 +69,8 @@ pub struct QueueCost {
     pub anatomy: Option<anatomy::Anatomy>,
     /// Where the title's thread spends the call-side half of `ExecuteCommandLists` (`head`).
     pub head_split: Option<head::HeadSplit>,
+    /// Inline vs queued issue path and the long heads cut in three (`issue`).
+    pub issue_split: Option<issue::IssueSplit>,
 }
 
 /// The file for a counters path (same rule as the child's).
@@ -251,11 +254,12 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
         .filter(|(_, s)| s.lists > 0)
         .filter_map(|(v, s)| {
             let &(first, last, _) = gpu.get(v)?;
-            Some(anatomy::Row { enter_us: s.enter_us, prep_us: s.prep_us, wait_us: s.wait_us, exec_us: s.exec_us, first_ns: first, last_ns: last })
+            Some(anatomy::Row { enter_us: s.enter_us, prep_us: s.prep_us, wait_us: s.wait_us, exec_us: s.exec_us, head_us: s.head_us.unwrap_or(s.prep_us).min(s.prep_us), first_ns: first, last_ns: last })
         })
         .collect();
     q.anatomy = anatomy::analyze(&rows, q.frames);
     q.head_split = Some(head::analyze(text, &selected)).filter(|h| h.calls > 0);
+    q.issue_split = Some(issue::analyze(text, &selected)).filter(|i| i.inline.subs + i.queued.subs > 0);
     Some(q)
 }
 
@@ -327,6 +331,9 @@ impl QueueCost {
             out.extend(a.lines());
         }
         if let Some(line) = self.head_split.as_ref().and_then(|h| h.line(self.frames)) {
+            out.push(line);
+        }
+        if let Some(line) = self.issue_split.as_ref().and_then(|i| i.line(self.frames)) {
             out.push(line);
         }
         let c = &self.compute;

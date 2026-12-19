@@ -265,6 +265,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             slices: if last { slices.take().unwrap_or_default() } else { Vec::new() },
             enter_us,
             between_us,
+            planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()),
             writes: std::mem::take(writes),
             skin: std::mem::take(skin),
             tile_writes: None,
