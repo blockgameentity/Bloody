@@ -24,6 +24,7 @@ mod bitops;
 mod class_const;
 mod compare_mask;
 pub(crate) mod inline_auto;
+pub(crate) mod inline_budget;
 pub(crate) mod inline_expand;
 pub(crate) mod inline_loops;
 pub(crate) mod typed_unswitch;

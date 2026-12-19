@@ -27,6 +27,16 @@ use super::ptr_check::{COUNT_AT, HEADER_TABLE_AT, HOT0_AT, HOT1_AT, MAX_RANGES, 
 /// Bytes of one table entry: `(base, span)`, both `u64`.
 const ENTRY_BYTES: u32 = 16;
 
+/// `VICTORY_REACH_SPLIT=1`: see [`Emitter::reach_split`].
+pub(crate) fn split_enabled() -> bool {
+    std::env::var_os("VICTORY_REACH_SPLIT").is_some_and(|v| v == "1")
+}
+
+/// `VICTORY_REACH_FUSE=1`: see [`Emitter::reach_control`].
+pub(crate) fn fuse_enabled() -> bool {
+    std::env::var_os("VICTORY_REACH_FUSE").is_some_and(|v| v == "1")
+}
+
 impl Emitter<'_> {
     /// The call `ptr_check_reach(addr)` (a `u32`), or an inline null check under `VICTORY_SPARSE_DIRECT`.
     pub(crate) fn ptr_check_reach(&mut self, b: &mut Builder, addr: Id) -> Id {
@@ -71,13 +81,37 @@ impl Emitter<'_> {
         b.end_function(function);
     }
 
+    /// Emits `ptr_check_reach_search(current, addr, used) -> u64`: the end of the range holding `addr`
+    /// (0 for none) in the table `current` names, over its first `used >= 1` entries.
+    pub(crate) fn emit_reach_search_fn(&mut self, b: &mut Builder) {
+        let Some(fn_id) = self.helpers.reach_search else { return };
+        let u32_ = self.types.u32_;
+        let u64_ = b.int(64, false);
+        let (function, params) =
+            b.function_with_params_at(fn_id, "ptr_check_reach_search", u64_, &[u64_, u64_, u32_], self.helper_control());
+        self.block = function.entry.label;
+        self.decls_at = Some(b.function_len());
+        let [current, addr, used] = [params[0], params[1], params[2]];
+        let array = self.physical_array(b);
+        let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let dwords = b.convert_u_to_ptr(dwords_ptr, current);
+        let end_var = self.new_variable(b, u64_);
+        let zero64 = b.constant_u64(0);
+        b.store(end_var, zero64);
+        self.reach_search(b, dwords, addr, end_var, used);
+        let end = b.load(u64_, end_var);
+        b.return_value(end);
+        b.end_function(function);
+    }
+
     /// Emits the body of `ptr_check_reach` if anything called it.
     pub(crate) fn emit_ptr_check_reach_fn(&mut self, b: &mut Builder) {
         let Some(fn_id) = self.helpers.reach else { return };
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
-        let (function, params) = b.function_with_params_at(fn_id, "ptr_check_reach", u32_, &[u64_], self.helper_control());
+        let control = self.reach_control();
+        let (function, params) = b.function_with_params_at(fn_id, "ptr_check_reach", u32_, &[u64_], control);
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let addr = params[0];
@@ -125,7 +159,7 @@ impl Emitter<'_> {
             let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
             let current = b.load(u64_, regs.current);
             let dwords = b.convert_u_to_ptr(dwords_ptr, current);
-            self.reach_search(b, dwords, addr, end_var, used);
+            self.reach_slow(b, current, dwords, addr, end_var, used);
             b.branch(slow_done_block);
 
             b.label(slow_done);
@@ -186,7 +220,7 @@ impl Emitter<'_> {
             b.branch_conditional(nonempty, search_block, done_block);
             b.label(search);
             self.block = search;
-            self.reach_search(b, dwords, addr, end_var, used);
+            self.reach_slow(b, current, dwords, addr, end_var, used);
             b.branch(done_block);
             b.label(done);
             self.block = done;
@@ -210,6 +244,41 @@ impl Emitter<'_> {
         let room = b.uconvert(u32_, room);
         b.return_value(room);
         b.end_function(function);
+    }
+
+    /// The range search for `addr` when the hot pair missed: inline ([`Self::reach_search`]), or under
+    /// `VICTORY_REACH_SPLIT` one call of the module's single `ptr_check_reach_search` (the loop is not
+    /// copied into every `ptr_check_reach` the driver inlines). `used >= 1`, as `reach_search` needs.
+    fn reach_slow(&mut self, b: &mut Builder, current: Id, dwords: Id, addr: Id, end_var: Id, used: Id) {
+        if !self.reach_split() {
+            self.reach_search(b, dwords, addr, end_var, used);
+            return;
+        }
+        let u64_ = b.int(64, false);
+        let fn_id = *self.helpers.reach_search.get_or_insert_with(|| b.id());
+        let end = b.call(u64_, fn_id, &[current, addr, used]);
+        b.store(end_var, end);
+    }
+
+    /// `VICTORY_REACH_SPLIT=1` (off, keyed; unset/`0` = the search inline in `ptr_check_reach`): the range
+    /// search is the module's one `ptr_check_reach_search`, kept `DontInline` ([`super::inline_auto::pinned_ids`]).
+    /// A module the driver inlines whole (`VICTORY_GUARD_INLINE=auto`, up to the cap) otherwise carries a
+    /// copy of the ~45-instruction loop in every `ptr_check_reach` (one per resolved view: 124 of them in
+    /// `d296ec86`), and the loop only runs when the access misses the two hot ranges. Not for `Inline`
+    /// helpers (mesh): a `DontInline` call returned junk to host subgroups 1-3 there ([`Self::helper_control`]).
+    pub(crate) fn reach_split(&self) -> bool {
+        use victory_spirv::enums::function_control::DONT_INLINE;
+        self.helper_control() == DONT_INLINE && split_enabled()
+    }
+
+    /// `VICTORY_REACH_FUSE=1` (off, keyed): `ptr_check_reach` is `Inline` inside the (still `DontInline`)
+    /// `resolve_table_view*` and `ptr_check_root_reach` helpers, so a resolve in a module the driver does
+    /// not inline whole (above the cap: `d296ec86`, `fbbc5d5f`, the skinning kernels) is one call, not a
+    /// call that makes another call.
+    pub(crate) fn reach_control(&self) -> u32 {
+        use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
+        let control = self.helper_control();
+        if control == DONT_INLINE && fuse_enabled() { INLINE } else { control }
     }
 
     /// The search for the range that holds `addr`: the last entry with `base <= addr` (the table is sorted by

@@ -86,6 +86,8 @@ pub(crate) struct HelperFns {
     pub resolve_view_root: Option<Id>,
     pub reach: Option<Id>,
     pub root_reach: Option<Id>,
+    /// `VICTORY_REACH_SPLIT`: the range search of `ptr_check_reach` as its own pinned function.
+    pub reach_search: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -381,6 +383,7 @@ impl<'a> Emitter<'a> {
         self.emit_resolve_view_fn(b);
         self.emit_root_reach_fn(b);
         self.emit_ptr_check_reach_fn(b);
+        self.emit_reach_search_fn(b);
         if let Some(id) = self.helpers.format_word {
             self.emit_format_fn(b, id);
         }

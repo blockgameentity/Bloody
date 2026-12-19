@@ -48,7 +48,8 @@ pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
         Ok("0") => false,
         _ => super::compute_opt::enabled() && super::compute_opt::is_compute(spirv),
     };
-    if !pin {
+    let pin_reach = super::ptr_reach::split_enabled();
+    if !pin && !pin_reach {
         return out;
     }
     let mut at = 20;
@@ -59,8 +60,12 @@ pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
         if count == 0 || at + count * 4 > spirv.len() {
             break;
         }
-        if op == 5 && spirv[at + 8..at + count * 4].starts_with(b"ptr_check_search\0") {
-            out.insert(word(at + 4));
+        if op == 5 {
+            let name = &spirv[at + 8..at + count * 4];
+            // `VICTORY_REACH_SPLIT`: the reach's range search stays out of line too (`ptr_reach.rs`).
+            if (pin && name.starts_with(b"ptr_check_search\0")) || (pin_reach && name.starts_with(b"ptr_check_reach_search\0")) {
+                out.insert(word(at + 4));
+            }
         }
         at += count * 4;
     }
@@ -99,7 +104,12 @@ pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) -> bool {
         Stage::Pixel | Stage::Vertex if is_gfx() => gfx_max_bytes(),
         _ => return false,
     };
-    if spirv.len() <= cap {
+    // `VICTORY_GUARD_INLINE_BUDGET` (compute): the expanded instruction count decides, not the bytes.
+    let fits = match (stage, super::inline_budget::fits(spirv)) {
+        (Stage::Compute, Some(fits)) => fits,
+        _ => spirv.len() <= cap,
+    };
+    if fits {
         inline_helpers(spirv);
         return false;
     }
