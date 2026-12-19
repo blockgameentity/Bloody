@@ -1,6 +1,7 @@
 //! Stamping the descriptors a heap publish gathered, and recording the result ([`super::word`]).
 
 use super::*;
+use crate::list::heap_transient;
 use crate::list::stamp::{Stamp, stamp_slot_with};
 
 /// Only mirror the resolved device range. The record header contains a view
@@ -36,10 +37,15 @@ pub(super) type Stamped = (usize, [u32; 3], State, bool);
 pub(super) fn prepare_jobs(
     heap: &mut Heap,
     jobs: &mut Vec<Job>,
-    later: Vec<Job>,
+    mut later: Vec<Job>,
     skip_empty: bool,
 ) -> (Vec<Job>, usize) {
     let mut settled = 0usize;
+    if heap_transient::enabled() {
+        let dropped = settle_transient(heap, jobs) + settle_transient(heap, &mut later);
+        heap_transient::jobs_dropped(dropped);
+        settled += dropped;
+    }
     if skip_empty {
         jobs.retain(|job| {
             if job.words[0] != VIEW_TAG {
@@ -66,6 +72,23 @@ pub(super) fn prepare_jobs(
         }
     }
     (deferred, settled)
+}
+
+/// Drops the jobs of slots a table fill covered (`heap_transient`): the table path stamps them at their bind, and
+/// the heap scan would stamp each again as a heap descriptor. They are left settled for the words read.
+fn settle_transient(heap: &mut Heap, jobs: &mut Vec<Job>) -> usize {
+    let (start, step) = (heap.start, heap.step.max(1));
+    let before = jobs.len();
+    jobs.retain(|job| {
+        if heap_transient::is(start + job.i as u64 * step) {
+            heap.seen[job.i] = (job.words, State::Done);
+            heap.clear_retry(job.i);
+            false
+        } else {
+            true
+        }
+    });
+    before - jobs.len()
 }
 
 /// Stamps `jobs` (in parallel past a threshold): no lock held.
@@ -218,6 +241,19 @@ pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> 
     true
 }
 
+/// Queues retired/demoted buffer heap slots for immediate lock-free re-stamping before the
+/// next draw/dispatch (via [`flush_urgent`]), without forcing guest threads onto `PUBLISH`.
+pub(crate) fn retry_retired(slots: &[u64]) {
+    let (lo, hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
+    let mut inside = slots.iter().copied().filter(|&at| at >= lo && at < hi).peekable();
+    if inside.peek().is_some() {
+        enqueue_urgent(inside);
+        if fast_scan() && async_publish() && FAST_DEV_ADDR.load(Ordering::Relaxed) != 0 && should_wake_worker() {
+            worker_wake();
+        }
+    }
+}
+
 static URGENT_PENDING: AtomicBool = AtomicBool::new(false);
 static URGENT_RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static URGENT_FLUSH: Mutex<()> = Mutex::new(());
@@ -356,6 +392,30 @@ mod tests {
         assert!(fb_deferred.is_empty());
         assert_eq!(fb_settled, 0);
         assert_eq!(fallback_jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_heap_scan_drops_jobs_of_transient_slots_and_keeps_the_rest() {
+        let _serial = crate::test_serial::lock();
+        heap_transient::TEST_ON.with(|t| t.set(Some(true)));
+        heap_transient::reset();
+        let mem = vec![[0u32; 8]; 8];
+        let start = mem.as_ptr() as u64;
+        test_range(start, start + 8 * 32);
+        heap_transient::mark(start + 2 * 32, 2);
+        let mut heap = Heap::empty(start, 8, 32, false);
+        heap.seen = vec![([0; 3], State::Open); 8];
+        let mut jobs: Vec<Job> = (0..6).map(|i| Job { i, words: [VIEW_TAG, i as u32 + 1, 1] }).collect();
+        let later = vec![Job { i: 3, words: [VIEW_TAG, 40, 1] }, Job { i: 6, words: [VIEW_TAG, 60, 1] }];
+        let (_deferred, settled) = prepare_jobs(&mut heap, &mut jobs, later, true);
+        let kept: Vec<usize> = jobs.iter().map(|j| j.i).collect();
+        assert!(!kept.contains(&2) && !kept.contains(&3), "slots 2 and 3 are table slots: {kept:?}");
+        assert!([0, 1, 4, 5].iter().all(|i| kept.contains(i)), "the others are stamped: {kept:?}");
+        assert!(settled >= 3, "two jobs and the later one of slot 3 settled: {settled}");
+        assert_eq!((heap.seen[2].1, heap.seen[3].1), (State::Done, State::Done));
+        heap_transient::TEST_ON.with(|t| t.set(None));
+        heap_transient::reset();
+        test_range(0, 0);
     }
 
     #[test]

@@ -466,7 +466,9 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     if crate::descriptor::record_at(slot_addr) != Some(words) {
         return Stamp::Nothing;
     }
-    if let Some(addr) = placed_owner {
+    if let Some(addr) = placed_owner
+        && !super::heap_transient::is(slot_addr)
+    {
         super::heap_owners::note(slot_addr, addr);
     }
     if let Some(want) = owed {
@@ -518,66 +520,9 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     }
 }
 
-/// Checks once per `(slot, addr)` pair that the stamped tag and address
-/// survived (`VICTORY_STAMP_VERIFY=1`).
-fn verify_stamps() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_VERIFY").is_some_and(|v| v == "1"))
-}
-
-pub(super) fn note_stamped(slot_addr: u64, dev_addr: u64, byte_size: u32, target_host: Option<u64>, since: u64) {
-    // Heap slots are indexed by title address so `stamp_index` reopens them on
-    // retire; root-table slots are never scanned by `heap_roots`, so they only
-    // mark `UNINDEXED` and reopen their table directly on a concurrent retire.
-    let target = target_host.filter(|&t| t >= 0x10000).unwrap_or(0);
-    if super::heap_roots::in_heap(slot_addr) {
-        super::stamp_index::note_dev(slot_addr, target, dev_addr, byte_size, since);
-    } else if target != 0 {
-        super::stamp_index::note_unindexed_dev(slot_addr, target, dev_addr, byte_size, since);
-    }
-    if dev_addr == 0 || !verify_stamps() {
-        return;
-    }
-    use rustc_hash::FxHashSet as HashSet;
-    const SHARDS: usize = 64;
-    static SAID: [Mutex<Option<HashSet<(u64, u64)>>>; SHARDS] =
-        [const { Mutex::new(None) }; SHARDS];
-    // Bounded: one entry per (slot, address) ever stamped grew without end (39M
-    // stamps a run); a shard that fills starts over, so a pair is looked at again.
-    const PER_SHARD: usize = 1 << 14;
-    let shard = &SAID[((slot_addr >> 5) as usize) & (SHARDS - 1)];
-    static SAID_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("said");
-    {
-        let mut guard = SAID_LOCK.lock(shard);
-        let set = guard.get_or_insert_with(HashSet::default);
-        if set.contains(&(slot_addr, dev_addr)) {
-            return;
-        }
-        if set.len() >= PER_SHARD {
-            set.clear();
-        }
-        set.insert((slot_addr, dev_addr));
-    }
-    // SAFETY: the slot is the 32-byte descriptor slot just written, in title
-    // memory.
-    let (tag, read) = unsafe {
-        ((slot_addr as *const u32).read_unaligned(), ((slot_addr + 16) as *const u64).read_unaligned())
-    };
-    let tagged = tag == 0x4549_5676;
-    // A slot without our seal is the title's (its page allocator reuses freed
-    // descriptor pages; a stale record keeps the tag at `+0`): `+16` is its
-    // data, not a lost stamp.
-    if (!tagged || read != dev_addr) && owned(slot_addr) {
-        tracing::warn!(
-            slot = format_args!("{slot_addr:#x}"),
-            tag = format_args!("{tag:#x}"),
-            stamped = format_args!("{dev_addr:#x}"),
-            read_back = format_args!("{read:#x}"),
-            tagged,
-            "a descriptor slot's stamped address did not survive"
-        );
-    }
-}
+#[path = "stamp_note.rs"]
+mod stamp_note;
+pub(super) use stamp_note::note_stamped;
 
 #[cfg(test)]
 #[path = "stamp_tests.rs"]

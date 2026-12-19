@@ -378,7 +378,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     // retire over `UNINDEXED` makes cached tables stale (`stamp_index::take_and_reopen`). Leaving
     // `!in_heap` slots out of `stamp_index` avoids shard-lock and BTree/FxHashMap churn for
     // transient root-table stamps.
-    let in_heap = super::heap_roots::in_heap(slot);
+    let in_heap = super::heap_transient::indexed(slot);
     if m.owner_note != 0 && in_heap {
         super::heap_owners::note(slot, m.owner_note);
     }
@@ -582,6 +582,7 @@ mod prefetch_bench;
 #[cfg(test)]
 #[path = "stamp_witness_bench.rs"]
 mod witness_bench;
+#[cfg(test)] #[path = "heap_transient_bench.rs"] mod transient_bench;
 #[cfg(test)]
 #[path = "stamp_memo_readdress_tests.rs"]
 mod readdress_tests;

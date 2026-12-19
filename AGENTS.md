@@ -393,6 +393,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   and `VICTORY_STAMP_MEMO_SHARED_LOG2` (default 16, 18 = 50 MiB) are the thrash tests for `stamp_memo.miss_absent` 2.47M.
   Two tests fail on a clean HEAD, unrelated: `heap_sweep::tests::only_views_that_are_not_unordered_access_are_deferrable` (SIGSEGV) and
   a flake of `shared_tests::a_texture_record_of_an_earlier_frame_is_touched_not_stamped_again` (once in 7 full runs).
+- **The title's root tables lie inside the resource heap (read from w131, 2026-12-19, CPU-proved only; runtime switches, no warm).**
+  `table=0xf511de00`, `0xf54df340 + n * 0x20000` against heap `0xf4700000..0xf6d00000`, so every table slot took the *heap*
+  path (`stamp_index::note_dev` + `heap_owners::note` per slot, shared by 13 threads) and `stamp_witness::record` refused it
+  (`stamp_witness.record` 0 against 10.1M misses live: the witnesses never ran). No bench had its page inside the heap
+  range. `VICTORY_TABLE_TRANSIENT=1` (off; `list/heap_transient.rs`) marks the slots of every hooked table fill and gives
+  them the root-table path (coarse `UNINDEXED` note, witness, heap-scan jobs dropped); bench (tables inside the heap range):
+  1 thread 182 -> 80 ns/slot warm, 245 -> 167 at 4 MiB cold, no gain at 48 MiB; 5 threads 745-977 -> 120-137 (x6-7).
+  `VICTORY_TABLE_CENSUS=1` (diagnostic) counts distinct records and repeat tables a frame. 80 % of the run's whole-stamp
+  time is on the heap-publish/heap-scan threads (77-106 us a stamp, texture making inside), the job threads' stamps are 6
+  us: read `docs/status/w132-table-transient-2026-12-19.md` before touching the table path again.
 - **Table stamping on the job threads, read from w103 side 4 (2026-12-19, CPU-proved only; runtime switches, no warm).**
   - **What `table_stamp` is.** `table_stamp.count` 1.65M = `table_fill.noted` 1.63M = `miss_new` + `miss_content`: it times the
     tables the title filled, not the 722k `hit`s (those cost one compare and carry no timer). Per such table: ~10.7 memo hits

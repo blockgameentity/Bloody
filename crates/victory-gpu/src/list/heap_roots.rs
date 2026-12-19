@@ -258,6 +258,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     crate::counters::heap_set(start, count);
     *heap = Heap::empty(start, count, step, true);
     *GEOMETRY.write() = (start != 0).then_some((start, count, step));
+    super::heap_transient::reset();
     RANGE.0.store(start, Ordering::Relaxed);
     RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
     FAST_NEEDS_WORK.store(true, Ordering::Release);
@@ -274,6 +275,7 @@ pub(crate) fn retire(start: u64, count: u32) {
         FAST_DEV_ADDR.store(0, Ordering::SeqCst);
         *heap = Heap::empty(0, 0, 32, false);
         *GEOMETRY.write() = None;
+        super::heap_transient::reset();
         RANGE.0.store(0, Ordering::Relaxed);
         RANGE.1.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
@@ -286,6 +288,17 @@ pub(crate) fn retire(start: u64, count: u32) {
 #[inline]
 pub(super) fn in_heap(at: u64) -> bool {
     at >= RANGE.0.load(Ordering::Relaxed) && at < RANGE.1.load(Ordering::Relaxed)
+}
+
+/// The published heap's first address (`0`: none).
+#[inline]
+pub(super) fn heap_start() -> u64 { RANGE.0.load(Ordering::Relaxed) }
+
+/// Tests and benches: the heap covers `start..end` (the title's root tables lie inside it).
+#[cfg(test)]
+pub(super) fn test_range(start: u64, end: u64) {
+    RANGE.0.store(start, Ordering::Relaxed);
+    RANGE.1.store(end, Ordering::Release);
 }
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
@@ -323,18 +336,7 @@ pub(crate) fn retry_many(slots: &[u64]) {
     }
 }
 
-/// Queues retired/demoted buffer heap slots for immediate lock-free re-stamping before the
-/// next draw/dispatch (via [`flush_urgent`]), without forcing guest threads onto `PUBLISH`.
-pub(crate) fn retry_retired(slots: &[u64]) {
-    let (lo, hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
-    let mut inside = slots.iter().copied().filter(|&at| at >= lo && at < hi).peekable();
-    if inside.peek().is_some() {
-        heap_stamp::enqueue_urgent(inside);
-        if fast_scan() && async_publish() && FAST_DEV_ADDR.load(Ordering::Relaxed) != 0 && should_wake_worker() {
-            worker_wake();
-        }
-    }
-}
+pub(crate) use heap_stamp::retry_retired;
 
 /// Re-stamps any queued retired buffer heap slots before recording or submitting GPU work.
 #[inline]
