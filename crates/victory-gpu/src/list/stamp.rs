@@ -281,10 +281,21 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     if expected.is_some_and(|exp| exp != words) {
         return Stamp::Nothing;
     }
+    // A constant view inside a run this thread has mapped (`stamp_cbv`): no memo, no table.
+    if words[2] >> 30 == 1 && let Some(stamp) = super::stamp_cbv::run_stamp(slot_addr, words, heap) {
+        return stamp;
+    }
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
     if (heap.is_none() || super::stamp_memo::heap_enabled()) && let Some(stamp) = super::stamp_memo::hit(slot_addr, words, heap) {
         ROUTE.with(|r| r.set("memo"));
+        if words[2] >> 30 == 1 {
+            super::stamp_cbv::memo_hit();
+        }
+        return stamp;
+    }
+    // A constant view the memo has not seen: the lean path (`stamp_cbv`), or the whole stamp below.
+    if words[2] >> 30 == 1 && let Some(stamp) = super::stamp_cbv::stamp(slot_addr, words, heap) {
         return stamp;
     }
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);

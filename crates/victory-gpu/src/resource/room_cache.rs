@@ -39,28 +39,60 @@ fn enabled() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_CACHE").is_some_and(|v| v == "0"))
 }
 
+/// What decides whether a cached run answers a call: the tables' write generations, whether the tile map counts for
+/// this address and backing, and the map's generation then.
+struct Keys {
+    with_tiles: bool,
+    tiles_gen: u64,
+    mirrors_gen: u64,
+    imports_gen: u64,
+    /// The tile map is not being published (always true when it does not count).
+    current: bool,
+}
+
+impl Keys {
+    fn now(tiles: Option<&std::sync::Arc<victory_devmem::vram_tiles::TileMap>>, address: u64, dev_addr: u64) -> Keys {
+        let with_tiles = tiles.is_some_and(|map| crate::phys::vram_tiles::written::allowed() || map.device_address(address) == Some(dev_addr));
+        let tiles_gen = if with_tiles { crate::phys::vram_tiles::generation() } else { 0 };
+        let (mirrors_gen, imports_gen) = super::tables_generation();
+        Keys { with_tiles, tiles_gen, mirrors_gen, imports_gen, current: tiles_gen & 1 == 0 }
+    }
+
+    /// The end of the cached run that holds `address` under these keys.
+    fn find(&self, address: u64) -> Option<u64> {
+        LAST.with(|l| {
+            l.get()
+                .0
+                .iter()
+                .flatten()
+                .find(|r| r.lo <= address && address < r.hi && r.mirrors_gen == self.mirrors_gen && (r.mirror || (r.imports_gen == self.imports_gen && r.with_tiles == self.with_tiles && r.tiles_gen == self.tiles_gen)))
+                .map(|r| r.hi)
+        })
+    }
+}
+
+/// The title address the cached run that holds `address` ends at, when one is valid now: `device_room_for(address,
+/// dev_addr)` is `end - address` then, and for every later address of the run that starts at `address` (a run is
+/// the device-contiguous bytes from the first address asked; `list::stamp_cbv` maps its nearby addresses with it).
+pub(super) fn cached_end(address: u64, dev_addr: u64) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let tiles = crate::phys::vram_tiles::snapshot();
+    let k = Keys::now(tiles.as_deref(), address, dev_addr);
+    if k.current { k.find(address) } else { None }
+}
+
 pub(super) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
     if !enabled() {
         return super::device_room_for_tables(address, dev_addr);
     }
     // Which answer the tables would give: the tile map counts only where it names this very backing.
     let tiles = crate::phys::vram_tiles::snapshot();
-    let with_tiles = tiles.as_deref().is_some_and(|map| crate::phys::vram_tiles::written::allowed() || map.device_address(address) == Some(dev_addr));
-    let tiles_gen = if with_tiles { crate::phys::vram_tiles::generation() } else { 0 };
-    let (mirrors_gen, imports_gen) = super::tables_generation();
-    let current = tiles_gen & 1 == 0;
-    if current {
-        let hit = LAST.with(|l| {
-            l.get()
-                .0
-                .iter()
-                .flatten()
-                .find(|r| r.lo <= address && address < r.hi && r.mirrors_gen == mirrors_gen && (r.mirror || (r.imports_gen == imports_gen && r.with_tiles == with_tiles && r.tiles_gen == tiles_gen)))
-                .map(|r| r.hi - address)
-        });
-        if hit.is_some() {
-            return hit;
-        }
+    let k = Keys::now(tiles.as_deref(), address, dev_addr);
+    let (with_tiles, tiles_gen, mirrors_gen, imports_gen, current) = (k.with_tiles, k.tiles_gen, k.mirrors_gen, k.imports_gen, k.current);
+    if current && let Some(end) = k.find(address) {
+        return Some(end - address);
     }
     let mut run = None;
     let room = {

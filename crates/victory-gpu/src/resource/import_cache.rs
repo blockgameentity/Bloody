@@ -279,6 +279,35 @@ fn root_hit() {
     crate::counters::import_hits(u64::from(n));
 }
 
+/// A plain host import range of this thread's last answer: title addresses `start..end` map linearly to
+/// `device..` (no promoted tile inside it, no mirror sharing it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostSpan {
+    pub start: u64,
+    pub end: u64,
+    pub device: u64,
+}
+
+/// The thread's last import range when it is a plain host range that holds `address..address + size` under the
+/// rules `stamp_device_address` and [`covered_device_address`] use for it (neither table written since, the tile
+/// map not in flux and unchanged): what a lean stamp (`list::stamp_cbv`) may map a nearby address with.
+pub(crate) fn host_span(address: u64, size: u64) -> Option<HostSpan> {
+    if !enabled() {
+        return None;
+    }
+    let tiles_on = crate::phys::vram_tiles::enabled();
+    let tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };
+    let (mirrors_gen, imports_gen) = tables_generation();
+    let l = LAST.with(Cell::get)?;
+    (!l.is_tile
+        && l.start <= address
+        && address.saturating_add(size) <= l.end
+        && l.mirrors_gen == mirrors_gen
+        && l.imports_gen == imports_gen
+        && (!tiles_on || (tiles_gen & 1 == 0 && l.tiles_gen == tiles_gen)))
+    .then_some(HostSpan { start: l.start, end: l.end, device: l.device })
+}
+
 /// The device address [`super::device_address_covered`] answers for `address..address + size`, without its pin
 /// and without the `IMPORT_HELD` table (the stamp memo's `fixed` check wants the address alone, once per whole
 /// stamp, and every guard it takes is an atomic add on a line the other recording threads write too). From this
