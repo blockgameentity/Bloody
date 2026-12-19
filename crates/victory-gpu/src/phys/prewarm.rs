@@ -41,7 +41,7 @@ static QUEUE: OnceLock<Queue> = OnceLock::new();
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        mode() == Mode::On && std::env::var_os("VICTORY_PHYS_PREIMPORT").is_some_and(|v| v == "1")
+        mode() == Mode::On && !super::trim::enabled() && std::env::var_os("VICTORY_PHYS_PREIMPORT").is_some_and(|v| v == "1")
     })
 }
 
@@ -124,6 +124,8 @@ pub(crate) fn ensure_chunk(
             import.device_address,
         ),
         _view: view,
+        backing,
+        start,
         keep: Arc::downgrade(keep),
         len,
         host_ptr,
