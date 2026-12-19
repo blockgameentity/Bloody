@@ -22,6 +22,13 @@
 //! *read* of an edge byte returns the poison and is not seen: the one hole, counted by nothing. Creation
 //! needs the GPU idle (`Mover::wait_gpu`), the range physical pages, no tile and no texture on it.
 //!
+//! **Edge adoption (w138, `edge.rs`, `VICTORY_VRAM_SHADOW_EDGE=adopt` default, `home`/`0` = the rule above).** A changed edge no longer
+//! sends the shadow home with a ban (w137 side 1: both of `fa264909`'s 6 MB UAVs, banned for the run): the changed bytes go into
+//! the shadow, the baseline follows the host (`_EDGE_MAX`, 8 adoptions per shadow, then home). Every change is reported once
+//! (`edge bytes changed in the host copy`: runs, old/new bytes, how many equal the shadow's own, a shadow on the same page, age) and
+//! counted (`vram_shadow.edge.*`). `VICTORY_VRAM_SHADOW_MEDIUM` (default on, `=0` off): with SMALL and an explicit `_SMALL_KERNELS`
+//! list, ranges of 16 KiB up to `_MIN_KIB` that are above `_SMALL_MAX_KIB` (`fa264909`'s 183 KiB UAV) are shadowed as large ones.
+//!
 //! **Small ranges** (`VICTORY_VRAM_SHADOW_SMALL=1`, off): a view of 1 KiB..32 KiB (`_SMALL_MIN`, `_SMALL_MAX_KIB`) has no
 //! whole 4 KiB page to trap, and its page is the CPU's constants arena (`fa264909` 3072 B UAV: 4.1 of its 4.2 ms;
 //! `CS_Primary_GatherCopy` 2.5-3.5 KiB UAVs). Nothing is trapped and nothing is poisoned: the host bytes are the
@@ -54,6 +61,7 @@
 //! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1), `_CENSUS_MS` (3000: the thread census of a stuck op).
 
 mod coherence;
+mod edge;
 mod device;
 mod gpu_wait;
 mod home;
@@ -67,6 +75,8 @@ mod watch;
 mod wchan;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod tests_edge;
 #[cfg(test)]
 mod tests_gather;
 #[cfg(test)]
@@ -210,6 +220,17 @@ fn is_small_len(len: u64) -> bool {
     small_enabled() && len >= small_min() && len <= small_max() && len < min_bytes()
 }
 
+/// Whether a range between the small maximum and the large minimum is proposed (`VICTORY_VRAM_SHADOW_MEDIUM`, default
+/// on, `=0` = old). w137: `fa264909`'s 187,200-byte UAV (`0x734e623a10`) is above `_SMALL_MAX_KIB` (32) and below
+/// `_MIN_KIB` (256), so no switch of that A/B could reach it. It needs the SMALL mode with an explicit `_SMALL_KERNELS`
+/// list (a medium range of every program would be hundreds of GPU-idle creations) and holds whole pages to trap: a
+/// large-style shadow of fewer pages.
+fn is_medium_len(len: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| small_enabled() && !small_kernels().is_empty() && std::env::var_os("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"));
+    on && len > small_max() && len < min_bytes() && len >= MIN_PAGES * 4096
+}
+
 /// The live shadows by id, the ranges that may not be shadowed again, and the bytes held.
 #[derive(Default)]
 struct Reg {
@@ -279,6 +300,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
         out.push((format!("vram_shadow.demoted.{n}"), v.load(Relaxed)));
     }
     verdict::counts(out);
+    edge::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
     recent::counts(out);
@@ -336,7 +358,7 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         if start < 0x10000 || len > max_bytes() {
             continue;
         }
-        if is_small_len(len) {
+        if is_small_len(len) || is_medium_len(len) {
             let ok = *kernel_ok.get_or_insert_with(|| {
                 let filter = small_kernels();
                 filter.is_empty() || crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
@@ -420,6 +442,16 @@ pub(crate) fn check_view(start: u64, len: u64) {
     }
     for (_, id) in PUBLISHED.load().overlapping(start, len) {
         if let Some(sh) = shadow(id) {
+            // w137 side 2: 30 straddles and no line (the demotion log stops at 32): which view undid which shadow?
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 48 {
+                tracing::info!(
+                    view = format_args!("{start:#x}+{len}"),
+                    shadow = format_args!("{:#x}+{}", sh.plan.start, sh.plan.len()),
+                    small = sh.plan.is_small(),
+                    "VICTORY_VRAM_SHADOW: a view straddles a shadow; the shadow goes home"
+                );
+            }
             life::demote(&sh, Cause::Straddle, false);
         }
     }

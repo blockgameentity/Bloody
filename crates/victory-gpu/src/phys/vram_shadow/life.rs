@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use victory_devmem::park::Fault;
 
-use super::coherence::{Cause, State, edges_changed, may_create, poison_bytes, readback_bytes};
+use super::coherence::{Cause, State, may_create, poison_bytes, readback_bytes};
+use super::edge::{self, Outcome};
 use super::device::{Buf, Seg, read_seg, segments, with_bytes};
 use super::home::{Life, finish_aborted};
 use super::plan::Plan;
@@ -47,6 +48,10 @@ pub(super) struct Shadow {
     keep: Vec<Weak<dyn Any + Send + Sync>>,
     /// `(offset in the range, host bytes expected there)` per edge: the poison, or the loader's bytes.
     pub(super) edges: Mutex<Vec<(u64, Vec<u8>)>>,
+    /// When the shadow was made (the edge report says how old a shadow was when its edge changed).
+    pub(super) born: Instant,
+    /// How many changed edges were adopted into the shadow (`edge.rs`).
+    pub(super) adopted: std::sync::atomic::AtomicU64,
 }
 
 /// Why a candidate got no shadow.
@@ -128,6 +133,9 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     register_counters();
     let plan = if super::is_small_len(len) {
         Plan::small(start, len, super::small_min(), super::small_max())
+    } else if super::is_medium_len(len) {
+        // Between the small maximum and the large minimum (`VICTORY_VRAM_SHADOW_MEDIUM`): trapped pages, edge checks, as a large one.
+        Plan::of(start, len, len, max_bytes(), MIN_PAGES)
     } else {
         Plan::of(start, len, min_bytes(), max_bytes(), MIN_PAGES)
     }
@@ -164,7 +172,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     }
     let buf = Arc::new(Buf::make(start, len).map_err(Why::Device)?);
     let id = NEXT_ID.fetch_add(1, Relaxed);
-    let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), life: Life::new(), buf, segs, keep, edges: Mutex::new(Vec::new()) });
+    let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), life: Life::new(), buf, segs, keep, edges: Mutex::new(Vec::new()), born: Instant::now(), adopted: Default::default() });
     let mark = watch::enter("create", Phase::Protect, start, len);
     let mut gate = sh.gate.lock();
     {
@@ -350,13 +358,13 @@ fn tick() {
         if *gate != State::Live {
             continue;
         }
-        let changed = edges_differ(&sh);
-        if !changed && sh.plan.is_small() && n_tick % super::small_refresh_ticks() == 0 {
+        let outcome = edge::reconcile(&sh);
+        if outcome == Outcome::Clean && sh.plan.is_small() && n_tick % super::small_refresh_ticks() == 0 {
             refresh_small(&sh);
         }
         drop(gate);
         C_EDGE_CHECKS.fetch_add(1, Relaxed);
-        if changed {
+        if outcome == Outcome::Home {
             demote(&sh, Cause::EdgeWrite, true);
         }
     }
@@ -373,14 +381,6 @@ fn tick() {
             }
         }
     }
-}
-
-/// Whether the CPU wrote a byte of an edge since creation (or since the loader last did).
-fn edges_differ(sh: &Shadow) -> bool {
-    sh.edges.lock().iter().any(|(off, base)| match read_host(&sh.segs, *off, base.len() as u64) {
-        Some(now) => edges_changed(base, &now),
-        None => true,
-    })
 }
 
 pub(super) fn start_worker() {
@@ -407,8 +407,7 @@ pub(super) fn backing_written(sh: &Arc<Shadow>, backing: u64, offset: u64, len: 
     if *gate != State::Live {
         return;
     }
-    let changed = edges_differ(sh);
-    if changed {
+    if edge::reconcile(sh) == Outcome::Home {
         drop(gate);
         demote(sh, Cause::EdgeWrite, true);
         return;
