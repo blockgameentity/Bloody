@@ -43,6 +43,25 @@ struct Queue {
     strikes: BTreeMap<u64, (u64, u8)>,
 }
 
+/// Where a page stands in the promotion queue (`Queue::state_at`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskState {
+    /// Waiting for the worker: the promotion rate.
+    Pending,
+    /// The worker is walking it now.
+    InFlight,
+    /// Walked lately (fruitless, or promoted and not a tile now) and quiet until its retry.
+    Quiet,
+    /// Not queued: never asked, the ask expired, or a negative cache answered the stamp.
+    Unasked,
+}
+
+/// The queue state of the page at `at`.
+pub(crate) fn ask_state(at: u64) -> AskState {
+    let now = Instant::now();
+    QUEUE.lock().as_ref().map_or(AskState::Unasked, |q| q.state_at(at, now))
+}
+
 /// What one request did to the queue.
 #[derive(Debug, Default, PartialEq)]
 struct Asked {
@@ -152,6 +171,49 @@ impl Queue {
             }
         }
         batch
+    }
+
+    /// [`Self::take`] for hot-first promotion (`vram_tiles_hot`): the pending ranges cut at promote-window
+    /// boundaries go to `pick`, which returns `(taken, kept)` pieces; `taken` (in the order `pick` chose)
+    /// is moved in flight, `kept` stays pending, touching pieces joined again.
+    fn take_with(&mut self, pick: impl FnOnce(Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>)) -> Vec<(u64, u64)> {
+        let pieces: Vec<(u64, u64)> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .flat_map(|(lo, hi)| super::hot::windows(lo, hi))
+            .collect();
+        let (take, mut keep) = pick(pieces);
+        keep.sort_unstable();
+        for (lo, hi) in keep {
+            match self.pending.iter_mut().next_back() {
+                Some((_, end)) if *end >= lo => *end = (*end).max(hi),
+                _ => {
+                    self.pending.insert(lo, hi);
+                }
+            }
+        }
+        let mut batch = Vec::with_capacity(take.len());
+        for (lo, hi) in take {
+            self.forget(lo, hi);
+            self.held.insert(lo, (hi, None));
+            batch.push((lo, hi - lo));
+        }
+        batch
+    }
+
+    /// Where the page at `at` stands in the queue (what the placement census says about a view that is
+    /// not promoted yet): waiting for the worker, being walked, answered lately, or never asked.
+    fn state_at(&self, at: u64, now: Instant) -> AskState {
+        if self.pending.range(..=at).next_back().is_some_and(|(_, &end)| end > at) {
+            return AskState::Pending;
+        }
+        match self.held.range(..=at).next_back() {
+            Some((_, &(end, t))) if end > at => match t {
+                None => AskState::InFlight,
+                Some(t) if live(Some(t), now) => AskState::Quiet,
+                Some(_) => AskState::Unasked,
+            },
+            _ => AskState::Unasked,
+        }
     }
 
     /// Cuts `[lo, hi)` (expired ranges at most) out of `held`.
@@ -359,8 +421,17 @@ fn worker() {
             while q.as_ref().is_none_or(|q| q.pending.is_empty()) {
                 WAKE.wait(&mut q);
             }
-            q.as_mut().map(Queue::take).unwrap_or_default()
+            if super::hot::enabled() {
+                q.as_mut().map(|q| q.take_with(super::hot::pick)).unwrap_or_default()
+            } else {
+                q.as_mut().map(Queue::take).unwrap_or_default()
+            }
         };
+        if batch.is_empty() {
+            // Only cold pieces the meter holds back are pending: wait for tokens, do not spin.
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         super::texhyg::apply_pending();
         let busy_since = Instant::now();
         let drain = stats::Drain::begin();
@@ -409,3 +480,7 @@ pub(super) use stats::push as push_stats;
 #[cfg(test)]
 #[path = "vram_tiles_async_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "vram_tiles_hot_queue_tests.rs"]
+mod hot_tests;

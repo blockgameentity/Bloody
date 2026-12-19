@@ -236,7 +236,14 @@ pub(crate) fn classify(address: u64, len: u64) -> Class {
     if crate::phys::vram_tiles::owns(address, len) {
         return Class::Host(Why::Mixed);
     }
-    Class::Host(Why::from_reason(crate::phys::vram_tiles::uncovered_reason(address, len)))
+    let (reason, page) = crate::phys::vram_tiles::uncovered_reason_at(address, len);
+    let why = Why::from_reason(reason);
+    if why == Why::NotPromoted {
+        // Which queue state keeps it on the host, and a sighting for hot-first promotion.
+        crate::placement_np::record(address, len, page);
+        crate::phys::vram_tiles::hot::note_host_view(address, len);
+    }
+    Class::Host(why)
 }
 
 fn memo_classify(frame: u64, address: u64, len: u64) -> Class {
@@ -244,6 +251,7 @@ fn memo_classify(frame: u64, address: u64, len: u64) -> Class {
         let mut m = m.borrow_mut();
         if m.0 != frame || m.1.len() > 1 << 16 {
             *m = (frame, FxHashMap::default());
+            crate::placement_np::reset();
         }
         *m.1.entry((address, len)).or_insert_with(|| classify(address, len))
     })
@@ -287,6 +295,7 @@ pub(crate) fn on_dispatch(list: usize) {
     }
     crate::placement_kernels::on_dispatch(list, &writes, &reads, |a, n| memo_classify(frame, a, n));
     flush(&census(&writes, &reads, 1, &mut |a, n| memo_classify(frame, a, n)));
+    crate::placement_np::count(&writes, &reads, 1);
 }
 
 /// A draw of `list` is being recorded: one in [`DRAW_SAMPLE`] is resolved (reads only: a draw's
@@ -304,6 +313,7 @@ pub(crate) fn on_draw(list: usize) {
     crate::bvh_audit::on_draw(list, &reads);
     DRAWS.fetch_add(DRAW_SAMPLE, Relaxed);
     flush(&census(&[], &reads, DRAW_SAMPLE, &mut |a, n| memo_classify(frame, a, n)));
+    crate::placement_np::count(&[], &reads, DRAW_SAMPLE);
 }
 
 /// A descriptor stamp answered `tile` (a VRAM tile address) or a host import for a view of `bytes`.
@@ -339,6 +349,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
             }
         }
     }
+    crate::placement_np::fields(out);
     for (name, i) in [("tile_stamps", 0), ("tile_stamp_bytes", 1), ("host_stamps", 2), ("host_stamp_bytes", 3)] {
         out.push((format!("placement.stamp.{name}"), STAMP[i].load(Relaxed)));
     }

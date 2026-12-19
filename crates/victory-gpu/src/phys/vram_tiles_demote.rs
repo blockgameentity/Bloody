@@ -34,6 +34,21 @@ pub(super) enum DemotePolicy {
     TextureCooldown(u32),
 }
 
+impl DemotePolicy {
+    /// Slot of the `vram_tiles.demoted_by.*` counter (`vram_tiles_hot`).
+    pub(super) fn slot(self) -> usize {
+        match self {
+            DemotePolicy::NoBan => 0,
+            DemotePolicy::Written => 1,
+            DemotePolicy::MarkHost => 2,
+            DemotePolicy::FaultCooldown => 3,
+            DemotePolicy::MixedCooldown => 4,
+            DemotePolicy::MixedHold(_) => 5,
+            DemotePolicy::TextureCooldown(_) => 6,
+        }
+    }
+}
+
 /// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
 fn must_readback(policy: DemotePolicy, tile: &TileState, e: &TileEntry<Arc<TileState>>) -> bool {
     policy == DemotePolicy::Written
@@ -47,7 +62,7 @@ fn demote_entry(
     key: PageKey,
     policy: DemotePolicy,
 ) -> Option<(TileEntry<Arc<TileState>>, Vec<u64>)> {
-    match policy {
+    let out = match policy {
         DemotePolicy::NoBan | DemotePolicy::Written => reg.demote_page(key, false, false),
         DemotePolicy::MarkHost => reg.demote_page(key, true, false),
         DemotePolicy::FaultCooldown => {
@@ -57,7 +72,11 @@ fn demote_entry(
         DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
         DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
         DemotePolicy::TextureCooldown(n) => reg.demote_page_cooldown(key, crate::frame::current(), super::texhyg::COOLDOWN_BASE, n, false),
+    };
+    if out.is_some() {
+        super::hot::note_demote(policy);
     }
+    out
 }
 
 pub(super) fn demote_keys_batch(keys: &[PageKey], policy: DemotePolicy) -> usize {

@@ -126,3 +126,55 @@ fn a_real_memfd_agrees_with_seek_hole() {
     // SAFETY: our own descriptor.
     unsafe { libc::close(fd) };
 }
+
+/// Bench (opt-in: `cargo nextest run -p victory-gpu --run-ignored only bench_the_promote_hole_test --no-capture`):
+/// the cost of one 8 MiB batch window (128 tiles, what `upload_and_init_batch_with` asks) in a memfd populated
+/// for `HOLE_BENCH_MIB` (default 1024) after the window, by the two-call `SEEK_DATA` + `SEEK_HOLE` walk
+/// (`VICTORY_HOLE_PROBE` off) and by the probe (on, and implied by `VICTORY_VRAM_PROMOTE_HOT=1`).
+#[test]
+#[ignore = "bench: allocates HOLE_BENCH_MIB of memfd"]
+fn bench_the_promote_hole_test() {
+    let mib = 1u64 << 20;
+    let total: u64 = std::env::var("HOLE_BENCH_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+    // SAFETY: a fresh memfd of our own.
+    let fd = unsafe { libc::memfd_create(c"hole-bench".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    // SAFETY: sizing and allocating our own memfd.
+    assert_eq!(unsafe { libc::ftruncate(fd, ((total + 16) * mib) as i64) }, 0);
+    let chunk = vec![1u8; mib as usize];
+    for i in 0..total {
+        assert_eq!(unsafe { libc::pwrite(fd, chunk.as_ptr().cast(), mib as usize, (i * mib) as i64) }, mib as isize);
+    }
+    let walk = |start: u64, len: u64| {
+        let end = start + len;
+        let (mut out, mut at) = (Vec::new(), start);
+        while at < end {
+            let data = unsafe { libc::lseek(fd, at as i64, libc::SEEK_DATA) };
+            if data < 0 || data as u64 >= end {
+                break;
+            }
+            let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+            let hole = if hole < 0 { end } else { (hole as u64).min(end) };
+            out.push((data as u64, hole - data as u64));
+            at = hole;
+        }
+        out
+    };
+    let seek = |at: u64| unsafe { libc::lseek(fd, at as i64, libc::SEEK_DATA) };
+    let window = 8 * mib;
+    let n = 50u64;
+    let time = |f: &dyn Fn(u64) -> Vec<(u64, u64)>| {
+        let t = std::time::Instant::now();
+        let mut bytes = 0;
+        for i in 0..n {
+            bytes += f(i * window % (total * mib - window)).iter().map(|r| r.1).sum::<u64>();
+        }
+        (t.elapsed().as_secs_f64() * 1e6 / n as f64, bytes / n)
+    };
+    let (old_us, old_b) = time(&|s| walk(s, window));
+    let (probe_us, probe_b) = time(&|s| probe_ranges(s, window, seek));
+    println!("hole test per 8 MiB window, {total} MiB populated: SEEK_HOLE walk {old_us:.0} us, probe {probe_us:.0} us (x{:.0}); bytes {old_b} = {probe_b}", old_us / probe_us.max(0.01));
+    assert_eq!(old_b, probe_b);
+    // SAFETY: our own descriptor.
+    unsafe { libc::close(fd) };
+}

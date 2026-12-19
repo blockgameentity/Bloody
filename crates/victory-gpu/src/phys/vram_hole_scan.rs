@@ -26,7 +26,11 @@ pub(super) const PROBE_MAX: u64 = 8 << 20;
 /// Whether short windows are probed (default off; `VICTORY_HOLE_PROBE=1` on).
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_HOLE_PROBE").map_or(false, |v| v.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_HOLE_PROBE") {
+        Ok(v) => v.trim() == "1",
+        // Hot-first promotion orders and meters what it promotes: the slow walk is no longer its throttle.
+        Err(_) => super::vram_tiles::hot::enabled(),
+    })
 }
 
 /// The data ranges of `start..start+len` (backing offsets, sorted, disjoint, clipped to the window)
