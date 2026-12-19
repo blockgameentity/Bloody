@@ -92,9 +92,16 @@ fn settle_transient(heap: &mut Heap, jobs: &mut Vec<Job>) -> usize {
 }
 
 /// Stamps `jobs` (in parallel past a threshold): no lock held.
+/// Tests: hold it to keep every stamp phase (a worker publish between its address and its commit) from ending.
+#[cfg(test)]
+pub(super) static STAMP_GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub(super) fn stamp_jobs(start: u64, step: u64, jobs: &[Job]) -> Vec<Stamped> {
+    #[cfg(test)]
+    drop(STAMP_GATE.lock());
     heap_scan::map_jobs(jobs, |job| {
         let slot = start + job.i as u64 * step;
+        let _watch = crate::list::stamp_stall::enter(crate::list::stamp_stall::Kind::Stamp, slot);
         let stamp = if victory_vulkan::desc_heap::ready() {
             crate::list::stamp::stamp_heap(slot, job.words, job.i)
         } else {

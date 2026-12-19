@@ -379,3 +379,148 @@ mod async_publish_tests {
         drop(held);
     }
 }
+
+/// w144-ab: a publish that is stuck in its stamp phase must not hold the title's threads. The test stands in for
+/// the heap-publish thread (`publish_once(false)`), keeps its stamp phase from ending with `STAMP_GATE`, zeroes
+/// the address as a retired import does, and asks `word()` from another thread.
+mod light_publish_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const DEV: u64 = 0x7000_0000;
+
+    struct Setup {
+        _mem: Vec<u8>,
+        start: u64,
+    }
+
+    fn setup() -> Setup {
+        let mem = vec![0u8; 3 * 4096];
+        let start = (mem.as_ptr() as u64 + 4095) & !4095;
+        crate::resource::hold_import(start, 4096, 0xE1, DEV);
+        {
+            let mut heap = HEAP.lock();
+            *heap = Heap::empty(start, 4, 32, false);
+            heap.seen = vec![([0; 3], State::Open); 4];
+        }
+        RANGE.0.store(start, Ordering::Relaxed);
+        RANGE.1.store(start + 4 * 32, Ordering::Release);
+        IMPORTED_START.store(0, Ordering::Release);
+        FAST_DEV_ADDR.store(0, Ordering::Release);
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+        Setup { _mem: mem, start }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            crate::resource::retire_imports(self.start, self.start + 4096);
+            *HEAP.lock() = Heap::empty(0, 0, 32, false);
+            RANGE.0.store(0, Ordering::Relaxed);
+            RANGE.1.store(0, Ordering::Relaxed);
+            IMPORTED_START.store(0, Ordering::Release);
+            light::reset();
+            light::TEST_ON.with(|t| t.set(None));
+            test_published(0);
+        }
+    }
+
+    /// Runs `word()` on a thread; `Some(answer)` if it returned within `wait`.
+    fn word_within(wait: Duration) -> (Option<Option<(u32, u64)>>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let on = light::TEST_ON.with(std::cell::Cell::get);
+        let h = std::thread::spawn(move || {
+            light::TEST_ON.with(|t| t.set(on));
+            let _ = tx.send(word());
+        });
+        (rx.recv_timeout(wait).ok(), h)
+    }
+
+    fn worker_in_stamp_phase(on: bool) -> (Setup, parking_lot::MutexGuard<'static, ()>, std::thread::JoinHandle<()>) {
+        light::TEST_ON.with(|t| t.set(Some(on)));
+        let s = setup();
+        light::test_mark(true);
+        let gate = super::heap_stamp::STAMP_GATE.lock();
+        // The switch is thread-local in tests: the worker stand-in sets it for itself.
+        let h = std::thread::spawn(move || {
+            light::TEST_ON.with(|t| t.set(Some(on)));
+            publish_once(false);
+        });
+        (s, gate, h)
+    }
+
+    #[test]
+    fn a_stuck_stamp_phase_does_not_hold_a_title_thread_that_finds_the_address_zero() {
+        let _serial = crate::test_serial::lock();
+        let (_s, gate, worker) = worker_in_stamp_phase(true);
+        // The worker publishes the address after its import and gather, before it stamps.
+        let t0 = std::time::Instant::now();
+        while FAST_DEV_ADDR.load(Ordering::Acquire) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the worker never published the address");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(PUBLISH.try_lock().is_some(), "the worker let go of PUBLISH before stamping");
+        // An import over the heap is retired: the address is 0 again, the worker is still stamping.
+        FAST_DEV_ADDR.store(0, Ordering::Release);
+        let (answer, h) = word_within(Duration::from_secs(5));
+        assert_eq!(answer, Some(Some((RESOURCE_HEAP_SLOT, DEV))), "word() waited for the stamp phase");
+        h.join().unwrap();
+        drop(gate);
+        worker.join().unwrap();
+        assert_eq!(FAST_DEV_ADDR.load(Ordering::Acquire), DEV);
+    }
+
+    #[test]
+    fn with_the_switch_off_a_title_thread_waits_for_the_whole_publish() {
+        let _serial = crate::test_serial::lock();
+        let (_s, gate, worker) = worker_in_stamp_phase(false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(FAST_DEV_ADDR.load(Ordering::Acquire), 0, "off: the address comes at the end of the publish");
+        let (answer, h) = word_within(Duration::from_millis(300));
+        assert_eq!(answer, None, "off: word() queues behind the publish, as before");
+        drop(gate);
+        worker.join().unwrap();
+        h.join().unwrap();
+        assert_eq!(FAST_DEV_ADDR.load(Ordering::Acquire), DEV);
+    }
+
+    /// `cargo nextest run -p victory-gpu bench_word_latency --run-ignored all --no-capture`: how long a title thread
+    /// waits for `word()` while a worker publish is stuck 400 ms in its stamp phase and the address is 0.
+    #[test]
+    #[ignore = "bench"]
+    fn bench_word_latency_during_a_stuck_stamp_phase() {
+        let _serial = crate::test_serial::lock();
+        for on in [false, true] {
+            let (_s, gate, worker) = worker_in_stamp_phase(on);
+            std::thread::sleep(Duration::from_millis(50));
+            FAST_DEV_ADDR.store(0, Ordering::Release);
+            let t0 = std::time::Instant::now();
+            let (tx, rx) = mpsc::channel();
+            let h = std::thread::spawn(move || {
+                light::TEST_ON.with(|t| t.set(Some(on)));
+                let _ = tx.send(word());
+                t0.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            drop(gate);
+            let waited = h.join().unwrap();
+            assert!(rx.recv().is_ok());
+            worker.join().unwrap();
+            println!("BENCH heap light publish={on}: word() returned after {waited:?} (stamp phase held 400 ms)");
+        }
+    }
+
+    #[test]
+    fn the_first_publish_stays_serial_and_the_light_path_waits_for_it() {
+        let _serial = crate::test_serial::lock();
+        light::TEST_ON.with(|t| t.set(Some(true)));
+        let _s = setup();
+        light::reset();
+        assert!(!light::active(), "nothing is light before the first publish stamped the heap");
+        // A title thread asking before any publish does the whole publish itself.
+        let (answer, h) = word_within(Duration::from_secs(5));
+        assert_eq!(answer, Some(Some((RESOURCE_HEAP_SLOT, DEV))));
+        h.join().unwrap();
+        assert!(light::active());
+    }
+}
