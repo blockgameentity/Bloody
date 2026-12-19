@@ -136,6 +136,10 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_BG_PRECOMPILE_POLICY=book` (`=auto` = old archive-wide speculation during a load).
   - **Emitter (keyed, so a change needs a warm):**
     - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
+    - `VICTORY_ROTATED_LOOPS` (default on 2026-12-19; `=0` = node splitting): a rotated loop entered at two blocks by one
+      uniform SCC test gets one fused header. Four archive programs change (`CS_ReconstructRaymarch{ClassifiedNoAlpha,
+      ClassifiedFull,_Low,_High}`) and all leave the per-lane state machine: `8e2d5008` 23.6k -> 18.0k lines, hot loop
+      21.4k -> 2.5k lines and 285 -> 15 global loads per trip (static, `scripts/kernel-static`).
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).
     - `VICTORY_LDS_BARRIER_UNIFORM`.
     - `VICTORY_INTERP_F16`: `v_interp_p2_f16` writes an f16 into op_sel[3]'s half.
