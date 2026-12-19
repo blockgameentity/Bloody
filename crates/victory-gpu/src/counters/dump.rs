@@ -111,6 +111,7 @@ fn sample(t: u64, age: f64) {
         out.push((format!("smaps.t{t}.other_anon_vma.{bucket}.n"), n));
         out.push((format!("smaps.t{t}.other_anon_vma.{bucket}.pss_kb"), kb));
     }
+    out.extend(super::owners::fields(t, &smaps::other_anon_vmas(&vmas, memory::overlap), &fields()));
     for (key, (rss, pss)) in by {
         out.push((format!("smaps.t{t}.{key}.rss_kb"), rss));
         out.push((format!("smaps.t{t}.{key}.pss_kb"), pss));

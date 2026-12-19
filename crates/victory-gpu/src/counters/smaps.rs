@@ -111,11 +111,8 @@ pub fn arena_heaps(vmas: &[Vma]) -> u64 {
 /// the 4 GiB is a few big heaps or hundreds of driver/allocator chunks.
 pub fn other_anon_histogram(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> BTreeMap<&'static str, (u64, u64)> {
     let mut out: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
-    for (i, v) in vmas.iter().enumerate() {
-        if backing(&v.path) != "anon" || v.pss == 0 || overlap(v.start, v.end)[3] == 0 || arena_part(v, vmas.get(i + 1)) > 0 {
-            continue;
-        }
-        let mib = (v.end - v.start) >> 20;
+    for (start, end, pss) in other_anon_vmas(vmas, overlap) {
+        let mib = (end - start) >> 20;
         let bucket = match mib {
             0 => "lt1m",
             1..=7 => "1m_8m",
@@ -124,9 +121,19 @@ pub fn other_anon_histogram(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CL
         };
         let e = out.entry(bucket).or_default();
         e.0 += 1;
-        e.1 += v.pss;
+        e.1 += pss;
     }
     out
+}
+
+/// The mappings [`other_anon_histogram`] counts, as `(start, end, pss_kb)`: anonymous, outside every
+/// title reservation, resident, not a glibc heap.
+pub fn other_anon_vmas(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> Vec<(u64, u64, u64)> {
+    vmas.iter()
+        .enumerate()
+        .filter(|&(i, v)| backing(&v.path) == "anon" && v.pss != 0 && overlap(v.start, v.end)[3] != 0 && arena_part(v, vmas.get(i + 1)) == 0)
+        .map(|(_, v)| (v.start, v.end, v.pss))
+        .collect()
 }
 
 /// `(rss_kb, pss_kb)` by `"<class>.<backing>"`. `overlap` says how many bytes

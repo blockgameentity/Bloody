@@ -20,6 +20,7 @@
 
 mod dump;
 pub mod hist;
+mod owners;
 pub mod lockstat;
 pub mod memory;
 mod smaps;

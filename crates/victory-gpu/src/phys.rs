@@ -314,6 +314,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 mod backing;
 mod os;
 pub(crate) use os::{View, map_view};
+pub(crate) mod census;
 pub(crate) mod clip;
 pub(crate) mod vram;
 mod vram_fault;
