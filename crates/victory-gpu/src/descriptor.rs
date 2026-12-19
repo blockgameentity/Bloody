@@ -497,6 +497,26 @@ pub(crate) fn constant_view(words: [u32; 3]) -> Option<(u64, u32)> {
     }
 }
 
+/// The shape number and the address of the placed view record `words` names whole (`None`: another kind of
+/// record). Pure arithmetic on the words: no table, no lock (`list::stamp_cbv_placed`).
+pub(crate) fn placed_record(words: [u32; 3]) -> Option<(u32, u64)> {
+    if words[0] != VIEW_TAG || words[2] >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let payload = payload(words[1], words[2]);
+    Some(((payload >> PLACED_ADDRESS_BITS) as u32, payload & ((1 << PLACED_ADDRESS_BITS) - 1)))
+}
+
+/// A placed view shape as [`placed_of`](Views::placed_of) builds its view with address 0: whether it is
+/// unordered access, the resource description words and the view words. Shapes are only ever appended and
+/// never change, so a caller may keep the answer for good (one read lock of the table, on a first sight).
+pub(crate) fn placed_shape(shape: u32) -> Option<(bool, [u32; 14], [u32; 16])> {
+    match views_read().placed_of_shape(shape, 0)? {
+        View::Placed(unordered, res, desc) => Some((unordered, res, desc)),
+        _ => None,
+    }
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
@@ -534,8 +554,12 @@ impl Views {
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        self.placed_of_shape((payload >> PLACED_ADDRESS_BITS) as u32, payload & ((1 << PLACED_ADDRESS_BITS) - 1))
+    }
+
+    /// The view of shape number `shape` at `address`.
+    fn placed_of_shape(&self, shape: u32, address: u64) -> Option<View> {
+        let &(unordered, resource, rest) = self.shapes.get(shape as usize)?;
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);

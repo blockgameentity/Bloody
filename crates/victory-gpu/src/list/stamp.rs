@@ -282,20 +282,20 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         return Stamp::Nothing;
     }
     // A constant view inside a run this thread has mapped (`stamp_cbv`): no memo, no table.
-    if words[2] >> 30 == 1 && let Some(stamp) = super::stamp_cbv::run_stamp(slot_addr, words, heap) {
+    if matches!(words[2] >> 30, 1 | 2) && let Some(stamp) = super::stamp_cbv::run_stamp(slot_addr, words, heap) {
         return stamp;
     }
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
     if (heap.is_none() || super::stamp_memo::heap_enabled()) && let Some(stamp) = super::stamp_memo::hit(slot_addr, words, heap) {
         ROUTE.with(|r| r.set("memo"));
-        if words[2] >> 30 == 1 {
-            super::stamp_cbv::memo_hit();
+        if matches!(words[2] >> 30, 1 | 2) {
+            super::stamp_cbv::memo_hit(words[2] >> 30);
         }
         return stamp;
     }
     // A constant view the memo has not seen: the lean path (`stamp_cbv`), or the whole stamp below.
-    if words[2] >> 30 == 1 && let Some(stamp) = super::stamp_cbv::stamp(slot_addr, words, heap) {
+    if matches!(words[2] >> 30, 1 | 2) && let Some(stamp) = super::stamp_cbv::stamp(slot_addr, words, heap) {
         return stamp;
     }
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
@@ -306,6 +306,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let Some(view) = decoded else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
+    super::stamp_cbv::note_whole_placed(&view);
     let (target_host, mut byte_size, buf_stride) = match view {
         View::Constant(buf, size) => (Some(buf), size, super::stamp_view::cbv_stride()),
         View::Placed(unordered, res_words, desc) => {

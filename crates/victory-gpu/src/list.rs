@@ -29,6 +29,7 @@ mod rect_clear;
 mod stamp;
 mod stamp_cas;
 mod stamp_cbv;
+mod stamp_cbv_placed;
 pub(crate) mod stamp_memo;
 pub(crate) use stamp_memo::prefetch::line as prefetch_line;
 pub(crate) mod stamp_room;
