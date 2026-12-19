@@ -17,7 +17,7 @@ use super::coherence::{Cause, State, demotion, edges_changed, may_create, poison
 use super::device::{Buf, Seg, read_seg, segments, with_bytes};
 use super::plan::Plan;
 use super::{
-    C_BACKING_UPLOADS, C_BYTES_BACK, C_BYTES_UP, C_CREATED, C_DEMOTED, C_EDGE_CHECKS, C_FAILED, C_LOST, C_REFUSED, MIN_PAGES, NEXT_ID, PUBLISHED,
+    C_BACKING_UPLOADS, C_BYTES_BACK, C_SMALL_CREATED, C_SMALL_REFRESHES, C_BYTES_UP, C_CREATED, C_DEMOTED, C_EDGE_CHECKS, C_FAILED, C_LOST, C_REFUSED, MIN_PAGES, NEXT_ID, PUBLISHED,
     REG, budget, max_bytes, min_bytes, publish, register_counters, ripe,
 };
 use crate::phys::vram_host::{Mover, protect, unprotect};
@@ -88,7 +88,12 @@ fn refuse(why: Why) -> Result<(), Why> {
 
 pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     register_counters();
-    let plan = Plan::of(start, len, min_bytes(), max_bytes(), MIN_PAGES).map_err(Why::Plan)?;
+    let plan = if super::is_small_len(len) {
+        Plan::small(start, len, super::small_min(), super::small_max())
+    } else {
+        Plan::of(start, len, min_bytes(), max_bytes(), MIN_PAGES)
+    }
+    .map_err(Why::Plan)?;
     {
         let reg = REG.lock();
         let banned = reg.banned.iter().any(|&(s, e)| s < plan.end && plan.start < e);
@@ -97,7 +102,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
         if !may_create(true, banned, overlaps) {
             return refuse(if banned { Why::Banned } else { Why::Overlap });
         }
-        if reg.bytes + len > budget() {
+        if reg.bytes + len > budget() || (plan.is_small() && reg.by_id.values().filter(|s| s.plan.is_small()).count() >= super::small_cap()) {
             return refuse(Why::Budget);
         }
     }
@@ -126,14 +131,16 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     // Tiles off the range, so a tile never answers a stamp before the shadow's window does.
     crate::phys::vram_tiles::demote_overlapping(plan.start, plan.len());
     let (lo, n) = plan.interior();
-    if let Err(e) = protect(&[(lo, n)]) {
+    if n > 0 && let Err(e) = protect(&[(lo, n)]) {
         *gate = State::Gone;
         forget(&sh);
         return Err(Why::Device(e));
     }
     Mover.wait_gpu();
     if let Err(e) = fill(&sh) {
-        unprotect(&[(lo, n)]);
+        if n > 0 {
+            unprotect(&[(lo, n)]);
+        }
         *gate = State::Gone;
         forget(&sh);
         C_FAILED.fetch_add(1, Relaxed);
@@ -148,6 +155,9 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
         crate::resource::devmem_retract(start, len, true);
     }
     C_CREATED.fetch_add(1, Relaxed);
+    if plan.is_small() {
+        C_SMALL_CREATED.fetch_add(1, Relaxed);
+    }
     let n_created = C_CREATED.load(Relaxed);
     if n_created <= 32 {
         tracing::info!(
@@ -175,11 +185,16 @@ fn fill(sh: &Shadow) -> Result<(), String> {
         }
     }
     let mut edges = Vec::new();
-    for (at, n) in sh.plan.edges() {
-        let off = at - sh.plan.start;
-        let poison = poison_bytes(n as usize);
-        write_host(&sh.segs, off, &poison).ok_or("poison")?;
-        edges.push((off, poison));
+    if sh.plan.is_small() {
+        // Nothing is poisoned: the host bytes stay readable and are the baseline of the tick's compare.
+        edges.push((0, read_host(&sh.segs, 0, sh.plan.len()).ok_or("host bytes")?));
+    } else {
+        for (at, n) in sh.plan.edges() {
+            let off = at - sh.plan.start;
+            let poison = poison_bytes(n as usize);
+            write_host(&sh.segs, off, &poison).ok_or("poison")?;
+            edges.push((off, poison));
+        }
     }
     *sh.edges.lock() = edges;
     Ok(())
@@ -218,14 +233,17 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
         }
     }
     let (lo, n) = plan.interior();
-    unprotect(&[(lo, n)]);
+    if n > 0 {
+        unprotect(&[(lo, n)]);
+    }
+    let ban = d.ban || (plan.is_small() && cause == Cause::Straddle && straddled_twice(plan.start));
     {
         let mut reg = REG.lock();
         if reg.by_id.remove(&sh.id).is_some() {
             reg.bytes -= plan.len();
             publish(PUBLISHED.load().without(sh.id));
         }
-        if d.ban {
+        if ban {
             reg.banned.push((plan.start, plan.end));
         }
     }
@@ -273,6 +291,8 @@ fn read_back(sh: &Shadow, keep_cpu_edges: bool) -> Result<(), String> {
 // ---- the tick: edges and dead backings ----
 
 fn tick() {
+    static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n_tick = TICKS.fetch_add(1, Relaxed);
     let all: Vec<Arc<Shadow>> = REG.lock().by_id.values().cloned().collect();
     for sh in all {
         if sh.keep.iter().any(|k| k.strong_count() == 0) {
@@ -284,6 +304,9 @@ fn tick() {
             continue;
         }
         let changed = edges_differ(&sh);
+        if !changed && sh.plan.is_small() && n_tick % super::small_refresh_ticks() == 0 {
+            refresh_small(&sh);
+        }
         drop(gate);
         C_EDGE_CHECKS.fetch_add(1, Relaxed);
         if changed {
@@ -381,4 +404,29 @@ pub(super) fn log_fault(sh: &Shadow, addr: u64, f: Fault, ours: bool) {
         stack = crate::phys::vram_fault::stack_frames(f.rsp),
         "VICTORY_VRAM_SHADOW: the CPU touched a shadowed range"
     );
+}
+
+// ---- small shadows ----
+
+/// The shadow's bytes into the host copy, which becomes the new baseline (the gate is held, the CPU has not
+/// stored into the range since the last compare). A CPU read of the range sees these bytes: stale by at most
+/// `VICTORY_VRAM_SHADOW_SMALL_REFRESH` ticks, never poison. The GPU may be writing the shadow meanwhile: the
+/// copy is then a mix of two dispatches, which a CPU read of GPU scratch cannot tell from a race of its own.
+fn refresh_small(sh: &Shadow) {
+    let mut bytes = vec![0u8; sh.plan.len() as usize];
+    if sh.buf.read(0, &mut bytes).is_err() || write_host(&sh.segs, 0, &bytes).is_none() {
+        return;
+    }
+    C_SMALL_REFRESHES.fetch_add(1, Relaxed);
+    *sh.edges.lock() = vec![(0, bytes)];
+}
+
+/// A small shadow starting at `start` went home because a view straddled it: the second time, the range is
+/// banned (a 64 KiB view over a constants page would otherwise recreate it, with a GPU idle wait, forever).
+fn straddled_twice(start: u64) -> bool {
+    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, u32>>> = std::sync::LazyLock::new(Default::default);
+    let mut m = SEEN.lock();
+    let n = m.entry(start).or_insert(0);
+    *n += 1;
+    *n >= 2
 }

@@ -22,6 +22,16 @@
 //! *read* of an edge byte returns the poison and is not seen: the one hole, counted by nothing. Creation
 //! needs the GPU idle (`Mover::wait_gpu`), the range physical pages, no tile and no texture on it.
 //!
+//! **Small ranges** (`VICTORY_VRAM_SHADOW_SMALL=1`, off): a view of 1 KiB..32 KiB (`_SMALL_MIN`, `_SMALL_MAX_KIB`) has no
+//! whole 4 KiB page to trap, and its page is the CPU's constants arena (`fa264909` 3072 B UAV: 4.1 of its 4.2 ms;
+//! `CS_Primary_GatherCopy` 2.5-3.5 KiB UAVs). Nothing is trapped and nothing is poisoned: the host bytes are the
+//! baseline of the once-a-tick compare (a CPU store sends the shadow home, CPU bytes kept, range banned) and the
+//! tick copies the shadow into the host every `_SMALL_REFRESH` (4) ticks, so a CPU or telemetry read sees data at
+//! most ~1 s old, never poison. Known holes, both on GPU scratch the CPU does not touch: a CPU store of the value
+//! the host already holds since the last refresh is invisible, and a store racing the refresh is lost.
+//! `_SMALL_KERNELS=hash,..` restricts which programs propose ranges, `_SMALL_CAP` (64) the live count. A view
+//! straddling a small shadow sends it home; the second time bans it.
+//!
 //! Counters `vram_shadow.*`. Knobs: `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (256), `_BUDGET_MIB` (1024),
 //! `_MIN_HITS` (2), `_DELAY_MS` (1500).
 
@@ -34,6 +44,8 @@ mod table;
 mod model;
 #[cfg(test)]
 mod tests_model;
+#[cfg(test)]
+mod tests_small;
 #[cfg(test)]
 mod tests_window;
 
@@ -106,6 +118,64 @@ fn delay_ms() -> u64 {
 /// Whole pages a range needs to be worth trapping.
 const MIN_PAGES: u64 = 4;
 
+// ---- small ranges (`VICTORY_VRAM_SHADOW_SMALL=1`) ----
+//
+// `fa264909`'s 3072-byte UAV and `CS_Primary_GatherCopy`'s 2.5-3.5 KiB UAVs lie inside one 64 KiB page of
+// CPU-written constants: no tile (the page cools), no whole 4 KiB page to trap, so the range was host
+// memory and every atomic crossed PCIe (g14_real: that one UAV alone costs 4.1 of fa264909's 4.2 ms).
+
+/// Whether ranges below the trapped-page minimum may get a shadow (default off; needs `VICTORY_VRAM_SHADOW=1`).
+/// Nothing is trapped: the host copy is the baseline of a once-a-tick compare (a CPU store sends the shadow
+/// home) and is refreshed from the shadow every `VICTORY_VRAM_SHADOW_SMALL_REFRESH` ticks, so a CPU read
+/// sees bytes at most that stale, not poison.
+pub(super) fn small_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn small_min() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_SMALL_MIN", 1024))
+}
+
+pub(super) fn small_max() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_SMALL_MAX_KIB", 32) << 10)
+}
+
+/// Most small shadows alive at once.
+pub(super) fn small_cap() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_SMALL_CAP", 64) as usize)
+}
+
+/// Ticks (250 ms each) between refreshes of a small shadow's host copy.
+pub(super) fn small_refresh_ticks() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_SMALL_REFRESH", 4).max(1))
+}
+
+/// `VICTORY_VRAM_SHADOW_SMALL_KERNELS=hash,hash`: only dispatches of these compute programs (hash prefixes)
+/// propose small ranges; empty = every program.
+fn small_kernels() -> &'static [String] {
+    static V: OnceLock<Vec<String>> = OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_SHADOW_SMALL_KERNELS")
+            .map(|s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `hash` passes a kernel filter.
+fn kernel_allowed(filter: &[String], hash: &str) -> bool {
+    filter.is_empty() || filter.iter().any(|p| hash.starts_with(p.as_str()))
+}
+
+/// Whether a range of `len` bytes is proposed as a small shadow.
+fn is_small_len(len: u64) -> bool {
+    small_enabled() && len >= small_min() && len <= small_max() && len < min_bytes()
+}
+
 /// The live shadows by id, the ranges that may not be shadowed again, and the bytes held.
 #[derive(Default)]
 struct Reg {
@@ -139,6 +209,8 @@ static C_FAULTS_OURS: AtomicU64 = AtomicU64::new(0);
 static C_EDGE_CHECKS: AtomicU64 = AtomicU64::new(0);
 static C_BACKING_UPLOADS: AtomicU64 = AtomicU64::new(0);
 static C_LOST: AtomicU64 = AtomicU64::new(0);
+static C_SMALL_CREATED: AtomicU64 = AtomicU64::new(0);
+static C_SMALL_REFRESHES: AtomicU64 = AtomicU64::new(0);
 
 fn counts(out: &mut Vec<(String, u64)>) {
     let reg = REG.lock();
@@ -158,6 +230,8 @@ fn counts(out: &mut Vec<(String, u64)>) {
         ("edge_checks", &C_EDGE_CHECKS),
         ("backing_uploads", &C_BACKING_UPLOADS),
         ("lost", &C_LOST),
+        ("small_created", &C_SMALL_CREATED),
+        ("small_refreshes", &C_SMALL_REFRESHES),
     ] {
         out.push((format!("vram_shadow.{n}"), v.load(Relaxed)));
     }
@@ -180,12 +254,24 @@ thread_local! {
 }
 
 /// A dispatch's UAV buffer extents `(address, bytes)` (`taint::on_dispatch`).
-pub(crate) fn note_ranges(ranges: &[(u64, u64)]) {
+pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
     if !enabled() {
         return;
     }
+    let mut kernel_ok = None;
     for &(start, len) in ranges {
-        if len < min_bytes() || len > max_bytes() || start < 0x10000 {
+        if start < 0x10000 || len > max_bytes() {
+            continue;
+        }
+        if is_small_len(len) {
+            let ok = *kernel_ok.get_or_insert_with(|| {
+                let filter = small_kernels();
+                filter.is_empty() || crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
+            });
+            if !ok {
+                continue;
+            }
+        } else if len < min_bytes() {
             continue;
         }
         let fresh = SEEN.with(|s| {
@@ -228,6 +314,11 @@ fn ripe() -> Vec<(u64, u64)> {
 /// of an edge granule would answer the view's edge bytes before the shadow's window does).
 pub(crate) fn keep_off_tiles(va: u64) -> bool {
     LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_granule(va / GRANULE, GRANULE)
+}
+
+/// Whether a live shadow serves every byte of `[start, start + len)` (the placement census: VRAM).
+pub(crate) fn serves(start: u64, len: u64) -> bool {
+    LIVE.load(Relaxed) != 0 && PUBLISHED.load().cover(start, len).0 == Cover::Inside
 }
 
 /// A view or root `[start, start + len)` is about to be resolved (`keep_whole`): one that has bytes both

@@ -77,6 +77,16 @@ impl World {
     /// Creates a shadow over `[start, start+len)`. `force`: skip the idle check (the hazard test).
     pub(super) fn create(&mut self, start: u64, len: u64, force: bool) -> bool {
         let Ok(plan) = Plan::of(start, len, 4096, N as u64, 1) else { return false };
+        self.create_plan(plan, force)
+    }
+
+    /// A small shadow (`VICTORY_VRAM_SHADOW_SMALL`): nothing trapped, the host bytes are the baseline.
+    pub(super) fn create_small(&mut self, start: u64, len: u64) -> bool {
+        let Ok(plan) = Plan::small(start, len, 1024, N as u64) else { return false };
+        self.create_plan(plan, false)
+    }
+
+    fn create_plan(&mut self, plan: Plan, force: bool) -> bool {
         let banned = self.banned.iter().any(|&(s, e)| s < plan.end && plan.start < e);
         if !(force || may_create(self.queue.is_empty(), banned, self.sh.is_some())) {
             return false;
@@ -85,15 +95,18 @@ impl World {
         let dev = self.host[off(plan.start)..off(plan.end)].to_vec();
         // The edge bytes are the shadow's now: the host copy is poisoned, so a CPU store of any value
         // (a memset of zeros over zeros included) differs from it at the next check.
-        let edges = plan
-            .edges()
-            .iter()
-            .map(|&(s, l)| {
-                let poison = poison_bytes(l as usize);
-                self.host[off(s)..off(s) + l as usize].copy_from_slice(&poison);
-                ((s - plan.start) as usize, poison)
-            })
-            .collect();
+        let edges = if plan.is_small() {
+            vec![(0, self.host[off(plan.start)..off(plan.end)].to_vec())]
+        } else {
+            plan.edges()
+                .iter()
+                .map(|&(s, l)| {
+                    let poison = poison_bytes(l as usize);
+                    self.host[off(s)..off(s) + l as usize].copy_from_slice(&poison);
+                    ((s - plan.start) as usize, poison)
+                })
+                .collect()
+        };
         self.sh = Some(Sh { plan, generation: self.generation, state: State::Live, dev, edges });
         true
     }
@@ -135,7 +148,7 @@ impl World {
     }
 
     fn touches_trap(&self, address: u64, len: usize) -> bool {
-        self.sh.as_ref().is_some_and(|s| s.state == State::Live && s.plan.lo < address + len as u64 && address < s.plan.hi)
+        self.sh.as_ref().is_some_and(|s| s.state == State::Live && s.plan.lo < s.plan.hi && s.plan.lo < address + len as u64 && address < s.plan.hi)
     }
 
     /// A CPU store (the title's, after its own fence: the GPU work recorded so far has run).
@@ -189,6 +202,14 @@ impl World {
                 baseline.copy_from_slice(&self.host[base + *o..base + *o + n]);
             }
         }
+    }
+
+    /// The tick's refresh of a small shadow: the shadow's bytes into the host copy, which is the new baseline.
+    pub(super) fn refresh(&mut self) {
+        let Some(s) = self.sh.as_mut().filter(|s| s.state == State::Live && s.plan.is_small()) else { return };
+        let at = off(s.plan.start);
+        self.host[at..at + s.dev.len()].copy_from_slice(&s.dev);
+        s.edges = vec![(0, s.dev.clone())];
     }
 
     /// The once-a-second edge check.

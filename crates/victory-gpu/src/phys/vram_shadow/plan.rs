@@ -54,6 +54,24 @@ impl Plan {
         Ok(Plan { start, end, lo, hi })
     }
 
+    /// The plan of a small range (`VICTORY_VRAM_SHADOW_SMALL`): no whole page to trap, every byte is an edge.
+    /// `lo == hi == start`: an empty interior, so nothing is protected and `traps` is never true.
+    pub(super) fn small(start: u64, len: u64, min: u64, max: u64) -> Result<Plan, Refuse> {
+        let end = start.checked_add(len).ok_or(Refuse::Wraps)?;
+        if len < min || len == 0 {
+            return Err(Refuse::TooSmall);
+        }
+        if len > max {
+            return Err(Refuse::TooBig);
+        }
+        Ok(Plan { start, end, lo: start, hi: start })
+    }
+
+    /// Whether the plan has no trapped page (built by [`Plan::small`]).
+    pub(super) fn is_small(&self) -> bool {
+        self.lo == self.hi
+    }
+
     pub(super) fn len(&self) -> u64 {
         self.end - self.start
     }
@@ -140,6 +158,24 @@ mod tests {
         assert!(Plan::of(0x1800, 0x2000, 4096, MIB, 1).is_ok());
         assert_eq!(Plan::of(u64::MAX - 8, 100, 4, MIB, 1), Err(Refuse::Wraps));
     }
+
+    #[test]
+    fn a_small_plan_has_no_trapped_page_and_one_edge_over_the_whole_range() {
+        // The 3072-byte UAV of `fa264909` inside a 64 KiB page of CPU-written constants.
+        let p = Plan::small(0xf34d53f150, 3072, 1024, 32 << 10).unwrap();
+        assert!(p.is_small());
+        assert_eq!(p.interior().1, 0);
+        assert_eq!(p.edges(), vec![(0xf34d53f150, 3072)]);
+        assert!(!p.traps(p.start) && !p.traps(p.start + 100) && !p.traps(p.end - 1));
+        assert_eq!(p.cover(p.start, 4), Cover::Inside);
+        assert_eq!(p.cover(p.start - 1, 2), Cover::Straddles);
+        assert!(!Plan::of(0x10500, 0x4000, 4096, MIB, 1).unwrap().is_small());
+        assert_eq!(Plan::small(0, 512, 1024, 4096), Err(Refuse::TooSmall));
+        assert_eq!(Plan::small(0, 0, 0, 4096), Err(Refuse::TooSmall));
+        assert_eq!(Plan::small(0, 8192, 1024, 4096), Err(Refuse::TooBig));
+        assert_eq!(Plan::small(u64::MAX - 8, 100, 4, MIB), Err(Refuse::Wraps));
+    }
+
 
     #[test]
     fn cover_is_exact_at_every_byte_of_both_ends() {
