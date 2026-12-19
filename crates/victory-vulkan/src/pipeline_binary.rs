@@ -153,6 +153,9 @@ fn identity_extensions(device: &Device) -> crate::device::Extensions {
     if std::env::var_os("VICTORY_STORE_ID_PRESENT").is_none_or(|v| v != "1") {
         e.swapchain = false;
         e.full_screen_exclusive = false;
+        // On only when the run wants a sparse queue (`VICTORY_VRAM_TILES`): the warm (no tiles)
+        // filled `18f2..` and a tiles load opened `8677..` (`w100-ab`, 760 first-bind compiles).
+        e.sparse_strict = false;
     }
     e
 }
