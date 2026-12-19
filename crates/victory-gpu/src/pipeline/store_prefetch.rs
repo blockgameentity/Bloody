@@ -97,6 +97,21 @@ static NO_CONTAINER: AtomicU64 = AtomicU64::new(0);
 static FRONT: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicU64 = AtomicU64::new(0);
 static MS: AtomicU64 = AtomicU64::new(0);
+/// CPU time (ms) of every prefetch thread, added as each ends: the job's whole cost, to read beside the
+/// `store-prefetch` row of `perf cpu` (w92 showed that row at 52 % of a core in the steady window, 40 s
+/// after this job logged "finished").
+static CPU_MS: AtomicU64 = AtomicU64::new(0);
+/// 1 once the coordinator thread has returned from `run` (its stack is gone from then on).
+static EXITED: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the CPU time of the thread that holds it to `CPU_MS` when that thread ends.
+struct CpuClock;
+
+impl Drop for CpuClock {
+    fn drop(&mut self) {
+        CPU_MS.fetch_add(crate::host_os::thread_cpu_us() / 1000, Relaxed);
+    }
+}
 
 /// A bind went to the front of the queue because its parts were made.
 pub(super) fn note_front() {
@@ -115,6 +130,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("front", &FRONT),
         ("stopped", &STOPPED),
         ("ms", &MS),
+        ("cpu_ms", &CPU_MS),
+        ("coordinator_exited", &EXITED),
     ] {
         out.push((format!("store_prefetch.{name}"), cell.load(Relaxed)));
     }
@@ -201,8 +218,10 @@ fn containers(wanted: &HashSet<String>, archive: &std::path::Path, threads: usiz
     let next = AtomicUsize::new(0);
     let more = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for _ in 0..threads.max(1) {
-            s.spawn(|| {
+        for n in 0..threads.max(1) {
+            let scan = std::thread::Builder::new().name(format!("store-scan-{n}"));
+            let _ = scan.spawn_scoped(s, || {
+                let _clock = CpuClock;
                 crate::host_os::idle_priority();
                 while let Some(source) = sources.get(next.fetch_add(1, Relaxed)) {
                     let Some(bytes) = source.bytes() else { continue };
@@ -228,7 +247,12 @@ pub(super) fn start(archive: PathBuf) {
     }
     STARTED.call_once(|| {
         crate::counters::register_provider(fields);
-        let _ = std::thread::Builder::new().name("store-prefetch".into()).spawn(move || run(&archive));
+        let _ = std::thread::Builder::new().name("store-prefetch".into()).spawn(move || {
+            let _clock = CpuClock;
+            run(&archive);
+            // The coordinator is done: a thread still named `store-prefetch` after this is not it.
+            EXITED.store(1, Relaxed);
+        });
     });
 }
 
@@ -289,7 +313,8 @@ fn run(archive: &std::path::Path) {
     std::thread::scope(|s| {
         for n in 0..threads {
             let (entries, containers, next) = (&entries, &containers, &next);
-            let _ = std::thread::Builder::new().name(format!("store-prefetch-{n}")).spawn_scoped(s, move || {
+            let _ = std::thread::Builder::new().name(format!("store-pf-{n}")).spawn_scoped(s, move || {
+                let _clock = CpuClock;
                 if idle {
                     crate::host_os::idle_priority();
                 }

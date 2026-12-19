@@ -46,7 +46,7 @@ use parking_lot::RwLock;
 /// The chunk an import covers at most.
 pub(crate) const CHUNK: u64 = 256 << 20;
 
-pub use crate::phys_run::{PhysRun, RunLookup, set_title_memory_runs};
+pub use crate::phys_run::{NextRunLookup, PhysRun, RunLookup, set_title_memory_next_run, set_title_memory_runs};
 pub(crate) use crate::phys_run::{LOOKUP, run_at};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

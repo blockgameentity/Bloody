@@ -47,6 +47,7 @@ fn books_lock() -> &'static parking_lot::RwLock<Books> {
     BOOKS.get_or_init(|| {
         victory_gpu::counters::register_provider(census);
         victory_gpu::set_title_memory_runs(run_lookup);
+        victory_gpu::set_title_memory_next_run(next_run_lookup);
         victory_gpu::set_title_memory_views(views_lookup);
         victory_gpu::set_title_memory_backing_views(backing_views_lookup);
         // The fault hook of `VICTORY_DEVMEM`: Linux registers it here; Windows has its own
@@ -132,6 +133,13 @@ fn page_ranges(mut addrs: Vec<usize>) -> Vec<(u64, u64)> {
 /// The GPU side's question: which pages does this title address show?
 pub(super) fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
     books_read().run_at(address as usize)
+}
+
+/// The GPU side asks where the next run starts after a hole, so its walk crosses the hole in one
+/// ask (`victory-gpu`'s `vram_tiles_walk`): the first view starting after `address`.
+fn next_run_lookup(address: u64) -> Option<u64> {
+    let after = (address as usize).checked_add(1)?;
+    books_read().views.range(after..).next().map(|(&start, _)| start as u64)
 }
 
 fn key(slice: &PageSlice) -> (usize, usize) {

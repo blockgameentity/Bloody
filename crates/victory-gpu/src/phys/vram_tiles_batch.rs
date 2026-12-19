@@ -63,18 +63,22 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         if !geom.contains_range(at, GRANULE) {
             break;
         }
-        let Some(run) = super::super::run_at(at).filter(|r| {
-            r.fd >= 0 && r.va.saturating_add(r.len) >= at + GRANULE
-        }) else {
-            // A coalesced worker request may contain a speculative import
-            // window followed by an independently requested, mapped view.
-            // Don't cool down that view without visiting it after a hole.
-            if !super::promote::enabled() {
-                break;
+        let found = super::super::run_at(at);
+        let run = match found {
+            Some(r) if r.fd >= 0 && r.va.saturating_add(r.len) >= at + GRANULE => r,
+            other => {
+                // A coalesced worker request may contain a speculative import
+                // window followed by an independently requested, mapped view.
+                // Don't cool down that view without visiting it after a hole.
+                if !super::promote::enabled() {
+                    break;
+                }
+                can_cache = false;
+                // A hole, or a run we cannot serve: cross it in one ask (`vram_tiles_walk`).
+                let run_end = other.map(|r| r.va.saturating_add(r.len));
+                at = super::walk::resume_in_books(at, run_end, end_page);
+                continue;
             }
-            can_cache = false;
-            at += GRANULE;
-            continue;
         };
         let run_end = run.va.saturating_add(run.len) & !(GRANULE - 1);
         let batch_end = end_page

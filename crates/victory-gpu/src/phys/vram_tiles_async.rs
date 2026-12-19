@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -34,8 +34,13 @@ const DONE_MOST: usize = 1 << 16;
 struct Queue {
     /// `start -> end` waiting for the worker: disjoint and never touching.
     pending: BTreeMap<u64, u64>,
-    /// `start -> (end, processed at)` taken by the worker, disjoint; `None` = in flight.
+    /// `start -> (end, processed at)` taken by the worker, disjoint; `None` = in flight. A range
+    /// that promoted nothing again carries a `processed at` in the future (`backoff`), so
+    /// `live` keeps it quiet for longer than `RETRY_AFTER`.
     held: BTreeMap<u64, (u64, Option<Instant>)>,
+    /// `start -> (end, strikes)`: ranges whose last walks promoted nothing, disjoint; strikes =
+    /// consecutive fruitless walks (see `backoff`).
+    strikes: BTreeMap<u64, (u64, u8)>,
 }
 
 /// What one request did to the queue.
@@ -63,13 +68,24 @@ fn live(processed: Option<Instant>, now: Instant) -> bool {
 impl Queue {
     /// Queues the pages of the request that are not queued, in flight or cooling down.
     fn push(&mut self, address: u64, span: u64, now: Instant) -> Asked {
+        self.push_quiet(address, span, now).0
+    }
+
+    /// [`Self::push`], and until when asking again for these bytes is pointless: the earliest end
+    /// of the cooldowns that answered for them (`now + RETRY_AFTER` for anything queued or in
+    /// flight). A caller that skips the queue lock until then loses nothing.
+    fn push_quiet(&mut self, address: u64, span: u64, now: Instant) -> (Asked, Instant) {
         let (mut at, end) = pages(address, span);
         let mut asked = Asked::default();
+        let base = now + RETRY_AFTER;
+        let mut quiet: Option<Instant> = None;
+        let mut note = |t: Instant| quiet = Some(quiet.map_or(t, |q| q.min(t)));
         while at < end {
             if let Some((_, &(held_end, t))) = self.held.range(..=at).next_back()
                 && held_end > at
                 && live(t, now)
             {
+                note(t.map_or(base, |t| t + RETRY_AFTER));
                 at = held_end;
                 continue;
             }
@@ -82,9 +98,10 @@ impl Queue {
                 Some(added) => asked.added |= added,
                 None => asked.dropped = true,
             }
+            note(base);
             at = next;
         }
-        asked
+        (asked, quiet.unwrap_or(base))
     }
 
     /// Adds `[lo, hi)` to `pending`, joining ranges it overlaps or touches (never across a gap).
@@ -124,10 +141,12 @@ impl Queue {
         let mut batch = Vec::new();
         for (lo, hi) in std::mem::take(&mut self.pending) {
             self.forget(lo, hi);
-            self.held.insert(lo, (hi, None));
             let mut at = lo;
             while at < hi {
                 let len = (hi - at).min(super::MAX_ENSURE_SPAN);
+                // One held entry per piece: `finish` keys on the piece's start (a queued range of
+                // several pieces used to leave its later pieces in flight for good).
+                self.held.insert(at, (at + len, None));
                 batch.push((at, len));
                 at += len;
             }
@@ -157,15 +176,90 @@ impl Queue {
 
     /// Starts the cooldown of a processed batch.
     fn finish(&mut self, batch: &[(u64, u64)], now: Instant) {
-        for &(address, _) in batch {
+        self.finish_with(batch, &[], now, Duration::ZERO);
+    }
+
+    /// [`Self::finish`], with `fruitless[i]` = the walk of `batch[i]` promoted nothing (a missing
+    /// entry counts as fruitful). A fruitless piece waits `RETRY_AFTER << strikes` before it is
+    /// asked again (`cap` at most), the strikes being its consecutive fruitless walks; a fruitful
+    /// one starts over at `RETRY_AFTER`. `cap == 0` = no backoff.
+    fn finish_with(&mut self, batch: &[(u64, u64)], fruitless: &[bool], now: Instant, cap: Duration) {
+        for (i, &(address, span)) in batch.iter().enumerate() {
+            let mut at = now;
+            if cap > RETRY_AFTER {
+                let hi = address.saturating_add(span);
+                let strikes = if fruitless.get(i).copied().unwrap_or(false) {
+                    self.strikes_in(address, hi).saturating_add(1)
+                } else {
+                    0
+                };
+                self.set_strikes(address, hi, strikes);
+                at += backoff(strikes, cap).saturating_sub(RETRY_AFTER);
+            }
             if let Some(v) = self.held.get_mut(&address) {
-                v.1 = Some(now);
+                v.1 = Some(at);
             }
         }
         if self.held.len() >= DONE_MOST {
             self.held.retain(|_, v| live(v.1, now));
         }
+        if self.strikes.len() >= DONE_MOST {
+            self.strikes.clear();
+        }
     }
+
+    /// The most consecutive fruitless walks any range overlapping `[lo, hi)` has.
+    fn strikes_in(&self, lo: u64, hi: u64) -> u8 {
+        let hit = self.strikes.range(..hi).rev().take_while(|(_, v)| v.0 > lo);
+        hit.map(|(_, v)| v.1).max().unwrap_or(0)
+    }
+
+    /// Records `strikes` for `[lo, hi)` (0 forgets it), cutting what it overlaps.
+    fn set_strikes(&mut self, lo: u64, hi: u64, strikes: u8) {
+        let cut: Vec<_> = self
+            .strikes
+            .range(..hi)
+            .rev()
+            .take_while(|(_, v)| v.0 > lo)
+            .map(|(&start, &v)| (start, v))
+            .collect();
+        for (start, (end, s)) in cut {
+            self.strikes.remove(&start);
+            if start < lo {
+                self.strikes.insert(start, (lo, s));
+            }
+            if end > hi {
+                self.strikes.insert(hi, (end, s));
+            }
+        }
+        if strikes > 0 {
+            self.strikes.insert(lo, (hi, strikes));
+        }
+    }
+}
+
+/// How long a range that promoted nothing `strikes` times in a row stays quiet: `RETRY_AFTER`,
+/// doubling per further strike, up to `cap`.
+fn backoff(strikes: u8, cap: Duration) -> Duration {
+    let shift = u32::from(strikes.saturating_sub(1)).min(16);
+    (RETRY_AFTER * (1u32 << shift)).min(cap.max(RETRY_AFTER))
+}
+
+/// Longest quiet time of a range that promotes nothing (`VICTORY_VRAM_PROMOTE_BACKOFF_MAX_S`, default
+/// 8; `VICTORY_VRAM_PROMOTE_BACKOFF=0` = `RETRY_AFTER` always, as before). Asking again is a full
+/// walk of the range: w92 queued 7,030 ranges and only 69 drains promoted anything.
+fn backoff_cap() -> Duration {
+    static CAP: OnceLock<Duration> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if std::env::var("VICTORY_VRAM_PROMOTE_BACKOFF").is_ok_and(|v| v.trim() == "0") {
+            return Duration::ZERO;
+        }
+        let secs = std::env::var("VICTORY_VRAM_PROMOTE_BACKOFF_MAX_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(8);
+        Duration::from_secs(secs.max(2))
+    })
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -182,7 +276,8 @@ struct RecentEntry {
     lo: u64,
     hi: u64,
     epoch: u64,
-    at: Option<Instant>,
+    /// Asking for these bytes is pointless until then (`Queue::push_quiet`).
+    until: Option<Instant>,
 }
 
 struct RecentRing {
@@ -193,7 +288,7 @@ struct RecentRing {
 impl RecentRing {
     const fn new() -> Self {
         Self {
-            entries: [RecentEntry { lo: 0, hi: 0, epoch: 0, at: None }; RECENT_SLOTS],
+            entries: [RecentEntry { lo: 0, hi: 0, epoch: 0, until: None }; RECENT_SLOTS],
             next: 0,
         }
     }
@@ -216,33 +311,32 @@ pub(super) fn request(address: u64, span: u64) {
     let now = Instant::now();
     let hit = RECENT.with(|r| {
         let r = r.borrow();
-        r.entries.iter().any(|e| {
-            e.epoch == epoch
-                && lo >= e.lo
-                && hi <= e.hi
-                && e.at.is_some_and(|t| now.saturating_duration_since(t) < RETRY_AFTER)
-        })
+        r.entries
+            .iter()
+            .any(|e| e.epoch == epoch && lo >= e.lo && hi <= e.hi && e.until.is_some_and(|t| now < t))
     });
     if hit {
+        stats::RING_HITS.fetch_add(1, Relaxed);
         return;
     }
-    let asked = QUEUE
+    let (asked, quiet) = QUEUE
         .lock()
         .get_or_insert_with(Queue::default)
-        .push(address, span, now);
+        .push_quiet(address, span, now);
     if asked.dropped {
         DROPPED.fetch_add(1, Relaxed);
     }
-    // Remember even already-queued/cooling ranges so this thread skips QUEUE.lock() until RETRY_AFTER.
+    // Remember even already-queued/cooling ranges so this thread skips QUEUE.lock() until `quiet`.
     if !asked.dropped {
         RECENT.with(|r| {
             let mut r = r.borrow_mut();
             let idx = r.next % RECENT_SLOTS;
-            r.entries[idx] = RecentEntry { lo, hi, epoch, at: Some(now) };
+            r.entries[idx] = RecentEntry { lo, hi, epoch, until: Some(quiet) };
             r.next = r.next.wrapping_add(1);
         });
     }
     if !asked.added {
+        stats::COVERED.fetch_add(1, Relaxed);
         return;
     }
     REQUESTED.fetch_add(1, Relaxed);
@@ -263,24 +357,41 @@ fn worker() {
             }
             q.as_mut().map(Queue::take).unwrap_or_default()
         };
+        let drain = stats::Drain::begin();
         let mut promoted = Vec::new();
+        let mut fruitless = Vec::with_capacity(batch.len());
         for &(address, span) in &batch {
             let before = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed);
+            let walk = stats::Drain::begin();
             super::batch::ensure_span(address, span);
-            if super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) != before {
+            walk.end(&stats::ENSURE_WALL_US, &stats::ENSURE_CPU_US);
+            let did = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) != before;
+            if did {
                 promoted.push((address, address.saturating_add(span)));
             }
+            fruitless.push(!did);
         }
+        stats::note_drain(batch.len(), promoted.len());
         QUEUE
             .lock()
             .get_or_insert_with(Queue::default)
-            .finish(&batch, Instant::now());
+            .finish_with(&batch, &fruitless, Instant::now(), backoff_cap());
         if !promoted.is_empty() {
             RETIRES.fetch_add(1, Relaxed);
+            let retire = stats::Drain::begin();
             crate::list::heap_roots::on_imports_retired(&promoted);
+            retire.end(&stats::RETIRE_WALL_US, &stats::RETIRE_CPU_US);
         }
+        drain.end(&stats::DRAIN_WALL_US, &stats::DRAIN_CPU_US);
     }
 }
+
+/// `vram_tiles.async.*` counters and the worker's own timers (wall and thread CPU, so a spin in
+/// a fence wait shows as CPU beside the wall time of the walk).
+#[path = "vram_tiles_async_stats.rs"]
+mod stats;
+
+pub(super) use stats::push as push_stats;
 
 #[cfg(test)]
 #[path = "vram_tiles_async_tests.rs"]
