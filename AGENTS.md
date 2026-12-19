@@ -318,7 +318,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   recovers) and *starved* (nothing handed over). Opt-in A/B: `VICTORY_RING_DEPTH=2` (banks, submission k waits for
   k-2) together with `VICTORY_FENCE_ASYNC=1` (Signal told when the GPU passed it); depth without async fences risks
   the title overwriting in-flight data (the likely end of the 2026-12-11 rotating-ring run).
-  **Update 2026-12-19:** depth 3 with honest fences and held writes is the default (`overlap.rs`; `VICTORY_QUEUE_OVERLAP=<n>` up to 8,
+  **Update 2026-12-19 (w135):** depth 8 with honest fences and held writes is the default (`=3` = the previous default; w135 depth 8: 9.55 fps vs plain 7.75/8.50, GPU idle 35 -> 21 ms/frame; the w132 depth-8 collapse was a fault-path backlog stall, cut by `VICTORY_DEVMEM_BACKLOG_STALL_MS`, default 250). Before w135: depth 3 was the default (`overlap.rs`; `VICTORY_QUEUE_OVERLAP=<n>` up to 8,
   `=auto` grows 3 -> 8 while the ring runs the GPU dry); 6 and 8 ran clean live but only title-bound. The most a ring can give on
   w123 is 19 of 109 ms/frame (replay K=8 99, K=inf 90). Read `perf queue    ring:` (`ring.in_flight_*` counters) for the depth a
   run really had; the clock join over-reads title-bound runs. Details and the A/B: `docs/status/queue-inflight-2026-12-19.md`.
@@ -397,7 +397,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `table=0xf511de00`, `0xf54df340 + n * 0x20000` against heap `0xf4700000..0xf6d00000`, so every table slot took the *heap*
   path (`stamp_index::note_dev` + `heap_owners::note` per slot, shared by 13 threads) and `stamp_witness::record` refused it
   (`stamp_witness.record` 0 against 10.1M misses live: the witnesses never ran). No bench had its page inside the heap
-  range. `VICTORY_TABLE_TRANSIENT=1` (off; `list/heap_transient.rs`) marks the slots of every hooked table fill and gives
+  range. `VICTORY_TABLE_TRANSIENT` (default on since w135: table_stamp 93 -> 43 ms/frame, 8.62 fps vs plain 7.75/8.50, same picture; `=0` = old; `list/heap_transient.rs`) marks the slots of every hooked table fill and gives
   them the root-table path (coarse `UNINDEXED` note, witness, heap-scan jobs dropped); bench (tables inside the heap range):
   1 thread 182 -> 80 ns/slot warm, 245 -> 167 at 4 MiB cold, no gain at 48 MiB; 5 threads 745-977 -> 120-137 (x6-7).
   `VICTORY_TABLE_CENSUS=1` (diagnostic) counts distinct records and repeat tables a frame. 80 % of the run's whole-stamp

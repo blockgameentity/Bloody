@@ -49,7 +49,7 @@ pub(super) fn enabled() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_TRANSIENT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_TRANSIENT").is_none_or(|v| v != "0"))
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {

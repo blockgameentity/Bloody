@@ -1,4 +1,4 @@
-//! `VICTORY_QUEUE_OVERLAP=<n>|auto` (default 3; `=1` or `=0` rolls back to 1; `auto` grows from 3 to 8 while the ring runs the GPU dry):
+//! `VICTORY_QUEUE_OVERLAP=<n>|auto` (default 8 since w135; `=3` = the old default, `=1` or `=0` rolls back to 1; `auto` grows from 3 to 8 while the ring runs the GPU dry):
 //! the title's CPU work and the GPU overlap, because the queue keeps `n`
 //! submissions in flight instead of one.
 //!
@@ -21,12 +21,12 @@
 //! `VICTORY_RING_DEPTH=<n>` alone gets the same coupling (it was unsafe alone).
 //! When either or both are explicitly set, the highest of the set switches wins
 //! (clamped to `1..=MAX_DEPTH` = 8, so `VICTORY_QUEUE_OVERLAP=1` or `=0` rolls back to
-//! single-submission behaviour); when both are unset, default is `3`.
+//! single-submission behaviour); when both are unset, default is `8` (w135: depth 8 9.55 fps vs plain 7.75/8.50, GPU idle 35 -> 21 ms/frame; the w132 collapse was the fault-path backlog stall, cut by `VICTORY_DEVMEM_BACKLOG_STALL_MS`).
 
 use std::sync::OnceLock;
 
-/// Default queue overlap depth (3 banks in flight: CPU recording + GPU + driver).
-pub(crate) const DEFAULT_DEPTH: usize = 3;
+/// Default queue overlap depth (w135: 8 banks in flight; 3 before).
+pub(crate) const DEFAULT_DEPTH: usize = 8;
 
 /// The deepest ring a switch may ask for. The rings sized by it: the guard table's generations
 /// (`sanitize_publish::GENERATIONS` >= 8 per bank) and the retire margin (`remap::MARGIN` >= 32 per
@@ -104,7 +104,7 @@ mod tests {
     fn default_enables_three_bank_overlap_with_honest_fences() {
         let p = decide(None, None, None);
         assert_eq!((p.depth, p.fence_async, p.hold_writes), (DEFAULT_DEPTH, true, true));
-        assert_eq!(p.depth, 3);
+        assert_eq!(p.depth, 8);
     }
 
     #[test]
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(decide(Some(1), Some(4), None).depth, 4);
         assert_eq!(decide(Some(1), Some(6), None).depth, 6);
         assert_eq!(decide(Some(9), Some(2), None).depth, 8);
-        assert_eq!(decide(None, None, None).depth, 3, "the default is unchanged");
+        assert_eq!(decide(None, None, None).depth, DEFAULT_DEPTH, "the default is unchanged");
     }
 
     #[test]
