@@ -17,6 +17,7 @@ fn cost_dump() {
     unsafe { std::env::set_var("ARCHDIFF_HASH", &hashes) };
     for e in archive::compute(&data, "", 256) {
         let before = crate::emitter::finite::counts();
+        let facts_before = crate::emitter::legacy_facts::hits();
         if let Ok(p) = victory_shader::spill::build(&e.program) {
             let st = victory_shader::structure::structure_with(&p, crate::emitter::lane_exact_wanted(&e.program, &p));
             if let Ok(st) = &st {
@@ -60,6 +61,14 @@ fn cost_dump() {
                     legacy[0],
                     legacy[3],
                     legacy[2]
+                );
+                let facts_after = crate::emitter::legacy_facts::hits();
+                println!(
+                    "   legacy facts: same value {}, same magnitude {}, zero constant {}, fma add-zero {}",
+                    facts_after[0] - facts_before[0],
+                    facts_after[1] - facts_before[1],
+                    facts_after[2] - facts_before[2],
+                    facts_after[3] - facts_before[3]
                 );
                 if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
                     std::fs::write(format!("{dir}/{}.spv", e.hash), &t.spirv).unwrap();

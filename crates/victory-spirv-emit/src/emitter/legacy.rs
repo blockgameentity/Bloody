@@ -9,28 +9,42 @@ use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
 use super::finite::{self, Lift};
+use super::legacy_facts::{self, Relation, Rule};
 use super::trans::Glsl;
 use super::Emitter;
 use crate::Error;
 
 impl<'a> Emitter<'a> {
-    fn lift_for(&self, inst: &Inst, v: &Valu) -> (Lift, [u8; 2]) {
+    fn lift_for(&self, inst: &Inst, v: &Valu) -> (Lift, [u8; 2], Relation) {
         let (a, c) = (self.facts.operand(inst, v, 0), self.facts.operand(inst, v, 1));
         let lift = if finite::wide() {
             finite::lift_wide(a, c, same_source(inst, v))
         } else {
             finite::lift_of(a, c)
         };
-        (finite::assume(lift), [a, c])
+        let relation = if legacy_facts::enabled() { legacy_facts::relation(inst, v) } else { Relation::Apart };
+        // `x * x` is the DX9 product with nothing added: see `legacy_facts`.
+        let lift = if relation == Relation::Same && lift != Lift::Plain {
+            legacy_facts::hit(Rule::SameValue);
+            Lift::Plain
+        } else {
+            lift
+        };
+        (finite::assume(lift), [a, c], relation)
     }
 
     // Only operands that can flush to zero need a comparison. This also
-    // covers dynamic values proved nonzero, including infinity and NaN.
-    fn zero_factor(&mut self, b: &mut Builder, a: Id, c: Id, facts: [u8; 2]) -> Id {
+    // covers dynamic values proved nonzero, including infinity and NaN. Two reads of one value
+    // (`x * -x`) have one magnitude, so one comparison.
+    fn zero_factor(&mut self, b: &mut Builder, a: Id, c: Id, facts: [u8; 2], relation: Relation) -> Id {
         if facts[0] & finite::NZN != 0 {
             return self.flushed_zero(b, c);
         }
         if facts[1] & finite::NZN != 0 || a == c {
+            return self.flushed_zero(b, a);
+        }
+        if relation != Relation::Apart {
+            legacy_facts::hit(Rule::SameMagnitude);
             return self.flushed_zero(b, a);
         }
         let x = self.flushed_zero(b, a);
@@ -68,24 +82,44 @@ impl<'a> Emitter<'a> {
 
     /// `v_mul_legacy_f32` with the VOP3 output modifier and clamp.
     pub(super) fn legacy_mul(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
+        finite::count(0);
+        if self.zero_constant_side(v) {
+            let zero = b.constant_f32(0.0);
+            return self.output_modifier(b, zero, v);
+        }
         let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
         let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
-        finite::count(0);
-        let (lift, facts) = self.lift_for(inst, v);
-        let out = self.legacy_product(b, a, c, lift, facts);
+        let (lift, facts, relation) = self.lift_for(inst, v);
+        let out = self.legacy_product(b, a, c, lift, facts, relation);
         self.output_modifier(b, out, v)
     }
 
+    /// A constant factor the console reads as zero makes the product the constant `+0.0`.
+    fn zero_constant_side(&self, v: &Valu) -> bool {
+        let zero = legacy_facts::enabled() && (legacy_facts::zero_constant(v, 0) || legacy_facts::zero_constant(v, 1));
+        if zero {
+            legacy_facts::hit(Rule::ZeroConstant);
+        }
+        zero
+    }
+
     /// The DX9 product of `a` and `c` (`+0.0` when either is zero), by what `finite` proved.
-    fn legacy_product(&mut self, b: &mut Builder, a: Id, c: Id, lift: Lift, facts: [u8; 2]) -> Id {
+    fn legacy_product(&mut self, b: &mut Builder, a: Id, c: Id, lift: Lift, facts: [u8; 2], relation: Relation) -> Id {
         let f32_ = self.types.f32_;
         if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            let zero_prod = self.zero_factor(b, a, c, facts);
+            let zero_prod = self.zero_factor(b, a, c, facts, relation);
             let product = b.fmul(f32_, a, c);
             b.select(f32_, zero_prod, zero, product)
         } else {
             finite::count(1);
+            if lift == Lift::AddZero && legacy_facts::enabled() {
+                // One `fma` against `+0.0`: the product rounded once (an underflow to `-0.0` stays,
+                // as in the expansion), a zero factor giving `+0.0`; `fmul` + `fadd` were two.
+                legacy_facts::hit(Rule::FmaAddZero);
+                let zero = b.constant_f32(0.0);
+                return self.glsl(b, f32_, Glsl::Fma, &[a, c, zero]);
+            }
             let product = b.fmul(f32_, a, c);
             // The console rounds the product on its own: `fmul` is decorated
             // `NoContraction` by the builder, so no driver fuses it with an add.
@@ -97,16 +131,28 @@ impl<'a> Emitter<'a> {
     /// fused, `VICTORY_MAD_UNFUSED`); with `=0`, `a * c + d` fused, `0 + d` when a factor is zero.
     pub(super) fn legacy_mad(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let f32_ = self.types.f32_;
+        finite::count(2);
+        if self.zero_constant_side(v) {
+            // `0 + d`, as the expansion's `zero_sum`.
+            let zero = b.constant_f32(0.0);
+            let out = match v.src.get(2).copied() {
+                Some(third) => {
+                    let d = self.float_of(b, inst, third, Some(v), 2)?;
+                    b.fadd(f32_, zero, d)
+                }
+                None => zero,
+            };
+            return self.output_modifier(b, out, v);
+        }
         let a = self.float_of(b, inst, v.src[0], Some(v), 0)?;
         let c = self.float_of(b, inst, v.src[1], Some(v), 1)?;
         let d = match v.src.get(2).copied() {
             Some(third) => self.float_of(b, inst, third, Some(v), 2)?,
             None => b.constant_f32(0.0),
         };
-        finite::count(2);
-        let (lift, facts) = self.lift_for(inst, v);
+        let (lift, facts, relation) = self.lift_for(inst, v);
         if super::mad_unfused::enabled() {
-            let product = self.legacy_product(b, a, c, lift, facts);
+            let product = self.legacy_product(b, a, c, lift, facts, relation);
             if lift != Lift::No {
                 finite::count(3);
             }
@@ -115,7 +161,7 @@ impl<'a> Emitter<'a> {
         }
         let out = if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            let zero_prod = self.zero_factor(b, a, c, facts);
+            let zero_prod = self.zero_factor(b, a, c, facts, relation);
             let mad = self.glsl(b, f32_, Glsl::Fma, &[a, c, d]);
             let zero_sum = b.fadd(f32_, zero, d);
             b.select(f32_, zero_prod, zero_sum, mad)
