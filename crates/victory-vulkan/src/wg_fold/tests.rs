@@ -255,3 +255,18 @@ fn indirect_and_direct_guard_cover_each_group_once_even_at_wrap() {
         }
     }
 }
+
+/// `VICTORY_FOLD_SPV=<file.spv>` (a translated module from the SPIR-V cache): prints whether it folds to 64 threads
+/// directly and with the indirect guard, and why not. `eed314ce` (`CS_Primary_GatherCopy`, 8x4x1, indirect) is the
+/// case that asked: it names `SubgroupLocalInvocationId` / `LocalInvocationIndex` in its interface but never loads them.
+#[test]
+fn a_real_module_from_the_cache_folds_or_says_why() {
+    let Some(path) = std::env::var_os("VICTORY_FOLD_SPV") else { return };
+    let spirv = std::fs::read(&path).expect("VICTORY_FOLD_SPV");
+    for (what, r) in [("direct", fold(&spirv, 64)), ("indirect", fold_indirect(&spirv, 64))] {
+        match r {
+            Ok(f) => eprintln!("fold {what}: k={} local={:?} -> {:?} ({} -> {} bytes)", f.k, f.local, local_size(&f.spirv), spirv.len(), f.spirv.len()),
+            Err(why) => eprintln!("fold {what}: refused: {why}"),
+        }
+    }
+}

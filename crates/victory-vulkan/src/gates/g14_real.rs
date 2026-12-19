@@ -112,6 +112,26 @@ fn noise(seed: u32, n: usize) -> Vec<u8> {
     (0..n.div_ceil(4)).flat_map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x.to_le_bytes() }).take(n).collect()
 }
 
+/// What a view holds in the fixture. The dump has no data, so most views are xorshift noise, but a few words steer the
+/// kernel and noise there sends every lane out of range (`changed no output byte`). `eed314ce` reads (table 0 slot 20)
+/// the atlas tile size `s62` at `+0x588` of its 2044-byte constant buffer (16: 4096 tiles of 16x16 records fill the
+/// 6 MiB R8 views; 8 groups of 8x4 lanes per tile), and (table 1 slot 0) one `(dst tile, src tile)` pair per request,
+/// both below 4096: the copy writes tile `dst` of the UAV from tile `src`, so each request writes 256 records.
+pub(super) fn fill(spec: &Spec, view: &View, i: usize) -> Vec<u8> {
+    let mut data = noise(0x9E37_79B9 ^ (i as u32 + 1).wrapping_mul(0x85EB_CA6B), view.len as usize);
+    if spec.hash != "eed314cee7b7ecba" { return data; }
+    match (view.table, view.slot) {
+        (0, 20) => { data.fill(0); data[0x588..0x58c].copy_from_slice(&16u32.to_le_bytes()); }
+        (1, 0) => for (r, pair) in data.chunks_exact_mut(8).enumerate() {
+            let r = r as u32;
+            pair[..4].copy_from_slice(&((r * 37 + 11) % 4096).to_le_bytes());
+            pair[4..].copy_from_slice(&((r * 53 + 5) % 4096).to_le_bytes());
+        },
+        _ => {}
+    }
+    data
+}
+
 fn put(dev: &Device, stage: &Buf, dst: &Buf, host: bool, at: usize, bytes: &[u8]) -> Result<(), String> {
     if host { unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.host_ptr.add(at), bytes.len()) }; return Ok(()); }
     assert!(at == 0 && bytes.len() as u64 <= stage.size, "VRAM writes go whole through the staging buffer");
@@ -138,7 +158,7 @@ fn run_case(c: &Ctx<'_>, spec: &Spec, plc: &Placement) -> Result<Run, String> {
         let host = plc.views[i];
         let skew = if host && c.skew_on { u64::from(view.skew) } else { 0 };
         let buf = Buf::alloc(dev, skew + u64::from(view.len), c.align, host, false)?;
-        let data = noise(0x9E37_79B9 ^ (i as u32 + 1).wrapping_mul(0x85EB_CA6B), view.len as usize);
+        let data = fill(spec, view, i);
         put(dev, stage, &buf, host, skew as usize, &data)?;
         before.push((view.role == Role::Uav).then_some(data));
         (bufs.push(buf), skews.push(skew));
@@ -270,6 +290,32 @@ mod tests {
         assert_eq!(noise(5, 7).len(), 7);
         assert_eq!(noise(5, 64), noise(5, 64));
         assert_ne!(noise(5, 64), noise(6, 64));
+    }
+
+    /// The CPU model of `eed314ce`'s index math (`gc.dis`: `s62 = cb[0x588]`, request `g / (s62^2 / 32)` names `(dst, src)`,
+    /// block `g % 8` of the tile, 8x4 lanes): with `fill`'s data every lane's 6-byte destination record lies inside the
+    /// 6 MiB R8 view and no two lanes share one, so the kernel has a write path to measure (noise sent every lane out of
+    /// range and the gate reported `changed no output byte`).
+    #[test]
+    fn the_gathercopy_fixture_gives_every_lane_an_in_range_distinct_record() {
+        let s = spec(Kind::GatherCopy);
+        let by = |t, sl| s.views.iter().position(|v| v.table == t && v.slot == sl).unwrap();
+        let (cb, req) = (fill(&s, &s.views[by(0, 20)], by(0, 20)), fill(&s, &s.views[by(1, 0)], by(1, 0)));
+        let s62 = u32::from_le_bytes(cb[0x588..0x58c].try_into().unwrap());
+        let (tile, per_req) = (s62 * s62, s62 * s62 / 32);
+        let uav = s.views[by(1, 8)].len;
+        let mut seen = std::collections::HashSet::new();
+        for g in 0..s.groups {
+            let r = (g / per_req) as usize;
+            let (dst, src) = (u32::from_le_bytes(req[r * 8..r * 8 + 4].try_into().unwrap()), u32::from_le_bytes(req[r * 8 + 4..r * 8 + 8].try_into().unwrap()));
+            let blk = g % per_req;
+            for l in 0..32 {
+                let (x, y) = ((blk % (s62 / 8)) * 8 + l % 8, (blk / (s62 / 8)) * 4 + l / 8);
+                for t in [dst, src] { assert!((t * tile + y * s62 + x + 1) * 6 <= uav, "tile {t} of request {r} leaves the view"); }
+                assert!(seen.insert(dst * tile + y * s62 + x), "two lanes write one record");
+            }
+        }
+        assert_eq!(seen.len() as u32, s.groups * 32);
     }
 
     /// With the translator's cache on this machine: the fixture's slots, byte offsets and word layout are the
