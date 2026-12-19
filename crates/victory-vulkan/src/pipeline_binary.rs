@@ -123,7 +123,7 @@ impl Shared {
         // What the global key stands for, from what this process knows: the
         // driver build and the device's enabled extensions/features (the
         // spec's examples of global-key state). Always part of the identity.
-        let mut state = format!("{:x}:{:x}:{:x} {:?}", p.vendor_id, p.device_id, p.driver_version, device.extensions)
+        let mut state = format!("{:x}:{:x}:{:x} {:?}", p.vendor_id, p.device_id, p.driver_version, identity_extensions(device))
             .into_bytes();
         if global_key_wanted(p.vendor_id) {
             state.extend_from_slice(b" global=");
@@ -139,6 +139,22 @@ impl Shared {
         );
         Ok(Shared { store, driver, api, stats: Stats::default() })
     }
+}
+
+/// The enabled extensions that stand in the store identity: presentation-only ones are left out
+/// (`VICTORY_STORE_ID_PRESENT=1` keeps them, the old identity). A windowed run enables
+/// `VK_KHR_swapchain` and the offline warm (`victory translate --warm-pipelines`, no surface) does
+/// not, so with them in the identity every windowed load opened another directory than the warm
+/// filled (2026-12-19, `w99-ab`: warm into `18f2..`, loads in `94ac..`, 538 first-bind compiles).
+/// Swapchain support does not change how a pipeline compiles; a binary the driver refuses is
+/// dropped and recompiled anyway.
+fn identity_extensions(device: &Device) -> crate::device::Extensions {
+    let mut e = device.extensions;
+    if std::env::var_os("VICTORY_STORE_ID_PRESENT").is_none_or(|v| v != "1") {
+        e.swapchain = false;
+        e.full_screen_exclusive = false;
+    }
+    e
 }
 
 /// Whether to ask the driver for the extension's global key
