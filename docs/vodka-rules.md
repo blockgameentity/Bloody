@@ -580,7 +580,7 @@ rules), open = not compared or not proved.
 | Array-texture detail query excludes the layer (#893) | a (`image_lod.rs`) |
 | Pixel `discard` = EXEC clear; discard dedup (#2512) | a / perf only |
 | Wave32 pixel lane-id mask on wider waves (#2573) | a on a wave32 host; unchecked on wave64 hosts |
-| Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **opt-in**: `VICTORY_UAV_TEX_BUFFER=1` (reverted from default-on after GPU A/B) |
+| Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **default, narrow** (2026-12-19): `VICTORY_UAV_TEX_BUFFER` unset/`exposure` = the three exposure pixel programs only; `=1` = old wide form (opt-in); `=0` off |
 | Water transmission (#2585), invalid-ray flag (#720), car glass (#1928), join-edges, sun-tile guard (#2571), lighting/P11 split (#2696/#2862), instance-list guard (#3217) | c |
 | 3D textures spanning several depth blocks (#991) | a (`victory-formats/src/texture.rs`: `slice_size * slab`, `slices / block[2]`, `mip_depth`) |
 | Cube/subresource bounds saturation | open |
@@ -644,3 +644,44 @@ modules with and without an existing `FragCoord`, early-test removal) and 186 re
 modules x 2 masks validated (`QUAD_MASK_ZST_DIR=... --run-ignored only real_cache_entries_rewrite_and_validate`).
 Not covered: depth-only pipelines (no pixel stage: vodka synthesises a discard-only stage; drawn whole
 here, `quad_mask.no_pixel_stage`), and the first-use compile of each (shader, mask) variant.
+
+## Exposure texture, narrowed (2026-12-19, CPU-proved only; needs a warm and one GPU run)
+
+`VICTORY_UAV_TEX_BUFFER` now has three values, in both the emitter (`emitter/texbuf.rs`, keyed in `victory-shaders`
+`emitter.rs`; it was only in the fast-cache probe list before) and the stamp (`victory-gpu` `list/texbuf.rs`):
+
+| value | emitter | stamp |
+|---|---|---|
+| unset / `exposure` (default) | typed **stores** of `PS_ResetExposure` 11fb74ca366b6960, `PS_CalculateExposure` 60024d156277265a, `PS_SetExposurePrevious` a3b2751267226505 only (`EXPOSURE_FAMILY`, by `victory_shader::emit::program()`) | tags a committed texture UAV with address 0 that is 2D, one row, <= 64 texels wide, one mip |
+| `1` | every `buffer_{load,store}_format_*` of compute and pixel programs (the old wide form) | any plain 2D texture of a served format |
+| `0` | none | none |
+
+**Why the first default-on run broke ped clothing (`w55` `at-92`, `pass-6`): not compute.** The census
+(`archdiff::tests_texbuf_archive::texbuf_census`, whole archive) finds **651 pixel programs with a typed store**
+(`buffer_store_format_*`; 2,239 with a typed load), almost all `PS_PedAlphaPrepass_*` / `PS_AlphaPrepass_*` /
+`PS_BreakableGlass*AlphaPrepass*` / `PS_ShadowRender*_CSM_ST_SOFT*`, and only three that are exposure. Compute: 1,060
+with a typed store, 1,702 with a typed load (the ped skinning kernels read `buffer_load_format_x`). `=1` branched
+every one of them (`PS_PedAlphaPrepass_70522ddb` +3 % SPIR-V, two image writes and two reads; the skinning
+kernels +8..15 %, 64 image reads each), so a ped alpha-prepass store or load through a descriptor the stamp tagged
+(a placed texture UAV over memory the title aliases as a buffer) went to a `VkImage` instead of memory. The stamp
+also tagged placed views with a device address (`dev_addr != 0`) and left `+12` at the texture's byte length 0:
+guarded since `914eaf67` (`apply_leaves_placed_dev_addr_and_nonzero_mip_untagged`). Proved on the CPU
+(`tests_texbuf::a_tagged_view_of_aliased_memory_reads_the_image_not_the_memory...`): a tagged view of aliased memory
+reads the image, an untagged one the memory. Not proved live; no run named the program that read the tagged slot.
+
+**Proof of what changes** (`texbuf_family_modes`, wave 32, SPIR-V bytes `=0` -> default -> `=1`): `PS_ResetExposure` 30,668 ->
+34,508 (4 image writes, `=1` the same), `PS_CalculateExposure` 34,556 -> 38,504, `PS_SetExposurePrevious` 31,724 ->
+35,564; byte-identical to `=0` under the default: `PS_CompositeNMB`, `PS_CompositeNMBNoise`, `PS_PedAlphaPrepass_70522ddb`,
+`PS_AlphaPrepass_eb34a03f`, `PS_ShadowRender_CSM_ST_SOFT8`, `CS_PedStandardSkinning_9/_11`, `CS_PosOnlyLodSkinning`
+(`=1`: +1..3 % pixel, +8..15 % skinning). The exposure stores land in texel `(0,0)` (no index) and `(i, 0)` (`idxen`),
+the texel `PS_CompositeNMB*` reads with `image_load` (`tests_texbuf`, simulator).
+
+**What a GPU run must show.** The `1x1 R32G32B32A32_SFLOAT` rows of `PS_ResetExposure` / `PS_CalculateExposure` in
+`passes.md` (luma 0.129..0.157 in `w55`) are the programs' *render-target* exports, which `w55` and `w56` showed identical
+with the tag on and off: they cannot move. The typed store goes to a different 5x1 texture and only
+`PS_CompositeNMB*`'s output and everything after it can change. Counters (`counters-*.json`): `uav.tex_tagged` > 0
+means the 5x1 texture was tagged and the branch can fire; `uav.tex_placed_small` > 0 with `uav.tex_tagged` 0 means the
+exposure texture is a placed texture with a device address, which the guard keeps untagged: then the default does
+nothing and the next step is a stamp that writes the width for such a view without touching `+12` (a new word).
+Each kind logs one `info` line (`texture UAV tagged as a buffer-form view (first)` / `placed texture UAV with a
+device address stays untagged (first)`) with the key and shape.

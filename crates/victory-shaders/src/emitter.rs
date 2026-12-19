@@ -175,6 +175,9 @@ const KEYED: &[&str] = &[
     // `1`: an XYZW typed store into an `R8_UINT` view encodes X only (`emitter/typed_format/r8_store.rs`).
     "VICTORY_TYPED_STORE_R8",
     "VICTORY_TYPED_LOAD_R8",
+    // `0` none, unset/`exposure` pixel-program typed stores only, `1` every typed access of compute and pixel
+    // programs: a buffer-form access to a texture UAV becomes an image access (`emitter/texbuf.rs`).
+    "VICTORY_UAV_TEX_BUFFER",
     // `1`: typed loads and stores dispatch once on the format kind, arms joined by `OpPhi` (`emitter/typed_format_branch.rs`).
     "VICTORY_TYPED_BRANCH",
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).

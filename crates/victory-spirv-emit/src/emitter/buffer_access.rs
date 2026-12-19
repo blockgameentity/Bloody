@@ -91,7 +91,7 @@ impl<'a> Emitter<'a> {
         let default_stride = b.constant_u32(u32::from(n) * DWORD);
         let allow_fallback = !storing && rmw.is_none();
         let in_code = matches!(access_base, AccessBase::Direct(a) if a.param == CODE);
-        let texbuf = super::texbuf::enabled(self.stage()) && super::texbuf::applies_to(name);
+        let texbuf = super::texbuf::wants(self.stage(), name);
         // `VICTORY_TYPED_FORMAT`: a MUBUF format access through a table view converts by the view's stamped format
         // code ([`super::typed_format`]); the tail below branches on it once the address and bounds are done.
         let typed_fmt = super::typed_format::enabled()

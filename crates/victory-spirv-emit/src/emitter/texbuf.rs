@@ -1,7 +1,8 @@
 //! Typed-buffer access (`buffer_{load,store}_format_*`) to a UAV that is really a *texture*
-//! (`VICTORY_UAV_TEX_BUFFER=1`, off by default; reverted from default-on after GPU A/B showed
-//! `at-92` ped-clothing destruction in `pass-6` and +17–30% compute SPIR-V growth with identical
-//! exposure).
+//! (`VICTORY_UAV_TEX_BUFFER`: default = pixel-program stores only, `=1` every typed access of compute
+//! and pixel programs, `=0` none). The wide form was reverted from default-on after a GPU A/B showed
+//! `at-92` ped-clothing destruction in `pass-6` and +17-30% compute SPIR-V growth; the default
+//! never touches a compute program.
 //!
 //! The title makes buffer-form views (a four-dword descriptor, `buffer_store_format_xyzw`)
 //! over small linear texture resources (`R32G32B32A32_FLOAT` 5x1, layout 258: the exposure
@@ -40,53 +41,92 @@ pub(crate) const TEXBUF_BIT: u32 = 1 << 27;
 /// `victory_vulkan::pipeline::TEXBUF_DWORDS_SHIFT`.
 pub(crate) const TEXBUF_DWORDS_SHIFT: u32 = 24;
 
+/// Which accesses `VICTORY_UAV_TEX_BUFFER` branches to an image access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `=0`: none (a buffer-form access through a texture UAV is dropped by the guard).
+    Off,
+    /// Default (`=exposure`, or unset): the typed *stores* of `PS_ResetExposure` / `PS_CalculateExposure` /
+    /// `PS_SetExposurePrevious` ([`EXPOSURE_FAMILY`]) only. They store the exposure and grade vectors into a 5x1
+    /// `R32G32B32A32_FLOAT` texture through a buffer view (`docs/vodka-rules.md`, "Dark scene"). Every other
+    /// program, the 651 pixel programs with a typed store included (`PS_PedAlphaPrepass_*`, `PS_AlphaPrepass_*`,
+    /// `PS_ShadowRender*`: the ped-clothing programs of the first default-on run) and every compute program
+    /// (the ped skinning kernels), gets neither the branch nor the storage-image declarations: its SPIR-V is
+    /// byte-identical to `=0`.
+    Exposure,
+    /// `=1`: every typed load and store of compute and pixel programs (the first, wider opt-in).
+    All,
+}
+
+impl Mode {
+    /// The mode a value of `VICTORY_UAV_TEX_BUFFER` names; the stamp (`victory-gpu`
+    /// `list/texbuf.rs`) applies the same rule. An unknown value is the default.
+    pub(crate) fn from_value(value: Option<&std::ffi::OsStr>) -> Mode {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some("0") => Mode::Off,
+            Some("1") => Mode::All,
+            _ => Mode::Exposure,
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
-    pub(super) static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static FORCE: std::cell::Cell<Option<Mode>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_UAV_TEX_BUFFER=1` (opt-in, off by default): the value is `on` only when it is
-/// exactly `1`. The stamp (`victory-gpu` `list/texbuf.rs`) applies the same rule, and the two
-/// must agree: a slot tagged for a shader built without the switch would carry a tag word the
-/// plain path does not mask.
-fn switch_value_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
-}
-
-/// Whether the switch is on for `stage` (images are written from compute and pixel programs).
-pub(crate) fn enabled(stage: Stage) -> bool {
-    if !matches!(stage, Stage::Compute | Stage::Pixel) {
-        return false;
-    }
+/// The mode in force (`VICTORY_UAV_TEX_BUFFER`).
+pub(crate) fn mode() -> Mode {
     #[cfg(test)]
-    if let Some(on) = FORCE.with(std::cell::Cell::get) {
-        return on;
+    if let Some(mode) = FORCE.with(std::cell::Cell::get) {
+        return mode;
     }
-    switch_value_on(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+    Mode::from_value(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+}
+
+/// The pixel programs that store the exposure and grade vectors into the 5x1 texture
+/// (`PS_ResetExposure`, `PS_CalculateExposure`, `PS_SetExposurePrevious`: the only
+/// non-alpha-prepass, non-shadow pixel programs of the archive with a typed store;
+/// `archdiff::tests_texbuf_archive::texbuf_census`).
+pub(crate) const EXPOSURE_FAMILY: &[&str] = &["11fb74ca366b6960", "60024d156277265a", "a3b2751267226505"];
+
+/// Whether the program being translated is one of [`EXPOSURE_FAMILY`]. A translation that names no program
+/// (the unit tests; every title translation names its hash, `fast_cache`) counts as one, so the narrow default
+/// is testable without the archive.
+fn in_family() -> bool {
+    let program = victory_shader::emit::program();
+    program.is_empty() || EXPOSURE_FAMILY.iter().any(|h| program.starts_with(h))
+}
+
+/// Whether the instruction `name` of a `stage` program takes the tagged-texture branch: the
+/// typed `*_format_*` forms only (the image bindings are declared from a scan for exactly these
+/// names, `emitter/mod.rs`, so a plain `buffer_load_dword` through a table, a structured buffer
+/// and never a texture, must keep the memory path: branching it would name an undeclared storage
+/// image and refuse the whole program), narrowed by [`Mode`].
+pub(crate) fn wants(stage: Stage, name: &str) -> bool {
+    let store = name.starts_with("buffer_store_format");
+    let typed = store || name.starts_with("buffer_load_format");
+    match mode() {
+        Mode::Off => false,
+        Mode::Exposure => stage == Stage::Pixel && store && in_family(),
+        Mode::All => matches!(stage, Stage::Compute | Stage::Pixel) && typed,
+    }
 }
 
 #[cfg(test)]
 mod switch_tests {
     use std::ffi::OsStr;
 
-    use super::switch_value_on;
+    use super::Mode;
 
     #[test]
-    fn the_switch_is_off_unless_it_is_one() {
-        assert!(!switch_value_on(None), "unset: off");
-        assert!(switch_value_on(Some(OsStr::new("1"))));
-        assert!(!switch_value_on(Some(OsStr::new(""))));
-        assert!(!switch_value_on(Some(OsStr::new("0"))));
+    fn the_switch_selects_a_mode() {
+        assert_eq!(Mode::from_value(None), Mode::Exposure, "unset: the narrow default");
+        assert_eq!(Mode::from_value(Some(OsStr::new("exposure"))), Mode::Exposure);
+        assert_eq!(Mode::from_value(Some(OsStr::new("1"))), Mode::All);
+        assert_eq!(Mode::from_value(Some(OsStr::new("0"))), Mode::Off);
+        assert_eq!(Mode::from_value(Some(OsStr::new(""))), Mode::Exposure);
     }
-}
-
-/// Whether `name` is an access the tagged-texture form applies to: the typed `*_format_*`
-/// forms only. The image bindings are declared from a scan for exactly these names
-/// (`emitter/mod.rs`), so a plain `buffer_load_dword` through a table (a structured buffer,
-/// never a texture) must keep the memory path: branching it would name an undeclared storage
-/// image and refuse the whole program.
-pub(crate) fn applies_to(name: &str) -> bool {
-    name.starts_with("buffer_store_format") || name.starts_with("buffer_load_format")
 }
 
 /// What the plain tail of a MUBUF/MTBUF access needs, computed before it.

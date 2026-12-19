@@ -1,4 +1,4 @@
-//! Buffer-form UAV views of texture resources (`VICTORY_UAV_TEX_BUFFER=1`, off by default).
+//! Buffer-form UAV views of texture resources (`VICTORY_UAV_TEX_BUFFER`: default = small linear textures only, `=1` every one, `=0` none).
 //!
 //! A title UAV whose resource is a texture (not a buffer) has no host address, so the stamp
 //! wrote address 0 and any `buffer_store_format_*` through it was dropped by the pointer guard
@@ -17,15 +17,35 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use victory_vulkan::pipeline::{TEXBUF_BIT, TEXBUF_DWORDS_SHIFT};
 
-/// Whether tagging is on (`VICTORY_UAV_TEX_BUFFER=1`, opt-in). The emitter
-/// (`victory-spirv-emit` `emitter/texbuf.rs`) reads the variable with the same rule, and both
-/// are keyed in the shader caches.
-pub(super) fn enabled() -> bool {
-    enabled_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+/// Which texture UAVs get tagged (`VICTORY_UAV_TEX_BUFFER`; the emitter, `victory-spirv-emit`
+/// `emitter/texbuf.rs`, reads the variable with the same rule, and both are keyed in the shader
+/// caches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// `=0`.
+    Off,
+    /// Default: only the proven case, a one-texel-high, mip-less 2D texture of at most
+    /// [`EXPOSURE_MAX_WIDTH`] texels (the 5x1 exposure/grade texture). A larger or taller texture
+    /// stays address 0, as before the switch.
+    Exposure,
+    /// `=1`: every plain 2D one-layer texture of a served format.
+    All,
 }
 
-fn enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+/// Widest texture the default mode tags. The exposure texture is 5x1; 64 leaves room for a
+/// per-view-class array without reaching a real image.
+pub(super) const EXPOSURE_MAX_WIDTH: u32 = 64;
+
+pub(super) fn mode() -> Mode {
+    mode_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+}
+
+fn mode_for(value: Option<&std::ffi::OsStr>) -> Mode {
+    match value.and_then(std::ffi::OsStr::to_str) {
+        Some("0") => Mode::Off,
+        Some("1") => Mode::All,
+        _ => Mode::Exposure,
+    }
 }
 
 /// log2 of the texel bytes of a `VkFormat` raw value the tagged path serves: any uncompressed
@@ -47,10 +67,15 @@ pub(super) fn tag(encoded: u32, format_raw: i32, dimension: u32, layers: u32, wi
 }
 
 /// Applies [`tag`] to a UAV texture view's stamp: returns the word to stamp and the width for
-/// `+12` (0 = untouched). Placed texture UAVs that already have a real device address (`dev_addr
-/// != 0`) keep their untagged address and `total_sz` byte length — tagging them without replacing
-/// `+12` would divert buffer-form accesses into out-of-bounds `(i % total_sz, i / total_sz)` image
-/// coordinates. Counts address-0 views that stay untagged.
+/// `+12` (0 = untouched).
+///
+/// A texture view that already has a real device address (`dev_addr != 0`: a *placed* texture
+/// over title memory) is never tagged. Its byte length is the texture's `buffer_byte_size`, 0,
+/// so a tagged word `+24` without a width in `+12` made the shader's tag test fail (`flag &&
+/// width != 0`) while the typed-buffer path still decoded the word's kind bits as a format code
+/// (the stamped log2 texel size at bits 24..26): a buffer-form load of memory a texture view
+/// aliases (what the ped skinning programs do) converted its data wrongly. That was the
+/// `at-92` clothing damage of the first default-on run. Counted per outcome (`uav.tex_*`).
 pub(super) fn apply(
     key: u64,
     encoded: u32,
@@ -59,11 +84,11 @@ pub(super) fn apply(
     dev_addr: u64,
     first_mip: u32,
 ) -> (u32, u32) {
-    apply_with(enabled(), key, encoded, desc, view_dxgi, dev_addr, first_mip)
+    apply_with(mode(), key, encoded, desc, view_dxgi, dev_addr, first_mip)
 }
 
 fn apply_with(
-    on: bool,
+    mode: Mode,
     key: u64,
     encoded: u32,
     desc: Option<&crate::resource::ResourceDesc>,
@@ -71,28 +96,58 @@ fn apply_with(
     dev_addr: u64,
     first_mip: u32,
 ) -> (u32, u32) {
+    let image = desc.and_then(|d| d.vulkan_image().ok());
     if dev_addr != 0 {
+        if let (Some(img), true) = (&image, mode != Mode::Off) {
+            if small(img.width, img.height, desc.map_or(1, |d| d.mip_count())) {
+                note(&PLACED_SMALL, "placed texture UAV with a device address stays untagged", key, img.width, img.height, view_dxgi);
+            }
+        }
         return (encoded, 0);
     }
-    let image = desc.and_then(|d| d.vulkan_image().ok());
     let format = (view_dxgi != 0)
         .then(|| victory_vulkan::format::from_console(view_dxgi))
         .flatten()
         .or(image.as_ref().map(|i| i.format));
     let tagged = (|| {
-        if !on || first_mip != 0 {
+        if mode == Mode::Off || first_mip != 0 {
             return None;
         }
         let (d, img) = (desc?, image.as_ref()?);
+        if mode == Mode::Exposure && !small(img.width, img.height, d.mip_count()) {
+            return None;
+        }
         tag(encoded, format?.as_raw(), d.dimension(), d.array_layers(), img.width)
     })();
+    let shape = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
     match tagged {
-        Some((word, width)) => (word, width),
+        Some((word, width)) => {
+            note(&TAGGED, "texture UAV tagged as a buffer-form view", key, shape.0, shape.1, view_dxgi);
+            (word, width)
+        }
         None => {
-            let shape = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
             note_untagged(key, shape, view_dxgi);
             (encoded, 0)
         }
+    }
+}
+
+/// The default mode's shape: one texel row, at most [`EXPOSURE_MAX_WIDTH`] wide, one mip
+/// (`mips` is the description's count; the first-mip argument of a placed view passes 0).
+fn small(width: u32, height: u32, mips: u32) -> bool {
+    height == 1 && width != 0 && width <= EXPOSURE_MAX_WIDTH && mips <= 1
+}
+
+static TAGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLACED_SMALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one outcome and logs the first of each kind (the exposure texture shows up here
+/// when it is tagged, or in `uav.tex_placed_small` when its device address keeps it out).
+fn note(counter: &std::sync::atomic::AtomicU64, what: &str, key: u64, w: u32, h: u32, view_dxgi: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    if counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(key = format_args!("{key:#x}"), width = w, height = h, dxgi = view_dxgi, "{what} (first)");
     }
 }
 
@@ -101,7 +156,10 @@ type Tally = FxHashMap<(u64, u32, u32, u32), u64>;
 static ADDR0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    out.push(("uav.tex_addr0".to_string(), ADDR0.load(std::sync::atomic::Ordering::Relaxed)));
+    let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    out.push(("uav.tex_addr0".to_string(), get(&ADDR0)));
+    out.push(("uav.tex_tagged".to_string(), get(&TAGGED)));
+    out.push(("uav.tex_placed_small".to_string(), get(&PLACED_SMALL)));
 }
 
 static UNTAGGED: Mutex<Option<(Tally, Instant)>> = Mutex::new(None);
@@ -138,11 +196,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tagging_is_off_unless_the_switch_is_one() {
+    fn the_switch_selects_a_mode() {
         use std::ffi::OsStr;
-        assert!(!enabled_for(None));
-        assert!(enabled_for(Some(OsStr::new("1"))));
-        assert!(!enabled_for(Some(OsStr::new("0"))));
+        assert_eq!(mode_for(None), Mode::Exposure, "unset: the narrow default");
+        assert_eq!(mode_for(Some(OsStr::new("exposure"))), Mode::Exposure);
+        assert_eq!(mode_for(Some(OsStr::new("1"))), Mode::All);
+        assert_eq!(mode_for(Some(OsStr::new("0"))), Mode::Off);
     }
 
     #[test]
@@ -188,18 +247,40 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let desc = crate::resource::ResourceDesc::sampled(2, 5, 1); // 5x1 R32G32B32A32_FLOAT
         let enc = 7 | victory_vulkan::pipeline::IMAGE_DIM_2D;
-        // Placed texture UAV with a real device address keeps its untagged word6 and byte_size.
-        let (word_placed, w_placed) = apply_with(true, 0x10000, enc, Some(&desc), 2, 0x7000_0000, 0);
-        assert_eq!((word_placed, w_placed), (enc, 0));
-        // Non-zero mip slice stays untagged so mip-0 width is never stamped for a smaller mip.
-        let (word_mip, w_mip) = apply_with(true, 0x10000, enc, Some(&desc), 2, 0, 1);
-        assert_eq!((word_mip, w_mip), (enc, 0));
-        // Committed address-0 mip-0 texture UAV is tagged with TEXBUF_BIT and its width when enabled.
-        let (word_ok, w_ok) = apply_with(true, 0x10000, enc, Some(&desc), 2, 0, 0);
-        assert_ne!(word_ok & TEXBUF_BIT, 0);
-        assert_eq!(w_ok, 5);
-        // When off, address-0 mip-0 stays untagged.
-        let (word_off, w_off) = apply_with(false, 0x10000, enc, Some(&desc), 2, 0, 0);
+        for mode in [Mode::Exposure, Mode::All] {
+            // Placed texture UAV with a real device address keeps its untagged word6 and byte_size.
+            let (word_placed, w_placed) = apply_with(mode, 0x10000, enc, Some(&desc), 2, 0x7000_0000, 0);
+            assert_eq!((word_placed, w_placed), (enc, 0));
+            // Non-zero mip slice stays untagged so mip-0 width is never stamped for a smaller mip.
+            let (word_mip, w_mip) = apply_with(mode, 0x10000, enc, Some(&desc), 2, 0, 1);
+            assert_eq!((word_mip, w_mip), (enc, 0));
+            // Committed address-0 mip-0 texture UAV is tagged with TEXBUF_BIT and its width.
+            let (word_ok, w_ok) = apply_with(mode, 0x10000, enc, Some(&desc), 2, 0, 0);
+            assert_ne!(word_ok & TEXBUF_BIT, 0, "{mode:?}");
+            assert_eq!(w_ok, 5);
+        }
+        // `=0`: address-0 mip-0 stays untagged.
+        let (word_off, w_off) = apply_with(Mode::Off, 0x10000, enc, Some(&desc), 2, 0, 0);
         assert_eq!((word_off, w_off), (enc, 0));
+    }
+
+    /// The default tags the exposure texture's shape and nothing bigger: a 1280x720 or a 32x16 UAV
+    /// texture (the top of the untagged tally of every run) keeps address 0 and its plain word.
+    #[test]
+    fn the_default_tags_only_a_small_one_row_texture() {
+        let _serial = crate::test_serial::lock();
+        let enc = 7 | victory_vulkan::pipeline::IMAGE_DIM_2D;
+        let tagged = |w: u64, h: u32, mode| {
+            let desc = crate::resource::ResourceDesc::sampled(2, w, h);
+            apply_with(mode, 1, enc, Some(&desc), 2, 0, 0).0 & TEXBUF_BIT != 0
+        };
+        assert!(tagged(5, 1, Mode::Exposure), "the 5x1 exposure texture");
+        assert!(tagged(64, 1, Mode::Exposure));
+        assert!(!tagged(65, 1, Mode::Exposure), "wider than the cap");
+        assert!(!tagged(32, 16, Mode::Exposure), "more than one row");
+        assert!(!tagged(1280, 720, Mode::Exposure));
+        assert!(tagged(32, 16, Mode::All) && tagged(1280, 720, Mode::All), "`=1` keeps the wide form");
+        let mipped = crate::resource::ResourceDesc::sampled(2, 8, 1).with_mips_and_flags(3, 0);
+        assert_eq!(apply_with(Mode::Exposure, 1, enc, Some(&mipped), 2, 0, 0).0 & TEXBUF_BIT, 0, "a mip chain");
     }
 }
