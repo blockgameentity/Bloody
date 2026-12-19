@@ -200,7 +200,7 @@ fn tl_oracle() {
     if missing.iter().any(|m| m.starts_with("image")) {
         // What to ask the next load for: this program's own image slots (byte offsets, every table searched).
         let offs: BTreeSet<u32> = uses.iter().filter(|(_, u)| u.kinds.iter().any(|k| k.starts_with("image")) && !u.kinds.iter().any(|k| k.contains("buffer_load"))).map(|((_, o), _)| *o).collect();
-        println!("NO VERDICT POSSIBLE: {} image slot(s) missing (a vacuous run: the G-buffer reads decide every exit). Ask the load for:", missing.iter().filter(|m| m.starts_with("image")).count());
+        println!("NO VERDICT POSSIBLE: {} image slot(s) missing (a vacuous run if one is a G-buffer image; block-compressed textures [BC1/BC6H] and 1x1 stand-ins cannot be dumped and are seeded, that alone is not the cause). Ask the load for:", missing.iter().filter(|m| m.starts_with("image")).count());
         println!("  VICTORY_DUMP_IMAGES='{hash}:{}'", offs.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>().join("+"));
     }
 
@@ -246,6 +246,9 @@ fn tl_oracle() {
     let mut hot: Vec<_> = edges.iter().collect();
     hot.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     println!("hottest back edges (loop head offset: trips): {:?}", hot.iter().take(8).map(|((_, at), n)| format!("{at:#x}:{n}")).collect::<Vec<_>>());
+    if hot.is_empty() {
+        println!("NO LIGHT LOOP RAN (0 back edges): the wave left at the class/G-buffer tests. Run `python3 -I scripts/hair_pixels.py {dir}` to see whether the dump holds any pixel of the program's material at all; a block of the wrong pixel (or an empty G-buffer, as in h5 at 45 s) reads like this.");
+    }
     let Ok(runs) = run else { return };
 
     let lit: Option<(Vec<u8>, u32)> = std::env::var("ARCHDIFF_TL_LIT").ok().and_then(|v| {
