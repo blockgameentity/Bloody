@@ -130,6 +130,7 @@ impl Shared {
             state.extend_from_slice(&import::global_key(device, &api)?);
         }
         let driver = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &state);
+        tracing::info!(state = %String::from_utf8_lossy(&state), "pipeline binary store identity");
         let family = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &p.driver_version.to_le_bytes());
         let dropped = store.activate_variant(&driver, &family).map_err(|e| format!("activating {}: {e}", root.display()))?;
         let (files, bytes) = store.size(&driver);
@@ -156,6 +157,11 @@ fn identity_extensions(device: &Device) -> crate::device::Extensions {
         // On only when the run wants a sparse queue (`VICTORY_VRAM_TILES`): the warm (no tiles)
         // filled `18f2..` and a tiles load opened `8677..` (`w100-ab`, 760 first-bind compiles).
         e.sparse_strict = false;
+        // Enabled only beside a surface (windowed runs), like the swapchain.
+        e.extras.swapchain_maintenance1 = false;
+        e.extras.present_id2 = false;
+        e.extras.present_wait2 = false;
+        e.extras.fifo_latest_ready = false;
     }
     e
 }
