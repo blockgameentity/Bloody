@@ -40,7 +40,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{
     AtomicU64,
-    Ordering::{Acquire, Relaxed, Release, SeqCst},
+    Ordering::Relaxed,
 };
 
 use super::stamp::Stamp;
@@ -106,6 +106,7 @@ thread_local! {
     /// Tests: `Some(on)` overrides the shared level / the frame refresh on this thread.
     pub(super) static TEST_SHARED: Cell<Option<bool>> = const { Cell::new(None) };
     pub(super) static TEST_REFRESH: Cell<Option<bool>> = const { Cell::new(None) };
+    pub(super) static TEST_HEAP: Cell<Option<bool>> = const { Cell::new(None) };
     pub(super) static TEST_TOUCH: Cell<Option<bool>> = const { Cell::new(None) };
     pub(super) static TOUCHED: Cell<u32> = const { Cell::new(0) };
 }
@@ -196,9 +197,11 @@ enum C {
     Kind0Hit,
     Shared,
     Refreshed,
+    ReaddressUnfixed,
+    HeapHit,
 }
-const N: usize = 13;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh"];
+const N: usize = 15;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {
@@ -253,43 +256,9 @@ fn l1_put(s: usize, memo: Memo) {
     });
 }
 
-/// Whether the first stamp of a frame may be answered by touching the texture's image, as
-/// `table_shared` does for a cached table, instead of going the whole way
-/// (`VICTORY_STAMP_MEMO_REFRESH`, on; `=0` = the whole stamp). The owner's image must still exist;
-/// a texture the CPU may rewrite in place (`volatile`, kind 0 included) and one with a remake
-/// pending are the whole stamp's.
-fn refresh_frame(m: &Memo) -> bool {
-    #[cfg(test)]
-    if TEST_REFRESH.with(Cell::get) == Some(false) {
-        return false;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_REFRESH").is_some_and(|v| v == "0")) {
-        return false;
-    }
-    if m.volatile || m.keys.iter().any(|&k| k != 0 && crate::target::is_remake_pending(k)) {
-        return false;
-    }
-    let owner = if m.keys[1] != 0 { m.keys[1] } else { m.keys[0] };
-    if m.keys[1] != 0 {
-        touch(m.keys[0]);
-    }
-    touch(owner)
-}
-
-/// `target::touch`; tests answer for it (no image is made there): `Some(answer)`, touches counted.
-fn touch(key: usize) -> bool {
-    #[cfg(test)]
-    if let Some(answer) = TEST_TOUCH.with(Cell::get) {
-        TOUCHED.with(|t| t.set(t.get() + 1));
-        return answer;
-    }
-    crate::target::touch(key)
-}
-
 /// The stamp of `words` into `slot` from this thread's memo, or `None` (the
 /// caller stamps the whole way and may keep the result with a [`Fill`]).
-pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
+pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
     if !enabled() {
         return None;
     }
@@ -362,6 +331,11 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
         m.dev
     } else {
         count(C::Readdress);
+        if m.gens == u64::MAX {
+            // Never kept as fixed (no covering import of the same address, a tile-window address):
+            // asked again on every hit.
+            count(C::ReaddressUnfixed);
+        }
         let g = gens_now();
         let full = if m.full != 0 { m.full } else { m.size };
         let resolve = || crate::resource::stamp_device_address(m.target, u64::from(full));
@@ -419,8 +393,20 @@ pub(super) fn hit(slot: u64, words: [u32; 3]) -> Option<Stamp> {
     if super::stamp::missing_buffer(m.target, dev, size, m.tex) {
         return Some(Stamp::Retry);
     }
+    // A heap slot of a buffer view also goes to the bindless mirror, as the whole stamp ends (`stamp_slot_inner`).
+    if let Some(i) = heap {
+        count(C::HeapHit);
+        if m.tex == 0 && m.keys[0] == 0 && m.has_target && m.target != dev && !super::heap_roots::heap_stamp::mirror_buffer(i, dev, size) {
+            return Some(Stamp::Retry);
+        }
+    }
     Some(if dev != 0 || m.tex != 0 || !m.has_target { Stamp::Done } else { Stamp::Nothing })
 }
+
+#[path = "stamp_memo_policy.rs"]
+mod policy;
+pub(in crate::list) use policy::heap_enabled;
+use policy::refresh_frame;
 
 pub(in crate::list) use unindexed::{note_unindexed_range, take_unindexed};
 #[path = "stamp_unindexed.rs"]

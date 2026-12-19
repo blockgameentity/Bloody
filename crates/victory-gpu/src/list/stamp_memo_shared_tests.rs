@@ -196,3 +196,47 @@ fn the_frame_refresh_switch_and_a_retire_leave_the_whole_stamp() {
     super::super::tex_lazy::retire_range(sb, sb + 32);
     retire_imports(addr, addr + (1 << 16));
 }
+
+#[test]
+fn a_heap_stamp_of_a_remembered_record_is_a_hit_with_the_bytes_of_a_whole_stamp() {
+    let _serial = crate::test_serial::lock();
+    let _reset = Reset::new();
+    TEST_HEAP.with(|t| t.set(Some(true)));
+    let base = 0x6d00_0000_0000u64;
+    hold_import(base, 1 << 20, 3, 0xd900_0000_0000);
+    let s = Slots::new(3);
+    let (s0, s1, s2) = (s.at(0), s.at(1), s.at(2));
+    for slot in [s0, s1, s2] {
+        crate::descriptor::test_record(slot, View::Constant(base + 0x100, 0x40));
+    }
+    let _heap = super::super::heap_roots::tests::TestRangeGuard::new(s0, s2 + 32);
+    let words = crate::descriptor::record_at(s0).expect("a record");
+    // The heap scan stamps `s0` the whole way (on a thread of its own, as in a run).
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            assert_eq!(super::super::stamp::stamp_heap(s0, words, 1), Stamp::Done);
+        })
+        .join()
+        .unwrap();
+    });
+    // `s1`: the same record in another heap slot, a hit; `s2`: the whole stamp, memo off.
+    let before = totals();
+    assert_eq!(super::super::stamp::stamp_heap(s1, words, 2), Stamp::Done);
+    let after = totals();
+    assert_eq!(delta(before, after, C::HeapHit), 1);
+    assert_eq!(delta(before, after, C::Shared), 1);
+    TEST_ON.with(|t| t.set(Some(false)));
+    assert_eq!(super::super::stamp::stamp_heap(s2, words, 3), Stamp::Done);
+    TEST_ON.with(|t| t.set(Some(true)));
+    // SAFETY: two 32-byte slots.
+    let (b1, b2) = unsafe { ((s1 as *const [u8; 32]).read(), (s2 as *const [u8; 32]).read()) };
+    assert_eq!(b1, b2, "a hit leaves the bytes a whole stamp does");
+    assert_eq!(addr_of(s1), 0xd900_0000_0100);
+    // Off (the default): the heap scan stamps the whole way and the memo is not asked.
+    TEST_HEAP.with(|t| t.set(Some(false)));
+    let before = totals();
+    assert_eq!(super::super::stamp::stamp_heap(s1, words, 2), Stamp::Done);
+    assert_eq!(delta(before, totals(), C::HeapHit), 0);
+    retire_imports(base, base + (1 << 20));
+    TEST_HEAP.with(|t| t.set(None));
+}
