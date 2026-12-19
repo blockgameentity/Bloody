@@ -206,9 +206,14 @@ enum C {
     Refreshed,
     ReaddressUnfixed,
     HeapHit,
+    /// Whole stamps by the kind of record (`words[2] >> 30`): a table entry, a constant view, a placed view, other.
+    WholeEntry,
+    WholeConstant,
+    WholePlaced,
+    WholeOther,
 }
-const N: usize = 15;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit"];
+const N: usize = 19;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {
@@ -445,6 +450,7 @@ impl Fill {
     /// Before the stamp resolves anything: the generations its answers will be checked against.
     pub(super) fn begin(words: [u32; 3]) -> Fill {
         let on = enabled() && memoable(words);
+        count([C::WholeEntry, C::WholeConstant, C::WholePlaced, C::WholeOther][(words[2] >> 30) as usize]);
         Fill {
             on,
             words,
@@ -525,7 +531,7 @@ impl Fill {
             && self.dev != 0
             && self.dev != self.target
             // (A texture view's size is 0: its own address must be covered.)
-            && crate::resource::device_address_covered(self.target, u64::from(self.size.max(1))).is_some_and(|(d, _)| d == self.dev);
+            && crate::resource::covered_device_address(self.target, u64::from(self.size.max(1))) == Some(self.dev);
         let epochs = self.keys.map(|k| if k != 0 { super::table_shared::key_epoch(k) } else { 0 });
         let memo = Memo {
             words: [self.words[1], self.words[2]],
@@ -579,6 +585,14 @@ mod prefetch_bench;
 #[cfg(test)]
 #[path = "stamp_memo_readdress_tests.rs"]
 mod readdress_tests;
+
+#[cfg(test)]
+#[path = "table_slot_bench.rs"]
+mod slot_bench;
+
+#[cfg(test)]
+#[path = "stamp_whole_bench.rs"]
+mod whole_bench;
 
 #[cfg(test)]
 #[path = "stamp_memo_shared_tests.rs"]

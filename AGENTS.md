@@ -361,6 +361,15 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `bench_kind0_frames` now prints CPU time and a primed-shared-level line (4 threads: 20.3 -> 16.2 ms/frame/thread, 60k
   whole stamps -> 0). The live per-record cost (~1 us per table slot, vs 75 ns in the bench) is not explained by the code:
   profile it with `--profile-threads guest-23,guest-24,heap-scan-0,heap-scan-1`.
+- **Stamping cost, read from w116 (2026-12-19, CPU-proved only; runtime switches, no warm).** Job threads `guest-23..27`: whole stamps
+  are 1.2 s of each thread's 5.0 s `table_stamp` (360k whole stamps, 3.4 us); the other ~76 % is ~10.7 memo hits a table and the scan.
+  The 65 s of `t.stamp.all` is mostly the heap-scan threads (41 s) and `heap-publish` (14.5 s), off the job threads' path. New:
+  `VICTORY_TABLE_SLOT_SKIP` (default on, `=0` old; `table_slots.rs`): a table that misses on content takes per-slot xxh3 digests of its
+  old entry, validates the entry as for a hit and stamps only changed slots (`table_shared.slot_{tables,skipped,stamped}`; bench
+  `bench_table_slot_skip` x1.2-1.46 per table at 1-2 new slots of 12). `VICTORY_TABLE_REFILL_SAME` is off (63 same vs 921k diff).
+  `VICTORY_ROOM_CACHE` (default on; `resource/room_cache.rs`) and `VICTORY_COVERED_FAST` (default on) answer a whole stamp's room and
+  `fixed` checks from the thread's last run instead of 5-6 shared guards (`bench_whole_stamp`, 4 threads 908 -> 469 ns).
+  `stamp_memo.whole_{entry,constant,placed,other}` split whole stamps by record kind.
 - **Table stamping on the job threads, read from w103 side 4 (2026-12-19, CPU-proved only; runtime switches, no warm).**
   - **What `table_stamp` is.** `table_stamp.count` 1.65M = `table_fill.noted` 1.63M = `miss_new` + `miss_content`: it times the
     tables the title filled, not the 722k `hit`s (those cost one compare and carry no timer). Per such table: ~10.7 memo hits

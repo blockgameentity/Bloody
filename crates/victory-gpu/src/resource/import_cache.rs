@@ -279,9 +279,69 @@ fn root_hit() {
     crate::counters::import_hits(u64::from(n));
 }
 
+/// The device address [`super::device_address_covered`] answers for `address..address + size`, without its pin
+/// and without the `IMPORT_HELD` table (the stamp memo's `fixed` check wants the address alone, once per whole
+/// stamp, and every guard it takes is an atomic add on a line the other recording threads write too). From this
+/// thread's last import range under the rules `stamp_device_address` uses for it: the range covers the whole
+/// span, neither table was written since, and no promoted tile can lie inside the host gap it names.
+/// `VICTORY_COVERED_FAST=0` = the full call.
+pub(crate) fn covered_device_address(address: u64, size: u64) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if enabled() && *FAST.get_or_init(|| !std::env::var_os("VICTORY_COVERED_FAST").is_some_and(|v| v == "0")) {
+        let tiles_on = crate::phys::vram_tiles::enabled();
+        let tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };
+        let (mirrors_gen, imports_gen) = tables_generation();
+        if let Some(l) = LAST.with(Cell::get)
+            && !l.is_tile
+            && l.start <= address
+            && address.saturating_add(size) <= l.end
+            && l.mirrors_gen == mirrors_gen
+            && l.imports_gen == imports_gen
+            && (!tiles_on || (tiles_gen & 1 == 0 && l.tiles_gen == tiles_gen))
+        {
+            return Some(l.device + (address - l.start));
+        }
+    }
+    if let Some((range, &(_, device))) = super::MIRRORS.read().get_key_value(&address)
+        && range.end.saturating_sub(address) >= size
+    {
+        return Some(device + (address - range.start));
+    }
+    if let Some(device) = crate::phys::vram_tiles::device_address_for(address, size) {
+        return Some(device);
+    }
+    let imports = super::IMPORTS.read();
+    let (range, &(_, device, _)) = imports.get_key_value(&address)?;
+    (range.end.saturating_sub(address) >= size).then(|| device + (address - range.start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_covered_address_is_the_one_the_full_call_answers() {
+        let _serial = crate::test_serial::lock();
+        let base = 0x6200_0000_0000u64;
+        super::super::hold_import(base, 1 << 20, 9, 0xd300_0000_0000);
+        let full = |a: u64, n: u64| super::super::device_address_covered(a, n).map(|(d, _)| d);
+        // Cold (nothing cached yet), then from the range the stamp of the first one cached.
+        for _ in 0..2 {
+            for (a, n) in [(base, 256), (base + 0x4000, 64), (base + (1 << 20) - 64, 64), (base + (1 << 20) - 32, 64), (base - 16, 64), (base + 5, 0), (base + (2 << 20), 8)] {
+                assert_eq!(covered_device_address(a, n), full(a, n), "{a:#x} {n}");
+                let _ = stamp_device_address(a, n.max(1));
+            }
+        }
+        // A write to the table and the range moved: the cache does not outlive it.
+        super::super::retire_imports(base, base + (1 << 20));
+        super::super::hold_import(base, 1 << 20, 10, 0xd400_0000_0000);
+        assert_eq!(covered_device_address(base + 0x4000, 64), Some(0xd400_0000_4000));
+        super::super::retire_imports(base, base + (1 << 20));
+        assert_eq!(covered_device_address(base + 0x4000, 64), None);
+    }
 
     #[test]
     fn a_cached_range_answers_as_the_tables_do_until_either_is_written() {
