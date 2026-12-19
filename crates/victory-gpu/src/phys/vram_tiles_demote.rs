@@ -67,7 +67,10 @@ fn demote_entry(
         DemotePolicy::MarkHost => reg.demote_page(key, true, false),
         DemotePolicy::FaultCooldown => {
             let (base, strikes) = super::fault::fault_cooldown();
-            let out = reg.demote_page_cooldown(key, crate::frame::current(), base, strikes, false);
+            let now = crate::frame::current();
+            let age = reg.get(key).map_or(u64::MAX, |e| now.saturating_sub(e.tile.born_frame));
+            let strikes = if super::hot::quarantine::fast_ban(age) { 0 } else { strikes };
+            let out = reg.demote_page_cooldown(key, now, base, strikes, false);
             if out.is_some() {
                 // The CPU touched this page: a shadow screen (`vram_shadow/screen.rs`) counts it, not collateral cooling.
                 reg.mark_cpu_struck(key);
@@ -78,8 +81,8 @@ fn demote_entry(
         DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
         DemotePolicy::TextureCooldown(n) => reg.demote_page_cooldown(key, crate::frame::current(), super::texhyg::COOLDOWN_BASE, n, false),
     };
-    if out.is_some() {
-        super::hot::note_demote(policy);
+    if let Some((_, aliases)) = &out {
+        super::hot::note_demote(policy, aliases);
     }
     out
 }

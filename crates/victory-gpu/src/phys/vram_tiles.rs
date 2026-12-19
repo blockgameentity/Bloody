@@ -102,7 +102,7 @@ pub(super) struct TileState {
     pub(super) punched: AtomicBool,
     pub(super) gate: Mutex<()>,
     pub(super) snapshot_started: AtomicBool,
-    pub(super) guest_snapshots: AtomicU32, pub(super) born: super::vram_tiles_wait::Lanes,
+    pub(super) guest_snapshots: AtomicU32, pub(super) born: super::vram_tiles_wait::Lanes, pub(super) born_frame: u64,
 }
 
 pub(super) struct TileLease {

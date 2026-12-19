@@ -22,6 +22,13 @@
 //!   views the GPU really reads; a cold piece the meter holds back stays pending (it is asked again anyway);
 //! * with it on the hole test is the `SEEK_DATA` probe (`vram_hole_scan::enabled`, unless `VICTORY_HOLE_PROBE=0`).
 //!
+//! **Fixes from w135 (side 2 lost fps, `docs/status/w135-promote-hot-loss-2026-12-19.md`)**, each with its own switch:
+//! * hot only: cold pieces (no sighting) are dropped from the queue instead of metered (`VICTORY_VRAM_PROMOTE_COLD=1` = the
+//!   metered w135 behaviour): 77 % of the tiles w135 took were cold and no census frame ever saw a view read them;
+//! * pieces are cut from the start of a pending range at `VICTORY_VRAM_PROMOTE_PIECE_MIB` (default 64; `8` = the old
+//!   window cut), so a view is not promoted half by one drain (a half-tiled view is `mixed`);
+//! * a CPU fault or a texture-maker demotion quarantines its 1 MiB windows (`vram_tiles_hot_quarantine.rs`).
+//!
 //! Needs the census (`VICTORY_PLACEMENT_STATS` not `0`): without it nothing would ever be hot. Counters
 //! `vram_tiles.hot.*`; `vram_tiles.demoted_by.*` splits the demotions by cause (the churn the probe brought).
 
@@ -36,6 +43,9 @@ use victory_devmem::GRANULE;
 pub(crate) use super::promote::{AskState, ask_state};
 use super::PROMOTE_WINDOW;
 use super::demote::DemotePolicy;
+
+#[path = "vram_tiles_hot_quarantine.rs"]
+pub(super) mod quarantine;
 
 /// Most windows a single census sighting touches (a 512 MiB view marks the first 64 windows).
 const NOTE_WINDOWS_MAX: u64 = 64;
@@ -58,6 +68,10 @@ struct Config {
     cold_per_s: u64,
     cold_fill_pct: u64,
     half_life: u64,
+    /// Cold pieces are metered into tiles (`VICTORY_VRAM_PROMOTE_COLD=1`); off, they are dropped from the queue.
+    cold_metered: bool,
+    /// Longest piece a drain cuts a pending range into, in bytes (at least one window).
+    piece: u64,
 }
 
 fn config() -> Config {
@@ -67,6 +81,8 @@ fn config() -> Config {
         cold_per_s: var_u64("VICTORY_VRAM_PROMOTE_COLD_TILES_S", 512),
         cold_fill_pct: var_u64("VICTORY_VRAM_PROMOTE_COLD_FILL_PCT", 75).min(100),
         half_life: var_u64("VICTORY_VRAM_PROMOTE_HEAT_HALF_LIFE", 512).max(1),
+        cold_metered: var_u64("VICTORY_VRAM_PROMOTE_COLD", 0) != 0,
+        piece: (var_u64("VICTORY_VRAM_PROMOTE_PIECE_MIB", 64).max(1) << 20).max(PROMOTE_WINDOW),
     })
 }
 
@@ -106,6 +122,12 @@ impl Book {
     fn of_window(&self, w: u64, now: u64, half_life: u64) -> u32 {
         self.heat.get(&w).map_or(0, |&(s, t)| decayed(s, t, now, half_life))
     }
+
+    /// The heat of `[lo, hi)`: its hottest window (a piece is as hot as the hottest view in it).
+    fn of_range(&self, lo: u64, hi: u64, now: u64, half_life: u64) -> u32 {
+        let last = window_of(hi.saturating_sub(1).max(lo));
+        (window_of(lo)..=last.min(window_of(lo) + NOTE_WINDOWS_MAX - 1)).map(|w| self.of_window(w, now, half_life)).max().unwrap_or(0)
+    }
 }
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);
@@ -121,7 +143,7 @@ pub(crate) fn note_host_view(address: u64, len: u64) {
     BOOK.lock().get_or_insert_with(Book::default).note(address, len, crate::frame::current(), config().half_life);
 }
 
-/// One piece of the pending queue, at most one promote window and never across a window boundary.
+/// One piece of the pending queue: at most `VICTORY_VRAM_PROMOTE_PIECE_MIB` (one promote window with `=8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Piece {
     pub lo: u64,
@@ -135,16 +157,24 @@ impl Piece {
     }
 }
 
-/// `[lo, hi)` cut at promote-window boundaries.
-pub(super) fn windows(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+/// `[lo, hi)` cut into pieces of at most `piece` bytes (a multiple of the promote window). `piece == PROMOTE_WINDOW`
+/// is the old cut at window boundaries. A larger piece starts at `lo`, the start of a requested view, so a view that
+/// fits a piece is not promoted half by one drain and half by the next (a half-tiled view is `mixed`: `keep_whole`
+/// completes it on the stamping thread or demotes it again).
+pub(super) fn cut_at(lo: u64, hi: u64, piece: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     let mut at = lo;
     while at < hi {
-        let end = ((at / PROMOTE_WINDOW + 1) * PROMOTE_WINDOW).min(hi);
+        let end = if piece == PROMOTE_WINDOW { (at / piece + 1) * piece } else { at.saturating_add(piece) }.min(hi);
         out.push((at, end));
         at = end;
     }
     out
+}
+
+/// [`cut_at`] with the configured piece size.
+pub(super) fn windows(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    cut_at(lo, hi, config().piece)
 }
 
 /// What a drain takes, and what stays pending.
@@ -178,6 +208,15 @@ pub(super) fn plan(mut pieces: Vec<Piece>, cap: u64, cold_allowed: u64) -> Plan 
         }
     }
     p
+}
+
+/// Hot-only promotion: the cold pieces a plan kept leave the queue (returns their tiles). Nothing the census saw a
+/// view read or write from host memory lives there, so a tile would save no PCIe byte and only risk a CPU fault or a
+/// texture-maker demotion; a stamp that asks for them again puts them back, and a sighting heats them first.
+pub(super) fn drop_cold(p: &mut Plan) -> u64 {
+    let tiles = p.keep.iter().filter(|x| x.heat == 0).map(Piece::tiles).sum();
+    p.keep.retain(|x| x.heat != 0);
+    tiles
 }
 
 /// Cold-promotion meter: tokens (tiles) refill at `cold_per_s`, at most `BURST_S` seconds' worth.
@@ -220,6 +259,7 @@ static EMPTY_DRAINS: AtomicU64 = AtomicU64::new(0);
 static TAKEN_HOT: AtomicU64 = AtomicU64::new(0);
 static TAKEN_COLD: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
+static DROPPED_COLD: AtomicU64 = AtomicU64::new(0);
 static FILL_GATED: AtomicU64 = AtomicU64::new(0);
 
 /// The queue's `pick`: pieces (address order) -> `(taken in order, kept)` as ranges.
@@ -231,11 +271,14 @@ pub(super) fn pick(ranges: Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
         let book = g.as_ref();
         ranges
             .into_iter()
-            .map(|(lo, hi)| Piece { lo, hi, heat: book.map_or(0, |b| b.of_window(window_of(lo), now, cfg.half_life)) })
+            .map(|(lo, hi)| Piece { lo, hi, heat: book.map_or(0, |b| b.of_range(lo, hi, now, cfg.half_life)) })
             .collect()
     };
-    let p = plan(pieces, cfg.drain_tiles, cold_allowed(cfg));
+    let mut p = plan(pieces, cfg.drain_tiles, if cfg.cold_metered { cold_allowed(cfg) } else { 0 });
     spend_cold(cfg, p.cold_taken_tiles);
+    if !cfg.cold_metered {
+        DROPPED_COLD.fetch_add(drop_cold(&mut p), Relaxed);
+    }
     DRAINS.fetch_add(1, Relaxed);
     if p.take.is_empty() {
         EMPTY_DRAINS.fetch_add(1, Relaxed);
@@ -251,8 +294,9 @@ pub(super) fn pick(ranges: Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
 pub(super) static DEMOTED_BY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const DEMOTED_NAMES: [&str; 7] = ["no_ban", "written", "mark_host", "fault", "mixed", "mixed_hold", "texture"];
 
-pub(super) fn note_demote(policy: DemotePolicy) {
+pub(super) fn note_demote(policy: DemotePolicy, aliases: &[u64]) {
     DEMOTED_BY[policy.slot()].fetch_add(1, Relaxed);
+    quarantine::note(policy, aliases);
 }
 
 pub(super) fn push(out: &mut Vec<(String, u64)>) {
@@ -264,6 +308,7 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
         ("taken_hot_tiles", TAKEN_HOT.load(Relaxed)),
         ("taken_cold_tiles", TAKEN_COLD.load(Relaxed)),
         ("kept_tiles", KEPT.load(Relaxed)),
+        ("dropped_cold_tiles", DROPPED_COLD.load(Relaxed)),
         ("cold_fill_gated", FILL_GATED.load(Relaxed)),
     ] {
         out.push((format!("vram_tiles.hot.{name}"), v));
@@ -271,6 +316,7 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
     for (name, cell) in DEMOTED_NAMES.iter().zip(&DEMOTED_BY) {
         out.push((format!("vram_tiles.demoted_by.{name}"), cell.load(Relaxed)));
     }
+    quarantine::push(out);
 }
 
 #[cfg(test)]
