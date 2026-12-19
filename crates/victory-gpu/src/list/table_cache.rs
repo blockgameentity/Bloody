@@ -245,6 +245,8 @@ pub(crate) struct Scanned {
     /// Slots whose bytes decide what was stamped: up to and including the
     /// slot the scan stopped at (only the probe when it was not a table).
     pub(crate) len: u64,
+    /// Record slots left alone because their bytes are the ones a stamp left (`table_slots`).
+    pub(crate) skipped: u64,
 }
 
 /// How many 32-byte slots of a table at `table_host` are readable (at most 256).
@@ -256,6 +258,12 @@ pub(crate) fn max_slots_at(table_host: u64) -> Option<u64> {
 
 /// Stamps the table at `table_host` (`max_slots` from [`max_slots_at`]).
 pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
+    stamp_table_with(table_host, max_slots, None)
+}
+
+/// [`stamp_table`], leaving alone the record slots whose 32 bytes hash to the digest `prev` holds for their index:
+/// what a stamp left in them still holds when the caller has validated the entry that made `prev` (`table_slots`).
+pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u64]>) -> Scanned {
     let _t = crate::counters::time(crate::counters::Stage::TableStamp);
     // The title's own fill said how many slots the table has (`table_fill`).
     let max_slots = if super::table_fill::hooked() {
@@ -278,11 +286,12 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     if !is_table {
         // Only the probe can turn this into a table on a later bind. Avoid
         // hashing up to 8 KiB of unrelated write-combined memory.
-        return Scanned { settled: true, len: probe as u64 };
+        return Scanned { settled: true, len: probe as u64, skipped: 0 };
     }
     let mut settled = true;
     let mut len = max_slots;
     let mut zeros = 0u64;
+    let mut skipped = 0u64;
     // The slots are independent and their words are in the table: pull in what the stamps of the next ones read
     // (`stamp_memo_prefetch`), so a table of cold records waits for its misses together, not one after another.
     let prefetch = super::stamp_memo::prefetch::enabled() && max_slots > 2;
@@ -327,6 +336,13 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
             UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
             break;
         }
+        if let Some(p) = prev
+            && let Some(&d) = p.get(i as usize)
+            && super::table_slots::digest(slot_addr) == d
+        {
+            skipped += 1;
+            continue;
+        }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
         }
@@ -334,7 +350,7 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     if zeros != 0 {
         UNTAGGED_ZERO.fetch_add(zeros, Ordering::Relaxed);
     }
-    Scanned { settled, len }
+    Scanned { settled, len, skipped }
 }
 
 /// One line per distinct table (the first 24): its first four slots, which

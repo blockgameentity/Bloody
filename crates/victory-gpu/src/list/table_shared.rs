@@ -151,6 +151,7 @@ static REFILL_DIFF: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
+    super::table_slots::fields(out);
     for (name, v) in [
         ("hit", &HITS),
         ("fill_hit", &FILL_HITS),
@@ -220,15 +221,15 @@ thread_local! {
     pub(super) static TEST_REFILL: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Whether a table the title filled again is compared with what was stamped (`VICTORY_TABLE_REFILL_SAME`, on;
-/// `=0` = every new fill is a restamp).
+/// Whether a table the title filled again is compared with what was stamped, whole (`VICTORY_TABLE_REFILL_SAME=1`).
+/// Off since w116: 63 `refill_same` against 921k `refill_diff` in 70 s. `table_slots` compares slot by slot instead.
 fn refill_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_REFILL.with(Cell::get) {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_TABLE_REFILL_SAME").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_REFILL_SAME").is_some_and(|v| v == "1"))
 }
 
 /// The title filled the table again (a new fill generation, or a descriptor write over it), which is every
@@ -280,6 +281,7 @@ pub(crate) fn ensure(table: u64) {
     }
     let frame = crate::frame::current();
     let mut max_opt: Option<u64> = None;
+    let mut prev: Option<Prev> = None;
     if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
@@ -314,6 +316,9 @@ pub(crate) fn ensure(table: u64) {
                     }
                     REFILL_DIFF.fetch_add(1, Ordering::Relaxed);
                 }
+                if std::ptr::eq(why, &MISS_CONTENT) && super::table_slots::enabled() {
+                    prev = partial(&mut e, table, frame);
+                }
                 why.fetch_add(1, Ordering::Relaxed);
                 super::table_store::remove(table, home);
             }
@@ -328,7 +333,8 @@ pub(crate) fn ensure(table: u64) {
             None => return,
         },
     };
-    let meaning_gen = super::table_cache::meaning_generation();
+    // Read before the old entry was validated, when there is one: what it vouches for, it vouches for up to there.
+    let meaning_gen = prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
     let fg_before = super::table_fill::fill_gen_at(table);
     let eff_max = if fg_before.is_some() {
@@ -339,12 +345,19 @@ pub(crate) fn ensure(table: u64) {
     let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
     USED.with(|u| u.borrow_mut().clear());
     RECORDING.with(|r| r.set(true));
-    let scanned = super::table_cache::stamp_table(table, max);
+    let scanned = super::table_cache::stamp_table_with(table, max, prev.as_ref().map(|p| &p.digests[..]));
     RECORDING.with(|r| r.set(false));
-    let tex: SmallVec<[Tex; 8]> = USED.with(|u| u.borrow_mut().drain(..).collect());
+    let tex = used_textures(prev.as_ref());
+    if prev.is_some() {
+        super::table_slots::TABLES.fetch_add(1, Ordering::Relaxed);
+        super::table_slots::SKIPPED.fetch_add(scanned.skipped, Ordering::Relaxed);
+        super::table_slots::STAMPED.fetch_add(scanned.len.saturating_sub(scanned.skipped), Ordering::Relaxed);
+    }
     // Hashed before the generations are verified below, so a write the hooks saw meanwhile leaves the entry uncached
     // (a refill compares bytes with this hash: [`refill_same`]).
     let hash = content_hash(table, scanned.len);
+    // Only a table the title's fill hook tells of leaves digests (its writes are verified below).
+    let digests = (fg_before.is_some() && super::table_slots::enabled()).then(|| super::table_slots::digests(table, scanned.len));
     // A retire during the stamp may have come between a slot's lookup and its
     // epoch's read: such a stamp is used once and not kept.
     if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
@@ -379,7 +392,45 @@ pub(crate) fn ensure(table: u64) {
         frame,
         tex,
     };
+    if fill_gen != 0
+        && let Some(d) = digests
+    {
+        super::table_slots::put(table, hash, d);
+    }
     super::table_store::put_with_fill(table, entry, fill_gen);
+}
+
+/// What a stamp that leaves some slots alone keeps of the entry it found.
+struct Prev {
+    digests: Vec<u64>,
+    tex: SmallVec<[Tex; 8]>,
+    meaning_gen: u64,
+}
+
+/// The digests and textures of `e`, a content miss, when its stamp still holds for the slots a refill left alone:
+/// the entry's own checks pass ([`validate`]: meaning log, texture epochs, the once-a-frame rule) and the digests
+/// are those of its stamp (`table_slots`).
+fn partial(e: &mut Entry, table: u64, frame: u64) -> Option<Prev> {
+    let digests = super::table_slots::take(table, e.hash, usize::from(e.len))?;
+    let meaning_gen = super::table_cache::meaning_generation();
+    validate(e, table, frame).ok()?;
+    Some(Prev { digests, tex: e.tex.clone(), meaning_gen })
+}
+
+/// The textures the slots of this stamp used, after those of the slots it left alone (their epochs are the old
+/// entry's, which `validate` just found current: a retire since still shows at the next hit).
+fn used_textures(prev: Option<&Prev>) -> SmallVec<[Tex; 8]> {
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        let Some(p) = prev else { return u.drain(..).collect() };
+        let mut all = p.tex.clone();
+        for t in u.drain(..) {
+            if !all.iter().any(|o| o.key == t.key) {
+                all.push(t);
+            }
+        }
+        all
+    })
 }
 
 #[cfg(test)]
@@ -452,6 +503,10 @@ mod fill_gen_tests {
 #[cfg(test)]
 #[path = "table_shared_refill_tests.rs"]
 mod refill_tests;
+
+#[cfg(test)]
+#[path = "table_slots_tests.rs"]
+mod slot_tests;
 
 /// Hits, new, content and meaning misses (tests of the store read them).
 #[cfg(test)]

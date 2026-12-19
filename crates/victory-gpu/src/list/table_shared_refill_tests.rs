@@ -24,6 +24,7 @@ fn fill(table: u64, count: u64) {
 #[test]
 fn a_refill_that_leaves_the_stamped_bytes_keeps_the_entry_and_any_other_is_a_restamp() {
     let _serial = crate::test_serial::lock();
+    TEST_REFILL.with(|t| t.set(Some(true)));
     super::super::table_fill::clear();
     super::super::table_store::clear();
     let table = page(0x7d_0100_0000) + 0x1000;
@@ -93,6 +94,7 @@ fn a_refill_is_a_restamp_when_the_switch_is_off() {
 #[test]
 fn a_scan_that_stopped_at_foreign_data_is_kept_when_the_count_reaches_it_and_not_when_it_does_not() {
     let _serial = crate::test_serial::lock();
+    TEST_REFILL.with(|t| t.set(Some(true)));
     super::super::table_fill::clear();
     super::super::table_store::clear();
     let table = page(0x7d_0300_0000) + 0x1000;
