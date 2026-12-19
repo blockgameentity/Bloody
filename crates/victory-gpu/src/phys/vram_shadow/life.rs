@@ -5,38 +5,48 @@
 //! demotion: retract, wait, copy back, unprotect). It is never held while waiting for the import table
 //! (`devmem_publish` runs after creation released it), so a faulting thread that holds the table (`held`)
 //! can be answered. `REG` is taken only for short bookkeeping, never across a GPU wait.
+//!
+//! A fault never waits for a *creation* (`home.rs`): [`Life`] says lock-free that the shadow is still being
+//! made, the touch aborts it and opens the pages (the host bytes are intact: a creation only copies them
+//! out). The readback of a live shadow is bounded the same way.
 
 use std::any::Any;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use victory_devmem::park::Fault;
 
-use super::coherence::{Cause, State, demotion, edges_changed, may_create, poison_bytes, readback_bytes};
+use super::coherence::{Cause, State, edges_changed, may_create, poison_bytes, readback_bytes};
 use super::device::{Buf, Seg, read_seg, segments, with_bytes};
+use super::home::{Life, finish_aborted};
 use super::plan::Plan;
 use super::watch::{self, Phase};
-use super::{gpu_wait, recent};
+use super::gpu_wait;
 use super::{
-    C_BACKING_UPLOADS, C_BYTES_BACK, C_SMALL_CREATED, C_SMALL_REFRESHES, C_BYTES_UP, C_CREATED, C_DEMOTED, C_EDGE_CHECKS, C_FAILED, C_LOST, C_REFUSED, MIN_PAGES, NEXT_ID, PUBLISHED,
-    REG, budget, max_bytes, min_bytes, publish, register_counters, ripe,
+    C_BACKING_UPLOADS, C_BYTES_UP, C_CREATED, C_EDGE_CHECKS, C_FAILED, C_REFUSED, C_REFUSED_CPU, C_SMALL_CREATED, C_SMALL_REFRESHES, MIN_PAGES, NEXT_ID, PUBLISHED, REG,
+    budget, max_bytes, min_bytes, publish, register_counters, ripe,
 };
-use crate::phys::vram_host::{protect, unprotect};
+use crate::phys::vram_host::protect;
+
+pub(super) use super::home::demote;
 
 /// A piece of a copy: bounded so a 256 MiB range never needs a 256 MiB staging vector.
-const PIECE: u64 = 16 << 20;
+pub(super) const PIECE: u64 = 16 << 20;
 
 pub(super) struct Shadow {
     pub(super) id: u64,
     pub(super) plan: Plan,
     /// Held while the shadow's bytes move; the state is what the others may rely on.
     pub(super) gate: Mutex<State>,
+    /// The same state without the gate (a fault learns that a creation is running without waiting for it).
+    pub(super) life: Life,
     pub(super) buf: Arc<Buf>,
     pub(super) segs: Vec<Seg>,
     keep: Vec<Weak<dyn Any + Send + Sync>>,
     /// `(offset in the range, host bytes expected there)` per edge: the poison, or the loader's bytes.
-    edges: Mutex<Vec<(u64, Vec<u8>)>>,
+    pub(super) edges: Mutex<Vec<(u64, Vec<u8>)>>,
 }
 
 /// Why a candidate got no shadow.
@@ -49,6 +59,12 @@ pub(super) enum Why {
     Budget,
     Excluded,
     NotPhysical,
+    /// The tile books say the CPU writes this range (root tables, command chunks, cooling or banned pages).
+    CpuWritten { granules: u64, excluded: u64, hostile: u64 },
+    /// A CPU touch overtook the creation (the pages are open, nothing was read back).
+    Aborted,
+    /// The copy into VRAM ran past `VICTORY_VRAM_SHADOW_FILL_MS`.
+    Slow,
     Device(String),
 }
 
@@ -66,7 +82,7 @@ fn each_part(segs: &[Seg], off: u64, len: u64, mut f: impl FnMut(&Seg, u64, u64,
     Some(())
 }
 
-fn read_host(segs: &[Seg], off: u64, len: u64) -> Option<Vec<u8>> {
+pub(super) fn read_host(segs: &[Seg], off: u64, len: u64) -> Option<Vec<u8>> {
     let mut out = vec![0u8; len as usize];
     each_part(segs, off, len, |s, so, n, at| {
         with_bytes(&s.held, s.at + so, n, |b| out[at as usize..(at + n) as usize].copy_from_slice(b))
@@ -74,7 +90,7 @@ fn read_host(segs: &[Seg], off: u64, len: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn write_host(segs: &[Seg], off: u64, bytes: &[u8]) -> Option<()> {
+pub(super) fn write_host(segs: &[Seg], off: u64, bytes: &[u8]) -> Option<()> {
     each_part(segs, off, bytes.len() as u64, |s, so, n, at| {
         with_bytes(&s.held, s.at + so, n, |b| b.copy_from_slice(&bytes[at as usize..(at + n) as usize]))
     })
@@ -84,6 +100,27 @@ fn write_host(segs: &[Seg], off: u64, bytes: &[u8]) -> Option<()> {
 
 fn refuse(why: Why) -> Result<(), Why> {
     C_REFUSED.fetch_add(1, Relaxed);
+    Err(why)
+}
+
+/// How long the copy into VRAM may take (`VICTORY_VRAM_SHADOW_FILL_MS`, default 4000): the gate is held, and
+/// a touch no longer waits for it, but a creation that cannot finish is not worth the GPU idle waits it costs.
+fn fill_limit() -> Duration {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_FILL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4000)))
+}
+
+/// The creation was overtaken (or failed) with the pages trapped: opens them, leaves the books, returns `why`.
+fn bail(sh: &Arc<Shadow>, gate: &mut State, why: Why) -> Result<(), Why> {
+    *gate = State::Gone;
+    finish_aborted(sh);
+    if matches!(why, Why::Slow | Why::Device(_)) {
+        C_FAILED.fetch_add(1, Relaxed);
+    }
+    if matches!(why, Why::Slow) {
+        // A copy that cannot finish in time will not next time either; a GPU that was busy may be idle then.
+        REG.lock().banned.push((sh.plan.start, sh.plan.end));
+    }
     Err(why)
 }
 
@@ -110,6 +147,13 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     if crate::phys::vram_tiles::range_excluded(start, len) {
         return refuse(Why::Excluded);
     }
+    if !plan.is_small() && super::screen::enabled() {
+        let (granules, excluded, hostile) = crate::phys::vram_tiles::cpu_census(plan.start, plan.len());
+        if super::screen::cpu_written(granules, excluded, hostile) {
+            C_REFUSED_CPU.fetch_add(1, Relaxed);
+            return refuse(Why::CpuWritten { granules, excluded, hostile });
+        }
+    }
     let Some(parts) = segments(start, len, &|a| crate::phys::run_at(a)) else { return refuse(Why::NotPhysical) };
     let mut segs = Vec::with_capacity(parts.len());
     let mut keep = Vec::with_capacity(parts.len());
@@ -120,7 +164,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     }
     let buf = Arc::new(Buf::make(start, len).map_err(Why::Device)?);
     let id = NEXT_ID.fetch_add(1, Relaxed);
-    let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), buf, segs, keep, edges: Mutex::new(Vec::new()) });
+    let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), life: Life::new(), buf, segs, keep, edges: Mutex::new(Vec::new()) });
     let mark = watch::enter("create", Phase::Protect, start, len);
     let mut gate = sh.gate.lock();
     {
@@ -136,34 +180,36 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     mark.phase(Phase::Protect);
     let (lo, n) = plan.interior();
     if n > 0 && let Err(e) = protect(&[(lo, n)]) {
-        *gate = State::Gone;
-        forget(&sh);
-        return Err(Why::Device(e));
+        return bail(&sh, &mut gate, Why::Device(e));
+    }
+    // From here a CPU touch of a trapped page aborts the creation (`home.rs`): every step looks.
+    if sh.life.is_aborted() {
+        return bail(&sh, &mut gate, Why::Aborted);
     }
     mark.phase(Phase::GpuWait);
     if !gpu_wait::idle() {
         // The GPU did not finish what was issued: its bytes are not the range's truth to copy. Give the range back.
-        recent::note(plan.start, plan.end);
-        if n > 0 {
-            unprotect(&[(lo, n)]);
-        }
-        *gate = State::Gone;
-        forget(&sh);
-        C_FAILED.fetch_add(1, Relaxed);
         tracing::warn!(start = format_args!("{start:#x}"), len, "VICTORY_VRAM_SHADOW: the GPU did not idle in time; no shadow for this range");
-        return Err(Why::Device("the GPU did not idle in time".into()));
+        return bail(&sh, &mut gate, Why::Device("the GPU did not idle in time".into()));
+    }
+    if sh.life.is_aborted() {
+        return bail(&sh, &mut gate, Why::Aborted);
     }
     mark.phase(Phase::Fill);
-    if let Err(e) = fill(&sh) {
-        recent::note(plan.start, plan.end);
-        if n > 0 {
-            unprotect(&[(lo, n)]);
-        }
-        *gate = State::Gone;
-        forget(&sh);
-        C_FAILED.fetch_add(1, Relaxed);
-        return Err(Why::Device(e));
+    if let Err(why) = fill_copy(&sh) {
+        return bail(&sh, &mut gate, why);
     }
+    // The poison goes over the edges' host copy before the shadow is live and is taken back if a touch wins
+    // the race for the state (the host bytes must be exactly the title's when a creation is overtaken).
+    let edges = match fill_edges(&sh) {
+        Ok(e) => e,
+        Err(e) => return bail(&sh, &mut gate, Why::Device(e)),
+    };
+    if !sh.life.go_live() {
+        restore_edges(&sh, &edges);
+        return bail(&sh, &mut gate, Why::Aborted);
+    }
+    *sh.edges.lock() = edges.iter().map(|e| (e.off, e.expect.clone())).collect();
     *gate = State::Live;
     drop(gate);
     drop(mark);
@@ -171,9 +217,10 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     let publishing = watch::enter("create", Phase::ImportsWait, start, len);
     crate::resource::devmem_publish(start, len, sh.buf.buffer, sh.buf.first(), sh.buf.lead);
     drop(publishing);
-    // Gone meanwhile (a fault right after the pages were trapped): the window must not outlive it.
-    if *sh.gate.lock() != State::Live {
-        crate::resource::devmem_retract(start, len, true);
+    // Gone meanwhile (a fault right after the pages were trapped, a demotion that retracted before the window
+    // was in): the window must not outlive it. The state is read without the gate (it may be held for a readback).
+    if !sh.life.is_live() {
+        crate::resource::devmem_retract_for(start, len, retract_limit());
     }
     C_CREATED.fetch_add(1, Relaxed);
     if plan.is_small() {
@@ -194,35 +241,67 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     Ok(())
 }
 
-/// The range's bytes into VRAM, then the poison over the host copy of its edges.
-fn fill(sh: &Shadow) -> Result<(), String> {
+/// The range's bytes into VRAM, piece by piece; stops at a touch (`Aborted`) or past [`fill_limit`] (`Slow`).
+fn fill_copy(sh: &Shadow) -> Result<(), Why> {
+    let began = Instant::now();
     for s in &sh.segs {
         let mut done = 0;
         while done < s.len {
+            if sh.life.is_aborted() {
+                return Err(Why::Aborted);
+            }
+            if began.elapsed() > fill_limit() {
+                tracing::warn!(start = format_args!("{:#x}", sh.plan.start), len = sh.plan.len(), "VICTORY_VRAM_SHADOW: the copy into VRAM is too slow; no shadow for this range");
+                return Err(Why::Slow);
+            }
             let n = PIECE.min(s.len - done);
-            with_bytes(&s.held, s.at + done, n, |b| sh.buf.upload(s.off + done, b)).ok_or("map_view")??;
+            with_bytes(&s.held, s.at + done, n, |b| sh.buf.upload(s.off + done, b)).ok_or_else(|| Why::Device("map_view".into()))?.map_err(Why::Device)?;
             C_BYTES_UP.fetch_add(n, Relaxed);
             done += n;
         }
     }
-    let mut edges = Vec::new();
-    if sh.plan.is_small() {
-        // Nothing is poisoned: the host bytes stay readable and are the baseline of the tick's compare.
-        edges.push((0, read_host(&sh.segs, 0, sh.plan.len()).ok_or("host bytes")?));
-    } else {
-        for (at, n) in sh.plan.edges() {
-            let off = at - sh.plan.start;
-            let poison = poison_bytes(n as usize);
-            write_host(&sh.segs, off, &poison).ok_or("poison")?;
-            edges.push((off, poison));
-        }
-    }
-    *sh.edges.lock() = edges;
     Ok(())
 }
 
+/// One edge: where it is in the range, the bytes the host holds after the poison, and the bytes it held before.
+pub(super) struct Edge {
+    pub(super) off: u64,
+    /// What the host holds now (poison; a small shadow keeps the host's own bytes).
+    pub(super) expect: Vec<u8>,
+    orig: Vec<u8>,
+    poisoned: bool,
+}
+
+/// The poison over the host copy of the range's edges (a small shadow: its host bytes are the baseline).
+fn fill_edges(sh: &Shadow) -> Result<Vec<Edge>, String> {
+    if sh.plan.is_small() {
+        // Nothing is poisoned: the host bytes stay readable and are the baseline of the tick's compare.
+        let b = read_host(&sh.segs, 0, sh.plan.len()).ok_or("host bytes")?;
+        return Ok(vec![Edge { off: 0, expect: b.clone(), orig: b, poisoned: false }]);
+    }
+    let mut out = Vec::new();
+    for (at, n) in sh.plan.edges() {
+        let off = at - sh.plan.start;
+        let orig = read_host(&sh.segs, off, n).ok_or("edge bytes")?;
+        let poison = poison_bytes(n as usize);
+        write_host(&sh.segs, off, &poison).ok_or("poison")?;
+        out.push(Edge { off, expect: poison, orig, poisoned: true });
+    }
+    Ok(out)
+}
+
+/// A creation lost the race for the state after its poison went in: the title's edge bytes back, except the
+/// ones the CPU wrote since (they differ from the poison).
+fn restore_edges(sh: &Shadow, edges: &[Edge]) {
+    for e in edges.iter().filter(|e| e.poisoned) {
+        let Some(now) = read_host(&sh.segs, e.off, e.expect.len() as u64) else { continue };
+        let bytes = readback_bytes(&e.orig, true, &[(0, e.expect.as_slice(), now.as_slice())]);
+        let _ = write_host(&sh.segs, e.off, &bytes);
+    }
+}
+
 /// Drops a shadow that never went live from the books.
-fn forget(sh: &Arc<Shadow>) {
+pub(super) fn forget(sh: &Arc<Shadow>) {
     let mut reg = REG.lock();
     if reg.by_id.remove(&sh.id).is_some() {
         reg.bytes -= sh.plan.len();
@@ -236,116 +315,24 @@ fn forget(sh: &Arc<Shadow>) {
 /// How long a fault service thread waits for a shadow's gate (`VICTORY_VRAM_SHADOW_GATE_MS`, default 3000) before it
 /// answers "retry": the gate is held while bytes move and the GPU is waited for, and one service thread parked on it
 /// is one title thread that stays parked.
-fn gate_limit() -> std::time::Duration {
+pub(super) fn gate_limit() -> std::time::Duration {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::time::Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_GATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)))
 }
 
 /// How long a demotion waits for the import table before it defers the retract (`VICTORY_VRAM_SHADOW_RETRACT_MS`, 50).
-fn retract_limit() -> std::time::Duration {
+pub(super) fn retract_limit() -> std::time::Duration {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::time::Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_RETRACT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(50)))
 }
 
 /// The shadow's gate. A fault service thread gives up after [`gate_limit`] (`None`: the access is retried).
-fn lock_gate(sh: &Shadow) -> Option<parking_lot::MutexGuard<'_, State>> {
+pub(super) fn lock_gate(sh: &Shadow) -> Option<parking_lot::MutexGuard<'_, State>> {
     let g = watch::bounded_lock(&sh.gate, crate::devmem::svc::in_service(), gate_limit());
     if g.is_none() && watch::GATE_TIMEOUTS.fetch_add(1, Relaxed) < 8 {
         tracing::warn!(start = format_args!("{:#x}", sh.plan.start), len = sh.plan.len(), "VICTORY_VRAM_SHADOW: a fault answer gave up waiting for the shadow's gate; the access is retried");
     }
     g
-}
-
-// ---- demotion ----
-
-/// Brings the shadow home. `may_wait`: the caller may block on the import table (not a faulting thread
-/// that holds it, not a recorder that may).
-pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
-    let plan = sh.plan;
-    let mark = watch::enter("demote", Phase::GateWait, plan.start, plan.len());
-    let Some(mut gate) = lock_gate(sh) else { return };
-    if *gate != State::Live {
-        return;
-    }
-    *gate = State::Demoting;
-    let d = demotion(cause);
-    // New stamps resolve to the host again; recordings that already named the shadow keep its buffer
-    // alive until the retirement margin.
-    mark.phase(Phase::ImportsWait);
-    if may_wait {
-        // Bounded: a thread that holds the table may be parked on this very gate (or a writer queued here holds every
-        // new reader back); past the limit the change is deferred to the table's next release, as a faulting thread's is.
-        crate::resource::devmem_retract_for(plan.start, plan.len(), retract_limit());
-    } else {
-        crate::resource::devmem_retract(plan.start, plan.len(), false);
-    }
-    if d.readback {
-        mark.phase(Phase::GpuWait);
-        if !gpu_wait::idle() {
-            tracing::error!(start = format_args!("{:#x}", plan.start), len = plan.len(), "VICTORY_VRAM_SHADOW: the GPU did not idle in time; the shadow is read back as it is");
-        }
-        mark.phase(Phase::Readback);
-        if let Err(why) = read_back(sh, d.keep_cpu_edges) {
-            C_LOST.fetch_add(1, Relaxed);
-            tracing::error!(why, start = format_args!("{:#x}", plan.start), "VICTORY_VRAM_SHADOW: a shadow could not be read back; its bytes are lost");
-        }
-    }
-    let (lo, n) = plan.interior();
-    // Before the pages open: a thread parked on one is answered after this and must be told to retry.
-    recent::note(plan.start, plan.end);
-    if n > 0 {
-        unprotect(&[(lo, n)]);
-    }
-    let ban = d.ban || (plan.is_small() && cause == Cause::Straddle && straddled_twice(plan.start));
-    {
-        let mut reg = REG.lock();
-        if reg.by_id.remove(&sh.id).is_some() {
-            reg.bytes -= plan.len();
-            publish(PUBLISHED.load().without(sh.id));
-        }
-        if ban {
-            reg.banned.push((plan.start, plan.end));
-        }
-    }
-    *gate = State::Gone;
-    drop(gate);
-    let slot = match cause {
-        Cause::Cpu { write: false, .. } => 0,
-        Cause::Cpu { write: true, .. } => 1,
-        Cause::EdgeWrite => 2,
-        Cause::Straddle => 3,
-        Cause::Remap => 4,
-    };
-    C_DEMOTED[slot].fetch_add(1, Relaxed);
-    let total: u64 = C_DEMOTED.iter().map(|c| c.load(Relaxed)).sum();
-    if total <= 32 {
-        tracing::info!(start = format_args!("{:#x}", plan.start), len = plan.len(), ?cause, readback = d.readback, ban = d.ban, "VICTORY_VRAM_SHADOW: a shadow went home");
-    }
-    crate::remap::retire_unlisted(sh.buf.clone(), plan.len());
-}
-
-/// The shadow's bytes into the backing; edge bytes the CPU changed since creation keep the CPU's value.
-fn read_back(sh: &Shadow, keep_cpu_edges: bool) -> Result<(), String> {
-    let plan = sh.plan;
-    let edges = sh.edges.lock().clone();
-    let total = plan.len();
-    let mut off = 0;
-    while off < total {
-        // Pieces end at the edges so an edge is merged whole.
-        let cut = edges.iter().map(|(o, b)| [*o, *o + b.len() as u64]).flatten().filter(|&c| c > off).min().unwrap_or(total);
-        let n = PIECE.min(cut - off);
-        let mut bytes = vec![0u8; n as usize];
-        sh.buf.read(off, &mut bytes)?;
-        let edge = edges.iter().find(|(o, b)| *o == off && b.len() as u64 == n);
-        if let Some((o, base)) = edge {
-            let now = read_host(&sh.segs, *o, n).ok_or("host edge")?;
-            bytes = readback_bytes(&bytes, keep_cpu_edges, &[(0, base.as_slice(), now.as_slice())]);
-        }
-        write_host(&sh.segs, off, &bytes).ok_or("backing write")?;
-        C_BYTES_BACK.fetch_add(n, Relaxed);
-        off += n;
-    }
-    Ok(())
 }
 
 // ---- the tick: edges and dead backings ----
@@ -484,7 +471,7 @@ fn refresh_small(sh: &Shadow) {
 
 /// A small shadow starting at `start` went home because a view straddled it: the second time, the range is
 /// banned (a 64 KiB view over a constants page would otherwise recreate it, with a GPU idle wait, forever).
-fn straddled_twice(start: u64) -> bool {
+pub(super) fn straddled_twice(start: u64) -> bool {
     static SEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, u32>>> = std::sync::LazyLock::new(Default::default);
     let mut m = SEEN.lock();
     let n = m.entry(start).or_insert(0);

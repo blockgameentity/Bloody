@@ -28,8 +28,12 @@ pub(super) enum Phase {
     Protect,
     /// Copying the range's bytes into VRAM.
     Fill,
-    /// Copying the shadow's bytes back into the backing.
+    /// Reading the shadow back into the backing (the whole operation, between the two steps below).
     Readback,
+    /// One piece of a readback: the Vulkan copy from the shadow into a staging buffer (a call that blocks here names the driver).
+    ReadbackCopy,
+    /// One piece of a readback: the host write into the title's backing (a call that blocks here names the memfd mapping).
+    ReadbackWrite,
 }
 
 struct Entry {
@@ -72,7 +76,26 @@ pub(super) fn enter(what: &'static str, phase: Phase, start: u64, len: u64) -> M
     Mark(id)
 }
 
+/// A copy of a mark's id, for the thread that does the work while another waits (`home.rs`).
+#[derive(Clone, Copy)]
+pub(super) struct MarkRef(u64);
+
+impl MarkRef {
+    /// The operation is now in `phase`.
+    pub(super) fn phase(self, phase: Phase) {
+        if let Some(e) = BOOK.lock().iter_mut().find(|e| e.id == self.0) {
+            e.phase = phase;
+            e.since = Instant::now();
+            e.said_ms = 0;
+        }
+    }
+}
+
 impl Mark {
+    pub(super) fn handle(&self) -> MarkRef {
+        MarkRef(self.0)
+    }
+
     /// The operation is now in `phase` (the clock restarts: a mark is slow in one phase, not in total).
     pub(super) fn phase(&self, phase: Phase) {
         if let Some(e) = BOOK.lock().iter_mut().find(|e| e.id == self.0) {

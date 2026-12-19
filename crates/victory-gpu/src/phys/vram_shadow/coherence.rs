@@ -14,7 +14,7 @@
 /// Where a shadow is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
-    /// Pages trapped, bytes being copied in, window not published: a fault waits for it.
+    /// Pages trapped, bytes being copied in, window not published: a fault aborts it (`home.rs`), it never waits.
     Creating,
     /// The window is published; the shadow is the truth.
     Live,
