@@ -126,9 +126,14 @@ impl Emitter<'_> {
         };
         let (one, zero) = (b.constant_f32(1.0), b.constant_f32(0.0));
         let mut out = Vec::with_capacity(4);
+        // The S# function is one value for the tap: its flags are made once, not per texel.
+        let flags = super::compare_mask::on().then(|| self.compare_flags(b, func));
         for k in 0..4 {
             let texel = b.composite_extract(f32_, texels, k);
-            let pass = self.compare_by_func(b, dref, texel, func);
+            let pass = match flags {
+                Some(flags) => self.compare_with(b, dref, texel, flags),
+                None => self.compare_by_func(b, dref, texel, func),
+            };
             out.push(b.select(f32_, pass, one, zero));
         }
         b.composite_construct(self.types.f32_4, &out)

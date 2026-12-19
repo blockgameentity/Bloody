@@ -103,7 +103,9 @@ fn a_shadow_sample_without_a_comparison_sampler_compares_a_gathered_footprint() 
         assert_eq!(count(&module, Op::ImageSampleExplicitLod), 0, "{stage:?}");
         assert_eq!(count(&module, Op::ImageSampleDrefExplicitLod), 0, "{stage:?}");
         // Four texels compared by the S#'s function, the footprint's size asked once.
-        assert!(count(&module, Op::FOrdLessThanEqual) >= 4, "{stage:?}");
+        // (`<=` in the old select chain, `<` of the lt/eq/gt mask form.)
+        let less = count(&module, Op::FOrdLessThanEqual) + count(&module, Op::FOrdLessThan);
+        assert!(less >= 4, "{stage:?}");
         assert_eq!(count(&module, Op::ImageQuerySizeLod), 1, "{stage:?}");
     }
 }
