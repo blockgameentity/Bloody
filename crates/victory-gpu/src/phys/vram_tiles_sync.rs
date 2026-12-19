@@ -12,6 +12,8 @@ use super::super::vram::config;
 use super::super::vram_fault::{place_of, stack_frames, thread_name};
 use super::super::vram_host::{forget, is_hole, reprotect_read};
 use super::super::vram_sparse::unbind_mark;
+use super::fault::{self, Outcome};
+use crate::devmem::svc::{self, Phase};
 use super::demote::{DemotePolicy, demote_key, demote_keys_batch};
 use super::readback::{self, readback_tiles_to_fd, write_back};
 use super::{
@@ -191,14 +193,21 @@ pub(super) fn wait_for_tiles(items: &[(PageKey, &Arc<TileState>)]) {
 /// so future CPU reads succeed without trapping (keeping the tile in VRAM until CPU write).
 /// Lock order: `tile.gate` -> `REG`.
 pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Result<bool, String> {
-    let _gate = tile.gate.lock();
+    // A service thread waits for the gate only so long (`None`: busy, the access faults again).
+    let Some(_gate) = fault::lock_gate(tile) else {
+        fault::outcome(Outcome::Gate);
+        return Ok(false);
+    };
     if tile.dead.load(SeqCst) {
         return Ok(false);
     }
     let rearms = REG.lock().get(key).map(|e| e.rearms);
     let issued = crate::devmem::issued();
     wait_for_tiles(&[(key, tile)]);
-    let written = readback_tile_to_fd(key, tile)?;
+    svc::phase(Phase::Readback);
+    let written = readback_tile_to_fd(key, tile);
+    svc::phase(Phase::Answer);
+    let written = written?;
     READBACK_BYTES.fetch_add(written, Relaxed);
     tile.punched.store(false, SeqCst);
     let mut reg = REG.lock();
@@ -208,8 +217,11 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     let Some(entry) = reg.get(key) else {
         return Ok(false);
     };
-    // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot.
-    if entry.prot_none && Some(entry.rearms) == rearms && crate::devmem::issued() == issued {
+    // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot. A submission issued
+    // meanwhile makes it stale (`vram_tiles_fault.rs`), unless this tile has gone stale too often in a row.
+    if entry.prot_none && Some(entry.rearms) == rearms && (crate::devmem::issued() == issued || fault::stale_accept(key)) {
+        fault::exposed(key);
+        fault::outcome(Outcome::Snapshot);
         let ranges: Vec<(u64, u64)> = if fast::fast_enabled() {
             fast::coalesce_page_ranges(entry.aliases.iter().copied().collect())
         } else {
@@ -228,6 +240,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
         SNAPSHOT_READS.fetch_add(1, Relaxed);
     } else {
         readback::STALE.fetch_add(1, Relaxed);
+        fault::outcome(Outcome::StaleRetry);
     }
     Ok(true)
 }
@@ -269,7 +282,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
         if !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
             continue;
         }
-        if entry.rearms != rearms || crate::devmem::issued() != issued {
+        if entry.rearms != rearms || (crate::devmem::issued() != issued && !fault::stale_accept(key)) {
             stale = true;
             readback::STALE.fetch_add(1, Relaxed);
             continue;
@@ -279,6 +292,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
             tile.snapshot_started.store(true, SeqCst);
             vas.extend(entry.aliases.iter().copied());
         }
+        fault::exposed(key);
         flip.push(key);
     }
     if !vas.is_empty()
@@ -403,24 +417,32 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         (key, entry.tile.clone(), entry.prot_none)
     };
     if tile.ready.is_pending() {
+        svc::phase(Phase::TileReady);
         let _ = tile.ready.wait();
+        svc::phase(Phase::Answer);
         return on_fault(addr, _held, f);
     }
+    let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
+    fault::note_fault(f, ours, prot_none);
     // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush.
     if f.write && REG.lock().is_seam(key) {
         let trapped = if prot_none { snapshot_tile_to_read(key, &tile).is_ok() } else { true };
         if trapped && super::seam::enter_dirty(key, &tile) {
+            fault::outcome(Outcome::SeamDirty);
             return Some(true);
         }
     }
-    let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
     if !prot_none && !f.write {
+        fault::outcome(Outcome::Passed);
         return Some(true);
     }
     // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote.
     if prot_none && !f.write && (ours || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
         match snapshot_tile_to_read(key, &tile) {
-            Ok(_) => return Some(true),
+            Ok(_) => {
+                read_ahead(addr, f);
+                return Some(true);
+            }
             Err(why) => tracing::warn!(why, address = format_args!("{addr:#x}"), "VICTORY_VRAM_TILES: snapshot-to-read failed; demoting"),
         }
     }
@@ -433,7 +455,41 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         );
     }
     let policy = if fast::fast_enabled() { DemotePolicy::FaultCooldown } else { DemotePolicy::MarkHost };
-    Some(demote_key(key, policy))
+    fault::outcome(Outcome::Demote);
+    let demoted = demote_key(key, policy);
+    if f.write && !ours && fault::write_ahead() {
+        write_ahead(addr, f, policy);
+    }
+    Some(demoted)
+}
+
+/// A thread reading its way over trapped tiles: the next few are snapshotted with this one in a single
+/// batch (one GPU wait, one copy, one `mprotect`) instead of one fault each. The tiles are exposed exactly
+/// as a fault on each would have exposed them (the next submission re-traps them).
+fn read_ahead(addr: u64, f: Fault) {
+    let n = fault::read_ahead_for(f, addr);
+    if n == 0 {
+        return;
+    }
+    fault::READAHEAD_CALLS.fetch_add(1, Relaxed);
+    let before = SNAPSHOT_READS.load(Relaxed);
+    snapshot_batch((addr & !(GRANULE - 1)) + GRANULE, u64::from(n) * GRANULE);
+    fault::READAHEAD_TILES.fetch_add(SNAPSHOT_READS.load(Relaxed).saturating_sub(before), Relaxed);
+}
+
+/// The same for a thread writing its way over promoted tiles (`VICTORY_VRAM_TILES_READAHEAD_WRITE=1`):
+/// the live tiles ahead are demoted together, one wait and one readback batch.
+fn write_ahead(addr: u64, f: Fault, policy: DemotePolicy) {
+    let n = fault::read_ahead_for(f, addr);
+    if n == 0 {
+        return;
+    }
+    let start = (addr & !(GRANULE - 1)) + GRANULE;
+    let keys = REG.lock().live_keys_in_va_range(start, u64::from(n) * GRANULE);
+    if !keys.is_empty() {
+        fault::WRITE_AHEAD_TILES.fetch_add(keys.len() as u64, Relaxed);
+        demote_keys_batch(&keys, policy);
+    }
 }
 
 use super::punch::punch_tiles;

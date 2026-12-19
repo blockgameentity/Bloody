@@ -155,6 +155,19 @@ impl Shared {
         tl.value().ok()
     }
 
+    /// [`Self::wait_lane_value`] for at most `limit`: whether the lane reached `value` (a service thread
+    /// must not wait on the GPU for good).
+    pub fn wait_lane_value_for(&self, lane: QueueLane, value: u64, limit: Duration) -> bool {
+        if value == 0 {
+            return true;
+        }
+        let tl = match lane {
+            QueueLane::Graphics => Some(&self.graphics_timeline),
+            QueueLane::Compute => self.compute_timeline.as_ref(),
+        };
+        tl.is_none_or(|tl| tl.wait_up_to(value, limit).unwrap_or(true))
+    }
+
     /// Blocks until `lane`'s timeline reaches `value` (0 = nothing to wait for), holding no
     /// recorder lock and not the queue lock. A lost device or an absent lane returns at once.
     pub fn wait_lane_value(&self, lane: QueueLane, value: u64) {

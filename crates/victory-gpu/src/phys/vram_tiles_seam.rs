@@ -105,7 +105,8 @@ fn open_for_write(ranges: &[(u64, u64)]) -> Result<(), String> {
 /// A CPU write fault on a seam tile whose page is `PROT_READ` (the caller snapshots a trapped one
 /// first). `true` = handled, the write retries; `false` = demote as before.
 pub(super) fn enter_dirty(key: PageKey, tile: &Arc<TileState>) -> bool {
-    let _gate = tile.gate.lock();
+    // A busy gate: the write faults again (the service must not wait on it for good).
+    let Some(_gate) = super::fault::lock_gate(tile) else { return true };
     if tile.dead.load(SeqCst) {
         return true;
     }

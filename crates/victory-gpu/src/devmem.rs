@@ -23,6 +23,7 @@ mod exec;
 mod settle;
 pub(crate) mod backing;
 pub(crate) mod trap;
+pub(crate) mod svc;
 pub(crate) mod host;
 pub(crate) mod hot;
 pub(crate) mod pool;
@@ -225,6 +226,10 @@ pub(crate) fn fault(address: u64) -> bool {
 /// [`fault`] with the handler's context (async-signal-safe: `gettid` is a plain syscall).
 pub(crate) fn fault_ctx(address: u64, rip: u64, rsp: u64, write: bool) -> bool {
     let Some(t) = host::TRAP.get() else { return false };
+    // A service thread that faults parks on its own slot: only a sibling server can answer it (counted).
+    if svc::in_service() {
+        svc::note_self_fault();
+    }
     #[cfg(target_os = "linux")]
     // SAFETY: `gettid` takes no arguments and cannot fail.
     let tid = unsafe { libc::gettid() } as u64;
