@@ -325,6 +325,7 @@ mod vram_ready;
 pub(crate) mod vram_sparse;
 pub(crate) mod vram_tiles;
 pub(crate) mod vram_seam;
+pub(crate) mod vram_shadow;
 pub(crate) mod vram_grow;
 mod prewarm;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};

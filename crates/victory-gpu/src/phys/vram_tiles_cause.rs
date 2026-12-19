@@ -19,6 +19,17 @@ use victory_devmem::GRANULE;
 
 use super::REG;
 
+/// Whether a page of `[start, start + len)` is banned from tiles for good (a texture's source memory, a
+/// descriptor table: `exclude_host_range`). A shadow never covers one.
+pub(crate) fn range_excluded(start: u64, len: u64) -> bool {
+    let (lo, hi) = (start & !(GRANULE - 1), start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1));
+    let reg = REG.lock();
+    (lo / GRANULE..hi / GRANULE).any(|g| {
+        let va = g * GRANULE;
+        super::super::run_at(va).is_some_and(|run| reg.is_host((run.backing, (run.offset + (va - run.va)) / GRANULE)))
+    })
+}
+
 /// Frames a view's tiles stay on the host when its cause never expires (a permanently banned page).
 pub(super) const PERMANENT_HOLD_FRAMES: u64 = 240;
 

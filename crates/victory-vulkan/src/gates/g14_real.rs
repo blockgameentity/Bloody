@@ -107,19 +107,19 @@ pub(super) fn placements(s: &Spec) -> Vec<Placement> {
 /// A view record as the stamping writes it and `resolve_table_*_root` reads it.
 pub(super) fn record(slot: u32, len: u32, addr: u64, word24: u32) -> [u32; 8] { [VIEW_TAG, slot, 1, len, addr as u32, (addr >> 32) as u32, word24, 0] }
 
-fn noise(seed: u32, n: usize) -> Vec<u8> {
+pub(super) fn noise(seed: u32, n: usize) -> Vec<u8> {
     let mut x = seed | 1;
     (0..n.div_ceil(4)).flat_map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x.to_le_bytes() }).take(n).collect()
 }
 
-fn put(dev: &Device, stage: &Buf, dst: &Buf, host: bool, at: usize, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn put(dev: &Device, stage: &Buf, dst: &Buf, host: bool, at: usize, bytes: &[u8]) -> Result<(), String> {
     if host { unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.host_ptr.add(at), bytes.len()) }; return Ok(()); }
     assert!(at == 0 && bytes.len() as u64 <= stage.size, "VRAM writes go whole through the staging buffer");
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stage.host_ptr, bytes.len()) };
     copy_buf(dev, stage.buffer, dst.buffer, bytes.len() as u64)
 }
 
-fn get(dev: &Device, stage: &Buf, src: &Buf, host: bool, at: usize, len: usize) -> Result<Vec<u8>, String> {
+pub(super) fn get(dev: &Device, stage: &Buf, src: &Buf, host: bool, at: usize, len: usize) -> Result<Vec<u8>, String> {
     let mut out = vec![0u8; len];
     if host { unsafe { std::ptr::copy_nonoverlapping(src.host_ptr.add(at), out.as_mut_ptr(), len) }; return Ok(out); }
     copy_buf(dev, src.buffer, stage.buffer, len as u64)?;
@@ -129,7 +129,7 @@ fn get(dev: &Device, stage: &Buf, src: &Buf, host: bool, at: usize, len: usize) 
 
 struct Run { ms: f64, flag: u32, counter: u32, changed: Vec<(String, f64)> }
 
-struct Ctx<'a> { dev: &'a Device, layout: &'a Layout, bound: &'a Bound, pipe: &'a Pipeline, stage: &'a Buf, align: u64, period: f64, hot_miss: bool, skew_on: bool }
+pub(super) struct Ctx<'a> { pub dev: &'a Device, pub layout: &'a Layout, pub bound: &'a Bound, pub pipe: &'a Pipeline, pub stage: &'a Buf, pub align: u64, pub period: f64, pub hot_miss: bool, pub skew_on: bool }
 
 fn run_case(c: &Ctx<'_>, spec: &Spec, plc: &Placement) -> Result<Run, String> {
     let (dev, stage) = (c.dev, c.stage);

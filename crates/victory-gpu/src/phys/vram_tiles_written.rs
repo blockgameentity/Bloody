@@ -129,6 +129,9 @@ fn pages_of(start: u64, len: u64) -> (u64, u64) {
 
 /// Whether the page at `va` must stay on the host (counted as a skip).
 pub(super) fn keep_on_host(va: u64) -> bool {
+    if crate::phys::vram_shadow::keep_off_tiles(va) {
+        return true;
+    }
     if allowed() {
         return false;
     }
@@ -142,6 +145,9 @@ pub(super) fn keep_on_host(va: u64) -> bool {
 
 /// Whether any alias VA in `vas` must stay on the host (single lock acquisition).
 pub(super) fn any_on_host(vas: &[u64]) -> bool {
+    if vas.iter().any(|&va| crate::phys::vram_shadow::keep_off_tiles(va)) {
+        return true;
+    }
     if allowed() || vas.is_empty() {
         return false;
     }
