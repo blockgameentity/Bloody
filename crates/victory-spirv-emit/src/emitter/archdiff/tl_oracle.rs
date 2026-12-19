@@ -128,7 +128,7 @@ fn tl_oracle() {
     // What the dump holds.
     let root = PathBuf::from(&dir);
     let images = tl_dump::images_dir(&root).map(|d| tl_dump::parse_images(&d)).unwrap_or_default();
-    let views = std::env::var("ARCHDIFF_TL_VIEWS").map(PathBuf::from).unwrap_or_else(|_| root.join("views"));
+    let views = std::env::var("ARCHDIFF_TL_VIEWS").map(PathBuf::from).unwrap_or_else(|_| tl_dump::views_dir(&root));
     let buffers = tl_dump::parse_buffers(&views);
     println!("dump: {} images, {} buffer views ({})", images.len(), buffers.len(), views.display());
 
@@ -137,6 +137,7 @@ fn tl_oracle() {
     let s = setup(&e.program, &p, &io, env("ARCHDIFF_SEED", 7u64), 0).expect("setup");
     let table_base = |root: u32| u64::from(s.wave.sgpr[tables[root as usize] as usize]);
 
+    let any_label = env("ARCHDIFF_TL_ANY_LABEL", 0u8) != 0;
     let mut backing = TlBacking::default();
     let mut model: HashMap<u32, Img> = HashMap::new();
     let mut next_region = 0x20_0000_0000u64;
@@ -148,7 +149,10 @@ fn tl_oracle() {
         // A slot read by a buffer op too is a buffer (the census attributes a neighbouring sampler load to it).
         let is_image = u.kinds.iter().any(|k| k.starts_with("image")) && !u.kinds.iter().any(|k| k.contains("buffer_load"));
         if is_image {
-            let found = images.iter().rev().find(|i| i.root == *rt && i.slot == slot && i.raw.exists());
+            // Only this program's own dump: a slot number alone also names another shader's image (the h2-hair
+            // run reused `CS_ResolveToGBufferTiled_0` images for TL slots). `ARCHDIFF_TL_ANY_LABEL=1` = any label.
+            let own = |i: &tl_dump::ImageEntry| any_label || i.label.contains(&hash[..hash.len().min(8)]);
+            let found = images.iter().rev().find(|i| i.root == *rt && i.slot == slot && i.raw.exists() && own(i));
             match found {
                 Some(i) => {
                     let id = 0x1000 + model.len() as u32;
