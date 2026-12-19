@@ -948,3 +948,37 @@ The rule would let the per-program patch be dropped (`code_patch.rs`) after one 
 removed and the switch on shows the same tessellated draws. Expected gain of the whole set: none
 measured; `LIFT_LEGACY_POS` removes one `FADD` per unpacked channel where a positive-zero repair was emitted
 (not counted over the archive; expect a fraction of a millisecond a frame at most).
+
+## Colour trace of w103 `at-80`: teal skin, purple background, "RED-ONLY" exposure (2026-12-19, CPU-only read of the dump)
+
+Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, sRGB -> linear, class = G-buffer RT0 alpha.
+
+- **`#90 PS_ResetExposure` RED-ONLY is a display artefact, not a defect.** The console program (`victory shader-info --disasm`
+  `11fb74ca366b6960`) ends `v_cvt_pkrtz v2,v10,v0; v_cvt_pkrtz v3,v0,v1; exp mrt0 v2,v2,v3,v3 compr`:
+  R = `v10 = exp2(v0)`, G = B = `v0` = log2 of that (clamped exposure), A = the loaded luminance alpha. The dump has R = 0.3536
+  = 2^-1.5, so G = B = -1.5; the PNG clips negatives to 0 and `passes.md` says `NaN / Inf / neg = 0 / 0 / 1` (the one pixel).
+  `cells.txt` prints the *max* per channel (0), which is why it reads as red-only. Flag `RED-ONLY` on a signed target is a false
+  positive: check the `neg` column first.
+- **Background haze is a missing-geometry symptom.** RT0 (#8) alpha is 0 on all background pixels (ground, buildings, most
+  trees: only the cars, palm, bin and the two characters are drawn; 44 % of the frame has alpha != 0 including skin 20 %,
+  white cloth 12 %, hair 4 %). Alpha 0 = sky, so the lit target shows sky + `#64 PSSpotLightAtmosphericVolumetric`
+  (480x270, 100 % covered, R:G:B = 0.71:0.17:1, the same chroma as the lit background 0.71:0.16:1) with nothing in front.
+  A flat purple background is that fog integrated to far depth over absent terrain. It is not tonemap/exposure.
+- **Skin/cloth teal is in the lit target, not introduced later.** Albedo (#8) is warm (skin 0.34/0.17/0.10 linear). Dividing
+  lit (#58) by albedo gives the illumination colour per class: skin (0.024, 0.109, 0.154), white top (0.031, 0.127, 0.175),
+  dark vest (0.017, 0.113, 0.170): the same cyan-blue chroma for every material, so it is the light, not a material/SSS
+  evaluation. Other places show other illumination: police car door (0.26, 0.14, 0.06, warm lamp), palm trunk (0.03, 0.02, 0.075,
+  purple), so light colours are decoded correctly (an R<->G swap would turn the orange lamp yellow-green). Teal key + magenta
+  fill is the title's cinematic night grade; it is probably the title's own look, but the fill that makes skin read warm
+  (ambient/probe GI, SSS red scatter, the missing world bounce) is partly absent.
+- **#77 -> #106** (DOF/lit copy -> final): linear gain R x1.47, G x1.51, B x1.17 on skin; B drops 22 % of its mean. The tonemap
+  is `PS_CompositeNMBNoise`; it reads texels 2, 3 and 4 of the 5x1 `R32G32B32A32_FLOAT` post-parameter image with
+  `image_load` (`v6 = 2`, `3`, `v14 = 4`), and the 3D grade LUT with `image_sample` (3D, at 0xb50). Texels 0/1 are what the three
+  exposure pixel programs store (`buffer_store_format_xyzw`, offset 0 and `idxen` index 1), so nothing on the GPU path found here
+  writes texels 2..4: they are title CPU data. Their values and the baked grade LUT (`CS_LUT3D*`, `CS_BakeACESWithGamutCompressLUT`)
+  were not dumped. w103 predates the narrowed `VICTORY_UAV_TEX_BUFFER` default (no `uav.tex_tagged` counter, 82,632
+  `uav.tex_addr0`).
+- **Decided by a GPU run (one load, `--frame-dump --dump-at 80`):** the 5x1 image bytes (texels 0..4) and the grade 3D LUT
+  at the composite draw: `VICTORY_DUMP_VIEWS=2b01576397e1cc14,11fb74ca366b6960,c3079a6b081e8e9c` (composite, reset-exposure, SSSResolve views),
+  plus `VICTORY_DUMP_IMAGES` for the `CS_LUT3DBlend4WithTonalAdjustments` target and the `#64`/SSS targets. A neutral-gradient
+  LUT (identity) at the grade output would say the grade is off; texel 2..4 > 0 would show the title wrote them.
