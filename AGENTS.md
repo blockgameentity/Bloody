@@ -346,6 +346,20 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `821d3abe`/`bb2eec6d`/`03cec562`/`7638ef47` 4 -> 0; SPIR-V instructions 0.0-1.9 % fewer. Hoist alone, without
   `GVN_ROOT`, would keep 374 dwords live in Gather_0's outer loop (cap 96 trims it to 94); with both, 74. `VICTORY_LICM_TRACE=1`
   prints `live_in_words` per loop. A GPU run must check register counts (pipeline executable properties) of those kernels.
+- **Stamp memo, shared level (2026-12-19, CPU-proved only; runtime switches, no warm).** Read from w92 (4.7 fps):
+  `stamp_memo.miss_absent` 3.1M and `miss_frame` 452k were whole stamps (3.58M, `t.stamp` 62.7 s over all threads): the
+  `heap-scan-N` threads stamp what the title creates and never read the per-thread memo, and the five Subrender job threads
+  then met each record copied into a root table cold, in a memo of their own, and again once per frame per texture.
+  `VICTORY_STAMP_MEMO_SHARED` (default on; `=0` = per-thread only; `_LOG2`, default 16 = 2^16 sets x 2, 12.5 MiB) is a
+  seqlock table every whole stamp fills and every L1 miss reads (`stamp_memo_shared.rs`); `VICTORY_STAMP_MEMO_REFRESH`
+  (default on): the first lookup of a frame for a non-volatile texture record touches its image (as `table_shared` does)
+  instead of stamping again; `VICTORY_STAMP_MEMO_HEAP=1` (off) also lets the heap scan's `stamp_heap` hit the memo (then
+  `mirror_buffer` as the whole stamp ends). Counters: `stamp_memo.{shared_hit,frame_refresh,heap_hit,readdress_unfixed}`;
+  expect `miss_absent`/`miss_frame` and `t.stamp.guest-2x` down. `readdress_unfixed` = hits that ask the import tables
+  again every time (never "fixed": a tile-window address or no covering import; 2.3M `readdress` in w92). Bench:
+  `bench_kind0_frames` now prints CPU time and a primed-shared-level line (4 threads: 20.3 -> 16.2 ms/frame/thread, 60k
+  whole stamps -> 0). The live per-record cost (~1 us per table slot, vs 75 ns in the bench) is not explained by the code:
+  profile it with `--profile-threads guest-23,guest-24,heap-scan-0,heap-scan-1`.
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining

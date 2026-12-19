@@ -11,6 +11,10 @@
 //! wall time per frame per thread, so lock contention shows. Prints ms per frame, ns per slot,
 //! the full stamps per frame and the memo counters.
 //!
+//! Time is this thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`: the machine is shared, wall time was 3x noise).
+//! A third line per thread count runs the memo with its shared level primed by another thread, as the heap
+//! scan primes it in a run (`stamp_memo_shared`): the job threads then meet records someone else stamped.
+//!
 //! `cargo nextest run -p victory-gpu --release --run-ignored only bench_kind0_frames --no-capture`
 
 use super::super::table_cache::stamp_table;
@@ -58,10 +62,25 @@ impl Rng {
 }
 
 /// One thread's frames: ms per frame after the first, slots per frame, full stamps per frame.
-fn frames(kind0: bool, heap: &Slots, page: &Slots, seed: u64) -> (f64, u64) {
+/// This thread's CPU time.
+fn cpu_now() -> std::time::Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+fn frames(kind0: bool, shared: bool, heap: &Slots, page: &Slots, seed: u64) -> (f64, u64) {
     TEST_ON.with(|t| t.set(Some(true)));
     TEST_KIND0.with(|t| t.set(Some(kind0)));
-    clear();
+    if shared {
+        // This thread's level only: the shared one was primed by another thread.
+        MEMO.with(|m| *m.borrow_mut() = None);
+        TEST_SHARED.with(|t| t.set(Some(true)));
+    } else {
+        TEST_SHARED.with(|t| t.set(Some(false)));
+        clear();
+    }
     let mut rng = Rng(seed);
     let (mut cursor, mut total, mut slots) = (0usize, std::time::Duration::ZERO, 0u64);
     for frame in 0..FRAMES {
@@ -78,26 +97,42 @@ fn frames(kind0: bool, heap: &Slots, page: &Slots, seed: u64) -> (f64, u64) {
                 unsafe { std::ptr::copy_nonoverlapping(heap.at(from as usize) as *const u8, page.at(cursor + k) as *mut u8, 32) };
             }
             cursor += len;
-            let t = std::time::Instant::now();
+            let t = cpu_now();
             let scanned = std::hint::black_box(stamp_table(table, SCAN));
-            spent += t.elapsed();
+            spent += cpu_now() - t;
             slots += u64::from(frame > 0) * scanned.len;
         }
         if frame > 0 {
             total += spent;
         }
     }
+    TEST_SHARED.with(|t| t.set(None));
     TEST_ON.with(|t| t.set(None));
     TEST_KIND0.with(|t| t.set(None));
     (total.as_secs_f64() * 1e3 / (FRAMES - 1) as f64, slots / (FRAMES - 1) as u64)
 }
 
+/// What the heap scan does in a run: whole stamps on a thread of its own fill the shared level.
+fn prime(heap: &Slots) {
+    clear();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            TEST_KIND0.with(|t| t.set(Some(true)));
+            for i in 0..HEAP {
+                super::super::stamp::stamp_slot(heap.at(i));
+            }
+        })
+        .join()
+        .expect("priming thread");
+    });
+}
+
 /// `threads` threads at once, each over its own page; the slowest thread's ms per frame.
-fn run(kind0: bool, heap: &Slots, pages: &[Slots], threads: usize) -> (f64, u64) {
+fn run(kind0: bool, shared: bool, heap: &Slots, pages: &[Slots], threads: usize) -> (f64, u64) {
     // The frame counter is global: every thread is in the same frame for its whole run.
     crate::frame::test_advance();
     std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads).map(|t| s.spawn(move || frames(kind0, heap, &pages[t], 0x9e37_79b9 + t as u64))).collect();
+        let hs: Vec<_> = (0..threads).map(|t| s.spawn(move || frames(kind0, shared, heap, &pages[t], 0x9e37_79b9 + t as u64))).collect();
         hs.into_iter().map(|h| h.join().expect("bench thread")).fold((0.0, 0), |(a, n), (b, m)| (f64::max(a, b), n.max(m)))
     })
 }
@@ -171,22 +206,26 @@ fn bench_kind0_frames() {
     let d = |a: &[u64; N], b: &[u64; N], c: C| b[c as usize] - a[c as usize];
     for threads in [1, 4] {
         let mut line = Vec::new();
-        for kind0 in [false, true] {
+        for (kind0, shared) in [(false, false), (true, false), (true, true)] {
+            if shared {
+                prime(&heap);
+            }
             let before = totals();
-            let (ms, slots) = run(kind0, &heap, &pages, threads);
+            let (ms, slots) = run(kind0, shared, &heap, &pages, threads);
             let after = totals();
             // Full stamps: what the memo did not answer (counted on this thread only when 1).
             let full = d(&before, &after, C::MissAbsent) + d(&before, &after, C::MissFrame) + d(&before, &after, C::MissKey) + d(&before, &after, C::MissEntry) + d(&before, &after, C::Kind0);
-            line.push((kind0, ms, slots, full, d(&before, &after, C::Kind0Hit)));
+            line.push((kind0, shared, ms, slots, full, d(&before, &after, C::Kind0Hit), d(&before, &after, C::Shared)));
         }
-        for &(kind0, ms, slots, full, k0) in &line {
+        for &(kind0, shared, ms, slots, full, k0, sh) in &line {
             println!(
-                "{threads} thread(s), kind-0 memo {}: {ms:.2} ms/frame/thread, {slots} slots, {:.0} ns/slot | memo (this thread) full {full} kind-0 hits {k0}",
+                "{threads} thread(s), kind-0 memo {}, shared level {}: {ms:.2} ms/frame/thread (cpu), {slots} slots, {:.0} ns/slot | memo (this thread) full {full} kind-0 hits {k0} shared hits {sh}",
                 if kind0 { "on " } else { "off" },
+                if shared { "on " } else { "off" },
                 ms * 1e6 / slots as f64
             );
         }
-        println!("{threads} thread(s): x{:.1}", line[0].1 / line[1].1);
+        println!("{threads} thread(s): kind-0 x{:.1}, shared level x{:.1}", line[0].2 / line[1].2, line[1].2 / line[2].2);
     }
     for t in &textures {
         crate::pipeline::vulkan::forget_texture_slots(*t);

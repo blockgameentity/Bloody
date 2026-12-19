@@ -283,7 +283,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     }
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
-    if heap.is_none() && let Some(stamp) = super::stamp_memo::hit(slot_addr, words) {
+    if (heap.is_none() || super::stamp_memo::heap_enabled()) && let Some(stamp) = super::stamp_memo::hit(slot_addr, words, heap) {
         ROUTE.with(|r| r.set("memo"));
         return stamp;
     }
