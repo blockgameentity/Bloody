@@ -203,6 +203,9 @@ impl ImageView {
         base_mip: u32,
     ) -> Result<ImageView, String> {
         let d = image.description();
+        if base_mip >= d.mips {
+            return Err(format!("first mip {base_mip} of an image with {} mips", d.mips));
+        }
         let range = image
             .whole()
             .aspect_mask(vk::ImageAspectFlags::DEPTH)
@@ -218,6 +221,9 @@ impl ImageView {
         base_mip: u32,
     ) -> Result<ImageView, String> {
         let d = image.description();
+        if base_mip >= d.mips {
+            return Err(format!("first mip {base_mip} of an image with {} mips", d.mips));
+        }
         let range = image
             .whole()
             .aspect_mask(vk::ImageAspectFlags::STENCIL)

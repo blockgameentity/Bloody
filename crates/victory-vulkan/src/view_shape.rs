@@ -407,6 +407,32 @@ mod tests {
         assert_eq!(ImageKind::from_resource_dimension(3).plain_tag(), IMAGE_DIM_2D);
         assert_eq!(ImageKind::from_resource_dimension(4).plain_tag(), IMAGE_DIM_3D);
     }
+
+    /// vodka's `cube_views_require_valid_mips_and_complete_faces` table (`0baee1c`,
+    /// `in_texture_desc`): which SRV cube / cube-array requests an image of `depth` faces serves.
+    /// Rows with a "to the end" count (vodka's `u32::MAX`) are not a D3D12 view and are left out;
+    /// the others agree with `resolve` (a request overflowing `first + layers` saturates).
+    #[test]
+    fn cube_requests_are_served_like_vodkas_validation() {
+        let served = |dim: u32, depth: u32, first: u32, cubes: u32| {
+            let req = request(false, &srv(dim, &[1, 1, first, cubes]));
+            let (shape, why) = resolve(req, ImageKind::D2, depth);
+            assert_eq!(!shape.is_plain(), why.is_none(), "a plain answer says why");
+            !shape.is_plain()
+        };
+        // TextureCube: six faces needed.
+        assert!(!served(9, 5, 0, 0));
+        assert!(served(9, 6, 0, 0));
+        assert!(served(9, 12, 0, 0), "a cube of an image of two cubes shows the first");
+        // TextureCubeArray: (depth, First2DArrayFace, NumCubes, served).
+        for (depth, first, cubes, ok) in [
+            (11, 0, 2, false), (12, 0, 2, true), (11, 6, 1, false), (12, 6, 1, true),
+            (12, 12, 1, false), (12, u32::MAX, 1, false), (12, 0, 0, false), (7, 1, 1, true),
+            (6, 1, 1, false), (12, 0, u32::MAX - 1, false), (12, 0, 1, true),
+        ] {
+            assert_eq!(served(10, depth, first, cubes), ok, "depth {depth} first {first} cubes {cubes}");
+        }
+    }
 }
 
 #[cfg(test)]

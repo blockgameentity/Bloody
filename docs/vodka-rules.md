@@ -360,12 +360,8 @@ checks every `was` word against the archive and validates the patched translatio
 
 ## Open, found on the way
 
-- **T# fields read as numbers.** `CS_MinTimestepReduce` computes its image size from the T# words
-  (`(s9 >> 30 | s10 << 2) & 0x3fff` + 1, `bfe(s10, 14, 16)` + 1, base level `bfe(s11, 12, 4)`).
-  Our image record holds no such fields. The general fix is the same idea as `counted_views` for
-  `s_load_dwordx8` at a slot start: synthesise the T# width/height/levels words from the image's
-  shape. That needs the shape in the slot (the stamp has it at `+24`'s dimension tag only).
-- **Mesh records as one dimension**: see `CS_CalcChunkOffsets` above.
+- **T# fields read as numbers**: done (`VICTORY_TSHARP_FIELDS`, `emitter/tsharp.rs`), see "Translation-semantics items" at the end.
+- **Mesh records as one dimension**: the general rule exists as `VICTORY_MESH_ONE_DIM=1` (opt-in, indirect clamp pass), see the same section.
 
 ## G-buffer and surface programs (`PS_DeferredTextured*`, `PS_TexturedDeferred*`, `PS_TexturedLit*`, ped PS, `MS_VS_PedTransformPreSkinD`, hair)
 
@@ -583,8 +579,9 @@ rules), open = not compared or not proved.
 | Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **default, narrow** (2026-12-19): `VICTORY_UAV_TEX_BUFFER` unset/`exposure` = the three exposure pixel programs only; `=1` = old wide form (opt-in); `=0` off |
 | Water transmission (#2585), invalid-ray flag (#720), car glass (#1928), join-edges, sun-tile guard (#2571), lighting/P11 split (#2696/#2862), instance-list guard (#3217) | c |
 | 3D textures spanning several depth blocks (#991) | a (`victory-formats/src/texture.rs`: `slice_size * slab`, `slices / block[2]`, `mip_depth`) |
-| Cube/subresource bounds saturation | open |
-| Precision through divisions (#1141), zero-check skipping (#1065) | open |
+| Cube/subresource bounds saturation | a (no title-barrier replay; view requests saturate: see "Translation-semantics items" below) |
+| Precision through divisions (#1141) | a (no fast-math, `NoContraction`, inf/NaN preserve; fuzz cases added) |
+| Zero-check skipping (#1065) | b (`VICTORY_LIFT_LEGACY_POS`, default on, keyed) |
 | Photo mode, launcher, HDR settings | n/a to rendering |
 
 **Dark scene.** `PS_ResetExposure` (`11fb74ca366b6960`) writes the exposure and grade vectors with
@@ -923,3 +920,31 @@ exposure texture is a placed texture with a device address, which the guard keep
 nothing and the next step is a stamp that writes the width for such a view without touching `+12` (a new word).
 Each kind logs one `info` line (`texture UAV tagged as a buffer-form view (first)` / `placed texture UAV with a
 device address stays untagged (first)`) with the key and shape.
+||||||| a187d4a1
+## Translation-semantics items that were "open" (2026-12-19)
+
+Source: Vodka `6a4f304`. Each item's vodka code, the console semantics, what ours did, and what was
+done. Proof is CPU only (simulator vs `victory-isa-ref`, unit tests); nothing here ran on the GPU.
+
+| item | vodka | ours | status |
+|---|---|---|---|
+| Cube / subresource bounds saturation | `0baee1c`: D3D12 host code (`descriptor/host.rs` `in_texture_desc`, `resource.rs` `Layouts::state`). A barrier's `[first, first + count)` subresource range is computed with `saturating_add` (MAX counts reach the edge at a non-zero start), and an SRV cube / cube-array view is accepted only for `depth >= 6`, `first < depth`, and `NumCubes <= (depth - first) / 6`. | No such code path: we do not replay the title's subresource barriers (the recorder places its own), and a title view reaches a Vulkan range only through `view_shape::resolve` (`first.saturating_add(layers) <= image layers`, cube = 6 layers, cube array `saturating_mul(6)`) and `view_from_rel`/`for_shape`/`cast_plan` (`rel >= mips` -> no view). Both agree with vodka's table on every D3D12-valid row. Gaps found: `ImageView::depth_from_mip` / `stencil_from_mip` computed `mips - base_mip` unchecked (every caller had checked first). | **same** (a). Test `view_shape::tests::cube_requests_are_served_like_vodkas_validation` replays vodka's table; the two view fns now return `Err` for a first mip past the chain (defence in depth, no behaviour change for existing callers). Rows with a "to the end" `u32::MAX` count are vodka's own convention, not a D3D12 view: not ported. |
+| Precision through divisions (#1141) | `larp-shader/src/emit/bitcode.rs` (`strict_fp_insts`, `strict_fp_cone`, `may_be_non_finite`): their DXIL optimizer adds `fast`/`nnan`/`ninf` flags and contracts `fmul + fadd` into `FMad`; #1141 keeps the cone of position/depth outputs and of every `isSpecialFloat` / `fcmp ord` check strict, and keeps expected infinities (`1.0 / 0.0`, `log2(0.0)`). | There is no such optimizer to hold back. `v_rcp_f32` is one `OpFDiv` and `x / y` stays `x * rcp(y)` (console structure); `fadd`/`fsub`/`fmul` are `NoContraction` (`builder/arith.rs`), `VICTORY_MAD_UNFUSED` keeps `v_mad_*` as two roundings; modules declare `SignedZeroInfNanPreserve` on devices that offer it (`float_controls.rs`, `VICTORY_INFNAN_PRESERVE`); the SPIR-V optimizer never reassociates floats; `VICTORY_RCP_ROUND` already ports the 1 ulp correction (#3251). | **same** (a). New cases in `tests_diff11_vodka.rs`: `v_rcp/rsq/sqrt/log/exp` on zero, +-inf, NaN, huge and tiny values equal the reference (finite results within 1-4 ulp), a `v_cmp_class_f32` non-finite check of the result sees what the reference's result is, and all 256 `x * rcp(y)` pairs match bit for bit. Not provable on the CPU: that the *driver* honours the preserve mode (NVIDIA offers it; the pipeline log prints the float-controls bits). |
+| Zero-check skipping (#1065) | `bitcode/opt.rs` `fold_scaled_integer_guards`: `select(x == 0.0, 0.0, x * k)` with `x` an `uitofp`/`sitofp` and `k` a positive normal constant becomes `x * k`. | Our unpack idiom is `v_cvt_f32_ubyte{0..3}` / `v_cvt_f32_u32` then `v_mul_legacy_f32` by the scale; the legacy DX9 zero rule is the "guard". `finite.rs` (`VICTORY_LIFT_LEGACY_MUL`, default on) proves an integer conversion is finite, so the exact expansion (two compares, an or, a select) never exists in the module. What remained was the repair `fmul + fadd +0.0` (finite times finite, which `-0.0` needs). New fact `POSZ` (not NaN, sign bit clear: unsigned conversions, positive constants) and `VICTORY_LIFT_LEGACY_POS` (default on, keyed): two finite `POSZ` factors multiply plain, since their product is never `-0.0`. A negative or `-0` scale, or an unknown factor, keeps the add or the expansion. A literal `v_cmp_eq_f32 0; v_cndmask` guard is left as the console wrote it (a compare and a select per channel, which ptxas can fold). | **fixed** (b): vodka's outcome (`cvt * k` is one `OpFMul`) now holds for every positive factor pair, not one pattern; default on, keyed (a translator change: needs the usual warm). New cases: `ubyte0..3 x {1/255, 1/65535, 1, 2, 0.5}` over all 256 byte values: the multiply is emitted plain (`local_counts`) and equals the reference and vodka's guarded form; a negative / zero scale equals the reference; `positive_factors_lift_to_a_plain_product` fixes `lift_of` per fact pair and `positive_pairs_match_the_reference_bit_for_bit` runs `cvt_u32 x {7 scales}` against the reference (a zero channel is `+0.0`). The literal-guard peephole is **not ported** (perf only, no measured cost). |
+| T# fields read as numbers (`CS_MinTimestepReduce`) | Not in vodka's translator as a rule: its replacement path covers only the V# count (`by_hash/counted_views.rs`, ported as `VICTORY_COUNTED_VIEWS`). | **Already done here** (the "Open" bullet below was stale): `emitter/tsharp.rs` + `tsharp_reads.rs` (`334e3220`, `f81b7a61`, `VICTORY_TSHARP_FIELDS`, default on, keyed). A program that reads words 1..=5 of an 8-dword `s_load` as numbers gets width / height / base level / last level / type / depth rewritten from an `OpImageQuerySizeLod` + `OpImageQueryLevels` of the image the slot names. `the_census_reads_the_fields_of_min_timestep_reduce` covers f85a2c1918c69d74. | **fixed** (b), earlier; doc corrected. |
+| Mesh records as one dimension (`CS_CalcChunkOffsets`) | `by_hash/code.rs` patch `0x89a2_528d_b866_59d0` (mov v5, v6 = 1) | The patch is ported (`630ae2b3`). New: the general rule the old note asked for, in the indirect clamp pass: `VICTORY_MESH_ONE_DIM=1` (runtime, no warm, **opt-in**). The push block was full, so mesh limits carry the marker `lim_y == lim_z == 0` (no real limit is 0); the shader then rewrites every mesh record to `(x, 1, 1)` and checks `x` alone against the x limit, the total and the sign bit. Dispatch limits never carry the marker. | **fixed, opt-in** (b). The compiled shader (simulator, rebuilt from the changed GLSL; `spirv-val` and the "embedded module is the glsl" test pass) equals the Rust rule on the edge records and 400 random ones for marked and unmarked limits (`indirect_clamp/tests_one_dim.rs`). Default off: it changes every indirect mesh draw and has not seen a GPU. |
+
+GPU commands for the runner. `VICTORY_LIFT_LEGACY_POS` (default on) and the translator edit change the translator hash, so the next load needs the usual warm (batch it with the other emitter merges; `=0` restores the old lift and is keyed, so an A/B of it needs `--ab-live ... --ab-warm-only` first). `VICTORY_MESH_ONE_DIM` is a runtime switch (clamp pass), no warm:
+
+```sh
+# Mesh one-dimension rule. Expect an identical picture to plain (the CalcChunkOffsets patch and
+# the rule agree); in the clamp log the absurd/zeroed mesh counts must not rise.
+HEAVY_EXCLUSIVE=1 scripts/gpu ./target/release/victory-soak --window --ab-live \
+  'plain,mesh1=VICTORY_MESH_ONE_DIM=1' --ab-skip-warm --ab-passes --max-rss 20480 \
+  --out target/loop/v1 -- ./target/release/victory run <title.exe> --execute
+```
+
+The rule would let the per-program patch be dropped (`code_patch.rs`) after one load with the patch
+removed and the switch on shows the same tessellated draws. Expected gain of the whole set: none
+measured; `LIFT_LEGACY_POS` removes one `FADD` per unpacked channel where a positive-zero repair was emitted
+(not counted over the archive; expect a fraction of a millisecond a frame at most).

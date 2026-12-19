@@ -83,7 +83,7 @@ pub(crate) fn edge_records() -> Vec<[u32; 3]> {
 }
 
 /// Runs the compiled shader over `records`.
-fn gpu(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec<[u32; 3]>, [u32; 4], u32) {
+pub(crate) fn gpu(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec<[u32; 3]>, [u32; 4], u32) {
     let (out, stats, cnt, _) = gpu_full(records, limits, count);
     (out, stats, cnt)
 }
@@ -94,7 +94,7 @@ fn samples(records: &[[u32; 3]], limits: &Limits) -> Vec<[u32; 4]> {
     (0..stats[3].min(4) as usize).map(|k| [words[4 + 4 * k], words[5 + 4 * k], words[6 + 4 * k], words[7 + 4 * k]]).collect()
 }
 
-fn gpu_full(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec<[u32; 3]>, [u32; 4], u32, Vec<u32>) {
+pub(crate) fn gpu_full(records: &[[u32; 3]], limits: &Limits, count: Option<(u32, u32)>) -> (Vec<[u32; 3]>, [u32; 4], u32, Vec<u32>) {
     let n = records.len() as u32;
     let flat: Vec<u32> = records.iter().flatten().copied().collect();
     let mut mem = Memory::default();
