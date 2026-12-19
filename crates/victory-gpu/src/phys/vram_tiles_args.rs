@@ -1,0 +1,182 @@
+//! Indirect-argument pages stay host pages (`VICTORY_VRAM_TILES_ARGS_HOST`, default on; `=0` = old).
+//!
+//! **The defect (RW tiles, `VICTORY_VRAM_TILES_GPU_WRITTEN=1`).** A page of title memory has two copies once
+//! it is a tile: the host import and the VRAM tile. A command names one of them when it is *recorded*, from
+//! the tile map published at that moment (`stamp_device_address` for descriptors and root pointers,
+//! `device_span_for` for indirect arguments), while the promoter and the demoters publish whenever they like
+//! and the title records frame N+1 while frame N executes. The producer of a GPU-sized dispatch's arguments
+//! (the screen-probe ray-binning chain, `151fe94a` and its scans, for `7de70a3e` TraceRays) and the
+//! `DispatchIndirect` that reads them are recorded in the same list, some microseconds apart: when the page is
+//! promoted between the two records the producer writes the host import and the dispatch reads the tile (a
+//! snapshot from before the write): the grid is zero and the kernel's 3.5-13 ms vanish. w103 side 3 measured
+//! it (`vram_tiles.split_brain_flip` 2,308 of 2,308, `split_brain_steady` 0: the map was published between the
+//! two answers every time; `args_log`: `addr=0x73766bffb0 copy="host"`); the run that kept the page on the host
+//! (`COHERENT=1`) kept the work, `7de70a3e` 13.1 ms/frame against 3.6-6.5 in the RW runs w138-w141 that lost
+//! it in some sides.
+//!
+//! **The fix, narrow.** `COHERENT=1` holds back every GPU-written page that was recently answered from the host
+//! (10.5M notes, 312 ms/frame of `table_stamp` in w103). Here only the pages a recorded `ExecuteIndirect` reads
+//! its arguments or count from are kept host: they are tiny (12-20 bytes a command, one page of small counter
+//! buffers: `0xf34646ff60`, 32 bytes, shares its 64 KiB page with 4-byte counter UAVs), so almost nothing is
+//! lost to PCIe, and the page has one copy for the run: the promoter skips it (`keep_on_host`, `any_on_host`,
+//! the re-check under `REG`), a tile that already exists is read back and demoted (`demote_written_range`, the
+//! `GPU_WRITTEN=0` path) and the promoter's walk demotes one that slips in. Every later record of the producer's
+//! views and of the dispatch resolves the host import. A writer's view that spans such a page and tiled
+//! neighbours is a mixed view, which `keep_whole` already demotes whole, so the producer's output stays
+//! coherent too.
+//!
+//! **Not covered.** The frame in which a page is first read as arguments: a producer recorded earlier against
+//! the tile window, a demotion that reads the tile back before that producer ran. One frame per page (the
+//! arguments of one kernel sit at one address every frame), counted by `vram_tiles.args_host.demoted`.
+//! Under `GPU_WRITTEN=0` every written page is host already and this does nothing.
+//!
+//! Counters: `vram_tiles.args_host.{pages,notes,demoted,skips,overflow}`.
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::RwLock;
+use rustc_hash::FxHashSet;
+use victory_devmem::GRANULE;
+
+/// Most pages kept: arguments are small, a run has tens of them.
+const PAGES_MOST: usize = 4096;
+/// Most bytes one call keeps (`stride * max` of a long run is not a page count worth trusting).
+const RANGE_MOST: u64 = 4 << 20;
+const LOG_FIRST: u64 = 16;
+
+static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
+static NOTES: AtomicU64 = AtomicU64::new(0);
+static MARKED: AtomicU64 = AtomicU64::new(0);
+static DEMOTED: AtomicU64 = AtomicU64::new(0);
+static SKIPS: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Ranges this thread kept already (a kernel repeats its arguments every frame).
+    static SEEN: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
+}
+
+fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_VRAM_TILES_ARGS_HOST` (default on; `=0` = old).
+fn switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var_os("VICTORY_VRAM_TILES_ARGS_HOST").as_deref()))
+}
+
+/// Whether arguments pages are kept host: tiles on, GPU-written pages allowed to be tiles (otherwise they all
+/// stay host), switch on.
+fn active() -> bool {
+    switch() && super::super::enabled() && super::allowed()
+}
+
+/// Inclusive page indices of a non-empty range.
+fn pages_of(start: u64, len: u64) -> (u64, u64) {
+    (start / GRANULE, start.saturating_add(len.max(1) - 1) / GRANULE)
+}
+
+/// `[start, start + len)` is read as indirect arguments or an indirect count by a recorded command.
+pub(crate) fn note(start: u64, len: u64) {
+    if len == 0 || start < 0x10000 || !active() {
+        return;
+    }
+    let len = len.min(RANGE_MOST);
+    let repeat = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() > 1 << 14 {
+            s.clear();
+        }
+        !s.insert((start, len))
+    });
+    // A repeat is free unless a tile came back under it (it cannot while the page is kept; a promotion
+    // that was in flight when the page was first noted is retired by the promoter's walk, this is the fast way).
+    if repeat && !super::super::owns(start, len) {
+        return;
+    }
+    NOTES.fetch_add(1, Relaxed);
+    let fresh = mark(start, len);
+    if fresh == 0 && !super::super::owns(start, len) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    // The set is published before the demotion: `batch`'s `any_on_host` check under `REG` then refuses an
+    // in-flight promotion, exactly as `written::note` orders it.
+    let demoted = super::super::sync::demote_written_range(start, len);
+    let n = MARKED.fetch_add(fresh, Relaxed);
+    DEMOTED.fetch_add(demoted, Relaxed);
+    if n < LOG_FIRST && fresh != 0 {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            pages = fresh,
+            demoted,
+            "vram_tiles: indirect-argument pages kept on the host (one copy: the producer and the dispatch resolve the same address)"
+        );
+    }
+}
+
+/// Puts the pages of `[start, start + len)` in the set; how many were new.
+fn mark(start: u64, len: u64) -> u64 {
+    let (lo, hi) = pages_of(start, len);
+    let mut fresh = 0u64;
+    let mut pages = PAGES.write();
+    let set = pages.get_or_insert_with(FxHashSet::default);
+    for p in lo..=hi {
+        if set.contains(&p) {
+            continue;
+        }
+        if set.len() >= PAGES_MOST {
+            OVERFLOW.fetch_add(1, Relaxed);
+            break;
+        }
+        set.insert(p);
+        fresh += 1;
+    }
+    fresh
+}
+
+#[cfg(test)]
+fn forget(start: u64, pages: u64) {
+    if let Some(set) = PAGES.write().as_mut() {
+        for p in 0..pages {
+            set.remove(&(start / GRANULE + p));
+        }
+    }
+}
+
+/// Whether the page at `va` holds indirect arguments (the promoter leaves it on the host).
+pub(super) fn contains(va: u64) -> bool {
+    PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
+}
+
+/// [`contains`] for any alias of a page (one lock).
+pub(super) fn any(vas: &[u64]) -> bool {
+    !vas.is_empty() && PAGES.read().as_ref().is_some_and(|s| vas.iter().any(|&va| s.contains(&(va / GRANULE))))
+}
+
+/// A skip the promoter counted.
+pub(super) fn skipped() {
+    SKIPS.fetch_add(1, Relaxed);
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    let pages = PAGES.read().as_ref().map_or(0, |s| s.len() as u64);
+    for (n, v) in [
+        ("pages", pages),
+        ("notes", NOTES.load(Relaxed)),
+        ("demoted", DEMOTED.load(Relaxed)),
+        ("skips", SKIPS.load(Relaxed)),
+        ("overflow", OVERFLOW.load(Relaxed)),
+    ] {
+        out.push((format!("vram_tiles.args_host.{n}"), v));
+    }
+}
+
+#[cfg(test)]
+#[path = "vram_tiles_args_tests.rs"]
+mod tests;

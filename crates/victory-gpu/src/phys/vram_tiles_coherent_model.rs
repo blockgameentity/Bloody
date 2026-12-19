@@ -19,6 +19,8 @@ const QUIET: u64 = 8;
 enum Policy {
     Baseline,
     Gated,
+    /// Pages an indirect read names are kept host from then on (`vram_tiles_args.rs`).
+    Args,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +49,8 @@ struct Model {
     publishes: u64,
     splits: Vec<bool>,
     deferred: u64,
+    /// Pages read as indirect arguments (`args::note`).
+    args: Vec<u64>,
 }
 
 impl Model {
@@ -56,6 +60,11 @@ impl Model {
 
     /// `record`: the copy is chosen now, from the published map; a host answer is a host reference.
     fn record(&mut self, page: u64, op: Op) {
+        if self.policy == Some(Policy::Args) && matches!(op, Op::Read) && !self.args.contains(&page) {
+            // `list.rs` notes the range before `device_span_for` answers: a live tile is read back first.
+            self.args.push(page);
+            self.demote(page);
+        }
         let side = if self.live.contains(&page) { Side::Tile } else { Side::Host };
         if side == Side::Host && self.policy == Some(Policy::Gated) {
             self.refs.as_ref().unwrap().mark(page * P, page * P + 1, self.frame);
@@ -69,6 +78,9 @@ impl Model {
 
     /// The promoter asks to turn `page` into a tile: snapshot host into the tile, publish.
     fn promote(&mut self, page: u64) -> bool {
+        if self.args.contains(&page) {
+            return false;
+        }
         if self.live.contains(&page) {
             return true;
         }
@@ -227,4 +239,75 @@ fn the_ledger_flags_only_a_differing_answer_inside_the_frames_in_flight() {
     // Too long ago to be in flight, and a first answer.
     assert_eq!(split(Some((false, 10, 4)), true, 10 + super::FLIGHT + 1, 6), None);
     assert_eq!(split(None, true, 11, 6), None);
+}
+
+/// The narrow fix (`args::note`): once a page has been read as indirect arguments the promoter never
+/// makes it a tile, so the producer and the dispatch always name the host copy.
+#[test]
+fn args_host_the_reported_sequence_reads_the_write_once_the_page_is_noted() {
+    let mut m = Model::new(Policy::Args);
+    // First frame: the dispatch notes the page, the page is host, the promoter is refused afterwards.
+    m.record(1, Op::Write(3332));
+    m.record(1, Op::Read);
+    assert!(!m.promote(1), "the arguments page is never promoted");
+    m.record(1, Op::Write(3333));
+    m.record(1, Op::Read);
+    m.execute();
+    assert_eq!(m.reads, [3332, 3333]);
+    assert!(m.splits.is_empty());
+}
+
+/// A page that is already a tile at the first read: the producer recorded against the tile window loses that
+/// one frame (named in `vram_tiles_args.rs`), the read-back makes it host, and every later frame agrees.
+#[test]
+fn args_host_loses_at_most_the_first_frame_of_a_page_that_was_already_a_tile() {
+    let mut m = Model::new(Policy::Args);
+    assert!(m.promote(1));
+    m.record(1, Op::Write(100));
+    m.record(1, Op::Read);
+    m.execute();
+    assert_eq!(m.reads, [0], "frame 0: the write went to the tile that was read back before it ran");
+    for frame in 1..200u64 {
+        m.frame = frame;
+        m.record(1, Op::Write(100 + frame));
+        if frame % 7 == 3 {
+            assert!(!m.promote(1), "promotion attempts are refused for the run");
+        }
+        m.record(1, Op::Read);
+        m.execute();
+    }
+    let wrong = m.reads.iter().enumerate().skip(1).filter(|&(f, &v)| v != 100 + f as u64).count();
+    assert_eq!(wrong, 0, "every frame after the first read the producer's bytes");
+    assert_eq!(m.live, Vec::<u64>::new());
+}
+
+/// The same 200 frames under the baseline: the promoter flips the page and frames are lost; the narrow
+/// fix loses none after the first (see above), the broad gate none at all.
+#[test]
+fn args_host_beats_the_baseline_on_the_frame_loop() {
+    let run = |policy| {
+        let mut m = Model::new(policy);
+        for frame in 0..200u64 {
+            m.frame = frame;
+            m.record(1, Op::Write(100 + frame));
+            if frame % 7 == 3 {
+                m.promote(1);
+            }
+            m.record(1, Op::Read);
+            m.execute();
+        }
+        m.reads.iter().enumerate().filter(|&(f, &v)| v != 100 + f as u64).count()
+    };
+    assert!(run(Policy::Baseline) > 0);
+    assert_eq!(run(Policy::Args), 0, "the first read marks the page before any promotion can happen here");
+}
+
+/// A page nothing reads as arguments is promoted as before: the fix costs nothing elsewhere.
+#[test]
+fn args_host_leaves_other_pages_to_the_promoter() {
+    let mut m = Model::new(Policy::Args);
+    m.record(1, Op::Write(5));
+    m.record(1, Op::Read);
+    assert!(m.promote(2), "page 2 is not an arguments page");
+    assert!(!m.promote(1));
 }
