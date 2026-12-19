@@ -47,6 +47,7 @@ static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> 
 type Made = Arc<Slot>;
 
 mod made;
+pub(crate) mod superseded;
 pub(crate) use made::stranded;
 use made::{Built, Slot, made_ok, settle};
 

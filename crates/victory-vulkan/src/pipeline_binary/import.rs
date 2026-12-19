@@ -64,6 +64,7 @@ pub(super) fn create_from(
     make: &mut dyn FnMut(*const c_void, bool) -> Result<Vec<vk::Pipeline>, String>,
 ) -> Result<Vec<vk::Pipeline>, String> {
     let began = std::time::Instant::now();
+    let imported_bytes: u64 = entry.binaries.iter().map(|b| b.data.len() as u64).sum();
     let keys: Vec<vk::PipelineBinaryKeyKHR<'_>> = entry.binaries.iter().map(|b| key_of(&b.key)).collect();
     // The import takes mutable data pointers: the entry is ours, so its own
     // buffers are handed over.
@@ -94,7 +95,10 @@ pub(super) fn create_from(
     drop(guard);
     shared.stats.import_us.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     match made {
-        Ok(p) if p.first().is_some_and(|p| *p != vk::Pipeline::null()) => Ok(p),
+        Ok(p) if p.first().is_some_and(|p| *p != vk::Pipeline::null()) => {
+            super::note_import_bytes(imported_bytes);
+            Ok(p)
+        }
         Ok(_) => Err("the create from binaries made nothing".to_owned()),
         Err(why) => Err(why),
     }

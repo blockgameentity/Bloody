@@ -32,6 +32,8 @@ use super::Shader;
 
 pub(super) mod parts;
 pub mod precompile;
+mod evict;
+pub(crate) use evict::counts as evict_counts;
 
 use parts::{Part, cache};
 
@@ -49,6 +51,17 @@ static VERTEX_INPUT: OnceLock<Parts> = OnceLock::new();
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "0"))
+}
+
+/// Removes a finished part from its map (`evict`): `kind` 0 pre-rasterization, 1 fragment. A part
+/// still being made stays. `true` when it was removed.
+fn drop_part(kind: usize, key: &str) -> bool {
+    let Some(map) = [&PRE, &FRAGMENT][kind].get() else { return false };
+    let mut map = map.lock();
+    if map.get(key).is_some_and(|slot| matches!(slot.get(), Some(Some(_)))) {
+        return map.remove(key).is_some();
+    }
+    false
 }
 
 fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
@@ -215,8 +228,10 @@ pub(super) fn make(
     elements: &[(u32, u32, u32)],
     dual: bool,
 ) -> Option<(Pipeline, Linked)> {
-    let Gathered { parts, pre_idx, frag_idx } = gather(Mode::Make, device, layout, shaders, color, depth, shape, elements, dual)?;
-    link_parts(device, layout, shaders, parts, pre_idx, frag_idx)
+    let Gathered { parts, pre_idx, frag_idx, keys } = gather(Mode::Make, device, layout, shaders, color, depth, shape, elements, dual)?;
+    let made = link_parts(device, layout, shaders, parts, pre_idx, frag_idx)?;
+    evict::linked(&keys.0, &keys.1);
+    Some(made)
 }
 
 /// [`make`] without the link: every part a pipeline of this shape is linked from, made now on
@@ -274,6 +289,8 @@ struct Gathered {
     parts: Vec<Arc<Part>>,
     pre_idx: usize,
     frag_idx: usize,
+    /// The map keys of the pre-rasterization and fragment parts (`evict`).
+    keys: (String, String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,6 +318,7 @@ fn gather(
     }
     let ps = shaders.iter().find(|s| s.stage == "pixel")?;
     let (pre_key, fragment_key) = shader_part_keys(shaders, shape, elements, dual)?;
+    let keys = (pre_key.clone(), fragment_key.clone());
     let (vertex_input, pre) = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
         // Mesh graphics pipelines have no vertex-input library (3-part GPL:
         // pre-rasterization mesh + fragment shader + fragment output).
@@ -390,7 +408,7 @@ fn gather(
     let frag_idx = parts.len();
     parts.push(fragment);
     parts.push(output);
-    Some(Gathered { parts, pre_idx, frag_idx })
+    Some(Gathered { parts, pre_idx, frag_idx, keys })
 }
 
 /// The pipeline linked from the parts [`gather`] found.

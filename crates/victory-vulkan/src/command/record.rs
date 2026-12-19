@@ -693,6 +693,10 @@ impl CommandBuffer<'_> {
         // fault). A caller whose pipeline could not be made -- the device's
         // unimplemented creation slot answers `E_NOTIMPL` -- records the bind
         // anyway, so this is where that has to stop.
+        //
+        // A list recorded before its fast-linked pipeline was replaced and destroyed
+        // (`VICTORY_PIPELINE_RETIRE_FAST`) still names the old handle: bind its replacement.
+        let pipeline = crate::pipeline_live::redirect(pipeline);
         let is_mesh = bind_point == vk::PipelineBindPoint::GRAPHICS
             && pipeline != vk::Pipeline::null()
             && crate::pipeline::is_mesh_pipeline(pipeline);
