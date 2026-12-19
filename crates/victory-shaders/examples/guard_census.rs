@@ -39,10 +39,15 @@ fn main() {
             println!("{hash} not cached");
             continue;
         };
+        // `GUARD_CENSUS_DUMP=<dir>`: also writes the module as cached (for `spirv-dis`).
+        if let Some(dir) = std::env::var_os("GUARD_CENSUS_DUMP") {
+            let name = hash.rsplit('/').next().unwrap_or(&hash).trim_end_matches(".spv");
+            std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), &spirv).expect("dump");
+        }
         let w: Vec<u32> = spirv.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let mut names: HashMap<u32, String> = HashMap::new();
         let mut funcs: HashMap<u32, Fn> = HashMap::new();
-        let (mut entry, mut cur, mut order) = (0u32, None::<u32>, Vec::new());
+        let (mut entry, mut cur, mut order, mut model) = (0u32, None::<u32>, Vec::new(), 0u32);
         let mut at = 5;
         while at < w.len() {
             let (n, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
@@ -54,7 +59,10 @@ fn main() {
                     let s: Vec<u8> = w[at + 2..at + n].iter().flat_map(|x| x.to_le_bytes()).take_while(|&b| b != 0).collect();
                     names.insert(w[at + 1], String::from_utf8_lossy(&s).into_owned());
                 }
-                15 => entry = w[at + 2],
+                15 => {
+                    entry = w[at + 2];
+                    model = w[at + 1];
+                }
                 54 => {
                     cur = Some(w[at + 2]);
                     order.push(w[at + 2]);
@@ -129,6 +137,9 @@ fn main() {
         let (mut real_calls, mut seen) = (0usize, std::collections::HashSet::new());
         let code = driver(root, &funcs, &mut seen, &mut real_calls);
         println!("DRV {} {code} {real_calls}", hash.rsplit('/').next().unwrap_or(&hash).trim_end_matches(".spv"));
+        // `MODEL <hash> <execution model> <bytes> <expanded> <driver code> <real calls>`: one line a
+        // script can filter (compute = 5; the `auto` byte cap is 262144).
+        println!("MODEL {} {model} {} {total} {code} {real_calls}", hash.rsplit('/').next().unwrap_or(&hash).trim_end_matches(".spv"), spirv.len());
         let mut line = format!("{hash} expanded {total} own {}", funcs[&root].own);
         for fam in ["entry", "resolve", "reach", "scan", "guarded", "other"] {
             let (i, n) = by.get(fam).copied().unwrap_or_default();
