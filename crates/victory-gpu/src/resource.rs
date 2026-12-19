@@ -310,10 +310,14 @@ mod stamp_fill_window;
 pub(crate) use import_cache::{root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
-    if let Some(dev_va) = crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
-        return dev_va;
+    let dev = match crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
+        Some(dev_va) => dev_va,
+        None => import_cache::stamp_device_address(address, byte_size),
+    };
+    if crate::phys::vram_tiles::coherent::observing() {
+        crate::phys::vram_tiles::coherent::observe_stamp(address, byte_size, dev);
     }
-    import_cache::stamp_device_address(address, byte_size)
+    dev
 }
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
@@ -2476,6 +2480,16 @@ fn host_import_covers(address: u64, size: u64) -> Option<(u64, u64, u64)> {
 /// Like [`device_place`], requiring contiguous single-buffer coverage of `[address, address + size)`
 /// so vertex/index binds trigger `import_span` when an existing import only covers a prefix.
 pub(crate) fn device_place_for(address: u64, size: u64) -> Option<(u64, u64)> {
+    let found = device_place_for_inner(address, size);
+    if let Some((buffer, _)) = found
+        && crate::phys::vram_tiles::coherent::observing()
+    {
+        crate::phys::vram_tiles::coherent::observe_span(address, size, buffer);
+    }
+    found
+}
+
+fn device_place_for_inner(address: u64, size: u64) -> Option<(u64, u64)> {
     if size == 0 {
         return device_place(address);
     }
@@ -2495,6 +2509,16 @@ pub(crate) fn device_place_for(address: u64, size: u64) -> Option<(u64, u64)> {
 /// Title memory is imported on first use, as a vertex bind does. `None` when
 /// the address is in neither a mirrored heap nor an importable range.
 pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
+    let found = device_span_inner(address);
+    if let Some((buffer, _, _)) = found
+        && crate::phys::vram_tiles::coherent::observing()
+    {
+        crate::phys::vram_tiles::coherent::observe_span(address, 1, buffer);
+    }
+    found
+}
+
+fn device_span_inner(address: u64) -> Option<(u64, u64, u64)> {
     if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
         return Some((buffer, address - range.start, range.end - address));
     }
@@ -2514,6 +2538,16 @@ pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
 
 /// Like [`device_span`], preferring a backing that contiguously covers `[address, address + size)`.
 pub(crate) fn device_span_for(address: u64, size: u64) -> Option<(u64, u64, u64)> {
+    let found = device_span_for_inner(address, size);
+    if let Some((buffer, _, _)) = found
+        && crate::phys::vram_tiles::coherent::observing()
+    {
+        crate::phys::vram_tiles::coherent::observe_span(address, size, buffer);
+    }
+    found
+}
+
+fn device_span_for_inner(address: u64, size: u64) -> Option<(u64, u64, u64)> {
     if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
         return Some((buffer, address - range.start, range.end - address));
     }

@@ -167,6 +167,14 @@ thread_local! {
 /// import table (and no mirror shares), with neither table written since and nothing excluded, is
 /// a hit there and has the same device address: answered from the thread's own copy.
 pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
+    let found = root_device_address_inner(address);
+    if found.0 && crate::phys::vram_tiles::coherent::observing() {
+        crate::phys::vram_tiles::coherent::observe_stamp(address, 1, found.1);
+    }
+    found
+}
+
+fn root_device_address_inner(address: u64) -> (bool, u64) {
     let tiles_on = crate::phys::vram_tiles::enabled();
     let tiles_ro = tiles_on && !crate::phys::vram_tiles::written::allowed();
     let tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };

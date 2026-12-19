@@ -155,6 +155,12 @@ fn fast_precheck(
             va += GRANULE;
             continue;
         }
+        if super::coherent::defer_new(va) {
+            // Temporary, so never a negative-cache entry: `saw_live` keeps the walk uncacheable.
+            saw_live = true;
+            va += GRANULE;
+            continue;
+        }
         return Precheck::NeedsMake;
     }
     Precheck::Skip(va.saturating_sub(start_va).max(GRANULE), !saw_live && va == end_va)
@@ -235,6 +241,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 va += GRANULE;
                 continue;
             }
+            if super::coherent::defer_new(va) {
+                missing_views = true;
+                va += GRANULE;
+                continue;
+            }
             let views = views_of(run.backing, page_start, GRANULE);
             if views.is_empty() {
                 missing_views = true;
@@ -270,6 +281,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 continue;
             }
             if super::written::any_on_host(&alias_vas) {
+                va += GRANULE;
+                continue;
+            }
+            if super::coherent::any_defer(&alias_vas) {
+                missing_views = true;
                 va += GRANULE;
                 continue;
             }
@@ -312,6 +328,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             if reg.get(cand.key).is_some()
                 || blocked
                 || super::written::any_on_host(&cand.alias_vas)
+                || super::coherent::any_defer(&cand.alias_vas)
                 || super::pin::overlaps_any(&cand.alias_vas)
                 || cand.alias_vas.iter().any(|&v| reg.is_va_excluded(v) || reg.owner(v).is_some())
                 || !alias::views_match(&views_of(run.backing, cand.page_start, GRANULE), cand.page_start, &cand.alias_vas)

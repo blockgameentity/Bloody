@@ -1420,6 +1420,9 @@ extern "win64" fn execute_indirect(
         }
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
             && record_call::execute_indirect(this, *kind, stride, max, address, counter);
+        if crate::args_log::enabled() {
+            crate::args_log::note(this as usize, *kind, address, max, ran);
+        }
         if ran {
             if !matches!(*kind, 2 | 105) {
                 crate::skin_alloc::on_draw(this);
