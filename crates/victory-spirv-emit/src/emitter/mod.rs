@@ -155,6 +155,7 @@ mod lane_free;
 mod readfirst_mov;
 pub mod scalar_census;
 mod legacy;
+pub mod legacy_facts;
 mod lanes;
 mod load_bounds;
 mod load_bounds_emit;
@@ -337,6 +338,8 @@ mod tests_diff9_fold;
 mod tests_diff10_exec;
 #[cfg(test)]
 mod tests_legacy_lift;
+#[cfg(test)]
+mod tests_legacy_facts;
 #[cfg(test)]
 mod tests_diff11_vodka;
 #[cfg(test)]
