@@ -44,6 +44,7 @@ mod null_binds;
 mod milestones_report;
 mod kernel_events;
 mod kernel_fault;
+mod gpu_clocks;
 mod footprint;
 mod lit_shown;
 mod lit_world;
