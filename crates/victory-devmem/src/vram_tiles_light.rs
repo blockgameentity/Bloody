@@ -1,0 +1,228 @@
+//! Published snapshots of a [`TileRegistry`]: the full rebuild, and the cheap one for a registry whose
+//! only change since the last publish is `PROT_NONE` <-> `PROT_READ` flips of whole tiles (a CPU
+//! snapshot of a GPU-written tile, or its rearm). Plus the set of tiles a snapshot exposed.
+//!
+//! A flip does not move a span or an alias, so the ready/pending spans of the previous map stay valid;
+//! only `prot_none_spans` change, by the pages the flips logged. Any structural change (insert, alias,
+//! drop, demote, pending) switches the log off until the next full [`TileRegistry::snapshot_map`].
+
+use std::collections::BTreeMap;
+
+use super::{PageKey, TileMap, TileRegistry, push_span};
+use crate::GRANULE;
+
+impl<T> TileRegistry<T> {
+    /// Remembers a tile a CPU snapshot made readable (see [`Self::take_exposed`]).
+    pub fn mark_exposed(&mut self, key: PageKey) {
+        self.exposed.insert(key);
+    }
+
+    /// Puts keys back that a rearm could not process.
+    pub fn restore_exposed(&mut self, keys: impl IntoIterator<Item = PageKey>) {
+        self.exposed.extend(keys);
+    }
+
+    /// The exposed tiles, emptying the set (a demoted tile leaves it by itself).
+    pub fn take_exposed(&mut self) -> Vec<PageKey> {
+        std::mem::take(&mut self.exposed).into_iter().collect()
+    }
+
+    pub fn exposed_len(&self) -> usize {
+        self.exposed.len()
+    }
+
+    /// [`Self::snapshot_map`] the slow way (a tile lookup per alias): the reference in tests.
+    #[cfg(test)]
+    pub(crate) fn snapshot_map_reference(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
+        let (mut spans, mut pending_spans, mut prot_none_spans) = (Vec::new(), Vec::new(), Vec::new());
+        for (&va, &key) in &self.va_to_page {
+            let (pending, prot_none) = self.tiles.get(&key).map_or((false, false), |e| (e.pending, e.prot_none));
+            push_span(if pending { &mut pending_spans } else { &mut spans }, va);
+            if prot_none { push_span(&mut prot_none_spans, va); }
+        }
+        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
+    }
+
+    pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(self.va_to_page.len() / 4);
+        let mut pending_spans: Vec<(u64, u64)> = Vec::new();
+        if self.pending_vas.is_empty() {
+            for &va in self.va_to_page.keys() { push_span(&mut spans, va); }
+        } else {
+            for &va in self.va_to_page.keys() {
+                push_span(if self.pending_vas.contains(&va) { &mut pending_spans } else { &mut spans }, va);
+            }
+        }
+        let mut prot_none_spans: Vec<(u64, u64)> = Vec::new();
+        for &va in &self.pn_vas { push_span(&mut prot_none_spans, va); }
+        // From here on the log records every flip until the next structural change.
+        self.light_ok.set(true);
+        self.pn_log.borrow_mut().clear();
+        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
+    }
+
+    /// The map after only `prot_none` flips since `prev` was built from this registry by
+    /// [`Self::snapshot_map`] / this method (the caller publishes under the registry lock, so `prev`
+    /// is the last map). `None` when anything else changed: take a full snapshot.
+    pub fn snapshot_map_light(&self, prev: &TileMap) -> Option<TileMap> {
+        if !self.light_ok.get() {
+            return None;
+        }
+        let log = std::mem::take(&mut *self.pn_log.borrow_mut());
+        let mut last: BTreeMap<u64, bool> = BTreeMap::new();
+        for (va, on) in log {
+            last.insert(va, on);
+        }
+        let prot_none_spans = apply_flips(&prev.prot_none_spans, &last);
+        Some(TileMap {
+            spans: prev.spans.clone(),
+            pending_spans: prev.pending_spans.clone(),
+            prot_none_spans,
+            window_base: prev.window_base,
+            window_origin: prev.window_origin,
+            window_size: prev.window_size,
+        })
+    }
+}
+
+/// `spans` (sorted, disjoint, merged `[lo, hi)`) with every page of `flips` set (`true`) or cleared
+/// (`false`); one linear pass over the spans and the flips.
+fn apply_flips(spans: &[(u64, u64)], flips: &BTreeMap<u64, bool>) -> Vec<(u64, u64)> {
+    if flips.is_empty() {
+        return spans.to_vec();
+    }
+    let cleared: Vec<u64> = flips.iter().filter(|&(_, &on)| !on).map(|(&va, _)| va).collect();
+    // Clear: split every span around the cleared pages inside it.
+    let mut kept: Vec<(u64, u64)> = Vec::with_capacity(spans.len() + cleared.len());
+    let mut at = 0;
+    for &(lo, hi) in spans {
+        at += cleared[at..].partition_point(|&va| va < lo);
+        let mut start = lo;
+        while let Some(&va) = cleared.get(at).filter(|&&va| va < hi) {
+            if va > start {
+                kept.push((start, va));
+            }
+            start = va + GRANULE;
+            at += 1;
+        }
+        if start < hi {
+            kept.push((start, hi));
+        }
+    }
+    // Set: merge the two sorted interval lists.
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(kept.len() + flips.len() - cleared.len());
+    let mut sets = flips.iter().filter(|&(_, &on)| on).map(|(&va, _)| (va, va + GRANULE)).peekable();
+    let mut kept = kept.into_iter().peekable();
+    loop {
+        let next = match (kept.peek(), sets.peek()) {
+            (Some(&k), Some(&s)) => if k.0 <= s.0 { kept.next() } else { sets.next() },
+            (Some(_), None) => kept.next(),
+            (None, Some(_)) => sets.next(),
+            (None, None) => break,
+        };
+        let (lo, hi) = next.expect("peeked");
+        match out.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P: u64 = GRANULE;
+
+    fn map_of(reg: &TileRegistry<u32>) -> TileMap {
+        reg.snapshot_map(1 << 40, 0, 512 << 30)
+    }
+
+    /// Deterministic xorshift, so a failure replays.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn apply_flips_matches_a_page_set_model() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2000 {
+            let n = 1 + rng.next() % 40;
+            let mut model: std::collections::BTreeSet<u64> = (0..n).map(|_| (rng.next() % 64) * P).collect();
+            let mut spans = Vec::new();
+            for &va in &model { push_span(&mut spans, va); }
+            let mut flips = BTreeMap::new();
+            for _ in 0..rng.next() % 24 {
+                flips.insert((rng.next() % 72) * P, rng.next() & 1 == 0);
+            }
+            for (&va, &on) in &flips {
+                if on { model.insert(va); } else { model.remove(&va); }
+            }
+            let mut want = Vec::new();
+            for &va in &model { push_span(&mut want, va); }
+            assert_eq!(apply_flips(&spans, &flips), want, "spans {spans:?} flips {flips:?}");
+        }
+    }
+
+    #[test]
+    fn light_snapshot_equals_a_full_one_after_random_flips() {
+        let mut rng = Rng(0xdead_beef_cafe_f00d);
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        for i in 0..24u64 {
+            reg.insert_tile((1, i), i as u32, &[(0x100 + i) * P, (0x300 + i * 3) * P], rng.next() & 1 == 0);
+        }
+        let mut prev = map_of(&reg);
+        for _ in 0..400 {
+            for _ in 0..1 + rng.next() % 6 {
+                let key = (1, rng.next() % 24);
+                reg.set_prot_none(key, rng.next() & 1 == 0);
+            }
+            let light = reg.snapshot_map_light(&prev).expect("only flips happened");
+            assert_eq!(light, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+            prev = light;
+        }
+    }
+
+    #[test]
+    fn a_structural_change_forces_a_full_snapshot() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        reg.insert_tile((1, 0), 0, &[0x100 * P], true);
+        reg.insert_tile((1, 1), 1, &[0x101 * P], false);
+        let prev = map_of(&reg);
+        assert!(reg.snapshot_map_light(&prev).is_some(), "nothing changed: the light map is the old one");
+        reg.set_prot_none((1, 1), true);
+        reg.add_alias((1, 0), 0x200 * P);
+        assert!(reg.snapshot_map_light(&prev).is_none(), "an alias moved a span");
+        let full = map_of(&reg);
+        reg.set_prot_none((1, 0), false);
+        assert_eq!(reg.snapshot_map_light(&full), Some(reg.snapshot_map_reference(1 << 40, 0, 512 << 30)));
+        reg.demote_page((1, 0), false, false);
+        assert!(reg.snapshot_map_light(&full).is_none());
+        let full = map_of(&reg);
+        reg.set_pending((1, 1), true);
+        assert!(reg.snapshot_map_light(&full).is_none());
+    }
+
+    #[test]
+    fn exposed_keys_are_taken_once_and_leave_with_their_tile() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        for i in 0..3 {
+            reg.insert_tile((1, i), 0, &[(0x100 + i) * P], false);
+            reg.mark_exposed((1, i));
+        }
+        reg.mark_exposed((1, 1));
+        assert_eq!(reg.exposed_len(), 3);
+        reg.demote_page((1, 1), false, false);
+        assert_eq!(reg.take_exposed(), [(1, 0), (1, 2)]);
+        assert_eq!(reg.exposed_len(), 0);
+        reg.restore_exposed([(1, 2)]);
+        assert_eq!(reg.take_exposed(), [(1, 2)]);
+    }
+}

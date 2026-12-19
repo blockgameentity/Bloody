@@ -180,6 +180,11 @@ pub struct TileRegistry<T> {
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
     view_rejected: BTreeSet<PageKey>,
     next_cooldown_frame: u64,
+    /// Tiles a CPU snapshot flipped to `PROT_READ` since the last rearm (see `vram_tiles_light.rs`).
+    exposed: BTreeSet<PageKey>,
+    /// `prot_none` flips since the last publish, while only those changed (`snapshot_map_light`).
+    pn_log: std::cell::RefCell<Vec<(u64, bool)>>,
+    light_ok: std::cell::Cell<bool>,
     excluded_vas: BTreeSet<u64>,
     freed_vas: BTreeSet<u64>,
     lost_vas: BTreeSet<u64>,
@@ -194,7 +199,9 @@ impl<T> Default for TileRegistry<T> {
             tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
             pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(),
             host_cooldowns: BTreeMap::new(), view_rejected: BTreeSet::new(),
-            next_cooldown_frame: u64::MAX, excluded_vas: BTreeSet::new(),
+            next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
+            pn_log: std::cell::RefCell::new(Vec::new()), light_ok: std::cell::Cell::new(false),
+            excluded_vas: BTreeSet::new(),
             freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
             tick: 0, placed_tiles: 0, cpu_demotions: 0,
         }
@@ -341,6 +348,7 @@ impl<T> TileRegistry<T> {
             for &va in &e.aliases {
                 if self.va_to_page.get(&va) == Some(&key) {
                     if prot_none { self.pn_vas.insert(va); } else { self.pn_vas.remove(&va); }
+                    if self.light_ok.get() { self.pn_log.borrow_mut().push((va, prot_none)); }
                 }
             }
             return true;
@@ -353,6 +361,7 @@ impl<T> TileRegistry<T> {
         if let Some(e) = self.tiles.get_mut(&key)
             && e.pending != pending
         {
+            self.light_ok.set(false);
             e.pending = pending;
             for &va in &e.aliases {
                 if self.va_to_page.get(&va) == Some(&key) {
@@ -366,6 +375,7 @@ impl<T> TileRegistry<T> {
 
     /// Inserts a newly promoted tile for `key` and binds all initial `alias_vas` (64 KiB page bases).
     pub fn insert_tile(&mut self, key: PageKey, tile: T, alias_vas: &[u64], prot_none: bool) -> Vec<u64> {
+        self.light_ok.set(false);
         let mut aliases = BTreeSet::new();
         for &raw_va in alias_vas {
             let va_page = raw_va & !(GRANULE - 1);
@@ -392,6 +402,7 @@ impl<T> TileRegistry<T> {
         if !entry.aliases.insert(va_page) {
             return false;
         }
+        self.light_ok.set(false);
         self.freed_vas.remove(&va_page);
         self.lost_vas.remove(&va_page);
         self.va_to_page.insert(va_page, key);
@@ -417,6 +428,7 @@ impl<T> TileRegistry<T> {
             .range(lo..hi)
             .map(|(&va, &key)| (va, key))
             .collect();
+        if !gone.is_empty() { self.light_ok.set(false); }
         let mut out = Vec::with_capacity(gone.len());
         for (va, key) in gone {
             self.va_to_page.remove(&va);
@@ -439,6 +451,8 @@ impl<T> TileRegistry<T> {
         lost: bool,
     ) -> Option<(TileEntry<T>, Vec<u64>)> {
         let entry = self.tiles.remove(&key)?;
+        self.light_ok.set(false);
+        self.exposed.remove(&key);
         let aliases: Vec<u64> = entry.aliases.iter().copied().collect();
         for &va in &aliases {
             if self.va_to_page.get(&va) == Some(&key) {
@@ -564,34 +578,10 @@ impl<T> TileRegistry<T> {
     pub fn keys_and_tiles(&self) -> Vec<(PageKey, &T)> {
         self.tiles.iter().map(|(&k, e)| (k, &e.tile)).collect()
     }
-
-    /// [`Self::snapshot_map`] the slow way (a tile lookup per alias): the reference in tests.
-    #[cfg(test)]
-    pub(crate) fn snapshot_map_reference(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
-        let (mut spans, mut pending_spans, mut prot_none_spans) = (Vec::new(), Vec::new(), Vec::new());
-        for (&va, &key) in &self.va_to_page {
-            let (pending, prot_none) = self.tiles.get(&key).map_or((false, false), |e| (e.pending, e.prot_none));
-            push_span(if pending { &mut pending_spans } else { &mut spans }, va);
-            if prot_none { push_span(&mut prot_none_spans, va); }
-        }
-        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
-    }
-
-    pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
-        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(self.va_to_page.len() / 4);
-        let mut pending_spans: Vec<(u64, u64)> = Vec::new();
-        if self.pending_vas.is_empty() {
-            for &va in self.va_to_page.keys() { push_span(&mut spans, va); }
-        } else {
-            for &va in self.va_to_page.keys() {
-                push_span(if self.pending_vas.contains(&va) { &mut pending_spans } else { &mut spans }, va);
-            }
-        }
-        let mut prot_none_spans: Vec<(u64, u64)> = Vec::new();
-        for &va in &self.pn_vas { push_span(&mut prot_none_spans, va); }
-        TileMap { spans, pending_spans, prot_none_spans, window_base, window_origin, window_size }
-    }
 }
+
+#[path = "vram_tiles_light.rs"]
+mod light;
 
 #[cfg(test)]
 #[path = "vram_tiles_tests.rs"]

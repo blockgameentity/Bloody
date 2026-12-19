@@ -18,6 +18,8 @@ pub const TILE_SIZE: u64 = 64 << 10;
 /// 128 tiles per slab = 8 MiB per `VkDeviceMemory` allocation.
 pub const TILES_PER_SLAB: usize = 128;
 pub const SLAB_SIZE: u64 = TILE_SIZE * TILES_PER_SLAB as u64;
+/// Tiles one `readback_tiles` submission copies (2 MiB of staging).
+pub const READBACK_BATCH: usize = 32;
 
 /// Selects a strictly `DEVICE_LOCAL` memory type that is NOT `HOST_VISIBLE` (`= 0 BAR1`).
 /// Never falls back to `HOST_VISIBLE` / ReBAR memory.
@@ -329,6 +331,42 @@ impl TileSlabPool {
         // SAFETY: copy above completed and fence waited; staging lock held.
         let src = unsafe { stg.bytes_mut(0, n) }.ok_or("staging not mapped")?;
         out.copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Reads every tile of `slots` (full 64 KiB each) into `out` (`slots.len() * TILE_SIZE` bytes, tile `i`
+    /// at `i * TILE_SIZE`) with one copy submission and one fence wait per [`READBACK_BATCH`] tiles,
+    /// instead of one of each per tile ([`Self::readback_tile`]).
+    pub fn readback_tiles(&self, device: &Device, slots: &[TileSlot], out: &mut [u8]) -> Result<(), String> {
+        if out.len() as u64 != slots.len() as u64 * TILE_SIZE {
+            return Err("readback_tiles: out is not slots * 64 KiB".to_owned());
+        }
+        for (slots, out) in slots.chunks(READBACK_BATCH).zip(out.chunks_mut(READBACK_BATCH * TILE_SIZE as usize)) {
+            let n = slots.len() as u64 * TILE_SIZE;
+            let mut guard = self.staging.lock();
+            let stg = ensure_staging(&mut guard, device, n)?;
+            let stg_buf = stg.buffer();
+            submit_copy(&self.copies, device, |d, cb| {
+                for (i, slot) in slots.iter().enumerate() {
+                    // SAFETY: inside one-time command buffer.
+                    unsafe {
+                        d.cmd_copy_buffer(
+                            cb,
+                            slot.buffer,
+                            stg_buf,
+                            &[vk::BufferCopy {
+                                src_offset: slot.memory_offset,
+                                dst_offset: i as u64 * TILE_SIZE,
+                                size: TILE_SIZE,
+                            }],
+                        );
+                    }
+                }
+            })?;
+            // SAFETY: copy above completed and fence waited; staging lock held.
+            let src = unsafe { stg.bytes_mut(0, n) }.ok_or("staging not mapped")?;
+            out.copy_from_slice(src);
+        }
         Ok(())
     }
 
