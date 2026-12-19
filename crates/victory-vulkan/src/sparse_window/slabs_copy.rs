@@ -11,6 +11,42 @@ use crate::staging::memory::HostBuffer;
 const TRANSFER_LOCK_WAIT: Duration = Duration::from_secs(2);
 const FENCE_WAIT_NS: u64 = 20_000_000_000;
 
+thread_local! {
+    /// Set by a background worker (`vram-promote`): its copies poll the fence with sleeps instead of
+    /// blocking in the driver (which may spin), trading up to ~0.5 ms of latency for CPU.
+    static RELAXED_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes this thread's tile copies wait for their fence by polling with short sleeps.
+pub fn relax_fence_wait(on: bool) {
+    RELAXED_WAIT.with(|c| c.set(on));
+}
+
+/// Polls `done` (a fence status) until it says yes, spinning ~50 us first, then sleeping 50 us doubling
+/// to 500 us, for at most `limit`. `Err(())` = timed out; a failed status is passed on.
+pub(super) fn poll_until<E>(
+    mut done: impl FnMut() -> Result<bool, E>,
+    limit: Duration,
+    mut sleep: impl FnMut(Duration),
+    now: impl Fn() -> Duration,
+) -> Result<Result<(), ()>, E> {
+    let start = now();
+    let mut nap = Duration::from_micros(50);
+    loop {
+        if done()? {
+            return Ok(Ok(()));
+        }
+        let spent = now().saturating_sub(start);
+        if spent >= limit {
+            return Ok(Err(()));
+        }
+        if spent >= Duration::from_micros(50) {
+            sleep(nap);
+            nap = (nap * 2).min(Duration::from_micros(500));
+        }
+    }
+}
+
 pub(super) fn ensure_staging<'a>(
     slot: &'a mut Option<(HostBuffer, u64)>,
     device: &Device,
@@ -268,7 +304,22 @@ pub(super) fn submit_copy(
             .map_err(|e| e.to_string())?;
         drop(queue_guard);
         drop(main_guard);
-        if let Err(e) = d.wait_for_fences(&[slot.fence], true, FENCE_WAIT_NS) {
+        let waited = if RELAXED_WAIT.with(|c| c.get()) {
+            let t0 = std::time::Instant::now();
+            match poll_until(
+                || d.get_fence_status(slot.fence),
+                Duration::from_nanos(FENCE_WAIT_NS),
+                std::thread::sleep,
+                || t0.elapsed(),
+            ) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(())) => Err(vk::Result::TIMEOUT),
+                Err(e) => Err(e),
+            }
+        } else {
+            d.wait_for_fences(&[slot.fence], true, FENCE_WAIT_NS)
+        };
+        if let Err(e) = waited {
             // As with the one-shot path, the driver may still use these objects.
             std::mem::forget(slot);
             return Err(format!("tile copy wait: {e}"));
@@ -372,4 +423,48 @@ fn g16_tile_deltas() {
         pool.free_tile(t.slab_id, t.slot_idx);
     }
     eprintln!("GATE G16 PASS upload_deltas: 16 rounds x 3 tiles, scattered segments exact, neighbours untouched");
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn polling_returns_when_the_fence_signals_and_sleeps_between_looks() {
+        let clock = Cell::new(Duration::ZERO);
+        let looks = Cell::new(0u32);
+        let naps = std::cell::RefCell::new(Vec::new());
+        let r = poll_until(
+            || {
+                looks.set(looks.get() + 1);
+                clock.set(clock.get() + Duration::from_micros(10)); // a look costs time
+                Ok::<_, ()>(clock.get() >= Duration::from_millis(3))
+            },
+            Duration::from_secs(1),
+            |d| { naps.borrow_mut().push(d); clock.set(clock.get() + d); },
+            || clock.get(),
+        );
+        assert_eq!(r, Ok(Ok(())));
+        let naps = naps.borrow();
+        // ~50 us of looking (10 us a look), then the naps double up to 500 us and stay there.
+        assert!(naps.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(*naps.iter().max().unwrap(), Duration::from_micros(500));
+        assert!(looks.get() < 40, "{} looks for a 3 ms wait", looks.get());
+    }
+
+    #[test]
+    fn polling_times_out_and_passes_a_failed_status_on() {
+        let clock = Cell::new(Duration::ZERO);
+        let tick = |d: Duration| clock.set(clock.get() + d);
+        let r = poll_until(
+            || { clock.set(clock.get() + Duration::from_micros(10)); Ok::<_, ()>(false) },
+            Duration::from_millis(2),
+            tick,
+            || clock.get(),
+        );
+        assert_eq!(r, Ok(Err(())));
+        let r = poll_until(|| Err::<bool, _>("lost"), Duration::from_millis(2), |_| {}, || Duration::ZERO);
+        assert_eq!(r, Err("lost"));
+    }
 }
