@@ -267,6 +267,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             between_us,
             writes: std::mem::take(writes),
             skin: std::mem::take(skin),
+            tile_writes: None,
         };
         sink.issue_segment(pending);
     };

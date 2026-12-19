@@ -472,7 +472,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         crate::value_hold::submit(shared, s);
         return;
     }
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect() };
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect(), tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)) };
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
     if let Some(ticket) = shared.xq().submit_pending(queue_id, lane, value_wait, pending) {

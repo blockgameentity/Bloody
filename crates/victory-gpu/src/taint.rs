@@ -349,6 +349,14 @@ fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
 /// writes is tainted. Ready: a tainted buffer it writes through a table UAV
 /// is clean again.
 pub(crate) fn on_dispatch(list: usize) {
+    if crate::phys::vram_tiles_wait::ledger_on() {
+        let r = roots(list);
+        let w = |v: &[(u64, u64)]| crate::phys::vram_tiles_wait::record_list(list, v);
+        w(&r.uav);
+        w(&r.raw_full);
+        w(&r.uav_placed);
+        w(&extra_compute_uavs(list));
+    }
     if crate::phys::vram_tiles::written::tracking() {
         let r = roots(list);
         let extra = extra_compute_uavs(list);

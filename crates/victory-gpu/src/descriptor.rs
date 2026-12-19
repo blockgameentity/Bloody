@@ -838,11 +838,12 @@ pub(crate) extern "win64" fn create_uav(
     handle: u64,
 ) {
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
-    if crate::phys::vram_tiles::written::tracking() {
+    if crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on() {
         for r in [resource, counter] {
             if !r.is_null()
                 && let Some((at, len)) = crate::resource::buffer_bytes(r)
             {
+                crate::phys::vram_tiles_wait::note_view(at as u64, len);
                 crate::phys::vram_tiles::written::note_range(at as u64, len);
             }
         }
@@ -883,6 +884,7 @@ pub(crate) extern "win64" fn create_placed_uav(
                 crate::resource::texture_layout(&rdesc)
                     .map_or_else(|| u64::from(rdesc.buffer_byte_size()), |t| t.size)
             };
+            crate::phys::vram_tiles_wait::note_view(base, len.max(1));
             crate::phys::vram_tiles::written::note_range(base, len.max(1));
         }
         record(handle, View::Placed(true, resource, desc));

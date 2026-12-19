@@ -183,6 +183,7 @@ pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> 
         return false;
     }
     if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+        crate::phys::vram_tiles_wait::note_view(target_host, u64::from(byte_size).max(1));
         crate::phys::vram_tiles::written::note_range(target_host, u64::from(byte_size).max(1));
     }
     let since = crate::list::stamp_index::epoch();

@@ -327,6 +327,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     let _called = crate::timeline::span("the title's list Reset");
     crate::fence_serial::forget(this);
     crate::skin_order::forget(this);
+    crate::phys::vram_tiles_wait::forget_list(this as usize);
     value_wait_diag::forget(this);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
@@ -1254,6 +1255,7 @@ mod record_call {
             crate::phys::vram_tiles::keep_whole(at, size);
         }
         if let Some(at) = dst.checked_add(dst_offset) {
+            crate::phys::vram_tiles_wait::record_list(this as usize, &[(at, size)]);
             crate::phys::vram_tiles::written::note_range(at, size);
         }
         let (Some(from), Some(to)) = (
@@ -1915,6 +1917,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, bytes as u64)]);
     crate::phys::vram_tiles::written::note_range(address, bytes as u64);
     if let Written::Value(v) = what {
         let at = vulkan(this).map_or(0, |l| l.stream().len());

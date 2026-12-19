@@ -68,6 +68,7 @@ mod tests {
             between_us: 0,
             writes: vec![],
             skin: vec![],
+            tile_writes: None,
         }
     }
 

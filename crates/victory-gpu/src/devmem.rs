@@ -244,6 +244,7 @@ static ISSUED: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 pub(crate) fn note_issued(compute: bool, value: u64) {
+    crate::phys::vram_tiles_wait::on_issued(compute, value);
     ISSUED[usize::from(compute)].fetch_max(value, std::sync::atomic::Ordering::AcqRel);
     crate::phys::vram_tiles::snapshots::rearm();
 }

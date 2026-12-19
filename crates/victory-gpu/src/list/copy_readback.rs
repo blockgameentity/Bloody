@@ -76,6 +76,7 @@ pub(super) fn record(
     let rows = u64::from(h.div_ceil(block_h));
     let needed = u64::from(pitch) * (rows - 1) + u64::from(w.div_ceil(block_w)) * element;
     let dst_va = at.checked_add(dst.footprint.offset).ok_or("the destination offset overflowed")?;
+    crate::phys::vram_tiles_wait::note_view(dst_va, needed);
     crate::phys::vram_tiles::written::note_range(dst_va, needed);
     let place = crate::resource::device_span(dst_va)
         .ok_or("the destination is in no mirrored heap or importable range")?;
