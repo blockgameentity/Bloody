@@ -35,15 +35,18 @@ fn integer_blend_off() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_INTEGER_BLEND").map_or(true, |v| v != "0"))
 }
 
-/// Whether target `at` of the pass `state` last named holds integers.
+/// Whether target `at` of the pass `state` last named holds integers. The pass formats are
+/// **Vulkan** formats (`Image::format_bits`, `list::state` records them from the attachments), not
+/// DXGI numbers: read as DXGI, Vulkan 64 `A2B10G10R10_UNORM_PACK32` was DXGI 64 `R8_SINT` and the
+/// title's Gaussian-pyramid synthesis (blended onto its A2B10G10R10 levels) drew opaque: the
+/// whole frame came out as the 160x90 level scaled up (w121-w128, the "blur").
 fn integer_target(state: &State, at: usize) -> bool {
     integer_blend_off()
-        && state.formats.as_ref().and_then(|f| f.0.get(at)).is_some_and(|&format| {
-            u32::try_from(format)
-                .ok()
-                .and_then(victory_vulkan::format::from_console)
-                .is_some_and(victory_vulkan::format::is_integer)
-        })
+        && state
+            .formats
+            .as_ref()
+            .and_then(|f| f.0.get(at))
+            .is_some_and(|&format| victory_vulkan::format::is_integer(ash::vk::Format::from_raw(format)))
 }
 
 /// Whether a draw under `state` touches the depth or stencil attachment: the
@@ -291,12 +294,13 @@ mod tests {
     fn an_integer_target_never_blends() {
         let _serial = crate::test_serial::lock();
         // Target 0 blends (`CB_BLEND0_CONTROL` of a src-alpha blend, as `blend_of` reads it) over
-        // an `R8_UINT` target (DXGI 62); target 1 is `R16G16B16A16_FLOAT` (10) and keeps its blend.
+        // an `R8_UINT` target (Vulkan 13); target 1 is `R16G16B16A16_SFLOAT` (Vulkan 97) and keeps its
+        // blend. The pass formats are Vulkan numbers, not DXGI.
         let control = 0xe5010504;
         let state = State {
             blend: Some(control),
             blend_rest: Arc::from([control]),
-            formats: Some(Arc::new((vec![62, 10], None))),
+            formats: Some(Arc::new((vec![13, 97], None))),
             ..with_bind()
         };
         let blend = |s: &State| match &block_in(s, 2, false).unwrap()[2] {
@@ -305,8 +309,12 @@ mod tests {
         };
         let on = victory_vulkan::translate::gfx10_blend(control).is_some();
         assert_eq!(blend(&state), [false, on]);
-        let float_only = State { formats: Some(Arc::new((vec![10, 10], None))), ..state };
+        let float_only = State { formats: Some(Arc::new((vec![97, 97], None))), ..state.clone() };
         assert_eq!(blend(&float_only), [on, on]);
+        // `A2B10G10R10_UNORM_PACK32` (64, the Gaussian pyramid's levels) and `R8G8B8A8_UNORM` (37) blend:
+        // read as DXGI they were `R8_SINT` and `R16G16_SINT` and drew opaque.
+        let unorm = State { formats: Some(Arc::new((vec![64, 37], None))), ..state };
+        assert_eq!(blend(&unorm), [on, on]);
     }
 
     #[test]
