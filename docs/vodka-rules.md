@@ -990,3 +990,8 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
   tiles outside the hair tiles by design; nothing of it reaches the shown frame. The composite (`PS_CompositeNMBNoise`)
   here reads the 1x1 `R32G32B32A32_FLOAT` exposure target `0x200056a6000` written by `PS_CalculateExposure` (pass #109,
   R 0.129), not a 5x1 image. The run stopped at 73 s on the 20 GiB PSS ceiling (PSS 15.2 GiB at 20 s), before `--dump-at 80`.
+- **Correction to "background haze is a missing-geometry symptom" (w108):** RT0 alpha (the material id) is not a sky
+  test. In w108's G-buffer RT0 (#5, `pass-5-20037bd7000.png`, 53.6 % alpha != 0 vs w103's 44.3 %) the palm fronds, the
+  building outline and lit windows write small or zero alpha, and the lit target #79 shows that geometry lit. w103 at-80
+  was 11 s after a late world (69 s); w108 reached it at 32 s. Use scene depth (`CS_GenerateMaterialMasks`' depth SRV), not
+  RT0 alpha, before calling geometry missing.
