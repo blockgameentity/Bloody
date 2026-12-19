@@ -365,7 +365,7 @@ pub(crate) fn on_dispatch(list: usize) {
         if shadows {
             // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
             for ranges in [&r.uav, &r.uav_placed, &extra] {
-                crate::phys::vram_shadow::note_ranges(ranges);
+                crate::phys::vram_shadow::note_ranges(list, ranges);
             }
         }
         if tracking {

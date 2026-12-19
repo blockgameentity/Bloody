@@ -69,7 +69,7 @@ impl Snapshot {
     pub(super) fn traps_any(&self, start: u64, len: u64) -> bool {
         self.overlapping(start, len).iter().any(|(p, _)| {
             let end = start.saturating_add(len.max(1));
-            p.lo < end && start < p.hi
+            p.lo < p.hi && p.lo < end && start < p.hi
         })
     }
 
@@ -88,7 +88,8 @@ impl Snapshot {
             return address;
         }
         let first = self.items.partition_point(|(p, _)| p.hi <= address);
-        match self.items[first..].iter().map(|(p, _)| p.lo).find(|&lo| lo >= address) {
+        // A small shadow has no trapped page (`lo == hi`): a host import over its stale bytes is harmless.
+        match self.items[first..].iter().filter(|(p, _)| p.lo < p.hi).map(|(p, _)| p.lo).find(|&lo| lo >= address) {
             Some(lo) => end.min(lo),
             None => end,
         }
@@ -168,5 +169,26 @@ mod tests {
         assert_eq!(s.readable_end(0x14_0000, 0x20_0000), 0x20_0000, "the tail edge page is readable, nothing trapped after");
         assert_eq!(s.readable_end(0x14_0000, 0x31_0000), 0x30_0000, "next shadow's first whole page");
         assert!(s.traps_any(0x10_0000, 0x2000) && !s.traps_any(0x10_0000, 0x1000));
+    }
+}
+
+#[cfg(test)]
+mod small_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_shadow_traps_nothing_and_does_not_cut_imports() {
+        let small = Plan::small(0x10_0500, 3072, 1024, 32 << 10).unwrap();
+        let big = Plan::of(0x30_0500, 0x4000, 4096, 1 << 30, 1).unwrap();
+        let s = Snapshot::default().with(small, 1).unwrap().with(big, 2).unwrap();
+        assert!(s.trapping(0x10_0600).is_none() && s.at(0x10_0600).is_some());
+        assert!(!s.traps_any(0x10_0000, 0x1_0000));
+        // The import over the small shadow runs on to the next trapped page, not to the small one's start.
+        assert_eq!(s.readable_end(0x0f_0000, 0x40_0000), 0x30_1000);
+        assert_eq!(s.readable_end(0x10_0000, 0x40_0000), 0x30_1000);
+        assert_eq!(s.cover(0x10_0500, 3072).0, Cover::Inside);
+        assert_eq!(s.cover(0x10_0400, 0x100).0, Cover::Outside);
+        assert_eq!(s.cover(0x10_0400, 0x500).0, Cover::Straddles);
+        assert!(s.owns_granule(0x10_0000 / (64 << 10), 64 << 10));
     }
 }

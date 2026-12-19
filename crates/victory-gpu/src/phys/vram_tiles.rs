@@ -486,6 +486,11 @@ pub(crate) fn uncovered_reason(start: u64, len: u64) -> &'static str {
     batch::first_uncovered_reason(start, len).0
 }
 
+/// [`uncovered_reason`] with the first page that caused it.
+pub(crate) fn uncovered_reason_at(start: u64, len: u64) -> (&'static str, u64) {
+    batch::first_uncovered_reason(start, len)
+}
+
 /// Inclusive first and last pages for a nonempty host-only range.
 pub(crate) fn host_pages(start: u64, len: u64) -> (u64, u64) {
     debug_assert!(len != 0);

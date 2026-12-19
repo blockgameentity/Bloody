@@ -218,6 +218,10 @@ pub(crate) fn classify(address: u64, len: u64) -> Class {
     if crate::devmem::pool::contains_range(address, len) {
         return Class::Pool;
     }
+    // A live shadow (`VICTORY_VRAM_SHADOW`) serves the view from VRAM whatever its page seams are.
+    if crate::phys::vram_shadow::serves(address, len) {
+        return Class::Tile;
+    }
     if !crate::phys::vram_tiles::enabled() {
         return Class::Host(Why::TilesOff);
     }
@@ -275,6 +279,7 @@ pub(crate) fn on_dispatch(list: usize) {
         UNRESOLVED.fetch_add(1, Relaxed);
         return;
     }
+    crate::placement_kernels::on_dispatch(list, &writes, &reads, |a, n| memo_classify(frame, a, n));
     flush(&census(&writes, &reads, 1, &mut |a, n| memo_classify(frame, a, n)));
 }
 
