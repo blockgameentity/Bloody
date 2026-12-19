@@ -320,6 +320,10 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
     if dump_path().is_none() && !pass_targets_enabled() && probe_path().is_none() {
         return seq;
     }
+    // `--dump-at t:..` walks only the frames next to a dump time (`settled::timed_window_open`).
+    if dump_path().is_none() && probe_path().is_none() && !crate::settled::timed_window_open() {
+        return seq;
+    }
     crate::list::stamp_census::enable();
     let mut st = state().lock();
     capture_draw_inputs(&mut st);

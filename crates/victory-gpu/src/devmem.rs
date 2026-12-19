@@ -21,6 +21,7 @@ use std::sync::{Once, OnceLock};
 
 mod exec;
 mod settle;
+pub(crate) mod backlog;
 pub(crate) mod backing;
 pub(crate) mod trap;
 pub(crate) mod svc;
@@ -261,13 +262,9 @@ pub(crate) fn issued() -> [u64; 2] {
 
 /// [`issued`] once every submission queued up to now has *been* issued: one a title queue holds behind
 /// a `Wait`, or the release worker has not issued yet (`VICTORY_SUBMIT_ASYNC`), is in no lane's value
-/// and still names whatever its lists named. Bounded (2 s): a hold that never ends must not park a mover.
+/// and still names whatever its lists named. Bounded (2 s, and `VICTORY_DEVMEM_BACKLOG_STALL_MS` ends it early behind a hold that does not move: `backlog.rs`): a hold that never ends must not park a mover.
 pub(crate) fn issued_after_backlog() -> [u64; 2] {
-    let gate = crate::record::xqueue::gate();
-    let began = std::time::Instant::now();
-    while !crate::record::xqueue::passed(gate) && began.elapsed() < std::time::Duration::from_secs(2) {
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
+    backlog::wait_live();
     issued()
 }
 
