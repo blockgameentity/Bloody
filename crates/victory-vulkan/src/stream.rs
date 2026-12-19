@@ -845,6 +845,8 @@ impl Stream {
 
 
         for (command_index, command) in self.commands.iter().enumerate() {
+            // Work recorded before this command (the scoped clamp drain, `indirect_clamp::scope`).
+            clamp.note_work_upto(&self.commands, command_index);
             if skipped_clears.get(skip_cursor) == Some(&command_index) {
                 skip_cursor += 1;
                 continue;
@@ -879,6 +881,7 @@ impl Stream {
                         // Close pass lazily for the outside-of-pass clear; do
                         // not reopen until a subsequent draw/clear needs it.
                         commands.end_rendering();
+                        crate::barrier_census::pass_closed(crate::barrier_census::Close::Clear);
                         pending.push(commands, open.close_barriers(), coalesce);
                         reopen_pending = last_begin;
                         flush_copies(commands, &mut run, &mut pending, &mut dirty);
@@ -958,6 +961,7 @@ impl Stream {
                 if commands.pass_is_open() {
                     if last_begin.is_some() {
                         commands.end_rendering();
+                        crate::barrier_census::pass_closed(crate::barrier_census::Close::Barrier);
                         pending.push(commands, open.close_barriers(), coalesce);
                         reopen_pending = last_begin;
                         flush_copies(commands, &mut run, &mut pending, &mut dirty);
@@ -974,6 +978,7 @@ impl Stream {
                     command_index,
                     false,
                 );
+                clamp.note_recorded(&narrowed);
                 pending.push(commands, narrowed, coalesce);
                 continue;
             }
@@ -983,6 +988,7 @@ impl Stream {
             if clamp.starts_batch(command_index) {
                 if commands.pass_is_open() && last_begin.is_some() {
                     commands.end_rendering();
+                    crate::barrier_census::pass_closed(crate::barrier_census::Close::Clamp);
                     pending.push(commands, open.close_barriers(), coalesce);
                     reopen_pending = last_begin;
                 }
@@ -1010,6 +1016,7 @@ impl Stream {
             if is_outside_work && reopen_dispatch {
                 if commands.pass_is_open() && last_begin.is_some() {
                     commands.end_rendering();
+                    crate::barrier_census::pass_closed(crate::barrier_census::Close::Dispatch);
                     pending.push(commands, open.close_barriers(), coalesce);
                     reopen_pending = last_begin;
                     flush_copies(commands, &mut run, &mut pending, &mut dirty);

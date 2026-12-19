@@ -42,6 +42,7 @@ pub mod draw;
 pub mod gpu;
 mod log;
 pub mod precise;
+pub mod scope;
 pub mod shader;
 pub mod writes;
 #[cfg(test)]
@@ -50,6 +51,8 @@ mod sim;
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_draw;
+#[cfg(test)]
+mod tests_scope;
 #[cfg(test)]
 mod tests_span;
 
