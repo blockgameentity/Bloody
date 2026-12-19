@@ -982,3 +982,11 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
   at the composite draw: `VICTORY_DUMP_VIEWS=2b01576397e1cc14,11fb74ca366b6960,c3079a6b081e8e9c` (composite, reset-exposure, SSSResolve views),
   plus `VICTORY_DUMP_IMAGES` for the `CS_LUT3DBlend4WithTonalAdjustments` target and the `#64`/SSS targets. A neutral-gradient
   LUT (identity) at the grade output would say the grade is off; texel 2..4 > 0 would show the title wrote them.
+- **w108 (main 8bb595e3, plain + `--frame-dump`, end-of-run dump at frame 4621, 2026-12-19):** the window frame
+  (`target/loop/w108-pic/window.png`) is a coherent night cutscene with the title's DOF; the lit HDR target (#79,
+  `TL_PS_*`) at 2560x1440 shows natural skin (not teal), coherent hair strands with no tile fringe, and background
+  geometry (lit building windows, street lights, a palm) with no purple haze. So the w103 at-80 teal/haze reading was
+  that capture's moment (geometry still streaming), not a standing defect. #98 (`VS_TiledHairBlur` scratch) holds stale
+  tiles outside the hair tiles by design; nothing of it reaches the shown frame. The composite (`PS_CompositeNMBNoise`)
+  here reads the 1x1 `R32G32B32A32_FLOAT` exposure target `0x200056a6000` written by `PS_CalculateExposure` (pass #109,
+  R 0.129), not a 5x1 image. The run stopped at 73 s on the 20 GiB PSS ceiling (PSS 15.2 GiB at 20 s), before `--dump-at 80`.
