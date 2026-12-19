@@ -534,6 +534,7 @@ fn write_job(job: &Job, cell: usize) {
         let (changed, widest) = attachment::changes(data(after), data(before), after.width as usize, after.fmt.bytes());
         index.push_str(&format!("RT0 pair {seq:03} changed_pixels={changed} max_changed_in_row={widest}\n"));
     }
+    let mut empty = 0usize;
     for (n, e) in job.entries.iter().enumerate() {
         let bytes = &all[e.offset as usize..(e.offset + e.bytes) as usize];
         let base = job.dir.join(format!("{:03}-{short}-{}", seq + n, e.name));
@@ -545,12 +546,15 @@ fn write_job(job: &Job, cell: usize) {
         let (px, pw, ph) = texels::enlarge(&texels::rgba(e.fmt, bytes, w, h), w, h, k);
         let _ = std::fs::write(base.with_extension("png"), victory_vulkan::png::rgba_png(pw as u32, ph as u32, &px));
         index.push_str(&format!("{} frame={} {} {}x{} -> {}\n  {}\n", job.label, job.frame, e.name, w, h, base.display(), e.desc));
+        let content = texels::content_line(bytes);
+        empty += usize::from(content.contains("EMPTY"));
+        index.push_str(&content);
     }
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(job.dir.join("index.txt")) {
         let _ = f.write_all(index.as_bytes());
     }
-    tracing::info!("image dump: {} image(s) of {} at frame {} -> {}", job.entries.len(), job.label, job.frame, job.dir.display());
+    tracing::info!("image dump: {} image(s) of {} at frame {} -> {} ({empty} all zero)", job.entries.len(), job.label, job.frame, job.dir.display());
 }
 
 #[cfg(test)]
