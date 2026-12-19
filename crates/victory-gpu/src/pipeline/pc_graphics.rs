@@ -88,9 +88,28 @@ pub fn skip_bvh_trace() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SKIP_BVH_TRACE").is_ok_and(|v| v == "1"))
 }
 
+/// Whether `name` is a BVH-building skinning/unpack kernel (family `bvh_skinning:` or `bvh_skinning_smh:`:
+/// `CSComputeSkinning{Rigid,Ped,Default,...}[Velocity]`, `CSUnpackVB/IB`, `CSComputeRope/Cable/TreeAnim`,
+/// `CSGenerateHairVB/IB`). They write the skinned vertex (and previous-frame velocity) buffers the title
+/// hands to `BuildRaytracingAccelerationStructure`; the raster path skins in `ped_skinning_cs:*` and the
+/// vertex shaders, never in this family. With ray tracing off the BVH is never built here, so these write
+/// buffers only ray-tracing consumers read (w88 plain: 22 ms/frame over six of them).
+pub fn is_bvh_skinning_name(name: &str) -> bool {
+    name.split(':').next().is_some_and(|family| family.starts_with("bvh_skinning"))
+}
+
+/// `VICTORY_SKIP_BVH_SKINNING=1` (off by default): with ray tracing off, drop the BVH skinning kernels
+/// (`is_bvh_skinning_name`). A policy skip taints nothing; audit first with `scripts/range_consumers.py`.
+pub fn skip_bvh_skinning() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SKIP_BVH_SKINNING").is_ok_and(|v| v == "1"))
+}
+
 /// A compute shader `name` that a run with ray tracing off never dispatches.
 pub fn is_skipped_when_rt_off(name: &str) -> bool {
-    is_raytracing_shader_name(name) || (skip_bvh_trace() && is_bvh_probe_trace_name(name))
+    is_raytracing_shader_name(name)
+        || (skip_bvh_trace() && is_bvh_probe_trace_name(name))
+        || (skip_bvh_skinning() && is_bvh_skinning_name(name))
 }
 
 /// Caches `shader` if its 16-hex hash matches one of the 6 non-vignette twin targets.
@@ -262,6 +281,25 @@ mod tests {
         ] {
             assert!(!is_bvh_probe_trace_name(n), "{n}");
         }
+
+        for n in [
+            "bvh_skinning:CSComputeSkinningRigidVelocity",
+            "bvh_skinning:CSComputeSkinningPedBlendShapesSecMotionVelocity_1c34db0a_Wrapped",
+            "bvh_skinning:CSUnpackIB_dd9b6235_Wrapped",
+            "bvh_skinning_smh:CSGenerateHairVB_c88a8f19_Wrapped",
+        ] {
+            assert!(is_bvh_skinning_name(n), "{n}");
+        }
+        for n in [
+            "ped_skinning_cs:CS_PedStandardSkinning_0",
+            "smh_sim_3:CS_SolvePerVertConstraint",
+            "hair_bvh_resolve:CS_RaytracingResolve_21a3730e_Wrapped",
+            "CSComputeSkinningPed",
+        ] {
+            assert!(!is_bvh_skinning_name(n), "{n}");
+        }
+        // Without the switch (the default) the family keeps running with ray tracing off.
+        assert!(!is_skipped_when_rt_off("bvh_skinning:CSComputeSkinningRigidVelocity"));
 
         set_raytracing_enabled(false);
         assert!(!raytracing_enabled());
