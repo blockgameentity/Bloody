@@ -312,7 +312,7 @@ impl victory_devmem::vram::Mover<Arc<Chunk>> for Mover {
     }
 
     fn wait_gpu(&self) {
-        let lanes = crate::devmem::issued();
+        let lanes = crate::devmem::issued_after_backlog();
         if let Some(q) = crate::record::shared() {
             q.wait_lane_value(QueueLane::Graphics, lanes[0]);
             q.wait_lane_value(QueueLane::Compute, lanes[1]);

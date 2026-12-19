@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::model::{Admit, FenceId, Model, Next, Point, QueueId, Stats, Ticket, Told};
+use super::model::{Admit, Callback, FenceId, Model, Next, Point, QueueId, Stats, Ticket, Told};
 use crate::record::submit2::QueueLane;
 
 /// How often held fences are read while a queue is held.
@@ -43,6 +43,13 @@ static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static MAX_HOLD_US: AtomicU64 = AtomicU64::new(0);
 static PRESENT_WAITS: AtomicU64 = AtomicU64::new(0);
 static PRESENT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_SUBMITS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_BLOCK_US: AtomicU64 = AtomicU64::new(0);
+static ASYNC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_MAX_UNISSUED: AtomicU64 = AtomicU64::new(0);
+static ASYNC_MAX_WEIGHT: AtomicU64 = AtomicU64::new(0);
+static ASYNC_RUNS: AtomicU64 = AtomicU64::new(0);
 static STATS: Mutex<Stats> = Mutex::new(Stats {
     signals: 0,
     waits: 0,
@@ -70,6 +77,8 @@ pub struct Live<P: Send + 'static> {
     state: Mutex<State<P>>,
     wake: Condvar,
     drained: Condvar,
+    /// Signalled when a submission was issued: an async admission waits on it.
+    space: Condvar,
     holds: bool,
     issue: fn(Ticket<P>),
     tell: fn(FenceId, u64, Point),
@@ -82,6 +91,7 @@ impl<P: Send + 'static> Live<P> {
             state: Mutex::new(State { model: Model::new(), since: HashMap::new() }),
             wake: Condvar::new(),
             drained: Condvar::new(),
+            space: Condvar::new(),
             holds,
             issue,
             tell,
@@ -103,6 +113,7 @@ impl<P: Send + 'static> Live<P> {
 
     fn kick(&'static self, st: &MutexGuard<'_, State<P>>) {
         self.publish(st);
+        self.space.notify_all();
         if st.model.any_backlog() {
             self.start();
             self.wake.notify_one();
@@ -128,6 +139,46 @@ impl<P: Send + 'static> Live<P> {
             Admit::Now(t) => Some(t),
             Admit::Held => None,
         }
+    }
+
+    /// Runs `f` in order with `queue`'s submissions (`VICTORY_SUBMIT_ASYNC`): at once, on this thread,
+    /// with the queue's position when nothing is in front of it, else from the release worker once
+    /// everything before it was issued. The point is where the queue stands then.
+    pub fn run_after(&'static self, queue: QueueId, f: impl FnOnce(Point) + Send + 'static) {
+        let mut st = self.state.lock();
+        match st.model.run_after(queue, Callback::new(f)) {
+            Some(callback) => {
+                let point = st.model.pos(queue);
+                drop(st);
+                callback.call(point);
+            }
+            None => self.kick(&st),
+        }
+    }
+
+    /// Waits (bounded) until an async submission of `weight` slices fits under the caps, so the
+    /// title cannot run so far ahead of the issue that it laps the root-parameter ring.
+    fn admit(&self, st: &mut MutexGuard<'_, State<P>>, weight: u64) {
+        let (max_subs, max_weight) = async_caps();
+        let (n, w) = st.model.unissued();
+        ASYNC_MAX_UNISSUED.fetch_max(n + 1, Relaxed);
+        ASYNC_MAX_WEIGHT.fetch_max(w.saturating_add(weight), Relaxed);
+        if !st.model.over_cap(weight, max_subs, max_weight) {
+            return;
+        }
+        ASYNC_BLOCKS.fetch_add(1, Relaxed);
+        let began = Instant::now();
+        // A held queue's backlog is what is in the way when a *later* submission of this very thread
+        // would lift the hold (a label it writes): wait only briefly then, and go over the cap.
+        let limit = if st.model.holds().is_empty() { Duration::from_millis(2000) } else { Duration::from_millis(20) };
+        let deadline = began + limit;
+        while st.model.over_cap(weight, max_subs, max_weight) {
+            if self.space.wait_until(st, deadline).timed_out() {
+                ASYNC_TIMEOUTS.fetch_add(1, Relaxed);
+                break;
+            }
+        }
+        ASYNC_BLOCK_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 
     /// A ticket's submission went out as `value` (`None`: it failed).
@@ -207,6 +258,7 @@ impl<P: Send + 'static> Live<P> {
             tracing::warn!(dropped, "xqueue: a queue was released with work held behind a wait; it never runs");
         }
         self.publish(&st);
+        self.space.notify_all();
     }
 
     pub fn forget_fence(&'static self, fence: FenceId) {
@@ -237,6 +289,10 @@ impl<P: Send + 'static> Live<P> {
             match next {
                 Next::Issue(t) => (self.issue)(t),
                 Next::Tell { fence, value, point } => (self.tell)(fence, value, point),
+                Next::Run(callback, point) => {
+                    ASYNC_RUNS.fetch_add(1, Relaxed);
+                    callback.call(point);
+                }
             }
         }
     }
@@ -305,10 +361,43 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("max_hold_us", MAX_HOLD_US.load(Relaxed)),
         ("present_waits", PRESENT_WAITS.load(Relaxed)),
         ("present_timeouts", PRESENT_TIMEOUTS.load(Relaxed)),
+        ("async_submits", ASYNC_SUBMITS.load(Relaxed)),
+        ("async_admit_blocks", ASYNC_BLOCKS.load(Relaxed)),
+        ("async_admit_block_us", ASYNC_BLOCK_US.load(Relaxed)),
+        ("async_admit_timeouts", ASYNC_TIMEOUTS.load(Relaxed)),
+        ("async_max_unissued", ASYNC_MAX_UNISSUED.load(Relaxed)),
+        ("async_max_unissued_slices", ASYNC_MAX_WEIGHT.load(Relaxed)),
+        ("async_runs", ASYNC_RUNS.load(Relaxed)),
     ]
 }
 
+/// `VICTORY_SUBMIT_ASYNC=1` (off): the title's `ExecuteCommandLists` queues the submission and
+/// returns; the release worker issues it, in order, so the title's own work overlaps the slot wait
+/// instead of standing in it. Off whenever a diagnostic reads state at the call (frame capture and
+/// dump, the isolator, serial fences).
+pub fn async_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SUBMIT_ASYNC").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+        && !crate::framecap::armed()
+        && !crate::frame_dump::enabled()
+        && !crate::isolator::active()
+        && !crate::fence_serial::on()
+}
+
+/// Caps on what the title may run ahead by: `(unissued submissions, their root-parameter slices)`.
+/// Slices are a quarter of the 65,536-slice ring by default; submissions stay under the
+/// `remap` margin for unbinds (`MARGIN / 2`).
+fn async_caps() -> (u64, u64) {
+    static CAPS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let var = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default);
+        (var("VICTORY_SUBMIT_ASYNC_MAX_SUBS", 64).min(100), var("VICTORY_SUBMIT_ASYNC_MAX_SLICES", 16384))
+    })
+}
+
 impl Live<crate::queue_issue::Pending> {
+    /// `Some` = issue it now on this thread; `None` = queued (behind a hold, a backlog, merged into
+    /// the tail's ticket, or, with [`async_on`], always).
     pub(crate) fn submit_pending(
         &'static self,
         queue: QueueId,
@@ -316,11 +405,18 @@ impl Live<crate::queue_issue::Pending> {
         value_wait: bool,
         payload: crate::queue_issue::Pending,
     ) -> Option<Ticket<crate::queue_issue::Pending>> {
-        if !super::batch::enabled() || value_wait || !super::batch::eligible(&payload) {
+        let asynchronous = async_on();
+        let mergeable = super::batch::enabled() && !value_wait && super::batch::eligible(&payload);
+        if !asynchronous && !mergeable {
             return self.submit(queue, lane, value_wait, payload);
         }
+        let weight = payload.slices.len() as u64 + 1;
         let mut st = self.state.lock();
-        if let Some(prev) = st.model.merge_tail(queue, lane, value_wait)
+        if asynchronous {
+            self.admit(&mut st, weight);
+        }
+        if mergeable
+            && let Some(prev) = st.model.merge_tail(queue, lane, value_wait)
             && super::batch::eligible(prev)
             && prev.queue_kind == payload.queue_kind
         {
@@ -328,6 +424,12 @@ impl Live<crate::queue_issue::Pending> {
             // remains outstanding until the single combined ticket issues.
             super::batch::append(prev, payload);
             COALESCED.fetch_add(1, Relaxed);
+            return None;
+        }
+        if asynchronous {
+            ASYNC_SUBMITS.fetch_add(1, Relaxed);
+            st.model.submit_deferred(queue, lane, value_wait, payload, weight);
+            self.kick(&st);
             return None;
         }
         let admit = st.model.submit(queue, lane, value_wait, payload);

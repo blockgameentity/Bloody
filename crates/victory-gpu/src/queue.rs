@@ -395,7 +395,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let _budget = crate::counters::time(crate::counters::Stage::Submit);
     let enter_us = crate::queue_timeline::on().then(crate::queue_timeline::unix_us);
     let between_us = enter_us.map_or(0, crate::queue_timeline::between);
-    let _exit = crate::queue_timeline::ExitMark;
+    let _exit = crate::queue_timeline::ExitMark(enter_us);
     if lists.is_empty() {
         return;
     }

@@ -13,7 +13,7 @@
 
 use victory_vulkan::slice_carry::{Claim, carry, claim, pending};
 
-use super::model::{Admit, Model, Next, Point, Ticket, Told};
+use super::model::{Admit, Callback, Model, Next, Point, Ticket, Told};
 use crate::record::submit2::QueueLane;
 
 /// splitmix64: a seeded, dependency-free generator.
@@ -63,6 +63,9 @@ pub(super) struct Config {
     pub ring: u64,
     /// Percent chance the worker runs after an event.
     pub worker_eager: u64,
+    /// `VICTORY_SUBMIT_ASYNC`: every submission is queued and issued by the worker, and the title
+    /// blocks (the worker runs) while more than `(subs, slices)` are unissued. `None` = issue at the call.
+    pub defer: Option<(u64, u64)>,
 }
 
 struct Node {
@@ -85,6 +88,12 @@ pub(super) struct Outcome {
     /// Per submission: submissions of the other lane it is unordered with on
     /// the GPU (may overlap); filled by [`run_checked`] only.
     pub concurrent: Vec<usize>,
+    /// Most deferred submissions unissued at once (`Config::defer`).
+    pub max_unissued: u64,
+    /// Admissions that went over the cap because a queue was held.
+    pub bypassed: u64,
+    /// Ordered callbacks made and run.
+    pub callbacks: (usize, usize),
 }
 
 /// What each submission id became: its lane, value and the event ordinal it was issued at.
@@ -110,6 +119,9 @@ struct Sim<'a> {
     ordinal: usize,
     out: &'a mut Outcome,
     prog: &'a Program,
+    /// Ordered callbacks that ran: `(queue, last submission before it, where the queue stood)`.
+    ran: std::sync::Arc<parking_lot::Mutex<Vec<(usize, usize, Point)>>>,
+    made: usize,
 }
 
 impl Sim<'_> {
@@ -196,8 +208,22 @@ impl Sim<'_> {
             match next {
                 Next::Issue(t) => self.issue(t),
                 Next::Tell { fence, value, point } => self.tell(fence, value, point),
+                Next::Run(callback, point) => callback.call(point),
             }
         }
+    }
+
+    /// The title thread blocked in admission: the worker runs until the submission fits (or a held
+    /// queue is in the way, which the real path bypasses after a short wait).
+    fn admit(&mut self, weight: u64) {
+        let Some((subs, slices)) = self.cfg.defer else { return };
+        if self.model.over_cap(weight, subs, slices) {
+            self.drain_worker();
+            if self.model.over_cap(weight, subs, slices) {
+                self.out.bypassed += 1;
+            }
+        }
+        self.out.max_unissued = self.out.max_unissued.max(self.model.unissued().0 + 1);
     }
 
     fn complete(&self, sub: usize) -> bool {
@@ -258,7 +284,21 @@ impl Sim<'_> {
         match ev {
             Ev::Submit { sub, lane, slices } => {
                 self.allocate(sub, slices, rng);
-                if let Admit::Now(t) = self.model.submit(queue.expect("queue actor"), lane, false, sub) {
+                let queue = queue.expect("queue actor");
+                if self.cfg.defer.is_some() {
+                    let weight = slices as u64 + 1;
+                    self.admit(weight);
+                    self.model.submit_deferred(queue, lane, false, sub, weight);
+                    // Often a held write follows the submission (`fence_async::submitted`).
+                    if rng.chance(35) {
+                        self.made += 1;
+                        let ran = std::sync::Arc::clone(&self.ran);
+                        let cb = Callback::new(move |p| ran.lock().push((queue, sub, p)));
+                        if let Some(cb) = self.model.run_after(queue, cb) {
+                            cb.call(self.model.pos(queue));
+                        }
+                    }
+                } else if let Admit::Now(t) = self.model.submit(queue, lane, false, sub) {
                     self.issue(t);
                 }
             }
@@ -302,6 +342,8 @@ pub(super) fn run_checked(prog: &Program, cfg: Config, rng: &mut Rng, deps: Opti
         ordinal: 0,
         out: &mut out,
         prog,
+        ran: Default::default(),
+        made: 0,
     };
     let mut cursor = vec![0usize; prog.actors.len()];
     // The ordinal each CPU set was fed at, by (fence, value).
@@ -336,6 +378,8 @@ pub(super) fn run_checked(prog: &Program, cfg: Config, rng: &mut Rng, deps: Opti
         }
     }
     let stats = sim.model.stats;
+    let unissued = sim.model.unissued();
+    let (ran, made) = (sim.ran.lock().clone(), sim.made);
     let pending_holds = sim.model.holds();
     let lanes = std::mem::take(&mut sim.lanes);
     let issued = sim.issued.clone();
@@ -348,6 +392,26 @@ pub(super) fn run_checked(prog: &Program, cfg: Config, rng: &mut Rng, deps: Opti
         out.deadlocked = true;
         out.violations.push(format!("not drained: holds {pending_holds:?}, done {done:?}"));
         return out;
+    }
+    out.callbacks = (made, ran.len());
+    if unissued != (0, 0) {
+        out.violations.push(format!("weights left behind: {unissued:?}"));
+    }
+    if ran.len() != made {
+        out.violations.push(format!("{made} ordered callbacks made, {} ran", ran.len()));
+    }
+    let mut last_per_queue: std::collections::HashMap<usize, usize> = Default::default();
+    for &(queue, sub, point) in &ran {
+        // After the submission it follows was issued (the queue's point covers it) and in queue order.
+        match issued[sub].at {
+            Some((l, v)) if point[l] >= v => {}
+            at => out.violations.push(format!("callback after sub {sub} ran at {point:?}, submission at {at:?}")),
+        }
+        let last = last_per_queue.entry(queue).or_insert(sub);
+        if sub < *last {
+            out.violations.push(format!("callbacks of queue {queue:#x} out of order: {sub} after {last}"));
+        }
+        *last = sub;
     }
     check(prog, &lanes, &issued, &cpu_fed, &mut out);
     if let Some(deps) = deps {

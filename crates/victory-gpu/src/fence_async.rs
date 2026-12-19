@@ -173,6 +173,15 @@ pub(crate) fn submitted(queue: usize, lists: &[crate::object::This]) {
     if writes.is_empty() {
         return;
     }
+    if crate::record::xqueue::async_on()
+        && let Some(shared) = crate::record::shared_if_open()
+    {
+        // Submissions of this queue may still be waiting to be issued (`VICTORY_SUBMIT_ASYNC`): the
+        // writes follow them, from the release worker, in the queue's own order. `position` would say
+        // "busy" and the writes would be done now, before the GPU had anything to do with them.
+        shared.xq().run_after(queue, move |point| write_after(point, writes));
+        return;
+    }
     let point = crate::record::shared_if_open().and_then(|s| s.xq().position(queue));
     match point {
         Some(point) => write_after(point, writes),

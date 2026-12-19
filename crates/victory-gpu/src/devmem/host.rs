@@ -207,8 +207,10 @@ impl Host for TitleHost {
 
     fn wait(&self, m: Mark) {
         if let Some(q) = crate::record::shared() {
-            q.wait_lane_value(QueueLane::Graphics, m.lanes[0]);
-            q.wait_lane_value(QueueLane::Compute, m.lanes[1]);
+            // What was queued but not issued when the mark was taken is not in `m.lanes`.
+            let now = crate::devmem::issued_after_backlog();
+            q.wait_lane_value(QueueLane::Graphics, m.lanes[0].max(now[0]));
+            q.wait_lane_value(QueueLane::Compute, m.lanes[1].max(now[1]));
         }
     }
 
@@ -241,15 +243,15 @@ impl Host for TitleHost {
     }
 
     fn reached(&self, m: &mut Mark) -> bool {
-        if !m.drained {
-            if !crate::devmem::epochs().drained(m.epoch) {
-                return false;
-            }
-            // Every list that began before the retract is gone, so what they were submitted with is
-            // at most what has been issued now.
-            let now = crate::devmem::issued();
-            m.lanes = [m.lanes[0].max(now[0]), m.lanes[1].max(now[1])];
-            m.drained = true;
+        let settled = super::settle::settle(
+            m,
+            |e| crate::devmem::epochs().drained(e),
+            crate::record::xqueue::gate,
+            crate::record::xqueue::passed,
+            crate::devmem::issued,
+        );
+        if !settled {
+            return false;
         }
         let Some(q) = crate::record::shared() else { return true };
         let ok = |lane, v: u64| v == 0 || q.completed_for(lane).is_none_or(|c| c >= v);

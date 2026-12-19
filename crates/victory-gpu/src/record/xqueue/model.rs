@@ -50,6 +50,8 @@ pub fn join(a: Point, b: Point) -> Point {
 #[derive(Debug)]
 pub enum Item<P> {
     Submit { lane: QueueLane, value_wait: bool, payload: P, epoch: u64 },
+    /// Runs in order with the submissions around it (`VICTORY_SUBMIT_ASYNC': a present, a held write).
+    Run(Callback),
     Signal { fence: FenceId, value: u64 },
     Wait { fence: FenceId, value: u64 },
 }
@@ -87,6 +89,8 @@ pub enum Told {
 #[derive(Debug)]
 pub enum Next<P> {
     Issue(Ticket<P>),
+    /// An ordered callback reached the front of its queue; `Point` is where the queue stands.
+    Run(Callback, Point),
     /// A held `Signal` was recorded: tell the fence once the GPU passes `point`.
     Tell { fence: FenceId, value: u64, point: Point },
 }
@@ -154,6 +158,9 @@ pub struct Model<P> {
     outstanding: BTreeSet<u64>,
     next_epoch: u64,
     pub stats: Stats,
+    /// Weight of each outstanding backlog epoch, and the sums (`async_issue`).
+    weights: std::collections::HashMap<u64, u64>,
+    unissued: (u64, u64),
 }
 
 impl<P> Default for Model<P> {
@@ -166,6 +173,8 @@ impl<P> Default for Model<P> {
             outstanding: BTreeSet::new(),
             next_epoch: 0,
             stats: Stats::default(),
+            weights: Default::default(),
+            unissued: (0, 0),
         }
     }
 }
@@ -221,6 +230,7 @@ impl<P> Model<P> {
     /// The ticket's submission went to `lane` as `value` (`None`: it failed and
     /// nothing will run, so the queue's position stays).
     pub fn issued(&mut self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
+        self.settle_weight(epoch);
         let (l, o) = (lane.index(), lane.other().index());
         if let Some(v) = value {
             self.lanes[l].issued = self.lanes[l].issued.max(v);
@@ -397,6 +407,7 @@ impl<P> Model<P> {
                     self.record_point(fence, value, point);
                     return Some(Next::Tell { fence, value, point });
                 }
+                Item::Run(callback) => return Some(Next::Run(callback, q.pos)),
                 Item::Submit { lane, value_wait, payload, epoch } => {
                     q.issuing = true;
                     q.ready = false;
@@ -481,6 +492,7 @@ impl<P> Model<P> {
         for item in &q.backlog {
             if let Item::Submit { epoch, .. } = item {
                 self.outstanding.remove(epoch);
+                self.settle_weight(*epoch);
             }
         }
         self.ready.retain(|id| *id != queue);
@@ -495,6 +507,9 @@ impl<P> Model<P> {
         self.stats.resolved_by_force += released;
     }
 }
+
+mod async_issue;
+pub use async_issue::Callback;
 
 #[cfg(test)]
 mod merge_tests {

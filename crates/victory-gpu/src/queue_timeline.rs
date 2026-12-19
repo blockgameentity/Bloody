@@ -13,7 +13,12 @@
 //!   took, how many lists, and how many earlier values were still unfinished
 //!   on the GPU when it was handed over (`0` = the queue had run dry); `prep_us` is
 //!   our own work from the call to the slot wait (root publish, streams, injection),
-//!   `between_us` the title's time since the previous call returned;
+//!   `between_us` the title's time since the previous call returned; the two fields after them, when
+//!   present: `head_us` (call to the start of its lane-turn wait: the call's own work, any time in a
+//!   backlog, injection) and `turn_us` (waiting for its lane's turn, inside `prep_us`);
+//! - `C <enter_us> <call_us>`: one title call of `ExecuteCommandLists`, from entry to return: the
+//!   time the title's own thread was inside us (a submission issued inline blocks it in the slot
+//!   wait; one in a backlog returns at once);
 //! - `G <lane> <value> <slot> <first_ns> <last_ns> <timed_us>`: one command
 //!   buffer of a submission on the GPU's clock (`VICTORY_GPU_TIMESTAMPS=1`):
 //!   its first and last mark, and the sum of its timed intervals;
@@ -118,25 +123,29 @@ pub fn between(enter_us: u64) -> u64 {
     }
 }
 
-/// Marks the return of a call to `ExecuteCommandLists` when dropped.
-pub struct ExitMark;
+/// Marks the return of a call to `ExecuteCommandLists` when dropped (the call's entry time, when kept).
+pub struct ExitMark(pub Option<u64>);
 
 impl Drop for ExitMark {
     fn drop(&mut self) {
         if on() {
-            LAST_EXIT_US.store(unix_us(), Relaxed);
+            let now = unix_us();
+            LAST_EXIT_US.store(now, Relaxed);
+            if let Some(enter) = self.0 {
+                push(format_args!("C {enter} {}\n", now.saturating_sub(enter)));
+            }
         }
     }
 }
 
 /// One submission (see the module doc for the fields).
 #[allow(clippy::too_many_arguments)]
-pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us: u64, lists: usize, behind: u64, prep_us: u64, between_us: u64) {
+pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us: u64, lists: usize, behind: u64, prep_us: u64, between_us: u64, head_us: u64, turn_us: u64) {
     if !on() {
         return;
     }
     let lane = if compute { 'c' } else { 'g' };
-    push(format_args!("S {lane} {value} {enter_us} {wait_us} {exec_us} {lists} {behind} {prep_us} {between_us}\n"));
+    push(format_args!("S {lane} {value} {enter_us} {wait_us} {exec_us} {lists} {behind} {prep_us} {between_us} {head_us} {turn_us}\n"));
 }
 
 /// A submission's cross-lane waits (`crate::record::xqueue`), only when it
