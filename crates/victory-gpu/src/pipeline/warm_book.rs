@@ -411,12 +411,14 @@ mod tests {
             hash: OnceLock::new(),
             container: std::borrow::Cow::Owned(b"shader-one".to_vec()),
             inputs: OnceLock::new(),
+            twin: None,
         });
         let s2 = Arc::new(Shader {
             stage: "pixel",
             hash: OnceLock::new(),
             container: std::borrow::Cow::Owned(b"shader-two".to_vec()),
             inputs: OnceLock::new(),
+            twin: None,
         });
         bw.note([1u8; 16], &[Arc::clone(&s1), Arc::clone(&s2)]);
         // Duplicate key ignored; new key appended in first-use order.

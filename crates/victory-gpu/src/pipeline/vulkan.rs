@@ -232,6 +232,9 @@ pub(crate) fn bind_for(
     if shaders.is_empty() || super::skipped_among(shaders).is_some() {
         return None;
     }
+    // `OMSetSampleMaskX` in force: the pixel stage is its masked twin (`super::quad_mask`).
+    let quad = super::quad_mask::apply(shaders, draw);
+    let shaders = quad.as_deref().unwrap_or(shaders);
     // The depth format is part of the pipeline only when a draw under this
     // state touches the attachment: with the test and the stencil off the
     // pipeline is made without one and runs in a pass with or without depth
@@ -256,7 +259,11 @@ pub(crate) fn bind_for(
                 // done is a bind of no pipeline, and its draws wait a frame.
                 let first = slot.begin();
                 if first {
-                    super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
+                    // A twin's name is found nowhere else: not in the persistent warm book.
+                    if !super::quad_mask::any_twin(shaders) {
+                        super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
+                    }
+
                     super::counters::miss(draw, shaders, color, depth, topology);
                     if let Some(command) = prelink::consume(&slot, topology, shaders) {
                         return Some(command);
@@ -361,7 +368,7 @@ fn combined_spirv_len(shaders: &[Arc<Shader>]) -> usize {
         .iter()
         .filter(|s| matches!(s.stage, "vertex" | "pixel" | "mesh"))
         .filter_map(|s| {
-            victory_shaders::fast_cache::translate_or_cached(s.hash(), s.container())
+            victory_shaders::fast_cache::translate_or_cached(s.source_hash(), s.container())
                 .ok()
                 .map(|(t, _)| t.spirv.len())
         })

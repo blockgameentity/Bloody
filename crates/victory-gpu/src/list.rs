@@ -779,6 +779,8 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.blend_rest = crate::pipeline::blend_rest_of(pipeline);
             d.writes = crate::pipeline::writes_of(pipeline).into();
             d.depth_stencil = crate::pipeline::depth_of(pipeline);
+            // The console resets the quad sample mask at every SetPipelineState.
+            d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
         });
         let draw = crate::pipeline::draw_state::snapshot(this);
@@ -896,17 +898,19 @@ extern "win64" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut
 /// `OMSetSampleMaskX(mask)`: which samples of a 2x2 quad's pixels draws
 /// may write, 16 bits per pixel.
 /// Draws with a pixel shader under a mask that leaves pixels out take a
-/// pipeline whose pixel shader discards them (`State::pixel_mask`), by each
-/// pixel's sample 0 bit: host targets have one sample. The first mask that
-/// leaves samples out is logged.
+/// pipeline whose pixel shader discards them (`pipeline::quad_mask`, behind
+/// `VICTORY_QUAD_MASK=1`), by each pixel's sample 0 bit: host targets have one
+/// sample. The first mask that leaves samples out is logged.
 extern "win64" fn sample_mask_x(this: This, mask: u64) {
-    let _ = this;
+    if crate::pipeline::quad_mask::set(this, mask) {
+        state::rebind_in_force(this);
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     static SEEN: AtomicBool = AtomicBool::new(false);
     if mask != u64::MAX && !SEEN.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             mask = format_args!("{mask:#018x}"),
-            "a sample mask that leaves samples out: masked draws discard those pixels"
+            "a sample mask that leaves samples out (VICTORY_QUAD_MASK=1 makes masked draws discard those pixels)"
         );
     }
 }

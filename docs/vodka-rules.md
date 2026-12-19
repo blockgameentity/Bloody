@@ -338,7 +338,7 @@ to be checked.
 | `lower.rs` `Lower::med3` | `v_med3_f32` with a NaN operand returns `v_min3_f32` (ISA pseudo-code) | **now ported** as `VICTORY_NAN_MINMAX` (default on, `=0` old; keyed; `emitter/trans.rs`; `victory-isa-ref` `VMed3F32`) | b (ported, default on; needs a re-warm) | `differential_vector_high_risk_opcodes` passes, fails with `=0`; `tests_float::float_median_of_three` |
 | `shader.rs` `USER_ZERO` (LarpCity #2811, NVIDIA) | every user-data row read of a graphics stage adds a host zero so the driver cannot return a stale constant-bank value (black/flashing objects, mesh pipelines) | root constants come from the per-draw parameter slice (storage buffer, `root_constants.rs`), another mechanism; not ported | c (A/B idea: make the slice index non-constant if mesh pipelines still draw black) | |
 | launcher: `Ray Tracing: Off` removed ("RT Off causes broken indoor lighting and blown-out bloom") | the title relies on RTGI/RT reflections | our runs b13..b28d used `VICTORY_RAYTRACING=off` (title-code patch + RT shaders skipped); default is `on`, but the BVH builder is off, so RT consumers miss | open | A/B RT on vs off and count the non-zero texels of the three E5 TL inputs |
-| no `SignedZeroInfNanPreserve` in our SPIR-V (their `strict_fp_insts`, `v_mul_legacy` guards) | keep NaN/Inf/0*Inf as the console | not emitted; candidate keyed switch, not ported | open | `rg SignedZeroInfNanPreserve crates` = 0 |
+| no `SignedZeroInfNanPreserve` in our SPIR-V (their `strict_fp_insts`, `v_mul_legacy` guards) | keep NaN/Inf/0*Inf as the console | `SignedZeroInfNanPreserve` on the entry points (`float_controls.rs`, `VICTORY_INFNAN_PRESERVE`, `9cefdaf3`); the earlier "not emitted" here was stale | a | `rg SignedZeroInfNanPreserve crates` |
 
 ## Code patches (`CODE`, 28 entries)
 
@@ -453,7 +453,7 @@ shadows / 16x16 staircase local-light shadows on 32-lane NVIDIA GPUs".
 | `CS_DenoiseShadowMaskPoissonDisc{,Packed}` (7110fafa, 77dce52a) | readlane/readfirstlane of 8 lanes at dx,dy = +-2 (v_readfirstlane/v_cmpx/v_readlane waterfall) | 64 threads, hazards 8 readfirstlane + 8 readlane, kept half-wave plan (loops). Same status as above. | open |
 | `CS_TraceShadowRays_*` (9) and `rtdirectionalshadows:*` (25) | replaced by HLSL with a host ray query | RT consumers; skipped with `VICTORY_RAYTRACING=off`, no Vulkan RT walk here | c |
 | shadow-mask atlas byte layout (issue #2806, `code.rs` `0x40c3_10aa_bce1_82f4`, `0x342a_9848_c7dc_1377`) | their layer stores `round(63 sqrt v) << 2 \| min(class,3)` because TL reads `byte/255` | their own layout choice; we keep the console's (TL here is the title's own code). Not ported. | c |
-| `CS_CalcRasterClassificationListCounts` / `CS_WriteRasterClassificationResults` / `CS_ShadowUnifiedClearRaster` | stripped, LDS reads, 1024-thread console waves exchange counts | classify: 1024 threads, "machine" form, hazards `lane-count` 13-14, not covered by the plan (state machine); ClearRaster: exact now. | open (classify) |
+| `CS_CalcRasterClassificationListCounts` / `CS_WriteRasterClassificationResults` / `CS_ShadowUnifiedClearRaster` | stripped, LDS reads, 1024-thread console waves exchange counts | classify: 1024 threads, "machine" form, hazards `lane-count` 13-14, not covered by the plan (state machine); ClearRaster: exact now. 2026-12-19 census (`ARCHDIFF_VODKA=Raster ARCHDIFF_VODKA_HZ=1`): all three translate `exact` with no hazard lines. | a (census exact) |
 
 Evidence: `archdiff/tests_exact_waves.rs` (hand-assembled `v_cmp; s_bcnt1_i32_b64; s_cbranch_scc0` and `v_readlane_b32 .., 40` in 128 / 256-thread
 workgroups: match the console with the plan, `=0` differs from it in lanes 0-31).
@@ -582,7 +582,8 @@ rules), open = not compared or not proved.
 | Wave32 pixel lane-id mask on wider waves (#2573) | a on a wave32 host; unchecked on wave64 hosts |
 | Placed-resource aliasing: a typed buffer view over a texture UAV (`PS_ResetExposure`) | **opt-in**: `VICTORY_UAV_TEX_BUFFER=1` (reverted from default-on after GPU A/B) |
 | Water transmission (#2585), invalid-ray flag (#720), car glass (#1928), join-edges, sun-tile guard (#2571), lighting/P11 split (#2696/#2862), instance-list guard (#3217) | c |
-| 3D textures spanning several depth blocks (#991), cube/subresource bounds saturation | open |
+| 3D textures spanning several depth blocks (#991) | a (`victory-formats/src/texture.rs`: `slice_size * slab`, `slices / block[2]`, `mip_depth`) |
+| Cube/subresource bounds saturation | open |
 | Precision through divisions (#1141), zero-check skipping (#1065) | open |
 | Photo mode, launcher, HDR settings | n/a to rendering |
 
@@ -609,3 +610,37 @@ at per-pixel hair shading. Settling it needs a GPU frame with the hair G-buffer 
 dumped, and a Vodka reference. The exposure fix may change how the fringe looks. Bloody and Vodka
 both render hair without MSAA or alpha-to-coverage. `VICTORY_LANE_EXACT_LOOPS=narrow` is already
 the default (older rows above that call it a candidate are stale).
+
+## Vodka delta since 0f331e0 and the quad sample mask (2026-12-19)
+
+Source: Vodka `6a4f304` (2026-12-17, shallow clone). `crates/larp-shader/src/emit/by_hash*.rs` is
+unchanged since `0f331e0`; the commits after it are AMD/D3D12 or opt-in (`b487da3` wave32 lane mask,
+glass kill exclusions, water transmission replacements `6871d6e4b3ac9a10` / `6f225b641c5b0708`;
+`fca2777` translator policy and per-profile digests; `f87f5a6` lighting/P11 split opt-in), so none
+is portable here (status c above). Stale in earlier docs and AGENTS.md: "skin and hair unlit"
+(README: fixed since 2026-12-14; the `w91`/`w93` pictures show lit skin and hair).
+
+**The one unported rule that reaches the screen: `OMSetSampleMaskX`.** The title cross-fades an
+object's LODs by drawing the old and the new one with complementary quad masks (16 sample bits per
+pixel of an aligned 2x2 quad; pixel order (x even, y even), (x odd, y even), (x even, y odd),
+(x odd, y odd)). Vodka kills the pixels whose bit is clear in the pixel program
+(`larp-gpu/src/draw.rs` `set_quad_mask` / `quad_class` / `quad_pipeline` / `masked_out`;
+`larp-shader/src/emit/{mod.rs,lower.rs}` `translate_quad_masked`, `quad_mask_ps`, `USER_QUAD_MASK`),
+drops early depth for the variant, resets the mask at each `SetPipelineState`, and draws the plain
+pipeline until the variant is built. Our original D3D12-era port (`0938dd9b`, `with_pixel_mask`) was
+deleted with the host retirement; `sample_mask_x` only logged. Both LODs were therefore drawn whole
+(overdraw / z-fight of a fade pair; a plausible but unproved contributor to the cop's head slabs).
+
+Now (`VICTORY_QUAD_MASK=1`, default off, CPU-proved only; no GPU run): `pipeline/quad_mask.rs` keeps
+the mask in the list's draw state (`State::quad_bits`, reset by `SetPipelineState`), re-binds the
+pipeline in force when it changes (`list/state.rs::rebind_in_force`), and a bind with a pixel stage
+takes a *twin shader* (the pixel shader under a mixed hash, translated as its source). Its module is
+the translation with a word-level entry-block splice (`pipeline/quad_mask_spirv.rs`: `FragCoord`,
+`place = (x & 1) | (y & 1) << 1`, `(mask >> place) & 1`, `OpKill`) and `EarlyFragmentTests` removed.
+Twins are kept out of the persistent warm book; a bind whose twin is not built yet is a null bind of
+that pipeline, so the list keeps the previous (plain) bind. Counters `quad_mask.*`. Proof: unit tests
+(mask decode, complementary masks cover each pixel once, twin naming, `spirv-val` of rewritten
+modules with and without an existing `FragCoord`, early-test removal) and 186 real cached fragment
+modules x 2 masks validated (`QUAD_MASK_ZST_DIR=... --run-ignored only real_cache_entries_rewrite_and_validate`).
+Not covered: depth-only pipelines (no pixel stage: vodka synthesises a discard-only stage; drawn whole
+here, `quad_mask.no_pixel_stage`), and the first-use compile of each (shader, mask) variant.
