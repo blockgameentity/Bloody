@@ -1,0 +1,138 @@
+//! Slots of the resource heap that the title uses as transient root tables (`VICTORY_TABLE_TRANSIENT`; `=0` = every
+//! heap slot is a heap slot as before).
+//!
+//! w131: the title builds its root tables *inside* the resource heap (`table=0xf511de00` and the CBV tables at
+//! `0xf54df340 + n * 0x20000` are in `0xf4700000..0xf6d00000`), by copying records out of its stamped persistent
+//! descriptors, one table per draw (4,742 tables and ~50k slot copies a frame). `stamp_slot` treats every slot of
+//! that range as a *heap* slot, which has three costs that no bench of ours showed (the benches' tables lay outside
+//! the heap range, `bench_table_frames`' page at `0x7a_0000_0000`):
+//!
+//! - every stamp or memo hit of such a slot is entered in [`super::stamp_index`] (a shard mutex, a `BTreeMap` and an
+//!   `FxHashMap` insert; 841k slots indexed in a run) and in [`super::heap_owners`], so that a retired import or an
+//!   evicted texture can send the *slot* back to the heap scan. A ring slot is rewritten on the next lap, and the
+//!   table it belongs to is stamped again at its next bind anyway;
+//! - [`super::stamp_witness`] never records them (a heap slot carries per-address notes a skip would owe):
+//!   `stamp_witness.record` was 0 in w131 against 10.1M misses, so the layer made in the last wave did nothing live;
+//! - the heap scan's own window stamps them again as heap descriptors (the heap memo is off: a whole stamp).
+//!
+//! A slot is *transient* once a table fill the hook told about (`table_fill::note_count`) covered it. Such a slot
+//! takes the root-table path of a slot outside the heap: a coarse `UNINDEXED` note
+//! ([`super::stamp_index::note_unindexed_dev`]; a retire over its target bumps every table's meaning, so the next
+//! bind stamps the table again), no `stamp_index` / `heap_owners` entry, a witness, and no heap-scan stamp. One bit a
+//! slot (`1 << 21` slots: 256 KiB), set once and kept until the heap is replaced.
+//!
+//! What it gives up: a persistent descriptor the title writes into a slot that once held a table fill is no longer
+//! restamped by the heap scan after a retire or an eviction; only a bind of a table that names it restamps it. Counters
+//! `heap_transient.*` count the slots marked, and the heap jobs dropped.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const MAX_SLOTS: usize = 1 << 21;
+const WORDS: usize = MAX_SLOTS / 64;
+
+static BITS: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+
+static MARKED: AtomicU64 = AtomicU64::new(0);
+static JOBS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests and benches: `Some(on)` overrides the switch on this thread.
+    pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether table slots in the heap take the root-table path (`VICTORY_TABLE_TRANSIENT`).
+#[inline]
+pub(super) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_TRANSIENT").is_some_and(|v| v == "1"))
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (n, v) in [("marked", &MARKED), ("jobs_dropped", &JOBS_DROPPED)] {
+        out.push((format!("heap_transient.{n}"), v.load(Relaxed)));
+    }
+}
+
+fn register() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+}
+
+/// The heap index of `at`, when it lies in the published heap and below the map's reach.
+#[inline]
+fn index(at: u64) -> Option<usize> {
+    let start = super::heap_roots::heap_start();
+    if at < start || !super::heap_roots::in_heap(at) {
+        return None;
+    }
+    let i = ((at - start) >> 5) as usize;
+    (i < MAX_SLOTS).then_some(i)
+}
+
+/// The title is about to bind the table at `table` of `count` slots: they are transient. Cheap when already marked
+/// (a load of the words, no store: a ring is marked once).
+#[inline]
+pub(super) fn mark(table: u64, count: u64) {
+    if !enabled() || count == 0 {
+        return;
+    }
+    let Some(first) = index(table) else { return };
+    let last = (first + count.min(256) as usize).min(MAX_SLOTS);
+    let mut i = first;
+    while i < last {
+        let (w, b) = (i >> 6, i & 63);
+        let take = (64 - b).min(last - i);
+        let mask = if take == 64 { !0 } else { ((1u64 << take) - 1) << b };
+        if BITS[w].load(Relaxed) & mask != mask {
+            let before = BITS[w].fetch_or(mask, Relaxed);
+            let fresh = (!before & mask).count_ones();
+            if fresh != 0 {
+                register();
+                MARKED.fetch_add(u64::from(fresh), Relaxed);
+            }
+        }
+        i += take;
+    }
+}
+
+/// Whether the slot at `at` was ever part of a table fill.
+#[inline]
+pub(super) fn is(at: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    index(at).is_some_and(|i| BITS[i >> 6].load(Relaxed) >> (i & 63) & 1 != 0)
+}
+
+/// Whether `at` is a heap slot that [`super::stamp_index`] and [`super::heap_owners`] keep an entry for: in the
+/// heap, and not a transient table slot.
+#[inline]
+pub(super) fn indexed(at: u64) -> bool {
+    super::heap_roots::in_heap(at) && !is(at)
+}
+
+/// The heap scan dropped `n` jobs for transient slots.
+pub(super) fn jobs_dropped(n: usize) {
+    if n != 0 {
+        register();
+        JOBS_DROPPED.fetch_add(n as u64, Relaxed);
+    }
+}
+
+/// The heap was replaced or released: nothing is known about the new one.
+pub(super) fn reset() {
+    for w in &BITS {
+        if w.load(Relaxed) != 0 {
+            w.store(0, Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "heap_transient_tests.rs"]
+mod tests;

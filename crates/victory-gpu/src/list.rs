@@ -48,6 +48,8 @@ pub(crate) mod table_cache;
 pub(crate) mod table_shared;
 mod table_slots;
 mod stamp_witness;
+mod heap_transient;
+mod table_census;
 mod table_store;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;

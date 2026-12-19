@@ -375,6 +375,9 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     if zeros != 0 {
         UNTAGGED_ZERO.fetch_add(zeros, Ordering::Relaxed);
     }
+    if super::table_census::enabled() {
+        super::table_census::note(table_host, len.min(max_slots));
+    }
     Scanned { settled, len, skipped }
 }
 

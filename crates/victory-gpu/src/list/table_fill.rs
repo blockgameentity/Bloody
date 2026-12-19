@@ -191,6 +191,7 @@ pub(super) fn note_count(table: u64, count: u64) {
     if !enabled() {
         return;
     }
+    super::heap_transient::mark(table, count);
     let frame = crate::frame::current();
     match pack(table, count, frame) {
         Some(word) if word != 0 => {

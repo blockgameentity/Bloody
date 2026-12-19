@@ -237,7 +237,7 @@ impl Scan {
 
     /// The scan stamped the record `words` into `slot` and it came out settled: remember the slot's bytes.
     pub(super) fn record(&self, slot: u64, words: [u32; 3]) {
-        if !self.on || super::heap_roots::in_heap(slot) {
+        if !self.on || super::heap_transient::indexed(slot) {
             return;
         }
         let Some(p) = super::stamp_memo::peek(words, self.frame, self.world) else {
