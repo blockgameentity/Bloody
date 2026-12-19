@@ -22,9 +22,12 @@
 //! stamp may start a run. The words written and the memo entry kept are the old stamp's; the proof is
 //! `tests::the_lean_stamp_writes_the_words_of_the_whole_stamp`.
 //!
+//! Placed buffer views (SRV and UAV of a buffer, `VICTORY_PLACED_FAST`) take the same runs: `stamp_cbv_placed`.
+//!
 //! Not kept, on purpose: `stamp_room.checked` and the second promotion request of the old path are not counted.
 //! Counters `cbv_fast.{run_hit,run_built,whole,declined,memo_hit}` (`memo_hit`: constant views the memo answered,
-//! the share of recurring records); stage timer `t.stamp_cbv.*` times the lean stamps that start from the tables (the
+//! the share of recurring records), `cbv_fast.placed_*` the same for placed buffer views, and
+//! `cbv_fast.whole_placed_{srv_buffer,uav_buffer,texture}`, the placed views that still go the whole way; stage timer `t.stamp_cbv.*` times the lean stamps that start from the tables (the
 //! old stamp's `t.stamp.*` no longer includes constant views; a run hit has no timer: it is ~100 ns, a clock pair
 //! a third of that).
 
@@ -32,6 +35,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::stamp::{self, Stamp};
+use super::stamp_cbv_placed as placed;
 use super::stamp_memo::{self, Fill};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,6 +51,8 @@ pub(super) enum Mode {
 thread_local! {
     /// Tests: `Some(mode)` overrides the switch on this thread.
     pub(super) static TEST_MODE: Cell<Option<Mode>> = const { Cell::new(None) };
+    /// Tests: the same for placed buffer views.
+    pub(super) static TEST_PLACED: Cell<Option<Mode>> = const { Cell::new(None) };
 }
 
 pub(super) fn mode() -> Mode {
@@ -64,11 +70,31 @@ pub(super) fn mode() -> Mode {
 #[cfg_attr(test, allow(dead_code))]
 fn mode_from_env() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CBV_FAST").as_deref().map(str::trim) {
-        Ok("0") => Mode::Off,
-        Ok("memo") => Mode::Memo,
+    *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_CBV_FAST").ok().as_deref()))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn mode_of(v: Option<&str>) -> Mode {
+    match v.map(str::trim) {
+        Some("0") => Mode::Off,
+        Some("memo") => Mode::Memo,
         _ => Mode::Front,
-    })
+    }
+}
+
+/// `VICTORY_PLACED_FAST` (unset = on, `=0` off, `=memo`): the lean stamp of placed buffer views.
+fn placed_mode() -> Mode {
+    #[cfg(test)]
+    if let Some(m) = TEST_PLACED.with(Cell::get) {
+        return m;
+    }
+    #[cfg(test)]
+    return Mode::Off;
+    #[cfg(not(test))]
+    {
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_PLACED_FAST").ok().as_deref()))
+    }
 }
 
 /// What a run's answers hold under: all of it unchanged since the run was found.
@@ -108,7 +134,7 @@ struct Run {
 }
 
 const RUNS: usize = 4;
-const TALLIES: usize = 5;
+const TALLIES: usize = 13;
 
 thread_local! {
     static RUNS_HERE: Cell<([Option<Run>; RUNS], usize)> = const { Cell::new(([None; RUNS], 0)) };
@@ -122,12 +148,29 @@ pub(super) fn clear() {
 }
 
 static TOTALS: [AtomicU64; TALLIES] = [const { AtomicU64::new(0) }; TALLIES];
-const NAMES: [&str; TALLIES] = ["run_hit", "run_built", "whole", "declined", "memo_hit"];
+const NAMES: [&str; TALLIES] = [
+    "run_hit",
+    "run_built",
+    "whole",
+    "declined",
+    "memo_hit",
+    "placed_run_hit",
+    "placed_run_built",
+    "placed_whole",
+    "placed_declined",
+    "placed_memo_hit",
+    "whole_placed_srv_buffer",
+    "whole_placed_uav_buffer",
+    "whole_placed_texture",
+];
 const RUN_HIT: usize = 0;
 const RUN_BUILT: usize = 1;
 const WHOLE: usize = 2;
 const DECLINED: usize = 3;
 const MEMO_HIT: usize = 4;
+/// A placed buffer view's twin of each of those: `PLACED + counter`.
+const PLACED: usize = 5;
+const WHOLE_PLACED: usize = 10;
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in NAMES.iter().zip(&TOTALS) {
@@ -152,9 +195,17 @@ fn count(i: usize) {
     });
 }
 
-/// A memo hit of a constant view (`stamp_slot_inner`): how often the records the lean stamp fills are asked again.
-pub(super) fn memo_hit() {
-    count(MEMO_HIT);
+/// A memo hit of a constant view or a placed view (`stamp_slot_inner`; `kind` = `words[2] >> 30`): how often the
+/// records the lean stamp fills are asked again.
+pub(super) fn memo_hit(kind: u32) {
+    count(if kind == 2 { PLACED + MEMO_HIT } else { MEMO_HIT });
+}
+
+/// A placed view that goes the whole way: of which kind (what the lean stamp does not take).
+pub(super) fn note_whole_placed(view: &crate::descriptor::View) {
+    if let crate::descriptor::View::Placed(unordered, res, _) = view {
+        count(WHOLE_PLACED + if res[0] != 1 { 2 } else { usize::from(*unordered) });
+    }
 }
 
 /// The counters so far, this thread's unflushed counts included (tests, bench).
@@ -171,7 +222,7 @@ fn lookup(keys: &Keys, buf: u64, size: u32) -> Option<u64> {
 }
 
 /// Starts a run from the answers the tables just gave for `buf..buf + size` (`dev`), when `keys` still hold.
-fn build(keys: Keys, buf: u64, size: u32, dev: u64) {
+fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool) {
     if dev == 0 || dev == buf || size == 0 {
         return;
     }
@@ -191,27 +242,92 @@ fn build(keys: Keys, buf: u64, size: u32, dev: u64) {
         runs[at] = Some(Run { keys, lo: span.start, hi, device: span.device });
         r.set((runs, if runs.iter().all(Option::is_some) { (at + 1) % RUNS } else { next }));
     });
-    count(RUN_BUILT);
+    count(if placed { PLACED + RUN_BUILT } else { RUN_BUILT });
 }
 
-/// The constant view `words` names, when the lean path takes it at all.
-fn view(words: [u32; 3]) -> Option<(u64, u32)> {
-    let (buf, size) = crate::descriptor::constant_view(words)?;
+/// What a lean stamp needs of the view a record names.
+#[derive(Clone, Copy)]
+struct Lean {
+    buf: u64,
+    size: u32,
+    /// Word 6 of the slot: a constant view's stride, a buffer view's element stride.
+    word6: u32,
+    /// A placed buffer view: its shape (its own address is `owner`), `None` for a constant view.
+    placed: Option<placed::Shape>,
+    /// A placed buffer view's own address (the heap owner note, its table cache key).
+    owner: u64,
+}
+
+impl Lean {
+    fn counter(&self, i: usize) -> usize {
+        if self.placed.is_some() { PLACED + i } else { i }
+    }
+
+    /// What the whole stamp does for a buffer UAV before it asks the tables: tells the tile map the range is written.
+    fn note_unordered(&self) {
+        if self.placed.is_some_and(|s| s.unordered) {
+            let len = u64::from(self.size).max(1);
+            crate::phys::vram_tiles_wait::note_view(self.buf, len);
+            crate::phys::vram_tiles::written::note_range(self.buf, len);
+        }
+    }
+}
+
+/// The view `words` names, when the lean path takes it at all, and the mode that governs it.
+fn view(words: [u32; 3]) -> Option<(Lean, Mode)> {
     #[cfg(target_arch = "x86_64")]
     if crate::dxr_host::enabled() {
         return None;
     }
-    (buf >= 0x10000).then_some((buf, size))
+    match words[2] >> 30 {
+        1 => {
+            let mode = mode();
+            if mode == Mode::Off {
+                return None;
+            }
+            let (buf, size) = crate::descriptor::constant_view(words)?;
+            (buf >= 0x10000).then(|| (Lean { buf, size, word6: super::stamp_view::cbv_stride(), placed: None, owner: 0 }, mode))
+        }
+        2 => {
+            let mode = placed_mode();
+            if mode == Mode::Off {
+                return None;
+            }
+            let (id, addr) = crate::descriptor::placed_record(words)?;
+            if addr == 0 {
+                return None;
+            }
+            let shape = placed::shape(id)?;
+            // A mapped SRV swizzle is counted by the whole stamp's `resolved_shape`.
+            if !shape.unordered && victory_vulkan::component_mapping::enabled() {
+                return None;
+            }
+            let buf = addr.wrapping_add(shape.off);
+            (buf >= 0x10000).then(|| (Lean { buf, size: shape.size, word6: shape.word6, placed: Some(shape), owner: addr }, mode))
+        }
+        _ => None,
+    }
 }
 
 /// What a stamp writes and answers once the view's device address and length are known: the whole stamp's tail.
-fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, at: (u64, u64, u32), since: u64, memo: Option<Fill>) -> Stamp {
+fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, lean: &Lean, at: (u64, u64, u32), since: u64, memo: Option<Fill>) -> Stamp {
     let (buf, dev, len) = at;
-    let word6 = super::stamp_view::cbv_stride();
+    let word6 = lean.word6;
+    let srv_shape = lean.placed.filter(|s| !s.unordered);
+    // The table cache's keys of a buffer SRV: its address and the owner of the image it is not (as the whole stamp).
+    if let Some(s) = srv_shape
+        && super::table_shared::recording()
+    {
+        super::table_shared::note_texture(lean.owner as usize, s.volatile);
+        super::table_shared::note_texture(crate::hazard::placed_owner(lean.owner, &s.desc), s.volatile);
+    }
     let retry_binding = stamp::missing_buffer(buf, dev, len, 0);
     // The title may have rewritten the slot meanwhile (as the whole stamp checks).
     if crate::descriptor::record_at(slot) != Some(words) {
         return Stamp::Nothing;
+    }
+    if srv_shape.is_some() && !super::heap_transient::is(slot) {
+        super::heap_owners::note(slot, lean.owner);
     }
     if !stamp::write_words(slot, dev, len, word6) {
         stamp::REFUSED_UNSEALED.fetch_add(1, Relaxed);
@@ -220,7 +336,7 @@ fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, at: (u64, u64, u32), 
     if let Some(memo) = memo
         && !retry_binding
     {
-        memo.keep(word6, 0, None);
+        memo.keep(word6, 0, srv_shape.map(|_| lean.owner));
     }
     stamp::note_stamped(slot, dev, len, Some(buf), since);
     let mirror_failed = heap.is_some_and(|i| !retry_binding && buf != dev && !super::heap_roots::heap_stamp::mirror_buffer(i, dev, len));
@@ -233,38 +349,40 @@ fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, at: (u64, u64, u32), 
     }
 }
 
-/// `Mode::Front`: the constant view `words` names, from a run of this thread, before the memo is asked. `None`: no
+/// `Mode::Front`: the view `words` names, from a run of this thread, before the memo is asked. `None`: no
 /// run holds it (the memo, then [`stamp`]).
 pub(super) fn run_stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
-    if mode() != Mode::Front {
+    let (lean, mode) = view(words)?;
+    if mode != Mode::Front {
         return None;
     }
-    let (buf, size) = view(words)?;
     let keys = Keys::now()?;
     let since = super::stamp_index::epoch();
-    let dev = lookup(&keys, buf, size)?;
+    let dev = lookup(&keys, lean.buf, lean.size)?;
     // What the tables' answers did besides answering (`resource::stamp_device_address`).
-    let size64 = u64::from(size);
+    lean.note_unordered();
+    let size64 = u64::from(lean.size);
     crate::placement::note_stamp(false, size64);
     if keys.tiles_on {
-        crate::phys::vram_tiles::maybe_request_promote(buf, size64);
+        crate::phys::vram_tiles::maybe_request_promote(lean.buf, size64);
     }
-    count(RUN_HIT);
-    Some(finish(slot, words, heap, (buf, dev, size), since, None))
+    count(lean.counter(RUN_HIT));
+    Some(finish(slot, words, heap, &lean, (lean.buf, dev, lean.size), since, None))
 }
 
-/// Stamps the constant view `words` names into `slot` from the tables (the memo missed), or `None` to leave it to the
-/// whole stamp.
+/// Stamps the view `words` names into `slot` from the tables (the memo missed), or `None` to leave it to the whole
+/// stamp.
 pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
-    if mode() == Mode::Off {
-        return None;
-    }
-    let Some((buf, size)) = view(words) else {
-        count(DECLINED);
+    let Some((lean, _)) = view(words) else {
+        if words[2] >> 30 == 1 && mode() != Mode::Off {
+            count(DECLINED);
+        }
         return None;
     };
     let _t = crate::counters::time(crate::counters::Stage::StampCbv);
+    let (buf, size) = (lean.buf, lean.size);
     let mut memo = Fill::begin(words);
+    lean.note_unordered();
     let keys = Keys::now();
     let since = super::stamp_index::epoch();
     let size64 = u64::from(size);
@@ -275,11 +393,11 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
                 crate::phys::vram_tiles::maybe_request_promote(buf, size64);
             }
             memo.fixed(true);
-            count(RUN_HIT);
+            count(lean.counter(RUN_HIT));
             (dev, size)
         }
         None => {
-            count(WHOLE);
+            count(lean.counter(WHOLE));
             let addr = crate::resource::stamp_device_address(buf, size64);
             let dev = if addr == buf && stamp::live_vulkan() { 0 } else { addr };
             let len = super::stamp_room::stamped_len(Some(buf), dev, size);
@@ -287,13 +405,13 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
                 memo.unclamped(size);
             }
             if let (Some(k), true) = (keys, len == size) {
-                build(k, buf, size, dev);
+                build(k, buf, size, dev, lean.placed.is_some());
             }
             (dev, len)
         }
     };
     memo.buffer(Some(buf), len, dev);
-    Some(finish(slot, words, heap, (buf, dev, len), since, Some(memo)))
+    Some(finish(slot, words, heap, &lean, (buf, dev, len), since, Some(memo)))
 }
 
 #[cfg(test)]
@@ -303,3 +421,11 @@ mod tests;
 #[cfg(test)]
 #[path = "stamp_cbv_bench.rs"]
 mod bench;
+
+#[cfg(test)]
+#[path = "stamp_cbv_placed_tests.rs"]
+mod placed_tests;
+
+#[cfg(test)]
+#[path = "stamp_cbv_placed_bench.rs"]
+mod placed_bench;

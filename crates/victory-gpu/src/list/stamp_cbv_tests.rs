@@ -7,36 +7,44 @@ use crate::descriptor::View;
 use crate::list::stamp::stamp_slot;
 use crate::resource::{hold_import, hold_import_at, retire_imports};
 
-const BASE: u64 = 0x6f00_0000_0000;
-const SPAN: u64 = 12 << 20;
+pub(super) const BASE: u64 = 0x6f00_0000_0000;
+pub(super) const SPAN: u64 = 12 << 20;
 
 /// A xorshift sequence (the tests need no crate for it).
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
 /// Imports as a title heap has them: two that continue on the device, a gap, one elsewhere, a small one.
 fn lay_out(round: u64) {
-    retire_imports(BASE - (1 << 20), BASE + SPAN + (1 << 20));
+    lay_out_at(BASE, round);
+}
+
+pub(super) fn lay_out_at(base: u64, round: u64) {
+    retire_imports(base - (1 << 20), base + SPAN + (1 << 20));
     let dev = 0xd100_0000_0000 + round * 0x10_0000_0000;
-    hold_import(BASE, 4 << 20, 11, dev);
-    hold_import(BASE + (4 << 20), 4 << 20, 11, dev + (4 << 20));
-    hold_import(BASE + (9 << 20), 1 << 20, 12, dev + 0x4000_0000);
-    hold_import_at(BASE + (10 << 20), 0x1_0000, 13, dev + 0x8000_0000, 0x4_0000);
+    hold_import(base, 4 << 20, 11, dev);
+    hold_import(base + (4 << 20), 4 << 20, 11, dev + (4 << 20));
+    hold_import(base + (9 << 20), 1 << 20, 12, dev + 0x4000_0000);
+    hold_import_at(base + (10 << 20), 0x1_0000, 13, dev + 0x8000_0000, 0x4_0000);
 }
 
 /// One mutation of the tables between stamps.
 fn mutate(rng: &mut Rng, round: u64) {
-    let at = BASE + rng.below(SPAN) / 0x1_0000 * 0x1_0000;
+    mutate_at(rng, BASE, round);
+}
+
+pub(super) fn mutate_at(rng: &mut Rng, base: u64, round: u64) {
+    let at = base + rng.below(SPAN) / 0x1_0000 * 0x1_0000;
     let len = (1 + rng.below(8)) * 0x1_0000;
     let dev = 0xd900_0000_0000 + round * 0x10_0000_0000 + rng.below(1 << 20) * 0x1_0000;
     match rng.below(4) {
@@ -52,7 +60,7 @@ fn mutate(rng: &mut Rng, round: u64) {
         // Remapped over what was there (an overlay window of another buffer).
         2 => hold_import_at(at, len, 22, dev, 0x1_0000),
         // An import added elsewhere (changes nothing a stamp answers).
-        _ => hold_import(BASE + SPAN + (1 << 20) + rng.below(16) * 0x1_0000, 0x1_0000, 23, dev),
+        _ => hold_import(base + SPAN + (1 << 20) + rng.below(16) * 0x1_0000, 0x1_0000, 23, dev),
     }
 }
 
