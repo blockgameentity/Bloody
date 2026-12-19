@@ -27,6 +27,8 @@ mod pin;
 mod punch;
 #[path = "vram_tiles_snapshots.rs"]
 pub(crate) mod snapshots;
+#[path = "vram_tiles_fault.rs"]
+mod fault;
 #[path = "vram_tiles_sync.rs"]
 mod sync;
 #[path = "vram_tiles_demote.rs"]
@@ -570,6 +572,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
     readback::counts(out); super::vram_tiles_wait::counts(out);
+    fault::push_stats(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
         out.push(("vram_tiles.slabs_live".into(), slabs as u64));

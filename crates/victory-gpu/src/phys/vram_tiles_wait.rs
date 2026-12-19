@@ -284,6 +284,7 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
         ("already_complete", &DRAINED),
         ("lag_full", &LAG_FULL),
         ("lag_exact", &LAG_EXACT),
+        ("fault_wait_timeouts", &FAULT_WAIT_TIMEOUTS),
     ] {
         out.push((format!("tiles_wait.{n}"), v.load(Relaxed)));
     }
@@ -327,10 +328,36 @@ fn completed_now() -> Lanes {
 
 fn wait_lanes(t: Lanes) {
     use crate::record::QueueLane;
-    if let Some(q) = crate::record::shared() {
+    let Some(q) = crate::record::shared() else { return };
+    if !crate::devmem::svc::in_service() {
         q.wait_lane_value(QueueLane::Graphics, t[0]);
         q.wait_lane_value(QueueLane::Compute, t[1]);
+        return;
     }
+    // A fault-service thread waits for the GPU only so long (`VICTORY_VRAM_TILES_FAULT_WAIT_MS`, default
+    // 4000): a submission that cannot finish until the parked title thread does something would otherwise
+    // hold the service, and the title behind it, for good. After the bound the readback goes ahead (the
+    // bytes may then miss that submission's writes: counted, and logged once in a while).
+    crate::devmem::svc::phase(crate::devmem::svc::Phase::GpuWait);
+    let began = std::time::Instant::now();
+    let limit = fault_wait_limit();
+    for (lane, v) in [(QueueLane::Graphics, t[0]), (QueueLane::Compute, t[1])] {
+        if !q.wait_lane_value_for(lane, v, limit.saturating_sub(began.elapsed())) {
+            let n = FAULT_WAIT_TIMEOUTS.fetch_add(1, Relaxed);
+            if n.is_power_of_two() {
+                tracing::warn!(?lane, wanted = v, completed = ?completed_now(), n = n + 1, "a fault's GPU wait ran out: reading the tile back without it");
+            }
+            break;
+        }
+    }
+    crate::devmem::svc::phase(crate::devmem::svc::Phase::Answer);
+}
+
+static FAULT_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn fault_wait_limit() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_FAULT_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000)))
 }
 
 /// Waits until the GPU has finished every submission that may have written one of `tiles`.
