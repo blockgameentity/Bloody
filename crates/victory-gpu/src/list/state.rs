@@ -644,3 +644,25 @@ fn note_slice_view(attached: &crate::target::attach::Attach, depth: bool) {
             "a pass target names a mip or array slice of its resource: it is drawn into that subresource's own view");
     }
 }
+
+/// Binds the pipeline in force again under the list's current draw state: the
+/// state it was made for changed after `SetPipelineState` (the quad sample mask,
+/// `pipeline::quad_mask`). When the new variant is not made yet nothing is
+/// pushed, so the list keeps drawing with the pipeline it has.
+pub(super) fn rebind_in_force(this: This) {
+    let draw = crate::pipeline::draw_state::snapshot(this);
+    let Some((_, shaders)) = &draw.bind else { return };
+    // Made before the list is locked, as `set_pipeline` does: making one takes the queue's lock.
+    let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders) else { return };
+    let shaders = shaders.clone();
+    drop(draw);
+    crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
+    let offset = super::roots::ensure_published(this, false);
+    let sets = crate::pipeline::vulkan::sets_command_at(offset);
+    if let Some(mut list) = super::vulkan(this) {
+        list.stream_mut().push(command);
+        if let Some(sets) = sets {
+            list.stream_mut().push(sets);
+        }
+    }
+}

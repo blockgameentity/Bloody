@@ -161,7 +161,7 @@ fn translation(
     elements: &[(u32, u32, u32)],
 ) -> Option<victory_shaders::fast_cache::CachedSpirv> {
     let (mut translation, _) =
-        victory_shaders::fast_cache::translate_or_cached(shader.hash(), shader.container()).ok()?;
+        victory_shaders::fast_cache::translate_or_cached(shader.source_hash(), shader.container()).ok()?;
     crate::shader_traits::note(shader.hash(), &translation.spirv);
     if shader.stage == "pixel" {
         super::output_kinds::note(shader.hash(), &translation.spirv);
@@ -348,6 +348,9 @@ fn gather(
     // every other pixel shader keeps the plain hash as its key.
     let fragment = part_for(mode, &FRAGMENT, fragment_key, || {
         let mut translation = translation(ps, &[])?;
+        if let Some(spirv) = super::quad_mask::pixel(ps, &translation.spirv) {
+            translation.spirv = spirv;
+        }
         if let Some(spirv) = dual
             .then(|| super::dual_source::pixel(ps.hash(), &translation.spirv))
             .flatten()

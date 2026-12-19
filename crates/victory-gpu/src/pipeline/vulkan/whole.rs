@@ -40,9 +40,9 @@ pub(super) fn build(
         };
         let hash = shader.hash();
         let (translation, cached) = if store_only {
-            (victory_shaders::fast_cache::load_spirv(hash)?, true)
+            (victory_shaders::fast_cache::load_spirv(shader.source_hash())?, true)
         } else {
-            match victory_shaders::fast_cache::translate_or_cached(hash, shader.container()) {
+            match victory_shaders::fast_cache::translate_or_cached(shader.source_hash(), shader.container()) {
                 Ok(pair) => pair,
                 Err(e) => {
                     refused(
@@ -119,6 +119,11 @@ pub(super) fn build(
                 std::borrow::Cow::Owned(spirv)
             }
             None => std::borrow::Cow::Borrowed(&translation.spirv),
+        };
+        // A quad-masked twin (`OMSetSampleMaskX`): the masked pixels are killed first.
+        let spirv = match (stage == 1).then(|| crate::pipeline::quad_mask::pixel(shader, &spirv)).flatten() {
+            Some(masked) => std::borrow::Cow::Owned(masked),
+            None => spirv,
         };
         // The dual-source variant: `mrt1` is the second input of target 0's blend.
         let spirv = match (dual && stage == 1)

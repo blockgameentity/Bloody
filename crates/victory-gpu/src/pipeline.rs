@@ -71,9 +71,23 @@ pub(crate) struct Shader {
     /// set when its pipeline is first made, read when the list states its
     /// vertex input (`pipeline::dynamic`). Empty for any other stage.
     inputs: OnceLock<Arc<[(u32, u8)]>>,
+    /// A quad-masked twin of a pixel shader (`quad_mask`): the plain shader's
+    /// hash and the kept pixels. Its own `hash` names the variant.
+    twin: Option<(String, u8)>,
 }
 
 impl Shader {
+    /// The hash whose translation this shader is made of: its own, or the
+    /// plain shader's for a quad-masked twin (`quad_mask`).
+    pub(crate) fn source_hash(&self) -> &str {
+        self.twin.as_ref().map_or_else(|| self.hash(), |(source, _)| source.as_str())
+    }
+
+    /// The kept pixels of a quad-masked twin.
+    pub(crate) fn quad_pixels(&self) -> Option<u8> {
+        self.twin.as_ref().map(|(_, pixels)| *pixels)
+    }
+
     /// The vertex attributes the translation of this shader declared, once known.
     pub(crate) fn inputs(&self) -> Arc<[(u32, u8)]> {
         self.inputs.get().cloned().unwrap_or_default()
@@ -127,6 +141,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash,
                 inputs: OnceLock::new(),
+                twin: None,
                 container: std::borrow::Cow::Owned(bytes.to_vec()),
             })
         })
@@ -150,6 +165,7 @@ fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
                 stage,
                 hash: OnceLock::new(),
                 inputs: OnceLock::new(),
+                twin: None,
                 container: std::borrow::Cow::Borrowed(bytes),
             })
         })
@@ -165,6 +181,7 @@ pub(super) fn test_shader_with_hash(stage: &'static str, hex16: &str) -> Arc<Sha
         stage,
         hash,
         inputs: OnceLock::new(),
+        twin: None,
         container: std::borrow::Cow::Borrowed(b""),
     })
 }
@@ -879,6 +896,8 @@ pub(crate) mod topology;
 pub(crate) mod dynamic;
 pub(crate) mod dual_source;
 mod dual_source_spirv;
+pub(crate) mod quad_mask;
+mod quad_mask_spirv;
 mod output_kinds;
 pub(crate) mod vertex_layout;
 pub mod vk_cache;

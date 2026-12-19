@@ -62,6 +62,9 @@ pub(crate) struct State {
     /// The vertex and index binds in force.
     pub(crate) vertex: Option<Command>,
     pub(crate) index: Option<Command>,
+    /// `OMSetSampleMaskX`: the pixels of a 2x2 quad a draw keeps (bit `(x & 1) | (y & 1) << 1`),
+    /// `None` for all (`pipeline::quad_mask`). The console resets it at every `SetPipelineState`.
+    pub(crate) quad_bits: Option<u8>,
 }
 
 /// What one list has set so far: its state now, and its state at each pass it
