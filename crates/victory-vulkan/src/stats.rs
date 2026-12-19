@@ -248,6 +248,11 @@ pub fn barrier() {
     BARRIERS.add(1);
 }
 
+/// The title presented a frame: closes the per-frame barrier count (`barrier_per_frame_*`).
+pub fn frame_presented() {
+    crate::barrier_census::frame();
+}
+
 /// One `vkCmdBeginRendering` was recorded (a `BeginTarget` or a reopen).
 pub fn pass_opened() {
     PASSES.add(1);
@@ -332,7 +337,8 @@ fn json() -> String {
     fields.extend(crate::indirect_clamp::fields());
     fields.extend(crate::staging::fields());
     fields.extend(crate::wg_fold::fields());
-    let body: Vec<String> = fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
+    let mut body: Vec<String> = fields.iter().map(|(n, v)| format!("\"{n}\":{v}")).collect();
+    body.extend(crate::barrier_census::fields().iter().map(|(n, v)| format!("\"{n}\":{v}")));
     format!("{{{}}}", body.join(","))
 }
 

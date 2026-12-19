@@ -291,6 +291,10 @@ pub struct Replay<'p> {
     writers: Vec<u64>,
     /// Whether the last title memory barrier made writes visible to a compute storage read.
     covered: bool,
+    /// The stages with work no recorded title barrier ordered before a compute read yet
+    /// (`VICTORY_CLAMP_PRE=scoped`, [`super::scope`]) and the commands already noted into it.
+    since: super::scope::Since,
+    noted: usize,
 }
 
 impl<'p> Replay<'p> {
@@ -302,6 +306,28 @@ impl<'p> Replay<'p> {
             ring: vk::Buffer::null(),
             writers: Vec::new(),
             covered: false,
+            since: super::scope::Since::new(),
+            noted: 0,
+        }
+    }
+
+    /// Notes the commands before `upto` as work (once each), for the scoped drain.
+    pub fn note_work_upto(&mut self, commands: &[Command], upto: usize) {
+        if !super::scope::enabled() {
+            return;
+        }
+        while self.noted < upto.min(commands.len()) {
+            if crate::bisect::enabled(&commands[self.noted], self.noted) {
+                self.since.work(&commands[self.noted]);
+            }
+            self.noted += 1;
+        }
+    }
+
+    /// Notes barriers as recorded (after elision and narrowing), for the scoped drain.
+    pub fn note_recorded(&mut self, barriers: &[Barrier]) {
+        if super::scope::enabled() && crate::bisect::barriers_enabled() {
+            barriers.iter().for_each(|b| self.since.barrier(b));
         }
     }
 
@@ -362,7 +388,7 @@ impl<'p> Replay<'p> {
             return false;
         };
         self.ring = ring_buffer;
-        record(commands, device, &res, batch, (base, wrapped), &self.writers, (dirty, self.covered));
+        record(commands, device, &res, batch, (base, wrapped), &self.writers, (dirty, self.covered), &self.since);
         self.bases[b] = Some(base);
         true
     }
@@ -454,6 +480,7 @@ fn record(
     (base, wrapped): (u64, bool),
     writers: &[u64],
     (dirty, covered): (WorkStages, bool),
+    since: &super::scope::Since,
 ) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let (limits, pipeline) = match batch.kind {
@@ -490,7 +517,13 @@ fn record(
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
     // Everything before (the culling kernels that wrote the records, the
     // draws that read the ring's last contents) is ordered before the clamp.
-    if let Some(pre) = pre_barrier(super::barriers(), wrapped, dirty, covered) {
+    let pre = if super::scope::enabled() {
+        since.barrier_for_batch(wrapped)
+    } else {
+        pre_barrier(super::barriers(), wrapped, dirty, covered)
+    };
+    crate::barrier_census::clamp_pre(pre.as_ref());
+    if let Some(pre) = pre {
         commands.barrier(&[pre]);
     } else {
         ELIDED_PRE.fetch_add(1, Relaxed);
@@ -522,6 +555,7 @@ fn record(
         src_access: A::SHADER_STORAGE_WRITE,
         dst_access: A::INDIRECT_COMMAND_READ,
     }]);
+    crate::barrier_census::clamp_post();
     BATCHES.fetch_add(1, Relaxed);
     if batch.kind == Kind::Draw {
         DRAW_BATCHES.fetch_add(1, Relaxed);

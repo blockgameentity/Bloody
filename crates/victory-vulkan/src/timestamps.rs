@@ -27,6 +27,21 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMESTAMPS").is_some_and(|v| v == "1"))
 }
 
+/// The stage a mark is written at (`VICTORY_GPU_TIMESTAMP_STAGE`): `all` (default) is
+/// `ALL_COMMANDS`, so every mark waits for every earlier command and is a full drain of its own, one
+/// per pipeline bind; `bottom` is `BOTTOM_OF_PIPE` (the mark waits, later commands do not wait for
+/// it), `top` is `TOP_OF_PIPE` (nothing waits: an interval is the time the command processor took to
+/// reach the next bind, which includes the stalls of the barriers in between and none of the
+/// overlap a drain would hide). `victory_vulkan` gate G16 measures what each costs.
+pub fn mark_stage() -> vk::PipelineStageFlags2 {
+    static STAGE: OnceLock<vk::PipelineStageFlags2> = OnceLock::new();
+    *STAGE.get_or_init(|| match std::env::var("VICTORY_GPU_TIMESTAMP_STAGE").as_deref().map(str::trim) {
+        Ok("top") => vk::PipelineStageFlags2::TOP_OF_PIPE,
+        Ok("bottom") => vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+        _ => vk::PipelineStageFlags2::ALL_COMMANDS,
+    })
+}
+
 /// Converts a pair of raw GPU timestamp ticks and `timestamp_period` (ns/tick)
 /// into elapsed milliseconds.
 pub fn ticks_to_ms(start: u64, end: u64, period_ns: f32) -> f64 {
@@ -109,10 +124,10 @@ impl TimestampPool {
             self.overflow += 1;
             return;
         }
+        crate::barrier_census::timestamp_mark();
         // SAFETY: `cb` is recording and `q < POOL_SLOTS`.
         unsafe {
-            self.device
-                .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, q);
+            self.device.cmd_write_timestamp2(cb, mark_stage(), self.pool, q);
         }
         self.labels.push(label);
     }

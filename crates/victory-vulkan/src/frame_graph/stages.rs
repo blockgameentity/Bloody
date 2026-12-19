@@ -12,7 +12,7 @@ use crate::stream::Command;
 
 /// The concrete graphics stages `ALL_GRAPHICS` stands for (Vulkan 1.3
 /// `VkPipelineStageFlagBits2` table), plus the meta bits that name parts of it.
-const GRAPHICS: S = S::from_raw(
+pub(crate) const GRAPHICS: S = S::from_raw(
     S::DRAW_INDIRECT.as_raw()
         | S::VERTEX_INPUT.as_raw()
         | S::INDEX_INPUT.as_raw()
@@ -35,7 +35,7 @@ const GRAPHICS: S = S::from_raw(
 );
 
 /// `ALL_TRANSFER` (= `TRANSFER`) and the transfer commands it stands for.
-const TRANSFER: S = S::from_raw(
+pub(crate) const TRANSFER: S = S::from_raw(
     S::ALL_TRANSFER.as_raw() | S::COPY.as_raw() | S::RESOLVE.as_raw() | S::BLIT.as_raw() | S::CLEAR.as_raw(),
 );
 
