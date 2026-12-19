@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use parking_lot::Mutex;
 
 /// One shader stage as the frame dump registers it: `(stage, hash, SPIR-V)`.
-pub(crate) type Stage = (String, String, Vec<u8>);
+pub(crate) type Stage = (String, String, crate::spv_intern::Spv);
 
 pub(crate) struct Pipe {
     pub compute: bool,
@@ -41,7 +41,7 @@ pub(crate) fn note_compute(raw: u64, hash: &str, spirv: &[u8]) {
             label: format!("compute:{hash}"),
             topology: 0,
             state: String::new(),
-            stages: vec![("compute".to_owned(), hash.to_owned(), spirv.to_vec())],
+            stages: vec![("compute".to_owned(), hash.to_owned(), crate::spv_intern::intern(spirv))],
         },
     );
 }

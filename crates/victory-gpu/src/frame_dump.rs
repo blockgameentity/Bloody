@@ -84,7 +84,7 @@ struct PipelineMeta {
     /// printed beside the topology: a draw that paints nothing over black
     /// is often a blend, and this is where it shows.
     state: String,
-    stages: Vec<(String, String, Vec<u8>)>,
+    stages: Vec<(String, String, crate::spv_intern::Spv)>,
 }
 
 static PIPELINES: OnceLock<Mutex<HashMap<u64, PipelineMeta>>> = OnceLock::new();
@@ -133,7 +133,7 @@ pub(crate) fn register_pipeline(
     pipeline_raw: u64,
     topology: u32,
     state: String,
-    stages: Vec<(String, String, Vec<u8>)>,
+    stages: Vec<(String, String, crate::spv_intern::Spv)>,
 ) {
     // The title names its containers (`shader names`, PLAN §24 R2), so a pass
     // and a pipeline read as an effect rather than as 16 hex digits.

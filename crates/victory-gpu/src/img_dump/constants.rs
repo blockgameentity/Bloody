@@ -92,6 +92,11 @@ fn capture(this: This, compute: bool, dst: u64, root: u32, offset: u64, limit: u
 }
 
 impl Snapshot {
+    /// Where the snapshot's first byte is in the staging buffer.
+    pub(super) fn start(&self) -> u64 {
+        self.dst
+    }
+
     pub(super) fn end(&self) -> u64 {
         self.skin.as_ref().map_or(self.dst + self.cpu.len() as u64, |skin| skin.end())
     }
@@ -107,21 +112,22 @@ impl Snapshot {
         })
     }
 
-    pub(super) fn write(&self, dir: &Path, seq: usize, bytes: &[u8]) -> String {
-        let mut note = self.save(dir, seq, bytes, "");
+    /// `bytes` start `base` bytes into the staging buffer (the region from [`Snapshot::start`] on).
+    pub(super) fn write(&self, dir: &Path, seq: usize, base: u64, bytes: &[u8]) -> String {
+        let mut note = self.save(dir, seq, base, bytes, "");
         if let Some(skin) = &self.skin {
-            note.push_str(&skin.save(dir, seq, bytes, "skin-"));
-            note.push_str(&skin_report(&self.cpu, self.gpu(bytes), skin.gpu(bytes)));
+            note.push_str(&skin.save(dir, seq, base, bytes, "skin-"));
+            note.push_str(&skin_report(&self.cpu, self.gpu(base, bytes), skin.gpu(base, bytes)));
         }
         note
     }
 
-    fn gpu<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
-        &bytes[self.dst as usize..][..self.cpu.len()]
+    fn gpu<'a>(&self, base: u64, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[(self.dst - base) as usize..][..self.cpu.len()]
     }
 
-    fn save(&self, dir: &Path, seq: usize, bytes: &[u8], prefix: &str) -> String {
-        let gpu = self.gpu(bytes);
+    fn save(&self, dir: &Path, seq: usize, base: u64, bytes: &[u8], prefix: &str) -> String {
+        let gpu = self.gpu(base, bytes);
         let first = self.cpu.iter().zip(gpu).position(|(a, b)| a != b);
         let path = dir.join("constants");
         let save = || -> std::io::Result<()> {

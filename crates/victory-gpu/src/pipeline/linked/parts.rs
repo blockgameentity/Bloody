@@ -5,6 +5,7 @@
 //! run only when both create it identically, so there is one way to create it.
 
 use super::super::spirv_override;
+pub(crate) use crate::spv_intern::Spv;
 use victory_shaders::fast_cache::CachedSpirv;
 use victory_vulkan::device::Device;
 use victory_vulkan::pipeline::{Layout, Pipeline, Stage};
@@ -13,7 +14,7 @@ use victory_vulkan::pipeline_library as library;
 /// One part, with the SPIR-V of its stages for the frame dump.
 pub(crate) struct Part {
     pub(crate) pipeline: Pipeline,
-    pub(crate) stages: Vec<(String, String, Vec<u8>)>,
+    pub(crate) stages: Vec<(String, String, Spv)>,
     /// A pre-rasterization part's vertex attributes. A shader that is another
     /// `Arc` with the same hash gets them from here when its part exists.
     pub(crate) inputs: Vec<(u32, u8)>,
@@ -48,11 +49,11 @@ fn keep_spirv_bytes() -> bool {
     })
 }
 
-pub(crate) fn kept_bytes(spirv: &[u8]) -> Vec<u8> {
+pub(crate) fn kept_bytes(spirv: &[u8]) -> Spv {
     if keep_spirv_bytes() {
-        spirv.to_vec()
+        crate::spv_intern::intern(spirv)
     } else {
-        Vec::new()
+        crate::spv_intern::empty()
     }
 }
 

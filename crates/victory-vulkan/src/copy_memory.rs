@@ -75,19 +75,37 @@ pub struct Staging {
     device: ash::Device,
     heap: crate::heap::Heap,
     buffer: vk::Buffer,
+    /// Whether this made `buffer` (a device-class heap's own spanning buffer is the heap's to free).
+    owned: bool,
     /// What was asked for; the heap may be rounded up past it.
     requested: u64,
 }
 
 impl Staging {
-    /// A staging buffer of `bytes`.
+    /// A staging buffer of `bytes` in host-cached memory.
     pub fn new(device: &crate::device::Device, bytes: u64) -> Result<Staging, String> {
+        Self::with_class(device, crate::resource::Class::Readback, bytes)
+    }
+
+    /// A staging buffer of `bytes` in device memory: the host cannot read it ([`Staging::bytes`]
+    /// is empty), a [`crate::buffer_drain`] copy moves what it holds to a host window. It costs
+    /// the process no host memory.
+    pub fn new_device(device: &crate::device::Device, bytes: u64) -> Result<Staging, String> {
+        Self::with_class(device, crate::resource::Class::Device, bytes)
+    }
+
+    fn with_class(device: &crate::device::Device, class: crate::resource::Class, bytes: u64) -> Result<Staging, String> {
         // SAFETY: the heap is destroyed in `Drop`, on this device, and
         // nothing else has the memory's address yet.
-        let mut heap = unsafe { device.heap(crate::resource::Class::Readback, bytes)? };
+        let mut heap = unsafe { device.heap(class, bytes)? };
         let made = (|| {
-            if heap.pointer().is_none() {
+            if class == crate::resource::Class::Readback && heap.pointer().is_none() {
                 return Err("the staging heap is not mapped".to_owned());
+            }
+            // A device-class heap already carries a buffer spanning it (bound at offset zero, with
+            // transfer usage): that is the staging buffer, and the heap frees it.
+            if let Some(spanning) = heap.buffer() {
+                return Ok((spanning, false));
             }
             let shared = device.compute_sharing_families();
             let mut info = vk::BufferCreateInfo::default()
@@ -110,13 +128,14 @@ impl Staging {
                 unsafe { device.device().destroy_buffer(buffer, None) };
                 return Err(format!("vkBindBufferMemory(staging): {e}"));
             }
-            Ok(buffer)
+            Ok((buffer, true))
         })();
         match made {
-            Ok(buffer) => Ok(Staging {
+            Ok((buffer, owned)) => Ok(Staging {
                 device: device.device().clone(),
                 heap,
                 buffer,
+                owned,
                 requested: bytes,
             }),
             Err(e) => {
@@ -144,10 +163,9 @@ impl Staging {
     /// No copy into the buffer may still be in flight (the queue has completed
     /// the submission that ran it).
     pub unsafe fn bytes(&self, len: usize) -> &[u8] {
-        let base = self
-            .heap
-            .pointer()
-            .map_or(std::ptr::null(), |p| p.as_ptr().cast_const());
+        let Some(base) = self.heap.pointer().map(|p| p.as_ptr().cast_const()) else {
+            return &[];
+        };
         // SAFETY: mapped for the buffer's life, `len` clamped inside it, no
         // writer (the caller's word).
         unsafe { std::slice::from_raw_parts(base, len.min(self.heap.size() as usize)) }
@@ -167,7 +185,9 @@ impl Drop for Staging {
         // SAFETY: made on this device; the owner drops it once no submitted
         // command names the buffer.
         unsafe {
-            self.device.destroy_buffer(self.buffer, None);
+            if self.owned {
+                self.device.destroy_buffer(self.buffer, None);
+            }
             self.heap.destroy(&self.device);
         }
     }
