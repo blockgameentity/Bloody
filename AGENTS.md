@@ -361,6 +361,36 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `bench_kind0_frames` now prints CPU time and a primed-shared-level line (4 threads: 20.3 -> 16.2 ms/frame/thread, 60k
   whole stamps -> 0). The live per-record cost (~1 us per table slot, vs 75 ns in the bench) is not explained by the code:
   profile it with `--profile-threads guest-23,guest-24,heap-scan-0,heap-scan-1`.
+- **Table stamping on the job threads, read from w103 side 4 (2026-12-19, CPU-proved only; runtime switches, no warm).**
+  - **What `table_stamp` is.** `table_stamp.count` 1.65M = `table_fill.noted` 1.63M = `miss_new` + `miss_content`: it times the
+    tables the title filled, not the 722k `hit`s (those cost one compare and carry no timer). Per such table: ~10.7 memo hits
+    (17.7M `stamp_memo.hit`, 73 % `unwritten`: the title copies stamped heap records) + ~1 whole stamp (`fill` 1.69M, the
+    per-draw constant-buffer record, new every time; 5.5 us mean, p50 2 us).
+  - **Why 1.5 us a hit live against 75-110 ns in the bench.** Not a missing cost in the code. (1) Wall timers on a machine at
+    load 45 (28 threads): `t.table_stamp` p50 9 us, mean 22.5 us, p99 147 us, max 260 ms; the ~13 us/table between median and
+    mean is time spent waiting to run again (a table is ~10 us, a timeslice ~3 ms, a wait several ms: 0.3 % x 5 ms = 15 us).
+    The same factor shows on every stamp timer (whole stamp of a committed buffer view: 0.56 us bench, p50 2 us, mean 5.5 us).
+    `VICTORY_STAGE_TIMERS=cpu` (new, a syscall per timer) makes every `t.*` row this thread's CPU time: read `table_stamp`
+    again with it before cutting more. (2) Cold caches: a hit is a chain of dependent loads (memo set, entry free count, dirty
+    filter and retire epoch per texture key, then the shared set on an L1 miss); `bench_prefetch` reads `COLD_MIB` of memory
+    before each table and gives 107 ns/slot warm, 290-340 at 4 MiB, 1.4 us at 48 MiB (the live figure; part of that is the
+    code itself going cold, which a live thread's does not). The job threads' CPU is 46 ms/frame each in all, `table_stamp`
+    27 ms/frame wall: expect ~11 ms of it to be CPU, so a cut saves at most that per thread, and the threads are not the
+    critical path (submit thread: slot-wait 75 + execute 41 ms/frame).
+  - **`VICTORY_STAMP_PREFETCH`** (default on, `=0` off; `stamp_memo_prefetch.rs`): `stamp_table` runs two stages ahead of its
+    stamps (the memo set of slot i+4, the entry's free count / dirty word / retire epoch, or the shared set, of slot i+2) and
+    reads the shared generations once. A hint: `a_scan_with_prefetch_leaves_the_bytes_of_a_scan_without`. `Memo` is now
+    `repr(C, align(64))`, the checks in its first line. Bench (`bench_prefetch`, alternating 6 runs, slowest 1 % of tables
+    left out): x0.97 warm, x1.17 at 4 MiB, x1.04 at 48 MiB; runs vary +-15 %.
+  - **`VICTORY_TABLE_REFILL_SAME`** (default on, `=0` off; `table_shared::refill_same`): a table the title filled again
+    (new fill generation) whose bytes are the bytes its entry stamped (`Entry.hash` is now kept on the fill path too) is a
+    hit under the new generation: counts `table_shared.refill_same` / `refill_diff`; same `validate` (meaning log, texture
+    epochs, frame) as any hit, and the scan's count rule (same count, or a count that reaches the slot that ended the scan).
+    Unknown live rate: the per-draw CBV record differs each frame, so tables with one probably never match; if
+    `refill_same` stays near zero, drop it (cost per miss: one xxh3 of the table + 3 generation reads).
+  - **Not done:** moving the stamps to a worker (the stamp words must be in the table before the list's next flush, and a draw's
+    `parameters_in` reads them: no CPU proof of that ordering); a `(buf, size)` second memo level for the fresh per-draw
+    CBV (the whole stamp is 1 per table, the biggest single piece: 5.5 us of ~10).
 - **Descriptor stamping** (`ac2768de`): the root-table cache now goes stale only where a descriptor write lands
   (was: any write anywhere). Stamp calls 50.3M -> 25.7M, 1631 -> 746 ms/frame over all threads; fps unchanged
   (off the critical path). Counters: `table_cache.*`, `placed_cache.*` in `counters-*.json`; most remaining

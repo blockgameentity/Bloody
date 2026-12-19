@@ -72,6 +72,12 @@ pub(super) fn key_epoch(key: usize) -> u32 {
     KEY_EPOCH[bucket(key)].load(Ordering::Acquire)
 }
 
+/// Pulls in the retire count of texture `key`'s bucket (a table scan's prefetch).
+#[inline]
+pub(super) fn prefetch_epoch(key: usize) {
+    super::prefetch_line(&KEY_EPOCH[bucket(key)]);
+}
+
 /// One step per retire of any texture key (read before a stamp looks one up).
 #[inline]
 pub(super) fn keys_generation() -> u64 {
@@ -139,6 +145,9 @@ static MISS_MEANING: AtomicU64 = AtomicU64::new(0);
 static MISS_TEXTURE: AtomicU64 = AtomicU64::new(0);
 static MISS_FRAME: AtomicU64 = AtomicU64::new(0);
 static UNCACHED: AtomicU64 = AtomicU64::new(0);
+/// A table the title filled again: its bytes were the stamped ones (a hit) or not.
+static REFILL_SAME: AtomicU64 = AtomicU64::new(0);
+static REFILL_DIFF: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
@@ -151,6 +160,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("miss_texture", &MISS_TEXTURE),
         ("miss_frame", &MISS_FRAME),
         ("uncached", &UNCACHED),
+        ("refill_same", &REFILL_SAME),
+        ("refill_diff", &REFILL_DIFF),
     ] {
         out.push((format!("table_shared.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -169,6 +180,21 @@ fn check_fast(e: &mut Entry, fill_gen: u64, table: u64, frame: u64) -> Result<()
     if current_fill_gen(table, u64::from(e.len)) != fill_gen {
         return Err(&MISS_CONTENT);
     }
+    validate(e, table, frame)
+}
+
+/// What a cached entry says about the table now (WC `content_hash` fallback).
+fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), &'static AtomicU64> {
+    if u64::from(e.max) != max || content_hash(table, u64::from(e.len)) != e.hash {
+        return Err(&MISS_CONTENT);
+    }
+    validate(e, table, frame)
+}
+
+/// What the bytes do not show, for every way an entry is found again: no import under the table retired or moved
+/// (the meaning log), no texture it used retired, and once a frame what a stamp does per texture (a CPU-rewritten
+/// or dirty image is made again, so the table is stamped again; the rest are touched).
+fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), &'static AtomicU64> {
     if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
         return Err(&MISS_MEANING);
     }
@@ -188,30 +214,60 @@ fn check_fast(e: &mut Entry, fill_gen: u64, table: u64, frame: u64) -> Result<()
     Ok(())
 }
 
-/// What a cached entry says about the table now (WC `content_hash` fallback).
-fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), &'static AtomicU64> {
-    if u64::from(e.max) != max || content_hash(table, u64::from(e.len)) != e.hash {
-        return Err(&MISS_CONTENT);
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(on)` overrides `VICTORY_TABLE_REFILL_SAME` on this thread.
+    pub(super) static TEST_REFILL: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether a table the title filled again is compared with what was stamped (`VICTORY_TABLE_REFILL_SAME`, on;
+/// `=0` = every new fill is a restamp).
+fn refill_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REFILL.with(Cell::get) {
+        return on;
     }
-    if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
-        return Err(&MISS_MEANING);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_TABLE_REFILL_SAME").is_some_and(|v| v == "0"))
+}
+
+/// The title filled the table again (a new fill generation, or a descriptor write over it), which is every
+/// published table of a frame (`table_fill.noted` 1.63M = `miss_new` + `miss_content`, w103). When the bytes it
+/// left are the bytes this entry's stamp left, the stamp still holds: the new fill generation is the entry's now.
+/// Returns it.
+///
+/// The scan of `e.len` slots depends on those bytes and on the count the fill told: it stopped either at the end
+/// of the count (so the count must be the same) or at a slot that is neither a record nor zero (so the count
+/// must reach it), and a table is told from a non-table by its first four slots, which the prefix must cover
+/// (`stamp_table`). The generations are read before the bytes are hashed and again after: a write the hooks saw
+/// meanwhile is a miss. What the bytes do not show is [`validate`]'s, as for any entry.
+fn refill_same(e: &mut Entry, table: u64, frame: u64) -> Option<u64> {
+    let max = super::table_cache::max_slots_at(table)?;
+    let len = u64::from(e.len);
+    if e.hash == 0 || len == 0 || u64::from(e.max) != max {
+        return None;
     }
-    if e.tex.iter().any(|t| KEY_EPOCH[bucket(t.key)].load(Ordering::Acquire) != t.epoch) {
-        return Err(&MISS_TEXTURE);
+    let fg = super::table_fill::fill_gen_at(table)?;
+    let eff = super::table_fill::count_at(table).map_or(max, |n| n.min(max));
+    // SAFETY: `len <= e.max == max`, so slot `len - 1` is readable (`max_slots_at`).
+    let last = unsafe { ((table + (len - 1) * 32) as *const [u32; 3]).read_unaligned() };
+    let stopped_at_foreign = last[0] != 0x4549_5676 && last != [0; 3];
+    let covered = if stopped_at_foreign { eff >= len && len >= eff.min(4) } else { eff == len };
+    if !covered {
+        return None;
     }
-    if e.frame != frame {
-        // What a stamp does once a frame per texture: a CPU-rewritten or dirty
-        // image is made again (so stamped again), the rest are touched.
-        if e.tex.iter().any(|t| t.volatile || crate::target::is_dirty(t.key)) {
-            return Err(&MISS_FRAME);
-        }
-        for t in &e.tex {
-            crate::target::touch(t.key);
-        }
-        e.frame = frame;
+    let (full, prefix) = (super::table_cache::write_gen_for(table, eff * 32), super::table_cache::write_gen_for(table, len * 32));
+    if content_hash(table, len) != e.hash {
+        return None;
     }
-    e.meaning_gen = super::table_cache::meaning_generation();
-    Ok(())
+    if super::table_fill::fill_gen_at(table) != Some(fg)
+        || super::table_cache::write_gen_for(table, eff * 32) != full
+        || super::table_cache::write_gen_for(table, len * 32) != prefix
+    {
+        return None;
+    }
+    validate(e, table, frame).ok()?;
+    Some((fg << 32) | u64::from(prefix))
 }
 
 /// Stamps the root table at `table` unless the shared cache says its stamp
@@ -248,6 +304,16 @@ pub(crate) fn ensure(table: u64) {
                 return;
             }
             Err(why) => {
+                if fast && std::ptr::eq(why, &MISS_CONTENT) && refill_enabled() {
+                    if let Some(new_fill) = refill_same(&mut e, table, frame) {
+                        REFILL_SAME.fetch_add(1, Ordering::Relaxed);
+                        HITS.fetch_add(1, Ordering::Relaxed);
+                        FILL_HITS.fetch_add(1, Ordering::Relaxed);
+                        super::table_store::put_with_fill(table, e, new_fill);
+                        return;
+                    }
+                    REFILL_DIFF.fetch_add(1, Ordering::Relaxed);
+                }
                 why.fetch_add(1, Ordering::Relaxed);
                 super::table_store::remove(table, home);
             }
@@ -276,6 +342,9 @@ pub(crate) fn ensure(table: u64) {
     let scanned = super::table_cache::stamp_table(table, max);
     RECORDING.with(|r| r.set(false));
     let tex: SmallVec<[Tex; 8]> = USED.with(|u| u.borrow_mut().drain(..).collect());
+    // Hashed before the generations are verified below, so a write the hooks saw meanwhile leaves the entry uncached
+    // (a refill compares bytes with this hash: [`refill_same`]).
+    let hash = content_hash(table, scanned.len);
     // A retire during the stamp may have come between a slot's lookup and its
     // epoch's read: such a stamp is used once and not kept.
     if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
@@ -302,7 +371,6 @@ pub(crate) fn ensure(table: u64) {
     } else {
         0
     };
-    let hash = if fill_gen != 0 { 0 } else { content_hash(table, scanned.len) };
     let entry = Entry {
         hash,
         len: scanned.len as u16,
@@ -326,6 +394,8 @@ mod fill_gen_tests {
     #[test]
     fn fill_gen_fast_path_hits_without_wc_hash_and_invalidates_on_note_or_page_write() {
         let _serial = crate::test_serial::lock();
+        // This test is about the fill generation alone; `refill_same_*` is about what a refill may keep.
+        TEST_REFILL.with(|t| t.set(Some(false)));
         super::super::table_fill::clear();
         super::super::table_store::clear();
         // Low 40-bit aligned address matching table_fill::pack constraints.
@@ -348,7 +418,7 @@ mod fill_gen_tests {
         ensure(table);
         let (e, fg, _) = super::super::table_store::get_with_fill(table).expect("stored");
         assert_ne!(fg, 0, "fill_gen recorded");
-        assert_eq!(e.hash, 0, "zero WC content_hash on fill_gen path");
+        assert_ne!(e.hash, 0, "the bytes are hashed too, for a refill to compare with");
 
         let hits0 = FILL_HITS.load(Ordering::Relaxed);
         // Write on an unrelated page leaves the fast-path entry hitting.
@@ -378,6 +448,10 @@ mod fill_gen_tests {
         assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss1 + 1);
     }
 }
+
+#[cfg(test)]
+#[path = "table_shared_refill_tests.rs"]
+mod refill_tests;
 
 /// Hits, new, content and meaning misses (tests of the store read them).
 #[cfg(test)]

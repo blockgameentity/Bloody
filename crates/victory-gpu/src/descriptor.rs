@@ -741,6 +741,12 @@ pub(crate) fn entry_frees(i: u32) -> u32 {
     FREES[i as usize & ((1 << 18) - 1)].load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Pulls in the free count of table entry `i` (a table scan's prefetch of what a kind-0 hit reads).
+#[inline]
+pub(crate) fn prefetch_frees(i: u32) {
+    crate::list::prefetch_line(&FREES[i as usize & ((1 << 18) - 1)]);
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {

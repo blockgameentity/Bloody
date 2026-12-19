@@ -283,7 +283,32 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
     let mut settled = true;
     let mut len = max_slots;
     let mut zeros = 0u64;
+    // The slots are independent and their words are in the table: pull in what the stamps of the next ones read
+    // (`stamp_memo_prefetch`), so a table of cold records waits for its misses together, not one after another.
+    let prefetch = super::stamp_memo::prefetch::enabled() && max_slots > 2;
+    let ahead = super::stamp_memo::prefetch::AHEAD as u64;
+    let words_at = |j: u64| -> Option<[u32; 3]> {
+        // SAFETY: `j < max_slots`, so the slot is readable (`max_slots_at`).
+        let w = unsafe { ((table_host + j * 32) as *const [u32; 3]).read_unaligned() };
+        (w[0] == 0x4549_5676).then_some(w)
+    };
+    if prefetch {
+        super::stamp_memo::prefetch::globals();
+        for j in 0..ahead.min(max_slots) {
+            if let Some(w) = words_at(j) {
+                super::stamp_memo::prefetch::sets(w);
+            }
+        }
+    }
     for i in 0..max_slots {
+        if prefetch {
+            if i + ahead < max_slots && let Some(w) = words_at(i + ahead) {
+                super::stamp_memo::prefetch::sets(w);
+            }
+            if i + ahead / 2 < max_slots && let Some(w) = words_at(i + ahead / 2) {
+                super::stamp_memo::prefetch::deps(w);
+            }
+        }
         let slot_addr = table_host + i * 32;
         let words = if (i as usize) < probe {
             head[i as usize]

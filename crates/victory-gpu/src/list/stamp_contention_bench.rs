@@ -26,7 +26,7 @@ fn heap_view(rng: &mut Rng, cb_base: u64, tex_base: u64, res_words: [u32; 14]) -
 }
 
 /// The world of `bench_table_frames`: a stamped heap of constant and texture views.
-fn world(cb_base: u64, tex_base: u64) -> (Slots, [u32; 14]) {
+pub(super) fn world(cb_base: u64, tex_base: u64) -> (Slots, [u32; 14]) {
     hold_import(cb_base, 64 << 20, 11, 0xd800_0000_0000);
     hold_import(tex_base, TEXTURES << 16, 12, 0xd900_0000_0000);
     let desc = ResourceDesc::sampled(28, 512, 512);

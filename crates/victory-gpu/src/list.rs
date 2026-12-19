@@ -29,6 +29,7 @@ mod rect_clear;
 mod stamp;
 mod stamp_cas;
 pub(crate) mod stamp_memo;
+pub(crate) use stamp_memo::prefetch::line as prefetch_line;
 pub(crate) mod stamp_room;
 mod table_fill;
 /// The host side of `victory_loader::table_fill` (`VICTORY_TABLE_FILL_HOOK=1`).

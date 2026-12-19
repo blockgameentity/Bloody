@@ -155,6 +155,22 @@ fn timers_enabled() -> bool {
     *ON.get_or_init(|| parse_timers(std::env::var("VICTORY_STAGE_TIMERS").ok().as_deref()))
 }
 
+/// `VICTORY_STAGE_TIMERS=cpu`: every timer reads this thread's CPU time instead of the wall clock (a syscall each,
+/// ~0.3 us: a diagnostic, not a default). On a machine with more runnable threads than cores a wall timer counts
+/// the time a thread waited to run again; w103 (load 45 on 28 threads): `table_stamp` p50 9 us, mean 22 us, and
+/// the five job threads' CPU 46 ms/frame in all against 27 ms/frame of that one timer.
+fn cpu_timers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STAGE_TIMERS").is_ok_and(|v| v.trim() == "cpu"))
+}
+
+fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid out-pointer for the call.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 fn parse_timers(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
 }
@@ -164,6 +180,8 @@ pub struct Timer {
     stage: Stage,
     /// `None` when stage timers are off: nothing is read or recorded.
     began: Option<Instant>,
+    /// `VICTORY_STAGE_TIMERS=cpu`: this thread's CPU time at the start (`began` is then `None`).
+    cpu: Option<u64>,
 }
 
 pub fn time(stage: Stage) -> Timer {
@@ -173,7 +191,10 @@ pub fn time(stage: Stage) -> Timer {
 
 impl Timer {
     fn start(stage: Stage, enabled: bool) -> Self {
-        Self { stage, began: enabled.then(Instant::now) }
+        if enabled && cpu_timers() {
+            return Self { stage, began: None, cpu: Some(thread_cpu_ns()) };
+        }
+        Self { stage, began: enabled.then(Instant::now), cpu: None }
     }
 
     /// Ends the sample without waiting for the drop.
@@ -185,6 +206,8 @@ impl Drop for Timer {
         if let Some(began) = self.began {
             let ns = began.elapsed().as_nanos() as u64;
             HISTS[self.stage as usize][slot()].record(ns);
+        } else if let Some(began) = self.cpu {
+            HISTS[self.stage as usize][slot()].record(thread_cpu_ns().saturating_sub(began));
         }
     }
 }
