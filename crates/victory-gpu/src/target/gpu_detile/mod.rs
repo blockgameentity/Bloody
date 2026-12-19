@@ -7,15 +7,18 @@
 //! write directly into an integer storage view (`R8_UINT`, `R16_UINT`,
 //! `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`).
 
+mod pending;
 mod shader;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
-use std::thread::ThreadId;
 
-use parking_lot::{Condvar, Mutex};
 use victory_formats::texture::DetileParams;
+
+pub(crate) use pending::{
+    BatchScope, flush_batch_and_clear, in_batch, mark_pending_owner, take_flush_request, unmark_pending_owner,
+    wait_if_pending_image, wait_if_pending_owner,
+};
 
 #[allow(unused_imports)]
 pub(crate) use shader::{detile_spirv, retile_spirv};
@@ -24,136 +27,6 @@ const PAGE_BYTES: u64 = 64 * 1024;
 const FLAG_LINEAR: u32 = 1;
 const FLAG_SCATTERED: u32 = 2;
 
-#[derive(Default)]
-struct PendingState {
-    by_key: Option<HashMap<usize, ThreadId>>,
-    by_image: Option<HashMap<u64, ThreadId>>,
-}
-
-static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
-static PENDING: Mutex<PendingState> = Mutex::new(PendingState { by_key: None, by_image: None });
-static PENDING_CV: Condvar = Condvar::new();
-
-pub(crate) fn in_batch() -> bool {
-    enabled() && victory_vulkan::detile::in_batch()
-}
-
-pub(crate) fn mark_pending_owner(key: usize, image_raw: u64) {
-    let tid = std::thread::current().id();
-    let mut g = PENDING.lock();
-    g.by_key.get_or_insert_with(HashMap::new).insert(key, tid);
-    if image_raw != 0 {
-        g.by_image.get_or_insert_with(HashMap::new).insert(image_raw, tid);
-    }
-    let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
-    PENDING_COUNT.store(len, Release);
-}
-
-pub(crate) fn unmark_pending_owner(key: usize, image_raw: u64) {
-    if PENDING_COUNT.load(Acquire) == 0 {
-        return;
-    }
-    let tid = std::thread::current().id();
-    let mut g = PENDING.lock();
-    let mut changed = g.by_key.as_mut().is_some_and(|m| m.get(&key) == Some(&tid) && m.remove(&key).is_some());
-    if image_raw != 0 && g.by_image.as_mut().is_some_and(|m| m.get(&image_raw) == Some(&tid) && m.remove(&image_raw).is_some()) {
-        changed = true;
-    }
-    if changed {
-        let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
-        PENDING_COUNT.store(len, Release);
-        PENDING_CV.notify_all();
-    }
-}
-
-fn clear_thread_pending(me: ThreadId) -> Vec<usize> {
-    if PENDING_COUNT.load(Acquire) == 0 {
-        return Vec::new();
-    }
-    let mut removed = Vec::new();
-    let mut g = PENDING.lock();
-    if let Some(m) = g.by_key.as_mut() {
-        m.retain(|&k, &mut tid| if tid == me { removed.push(k); false } else { true });
-    }
-    if let Some(m) = g.by_image.as_mut() {
-        m.retain(|_, &mut tid| tid != me);
-    }
-    let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
-    PENDING_COUNT.store(len, Release);
-    PENDING_CV.notify_all();
-    removed
-}
-
-pub(crate) fn flush_batch_and_clear(device: &victory_vulkan::device::Device) -> Result<(), Vec<usize>> {
-    let res = victory_vulkan::detile::flush_batch(device);
-    let cleared = clear_thread_pending(std::thread::current().id());
-    if res.is_ok() { Ok(()) } else { Err(cleared) }
-}
-
-fn thread_has_pending(g: &PendingState, me: ThreadId) -> bool {
-    g.by_key.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
-        || g.by_image.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
-}
-
-fn flush_self_pending(me: ThreadId) {
-    if let Some(r) = crate::record::shared() {
-        let _ = flush_batch_and_clear(r.device());
-    } else {
-        victory_vulkan::detile::abort_batch();
-        clear_thread_pending(me);
-    }
-}
-
-fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
-    if PENDING_COUNT.load(Acquire) == 0 {
-        return;
-    }
-    let me = std::thread::current().id();
-    let mut g = PENDING.lock();
-    while let Some(tid) = find(&g) {
-        // Flush our own pending batch before sleeping on another thread's batch
-        // so two `tex-make` workers cannot form an AB-BA wait cycle across
-        // `placed_slots` or `phys_cache`.
-        if tid == me || thread_has_pending(&g, me) {
-            drop(g);
-            flush_self_pending(me);
-            g = PENDING.lock();
-            continue;
-        }
-        PENDING_CV.wait(&mut g);
-    }
-}
-
-pub(crate) fn wait_if_pending_owner(key: usize) {
-    wait_pending(|g| g.by_key.as_ref().and_then(|m| m.get(&key).copied()));
-}
-
-pub(crate) fn wait_if_pending_image(image_raw: u64) {
-    if image_raw != 0 {
-        wait_pending(|g| g.by_image.as_ref().and_then(|m| m.get(&image_raw).copied()));
-    }
-}
-
-pub(crate) struct BatchScope(bool);
-
-impl BatchScope {
-    pub(crate) fn begin() -> Self { victory_vulkan::detile::begin_batch(); Self(true) }
-    pub(crate) fn finish(mut self, device: Option<&victory_vulkan::device::Device>) -> Result<(), Vec<usize>> {
-        self.0 = false;
-        let res = match device {
-            Some(dev) => victory_vulkan::detile::end_batch(dev),
-            None => { victory_vulkan::detile::abort_batch(); Ok(()) }
-        };
-        let cleared = clear_thread_pending(std::thread::current().id());
-        if res.is_ok() { Ok(()) } else { Err(cleared) }
-    }
-}
-
-impl Drop for BatchScope {
-    fn drop(&mut self) {
-        if self.0 { victory_vulkan::detile::abort_batch(); clear_thread_pending(std::thread::current().id()); }
-    }
-}
 
 /// Whether P5(b) GPU detile is enabled (default ON; `VICTORY_TEX_GPU_DETILE=0`
 /// opts out). Automatically falls back to CPU detile when a texture uses an
@@ -270,6 +143,10 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
     })
 }
 
+/// `resolve_gpu_source` of every texture (`dur.gpu_detile_source.*`): tile pin/demote, the device
+/// address lookup and the import of a chunk the first time it is read.
+static GPU_SOURCE: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("gpu_detile_source");
+
 /// Attempts to detile every mip (`base..d.mips + mip_shift`) and layer
 /// (`0..d.layers`) of `image` directly on the GPU from P3 device memory at
 /// `addr`.
@@ -345,9 +222,12 @@ pub(crate) fn try_detile_gpu_in(
     } else {
         texture.size
     };
-    let Some(source) = crate::phys::vram_tiles::without_promotion(|| {
+    let resolving = GPU_SOURCE.time();
+    let resolved = crate::phys::vram_tiles::without_promotion(|| {
         resolve_gpu_source(addr, reads, expected_elem)
-    }) else {
+    });
+    drop(resolving);
+    let Some(source) = resolved else {
         FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
         return false;
     };

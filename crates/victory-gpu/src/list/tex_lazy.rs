@@ -445,11 +445,24 @@ fn fits_budget(sampled: bool, desc: &ResourceDesc) -> bool {
     victory_vulkan::budget::admits_for_frame(crate::frame::current(), bytes)
 }
 
+/// A detile batch that failed to submit: the images whose pixels were in it are not made (all of
+/// `built` when the batch names none).
+fn retire_failed(built: &mut [(u64, Want, u32)], failed_keys: &[usize]) {
+    for (_, want, tex) in built {
+        if *tex != 0 && (failed_keys.is_empty() || failed_keys.contains(&(want.addr as usize))) {
+            crate::target::retire(want.addr as usize);
+            *tex = 0;
+        }
+    }
+}
+
 /// Makes the images of a batch of wants under one GPU detile submission and
 /// exposes their descriptor slots only after the detile batch is submitted.
 fn make_batch(batch: Vec<(u64, Want)>) {
     let scope = crate::target::gpu_detile::BatchScope::begin();
     let mut built: Vec<(u64, Want, u32)> = Vec::with_capacity(batch.len());
+    // Entries before this index went out in an early flush (another thread was waiting on them).
+    let mut flushed = 0usize;
     for (slot, want) in batch {
         let current = slot_readable(slot) && crate::descriptor::record_at(slot) == Some(want.words);
         let fits = fits_budget(current, &want.desc);
@@ -464,15 +477,20 @@ fn make_batch(batch: Vec<(u64, Want)>) {
             0
         };
         built.push((slot, want, tex));
+        // A thread asleep on one of our pending textures (`gpu_detile::wait_pending`) is a
+        // `heap-publish` or title thread: submit what we have now, not after the other 15.
+        if crate::target::gpu_detile::take_flush_request() {
+            if let Some(rec) = crate::record::shared()
+                && let Err(failed_keys) = crate::target::gpu_detile::flush_batch_and_clear(rec.device())
+            {
+                retire_failed(&mut built[flushed..], &failed_keys);
+            }
+            flushed = built.len();
+        }
     }
     let dev = crate::record::shared();
     if let Err(failed_keys) = scope.finish(dev.as_ref().map(|r| r.device())) {
-        for (_, want, tex) in &mut built {
-            if *tex != 0 && (failed_keys.is_empty() || failed_keys.contains(&(want.addr as usize))) {
-                crate::target::retire(want.addr as usize);
-                *tex = 0;
-            }
-        }
+        retire_failed(&mut built[flushed..], &failed_keys);
     }
     let (mut made_n, mut superseded_n, mut failed_n) = (0u64, 0u64, 0u64);
     {

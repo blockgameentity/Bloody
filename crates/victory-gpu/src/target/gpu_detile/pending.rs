@@ -1,0 +1,306 @@
+//! Which thread has an image or owner key pending in an un-submitted GPU detile batch, and the
+//! waits of other threads on it.
+//!
+//! A `tex-make` thread marks the textures it queued in its thread-local batch; a thread that
+//! needs one of them (`heap-publish`, a guest thread binding the slot) sleeps until the owner's
+//! batch is submitted. That sleep used to last the owner's whole batch (up to 16 textures plus
+//! their imports: p50 25 ms and p99 670 ms on `heap-publish`, 20 s of the w103 run). Now the
+//! sleeper asks the owner to flush ([`take_flush_request`], `VICTORY_PENDING_ASK=0` = the old
+//! sleep), which the owner answers after the texture it is making.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::thread::ThreadId;
+
+use parking_lot::{Condvar, Mutex};
+
+#[derive(Default)]
+struct PendingState {
+    by_key: Option<HashMap<usize, ThreadId>>,
+    by_image: Option<HashMap<u64, ThreadId>>,
+    /// Threads another thread sleeps on (`VICTORY_PENDING_ASK`): flush the batch now.
+    asked: Option<std::collections::HashSet<ThreadId>>,
+}
+
+static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING: Mutex<PendingState> = Mutex::new(PendingState { by_key: None, by_image: None, asked: None });
+/// Threads in `PendingState::asked`, read without the lock by the batch loop after every texture.
+static ASKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Sleeps on another thread's batch (`dur.pending_wait.*`) and the asks that cut them short.
+static PENDING_WAIT: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("pending_wait");
+static ASKS: AtomicU64 = AtomicU64::new(0);
+static ASKS_ANSWERED: AtomicU64 = AtomicU64::new(0);
+static PENDING_CV: Condvar = Condvar::new();
+
+pub(crate) fn in_batch() -> bool {
+    super::enabled() && victory_vulkan::detile::in_batch()
+}
+
+pub(crate) fn mark_pending_owner(key: usize, image_raw: u64) {
+    let tid = std::thread::current().id();
+    let mut g = PENDING.lock();
+    g.by_key.get_or_insert_with(HashMap::new).insert(key, tid);
+    if image_raw != 0 {
+        g.by_image.get_or_insert_with(HashMap::new).insert(image_raw, tid);
+    }
+    let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
+    PENDING_COUNT.store(len, Release);
+}
+
+pub(crate) fn unmark_pending_owner(key: usize, image_raw: u64) {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let tid = std::thread::current().id();
+    let mut g = PENDING.lock();
+    let mut changed = g.by_key.as_mut().is_some_and(|m| m.get(&key) == Some(&tid) && m.remove(&key).is_some());
+    if image_raw != 0 && g.by_image.as_mut().is_some_and(|m| m.get(&image_raw) == Some(&tid) && m.remove(&image_raw).is_some()) {
+        changed = true;
+    }
+    if changed {
+        let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
+        PENDING_COUNT.store(len, Release);
+        prune_asked(&mut g);
+        PENDING_CV.notify_all();
+    }
+}
+
+/// Forgets asks of threads that no longer hold anything pending (their batch ended on its own).
+fn prune_asked(g: &mut PendingState) {
+    let Some(asked) = g.asked.take() else { return };
+    let kept: std::collections::HashSet<ThreadId> = asked.into_iter().filter(|t| thread_has_pending(g, *t)).collect();
+    ASKED_COUNT.store(kept.len(), Release);
+    g.asked = (!kept.is_empty()).then_some(kept);
+}
+
+fn clear_thread_pending(me: ThreadId) -> Vec<usize> {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    let mut g = PENDING.lock();
+    if let Some(m) = g.by_key.as_mut() {
+        m.retain(|&k, &mut tid| if tid == me { removed.push(k); false } else { true });
+    }
+    if let Some(m) = g.by_image.as_mut() {
+        m.retain(|_, &mut tid| tid != me);
+    }
+    let len = g.by_key.as_ref().map_or(0, HashMap::len) + g.by_image.as_ref().map_or(0, HashMap::len);
+    PENDING_COUNT.store(len, Release);
+    prune_asked(&mut g);
+    PENDING_CV.notify_all();
+    removed
+}
+
+pub(crate) fn flush_batch_and_clear(device: &victory_vulkan::device::Device) -> Result<(), Vec<usize>> {
+    let res = victory_vulkan::detile::flush_batch(device);
+    let cleared = clear_thread_pending(std::thread::current().id());
+    if res.is_ok() { Ok(()) } else { Err(cleared) }
+}
+
+fn thread_has_pending(g: &PendingState, me: ThreadId) -> bool {
+    g.by_key.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
+        || g.by_image.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
+}
+
+fn flush_self_pending(me: ThreadId) {
+    if let Some(r) = crate::record::shared() {
+        let _ = flush_batch_and_clear(r.device());
+    } else {
+        victory_vulkan::detile::abort_batch();
+        clear_thread_pending(me);
+    }
+}
+
+fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let me = std::thread::current().id();
+    let mut g = PENDING.lock();
+    while let Some(tid) = find(&g) {
+        // Flush our own pending batch before sleeping on another thread's batch
+        // so two `tex-make` workers cannot form an AB-BA wait cycle across
+        // `placed_slots` or `phys_cache`.
+        if tid == me || thread_has_pending(&g, me) {
+            drop(g);
+            flush_self_pending(me);
+            g = PENDING.lock();
+            continue;
+        }
+        // The owner keeps the mark until its whole batch (up to 16 textures, imports included)
+        // is submitted: ask it to submit what it has now instead of sleeping through the rest.
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| crate::counters::register_provider(pending_fields));
+        if ask_enabled() && g.asked.get_or_insert_with(Default::default).insert(tid) {
+            ASKED_COUNT.store(g.asked.as_ref().map_or(0, |s| s.len()), Release);
+            ASKS.fetch_add(1, Relaxed);
+        }
+        let slept = PENDING_WAIT.time();
+        PENDING_CV.wait(&mut g);
+        drop(slept);
+    }
+}
+
+/// Whether a thread that finds a texture pending on another's batch asks that thread to flush
+/// it (default; `VICTORY_PENDING_ASK=0` = sleep until the owner's batch ends, the old way).
+fn ask_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PENDING_ASK").is_some_and(|v| v == "0"))
+}
+
+/// Whether another thread waits on this thread's pending batch: the caller flushes it now
+/// (`flush_batch_and_clear`) and goes on. Called after every texture of a batch, so one atomic
+/// load when nobody asks.
+pub(crate) fn take_flush_request() -> bool {
+    if ASKED_COUNT.load(Acquire) == 0 {
+        return false;
+    }
+    let me = std::thread::current().id();
+    let mut g = PENDING.lock();
+    let took = g.asked.as_mut().is_some_and(|a| a.remove(&me)) && thread_has_pending(&g, me);
+    prune_asked(&mut g);
+    if took {
+        ASKS_ANSWERED.fetch_add(1, Relaxed);
+    }
+    took
+}
+
+pub(crate) fn pending_fields(out: &mut Vec<(String, u64)>) {
+    out.push(("pending.asks".into(), ASKS.load(Relaxed)));
+    out.push(("pending.asks_answered".into(), ASKS_ANSWERED.load(Relaxed)));
+}
+
+pub(crate) fn wait_if_pending_owner(key: usize) {
+    wait_pending(|g| g.by_key.as_ref().and_then(|m| m.get(&key).copied()));
+}
+
+pub(crate) fn wait_if_pending_image(image_raw: u64) {
+    if image_raw != 0 {
+        wait_pending(|g| g.by_image.as_ref().and_then(|m| m.get(&image_raw).copied()));
+    }
+}
+
+pub(crate) struct BatchScope(bool);
+
+impl BatchScope {
+    pub(crate) fn begin() -> Self { victory_vulkan::detile::begin_batch(); Self(true) }
+    pub(crate) fn finish(mut self, device: Option<&victory_vulkan::device::Device>) -> Result<(), Vec<usize>> {
+        self.0 = false;
+        let res = match device {
+            Some(dev) => victory_vulkan::detile::end_batch(dev),
+            None => { victory_vulkan::detile::abort_batch(); Ok(()) }
+        };
+        let cleared = clear_thread_pending(std::thread::current().id());
+        if res.is_ok() { Ok(()) } else { Err(cleared) }
+    }
+}
+
+impl Drop for BatchScope {
+    fn drop(&mut self) {
+        if self.0 { victory_vulkan::detile::abort_batch(); clear_thread_pending(std::thread::current().id()); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    #[test]
+    fn wait_pending_breaks_cross_thread_ab_ba_cycle() {
+        let _serial = crate::test_serial::lock();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let b1 = Arc::clone(&barrier);
+        let tx1 = done_tx.clone();
+        let t1 = std::thread::spawn(move || {
+            mark_pending_owner(0xA000, 0x1001);
+            b1.wait();
+            // Wait on thread 2's key while holding key 0xA000 / image 0x1001 pending.
+            wait_if_pending_owner(0xB000);
+            unmark_pending_owner(0xA000, 0x1001);
+            let _ = tx1.send(1);
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let tx2 = done_tx;
+        let t2 = std::thread::spawn(move || {
+            mark_pending_owner(0xB000, 0x2002);
+            b2.wait();
+            // Wait on thread 1's image while holding key 0xB000 / image 0x2002 pending.
+            wait_if_pending_image(0x1001);
+            unmark_pending_owner(0xB000, 0x2002);
+            let _ = tx2.send(2);
+        });
+
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("cross-thread wait_pending deadlocked in AB-BA cycle");
+        }
+        t1.join().expect("thread 1 panicked");
+        t2.join().expect("thread 2 panicked");
+        assert_eq!(PENDING_COUNT.load(Acquire), 0);
+    }
+
+    /// A thread that needs a pending texture asks its owner to flush; the owner, mid-batch,
+    /// sees the request after its next texture, submits (`clear_thread_pending`) and the waiter
+    /// goes on, long before the owner's batch would have ended. Without a request nothing flushes.
+    #[test]
+    fn a_waiter_asks_the_owner_to_flush_and_the_owner_answers_after_its_next_texture() {
+        let _serial = crate::test_serial::lock();
+        assert!(ask_enabled(), "VICTORY_PENDING_ASK is on unless set to 0");
+        let (owner_ready_tx, owner_ready_rx) = std::sync::mpsc::channel::<()>();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            mark_pending_owner(0xC000, 0x3003);
+            assert!(!take_flush_request(), "nobody asked yet");
+            owner_ready_tx.send(()).unwrap();
+            // The "rest of the batch": texture after texture until the flush request shows.
+            let began = std::time::Instant::now();
+            while !take_flush_request() {
+                assert!(began.elapsed() < Duration::from_secs(10), "the waiter never asked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            asked_tx.send(()).unwrap();
+            // What `flush_batch_and_clear` does once the batch is submitted.
+            clear_thread_pending(std::thread::current().id());
+        });
+        owner_ready_rx.recv().unwrap();
+        let waiter = std::thread::spawn(move || {
+            wait_if_pending_owner(0xC000);
+            woke_tx.send(()).unwrap();
+        });
+        asked_rx.recv_timeout(Duration::from_secs(10)).expect("the owner saw no request");
+        woke_rx.recv_timeout(Duration::from_secs(10)).expect("the waiter slept on after the flush");
+        owner.join().unwrap();
+        waiter.join().unwrap();
+        assert_eq!(PENDING_COUNT.load(Acquire), 0);
+        assert_eq!(ASKED_COUNT.load(Acquire), 0, "a served ask is forgotten");
+        assert!(!take_flush_request());
+    }
+
+    /// An ask whose owner finished by itself is dropped, so the next batch of that thread is not
+    /// cut short for nothing.
+    #[test]
+    fn an_ask_of_an_owner_that_ended_its_batch_alone_is_forgotten() {
+        let _serial = crate::test_serial::lock();
+        mark_pending_owner(0xD000, 0x4004);
+        {
+            let mut g = PENDING.lock();
+            g.asked.get_or_insert_with(Default::default).insert(std::thread::current().id());
+            ASKED_COUNT.store(1, Release);
+        }
+        unmark_pending_owner(0xD000, 0x4004);
+        assert_eq!(ASKED_COUNT.load(Acquire), 0);
+        assert!(!take_flush_request());
+        mark_pending_owner(0xD000, 0x4004);
+        assert!(!take_flush_request(), "the stale ask must not flush the next batch");
+        unmark_pending_owner(0xD000, 0x4004);
+    }
+}

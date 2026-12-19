@@ -1,5 +1,3 @@
-use std::sync::{Arc, Barrier};
-use std::time::Duration;
 
 use victory_formats::block_view::BlockView;
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
@@ -84,42 +82,4 @@ fn expanded_uncompressed_and_scattered_push_params_match_layout() {
         assert_eq!(scat.first_offset, 0x400);
         assert_eq!(scat.flags & FLAG_LINEAR, u32::from(swizzle == Swizzle::LINEAR));
     }
-}
-
-#[test]
-fn wait_pending_breaks_cross_thread_ab_ba_cycle() {
-    let _serial = crate::test_serial::lock();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let barrier = Arc::new(Barrier::new(2));
-
-    let b1 = Arc::clone(&barrier);
-    let tx1 = done_tx.clone();
-    let t1 = std::thread::spawn(move || {
-        mark_pending_owner(0xA000, 0x1001);
-        b1.wait();
-        // Wait on thread 2's key while holding key 0xA000 / image 0x1001 pending.
-        wait_if_pending_owner(0xB000);
-        unmark_pending_owner(0xA000, 0x1001);
-        let _ = tx1.send(1);
-    });
-
-    let b2 = Arc::clone(&barrier);
-    let tx2 = done_tx;
-    let t2 = std::thread::spawn(move || {
-        mark_pending_owner(0xB000, 0x2002);
-        b2.wait();
-        // Wait on thread 1's image while holding key 0xB000 / image 0x2002 pending.
-        wait_if_pending_image(0x1001);
-        unmark_pending_owner(0xB000, 0x2002);
-        let _ = tx2.send(2);
-    });
-
-    for _ in 0..2 {
-        done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("cross-thread wait_pending deadlocked in AB-BA cycle");
-    }
-    t1.join().expect("thread 1 panicked");
-    t2.join().expect("thread 2 panicked");
-    assert_eq!(PENDING_COUNT.load(Acquire), 0);
 }
