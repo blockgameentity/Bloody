@@ -128,6 +128,13 @@ impl crate::remap::Unlist for Arc<Chunk> {
 pub(super) fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
     #[cfg(unix)]
     {
+        if len <= super::vram_hole_scan::PROBE_MAX && super::vram_hole_scan::enabled() {
+            // SAFETY: plain `lseek` on our own descriptor. Page by page: `SEEK_HOLE` walks the whole
+            // populated run after `data`, ~8.5 ms a GiB (`vram_hole_scan`).
+            return super::vram_hole_scan::probe_ranges(start, len, |at| unsafe {
+                libc::lseek(fd, at as i64, libc::SEEK_DATA)
+            });
+        }
         let end = start + len;
         let mut out = Vec::new();
         let mut at = start;

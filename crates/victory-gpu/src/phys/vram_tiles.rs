@@ -21,6 +21,8 @@ mod batch;
 mod evict;
 #[path = "vram_tiles_fast.rs"]
 mod fast;
+#[path = "vram_tiles_upload.rs"]
+mod upload;
 #[path = "vram_tiles_pin.rs"]
 mod pin;
 #[path = "vram_tiles_punch.rs"]

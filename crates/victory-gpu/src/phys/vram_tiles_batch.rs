@@ -15,7 +15,7 @@ use super::super::vram_host::data_ranges;
 use super::finish::{Made, finish_batch};
 use super::phase;
 use super::pipe;
-use super::{MAKE, MAX_ENSURE_SPAN, REG, TileState, fast, publish, slab_pool, win_info};
+use super::{MAKE, MAX_ENSURE_SPAN, REG, TileState, fast, publish, slab_pool, upload, win_info};
 use crate::devmem::backing::Held;
 
 #[path = "vram_tiles_alias.rs"]
@@ -435,7 +435,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         // Pipelined: submit the copies to the tile-copy queue and go on; `vram-finish` binds the tiles
         // once the fence signalled (`vram_tiles_pipe`). The bytes are in staging before this returns.
         let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
-        let sent = fast::upload_and_init_batch_with(device, pool, fd_raw, &items, |dev, uploads| {
+        let sent = upload::upload_and_init_batch_with(device, pool, fd_raw, &items, |dev, uploads| {
             pool.submit_tiles_async(dev, uploads)
         });
         upload_span.end(&phase::UPLOAD_WALL, &phase::UPLOAD_CPU);
@@ -455,7 +455,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     }
     let (uploaded, copied_bytes) = if fast {
         let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
-        match fast::upload_and_init_batch(device, pool, fd_raw, &items) {
+        match upload::upload_and_init_batch(device, pool, fd_raw, &items) {
             Some(bytes) => (true, bytes),
             None => (false, 0),
         }
