@@ -298,6 +298,17 @@ pub(crate) fn report(title: &str, fmt: Fmt, bytes: &[u8], w: usize, h: usize, ce
     out
 }
 
+/// The index line `  content ...` of a snapshot: an input that is entirely zero (an empty G-buffer, a
+/// cleared target) is named `EMPTY` where the reader looks first.
+pub(super) fn content_line(bytes: &[u8]) -> String {
+    let nz = bytes.iter().filter(|b| **b != 0).count();
+    if nz == 0 {
+        format!("  content EMPTY: all {} bytes are zero\n", bytes.len())
+    } else {
+        format!("  content non-zero bytes {nz} of {}\n", bytes.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +363,13 @@ mod tests {
         assert!(r.contains("  0: 3 4"), "{r}");
         assert!(r.contains("  0: 2 4"), "{r}");
         assert!(r.contains("  0: 2/4 0/4"), "{r}");
+    }
+
+    #[test]
+    fn an_all_zero_snapshot_is_named_empty_in_the_index() {
+        assert_eq!(content_line(&[0; 16]), "  content EMPTY: all 16 bytes are zero\n");
+        assert_eq!(content_line(&[0, 0, 7, 0]), "  content non-zero bytes 1 of 4\n");
+        assert!(content_line(&[]).contains("EMPTY"));
     }
 
     #[test]
