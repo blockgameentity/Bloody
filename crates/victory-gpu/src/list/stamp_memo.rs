@@ -581,5 +581,9 @@ mod prefetch_bench;
 mod readdress_tests;
 
 #[cfg(test)]
+#[path = "table_slot_bench.rs"]
+mod slot_bench;
+
+#[cfg(test)]
 #[path = "stamp_memo_shared_tests.rs"]
 mod shared_tests;
