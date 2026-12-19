@@ -8,11 +8,23 @@ pub(super) fn contiguous(
     all: &RangeMap<u64, (u64, u64, u64)>,
     tiles: Option<&TileMap>,
 ) -> Option<u64> {
+    contiguous_capped(address, all, tiles).0
+}
+
+/// [`contiguous`], and whether the walk used all of its segments (a run that may go on: its answer says nothing of
+/// the room from a later address).
+pub(super) fn contiguous_capped(
+    address: u64,
+    all: &RangeMap<u64, (u64, u64, u64)>,
+    tiles: Option<&TileMap>,
+) -> (Option<u64>, bool) {
     let mut at = address;
+    let mut steps = 0;
     let mut dev_at: Option<u64> = None;
     let mut prev_buf: Option<u64> = None;
     let mut seen_any = false;
     for _ in 0..256 {
+        steps += 1;
         if let Some(map) = tiles
             && let Some(tile_room) = map.device_room(at)
             && let Some(tile_dev) = map.device_address(at)
@@ -57,7 +69,7 @@ pub(super) fn contiguous(
         }
         break;
     }
-    seen_any.then(|| at - address)
+    (seen_any.then(|| at - address), steps == 256)
 }
 
 /// `VICTORY_ROOM_JOIN=0`: only windows of one buffer join (the old rule). Default: windows of

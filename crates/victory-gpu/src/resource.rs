@@ -304,6 +304,8 @@ mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
 mod room;
+#[path = "resource/room_cache.rs"]
+mod room_cache;
 #[path = "resource/span_fail.rs"]
 mod span_fail;
 #[path = "resource/span_pool.rs"]
@@ -312,7 +314,7 @@ mod span_pool;
 mod stamp_fill;
 #[path = "resource/stamp_fill_window.rs"]
 mod stamp_fill_window;
-pub(crate) use import_cache::{root_device_address, tables_generation};
+pub(crate) use import_cache::{covered_device_address, root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     let dev = match crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
@@ -1428,6 +1430,11 @@ pub(crate) fn device_room(address: u64) -> Option<u64> {
 /// chosen by `stamp_device_address`. Under `GPU_WRITTEN=0`, promoted tiles are read-only
 /// copies of host RAM, so a host-import view is not truncated at an interior promoted tile.
 pub(crate) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
+    room_cache::device_room_for(address, dev_addr)
+}
+
+/// [`device_room_for`] from the tables.
+fn device_room_for_tables(address: u64, dev_addr: u64) -> Option<u64> {
     if let Some((range, _)) = MIRRORS.read().get_key_value(&address) {
         return Some(range.end - address);
     }
