@@ -52,6 +52,9 @@ static ASYNC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static ASYNC_MAX_UNISSUED: AtomicU64 = AtomicU64::new(0);
 static ASYNC_MAX_WEIGHT: AtomicU64 = AtomicU64::new(0);
 static ASYNC_RUNS: AtomicU64 = AtomicU64::new(0);
+static LABEL_POINTS: AtomicU64 = AtomicU64::new(0);
+static LABEL_RELEASED: AtomicU64 = AtomicU64::new(0);
+static LABEL_JOINED: AtomicU64 = AtomicU64::new(0);
 static STATS: Mutex<Stats> = Mutex::new(Stats {
     signals: 0,
     waits: 0,
@@ -82,6 +85,8 @@ pub struct Live<P: Send + 'static> {
     /// Signalled when a submission was issued: an async admission waits on it.
     space: Condvar,
     holds: bool,
+    /// `VICTORY_LABEL_POINTS` (see `model::labels`).
+    precise: bool,
     issue: fn(Ticket<P>),
     tell: fn(FenceId, u64, Point),
     started: std::sync::Once,
@@ -90,11 +95,12 @@ pub struct Live<P: Send + 'static> {
 impl<P: Send + 'static> Live<P> {
     pub fn new(holds: bool, issue: fn(Ticket<P>), tell: fn(FenceId, u64, Point)) -> Self {
         Live {
-            state: Mutex::new(State { model: Model::new(), since: HashMap::new() }),
+            state: Mutex::new(State { model: { let mut m = Model::new(); m.set_precise(label_points_on()); m }, since: HashMap::new() }),
             wake: Condvar::new(),
             drained: Condvar::new(),
             space: Condvar::new(),
             holds,
+            precise: label_points_on(),
             issue,
             tell,
             started: std::sync::Once::new(),
@@ -105,6 +111,27 @@ impl<P: Send + 'static> Live<P> {
     pub fn holds(&self) -> bool {
         self.holds
     }
+
+    /// Whether value waits follow label points (`VICTORY_LABEL_POINTS=1`).
+    pub fn precise(&self) -> bool {
+        self.precise
+    }
+
+    /// The submission that wrote label `fence := value` was issued at `point` (`VICTORY_LABEL_POINTS`):
+    /// holds the write meets end carrying it, later waits on the label join it.
+    pub fn label_issued(&'static self, fence: FenceId, value: u64, point: Point) {
+        if !self.precise {
+            return;
+        }
+        let mut st = self.state.lock();
+        let released = st.model.label_issued(fence, value, point);
+        LABEL_POINTS.fetch_add(1, Relaxed);
+        LABEL_RELEASED.fetch_add(released, Relaxed);
+        if released > 0 {
+            self.kick(&st);
+        }
+    }
+
 
     fn publish(&self, st: &MutexGuard<'_, State<P>>) {
         HOLDING.store(st.model.holds().len() as u64, Relaxed);
@@ -394,6 +421,9 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("async_max_unissued", ASYNC_MAX_UNISSUED.load(Relaxed)),
         ("async_max_unissued_slices", ASYNC_MAX_WEIGHT.load(Relaxed)),
         ("async_runs", ASYNC_RUNS.load(Relaxed)),
+        ("label_points", LABEL_POINTS.load(Relaxed)),
+        ("label_released", LABEL_RELEASED.load(Relaxed)),
+        ("label_joined", LABEL_JOINED.load(Relaxed)),
     ]
 }
 
@@ -527,4 +557,23 @@ impl<P: Send + 'static> Live<P> {
         let mut st = self.state.lock();
         st.model.merge_tail(queue, lane, false).map(f)
     }
+}
+
+/// `VICTORY_LABEL_POINTS=1` (off): a title value wait follows the point of the write that meets it, not
+/// everything the other lane issued (`model::labels`). Only changes anything with two lanes
+/// (`VICTORY_ASYNC_COMPUTE=1`); a single lane is in order anyway.
+pub fn label_points_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LABEL_POINTS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("VICTORY_LABEL_POINTS=1: value waits follow the point of the label write that meets them");
+        }
+        on
+    })
+}
+
+/// A wait already met on the CPU was joined to its label's point instead of being skipped.
+pub(crate) fn note_label_joined() {
+    LABEL_JOINED.fetch_add(1, Relaxed);
 }

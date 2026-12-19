@@ -161,6 +161,8 @@ pub struct Model<P> {
     /// Weight of each outstanding backlog epoch, and the sums (`async_issue`).
     weights: std::collections::HashMap<u64, u64>,
     unissued: (u64, u64),
+    /// `VICTORY_LABEL_POINTS`: a value wait follows the points of the labels it waits for (see `labels`).
+    precise: bool,
 }
 
 impl<P> Default for Model<P> {
@@ -175,6 +177,7 @@ impl<P> Default for Model<P> {
             stats: Stats::default(),
             weights: Default::default(),
             unissued: (0, 0),
+            precise: false,
         }
     }
 }
@@ -215,7 +218,10 @@ impl<P> Model<P> {
         let mut need = pos[o];
         if value_wait {
             self.stats.value_waits += 1;
-            need = need.max(self.lanes[o].issued);
+            // Without label points the labels it waited for are unknown: follow all the other lane issued.
+            if !self.precise {
+                need = need.max(self.lanes[o].issued);
+            }
         }
         let mut waits = [0, 0];
         if need > self.lanes[lane.index()].after {
@@ -326,7 +332,11 @@ impl<P> Model<P> {
     pub fn cpu_reached(&mut self, fence: FenceId, value: u64) -> u64 {
         let f = self.fences.entry(fence).or_default();
         f.cpu = f.cpu.max(value);
-        let released = self.release_where(|h| h.0 == fence && h.1 <= value, None);
+        let released = if self.precise {
+            self.release_resolved(fence, value)
+        } else {
+            self.release_where(|h| h.0 == fence && h.1 <= value, None)
+        };
         self.stats.resolved_by_cpu += released;
         released
     }
@@ -509,6 +519,7 @@ impl<P> Model<P> {
 }
 
 mod async_issue;
+mod labels;
 pub use async_issue::Callback;
 
 #[cfg(test)]
