@@ -467,6 +467,11 @@ fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>) -> usize {
     done
 }
 
+/// Why the first page of `[start, start + len)` that is not a tile did not promote (`placement` census).
+pub(crate) fn uncovered_reason(start: u64, len: u64) -> &'static str {
+    batch::first_uncovered_reason(start, len).0
+}
+
 /// Inclusive first and last pages for a nonempty host-only range.
 pub(crate) fn host_pages(start: u64, len: u64) -> (u64, u64) {
     debug_assert!(len != 0);

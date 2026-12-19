@@ -74,6 +74,7 @@ pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
 mod taint;
+mod placement;
 mod dispatch_hint;
 mod uav_memory;
 mod devmem;

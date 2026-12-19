@@ -311,8 +311,10 @@ pub(crate) use import_cache::{root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     if let Some(dev_va) = crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
+        crate::placement::note_stamp(true, byte_size);
         return dev_va;
     }
+    crate::placement::note_stamp(false, byte_size);
     import_cache::stamp_device_address(address, byte_size)
 }
 #[cfg(test)]

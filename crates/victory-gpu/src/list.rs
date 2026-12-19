@@ -1014,6 +1014,7 @@ mod record_call {
         }
         super::state::flush_roots(this, false);
         crate::devmem::on_draw(this as usize);
+        crate::placement::on_draw(this as usize);
         record(
             this,
             Command::Draw {
@@ -1043,6 +1044,7 @@ mod record_call {
         }
         super::state::flush_roots(this, false);
         crate::devmem::on_draw(this as usize);
+        crate::placement::on_draw(this as usize);
         record(
             this,
             Command::DrawIndexed {
@@ -1062,6 +1064,7 @@ mod record_call {
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         crate::indirect_audit::note_compute_dispatch(this as usize);
         crate::devmem::on_dispatch(this as usize, true);
+        crate::placement::on_dispatch(this as usize);
         crate::taint::on_dispatch(this as usize);
         crate::skin_alloc::on_dispatch(this as usize);
         super::state::flush_roots(this, true);
@@ -1406,6 +1409,7 @@ extern "win64" fn execute_indirect(
         if *kind == 2 || *kind == 105 {
             crate::indirect_audit::note_compute_dispatch(this as usize);
             crate::taint::on_dispatch(this as usize);
+            crate::placement::on_dispatch(this as usize);
             crate::skin_alloc::on_dispatch(this as usize);
         } else {
             crate::args_snap::tex_trace::draw(this);
