@@ -5,13 +5,12 @@ use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use victory_devmem::GRANULE;
 use victory_devmem::park::Fault;
-use victory_devmem::vram::Mover as _;
 use victory_devmem::vram_tiles::PageKey;
 use victory_vulkan::sparse_window::slabs::TILE_SIZE;
 
 use super::super::vram::config;
 use super::super::vram_fault::{place_of, stack_frames, thread_name};
-use super::super::vram_host::{Mover, forget, is_hole, reprotect_read};
+use super::super::vram_host::{forget, is_hole, reprotect_read};
 use super::super::vram_sparse::unbind_mark;
 use super::demote::{DemotePolicy, demote_key, demote_keys_batch};
 use super::readback::{self, readback_tiles_to_fd, write_back};
@@ -171,6 +170,18 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
     }
 }
 
+/// Waits for the GPU work that may have written the tiles of `items` (`vram_tiles_wait`; a key no longer in
+/// the book waits for everything issued since its tile was made).
+pub(super) fn wait_for_tiles(items: &[(PageKey, &Arc<TileState>)]) {
+    use super::super::vram_tiles_wait::{Tile, wait_tiles};
+    let owned: Vec<(super::super::vram_tiles_wait::Lanes, Vec<u64>)> = {
+        let reg = REG.lock();
+        items.iter().map(|(k, t)| (t.born, reg.get(*k).map(|e| e.aliases.iter().copied().collect()).unwrap_or_default())).collect()
+    };
+    let tiles: Vec<Tile<'_>> = owned.iter().map(|(born, vas)| Tile { born: *born, vas }).collect();
+    wait_tiles(&tiles);
+}
+
 /// Snapshots a `PROT_NONE` tile back to host memfd and downgrades all live views to `PROT_READ`
 /// so future CPU reads succeed without trapping (keeping the tile in VRAM until CPU write).
 /// Lock order: `tile.gate` -> `REG`.
@@ -181,7 +192,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     }
     let rearms = REG.lock().get(key).map(|e| e.rearms);
     let issued = crate::devmem::issued();
-    Mover.wait_gpu();
+    wait_for_tiles(&[(key, tile)]);
     let written = readback_tile_to_fd(key, tile)?;
     READBACK_BYTES.fetch_add(written, Relaxed);
     tile.punched.store(false, SeqCst);
@@ -239,7 +250,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     // each per tile: a texture made from tiled memory took ~14 s per heap publish
     // (`w36-tiles7`: heap-scan threads in `sampled::make` -> here, one tile at a time).
     let issued = crate::devmem::issued();
-    Mover.wait_gpu();
+    wait_for_tiles(&keys.iter().map(|(k, t, _)| (*k, t)).collect::<Vec<_>>());
     let read = if readback::batching() { read_tiles_batched(keys) } else { read_tiles_each(keys) };
     let mut reg = REG.lock();
     let mut vas = Vec::new();

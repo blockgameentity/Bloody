@@ -332,7 +332,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 punched: AtomicBool::new(false),
                 gate: Mutex::new(()),
                 snapshot_started: AtomicBool::new(false),
-                guest_snapshots: std::sync::atomic::AtomicU32::new(0),
+                guest_snapshots: std::sync::atomic::AtomicU32::new(0), born: crate::devmem::issued(),
             });
             let added = reg.insert_tile(cand.key, tile.clone(), &cand.alias_vas, cand.prot_none);
             reg.set_pending(cand.key, true);

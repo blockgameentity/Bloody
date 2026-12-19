@@ -1,0 +1,364 @@
+//! What a tile's demotion or snapshot waits for (`VICTORY_VRAM_TILES_WAIT_EXACT`).
+//!
+//! A readback of a tile's VRAM must see every GPU write issued before it. `Mover::wait_gpu` made that
+//! sure by waiting for the newest submission of *both* lanes, so a tile read on the title's submitting
+//! thread (or the fault service) stalled until the whole GPU had drained (w92: `t.timeline_wait.devmem-svc`
+//! 16,360 waits, 33.3 s). A reader needs no wait here: the sparse window orders rebinds and unbinds after
+//! the submissions that can still read a page (`vram_sparse::register_order`, `unbind_mark`). Only
+//! writers matter, and only those that can name *this* tile.
+//!
+//! Modes (`VICTORY_VRAM_TILES_WAIT_EXACT`):
+//! - `0`: the old full wait.
+//! - `1` (default, **sound**): a submission issued before the tile was made (`TileState::born`, the
+//!   newest issued value of each lane at that moment) cannot hold the tile's sparse address, so a lane
+//!   with nothing issued since is not waited for.
+//! - `2` (opt-in): additionally waits only for the in-flight submissions whose *declared* writes overlap
+//!   the tile (per-use ranges recorded by the lists, `record_list`; carried to the value by
+//!   [`carry`] and [`on_issued`]). An undeclared writer is missed, so this is an assumption about the
+//!   write declarations (compute roots, copy destinations, indirect arguments, deferred writes), not a
+//!   proof; a tile overlapped by a UAV *view* anywhere (`note_view`, persistent through heaps) and
+//!   any submission with no declaration (`Writes::Opaque`) fall back to mode 1 / the newest value.
+//! - `check`: plans like `2`, counts what it would have saved, and still waits for everything.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use victory_devmem::GRANULE;
+
+/// Timeline values per lane: `[graphics, compute]`.
+pub(crate) type Lanes = [u64; 2];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    Off,
+    Bound,
+    Ledger,
+    Check,
+}
+
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| mode_for(std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref()))
+}
+
+fn mode_for(v: Option<&str>) -> Mode {
+    match v {
+        Some("0" | "off") => Mode::Off,
+        Some("2") => Mode::Ledger,
+        Some("check") => Mode::Check,
+        _ => Mode::Bound,
+    }
+}
+
+/// Whether lists must report their writes and submissions carry them.
+pub(crate) fn ledger_on() -> bool {
+    matches!(mode(), Mode::Ledger | Mode::Check)
+}
+
+/// The writes of one submission: ranges of title addresses (sorted, merged), or unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Writes {
+    Opaque,
+    Ranges(Vec<(u64, u64)>),
+}
+
+impl Writes {
+    pub(crate) fn of(mut ranges: Vec<(u64, u64)>) -> Writes {
+        ranges.retain(|r| r.1 != 0);
+        ranges.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (s, l) in ranges {
+            match out.last_mut() {
+                Some(last) if s <= last.0 + last.1 => last.1 = last.1.max(s + l - last.0),
+                _ => out.push((s, l)),
+            }
+        }
+        Writes::Ranges(out)
+    }
+
+    /// Whether a write may land in `va .. va + GRANULE`.
+    fn hits(&self, va: u64) -> bool {
+        match self {
+            Writes::Opaque => true,
+            Writes::Ranges(r) => {
+                let end = va + GRANULE;
+                let i = r.partition_point(|&(s, l)| s + l <= va);
+                r.get(i).is_some_and(|&(s, _)| s < end)
+            }
+        }
+    }
+}
+
+struct Batch {
+    lane: usize,
+    value: u64,
+    writes: Writes,
+}
+
+/// Most UAV-view ranges kept before every tile counts as viewed.
+const VIEWS_MOST: usize = 8192;
+
+/// The in-flight submissions with their declared writes, and the ranges any UAV view named.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    batches: VecDeque<Batch>,
+    views: BTreeMap<u64, u64>,
+    all_views: bool,
+}
+
+/// What a tile needs: the newest value of each lane that may have written it.
+pub(crate) struct Target {
+    pub lanes: Lanes,
+    /// Planned from declared writes (mode 2); else only the `born` bound.
+    pub tracked: bool,
+}
+
+impl Ledger {
+    pub(crate) fn on_issued(&mut self, lane: usize, value: u64, writes: Writes) {
+        self.batches.push_back(Batch { lane, value, writes });
+    }
+
+    /// Submissions the GPU finished are no writers in flight any more.
+    pub(crate) fn prune(&mut self, completed: Lanes) {
+        self.batches.retain(|b| b.value > completed[b.lane]);
+    }
+
+    pub(crate) fn note_view(&mut self, start: u64, len: u64) {
+        if len == 0 || self.all_views {
+            return;
+        }
+        let (mut s, mut e) = (start, start.saturating_add(len));
+        // Merge with whatever it touches.
+        let touching: Vec<u64> = self.views.range(..=e).rev().take_while(|&(_, &ve)| ve >= s).map(|(&vs, _)| vs).collect();
+        for vs in touching {
+            let ve = self.views.remove(&vs).unwrap_or(vs);
+            s = s.min(vs);
+            e = e.max(ve);
+        }
+        self.views.insert(s, e);
+        if self.views.len() > VIEWS_MOST {
+            self.all_views = true;
+            self.views.clear();
+        }
+    }
+
+    fn viewed(&self, va: u64) -> bool {
+        self.all_views
+            || self.views.range(..va + GRANULE).next_back().is_some_and(|(_, &e)| e > va)
+    }
+
+    /// The wait one tile (its alias granules `vas`) needs, never later than `issued` and never for
+    /// a value at or before `born` or `completed`.
+    pub(crate) fn target(&self, ledger: bool, born: Lanes, vas: &[u64], issued: Lanes, completed: Lanes) -> Target {
+        let bound = [0, 1].map(|l| if issued[l] > born[l] { issued[l] } else { 0 });
+        if !ledger || vas.is_empty() || vas.iter().any(|&va| self.viewed(va)) {
+            return Target { lanes: bound, tracked: false };
+        }
+        let mut lanes = [0u64; 2];
+        for b in &self.batches {
+            let l = b.lane;
+            if b.value <= born[l] || b.value <= completed[l] || b.value > issued[l] || b.value <= lanes[l] {
+                continue;
+            }
+            if vas.iter().any(|&va| b.writes.hits(va)) {
+                lanes[l] = b.value;
+            }
+        }
+        Target { lanes, tracked: true }
+    }
+}
+
+static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+
+fn with<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
+    f(LEDGER.lock().get_or_insert_with(Ledger::default))
+}
+
+/// Declared writes of a list so far (`Opaque` once it declared more than [`LIST_MOST`] ranges).
+const LIST_MOST: usize = 1 << 15;
+
+#[derive(Default)]
+struct ListWrites {
+    ranges: Vec<(u64, u64)>,
+    opaque: bool,
+}
+
+static LISTS: Mutex<Option<FxHashMap<usize, ListWrites>>> = Mutex::new(None);
+
+/// A list recorded writes to these title ranges (a dispatch's UAVs, a copy destination, indirect
+/// arguments, a deferred write). Kept until the list resets: a bundle submitted twice carries them twice.
+pub(crate) fn record_list(list: usize, ranges: &[(u64, u64)]) {
+    if !ledger_on() || ranges.is_empty() {
+        return;
+    }
+    let mut g = LISTS.lock();
+    let w = g.get_or_insert_with(FxHashMap::default).entry(list).or_default();
+    if w.opaque {
+        return;
+    }
+    for &r in ranges {
+        if r.1 != 0 && w.ranges.last() != Some(&r) {
+            w.ranges.push(r);
+        }
+    }
+    if w.ranges.len() > LIST_MOST {
+        w.ranges = Vec::new();
+        w.opaque = true;
+    }
+}
+
+/// The list was reset: its declarations go with the recording.
+pub(crate) fn forget_list(list: usize) {
+    if ledger_on()
+        && let Some(m) = LISTS.lock().as_mut()
+    {
+        m.remove(&list);
+    }
+}
+
+/// The writes of a submission of `lists`, at its call. `None` when the ledger is off.
+pub(crate) fn of_lists(lists: impl Iterator<Item = usize>) -> Option<Writes> {
+    if !ledger_on() {
+        return None;
+    }
+    let mut all = Vec::new();
+    let g = LISTS.lock();
+    if let Some(m) = g.as_ref() {
+        for l in lists {
+            if let Some(w) = m.get(&l) {
+                if w.opaque {
+                    return Some(Writes::Opaque);
+                }
+                all.extend_from_slice(&w.ranges);
+            }
+        }
+    }
+    Some(Writes::of(all))
+}
+
+/// A UAV view over title memory exists (persistent: any later submission may write through it).
+pub(crate) fn note_view(start: u64, len: u64) {
+    if ledger_on() {
+        with(|l| l.note_view(start, len));
+    }
+}
+
+thread_local! {
+    static CARRY: RefCell<Option<Writes>> = const { RefCell::new(None) };
+}
+
+/// Around one submission's execution: what it writes, for [`on_issued`] on this thread. `None` clears.
+pub(crate) fn carry(w: Option<Writes>) {
+    if ledger_on() {
+        CARRY.with(|c| *c.borrow_mut() = w);
+    }
+}
+
+/// A ring submission got `value` on a lane (called before the lane's issued value moves).
+pub(crate) fn on_issued(compute: bool, value: u64) {
+    if !ledger_on() {
+        return;
+    }
+    let writes = CARRY.with(|c| c.borrow().clone()).unwrap_or(Writes::Opaque);
+    with(|l| l.on_issued(usize::from(compute), value, writes));
+}
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static UNTRACKED: AtomicU64 = AtomicU64::new(0);
+static CUT: AtomicU64 = AtomicU64::new(0);
+static NOTHING: AtomicU64 = AtomicU64::new(0);
+static DRAINED: AtomicU64 = AtomicU64::new(0);
+static LAG_FULL: AtomicU64 = AtomicU64::new(0);
+static LAG_EXACT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
+    for (n, v) in [
+        ("calls", &CALLS),
+        ("untracked", &UNTRACKED),
+        ("cut", &CUT),
+        ("nothing_to_wait", &NOTHING),
+        ("already_complete", &DRAINED),
+        ("lag_full", &LAG_FULL),
+        ("lag_exact", &LAG_EXACT),
+    ] {
+        out.push((format!("tiles_wait.{n}"), v.load(Relaxed)));
+    }
+}
+
+/// One tile of a wait: its `born` mark and its alias granules.
+pub(crate) struct Tile<'a> {
+    pub born: Lanes,
+    pub vas: &'a [u64],
+}
+
+/// The wait for `tiles` (their newest possible writers, per lane the maximum).
+pub(crate) fn plan(tiles: &[Tile<'_>], issued: Lanes, completed: Lanes, mode: Mode) -> (Lanes, bool) {
+    let ledger = matches!(mode, Mode::Ledger | Mode::Check);
+    let mut lanes = [0u64; 2];
+    let mut all_tracked = true;
+    let mut guard = LEDGER.lock();
+    let led = guard.get_or_insert_with(Ledger::default);
+    if ledger {
+        led.prune(completed);
+    }
+    for t in tiles {
+        let tg = led.target(ledger, t.born, t.vas, issued, completed);
+        all_tracked &= tg.tracked;
+        for l in 0..2 {
+            lanes[l] = lanes[l].max(tg.lanes[l]);
+        }
+    }
+    (lanes, all_tracked)
+}
+
+fn lag(t: Lanes, completed: Lanes) -> u64 {
+    (0..2).map(|l| t[l].saturating_sub(completed[l])).sum()
+}
+
+fn completed_now() -> Lanes {
+    use crate::record::QueueLane;
+    let at = |lane| crate::record::shared().and_then(|q| q.completed_for(lane)).unwrap_or(u64::MAX);
+    [at(QueueLane::Graphics), at(QueueLane::Compute)]
+}
+
+fn wait_lanes(t: Lanes) {
+    use crate::record::QueueLane;
+    if let Some(q) = crate::record::shared() {
+        q.wait_lane_value(QueueLane::Graphics, t[0]);
+        q.wait_lane_value(QueueLane::Compute, t[1]);
+    }
+}
+
+/// Waits until the GPU has finished every submission that may have written one of `tiles`.
+pub(crate) fn wait_tiles(tiles: &[Tile<'_>]) {
+    use victory_devmem::vram::Mover as _;
+    let mode = mode();
+    if mode == Mode::Off || tiles.is_empty() {
+        super::vram_host::Mover.wait_gpu();
+        return;
+    }
+    let issued = crate::devmem::issued();
+    let completed = completed_now();
+    let (lanes, tracked) = plan(tiles, issued, completed, mode);
+    CALLS.fetch_add(1, Relaxed);
+    LAG_FULL.fetch_add(lag(issued, completed), Relaxed);
+    LAG_EXACT.fetch_add(lag(lanes, completed), Relaxed);
+    UNTRACKED.fetch_add(u64::from(!tracked), Relaxed);
+    if lag(issued, completed) == 0 {
+        DRAINED.fetch_add(1, Relaxed);
+    } else if lag(lanes, completed) == 0 {
+        NOTHING.fetch_add(1, Relaxed);
+    }
+    if (0..2).any(|l| lanes[l] < issued[l]) {
+        CUT.fetch_add(1, Relaxed);
+    }
+    wait_lanes(if mode == Mode::Check { issued } else { lanes });
+}
+
+#[cfg(test)]
+#[path = "vram_tiles_wait_tests.rs"]
+mod tests;

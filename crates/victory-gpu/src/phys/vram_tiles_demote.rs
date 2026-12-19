@@ -15,12 +15,11 @@ use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::{PageKey, TileEntry};
 use victory_vulkan::sparse_window::slabs::READBACK_BATCH;
 
-use super::super::vram_host::{Mover, unprotect};
+use super::super::vram_host::{unprotect};
 use super::super::vram_sparse::unbind_mark;
 use super::readback::{self, readback_tiles_to_fd};
 use super::sync::readback_tile_to_fd;
 use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, publish};
-use victory_devmem::vram::Mover as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DemotePolicy {
@@ -117,8 +116,8 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         }
         if !restored && must_readback(policy, &tile, e) {
             drop(reg);
-            if !batch.waited {
-                Mover.wait_gpu();
+            if !batch.waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
+                super::sync::wait_for_tiles(&[(key, &tile)]);
                 batch.waited = true;
             }
             match readback_tile_to_fd(key, &tile) {
@@ -220,8 +219,9 @@ fn demote_group(
     }
     let mut read_ok = vec![false; live.len()];
     if !read_idx.is_empty() {
-        if !*waited {
-            Mover.wait_gpu();
+        if !*waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
+            let wait: Vec<(PageKey, &Arc<TileState>)> = read_idx.iter().map(|&i| (live[i].0, live[i].1)).collect();
+            super::sync::wait_for_tiles(&wait);
             *waited = true;
         }
         let items: Vec<(PageKey, &TileState)> = read_idx.iter().map(|&i| (live[i].0, &**live[i].1)).collect();

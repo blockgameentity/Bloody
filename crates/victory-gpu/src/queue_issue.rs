@@ -36,6 +36,8 @@ pub(crate) struct Pending {
     pub writes: Vec<(u64, crate::queue::Written, usize)>,
     /// What its lists do with the ped skinning output (`crate::skin_order`, diagnostics).
     pub skin: Vec<crate::skin_order::Event>,
+    /// Title ranges its lists declared writing, for the tile waits (`None`: unknown, `vram_tiles_wait`).
+    pub tile_writes: Option<crate::phys::vram_tiles_wait::Writes>,
 }
 
 /// The lane of index `l` (0 graphics, 1 compute).
@@ -57,7 +59,7 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, writes, skin } = payload;
+    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, writes, skin, tile_writes } = payload;
     let xq = shared.xq();
     let mut streams = crate::args_snap::inject(shared.device(), streams);
     let is_compute = lane == QueueLane::Compute;
@@ -116,7 +118,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let mut issued_at = None;
     let exec_at = std::time::Instant::now();
     let executing = crate::counters::time(crate::counters::Stage::Execute);
+    crate::phys::vram_tiles_wait::carry(tile_writes);
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
+    crate::phys::vram_tiles_wait::carry(None);
     executing.done();
     let exec_us = exec_at.elapsed().as_micros() as u64;
     match executed {

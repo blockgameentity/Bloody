@@ -70,7 +70,7 @@ pub(super) struct TileState {
     pub(super) punched: AtomicBool,
     pub(super) gate: Mutex<()>,
     pub(super) snapshot_started: AtomicBool,
-    pub(super) guest_snapshots: AtomicU32,
+    pub(super) guest_snapshots: AtomicU32, pub(super) born: super::vram_tiles_wait::Lanes,
 }
 
 pub(super) struct TileLease {
@@ -586,7 +586,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.readback_bytes".into(), READBACK_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
-    readback::counts(out);
+    readback::counts(out); super::vram_tiles_wait::counts(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
         out.push(("vram_tiles.slabs_live".into(), slabs as u64));

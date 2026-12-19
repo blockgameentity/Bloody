@@ -324,6 +324,7 @@ pub(crate) mod vram_punch;
 mod vram_ready;
 pub(crate) mod vram_sparse;
 pub(crate) mod vram_tiles;
+pub(crate) mod vram_tiles_wait;
 pub(crate) mod vram_seam;
 pub(crate) mod vram_grow;
 mod prewarm;
