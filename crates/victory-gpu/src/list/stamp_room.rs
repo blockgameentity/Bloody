@@ -75,6 +75,21 @@ pub(super) fn clamp(byte_size: u32, room: Option<u64>) -> (u32, Room) {
     }
 }
 
+/// Counts one checked view, added to the shared row every 256 (every whole stamp of five threads was an atomic add
+/// on one line).
+fn checked() {
+    thread_local! {
+        static HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = HERE.get() + 1;
+    if n < 256 {
+        HERE.set(n);
+    } else {
+        HERE.set(0);
+        CHECKED.fetch_add(u64::from(n), Ordering::Relaxed);
+    }
+}
+
 /// [`clamp`] of the view at title address `host` stamped with `dev_addr` (0: no address, unchanged).
 pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u32 {
     let Some(host) = host else { return byte_size };
@@ -83,7 +98,7 @@ pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    CHECKED.fetch_add(1, Ordering::Relaxed);
+    checked();
     let (len, room) = clamp(byte_size, crate::resource::device_room_for(host, dev_addr));
     match room {
         Room::Fits => {}
