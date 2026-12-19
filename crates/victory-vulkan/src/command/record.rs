@@ -659,6 +659,7 @@ impl CommandBuffer<'_> {
             }
         }
         super::reduce::globals(&mut memory);
+        crate::barrier_census::call(&memory, &images);
         let dependency = vk::DependencyInfo::default()
             .memory_barriers(&memory)
             .image_memory_barriers(&images);

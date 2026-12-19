@@ -16,6 +16,8 @@
 //! The bs3 numbers: `VICTORY_GRAPH_CAPTURE=<frame.vcap> cargo nextest run -p
 //! victory-vulkan frame_graph::capture_tests --run-ignored all --no-capture`.
 
+#[cfg(test)]
+mod barrier_census;
 pub mod analysis;
 pub mod capture_shaders;
 pub mod elide;

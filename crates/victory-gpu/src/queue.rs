@@ -729,6 +729,7 @@ extern "win64" fn present(
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    victory_vulkan::stats::frame_presented();
     crate::present_timeline::presented();
     crate::screen::presented();
     victory_core::frame_clock::note_present();
