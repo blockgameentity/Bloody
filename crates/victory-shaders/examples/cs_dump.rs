@@ -32,7 +32,12 @@ fn main() {
         // shaders` all use (`fast_cache::translate_or_cached` -> `victory_spirv_emit::translate`).
         if std::env::var_os("CS_DUMP_CONTAINER").is_some() {
             match victory_shader::emit::with_program(&hash, || victory_spirv_emit::translate(&bytes)) {
-                Ok(t) => println!("{hash} ok {} (container)", t.spirv.len()),
+                Ok(t) => {
+                    println!("{hash} ok {} (container)", t.spirv.len());
+                    if std::env::var_os("CS_DUMP_LIST").is_none() {
+                        std::fs::write(out.join(format!("{hash}.spv")), &t.spirv).expect("write");
+                    }
+                }
                 Err(e) => eprintln!("{hash}: {e}"),
             }
             return;

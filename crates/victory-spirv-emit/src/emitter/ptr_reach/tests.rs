@@ -423,3 +423,101 @@ fn reach_clamps_a_count_past_the_table() {
     // A count past `MAX_RANGES` is clamped to `MAX_RANGES`: no entry past the table is probed.
     check(false, &[MAX_RANGES as usize], |_| MAX_RANGES + 100);
 }
+
+/// `(name, function control)` of every function of `module`.
+fn function_controls(module: &[u8]) -> Vec<(String, u32)> {
+    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let (mut names, mut funcs) = (BTreeMap::new(), Vec::new());
+    let mut at = 5;
+    while at < w.len() {
+        let (n, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
+        match op {
+            5 => {
+                let s: Vec<u8> = w[at + 2..at + n].iter().flat_map(|x| x.to_le_bytes()).take_while(|&b| b != 0).collect();
+                names.insert(w[at + 1], String::from_utf8_lossy(&s).into_owned());
+            }
+            54 => funcs.push((w[at + 2], w[at + 3])),
+            _ => {}
+        }
+        at += n;
+    }
+    funcs.into_iter().map(|(id, c)| (names.get(&id).cloned().unwrap_or_default(), c)).collect()
+}
+
+fn control_of(module: &[u8], name: &str) -> Option<u32> {
+    function_controls(module).into_iter().find(|(n, _)| n == name).map(|(_, c)| c)
+}
+
+const INLINE: u32 = 1;
+const DONT_INLINE: u32 = 2;
+
+#[test]
+fn reach_split_matches_the_ranges_and_pins_the_search() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_REACH_SPLIT", "1") };
+    check(false, &[1, 2, 3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
+    check(true, &[3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
+    for snapshot in [false, true] {
+        let (module, _) = build(snapshot);
+        // The module is small: `auto` inlines every helper but the pinned search, which is still called.
+        assert_eq!(control_of(&module, "ptr_check_reach_search"), Some(DONT_INLINE), "snapshot={snapshot}");
+        assert_eq!(control_of(&module, "ptr_check_reach"), Some(INLINE), "snapshot={snapshot}");
+    }
+}
+
+#[test]
+fn reach_split_clamps_a_count_past_the_table() {
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_REACH_SPLIT", "1") };
+    check(false, &[MAX_RANGES as usize], |_| MAX_RANGES + 100);
+}
+
+#[test]
+fn reach_split_off_has_no_search_function() {
+    for snapshot in [false, true] {
+        let (module, _) = build(snapshot);
+        assert_eq!(control_of(&module, "ptr_check_reach_search"), None);
+    }
+}
+
+#[test]
+fn reach_fuse_matches_the_ranges_and_inlines_the_reach() {
+    // SAFETY: as above. Above the `auto` cap the helpers keep `DontInline`: the cap forced to zero.
+    unsafe {
+        std::env::set_var("VICTORY_REACH_FUSE", "1");
+        std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0");
+    }
+    check(false, &[1, 2, 3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
+    check(true, &[3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
+    for snapshot in [false, true] {
+        let (module, _) = build(snapshot);
+        assert_eq!(control_of(&module, "ptr_check_reach"), Some(INLINE), "snapshot={snapshot}");
+        let resolve = control_of(&module, "ptr_check_root_reach").or_else(|| control_of(&module, "resolve_table_view_root"));
+        assert_eq!(resolve, Some(DONT_INLINE), "the caller of the reach stays a call: snapshot={snapshot}");
+    }
+}
+
+#[test]
+fn reach_fuse_off_keeps_the_reach_a_call_above_the_cap() {
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0") };
+    for snapshot in [false, true] {
+        let (module, _) = build(snapshot);
+        assert_eq!(control_of(&module, "ptr_check_reach"), Some(DONT_INLINE), "snapshot={snapshot}");
+    }
+}
+
+#[test]
+fn inline_budget_inlines_a_module_the_byte_cap_leaves_a_call() {
+    // The byte cap is zero (every module is "over"); the budget admits this small module.
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0");
+        std::env::set_var("VICTORY_GUARD_INLINE_BUDGET", "50");
+    }
+    for snapshot in [false, true] {
+        let (module, _) = build(snapshot);
+        assert_eq!(control_of(&module, "ptr_check_reach"), Some(INLINE), "snapshot={snapshot}");
+    }
+    check(true, &[3, 9, 64], |n| n as u32);
+}
