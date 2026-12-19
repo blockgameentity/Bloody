@@ -11,16 +11,22 @@
 //!
 //! A window of at most [`PROBE_MAX`] bytes is therefore walked page by page with `SEEK_DATA` alone
 //! (`SEEK_DATA(p) == p` says page `p` is data, in O(1)): 16 probes a 64 KiB tile, ~2 us. Longer windows
-//! (a whole 256 MiB chunk) keep the two-call walk. `VICTORY_HOLE_PROBE=0` = the old walk everywhere.
+//! (a whole 256 MiB chunk) keep the two-call walk.
+//!
+//! **Off by default** (`VICTORY_HOLE_PROBE=1` on), w122: with it on promotion ran 3.5x faster (78k tiles
+//! promoted vs 22k, 39k demoted vs 8.7k) and the CPU texture maker then faulted on promoted pages: 4.5 fps
+//! CPU-bound (`bind_placed`/`texture` 151-186 ms/frame, devmem fault service 43-58 s) against 8.0 fps
+//! GPU-bound with it off. The slow walk had been throttling promotion. Turn it on once promotion skips
+//! memory the CPU reads for textures.
 
 const PAGE: u64 = 4096;
 /// Longest window probed page by page (2,048 probes ~ 0.3 ms).
 pub(super) const PROBE_MAX: u64 = 8 << 20;
 
-/// Whether short windows are probed (default on; `VICTORY_HOLE_PROBE=0` off).
+/// Whether short windows are probed (default off; `VICTORY_HOLE_PROBE=1` on).
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_HOLE_PROBE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_HOLE_PROBE").map_or(false, |v| v.trim() == "1"))
 }
 
 /// The data ranges of `start..start+len` (backing offsets, sorted, disjoint, clipped to the window)
