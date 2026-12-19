@@ -321,3 +321,55 @@ fn g13_tile_copy_reuse() {
     let [cold, reused] = timings.map(|mut v| { v.sort_unstable(); v[2] });
     eprintln!("GATE G13 PASS tile fill + fence median ns/copy fresh={cold} reused={reused}");
 }
+
+/// `TileSlabPool::upload_deltas` on the device: scattered byte segments land exactly, the bytes around
+/// them are untouched (seam pages: `vram_tiles_seam.rs`). Opt-in `VICTORY_GATES=G16`.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn g16_tile_deltas() {
+    use super::slabs::TileSlabPool;
+    if !crate::gates::opted_in("G16") {
+        return;
+    }
+    let Some(device) = crate::device::create(c"tile-deltas", &[]).unwrap() else { return };
+    let pool = TileSlabPool::new(&device);
+    let Ok(tiles) = (0..3).map(|_| pool.alloc_tile(&device, u32::MAX)).collect::<Result<Vec<_>, _>>() else {
+        eprintln!("G16 skipped: no dedicated VRAM type");
+        return;
+    };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut model: Vec<Vec<u8>> = tiles.iter().map(|_| (0..TILE_SIZE).map(|_| next() as u8).collect()).collect();
+    for (t, m) in tiles.iter().zip(&model) {
+        pool.upload_range(&device, t, 0, m).unwrap();
+    }
+    for round in 0..16 {
+        let mut owned: Vec<Vec<(u64, Vec<u8>)>> = vec![Vec::new(); tiles.len()];
+        for (i, segs) in owned.iter_mut().enumerate() {
+            let mut at = (next() % 4096) as usize;
+            while at + 64 < TILE_SIZE as usize && segs.len() < 40 {
+                let n = 1 + (next() % 37) as usize;
+                let bytes: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+                model[i][at..at + n].copy_from_slice(&bytes);
+                segs.push((at as u64, bytes));
+                at += n + 1 + (next() % 3000) as usize;
+            }
+        }
+        let items: Vec<_> = tiles.iter().zip(&owned).map(|(t, s)| (*t, s.iter().map(|(o, b)| (*o, b.as_slice())).collect::<Vec<_>>())).collect();
+        pool.upload_deltas(&device, &items).unwrap();
+        let mut back = vec![0u8; 3 * TILE_SIZE as usize];
+        pool.readback_tiles(&device, &tiles, &mut back).unwrap();
+        for (i, m) in model.iter().enumerate() {
+            assert_eq!(&back[i * TILE_SIZE as usize..(i + 1) * TILE_SIZE as usize], &m[..], "tile {i} round {round}");
+        }
+    }
+    for t in tiles {
+        pool.free_tile(t.slab_id, t.slot_idx);
+    }
+    eprintln!("GATE G16 PASS upload_deltas: 16 rounds x 3 tiles, scattered segments exact, neighbours untouched");
+}

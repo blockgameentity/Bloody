@@ -37,6 +37,10 @@ mod readback;
 mod whole;
 #[path = "vram_tiles_hostbind.rs"]
 mod hostbind;
+#[path = "vram_tiles_seam_model.rs"]
+mod seam_model;
+#[path = "vram_tiles_seam.rs"]
+mod seam;
 #[path = "vram_tiles_stamp.rs"]
 mod stamp;
 #[path = "vram_tiles_walk.rs"]
@@ -495,6 +499,8 @@ pub(crate) fn prepare_cpu_read(start: u64, len: u64) {
 }
 
 pub(crate) fn on_remapped(start: u64, len: u64) { sync::on_remapped(start, len); }
+/// Before a submission is issued: the CPU's writes to seam pages (`VICTORY_VRAM_TILES_SEAM_WT`) go to their tiles.
+pub(crate) fn seam_flush_before_submit() { seam::flush_dirty(); }
 pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) { sync::on_backing_written(backing, offset, len); }
 pub(crate) fn protected(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len) }
 pub(crate) fn owns(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len) }
@@ -524,6 +530,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
     whole::counts(out);
     hostbind::counts(out);
+    seam::counts(out);
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));

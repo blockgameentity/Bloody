@@ -15,6 +15,8 @@ pub(super) fn note() {
 }
 
 pub(crate) fn rearm() {
+    // Seam pages the CPU wrote while the submission just issued was recorded (`vram_tiles_seam.rs`).
+    super::seam::flush_dirty();
     if !EXPOSED.load(Acquire) {
         return;
     }

@@ -31,6 +31,17 @@ impl<T> TileRegistry<T> {
         self.exposed.len()
     }
 
+    /// Marks `key` a seam page (`vram_tiles_seam.rs`): kept as a VRAM tile whatever the CPU does. It leaves the
+    /// host ban and the cooldown book and is not put back there while marked (`true` = newly marked).
+    pub fn mark_seam(&mut self, key: PageKey) -> bool {
+        self.host_pages.remove(&key);
+        self.host_cooldowns.remove(&key);
+        self.seam_keys.insert(key)
+    }
+    pub fn unmark_seam(&mut self, key: PageKey) -> bool { self.seam_keys.remove(&key) }
+    pub fn is_seam(&self, key: PageKey) -> bool { self.seam_keys.contains(&key) }
+    pub fn seam_keys(&self) -> Vec<PageKey> { self.seam_keys.iter().copied().collect() }
+
     /// When `key`'s cooldown ends (`None`: not cooling).
     pub fn cooldown_until(&self, key: PageKey) -> Option<u64> {
         self.host_cooldowns.get(&key).map(|&(until, _)| until)
