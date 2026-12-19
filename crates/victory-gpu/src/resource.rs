@@ -4005,6 +4005,23 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
 /// addresses imports the host pages again.
 /// `may_wait == false` (the faulting thread holds `IMPORTS`): the table change is deferred to
 /// the lock's next release when the lock is busy; the cached heap address is dropped at once.
+/// [`devmem_retract`] that waits for the table at most `limit`, then defers like a faulting thread does.
+/// A caller that holds a lock a table reader may need (a shadow's gate: the reader can be parked on that gate
+/// while holding the table, and a queued writer also holds every new reader back) must not wait for good.
+pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) -> bool {
+    let done = if let Some(mut all) = IMPORTS.try_write_for(limit) {
+        overlay::remove(&mut all, va, va + len);
+        true
+    } else {
+        let mut q = DEFERRED_RETRACTS.lock();
+        q.push((va, len));
+        DEFERRED_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+        false
+    };
+    crate::list::heap_roots::on_import_retired(va, va + len);
+    done
+}
+
 pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
     if may_wait {
         overlay::remove(&mut IMPORTS.write(), va, va + len);

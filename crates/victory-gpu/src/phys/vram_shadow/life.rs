@@ -16,12 +16,13 @@ use victory_devmem::park::Fault;
 use super::coherence::{Cause, State, demotion, edges_changed, may_create, poison_bytes, readback_bytes};
 use super::device::{Buf, Seg, read_seg, segments, with_bytes};
 use super::plan::Plan;
+use super::watch::{self, Phase};
+use super::{gpu_wait, recent};
 use super::{
     C_BACKING_UPLOADS, C_BYTES_BACK, C_SMALL_CREATED, C_SMALL_REFRESHES, C_BYTES_UP, C_CREATED, C_DEMOTED, C_EDGE_CHECKS, C_FAILED, C_LOST, C_REFUSED, MIN_PAGES, NEXT_ID, PUBLISHED,
     REG, budget, max_bytes, min_bytes, publish, register_counters, ripe,
 };
-use crate::phys::vram_host::{Mover, protect, unprotect};
-use victory_devmem::vram::Mover as _;
+use crate::phys::vram_host::{protect, unprotect};
 
 /// A piece of a copy: bounded so a 256 MiB range never needs a 256 MiB staging vector.
 const PIECE: u64 = 16 << 20;
@@ -120,6 +121,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     let buf = Arc::new(Buf::make(start, len).map_err(Why::Device)?);
     let id = NEXT_ID.fetch_add(1, Relaxed);
     let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), buf, segs, keep, edges: Mutex::new(Vec::new()) });
+    let mark = watch::enter("create", Phase::Protect, start, len);
     let mut gate = sh.gate.lock();
     {
         let mut reg = REG.lock();
@@ -129,15 +131,31 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
         publish(snap);
     }
     // Tiles off the range, so a tile never answers a stamp before the shadow's window does.
+    mark.phase(Phase::TileDemote);
     crate::phys::vram_tiles::demote_overlapping(plan.start, plan.len());
+    mark.phase(Phase::Protect);
     let (lo, n) = plan.interior();
     if n > 0 && let Err(e) = protect(&[(lo, n)]) {
         *gate = State::Gone;
         forget(&sh);
         return Err(Why::Device(e));
     }
-    Mover.wait_gpu();
+    mark.phase(Phase::GpuWait);
+    if !gpu_wait::idle() {
+        // The GPU did not finish what was issued: its bytes are not the range's truth to copy. Give the range back.
+        recent::note(plan.start, plan.end);
+        if n > 0 {
+            unprotect(&[(lo, n)]);
+        }
+        *gate = State::Gone;
+        forget(&sh);
+        C_FAILED.fetch_add(1, Relaxed);
+        tracing::warn!(start = format_args!("{start:#x}"), len, "VICTORY_VRAM_SHADOW: the GPU did not idle in time; no shadow for this range");
+        return Err(Why::Device("the GPU did not idle in time".into()));
+    }
+    mark.phase(Phase::Fill);
     if let Err(e) = fill(&sh) {
+        recent::note(plan.start, plan.end);
         if n > 0 {
             unprotect(&[(lo, n)]);
         }
@@ -148,8 +166,11 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     }
     *gate = State::Live;
     drop(gate);
+    drop(mark);
     // The window goes in without the gate held: the import table may be busy with a parked thread.
+    let publishing = watch::enter("create", Phase::ImportsWait, start, len);
     crate::resource::devmem_publish(start, len, sh.buf.buffer, sh.buf.first(), sh.buf.lead);
+    drop(publishing);
     // Gone meanwhile (a fault right after the pages were trapped): the window must not outlive it.
     if *sh.gate.lock() != State::Live {
         crate::resource::devmem_retract(start, len, true);
@@ -210,29 +231,68 @@ fn forget(sh: &Arc<Shadow>) {
     }
 }
 
+// ---- bounded waits ----
+
+/// How long a fault service thread waits for a shadow's gate (`VICTORY_VRAM_SHADOW_GATE_MS`, default 3000) before it
+/// answers "retry": the gate is held while bytes move and the GPU is waited for, and one service thread parked on it
+/// is one title thread that stays parked.
+fn gate_limit() -> std::time::Duration {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_GATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)))
+}
+
+/// How long a demotion waits for the import table before it defers the retract (`VICTORY_VRAM_SHADOW_RETRACT_MS`, 50).
+fn retract_limit() -> std::time::Duration {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_RETRACT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(50)))
+}
+
+/// The shadow's gate. A fault service thread gives up after [`gate_limit`] (`None`: the access is retried).
+fn lock_gate(sh: &Shadow) -> Option<parking_lot::MutexGuard<'_, State>> {
+    let g = watch::bounded_lock(&sh.gate, crate::devmem::svc::in_service(), gate_limit());
+    if g.is_none() && watch::GATE_TIMEOUTS.fetch_add(1, Relaxed) < 8 {
+        tracing::warn!(start = format_args!("{:#x}", sh.plan.start), len = sh.plan.len(), "VICTORY_VRAM_SHADOW: a fault answer gave up waiting for the shadow's gate; the access is retried");
+    }
+    g
+}
+
 // ---- demotion ----
 
 /// Brings the shadow home. `may_wait`: the caller may block on the import table (not a faulting thread
 /// that holds it, not a recorder that may).
 pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
-    let mut gate = sh.gate.lock();
+    let plan = sh.plan;
+    let mark = watch::enter("demote", Phase::GateWait, plan.start, plan.len());
+    let Some(mut gate) = lock_gate(sh) else { return };
     if *gate != State::Live {
         return;
     }
     *gate = State::Demoting;
     let d = demotion(cause);
-    let plan = sh.plan;
     // New stamps resolve to the host again; recordings that already named the shadow keep its buffer
     // alive until the retirement margin.
-    crate::resource::devmem_retract(plan.start, plan.len(), may_wait);
+    mark.phase(Phase::ImportsWait);
+    if may_wait {
+        // Bounded: a thread that holds the table may be parked on this very gate (or a writer queued here holds every
+        // new reader back); past the limit the change is deferred to the table's next release, as a faulting thread's is.
+        crate::resource::devmem_retract_for(plan.start, plan.len(), retract_limit());
+    } else {
+        crate::resource::devmem_retract(plan.start, plan.len(), false);
+    }
     if d.readback {
-        Mover.wait_gpu();
+        mark.phase(Phase::GpuWait);
+        if !gpu_wait::idle() {
+            tracing::error!(start = format_args!("{:#x}", plan.start), len = plan.len(), "VICTORY_VRAM_SHADOW: the GPU did not idle in time; the shadow is read back as it is");
+        }
+        mark.phase(Phase::Readback);
         if let Err(why) = read_back(sh, d.keep_cpu_edges) {
             C_LOST.fetch_add(1, Relaxed);
             tracing::error!(why, start = format_args!("{:#x}", plan.start), "VICTORY_VRAM_SHADOW: a shadow could not be read back; its bytes are lost");
         }
     }
     let (lo, n) = plan.interior();
+    // Before the pages open: a thread parked on one is answered after this and must be told to retry.
+    recent::note(plan.start, plan.end);
     if n > 0 {
         unprotect(&[(lo, n)]);
     }
@@ -338,6 +398,7 @@ pub(super) fn start_worker() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         register_counters();
+        super::watch::start_watcher();
         let _ = std::thread::Builder::new().name("vram-shadow".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_millis(250));
             tick();
