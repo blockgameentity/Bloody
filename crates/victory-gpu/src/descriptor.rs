@@ -139,6 +139,9 @@ impl Heap {
 
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
+/// Render-target and depth heaps: only our `vRTV`/`vDSV` records live there (`rtv_ranges`).
+const RTV_KIND: u32 = 2;
+const DSV_KIND: u32 = 3;
 const SHADER_VISIBLE: u32 = 1;
 
 
@@ -229,6 +232,10 @@ pub(crate) fn round_mark() -> u64 {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        if matches!(self.desc.kind, RTV_KIND | DSV_KIND) {
+            let bytes = increment(self.desc.kind).map_or(0, |i| u64::from(i) * u64::from(self.desc.count.max(1)));
+            crate::rtv_ranges::remove_heap(self.start, bytes);
+        }
         if self.desc.flags & SHADER_VISIBLE != 0 && self.desc.kind == VIEWS_KIND {
             let bytes = u64::from(self.desc.count).saturating_mul(32);
             crate::list::heap_roots::retire(self.start, self.desc.count);
@@ -291,6 +298,7 @@ pub(crate) extern "win64" fn create_rtv(
     };
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
+    crate::rtv_ranges::note_record(handle);
 }
 
 /// Device method: a depth view, recorded as render target views are.
@@ -1146,6 +1154,9 @@ pub(crate) extern "win64" fn create_heap(
             Err(hr) => return hr,
         }
     };
+    if matches!(desc.kind, RTV_KIND | DSV_KIND) {
+        crate::rtv_ranges::add_heap(start, size);
+    }
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),

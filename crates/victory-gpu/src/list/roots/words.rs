@@ -14,7 +14,11 @@ const SLICE_U64_SLOTS: u32 = 128;
 
 pub(super) fn content_of(address: u64) -> u64 {
     // A render target or depth view: the resource's bytes rather than the
-    // record's.
+    // record's. Only read where a record can be (`rtv_ranges`): most root
+    // arguments are buffers, often in VRAM tiles a read would trap on.
+    if !crate::rtv_ranges::may_hold_record(address) {
+        return address;
+    }
     if let Some(record) = crate::descriptor::rtv_record(address)
         .or_else(|| crate::descriptor::dsv_record(address))
     {
