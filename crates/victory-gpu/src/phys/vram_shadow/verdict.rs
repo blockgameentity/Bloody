@@ -51,16 +51,28 @@ pub(super) fn unripe_after() -> Duration {
     Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_UNRIPE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8000)))
 }
 
+/// Whether a range below [`VERDICT_MIN`] is said: only the small and medium ranges a `_SMALL_KERNELS` list asked for
+/// (w137 could not tell whether `fa264909`'s 3 KiB and 183 KiB UAVs were ever tried), with a cap of their own.
+fn wanted(len: u64) -> bool {
+    len >= VERDICT_MIN || super::is_small_len(len) || super::is_medium_len(len)
+}
+
+const MAX_SMALL_LINES: usize = 128;
+
 fn say(start: u64, len: u64, k: usize) -> bool {
     let mut said = SAID.lock();
-    said.len() < MAX_LINES && said.insert((start, len, k))
+    if len < VERDICT_MIN {
+        let small = said.iter().filter(|(_, l, _)| *l < VERDICT_MIN).count();
+        return small < MAX_SMALL_LINES && said.insert((start, len, k));
+    }
+    said.len() < MAX_LINES + MAX_SMALL_LINES && said.iter().filter(|(_, l, _)| *l >= VERDICT_MIN).count() < MAX_LINES && said.insert((start, len, k))
 }
 
 /// A creation was tried for `[start, start + len)` and ended as `result`.
 pub(super) fn attempt(start: u64, len: u64, result: &Result<(), Why>) {
     let k = kind(result);
     COUNTS[k].fetch_add(1, Relaxed);
-    if len < VERDICT_MIN || !say(start, len, k) {
+    if !wanted(len) || !say(start, len, k) {
         return;
     }
     tracing::info!(
@@ -73,7 +85,7 @@ pub(super) fn attempt(start: u64, len: u64, result: &Result<(), Why>) {
 /// A candidate has waited [`unripe_after`] with `hits` of `_MIN_HITS`: no creation was ever tried.
 pub(super) fn unripe(start: u64, len: u64, hits: u32) {
     UNRIPE.fetch_add(1, Relaxed);
-    if len >= VERDICT_MIN && say(start, len, KINDS.len()) {
+    if wanted(len) && say(start, len, KINDS.len()) {
         tracing::info!("shadow-verdict|{start:#x}+{len}|page_off={:#x}|unripe|hits={hits} of {}", start % GRANULE, super::min_hits());
     }
 }

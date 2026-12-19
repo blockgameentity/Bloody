@@ -6,6 +6,7 @@
 //! GPU idle" is for.
 
 use super::coherence::{Cause, State, demotion, edges_changed, may_create, poison_bytes, readback_bytes};
+use super::edge::{Change, patches};
 use super::plan::{Cover, Plan};
 
 pub(super) const BASE: u64 = 0x7000_0000;
@@ -43,6 +44,9 @@ pub(super) struct World {
     generation: u32,
     pub faults: u32,
     pub demotions: Vec<Cause>,
+    /// `VICTORY_VRAM_SHADOW_EDGE=adopt`: a changed edge is taken into the shadow, which stays live.
+    pub edge_adopt: bool,
+    pub adopted: u32,
 }
 
 fn off(a: u64) -> usize {
@@ -52,7 +56,7 @@ fn off(a: u64) -> usize {
 impl World {
     pub(super) fn new() -> World {
         let host: Vec<u8> = (0..N).map(|i| (i * 7 + 3) as u8).collect();
-        World { truth: host.clone(), host, sh: None, queue: Vec::new(), banned: Vec::new(), generation: 0, faults: 0, demotions: Vec::new() }
+        World { truth: host.clone(), host, sh: None, queue: Vec::new(), banned: Vec::new(), generation: 0, faults: 0, demotions: Vec::new(), edge_adopt: false, adopted: 0 }
     }
 
     pub(super) fn live(&self) -> bool {
@@ -215,13 +219,32 @@ impl World {
     /// The once-a-second edge check.
     pub(super) fn tick(&mut self) {
         let Some(s) = self.sh.as_ref().filter(|s| s.state == State::Live) else { return };
-        let changed = s.edges.iter().any(|(o, base)| {
-            let at = off(s.plan.start) + o;
-            edges_changed(base, &self.host[at..at + base.len()])
-        });
-        if changed {
-            self.demote(Cause::EdgeWrite);
+        let changes: Vec<Change> = s
+            .edges
+            .iter()
+            .filter_map(|(o, base)| {
+                let at = off(s.plan.start) + o;
+                let now = self.host[at..at + base.len()].to_vec();
+                edges_changed(base, &now).then(|| Change { off: *o as u64, base: base.clone(), now })
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
         }
+        if self.edge_adopt && let Some(patch) = patches(&changes) {
+            let s = self.sh.as_mut().expect("live");
+            for (o, bytes) in patch {
+                s.dev[o as usize..o as usize + bytes.len()].copy_from_slice(&bytes);
+            }
+            for c in changes {
+                if let Some((_, b)) = s.edges.iter_mut().find(|(o, _)| *o as u64 == c.off) {
+                    *b = c.now;
+                }
+            }
+            self.adopted += 1;
+            return;
+        }
+        self.demote(Cause::EdgeWrite);
     }
 
     /// The title mapped other pages over the range: the shadow is dropped without a copy.

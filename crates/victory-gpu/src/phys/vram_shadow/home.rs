@@ -354,8 +354,8 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
     };
     C_DEMOTED[slot].fetch_add(1, Relaxed);
     mark.phase(Phase::Retire);
-    let total: u64 = C_DEMOTED.iter().map(|c| c.load(Relaxed)).sum();
-    if total <= 32 {
+    // Per cause: w137 side 2 spent the old shared cap of 32 on its first 8 + 4 + 20 demotions and lost the rest.
+    if C_DEMOTED[slot].load(Relaxed) <= 24 {
         tracing::info!(start = format_args!("{:#x}", plan.start), len = plan.len(), ?cause, readback = d.readback, ban, abandoned, "VICTORY_VRAM_SHADOW: a shadow went home");
     }
     crate::remap::retire_unlisted(sh.buf.clone(), plan.len());
