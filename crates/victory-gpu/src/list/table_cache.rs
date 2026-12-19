@@ -368,6 +368,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
+            witness.retried();
         } else {
             witness.record(slot_addr, words);
         }

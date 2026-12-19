@@ -584,6 +584,9 @@ mod prefetch_bench;
 mod witness_bench;
 #[cfg(test)] #[path = "heap_transient_bench.rs"] mod transient_bench;
 #[cfg(test)]
+#[path = "stamp_witness_shared_bench.rs"]
+mod witness_shared_bench;
+#[cfg(test)]
 #[path = "stamp_memo_readdress_tests.rs"]
 mod readdress_tests;
 
