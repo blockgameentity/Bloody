@@ -47,6 +47,8 @@ mod stamp;
 pub(crate) mod coherent;
 #[path = "vram_tiles_walk.rs"]
 mod walk;
+#[path = "vram_tiles_pace.rs"]
+mod pace;
 pub(crate) use cause::range_excluded;
 pub(crate) use whole::keep_whole;
 use whole::mixed;

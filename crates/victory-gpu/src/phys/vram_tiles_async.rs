@@ -357,6 +357,7 @@ fn worker() {
             }
             q.as_mut().map(Queue::take).unwrap_or_default()
         };
+        let busy_since = Instant::now();
         let drain = stats::Drain::begin();
         let mut promoted = Vec::new();
         let mut fruitless = Vec::with_capacity(batch.len());
@@ -383,6 +384,9 @@ fn worker() {
             retire.end(&stats::RETIRE_WALL_US, &stats::RETIRE_CPU_US);
         }
         drain.end(&stats::DRAIN_WALL_US, &stats::DRAIN_CPU_US);
+        if promoted.is_empty() {
+            super::pace::after_fruitless(busy_since.elapsed());
+        }
     }
 }
 
